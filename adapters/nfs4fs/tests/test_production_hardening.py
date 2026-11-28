@@ -895,16 +895,35 @@ def test_paired_copy_keeps_aliased_destinations_in_order(tmp_path, link):
 
 
 @pytest.mark.parametrize("symlinks", [False, True])
-def test_paired_copy_orders_new_destinations_under_aliased_parents(tmp_path, symlinks):
+@pytest.mark.parametrize("create_parent", [False, True])
+def test_paired_copy_orders_new_destinations_under_aliased_parents(
+    tmp_path, symlinks, create_parent
+):
     root = tmp_path / "alias-parent"
-    with _dummy(root, read_all_max_total_bytes=8) as fs:
+    with _dummy(root, read_all_max_total_bytes=8, auto_mkdir=create_parent) as fs:
         fs.mkdir("/real")
         fs.symlink("real", "/alias")
         with (root / "large").open("wb") as file:
             file.truncate((16 << 20) + 1)
         fs.pipe_file("/small", b"last")
-        fs.copy(["/large", "/small"], ["/alias/out", "/real/out"], symlinks=symlinks)
-        assert fs.cat_file("/real/out") == b"last"
+        leaf = "new/out" if create_parent else "out"
+        fs.copy(
+            ["/large", "/small"], [f"/alias/{leaf}", f"/real/{leaf}"], symlinks=symlinks
+        )
+        assert fs.cat_file(f"/real/{leaf}") == b"last"
+
+
+@pytest.mark.parametrize("symlinks", [False, True])
+def test_paired_copy_orders_dangling_destinations_with_one_target(tmp_path, symlinks):
+    root = tmp_path / "dangling-alias"
+    with _dummy(root, read_all_max_total_bytes=8) as fs:
+        fs.symlink("target", "/left")
+        fs.symlink("target", "/right")
+        with (root / "large").open("wb") as file:
+            file.truncate((16 << 20) + 1)
+        fs.pipe_file("/small", b"last")
+        fs.copy(["/large", "/small"], ["/left", "/right"], symlinks=symlinks)
+        assert fs.cat_file("/target") == b"last"
 
 
 def test_paired_copy_orders_alias_created_by_an_earlier_pair(tmp_path):

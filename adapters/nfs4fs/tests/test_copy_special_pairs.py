@@ -97,26 +97,35 @@ def test_special_copy_completes_without_a_fifo_peer(
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("backend", ["dummy", "smb"])
 def test_regular_paired_copies_keep_one_metadata_and_copy_batch(
-    dummy_fs, tmp_path, monkeypatch
+    dummy_fs, tmp_path, monkeypatch, backend
 ):
     sources = [f"/source-{index}" for index in range(64)]
     destinations = [f"/copy-{index}" for index in range(64)]
     for index, source in enumerate(sources):
         (tmp_path / "root" / source[1:]).write_bytes(bytes([index]))
     attributes, copies = [], []
-    stat_many = dummy_fs._client.stat_many
+    metadata_name = "stat_many" if backend == "smb" else "lstat_many"
+    metadata = getattr(dummy_fs._client, metadata_name)
+    if backend == "smb":
+        monkeypatch.setattr(dummy_fs, "backend", "smb")
+
+        def unsupported_lstat(*args):
+            pytest.fail("ordinary SMB copies do not support lstat")
+
+        monkeypatch.setattr(dummy_fs._client, "lstat_many", unsupported_lstat)
     copy_many = dummy_fs._client.copy_many
 
     def record_attributes(paths):
         attributes.append(list(paths))
-        return stat_many(paths)
+        return metadata(paths)
 
     def record_copies(pairs):
         copies.append(list(pairs))
         return copy_many(pairs)
 
-    monkeypatch.setattr(dummy_fs._client, "stat_many", record_attributes)
+    monkeypatch.setattr(dummy_fs._client, metadata_name, record_attributes)
     monkeypatch.setattr(dummy_fs._client, "copy_many", record_copies)
     dummy_fs.copy(sources, destinations)
     assert attributes == [sources + destinations]

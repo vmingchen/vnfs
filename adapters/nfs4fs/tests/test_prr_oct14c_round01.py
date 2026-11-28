@@ -89,6 +89,27 @@ def test_get_file_reports_would_block_on_raw_output(dummy_fs):
         os.close(read_fd)
 
 
+def test_get_file_reports_prefix_accepted_before_would_block(dummy_fs):
+    dummy_fs.pipe_file("/source", b"download")
+    callback = Callback()
+    failure = BlockingIOError(errno.EAGAIN, "buffer would block", 3)
+
+    class BlockingOutput(io.BytesIO):
+        def write(self, data):
+            super().write(data[:3])
+            raise failure
+
+    output = BlockingOutput()
+    with pytest.raises(BlockingIOError) as error:
+        dummy_fs.get_file("/source", outfile=output, callback=callback)
+    assert error.value is failure
+    assert output.getvalue() == b"dow"
+    assert callback.size == 8
+    assert callback.value == 3
+    assert not output.closed
+    assert not dummy_fs._client._fds
+
+
 @pytest.mark.parametrize("filelike", [False, True])
 def test_get_file_streams_larger_than_allocation_limit(dummy_fs, tmp_path, filelike):
     data = b"abcdefghijk"

@@ -581,6 +581,108 @@ def test_open_files_flushes_writes_in_vector_waves(tmp_path, monkeypatch):
         assert all(len(call[0][0]) == 3 for call in calls)
 
 
+@pytest.mark.parametrize("force", [False, True])
+def test_grouped_explicit_flush_can_retry_after_cache_preflight(
+    tmp_path, monkeypatch, force
+):
+    class Cache:
+        pass
+
+    with fsspec.filesystem(
+        "nfs4",
+        backend="dummy",
+        dummy_root=str(tmp_path / "preflight"),
+        write_buffering=True,
+        block_size=8,
+        skip_instance_cache=True,
+    ) as fs:
+        calls = _record_calls(monkeypatch, fs._client, "pwritev")
+        with _open_files(fs, ["/first", "/second"], "wb") as files:
+            files[1].write(b"data")
+            cache = Cache()
+            invalidations = 0
+
+            def invalidate(_cache, _paths, **_kwargs):
+                nonlocal invalidations
+                invalidations += 1
+                if invalidations == 1:
+                    raise TimeoutError("cache preflight")
+
+            fs._register_persistent_cache(cache, invalidate)
+            with pytest.raises(TimeoutError, match="cache preflight"):
+                files[1].flush(force=force)
+            assert not calls
+            files[1].flush(force=force)
+            assert len(calls) == 1
+        assert fs.cat_file("/second") == b"data"
+
+
+@pytest.mark.parametrize("native_failure", [False, True])
+def test_grouped_flush_preserves_native_outcomes_on_cache_postflight_error(
+    tmp_path, monkeypatch, native_failure
+):
+    class Cache:
+        pass
+
+    with fsspec.filesystem(
+        "nfs4",
+        backend="dummy",
+        dummy_root=str(tmp_path / "postflight"),
+        write_buffering=True,
+        block_size=8,
+        skip_instance_cache=True,
+    ) as fs:
+        original = fs._client.pwritev
+        native_error = PermissionError(errno.EACCES, "injected native failure")
+        native_error.bytes_written = 2
+        sibling_error = OSError(errno.ENOSPC, "injected sibling failure")
+        sibling_error.bytes_written = 3
+        calls = []
+
+        def write(fds, offsets, data):
+            calls.append(list(fds))
+            if native_failure:
+                result = original(fds, offsets, [data[0][:2], data[1][:3], data[2]])
+                assert result == [2, 3, 4]
+                return [native_error, sibling_error, result[2]]
+            return original(fds, offsets, data)
+
+        monkeypatch.setattr(fs._client, "pwritev", write)
+        cleanup = ValueError("cache postflight")
+
+        with pytest.raises((PermissionError, ValueError)) as exc:
+            with _open_files(fs, ["/first", "/second", "/third"], "wb") as files:
+                for file in files:
+                    file.write(b"data")
+                cache = Cache()
+                invalidations = 0
+
+                def invalidate(_cache, _paths, **_kwargs):
+                    nonlocal invalidations
+                    invalidations += 1
+                    if invalidations == 2:
+                        raise cleanup
+
+                fs._register_persistent_cache(cache, invalidate)
+
+        assert len(calls) == 1
+        assert all(file.closed for file in files)
+        assert not fs._client._fds
+        if native_failure:
+            assert exc.value is native_error
+            assert exc.value.__cause__ is cleanup
+            assert exc.value.index == 0
+            assert exc.value.bytes_written_by_index == {0: 2, 1: 3, 2: 4}
+            assert fs.cat_file("/first") == b"da"
+            assert fs.cat_file("/second") == b"dat"
+        else:
+            assert exc.value is cleanup
+            assert exc.value.bytes_written_by_index == {0: 4, 1: 4, 2: 4}
+            assert fs.cat_file("/first") == b"data"
+            assert fs.cat_file("/second") == b"data"
+        assert fs.cat_file("/third") == b"data"
+
+
 def test_grouped_append_uses_vector_path(tmp_path, monkeypatch):
     with fsspec.filesystem(
         "nfs4",

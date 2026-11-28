@@ -444,7 +444,21 @@ def _write_fully(file, data, on_progress=None, *, none_is_full=False):
     """Finish a chunk without treating a valid short write as completion."""
     offset = 0
     while offset < len(data):
-        written = file.write(data[offset:])
+        try:
+            written = file.write(data[offset:])
+        except BlockingIOError as error:
+            accepted = getattr(error, "characters_written", 0)
+            if (
+                on_progress is not None
+                and isinstance(accepted, int)
+                and not isinstance(accepted, bool)
+                and 0 < accepted <= len(data) - offset
+            ):
+                try:
+                    on_progress(accepted)
+                except BaseException as callback_error:
+                    raise error from callback_error
+            raise
         if written is None:
             if isinstance(file, io.RawIOBase):
                 raise BlockingIOError(
@@ -2167,9 +2181,14 @@ class VfsiFile(AbstractBufferedFile):
             if self.forced:
                 return None
             self.forced = True
-        self._stage_buffer()
-        if not self._buffer_group._finalizing_wrappers:
-            self._buffer_group.flush_files([self])
+        try:
+            self._stage_buffer()
+            if not self._buffer_group._finalizing_wrappers:
+                self._buffer_group.flush_files([self])
+        except BaseException:
+            if force and not self._write_failed:
+                self.forced = False
+            raise
         return None
 
     def readable(self):
@@ -2932,11 +2951,16 @@ class _BufferGroup:
                 total += len(data)
             if not wave:
                 break
+            dispatched = False
+            processed = False
+            initial_offsets = [file._spool_read_offset for file in wave]
+            partial = {}
             try:
                 fds = [file._raw._ensure_open() for file in wave]
                 with self.fs._cache_mutation(
                     [file.path for file in wave], descriptors=fds
                 ):
+                    dispatched = True
                     if getattr(self.fs._client, "_native_has_vector_outcomes", False):
                         appending = wave[0]._base_mode == "a"
                         outcomes = (
@@ -2955,8 +2979,16 @@ class _BufferGroup:
                                 # A failed append prefix has no trustworthy actual
                                 # position. Retain its error and never replay it.
                                 file._mark_write_failure(result)
+                                index = self._file_index(file)
+                                prefix = getattr(result, "bytes_written", 0)
+                                if (
+                                    isinstance(prefix, int)
+                                    and not isinstance(prefix, bool)
+                                    and 0 < prefix <= len(data)
+                                ):
+                                    partial[index] = prefix
                                 first_error = first_error or _oserror(
-                                    result, file.path, index=self.files.index(file)
+                                    result, file.path, index=index
                                 )
                                 continue
                             written = result[0] if appending else result
@@ -2998,21 +3030,33 @@ class _BufferGroup:
                                 )
                             file._raw._pos += written
                             file._spool_read_offset += written
+                    processed = True
             except BaseException as error:
-                index = getattr(error, "index", None)
-                if (
-                    isinstance(index, int)
-                    and not isinstance(index, bool)
-                    and 0 <= index < len(wave)
-                ):
-                    try:
-                        error.filename = wave[index].path
-                        error.index = self.files.index(wave[index])
-                    except (AttributeError, TypeError):
-                        pass
+                if not dispatched:
+                    if first_error is not None:
+                        raise first_error from error
+                    raise
+
+                if not processed:
+                    self._rebase_file_error(error, wave)
+                confirmed = partial
+                confirmed.update(
+                    {
+                        self._file_index(file): file._spool_read_offset - previous
+                        for file, previous in zip(wave, initial_offsets)
+                        if file._spool_read_offset > previous
+                    }
+                )
                 for file in wave:
-                    file._write_failed = True
-                    file._raw._broken = True
+                    if not file._write_failed:
+                        file._mark_write_failure(error)
+                primary = (
+                    first_error if processed and first_error is not None else error
+                )
+                if confirmed:
+                    primary.bytes_written_by_index = confirmed
+                if primary is not error:
+                    raise primary from error
                 raise
             pending = [
                 (file, end)
@@ -7021,25 +7065,40 @@ class VfsiFileSystem(AbstractFileSystem):
         sources, destinations = zip(*pairs)
         positions = list(range(offset, offset + len(pairs)))
         if len(pairs) > 1:
+            paths = sources + destinations
+            input_positions = positions + positions
+            # SMB has no lstat adapter for ordinary copies. Real metadata
+            # already follows names on that backend.
+            preserve_metadata_links = symlinks or self.backend != "smb"
             attrs, errors = self._copy_metadata(
-                sources + destinations, positions + positions, symlinks=symlinks
+                paths, input_positions, symlinks=preserve_metadata_links
             )
+            # Follow all destination links and the sources of ordinary copies.
+            # Non-link paths keep their existing attrs from the same vector.
+            links = [
+                index
+                for index, attr in enumerate(attrs)
+                if (not symlinks or index >= len(pairs))
+                and attr is not None
+                and attr["type"] == "symlink"
+            ]
+            if links:
+                followed, follow_errors = self._copy_metadata(
+                    [paths[index] for index in links],
+                    [input_positions[index] for index in links],
+                )
+                for slot, (index, attr) in enumerate(zip(links, followed)):
+                    attrs[index] = attr
+                    if slot in follow_errors:
+                        errors[index] = follow_errors[slot]
             source_attrs = attrs[: len(pairs)]
             dest_attrs = attrs[len(pairs) :]
-            if symlinks:
-                links = [
-                    index
-                    for index, attr in enumerate(dest_attrs)
-                    if attr is not None and attr["type"] == "symlink"
-                ]
-                if links:
-                    followed, _ = self._copy_metadata(
-                        [destinations[index] for index in links],
-                        [offset + index for index in links],
-                    )
-                    for index, attr in zip(links, followed):
-                        dest_attrs[index] = attr
-            dest_ids = self._copy_destination_ids(destinations, dest_attrs, positions)
+            dangling = any(
+                index >= len(pairs) and attrs[index] is None for index in links
+            )
+            dest_ids = self._copy_destination_ids(
+                destinations, dest_attrs, positions, dangling=dangling
+            )
         else:
             source_attrs, errors = self._copy_metadata(
                 sources, positions, symlinks=symlinks
@@ -7073,8 +7132,20 @@ class VfsiFileSystem(AbstractFileSystem):
                     batch, offset + start, on_error, callback, stats
                 )
 
-    def _copy_destination_ids(self, destinations, attrs, positions):
+    def _copy_destination_ids(self, destinations, attrs, positions, *, dangling):
         identities = [_copy_file_identity(attr) for attr in attrs]
+        if dangling:
+            missing_paths = [
+                path for path, attr in zip(destinations, attrs) if attr is None
+            ]
+            if len(missing_paths) > 1:
+                canonical, unknown = self._canonical_namespace_paths(
+                    missing_paths, follow_final=True
+                )
+                for index, (path, attr) in enumerate(zip(destinations, attrs)):
+                    if attr is None:
+                        identities[index] = (None, None if unknown else canonical[path])
+            return identities
         missing = {}
         for index, (path, attr) in enumerate(zip(destinations, attrs)):
             if attr is None:
@@ -7098,10 +7169,21 @@ class VfsiFileSystem(AbstractFileSystem):
                 for path, attr in zip(parent_paths, parent_attrs)
                 if attr is not None and attr["type"] == "directory"
             }
+            unresolved = {}
             for index, parent, name in potential_aliases:
                 parent_id = parent_ids.get(parent)
                 if parent_id is not None:
                     identities[index] = (parent_id, name)
+                elif self.auto_mkdir:
+                    unresolved[destinations[index]] = (index, name)
+            if unresolved:
+                # Missing intermediate directories can still share an existing
+                # symlinked ancestor. Keep their retry writes in input order.
+                canonical, unknown = self._canonical_namespace_paths(unresolved)
+                for path, (index, name) in unresolved.items():
+                    identities[index] = (
+                        (None, name) if unknown else (None, canonical[path])
+                    )
         return identities
 
     def _copy_metadata(self, paths, positions, *, symlinks=False):
