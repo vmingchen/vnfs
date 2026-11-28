@@ -331,6 +331,22 @@ impl Auto {
         }
     }
 
+    /// READDIR on the direct session sees the entry beneath a covering mount.
+    /// Open fresh pages through the kernel when any immediate entry is mounted.
+    pub(super) fn resolve_directory_page(&self, path: &Path, mounts: &MountTable) -> Resolved {
+        if !mounts.eligible.is_empty()
+            && self.host_path(path).is_some_and(|host| {
+                mounts
+                    .mount_points
+                    .iter()
+                    .any(|point| point.parent() == Some(host.as_path()))
+            })
+        {
+            return Resolved::posix(path);
+        }
+        self.resolve(path, mounts)
+    }
+
     /// Recursive operations retain kernel routing if another mount appears
     /// underneath their root, rather than bypassing that mounted subtree.
     pub(super) fn resolve_tree(&self, path: &Path, mounts: &MountTable) -> Resolved {

@@ -1991,8 +1991,20 @@ fn live_remove_contents_respects_nested_mounts() {
 fn live_file_bind_mount_uses_covering_mount() {
     let path = std::env::var("VFSI_AUTO_TEST_BIND")
         .expect("VFSI_AUTO_TEST_BIND is required for this ignored integration test");
+    let path = Path::new(&path);
     let client = Auto::new("/").unwrap();
-    let file = client.open(&path).unwrap();
+    let parent = path.parent().unwrap();
+    require_live_direct_route(&client, parent);
+    let entry = client
+        .read_dir(parent)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.path() == path)
+        .expect("bind-mounted file is visible in its parent");
+    let size = client.attrs(path).unwrap().len();
+    assert_eq!(size, Some(b"bind source\n".len() as u64));
+    assert_eq!(entry.attrs().len(), size);
+    let file = client.open(path).unwrap();
     assert_eq!(file.route(), AutoRoute::Posix);
     let mut contents = String::new();
     client.std_io(&file).read_to_string(&mut contents).unwrap();
