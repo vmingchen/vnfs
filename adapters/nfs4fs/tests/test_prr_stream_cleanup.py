@@ -5,7 +5,7 @@ import gzip
 
 import fsspec
 import pytest
-from fsspec.core import OpenFile
+from fsspec.core import OpenFile, OpenFiles
 
 
 @pytest.mark.parametrize(
@@ -204,3 +204,195 @@ def test_failed_text_close_defers_reopened_descriptor(
 
     fs.commit_many(files)
     assert not pool._fds and not pool._deferred_close
+
+
+@pytest.mark.parametrize("body_fails", [False, True])
+def test_fsspec_open_close_interrupt_preserves_failure_and_defers_handle(
+    tmp_path, monkeypatch, body_fails
+):
+    entry = fsspec.open(
+        "nfs4:///data",
+        "rt",
+        backend="dummy",
+        dummy_root=str(tmp_path / "root"),
+        skip_instance_cache=True,
+    )
+    with entry.fs as fs:
+        fs.pipe_file("/data", b"data")
+        pool = fs._client
+        primary = RuntimeError("lazy context body failed")
+        cleanup = KeyboardInterrupt("interrupted while waiting for close owner")
+
+        def interrupt_close(*args, **kwargs):
+            raise cleanup
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pool, "_close_live_tokens", interrupt_close)
+            with pytest.raises(
+                RuntimeError if body_fails else KeyboardInterrupt
+            ) as caught:
+                if body_fails:
+                    with entry as reader:
+                        assert reader.read() == "data"
+                        raise primary
+                else:
+                    assert entry.open().read() == "data"
+                    entry.close()
+            assert caught.value is (primary if body_fails else cleanup)
+            if body_fails:
+                assert primary.__cause__ is cleanup
+            assert len(pool._fds) == 1
+            assert set(pool._fds) == pool._deferred_close
+        assert fs.info("/data")["size"] == 4
+        assert not pool._fds and not pool._deferred_close
+        entry.close()
+        assert not entry.fobjects
+        with entry as reader:
+            assert reader.read() == "data"
+
+
+@pytest.mark.parametrize("protocol", ["nfs4", "vfsi", "blockcache"])
+def test_fsspec_open_inferred_codec_obeys_decoded_read_limit(tmp_path, protocol):
+    options = dict(
+        backend="dummy",
+        dummy_root=str(tmp_path / "root"),
+        read_all_max_total_bytes=128,
+        skip_instance_cache=True,
+    )
+    if protocol == "blockcache":
+        entry = fsspec.open(
+            "blockcache::nfs4:///data.gz",
+            "rb",
+            compression="infer",
+            nfs4=options,
+            blockcache=dict(cache_storage=str(tmp_path / "cache")),
+        )
+    else:
+        entry = fsspec.open(
+            f"{protocol}:///data.gz", "rb", compression="infer", **options
+        )
+    with entry.fs.fs if protocol == "blockcache" else entry.fs as fs:
+        fs.pipe_file("/data.gz", gzip.compress(b"p" * 10000))
+        with entry as reader:
+            with pytest.raises(OSError) as caught:
+                reader.read()
+            assert caught.value.errno == errno.EFBIG
+            assert reader.read(4) == b"pppp"
+        assert not fs._client._fds
+
+
+@pytest.mark.parametrize("entry_type", ["subclass", "custom_close", "local"])
+def test_fsspec_lazy_open_preserves_nonstock_entries(dummy_fs, tmp_path, entry_type):
+    class CustomOpenFile(OpenFile):
+        def close(self):
+            closed.append(True)
+            return super().close()
+
+    closed = []
+    if entry_type == "local":
+        path = tmp_path / "local"
+        path.write_bytes(b"data")
+        entry = fsspec.open(str(path), "rt")
+    else:
+        dummy_fs.pipe_file("/data", b"data")
+        entry = (CustomOpenFile if entry_type == "subclass" else OpenFile)(
+            dummy_fs, "/data", "rt"
+        )
+        if entry_type == "custom_close":
+            close = entry.close
+
+            def custom_close():
+                closed.append(True)
+                return close()
+
+            entry.close = custom_close
+    with entry as reader:
+        assert reader.read() == "data"
+        assert len(entry.fobjects) == 2
+    assert not entry.fobjects
+    assert closed == ([] if entry_type == "local" else [True])
+
+
+def test_fsspec_lazy_failed_reopen_keeps_original_chain_and_glob_diagnostic(dummy_fs):
+    fs = dummy_fs
+    path = "/literal[ab]"
+    fs.pipe_file(path, b"data")
+    entry = OpenFile(fs, path, "rt")
+    original = entry.open()
+    objects = entry.fobjects
+    try:
+        fs.rm_file(path)
+        with pytest.raises(FileNotFoundError, match="expand=True") as caught:
+            entry.open()
+        assert isinstance(caught.value.__cause__, FileNotFoundError)
+        assert entry.fobjects is objects
+        assert original.read() == "data"
+    finally:
+        entry.close()
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("data", [b"two codec layers", b"p" * 10000])
+def test_fsspec_lazy_open_retains_configured_and_explicit_cache_codecs(tmp_path, data):
+    with fsspec.filesystem(
+        "nfs4",
+        backend="dummy",
+        dummy_root=str(tmp_path / "root"),
+        skip_instance_cache=True,
+        read_all_max_total_bytes=128,
+    ) as fs:
+        fs.pipe_file("/data.gz", gzip.compress(gzip.compress(data)))
+        cache = fsspec.filesystem(
+            "blockcache",
+            fs=fs,
+            cache_storage=str(tmp_path / "cache"),
+            compression="gzip",
+            skip_instance_cache=True,
+        )
+        with OpenFile(cache, "/data.gz", "rb", compression="gzip") as reader:
+            if len(data) > 128:
+                with pytest.raises(OSError) as caught:
+                    reader.read()
+                assert caught.value.errno == errno.EFBIG
+                assert reader.read(4) == data[:4]
+            else:
+                assert reader.read() == data
+        assert not fs._client._fds
+
+
+@pytest.mark.parametrize("codec", [None, "gzip"])
+def test_fsspec_lazy_text_writer_completes_short_writes(dummy_fs, monkeypatch, codec):
+    fs = dummy_fs
+    write = fs._client.pwrite
+
+    def short_write(fd, data, offset):
+        return write(fd, data[:2], offset)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fs._client, "pwrite", short_write)
+        with OpenFile(fs, "/data", "wt", compression=codec) as writer:
+            assert writer.write("payload") == 7
+    data = fs.cat_file("/data")
+    assert (gzip.decompress(data) if codec else data) == b"payload"
+
+
+def test_fsspec_lazy_open_keeps_older_vector_chain(dummy_fs):
+    fs = dummy_fs
+    fs.pipe({"/first": b"first", "/second": b"second"})
+    entries = [OpenFile(fs, path, "rt") for path in ["/first", "/second"]]
+    group = fs.open_many(OpenFiles(entries, mode="rt", fs=fs))
+    older_objects = entries[0].fobjects
+    pool = fs._client
+    try:
+        older_tokens = set(pool._fds)
+        assert len(older_tokens) == 2
+        with entries[0] as reader:
+            assert reader is not group[0]
+            assert reader.read() == "first"
+        assert not entries[0].fobjects
+        assert older_objects
+        assert set(pool._fds) == older_tokens
+        assert [reader.read() for reader in group] == ["first", "second"]
+    finally:
+        fs.commit_many(group)
+    assert not older_objects and not pool._fds

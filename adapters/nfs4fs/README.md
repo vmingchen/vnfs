@@ -473,10 +473,12 @@ visible when the TTL expires or when the caller requests a refresh. Use
   Outside a transaction, a later write or callback failure can leave an empty
   or partially written file. Cleanup closes the descriptor but does not unlink
   the destination, which may have been replaced by another writer.
-- Use `fs.open(..., compression=...)` for scalar codec opens. This method
+- Scalar codec opens through `fs.open(..., compression=...)`, stock
+  `fsspec.open()`, and stock `fsspec.core.OpenFile` use the adapter's codec
+  handling and decoded read allocation limit. This includes the `nfs4` and
+  `vfsi` protocols and direct `blockcache` wrappers over them. These paths
   and `fs.open_many` reject compressed update modes such as `r+b` before
-  opening any files. A standalone `fsspec.OpenFile` applies its codec after
-  opening the underlying file.
+  opening any files.
 - A file handle rejects further writes after a write error that reports a
   committed prefix or uncertain completion. Close the handle and check the
   file's contents before reopening it.

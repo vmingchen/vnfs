@@ -23,3 +23,4 @@ __version__ = _native.__version__
 fsspec.register_implementation("nfs4", Nfs4FileSystem)
 fsspec.register_implementation("vfsi", VfsiFileSystem)
 install_fsspec_blockcache_compat(Nfs4FileSystem)
+install_fsspec_blockcache_compat(VfsiFileSystem)

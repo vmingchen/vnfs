@@ -19,10 +19,11 @@ import weakref
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import partial
+from glob import has_magic
 
 from fsspec import registry
 from fsspec.caching import MMapCache
-from fsspec.core import OpenFiles, get_compression
+from fsspec.core import OpenFile, OpenFiles, get_compression
 from fsspec.exceptions import BlocksizeMismatchError
 from fsspec.implementations.cache_mapper import HashCacheMapper
 from fsspec.implementations.cached import CachingFileSystem, SimpleCacheFileSystem
@@ -31,9 +32,11 @@ from fsspec.transaction import Transaction
 from ._caching import _Nfs4MMapCache
 from ._fs import (
     _SCALAR_CACHE_SETUP,
+    _close_open_file_chain,
     _close_reader_on_exit,
     _enter_individually,
     _handle_identity,
+    _is_buffer_group_exit,
     _normalize_mode,
     _open_file_entry,
     _open_with_wrappers,
@@ -1053,7 +1056,71 @@ def _install_fsspec_blockcache_wrappers():
     original_clear_expired_cache = CachingFileSystem.clear_expired_cache
     original_transaction = CachingFileSystem.transaction
     original_start_transaction = CachingFileSystem.start_transaction
+    original_open_file_enter = OpenFile.__enter__
+    original_open_file_exit = OpenFile.__exit__
+    original_open_file_close = OpenFile.close
     original_open_files_exit = OpenFiles.__exit__
+
+    def uses_vfsi_open_file(entry):
+        if type(entry) is not OpenFile:
+            return False
+        attributes = vars(entry)
+        if (
+            "close" in attributes
+            or "__enter__" in attributes
+            or (
+                "__exit__" in attributes
+                and not _is_buffer_group_exit(attributes["__exit__"])
+            )
+        ):
+            return False
+        fs = entry.fs
+        return type(fs) in _TARGET_TYPES or (
+            type(fs) is CachingFileSystem and _is_compatible_backend(fs)
+        )
+
+    def enter_open_file_with_compat(entry):
+        if not uses_vfsi_open_file(entry):
+            return original_open_file_enter(entry)
+        fs = entry.fs
+        opener = None
+        if entry.compression is not None and _configured_blockcache_codec(fs):
+            # Keep the explicit outer codec and the cache's configured inner
+            # codec. Opening the cache directly with an explicit codec selects
+            # a single layer instead.
+            opener = partial(_open_with_wrappers, fs, fs.open)
+        try:
+            return _open_file_entry(fs, entry, opener=opener)
+        except FileNotFoundError as error:
+            if has_magic(entry.path):
+                raise FileNotFoundError(
+                    "%s not found. The URL contains glob characters: you maybe needed"
+                    "to pass expand=True in fsspec.open() or the storage_options of "
+                    "your library. You can also set the config value 'open_expand'"
+                    "before import, or fsspec.core.DEFAULT_EXPAND at runtime, to True.",
+                    entry.path,
+                ) from error
+            raise
+
+    def close_open_file_with_compat(entry):
+        if not uses_vfsi_open_file(entry):
+            return original_open_file_close(entry)
+        objects = entry.fobjects
+        error = _close_open_file_chain(entry.mode, objects)
+        if error is not None:
+            raise error
+        objects.clear()
+
+    def exit_open_file_with_compat(entry, *exc):
+        if not uses_vfsi_open_file(entry):
+            return original_open_file_exit(entry, *exc)
+        try:
+            close_open_file_with_compat(entry)
+        except BaseException as cleanup:
+            primary = exc[1] if len(exc) > 1 else None
+            if primary is not None and primary is not cleanup:
+                raise primary from cleanup
+            raise
 
     def exit_open_files_with_compat(open_files, *exc):
         if type(open_files) is not OpenFiles or not isinstance(
@@ -1406,5 +1473,8 @@ def _install_fsspec_blockcache_wrappers():
         transaction_with_compat, doc=original_transaction.__doc__
     )
     CachingFileSystem.start_transaction = start_transaction_with_compat
+    OpenFile.__enter__ = enter_open_file_with_compat
+    OpenFile.__exit__ = exit_open_file_with_compat
+    OpenFile.close = close_open_file_with_compat
     OpenFiles.__exit__ = exit_open_files_with_compat
     setattr(CachingFileSystem, _PATCH_MARKER, True)

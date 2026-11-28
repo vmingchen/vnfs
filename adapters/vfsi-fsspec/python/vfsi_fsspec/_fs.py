@@ -675,29 +675,33 @@ class _OpenFileChains(list):
         chains, self._chains = self._chains, ()
         error = None
         for mode, objects in chains:
-            # Match stock OpenFile's write flush and wrapper order.
-            for stream in reversed(objects):
-                owner = stream.buffer if isinstance(stream, _TextIOWrapper) else stream
-                try:
-                    if "r" not in mode and not stream.closed:
-                        stream.flush()
-                except BaseException as failure:
-                    error = _prefer_group_error(error, failure)
-                try:
-                    _close_reader_on_exit(owner, None, None, None, close=stream.close)
-                except BaseException as cleanup:
-                    error = _prefer_group_error(error, cleanup)
+            error = _close_open_file_chain(mode, objects, error)
             objects.clear()
         if error is not None:
             raise error
 
 
-def _open_file_entry(fs, entry):
+def _close_open_file_chain(mode, objects, error=None):
+    # Match stock OpenFile's write flush and wrapper order.
+    for stream in reversed(objects):
+        try:
+            if "r" not in mode and not stream.closed:
+                stream.flush()
+        except BaseException as failure:
+            error = _prefer_group_error(error, failure)
+        try:
+            _close_reader_on_exit(stream, None, None, None)
+        except BaseException as cleanup:
+            error = _prefer_group_error(error, cleanup)
+    return error
+
+
+def _open_file_entry(fs, entry, *, opener=None):
     if type(entry) is not OpenFile or entry.fs is not fs:
         return entry.__enter__()
     # Stock OpenFile applies compression after filesystem.open. Use the
     # adapter's wrappers so decoding retains the public byte budget.
-    file = fs.open(
+    file = (fs.open if opener is None else opener)(
         entry.path,
         entry.mode,
         compression=entry.compression,
@@ -736,7 +740,9 @@ def _enter_individually(open_files, enter=None):
                 else:
                     exit_file(*exc)
             except BaseException as error:
-                cleanup_error = cleanup_error or error
+                cleanup_error = cleanup_error or (
+                    error.__cause__ if error is primary_error else error
+                )
                 for stream in open_file.fobjects:
                     owner = (
                         stream.buffer if isinstance(stream, _TextIOWrapper) else stream
