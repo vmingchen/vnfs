@@ -1,6 +1,9 @@
 """Bounded ordered single-file read-ahead for nfs4fs."""
 
 import errno
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 import tracemalloc
@@ -64,13 +67,13 @@ def test_pipelined_stream_opens_worker_sessions_concurrently(fs, monkeypatch):
     barrier = threading.Barrier(3)
 
     for client in fs._client._clients:
-        original = client.open
+        original = client._open_nonblocking
 
-        def synchronized_open(path, mode, _open=original):
+        def synchronized_open(path, _open=original):
             barrier.wait(timeout=2)
-            return _open(path, mode)
+            return _open(path)
 
-        monkeypatch.setattr(client, "open", synchronized_open)
+        monkeypatch.setattr(client, "_open_nonblocking", synchronized_open)
 
     chunks = []
     assert fs.read_stream_pipelined(
@@ -86,10 +89,10 @@ def test_pipelined_stream_open_failure_closes_successful_siblings(fs, monkeypatc
     fs.pipe_file("/data", b"opened")
     failed_client = fs._client._clients[1]
 
-    def fail_open(_path, _mode):
+    def fail_open(_path):
         raise PermissionError("injected OPEN failure")
 
-    monkeypatch.setattr(failed_client, "open", fail_open)
+    monkeypatch.setattr(failed_client, "_open_nonblocking", fail_open)
     with pytest.raises(PermissionError, match="injected OPEN failure"):
         fs.read_stream_pipelined("/data", lambda *_: None, workers=3, chunk_size=2)
     assert fs._client._fds == {}
@@ -521,3 +524,49 @@ def test_pipelined_stream_releases_chunk_before_next_read(fs, monkeypatch):
 
     assert len(live_bytes) == 2
     assert live_bytes[1] - live_bytes[0] < chunk_size // 2
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_pipelined_stream_does_not_wait_for_fifo_peers(tmp_path, reopen):
+    script = textwrap.dedent("""
+        import errno
+        import fsspec
+        import nfs4fs
+        import os
+        import sys
+        from pathlib import Path
+
+        root = Path(sys.argv[1])
+        reopen = sys.argv[2] == "True"
+        with fsspec.filesystem(
+            "nfs4", backend="dummy", dummy_root=str(root),
+            connection_pool_size=2, skip_instance_cache=True,
+        ) as fs:
+            source = root / "data"
+            if reopen:
+                fs.pipe_file("/data", b"abcdefgh")
+            else:
+                os.mkfifo(source)
+            seen = []
+            def receive(offset, data):
+                seen.append((offset, data))
+                if reopen and offset == 0:
+                    fs.mv("/data", "/old")
+                    os.mkfifo(source)
+                    fs._client.reconnect()
+            try:
+                fs.read_stream_pipelined("/data", receive, chunk_size=4, max_in_flight=1)
+            except OSError as exc:
+                assert exc.errno == (errno.ESTALE if reopen else errno.EINVAL), exc
+            else:
+                raise AssertionError("the pipeline accepted a FIFO")
+            assert seen == ([(0, b"abcd")] if reopen else [])
+            assert not fs._client._fds
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(reopen)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

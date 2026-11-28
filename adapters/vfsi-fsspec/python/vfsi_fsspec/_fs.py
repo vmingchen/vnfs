@@ -1316,7 +1316,9 @@ class _ClientPool:
             client = self._active_client(owner)
             return [self._register(owner, fd) for fd in client.open_many(paths, modes)]
 
-    def open_many_independent(self, paths, modes):
+    _supports_nonblocking_open_many = True
+
+    def open_many_independent(self, paths, modes, *, nonblocking=False):
         """Open descriptors concurrently across independent pooled sessions.
 
         Unlike open_many, this does not make one vector OPEN: every file
@@ -1344,7 +1346,11 @@ class _ClientPool:
             owner = owners[index]
             with self._client_locks[owner]:
                 client = self._active_client(owner)
-                native_fd = client.open(paths[index], modes[index])
+                native_fd = (
+                    client._open_nonblocking(paths[index])
+                    if nonblocking
+                    else client.open(paths[index], modes[index])
+                )
                 try:
                     with self._lock:
                         token = self._register(owner, native_fd)
@@ -7554,6 +7560,26 @@ class VfsiFileSystem(AbstractFileSystem):
                         if index < link_end
                     }
             batch = pairs[start:end]
+            alias_parents = {}
+            if self.auto_mkdir:
+                # A sibling may create an absent source. Its original ENOENT
+                # must not turn into a destination-parent retry with new data.
+                alias_parents.update(
+                    (offset + start + index, None)
+                    for index, error in source_errors.items()
+                    if _errno(error) == errno.ENOENT
+                )
+                if len(batch) > 1:
+                    current_dest_attrs = dest_attrs[start:end]
+                    if start:
+                        current_dest_attrs, _ = self._copy_metadata(
+                            destinations[start:end], range(offset + start, offset + end)
+                        )
+                    alias_parents.update(
+                        self._copy_alias_parents(
+                            batch, stats, current_dest_attrs, offset + start
+                        )
+                    )
             if classify:
                 self._copy_classified_pairs(
                     batch,
@@ -7563,16 +7589,50 @@ class VfsiFileSystem(AbstractFileSystem):
                     set_callback_size=False,
                     start=offset + start,
                     metadata=(stats, source_errors),
+                    alias_parents=alias_parents,
                 )
             else:
                 self._copy_paired_batch(
-                    batch, offset + start, on_error, callback, stats
+                    batch, offset + start, on_error, callback, stats, alias_parents
                 )
 
             if link_end is not None and end < len(pairs):
                 # Resolve the remaining pairs after the new link is visible.
                 return end
         return len(pairs)
+
+    @staticmethod
+    def _copy_alias_parents(pairs, sources, destinations, start):
+        """Identify sources another file in the same batch may overwrite."""
+        writer_paths = {}
+        writer_ids = {}
+        for index, ((source, dest), src, dst) in enumerate(
+            zip(pairs, sources, destinations)
+        ):
+            if src is None or src["type"] != "file" or source == dest:
+                continue
+            source_id, dest_id = _copy_file_identity(src), _copy_file_identity(dst)
+            if dest_id is not None:
+                if dest_id == source_id:
+                    continue  # The native same-file check rejects this writer.
+                writer_ids[dest_id] = index
+            writer_paths[dest] = index
+
+        protected = {}
+        for index, ((source, dest), src, dst) in enumerate(
+            zip(pairs, sources, destinations)
+        ):
+            if src is None or src["type"] != "file":
+                continue
+            writers = (
+                writer_paths.get(source),
+                writer_ids.get(_copy_file_identity(src)),
+            )
+            if any(writer is not None and writer != index for writer in writers):
+                protected[start + index] = (
+                    posixpath.dirname(dest) if dst is None else None
+                )
+        return protected
 
     def _copy_destination_ids(self, destinations, attrs, positions, *, dangling):
         identities = [_copy_file_identity(attr) for attr in attrs]
@@ -7652,7 +7712,9 @@ class VfsiFileSystem(AbstractFileSystem):
                 seen.add(identity)
         yield start, len(destinations)
 
-    def _copy_paired_batch(self, pairs, start, on_error, callback, stats):
+    def _copy_paired_batch(
+        self, pairs, start, on_error, callback, stats, alias_parents
+    ):
         # Check special sources before native COPY can open a FIFO.
         # Native COPY retains its existing per-item path errors.
         pending = []
@@ -7673,6 +7735,7 @@ class VfsiFileSystem(AbstractFileSystem):
             callback_is_parent=True,
             set_callback_size=False,
             positions=positions,
+            alias_parents=alias_parents,
         )
         if first_special is not None and on_error == "raise":
             raise FileNotFoundError(first_special)
@@ -7687,6 +7750,7 @@ class VfsiFileSystem(AbstractFileSystem):
         set_callback_size=True,
         start=0,
         metadata=None,
+        alias_parents=None,
     ):
         if set_callback_size:
             callback.set_size(len(pairs))
@@ -7742,6 +7806,7 @@ class VfsiFileSystem(AbstractFileSystem):
             callback_is_parent=True,
             set_callback_size=False,
             positions=file_indices,
+            alias_parents=alias_parents,
         )
         self._copy_symlink_pairs(
             symlink_pairs, on_error, callback, positions=symlink_indices
@@ -7811,6 +7876,7 @@ class VfsiFileSystem(AbstractFileSystem):
         callback_is_parent=False,
         set_callback_size=True,
         positions=None,
+        alias_parents=None,
     ):
         if callback is not None and set_callback_size and callback_is_parent:
             callback.set_size(len(pairs))
@@ -7853,13 +7919,59 @@ class VfsiFileSystem(AbstractFileSystem):
                         )
                 return copied, errors
 
-            copied, errors = copy_batch(native_pairs, range(len(pairs)))
+            protected = set()
+            setup_errors = {}
+            if alias_parents:
+                parent_errors = {}
+                for index, position in enumerate(
+                    range(len(pairs)) if positions is None else positions
+                ):
+                    if position not in alias_parents:
+                        continue
+                    protected.add(index)
+                    parent = alias_parents[position]
+                    if parent is None or (parent == "/" and not self._root):
+                        continue
+                    if parent not in parent_errors:
+                        try:
+                            self._ensure_dirs([parent])
+                        except (OSError, NotImplementedError) as error:
+                            if isinstance(error, OSError) and error.errno is None:
+                                error.index = position
+                                raise
+                            if _is_uncertain_mutation(error):
+                                _oserror(error, parent, index=position)
+                                raise
+                            parent_errors[parent] = _oserror(error, parent)
+                        else:
+                            parent_errors[parent] = None
+                    if parent_errors[parent] is not None:
+                        setup_errors[index] = parent_errors[parent]
+
+            if setup_errors:
+                selected = [
+                    index for index in range(len(pairs)) if index not in setup_errors
+                ]
+                copied = [None] * len(pairs)
+                errors = setup_errors
+                if selected:
+                    data, failures = copy_batch(
+                        [native_pairs[index] for index in selected], selected
+                    )
+                    for index, result in zip(selected, data):
+                        copied[index] = result
+                    errors.update(
+                        (selected[index], error) for index, error in failures.items()
+                    )
+            else:
+                copied, errors = copy_batch(native_pairs, range(len(pairs)))
             missing = []
             if self.auto_mkdir:
                 missing = sorted(
                     index
                     for index, code in errors.items()
-                    if _errno(code) == errno.ENOENT
+                    if index not in protected
+                    and _errno(code) == errno.ENOENT
                     and not getattr(code, "bytes_written", 0)
                 )
                 if missing:

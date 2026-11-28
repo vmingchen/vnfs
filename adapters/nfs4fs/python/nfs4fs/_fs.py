@@ -142,6 +142,22 @@ class Nfs4FileSystem(_VfsiFileSystem):
 
         internal = self._checked_strip_protocol(path)
         native_path = self._native_path(internal)
+        nonblocking = getattr(self, "_nonblocking_download", False) and getattr(
+            type(self._client), "_supports_nonblocking_open_many", False
+        )
+        open_options = {"nonblocking": True} if nonblocking else {}
+        reader_options = {"regular": True} if hasattr(self, "_open_descriptor") else {}
+
+        def check_file(attrs):
+            if attrs["type"] == "directory":
+                raise IsADirectoryError(errno.EISDIR, "Is a directory", internal)
+            if attrs["type"] != "file":
+                raise OSError(
+                    errno.EINVAL, "pipelined read requires a regular file", internal
+                )
+
+        if self.backend == "dummy" and not nonblocking:
+            check_file(self.info(internal))
         total = 0
         lifecycle = Lock()
         running = set()
@@ -156,12 +172,12 @@ class Nfs4FileSystem(_VfsiFileSystem):
 
         with ExitStack() as stack:
             fds = self._client.open_many_independent(
-                [native_path] * workers, ["rb"] * workers
+                [native_path] * workers, ["rb"] * workers, **open_options
             )
             readers = []
             try:
                 for fd in fds:
-                    reader = _RawVfsiFile(self, internal, "rb", fd=fd)
+                    reader = _RawVfsiFile(self, internal, "rb", fd=fd, **reader_options)
                     readers.append(reader)
 
                     stack.push(partial(close_reader, reader))
@@ -196,14 +212,13 @@ class Nfs4FileSystem(_VfsiFileSystem):
                         # identity still could not be captured, reopening by path
                         # could switch to a replacement file.
                         raise _stale_handle_error(internal)
+                check_file(attrs)
                 reader._last_attrs = attrs
                 reader._identity = _handle_identity(attrs)
                 reader._identity_required = True
                 attrs_by_reader.append(attrs)
             identity = readers[0]._identity
             attrs = attrs_by_reader[0]
-            if attrs["type"] == "directory":
-                raise IsADirectoryError(errno.EISDIR, "Is a directory", internal)
             size = attrs.get("size")
             if size is None:
                 raise OSError(

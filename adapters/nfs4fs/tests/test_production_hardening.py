@@ -1332,3 +1332,50 @@ def test_mixed_size_copy_reads_both_sources_before_buffered_write(
         fs.copy(sources, destinations)
         assert fs.cat_file("/middle") == small
         assert (tmp_path / "mixed-copy" / "out").read_bytes() == large
+
+
+@pytest.mark.parametrize("limit", [8, 128])
+@pytest.mark.parametrize("alias", ["path", "hardlink", "symlink"])
+@pytest.mark.parametrize("preserve_links", [False, True])
+def test_paired_copy_prepares_aliased_source_parent_before_writes(
+    tmp_path, limit, alias, preserve_links
+):
+    root = tmp_path / "aliased-upload"
+    previous = b"old" * 9
+    with _dummy(root, read_all_max_total_bytes=limit, auto_mkdir=True) as fs:
+        fs.pipe_file("/small", b"new")
+        fs.pipe_file("/middle", previous)
+        fs.pipe_file("/independent", b"good")
+        destination = "/middle"
+        if alias == "hardlink":
+            destination = "/alias"
+            fs.hardlink("/middle", destination)
+        elif alias == "symlink":
+            destination = "/alias"
+            fs.symlink("middle", destination)
+        fs.copy(
+            ["/small", "/middle", "/independent"],
+            [destination, "/missing/backup", "/other"],
+            symlinks=preserve_links,
+        )
+        assert (root / "missing/backup").read_bytes() == previous
+        assert fs.cat_file("/middle") == b"new"
+        assert fs.cat_file("/other") == b"good"
+
+
+@pytest.mark.parametrize("indirect", [False, True])
+def test_paired_copy_does_not_retry_a_missing_source_created_by_sibling(
+    dummy_fs, indirect
+):
+    fs = dummy_fs
+    fs.auto_mkdir = True
+    fs.pipe_file("/new", b"new")
+    source = "/stage"
+    if indirect:
+        source = "/alias"
+        fs.symlink("stage", source)
+    with pytest.raises(FileNotFoundError) as caught:
+        fs.copy(["/new", source], ["/stage", "/out/result"])
+    assert caught.value.index == 1
+    assert not fs.exists("/out")
+    assert fs.cat_file("/stage") == b"new"

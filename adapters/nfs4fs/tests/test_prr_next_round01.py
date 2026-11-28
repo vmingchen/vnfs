@@ -133,3 +133,70 @@ def test_missing_copy_source_does_not_create_destination_parents(dummy_fs, on_er
     assert not dummy_fs.exists("/unneeded")
     assert dummy_fs.cat_file("/needed/child") == b"contents"
     assert callback.size == callback.value == 2
+
+
+@pytest.mark.parametrize("parent_disappears", [False, True])
+def test_copy_alias_parent_failures_keep_indices_and_do_not_retry(
+    dummy_fs, monkeypatch, parent_disappears
+):
+    from fsspec.callbacks import Callback
+
+    fs = dummy_fs
+    fs.auto_mkdir = True
+    fs.pipe({"/one": b"1", "/two": b"2", "/a": b"A", "/b": b"B"})
+    ensure_dirs = fs._ensure_dirs
+    prepared = []
+
+    def prepare(paths, *args, **kwargs):
+        if paths == ["/backup"]:
+            prepared.append(paths)
+            if not parent_disappears:
+                raise PermissionError(errno.EACCES, "cannot prepare", "/backup")
+        return ensure_dirs(paths, *args, **kwargs)
+
+    copy = fs._client.copy_many
+    calls = []
+
+    def send_copy(pairs):
+        calls.append(pairs)
+        if parent_disappears:
+            fs.rmdir("/backup")
+        return copy(pairs)
+
+    monkeypatch.setattr(fs, "_ensure_dirs", prepare)
+    monkeypatch.setattr(fs._client, "copy_many", send_copy)
+    callback = Callback()
+    with pytest.raises(OSError) as caught:
+        fs.copy(
+            ["/one", "/a", "/two", "/b"],
+            ["/a", "/backup/a", "/b", "/backup/b"],
+            callback=callback,
+        )
+    assert caught.value.index == 1
+    assert caught.value.errno == (errno.ENOENT if parent_disappears else errno.EACCES)
+    assert len(prepared) == len(calls) == 1
+    assert callback.value == 4
+    assert not fs.exists("/backup")
+    assert fs.cat_file("/a") == b"1"
+    assert fs.cat_file("/b") == b"2"
+
+
+def test_copy_alias_parent_setup_does_not_suppress_unstructured_error(
+    dummy_fs, monkeypatch
+):
+    fs = dummy_fs
+    fs.auto_mkdir = True
+    fs.pipe({"/new": b"new", "/old": b"old"})
+    failure = OSError("injected parent failure")
+
+    def fail_parent(paths):
+        assert paths == ["/backup"]
+        raise failure
+
+    monkeypatch.setattr(fs, "_ensure_dirs", fail_parent)
+    with pytest.raises(OSError, match="injected parent failure") as caught:
+        fs.copy(["/new", "/old"], ["/old", "/backup/copy"], on_error="ignore")
+    assert caught.value is failure
+    assert caught.value.index == 1
+    assert caught.value.filename is None
+    assert fs.cat_file("/old") == b"old"

@@ -533,11 +533,11 @@ def test_pipelined_reader_tracks_identity_per_worker(tmp_path, monkeypatch):
         original_open = fs._client.open_many_independent
         opened = []
 
-        def open_across_replacement(paths, modes):
-            first = original_open(paths[:1], modes[:1])
+        def open_across_replacement(paths, modes, **options):
+            first = original_open(paths[:1], modes[:1], **options)
             fs.mv("/data", "/version-a")
             fs.pipe_file("/data", b"CCCCDDDD")
-            second = original_open(paths[1:], modes[1:])
+            second = original_open(paths[1:], modes[1:], **options)
             opened.extend(first + second)
             return first + second
 

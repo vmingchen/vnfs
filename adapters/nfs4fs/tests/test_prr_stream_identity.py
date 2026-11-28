@@ -25,7 +25,7 @@ def test_pipelined_worker_opens_pin_the_same_object(fs, monkeypatch, replace_ino
     fs.pipe_file("/data", original)
     open_many = fs._client.open_many
 
-    def mutate_between_opens(paths, modes):
+    def mutate_between_opens(paths, modes, **_options):
         first = open_many(paths[:1], modes[:1])
         if replace_inode:
             fs.mv("/data", "/retired")
