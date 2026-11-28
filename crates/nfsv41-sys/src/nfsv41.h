@@ -3552,18 +3552,13 @@ extern "C" {
 	static inline bool xdr_bitmap4(XDR * xdrs, struct bitmap4 *objp)
 	{
 		char *map = (char *)objp->map;
+		const u_int capacity = sizeof(objp->map) / sizeof(objp->map[0]);
 
-/* short circuit the free pass (done at the end) because we don't
- * allocate an array in the "conventional" sense here.  There is
- * nothing to free so bail out now.
- */
+		/* This bitmap uses inline storage rather than an allocated array. */
 		if (xdrs->x_op == XDR_FREE)
 			return true;
-		if (!xdr_array
-		    (xdrs, &map, (u_int *) & objp->bitmap4_len, XDR_ARRAY_MAXLEN,
-		     sizeof(uint32_t), (xdrproc_t) xdr_uint32_t))
-			return false;
-		return true;
+		return xdr_array(xdrs, &map, &objp->bitmap4_len, capacity,
+				 sizeof(objp->map[0]), (xdrproc_t)xdr_uint32_t);
 	}
 
 	static inline bool xdr_changeid4(XDR * xdrs, changeid4 *objp)

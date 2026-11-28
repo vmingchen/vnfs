@@ -262,12 +262,9 @@ fn readdir_args_roundtrip() {
             cookieverf: cbytes([1, 2, 3, 4, 5, 6, 7, 8]),
             dircount: 4096,
             maxcount: 8192,
-            // The codec's xdr_bitmap4 drops decoded words on XDR_DECODE (the
-            // malloc'd array is never copied back into map[3]); keep len 0
-            // for the roundtrip. Encode-only coverage below.
             attr_request: bitmap4 {
-                bitmap4_len: 0,
-                map: [0; 3],
+                bitmap4_len: 3,
+                map: [3, 1, 4],
             },
         };
         roundtrip_argop(argop, b"readdir", |d| {
@@ -276,15 +273,15 @@ fn readdir_args_roundtrip() {
             assert_eq!(r.cookieverf, cbytes([1, 2, 3, 4, 5, 6, 7, 8]));
             assert_eq!(r.dircount, 4096);
             assert_eq!(r.maxcount, 8192);
-            assert_eq!(r.attr_request.bitmap4_len, 0);
+            assert_eq!(r.attr_request.bitmap4_len, 3);
+            assert_eq!(r.attr_request.map, [3, 1, 4]);
         });
     }
 }
 
 #[test]
 fn readdir_args_bitmap_encode() {
-    // Golden-byte check for a non-empty bitmap4 on the encode path (the
-    // decode path of xdr_bitmap4 does not preserve the words, see above).
+    // Pin the wire encoding independently of the codec's decode path.
     unsafe {
         let mut argop: nfs_argop4 = std::mem::zeroed();
         argop.argop = nfs_opnum4_NFS4_OP_READDIR;
