@@ -811,6 +811,113 @@ def test_grouped_flush_reports_native_progress_across_waves(tmp_path, monkeypatc
         assert fs.cat_file("/second") == b"abcdefgh"
 
 
+@pytest.mark.parametrize("mode", ["wb", "ab"])
+@pytest.mark.parametrize("batch_size", [1, 3])
+@pytest.mark.parametrize("earlier_transport", [False, True])
+def test_grouped_flush_prefers_unknown_completion_and_keeps_confirmed_progress(
+    dummy_fs, monkeypatch, mode, batch_size, earlier_transport
+):
+    fs = dummy_fs
+    fs.write_buffering = True
+    fs.block_size = 8
+    fs.batch_size = batch_size
+    paths = ["/rejected", "/ambiguous", "/healthy"]
+    fs.pipe({path: b"old" for path in paths})
+    appending = mode == "ab"
+    name = "appendv" if appending else "pwritev"
+    write = getattr(fs._client, name)
+    rejected = (
+        TimeoutError(errno.ETIMEDOUT, "transport rejection")
+        if earlier_transport
+        else PermissionError(errno.EACCES, "known rejection")
+    )
+    rejected.failure_state = "not_attempted"
+    if earlier_transport:
+        rejected.transport_kind = "timeout"
+    ambiguous = OSError(errno.EIO, "uncertain write completion")
+    ambiguous.failure_state = "unknown"
+    ambiguous.bytes_written = 2
+    writes = 0
+
+    def inject(fds, *args):
+        nonlocal writes
+        datas = args[-1]
+        outcomes = []
+        for index, (fd, data) in enumerate(zip(fds, datas)):
+            position = writes
+            writes += 1
+            if position == 0:
+                outcomes.append(rejected)
+                continue
+            committed = data[:2] if position == 1 else data
+            result = (
+                write([fd], [committed])
+                if appending
+                else write([fd], [args[0][index]], [committed])
+            )[0]
+            assert (result[0] if appending else result) == len(committed)
+            outcomes.append(ambiguous if position == 1 else result)
+        return outcomes
+
+    monkeypatch.setattr(fs._client, name, inject)
+    with pytest.raises(OSError) as caught:
+        with _open_files(fs, paths, mode) as files:
+            for file in files:
+                file.write(b"abcdef")
+    assert caught.value is ambiguous
+    assert ambiguous.failure_state == "unknown"
+    assert ambiguous.index == 1
+    assert ambiguous.filename == "/ambiguous"
+    assert ambiguous.bytes_written == 2
+    assert ambiguous.bytes_written_by_index == {1: 2, 2: 6}
+    assert rejected.index == 0
+    assert writes == 3
+    assert all(file.closed for file in files)
+    assert not fs._client._fds
+    if appending:
+        assert [fs.cat_file(path) for path in paths] == [b"old", b"oldab", b"oldabcdef"]
+    else:
+        assert [fs.cat_file(path) for path in paths] == [b"", b"ab", b"abcdef"]
+
+
+def test_grouped_flush_retains_earlier_unknown_when_later_vector_raises(
+    dummy_fs, monkeypatch
+):
+    fs = dummy_fs
+    fs.write_buffering = True
+    fs.batch_size = 1
+    paths = ["/ambiguous", "/rejected"]
+    write = fs._client.pwritev
+    ambiguous = OSError(errno.EIO, "uncertain first write")
+    ambiguous.failure_state = "unknown"
+    ambiguous.bytes_written = 2
+    rejected = PermissionError(errno.EACCES, "later vector rejected")
+    rejected.index = 0
+    attempts = 0
+
+    def inject(fds, offsets, datas):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            assert write(fds, offsets, [datas[0][:2]]) == [2]
+            return [ambiguous]
+        raise rejected
+
+    monkeypatch.setattr(fs._client, "pwritev", inject)
+    with pytest.raises(OSError) as caught:
+        with _open_files(fs, paths, "wb") as files:
+            for file in files:
+                file.write(b"abcdef")
+    assert caught.value is ambiguous
+    assert caught.value.__cause__ is rejected
+    assert ambiguous.bytes_written_by_index == {0: 2}
+    assert (ambiguous.index, ambiguous.filename) == (0, paths[0])
+    assert (rejected.index, rejected.filename) == (1, paths[1])
+    assert fs.cat_file(paths[0]) == b"ab"
+    assert fs.cat_file(paths[1]) == b""
+    assert not fs._client._fds
+
+
 @pytest.mark.parametrize("native_failure", [False, True])
 def test_grouped_flush_preserves_native_outcomes_on_cache_postflight_error(
     tmp_path, monkeypatch, native_failure

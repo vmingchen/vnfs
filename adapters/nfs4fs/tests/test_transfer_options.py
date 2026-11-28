@@ -714,6 +714,125 @@ def test_codec_readinto_respects_byte_budget(dummy_fs, method):
         assert output == bytearray(b"a" * 32 + b"x" * 96)
 
 
+@pytest.mark.parametrize(
+    ("route", "scenario"),
+    [
+        ("put_file", "existing"),
+        ("put", "replacement"),
+        ("pipe", "existing"),
+        ("pipe_file", "replacement"),
+        ("put_file", "reader"),
+        ("put_file", "legacy"),
+        ("put_file", "exclusive"),
+    ],
+)
+def test_streamed_upload_rejects_special_destinations(tmp_path, route, scenario):
+    script = textwrap.dedent("""
+        import errno
+        import fsspec
+        import nfs4fs
+        import os
+        import sys
+        from pathlib import Path
+
+        root = Path(sys.argv[1])
+        route, scenario = sys.argv[2:]
+        local = root / "source"
+        local.write_bytes(b"payload")
+        remote = root / "remote"
+        remote.mkdir()
+        destination = remote / "destination"
+        retained = remote / "retained"
+        if scenario == "replacement":
+            destination.write_bytes(b"original")
+        else:
+            os.mkfifo(destination)
+        reader = None
+        if scenario == "reader":
+            reader = os.open(destination, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            with fsspec.filesystem(
+                "nfs4", backend="dummy", dummy_root=str(remote),
+                skip_instance_cache=True, max_batch_bytes=2,
+            ) as fs:
+                if scenario == "legacy":
+                    fs._nonblocking_upload = False
+                elif scenario != "exclusive":
+                    assert fs._nonblocking_upload
+                if scenario == "replacement":
+                    open_destination = fs._client.open
+
+                    def replace(path, mode, **kwargs):
+                        assert mode == "wb" and kwargs["_nonblocking"]
+                        destination.rename(retained)
+                        os.mkfifo(destination)
+                        return open_destination(path, mode, **kwargs)
+
+                    fs._client.open = replace
+                try:
+                    if route == "put_file":
+                        mode = "create" if scenario == "exclusive" else "overwrite"
+                        fs.put_file(local, "/destination", mode=mode)
+                    elif route == "put":
+                        fs.put([local], ["/destination"])
+                    elif route == "pipe":
+                        fs.pipe({"/destination": b"payload"})
+                    else:
+                        fs.pipe_file("/destination", b"payload")
+                except OSError as exc:
+                    expected = errno.EEXIST if scenario == "exclusive" else errno.EINVAL
+                    assert exc.errno == expected, exc
+                    if route in ("put", "pipe"):
+                        assert exc.index == 0
+                else:
+                    raise AssertionError("upload accepted a FIFO")
+                assert destination.is_fifo()
+                assert not fs._client._fds
+        finally:
+            if reader is not None:
+                assert not os.read(reader, 32)
+                os.close(reader)
+        if scenario == "replacement":
+            assert retained.read_bytes() == b"original"
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), route, scenario],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_streamed_upload_keeps_destination_if_descriptor_validation_fails(
+    dummy_fs, tmp_path, monkeypatch
+):
+    fs = dummy_fs
+    local = tmp_path / "source"
+    local.write_bytes(b"new")
+    fs.pipe_file("/destination", b"retained")
+    assert fs._nonblocking_upload
+    failure = OSError(errno.EIO, "validation failed")
+
+    def fail_stat(fd):
+        raise failure
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fs._client, "fstat", fail_stat)
+        with pytest.raises(OSError) as caught:
+            fs.put_file(local, "/destination")
+    assert caught.value is failure
+    assert fs.cat_file("/destination") == b"retained"
+    assert not fs._client._fds
+
+    # Opening a regular write-only file still requires only write access.
+    destination = tmp_path / "root" / "destination"
+    destination.chmod(0o200)
+    fs.put_file(local, "/destination")
+    destination.chmod(0o600)
+    assert fs.cat_file("/destination") == b"new"
+
+
 @pytest.mark.parametrize("grouped", [False, True])
 def test_streamed_download_keeps_local_file_if_source_becomes_fifo(tmp_path, grouped):
     script = textwrap.dedent("""

@@ -1135,3 +1135,45 @@ def test_cached_open_files_owns_each_overlapping_open(tmp_path):
         assert not target._client._fds
     finally:
         target.close()
+
+
+@pytest.mark.parametrize(("mode", "codec"), [("rt", None), ("rb", "gzip")])
+def test_cached_open_files_failed_reopen_restores_prior_reader_ownership(
+    tmp_path, mode, codec
+):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    try:
+        target.block_size = 4
+        paths = ["/first", "/second"]
+        payloads = [b"first data", b"second data"]
+        target.pipe(
+            {
+                path: gzip.compress(data) if codec else data
+                for path, data in zip(paths, payloads)
+            }
+        )
+        entries = [OpenFile(cached, path, mode, compression=codec) for path in paths]
+        context = OpenFiles(entries, mode=mode, fs=cached)
+        original = cached.open_many(context)
+        original_objects = [entry.fobjects for entry in entries]
+        original_tokens = set(target._client._fds)
+        assert len(original_tokens) == 2
+        target.rm_file("/second")
+
+        with pytest.raises(FileNotFoundError):
+            cached.open_many(context)
+
+        assert set(target._client._fds) == original_tokens
+        assert all(
+            entry.fobjects is objects
+            for entry, objects in zip(entries, original_objects)
+        )
+        expected = payloads if "b" in mode else [data.decode() for data in payloads]
+        assert [reader.read() for reader in original] == expected
+        cached.commit_many(original)
+        assert not target._client._fds
+        assert all(not entry.fobjects for entry in entries)
+    finally:
+        target.close()

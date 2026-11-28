@@ -576,6 +576,23 @@ def _prefer_group_error(primary, error):
     return primary
 
 
+def _prefer_group_write_error(primary, error):
+    """Retain confirmed uncertainty before an ordinary write rejection."""
+
+    def uncertainty(failure):
+        if getattr(failure, "failure_state", None) == "unknown":
+            return 2
+        return int(_is_uncertain_mutation(failure))
+
+    if (
+        isinstance(primary, Exception)
+        and isinstance(error, Exception)
+        and uncertainty(error) > uncertainty(primary)
+    ):
+        return error
+    return _prefer_group_error(primary, error)
+
+
 def _finish_group_files(files):
     """Release every member's local resources, retaining the first failure."""
     first_error = None
@@ -607,23 +624,43 @@ def _open_file_entry(fs, entry):
 def _enter_individually(open_files, enter=None):
     """Enter wrappers with primary-error and descriptor ownership preserved."""
     entered = []
+    attempted = []
     try:
         for open_file in open_files:
+            previous = None
+            if type(open_file) is OpenFile and open_file.fobjects:
+                # Stock entry setup can fail before it assigns a new chain.
+                # Keep the previous owner's handles out of this attempt.
+                previous = open_file.fobjects
+                open_file.fobjects = []
+            attempted.append((open_file, previous))
             entered.append(open_file.__enter__() if enter is None else enter(open_file))
     except BaseException as primary_error:
         cleanup_error = None
+        exc = type(primary_error), primary_error, primary_error.__traceback__
         # The failing entry may already own a handle before wrapper setup fails.
-        for open_file in reversed(open_files[: len(entered) + 1]):
+        for open_file, previous in reversed(attempted):
             try:
-                open_file.__exit__(
-                    type(primary_error), primary_error, primary_error.__traceback__
-                )
+                exit_file = open_file.__exit__
+                if type(open_file) is OpenFile and isinstance(
+                    getattr(exit_file, "__self__", None), _BufferGroup
+                ):
+                    # This bound exit hook belongs to the previous cohort.
+                    OpenFile.__exit__(open_file, *exc)
+                else:
+                    exit_file(*exc)
             except BaseException as error:
                 cleanup_error = cleanup_error or error
                 for stream in open_file.fobjects:
-                    raw = getattr(stream, "_raw", stream)
+                    owner = (
+                        stream.buffer if isinstance(stream, _TextIOWrapper) else stream
+                    )
+                    raw = getattr(owner, "_raw", owner)
                     if isinstance(raw, _RawVfsiFile):
                         raw.fs._client.defer_close_many([raw._fd])
+            finally:
+                if previous is not None:
+                    open_file.fobjects = previous
         if cleanup_error is not None:
             raise primary_error from cleanup_error
         raise
@@ -1531,11 +1568,12 @@ class _ClientPool:
         owner = self._choose_owner()
         with self._client_locks[owner]:
             client = self._active_client(owner)
-            fd = (
-                client._open_nonblocking(path)
-                if _nonblocking
-                else client.open(path, mode, **kwargs)
-            )
+            if _nonblocking and mode == "wb":
+                fd = client._open_nonblocking_write(path)
+            elif _nonblocking:
+                fd = client._open_nonblocking(path)
+            else:
+                fd = client.open(path, mode, **kwargs)
             return self._register(owner, fd)
 
     def open_many(self, paths, modes):
@@ -1814,7 +1852,11 @@ class _RawVfsiFile(io.RawIOBase):
             attrs = None
             identity = None
             try:
-                if self._readable or self._base_mode.startswith("a"):
+                if (
+                    self._readable
+                    or self._base_mode.startswith("a")
+                    or self._require_regular
+                ):
                     attrs = self.fs._client.fstat(fd)
                     if self._require_regular and attrs["type"] != "file":
                         if self._identity_required:
@@ -1828,6 +1870,12 @@ class _RawVfsiFile(io.RawIOBase):
                             raise _stale_handle_error(self.path)
                     if self._base_mode.startswith("a"):
                         self._pos = _require_size(attrs, self.path)
+                    if (
+                        self._require_regular
+                        and self._base_mode == "w"
+                        and self.fs._nonblocking_upload
+                    ):
+                        self.fs._client.ftruncate(fd, 0)
             except BaseException:
                 # Do not publish a reopened descriptor until its identity has
                 # been checked. A later call must retry this check, not trust a
@@ -3528,8 +3576,9 @@ class _BufferGroup:
                                     and 0 < prefix <= len(data)
                                 ):
                                     partial[index] = prefix
-                                first_error = first_error or _oserror(
-                                    result, file.path, index=index
+                                first_error = _prefer_group_write_error(
+                                    first_error,
+                                    _oserror(result, file.path, index=index),
                                 )
                                 continue
                             written = result[0] if appending else result
@@ -3579,13 +3628,14 @@ class _BufferGroup:
                     for file in wave:
                         if not file._write_failed:
                             file._mark_write_failure(error)
-                primary = (
-                    first_error
-                    if first_error is not None
-                    and isinstance(error, Exception)
-                    and (processed or not dispatched)
-                    else error
-                )
+                primary = error
+                if first_error is not None and isinstance(error, Exception):
+                    if processed or not dispatched:
+                        primary = first_error
+                    elif not isinstance(
+                        first_error, Exception
+                    ) or _is_uncertain_mutation(first_error):
+                        primary = _prefer_group_write_error(first_error, error)
                 self._report_flush_progress(primary, initial_offsets, partial)
                 if primary is not error:
                     raise primary from error
@@ -3662,7 +3712,7 @@ class _BufferGroup:
                             buffered.append(file)
                     self.flush_files(buffered)
                 except BaseException as error:
-                    self._finalization_error = _prefer_group_error(
+                    self._finalization_error = _prefer_group_write_error(
                         self._finalization_error, error
                     )
                 finally:
@@ -4423,6 +4473,9 @@ class VfsiFileSystem(AbstractFileSystem):
             self._native_has_create_permissions = False
         self._nonblocking_download = backend == "dummy" and hasattr(
             native_module.NfsClient, "_open_nonblocking"
+        )
+        self._nonblocking_upload = backend == "dummy" and hasattr(
+            native_module.NfsClient, "_open_nonblocking_write"
         )
         self._native_has_casefold_probe = backend in ("dummy", "nfs") and hasattr(
             native_module.NfsClient, "_directory_ignores_case"
@@ -6250,13 +6303,16 @@ class VfsiFileSystem(AbstractFileSystem):
         """Write one in-memory value through the existing scalar/deferred path."""
         view = memoryview(value)
         on_progress = callback.relative_update if callback is not None else None
+        open_kwargs = {}
+        if self.backend == "dummy" and mode == "wb":
+            open_kwargs["_regular_file"] = True
         with self._rollback_transaction_writers() as open_tracked, ExitStack() as stack:
-            try:
-                remote = open_tracked(self.open, path, mode)
-            except Exception as error:
-                if input_index is not None:
-                    _rebase_error(error, [input_index], [path])
-                raise
+            if input_index is None:
+                remote = open_tracked(self.open, path, mode, **open_kwargs)
+            else:
+                remote = open_tracked(
+                    self._open_transfer_file, path, mode, input_index, **open_kwargs
+                )
             stack.push(partial(_close_reader_on_exit, remote))
             for offset in range(0, len(view), self.transfer_chunk_size):
                 _write_fully(
@@ -6712,6 +6768,8 @@ class VfsiFileSystem(AbstractFileSystem):
             if create_parents:
                 open_kwargs["_create_parents"] = True
             native_mode = "xb" if mode == "create" else "wb"
+            if mode == "overwrite" and self.backend == "dummy":
+                open_kwargs["_regular_file"] = True
             if input_index is None:
                 remote = open_tracked(self.open, internal, native_mode, **open_kwargs)
             else:
@@ -7014,7 +7072,26 @@ class VfsiFileSystem(AbstractFileSystem):
 
     def _open_descriptor(self, path, mode, *, regular=False):
         native = self._native_path(path)
-        if regular and self._nonblocking_download:
+        if regular and mode == "wb" and self.backend == "dummy":
+            if self._nonblocking_upload:
+                try:
+                    return self._client.open(native, mode, _nonblocking=True)
+                except OSError as error:
+                    if error.errno == errno.ENXIO:
+                        # A FIFO without a reader rejects a nonblocking writer.
+                        raise _oserror(errno.EINVAL, path) from error
+                    raise
+            # Older adapters only support nonblocking readers. Reject an
+            # existing nonregular destination before their ordinary OPEN.
+            try:
+                kind = self._client.stat(native)["type"]
+            except FileNotFoundError:
+                pass
+            else:
+                if kind != "file":
+                    code = errno.EISDIR if kind == "directory" else errno.EINVAL
+                    raise _oserror(code, path)
+        if regular and mode != "wb" and self._nonblocking_download:
             # A local fixture path can turn into a FIFO after metadata
             # classification. Let OPEN return so fstat can vet the descriptor.
             return self._client.open(native, mode, _nonblocking=True)

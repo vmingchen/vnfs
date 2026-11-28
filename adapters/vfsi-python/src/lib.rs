@@ -1737,6 +1737,16 @@ impl NfsClient {
         self.open_with_flags(py, path, libc::O_RDONLY | libc::O_NONBLOCK, None)
     }
 
+    /// Open a write destination without truncating or waiting for a FIFO peer.
+    fn _open_nonblocking_write(&self, py: Python<'_>, path: PathBuf) -> PyResult<i64> {
+        self.open_with_flags(
+            py,
+            path,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK,
+            None,
+        )
+    }
+
     fn close(&self, py: Python<'_>, fd: i64) -> PyResult<()> {
         self.with_fs(py, move |fs| {
             let file = file_operand_from_fd(fd)?;
