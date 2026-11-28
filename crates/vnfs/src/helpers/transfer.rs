@@ -344,7 +344,9 @@ fn roots<P: AsRef<Path>>(
     max_path_bytes: usize,
 ) -> Result<Vec<Task>> {
     if sources.len() > budget.remaining_entries() {
-        return Err(limit(0, destination));
+        return Err(IndexedError::unattributed(Error::from_raw_os_error(
+            libc::EFBIG,
+        )));
     }
     let destination = normalize(destination, max_path_bytes).map_err(IndexedError::unattributed)?;
     let mut tasks = Vec::with_capacity(sources.len());

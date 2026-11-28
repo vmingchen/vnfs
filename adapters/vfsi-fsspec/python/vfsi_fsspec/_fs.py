@@ -4470,14 +4470,15 @@ class _VfsiTransaction(Transaction):
             try:
                 if inherited:
                     raise ConnectionError("transaction is unusable after fork")
-                if len(files) > 1 and any("a" in file.mode for file in files):
-                    paths = list(dict.fromkeys(file.path for file in files))
-                    target = files[0].fs
+                pending = [file for file in files if not file._committed]
+                if len(pending) > 1 and any("a" in file.mode for file in pending):
+                    paths = list(dict.fromkeys(file.path for file in pending))
+                    target = pending[0].fs
                     keys = (
                         target._transaction_entry_keys(paths) if len(paths) > 1 else {}
                     )
                     appending_by_path = {}
-                    for file in files:
+                    for file in pending:
                         path = keys.get(file.path, file.path)
                         appending = "a" in file.mode
                         if path in appending_by_path and (

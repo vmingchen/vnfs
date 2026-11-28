@@ -960,6 +960,27 @@ fn overlap_depth_and_budgets_are_explicit() {
 }
 
 #[test]
+fn root_count_rejection_does_not_attribute_or_copy_unvalidated_paths() {
+    let (root, fs) = fixture();
+    let oversized = format!("/{}", "x".repeat(65_536));
+    let options = TransferOptions::new()
+        .with_max_entries(1)
+        .with_max_path_bytes(64);
+    let sources = ["/src/a", "/src/empty"];
+    for result in [
+        copy_items(&fs, &sources, &oversized, options),
+        move_items(&fs, &sources, &oversized, options),
+    ] {
+        let error = result.unwrap_err();
+        assert_eq!(error.index(), None);
+        assert_eq!(error.cause().raw_os_error(), Some(libc::EFBIG));
+        assert_eq!(vfsi_core::internal::errors::path(error.cause()), None);
+    }
+    assert!(root.path().join("src/a").exists());
+    assert!(root.path().join("src/empty").exists());
+}
+
+#[test]
 fn cancellation_reports_completed_wave_and_retains_sources() {
     let (t, fs) = fixture();
     std::fs::write(t.path().join("src/c"), vec![23; 151]).unwrap();
