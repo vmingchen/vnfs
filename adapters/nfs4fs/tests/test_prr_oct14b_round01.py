@@ -129,3 +129,28 @@ def test_complete_cache_readlines_budgets_total_bytes(dummy_fs, tmp_path, groupe
         assert file.readlines(2) == [b"b\n", b"c\n"]
         assert file.readlines(None) == [b"d"]
         assert file.readlines() == []
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_native_binary_readlines_hints_and_budget(dummy_fs, grouped):
+    dummy_fs.pipe_file("/data", b"a\nb\nc\nd")
+    dummy_fs.read_all_max_total_bytes = 4
+    with reader(dummy_fs, grouped) as file:
+        with pytest.raises(OSError) as error:
+            file.readlines()
+        assert error.value.errno == errno.EFBIG
+        assert error.value.filename == "/data"
+        assert file.tell() == 0
+
+        assert file.readlines(1) == [b"a\n"]
+        assert file.readlines(2) == [b"b\n", b"c\n"]
+        assert file.readlines(None) == [b"d"]
+        assert file.readlines() == []
+
+    dummy_fs.pipe_file("/data", b"a\nlonger\n")
+    with reader(dummy_fs, grouped) as file:
+        with pytest.raises(OSError) as error:
+            file.readlines()
+        assert error.value.errno == errno.EFBIG
+        assert file.tell() == 0
+        assert file.readlines(1) == [b"a\n"]

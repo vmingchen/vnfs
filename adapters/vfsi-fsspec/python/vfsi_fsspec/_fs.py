@@ -368,6 +368,36 @@ def _allocation_error(path, requested, limit):
     )
 
 
+def _rewind_rejected_read(stream, consumed, error):
+    try:
+        if stream.seekable():
+            stream.seek(stream.tell() - consumed)
+    except Exception as rewind_error:
+        raise error from rewind_error
+
+
+def _bounded_readlines(stream, hint, fs, path):
+    hint = -1 if hint is None else operator.index(hint)
+    limit = fs.read_all_max_total_bytes
+    lines = []
+    consumed = 0
+    try:
+        while True:
+            # The extra byte distinguishes EOF from a list over budget.
+            line = stream.readline(limit - consumed + 1)
+            if not line:
+                return lines
+            consumed += len(line)
+            fs._check_read_allocation(consumed, path)
+            lines.append(line)
+            if hint > 0 and consumed > hint:
+                return lines
+    except OSError as error:
+        if error.errno == errno.EFBIG and consumed:
+            _rewind_rejected_read(stream, consumed, error)
+        raise
+
+
 def _require_empty_read(remote, path, limit, allocation_base=0):
     # Use the pinned size when available, without allocating a data buffer.
     size = getattr(remote, "size", None)
@@ -625,16 +655,9 @@ class _OwnedStream(io.IOBase):
             fs._check_read_allocation(len(data), self._read_path)
         except OSError as error:
             if advances:
-                self._rewind_rejected_read(len(data), error)
+                _rewind_rejected_read(self._stream, len(data), error)
             raise
         return data
-
-    def _rewind_rejected_read(self, consumed, error):
-        try:
-            if self._stream.seekable():
-                self._stream.seek(self._stream.tell() - consumed)
-        except Exception as rewind_error:
-            raise error from rewind_error
 
     def read(self, size=-1):
         return self._read_bounded(self._stream.read, size)
@@ -657,24 +680,7 @@ class _OwnedStream(io.IOBase):
         fs = self._policy_fs
         if fs is None:
             return io.IOBase.readlines(self, hint)
-        hint = -1 if hint is None else operator.index(hint)
-        limit = fs.read_all_max_total_bytes
-        lines = []
-        consumed = 0
-        while True:
-            # Read one byte past the remaining budget to distinguish EOF from
-            # a line that would put the returned list over the limit.
-            line = self._stream.readline(limit - consumed + 1)
-            if not line:
-                return lines
-            consumed += len(line)
-            if consumed > limit:
-                error = _allocation_error(self._read_path, consumed, limit)
-                self._rewind_rejected_read(consumed, error)
-                raise error
-            lines.append(line)
-            if hint > 0 and consumed > hint:
-                return lines
+        return _bounded_readlines(self._stream, hint, fs, self._read_path)
 
 
 def _validate_text_options(options):
@@ -1885,6 +1891,13 @@ class VfsiFile(AbstractBufferedFile):
         )
 
     def _fetch_range(self, start, end):
+        if (
+            self._requested_read_end is not None
+            and type(self.cache) is caches["readahead"]
+        ):
+            # The read-ahead cache records the bytes it actually receives,
+            # so it can skip speculation beyond the active allocation cap.
+            end = min(end, start + self.fs.read_all_max_total_bytes)
         self.fs._check_read_allocation(max(0, end - start), self.path)
         if self._buffer_group is not None and self.fs.vectorized_buffering:
             return self._buffer_group.fetch(self, start, end)
@@ -2113,6 +2126,9 @@ class VfsiFile(AbstractBufferedFile):
     def readline(self, size=-1):
         size = -1 if size is None else operator.index(size)
         return self._read_until(b"\n", None, size)
+
+    def readlines(self, hint=-1):
+        return _bounded_readlines(self, hint, self.fs, self.path)
 
     def readinto(self, b):
         if not self._has_read_cache():
@@ -3108,13 +3124,7 @@ class _BufferGroup:
                     and (processed or not dispatched)
                     else error
                 )
-                for file, previous in initial_offsets:
-                    written = file._spool_read_offset - previous
-                    if written > 0:
-                        index = self._file_index(file)
-                        partial[index] = partial.get(index, 0) + written
-                if partial:
-                    primary.bytes_written_by_index = partial
+                self._report_flush_progress(primary, initial_offsets, partial)
                 if primary is not error:
                     raise primary from error
                 if first_error is not None and not isinstance(error, Exception):
@@ -3126,7 +3136,17 @@ class _BufferGroup:
                 if not file._write_failed and file._spool_read_offset < end
             ]
         if first_error is not None:
+            self._report_flush_progress(first_error, initial_offsets, partial)
             raise first_error
+
+    def _report_flush_progress(self, error, initial_offsets, partial):
+        for file, previous in initial_offsets:
+            written = file._spool_read_offset - previous
+            if written > 0:
+                index = self._file_index(file)
+                partial[index] = partial.get(index, 0) + written
+        if partial:
+            error.bytes_written_by_index = partial
 
     def _exit_wrapped(self, *exc):
         self.finish()
@@ -7133,10 +7153,40 @@ class VfsiFileSystem(AbstractFileSystem):
         destinations = [dst for _, dst in pairs]
         no_ids = [None] * len(pairs)
         for start, end in self._copy_batches(destinations, no_ids):
+            stop = end
             while start < end:
                 start += self._copy_lexical_batch(
-                    pairs[start:end], start, on_error, callback, symlinks, classify
+                    pairs[start:stop], start, on_error, callback, symlinks, classify
                 )
+                if start < end:
+                    stop = self._copy_prefix_after_link(pairs, start, end)
+
+    def _copy_prefix_after_link(self, pairs, start, end):
+        # Read classifications in bounded windows after a created link.
+        # Keep the ordinary prefix and its adjacent link copies together.
+        saw_link = False
+        for offset in range(start, end, self.batch_size):
+            stop = min(end, offset + self.batch_size)
+            attrs, errors = self._copy_metadata(
+                [source for source, _ in pairs[offset:stop]],
+                range(offset, stop),
+                symlinks=True,
+            )
+            for index, preserved in enumerate(
+                self._preserved_copy_links(attrs, errors)
+            ):
+                if preserved:
+                    saw_link = True
+                elif saw_link:
+                    return offset + index
+        return end
+
+    @staticmethod
+    def _preserved_copy_links(attrs, errors):
+        return (
+            index not in errors and attr is not None and attr["type"] == "symlink"
+            for index, attr in enumerate(attrs)
+        )
 
     def _copy_lexical_batch(
         self, pairs, offset, on_error, callback, symlinks, classify
@@ -7185,7 +7235,6 @@ class VfsiFileSystem(AbstractFileSystem):
             dest_ids = [None]
 
         for start, end in self._copy_batches(destinations, dest_ids):
-            batch = pairs[start:end]
             if start == 0:
                 stats = source_attrs[:end]
                 source_errors = {i: error for i, error in errors.items() if i < end}
@@ -7196,6 +7245,26 @@ class VfsiFileSystem(AbstractFileSystem):
                     range(offset + start, offset + end),
                     symlinks=symlinks,
                 )
+            link_end = None
+            if symlinks:
+                for index, preserved in enumerate(
+                    self._preserved_copy_links(stats, source_errors)
+                ):
+                    if preserved:
+                        link_end = index + 1
+                    elif link_end is not None:
+                        break
+                if link_end is not None:
+                    # Complete consecutive links in order before moving on
+                    # to files or directories that may resolve through them.
+                    end = start + link_end
+                    stats = stats[:link_end]
+                    source_errors = {
+                        index: error
+                        for index, error in source_errors.items()
+                        if index < link_end
+                    }
+            batch = pairs[start:end]
             if classify:
                 self._copy_classified_pairs(
                     batch,
@@ -7211,15 +7280,8 @@ class VfsiFileSystem(AbstractFileSystem):
                     batch, offset + start, on_error, callback, stats
                 )
 
-            if (
-                symlinks
-                and end < len(pairs)
-                and any(
-                    attr is not None and attr["type"] == "symlink" for attr in stats
-                )
-            ):
-                # A copied link can change where later destinations resolve.
-                # Reprobe the remaining pairs before sending more writes.
+            if link_end is not None and end < len(pairs):
+                # Resolve the remaining pairs after the new link is visible.
                 return end
         return len(pairs)
 

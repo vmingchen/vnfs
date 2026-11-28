@@ -423,7 +423,12 @@ def test_directory_copy_error_keeps_public_input_position(dummy_fs, duplicate_de
     with pytest.raises(NotADirectoryError) as raised:
         dummy_fs.copy(sources, destinations, symlinks=True)
     assert raised.value.index == len(sources) - 1
-    assert not dummy_fs.exists("/out")
+    if duplicate_dest:
+        # The duplicate destination starts a separate cohort. The first
+        # cohort's successful file copy remains visible on a later error.
+        assert dummy_fs.cat_file("/out") == b"data"
+    else:
+        assert not dummy_fs.exists("/out")
 
 
 @pytest.mark.parametrize("shared_parent", [False, True])

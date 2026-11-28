@@ -105,8 +105,10 @@ def test_read_limit_covers_raw_buffered_range_and_aggregate_apis(tmp_path):
         assert exc_info.value.errno == errno.EFBIG
 
     with fs.open("/first", "rb", cache_type="readahead", block_size=8) as file:
+        assert file.read(1) == b"1"
+        assert len(file.cache.cache) <= 4
         with pytest.raises(OSError) as exc_info:
-            file.read(1)
+            file.read(5)
         assert exc_info.value.errno == errno.EFBIG
 
     with pytest.raises(OSError) as exc_info:
@@ -939,6 +941,44 @@ def test_paired_copy_orders_alias_created_by_an_earlier_pair(tmp_path):
         )
         assert fs.cat_file("/existing") == b"last"
         assert fs.readlink("/new-link") == "existing"
+
+
+@pytest.mark.parametrize("auto_mkdir", [False, True])
+def test_paired_copy_creates_link_before_writing_through_it(tmp_path, auto_mkdir):
+    with _dummy(tmp_path / "new-directory-alias", auto_mkdir=auto_mkdir) as fs:
+        fs.mkdir("/destination")
+        fs.pipe_file("/small", b"data")
+        fs.symlink("destination", "/source-link")
+
+        fs.copy(
+            ["/source-link", "/small"],
+            ["/new-link", "/new-link/out"],
+            symlinks=True,
+        )
+
+        assert fs.readlink("/new-link") == "destination"
+        assert fs.cat_file("/destination/out") == b"data"
+
+
+@pytest.mark.parametrize("prepend_link", [False, True])
+def test_link_preserving_copy_does_not_split_an_ordinary_file_batch(
+    tmp_path, prepend_link
+):
+    with _dummy(tmp_path / "ordinary-snapshot", batch_size=1) as fs:
+        fs.pipe_file("/a", b"first")
+        fs.pipe_file("/b", b"second")
+        sources, destinations = ["/a", "/b"], ["/b", "/c"]
+        if prepend_link:
+            fs.symlink("a", "/source-link")
+            sources.insert(0, "/source-link")
+            destinations.insert(0, "/copied-link")
+
+        fs.copy(sources, destinations, symlinks=True)
+
+        assert fs.cat_file("/b") == b"first"
+        assert fs.cat_file("/c") == b"second"
+        if prepend_link:
+            assert fs.readlink("/copied-link") == "a"
 
 
 def test_paired_copy_reprobes_after_identity_batch_creates_link(tmp_path):

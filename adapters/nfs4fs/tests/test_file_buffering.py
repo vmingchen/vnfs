@@ -653,6 +653,45 @@ def test_grouped_explicit_flush_can_retry_after_cache_preflight(
         assert fs.cat_file("/second") == b"data"
 
 
+def test_grouped_flush_reports_native_progress_across_waves(tmp_path, monkeypatch):
+    with fsspec.filesystem(
+        "nfs4",
+        backend="dummy",
+        dummy_root=str(tmp_path / "native-failure"),
+        write_buffering=True,
+        block_size=4,
+        max_batch_bytes=8,
+        skip_instance_cache=True,
+    ) as fs:
+        original = fs._client.pwritev
+        native_error = OSError(errno.ENOSPC, "injected native failure")
+        native_error.bytes_written = 2
+        calls = []
+
+        def write(fds, offsets, data):
+            calls.append(list(offsets))
+            if len(calls) == 2:
+                assert original(fds, offsets, [data[0][:2], data[1]]) == [2, 4]
+                return [native_error, 4]
+            return original(fds, offsets, data)
+
+        monkeypatch.setattr(fs._client, "pwritev", write)
+        with pytest.raises(OSError) as error:
+            with _open_files(fs, ["/first", "/second"], "wb") as files:
+                for file in files:
+                    file.write(b"abcdefgh")
+
+        assert calls == [[0, 0], [4, 4]]
+        assert error.value is native_error
+        assert error.value.index == 0
+        assert error.value.bytes_written == 2
+        assert error.value.bytes_written_by_index == {0: 6, 1: 8}
+        assert all(file.closed for file in files)
+        assert not fs._client._fds
+        assert fs.cat_file("/first") == b"abcdef"
+        assert fs.cat_file("/second") == b"abcdefgh"
+
+
 @pytest.mark.parametrize("native_failure", [False, True])
 def test_grouped_flush_preserves_native_outcomes_on_cache_postflight_error(
     tmp_path, monkeypatch, native_failure
