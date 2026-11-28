@@ -2827,7 +2827,10 @@ fn live_server_copy_keeps_acknowledged_waves_without_fallback_or_replay() {
                 "lost later COPYCHUNK reply",
             )
         } else {
-            std::io::Error::from_raw_os_error(libc::EACCES)
+            vfsi_core::internal::errors::transport(
+                vfsi_core::TransportKind::Timeout,
+                "later COPYCHUNK rejected before submission",
+            )
         };
         let fault = Arc::new(FaultScript::one(point.clone(), cause));
         fs.set_fault_injector(fault.clone());
@@ -2895,6 +2898,57 @@ fn live_server_copy_keeps_acknowledged_waves_without_fallback_or_replay() {
     }
 }
 
+#[cfg(feature = "test-faults")]
+#[test]
+fn live_copy_reports_known_failures_before_the_first_write() {
+    use vfsi_core::{
+        FailureState,
+        internal::faults::{FaultScript, OpenFaultPoint},
+    };
+
+    let Some(mut fs) = sync_test_backend() else {
+        return;
+    };
+    let (source, files) = sync_test_files(&mut fs, "copy-first-write-unsent");
+    fs.write_raw_impl(&files[0], 0, b"source").unwrap();
+    assert!(
+        fs.vclose_owned_impl(files)
+            .unwrap()
+            .into_iter()
+            .all(|outcome| outcome.is_ok())
+    );
+    let destination = source.with_extension("target");
+    let pair = ExtentPair::from_os_paths(&source, 0, &destination, 0, None);
+    for point in [
+        OpenFaultPoint::BeforeReadChunk { chunk: 0 },
+        OpenFaultPoint::BeforeWriteChunk { chunk: 0 },
+    ] {
+        let fault = Arc::new(FaultScript::one(
+            point,
+            vfsi_core::internal::errors::transport(
+                vfsi_core::TransportKind::Timeout,
+                "copy I/O rejected before submission",
+            ),
+        ));
+        fs.set_fault_injector(fault.clone());
+        let error = fs.copy_extent_with_strategy(&pair, false).unwrap_err();
+        assert!(fault.is_consumed());
+        assert_eq!(error.state(), FailureState::Failed);
+        assert_eq!(error.progress(), None);
+        let file = fs.open_raw_impl(&destination, libc::O_RDONLY, 0).unwrap();
+        assert!(fs.read_raw_impl(&file, 0, 8).unwrap().is_empty());
+        fs.close_impl(&file).unwrap();
+        fs.unlink_impl(&destination).unwrap();
+    }
+
+    fs.copy_extent_with_strategy(&pair, false).unwrap();
+    let file = fs.open_raw_impl(&destination, libc::O_RDONLY, 0).unwrap();
+    assert_eq!(fs.read_raw_impl(&file, 0, 8).unwrap(), b"source");
+    fs.close_impl(&file).unwrap();
+    fs.unlink_impl(&destination).unwrap();
+    fs.unlink_impl(&source).unwrap();
+}
+
 #[cfg(all(feature = "test-faults", feature = "server-copy"))]
 #[test]
 fn live_server_copy_surfaces_cleanup_failure_and_retains_exact_owner() {
@@ -2918,7 +2972,10 @@ fn live_server_copy_surfaces_cleanup_failure_and_retains_exact_owner() {
         fs.close_impl(&file).unwrap();
         let fault = Arc::new(FaultScript::one(
             OpenFaultPoint::BeforeCopyCleanup { destination },
-            std::io::Error::from_raw_os_error(libc::EACCES),
+            vfsi_core::internal::errors::transport(
+                vfsi_core::TransportKind::Timeout,
+                "COPY cleanup rejected before submission",
+            ),
         ));
         fs.set_fault_injector(fault.clone());
         let results = fs

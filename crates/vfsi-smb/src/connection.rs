@@ -382,12 +382,20 @@ impl SmbVecFs {
     }
 
     pub(super) fn raw_open(&mut self, path: &str, flags: i32) -> VfResult<(FileId, u64)> {
-        let response = self.raw_open_response(path, flags)?;
+        let response = self
+            .open_response_outcome(path, flags)
+            .map_err(OpError::into_cause)?;
         Ok((response.file_id, response.end_of_file))
     }
 
-    pub(super) fn raw_open_response(&mut self, path: &str, flags: i32) -> VfResult<CreateResponse> {
-        let request = self.open_request(path, flags)?;
+    pub(super) fn open_response_outcome(
+        &mut self,
+        path: &str,
+        flags: i32,
+    ) -> OpResult<CreateResponse> {
+        let request = self
+            .open_request(path, flags)
+            .map_err(OpError::not_attempted)?;
         let tree_id = self.tree.tree_id;
         let frame = self
             .runtime
@@ -396,8 +404,9 @@ impl SmbVecFs {
                 &request,
                 Some(tree_id),
             ))
-            .map_err(|e| smb_error(e, 0))?;
+            .map_err(|error| request_wire_error(error, Some(0)))?;
         self.decode_create_or_retire(&frame, 0)
+            .map_err(|cause| wire_failure(cause, None))
     }
 
     pub(super) fn decode_create_or_retire(
@@ -446,11 +455,6 @@ impl SmbVecFs {
             self.deferred_closes.push(owner);
         }
         result
-    }
-
-    pub(super) fn raw_flush(&mut self, file_id: FileId) -> VfResult<()> {
-        self.flush_outcome(file_id)
-            .map_err(vfsi_core::OpError::into_cause)
     }
 
     pub(super) fn flush_outcome(&mut self, file_id: FileId) -> vfsi_core::OpResult<()> {

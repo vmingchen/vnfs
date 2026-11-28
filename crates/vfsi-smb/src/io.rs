@@ -224,9 +224,7 @@ impl SmbVecFs {
             .map(|params| params.max_read_size as usize)
             .unwrap_or(65_536);
         if length > max_read || length > u32::MAX as usize {
-            let (file_id, _) = self
-                .raw_open(path, libc::O_RDONLY)
-                .map_err(|cause| wire_failure(cause, None))?;
+            let file_id = self.open_response_outcome(path, libc::O_RDONLY)?.file_id;
             let result = self.raw_read(file_id, offset, length);
             let close = self.close_temporary_handle_outcome(file_id);
             return finish_read_result(result, close, None, offset, length);
@@ -280,15 +278,17 @@ impl SmbVecFs {
             .map(|params| params.max_write_size as usize)
             .unwrap_or(65_536);
         if data.is_empty() || data.len() > max_write || data.len() > u32::MAX as usize {
-            let (file_id, _) = self.raw_open(path, flags).map_err(|cause| {
-                if let Some(collision) = create_collision {
-                    *collision = vfsi_core::native_status(&cause)
-                        == Some(vfsi_core::StatusCode::Smb(
-                            NtStatus::OBJECT_NAME_COLLISION.0,
-                        ));
-                }
-                write_wire_error(cause, 0)
-            })?;
+            let opened = self
+                .open_response_outcome(path, flags)
+                .inspect_err(|error| {
+                    if let Some(collision) = create_collision {
+                        *collision = vfsi_core::native_status(error.cause())
+                            == Some(vfsi_core::StatusCode::Smb(
+                                NtStatus::OBJECT_NAME_COLLISION.0,
+                            ));
+                    }
+                })?;
+            let file_id = opened.file_id;
             let result = self.raw_write(file_id, offset, data).and_then(|written| {
                 self.flush_outcome(file_id)
                     .map(|()| written)

@@ -87,7 +87,12 @@ impl SmbVecFs {
     }
 
     pub(super) fn set_size_handle(&mut self, file_id: FileId, size: u64) -> VfResult<()> {
-        let size = Self::file_end_of_file(size)?;
+        self.set_size_outcome(file_id, size)
+            .map_err(OpError::into_cause)
+    }
+
+    pub(super) fn set_size_outcome(&mut self, file_id: FileId, size: u64) -> OpResult<()> {
+        let size = Self::file_end_of_file(size).map_err(OpError::not_attempted)?;
         let request = SetInfoRequest {
             info_type: InfoType::File,
             file_info_class: FILE_END_OF_FILE_INFORMATION,
@@ -103,10 +108,11 @@ impl SmbVecFs {
                 &request,
                 Some(tree_id),
             ))
-            .map_err(|e| smb_error(e, 0))?;
-        require_status(&frame, Command::SetInfo, 0)?;
+            .map_err(|error| request_wire_error(error, Some(0)))?;
+        require_status(&frame, Command::SetInfo, 0).map_err(|cause| wire_failure(cause, None))?;
         #[cfg(feature = "test-faults")]
-        self.inject_open_fault(OpenFaultPoint::AfterSmbSetSize)?;
+        self.inject_open_fault(OpenFaultPoint::AfterSmbSetSize)
+            .map_err(|cause| wire_failure(cause, None))?;
         Ok(())
     }
 

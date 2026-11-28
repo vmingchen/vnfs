@@ -5,6 +5,7 @@ use smb2::msg::copychunk::{SrvCopychunk, SrvCopychunkCopy, SrvCopychunkResponse}
 use smb2::msg::create::CreateAction;
 use smb2::msg::ioctl::{FSCTL_SRV_COPYCHUNK, IoctlRequest, IoctlResponse, SMB2_0_IOCTL_IS_FSCTL};
 use smb2::pack::{Pack, WriteCursor};
+use vfsi_core::internal::add_copy_write_prefix as copy_progress;
 use vfsi_core::{FailureState, FsObjId, OpError, OpResult};
 
 const STATUS_INFO_LENGTH_MISMATCH: NtStatus = NtStatus(0xc000_0004);
@@ -456,21 +457,20 @@ fn copy_identity_rejects_unavailable_file_indices() {
     );
 }
 
+fn finish_copy_result(result: OpResult<Option<u64>>, close: OpResult<()>) -> OpResult<Option<u64>> {
+    match (result, close) {
+        (Ok(copied), Ok(())) => Ok(copied),
+        (Ok(copied), Err(error)) => Err(copy_progress(error, copied.unwrap_or(0))),
+        (Err(error), close) => Err(merge_cleanup_failure(error, close)),
+    }
+}
+
 fn copy_error(cause: std::io::Error) -> vfsi_core::OpError {
     if vfsi_core::transport_kind(&cause).is_some() {
         vfsi_core::OpError::unknown(cause, None)
     } else {
         vfsi_core::OpError::failed(cause, None)
     }
-}
-
-fn copy_progress(error: vfsi_core::OpError, prior: u64) -> vfsi_core::OpError {
-    let error = if error.state() == vfsi_core::FailureState::NotAttempted {
-        copy_error(error.into_cause())
-    } else {
-        error
-    };
-    vfsi_core::internal::add_copy_write_prefix(error, prior)
 }
 
 impl SmbVecFs {
@@ -518,7 +518,9 @@ impl SmbVecFs {
     ) -> vfsi_core::OpResult<Option<u64>> {
         if let Some((data, identity)) = buffered {
             let mut collision = false;
-            let path = self.local_path_string(destination).map_err(copy_error)?;
+            let path = self
+                .local_path_string(destination)
+                .map_err(OpError::not_attempted)?;
             // An exclusive CREATE cannot open a source alias. Keep the small
             // new-file CREATE/WRITE/FLUSH/CLOSE on the existing compound path.
             match self.compound_write_with_flags(
@@ -536,9 +538,11 @@ impl SmbVecFs {
                     ));
                 }
                 Err(error) if collision && error.state() != vfsi_core::FailureState::Unknown => {}
-                Err(error) => return Err(copy_progress(error, 0)),
+                // These errors already describe the entire destination request.
+                Err(error) => return Err(error),
             }
-            return self.copy_buffered_existing(&path, data, identity.map_err(copy_error)?);
+            let identity = identity.map_err(|cause| OpError::failed(cause, None))?;
+            return self.copy_buffered_existing(&path, data, identity);
         }
         let pair = ExtentPair::from_os_paths(source, 0, destination, 0, None);
         self.copy_retained(&pair, self.server_copy_enabled, true)
@@ -552,27 +556,29 @@ impl SmbVecFs {
     ) -> vfsi_core::OpResult<Option<u64>> {
         let _ = self.drain_deferred_closes();
         let opened = self
-            .raw_open_response(path, libc::O_WRONLY | libc::O_CREAT)
-            .map_err(copy_error)?;
+            .open_response_outcome(path, libc::O_WRONLY | libc::O_CREAT)
+            .map_err(after_prior_dispatch)?;
         let id = opened.file_id;
         let result: vfsi_core::OpResult<Option<u64>> = (|| {
             if opened.create_action != CreateAction::FileCreated
-                && self.copy_file_identity(id).map_err(copy_error)? == source_identity
+                && self
+                    .copy_file_identity(id)
+                    .map_err(|cause| OpError::failed(cause, None))?
+                    == source_identity
             {
                 return Ok(None);
             }
             let written = self
                 .raw_write(id, 0, data)
                 .map_err(|error| copy_progress(error, 0))? as u64;
-            let failed = |cause| copy_progress(copy_error(cause), written);
-            self.set_size_handle(id, written).map_err(failed)?;
-            self.raw_flush(id).map_err(failed)?;
+            self.set_size_outcome(id, written)
+                .map_err(|error| copy_progress(error, written))?;
+            self.flush_outcome(id)
+                .map_err(|error| copy_progress(error, written))?;
             Ok(Some(written))
         })();
         let close = self.copy_close_handle(id, true);
-        let copied = result?;
-        close.map_err(|cause| copy_progress(copy_error(cause), copied.unwrap_or(0)))?;
-        Ok(copied)
+        finish_copy_result(result, close)
     }
 
     fn copy_retained(
@@ -581,26 +587,32 @@ impl SmbVecFs {
         server: bool,
         reject_alias: bool,
     ) -> vfsi_core::OpResult<Option<u64>> {
-        let source = self.local_path_string(&pair.src_path).map_err(copy_error)?;
-        let destination = self.local_path_string(&pair.dst_path).map_err(copy_error)?;
+        let source = self
+            .local_path_string(&pair.src_path)
+            .map_err(OpError::not_attempted)?;
+        let destination = self
+            .local_path_string(&pair.dst_path)
+            .map_err(OpError::not_attempted)?;
         let _ = self.drain_deferred_closes();
-        let (src_id, src_size) = self.raw_open(&source, libc::O_RDONLY).map_err(copy_error)?;
+        let source = self.open_response_outcome(&source, libc::O_RDONLY)?;
+        let src_id = source.file_id;
+        let src_size = source.end_of_file;
         let available = src_size.saturating_sub(pair.src_offset);
         let length = pair.length.unwrap_or(available).min(available);
         // Validate the effective range before creating the destination.
         if let Err(error) = checked_offset(pair.dst_offset, length).and_then(Self::file_end_of_file)
         {
-            let _ = self.copy_close_handle(src_id, false);
-            return Err(copy_error(error));
+            let close = self.copy_close_handle(src_id, false);
+            return Err(merge_cleanup_failure(OpError::failed(error, None), close));
         }
         // COPYCHUNK requires read and write access on the destination, as did
         // the SDK path helper. Client-only copies retain write-only access.
         let access = if server { libc::O_RDWR } else { libc::O_WRONLY };
-        let opened = match self.raw_open_response(&destination, access | libc::O_CREAT) {
+        let opened = match self.open_response_outcome(&destination, access | libc::O_CREAT) {
             Ok(value) => value,
             Err(error) => {
-                let _ = self.copy_close_handle(src_id, false);
-                return Err(copy_error(error));
+                let close = self.copy_close_handle(src_id, false);
+                return Err(merge_cleanup_failure(error, close));
             }
         };
         let dst_id = opened.file_id;
@@ -611,7 +623,7 @@ impl SmbVecFs {
                 && opened.create_action != CreateAction::FileCreated
                 && self
                     .copy_handles_alias([src_id, dst_id])
-                    .map_err(copy_error)?
+                    .map_err(|cause| OpError::failed(cause, None))?
             {
                 if reject_alias {
                     return Ok(None);
@@ -633,33 +645,36 @@ impl SmbVecFs {
                 }
             };
             let failed = |cause| copy_progress(copy_error(cause), copied);
-            self.set_size_handle(
+            self.set_size_outcome(
                 dst_id,
                 checked_offset(pair.dst_offset, copied).map_err(failed)?,
             )
-            .map_err(failed)?;
-            self.raw_flush(dst_id).map_err(failed)?;
+            .map_err(|error| copy_progress(error, copied))?;
+            self.flush_outcome(dst_id)
+                .map_err(|error| copy_progress(error, copied))?;
             Ok(Some(copied))
         })();
         let dst_close = self.copy_close_handle(dst_id, true);
         let src_close = self.copy_close_handle(src_id, false);
-        let copied = result?;
-        dst_close
-            .and(src_close)
-            .map_err(|cause| copy_progress(copy_error(cause), copied.unwrap_or(0)))?;
-        Ok(copied)
+        let close = match (dst_close, src_close) {
+            (Err(destination), Err(source)) if source.state() == FailureState::Unknown => {
+                Err(OpError::unknown(destination.into_cause(), None))
+            }
+            (destination, source) => destination.and(source),
+        };
+        finish_copy_result(result, close)
     }
 
-    fn copy_close_handle(&mut self, id: FileId, _destination: bool) -> VfResult<()> {
+    fn copy_close_handle(&mut self, id: FileId, _destination: bool) -> OpResult<()> {
         #[cfg(feature = "test-faults")]
         if let Err(error) = self.inject_open_fault(OpenFaultPoint::BeforeCopyCleanup {
             destination: _destination,
         }) {
             self.deferred_closes
                 .push(DeferredClose::new(self.tree.clone(), CloseState::Ready(id)));
-            return Err(error);
+            return Err(OpError::not_attempted(error));
         }
-        self.close_temporary_handle(id)
+        self.close_temporary_handle_outcome(id)
     }
 
     fn copy_client_range(
@@ -676,7 +691,10 @@ impl SmbVecFs {
             let source_offset = checked_offset(pair.src_offset, copied).map_err(failed)?;
             let data = self
                 .raw_read(src_id, source_offset, wanted)
-                .map_err(|error| failed(error.into_cause()))?;
+                .map_err(|error| {
+                    // A positional source READ cannot conceal another destination write.
+                    copy_progress(OpError::failed(error.into_cause(), None), copied)
+                })?;
             if data.is_empty() {
                 break;
             }
@@ -716,7 +734,7 @@ impl SmbVecFs {
                 &request,
                 Some(self.tree.tree_id),
             ))
-            .map_err(|error| (copy_error(smb_error(error, None)), false))?;
+            .map_err(|error| (request_wire_error(error, None), false))?;
         copy_frame_response(&frame, dst_id, chunks)
     }
 
@@ -738,7 +756,7 @@ impl SmbVecFs {
         ) {
             Ok(key) => key,
             Err(error) if copy_rejected_before_progress(&error, 0) => return Ok(None),
-            Err(error) => return Err(copy_error(smb_error(error, None))),
+            Err(error) => return Err(OpError::failed(smb_error(error, None), None)),
         };
         let mut copied = 0;
         let mut limits = ServerSideCopyLimits::CONSERVATIVE;
@@ -747,7 +765,7 @@ impl SmbVecFs {
             let failed = |cause| copy_progress(copy_error(cause), copied);
             #[cfg(feature = "test-faults")]
             self.inject_open_fault(OpenFaultPoint::BeforeSmbCopyRequest { copied })
-                .map_err(failed)?;
+                .map_err(|cause| copy_progress(OpError::not_attempted(cause), copied))?;
             let result = self.copy_chunk_request(dst_id, &key, &chunks);
             #[cfg(feature = "test-faults")]
             self.inject_open_fault(OpenFaultPoint::AfterSmbCopyReply { copied })
@@ -1021,6 +1039,28 @@ mod copy_results_tests {
         }
         .pack(&mut body);
         body.into_inner()
+    }
+
+    #[test]
+    fn uncertain_copy_cleanup_preserves_primary_cause_and_confirmed_bytes() {
+        let primary = OpError::failed(
+            std::io::Error::from_raw_os_error(libc::ENOSPC),
+            Some(vfsi_core::IoProgress::Write { bytes_written: 7 }),
+        );
+        let close = Err(OpError::unknown(
+            vfsi_core::internal::errors::transport(
+                vfsi_core::TransportKind::Timeout,
+                "lost CLOSE reply",
+            ),
+            None,
+        ));
+        let error = finish_copy_result(Err(primary), close).unwrap_err();
+        assert_eq!(error.state(), FailureState::Unknown);
+        assert_eq!(error.cause().raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(
+            error.progress(),
+            Some(&vfsi_core::IoProgress::Write { bytes_written: 7 })
+        );
     }
 
     #[test]

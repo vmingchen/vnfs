@@ -70,7 +70,9 @@ impl SmbVecFs {
                 let result =
                     self.copy_extent_with_strategy(pair, allow_server && self.server_copy_enabled);
                 result.map_err(|mut error| {
-                    if vfsi_core::transport_kind(error.cause()).is_some() {
+                    if error.state() == vfsi_core::FailureState::Unknown
+                        || self.client.is_disconnected()
+                    {
                         fatal = Some(vfsi_core::internal::errors::share_op_cause(&mut error));
                     }
                     error

@@ -560,6 +560,17 @@ fn finish_cleanup(close: OpResult<()>, structural_error: Option<std::io::Error>)
     }
 }
 
+/// Preserve the primary failure and any progress, including when cleanup
+/// leaves additional effects unresolved after the input has started.
+pub(super) fn merge_cleanup_failure(error: OpError, cleanup: OpResult<()>) -> OpError {
+    if cleanup.is_err_and(|error| error.state() == FailureState::Unknown) {
+        let (cause, _, progress) = error.into_parts();
+        OpError::unknown(cause, progress)
+    } else {
+        after_prior_dispatch(error)
+    }
+}
+
 /// CREATE/WRITE and temporary cleanup can have effects despite a final failure.
 /// Cleanup must retain the acknowledged WRITE count rather than discard it.
 pub(super) fn finish_write_result(
@@ -571,18 +582,7 @@ pub(super) fn finish_write_result(
     match (result, close) {
         (Ok(written), Ok(())) => Ok(written),
         (Ok(written), Err(error)) => Err(write_cleanup_error(error, written)),
-        (Err(error), close) => {
-            let uncertain_close = close
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.state() == FailureState::Unknown);
-            let (cause, state, progress) = error.into_parts();
-            Err(if state == FailureState::Unknown || uncertain_close {
-                OpError::unknown(cause, progress)
-            } else {
-                OpError::failed(cause, progress)
-            })
-        }
+        (Err(error), close) => Err(merge_cleanup_failure(error, close)),
     }
 }
 
@@ -618,16 +618,7 @@ pub(super) fn finish_read_result(
         (Err(error), close) => {
             // OPEN and cleanup have already executed around this read. A local
             // READ rejection is no longer a wholly untouched logical input.
-            let uncertain_close = close
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.state() == FailureState::Unknown);
-            let (cause, state, progress) = error.into_parts();
-            Err(if state == FailureState::Unknown || uncertain_close {
-                OpError::unknown(cause, progress)
-            } else {
-                OpError::failed(cause, progress)
-            })
+            Err(merge_cleanup_failure(error, close))
         }
     }
 }
