@@ -1613,6 +1613,34 @@ mod tests {
     }
 
     #[test]
+    fn chdir_checks_search_permission_without_requiring_read_permission() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, mut fs) = fs("cwd-permission");
+        let target = root.0.join("dir");
+        std::fs::create_dir(&target).unwrap();
+        for mode in [0, 0o100] {
+            fs.chdir(Path::new("/")).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+            let expected = std::fs::metadata(target.join("."));
+            let result = fs.chdir(Path::new("dir"));
+            // Restore access even when the assertions fail.
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+            match expected {
+                Ok(_) => {
+                    result.unwrap();
+                    assert_eq!(fs.getcwd(), Path::new("/dir"));
+                }
+                Err(error) => {
+                    assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+                    assert_eq!(result.unwrap_err().raw_os_error(), error.raw_os_error());
+                    assert_eq!(fs.getcwd(), Path::new("/"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cwd_relative_unlink_targets_cwd() {
         let (_root, mut fs) = fs("cwd-unlink");
         fs.mkdir_raw_impl(Path::new("/sub"), 0o755).unwrap();

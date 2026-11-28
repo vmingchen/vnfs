@@ -2519,9 +2519,9 @@ impl HandleBackend for LocalBackend {
 
     fn chdir(&mut self, path: &Path) -> VfResult<()> {
         let p = self.real_path(&self.resolve(path))?;
-        if !p.metadata()?.is_dir() {
-            return Err(std::io::Error::from_raw_os_error((ERR_NOTDIR) as i32));
-        }
+        // Looking up "." requires search access to the directory itself,
+        // without requiring permission to read its entries.
+        p.join(".").metadata()?;
         self.cwd = self.abs_path(path);
         Ok(())
     }
