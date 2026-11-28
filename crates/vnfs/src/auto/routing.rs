@@ -524,6 +524,20 @@ impl Auto {
         None
     }
 
+    pub(super) fn track_retired_connections(&self, retired: &[NfsConnection]) {
+        let mut draining = self
+            .retired_connections
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        draining.retain(|route| route.strong_count() > 0);
+        draining.extend(
+            retired
+                .iter()
+                .filter(|route| Arc::strong_count(route) > 1)
+                .map(Arc::downgrade),
+        );
+    }
+
     pub(super) fn connection(&self, spec: &MountSpec) -> Option<NfsConnection> {
         let credentials = AuthSysIdentity::current()?;
         if let Ok(cache) = self.connections.lock()
@@ -600,6 +614,7 @@ impl Auto {
             connection
         };
         let retired = cache.insert(spec.id, connection.clone());
+        self.track_retired_connections(retired.as_slice());
         drop(cache);
         // Session teardown can perform RPCs. Release the route cache first.
         drop(retired);
@@ -802,7 +817,7 @@ std::thread_local! {
     pub(super) static MOUNT_INFO_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn read_mount_table(covering_mounts: bool, nfs_mounts: bool) -> VfResult<MountTable> {
+pub(super) fn read_mount_table(covering_mounts: bool, nfs_mounts: bool) -> VfResult<MountTable> {
     #[cfg(test)]
     MOUNT_INFO_READS.set(MOUNT_INFO_READS.get() + 1);
     let contents = fs::read("/proc/self/mountinfo")?;

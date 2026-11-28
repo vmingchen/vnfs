@@ -370,38 +370,8 @@ fn bounded_listdir(
     max_entries: usize,
     max_path_bytes: usize,
 ) -> Result<Vec<VfAttrs>, std::io::Error> {
-    let probe = if max_entries == usize::MAX {
-        0
-    } else {
-        max_entries.saturating_add(1)
-    };
-    collect_bounded_entries(max_entries, max_path_bytes, |cb| {
-        lock_or_io(&fs.fs)?.visit_dir_impl(path, fields, probe, cb)
-    })
-}
-
-pub(super) fn collect_bounded_entries(
-    max_entries: usize,
-    max_path_bytes: usize,
-    visit: impl FnOnce(&mut dyn FnMut(&VfAttrs) -> bool) -> Result<(), std::io::Error>,
-) -> Result<Vec<VfAttrs>, std::io::Error> {
-    let mut entries = Vec::new();
-    let mut bytes = 0usize;
-    let mut overflow = false;
-    visit(&mut |entry| {
-        let next = bytes.checked_add(entry.file.path().map_or(0, |p| p.as_os_str().len()));
-        if entries.len() >= max_entries || next.is_none_or(|n| n > max_path_bytes) {
-            overflow = true;
-            return false;
-        }
-        bytes = next.unwrap_or_default();
-        entries.push(entry.clone());
-        true
-    })?;
-    if overflow {
-        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
-    }
-    Ok(entries)
+    let mut budget = vfsi_core::internal::TraversalBudget::new(max_entries, max_path_bytes);
+    lock_or_io(&fs.fs)?.listdir_budgeted_impl(path, fields, &mut budget, None)
 }
 
 /// Incremental no-follow traversal. Callbacks run outside the filesystem lock.

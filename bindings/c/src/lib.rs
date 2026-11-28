@@ -137,8 +137,6 @@ pub use io_outcomes::{vfsi_preadv_ex, vfsi_pwritev_ex};
 mod namespace;
 #[cfg(test)]
 use filesystem::make_fs;
-#[cfg(test)]
-use listing::collect_bounded_entries;
 pub use listing::{
     vfsi_listdir, vfsi_listdir_with_limits, vfsi_listdirs, vfsi_listdirs_with_ids, vfsi_listdirv,
     vfsi_walk,

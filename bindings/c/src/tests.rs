@@ -160,6 +160,7 @@ fn c_apis_reject_invalid_boolean_bytes_before_backend_io() {
 struct ListingCall {
     directories: Vec<PathBuf>,
     max_entries: usize,
+    owned: bool,
 }
 
 type WriteCalls = std::sync::Arc<Mutex<Vec<Vec<(usize, usize)>>>>;
@@ -526,6 +527,46 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
             .collect())
     }
 
+    fn listdir_budgeted_impl(
+        &mut self,
+        path: &Path,
+        fields: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+        budget_operation: Option<&'static str>,
+    ) -> vfsi_sync::VfResult<Vec<VfAttrs>> {
+        let result = vfsi_sync::backend::helpers::collect_streamed_directory_entries(
+            self,
+            path,
+            fields,
+            budget,
+            budget_operation,
+        );
+        self.calls.lock().unwrap().last_mut().unwrap().owned = true;
+        result
+    }
+
+    fn visit_dir_impl(
+        &mut self,
+        path: &Path,
+        fields: AttrMask,
+        max_entries: usize,
+        visit: &mut dyn FnMut(&VfAttrs) -> bool,
+    ) -> vfsi_sync::VfResult<()> {
+        // The scalar fixture injects its fault after delivering a private
+        // entry. The C caller must see no entries when the collection fails.
+        let injected = self.fail_call.take();
+        let result = self.vlistdirs_impl(&[path], fields, max_entries, false, &mut |attrs, _| {
+            visit(attrs) && injected.is_none()
+        });
+        self.fail_call = injected;
+        result.map_err(vfsi_core::IndexedError::into_cause)?;
+        if injected.is_some() {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        } else {
+            Ok(())
+        }
+    }
+
     fn vlistdirs_impl(
         &mut self,
         dirs: &[&Path],
@@ -540,6 +581,7 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
             calls.push(ListingCall {
                 directories: dirs.iter().map(|path| path.to_path_buf()).collect(),
                 max_entries,
+                owned: false,
             });
             calls.len()
         };
@@ -2157,73 +2199,42 @@ fn indexed_listing_projection_errors_preserve_backend_and_budget_error_precedenc
 }
 
 #[test]
-fn directory_byte_overflow_stops_before_retaining_or_visiting_more_entries() {
-    for max_entries in [100, usize::MAX] {
-        let mut visited = 0;
-        let error = collect_bounded_entries(max_entries, 1, |cb| {
-            for _ in 0..100 {
-                visited += 1;
-                if !cb(&VfAttrs {
-                    file: FileOperand::from_path("/long-name"),
-                    ..Default::default()
-                }) {
-                    break;
-                }
-            }
-            Ok(())
-        })
-        .unwrap_err();
-        assert_eq!(
-            vfsi_core::native_status(&error),
-            Some(vfsi_core::StatusCode::Errno(libc::EFBIG as u32))
-        );
-        assert_eq!(
-            visited, 1,
-            "overflow must stop enumeration at the first oversized entry"
-        );
+fn scalar_listing_uses_the_owned_budgeted_collector_before_callbacks() {
+    unsafe extern "C" fn count(
+        _: *const c_char,
+        _: *const vfsi_attrs,
+        userdata: *mut c_void,
+    ) -> bool {
+        unsafe { *userdata.cast::<usize>() += 1 };
+        true
     }
-}
-
-#[test]
-fn bounded_directory_accepts_exact_limits_and_rejects_only_the_probe() {
-    let entry = VfAttrs {
-        file: FileOperand::from_path("/a"),
-        ..Default::default()
-    };
-    let exact = collect_bounded_entries(1, 2, |cb| {
-        assert!(cb(&entry));
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(exact.len(), 1);
-    for (count, bytes) in [(0, 2), (1, 1), (1, 4)] {
-        let mut visited = 0;
-        let error = collect_bounded_entries(count, bytes, |cb| {
-            for _ in 0..3 {
-                visited += 1;
-                if !cb(&entry) {
-                    break;
-                }
-            }
-            Ok(())
-        })
-        .unwrap_err();
-        assert_eq!(
-            vfsi_core::native_status(&error),
-            Some(vfsi_core::StatusCode::Errno(libc::EFBIG as u32))
-        );
-        assert_eq!(visited, if count == 1 && bytes == 4 { 2 } else { 1 });
+    let path = CString::new("/dir").unwrap();
+    let one_path = "/dir/entry-0".len();
+    for (entries, bytes, fail_call, want, deliveries) in [
+        (2, 2 * one_path, None, 0, 2),
+        (1, 2 * one_path, None, libc::EFBIG, 0),
+        (usize::MAX, one_path - 1, None, libc::EFBIG, 0),
+        (2, 2 * one_path, Some(1), libc::EIO, 0),
+    ] {
+        let fixture = ListingFixture::with_failure(2, AttrMask::empty(), 0, fail_call, false);
+        let mut delivered = 0usize;
+        let result = unsafe {
+            vfsi_listdir_with_limits(
+                fixture.fs,
+                path.as_ptr(),
+                entries,
+                bytes,
+                Some(count),
+                (&mut delivered as *mut usize).cast(),
+            )
+        };
+        assert_eq!(result, want);
+        assert_eq!(delivered, deliveries);
+        let calls = fixture.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].owned);
+        assert_eq!(calls[0].max_entries, entries.saturating_add(1));
     }
-    let error = collect_bounded_entries(10, 100, |cb| {
-        assert!(cb(&entry));
-        Err(std::io::Error::from_raw_os_error(libc::EIO))
-    })
-    .unwrap_err();
-    assert_eq!(
-        vfsi_core::native_status(&error),
-        Some(vfsi_core::StatusCode::Errno(libc::EIO as u32)),
-        "backend errors must not become successful prefixes"
-    );
 }
 
 #[test]

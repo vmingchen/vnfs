@@ -12,12 +12,25 @@ pub(super) fn copy_error(cause: std::io::Error) -> vfsi_core::OpError {
 
 // Preparation may create the destination, and a later size/CLOSE failure can
 // follow confirmed writes. Such a logical copy is no longer untouched.
-fn copy_after_effect(error: vfsi_core::OpError) -> vfsi_core::OpError {
-    let (cause, state, _) = error.into_parts();
+fn copy_after_effect(error: vfsi_core::OpError, confirmed: u64) -> vfsi_core::OpError {
+    use vfsi_core::IoProgress;
+    let (cause, state, progress) = error.into_parts();
+    // The public count is usize. On narrower platforms report the largest
+    // representable confirmed prefix instead of losing all progress.
+    let confirmed = usize::try_from(confirmed).unwrap_or(usize::MAX);
+    let progress = match progress {
+        Some(IoProgress::Write { bytes_written }) => Some(IoProgress::Write {
+            bytes_written: confirmed.saturating_add(bytes_written),
+        }),
+        None if confirmed > 0 => Some(IoProgress::Write {
+            bytes_written: confirmed,
+        }),
+        progress => progress,
+    };
     if state == vfsi_core::FailureState::Unknown {
-        vfsi_core::OpError::unknown(cause, None)
+        vfsi_core::OpError::unknown(cause, progress)
     } else {
-        vfsi_core::OpError::failed(cause, None)
+        vfsi_core::OpError::failed(cause, progress)
     }
 }
 
@@ -155,11 +168,11 @@ fn copy_extent_data<C>(
     length: Option<u64>,
     mut read: impl FnMut(&mut C, u64, u32) -> VfResult<(Vec<u8>, bool)>,
     mut write: impl FnMut(&mut C, u64, &[u8]) -> VfResult<usize>,
-) -> VfResult<u64> {
+) -> vfsi_core::OpResult<u64> {
     let mut so = src_offset;
     let mut doff = dst_offset;
     let mut copied = 0u64;
-    loop {
+    let outcome = (|| loop {
         if length.is_some_and(|length| copied >= length) {
             return Ok(doff);
         }
@@ -179,7 +192,13 @@ fn copy_extent_data<C>(
         let chunk_size = u64::try_from(chunk.len())
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
         super::io::write_all_at(client, doff, &chunk, |client, offset, suffix| {
-            write(client, offset, suffix)
+            let written = write(client, offset, suffix)?;
+            if written <= suffix.len() {
+                copied = copied
+                    .checked_add(written as u64)
+                    .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+            }
+            Ok(written)
         })?;
         so = so
             .checked_add(chunk_size)
@@ -187,13 +206,11 @@ fn copy_extent_data<C>(
         doff = doff
             .checked_add(chunk_size)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-        copied = copied
-            .checked_add(chunk_size)
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
         if eof {
             return Ok(doff);
         }
-    }
+    })();
+    outcome.map_err(|cause| copy_after_effect(copy_error(cause), copied))
 }
 
 impl NfsVecFs {
@@ -234,26 +251,27 @@ impl NfsVecFs {
         dst_root_rel: &Path,
         p: &ExtentPair,
         no_follow_source: bool,
-    ) -> VfResult<u64> {
+    ) -> vfsi_core::OpResult<u64> {
         let pinned = if no_follow_source {
             // Resolve from the caller's namespace before comparing server handles.
-            match self
-                .pinned_source_handles(&[p.src_path.as_path()])
-                .pop()
-                .expect("one pinned source")
-            {
-                Ok(fh) => Some(fh),
-                Err(error) => return Err(error.into_cause()),
-            }
+            Some(
+                self.pinned_source_handles(&[p.src_path.as_path()])
+                    .pop()
+                    .expect("one pinned source")?,
+            )
         } else {
             None
         };
         let (sdir, sname) = split_path_bytes(path_bytes(src_root_rel))
-            .map_err(|_| std::io::Error::from_raw_os_error((ERR_NOENT) as i32))?;
+            .map_err(|_| copy_error(std::io::Error::from_raw_os_error((ERR_NOENT) as i32)))?;
         let (ddir, dname) = split_path_bytes(path_bytes(dst_root_rel))
-            .map_err(|_| std::io::Error::from_raw_os_error((ERR_NOENT) as i32))?;
-        let sdirfh = self.resolve_path(&path_from_bytes(sdir), true)?;
-        let ddirfh = self.resolve_path(&path_from_bytes(ddir), true)?;
+            .map_err(|_| copy_error(std::io::Error::from_raw_os_error((ERR_NOENT) as i32)))?;
+        let sdirfh = self
+            .resolve_path(&path_from_bytes(sdir), true)
+            .map_err(copy_error)?;
+        let ddirfh = self
+            .resolve_path(&path_from_bytes(ddir), true)
+            .map_err(copy_error)?;
         let (sfh, ssid) = self
             .nfs
             .open_path(
@@ -269,11 +287,12 @@ impl NfsVecFs {
                 } else {
                     error
                 }
-            })?;
+            })
+            .map_err(copy_error)?;
         if pinned.as_ref().is_some_and(|expected| &sfh != expected) {
             // The source changed between lookup and OPEN. Do not open the destination.
             let _ = self.nfs.close_temporary_path(&sfh, &ssid);
-            return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+            return Err(copy_error(std::io::Error::from_raw_os_error(libc::ELOOP)));
         }
 
         // Kernel nfsd rejects CREATE_GUARDED on an existing file, so open the
@@ -288,7 +307,8 @@ impl NfsVecFs {
             |nfs| {
                 let _ = nfs.close_temporary_path(&sfh, &ssid);
             },
-        )?;
+        )
+        .map_err(copy_error)?;
 
         let same_file = sfh == dfh;
         let read_state = if same_file { &dsid } else { &ssid };
@@ -304,7 +324,12 @@ impl NfsVecFs {
             .nfs
             .close_temporary_path(&dfh, &dsid)
             .map_err(vfsi_core::internal::errors::from_rpc);
-        result.and_then(|copied| source_close.and(destination_close).map(|()| copied))
+        result.and_then(|copied| {
+            source_close
+                .and(destination_close)
+                .map(|()| copied)
+                .map_err(|cause| copy_after_effect(copy_error(cause), copied))
+        })
     }
 
     fn copy_opened_extent(
@@ -314,48 +339,55 @@ impl NfsVecFs {
         dfh: &NfsFh,
         dsid: &stateid4,
         p: &ExtentPair,
-    ) -> VfResult<u64> {
-        let same_file = sfh == dfh;
-        (|| {
-            let length = if same_file && p.dst_offset > p.src_offset {
-                // Forward writes can extend their own source. Bound both the
-                // overlap check and every READ by the original available data.
-                let Some(length) = p.length else {
-                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-                };
-                let length = if length == 0 {
-                    0
-                } else {
-                    length.min(self.file_size(sfh)?.saturating_sub(p.src_offset))
-                };
-                if p.dst_offset - p.src_offset < length {
-                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-                }
-                Some(length)
-            } else {
-                p.length
+    ) -> vfsi_core::OpResult<u64> {
+        let length = if sfh == dfh && p.dst_offset > p.src_offset {
+            // Forward writes can extend their own source. Bound both the
+            // overlap check and every READ by the original available data.
+            let Some(length) = p.length else {
+                return Err(copy_error(std::io::Error::from(
+                    std::io::ErrorKind::InvalidInput,
+                )));
             };
-            let final_size = copy_extent_data(
-                &mut self.nfs,
-                p.src_offset,
-                p.dst_offset,
-                length,
-                |nfs, offset, count| {
-                    nfs.read(sfh, ssid, offset, count)
-                        .map_err(vfsi_core::internal::errors::from_rpc)
-                },
-                |nfs, offset, data| {
-                    nfs.write(dfh, dsid, offset, data)
-                        .map(|(written, _)| written as usize)
-                        .map_err(vfsi_core::internal::errors::from_rpc)
-                },
-            )?;
-            // Truncate any stale tail beyond what was copied (cp semantics).
-            self.nfs
-                .setattr(dfh, None, Some(final_size))
-                .map_err(vfsi_core::internal::errors::from_rpc)?;
-            Ok(final_size - p.dst_offset)
-        })()
+            let length = if length == 0 {
+                0
+            } else {
+                length.min(
+                    self.file_size(sfh)
+                        .map_err(copy_error)?
+                        .saturating_sub(p.src_offset),
+                )
+            };
+            if p.dst_offset - p.src_offset < length {
+                return Err(copy_error(std::io::Error::from(
+                    std::io::ErrorKind::InvalidInput,
+                )));
+            }
+            Some(length)
+        } else {
+            p.length
+        };
+        let final_size = copy_extent_data(
+            &mut self.nfs,
+            p.src_offset,
+            p.dst_offset,
+            length,
+            |nfs, offset, count| {
+                nfs.read(sfh, ssid, offset, count)
+                    .map_err(vfsi_core::internal::errors::from_rpc)
+            },
+            |nfs, offset, data| {
+                nfs.write(dfh, dsid, offset, data)
+                    .map(|(written, _)| written as usize)
+                    .map_err(vfsi_core::internal::errors::from_rpc)
+            },
+        )?;
+        let copied = final_size - p.dst_offset;
+        // Truncate any stale tail beyond what was copied (cp semantics).
+        self.nfs
+            .setattr(dfh, None, Some(final_size))
+            .map_err(vfsi_core::internal::errors::from_rpc)
+            .map_err(|cause| copy_after_effect(copy_error(cause), copied))?;
+        Ok(copied)
     }
 
     pub(super) fn copy_data_client_side(
@@ -377,18 +409,19 @@ impl NfsVecFs {
                     let source = if no_follow_source {
                         self.server_path(&pair.src_path)
                     } else {
-                        self.follow_target_path(&self.server_path(&pair.src_path))?
+                        self.follow_target_path(&self.server_path(&pair.src_path))
+                            .map_err(copy_error)?
                     };
-                    let destination = self.follow_target_path(&self.server_path(&pair.dst_path))?;
+                    let destination = self
+                        .follow_target_path(&self.server_path(&pair.dst_path))
+                        .map_err(copy_error)?;
                     self.copy_extent(&source, &destination, pair, no_follow_source)
                 })();
-                result.map_err(|mut cause| {
-                    if crate::client::uncertain_completion(&cause) {
-                        fatal = Some(vfsi_core::internal::errors::share_in_place(&mut cause));
-                        vfsi_core::OpError::unknown(cause, None)
-                    } else {
-                        vfsi_core::OpError::failed(cause, None)
+                result.map_err(|mut error| {
+                    if error.state() == vfsi_core::FailureState::Unknown {
+                        fatal = Some(vfsi_core::internal::errors::share_op_cause(&mut error));
                     }
+                    error
                 })
             })
             .collect())
@@ -593,9 +626,9 @@ impl NfsVecFs {
             .zip(copy_slots(self.close_temporary_descriptors(cleanup), count))
         {
             if let Err(error) = result
-                && output[index].as_ref().is_some_and(Result::is_ok)
+                && let Some(Ok(copied)) = output[index]
             {
-                output[index] = Some(Err(copy_after_effect(error)));
+                output[index] = Some(Err(copy_after_effect(error, copied)));
             }
         }
         output
@@ -724,7 +757,7 @@ impl NfsVecFs {
                         .position(|&original| original == index)
                         .unwrap()] = length
                 }
-                Err(error) => output[index] = Some(Err(copy_after_effect(error))),
+                Err(error) => output[index] = Some(Err(copy_after_effect(error, 0))),
             }
         }
         // GETATTR can recover the session and replace every retained stateid.
@@ -761,16 +794,13 @@ impl NfsVecFs {
                 )));
                 false
             } else if !self.server_copy_enabled {
-                output[index] = Some(
-                    self.copy_opened_extent(
-                        &op.src_fh,
-                        &op.src_stateid,
-                        &op.dst_fh,
-                        &op.dst_stateid,
-                        &pairs[index],
-                    )
-                    .map_err(copy_error),
-                );
+                output[index] = Some(self.copy_opened_extent(
+                    &op.src_fh,
+                    &op.src_stateid,
+                    &op.dst_fh,
+                    &op.dst_stateid,
+                    &pairs[index],
+                ));
                 false
             } else {
                 true
@@ -803,16 +833,13 @@ impl NfsVecFs {
                     self.server_copy_enabled = false;
                     self.server_copy_stats.fallbacks += 1;
                     let op = &copies[position];
-                    output[index] = Some(
-                        self.copy_opened_extent(
-                            &op.src_fh,
-                            &op.src_stateid,
-                            &op.dst_fh,
-                            &op.dst_stateid,
-                            &pairs[index],
-                        )
-                        .map_err(copy_error),
-                    );
+                    output[index] = Some(self.copy_opened_extent(
+                        &op.src_fh,
+                        &op.src_stateid,
+                        &op.dst_fh,
+                        &op.dst_stateid,
+                        &pairs[index],
+                    ));
                     continue;
                 }
                 match result {
@@ -824,10 +851,11 @@ impl NfsVecFs {
                                 && op.dst_offset.checked_add(total).is_some()
                         });
                         let Some(total) = updated else {
-                            output[index] = Some(Err(OpError::unknown(
+                            let error = OpError::unknown(
                                 std::io::Error::from_raw_os_error(libc::EOVERFLOW),
                                 None,
-                            )));
+                            );
+                            output[index] = Some(Err(copy_after_effect(error, totals[position])));
                             continue;
                         };
                         totals[position] = total;
@@ -838,7 +866,7 @@ impl NfsVecFs {
                     Err(error) => {
                         // Destination OPEN may already have created an entry.
                         // Never advertise a logical copy as untouched afterwards.
-                        output[index] = Some(Err(copy_after_effect(error)));
+                        output[index] = Some(Err(copy_after_effect(error, totals[position])));
                     }
                 }
             }
@@ -863,8 +891,11 @@ impl NfsVecFs {
             .iter()
             .zip(copy_slots(self.nfs.setattr_many(&attrs), attrs.len()))
         {
-            output[indices[position]] =
-                Some(result.map(|()| totals[position]).map_err(copy_after_effect));
+            output[indices[position]] = Some(
+                result
+                    .map(|()| totals[position])
+                    .map_err(|error| copy_after_effect(error, totals[position])),
+            );
         }
     }
 
@@ -1188,8 +1219,57 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(crate::test_native_code(&(error)), ERR_IO);
+        assert_eq!(crate::test_native_code(error.cause()), ERR_IO);
         assert_eq!(writes, 0);
+    }
+
+    #[test]
+    fn fallback_extent_preserves_confirmed_bytes_from_prior_reads_and_short_writes() {
+        let mut writes = Vec::new();
+        let error = copy_extent_data(
+            &mut writes,
+            0,
+            12,
+            None,
+            |_, offset, _| Ok((vec![0; 4], offset != 0)),
+            |calls, offset, data| {
+                calls.push((offset, data.len()));
+                match offset {
+                    12 => Ok(4),
+                    16 => Ok(2),
+                    _ => Err(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(writes, [(12, 4), (16, 4), (18, 2)]);
+        assert_eq!(error.cause().raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(
+            error.progress(),
+            Some(&vfsi_core::IoProgress::Write { bytes_written: 6 })
+        );
+    }
+
+    #[test]
+    fn copy_cleanup_combines_prior_and_current_progress_without_losing_uncertainty() {
+        let error = copy_after_effect(
+            vfsi_core::OpError::unknown(
+                vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
+                    nfsstat4_NFS4ERR_DELAY,
+                )),
+                Some(vfsi_core::IoProgress::Write { bytes_written: 3 }),
+            ),
+            4,
+        );
+        assert_eq!(
+            error.progress(),
+            Some(&vfsi_core::IoProgress::Write { bytes_written: 7 })
+        );
+        assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
+        assert_eq!(
+            vfsi_core::native_status(error.cause()),
+            Some(vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_DELAY))
+        );
     }
 
     #[test]
@@ -1209,7 +1289,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(crate::test_native_code(&(error)), ERR_IO);
+        assert_eq!(crate::test_native_code(error.cause()), ERR_IO);
         assert_eq!(writes, 1);
     }
 }

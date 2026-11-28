@@ -2378,10 +2378,37 @@ fn live_cleanup_drains_a_shared_alias_client_only_once() {
         );
     }
 
+    // Hold one retired route as an open file or cursor would, and keep
+    // its active alias for the first drain to check deduplication.
+    let retired = auto.connections.lock().unwrap().get(&1).unwrap().clone();
+    let active = auto
+        .connections
+        .lock()
+        .unwrap()
+        .get(&2)
+        .unwrap()
+        .spec
+        .clone();
     let _ = vfsi_nfs::compound::thread_compound_stats();
-    let first = auto.drain_cleanup();
+    let first = auto.drain_cleanup_with_mounts(|| {
+        Ok(MountTable {
+            eligible: vec![active],
+            ..Default::default()
+        })
+    });
     let first_calls = vfsi_nfs::compound::thread_compound_stats().0;
-    let second = auto.drain_cleanup();
+    assert!(auto.connections.lock().unwrap().contains_key(&1));
+    // A failed close must keep its backend reachable for a later drain.
+    // The second drain retires both cache entries after the retry succeeds.
+    let second = auto.drain_cleanup_with_mounts(|| Ok(MountTable::default()));
+    assert!(auto.connections.lock().unwrap().is_empty());
+    assert!(
+        auto.retired_connections
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|route| route.ptr_eq(&Arc::downgrade(&retired)))
+    );
     let second_calls = vfsi_nfs::compound::thread_compound_stats().0;
     remote.remove_file(&path).unwrap();
     assert!(fault.is_consumed());

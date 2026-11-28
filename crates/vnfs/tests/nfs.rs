@@ -5007,16 +5007,16 @@ fn client_side_copy_surfaces_close_failure_and_continues_cleanup() {
     ));
     client.set_fault_injector(script.clone());
     let before = client.test_confirmed_path_closes();
-    let error = {
-        let copy_pairs = &[ExtentPair::new(&src, 0, &dst, 0, None)];
-        vfsi_core::internal::collect_vec_result(
-            client.vcopy_impl(copy_pairs, vfsi_core::CopyOptions::new()),
-            copy_pairs.len(),
-        )
-        .map(|_| ())
-    }
-    .unwrap_err();
+    let copy_pairs = &[ExtentPair::new(&src, 0, &dst, 0, None)];
+    let mut outcomes = client
+        .vcopy_impl(copy_pairs, vfsi_core::CopyOptions::new())
+        .unwrap();
+    let error = outcomes.pop().unwrap().unwrap_err();
     assert!(vfsi_core::transport_kind(error.cause()).is_some());
+    assert_eq!(
+        error.progress(),
+        Some(&vfsi_core::IoProgress::Write { bytes_written: 6 })
+    );
     assert!(script.is_consumed());
     assert_eq!(
         client.test_deferred_path_close_count(),
