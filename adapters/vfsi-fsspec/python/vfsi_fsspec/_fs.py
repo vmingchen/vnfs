@@ -549,14 +549,18 @@ def _stale_handle_error(path):
 
 def _close_reader_on_exit(reader, exc_type, primary_error, traceback, *, close=None):
     """Preserve file failures and retain native cleanup ownership on exit."""
-    raw = getattr(reader, "_raw", reader)
+    owner = reader.buffer if isinstance(reader, _TextIOWrapper) else reader
+    raw = getattr(owner, "_raw", owner)
     fd = getattr(raw, "_fd", None)
     try:
         (reader.close if close is None else close)()
     except BaseException as cleanup_error:
-        if fd is not None:
-            group = getattr(reader, "_buffer_group", None)
-            tokens = [fd]
+        current_fd = getattr(raw, "_fd", None)
+        if fd is not None or current_fd is not None:
+            group = getattr(reader, "_buffer_group", None) or getattr(
+                owner, "_buffer_group", None
+            )
+            tokens = [fd, current_fd]
             if group is not None:
                 with group._lock:
                     # A failed member exit is still a close request. Its token
@@ -566,7 +570,7 @@ def _close_reader_on_exit(reader, exc_type, primary_error, traceback, *, close=N
                             group._close_requested.add(id(member))
                             break
                     if len(group._close_requested) == len(group.files):
-                        tokens = [member._raw._fd for member in group.files]
+                        tokens.extend(member._raw._fd for member in group.files)
             raw.fs._client.defer_close_many(tokens)
         if primary_error is not None:
             raise primary_error from cleanup_error

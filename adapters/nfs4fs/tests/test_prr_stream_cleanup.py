@@ -1,9 +1,11 @@
 """Stream exit preserves failures and owns handles whose CLOSE must retry."""
 
 import errno
+import gzip
 
 import fsspec
 import pytest
+from fsspec.core import OpenFile
 
 
 @pytest.mark.parametrize(
@@ -71,3 +73,134 @@ def test_pipelined_failed_close_preserves_primary_and_defers_cleanup(
         assert fs.cat_file("/data") == b"AAAABBBB"
         if failure_at == "success":
             assert chunks == [(0, b"AAAA"), (4, b"BBBB")]
+
+
+@pytest.mark.parametrize("codec", [None, "gzip"])
+@pytest.mark.parametrize("body_fails", [False, True])
+def test_text_context_defers_close_interrupted_before_native_dispatch(
+    dummy_fs, monkeypatch, codec, body_fails
+):
+    fs = dummy_fs
+    payload = b"first\nsecond\n"
+    encoded = gzip.compress(payload) if codec else payload
+    fs.pipe_file("/data", encoded)
+    pool = fs._client
+    primary = RuntimeError("context body failed")
+    cleanup = KeyboardInterrupt("interrupted while waiting for close owner")
+    attempts = []
+
+    def interrupt_close(owner, tokens, **kwargs):
+        attempts.extend(tokens)
+        raise cleanup
+
+    expected = RuntimeError if body_fails else KeyboardInterrupt
+    with monkeypatch.context() as patch:
+        # Fail before the pool's native close dispatch can record deferral.
+        patch.setattr(pool, "_close_live_tokens", interrupt_close)
+        with pytest.raises(expected) as caught:
+            with fs.open("/data", "rt", compression=codec) as stream:
+                assert next(stream) == "first\n"
+                (token,) = pool._fds
+                if body_fails:
+                    raise primary
+        assert caught.value is (primary if body_fails else cleanup)
+        if body_fails:
+            assert primary.__cause__ is cleanup
+        assert attempts == [token]
+        assert set(pool._fds) == pool._deferred_close == {token}
+    assert fs.info("/data")["size"] == len(encoded)
+    assert not pool._fds and not pool._deferred_close
+    stream.close()
+    assert stream.closed
+
+
+@pytest.mark.parametrize("codec", [None, "gzip"])
+def test_interrupted_text_member_exit_retains_group_close_request(
+    dummy_fs, monkeypatch, codec
+):
+    fs = dummy_fs
+    paths = ["/first", "/second"]
+    payloads = [b"first\n", b"second\n"]
+    fs.pipe(
+        {
+            path: gzip.compress(data) if codec else data
+            for path, data in zip(paths, payloads)
+        }
+    )
+    files = fs.open_many(
+        [OpenFile(fs, path, "rt", compression=codec) for path in paths]
+    )
+    first, second = files
+    raw_first, raw_second = files.raw_files
+    first_token, second_token = raw_first._fd, raw_second._fd
+    pool = fs._client
+    primary = RuntimeError("first context body failed")
+    cleanup = KeyboardInterrupt("first close interrupted before binary cleanup")
+
+    def interrupt_close():
+        raise cleanup
+
+    with monkeypatch.context() as patch:
+        patch.setattr(first, "close", interrupt_close)
+        with pytest.raises(RuntimeError) as caught:
+            with first:
+                assert next(first) == "first\n"
+                raise primary
+        assert caught.value is primary and primary.__cause__ is cleanup
+        assert set(pool._fds) == {first_token, second_token}
+        assert pool._deferred_close == {first_token}
+        assert not second.closed
+
+    with second:
+        assert next(second) == "second\n"
+    assert second.closed
+    assert not pool._fds and not pool._deferred_close
+    first.close()
+    assert first.closed
+
+
+@pytest.mark.parametrize("failure_at", ["first", "last", "unbound"])
+def test_failed_text_close_defers_reopened_descriptor(
+    dummy_fs, monkeypatch, failure_at
+):
+    fs = dummy_fs
+    paths = ["/first", "/second"]
+    fs.pipe({"/first": b"first", "/second": b"second"})
+    files = fs.open_many([OpenFile(fs, path, "rt") for path in paths])
+    first, second = files
+    raw, sibling = (file._raw for file in files.raw_files)
+    pool = fs._client
+    initial_fd = raw._fd
+    cleanup = KeyboardInterrupt("close interrupted after reconnect and reopen")
+    reopened = []
+
+    if failure_at == "last":
+        second.close()
+        assert pool.descriptor_valid(sibling._fd)
+    elif failure_at == "unbound":
+        pool.reconnect_descriptor(initial_fd)
+        fs.mv("/first", "/moved")
+        with pytest.raises(OSError) as stale:
+            raw._ensure_open()
+        assert stale.value.errno == errno.ESTALE
+        assert raw._fd is None
+        fs.mv("/moved", "/first")
+
+    def interrupt_close():
+        pool.reconnect_descriptor(initial_fd)
+        reopened.append(raw._ensure_open())
+        raise cleanup
+
+    with monkeypatch.context() as patch:
+        patch.setattr(first, "close", interrupt_close)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            with first:
+                pass
+        assert caught.value is cleanup
+        (new_fd,) = reopened
+        assert new_fd != initial_fd and not pool.descriptor_valid(initial_fd)
+        assert pool.descriptor_valid(new_fd)
+        assert pool._deferred_close == {new_fd}
+
+    fs.commit_many(files)
+    assert not pool._fds and not pool._deferred_close
