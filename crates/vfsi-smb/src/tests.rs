@@ -1218,6 +1218,40 @@ fn live_opening_a_directory_drains_its_session_cleanup_queue() {
 }
 
 #[test]
+fn live_directory_cursor_drop_after_shutdown_leaves_the_ended_tree_alone() {
+    use std::sync::atomic::Ordering;
+
+    let Some(mut fs) = sync_test_backend() else {
+        return;
+    };
+    let directory = PathBuf::from(format!("/vfsi-dir-after-shutdown-{}", std::process::id()));
+    fs.ensure_dir_impl(&directory, 0o777).unwrap();
+    let file = directory.join("entry");
+    let handle = fs
+        .open_raw_impl(&file, libc::O_CREAT | libc::O_RDWR, 0o666)
+        .unwrap();
+    fs.close_impl(&handle).unwrap();
+
+    let tree = fs.tree.clone();
+    let (_, cursor) = fs
+        .read_directory_page(&directory, AttrMask::MODE, None, 1)
+        .unwrap();
+    let cursor = cursor.expect("the reader still owns a directory handle");
+    let before = tree.close_submissions.load(Ordering::Relaxed);
+    fs.shutdown().unwrap();
+    assert!(!tree.is_current());
+    drop(cursor);
+    assert_eq!(tree.close_submissions.load(Ordering::Relaxed), before);
+    assert!(tree.take_directory_closes().is_empty());
+
+    let Some(mut cleanup) = sync_test_backend() else {
+        return;
+    };
+    cleanup.unlink_impl(&file).unwrap();
+    cleanup.unlink_impl(&directory).unwrap();
+}
+
+#[test]
 fn live_copy_sources_collects_identity_in_the_close_request() {
     use std::sync::atomic::Ordering;
     let Some(mut fs) = sync_test_backend() else {
