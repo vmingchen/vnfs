@@ -1279,6 +1279,37 @@ impl NfsClient {
         })
     }
 
+    fn open_many_with_flags(
+        &self,
+        py: Python<'_>,
+        paths: Vec<PathBuf>,
+        flags: Vec<i32>,
+    ) -> PyResult<Vec<i64>> {
+        self.with_fs(py, move |fs| {
+            let permissions = if fs.smb_dialect().is_some() {
+                0o666
+            } else {
+                0o644
+            };
+            let modes: Vec<u32> = vec![permissions; paths.len()];
+            let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+            let files = vfsi_sync::backend::helpers::open_raw_batch(fs, &refs, &flags, &modes)
+                .map_err(|e| map_err_with_path(e, &paths))?;
+            if files.len() != paths.len() {
+                return Err(contract_error(
+                    "open_many",
+                    format!("expected {} results, received {}", paths.len(), files.len()),
+                ));
+            }
+            let descriptors = files
+                .into_iter()
+                .map(|file| descriptor("open_many", &file))
+                .collect::<PyResult<Vec<_>>>()?;
+            self.remember_open_flags(descriptors.iter().copied().zip(flags))?;
+            Ok(descriptors)
+        })
+    }
+
     fn remove_paths(
         &self,
         py: Python<'_>,
@@ -2560,29 +2591,13 @@ impl NfsClient {
             .iter()
             .map(|m| mode_to_flags(m))
             .collect::<PyResult<_>>()?;
-        self.with_fs(py, move |fs| {
-            let permissions = if fs.smb_dialect().is_some() {
-                0o666
-            } else {
-                0o644
-            };
-            let modes: Vec<u32> = vec![permissions; paths.len()];
-            let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-            let files = vfsi_sync::backend::helpers::open_raw_batch(fs, &refs, &flags, &modes)
-                .map_err(|e| map_err_with_path(e, &paths))?;
-            if files.len() != paths.len() {
-                return Err(contract_error(
-                    "open_many",
-                    format!("expected {} results, received {}", paths.len(), files.len()),
-                ));
-            }
-            let descriptors = files
-                .into_iter()
-                .map(|file| descriptor("open_many", &file))
-                .collect::<PyResult<Vec<_>>>()?;
-            self.remember_open_flags(descriptors.iter().copied().zip(flags))?;
-            Ok(descriptors)
-        })
+        self.open_many_with_flags(py, paths, flags)
+    }
+
+    /// Open a cohort of read descriptors without waiting on a local FIFO.
+    fn _open_many_nonblocking(&self, py: Python<'_>, paths: Vec<PathBuf>) -> PyResult<Vec<i64>> {
+        let flags = vec![libc::O_RDONLY | libc::O_NONBLOCK; paths.len()];
+        self.open_many_with_flags(py, paths, flags)
     }
 
     /// Close many descriptors through the backend vector engine.

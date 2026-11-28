@@ -22,7 +22,7 @@ from functools import partial
 
 from fsspec import registry
 from fsspec.caching import MMapCache
-from fsspec.core import OpenFile, OpenFiles, get_compression
+from fsspec.core import OpenFiles, get_compression
 from fsspec.exceptions import BlocksizeMismatchError
 from fsspec.implementations.cache_mapper import HashCacheMapper
 from fsspec.implementations.cached import CachingFileSystem, SimpleCacheFileSystem
@@ -37,13 +37,13 @@ from ._fs import (
     _normalize_mode,
     _open_file_entry,
     _open_with_wrappers,
+    _OpenFileChains,
     _oserror,
     _OwnedStream,
-    _prefer_group_error,
     _rebase_error,
     _require_size,
     _stale_handle_error,
-    _TextIOWrapper,
+    _VectorOpenFiles,
     _VfsiTransaction,
 )
 
@@ -723,33 +723,8 @@ def _delegate_open_many(cache_fs, open_files):
         fs = nested
 
 
-class _CachedReaders(list):
-    """Retain the fsspec file objects that own a stock cache read group."""
-
-    def __init__(self, readers, entries):
-        super().__init__(readers)
-        # Reopening replaces an OpenFile's list. Keep each original chain,
-        # so closing this group never closes or clears a newer group's files.
-        self._chains = tuple(entry.fobjects for entry in entries)
-
-    def finish(self):
-        chains, self._chains = self._chains, ()
-        error = None
-        for objects in chains:
-            # Stock read entries close their wrapper layers in reverse order.
-            for stream in reversed(objects):
-                owner = stream.buffer if isinstance(stream, _TextIOWrapper) else stream
-                try:
-                    _close_reader_on_exit(owner, None, None, None, close=stream.close)
-                except BaseException as cleanup:
-                    error = _prefer_group_error(error, cleanup)
-            objects.clear()
-        if error is not None:
-            raise error
-
-
 def _delegate_commit_many(cache_fs, files):
-    if isinstance(files, _CachedReaders):
+    if isinstance(files, _OpenFileChains):
         return files.finish()
     fs = cache_fs.fs
     while True:
@@ -934,7 +909,8 @@ def _open_many_with_cache(cache_fs, open_files):
         with target._rollback_transaction_writers(
             transaction=owner.transaction
         ) as open_tracked:
-            return open_tracked(_enter_individually, open_files, enter)
+            files = open_tracked(_enter_individually, open_files, enter)
+            return _OpenFileChains.retain(open_files, cache_fs, files)
 
     configured_codec = _configured_blockcache_codec(cache_fs)
     if configured_codec and any(
@@ -1081,12 +1057,14 @@ def _install_fsspec_blockcache_wrappers():
 
     def exit_open_files_with_compat(open_files, *exc):
         if type(open_files) is not OpenFiles or not isinstance(
-            open_files.files, _CachedReaders
+            open_files.files, (_OpenFileChains, _VectorOpenFiles)
         ):
             return original_open_files_exit(open_files, *exc)
         primary = exc[1] if len(exc) > 1 else None
         try:
             open_files.files.finish()
+            if "r" not in open_files.mode:
+                return open_files.fs.commit_many(open_files.files)
         except BaseException as cleanup:
             if primary is not None and primary is not cleanup:
                 raise primary from cleanup
@@ -1399,19 +1377,12 @@ def _install_fsspec_blockcache_wrappers():
         with _cache_lock(cache_fs):
             files = _open_many_with_cache(cache_fs, open_files)
         if (
-            files
-            and type(open_files) is OpenFiles
-            and open_files.fs is cache_fs
+            type(open_files) is OpenFiles
+            and not isinstance(files, _OpenFileChains)
             and "r" in open_files.mode
-            and all(
-                type(entry) is OpenFile
-                and "__exit__" not in vars(entry)
-                and "close" not in vars(entry)
-                and _normalize_mode(entry.mode) == "r"
-                for entry in open_files
-            )
+            and all(_normalize_mode(entry.mode) == "r" for entry in open_files)
         ):
-            return _CachedReaders(files, open_files)
+            return _OpenFileChains.retain(open_files, cache_fs, files)
         return files
 
     def pop_from_cache_with_compat(cache_fs, path):

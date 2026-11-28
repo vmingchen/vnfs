@@ -160,9 +160,9 @@ def test_group_restore_rebases_active_reader_positions(
     original_open = fs._client.open_many
     opens = []
 
-    def open_many(paths, modes):
-        opens.append(list(paths))
-        return original_open(paths, modes)
+    def open_many(paths, modes, *, _nonblocking=False):
+        opens.append((list(paths), list(modes), _nonblocking))
+        return original_open(paths, modes, _nonblocking=_nonblocking)
 
     try:
         files[0].close()
@@ -204,7 +204,7 @@ def test_group_restore_rebases_active_reader_positions(
         else:
             assert raised.value is failure
             assert (failure.status_domain, failure.status_code) == ("nfs", 13)
-        assert opens == [["/c", "/b"]]
+        assert opens == [(["/c", "/b"], ["rb", "rb"], True)]
         assert files[1].read(1) == b"b"
     finally:
         fs.commit_many(files)

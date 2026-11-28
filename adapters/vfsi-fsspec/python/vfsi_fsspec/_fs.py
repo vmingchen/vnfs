@@ -604,6 +604,78 @@ def _finish_group_files(files):
     return first_error
 
 
+def _is_buffer_group_exit(hook):
+    return getattr(hook, "__func__", None) is _BufferGroup._exit_group and isinstance(
+        getattr(hook, "__self__", None), _BufferGroup
+    )
+
+
+def _stock_open_files(open_files, fs, *, allow_older_hook=False):
+    return (
+        type(open_files) is OpenFiles
+        and open_files.fs is fs
+        and all(
+            type(entry) is OpenFile
+            and "close" not in vars(entry)
+            and (
+                "__exit__" not in vars(entry)
+                or (allow_older_hook and _is_buffer_group_exit(vars(entry)["__exit__"]))
+            )
+            for entry in open_files
+        )
+    )
+
+
+class _VectorOpenFiles(list):
+    """Keep the native cohort that belongs to this stock OpenFiles result."""
+
+    def __init__(self, files, group):
+        super().__init__(files)
+        self.group = group
+        if isinstance(files, _WrappedFiles):
+            self.raw_files = files.raw_files
+            self.open_files = files.open_files
+
+    def finish(self):
+        self.group._exit_group(None, None, None)
+
+
+class _OpenFileChains(list):
+    """Own the file-object chains needed to close a stock OpenFiles group."""
+
+    @classmethod
+    def retain(cls, open_files, fs, files):
+        if files and _stock_open_files(open_files, fs, allow_older_hook=True):
+            return cls(files, open_files)
+        return files
+
+    def __init__(self, files, entries):
+        super().__init__(files)
+        # Reopening replaces fobjects. Retain the original list to avoid
+        # clearing or closing a newer group's files.
+        self._chains = tuple((entry.mode, entry.fobjects) for entry in entries)
+
+    def finish(self):
+        chains, self._chains = self._chains, ()
+        error = None
+        for mode, objects in chains:
+            # Match stock OpenFile's write flush and wrapper order.
+            for stream in reversed(objects):
+                owner = stream.buffer if isinstance(stream, _TextIOWrapper) else stream
+                try:
+                    if "r" not in mode and not stream.closed:
+                        stream.flush()
+                except BaseException as failure:
+                    error = _prefer_group_error(error, failure)
+                try:
+                    _close_reader_on_exit(owner, None, None, None, close=stream.close)
+                except BaseException as cleanup:
+                    error = _prefer_group_error(error, cleanup)
+            objects.clear()
+        if error is not None:
+            raise error
+
+
 def _open_file_entry(fs, entry):
     if type(entry) is not OpenFile or entry.fs is not fs:
         return entry.__enter__()
@@ -642,9 +714,7 @@ def _enter_individually(open_files, enter=None):
         for open_file, previous in reversed(attempted):
             try:
                 exit_file = open_file.__exit__
-                if type(open_file) is OpenFile and isinstance(
-                    getattr(exit_file, "__self__", None), _BufferGroup
-                ):
+                if type(open_file) is OpenFile and _is_buffer_group_exit(exit_file):
                     # This bound exit hook belongs to the previous cohort.
                     OpenFile.__exit__(open_file, *exc)
                 else:
@@ -1576,13 +1646,22 @@ class _ClientPool:
                 fd = client.open(path, mode, **kwargs)
             return self._register(owner, fd)
 
-    def open_many(self, paths, modes):
+    def open_many(self, paths, modes, *, _nonblocking=False):
+        if _nonblocking and (
+            len(paths) != len(modes) or any(mode != "rb" for mode in modes)
+        ):
+            raise ValueError("nonblocking vector open requires read-only modes")
         self.ensure_ready()
         self._retry_deferred_closes()
         owner = self._choose_owner()
         with self._client_locks[owner]:
             client = self._active_client(owner)
-            return [self._register(owner, fd) for fd in client.open_many(paths, modes)]
+            fds = (
+                client._open_many_nonblocking(paths)
+                if _nonblocking
+                else client.open_many(paths, modes)
+            )
+            return [self._register(owner, fd) for fd in fds]
 
     _supports_nonblocking_open_many = True
 
@@ -1842,8 +1921,20 @@ class _RawVfsiFile(io.RawIOBase):
             if self._identity_required and self._identity is None:
                 raise _stale_handle_error(self.path)
             try:
+                reopening_local = self._identity_required and self.fs.backend == "dummy"
+                require_regular = self._require_regular or reopening_local
+                if reopening_local and not self.fs._nonblocking_download:
+                    # Legacy native opens can wait on a replacement FIFO.
+                    attrs = self.fs._client.stat(self.fs._native_path(self.path))
+                    if (
+                        attrs["type"] != "file"
+                        or _handle_identity(attrs) != self._identity
+                    ):
+                        raise _stale_handle_error(self.path)
                 fd = self.fs._open_descriptor(
-                    self.path, self._native_mode(), regular=self._require_regular
+                    self.path,
+                    self._native_mode(),
+                    regular=require_regular,
                 )
             except FileNotFoundError:
                 if self._identity_required:
@@ -1852,13 +1943,9 @@ class _RawVfsiFile(io.RawIOBase):
             attrs = None
             identity = None
             try:
-                if (
-                    self._readable
-                    or self._base_mode.startswith("a")
-                    or self._require_regular
-                ):
+                if self._readable or self._base_mode.startswith("a") or require_regular:
                     attrs = self.fs._client.fstat(fd)
-                    if self._require_regular and attrs["type"] != "file":
+                    if require_regular and attrs["type"] != "file":
                         if self._identity_required:
                             raise _stale_handle_error(self.path)
                         raise _oserror(errno.EINVAL, self.path)
@@ -2873,21 +2960,26 @@ class _WrappedFiles(list):
         super().__init__()
         self.raw_files = raw_files
         self.open_files = open_files
+        self.chains = []
         self.group = raw_files[0]._buffer_group
         self.group._wrapped_files = self
 
     def wrap(self, *, group_exit):
         for file, open_file in zip(self.raw_files, self.open_files):
+            previous_exit = exit_hook = None
             if not group_exit and "r" not in open_file.mode:
                 # OpenFiles explicitly invokes each entry's __exit__ before
                 # commit_many. Hand that phase to the existing coordinator;
                 # leave close() and the standalone context-manager protocol alone.
-                open_file._vfsi_previous_exit = open_file.__dict__.get("__exit__")
-                open_file.__exit__ = self.group._exit_group
-            open_file.fobjects = [file]
+                previous_exit = vars(open_file).get("__exit__")
+                exit_hook = self.group._exit_group
+                open_file.__exit__ = exit_hook
+            objects = [file]
+            open_file.fobjects = objects
+            self.chains.append((open_file, objects, exit_hook, previous_exit))
             if open_file.compression is not None:
                 file = _codec_stream(open_file.compression, file, file._base_mode[0])
-                open_file.fobjects.append(file)
+                objects.append(file)
             if "b" not in open_file.mode:
                 file = _TextIOWrapper(
                     file,
@@ -2895,7 +2987,7 @@ class _WrappedFiles(list):
                     errors=open_file.errors,
                     newline=open_file.newline,
                 )
-                open_file.fobjects.append(file)
+                objects.append(file)
             # A slice or concatenation of the returned list can still commit
             # this group through any member, including a wrapped stream.
             file._buffer_group = self.group
@@ -2917,7 +3009,7 @@ class _BufferGroup:
         self._close_requested = set()
         self._group_closed = False
         self._wrapped_files = None
-        self._open_files_context = None
+        self._open_file_chains = ()
         self._finalizing_wrappers = False
         self._finalized = False
         self._finalization_error = None
@@ -3151,11 +3243,23 @@ class _BufferGroup:
         ]
         if not active:
             return errors or None
+        local = self.fs.backend == "dummy"
+        nonblocking = local and self.fs._nonblocking_reopen_many
+        if local and not nonblocking:
+            # An older local backend lacks nonblocking vector OPEN. Reopen
+            # individually, then keep the read vector when all are healthy.
+            for file in active:
+                try:
+                    file._raw._ensure_open()
+                except (OSError, NotImplementedError) as error:
+                    errors[id(file)] = error
+            return errors or None
         fds = []
         try:
             fds = client.open_many(
                 [self.fs._native_path(file.path) for file in active],
                 ["rb"] * len(active),
+                **({"_nonblocking": True} if nonblocking else {}),
             )
             if len(fds) != len(active):
                 raise OSError(errno.EIO, "invalid reopened descriptor count")
@@ -3164,7 +3268,11 @@ class _BufferGroup:
                 raise OSError(errno.EIO, "invalid reopened metadata count")
             for file, attr in zip(active, attrs):
                 identity = _handle_identity(attr)
-                if file._raw._identity is None or identity != file._raw._identity:
+                if (
+                    (local and attr["type"] != "file")
+                    or file._raw._identity is None
+                    or identity != file._raw._identity
+                ):
                     raise _stale_handle_error(file.path)
         except BaseException as error:
             index = getattr(error, "index", None)
@@ -3669,21 +3777,13 @@ class _BufferGroup:
                 raise primary_error from cleanup_error
             raise
 
-    def bind_open_files_context(self, entries):
-        entries = tuple(entries)
-        exit_hook = self._exit_group
-        self._open_files_context = entries, exit_hook
-        entries[0].__exit__ = exit_hook
+    def retain_open_file_chains(self, entries):
+        self._open_file_chains = tuple(entry.fobjects for entry in entries)
 
-    def _release_open_files_context(self):
-        context = self._open_files_context
-        if context is not None:
-            self._open_files_context = None
-            entries, exit_hook = context
-            if entries[0].__exit__ is exit_hook:
-                del entries[0].__exit__
-            for entry in entries:
-                entry.fobjects.clear()
+    def _release_open_file_chains(self):
+        chains, self._open_file_chains = self._open_file_chains, ()
+        for objects in chains:
+            objects.clear()
 
     def finish(self):
         """Finalize encoders once, drain bounded write waves, then close all."""
@@ -3717,7 +3817,7 @@ class _BufferGroup:
                     )
                 finally:
                     self._finalized = True
-                    self._release_open_files_context()
+                    self._release_open_file_chains()
                     if self._wrapped_files is not None:
                         # Encoders have finished even when native CLOSE needs a
                         # retry. Reject new writes; retain descriptors for cleanup.
@@ -3752,11 +3852,13 @@ class _BufferGroup:
     def _finalize_wrappers(self):
         self._finalizing_wrappers = True
         try:
-            for file, entry in zip(self.files, self._wrapped_files.open_files):
+            for file, (entry, objects, exit_hook, previous_exit) in zip(
+                self.files, self._wrapped_files.chains
+            ):
                 try:
                     # Continue down the chain after an encoder fails, and then
                     # continue with every sibling. Never retry failed encoders.
-                    for stream in reversed(entry.fobjects):
+                    for stream in reversed(objects):
                         try:
                             if not stream.closed:
                                 stream.close()
@@ -3767,14 +3869,15 @@ class _BufferGroup:
                             file._write_failed = True
                             file._raw._broken = True
                 finally:
-                    entry.fobjects.clear()
-                    if hasattr(entry, "_vfsi_previous_exit"):
-                        previous = entry._vfsi_previous_exit
-                        if previous is None:
+                    objects.clear()
+                    if (
+                        exit_hook is not None
+                        and vars(entry).get("__exit__") is exit_hook
+                    ):
+                        if previous_exit is None:
                             del entry.__exit__
                         else:
-                            entry.__exit__ = previous
-                        del entry._vfsi_previous_exit
+                            entry.__exit__ = previous_exit
         finally:
             self._finalizing_wrappers = False
 
@@ -3828,7 +3931,7 @@ class _BufferGroup:
             if local_error is not None:
                 raise local_error
             self._group_closed = True
-            self._release_open_files_context()
+            self._release_open_file_chains()
             self._ranges.clear()
             self._whole_files.clear()
             self._speculative_order.clear()
@@ -4473,6 +4576,9 @@ class VfsiFileSystem(AbstractFileSystem):
             self._native_has_create_permissions = False
         self._nonblocking_download = backend == "dummy" and hasattr(
             native_module.NfsClient, "_open_nonblocking"
+        )
+        self._nonblocking_reopen_many = backend == "dummy" and hasattr(
+            native_module.NfsClient, "_open_many_nonblocking"
         )
         self._nonblocking_upload = backend == "dummy" and hasattr(
             native_module.NfsClient, "_open_nonblocking_write"
@@ -7350,9 +7456,10 @@ class VfsiFileSystem(AbstractFileSystem):
             # Scalar opens enroll their staged writers in the transaction.
             # Retain adapter text/codec budgets for each stock OpenFile.
             with self._rollback_transaction_writers() as open_tracked:
-                return open_tracked(
+                files = open_tracked(
                     _enter_individually, open_files, partial(_open_file_entry, self)
                 )
+                return _OpenFileChains.retain(open_files, self, files)
         mutating_indices = [
             index for index, mode in enumerate(modes) if mode[0] in "wax"
         ]
@@ -7529,17 +7636,7 @@ class VfsiFileSystem(AbstractFileSystem):
             if cleanup_error is not None:
                 raise setup_error from cleanup_error
             raise
-        group_exit = (
-            bool(files)
-            and type(open_files) is OpenFiles
-            and open_files.fs is self
-            and all(
-                type(entry) is OpenFile
-                and "__exit__" not in vars(entry)
-                and "close" not in vars(entry)
-                for entry in open_files
-            )
-        )
+        group_exit = bool(files) and _stock_open_files(open_files, self)
         if any(f.compression is not None or "b" not in f.mode for f in open_files):
             wrapped = _WrappedFiles(files, open_files)
             try:
@@ -7555,17 +7652,21 @@ class VfsiFileSystem(AbstractFileSystem):
             for open_file, file in zip(open_files, files):
                 if "r" in open_file.mode:
                     open_file.fobjects = [file]
+                elif group_exit:
+                    open_file.fobjects = []
         if group_exit:
-            # OpenFiles passes the body exception to each entry before it
-            # calls close() or commit_many(). Finalize the cohort there so a
-            # failed member cannot skip its siblings or mask the body.
-            group.bind_open_files_context(open_files)
+            group.retain_open_file_chains(open_files)
+            # The context closes its returned cohort, even if another open
+            # has reused the same entries and replaced their file objects.
+            return _VectorOpenFiles(opened, group)
         return opened
 
     def commit_many(self, open_files):
         """Flush and close a list of files in one closev batch."""
-        if isinstance(open_files, _WrappedFiles):
+        if isinstance(open_files, (_WrappedFiles, _VectorOpenFiles)):
             return open_files.group.finish()
+        if isinstance(open_files, _OpenFileChains):
+            return open_files.finish()
         error = None
         finalized_groups = set()
         for file in open_files:
@@ -8652,7 +8753,7 @@ class VfsiFileSystem(AbstractFileSystem):
 
             def copy_batch(batch, indices):
                 try:
-                    copied, errors = self._client.copy_many(batch)
+                    return self._client.copy_many(batch)
                 except Exception as error:
                     _rebase_error(
                         error,
@@ -8664,23 +8765,37 @@ class VfsiFileSystem(AbstractFileSystem):
                         [pairs[i][0] for i in indices],
                     )
                     raise
-                if errors:
-                    uncertain = min(
-                        (
-                            i
-                            for i, error in errors.items()
-                            if _is_uncertain_mutation(error)
-                        ),
-                        default=None,
+
+            def report_progress(copied, errors, primary=None):
+                if callback is None:
+                    return
+                try:
+                    for i, (src, dst) in enumerate(pairs):
+                        if i in errors or copied[i] is None:
+                            if primary is None and callback_is_parent:
+                                callback.relative_update()
+                        elif callback_is_parent:
+                            _complete_child(callback, src, dst, copied[i])
+                        else:
+                            _complete_callback(callback, copied[i])
+                except BaseException as callback_error:
+                    if primary is not None and primary is not callback_error:
+                        raise primary from callback_error
+                    raise
+
+            def stop_on_uncertain_reply(copied, errors):
+                index = min(
+                    (i for i, error in errors.items() if _is_uncertain_mutation(error)),
+                    default=None,
+                )
+                if index is not None:
+                    error = _oserror(
+                        errors[index],
+                        pairs[index][0],
+                        index=index if positions is None else positions[index],
                     )
-                    if uncertain is not None:
-                        index = indices[uncertain]
-                        raise _oserror(
-                            errors[uncertain],
-                            pairs[index][0],
-                            index=index if positions is None else positions[index],
-                        )
-                return copied, errors
+                    report_progress(copied, errors, error)
+                    raise error
 
             protected = set()
             setup_errors = {}
@@ -8728,6 +8843,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     )
             else:
                 copied, errors = copy_batch(native_pairs, range(len(pairs)))
+            stop_on_uncertain_reply(copied, errors)
             missing = []
             if self.auto_mkdir:
                 missing = sorted(
@@ -8754,6 +8870,7 @@ class VfsiFileSystem(AbstractFileSystem):
                             ),
                             [pairs[index][0] for index in missing],
                         )
+                        report_progress(copied, errors, error)
                         raise
                     missing = [
                         index
@@ -8773,7 +8890,13 @@ class VfsiFileSystem(AbstractFileSystem):
                 ]
                 parent_errors = {}
 
-                def rebase_parent_error(error, parents):
+                def fatal_parent_error(error, parents):
+                    if (
+                        isinstance(error, OSError)
+                        and error.errno is not None
+                        and not _is_uncertain_mutation(error)
+                    ):
+                        return False
                     destinations = [pairs[index][1] for index in missing]
                     self._rebase_directory_error(error, parents, destinations)
                     _rebase_error(
@@ -8785,12 +8908,13 @@ class VfsiFileSystem(AbstractFileSystem):
                         ),
                         destinations,
                     )
+                    report_progress(copied, errors, error)
+                    return True
 
                 try:
                     self._ensure_dirs(internal_parents)
-                except OSError as error:
-                    if _is_uncertain_mutation(error) or error.errno is None:
-                        rebase_parent_error(error, internal_parents)
+                except (OSError, NotImplementedError) as error:
+                    if fatal_parent_error(error, internal_parents):
                         raise
                     # Only a semantic failure needs parent-by-parent recovery.
                     # A bad parent must not block independent successful copies
@@ -8798,9 +8922,8 @@ class VfsiFileSystem(AbstractFileSystem):
                     for parent in internal_parents:
                         try:
                             self._ensure_dirs([parent])
-                        except OSError as failure:
-                            if _is_uncertain_mutation(failure) or failure.errno is None:
-                                rebase_parent_error(failure, [parent])
+                        except (OSError, NotImplementedError) as failure:
+                            if fatal_parent_error(failure, [parent]):
                                 raise
                             parent_errors[parent] = failure
                 ready = []
@@ -8813,9 +8936,14 @@ class VfsiFileSystem(AbstractFileSystem):
                     else:
                         ready.append(index)
                 if ready:
-                    retried, retry_errors = copy_batch(
-                        [native_pairs[index] for index in ready], ready
-                    )
+                    try:
+                        retried, retry_errors = copy_batch(
+                            [native_pairs[index] for index in ready], ready
+                        )
+                    except Exception as error:
+                        if _is_uncertain_mutation(error):
+                            report_progress(copied, errors, error)
+                        raise
                     for position, index in enumerate(ready):
                         copied[index] = retried[position]
                         errors.pop(index, None)
@@ -8825,16 +8953,8 @@ class VfsiFileSystem(AbstractFileSystem):
                             for position, code in retry_errors.items()
                         }
                     )
-            if callback is not None:
-                for i, (src, dst) in enumerate(pairs):
-                    if i in errors or copied[i] is None:
-                        if callback_is_parent:
-                            callback.relative_update()
-                        continue
-                    if callback_is_parent:
-                        _complete_child(callback, src, dst, copied[i])
-                    else:
-                        _complete_callback(callback, copied[i])
+                    stop_on_uncertain_reply(copied, errors)
+            report_progress(copied, errors)
             if errors:
                 i = min(errors)
                 index = i if positions is None else positions[i]

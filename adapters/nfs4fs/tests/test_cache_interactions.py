@@ -1177,3 +1177,253 @@ def test_cached_open_files_failed_reopen_restores_prior_reader_ownership(
         assert all(not entry.fobjects for entry in entries)
     finally:
         target.close()
+
+
+@pytest.mark.parametrize("route", ["target", "cache", "target_through_cache"])
+@pytest.mark.parametrize("body_fails", [False, True])
+def test_mixed_transaction_group_close_retains_error_and_closes_siblings(
+    tmp_path, monkeypatch, route, body_fails
+):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    owner = cached if route == "cache" else target
+    fs = target if route == "target" else cached
+    try:
+        target.pipe({"/first": b"first", "/second": b"second"})
+        entries = [
+            OpenFile(fs, "/first", "rb"),
+            OpenFile(fs, "/staged.gz", "wt", compression="gzip"),
+            OpenFile(fs, "/second", "rt"),
+        ]
+        body = KeyboardInterrupt("transaction interrupted")
+        failure = OSError(errno.EIO, "native CLOSE failed")
+        pool = target._client
+        close = pool._close_live_tokens
+        failing_tokens = set()
+        expected = KeyboardInterrupt if body_fails else OSError
+
+        def fail_first_close(owner, tokens, **kwargs):
+            if failing_tokens.intersection(tokens):
+                raise failure
+            return close(owner, tokens, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pool, "_close_live_tokens", fail_first_close)
+            with pytest.raises(expected) as caught:
+                with owner.transaction as transaction:
+                    with OpenFiles(entries, mode="wb", fs=fs) as (
+                        first,
+                        writer,
+                        second,
+                    ):
+                        assert (first.read(1), second.read(1)) == (b"f", "s")
+                        writer.write("staged data")
+                        failing_tokens.add(first._fd)
+                        if body_fails:
+                            raise body
+            assert caught.value is (body if body_fails else failure)
+            if body_fails:
+                assert caught.value.__cause__ is failure
+            assert writer.closed and second.closed
+            assert set(pool._deferred_close) == set(pool._fds) == failing_tokens
+            assert all(not entry.fobjects for entry in entries)
+        assert not transaction.files and not owner._intrans
+        assert not target.exists("/staged.gz")
+        assert not pool._fds
+        assert not pool._deferred_close
+    finally:
+        target.close()
+
+
+@pytest.mark.parametrize("route", ["target", "cache", "target_through_cache"])
+def test_mixed_transaction_group_reuse_keeps_openers_independent(tmp_path, route):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    owner = cached if route == "cache" else target
+    fs = target if route == "target" else cached
+    try:
+        target.pipe_file("/source", b"payload")
+        reader = OpenFile(fs, "/source", "rb")
+        writer = OpenFile(fs, "/earlier.gz", "wt", compression="gzip")
+        context = OpenFiles([reader, writer], mode="wb", fs=fs)
+        with owner.transaction:
+            earlier = fs.open_many(context)
+            earlier[1].write("earlier")
+            writer.path = "/later.gz"
+            later = fs.open_many(context)
+            later[1].write("later")
+            assert len(target._client._fds) == 2
+
+            fs.commit_many(earlier)
+            fs.commit_many(earlier)
+            assert all(file.closed for file in earlier)
+            assert [reader.fobjects[0], writer.fobjects[0]] == later
+            assert later[0].read() == b"payload"
+            fs.commit_many(later)
+            assert all(file.closed for file in later)
+            assert not reader.fobjects and not writer.fobjects
+            assert not target._client._fds
+            assert not target.exists("/earlier.gz")
+            assert not target.exists("/later.gz")
+        assert gzip.decompress(target.cat_file("/earlier.gz")) == b"earlier"
+        assert gzip.decompress(target.cat_file("/later.gz")) == b"later"
+    finally:
+        target.close()
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_older_vector_commit_keeps_mixed_transaction_entries(tmp_path, wrapped):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, _ = _persistent_fs(tmp_path)
+    read_mode, write_mode = ("rt", "wt") if wrapped else ("rb", "wb")
+    codec = "gzip" if wrapped else None
+    try:
+        target.pipe_file("/source", b"payload")
+        reader = OpenFile(target, "/source", read_mode)
+        writer = OpenFile(target, "/older.gz", write_mode, compression=codec)
+        context = OpenFiles([reader, writer], mode=write_mode, fs=target)
+        older = target.open_many(context)
+        older[1].write("older" if wrapped else b"older")
+        writer.path = "/staged.gz"
+
+        with target.transaction:
+            with context as current:
+                target.commit_many(older)
+                assert all(file.closed for file in older)
+                assert [reader.fobjects[0], writer.fobjects[0]] == current
+                assert current[0].read() == ("payload" if wrapped else b"payload")
+                current[1].write("staged" if wrapped else b"staged")
+            assert all(file.closed for file in current)
+            assert not target.exists("/staged.gz")
+        assert not target._client._fds
+        assert not reader.fobjects and not writer.fobjects
+        earlier_bytes = target.cat_file("/older.gz")
+        staged_bytes = target.cat_file("/staged.gz")
+        assert (
+            gzip.decompress(earlier_bytes) if wrapped else earlier_bytes
+        ) == b"older"
+        assert (gzip.decompress(staged_bytes) if wrapped else staged_bytes) == b"staged"
+    finally:
+        target.close()
+
+
+def test_mixed_transaction_exit_does_not_close_older_vector_group(
+    tmp_path, monkeypatch
+):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, _ = _persistent_fs(tmp_path)
+    try:
+        target.pipe({"/first": b"first", "/second": b"second"})
+        entries = [
+            OpenFile(target, "/first", "rb"),
+            OpenFile(target, "/older", "wb"),
+            OpenFile(target, "/second", "rb"),
+        ]
+        context = OpenFiles(entries, mode="wb", fs=target)
+        older = target.open_many(context)
+        pool = target._client
+        older_tokens = set(pool._fds)
+        assert len(older_tokens) == 3
+        older[1].write(b"older data")
+        entries[1].path = "/staged"
+        original_body_error = RuntimeError("body failed")
+        unused_failure = OSError(errno.EIO, "old group close must not run")
+        old_close_attempts = []
+        close = pool._close_live_tokens
+
+        def fail_older_close(owner, tokens, **kwargs):
+            if older_tokens.intersection(tokens):
+                old_close_attempts.append(tokens)
+                raise unused_failure
+            return close(owner, tokens, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pool, "_close_live_tokens", fail_older_close)
+            with pytest.raises(RuntimeError) as caught:
+                with target.transaction:
+                    with context as current:
+                        current[1].write(b"discard this")
+                        raise original_body_error
+            assert caught.value is original_body_error
+            assert caught.value.__cause__ is None
+            assert not old_close_attempts
+            assert not pool._deferred_close
+            assert set(pool._fds) == older_tokens
+            assert all(file.closed for file in current)
+            assert all(not file.closed for file in older)
+        assert not target.exists("/staged")
+        assert older[2].read() == b"second"
+        target.commit_many(older)
+        assert not pool._fds
+        assert not pool._deferred_close
+        assert target.cat_file("/older") == b"older data"
+    finally:
+        target.close()
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("close_older_first", [False, True])
+def test_stock_vector_context_closes_its_returned_cohort(
+    tmp_path, monkeypatch, wrapped, close_older_first
+):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, _ = _persistent_fs(tmp_path)
+    read_mode, write_mode = ("rt", "wt") if wrapped else ("rb", "wb")
+    codec = "gzip" if wrapped else None
+    try:
+        target.pipe_file("/source", b"payload")
+        reader = OpenFile(target, "/source", read_mode)
+        writer = OpenFile(target, "/older.gz", write_mode, compression=codec)
+        context = OpenFiles([reader, writer], mode=write_mode, fs=target)
+        older = target.open_many(context)
+        older[1].write("older" if wrapped else b"older")
+        writer.path = "/newer.gz"
+        pool = target._client
+        close = pool._close_live_tokens
+        older_tokens = set(pool._fds)
+        old_close_attempts = []
+        primary = RuntimeError("context body failed")
+
+        def fail_old_close(owner, tokens, **kwargs):
+            if older_tokens.intersection(tokens) and not close_older_first:
+                old_close_attempts.append(tokens)
+                raise OSError(errno.EIO, "unexpected close of older group")
+            return close(owner, tokens, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pool, "_close_live_tokens", fail_old_close)
+            with pytest.raises(RuntimeError) as caught:
+                with context as newer:
+                    newer_tokens = set(pool._fds) - older_tokens
+                    assert len(newer_tokens) == len(older_tokens) == 2
+                    if close_older_first:
+                        target.commit_many(older)
+                        assert all(file.closed for file in older)
+                        assert set(pool._fds) == newer_tokens
+                    assert reader.fobjects[-1] is newer[0]
+                    if wrapped:
+                        assert writer.fobjects[-1] is newer[1]
+                    assert newer[0].read() == ("payload" if wrapped else b"payload")
+                    newer[1].write("newer" if wrapped else b"newer")
+                    raise primary
+            assert caught.value is primary
+            assert caught.value.__cause__ is None
+            assert not old_close_attempts
+            assert all(file.closed for file in newer)
+            assert not reader.fobjects and not writer.fobjects
+            assert set(pool._fds) == (set() if close_older_first else older_tokens)
+            assert not pool._deferred_close
+
+        target.commit_many(older)
+        assert all(file.closed for file in older)
+        assert not pool._fds
+        for path, expected in [("/older.gz", b"older"), ("/newer.gz", b"newer")]:
+            data = target.cat_file(path)
+            assert (gzip.decompress(data) if wrapped else data) == expected
+    finally:
+        target.close()

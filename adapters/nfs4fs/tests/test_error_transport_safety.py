@@ -220,6 +220,131 @@ def test_uncertain_copy_reply_stops_missing_parent_recovery(dummy_fs, monkeypatc
     assert not fs.exists("/new-parent")
 
 
+@pytest.mark.parametrize("failure", ["initial", "retry_result", "retry_exception"])
+def test_uncertain_copy_reports_acknowledged_siblings(dummy_fs, monkeypatch, failure):
+    from fsspec.callbacks import Callback
+
+    fs = dummy_fs
+    fs.auto_mkdir = True
+    fs.pipe({"/first": b"confirmed", "/second": b"uncertain", "/third": b"retry"})
+    second_output = "/ambiguous" if failure == "initial" else "/recover/ambiguous"
+    sources = ["/first", "/second", "/third"]
+    destinations = ["/out", second_output, "/recover/another"]
+    native_copy = fs._client.copy_many
+    error = uncached_nfs_reply()
+    batches = []
+    children = []
+
+    class Progress(Callback):
+        def branch(self, path1, path2, kwargs):
+            child = kwargs["callback"] = Callback()
+            children.append((path2, child))
+
+    def inject_uncertain_reply(pairs):
+        batches.append(list(pairs))
+        copied, failures = native_copy(pairs)
+        if failure == "initial":
+            index = 1
+        elif len(batches) == 2:
+            index = 0
+        else:
+            return copied, failures
+        assert copied[index] == len(b"uncertain")
+        if failure == "retry_exception":
+            error.index = index
+            raise error
+        copied[index] = None
+        failures[index] = error
+        return copied, failures
+
+    monkeypatch.setattr(fs._client, "copy_many", inject_uncertain_reply)
+    callback = Progress()
+    with pytest.raises(OSError) as caught:
+        fs.copy(sources, destinations, on_error="ignore", callback=callback)
+
+    assert caught.value is error
+    assert error.index == 1
+    assert error.filename == "/second"
+    assert callback.size == 3
+    expected = [("/out", len(b"confirmed"))]
+    if failure == "retry_result":
+        expected.append(("/recover/another", len(b"retry")))
+    assert [(path, child.value) for path, child in children] == expected
+    assert callback.value == len(expected)
+    assert fs.cat_file("/out") == b"confirmed"
+    assert fs.cat_file(second_output) == b"uncertain"
+    assert [len(batch) for batch in batches] == (
+        [3] if failure == "initial" else [3, 2]
+    )
+    if failure == "initial":
+        assert not fs.exists("/recover")
+    else:
+        assert fs.cat_file("/recover/another") == b"retry"
+
+
+@pytest.mark.parametrize("stage", ["source_stat", "parent", "individual_parent"])
+def test_terminal_copy_retry_setup_reports_acknowledged_sibling(
+    dummy_fs, monkeypatch, stage
+):
+    from fsspec.callbacks import Callback
+
+    fs = dummy_fs
+    fs.auto_mkdir = True
+    fs.pipe({"/ready": b"confirmed", "/retry": b"unwritten"})
+    native_copy = fs._client.copy_many
+    copied_batches = []
+    children = []
+
+    class Progress(Callback):
+        def branch(self, path1, path2, kwargs):
+            child = kwargs["callback"] = Callback()
+            children.append((path2, child))
+
+    def record_copy(pairs):
+        copied_batches.append(list(pairs))
+        return native_copy(pairs)
+
+    if stage == "source_stat":
+        error = failure("timeout")
+        operation = fs._client.stat_many
+
+        def fail_stat(paths):
+            if copied_batches and paths == ["/retry"]:
+                raise error
+            return operation(paths)
+
+        monkeypatch.setattr(fs._client, "stat_many", fail_stat)
+    else:
+        error = OSError("unstructured parent setup failure")
+        parent_attempts = []
+
+        def fail_parent(paths):
+            parent_attempts.append(list(paths))
+            if stage == "individual_parent" and len(parent_attempts) == 1:
+                raise PermissionError(errno.EACCES, "retry individual parents")
+            raise error
+
+        monkeypatch.setattr(fs, "_ensure_dirs", fail_parent)
+
+    error.index = 0
+    monkeypatch.setattr(fs._client, "copy_many", record_copy)
+    callback = Progress()
+    with pytest.raises(OSError) as caught:
+        fs.copy(["/ready", "/retry"], ["/output", "/missing/output"], callback=callback)
+
+    assert caught.value is error
+    assert error.index == 1
+    assert error.filename == ("/retry" if stage == "source_stat" else "/missing")
+    assert callback.size == 2
+    assert callback.value == 1
+    assert [(path, child.value) for path, child in children] == [
+        ("/output", len(b"confirmed"))
+    ]
+    assert copied_batches == [[("/ready", "/output"), ("/retry", "/missing/output")]]
+    assert fs.cat_file("/output") == b"confirmed"
+    assert not fs.exists("/missing")
+
+
 @pytest.mark.parametrize("error_type", [OSError, NotImplementedError])
 @pytest.mark.parametrize("mode", ["ab", "r+b"])
 @pytest.mark.parametrize("state", ["failed_with_prefix", "unknown", "not_attempted"])
