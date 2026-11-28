@@ -3448,6 +3448,7 @@ fn abi_v3_vector_io_and_bounded_streaming() {
             attrs: unsafe { std::mem::zeroed() },
         },
     ];
+    failed_stats[0].attrs.size = 999;
     let failed = unsafe {
         vfsi_statv(
             fs,
@@ -3459,7 +3460,9 @@ fn abi_v3_vector_io_and_bounded_streaming() {
     assert_eq!(failed.index, 0);
     assert_eq!(failed.category, VFSI_ERROR_FILESYSTEM);
     assert_eq!(item_results[0].category, VFSI_ERROR_FILESYSTEM);
-    assert_eq!(item_results[1].category, VFSI_ERROR_INDETERMINATE);
+    assert_eq!(item_results[1].category, VFSI_ERROR_NONE);
+    assert_eq!(failed_stats[0].attrs.size, 0);
+    assert_eq!(failed_stats[1].attrs.mode & libc::S_IFMT, libc::S_IFDIR);
     unsafe { vfsi_free(fs) };
 }
 

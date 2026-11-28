@@ -123,6 +123,7 @@ pub unsafe extern "C" fn vfsi_statv(
         // arrays are exclusively borrowed for this call.
         let ops = unsafe { std::slice::from_raw_parts_mut(ops, count) };
         let mut attrs = Vec::with_capacity(count);
+        let mut targets = Vec::with_capacity(count);
         for (index, op) in ops.iter().enumerate() {
             // SAFETY: non-null C strings are NUL-terminated and readable throughout this
             // call, as required by the exported ABI.
@@ -135,8 +136,10 @@ pub unsafe extern "C" fn vfsi_statv(
                     fail_batch!(results, vfsi_result::from_cause(&error, Some(index)), false)
                 }
             };
+            let file = FileOperand::from_os_path(&path);
+            targets.push(file.clone());
             attrs.push(VfAttrs {
-                file: FileOperand::from_os_path(&path),
+                file,
                 masks: mask(),
                 ..VfAttrs::default()
             });
@@ -151,29 +154,46 @@ pub unsafe extern "C" fn vfsi_statv(
             Ok(Err(error)) => fail_batch!(results, vfsi_result::from_error(error), false),
             Err(failure) => return failure,
         };
-        if let Err(error) = vfsi_sync::internal::collect_vec_result(Ok(outcomes), attrs.len()) {
-            fail_batch!(results, vfsi_result::from_indexed(error), true);
+        for op in ops.iter_mut() {
+            op.attrs = vfsi_attrs::from_vf(&VfAttrs::default());
         }
-        let mut first_failure = None;
-        for (index, (op, attrs)) in ops.iter_mut().zip(&attrs).enumerate() {
-            if attrs.returned.contains(mask()) {
-                op.attrs = vfsi_attrs::from_vf(attrs);
-                results[index] = vfsi_result::item_success(index);
-            } else {
-                // Clear stale caller data when this item cannot satisfy the C
-                // struct's all-fields contract.
-                op.attrs = vfsi_attrs::from_vf(&VfAttrs::default());
-                let failure = vfsi_result::base(
-                    index,
-                    VFSI_ERROR_UNSUPPORTED,
-                    libc::ENOTSUP as u32,
-                    "backend omitted requested stat attributes",
-                );
-                results[index] = failure;
-                first_failure.get_or_insert(failure);
-            }
+        if outcomes.len() <= count
+            && outcomes
+                .iter()
+                .zip(&attrs)
+                .zip(&targets)
+                .any(|((outcome, attrs), target)| outcome.is_ok() && attrs.file != *target)
+        {
+            fail_batch!(
+                results,
+                vfsi_result::from_error(invalid_backend_reply("stat reply target mismatch")),
+                true
+            );
         }
-        first_failure.unwrap_or_else(|| vfsi_result::success(count))
+        let outcomes = if outcomes.len() <= count {
+            outcomes
+                .into_iter()
+                .zip(&attrs)
+                .map(|(outcome, attrs)| {
+                    outcome.and_then(|()| {
+                        if attrs.returned.contains(mask()) {
+                            Ok(())
+                        } else {
+                            let cause = vfsi_core::internal::errors::with_message(
+                                std::io::Error::from_raw_os_error(libc::ENOTSUP),
+                                "backend omitted requested stat attributes",
+                            );
+                            Err(vfsi_sync::OpError::failed(cause, None))
+                        }
+                    })
+                })
+                .collect()
+        } else {
+            outcomes
+        };
+        unit_results("stat", results, Ok(outcomes), |index| {
+            ops[index].attrs = vfsi_attrs::from_vf(&attrs[index]);
+        })
     })
 }
 

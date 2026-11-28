@@ -93,3 +93,20 @@ fn copy_unit_results_distinguish_skipped_dependency_from_failed_copy() {
     assert_eq!(items[0].category, VFSI_ERROR_NOT_ATTEMPTED);
     assert_eq!(items[0].err_no, status.err_no);
 }
+
+#[test]
+fn stat_projection_preserves_transport_aggregate_and_unknown_completion() {
+    let error = vfsi_sync::OpError::unknown(
+        vfsi_core::internal::errors::transport(vfsi_sync::TransportKind::Connection, "lost stat"),
+        None,
+    );
+    let mut items = [vfsi_result::panic(); 2];
+    let mut completed = Vec::new();
+    let status = unit_results("stat", &mut items, Ok(vec![Ok(()), Err(error)]), |index| {
+        completed.push(index)
+    });
+    assert_eq!(completed, [0]);
+    assert_eq!((status.index, status.category), (1, VFSI_ERROR_TRANSPORT));
+    assert_eq!(items[1].category, VFSI_ERROR_INDETERMINATE);
+    assert_eq!(status.err_no, items[1].err_no);
+}

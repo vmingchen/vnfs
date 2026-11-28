@@ -157,7 +157,6 @@ impl VectorBackend for IdentityBackend {
         unreachable!()
     }
     fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_sync::VecResult<()> {
-        let requested = attrs.len();
         self.calls.fetch_add(1, Ordering::Relaxed);
         if self.failure {
             return Err(vfsi_core::internal::errors::transport(
@@ -165,17 +164,40 @@ impl VectorBackend for IdentityBackend {
                 "injected identity disconnect",
             ));
         }
-        for attrs in attrs {
-            attrs.returned = attrs.masks & !self.missing;
-            attrs.fs_id = (1u128 << 100) | 9;
-            attrs.fileid = 0; // A real zero file number must not mean absent.
-            attrs.ftype = vfsi_sync::VfType::Regular;
-            attrs.mode = 0o100644;
-            if self.wrong_target {
-                attrs.file = FileOperand::from_path("/wrong");
-            }
-        }
-        Ok((0..requested).map(|_| Ok(())).collect())
+        Ok(attrs
+            .iter_mut()
+            .map(|attrs| {
+                assert_ne!(
+                    attrs.file.path(),
+                    Some(Path::new("/panic")),
+                    "injected identity backend panic"
+                );
+                if attrs.file.path() == Some(Path::new("/missing")) {
+                    return Err(vfsi_sync::OpError::failed(
+                        std::io::Error::from_raw_os_error(libc::ENOENT),
+                        None,
+                    ));
+                }
+                if attrs.file.path() == Some(Path::new("/lost")) {
+                    return Err(vfsi_sync::OpError::unknown(
+                        vfsi_core::internal::errors::transport(
+                            vfsi_sync::TransportKind::Connection,
+                            "injected indexed identity disconnect",
+                        ),
+                        None,
+                    ));
+                }
+                attrs.returned = attrs.masks & !self.missing;
+                attrs.fs_id = (1u128 << 100) | 9;
+                attrs.fileid = 0; // A real zero file number must not mean absent.
+                attrs.ftype = vfsi_sync::VfType::Regular;
+                attrs.mode = 0o100644;
+                if self.wrong_target {
+                    attrs.file = FileOperand::from_path("/wrong");
+                }
+                Ok(())
+            })
+            .collect())
     }
     fn listdir_impl(
         &mut self,
@@ -305,6 +327,124 @@ fn namespace_collisions_zero_numbers_and_vector_batching_are_not_fabricated() {
         vfsi_free(unknown_a);
         vfsi_free(unknown_b);
     }
+}
+
+#[test]
+fn identity_runs_preserve_confirmed_siblings_and_report_skipped_follow_policy() {
+    let (fs, calls) = fake(AttrMask::empty(), false, false);
+    let mut ids = [vfsi_object_id::empty(); 4];
+    ids.iter_mut().for_each(|id| id.namespace_id = 999);
+    let ops: Vec<_> = ids
+        .iter_mut()
+        .enumerate()
+        .map(|(index, out)| vfsi_object_id_op {
+            path: if index == 1 {
+                c"/missing"
+            } else {
+                c"/existing"
+            }
+            .as_ptr(),
+            fd: -1,
+            flags: if index == 3 {
+                VFSI_OBJECT_ID_NOFOLLOW
+            } else {
+                0
+            },
+            out,
+            attrs: std::ptr::null_mut(),
+        })
+        .collect();
+    let mut items = [vfsi_result::panic(); 4];
+    let status = unsafe { vfsi_get_object_idv(fs, ops.as_ptr(), ops.len(), items.as_mut_ptr()) };
+    assert_eq!((status.index, status.err_no), (1, libc::ENOENT as u32));
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "later policy run must not dispatch"
+    );
+    assert_eq!(
+        items.map(|item| item.category),
+        [
+            VFSI_ERROR_NONE,
+            VFSI_ERROR_FILESYSTEM,
+            VFSI_ERROR_NONE,
+            VFSI_ERROR_NOT_ATTEMPTED,
+        ]
+    );
+    assert_eq!(items.map(|item| item.index), [0, 1, 2, 3]);
+    assert_ne!(ids[0].namespace_id, 0);
+    assert_eq!(ids[2], ids[0]);
+    assert_eq!(ids[1], vfsi_object_id::empty());
+    assert_eq!(ids[3], vfsi_object_id::empty());
+    unsafe { vfsi_free(fs) };
+}
+
+#[test]
+fn indexed_identity_disconnect_preserves_transport_aggregate_and_known_sibling() {
+    let (fs, calls) = fake(AttrMask::empty(), false, false);
+    let mut ids = [vfsi_object_id::empty(); 2];
+    let ops: Vec<_> = ids
+        .iter_mut()
+        .zip([c"/existing", c"/lost"])
+        .map(|(out, path)| vfsi_object_id_op {
+            path: path.as_ptr(),
+            fd: -1,
+            flags: 0,
+            out,
+            attrs: std::ptr::null_mut(),
+        })
+        .collect();
+    let mut items = [vfsi_result::panic(); 2];
+    let status = unsafe { vfsi_get_object_idv(fs, ops.as_ptr(), ops.len(), items.as_mut_ptr()) };
+    assert_eq!((status.index, status.category), (1, VFSI_ERROR_TRANSPORT));
+    assert_eq!(
+        items.map(|item| item.category),
+        [VFSI_ERROR_NONE, VFSI_ERROR_INDETERMINATE]
+    );
+    assert_eq!(status.err_no, items[1].err_no);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_ne!(ids[0].namespace_id, 0);
+    assert_eq!(ids[1], vfsi_object_id::empty());
+    unsafe { vfsi_free(fs) };
+}
+
+#[test]
+fn identity_panic_marks_only_its_run_indeterminate_and_poisoned() {
+    let (fs, calls) = fake(AttrMask::empty(), false, false);
+    let mut ids = [vfsi_object_id::empty(); 3];
+    let ops: Vec<_> = ids
+        .iter_mut()
+        .enumerate()
+        .map(|(index, out)| vfsi_object_id_op {
+            path: if index == 1 { c"/panic" } else { c"/existing" }.as_ptr(),
+            fd: -1,
+            flags: if index == 1 {
+                VFSI_OBJECT_ID_NOFOLLOW
+            } else {
+                0
+            },
+            out,
+            attrs: std::ptr::null_mut(),
+        })
+        .collect();
+    let mut items = [vfsi_result::panic(); 3];
+    let status = unsafe { vfsi_get_object_idv(fs, ops.as_ptr(), ops.len(), items.as_mut_ptr()) };
+    assert_eq!(status.category, vfsi_result::panic().category);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        items.map(|item| item.category),
+        [
+            VFSI_ERROR_NONE,
+            VFSI_ERROR_INDETERMINATE,
+            VFSI_ERROR_NOT_ATTEMPTED,
+        ]
+    );
+    assert_eq!(items.map(|item| item.index), [0, 1, 2]);
+    assert!(unsafe { &*fs }.fs.is_poisoned());
+    assert_ne!(ids[0].namespace_id, 0);
+    assert_eq!(ids[1], vfsi_object_id::empty());
+    assert_eq!(ids[2], vfsi_object_id::empty());
+    unsafe { vfsi_free(fs) };
 }
 
 #[test]
