@@ -8,6 +8,21 @@
 #include <stdlib.h>
 #define VFSI_INDEX_UNKNOWN SIZE_MAX
 
+/*
+ * C pointer contract
+ *
+ * Non-null handles must originate from this SDK and stay live throughout
+ * the call. Strings must be readable and NUL-terminated. Arrays and buffers
+ * must be aligned, valid for their stated lengths, and fit within one
+ * allocation. Writable storage must be exclusive and disjoint from any
+ * other borrowed storage. Null pointers are allowed where documented for
+ * the individual function.
+ *
+ * Callbacks may use borrowed data only during the callback and must keep
+ * the filesystem handle and input storage valid until the call returns.
+ */
+
+
 /**
  * ABI version implemented by this library.
  */

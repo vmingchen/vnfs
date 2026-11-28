@@ -11,11 +11,11 @@ See [the measured comparison](../../docs/benchmarks/error-representations/README
 
 ## Reproduce on the configured VM
 
-From /home/ubuntu/vnfs02, source the existing build environment, retaining its
-CARGO_TARGET_DIR and profile. Build two binaries from identical source:
-1. cargo build --offline --release --manifest-path benchmarks/error-representations/Cargo.toml
+Run from the repository root, retaining the configured `CARGO_TARGET_DIR`
+and profile. Build two binaries from identical source and the checked-in lockfile:
+1. cargo build --locked --offline --release --manifest-path benchmarks/error-representations/Cargo.toml
 2. Copy $CARGO_TARGET_DIR/release/vferror-comparison to a new owned timing path.
-3. cargo build --offline --release --features allocation-stats --manifest-path benchmarks/error-representations/Cargo.toml
+3. cargo build --locked --offline --release --features allocation-stats --manifest-path benchmarks/error-representations/Cargo.toml
 4. Copy that executable to a separate owned allocation path.
 5. Run python benchmarks/error-representations/run.py --timing TIMING_BINARY
    --allocations ALLOCATION_BINARY --output NEW_DIRECTORY --pairs 9
@@ -30,7 +30,7 @@ never come from the allocation-instrumented binary.
 The five Rust tests require VFERROR_BENCH_FIXTURE pointing to an owned directory
 with file-0 through file-63 containing 4,096 bytes each, plus an empty directory
 named directory. Run cargo test --manifest-path
-benchmarks/error-representations/Cargo.toml -- --test-threads=1.
+benchmarks/error-representations/Cargo.toml --locked -- --test-threads=1.
 Missing fixture/ring support fails this required test rather than silently skipping.
 
 Known-payload reconstruction is not a Clone implementation for arbitrary

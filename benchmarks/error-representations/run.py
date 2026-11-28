@@ -48,12 +48,15 @@ def checked(args):
     return subprocess.check_output([str(x) for x in args], text=True).strip()
 
 
-def execute(binary, cpu, representation, scenario, count, fixture):
+def execute(binary, cpu, representation, scenario, count, fixture, *, instrumented):
     row = json.loads(
         checked(
-            ["taskset", "-c", cpu, binary, representation, scenario, count, fixture]
+            ["taskset", "-c", cpu, binary, representation, scenario, count, fixture],
         )
     )
+    if row["allocation_instrumented"] is not instrumented:
+        mode = "allocation-instrumented" if instrumented else "uninstrumented timing"
+        raise ValueError(f"{binary} is not an {mode} binary")
     assert row["retained_extra_bytes"] == 0
     assert row["iterations"] == count
     if scenario.startswith(("posix", "ring", "vec")):
@@ -134,7 +137,7 @@ def main():
         # Separate instrumented runs: no instrumented durations become timing data.
         for scenario in SCENARIOS:
             evidence["allocations"][scenario] = {
-                rep: execute(args.allocations, args.cpu, rep, scenario, 10, fixture)
+                rep: execute(args.allocations, args.cpu, rep, scenario, 10, fixture, instrumented=True)
                 for rep in REPRS
             }
         for scenario in SCENARIOS:
@@ -146,10 +149,10 @@ def main():
                     scenario,
                     100 if scenario.startswith(("posix", "ring")) else 10000,
                     fixture,
+                    instrumented=False,
                 )
                 for rep in REPRS
             }
-            assert all(not row["allocation_instrumented"] for row in pilots.values())
             # Same iteration count for all candidates within a paired scenario.
             slowest = max(row["ns_per_iteration"] for row in pilots.values())
             count = max(100, min(2000000, int(args.seconds * 1e9 / slowest)))
@@ -158,10 +161,9 @@ def main():
                 order = REPRS.copy()
                 rng.shuffle(order)
                 rows = {
-                    rep: execute(args.timing, args.cpu, rep, scenario, count, fixture)
+                    rep: execute(args.timing, args.cpu, rep, scenario, count, fixture, instrumented=False)
                     for rep in order
                 }
-                assert all(not row["allocation_instrumented"] for row in rows.values())
                 pairs.append({"pair": pair, "order": order, "rows": rows})
             evidence["timings"][scenario] = pairs
             medians = {

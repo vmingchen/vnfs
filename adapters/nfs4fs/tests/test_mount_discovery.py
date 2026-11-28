@@ -2,6 +2,7 @@
 
 import errno
 import os
+import shutil
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -139,9 +140,11 @@ def test_mount_discovery_roundtrip_and_pooled_reconnect():
             fs._client.reconnect()
             assert fs.cat_file("/file-1") == b"hello"
             fs.rm(["/file-1", "/file-2"])
-    finally:
-        # Direct NFS mutations do not invalidate the mounted client's caches.
-        # Only remove the now-empty root through the kernel during cleanup.
+    except BaseException:
+        # A failed assertion or RPC may leave files in this owned directory.
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    else:
         directory.rmdir()
 
 

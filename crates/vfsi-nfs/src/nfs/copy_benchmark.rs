@@ -1,12 +1,23 @@
 //! Explicit copy protocol experiment; production copy dispatch is unchanged.
 use super::*;
 use crate::telemetry::Telemetry;
+use std::io::Write as _;
 use std::time::Instant;
 
 struct Fixture(PathBuf);
 impl Drop for Fixture {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            if std::thread::panicking() {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "remove benchmark fixture {:?}: {error}",
+                    self.0
+                );
+            } else {
+                panic!("remove benchmark fixture {:?}: {error}", self.0);
+            }
+        }
     }
 }
 
