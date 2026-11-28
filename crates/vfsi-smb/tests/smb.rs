@@ -3,6 +3,9 @@
 //! Set `VFSI_SMB_SERVER` and `VFSI_SMB_SHARE` to run against a Samba share.
 //! `VFSI_SMB_USERNAME`, `VFSI_SMB_PASSWORD`, and `VFSI_SMB_DOMAIN` default to
 //! empty strings for guest access.
+//! Set `VFSI_SMB_LOCAL_ROOT` to the share's local backing directory to exercise
+//! hard links, reparse points, and external renames. `VFSI_SMB_REQUIRED=1`
+//! fails tests when their required server or backing-directory fixture is missing.
 //! Set `VFSI_SMB_RESTART_COMMAND` to a command that restarts the configured
 //! server to enable recovery coverage.
 //! The ignored DFS rejection test additionally needs `VFSI_SMB_DFS_SHARE`
@@ -77,6 +80,10 @@ fn cleanup_test_tree(path: &Path) {
 }
 
 fn connect() -> Option<SmbVecFs> {
+    connect_with_test_options(SmbConnectOptions::default())
+}
+
+fn connect_with_test_options(options: SmbConnectOptions) -> Option<SmbVecFs> {
     let (server, share) = match (
         std::env::var("VFSI_SMB_SERVER"),
         std::env::var("VFSI_SMB_SHARE"),
@@ -94,7 +101,7 @@ fn connect() -> Option<SmbVecFs> {
     let password = std::env::var("VFSI_SMB_PASSWORD").unwrap_or_default();
     let domain = std::env::var("VFSI_SMB_DOMAIN").unwrap_or_default();
     Some(
-        SmbVecFs::connect(&server, &share, &username, &password, &domain)
+        SmbVecFs::connect_with_options(&server, &share, &username, &password, &domain, options)
             .expect("connect to configured SMB test share"),
     )
 }
@@ -420,21 +427,13 @@ fn native_directory_visitor_reenters_client_across_snapshot_pages() {
 
 #[test]
 fn configurable_deadlines_connect_to_samba() {
-    let (server, share) = match (
-        std::env::var("VFSI_SMB_SERVER"),
-        std::env::var("VFSI_SMB_SHARE"),
-    ) {
-        (Ok(server), Ok(share)) => (server, share),
-        _ => return,
-    };
-    let username = std::env::var("VFSI_SMB_USERNAME").unwrap_or_default();
-    let password = std::env::var("VFSI_SMB_PASSWORD").unwrap_or_default();
-    let domain = std::env::var("VFSI_SMB_DOMAIN").unwrap_or_default();
     let mut options = SmbConnectOptions::default();
     options.connect_timeout = std::time::Duration::from_secs(5);
     options.request_timeout = std::time::Duration::from_secs(5);
-    SmbVecFs::connect_with_options(&server, &share, &username, &password, &domain, options)
-        .expect("connect with explicit SMB deadlines")
+    let Some(client) = connect_with_test_options(options) else {
+        return;
+    };
+    client
         .shutdown()
         .expect("disconnect SMB deadline test client");
 }

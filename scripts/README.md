@@ -127,8 +127,9 @@ Explicit local `rust` adds formatting/Clippy; local `full` also runs Python and
 live NFS/SMB. Protocol, FFI, adapter, and feature changes still need their focused
 coverage. Fast mode is not a full-CI substitute.
 
-For a narrow change, select the package, target and optional name filter through
-the focused runner, which retains the package's normal fault-test features:
+For a narrow change, select the package, target and optional name filter
+through the focused runner. It enables the test features appropriate to the
+selected package and target:
 
 ```sh
 ./scripts/test-rust.sh --package vnfs --test directory_pages
@@ -138,6 +139,17 @@ the focused runner, which retains the package's normal fault-test features:
 The runner records timings in `target/test-timings.tsv` (or `VFSI_TEST_TIMINGS`)
 and rejects selections that execute no tests or report missing-fixture skips.
 Direct `cargo test` commands do not update this timing report.
+
+The focused `vfsi-smb --test smb` integration selection enables
+`test-faults`. Its `--lib` selection uses default features. To run an
+individual fault-enabled library test against a live share, pass the feature
+to Cargo directly:
+
+```sh
+VFSI_SMB_SERVER=samba.example.com VFSI_SMB_SHARE=vfsi-test VFSI_SMB_REQUIRED=1 \
+  cargo test -p vfsi-smb --features test-faults --lib \
+    tests::live_typed_smb_close_retry_retires_the_handle_without_replay -- --exact
+```
 
 ### Test runner profile: November 15, 2026
 
