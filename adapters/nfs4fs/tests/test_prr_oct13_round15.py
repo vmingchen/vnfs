@@ -244,9 +244,15 @@ def test_bulk_namespace_invalidation_batches_independent_directories(
 
     monkeypatch.setattr(dummy_fs._client, "lstat_many", record)
     dummy_fs.pipe(dict.fromkeys(paths, b"new"))
-    cohort = min(8, max_bytes // len(b"/dir00"))
-    # One bounded sweep for mutations and one for cached listing keys.
-    assert len(calls) == 2 * math.ceil(len(paths) / cohort)
+    parent_size = len(b"/dir00")
+    mutation_size = parent_size + len(b"/dir00/file")
+    # Overwriting follows the final component, so the mutation sweep checks
+    # each parent and leaf. The listing sweep checks just the directories.
+    mutation_cohort = min(8 // 2, max_bytes // mutation_size)
+    listing_cohort = min(8, max_bytes // parent_size)
+    assert len(calls) == math.ceil(len(paths) / mutation_cohort) + math.ceil(
+        len(paths) / listing_cohort
+    )
     assert all(len(batch) <= 8 for batch in calls)
     assert all(
         sum(len(path.encode()) for path in batch) <= max_bytes for batch in calls

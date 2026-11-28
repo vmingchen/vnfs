@@ -252,6 +252,85 @@ def test_blockcache_new_open_observes_wrapper_rename(tmp_path):
         target.close()
 
 
+@pytest.mark.parametrize("backend", ["dummy_fs", "nfs_fs"])
+@pytest.mark.parametrize("mutation", ["unlink", "rename", "replace"])
+def test_namespace_change_invalidates_cache_through_intermediate_symlink(
+    request, tmp_path, backend, mutation
+):
+    target = request.getfixturevalue(backend)
+    target.makedirs("/data/sub")
+    target.makedirs("/next/sub")
+    target.pipe_file("/data/sub/value", b"old")
+    target.pipe_file("/next/sub/value", b"new value")
+    target.pipe_file("/next/sub/extra", b"new entry")
+    target.symlink("data", "/middle")
+    target.symlink("middle", "/public")
+    target.symlink("next", "/replacement")
+    target.dircache.use_listings_cache = True
+
+    options = dict(
+        fs=target,
+        cache_storage=str(tmp_path / "cache"),
+        cache_check=0,
+        check_files=False,
+        expiry_time=0,
+        skip_instance_cache=True,
+    )
+    cache = fsspec.filesystem("blockcache", **options)
+    path = "/public/sub/value"
+    assert _read(cache, "/data/sub/value") == b"old"
+    assert _read(cache, path) == b"old"
+    assert len(target.ls("/data/sub", detail=False)) == 1
+    assert len(target.ls("/public/sub", detail=False)) == 1
+    with cache.open(path, "rb", block_size=4) as held:
+        if mutation == "unlink":
+            target.rm_file("/middle")
+        elif mutation == "rename":
+            target.mv("/middle", "/moved")
+        else:
+            target.mv(["/replacement"], ["/middle"])
+
+        assert "/data/sub" in target.dircache
+        assert "/public/sub" not in target.dircache
+        cache.load_cache()
+        direct = cache._metadata.cached_files[-1]["/data/sub/value"]
+        assert direct[_blockcache._CACHE_FORMAT_KEY] == _blockcache._CACHE_FORMAT
+        reopened = fsspec.filesystem("blockcache", **options)
+        if mutation == "replace":
+            assert len(target.ls("/public/sub", detail=False)) == 2
+            assert _read(cache, path) == b"new value"
+            assert _read(reopened, path) == b"new value"
+        else:
+            with pytest.raises(FileNotFoundError):
+                target.ls("/public/sub")
+            for wrapper in (cache, reopened):
+                with pytest.raises(FileNotFoundError):
+                    _read(wrapper, path)
+        assert held.read() == b"old"
+    assert not target._client._fds
+
+
+def test_regular_write_does_not_probe_unrelated_cached_leaves(tmp_path, monkeypatch):
+    target, cache = _persistent_fs(tmp_path)
+    with target:
+        target.mkdir("/warm")
+        warm_paths = {"/warm/first", "/warm/second"}
+        target.pipe({path: b"cached" for path in warm_paths})
+        for path in warm_paths:
+            assert _read(cache, path) == b"cached"
+
+        lstat_many = target._client.lstat_many
+        probed = set()
+
+        def record(paths):
+            probed.update(paths)
+            return lstat_many(paths)
+
+        monkeypatch.setattr(target._client, "lstat_many", record)
+        target.pipe_file("/updated", b"replacement")
+        assert not probed.intersection(warm_paths)
+
+
 def test_blockcache_recursive_delete_invalidates_cached_descendants(tmp_path):
     target, cached = _persistent_fs(tmp_path)
     try:

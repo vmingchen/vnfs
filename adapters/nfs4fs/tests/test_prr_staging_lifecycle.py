@@ -81,6 +81,25 @@ def test_nested_start_preserves_outer_transaction(fs, outer_start, inner_start):
     assert not fs._client._fds
 
 
+@pytest.mark.parametrize("threshold", [4, 4096])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_staged_truncate_growth_zero_fills_without_moving_cursor(
+    fs, threshold, explicit
+):
+    fs.transaction_spool_threshold = threshold
+    fs.pipe_file("/target", b"old")
+    with fs.transaction:
+        with fs.open("/target", "wb") as writer:
+            writer.write(b"abc")
+            position = 1 if explicit else 9
+            writer.seek(position)
+            assert writer.truncate(9 if explicit else None) == 9
+            assert writer.tell() == position
+        assert fs.cat_file("/target") == b"old"
+    assert fs.cat_file("/target") == b"abc" + b"\0" * 6
+    assert not fs._client._fds
+
+
 def test_transaction_remains_active_during_publication(dummy_fs, monkeypatch):
     with dummy_fs.transaction as transaction:
         dummy_fs.pipe_file("/target", b"staged")

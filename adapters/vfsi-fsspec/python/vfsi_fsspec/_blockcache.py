@@ -630,7 +630,13 @@ def _cache_lock(cache_fs):
 
 
 def _invalidate_registered_paths(
-    cache_fs, paths, subtrees=False, identities=(), uncertain=False
+    cache_fs,
+    paths,
+    subtrees=False,
+    identities=(),
+    uncertain=False,
+    *,
+    resolve_final_links=False,
 ):
     """Invalidate future opens without disrupting already-open mmap handles."""
     with _cache_lock(cache_fs), ExitStack() as cleanup:
@@ -649,9 +655,14 @@ def _invalidate_registered_paths(
             fields[marker] = previous
         locations = cache_fs._metadata.cached_files
         canonical = {}
+        dependencies = {}
         candidates = {path for records in locations for path in records}
-        if subtrees and candidates:
-            canonical, unknown = cache_fs.fs._canonical_namespace_paths(candidates)
+        if subtrees and candidates and "/" not in paths and not uncertain:
+            canonical, unknown = cache_fs.fs._canonical_namespace_paths(
+                candidates,
+                follow_final=resolve_final_links,
+                dependencies=dependencies,
+            )
             uncertain = uncertain or unknown
 
         def affected(candidate, detail):
@@ -660,8 +671,12 @@ def _invalidate_registered_paths(
                 identities and (identity is None or tuple(identity) in identities)
             ):
                 return True
+            entries = dependencies.get(candidate, {})
+            if any(identity in identities for identity in entries.values()):
+                return True
+            names = {candidate, canonical.get(candidate, candidate), *entries}
             for path in paths:
-                for name in {candidate, canonical.get(candidate, candidate)}:
+                for name in names:
                     if name == path:
                         return True
                     if subtrees and (

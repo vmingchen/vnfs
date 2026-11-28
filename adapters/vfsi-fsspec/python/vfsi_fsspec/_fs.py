@@ -815,6 +815,26 @@ class _WriteSpool(tempfile.SpooledTemporaryFile):
     def __init__(self, threshold):
         super().__init__(max_size=threshold, mode="w+b", buffering=0)
 
+    def truncate(self, size=None):
+        position = self.tell()
+        size = position if size is None else operator.index(size)
+        if not self._rolled:
+            with self._file.getbuffer() as buffer:
+                grows = size > len(buffer)
+            if grows:
+                if size > self._max_size:
+                    self.rollover()
+                else:
+                    # BytesIO.truncate reports growth without extending. A
+                    # write past EOF supplies the same zero fill as ftruncate.
+                    try:
+                        self._file.seek(size - 1)
+                        self._file.write(b"\0")
+                    finally:
+                        self._file.seek(position)
+                    return size
+        return self._file.truncate(size)
+
     def rollover(self):
         if self._rolled:
             return
@@ -4951,9 +4971,15 @@ class VfsiFileSystem(AbstractFileSystem):
             return True
 
     def _canonical_namespace_paths(
-        self, paths, *, follow_final=False, directory_ids=None
+        self,
+        paths,
+        *,
+        follow_final=False,
+        directory_ids=None,
+        dependencies=None,
     ):
-        """Resolve namespace paths in bounded waves."""
+        """Resolve namespace paths in bounded waves, optionally recording dependencies."""
+        root = "/" + self._root
         mapped = {}
         known = {}
         targets = {}
@@ -5001,8 +5027,10 @@ class VfsiFileSystem(AbstractFileSystem):
                         ),
                         None,
                     )
+                    visited = prefixes
                     if link is not None:
                         if link not in targets:
+                            checked_directories = []
                             target = self._client.readlink(link)
                             parts = target.split("/")
                             if ".." in parts:
@@ -5029,12 +5057,13 @@ class VfsiFileSystem(AbstractFileSystem):
                                             or attrs["type"] != "directory"
                                         ):
                                             return {}, True
+                                        checked_directories.append(resolved)
                                 target = posixpath.join(
                                     resolved, *parts[last_parent + 1 :]
                                 )
-                            targets[link] = target
+                            targets[link] = target, checked_directories
                         suffix = parent[len(link) :].lstrip("/")
-                        target = targets[link]
+                        target, checked_directories = targets[link]
                         if follow_final and not suffix and target.endswith(("/", "/.")):
                             # A grouped reader needs a regular file. Normalizing
                             # away the directory requirement can admit a writer
@@ -5044,25 +5073,47 @@ class VfsiFileSystem(AbstractFileSystem):
                             posixpath.join(posixpath.dirname(link), target, suffix)
                         )
                         unresolved.append((path, native, parent))
+                        if dependencies is not None:
+                            visited = (
+                                prefixes[: prefixes.index(link) + 1]
+                                + checked_directories
+                            )
+                    if dependencies is not None:
+                        entries = dependencies.setdefault(path, {})
+                        for prefix in visited:
+                            attrs = known[prefix]
+                            if (
+                                attrs is not None
+                                and attrs["type"] in ("symlink", "directory")
+                                and (
+                                    not self._root
+                                    or prefix == root
+                                    or prefix.startswith(root + "/")
+                                )
+                            ):
+                                # Alternate spellings can resolve to the same entry.
+                                entries[self._internalize(prefix)] = _handle_identity(
+                                    attrs
+                                )
+                    if link is not None:
                         continue
                     canonical = posixpath.normpath(
                         parent
                         if follow_final
                         else posixpath.join(parent, posixpath.basename(native))
                     )
-                    if self._root:
-                        prefix = "/" + self._root
-                        if canonical != prefix and not canonical.startswith(
-                            prefix + "/"
-                        ):
-                            # A server symlink can leave the configured view. Such
-                            # names cannot be represented safely as internal paths.
-                            return {}, True
+                    if (
+                        self._root
+                        and canonical != root
+                        and not canonical.startswith(root + "/")
+                    ):
+                        # A server symlink can leave the configured view. Such
+                        # names cannot be represented safely as internal paths.
+                        return {}, True
                     mapped[path] = self._internalize(canonical)
                 pending = unresolved
                 if not pending:
                     if directory_ids is not None:
-                        root = "/" + self._root
                         directory_ids.update(
                             (self._internalize(path), _handle_identity(attrs))
                             for path, attrs in known.items()
@@ -5156,15 +5207,22 @@ class VfsiFileSystem(AbstractFileSystem):
                 return
             keys = list(self.dircache)
             canonical = {}
+            dependencies = {}
             if namespace and keys:
-                probes = {key: posixpath.join(key, ".vfsi-cache-entry") for key in keys}
-                resolved, unknown = self._canonical_namespace_paths(probes.values())
+                probes = {posixpath.join(key, ".vfsi-cache-entry"): key for key in keys}
+                visited = {}
+                resolved, unknown = self._canonical_namespace_paths(
+                    probes, dependencies=visited
+                )
                 if unknown:
                     self.dircache.clear()
                     return
                 canonical = {
                     key: posixpath.dirname(resolved[probe])
-                    for key, probe in probes.items()
+                    for probe, key in probes.items()
+                }
+                dependencies = {
+                    probes[probe]: entries for probe, entries in visited.items()
                 }
             for key in keys:
                 if identities or uncertain:
@@ -5174,14 +5232,20 @@ class VfsiFileSystem(AbstractFileSystem):
                         for info in infos
                     ):
                         exact.add(key)
+                entries = dependencies.get(key, {})
                 in_subtree = False
-                for candidate in {key, canonical.get(key, key)}:
+                for candidate in {key, canonical.get(key, key), *entries}:
                     while candidate != "/":
                         if candidate in subtrees:
                             in_subtree = True
                             break
                         candidate = posixpath.dirname(candidate.rstrip("/")) or "/"
-                if key in exact or canonical.get(key) in exact or in_subtree:
+                if (
+                    key in exact
+                    or canonical.get(key) in exact
+                    or in_subtree
+                    or any(identity in identities for identity in entries.values())
+                ):
                     self.dircache.pop(key, None)
 
     def _register_persistent_cache(self, cache_fs, invalidator):
@@ -5228,6 +5292,7 @@ class VfsiFileSystem(AbstractFileSystem):
         if not registered and not has_listings:
             return set(), False
         uncertain = False
+        resolve_final_links = False
         try:
             if descriptors is not None:
                 attrs = self._client.fstat_many(descriptors)
@@ -5237,6 +5302,17 @@ class VfsiFileSystem(AbstractFileSystem):
                     self._client.stat_many if follow_final else self._client.lstat_many
                 )
                 attrs, errors = stat([self._native_path(path) for path in internals])
+                # Resolving every cached leaf adds a full metadata scan to
+                # ordinary writes. Only entry mutations to links or their
+                # containing directories can change a final link chain.
+                resolve_final_links = (
+                    subtrees
+                    and not follow_final
+                    and any(
+                        attr is not None and attr["type"] in ("directory", "symlink")
+                        for attr in attrs
+                    )
+                )
             identities = {
                 identity
                 for attr in attrs
@@ -5263,6 +5339,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 subtrees=subtrees,
                 identities=identities,
                 uncertain=uncertain,
+                resolve_final_links=resolve_final_links,
             )
         return identities, uncertain
 
