@@ -82,7 +82,7 @@ impl ShareSession {
         match self.tree.close_handle(&mut connection, file_id).await {
             Ok(()) => Ok(()),
             Err(_) if !self.is_current() => Ok(()),
-            Err(error) => Err(protocol::wire_failure(smb_error(error, None), None)),
+            Err(error) => Err(protocol::request_wire_error(error, None)),
         }
     }
 
@@ -129,6 +129,14 @@ pub(super) enum CloseState {
     NoReplay(FileId),
 }
 impl CloseState {
+    pub(super) fn after_failure(file_id: FileId, error: &vfsi_core::OpError) -> Self {
+        if error.state() == vfsi_core::FailureState::NotAttempted {
+            Self::Ready(file_id)
+        } else {
+            Self::NoReplay(file_id)
+        }
+    }
+
     pub(super) fn file_id(self) -> FileId {
         match self {
             Self::Ready(file_id) | Self::NoReplay(file_id) => file_id,
@@ -162,6 +170,8 @@ impl DeferredClose {
         }
         let id = self.state.file_id();
         self.state = CloseState::NoReplay(id);
-        self.tree.close_file(id).await
+        self.tree.close_file(id).await.inspect_err(|error| {
+            self.state = CloseState::after_failure(id, error);
+        })
     }
 }

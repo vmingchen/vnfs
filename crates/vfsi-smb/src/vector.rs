@@ -230,10 +230,10 @@ impl VectorBackend for SmbVecFs {
                 })
             });
             for (file_id, result) in self.runtime.block_on(join_all(closes)) {
-                if result.is_err() {
+                if let Err(error) = result {
                     self.deferred_closes.push(DeferredClose::new(
                         self.tree.clone(),
-                        CloseState::NoReplay(file_id),
+                        CloseState::after_failure(file_id, &error),
                     ));
                 }
             }

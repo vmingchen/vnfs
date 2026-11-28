@@ -439,7 +439,7 @@ pub(super) fn finish_compound_close(
     result: OpResult<()>,
 ) -> VfResult<()> {
     result.map_err(|error| {
-        *deferred_close = Some(CloseState::NoReplay(file_id));
+        *deferred_close = Some(CloseState::after_failure(file_id, &error));
         error.into_cause()
     })
 }
@@ -470,6 +470,40 @@ pub(super) fn wire_failure(cause: std::io::Error, progress: Option<IoProgress>) 
         OpError::unknown(cause, progress)
     } else {
         OpError::failed(cause, progress)
+    }
+}
+
+/// Credit acquisition fails before the SDK submits the request.
+pub(super) fn request_wire_error(error: SmbError, index: Option<usize>) -> OpError {
+    let unsent = matches!(error, SmbError::CreditStarvation { .. });
+    let cause = smb_error(error, index);
+    if unsent {
+        OpError::not_attempted(cause)
+    } else {
+        wire_failure(cause, None)
+    }
+}
+
+pub(super) fn write_dispatch_error(error: SmbError, written: usize) -> OpError {
+    let unsent = matches!(error, SmbError::CreditStarvation { .. });
+    let cause = smb_error(error, 0);
+    if unsent {
+        unsent_write_error(cause, written)
+    } else {
+        write_wire_error(cause, written)
+    }
+}
+
+pub(super) fn unsent_write_error(cause: std::io::Error, written: usize) -> OpError {
+    if written == 0 {
+        OpError::not_attempted(cause)
+    } else {
+        OpError::failed(
+            cause,
+            Some(IoProgress::Write {
+                bytes_written: written,
+            }),
+        )
     }
 }
 
@@ -789,7 +823,7 @@ pub(super) async fn concurrent_compound_write_inner(
     let responses = connection
         .execute_compound(&operations)
         .await
-        .map_err(|error| write_wire_error(smb_error(error, 0), 0))?;
+        .map_err(|error| request_wire_error(error, Some(0)))?;
     let OpenCompoundResponseState {
         file_id,
         operation_responses,

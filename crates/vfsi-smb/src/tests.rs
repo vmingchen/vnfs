@@ -3013,6 +3013,41 @@ fn live_close_owners_never_cross_a_replacement_session() {
 }
 
 #[test]
+fn smb_credit_starvation_preserves_close_ownership_and_write_progress() {
+    use vfsi_core::{FailureState, IoProgress};
+
+    let starved = || SmbError::CreditStarvation {
+        needed: 2,
+        available: 1,
+        waited: Duration::from_millis(1),
+    };
+    let file_id = FileId::SENTINEL;
+    let error = request_wire_error(starved(), None);
+    assert_eq!(error.state(), FailureState::NotAttempted);
+    assert_eq!(
+        CloseState::after_failure(file_id, &error),
+        CloseState::Ready(file_id)
+    );
+    let mut owner = None;
+    finish_compound_close(&mut owner, file_id, Err(error)).unwrap_err();
+    assert_eq!(owner, Some(CloseState::Ready(file_id)));
+
+    let first_write = write_dispatch_error(starved(), 0);
+    assert_eq!(first_write.state(), FailureState::NotAttempted);
+    assert_eq!(first_write.progress(), None);
+    // The split path-write had already opened the file with potentially
+    // mutating flags before attempting the first chunk.
+    let path_write = finish_write_result(Err(first_write), Ok(()), None).unwrap_err();
+    assert_eq!(path_write.state(), FailureState::Failed);
+    let next_write = write_dispatch_error(starved(), 32);
+    assert_eq!(next_write.state(), FailureState::Failed);
+    assert_eq!(
+        next_write.progress(),
+        Some(&IoProgress::Write { bytes_written: 32 })
+    );
+}
+
+#[test]
 fn wrong_command_close_replies_are_unknown_and_cannot_trigger_fallback() {
     for status in [NtStatus::SUCCESS, NtStatus::INVALID_PARAMETER] {
         let frame = write_test_frame(Command::Write, status, None);

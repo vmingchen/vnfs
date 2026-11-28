@@ -153,16 +153,7 @@ impl SmbVecFs {
             if let Err(cause) =
                 self.inject_open_fault(OpenFaultPoint::BeforeWriteChunk { chunk: chunk_index })
             {
-                return Err(if written == 0 {
-                    OpError::not_attempted(cause)
-                } else {
-                    OpError::failed(
-                        cause,
-                        Some(IoProgress::Write {
-                            bytes_written: written,
-                        }),
-                    )
-                });
+                return Err(unsent_write_error(cause, written));
             }
             let end = (written + max_write).min(data.len());
             let chunk = &data[written..end];
@@ -185,7 +176,7 @@ impl SmbVecFs {
                     Some(tree_id),
                     CreditCharge(credit_charge(chunk.len())),
                 ))
-                .map_err(|e| write_wire_error(smb_error(e, 0), written))?;
+                .map_err(|error| write_dispatch_error(error, written))?;
             require_status(&frame, Command::Write, 0)
                 .map_err(|cause| write_wire_error(cause, written))?;
             let response = WriteResponse::unpack(&mut ReadCursor::new(&frame.body))
