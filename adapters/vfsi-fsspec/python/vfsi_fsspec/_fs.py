@@ -572,7 +572,7 @@ def _close_reader_on_exit(reader, exc_type, primary_error, traceback, *, close=N
                     if len(group._close_requested) == len(group.files):
                         tokens.extend(member._raw._fd for member in group.files)
             raw.fs._client.defer_close_many(tokens)
-        if primary_error is not None:
+        if primary_error is not None and primary_error is not cleanup_error:
             raise primary_error from cleanup_error
         raise
 
@@ -863,6 +863,8 @@ class _CompleteWriter:
         return getattr(self.owner, name)
 
     def _check_write_state(self):
+        if isinstance(self.owner, _DeferredWriteFile):
+            self.owner._check_staging_state()
         if self._failed:
             raise OSError(
                 errno.EIO,
@@ -878,8 +880,6 @@ class _CompleteWriter:
                 raise ConnectionError(
                     "write handle is unusable after a failed operation"
                 )
-        elif isinstance(self.owner, _DeferredWriteFile):
-            self.owner._check_process()
 
     def flush(self):
         self._check_write_state()
@@ -4181,13 +4181,18 @@ class _DeferredWriteFile:
         if self._pid != os.getpid():
             raise ConnectionError("transactional writer is unusable after fork")
 
-    def _update_spool(self, operation, *args, allow_invalid=False):
+    def _check_staging_state(self):
         self._check_process()
         if self._staging_error is not None:
             raise self._staging_error
+
+    def _update_spool(self, operation, *args, allow_invalid=False):
+        self._check_staging_state()
         try:
             return operation(*args)
-        except (OSError, KeyboardInterrupt, SystemExit) as error:
+        except (OSError, MemoryError, KeyboardInterrupt, SystemExit) as error:
+            # Rollover can run after BytesIO accepted the new bytes. An
+            # allocation failure there must prevent publication as well.
             # Rolled spools report invalid seeks/truncations as EINVAL.
             if not (
                 allow_invalid
@@ -4269,9 +4274,7 @@ class _DeferredWriteFile:
 
     def prepare(self):
         """Upload to a same-directory temporary file without exposing target."""
-        self._check_process()
-        if self._staging_error is not None:
-            raise self._staging_error
+        self._check_staging_state()
         if self._prepared or self._committed:
             return
         if "x" in self.mode and self._run_scalar(self.fs.exists, self.path):

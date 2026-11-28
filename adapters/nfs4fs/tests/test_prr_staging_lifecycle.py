@@ -1,9 +1,11 @@
 """Production-review regressions for staging ownership and file lifecycles."""
 
+import errno
 import multiprocessing
 import os
 import subprocess
 import sys
+import tempfile
 import textwrap
 from contextlib import ExitStack
 
@@ -97,6 +99,64 @@ def test_staged_truncate_growth_zero_fills_without_moving_cursor(
             assert writer.tell() == position
         assert fs.cat_file("/target") == b"old"
     assert fs.cat_file("/target") == b"abc" + b"\0" * 6
+    assert not fs._client._fds
+
+
+def test_failed_spool_rollover_never_publishes_unacknowledged_bytes(fs, monkeypatch):
+    fs.transaction_spool_threshold = 4
+    fs.pipe_file("/target", b"old")
+    allocation = MemoryError("transaction spool rollover allocation failed")
+
+    def fail_rollover(*args, **kwargs):
+        raise allocation
+
+    with pytest.raises(MemoryError) as publication:
+        with fs.transaction:
+            with fs.open("/target", "wb") as writer:
+                assert writer.write(b"good") == 4
+                with monkeypatch.context() as patch:
+                    patch.setattr(tempfile, "TemporaryFile", fail_rollover)
+                    with pytest.raises(MemoryError) as failed_write:
+                        writer.write(b"unacknowledged")
+                assert failed_write.value is allocation
+            assert fs.cat_file("/target") == b"old"
+    assert publication.value is allocation
+    assert fs.cat_file("/target") == b"old"
+    assert fs.ls("/", detail=False) == ["nfs4:///target"]
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("operation", ["truncate", "flush"])
+def test_staged_text_writer_rejects_data_after_spool_failure(
+    fs, monkeypatch, operation
+):
+    fs.transaction_spool_threshold = 4
+    fs.pipe_file("/target", b"old")
+    allocation = OSError(errno.ENOSPC, "transaction spool allocation failed")
+
+    def fail_rollover(*args, **kwargs):
+        raise allocation
+
+    with pytest.raises(OSError) as transaction_error:
+        with fs.transaction:
+            with fs.open("/target", "wt") as writer:
+                assert writer.write("good") == 4
+                writer.flush()
+                if operation == "flush":
+                    writer.write("buffered")
+                with monkeypatch.context() as patch:
+                    patch.setattr(tempfile, "TemporaryFile", fail_rollover)
+                    with pytest.raises(OSError) as operation_error:
+                        if operation == "truncate":
+                            writer.truncate(9)
+                        else:
+                            writer.flush()
+                assert operation_error.value is allocation
+                with pytest.raises(OSError) as write_error:
+                    writer.write("unacknowledged")
+                assert write_error.value is allocation
+    assert transaction_error.value is allocation
+    assert fs.cat_file("/target") == b"old"
     assert not fs._client._fds
 
 
