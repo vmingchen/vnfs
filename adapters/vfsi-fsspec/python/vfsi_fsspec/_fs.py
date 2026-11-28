@@ -663,6 +663,29 @@ def _write_fully(file, data, on_progress=None, *, none_is_full=False):
             on_progress(written)
 
 
+class _GroupWriteSpool(tempfile.SpooledTemporaryFile):
+    """Keep the rolled spool free of userspace writes and locks at fork."""
+
+    def __init__(self, threshold):
+        super().__init__(max_size=threshold, mode="w+b", buffering=0)
+
+    def rollover(self):
+        if self._rolled:
+            return
+        buffer = self._file
+        with ExitStack() as stack:
+            file = stack.enter_context(
+                tempfile.TemporaryFile(**self._TemporaryFileArgs)
+            )
+            # The stdlib rollover assumes one write consumes the full buffer.
+            _write_fully(file, buffer.getbuffer())
+            file.seek(buffer.tell())
+            self._file = file
+            self._rolled = True
+            del self._TemporaryFileArgs
+            stack.pop_all()
+
+
 class _CompleteWriter:
     """Supply the complete writes expected by text encoders and codecs."""
 
@@ -680,8 +703,11 @@ class _CompleteWriter:
                 "wrapped writer has failed",
                 getattr(self.owner, "path", None),
             )
-        if isinstance(self.owner, VfsiFile) and self.owner._write_failed:
-            self.owner._raise_write_failure()
+        if isinstance(self.owner, VfsiFile):
+            if self.owner._buffered_write:
+                self.owner._check_write_process()
+            if self.owner._write_failed:
+                self.owner._raise_write_failure()
 
     def flush(self):
         self._check_write_state()
@@ -1219,6 +1245,7 @@ class _ClientPool:
         self._pid = os.getpid()
         self._cwd = "/"
         self._filesystem_ref = None
+        self._buffer_groups = weakref.WeakSet()
         if hasattr(os, "register_at_fork"):
             _FORK_POOLS.add(self)
 
@@ -1227,6 +1254,8 @@ class _ClientPool:
         self._lock = threading.RLock()
         self._reconnect_lock = threading.RLock()
         self._client_locks = [threading.RLock() for _ in self._clients]
+        for group in self._buffer_groups:
+            group._reset_after_fork()
         fs = self._filesystem_ref() if self._filesystem_ref is not None else None
         if fs is not None:
             fs._reset_cache_locks()
@@ -2114,6 +2143,7 @@ class VfsiFile(AbstractBufferedFile):
             self._using_buffer = self._buffered_read or self._buffered_write
             self._buffer_group = None
             self._write_spool = None
+            self._write_pid = os.getpid() if self._buffered_write else None
             self._spool_read_offset = 0
             self._write_failed = False
             self._write_failure_errno = None
@@ -2220,9 +2250,7 @@ class VfsiFile(AbstractBufferedFile):
                     self.fs.max_batch_bytes // max(1, len(group.files)),
                 ),
             )
-            self._write_spool = tempfile.SpooledTemporaryFile(
-                max_size=threshold, mode="w+b"
-            )
+            self._write_spool = _GroupWriteSpool(threshold)
             self._group_write_limit = threshold
 
     def _has_read_cache(self):
@@ -2365,7 +2393,12 @@ class VfsiFile(AbstractBufferedFile):
             raise
         return True
 
+    def _check_write_process(self):
+        if self._write_pid != os.getpid():
+            raise ConnectionError("buffered writer is unusable after fork")
+
     def _stage_buffer(self):
+        self._check_write_process()
         if self.buffer.tell() == 0:
             return
         if self._write_spool is None:
@@ -2534,6 +2567,7 @@ class VfsiFile(AbstractBufferedFile):
             return self._raw.write(data)
         if not self._buffered_write:
             return super().write(data)
+        self._check_write_process()
         if isinstance(data, str):
             raise TypeError("a bytes-like object is required, not 'str'")
         if self._write_failed:
@@ -2615,6 +2649,7 @@ class VfsiFile(AbstractBufferedFile):
             return self._raw.flush()
         if self._buffered_read:
             return None
+        self._check_write_process()
         if self._write_failed:
             self._raise_write_failure()
         if self._buffer_group is None:
@@ -2819,8 +2854,17 @@ class _BufferGroup:
         self._finalizing_wrappers = False
         self._finalized = False
         self._finalization_error = None
+        fs._client._buffer_groups.add(self)
         for file in self.files:
             file._attach_group(self)
+
+    def _reset_after_fork(self):
+        self._lock = threading.RLock()
+        self._finalizing_wrappers = False
+        self._ranges.clear()
+        self._whole_files.clear()
+        self._speculative_order.clear()
+        self._speculative_bytes = 0
 
     def _take_speculative(self, whole, key):
         store = self._whole_files if whole else self._ranges
@@ -4044,7 +4088,10 @@ class _VfsiTransaction(Transaction):
             try:
                 if len(files) > 1 and any("a" in file.mode for file in files):
                     paths = list(dict.fromkeys(file.path for file in files))
-                    keys = fs._transaction_entry_keys(paths) if len(paths) > 1 else {}
+                    target = files[0].fs
+                    keys = (
+                        target._transaction_entry_keys(paths) if len(paths) > 1 else {}
+                    )
                     appending_by_path = {}
                     for file in files:
                         path = keys.get(file.path, file.path)
@@ -7539,6 +7586,20 @@ class VfsiFileSystem(AbstractFileSystem):
                     removals = remove_dirs if directory else remove_files
                     removals.setdefault(name, (original, index))
 
+        if len(paths) > 1 and self._native_has_casefold_probe:
+            fold_name = partial(_casefold_copy_name, linux=self.backend == "dummy")
+
+            def fold_path(path):
+                return tuple(map(fold_name, filter(None, path.split("/"))))
+
+            folded_roots = sorted(map(fold_path, resolved_paths))
+            if any(
+                parent == child[: len(parent)]
+                for parent, child in zip(folded_roots, folded_roots[1:])
+            ):
+                self._deduplicate_casefold_removals(remove_files, fold_path)
+                self._deduplicate_casefold_removals(remove_dirs, fold_path)
+
         def remove_batch(batch, origins, *, directories):
             selected = list(batch)
             if not selected:
@@ -7575,6 +7636,46 @@ class VfsiFileSystem(AbstractFileSystem):
             # only directories at the same depth.
             for _, directories in groupby(ordered, key=_depth):
                 remove_batch(directories, remove_dirs, directories=True)
+
+    def _deduplicate_casefold_removals(self, removals, fold_path):
+        # READDIR preserves the requested root spelling. Entries discovered
+        # from overlapping roots can name the same directory entry differently.
+        potential = {}
+        for path in removals:
+            potential.setdefault(fold_path(path), []).append(path)
+        candidates = {
+            self._internalize(path): path
+            for paths in potential.values()
+            if len(paths) > 1 and len({removals[path][1] for path in paths}) > 1
+            for path in paths
+        }
+        if not candidates:
+            return
+
+        def ignores_case(parent, path):
+            try:
+                return self._client._directory_ignores_case(self._native_path(parent))
+            except NotImplementedError:
+                return False
+            except OSError as error:
+                if error.errno in (errno.ENOTTY, errno.EOPNOTSUPP):
+                    return False
+                original, index = removals[candidates[path]]
+                error.index = index
+                if error.errno is not None:
+                    error.filename = self._internalize(original)
+                raise
+
+        keys = self._canonical_entry_keys(candidates, ignores_case=ignores_case)
+        if keys is None:
+            return
+        seen = set()
+        for path, native in candidates.items():
+            key = keys[path]
+            if key in seen:
+                del removals[native]
+            else:
+                seen.add(key)
 
     def mv(self, path1, path2, recursive=False, maxdepth=None, **kwargs):
         if isinstance(path1, list) or isinstance(path2, list):

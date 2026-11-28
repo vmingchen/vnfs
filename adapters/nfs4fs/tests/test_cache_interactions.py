@@ -850,3 +850,121 @@ def test_cached_transaction_group_failure_clears_both_active_owners(tmp_path):
         assert not target._client._fds
     finally:
         target.close()
+
+
+@pytest.mark.parametrize("explicit_start", [False, True])
+def test_cache_transaction_publication_failure_releases_stages_and_owner(
+    tmp_path, explicit_start
+):
+    from contextlib import ExitStack
+
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    try:
+        target.mkdir("/directory")
+        target.pipe_file("/sibling", b"original")
+        assert _read(cached, "/sibling") == b"original"
+        with pytest.raises(IsADirectoryError) as caught, ExitStack() as stack:
+            if explicit_start:
+                transaction = cached.start_transaction()
+                stack.callback(cached.end_transaction)
+            else:
+                transaction = stack.enter_context(cached.transaction)
+            entries = [
+                OpenFile(cached, "/directory", "wb"),
+                OpenFile(cached, "/sibling", "wb"),
+                OpenFile(cached, "/unpublished", "xb"),
+            ]
+            with OpenFiles(entries, mode="wb", fs=cached) as files:
+                for file in files:
+                    file.write(b"staged")
+            assert target.cat_file("/sibling") == b"original"
+            assert not target.exists("/unpublished")
+        assert caught.value.filename == "/directory"
+        assert target.isdir("/directory")
+        assert not target.exists("/unpublished")
+        assert not list((tmp_path / "remote").glob(".nfs4fs-txn-*"))
+        assert all(file._spool.closed for file in files)
+        assert not transaction.files
+        assert not cached._intrans
+        assert not target._intrans
+        assert not target._client._fds
+        # The dummy rename batch can publish its healthy sibling even when
+        # another rename fails. The cache must expose the published bytes.
+        assert target.cat_file("/sibling") == b"staged"
+        assert _read(cached, "/sibling") == b"staged"
+        with cached.open("/later", "wb") as file:
+            file.write(b"visible")
+        assert target.cat_file("/later") == b"visible"
+    finally:
+        target.close()
+
+
+def test_cache_transaction_rejects_aliasing_append_before_publication(tmp_path):
+    target, cached = _persistent_fs(tmp_path)
+    try:
+        target.mkdir("/real")
+        target.symlink("real", "/alias")
+        target.pipe_file("/real/data", b"original")
+        assert _read(cached, "/alias/data") == b"original"
+        with pytest.raises(ValueError, match="transactional append requires"):
+            with cached.transaction:
+                with cached.open("/real/data", "wb") as file:
+                    file.write(b"replacement")
+                with cached.open("/alias/data", "ab") as file:
+                    file.write(b"appended")
+        assert _read(cached, "/alias/data") == b"original"
+        assert target.cat_file("/real/data") == b"original"
+        assert not list((tmp_path / "remote" / "real").glob(".nfs4fs-txn-*"))
+    finally:
+        target.close()
+
+
+def test_cache_transaction_preserves_independent_cache_policies(tmp_path):
+    from fsspec.implementations.cached import CachingFileSystem
+    from fsspec.transaction import Transaction
+
+    class CustomTransaction(Transaction):
+        pass
+
+    class CustomCache(CachingFileSystem):
+        transaction_type = CustomTransaction
+
+    class CustomOpenCache(CachingFileSystem):
+        def open(self, *args, **kwargs):
+            return super().open(*args, **kwargs)
+
+    target, _ = _persistent_fs(tmp_path)
+    try:
+        custom = CustomCache(
+            fs=target,
+            cache_storage=str(tmp_path / "custom"),
+            skip_instance_cache=True,
+        )
+        assert type(custom.transaction) is CustomTransaction
+        assert type(custom.start_transaction()) is CustomTransaction
+        custom.end_transaction()
+        custom_open = CustomOpenCache(
+            fs=target,
+            cache_storage=str(tmp_path / "custom-open"),
+            skip_instance_cache=True,
+        )
+        assert type(custom_open.transaction) is Transaction
+        for protocol in ("filecache", "simplecache"):
+            wrapper = fsspec.filesystem(
+                protocol,
+                fs=target,
+                cache_storage=str(tmp_path / protocol),
+                skip_instance_cache=True,
+            )
+            assert type(wrapper.transaction) is type(wrapper).transaction_type
+        local = fsspec.filesystem(
+            "blockcache",
+            target_protocol="file",
+            cache_storage=str(tmp_path / "local-cache"),
+            skip_instance_cache=True,
+        )
+        assert type(local.transaction) is Transaction
+    finally:
+        target.close()

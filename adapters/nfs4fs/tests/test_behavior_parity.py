@@ -428,6 +428,56 @@ def test_recursive_rm_keeps_hardlink_names_distinct(fs):
     assert fs.ls("/real", detail=False) == []
 
 
+@pytest.mark.parametrize("roots", [("/Tree", "/tree"), ("/tree", "/Tree/SUB")])
+@pytest.mark.parametrize("maxdepth", [None, 2])
+def test_recursive_rm_deduplicates_case_equivalent_entries(
+    dummy_fs, monkeypatch, roots, maxdepth
+):
+    fs = dummy_fs
+    fs.makedirs("/Tree/Sub")
+    fs.pipe_file("/Tree/Sub/Name", b"content")
+    fs.hardlink("/Tree/Sub/Name", "/Tree/Sub/other")
+    spellings = {"tree": "Tree", "sub": "Sub", "name": "Name"}
+
+    def physical(path):
+        return "/".join(spellings.get(part.lower(), part) for part in path.split("/"))
+
+    lstat_many = fs._client.lstat_many
+    walk = fs._client.walk
+    remove = fs._remove_checked
+    removed = []
+
+    def walk_with_requested_spelling(path, **kwargs):
+        resolved = physical(path)
+        return [
+            (
+                path + parent[len(resolved) :],
+                [
+                    dict(entry, name=path + entry["name"][len(resolved) :])
+                    for entry in entries
+                ],
+            )
+            for parent, entries in walk(resolved, **kwargs)
+        ]
+
+    def remove_casefolded(paths, *, directories):
+        paths = list(map(physical, paths))
+        removed.extend(paths)
+        return remove(paths, directories=directories)
+
+    monkeypatch.setattr(
+        fs._client, "lstat_many", lambda paths: lstat_many(list(map(physical, paths)))
+    )
+    monkeypatch.setattr(fs._client, "walk", walk_with_requested_spelling)
+    monkeypatch.setattr(fs._client, "_directory_ignores_case", lambda path: True)
+    monkeypatch.setattr(fs, "_remove_checked", remove_casefolded)
+
+    fs.rm(list(roots), recursive=True, maxdepth=maxdepth)
+
+    assert removed == ["/Tree/Sub/Name", "/Tree/Sub/other", "/Tree/Sub", "/Tree"]
+    assert not fs.exists("/Tree")
+
+
 def test_canonical_recursive_rm_errors_retain_original_selection(fs, monkeypatch):
     _require_capability(fs, "CAP_SYMLINKS")
     fs.makedirs("/real/sub")

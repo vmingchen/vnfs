@@ -112,3 +112,66 @@ def test_codec_receives_bounded_requests_before_output_allocation(dummy_fs):
         assert error.value.errno == errno.EFBIG
     assert calls == [17]
     assert not dummy_fs._client._fds
+
+
+@pytest.mark.parametrize("configured", ["infer", "gzip"])
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("escaped", [False, True])
+def test_blockcache_configured_codec_applies_to_cold_and_warm_reads(
+    dummy_fs, tmp_path, configured, grouped, escaped
+):
+    import fsspec
+    from fsspec.core import OpenFiles
+
+    target = dummy_fs
+    payload = b"cache decoder" * 400
+    encoded = gzip.compress(payload)
+    path = "/configured.gz"
+    open_path = "nfs4:///configured%2Egz" if escaped else path
+    target.pipe_file(path, encoded)
+    cached = fsspec.filesystem(
+        "blockcache",
+        fs=target,
+        cache_storage=str(tmp_path / "configured-codec"),
+        compression=configured,
+        skip_instance_cache=True,
+    )
+
+    def opened():
+        if grouped:
+            entry = OpenFile(cached, open_path, "rb")
+            return OpenFiles([entry], mode="rb", fs=cached)
+        return cached.open(open_path, "rb", block_size=32)
+
+    for _ in range(2):
+        with opened() as files:
+            reader = files[0] if grouped else files
+            assert reader.read() == payload
+    assert target.cat_file(path) == encoded
+    assert cached.compression == configured
+    assert not target._client._fds
+
+    # Cache generations still contain encoded bytes. The same decoded
+    # allocation limit applies on subsequent opens from that generation.
+    target.read_all_max_total_bytes = len(encoded) + 8
+    with opened() as files:
+        reader = files[0] if grouped else files
+        with pytest.raises(OSError) as caught:
+            reader.read()
+        assert caught.value.errno == errno.EFBIG
+        assert reader.read(5) == b"cache"
+
+
+def test_blockcache_configured_infer_leaves_unknown_suffix_plain(dummy_fs, tmp_path):
+    import fsspec
+
+    dummy_fs.pipe_file("/plain.txt", b"plain")
+    cached = fsspec.filesystem(
+        "blockcache",
+        fs=dummy_fs,
+        cache_storage=str(tmp_path / "plain-codec"),
+        compression="infer",
+        skip_instance_cache=True,
+    )
+    with cached.open("/plain.txt", "rb") as stream:
+        assert stream.read() == b"plain"
