@@ -63,6 +63,69 @@ def test_deferred_cleanup_revalidates_tokens_after_waiting_for_owner(action):
 
 
 @pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("open", ("/file", "wb")),
+        ("open_many", (["/file"], ["wb"])),
+        ("remove", ("/file",)),
+    ],
+)
+def test_waiting_path_operations_reject_shutdown_before_dispatch(method, args):
+    class Native:
+        def __init__(self):
+            self.calls = []
+
+        def open(self, *args):
+            self.calls.append("open")
+            return 1
+
+        def open_many(self, *args):
+            self.calls.append("open_many")
+            return [1]
+
+        def remove(self, *args):
+            self.calls.append("remove")
+
+        def shutdown(self):
+            self.calls.append("shutdown")
+
+    pool = _ClientPool(SimpleNamespace(NfsClient=Native), (), size=1)
+    native = pool._clients[0]._native
+    lock = pool._client_locks[0]
+    waiting = threading.Event()
+    retiring = threading.Event()
+    retire = threading.Event()
+
+    class ObservedLock:
+        def __enter__(self):
+            if pool.closed:
+                retiring.set()
+                assert retire.wait(5)
+            else:
+                waiting.set()
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
+    pool._client_locks[0] = ObservedLock()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        try:
+            with lock:
+                operation = executor.submit(getattr(pool, method), *args)
+                assert waiting.wait(5)
+                shutdown = executor.submit(pool.shutdown)
+                assert retiring.wait(5)
+            with pytest.raises(ValueError, match="filesystem is closed"):
+                operation.result(timeout=5)
+            assert not native.calls
+        finally:
+            retire.set()
+        shutdown.result(timeout=5)
+    assert native.calls == ["shutdown"]
+
+
+@pytest.mark.parametrize(
     "boundary", ["collection", "submission", "published_submission"]
 )
 @pytest.mark.parametrize("close_fails", [False, True])

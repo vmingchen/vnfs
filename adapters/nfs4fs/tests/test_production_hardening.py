@@ -456,7 +456,9 @@ def test_inherited_filesystem_reconnects_in_child_without_harming_parent(tmp_pat
     # fork contract and can deadlock before nfs4fs gets control.
     code = r"""
 import os
+import signal
 import sys
+import threading
 import fsspec
 import nfs4fs
 
@@ -465,18 +467,39 @@ fs = fsspec.filesystem(
 )
 fs.pipe_file("/file", b"from-parent")
 read_fd, write_fd = os.pipe()
-pid = os.fork()
-if pid == 0:
-    try:
+locked = threading.Event()
+release = threading.Event()
+
+def hold_cache_locks():
+    with fs._dircache_lock, fs._persistent_cache_lock:
+        locked.set()
+        release.wait()
+
+thread = threading.Thread(target=hold_cache_locks)
+thread.start()
+try:
+    assert locked.wait(5)
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(5)
         os.close(read_fd)
-        os.write(write_fd, fs.cat_file("/file"))
-    finally:
+        try:
+            assert fs.ls("/", detail=False) == ["nfs4:///file"]
+            fs.pipe_file("/child", b"child")
+            os.write(write_fd, fs.cat_file("/file"))
+            fs.close()
+        except BaseException:
+            os._exit(1)
         os._exit(0)
-os.close(write_fd)
-assert os.read(read_fd, 64) == b"from-parent"
-_, status = os.waitpid(pid, 0)
-assert os.waitstatus_to_exitcode(status) == 0
+    os.close(write_fd)
+    assert os.read(read_fd, 64) == b"from-parent"
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+finally:
+    release.set()
+    thread.join()
 assert fs.cat_file("/file") == b"from-parent"
+assert fs.cat_file("/child") == b"child"
 fs.close()
 """
     subprocess.run(
@@ -789,6 +812,111 @@ def test_writable_handle_is_never_reopened_after_reconnect(tmp_path):
 
     assert fs.cat_file("/writer") == b"abc"
     fs.close()
+
+
+def test_bracketed_export_path_with_two_leading_slashes(tmp_path):
+    with _dummy(tmp_path / "bracketed-path") as fs:
+        fs.makedirs("/[report]")
+        fs.pipe_file("/[report]/file", b"report")
+        assert fs.cat_file("//[report]/file") == b"report"
+
+
+@pytest.mark.parametrize("symlinks", [False, True])
+def test_paired_copy_keeps_repeated_destinations_in_order(tmp_path, symlinks):
+    with _dummy(tmp_path / "repeated-copy", read_all_max_total_bytes=8) as fs:
+        fs.pipe_file("/large", b"L" * 64)
+        fs.pipe_file("/small", b"last")
+        fs.copy(["/large", "/small"], ["/out", "/out"], symlinks=symlinks)
+        assert fs.cat_file("/out") == b"last"
+
+
+def test_expanded_copy_keeps_repeated_destinations_in_order(tmp_path):
+    with _dummy(tmp_path / "flattened-copy", read_all_max_total_bytes=8) as fs:
+        for directory in ("/a", "/b", "/out"):
+            fs.mkdir(directory)
+        fs.pipe_file("/a/file", b"L" * 64)
+        fs.pipe_file("/b/file", b"last")
+        fs.copy(["/a/file", "/b/file"], "/out/")
+        assert fs.cat_file("/out/file") == b"last"
+
+
+def test_paired_copy_reads_earlier_destination_as_source(tmp_path):
+    with _dummy(tmp_path / "dependent-copy") as fs:
+        fs.pipe_file("/source", b"new")
+        fs.pipe_file("/intermediate", b"old")
+        fs.copy(["/source", "/intermediate"], ["/intermediate", "/out"])
+        assert fs.cat_file("/out") == b"new"
+
+
+@pytest.mark.parametrize("error_type", [OSError, ValueError])
+def test_append_reports_committed_bytes_when_cache_eviction_fails(tmp_path, error_type):
+    class Cache:
+        pass
+
+    with _dummy(tmp_path / "append-eviction") as fs:
+        fs.pipe_file("/file", b"prefix")
+        with fs.open("/file", "ab", cache_type="none") as stream:
+            calls = 0
+
+            def invalidate(_cache, _paths, **_kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise error_type("injected eviction failure")
+
+            cache = Cache()
+            fs._register_persistent_cache(cache, invalidate)
+            with pytest.raises(error_type, match="injected eviction failure") as exc:
+                stream.write(b"suffix")
+            assert exc.value.bytes_written == 6
+            with pytest.raises(ConnectionError, match="write handle is unusable"):
+                stream.write(b"suffix")
+        assert fs.cat_file("/file") == b"prefixsuffix"
+
+
+def test_paired_copy_preserves_exceptions_from_callbacks(tmp_path):
+    from fsspec.callbacks import Callback
+
+    failure = OSError("callback failed")
+    failure.index = 0
+
+    class FailingCallback(Callback):
+        def relative_update(self, inc=1):
+            super().relative_update(inc)
+            if self.value == 2:
+                raise failure
+
+    with _dummy(tmp_path / "copy-callback") as fs:
+        fs.pipe_file("/first", b"first")
+        fs.pipe_file("/second", b"second")
+        with pytest.raises(OSError) as exc:
+            fs.copy(["/first", "/second"], ["/out", "/out"], callback=FailingCallback())
+        assert exc.value is failure
+        assert failure.index == 0
+        assert failure.filename is None
+
+
+def test_append_can_retry_when_cache_preflight_fails(tmp_path):
+    class Cache:
+        pass
+
+    with _dummy(tmp_path / "append-preflight") as fs:
+        fs.pipe_file("/file", b"prefix")
+        with fs.open("/file", "ab", cache_type="none") as stream:
+            calls = 0
+
+            def invalidate(_cache, _paths, **_kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise TimeoutError("injected preflight failure")
+
+            cache = Cache()
+            fs._register_persistent_cache(cache, invalidate)
+            with pytest.raises(TimeoutError, match="injected preflight failure"):
+                stream.write(b"suffix")
+            assert stream.write(b"suffix") == 6
+        assert fs.cat_file("/file") == b"prefixsuffix"
 
 
 def test_instance_rejects_url_for_different_server(tmp_path):

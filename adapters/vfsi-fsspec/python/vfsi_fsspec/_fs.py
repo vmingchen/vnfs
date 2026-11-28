@@ -840,6 +840,7 @@ class _ClientPool:
         self._generation = 0
         self._pid = os.getpid()
         self._cwd = "/"
+        self._filesystem_ref = None
         if hasattr(os, "register_at_fork"):
             _FORK_POOLS.add(self)
 
@@ -848,6 +849,9 @@ class _ClientPool:
         self._lock = threading.RLock()
         self._reconnect_lock = threading.RLock()
         self._client_locks = [threading.RLock() for _ in self._clients]
+        fs = self._filesystem_ref() if self._filesystem_ref is not None else None
+        if fs is not None:
+            fs._reset_cache_locks()
 
     @property
     def generation(self):
@@ -857,13 +861,21 @@ class _ClientPool:
     def closed(self):
         return not self._clients
 
-    def _choose(self):
+    def _choose_owner(self):
         with self._lock:
             if not self._clients:
                 raise ValueError("filesystem is closed")
             index = self._next_client % len(self._clients)
             self._next_client += 1
-            return index, self._clients[index]
+            return index
+
+    def _active_client(self, owner):
+        # Shutdown clears the list before waiting for sessions. Revalidate
+        # queued operations once they have acquired the owner lock.
+        clients = self._clients
+        if not clients:
+            raise ValueError("filesystem is closed")
+        return clients[owner]
 
     def _register(self, owner, native_fd):
         with self._lock:
@@ -1091,15 +1103,17 @@ class _ClientPool:
     def open(self, path, mode, **kwargs):
         self.ensure_ready()
         self._retry_deferred_closes()
-        owner, client = self._choose()
+        owner = self._choose_owner()
         with self._client_locks[owner]:
+            client = self._active_client(owner)
             return self._register(owner, client.open(path, mode, **kwargs))
 
     def open_many(self, paths, modes):
         self.ensure_ready()
         self._retry_deferred_closes()
-        owner, client = self._choose()
+        owner = self._choose_owner()
         with self._client_locks[owner]:
+            client = self._active_client(owner)
             return [self._register(owner, fd) for fd in client.open_many(paths, modes)]
 
     def open_many_independent(self, paths, modes):
@@ -1129,11 +1143,7 @@ class _ClientPool:
         def open_one(index):
             owner = owners[index]
             with self._client_locks[owner]:
-                # Shutdown replaces the list before retiring each session.
-                clients = self._clients
-                if not clients:
-                    raise ValueError("filesystem is closed")
-                client = clients[owner]
+                client = self._active_client(owner)
                 native_fd = client.open(paths[index], modes[index])
                 try:
                     with self._lock:
@@ -1183,7 +1193,10 @@ class _ClientPool:
             with ExitStack() as stack:
                 for lock in self._client_locks:
                     stack.enter_context(lock)
-                for client in self._clients:
+                clients = self._clients
+                if not clients:
+                    raise ValueError("filesystem is closed")
+                for client in clients:
                     client.chdir(path)
                 self._cwd = path
         except BaseException:
@@ -1195,7 +1208,7 @@ class _ClientPool:
     def getcwd(self):
         self.ensure_ready()
         with self._client_locks[0]:
-            return self._clients[0].getcwd()
+            return self._active_client(0).getcwd()
 
     def __getattr__(self, name):
         if name in self._FD_METHODS:
@@ -1230,7 +1243,7 @@ class _ClientPool:
                 if len(owners) > 1:
                     raise ValueError("descriptor vector spans multiple native sessions")
                 if not resolved:
-                    owner, client = self._choose()
+                    owner = self._choose_owner()
                     native_fds = []
                 else:
                     owner = resolved[0][0]
@@ -1239,6 +1252,8 @@ class _ClientPool:
                         resolved = self._resolve_many(tokens)
                         client = resolved[0][2]
                         native_fds = [native_fd for _, native_fd, _ in resolved]
+                    else:
+                        client = self._active_client(owner)
                     try:
                         if (
                             name == "close_many"
@@ -1261,8 +1276,9 @@ class _ClientPool:
         def path_call(*args, **kwargs):
             self.ensure_ready()
             self._retry_deferred_closes()
-            owner, client = self._choose()
+            owner = self._choose_owner()
             with self._client_locks[owner]:
+                client = self._active_client(owner)
                 try:
                     return getattr(client, name)(*args, **kwargs)
                 except OSError as error:
@@ -1518,22 +1534,31 @@ class _RawVfsiFile(io.RawIOBase):
             # as a sequence of integers, one integer per element.
             data = bytes(memoryview(data))
         fd = self._ensure_open()
-        with self.fs._cache_mutation([self.path], descriptors=[fd]):
-            try:
+        attempted = False
+        written = None
+        try:
+            with self.fs._cache_mutation([self.path], descriptors=[fd]):
+                attempted = True
                 if self._base_mode.startswith("a"):
                     # O_APPEND: the backend appends regardless of the requested offset.
-                    n, new_pos = self.fs._client.write_positioned(fd, data)
+                    written, new_pos = self.fs._client.write_positioned(fd, data)
                 else:
-                    n = self.fs._client.pwrite(fd, data, self._pos)
-                    new_pos = self._pos + n
-            except (OSError, NotImplementedError) as error:
-                if not (
+                    written = self.fs._client.pwrite(fd, data, self._pos)
+                    new_pos = self._pos + written
+                self._pos = new_pos
+        except BaseException as error:
+            if written:
+                # The backend acknowledged the write before cache eviction failed.
+                error.bytes_written = written
+                self._broken = True
+            elif (
+                attempted
+                and written is None
+                and isinstance(error, (OSError, NotImplementedError))
+                and (
                     _is_uncertain_mutation(error) or getattr(error, "bytes_written", 0)
-                ):
-                    raise
-                # A failed write may already have changed the file, even with a
-                # definite partial result. The caller can close this handle, but
-                # must reconcile the file before attempting more writes.
+                )
+            ):
                 self._broken = True
                 try:
                     if (
@@ -1543,17 +1568,15 @@ class _RawVfsiFile(io.RawIOBase):
                     ):
                         self.fs._client.reconnect_descriptor(fd)
                 except BaseException:
-                    # Preserve the ambiguous mutation error; reconnect is cleanup.
+                    # Preserve the mutation error; reconnect is cleanup.
                     pass
                 finally:
-                    # A disabled or failed reconnect can leave the original token
-                    # live. Retain it for CLOSE; _broken prevents mutation replay.
+                    # Retain live tokens for CLOSE. A broken writer cannot replay.
                     if not self.fs._client.descriptor_valid(fd):
                         self._fd = None
                         self._fd_generation = None
-                raise
-            self._pos = new_pos
-            return n
+            raise
+        return written
 
     def seek(self, offset, whence=0):
         if self.closed:
@@ -3729,12 +3752,16 @@ class VfsiFileSystem(AbstractFileSystem):
             size=self.connection_pool_size,
             auto_reconnect=self.auto_reconnect,
         )
-        self._dircache_lock = threading.RLock()
+        self._reset_cache_locks()
         self._dircache_generation = self._client.generation
         self._dircache_epoch = 0
         self._dircache_fill_generation = 0
-        self._persistent_cache_lock = threading.RLock()
         self._persistent_cache_refs = []
+        self._client._filesystem_ref = weakref.ref(self)
+
+    def _reset_cache_locks(self):
+        self._dircache_lock = threading.RLock()
+        self._persistent_cache_lock = threading.RLock()
 
     def _check_read_allocation(self, requested, path=None):
         """Bound every public operation that returns newly allocated bytes."""
@@ -3870,9 +3897,12 @@ class VfsiFileSystem(AbstractFileSystem):
         urlpath = _path_string(urlpath)
         if not isinstance(urlpath, str):
             return {}
-        parsed = urlsplit(urlpath)
         protos = (cls.protocol,) if isinstance(cls.protocol, str) else cls.protocol
-        if parsed.scheme not in protos or not parsed.netloc:
+        scheme, separator, _ = urlpath.partition(":")
+        if not separator or scheme.lower() not in protos:
+            return {}
+        parsed = urlsplit(urlpath)
+        if not parsed.netloc:
             return {}
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("credentials in VFSI URLs are not supported")
@@ -3895,8 +3925,9 @@ class VfsiFileSystem(AbstractFileSystem):
         if not isinstance(path, str):
             path = str(path)
         protos = (cls.protocol,) if isinstance(cls.protocol, str) else cls.protocol
-        parsed = urlsplit(path)
-        if parsed.scheme in protos:
+        scheme, separator, _ = path.partition(":")
+        if separator and scheme.lower() in protos:
+            parsed = urlsplit(path)
             if parsed.netloc and (parsed.query or parsed.fragment):
                 raise ValueError("query strings and fragments are not supported")
             if not parsed.netloc and "://" in path:
@@ -6855,39 +6886,13 @@ class VfsiFileSystem(AbstractFileSystem):
                 (self._checked_strip_protocol(a), self._checked_strip_protocol(b))
                 for a, b in zip(path1, path2)
             ]
-            if not pairs:
-                callback.set_size(0)
-                return
-            if preserve_links:
-                self._copy_classified_pairs(pairs, on_error, callback, symlinks=True)
-            else:
-                # Check special sources together before native COPY can open a
-                # FIFO. Native COPY retains its existing per-item path errors.
-                stats, _ = self._client.stat_many(
-                    [self._native_path(src) for src, _ in pairs]
-                )
-                callback.set_size(len(pairs))
-                pending = []
-                positions = []
-                first_special = None
-                for index, (pair, info) in enumerate(zip(pairs, stats)):
-                    if info is not None and info["type"] not in ("file", "directory"):
-                        callback.relative_update()
-                        if first_special is None:
-                            first_special = pair[0]
-                    else:
-                        pending.append(pair)
-                        positions.append(index)
-                self._copy_pairs(
-                    pending,
-                    on_error,
-                    callback=callback,
-                    callback_is_parent=True,
-                    set_callback_size=False,
-                    positions=positions,
-                )
-                if first_special is not None and on_error == "raise":
-                    raise FileNotFoundError(first_special)
+            self._copy_ordered_pairs(
+                pairs,
+                on_error,
+                callback,
+                symlinks=preserve_links,
+                classify=preserve_links,
+            )
             return
         # Batched tree copy for the plain "directory -> new name" case.
         if (
@@ -6978,17 +6983,97 @@ class VfsiFileSystem(AbstractFileSystem):
             (self._checked_strip_protocol(a), self._checked_strip_protocol(b))
             for a, b in zip(paths1, paths2)
         ]
-        self._copy_classified_pairs(pairs, on_error, callback, symlinks=preserve_links)
+        self._copy_ordered_pairs(
+            pairs, on_error, callback, symlinks=preserve_links, classify=True
+        )
+
+    def _copy_ordered_pairs(self, pairs, on_error, callback, *, symlinks, classify):
+        callback.set_size(len(pairs))
+        for start, batch in self._copy_batches(pairs):
+            if classify:
+                self._copy_classified_pairs(
+                    batch,
+                    on_error,
+                    callback,
+                    symlinks=symlinks,
+                    set_callback_size=False,
+                    start=start,
+                )
+            else:
+                self._copy_paired_batch(batch, start, on_error, callback)
+
+    @staticmethod
+    def _copy_batches(pairs):
+        start = 0
+        sources = set()
+        destinations = set()
+        for index, (src, dst) in enumerate(pairs):
+            # Buffered and streamed copies can run in a different order
+            # within one native batch. Finish each dependency first.
+            if src in destinations or dst in sources or dst in destinations:
+                yield start, pairs[start:index]
+                start = index
+                sources.clear()
+                destinations.clear()
+            sources.add(src)
+            destinations.add(dst)
+        if pairs:
+            yield start, pairs[start:]
+
+    def _copy_paired_batch(self, pairs, start, on_error, callback):
+        # Check special sources together before native COPY can open a FIFO.
+        # Native COPY retains its existing per-item path errors.
+        sources = [src for src, _ in pairs]
+        try:
+            stats, _ = self._client.stat_many(
+                [self._native_path(src) for src in sources]
+            )
+        except Exception as error:
+            _rebase_error(error, range(start, start + len(pairs)), sources)
+            raise
+        pending = []
+        positions = []
+        first_special = None
+        for index, (pair, info) in enumerate(zip(pairs, stats), start):
+            if info is not None and info["type"] not in ("file", "directory"):
+                callback.relative_update()
+                if first_special is None:
+                    first_special = pair[0]
+            else:
+                pending.append(pair)
+                positions.append(index)
+        self._copy_pairs(
+            pending,
+            on_error,
+            callback=callback,
+            callback_is_parent=True,
+            set_callback_size=False,
+            positions=positions,
+        )
+        if first_special is not None and on_error == "raise":
+            raise FileNotFoundError(first_special)
 
     def _copy_classified_pairs(
-        self, pairs, on_error, callback, symlinks=False, *, set_callback_size=True
+        self,
+        pairs,
+        on_error,
+        callback,
+        symlinks=False,
+        *,
+        set_callback_size=True,
+        start=0,
     ):
         if set_callback_size:
             callback.set_size(len(pairs))
         if not pairs:
             return
         metadata = self._client.lstat_many if symlinks else self._client.stat_many
-        stats, errors = metadata([self._native_path(src) for src, _ in pairs])
+        sources = [src for src, _ in pairs]
+        try:
+            stats, errors = metadata([self._native_path(src) for src in sources])
+        except Exception as error:
+            _rebase_error(error, range(start, start + len(pairs)), sources)
+            raise
         file_pairs = []
         file_indices = []
         dir_pairs = []
@@ -7000,16 +7085,16 @@ class VfsiFileSystem(AbstractFileSystem):
             if i in errors:
                 callback.relative_update()
                 if on_error == "raise" and first_error is None:
-                    first_error = _oserror(errors[i], src)
+                    first_error = _oserror(errors[i], src, index=start + i)
             elif stat is not None and stat["type"] == "directory":
                 dir_pairs.append((src, dst))
-                dir_indices.append(i)
+                dir_indices.append(start + i)
             elif stat is not None and stat["type"] == "file":
                 file_pairs.append((src, dst))
-                file_indices.append(i)
+                file_indices.append(start + i)
             elif symlinks and stat is not None and stat["type"] == "symlink":
                 symlink_pairs.append((src, dst))
-                symlink_indices.append(i)
+                symlink_indices.append(start + i)
             else:
                 callback.relative_update()
                 if on_error == "raise" and first_error is None:

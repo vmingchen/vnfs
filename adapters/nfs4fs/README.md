@@ -240,10 +240,10 @@ with open("download.bin", "wb") as output:
 ```
 
 Read-ahead is capped at one chunk per worker-owned descriptor, up to
-`max_in_flight` chunks and `max_buffered_bytes` total. With the default three
-workers and 1 MiB chunks, at most 3 MiB is in flight. This does not change
-`fs.open()` and is not a coherent snapshot if another client modifies the file
-during the read.
+`max_in_flight` chunks and `max_buffered_bytes` of read-ahead payload. With the
+default three workers and 1 MiB chunks, at most 3 MiB of payload is in flight.
+Short-read assembly and data retained by callbacks use additional memory.
+Concurrent file modifications can affect the streamed results.
 On the development VM, a 64 MiB warm-file read with approximately 5 ms RTT
 fell from a 607 ms sequential median to 262 ms with three workers; the kernel
 client's warm page-cache read was still faster. See the
