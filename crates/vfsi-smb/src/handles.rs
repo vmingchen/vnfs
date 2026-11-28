@@ -327,7 +327,9 @@ impl HandleBackend for SmbVecFs {
         let base = match whence {
             SeekFrom::Set => 0i128,
             SeekFrom::Cur => open.cur_offset as i128,
-            SeekFrom::End => self.query_size(open.file_id)? as i128,
+            SeekFrom::End => self
+                .query_size_outcome(open.file_id)
+                .map_err(OpError::into_cause)? as i128,
             _ => return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
         };
         let new = base + offset as i128;

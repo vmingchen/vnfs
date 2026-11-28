@@ -18,15 +18,7 @@ pub(super) async fn query_size_on(
     let frame = connection
         .execute(Command::QueryInfo, &request, Some(tree_id))
         .await
-        .map_err(|error| {
-            let unsent = matches!(error, SmbError::CreditStarvation { .. });
-            let cause = smb_error(error, 0);
-            if unsent {
-                OpError::not_attempted(cause)
-            } else {
-                read_wire_error(cause, 0, None)
-            }
-        })?;
+        .map_err(|error| request_wire_error(error, Some(0)))?;
     let decoded = (|| {
         require_status(&frame, Command::QueryInfo, 0)?;
         let response = QueryInfoResponse::unpack(&mut ReadCursor::new(&frame.body))
@@ -38,20 +30,19 @@ pub(super) async fn query_size_on(
             size.try_into().expect("size field length"),
         ))
     })();
-    decoded.map_err(|cause| read_wire_error(cause, 0, None))
+    decoded.map_err(|cause| wire_failure(cause, None))
 }
 
 impl SmbVecFs {
-    pub(super) fn query_size(&mut self, file_id: FileId) -> VfResult<u64> {
+    pub(super) fn query_size_outcome(&mut self, file_id: FileId) -> OpResult<u64> {
         #[cfg(feature = "test-faults")]
-        self.inject_open_fault(OpenFaultPoint::BeforeSizeQuery)?;
-        self.runtime
-            .block_on(query_size_on(
-                self.client.connection(),
-                self.tree.tree_id,
-                file_id,
-            ))
-            .map_err(OpError::into_cause)
+        self.inject_open_fault(OpenFaultPoint::BeforeSizeQuery)
+            .map_err(OpError::not_attempted)?;
+        self.runtime.block_on(query_size_on(
+            self.client.connection(),
+            self.tree.tree_id,
+            file_id,
+        ))
     }
 
     /// Query the retained object, never its possibly stale saved pathname.

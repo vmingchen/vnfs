@@ -87,7 +87,7 @@ impl SmbVecFs {
             DeferredClose::new(self.tree.clone(), id)
         });
         for ((index, _), outcome) in requests.iter().zip(outcomes) {
-            reparse_points[*index] = outcome.result?;
+            reparse_points[*index] = outcome.result.map_err(OpError::into_cause)?;
         }
         Ok(())
     }

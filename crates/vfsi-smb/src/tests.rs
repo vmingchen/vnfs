@@ -130,7 +130,7 @@ fn create_handle_survives_later_compound_waiter_errors() {
         close_failed.file_id,
         close_failed.close_result,
     );
-    assert!(vfsi_core::transport_kind(&(close_result.unwrap_err())).is_some());
+    assert!(vfsi_core::transport_kind(close_result.unwrap_err().cause()).is_some());
     assert_eq!(deferred_close, Some(CloseState::NoReplay(FileId::SENTINEL)));
 }
 
@@ -165,7 +165,7 @@ fn create_handle_survives_truncated_compound_response() {
         truncated.file_id,
         truncated.close_result,
     );
-    assert!(vfsi_core::transport_kind(&(close_result.unwrap_err())).is_some());
+    assert!(vfsi_core::transport_kind(close_result.unwrap_err().cause()).is_some());
     assert_eq!(deferred_close, Some(CloseState::NoReplay(FileId::SENTINEL)));
 }
 
@@ -286,7 +286,7 @@ fn failed_temporary_close_is_retained_for_deferred_cleanup() {
             None,
         )),
     );
-    assert!(vfsi_core::transport_kind(&(result.unwrap_err())).is_some());
+    assert!(vfsi_core::transport_kind(result.unwrap_err().cause()).is_some());
     assert_eq!(deferred, Some(CloseState::NoReplay(file_id)));
 
     finish_compound_close(&mut deferred, file_id, Ok(())).unwrap();
@@ -308,7 +308,7 @@ fn vectorized_compound_close_failure_returns_handle_for_deferred_cleanup() {
             None,
         )),
     );
-    assert!(vfsi_core::transport_kind(&(result.unwrap_err())).is_some());
+    assert!(vfsi_core::transport_kind(result.unwrap_err().cause()).is_some());
     assert_eq!(deferred_close, Some(CloseState::NoReplay(file_id)));
 
     let outcome: CompoundOutcome<Vec<u8>> = CompoundOutcome {
@@ -701,7 +701,8 @@ fn cleanup_errors_preserve_read_data_and_completion_certainty() {
         } else {
             vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Smb(0xc000_0022))
         };
-        let error = finish_read_result(Ok(data), Err(cause), None, 7, 4).unwrap_err();
+        let error =
+            finish_read_result(Ok(data), Err(wire_failure(cause, None)), None, 7, 4).unwrap_err();
         assert_eq!(
             error.state(),
             if transport {
@@ -721,9 +722,9 @@ fn cleanup_errors_preserve_read_data_and_completion_certainty() {
     }
     let error = finish_read_result(
         Ok(Vec::new()),
-        Err(vfsi_core::internal::errors::transport(
-            vfsi_core::TransportKind::Other,
-            "lost CLOSE",
+        Err(OpError::unknown(
+            vfsi_core::internal::errors::transport(vfsi_core::TransportKind::Other, "lost CLOSE"),
+            None,
         )),
         None,
         4,
@@ -745,9 +746,9 @@ fn cleanup_errors_preserve_read_data_and_completion_certainty() {
     );
     let error = finish_read_result(
         Err(read_error),
-        Err(vfsi_core::internal::errors::transport(
-            vfsi_core::TransportKind::Other,
-            "lost CLOSE",
+        Err(OpError::unknown(
+            vfsi_core::internal::errors::transport(vfsi_core::TransportKind::Other, "lost CLOSE"),
+            None,
         )),
         None,
         0,
@@ -1467,6 +1468,134 @@ fn live_close_lost_reply_retains_only_uncertain_owner() {
 
 #[cfg(feature = "test-faults")]
 #[test]
+fn live_serial_read_keeps_unsent_size_query_and_cursor() {
+    use vfsi_core::{
+        FailureState,
+        internal::faults::{FaultScript, OpenFaultPoint},
+    };
+
+    let Some(mut fs) = sync_test_backend() else {
+        return;
+    };
+    let (path, files) = sync_test_files(&mut fs, "unsent-size-query");
+    fs.write_raw_impl(&files[0], 0, b"abc").unwrap();
+    fs.seek_impl(&files[0], std::io::SeekFrom::Start(1))
+        .unwrap();
+    let fault = Arc::new(FaultScript::one(
+        OpenFaultPoint::BeforeSizeQuery,
+        vfsi_core::internal::errors::transport(
+            vfsi_core::TransportKind::Timeout,
+            "size query rejected before submission",
+        ),
+    ));
+    fs.set_fault_injector(fault.clone());
+    let sent = fs.client.diagnostics().primary.metrics.requests_sent;
+    let request = ReadOp::new(files[0].clone(), VfOffset::Cur, 1);
+    let outcomes = fs.vread_impl(std::slice::from_ref(&request)).unwrap();
+    assert!(fault.is_consumed());
+    let error = outcomes[0].as_ref().unwrap_err();
+    assert_eq!(error.state(), FailureState::NotAttempted);
+    assert_eq!(error.progress(), None);
+    assert_eq!(fs.client.diagnostics().primary.metrics.requests_sent, sent);
+    assert_eq!(
+        fs.seek_impl(&files[0], std::io::SeekFrom::Current(0))
+            .unwrap(),
+        1
+    );
+
+    let outcomes = fs.vread_impl(&[request]).unwrap();
+    assert_eq!(outcomes[0].as_ref().unwrap().data, b"b");
+    assert!(
+        fs.vclose_owned_impl(files)
+            .unwrap()
+            .into_iter()
+            .all(|outcome| outcome.is_ok())
+    );
+    fs.unlink_impl(&path).unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
+fn live_unsent_append_keeps_the_previous_cursor() {
+    use vfsi_core::{
+        FailureState,
+        internal::faults::{FaultScript, OpenFaultPoint},
+    };
+
+    let Some(mut fs) = sync_test_backend() else {
+        return;
+    };
+    let (path, files) = sync_test_files(&mut fs, "unsent-append-cursor");
+    fs.write_raw_impl(&files[0], 0, b"abc").unwrap();
+    let file = fs
+        .open_raw_impl(&path, libc::O_RDWR | libc::O_APPEND, 0)
+        .unwrap();
+    fs.seek_impl(&file, std::io::SeekFrom::Start(1)).unwrap();
+    let fault = Arc::new(FaultScript::one(
+        OpenFaultPoint::BeforeWriteChunk { chunk: 0 },
+        vfsi_core::internal::errors::transport(
+            vfsi_core::TransportKind::Timeout,
+            "WRITE rejected before submission",
+        ),
+    ));
+    fs.set_fault_injector(fault.clone());
+    let request = WriteOp::new(&file, VfOffset::Cur, b"x".as_slice());
+    let outcomes = fs.vwrite_impl(&[request]).unwrap();
+    assert!(fault.is_consumed());
+    let error = outcomes[0].as_ref().unwrap_err();
+    assert_eq!(error.state(), FailureState::Failed);
+    assert_eq!(error.progress(), None);
+    assert_eq!(
+        fs.seek_impl(&file, std::io::SeekFrom::Current(0)).unwrap(),
+        1
+    );
+    assert_eq!(fs.read_raw_impl(&files[0], 0, 8).unwrap(), b"abc");
+
+    for (file, offset, expected) in [
+        (&file, VfOffset::Cur, FailureState::Failed),
+        (&files[0], VfOffset::At(0), FailureState::NotAttempted),
+    ] {
+        let fault = Arc::new(FaultScript::one(
+            OpenFaultPoint::BeforeSyncDispatch { index: 0 },
+            vfsi_core::internal::errors::transport(
+                vfsi_core::TransportKind::Timeout,
+                "FLUSH rejected before submission",
+            ),
+        ));
+        fs.set_fault_injector(fault.clone());
+        let outcomes = fs
+            .vwrite_impl(&[WriteOp::new(file, offset, b"".as_slice())])
+            .unwrap();
+        assert!(fault.is_consumed());
+        let error = outcomes[0].as_ref().unwrap_err();
+        assert_eq!(error.state(), expected);
+        assert_eq!(error.progress(), None);
+    }
+    assert_eq!(
+        fs.seek_impl(&file, std::io::SeekFrom::Current(0)).unwrap(),
+        1
+    );
+
+    let outcomes = fs.vwrite_impl(&[request]).unwrap();
+    let written = outcomes[0].as_ref().unwrap();
+    assert_eq!(written.bytes_written, 1);
+    assert_eq!(
+        fs.seek_impl(&file, std::io::SeekFrom::Current(0)).unwrap(),
+        4
+    );
+    assert_eq!(fs.read_raw_impl(&files[0], 0, 8).unwrap(), b"abcx");
+    fs.close_impl(&file).unwrap();
+    assert!(
+        fs.vclose_owned_impl(files)
+            .unwrap()
+            .into_iter()
+            .all(|outcome| outcome.is_ok())
+    );
+    fs.unlink_impl(&path).unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
 fn live_typed_smb_close_retry_retires_the_handle_without_replay() {
     use std::sync::atomic::Ordering;
     use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
@@ -1801,7 +1930,7 @@ fn write_cleanup_retains_prefix_and_primary_error_without_claiming_an_untouched_
                 std::io::Error::from_raw_os_error(libc::EIO)
             }
         };
-        let error = finish_write_result(Ok(7), Err(close()), None).unwrap_err();
+        let error = finish_write_result(Ok(7), Err(wire_failure(close(), None)), None).unwrap_err();
         assert_eq!(
             error.state(),
             if transport {
@@ -1818,7 +1947,8 @@ fn write_cleanup_retains_prefix_and_primary_error_without_claiming_an_untouched_
             std::io::Error::from_raw_os_error(libc::ENOSPC),
             Some(IoProgress::Write { bytes_written: 2 }),
         );
-        let error = finish_write_result(Err(original), Err(close()), None).unwrap_err();
+        let error =
+            finish_write_result(Err(original), Err(wire_failure(close(), None)), None).unwrap_err();
         assert_eq!(test_native_code(error.cause()), libc::ENOSPC as u32);
         assert_eq!(
             error.state(),
@@ -3029,8 +3159,30 @@ fn smb_credit_starvation_preserves_close_ownership_and_write_progress() {
         CloseState::Ready(file_id)
     );
     let mut owner = None;
-    finish_compound_close(&mut owner, file_id, Err(error)).unwrap_err();
+    let close_error = finish_compound_close(&mut owner, file_id, Err(error)).unwrap_err();
     assert_eq!(owner, Some(CloseState::Ready(file_id)));
+    let rename_error = after_prior_dispatch(close_error);
+    assert_eq!(rename_error.state(), FailureState::Failed);
+
+    let close_error = request_wire_error(starved(), None);
+    let flushed = finish_write_result(Ok(7), Err(close_error), None).unwrap_err();
+    assert_eq!(flushed.state(), FailureState::Failed);
+    assert_eq!(
+        flushed.progress(),
+        Some(&IoProgress::Write { bytes_written: 7 })
+    );
+
+    let structural = finish_write_result(
+        Ok(7),
+        Err(request_wire_error(starved(), None)),
+        Some(compound_cardinality_error(3, 4)),
+    )
+    .unwrap_err();
+    assert_eq!(structural.state(), FailureState::Unknown);
+    assert_eq!(
+        structural.progress(),
+        Some(&IoProgress::Write { bytes_written: 7 })
+    );
 
     let first_write = write_dispatch_error(starved(), 0);
     assert_eq!(first_write.state(), FailureState::NotAttempted);
@@ -3045,6 +3197,34 @@ fn smb_credit_starvation_preserves_close_ownership_and_write_progress() {
         next_write.progress(),
         Some(&IoProgress::Write { bytes_written: 32 })
     );
+}
+
+#[test]
+fn smb_credit_starvation_after_read_keeps_confirmed_bytes() {
+    use vfsi_core::{FailureState, IoProgress};
+
+    let starved = || {
+        request_wire_error(
+            SmbError::CreditStarvation {
+                needed: 2,
+                available: 1,
+                waited: Duration::from_millis(1),
+            },
+            Some(0),
+        )
+    };
+    let before_read = read_error_with_prefix(starved(), 10, Vec::new());
+    assert_eq!(before_read.state(), FailureState::NotAttempted);
+    assert_eq!(before_read.progress(), None);
+
+    let partial_read = read_error_with_prefix(starved(), 10, b"confirmed".to_vec());
+    assert_eq!(partial_read.state(), FailureState::Failed);
+    let Some(IoProgress::Read(progress)) = partial_read.progress() else {
+        panic!("missing READ progress");
+    };
+    assert_eq!(progress.offset(), 10);
+    assert_eq!(progress.data(), Some(b"confirmed".as_slice()));
+    assert!(!progress.eof());
 }
 
 #[test]

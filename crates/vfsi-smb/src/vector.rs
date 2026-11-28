@@ -147,7 +147,7 @@ impl VectorBackend for SmbVecFs {
                 let frame = connection
                     .execute(Command::Create, &request, Some(tree_id))
                     .await
-                    .map_err(|error| protocol::wire_failure(smb_error(error, 0), None))?;
+                    .map_err(|error| request_wire_error(error, Some(index)))?;
                 let response = protocol::decode_standalone_create(&frame, index, |body| {
                     #[cfg(feature = "test-faults")]
                     if injector.as_ref().is_some_and(|injector| {
@@ -622,13 +622,6 @@ impl VectorBackend for SmbVecFs {
                 Err(cause) => slots[index] = Some(Err(OpError::not_attempted(cause))),
             }
         }
-        let classify = |cause: std::io::Error| {
-            if vfsi_core::transport_kind(&(cause)).is_some() {
-                OpError::unknown(cause, None)
-            } else {
-                OpError::failed(cause, None)
-            }
-        };
         let connection = self.client.connection_mut().clone();
         let tree = self.tree.clone();
         if prepared.len() > 1 && paths_are_independent(&dependency_paths) {
@@ -662,7 +655,7 @@ impl VectorBackend for SmbVecFs {
                                 &destination,
                             )
                             .await;
-                            let result = outcome.result.map_err(classify);
+                            let result = outcome.result;
                             #[cfg(feature = "test-faults")]
                             let result = result.and_then(|()| {
                                 if let Some(injector) = &injector {
@@ -701,7 +694,7 @@ impl VectorBackend for SmbVecFs {
                     slots[index] = Some(Err(OpError::not_attempted(cause)));
                     continue;
                 }
-                let result = if let Some(cause) = &unavailable {
+                let mut result = if let Some(cause) = &unavailable {
                     slots[index] = Some(Err(OpError::not_attempted(
                         vfsi_core::internal::errors::from_shared(cause),
                     )));
@@ -719,7 +712,6 @@ impl VectorBackend for SmbVecFs {
                     }
                     outcome.result
                 };
-                let mut result = result.map_err(classify);
                 #[cfg(feature = "test-faults")]
                 {
                     result = result.and_then(|()| {
@@ -730,7 +722,7 @@ impl VectorBackend for SmbVecFs {
                     });
                 }
                 if let Err(error) = &mut result
-                    && vfsi_core::transport_kind(error.cause()).is_some()
+                    && error.state() == vfsi_core::FailureState::Unknown
                 {
                     unavailable = Some(vfsi_core::internal::errors::share_op_cause(error));
                 }
@@ -762,13 +754,6 @@ impl VectorBackend for SmbVecFs {
         let paths: Vec<_> = prepared.iter().map(|(_, path, _)| path.clone()).collect();
         let connection = self.client.connection_mut().clone();
         let tree = self.tree.clone();
-        let classify = |cause: std::io::Error| {
-            if vfsi_core::transport_kind(&(cause)).is_some() {
-                OpError::unknown(cause, None)
-            } else {
-                OpError::failed(cause, None)
-            }
-        };
         if prepared.len() > 1 && paths_are_independent(&paths) {
             let jobs = prepared.into_iter().map(|(index, _, create)| {
                 let connection = connection.clone();
@@ -791,7 +776,7 @@ impl VectorBackend for SmbVecFs {
                     }
                     let outcome =
                         delete_entry_on_connection(connection, tree.clone(), create).await;
-                    let result = outcome.result.map_err(classify);
+                    let result = outcome.result;
                     #[cfg(feature = "test-faults")]
                     let result = result.and_then(|()| {
                         if let Some(injector) = &injector {
@@ -842,7 +827,7 @@ impl VectorBackend for SmbVecFs {
                     self.deferred_closes
                         .push(DeferredClose::new(self.tree.clone(), id));
                 }
-                let mut result = outcome.result.map_err(classify);
+                let mut result = outcome.result;
                 #[cfg(feature = "test-faults")]
                 {
                     result = result.and_then(|()| {
@@ -853,7 +838,7 @@ impl VectorBackend for SmbVecFs {
                     });
                 }
                 if let Err(error) = &mut result
-                    && vfsi_core::transport_kind(error.cause()).is_some()
+                    && error.state() == vfsi_core::FailureState::Unknown
                 {
                     fatal = Some(vfsi_core::internal::errors::share_op_cause(error));
                 }
@@ -906,13 +891,7 @@ impl VectorBackend for SmbVecFs {
                     self.deferred_closes
                         .push(DeferredClose::new(self.tree.clone(), file_id));
                 }
-                slots[index] = Some(outcome.result.map(|_| ()).map_err(|cause| {
-                    if vfsi_core::transport_kind(&(cause)).is_some() {
-                        OpError::unknown(cause, None)
-                    } else {
-                        OpError::failed(cause, None)
-                    }
-                }));
+                slots[index] = Some(outcome.result.map(|_| ()));
             }
         } else {
             let mut fatal: Option<Arc<std::io::Error>> = None;
@@ -932,14 +911,13 @@ impl VectorBackend for SmbVecFs {
                     self.deferred_closes
                         .push(DeferredClose::new(self.tree.clone(), file_id));
                 }
-                slots[index] = Some(outcome.result.map(|_| ()).map_err(|mut cause| {
-                    if vfsi_core::transport_kind(&(cause)).is_some() {
-                        fatal = Some(vfsi_core::internal::errors::share_in_place(&mut cause));
-                        OpError::unknown(cause, None)
-                    } else {
-                        OpError::failed(cause, None)
-                    }
-                }));
+                let mut result = outcome.result.map(|_| ());
+                if let Err(error) = &mut result
+                    && error.state() == vfsi_core::FailureState::Unknown
+                {
+                    fatal = Some(vfsi_core::internal::errors::share_op_cause(error));
+                }
+                slots[index] = Some(result);
             }
         }
         Ok(slots
@@ -1111,7 +1089,7 @@ impl SmbVecFs {
                     read.length as u32,
                 )
                 .await
-                .map_err(|cause| read_wire_error(cause, offset, None))?;
+                .map_err(after_prior_dispatch)?;
                 let eof = (!data.is_empty() && offset + data.len() as u64 >= size)
                     || data.len() < read.length;
                 Ok(ReadOutput {

@@ -421,18 +421,33 @@ impl SmbVecFs {
     }
 
     pub(super) fn close_temporary_handle(&mut self, file_id: FileId) -> VfResult<()> {
+        self.close_temporary_handle_outcome(file_id)
+            .map_err(vfsi_core::OpError::into_cause)
+    }
+
+    pub(super) fn close_temporary_handle_outcome(
+        &mut self,
+        file_id: FileId,
+    ) -> vfsi_core::OpResult<()> {
         let mut owner = DeferredClose::new(self.tree.clone(), CloseState::Ready(file_id));
         let result = self.runtime.block_on(owner.attempt());
         if result.is_err() {
             self.deferred_closes.push(owner);
         }
-        result.map_err(vfsi_core::OpError::into_cause)
+        result
     }
 
     pub(super) fn raw_flush(&mut self, file_id: FileId) -> VfResult<()> {
+        self.flush_outcome(file_id)
+            .map_err(vfsi_core::OpError::into_cause)
+    }
+
+    pub(super) fn flush_outcome(&mut self, file_id: FileId) -> vfsi_core::OpResult<()> {
+        #[cfg(feature = "test-faults")]
+        self.inject_open_fault(OpenFaultPoint::BeforeSyncDispatch { index: 0 })
+            .map_err(vfsi_core::OpError::not_attempted)?;
         let connection = self.client.connection_mut().clone();
         self.runtime
             .block_on(flush_file(connection, self.tree.tree_id, file_id))
-            .map_err(|error| error.into_cause())
     }
 }

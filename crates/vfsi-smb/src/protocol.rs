@@ -105,7 +105,7 @@ pub(super) async fn delete_entry_on_connection(
     connection: Connection,
     tree: Arc<ShareSession>,
     create: CreateRequest,
-) -> CompoundOutcome<()> {
+) -> CompoundOutcome<(), OpError> {
     set_info_on_connection(
         connection,
         tree,
@@ -121,7 +121,7 @@ pub(super) async fn rename_entry_on_connection(
     tree: Arc<ShareSession>,
     create: CreateRequest,
     destination: &str,
-) -> CompoundOutcome<()> {
+) -> CompoundOutcome<(), OpError> {
     // FILE_RENAME_INFORMATION_TYPE_2, MS-FSCC 2.4.42.2. SMB paths are
     // encoded by the SDK's shared name mapping before UTF-16 serialization.
     let name = smb2::name::encode_path(destination);
@@ -141,7 +141,7 @@ async fn set_info_on_connection(
     create: CreateRequest,
     information_class: u8,
     buffer: Vec<u8>,
-) -> CompoundOutcome<()> {
+) -> CompoundOutcome<(), OpError> {
     let tree_id = tree.tree_id;
     let mut deferred_close = None;
     let result = async {
@@ -179,7 +179,7 @@ async fn set_info_on_connection(
         let responses = connection
             .execute_compound(&operations)
             .await
-            .map_err(|error| smb_error(error, 0))?;
+            .map_err(|error| request_wire_error(error, Some(0)))?;
         let OpenCompoundResponseState {
             file_id,
             operation_responses,
@@ -200,20 +200,22 @@ async fn set_info_on_connection(
                     .map_err(|cause| wire_failure(cause, None))
             },
             |error| smb_error(error, 0),
-        )?;
+        )
+        .map_err(|cause| wire_failure(cause, None))?;
         let close_result =
             close_compound_on_connection(&tree, file_id, close_result, &mut deferred_close).await;
 
         if let Some(error) = cardinality_error {
-            return Err(error);
+            return Err(wire_failure(error, None));
         }
         let set_info_response = operation_responses
             .into_iter()
             .next()
             .expect("complete compound contains SET_INFO response")
-            .map_err(|error| smb_error(error, 0))?;
-        require_status(&set_info_response, Command::SetInfo, 0)?;
-        close_result
+            .map_err(|error| wire_failure(smb_error(error, 0), None))?;
+        require_status(&set_info_response, Command::SetInfo, 0)
+            .map_err(|cause| wire_failure(cause, None))?;
+        close_result.map_err(after_prior_dispatch)
     }
     .await;
     CompoundOutcome {
@@ -228,7 +230,7 @@ pub(super) async fn open_close_on_connection(
     connection: Connection,
     tree: Arc<ShareSession>,
     create: CreateRequest,
-) -> CompoundOutcome<bool> {
+) -> CompoundOutcome<bool, OpError> {
     let tree_id = tree.tree_id;
     let mut deferred_close = None;
     let close = CloseRequest {
@@ -253,7 +255,7 @@ pub(super) async fn open_close_on_connection(
         let responses = connection
             .execute_compound(&operations)
             .await
-            .map_err(|error| smb_error(error, 0))?;
+            .map_err(|error| request_wire_error(error, Some(0)))?;
         let mut is_reparse_point = false;
         let OpenCompoundResponseState {
             file_id,
@@ -275,14 +277,16 @@ pub(super) async fn open_close_on_connection(
                     .map_err(|cause| wire_failure(cause, None))
             },
             |error| smb_error(error, 0),
-        )?;
+        )
+        .map_err(|cause| wire_failure(cause, None))?;
         let close_result =
             close_compound_on_connection(&tree, file_id, close_result, &mut deferred_close).await;
         if let Some(error) = cardinality_error {
-            return Err(error);
+            return Err(wire_failure(error, None));
         }
-        close_result?;
-        Ok(is_reparse_point)
+        close_result
+            .map(|()| is_reparse_point)
+            .map_err(after_prior_dispatch)
     }
     .await;
     CompoundOutcome {
@@ -399,7 +403,7 @@ pub(super) async fn concurrent_file_identity_inner(
     };
     let close = close_compound_on_connection(&tree, file_id, close_result, deferred_close).await;
     match identity {
-        Ok(identity) => close.map(|()| identity),
+        Ok(identity) => close.map(|()| identity).map_err(OpError::into_cause),
         Err(error) => {
             let _ = close;
             Err(error)
@@ -424,7 +428,7 @@ pub(super) async fn close_compound_on_connection(
     file_id: FileId,
     close_result: OpResult<()>,
     deferred_close: &mut Option<CloseState>,
-) -> VfResult<()> {
+) -> OpResult<()> {
     let result = if close_can_fallback(&close_result) {
         tree.close_file(file_id).await
     } else {
@@ -437,15 +441,22 @@ pub(super) fn finish_compound_close(
     deferred_close: &mut Option<CloseState>,
     file_id: FileId,
     result: OpResult<()>,
-) -> VfResult<()> {
-    result.map_err(|error| {
-        *deferred_close = Some(CloseState::after_failure(file_id, &error));
-        error.into_cause()
+) -> OpResult<()> {
+    result.inspect_err(|error| {
+        *deferred_close = Some(CloseState::after_failure(file_id, error));
     })
 }
 
-/// Classify at a READ/cleanup protocol boundary, where a missing reply can
-/// conceal completion. Local validation uses NotAttempted separately.
+/// The request was unsent, but an earlier phase of the logical input ran.
+pub(super) fn after_prior_dispatch(error: OpError) -> OpError {
+    if error.state() == FailureState::NotAttempted {
+        OpError::failed(error.into_cause(), None)
+    } else {
+        error
+    }
+}
+
+/// Flush an existing handle while retaining pre-dispatch failures.
 pub(super) async fn flush_file(
     connection: Connection,
     tree_id: TreeId,
@@ -454,7 +465,7 @@ pub(super) async fn flush_file(
     let frame = connection
         .execute(Command::Flush, &FlushRequest { file_id }, Some(tree_id))
         .await
-        .map_err(|error| wire_failure(smb_error(error, 0), None))?;
+        .map_err(|error| request_wire_error(error, Some(0)))?;
     require_status(&frame, Command::Flush, 0).map_err(|error| wire_failure(error, None))
 }
 
@@ -516,22 +527,55 @@ pub(super) fn write_wire_error(cause: std::io::Error, written: usize) -> OpError
     )
 }
 
+pub(super) fn write_cleanup_error(error: OpError, written: usize) -> OpError {
+    failure_after_io(
+        error,
+        (written != 0).then_some(IoProgress::Write {
+            bytes_written: written,
+        }),
+    )
+}
+
+fn failure_after_io(error: OpError, progress: Option<IoProgress>) -> OpError {
+    let (cause, state, _) = error.into_parts();
+    if state == FailureState::Unknown {
+        OpError::unknown(cause, progress)
+    } else {
+        OpError::failed(cause, progress)
+    }
+}
+
+fn finish_cleanup(close: OpResult<()>, structural_error: Option<std::io::Error>) -> OpResult<()> {
+    let Some(cause) = structural_error else {
+        return close;
+    };
+    let structural = wire_failure(cause, None);
+    match close {
+        Ok(()) => Err(structural),
+        // An uncertain reply shape still matters when cleanup was unsent.
+        Err(error) if structural.state() == FailureState::Unknown => {
+            Err(OpError::unknown(error.into_cause(), None))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// CREATE/WRITE and temporary cleanup can have effects despite a final failure.
 /// Cleanup must retain the acknowledged WRITE count rather than discard it.
 pub(super) fn finish_write_result(
     result: OpResult<usize>,
-    close: VfResult<()>,
+    close: OpResult<()>,
     structural_error: Option<std::io::Error>,
 ) -> OpResult<usize> {
-    let close = close.and(structural_error.map_or(Ok(()), Err));
+    let close = finish_cleanup(close, structural_error);
     match (result, close) {
         (Ok(written), Ok(())) => Ok(written),
-        (Ok(written), Err(cause)) => Err(write_wire_error(cause, written)),
+        (Ok(written), Err(error)) => Err(write_cleanup_error(error, written)),
         (Err(error), close) => {
             let uncertain_close = close
                 .as_ref()
                 .err()
-                .is_some_and(|cause| vfsi_core::transport_kind(cause).is_some());
+                .is_some_and(|error| error.state() == FailureState::Unknown);
             let (cause, state, progress) = error.into_parts();
             Err(if state == FailureState::Unknown || uncertain_close {
                 OpError::unknown(cause, progress)
@@ -542,38 +586,34 @@ pub(super) fn finish_write_result(
     }
 }
 
-pub(super) fn read_wire_error(
-    cause: std::io::Error,
-    offset: u64,
-    data: Option<Vec<u8>>,
-) -> OpError {
-    wire_failure(
-        cause,
-        data.map(|data| IoProgress::Read(vfsi_core::api::ReadOutput::owned(offset, data, false))),
-    )
+/// Add earlier READ chunks without claiming that an unsent chunk ran.
+pub(super) fn read_error_with_prefix(error: OpError, offset: u64, data: Vec<u8>) -> OpError {
+    if data.is_empty() {
+        return error;
+    }
+    let progress = Some(IoProgress::Read(vfsi_core::api::ReadOutput::owned(
+        offset, data, false,
+    )));
+    failure_after_io(error, progress)
 }
 
 /// Temporary handle cleanup must never erase confirmed read data.
 pub(super) fn finish_read_result(
     result: OpResult<Vec<u8>>,
-    close: VfResult<()>,
+    close: OpResult<()>,
     structural_error: Option<std::io::Error>,
     offset: u64,
     requested: usize,
 ) -> OpResult<Vec<u8>> {
-    let close = close.and(structural_error.map_or(Ok(()), Err));
+    let close = finish_cleanup(close, structural_error);
     match (result, close) {
         (Ok(data), Ok(())) => Ok(data),
-        (Ok(data), Err(cause)) => {
+        (Ok(data), Err(error)) => {
             let eof = requested > 0 && data.len() < requested;
             let progress = Some(IoProgress::Read(vfsi_core::api::ReadOutput::owned(
                 offset, data, eof,
             )));
-            Err(if vfsi_core::transport_kind(&(cause)).is_some() {
-                OpError::unknown(cause, progress)
-            } else {
-                OpError::failed(cause, progress)
-            })
+            Err(failure_after_io(error, progress))
         }
         (Err(error), close) => {
             // OPEN and cleanup have already executed around this read. A local
@@ -581,7 +621,7 @@ pub(super) fn finish_read_result(
             let uncertain_close = close
                 .as_ref()
                 .err()
-                .is_some_and(|cause| vfsi_core::transport_kind(cause).is_some());
+                .is_some_and(|error| error.state() == FailureState::Unknown);
             let (cause, state, progress) = error.into_parts();
             Err(if state == FailureState::Unknown || uncertain_close {
                 OpError::unknown(cause, progress)
@@ -662,7 +702,7 @@ pub(super) async fn concurrent_compound_read_inner(
     let responses = connection
         .execute_compound(&operations)
         .await
-        .map_err(|error| read_wire_error(smb_error(error, 0), offset, None))?;
+        .map_err(|error| request_wire_error(error, Some(0)))?;
     let OpenCompoundResponseState {
         file_id,
         operation_responses,
@@ -683,7 +723,7 @@ pub(super) async fn concurrent_compound_read_inner(
         },
         |error| smb_error(error, 0),
     )
-    .map_err(|error| read_wire_error(error, offset, None))?;
+    .map_err(|error| wire_failure(error, None))?;
     // A missing CLOSE does not invalidate the already-validated READ slot.
     // Still return a structural error, carrying those confirmed bytes.
     let data = match operation_responses.into_iter().next() {
@@ -695,7 +735,7 @@ pub(super) async fn concurrent_compound_read_inner(
     };
     let close = close_compound_on_connection(&tree, file_id, close_result, deferred_close).await;
     finish_read_result(
-        data.map_err(|error| read_wire_error(error, offset, None)),
+        data.map_err(|error| wire_failure(error, None)),
         close,
         cardinality_error,
         offset,
