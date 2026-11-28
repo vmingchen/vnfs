@@ -46,6 +46,7 @@ _CACHE_FORMAT_KEY = "nfs4fs_blockcache_format"
 _CACHE_FORMAT = 1
 _MAX_FAST_JSON_BLOCKS = 4096
 _CACHE_LOCK_NAME = ".vfsi-cache.lock"
+_SEED_INVALIDATIONS_NAME = ".vfsi-invalidated-seeds.json"
 _PATCH_MARKER = "_nfs4fs_blockcache_compat"
 _INSTALL_LOCK = threading.RLock()
 _TARGET_TYPES = ()
@@ -201,6 +202,7 @@ def _backing_path(cache_fs, detail, storage=None):
             storage,
             os.path.join(storage, "cache"),
             os.path.join(storage, _CACHE_LOCK_NAME),
+            os.path.join(storage, _SEED_INVALIDATIONS_NAME),
         )
     ):
         raise ValueError("unsafe path in fsspec block-cache metadata")
@@ -226,32 +228,60 @@ def _generation(detail):
     return detail.get("fn"), detail.get("time"), detail.get("uid")
 
 
+def _seed_invalidations_path(cache_fs):
+    return os.path.join(cache_fs.storage[-1], _SEED_INVALIDATIONS_NAME)
+
+
+def _load_seed_invalidations(cache_fs):
+    filename = _seed_invalidations_path(cache_fs)
+    try:
+        with open(filename, encoding="utf-8") as file:
+            records = json.load(file)
+    except FileNotFoundError:
+        return {}
+    try:
+        for paths in records.values():
+            for path, generation in paths.items():
+                if not isinstance(generation, list) or len(generation) != 3:
+                    raise ValueError("invalid seed generation")
+                paths[path] = tuple(generation)
+    except (AttributeError, ValueError) as error:
+        raise ValueError(f"Invalid seed invalidations in {filename!r}") from error
+    return records
+
+
 def _filter_readonly_generations(cache_fs, *, include_partial_seeds=False):
     """Skip seed records that we cannot use without updating the seed cache."""
-    invalidated = object.__getattribute__(cache_fs, "__dict__").get(
-        "_vfsi_readonly_invalidated", {}
-    )
+    fields = object.__getattribute__(cache_fs, "__dict__")
+    invalidated = fields.get("_vfsi_readonly_invalidated", {})
+    persisted = fields.get("_vfsi_seed_invalidations", {})
     for storage, records in zip(
         cache_fs.storage[:-1], cache_fs._metadata.cached_files[:-1]
     ):
-        rejected = invalidated.get(os.path.realpath(storage), {})
+        storage = os.path.realpath(storage)
+        rejected = invalidated.get(storage, {})
+        committed = persisted.get(storage, {})
         stale = [
             path
             for path, detail in records.items()
             if (not include_partial_seeds and detail.get("blocks") is not True)
             or detail.get(_CACHE_FORMAT_KEY) == _INVALID_CACHE_FORMAT
             or rejected.get(path) == _generation(detail)
+            or committed.get(path) == _generation(detail)
         ]
         for path in stale:
             del records[path]
 
 
-def _invalidate_readonly_generation(cache_fs, layer, path):
+def _invalidate_readonly_generation(cache_fs, layer, path, *, persisted=None):
     storage = os.path.realpath(cache_fs.storage[layer])
     detail = cache_fs._metadata.cached_files[layer].pop(path)
     fields = object.__getattribute__(cache_fs, "__dict__")
     invalidated = fields.setdefault("_vfsi_readonly_invalidated", {})
-    invalidated.setdefault(storage, {})[path] = _generation(detail)
+    generation = _generation(detail)
+    invalidated.setdefault(storage, {})[path] = generation
+    if persisted is not None:
+        persisted.setdefault(storage, {})[path] = generation
 
 
 def _publish_generations(cache_fs, records, previous):
@@ -575,6 +605,8 @@ def _invalidate_registered_paths(
             return False
 
         changed = False
+        seed_changed = False
+        persisted = fields.setdefault("_vfsi_seed_invalidations", {})
         for index, records in enumerate(locations):
             for path, detail in list(records.items()):
                 if not affected(path, detail):
@@ -582,11 +614,16 @@ def _invalidate_registered_paths(
                 if index < len(locations) - 1:
                     # Earlier locations are read-only. Their records precede
                     # writable replacements during lookup, so hide this exact
-                    # generation locally and after subsequent metadata reloads.
-                    _invalidate_readonly_generation(cache_fs, index, path)
+                    # generation in the shared writable layer as well.
+                    _invalidate_readonly_generation(
+                        cache_fs, index, path, persisted=persisted
+                    )
+                    seed_changed = True
                 elif detail.get(_CACHE_FORMAT_KEY) != _INVALID_CACHE_FORMAT:
                     detail[_CACHE_FORMAT_KEY] = _INVALID_CACHE_FORMAT
                     changed = True
+        if seed_changed:
+            _save_json_metadata(persisted, _seed_invalidations_path(cache_fs))
         if changed:
             _save_writable_metadata(cache_fs)
 
@@ -619,7 +656,7 @@ def _clear_writable_cache(cache_fs):
     with _cache_lock(cache_fs):
         with os.scandir(cache_fs.storage[-1]) as entries:
             for entry in entries:
-                if entry.name == _CACHE_LOCK_NAME:
+                if entry.name in (_CACHE_LOCK_NAME, _SEED_INVALIDATIONS_NAME):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     shutil.rmtree(entry.path)
@@ -1009,6 +1046,8 @@ def _install_fsspec_blockcache_wrappers():
                 metadata._load = _load_json_metadata
                 metadata._save = _save_json_metadata
             result = original_load_cache(cache_fs)
+            if len(cache_fs.storage) > 1:
+                fields["_vfsi_seed_invalidations"] = _load_seed_invalidations(cache_fs)
             _filter_readonly_generations(
                 cache_fs,
                 include_partial_seeds=fields.get("_vfsi_include_partial_seeds", False),

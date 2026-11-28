@@ -781,3 +781,109 @@ def test_plain_persistent_openfiles_preserve_text_wrapping(dummy_fs, tmp_path):
         with OpenFiles([entry], mode=mode, fs=fs) as files:
             assert files[0].read() == "é\n"
         assert files[0].closed
+
+
+@pytest.mark.parametrize(
+    "mode,compression", [("rb", "gzip"), ("rt", None), ("rt", "gzip")]
+)
+def test_wrapped_close_retries_only_backing_cache_cleanup(
+    dummy_fs, monkeypatch, mode, compression
+):
+    from fsspec.caching import ReadAheadCache, caches
+
+    attempts = []
+
+    class RetryCache(ReadAheadCache):
+        def close(self):
+            attempts.append(None)
+            if len(attempts) == 1:
+                raise OSError(errno.EIO, "injected cache close")
+
+    monkeypatch.setitem(caches, "vfsi-test-retry", RetryCache)
+    data = b"line\n"
+    dummy_fs.pipe_file("/data", gzip.compress(data) if compression else data)
+    file = dummy_fs.open(
+        "/data", mode, compression=compression, cache_type="vfsi-test-retry"
+    )
+    assert file.read() == ("line\n" if mode == "rt" else data)
+    with pytest.raises(OSError, match="injected cache close"):
+        file.close()
+    assert file.closed
+    assert not dummy_fs._client._fds
+    file.close()
+    file.close()
+    assert len(attempts) == 2
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_download_preserves_callback_cancellation_on_local_close_failure(
+    dummy_fs, tmp_path, monkeypatch, grouped
+):
+    import builtins
+
+    from fsspec.callbacks import Callback
+
+    dummy_fs.pipe_file("/data", b"payload")
+    target = tmp_path / "received"
+    cancellation = KeyboardInterrupt("callback cancelled")
+    cleanup = OSError(errno.EIO, "local sink close failed")
+    local_open = builtins.open
+
+    class Sink:
+        def __init__(self, file):
+            self.file = file
+
+        def write(self, value):
+            return self.file.write(value)
+
+        def close(self):
+            self.file.close()
+            raise cleanup
+
+    class Cancel(Callback):
+        def branch(self, source, dest, kwargs):
+            kwargs["callback"] = self
+
+        def relative_update(self, increment=1):
+            raise cancellation
+
+    def fail_close(path, mode, **kwargs):
+        file = local_open(path, mode, **kwargs)
+        return Sink(file) if path == target and mode == "wb" else file
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", fail_close)
+        with pytest.raises(KeyboardInterrupt, match="callback cancelled") as caught:
+            if grouped:
+                dummy_fs.get(["/data"], [target], callback=Cancel())
+            else:
+                dummy_fs.get_file("/data", target, callback=Cancel())
+    assert caught.value is cancellation
+    assert caught.value.__cause__ is cleanup
+    assert target.read_bytes() == b"payload"
+    assert not dummy_fs._client._fds
+
+
+@pytest.mark.parametrize("mode", ["rb", "rt"])
+def test_wrapper_releases_mmap_after_deferred_native_close(dummy_fs, monkeypatch, mode):
+    data = b"line\n"
+    dummy_fs.pipe_file("/data", gzip.compress(data))
+    file = dummy_fs.open("/data", mode, compression="gzip", cache_type="mmap")
+    codec = file.buffer if mode == "rt" else file
+    mapping = codec._owner.cache.cache
+    failure = OSError(errno.EIO, "injected native close")
+
+    def fail_close(fd):
+        raise failure
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dummy_fs._client, "close", fail_close)
+        with pytest.raises(OSError, match="injected native close") as caught:
+            file.close()
+        assert caught.value is failure
+        file.close()
+        assert not mapping.closed
+    dummy_fs.info("/data")
+    assert not dummy_fs._client._fds
+    file.close()
+    assert mapping.closed

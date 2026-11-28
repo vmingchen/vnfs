@@ -390,3 +390,63 @@ def test_scalar_cache_reuses_block_size_of_selected_layer(dummy_fs, tmp_path):
     with cached.open("/data", "rb", block_size=8) as file:
         assert file.blocksize == 4
         assert file.read() == OLD
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("operation", ["replace", "replace_and_clear", "unlink"])
+def test_fresh_cache_keeps_shared_seed_invalidations(
+    dummy_fs, tmp_path, operation, grouped
+):
+    dummy_fs.pipe_file("/data", OLD)
+    storage = tmp_path / "seed"
+    writable = tmp_path / "writable"
+    _seed(dummy_fs, storage, {"/data": OLD})
+    gc.collect()
+    cached = _cache(dummy_fs, [storage], writable)
+    before = _snapshot(storage)
+    if operation == "unlink":
+        dummy_fs.rm("/data")
+    else:
+        dummy_fs.pipe_file("/data", NEW)
+        assert _read(cached, "/data", grouped) == NEW
+        if operation == "replace_and_clear":
+            cached.clear_cache()
+    del cached
+    gc.collect()
+
+    reopened = _cache(dummy_fs, [storage], writable)
+    if operation == "unlink":
+        with pytest.raises(FileNotFoundError):
+            _read(reopened, "/data", grouped)
+    else:
+        assert _read(reopened, "/data", grouped) == NEW
+    assert _snapshot(storage) == before
+    assert not dummy_fs._client._fds
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_seed_replacement_remains_available_after_persisted_invalidation(
+    dummy_fs, tmp_path, grouped, monkeypatch
+):
+    dummy_fs.pipe_file("/data", OLD)
+    storage = tmp_path / "seed"
+    writable = tmp_path / "writable"
+    _seed(dummy_fs, storage, {"/data": OLD})
+    gc.collect()
+    cached = _cache(dummy_fs, [storage], writable)
+    dummy_fs.pipe_file("/data", NEW)
+    assert _read(cached, "/data", grouped) == NEW
+    source = _cache(dummy_fs, [], storage)
+    source.clear_cache()
+    assert _read(source, "/data", grouped) == NEW
+    writable_cache = _cache(dummy_fs, [], writable)
+    writable_cache.clear_cache()
+    del cached
+    gc.collect()
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("the refreshed seed should satisfy the open")
+
+    monkeypatch.setattr(dummy_fs, "_open", unexpected_open)
+    monkeypatch.setattr(dummy_fs, "open_many", unexpected_open)
+    assert _read(_cache(dummy_fs, [storage], writable), "/data", grouped) == NEW

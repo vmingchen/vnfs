@@ -166,6 +166,7 @@ def _require_regular_local_file(attrs, path, index):
     return attrs
 
 
+@contextmanager
 def _open_local_transfer(path, mode, index=None):
     # Validate twice: a FIFO can replace the path after the first stat. Do
     # not wait for a peer or truncate a replacement before checking the fd.
@@ -186,7 +187,10 @@ def _open_local_transfer(path, mode, index=None):
             raise
         return fd
 
-    return open(path, mode, buffering=0 if mode == "wb" else -1, opener=opener)
+    with ExitStack() as stack:
+        file = open(path, mode, buffering=0 if mode == "wb" else -1, opener=opener)
+        stack.push(partial(_close_reader_on_exit, file))
+        yield file
 
 
 def _rebase_error(error, indices, paths):
@@ -611,6 +615,8 @@ class _TextInput:
 class _TextIOWrapper(PickleableTextIOWrapper):
     """Preserve application failures when text-stream cleanup also fails."""
 
+    _close_failed = False
+
     def __init__(self, buffer, *args, **kwargs):
         fs = getattr(buffer, "_policy_fs", None)
         if isinstance(buffer, VfsiFile):
@@ -629,6 +635,23 @@ class _TextIOWrapper(PickleableTextIOWrapper):
     def detach(self):
         owner = super().detach()
         return owner.owner if isinstance(owner, _TextInput) else owner
+
+    def close(self):
+        try:
+            if self._close_failed and self.closed:
+                # The binary layer may be closed to I/O while it still owns
+                # local cache cleanup. Do not repeat text encoder flushing.
+                buffer = self.buffer
+                buffer.close()
+                self._close_failed = (
+                    isinstance(buffer, _OwnedStream) and buffer._owner_close_pending
+                )
+                return
+            super().close()
+        except BaseException:
+            self._close_failed = True
+            raise
+        self._close_failed = False
 
     def __exit__(self, *args):
         _close_reader_on_exit(self, *args)
@@ -649,6 +672,7 @@ class _OwnedStream(io.IOBase):
         self._policy_fs = fs if fs is not None else getattr(self._raw, "fs", None)
         self._read_path = getattr(self._raw, "path", path)
         self._closed = False
+        self._owner_close_pending = True
 
     def _check_open(self):
         if self._closed:
@@ -669,14 +693,36 @@ class _OwnedStream(io.IOBase):
     def closed(self):
         return self._closed
 
+    def _close_owner(self, *exc):
+        owner = self._owner
+        try:
+            _close_reader_on_exit(owner, *exc)
+        except BaseException:
+            # Live native descriptors now belong to the deferred-close pool.
+            # A closed owner can still retain its local mmap or cache object.
+            self._owner_close_pending = (
+                isinstance(owner, VfsiFile)
+                and getattr(owner, "cache", None) is not None
+            ) or (isinstance(owner, _OwnedStream) and owner._owner_close_pending)
+            raise
+        self._owner_close_pending = False
+
     def close(self):
         if self._closed:
+            if self._owner_close_pending:
+                owner = self._owner
+                if (
+                    isinstance(owner, VfsiFile)
+                    and not owner.closed
+                    and owner.fs._client.descriptor_valid(owner._fd)
+                ):
+                    return  # The pool still owns the deferred native close.
+                self._close_owner(None, None, None)
             return
-        # Finalization can emit bytes. Never repeat it after an ambiguous
-        # error; the underlying file's cleanup helper owns any deferred CLOSE.
+        # Finalization can emit bytes. Retry only backing-file cleanup.
         self._closed = True
         with ExitStack() as stack:
-            stack.push(partial(_close_reader_on_exit, self._owner))
+            stack.push(self._close_owner)
             self._stream.close()
 
     def __enter__(self):
@@ -1777,6 +1823,11 @@ class _RawVfsiFile(io.RawIOBase):
                 # The backend acknowledged the write before cache eviction failed.
                 error.bytes_written = written
                 self._broken = True
+            elif attempted and written is None and not isinstance(error, Exception):
+                # Cancellation can arrive after native dispatch and before
+                # Python receives the outcome. Retain the token for CLOSE.
+                error.failure_state = "unknown"
+                self._broken = True
             elif (
                 attempted
                 and written is None
@@ -1840,14 +1891,15 @@ class _RawVfsiFile(io.RawIOBase):
         with self.fs._cache_mutation([self.path], descriptors=[fd]):
             try:
                 self.fs._client.ftruncate(fd, size)
-            except OSError as error:
-                if not _is_uncertain_mutation(error):
-                    raise
-                # The server may have applied the size change before the reply
-                # was lost. Never replay it on a potentially different handle.
-                self._broken = True
+            except BaseException as error:
+                if not isinstance(error, Exception):
+                    error.failure_state = "unknown"
+                    self._broken = True
+                elif _is_uncertain_mutation(error):
+                    # The server may have already applied the size change.
+                    self._broken = True
                 raise
-            return size
+        return size
 
     def flush(self):
         # NFS writes are FILE_SYNC (stable); nothing to flush.

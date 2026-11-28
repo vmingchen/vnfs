@@ -264,3 +264,58 @@ def test_scalar_write_failure_prevents_replaying_possible_progress(
         expected = b"newginal" if state == "not_attempted" else b"neiginal"
     assert dummy_fs.cat_file(path) == expected
     assert not dummy_fs._client._fds
+
+
+@pytest.mark.parametrize("operation", ["append", "truncate"])
+@pytest.mark.parametrize("dispatched", [False, True])
+def test_raw_mutation_cancellation_only_poison_after_dispatch(
+    dummy_fs, monkeypatch, operation, dispatched
+):
+    fs = dummy_fs
+    fs.pipe_file("/data", b"original")
+    cancellation = KeyboardInterrupt("injected cancellation")
+    if operation == "append":
+        method = "write_positioned"
+        mode = "ab"
+
+        def mutate(file):
+            return file.write(b"+item")
+
+        expected = b"original+item"
+    else:
+        method = "ftruncate"
+        mode = "rb+"
+
+        def mutate(file):
+            return file.truncate(3)
+
+        expected = b"ori"
+
+    original = getattr(fs._client, method)
+
+    def cancel_dispatched(*args, **kwargs):
+        original(*args, **kwargs)
+        raise cancellation
+
+    def cancel_preflight(*args, **kwargs):
+        raise cancellation
+
+    with fs.open("/data", mode) as file:
+        with monkeypatch.context() as patch:
+            if dispatched:
+                patch.setattr(fs._client, method, cancel_dispatched)
+            else:
+                patch.setattr(fs, "_cache_mutation", cancel_preflight)
+            with pytest.raises(KeyboardInterrupt) as caught:
+                mutate(file)
+        assert caught.value is cancellation
+        if dispatched:
+            assert caught.value.failure_state == "unknown"
+            with pytest.raises(ConnectionError, match="unusable"):
+                mutate(file)
+        else:
+            assert not hasattr(caught.value, "failure_state")
+            assert fs.cat_file("/data") == b"original"
+            mutate(file)
+    assert fs.cat_file("/data") == expected
+    assert not fs._client._fds
