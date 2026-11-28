@@ -62,6 +62,17 @@ def file_opening(fs: VfsiFileSystem) -> None:
     text: TextIO = fs.open("/a", "rt")
     raw.close()
     text.close()
+    gzip_reader = fs.open("/a.gz", "rb", compression="gzip")
+    read_data: bytes = gzip_reader.read()
+    gzip_reader.close()
+    default_mode = fs.open("/a.gz", compression="gzip")
+    assert default_mode.read() == read_data
+    default_mode.close()
+    updater: VfsiFile = fs.open("/a", "r+b")
+    assert updater.read() == read_data
+    updater.close()
+    text_updater: TextIO = fs.open("/a", "r+t")
+    text_updater.close()
     writer = fs.open("/a", "wb")
     writer.writable()
     writer.write(b"content")
