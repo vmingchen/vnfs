@@ -307,6 +307,8 @@ uses file ID, nanosecond timestamps, and size. Validation happens at
 open, not on every read. With fsspec's default `check_files=False`, persistent
 entries are reused without source validation until `expiry_time`, so that mode
 is appropriate only when external clients use immutable or versioned paths.
+Use a separate `cache_storage` directory for each server, export root, and
+access identity. The cache stores local copies keyed by path within that target.
 Mutations made through the same nfs4fs target invalidate registered persistent
 block-cache generations automatically, including renamed or recursively
 deleted subtrees. Already-open handles retain their per-handle cached blocks;

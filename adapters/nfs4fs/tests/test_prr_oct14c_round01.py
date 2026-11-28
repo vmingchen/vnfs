@@ -2,6 +2,7 @@
 
 import errno
 import io
+import os
 
 import pytest
 from fsspec.callbacks import Callback
@@ -62,6 +63,30 @@ def test_get_file_preserves_none_write_result_compatibility(dummy_fs):
     assert output.getvalue() == b"abcdefgh"
     assert callback.size == callback.value == 8
     assert not output.closed
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires a nonblocking POSIX pipe")
+def test_get_file_reports_would_block_on_raw_output(dummy_fs):
+    dummy_fs.pipe_file("/source", b"download")
+    callback = Callback()
+    read_fd, write_fd = os.pipe()
+    try:
+        with io.FileIO(write_fd, "wb", closefd=False) as output:
+            os.set_blocking(write_fd, False)
+            while output.write(b"x" * 4096) is not None:
+                pass
+            while output.write(b"x") is not None:
+                pass
+            with pytest.raises(BlockingIOError) as error:
+                dummy_fs.get_file("/source", outfile=output, callback=callback)
+            assert error.value.errno == errno.EAGAIN
+            assert callback.size == 8
+            assert callback.value == 0
+            assert not output.closed
+            assert not dummy_fs._client._fds
+    finally:
+        os.close(write_fd)
+        os.close(read_fd)
 
 
 @pytest.mark.parametrize("filelike", [False, True])

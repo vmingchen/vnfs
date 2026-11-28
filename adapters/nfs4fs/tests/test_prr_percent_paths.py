@@ -22,11 +22,15 @@ def test_percent_paths_roundtrip_through_metadata_and_traversal(fs, name):
     assert fs._strip_protocol(directory_url) == directory
     assert fs._strip_protocol(file_url) == path
     assert fs.cat_file(file_url) == b"literal percent data"
+    assert fs.unstrip_protocol(path) == file_url
+    assert fs.unstrip_protocol(file_url) == file_url
     assert fs.ls(directory_url, detail=False) == [file_url]
     assert fs.find(directory_url) == [path]
     assert fs.glob(directory_url + "/*") == [path]
     assert fs.expand_path(directory_url, recursive=True) == sorted([directory, path])
-    with fs.open(file_url, "rb") as file:
+    with fs.open(path, "rb") as file:
+        assert file.full_name == file_url
+        assert fs.cat_file(file.full_name) == b"literal percent data"
         assert file.read() == b"literal percent data"
     assert list(fs.walk("/")) == [
         ("/", ["dir%2Fdata"], []),

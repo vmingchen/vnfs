@@ -874,6 +874,47 @@ def test_append_reports_committed_bytes_when_cache_eviction_fails(tmp_path, erro
         assert fs.cat_file("/file") == b"prefixsuffix"
 
 
+@pytest.mark.parametrize("symlinks", [False, True])
+def test_paired_copy_reads_existing_alias_after_earlier_write(tmp_path, symlinks):
+    root = tmp_path / "alias-source"
+    with _dummy(root) as fs:
+        fs.pipe_file("/source", b"new")
+        fs.pipe_file("/middle", b"old")
+        os.link(root / "middle", root / "alias")
+        fs.copy(["/source", "/alias"], ["/middle", "/out"], symlinks=symlinks)
+        assert fs.cat_file("/out") == b"new"
+
+
+@pytest.mark.parametrize("link", ["hardlink", "symlink"])
+def test_paired_copy_keeps_aliased_destinations_in_order(tmp_path, link):
+    root = tmp_path / "alias-destination"
+    with _dummy(root, read_all_max_total_bytes=8) as fs:
+        fs.pipe_file("/large", b"L" * 64)
+        fs.pipe_file("/small", b"last")
+        fs.pipe_file("/out", b"original")
+        if link == "hardlink":
+            os.link(root / "out", root / "alias")
+        else:
+            fs.symlink("out", "/alias")
+        fs.copy(["/large", "/small"], ["/out", "/alias"], symlinks=True)
+        assert fs.cat_file("/out") == b"last"
+        assert fs.cat_file("/alias") == b"last"
+
+
+def test_paired_copy_orders_alias_created_by_an_earlier_pair(tmp_path):
+    with _dummy(tmp_path / "new-alias") as fs:
+        fs.pipe_file("/existing", b"old")
+        fs.pipe_file("/data", b"new")
+        fs.symlink("existing", "/src-link")
+        fs.copy(
+            ["/src-link", "/data", "/existing"],
+            ["/new-link", "/new-link", "/out"],
+            symlinks=True,
+        )
+        assert fs.cat_file("/out") == b"new"
+        assert fs.readlink("/new-link") == "existing"
+
+
 def test_paired_copy_preserves_exceptions_from_callbacks(tmp_path):
     from fsspec.callbacks import Callback
 

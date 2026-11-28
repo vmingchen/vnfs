@@ -125,6 +125,52 @@ def test_waiting_path_operations_reject_shutdown_before_dispatch(method, args):
     assert native.calls == ["shutdown"]
 
 
+def test_post_fork_recovery_cannot_discard_locks_used_by_shutdown(monkeypatch):
+    from vfsi_fsspec import _fs as engine
+
+    class Native:
+        abandoned = False
+
+        def _abandon_after_fork(self):
+            self.abandoned = True
+
+    class PausedLock:
+        def __init__(self):
+            self.waiting = threading.Event()
+            self.proceed = threading.Event()
+
+        def __enter__(self):
+            self.waiting.set()
+            assert self.proceed.wait(5)
+
+        def __exit__(self, *args):
+            pass
+
+    pool = _ClientPool(SimpleNamespace(NfsClient=Native), (), size=1)
+    native = pool._clients[0]._native
+    child_pid = pool._pid + 1
+    monkeypatch.setattr(engine.os, "getpid", lambda: child_pid)
+    recovery = PausedLock()
+    retirement = PausedLock()
+    pool._reconnect_lock = recovery
+    pool._client_locks[0] = retirement
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        try:
+            ready = executor.submit(pool.ensure_ready)
+            assert recovery.waiting.wait(5)
+            shutdown = executor.submit(pool.shutdown)
+            assert retirement.waiting.wait(5)
+            recovery.proceed.set()
+            with pytest.raises(ValueError, match="filesystem is closed"):
+                ready.result(timeout=5)
+            assert pool._client_locks == [retirement]
+        finally:
+            recovery.proceed.set()
+            retirement.proceed.set()
+        shutdown.result(timeout=5)
+    assert native.abandoned
+
+
 @pytest.mark.parametrize(
     "boundary", ["collection", "submission", "published_submission"]
 )

@@ -366,6 +366,13 @@ def _handle_identity(attrs):
     return None if fs_id is None or file_id is None else (fs_id, file_id)
 
 
+def _copy_file_identity(attrs):
+    # Copying a directory or a preserved symlink changes namespace entries.
+    if attrs is not None and attrs["type"] == "file":
+        return _handle_identity(attrs)
+    return None
+
+
 def _stale_handle_error(path):
     return OSError(errno.ESTALE, "cannot safely restore the original file handle", path)
 
@@ -438,9 +445,14 @@ def _write_fully(file, data, on_progress=None, *, none_is_full=False):
     offset = 0
     while offset < len(data):
         written = file.write(data[offset:])
-        if written is None and none_is_full:
-            written = len(data) - offset
-        if written <= 0 or written > len(data) - offset:
+        if written is None:
+            if isinstance(file, io.RawIOBase):
+                raise BlockingIOError(
+                    errno.EAGAIN, "streamed write would block", offset
+                )
+            if none_is_full:
+                written = len(data) - offset
+        if written is None or written <= 0 or written > len(data) - offset:
             raise OSError(errno.EIO, "invalid progress during streamed write")
         offset += written
         if on_progress is not None:
@@ -827,8 +839,7 @@ class _ClientPool:
         except (AttributeError, TypeError, ValueError):
             self._native_has_deferred_close = False
         self._lock = threading.RLock()
-        # This lock must remain stable while reconnect replaces the per-client
-        # locks inherited from a multithreaded parent after fork.
+        # Serialize post-fork recovery across the child's threads.
         self._reconnect_lock = threading.RLock()
         self._client_locks = [threading.RLock() for _ in self._clients]
         self._next_client = 0
@@ -1028,7 +1039,7 @@ class _ClientPool:
                 # Another child thread may have completed recovery while this
                 # thread waited. Only one thread may rebuild inherited sessions.
                 if self._pid != current_pid:
-                    self._reconnect_all(after_fork=True)
+                    self._reconnect_all()
 
     def _reconnect_client(self, owner):
         """Replace one failed session without disrupting healthy pool members."""
@@ -1064,12 +1075,11 @@ class _ClientPool:
                 if self.descriptor_valid(token):
                     self._reconnect_client(owner)
 
-    def _reconnect_all(self, after_fork=False):
+    def _reconnect_all(self):
         with self._lock:
-            owners = list(range(len(self._clients)))
-            if after_fork:
-                # Locks may have been held by threads that did not survive fork.
-                self._client_locks = [threading.RLock() for _ in self._clients]
+            if not self._clients:
+                raise ValueError("filesystem is closed")
+            owners = range(len(self._clients))
         error = None
         for owner in owners:
             try:
@@ -1080,9 +1090,9 @@ class _ClientPool:
             raise error
         self._pid = os.getpid()
 
-    def reconnect(self, after_fork=False):
+    def reconnect(self):
         with self._reconnect_lock:
-            self._reconnect_all(after_fork=after_fork)
+            self._reconnect_all()
 
     def shutdown(self):
         with self._lock:
@@ -3965,6 +3975,15 @@ class VfsiFileSystem(AbstractFileSystem):
                     f"filesystem host {self.host!r}"
                 )
         return type(self)._strip_protocol(path)
+
+    def unstrip_protocol(self, name):
+        """Format an internal path as a URL that resolves to the same file."""
+        name = _path_string(name)
+        scheme, separator, _ = name.partition(":")
+        protos = (self.protocol,) if isinstance(self.protocol, str) else self.protocol
+        if separator and scheme.lower() in protos:
+            return name
+        return self._fullpath(self._strip_protocol(name))
 
     def _native_path(self, internal):
         """Internal ('/a/b') -> root-prefixed path for the native client."""
@@ -6989,7 +7008,58 @@ class VfsiFileSystem(AbstractFileSystem):
 
     def _copy_ordered_pairs(self, pairs, on_error, callback, *, symlinks, classify):
         callback.set_size(len(pairs))
-        for start, batch in self._copy_batches(pairs):
+        if not pairs:
+            return
+        no_ids = [None] * len(pairs)
+        for start, end in self._copy_batches(pairs, no_ids, no_ids):
+            self._copy_lexical_batch(
+                pairs[start:end], start, on_error, callback, symlinks, classify
+            )
+
+    def _copy_lexical_batch(
+        self, pairs, offset, on_error, callback, symlinks, classify
+    ):
+        sources, destinations = zip(*pairs)
+        positions = list(range(offset, offset + len(pairs)))
+        if len(pairs) > 1:
+            attrs, errors = self._copy_metadata(
+                sources + destinations, positions + positions, symlinks=symlinks
+            )
+            source_attrs = attrs[: len(pairs)]
+            dest_attrs = attrs[len(pairs) :]
+            if symlinks:
+                links = [
+                    index
+                    for index, attr in enumerate(dest_attrs)
+                    if attr is not None and attr["type"] == "symlink"
+                ]
+                if links:
+                    followed, _ = self._copy_metadata(
+                        [destinations[index] for index in links],
+                        [offset + index for index in links],
+                    )
+                    for index, attr in zip(links, followed):
+                        dest_attrs[index] = attr
+            source_ids = [_copy_file_identity(attr) for attr in source_attrs]
+            dest_ids = [_copy_file_identity(attr) for attr in dest_attrs]
+        else:
+            source_attrs, errors = self._copy_metadata(
+                sources, positions, symlinks=symlinks
+            )
+            source_ids = dest_ids = [None]
+
+        for start, end in self._copy_batches(pairs, source_ids, dest_ids):
+            batch = pairs[start:end]
+            if start == 0:
+                stats = source_attrs[:end]
+                source_errors = {i: error for i, error in errors.items() if i < end}
+            else:
+                # Earlier copies can create or change a later source.
+                stats, source_errors = self._copy_metadata(
+                    sources[start:end],
+                    range(offset + start, offset + end),
+                    symlinks=symlinks,
+                )
             if classify:
                 self._copy_classified_pairs(
                     batch,
@@ -6997,40 +7067,50 @@ class VfsiFileSystem(AbstractFileSystem):
                     callback,
                     symlinks=symlinks,
                     set_callback_size=False,
-                    start=start,
+                    start=offset + start,
+                    metadata=(stats, source_errors),
                 )
             else:
-                self._copy_paired_batch(batch, start, on_error, callback)
+                self._copy_paired_batch(
+                    batch, offset + start, on_error, callback, stats
+                )
+
+    def _copy_metadata(self, paths, positions, *, symlinks=False):
+        metadata = self._client.lstat_many if symlinks else self._client.stat_many
+        try:
+            return metadata([self._native_path(path) for path in paths])
+        except Exception as error:
+            _rebase_error(error, positions, paths)
+            raise
 
     @staticmethod
-    def _copy_batches(pairs):
+    def _copy_batches(pairs, source_ids, dest_ids):
         start = 0
         sources = set()
         destinations = set()
-        for index, (src, dst) in enumerate(pairs):
+        for index, ((src, dst), src_id, dst_id) in enumerate(
+            zip(pairs, source_ids, dest_ids)
+        ):
+            src_keys = {src} if src_id is None else {src, src_id}
+            dst_keys = {dst} if dst_id is None else {dst, dst_id}
             # Buffered and streamed copies can run in a different order
-            # within one native batch. Finish each dependency first.
-            if src in destinations or dst in sources or dst in destinations:
-                yield start, pairs[start:index]
+            # within one native batch. Finish path and inode dependencies first.
+            if (
+                not src_keys.isdisjoint(destinations)
+                or not dst_keys.isdisjoint(sources)
+                or not dst_keys.isdisjoint(destinations)
+            ):
+                yield start, index
                 start = index
                 sources.clear()
                 destinations.clear()
-            sources.add(src)
-            destinations.add(dst)
-        if pairs:
-            yield start, pairs[start:]
+            sources.update(src_keys)
+            destinations.update(dst_keys)
+        yield start, len(pairs)
 
-    def _copy_paired_batch(self, pairs, start, on_error, callback):
-        # Check special sources together before native COPY can open a FIFO.
+    def _copy_paired_batch(self, pairs, start, on_error, callback, stats):
+        # Check special sources before native COPY can open a FIFO.
         # Native COPY retains its existing per-item path errors.
-        sources = [src for src, _ in pairs]
-        try:
-            stats, _ = self._client.stat_many(
-                [self._native_path(src) for src in sources]
-            )
-        except Exception as error:
-            _rebase_error(error, range(start, start + len(pairs)), sources)
-            raise
         pending = []
         positions = []
         first_special = None
@@ -7062,18 +7142,19 @@ class VfsiFileSystem(AbstractFileSystem):
         *,
         set_callback_size=True,
         start=0,
+        metadata=None,
     ):
         if set_callback_size:
             callback.set_size(len(pairs))
         if not pairs:
             return
-        metadata = self._client.lstat_many if symlinks else self._client.stat_many
-        sources = [src for src, _ in pairs]
-        try:
-            stats, errors = metadata([self._native_path(src) for src in sources])
-        except Exception as error:
-            _rebase_error(error, range(start, start + len(pairs)), sources)
-            raise
+        if metadata is None:
+            metadata = self._copy_metadata(
+                [src for src, _ in pairs],
+                range(start, start + len(pairs)),
+                symlinks=symlinks,
+            )
+        stats, errors = metadata
         file_pairs = []
         file_indices = []
         dir_pairs = []

@@ -54,6 +54,7 @@ _STORAGE_LOCKS = weakref.WeakValueDictionary()
 _ACTIVE_LOCK_FDS = set()
 _HELD_STORAGE = threading.local()
 _PARTIAL_CACHE_OPEN = ContextVar("vfsi_partial_cache_open", default=None)
+_CACHE_GENERATION_OPEN = ContextVar("vfsi_cache_generation_open", default=None)
 
 
 class _VfsiHashCacheMapper(HashCacheMapper):
@@ -113,9 +114,26 @@ def _load_json_metadata(filename):
         raise ValueError(
             f"Invalid JSON metadata in persistent cache {filename!r}"
         ) from error
+    names = set()
+    collisions = set()
     for detail in records.values():
+        name = detail.get("fn")
+        if isinstance(name, str):
+            name = os.path.normpath(name)
+            if name in names:
+                collisions.add(name)
+            names.add(name)
         if isinstance(detail.get("blocks"), list):
             detail["blocks"] = set(detail["blocks"])
+    if collisions:
+        # Cache versions that used the mapper directly could publish several
+        # objects into one backing file. None of those records can be trusted.
+        records = {
+            path: detail
+            for path, detail in records.items()
+            if not isinstance(detail.get("fn"), str)
+            or os.path.normpath(detail["fn"]) not in collisions
+        }
     return records
 
 
@@ -331,18 +349,19 @@ def _reset_stale_generation(cache_fs, path):
     replacement.pop("blocksize", None)
     previous = cache_fs._metadata.cached_files[-1].copy()
     cache_fs._metadata.cached_files[-1][path] = replacement
+    filename = _backing_path(cache_fs, replacement)
     _publish_generations(
         cache_fs,
         [
             {
-                "filename": _backing_path(cache_fs, replacement),
+                "filename": filename,
                 "detail": replacement,
                 "old_filename": backing_file,
             }
         ],
         previous,
     )
-    return None, None
+    return replacement, filename
 
 
 def _check_cache_identity(detail, file, path, *, index=None):
@@ -776,6 +795,22 @@ def _prepare_cache_records(cache_fs, paths):
     return records
 
 
+def _mapper_backing_conflicts(cache_fs, path):
+    name = cache_fs._mapper(path)
+    try:
+        filename = _backing_path(cache_fs, {"fn": name})
+    except ValueError:
+        # A mapper can produce the name of the metadata file or cache lock.
+        return True
+    if os.path.lexists(filename):
+        return True
+    name = os.path.normpath(name)
+    return any(
+        isinstance(detail.get("fn"), str) and os.path.normpath(detail["fn"]) == name
+        for detail in cache_fs._metadata.cached_files[-1].values()
+    )
+
+
 def _open_complete_generation(cache_fs, path, filename):
     file = open(filename, "rb")
     try:
@@ -917,6 +952,7 @@ def _install_fsspec_blockcache_wrappers():
     original_init = CachingFileSystem.__init__
     init_signature = inspect.signature(original_init)
     original_open = CachingFileSystem._open
+    original_check_file = CachingFileSystem._check_file
     original_public_open = CachingFileSystem.open
     original_close_and_update = CachingFileSystem.close_and_update
     original_pop_from_cache = CachingFileSystem.pop_from_cache
@@ -956,6 +992,15 @@ def _install_fsspec_blockcache_wrappers():
                 include_partial_seeds=fields.get("_vfsi_include_partial_seeds", False),
             )
             return result
+
+    def check_file_with_compat(cache_fs, path):
+        active = _CACHE_GENERATION_OPEN.get()
+        if active is not None and cache_fs is active[0] and path == active[1]:
+            # This open already selected a generation while holding the cache
+            # lock. A second expiry check could send it through mapper creation
+            # even though the backing is reserved by an existing record.
+            return active[2]
+        return original_check_file(cache_fs, path)
 
     def save_cache_with_compat(cache_fs):
         opened = _PARTIAL_CACHE_OPEN.get()
@@ -1034,6 +1079,14 @@ def _install_fsspec_blockcache_wrappers():
             detail, filename = _reset_stale_generation(cache_fs, normalized)
             if (
                 type(cache_fs) is CachingFileSystem
+                and detail is None
+                and normalized not in cache_fs._metadata.cached_files[-1]
+                and _mapper_backing_conflicts(cache_fs, normalized)
+            ):
+                record = _prepare_cache_records(cache_fs, [normalized])[0]
+                detail, filename = record["detail"], record["filename"]
+            if (
+                type(cache_fs) is CachingFileSystem
                 and mode == "rb"
                 and detail is not None
                 and detail["blocks"] is True
@@ -1057,6 +1110,12 @@ def _install_fsspec_blockcache_wrappers():
                     and detail.get("blocksize") is not None
                     else None
                 )
+                generation = (
+                    (cache_fs, normalized, (detail, filename))
+                    if type(cache_fs) is CachingFileSystem and detail is not None
+                    else None
+                )
+                opened_generation = _CACHE_GENERATION_OPEN.set(generation)
                 writeback = _PARTIAL_CACHE_OPEN.set(partial_hit)
                 token = _SCALAR_CACHE_SETUP.set((cache_fs.fs, normalized, track_open))
                 try:
@@ -1064,6 +1123,7 @@ def _install_fsspec_blockcache_wrappers():
                 finally:
                     _SCALAR_CACHE_SETUP.reset(token)
                     _PARTIAL_CACHE_OPEN.reset(writeback)
+                    _CACHE_GENERATION_OPEN.reset(opened_generation)
                 if file is not opened:
                     setup.push(partial(_close_reader_on_exit, file))
                 if getattr(file, "_raw", None) is None:
@@ -1122,6 +1182,7 @@ def _install_fsspec_blockcache_wrappers():
     CachingFileSystem.__init__ = init_with_compat
     CachingFileSystem.open = public_open_with_compat
     CachingFileSystem._open = open_with_compat
+    CachingFileSystem._check_file = check_file_with_compat
     CachingFileSystem.close_and_update = close_and_update_with_compat
     CachingFileSystem.open_many = open_many_with_compat
     CachingFileSystem.commit_many = _delegate_commit_many

@@ -119,7 +119,7 @@ def test_regular_paired_copies_keep_one_metadata_and_copy_batch(
     monkeypatch.setattr(dummy_fs._client, "stat_many", record_attributes)
     monkeypatch.setattr(dummy_fs._client, "copy_many", record_copies)
     dummy_fs.copy(sources, destinations)
-    assert attributes == [sources]
+    assert attributes == [sources + destinations]
     assert copies == [list(zip(sources, destinations))]
     for index, destination in enumerate(destinations):
         assert (tmp_path / "root" / destination[1:]).read_bytes() == bytes([index])

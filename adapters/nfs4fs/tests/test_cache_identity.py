@@ -2,6 +2,7 @@
 
 import errno
 import hashlib
+import json
 import os
 import pickle
 
@@ -231,6 +232,97 @@ def test_ukey_accepts_all_supported_unix_filenames(tmp_path, path_bytes):
             assert key == expected
         target.pipe_file(path, b"changed")
         assert target.ukey(path) != key
+    finally:
+        cached.clear_cache()
+        target.close()
+
+
+@pytest.mark.parametrize("check_files", [False, True])
+def test_same_name_cache_entries_keep_independent_backing(tmp_path, check_files):
+    target, cached = _cached_fs(tmp_path, check_files=check_files, same_names=True)
+    try:
+        target.makedirs("/a")
+        target.makedirs("/b")
+        target.pipe_file("/a/report", b"aaaabbbb")
+        target.pipe_file("/b/report", b"xxxxzzzz")
+
+        with cached.open("/a/report", "rb") as first:
+            assert first.read(4) == b"aaaa"
+            with cached.open("/b/report", "rb") as second:
+                assert second.read() == b"xxxxzzzz"
+            first.seek(0)
+            assert first.read() == b"aaaabbbb"
+        with cached.open("/a/report", "rb") as first:
+            assert first.read() == b"aaaabbbb"
+
+        records = cached._metadata.cached_files[-1]
+        assert records["/a/report"]["fn"] != records["/b/report"]["fn"]
+    finally:
+        cached.clear_cache()
+        target.close()
+
+
+def test_scalar_open_uses_selected_generation_without_second_lookup(
+    tmp_path, monkeypatch
+):
+    target, cached = _cached_fs(tmp_path, same_names=True)
+    try:
+        target.makedirs("/a")
+        target.makedirs("/b")
+        target.pipe_file("/a/report", b"first")
+        target.pipe_file("/b/report", b"other")
+        with cached.open("/a/report", "rb") as first:
+            assert first.read() == b"first"
+
+        original = cached._metadata.check_file
+
+        def check(path, fs=None):
+            if path == "/b/report" and fs is cached:
+                pytest.fail("delegated open rechecked the freshly selected generation")
+            return original(path, fs)
+
+        monkeypatch.setattr(cached._metadata, "check_file", check)
+        with cached.open("/b/report", "rb") as second:
+            assert second.read() == b"other"
+        with cached.open("/a/report", "rb") as first:
+            assert first.read() == b"first"
+        assert not target._client._fds
+    finally:
+        cached.clear_cache()
+        target.close()
+
+
+@pytest.mark.parametrize("name", ["cache", ".vfsi-cache.lock"])
+def test_same_name_cache_does_not_open_control_files_as_data(tmp_path, name):
+    target, cached = _cached_fs(tmp_path, same_names=True)
+    try:
+        path = "/" + name
+        target.pipe_file(path, b"external payload")
+        with cached.open(path, "rb") as output:
+            assert output.read() == b"external payload"
+        cached.load_cache()
+        assert cached._metadata.cached_files[-1][path]["fn"] != name
+        assert (tmp_path / "cache" / ".vfsi-cache.lock").stat().st_size == 0
+    finally:
+        cached.clear_cache()
+        target.close()
+
+
+def test_legacy_shared_cache_backing_is_refetched(tmp_path):
+    target, cached = _cached_fs(tmp_path, check_files=False, same_names=True)
+    try:
+        target.pipe({"/first": b"first", "/other": b"other"})
+        with cached.open("/first", "rb") as first:
+            assert first.read() == b"first"
+        metadata = tmp_path / "cache" / "cache"
+        records = json.loads(metadata.read_text())
+        records["/other"] = {**records["/first"], "original": "/other"}
+        metadata.write_text(json.dumps(records))
+
+        with cached.open("/other", "rb") as second:
+            assert second.read() == b"other"
+        with cached.open("/first", "rb") as first:
+            assert first.read() == b"first"
     finally:
         cached.clear_cache()
         target.close()
