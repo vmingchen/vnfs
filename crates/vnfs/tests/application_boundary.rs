@@ -53,6 +53,45 @@ fn measured<T>(f: impl FnOnce() -> T) -> (T, (usize, usize)) {
 }
 
 #[test]
+fn cancelled_traversal_does_not_copy_pending_root_paths() {
+    use vnfs::Vfsi;
+    use vnfs::directory::{ListDirControl, ListDirOptions};
+
+    let root = tempfile::tempdir().unwrap();
+    let fs = Posix::new(root.path()).unwrap();
+    let long = String::from("/") + &"x".repeat(8192);
+    let measure_roots = |tail| {
+        let mut roots = vec![tail; 128];
+        roots[0] = "/";
+        let options = ListDirOptions::new()
+            .with_recursive(true)
+            .with_max_path_bytes(1);
+        let mut calls = 0;
+        let (outcomes, allocations) = measured(|| {
+            fs.vlistdirs(&roots, options, |index, page| {
+                calls += 1;
+                assert_eq!(index, 0);
+                assert!(page.entries.is_empty());
+                Ok(ListDirControl::Stop)
+            })
+        });
+        assert_eq!(calls, 1);
+        let outcomes = outcomes.unwrap();
+        assert_eq!(outcomes.len(), roots.len());
+        assert!(outcomes.into_iter().all(|outcome| outcome.is_ok()));
+        allocations
+    };
+
+    let short_bytes = measure_roots("/ordinary").1;
+    let long_bytes = measure_roots(long.as_str()).1;
+    // A descriptor's decimal spelling can vary across concurrent tests.
+    assert!(
+        long_bytes <= short_bytes + 1024,
+        "long pending roots allocated {long_bytes} bytes vs {short_bytes} for short roots"
+    );
+}
+
+#[test]
 fn stream_bookkeeping_allocations_do_not_scale_with_rounds() {
     use vfsi_sync::backend::{HandleBackend, VectorBackend};
     let root = tempfile::tempdir().unwrap();

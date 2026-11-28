@@ -1,5 +1,6 @@
 //! Native execution of the portable VFSI contract.
 use crate::backend::DirectorySymlinkPolicy;
+use std::borrow::Cow;
 use std::path::Path;
 use vfsi_core::api::*;
 use vfsi_core::internal::TraversalBudget;
@@ -335,7 +336,7 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
     let mut started = vec![false; roots.len()];
     let mut pending = std::collections::VecDeque::new();
     for (index, root) in roots.iter().enumerate() {
-        pending.push_back((index, root.as_ref().to_path_buf(), 0usize, None));
+        pending.push_back((index, Cow::Borrowed(root.as_ref()), 0usize, None));
     }
     while !pending.is_empty() {
         while pending
@@ -351,7 +352,7 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
         let validate_final = policy.recursive()
             || (policy.allow_symlink_components() && !policy.allow_final_symlink());
         if validate_final && front.2 == 0 {
-            if let Err(error) = validate_root(&front.1) {
+            if let Err(error) = validate_root(front.1.as_ref()) {
                 let attempted = error.state() != FailureState::NotAttempted;
                 directory_error(&mut completed[owner], started[owner], error);
                 started[owner] |= attempted;
@@ -365,7 +366,7 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
             .iter()
             .take_while(|state| !policy.recursive() || state.0 == owner)
             .take(32)
-            .map(|state| state.1.as_path())
+            .map(|state| state.1.as_ref())
             .collect();
         let width = match capacity(&candidates) {
             Ok(width) => width.clamp(1, 32),
@@ -389,7 +390,7 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
         };
         let mut cohort: Vec<_> = pending.drain(..size).collect();
         let cursors = cohort.iter_mut().map(|state| state.3.take()).collect();
-        let paths: Vec<_> = cohort.iter().map(|state| state.1.as_path()).collect();
+        let paths: Vec<_> = cohort.iter().map(|state| state.1.as_ref()).collect();
         let requested = budget.remaining_entries().saturating_add(1);
         let follow = traversal_symlink_policy(policy, cohort[0].2);
         let pages = vec_result_slots(fetch(&paths, cursors, 1, requested, follow), cohort.len());
@@ -424,14 +425,15 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
                     continue;
                 }
                 let (mut page, next, seeds) = result.expect("failed page roots were filtered");
+                let directory = path.as_ref();
                 let malformed = |message| {
                     OpError::unknown(vfsi_core::internal::errors::invalid_reply(message), None)
-                        .with_context("vlistdirs", &path)
+                        .with_context("vlistdirs", directory)
                 };
-                if page.path != path
+                if page.path != directory
                     || (page.entries.is_empty() && next.is_some())
                     || page.entries.iter().any(|entry| {
-                        entry.file_name().is_none() || entry.path().parent() != Some(path.as_path())
+                        entry.file_name().is_none() || entry.path().parent() != Some(directory)
                     })
                 {
                     directory_error(
@@ -465,7 +467,7 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
                 }
                 if first
                     && policy.recursive()
-                    && let Err(cause) = budget.charge_path(&path)
+                    && let Err(cause) = budget.charge_path(directory)
                 {
                     directory_error(
                         &mut completed[index],
@@ -474,7 +476,7 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
                             vfsi_core::internal::errors::with_context(
                                 cause,
                                 "vector traversal",
-                                &path,
+                                directory,
                             ),
                             None,
                         ),
@@ -497,7 +499,7 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
                     if policy.recursive() && entry.attrs().is_dir() {
                         candidates.push((
                             index,
-                            entry.path().to_path_buf(),
+                            Cow::<Path>::Owned(entry.path().to_path_buf()),
                             depth + 1,
                             seeds_by_path.remove(entry.path()).map(|(cursor, _)| cursor),
                         ));
@@ -531,10 +533,11 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
                     continue;
                 }
                 if let ListDirControl::Prune(paths) = decision {
-                    if let Some(path) = paths
-                        .iter()
-                        .find(|path| !candidates.iter().any(|candidate| &candidate.1 == *path))
-                    {
+                    if let Some(path) = paths.iter().find(|path| {
+                        !candidates
+                            .iter()
+                            .any(|candidate| candidate.1.as_ref() == path.as_path())
+                    }) {
                         directory_error(
                             &mut completed[index],
                             true,
@@ -549,7 +552,11 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
                         );
                         continue;
                     }
-                    candidates.retain(|candidate| !paths.contains(&candidate.1));
+                    candidates.retain(|candidate| {
+                        !paths
+                            .iter()
+                            .any(|path| path.as_path() == candidate.1.as_ref())
+                    });
                 }
                 if depth >= walk.max_depth_or(Default::default()).get() && !candidates.is_empty() {
                     if !walk.truncate_at_max_depth() {
@@ -560,7 +567,7 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
                                 vfsi_core::internal::errors::with_context(
                                     std::io::Error::from_raw_os_error(libc::EFBIG),
                                     "visit_dirs",
-                                    &candidates[0].1,
+                                    candidates[0].1.as_ref(),
                                 ),
                                 None,
                             ),
@@ -588,7 +595,7 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
                 .collect();
             let paths: Vec<_> = continuations
                 .iter()
-                .map(|state| state.0.1.as_path())
+                .map(|state| state.0.1.as_ref())
                 .collect();
             let requested = budget.remaining_entries().saturating_add(1);
             let follow = traversal_symlink_policy(policy, continuations[0].0.2);
