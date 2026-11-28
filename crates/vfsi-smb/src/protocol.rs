@@ -920,10 +920,15 @@ pub(super) fn require_status(
     }
 }
 
-/// Decode a confirmed standalone CREATE. If this fails, a usable FileId
-/// cannot be established and cleanup must retire the original session.
-pub(super) fn decode_standalone_create(body: &[u8]) -> VfResult<CreateResponse> {
-    let response = CreateResponse::unpack(&mut ReadCursor::new(body))
+/// Validate and decode a standalone CREATE reply. An InvalidReply leaves
+/// cleanup ownership unknown, so the caller must retire the original session.
+pub(super) fn decode_standalone_create(
+    frame: &smb2::client::Frame,
+    index: usize,
+    select_body: impl FnOnce(&[u8]) -> &[u8],
+) -> VfResult<CreateResponse> {
+    require_status(frame, Command::Create, index)?;
+    let response = CreateResponse::unpack(&mut ReadCursor::new(select_body(&frame.body)))
         .map_err(|error| vfsi_core::internal::errors::invalid_reply(error.to_string()))?;
     if response.file_id == FileId::SENTINEL {
         return Err(vfsi_core::internal::errors::invalid_reply(

@@ -394,21 +394,22 @@ impl SmbVecFs {
         frame: &smb2::client::Frame,
         index: usize,
     ) -> VfResult<CreateResponse> {
-        require_status(frame, Command::Create, index)?;
-        let body = frame.body.as_slice();
-        #[cfg(feature = "test-faults")]
-        let body = if self
-            .inject_open_fault(OpenFaultPoint::MalformedSmbCreateReply { index })
-            .is_err()
-        {
-            &[]
-        } else {
+        protocol::decode_standalone_create(frame, index, |body| {
+            #[cfg(feature = "test-faults")]
+            if self
+                .inject_open_fault(OpenFaultPoint::MalformedSmbCreateReply { index })
+                .is_err()
+            {
+                return &[];
+            }
             body
-        };
-        protocol::decode_standalone_create(body).inspect_err(|_| {
-            // End the socket to release non-durable opens on this epoch.
-            // The malformed reply cannot be used to send a targeted CLOSE.
-            self.tree.retire();
+        })
+        .inspect_err(|error| {
+            if vfsi_core::transport_kind(error) == Some(vfsi_core::TransportKind::InvalidReply) {
+                // Without a usable FileId, end the socket to release
+                // the non-durable opens on this epoch.
+                self.tree.retire();
+            }
         })
     }
 

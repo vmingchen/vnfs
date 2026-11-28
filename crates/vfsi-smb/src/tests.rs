@@ -45,6 +45,31 @@ fn bounded_runtime_drives_concurrent_callers_and_background_tasks() {
 }
 
 #[test]
+fn standalone_create_distinguishes_invalid_replies_from_server_rejections() {
+    let mut frame = smb2::client::Frame {
+        header: smb2::msg::header::Header::new_request(Command::Close),
+        body: Vec::new(),
+        raw: Vec::new(),
+    };
+    frame.header.status = NtStatus::ACCESS_DENIED;
+    let error = protocol::decode_standalone_create(&frame, 0, |_| {
+        panic!("an unrelated command must not reach the CREATE decoder")
+    })
+    .unwrap_err();
+    assert_eq!(
+        vfsi_core::transport_kind(&error),
+        Some(vfsi_core::TransportKind::InvalidReply)
+    );
+    frame.header.command = Command::Create;
+    let error = protocol::decode_standalone_create(&frame, 0, |_| {
+        panic!("a rejected CREATE has no success body")
+    })
+    .unwrap_err();
+    assert_eq!(test_native_code(&error), NtStatus::ACCESS_DENIED.0);
+    assert!(vfsi_core::transport_kind(&error).is_none());
+}
+
+#[test]
 fn create_handle_survives_later_compound_waiter_errors() {
     enum Response {
         Create(FileId),

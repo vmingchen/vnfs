@@ -702,7 +702,7 @@ jobs:
           printf 'preserve\n' > "$nested_root/child/hidden"
           sudo mount --bind "$nested_source" "$nested_root/child"
           VFSI_AUTO_TEST_MOUNT=/mnt/vnfs-ci-auto VFSI_AUTO_TEST_ALIAS_MOUNT=/mnt/vnfs-ci-auto-alias VFSI_AUTO_TEST_READONLY_MOUNT=/mnt/vnfs-ci-discovery-ro VFSI_AUTO_TEST_BIND="$bind_target" VFSI_AUTO_TEST_NESTED_ROOT="$nested_root" \
-            cargo test -p vnfs --lib auto::tests::live_ -- --ignored --nocapture --test-threads=1 \
+            cargo test -p vnfs --features test-faults --lib auto::tests::live_ -- --ignored --nocapture --test-threads=1 \
               --skip live_retained_directory_cursor_rechecks_filesystem_credentials
           # This regression changes fsuid and must run alone as root; never
           # elevate Cargo or the rest of the mount tests with it.
@@ -715,9 +715,10 @@ jobs:
           VFSI_NFS_TEST_MOUNT=/mnt/vnfs-ci-auto VFSI_NFS_TEST_MOUNT_RO=/mnt/vnfs-ci-discovery-ro \
             cargo test -p vnfs --lib native_nfs::mount_tests -- --ignored --nocapture --test-threads=1
           VFSI_NFS_TEST_MOUNT=/mnt/vnfs-ci-auto VFSI_NFS_TEST_MOUNT_RO=/mnt/vnfs-ci-discovery-ro \
-            cargo test -p vfsi-nfs --lib nfs::tests::live_read_only_mount -- --ignored --nocapture
+            cargo test -p vfsi-nfs --lib nfs::tests::live_ -- --ignored --nocapture --test-threads=1
           VFSI_AUTO_TEST_MOUNT=/mnt/vnfs-ci-auto \
-            cargo test -p vnfs --test nfs shared_pruning_contract_on_auto_nfs -- --exact --ignored --nocapture --test-threads=1
+            cargo test -p vnfs --test nfs -- --exact --ignored --nocapture --test-threads=1 \
+              shared_pruning_contract_on_auto_nfs portable_auto_directory_vectors_preflight_and_retain_identity
       - name: Protect transfer sources behind directory bind mounts
         run: |
           fixture=$(mktemp -d "${TMPDIR:-/tmp}/vnfs transfer.XXXXXXXX")

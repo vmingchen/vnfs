@@ -148,22 +148,24 @@ impl VectorBackend for SmbVecFs {
                     .execute(Command::Create, &request, Some(tree_id))
                     .await
                     .map_err(|error| protocol::wire_failure(smb_error(error, 0), None))?;
-                require_status(&frame, Command::Create, index)
-                    .map_err(|error| protocol::wire_failure(error, None))?;
-                let body = frame.body.as_slice();
-                #[cfg(feature = "test-faults")]
-                let body = if injector.as_ref().is_some_and(|injector| {
-                    injector
-                        .check(&OpenFaultPoint::MalformedSmbCreateReply { index })
-                        .is_err()
-                }) {
-                    &[]
-                } else {
+                let response = protocol::decode_standalone_create(&frame, index, |body| {
+                    #[cfg(feature = "test-faults")]
+                    if injector.as_ref().is_some_and(|injector| {
+                        injector
+                            .check(&OpenFaultPoint::MalformedSmbCreateReply { index })
+                            .is_err()
+                    }) {
+                        return &[];
+                    }
                     body
-                };
-                let response = protocol::decode_standalone_create(body).map_err(|error| {
-                    malformed_create.set(true);
-                    OpError::unknown(error, None)
+                })
+                .map_err(|error| {
+                    if vfsi_core::transport_kind(&error)
+                        == Some(vfsi_core::TransportKind::InvalidReply)
+                    {
+                        malformed_create.set(true);
+                    }
+                    protocol::wire_failure(error, None)
                 })?;
                 Ok::<_, OpError>((response.file_id, response.end_of_file))
             }

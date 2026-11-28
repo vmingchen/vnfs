@@ -477,6 +477,18 @@ class RustRunnerTests(unittest.TestCase):
         for target in ("prr_exclusive_symlinks", "prr_rust20_round11", "prr_session_identity"):
             self.assertIn("--test " + target, live)
         self.assertIn("-p vnfs --features test-faults --lib auto::tests::live_", live)
+        mounted = workflow.split("- name: Verify Auto routes an AUTH_SYS mount to direct NFS", 1)[1]
+        mounted = mounted.split("- name:", 1)[0]
+        self.assertIn("VFSI_AUTO_TEST_MOUNT=/mnt/vnfs-ci-auto", mounted)
+        self.assertIn(
+            "-p vnfs --features test-faults --lib auto::tests::live_ -- --ignored",
+            mounted,
+        )
+        self.assertIn("--skip live_retained_directory_cursor_rechecks_filesystem_credentials",
+                      mounted)
+        self.assertIn("-p vfsi-nfs --lib nfs::tests::live_ -- --ignored", mounted)
+        self.assertIn("shared_pruning_contract_on_auto_nfs", mounted)
+        self.assertIn("portable_auto_directory_vectors_preflight_and_retain_identity", mounted)
 
     def test_full_stops_at_a_failed_backend_and_records_subsecond_timings(self):
         cargo = self.bin / "cargo"
