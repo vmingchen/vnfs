@@ -104,6 +104,8 @@ pub struct NfsConnectOptions {
     /// Root of the application-visible namespace within the NFS pseudo-root.
     pub root: PathBuf,
     pub minorversion: Option<u32>,
+    /// Transport setup timeout. Explicit-port endpoints share the TCP dial
+    /// budget across resolved addresses after synchronous name resolution.
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub authentication: NfsAuth,

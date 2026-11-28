@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::raw::c_void;
 use std::os::raw::{c_char, c_int};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libntirpc_sys::*;
 
@@ -147,6 +147,39 @@ fn default_service_principal(endpoint: &str) -> String {
     format!("nfs@{host}")
 }
 
+fn remaining_tcp_connect_timeout(timeout: Duration, elapsed: Duration) -> RpcResult<Duration> {
+    // Keep the zero-timeout behavior of TcpStream::connect_timeout.
+    if timeout.is_zero() {
+        return Ok(timeout);
+    }
+    let remaining = timeout.saturating_sub(elapsed);
+    if remaining.is_zero() {
+        return Err(RpcError::transport_with_kind(
+            vfsi_core::TransportKind::Timeout,
+            "TCP connect timeout exhausted across resolved addresses",
+        ));
+    }
+    Ok(remaining)
+}
+
+#[test]
+fn explicit_connect_attempts_share_one_timeout_budget() {
+    let timeout = Duration::from_millis(250);
+    assert_eq!(
+        remaining_tcp_connect_timeout(timeout, Duration::ZERO).unwrap(),
+        timeout
+    );
+    assert_eq!(
+        remaining_tcp_connect_timeout(timeout, Duration::from_millis(190)).unwrap(),
+        Duration::from_millis(60)
+    );
+    let expired = remaining_tcp_connect_timeout(timeout, timeout).unwrap_err();
+    assert_eq!(
+        expired.transport_kind,
+        Some(vfsi_core::TransportKind::Timeout)
+    );
+}
+
 /// Create a libntirpc client over an explicitly addressed TCP stream.
 /// `clnt_ncreate_timed` performs RPC service discovery and treats `host:port`
 /// as a malformed hostname, so explicit endpoints use the lower-level
@@ -162,9 +195,15 @@ fn connect_explicit_endpoint(
         Ok(addresses) => addresses,
         Err(error) => return Some(Err(RpcError::from_io(error))),
     };
+    // libc name resolution is synchronous and precedes the TCP budget.
+    let started = Instant::now();
     let mut last_error = None;
     for address in addresses {
-        let stream = match TcpStream::connect_timeout(&address, connect_timeout) {
+        let remaining = match remaining_tcp_connect_timeout(connect_timeout, started.elapsed()) {
+            Ok(remaining) => remaining,
+            Err(error) => return Some(Err(error)),
+        };
+        let stream = match TcpStream::connect_timeout(&address, remaining) {
             Ok(stream) => stream,
             Err(error) => {
                 last_error = Some(RpcError::from_io(error));

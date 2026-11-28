@@ -119,12 +119,14 @@ unsafe fn validate_output(out: *mut vfsi_object_id) -> bool {
 /// A failed backend run retains confirmed sibling identities and leaves later
 /// runs not attempted.
 /// Planning is bounded by the default directory entry/path-byte limits.
+/// A count above the entry limit returns EFBIG with VFSI_INDEX_UNKNOWN
+/// without accessing either array.
 ///
 /// # Safety
 /// Follow the module C pointer contract. Each out supplies a readable 8-byte
 /// header and exclusive storage for its declared size, at least the v1 layout.
 /// Older/smaller headers are rejected without reading/writing past the header.
-/// No pointers/outputs may alias. count zero permits null arrays.
+/// No pointers/outputs may alias. Zero and oversized counts permit null arrays.
 #[no_mangle]
 pub unsafe extern "C" fn vfsi_get_object_idv(
     fs: *mut vfsi_fs,
@@ -142,7 +144,7 @@ pub unsafe extern "C" fn vfsi_get_object_idv(
         }
         if count > vfsi_sync::DEFAULT_DIRECTORY_MAX_ENTRIES {
             return vfsi_result::base(
-                0,
+                C_INDEX_UNKNOWN,
                 VFSI_ERROR_FILESYSTEM,
                 libc::EFBIG as u32,
                 "identity request count exceeds planning limit",

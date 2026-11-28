@@ -62,6 +62,8 @@ separate versioned `vfsi_object_id` and these optional exports:
 - `vfsi_get_object_idv(fs, ops, count, results)` batches paths and retained
   descriptors. Set a path operation's `fd` to -1, or a descriptor operation's
   `path` to NULL. Follow/no-follow changes partition the vector into runs.
+  If the count exceeds the planning entry limit, the call returns `EFBIG`
+  with `VFSI_INDEX_UNKNOWN` and leaves both arrays untouched.
 
 All three return `vfsi_result`. Initialize each output header before calling:
 

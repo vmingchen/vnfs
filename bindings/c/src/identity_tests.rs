@@ -919,6 +919,23 @@ fn cursor_identity_uses_inline_attrs_without_getattr_and_rejects_missing_ids() {
 }
 
 #[test]
+fn oversized_identity_request_rejects_without_accessing_array_storage() {
+    let (fs, calls) = fake(AttrMask::empty(), false, false);
+    let status = unsafe {
+        vfsi_get_object_idv(
+            fs,
+            std::ptr::null(),
+            vfsi_sync::DEFAULT_DIRECTORY_MAX_ENTRIES + 1,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(status.index, C_INDEX_UNKNOWN);
+    assert_eq!(status.err_no, libc::EFBIG as u32);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    unsafe { vfsi_free(fs) };
+}
+
+#[test]
 fn identity_validation_missing_descriptor_keeps_its_input_index_without_dispatch() {
     for missing in 0..2 {
         let (fs, calls) = fake(AttrMask::empty(), false, false);
