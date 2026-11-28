@@ -339,6 +339,9 @@ pub mod faults {
             continuation: bool,
         },
         BeforeSizeQuery,
+        BeforeSmbSetInfo {
+            index: usize,
+        },
         AfterSmbSetSize,
         BeforeFollowSymlink {
             index: usize,

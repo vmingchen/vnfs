@@ -2500,6 +2500,91 @@ fn live_setattrs_preserves_unrequested_timestamps() {
 
 #[cfg(feature = "test-faults")]
 #[test]
+fn live_setattrs_leaves_siblings_eligible_after_unsent_set_info() {
+    use vfsi_core::{
+        FailureState,
+        internal::faults::{FaultScript, OpenFaultPoint},
+    };
+
+    let Some(mut fs) = sync_test_backend() else {
+        return;
+    };
+    let root = PathBuf::from(format!("/vfsi-setattrs-admission-{}", std::process::id()));
+    fs.ensure_dir_impl(&root, 0o777).unwrap();
+    let paths = [root.join("first"), root.join("second")];
+    let files: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            let file = fs
+                .open_raw_impl(path, libc::O_CREAT | libc::O_RDWR, 0o666)
+                .unwrap();
+            fs.write_raw_impl(&file, 0, b"original").unwrap();
+            file
+        })
+        .collect();
+    let updates: Vec<_> = files
+        .iter()
+        .cloned()
+        .map(|file| VfAttrs {
+            file,
+            masks: AttrMask::SIZE,
+            size: 2,
+            ..VfAttrs::default()
+        })
+        .collect();
+    let unsent = || {
+        Arc::new(FaultScript::one(
+            OpenFaultPoint::BeforeSmbSetInfo { index: 0 },
+            vfsi_core::internal::errors::transport(
+                vfsi_core::TransportKind::Timeout,
+                "SET_INFO rejected before submission",
+            ),
+        ))
+    };
+    let fault = unsent();
+    fs.set_fault_injector(fault.clone());
+    let outcomes = fs.vsetattrs_raw_impl(&updates).unwrap();
+    assert!(fault.is_consumed());
+    assert_eq!(
+        outcomes[0].as_ref().unwrap_err().state(),
+        FailureState::NotAttempted
+    );
+    assert!(outcomes[1].is_ok());
+    assert_eq!(fs.read_raw_impl(&files[0], 0, 8).unwrap(), b"original");
+    assert_eq!(fs.read_raw_impl(&files[1], 0, 8).unwrap(), b"or");
+
+    // Path timestamps open a temporary handle first. An unsent SET_INFO is
+    // still a definite failure, but that logical input has started.
+    let fault = unsent();
+    fs.set_fault_injector(fault.clone());
+    let updates = [&paths[0], &root].map(|path| VfAttrs {
+        file: FileOperand::from_os_path(path),
+        masks: AttrMask::MTIME,
+        mtime_sec: 1_700_000_000,
+        ..VfAttrs::default()
+    });
+    let outcomes = fs.vsetattrs_raw_impl(&updates).unwrap();
+    assert!(fault.is_consumed());
+    assert_eq!(
+        outcomes[0].as_ref().unwrap_err().state(),
+        FailureState::Failed
+    );
+    assert!(outcomes[1].is_ok());
+
+    assert!(
+        fs.vclose_owned_impl(files)
+            .unwrap()
+            .into_iter()
+            .all(|outcome| outcome.is_ok())
+    );
+    for path in paths {
+        fs.unlink_impl(&path).unwrap();
+    }
+    fs.unlink_impl(&root).unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
 fn live_setattrs_isolates_unsupported_missing_and_closed_inputs() {
     use vfsi_core::FailureState;
     let Some(mut fs) = sync_test_backend() else {

@@ -518,10 +518,18 @@ impl VectorBackend for SmbVecFs {
                 let size = attrs.masks.contains(AttrMask::SIZE).then_some(attrs.size);
                 let update_handle = |backend: &mut Self, id| {
                     if let Some(size) = size {
-                        backend.set_size_handle(id, size)?;
+                        backend.set_size_outcome(id, size, index)?;
                     }
                     if atime != 0 || mtime != 0 {
-                        backend.set_times_handle(id, atime, mtime, index)?;
+                        backend
+                            .set_times_handle(id, atime, mtime, index)
+                            .map_err(|error| {
+                                if size.is_some() {
+                                    after_prior_dispatch(error)
+                                } else {
+                                    error
+                                }
+                            })?;
                     }
                     Ok(())
                 };
@@ -537,13 +545,13 @@ impl VectorBackend for SmbVecFs {
                         self.set_times_path(path, atime, mtime, index)
                     }
                 }
-                .map_err(|mut cause: std::io::Error| {
-                    if vfsi_core::transport_kind(&(cause)).is_some() {
-                        unavailable = Some(vfsi_core::internal::errors::share_in_place(&mut cause));
-                        OpError::unknown(cause, None)
-                    } else {
-                        OpError::failed(cause, None)
+                .map_err(|mut error| {
+                    if error.state() == vfsi_core::FailureState::Unknown
+                        || self.client.is_disconnected()
+                    {
+                        unavailable = Some(vfsi_core::internal::errors::share_op_cause(&mut error));
                     }
+                    error
                 })
             })
             .collect())

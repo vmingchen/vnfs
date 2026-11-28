@@ -571,7 +571,7 @@ impl SmbVecFs {
             let written = self
                 .raw_write(id, 0, data)
                 .map_err(|error| copy_progress(error, 0))? as u64;
-            self.set_size_outcome(id, written)
+            self.set_size_outcome(id, written, 0)
                 .map_err(|error| copy_progress(error, written))?;
             self.flush_outcome(id)
                 .map_err(|error| copy_progress(error, written))?;
@@ -648,6 +648,7 @@ impl SmbVecFs {
             self.set_size_outcome(
                 dst_id,
                 checked_offset(pair.dst_offset, copied).map_err(failed)?,
+                0,
             )
             .map_err(|error| copy_progress(error, copied))?;
             self.flush_outcome(dst_id)
@@ -979,8 +980,9 @@ mod benchmarks {
                                         .map_err(|error| smb_error(error, None))?;
                                     backend
                                         .with_temporary_write_handle(&destination, |backend, id| {
-                                            backend.set_size_handle(id, copied)
+                                            backend.set_size_outcome(id, copied, 0)
                                         })
+                                        .map_err(OpError::into_cause)
                                 })
                                 .collect()
                         };
