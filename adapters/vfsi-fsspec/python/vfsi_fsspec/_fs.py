@@ -169,8 +169,14 @@ def _require_regular_local_file(attrs, path, index):
     return attrs
 
 
+def _check_transfer_destination(source, path, identity, index=None):
+    if source is not None and source[1] == identity:
+        error = shutil.SameFileError(f"{source[0]!r} and {path!r} are the same file")
+        raise _oserror(error, path, index=index)
+
+
 @contextmanager
-def _open_local_transfer(path, mode, index=None):
+def _open_local_transfer(path, mode, index=None, *, transfer_source=None):
     # Validate twice: a FIFO can replace the path after the first stat. Do
     # not wait for a peer or truncate a replacement before checking the fd.
     try:
@@ -179,11 +185,17 @@ def _open_local_transfer(path, mode, index=None):
         if mode == "rb":
             raise
 
+    attrs = None
+
     def opener(filename, flags):
+        nonlocal attrs
         fd = os.open(filename, (flags & ~os.O_TRUNC) | os.O_NONBLOCK)
         try:
-            _require_regular_local_file(os.fstat(fd), filename, index)
+            attrs = _require_regular_local_file(os.fstat(fd), filename, index)
             if flags & os.O_TRUNC:
+                _check_transfer_destination(
+                    transfer_source, filename, (attrs.st_dev, attrs.st_ino), index
+                )
                 os.ftruncate(fd, 0)
         except BaseException:
             os.close(fd)
@@ -193,7 +205,7 @@ def _open_local_transfer(path, mode, index=None):
     with ExitStack() as stack:
         file = open(path, mode, buffering=0 if mode == "wb" else -1, opener=opener)
         stack.push(partial(_close_reader_on_exit, file))
-        yield file
+        yield file, attrs
 
 
 def _rebase_error(error, indices, paths):
@@ -1856,7 +1868,17 @@ class _RawVfsiFile(io.RawIOBase):
     ``wb`` truncates and ``ab`` appends at open time, matching POSIX ``open()``.
     """
 
-    def __init__(self, fs, path, mode="rb", fd=None, identity=None, *, regular=False):
+    def __init__(
+        self,
+        fs,
+        path,
+        mode="rb",
+        fd=None,
+        identity=None,
+        *,
+        regular=False,
+        transfer_source=None,
+    ):
         super().__init__()
         # Set these first so close()/__del__ are safe even if later
         # initialization (e.g. an unsupported mode) raises.
@@ -1881,7 +1903,7 @@ class _RawVfsiFile(io.RawIOBase):
                 with self.fs._cache_mutation(
                     [self.path], namespace=True, follow_final=self._base_mode[0] != "x"
                 ):
-                    self._ensure_open()
+                    self._ensure_open(transfer_source=transfer_source)
             except BaseException as error:
                 _close_reader_on_exit(self, type(error), error, error.__traceback__)
                 raise
@@ -1905,7 +1927,7 @@ class _RawVfsiFile(io.RawIOBase):
         # A pinned reader still needs its descriptor after a failed reopen.
         return self._fd is not None or self._identity_required
 
-    def _ensure_open(self):
+    def _ensure_open(self, *, transfer_source=None):
         if self._broken:
             raise ConnectionError("write handle is unusable after a failed operation")
         self.fs._client.ensure_ready()
@@ -1935,6 +1957,7 @@ class _RawVfsiFile(io.RawIOBase):
                     self.path,
                     self._native_mode(),
                     regular=require_regular,
+                    transfer_source=transfer_source,
                 )
             except FileNotFoundError:
                 if self._identity_required:
@@ -1962,6 +1985,9 @@ class _RawVfsiFile(io.RawIOBase):
                         and self._base_mode == "w"
                         and self.fs._nonblocking_upload
                     ):
+                        _check_transfer_destination(
+                            transfer_source, self.path, _handle_identity(attrs)
+                        )
                         self.fs._client.ftruncate(fd, 0)
             except BaseException:
                 # Do not publish a reopened descriptor until its identity has
@@ -2268,6 +2294,7 @@ class VfsiFile(AbstractBufferedFile):
         *,
         input_floor=0,
         regular=False,
+        transfer_source=None,
     ):
         # Validate options before a creating/truncating native OPEN.
         self._closed = True
@@ -2281,7 +2308,13 @@ class VfsiFile(AbstractBufferedFile):
                 # grouped file needs its own copy of the validated data.
                 self._cache_options["data"] = dict(data)
         self._raw = _RawVfsiFile(
-            fs, path, mode, fd=fd, identity=identity, regular=regular
+            fs,
+            path,
+            mode,
+            fd=fd,
+            identity=identity,
+            regular=regular,
+            transfer_source=transfer_source,
         )
         self._raw._input_floor = input_floor
         try:
@@ -6630,10 +6663,17 @@ class VfsiFileSystem(AbstractFileSystem):
             if empty_budget:
                 _require_empty_read(remote, internal, 0)
             if outfile is None:
+                transfer_source = None
+                if self.backend == "dummy":
+                    identity = getattr(getattr(remote, "_raw", None), "_identity", None)
+                    if identity is not None:
+                        transfer_source = (internal, identity)
                 local = LocalFileSystem(auto_mkdir=True)
                 local.makedirs(local._parent(lpath), exist_ok=True)
-                outfile = stack.enter_context(
-                    _open_local_transfer(lpath, "wb", input_index)
+                outfile, _ = stack.enter_context(
+                    _open_local_transfer(
+                        lpath, "wb", input_index, transfer_source=transfer_source
+                    )
                 )
             if not empty_budget:
                 self._copy_remote_to_fileobj(
@@ -6837,9 +6877,18 @@ class VfsiFileSystem(AbstractFileSystem):
                     else:
                         child.set_size(len(buf))
                         local.makedirs(local._parent(local_path), exist_ok=True)
+                        transfer_source = None
+                        attrs = stats[public_index]
+                        if self.backend == "dummy" and attrs is not None:
+                            identity = _handle_identity(attrs)
+                            if identity is not None:
+                                transfer_source = (remote_path, identity)
                         with _open_local_transfer(
-                            local_path, "wb", public_index
-                        ) as out:
+                            local_path,
+                            "wb",
+                            public_index,
+                            transfer_source=transfer_source,
+                        ) as (out, _):
                             _write_fully(out, buf, on_progress=child.relative_update)
                 del buf
                 callback.relative_update()
@@ -6863,19 +6912,19 @@ class VfsiFileSystem(AbstractFileSystem):
         on_progress = callback.relative_update if callback is not None else None
         internal = self._checked_strip_protocol(remote_path)
         with self._rollback_transaction_writers() as open_tracked, ExitStack() as stack:
-            source = stack.enter_context(
+            source, attrs = stack.enter_context(
                 _open_local_transfer(local_path, "rb", input_index)
             )
-            callback.set_size(
-                os.fstat(source.fileno()).st_size
-                if source_size is None
-                else source_size
-            )
+            callback.set_size(attrs.st_size if source_size is None else source_size)
+            if mode == "overwrite" and self.backend == "dummy":
+                open_kwargs["_regular_file"] = True
+                open_kwargs["_transfer_source"] = (
+                    local_path,
+                    (attrs.st_dev, attrs.st_ino),
+                )
             if create_parents:
                 open_kwargs["_create_parents"] = True
             native_mode = "xb" if mode == "create" else "wb"
-            if mode == "overwrite" and self.backend == "dummy":
-                open_kwargs["_regular_file"] = True
             if input_index is None:
                 remote = open_tracked(self.open, internal, native_mode, **open_kwargs)
             else:
@@ -7078,20 +7127,69 @@ class VfsiFileSystem(AbstractFileSystem):
         def upload_batched(items):
             if not items:
                 return
-            self._write_batch(
-                [
-                    self._checked_strip_protocol(remote_path)
-                    for _, remote_path, _, _ in items
-                ],
-                [data for _, _, data, _ in items],
-                mode=mode,
-                callback=callback,
-                callback_pairs=[
-                    (local_path, remote_path) for local_path, remote_path, _, _ in items
-                ],
-                input_indices=[index for _, _, _, index in items],
-                set_callback_size=False,
-            )
+            paths = [
+                self._checked_strip_protocol(remote_path)
+                for _, remote_path, _, _, _ in items
+            ]
+            same_file = None
+            if self.backend == "dummy" and mode == "overwrite" and not self._intrans:
+                try:
+                    attrs, _ = self._client.stat_many(
+                        [self._native_path(path) for path in paths]
+                    )
+                except Exception as error:
+                    _rebase_error(error, [item[3] for item in items], paths)
+                    raise
+                if len(attrs) != len(items):
+                    raise OSError(
+                        errno.EIO, "invalid upload destination metadata count"
+                    )
+                # The staged sources were checked on their open descriptors.
+                # The destination paths can still change before native WRITE.
+                selected = []
+                selected_paths = []
+                for item, path, attr in zip(items, paths, attrs):
+                    local_path, _, _, index, identity = item
+                    try:
+                        if attr is not None:
+                            _check_transfer_destination(
+                                (local_path, identity),
+                                path,
+                                _handle_identity(attr),
+                                index,
+                            )
+                    except shutil.SameFileError as error:
+                        same_file = same_file or error
+                    else:
+                        selected.append(item)
+                        selected_paths.append(path)
+                items, paths = selected, selected_paths
+            if items:
+                try:
+                    self._write_batch(
+                        paths,
+                        [data for _, _, data, _, _ in items],
+                        mode=mode,
+                        callback=callback,
+                        callback_pairs=[
+                            (local_path, remote_path)
+                            for local_path, remote_path, _, _, _ in items
+                        ],
+                        input_indices=[index for _, _, _, index, _ in items],
+                        set_callback_size=False,
+                    )
+                except Exception as error:
+                    index = getattr(error, "index", None)
+                    if (
+                        same_file is not None
+                        and type(index) is int
+                        and same_file.index < index
+                        and not _is_uncertain_mutation(error)
+                    ):
+                        raise same_file from error
+                    raise
+            if same_file is not None:
+                raise same_file
 
         if kwargs:
             for (local_path, remote_path, public_index), size in zip(pairs, sizes):
@@ -7108,19 +7206,33 @@ class VfsiFileSystem(AbstractFileSystem):
             for i in batch:
                 local_path, remote_path, public_index = pairs[i]
                 remaining = self.max_batch_bytes - staged_bytes
-                with _open_local_transfer(local_path, "rb", public_index) as fh:
+                with _open_local_transfer(local_path, "rb", public_index) as (
+                    fh,
+                    attrs,
+                ):
                     data = fh.read(remaining + 1)
                 if len(data) > remaining:
                     upload_batched(staged)
                     staged = []
                     staged_bytes = 0
                     if remaining < self.max_batch_bytes:
-                        with _open_local_transfer(local_path, "rb", public_index) as fh:
+                        with _open_local_transfer(local_path, "rb", public_index) as (
+                            fh,
+                            attrs,
+                        ):
                             data = fh.read(self.max_batch_bytes + 1)
                     if len(data) > self.max_batch_bytes:
                         upload_streamed(local_path, remote_path, sizes[i], public_index)
                         continue
-                staged.append((local_path, remote_path, data, public_index))
+                staged.append(
+                    (
+                        local_path,
+                        remote_path,
+                        data,
+                        public_index,
+                        (attrs.st_dev, attrs.st_ino),
+                    )
+                )
                 staged_bytes += len(data)
             upload_batched(staged)
 
@@ -7176,7 +7288,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 signature.bind(block_size, None, 0, **options)
         return block_size, cache_type, options
 
-    def _open_descriptor(self, path, mode, *, regular=False):
+    def _open_descriptor(self, path, mode, *, regular=False, transfer_source=None):
         native = self._native_path(path)
         if regular and mode == "wb" and self.backend == "dummy":
             if self._nonblocking_upload:
@@ -7190,13 +7302,17 @@ class VfsiFileSystem(AbstractFileSystem):
             # Older adapters only support nonblocking readers. Reject an
             # existing nonregular destination before their ordinary OPEN.
             try:
-                kind = self._client.stat(native)["type"]
+                attrs = self._client.stat(native)
             except FileNotFoundError:
                 pass
             else:
+                kind = attrs["type"]
                 if kind != "file":
                     code = errno.EISDIR if kind == "directory" else errno.EINVAL
                     raise _oserror(code, path)
+                _check_transfer_destination(
+                    transfer_source, path, _handle_identity(attrs)
+                )
         if regular and mode != "wb" and self._nonblocking_download:
             # A local fixture path can turn into a FIFO after metadata
             # classification. Let OPEN return so fstat can vet the descriptor.
@@ -7217,6 +7333,7 @@ class VfsiFileSystem(AbstractFileSystem):
         _create_parents=False,
         _input_floor=0,
         _regular_file=False,
+        _transfer_source=None,
         **kwargs,
     ):
         internal = self._checked_strip_protocol(path)
@@ -7277,6 +7394,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 identity=identity,
                 input_floor=_input_floor,
                 regular=_regular_file,
+                transfer_source=_transfer_source,
             )
             setup = _SCALAR_CACHE_SETUP.get()
             if (

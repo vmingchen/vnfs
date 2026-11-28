@@ -441,3 +441,26 @@ def test_seek_accepts_index_protocol(tmp_path):
         with fs.open("/data", "rb", cache_type="none") as handle:
             assert handle.seek(Offset()) == 2
             assert handle.read() == b"cd"
+
+
+@pytest.mark.parametrize("hardlink", [False, True])
+def test_eager_get_rejects_same_inode_before_truncate(dummy_fs, tmp_path, hardlink):
+    import os
+    import shutil
+
+    path = "/eager-copy"
+    original = tmp_path / "root" / "eager-copy"
+    destination = tmp_path / "eager-alias" if hardlink else original
+    payload = b"retain the original bytes"
+    dummy_fs.pipe_file(path, payload)
+    if hardlink:
+        os.link(original, destination)
+
+    with pytest.raises(shutil.SameFileError) as caught:
+        dummy_fs.get([path], [destination])
+
+    assert caught.value.index == 0
+    assert original.read_bytes() == payload
+    assert destination.read_bytes() == payload
+    assert os.path.samefile(original, destination)
+    assert not dummy_fs._client._fds

@@ -4,6 +4,8 @@ import bz2
 import errno
 import gzip
 import lzma
+import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -831,6 +833,143 @@ def test_streamed_upload_keeps_destination_if_descriptor_validation_fails(
     fs.put_file(local, "/destination")
     destination.chmod(0o600)
     assert fs.cat_file("/destination") == b"new"
+
+
+@pytest.mark.parametrize("route", ["get_file", "get", "put_file", "put"])
+@pytest.mark.parametrize("hardlink", [False, True])
+def test_streamed_transfer_rejects_the_same_inode(dummy_fs, tmp_path, route, hardlink):
+    fs = dummy_fs
+    # Force the vector routes to stream the aliased input after a small sibling.
+    fs.max_batch_bytes = 2
+    original = b"original data"
+    remote = tmp_path / "root" / "data"
+    fs.pipe_file("/data", original)
+    output = tmp_path / "other"
+    if hardlink:
+        local = tmp_path / "hardlink"
+        os.link(remote, local)
+    else:
+        local = remote
+
+    with pytest.raises(shutil.SameFileError) as caught:
+        if route == "get_file":
+            fs.get_file("/data", local)
+        elif route == "get":
+            fs.pipe_file("/before", b"x")
+            fs.get(["/before", "/data"], [output, local])
+        elif route == "put_file":
+            fs.put_file(local, "/data")
+        else:
+            output.write_bytes(b"x")
+            fs.put([output, local], ["/before", "/data"])
+
+    if route in ("get", "put"):
+        assert caught.value.index == 1
+    if route == "get":
+        assert output.read_bytes() == b"x"
+    elif route == "put":
+        assert fs.cat_file("/before") == b"x"
+    assert remote.read_bytes() == local.read_bytes() == original
+    assert not fs._client._fds
+
+
+def test_eager_dummy_put_skips_same_file_and_keeps_siblings_in_one_vector(
+    dummy_fs, tmp_path, monkeypatch
+):
+    from fsspec.callbacks import Callback
+
+    fs = dummy_fs
+    fs.pipe_file("/data", b"original")
+    remote = tmp_path / "root" / "data"
+    alias = tmp_path / "hardlink"
+    os.link(remote, alias)
+    local = tmp_path / "source"
+    local.write_bytes(b"sibling")
+    native_write = fs._client.write_many
+    batches = []
+
+    def record_write(paths, values, **kwargs):
+        batches.append(list(paths))
+        return native_write(paths, values, **kwargs)
+
+    monkeypatch.setattr(fs._client, "write_many", record_write)
+    callback = Callback()
+    with pytest.raises(shutil.SameFileError) as caught:
+        fs.put([local, alias, local], ["/before", "/data", "/after"], callback=callback)
+
+    assert caught.value.index == 1
+    assert caught.value.filename == "/data"
+    assert callback.size == 3 and callback.value == 2
+    assert batches == [["/before", "/after"]]
+    assert remote.read_bytes() == alias.read_bytes() == b"original"
+    assert fs.cat(["/before", "/after"]) == {
+        "/before": b"sibling",
+        "/after": b"sibling",
+    }
+    assert not fs._client._fds
+
+
+def test_eager_dummy_put_rejects_short_destination_metadata(
+    dummy_fs, tmp_path, monkeypatch
+):
+    fs = dummy_fs
+    fs.pipe_file("/target", b"original")
+    local = tmp_path / "source"
+    local.write_bytes(b"new")
+    monkeypatch.setattr(fs._client, "stat_many", lambda paths: ([], {}))
+
+    with pytest.raises(
+        OSError, match="invalid upload destination metadata count"
+    ) as caught:
+        fs.put([local], ["/target"])
+
+    assert caught.value.errno == errno.EIO
+    assert (tmp_path / "root" / "target").read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("direction", ["get", "put"])
+def test_streamed_transfer_checks_destination_identity_at_open(
+    dummy_fs, tmp_path, monkeypatch, direction
+):
+    fs = dummy_fs
+    root = tmp_path / "root"
+    source = root / "source"
+    destination = root / "destination"
+    retained = root / "retained"
+    source.write_bytes(b"source bytes")
+    destination.write_bytes(b"destination bytes")
+
+    def replace_destination():
+        destination.rename(retained)
+        os.link(source, destination)
+
+    if direction == "get":
+        open_file = os.open
+
+        def retarget(path, flags, *args, **kwargs):
+            if os.fspath(path) == str(destination) and flags & os.O_WRONLY:
+                replace_destination()
+            return open_file(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", retarget)
+        with pytest.raises(shutil.SameFileError):
+            fs.get_file("/source", destination)
+    else:
+        assert fs._nonblocking_upload
+        open_file = fs._client.open
+
+        def retarget(path, mode, **kwargs):
+            if path == "/destination" and mode == "wb":
+                replace_destination()
+            return open_file(path, mode, **kwargs)
+
+        monkeypatch.setattr(fs._client, "open", retarget)
+        with pytest.raises(shutil.SameFileError):
+            fs.put_file(source, "/destination")
+
+    assert source.read_bytes() == destination.read_bytes() == b"source bytes"
+    assert retained.read_bytes() == b"destination bytes"
+    assert not fs._client._fds
 
 
 @pytest.mark.parametrize("grouped", [False, True])
