@@ -2,6 +2,17 @@
 
 use super::*;
 
+fn decode_case_insensitive(bitmap: &bitmap4, attrs: &[u8]) -> VfResult<bool> {
+    const CASE_INSENSITIVE: u32 = 1 << FATTR4_CASE_INSENSITIVE;
+    match (crate::compound::bitmap_words(bitmap), attrs) {
+        (Some([]), []) | (Some([CASE_INSENSITIVE]), [0, 0, 0, 0]) => Ok(false),
+        (Some([CASE_INSENSITIVE]), [0, 0, 0, 1]) => Ok(true),
+        _ => Err(vfsi_core::internal::errors::invalid_reply(
+            "invalid case-insensitive directory attribute",
+        )),
+    }
+}
+
 fn resolve_lookup_result<T>(
     result: (T, u32),
     follow: bool,
@@ -285,6 +296,20 @@ impl NfsVecFs {
                 .resolve(&normalize_bytes(path_bytes(&path)))
                 .map_err(vfsi_core::internal::errors::from_rpc)
         }
+    }
+
+    /// Determine whether the server reports a directory as case-insensitive.
+    #[doc(hidden)]
+    pub fn directory_ignores_case(&mut self, path: &Path) -> VfResult<bool> {
+        let server_path = self.server_path(path);
+        self.read_with_recovery(|client| {
+            let fh = client.resolve_path(&server_path, true)?;
+            let (bitmap, attrs) = client
+                .nfs
+                .getattr_with_bitmap(&fh, &[FATTR4_CASE_INSENSITIVE])
+                .map_err(vfsi_core::internal::errors::from_rpc)?;
+            decode_case_insensitive(&bitmap, &attrs)
+        })
     }
 
     /// Probe a plain directory within the configured export and namespace.
@@ -833,6 +858,24 @@ impl NfsVecFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_insensitive_requires_the_requested_boolean_attribute() {
+        let mut bitmap = bitmap4 {
+            bitmap4_len: 0,
+            map: [0; 3],
+        };
+        assert!(!decode_case_insensitive(&bitmap, &[]).unwrap());
+        assert!(decode_case_insensitive(&bitmap, &[0, 0, 0, 1]).is_err());
+        bitmap.bitmap4_len = 2; // A trailing zero word is valid.
+        bitmap.map[0] = 1 << FATTR4_CASE_INSENSITIVE;
+        assert!(decode_case_insensitive(&bitmap, &[0, 0, 0, 1]).unwrap());
+        assert!(!decode_case_insensitive(&bitmap, &[0, 0, 0, 0]).unwrap());
+        assert!(decode_case_insensitive(&bitmap, &[]).is_err());
+        assert!(decode_case_insensitive(&bitmap, &[0, 0, 0, 2]).is_err());
+        bitmap.map[0] = 1 << FATTR4_TYPE;
+        assert!(decode_case_insensitive(&bitmap, &[0, 0, 0, 1]).is_err());
+    }
 
     #[test]
     fn following_lookup_symlink_returns_the_resolved_target_type() {

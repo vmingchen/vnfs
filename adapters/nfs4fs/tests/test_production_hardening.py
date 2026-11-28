@@ -1380,3 +1380,161 @@ def test_paired_copy_does_not_retry_a_missing_source_created_by_sibling(
     assert caught.value.index == 1
     assert not fs.exists("/out")
     assert fs.cat_file("/stage") == b"new"
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("MiXeD", "mixed"),
+        ("CAFÉ", "cafe\u0301"),
+        ("same\u034f", "same"),
+        ("same\u2064", "same"),
+        ("a\u0315\u0300", "a\u0300\u0315"),
+    ],
+)
+def test_paired_copy_preserves_order_for_case_equivalent_new_destinations(
+    tmp_path, monkeypatch, names
+):
+    from unicodedata import normalize
+
+    root = tmp_path / "casefold-copy"
+    with _dummy(root, read_all_max_total_bytes=8) as fs:
+        fs.mkdir("/out")
+        fs.pipe_file("/small", b"first")
+        payload = b"last" * 10
+        fs.pipe_file("/large", payload)
+        native = fs._client.copy_many
+        calls = []
+
+        def normalize_destination(path):
+            path = path.replace("\u034f", "").replace("\u2064", "")
+            return normalize("NFD", path.casefold())
+
+        def casefold_copy(pairs):
+            calls.append(pairs)
+            return native([(src, normalize_destination(dst)) for src, dst in pairs])
+
+        monkeypatch.setattr(fs._client, "copy_many", casefold_copy)
+        monkeypatch.setattr(fs, "_native_has_casefold_probe", True)
+        monkeypatch.setattr(
+            fs._client, "_directory_ignores_case", lambda path: path == "/out"
+        )
+        first, second = [f"/out/{name}" for name in names]
+        fs.copy(["/small", "/large"], [first, second])
+        assert calls == [[("/small", first)], [("/large", second)]]
+        assert (
+            root / normalize_destination(second).lstrip("/")
+        ).read_bytes() == payload
+
+
+@pytest.mark.parametrize("preserve_links", [False, True])
+def test_casefold_ordering_does_not_reopen_initially_missing_source(
+    dummy_fs, preserve_links
+):
+    fs = dummy_fs
+    fs.mkdir("/out")
+    fs.pipe_file("/source", b"new")
+    with pytest.raises(FileNotFoundError) as caught:
+        fs.copy(
+            ["/source", "/out/MiXeD"],
+            ["/out/MiXeD", "/out/mixed"],
+            symlinks=preserve_links,
+        )
+    assert caught.value.index == 1
+    assert fs.cat_file("/out/MiXeD") == b"new"
+    assert not fs.exists("/out/mixed")
+
+
+def test_case_sensitive_destination_spellings_preserve_buffered_sources(dummy_fs):
+    fs = dummy_fs
+    fs.mkdir("/out")
+    fs.pipe({"/new": b"new", "/middle": b"old", "/unrelated": b"x"})
+    fs.copy(
+        ["/new", "/unrelated", "/middle"],
+        ["/middle", "/out/NAME", "/out/name"],
+    )
+    assert fs.cat_file("/middle") == b"new"
+    assert fs.cat_file("/out/NAME") == b"x"
+    assert fs.cat_file("/out/name") == b"old"
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("/out/missing/MiXeD", "/out/missing/mixed"),
+        ("/out/MISSING/MiXeD", "/out/missing/mixed"),
+        ("/out/MISSING/mixed", "/out/missing/mixed"),
+    ],
+)
+def test_case_equivalent_copy_destinations_inherit_auto_created_parent_policy(
+    tmp_path, monkeypatch, first, second
+):
+    root = tmp_path / "casefold-missing-parent"
+    with _dummy(root, read_all_max_total_bytes=8, auto_mkdir=True) as fs:
+        fs.mkdir("/out")
+        fs.pipe_file("/small", b"first")
+        payload = b"last" * 10
+        fs.pipe_file("/large", payload)
+        native = fs._client.copy_many
+
+        def casefold_copy(pairs):
+            return native([(src, dst.lower()) for src, dst in pairs])
+
+        def case_insensitive(path):
+            if not fs.exists(path):
+                raise FileNotFoundError(errno.ENOENT, "missing parent", path)
+            return path == "/out" or path.startswith("/out/")
+
+        ensure_dirs = fs._ensure_dirs
+
+        def casefold_ensure_dirs(paths, *args, **kwargs):
+            return ensure_dirs([path.lower() for path in paths], *args, **kwargs)
+
+        monkeypatch.setattr(fs._client, "copy_many", casefold_copy)
+        monkeypatch.setattr(fs._client, "_directory_ignores_case", case_insensitive)
+        monkeypatch.setattr(fs, "_ensure_dirs", casefold_ensure_dirs)
+        fs.copy(["/small", "/large"], [first, second])
+        assert (root / "out/missing/mixed").read_bytes() == payload
+
+
+def test_invalid_utf8_spellings_are_opaque_in_casefold_ordering(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    fs.mkdir("/out")
+    fs.pipe({"/new": b"new", "/middle": b"old", "/unrelated": b"x"})
+    monkeypatch.setattr(fs._client, "_directory_ignores_case", lambda path: True)
+    upper = os.fsdecode(b"/out/NAME\xff")
+    lower = os.fsdecode(b"/out/name\xff")
+    fs.copy(["/new", "/unrelated", "/middle"], ["/middle", upper, lower])
+    assert fs.cat_file(lower) == b"old"
+    assert fs.cat_file(upper) == b"x"
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("same\u1806", "same"),
+        ("α\u0345\u0301", "α\u0301\u0345"),
+        ("a\u0315\u034f\u0300", "a\u0300\u0315"),
+        ("\ua7c7", "\ua7c8"),
+    ],
+)
+def test_ext4_distinct_unicode_spellings_preserve_casefold_source_snapshot(
+    dummy_fs, monkeypatch, first, second
+):
+    fs = dummy_fs
+    fs.mkdir("/out")
+    fs.pipe({"/new": b"new", "/middle": b"old", "/unrelated": b"x"})
+    monkeypatch.setattr(fs._client, "_directory_ignores_case", lambda path: True)
+    distinct = f"/out/{first}"
+    destination = f"/out/{second}"
+    fs.copy(["/new", "/unrelated", "/middle"], ["/middle", distinct, destination])
+    assert fs.cat_file(distinct) == b"x"
+    assert fs.cat_file(destination) == b"old"
+
+
+def test_nfs_casefold_copy_uses_protocol_mapping_without_normalizing():
+    from vfsi_fsspec._fs import _casefold_copy_name
+
+    assert _casefold_copy_name("SoFT\u00ad", linux=False) == "soft"
+    assert _casefold_copy_name("CAFÉ", linux=False) == "café"
+    assert _casefold_copy_name("CAFE\u0301", linux=False) == "cafe\u0301"

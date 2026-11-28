@@ -1137,7 +1137,7 @@ impl Compound {
     }
 }
 
-fn bitmap_words(bitmap: &bitmap4) -> Option<&[u32]> {
+pub(crate) fn bitmap_words(bitmap: &bitmap4) -> Option<&[u32]> {
     let words = bitmap.map.get(..bitmap.bitmap4_len as usize)?;
     let end = words
         .iter()

@@ -305,6 +305,34 @@ impl Drop for PinnedStreamReads<'_> {
 }
 
 impl LocalBackend {
+    /// Inspect the casefold flag on a rooted directory when Linux reports it.
+    #[doc(hidden)]
+    pub fn directory_ignores_case(&self, path: &Path) -> VfResult<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            const FS_CASEFOLD_FL: libc::c_int = 0x40000000;
+            let dir = self.open_listing_directory(&self.resolve(path), true)?;
+            let fd = dir
+                .anchor
+                .as_ref()
+                .expect("listing directory is anchored")
+                .as_raw_fd();
+            let mut flags = [0 as libc::c_int; 2];
+            // SAFETY: the live directory descriptor and writable ioctl
+            // output storage are valid for the full call.
+            let result = unsafe { libc::ioctl(fd, libc::FS_IOC_GETFLAGS, flags.as_mut_ptr()) };
+            if result < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(flags[0] & FS_CASEFOLD_FL != 0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            Ok(false)
+        }
+    }
+
     /// Remove names with an optional directory constraint at dispatch.
     #[doc(hidden)]
     pub fn remove_entries(

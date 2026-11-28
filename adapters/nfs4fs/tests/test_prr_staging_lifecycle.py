@@ -1,5 +1,8 @@
 """Production-review regressions for staging ownership and file lifecycles."""
 
+import subprocess
+import sys
+import textwrap
 from contextlib import ExitStack
 
 import pytest
@@ -97,3 +100,42 @@ def test_transaction_remains_active_during_publication(dummy_fs, monkeypatch):
     assert not dummy_fs.exists("/next")
     dummy_fs.end_transaction()
     assert dummy_fs.cat_file("/next") == b"next"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_transactional_append_does_not_wait_for_fifo_peer(tmp_path, legacy):
+    script = textwrap.dedent("""
+        import errno
+        import fsspec
+        import nfs4fs
+        import os
+        import sys
+        from pathlib import Path
+
+        root = Path(sys.argv[1])
+        with fsspec.filesystem(
+            "nfs4", backend="dummy", dummy_root=str(root),
+            skip_instance_cache=True,
+        ) as fs:
+            if sys.argv[2] == "True":
+                fs._nonblocking_download = False
+            os.mkfifo(root / "target")
+            try:
+                with fs.transaction:
+                    fs.open("/target", "ab")
+            except OSError as error:
+                assert error.errno == errno.EINVAL, error
+            else:
+                raise AssertionError("transactional append opened a FIFO")
+            assert fs.info("/target")["type"] == "fifo"
+            assert list(root.iterdir()) == [root / "target"]
+            assert not fs._client._fds
+            assert not fs._intrans
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(legacy)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

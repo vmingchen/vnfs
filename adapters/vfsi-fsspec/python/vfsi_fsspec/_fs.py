@@ -9,6 +9,7 @@ import math
 import operator
 import os
 import posixpath
+import re
 import shutil
 import sys
 import tempfile
@@ -26,6 +27,8 @@ from glob import has_magic
 from ipaddress import IPv6Address
 from itertools import groupby
 from stat import S_ISDIR, S_ISREG
+from stringprep import in_table_b1, map_table_b2
+from unicodedata import normalize, unidata_version
 from urllib.parse import unquote, urlsplit
 
 from fsspec.caching import AllBytes, BlockCache, KnownPartsOfAFile, caches
@@ -469,6 +472,56 @@ def _handle_identity(attrs):
     """
     fs_id, file_id = attrs.get("fs_id"), attrs.get("fileid")
     return None if fs_id is None or file_id is None else (fs_id, file_id)
+
+
+# Unicode 12.1 Default_Ignorable_Code_Point, used by Linux filesystem casefold.
+# https://www.unicode.org/Public/12.1.0/ucd/DerivedCoreProperties.txt
+_LINUX_CASEFOLD_IGNORABLE = re.compile(
+    "[\u00ad\u034f\u061c\u115f-\u1160\u17b4-\u17b5\u180b-\u180e"
+    "\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f"
+    "\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"
+    "\U000e0000-\U000e0fff]"
+)
+
+
+# Code points that gained folding, canonical decomposition or a nonzero
+# combining class after 12.1, through Unicode 17. Older entries are unchanged.
+# Derived from CaseFolding.txt and UnicodeData.txt in the same UCD.
+_LINUX_CASEFOLD_NEWER = re.compile(
+    "([\u0897-\u089f\u08ca-\u08d2\u0c3c\u1715\u1abf-\u1add\u1ae0-\u1aeb\u1c89"
+    "\u1dfa\u2c2f\ua7c0\ua7c7\ua7c9\ua7cb-\ua7cc\ua7ce\ua7d0\ua7d2\ua7d4"
+    "\ua7d6\ua7d8\ua7da\ua7dc\ua7f5\ua82c\U00010570-\U0001057a"
+    "\U0001057c-\U0001058a\U0001058c-\U00010592\U00010594-\U00010595"
+    "\U000105c9\U000105e4\U00010d50-\U00010d65\U00010d69-\U00010d6d"
+    "\U00010eab-\U00010eac\U00010efa-\U00010efb\U00010efd-\U00010eff"
+    "\U00010f82-\U00010f85\U00011070\U00011383\U00011385\U0001138e"
+    "\U00011391\U000113c5\U000113c7-\U000113c8\U000113ce-\U000113d0"
+    "\U00011938\U0001193d-\U0001193e\U00011943\U00011f41-\U00011f42"
+    "\U00016121-\U00016128\U0001612f\U00016d68-\U00016d6a"
+    "\U00016ea0-\U00016eb8\U00016ff0-\U00016ff1\U0001e08f\U0001e2ae"
+    "\U0001e4ec-\U0001e4ef\U0001e5ee-\U0001e5ef\U0001e6e3\U0001e6e6"
+    "\U0001e6ee-\U0001e6ef\U0001e6f5])"
+)
+_LINUX_CASEFOLD_KNOWN_UNICODE = int(unidata_version.split(".", 1)[0]) <= 17
+
+
+def _casefold_copy_name(name, *, linux):
+    # Use only for scheduling. Preserve the caller's spelling for lookups and I/O.
+    if name.isascii():
+        return name.lower()
+    if any("\ud800" <= character <= "\udfff" for character in name):
+        # Casefolding filesystems can compare invalid UTF-8 as opaque bytes.
+        return name
+    if linux:
+        if not _LINUX_CASEFOLD_KNOWN_UNICODE:
+            return name
+        # Newer characters are opaque and stop combining reordering. An
+        # ignored code point also stops reordering before its bytes disappear.
+        parts = _LINUX_CASEFOLD_NEWER.split(name)
+        parts[::2] = [normalize("NFD", part.casefold()) for part in parts[::2]]
+        return _LINUX_CASEFOLD_IGNORABLE.sub("", "".join(parts))
+    # RFC 8881 §14.1.3 uses stringprep mapping on NFS case-insensitive exports.
+    return "".join(map_table_b2(ch) for ch in name if not in_table_b1(ch))
 
 
 def _copy_file_identity(attrs):
@@ -4175,6 +4228,9 @@ class VfsiFileSystem(AbstractFileSystem):
         self._nonblocking_download = backend == "dummy" and hasattr(
             native_module.NfsClient, "_open_nonblocking"
         )
+        self._native_has_casefold_probe = backend in ("dummy", "nfs") and hasattr(
+            native_module.NfsClient, "_directory_ignores_case"
+        )
         self._native_has_empty_dir_probe = backend == "nfs" and hasattr(
             native_module.NfsClient, "_directory_is_empty"
         )
@@ -4479,7 +4535,9 @@ class VfsiFileSystem(AbstractFileSystem):
             self._dircache_fill_generation += 1
             return True
 
-    def _canonical_namespace_paths(self, paths, *, follow_final=False):
+    def _canonical_namespace_paths(
+        self, paths, *, follow_final=False, directory_ids=None
+    ):
         """Resolve namespace paths in bounded waves."""
         mapped = {}
         known = {}
@@ -4588,6 +4646,19 @@ class VfsiFileSystem(AbstractFileSystem):
                     mapped[path] = self._internalize(canonical)
                 pending = unresolved
                 if not pending:
+                    if directory_ids is not None:
+                        root = "/" + self._root
+                        directory_ids.update(
+                            (self._internalize(path), _handle_identity(attrs))
+                            for path, attrs in known.items()
+                            if attrs is not None
+                            and attrs["type"] == "directory"
+                            and (
+                                not self._root
+                                or path == root
+                                or path.startswith(root + "/")
+                            )
+                        )
                     return mapped, False
         except (OSError, NotImplementedError, ValueError):
             # Cache maintenance must not hide the mutation's actual outcome.
@@ -5969,7 +6040,12 @@ class VfsiFileSystem(AbstractFileSystem):
         with ExitStack() as stack:
             remote = source
             if remote is None:
-                remote = self.open(path, "rb", cache_type="none")
+                if self.backend == "dummy" and not self._nonblocking_download:
+                    kind = self.info(path)["type"]
+                    if kind != "file":
+                        code = errno.EISDIR if kind == "directory" else errno.EINVAL
+                        raise _oserror(code, path)
+                remote = self.open(path, "rb", cache_type="none", _regular_file=True)
                 stack.push(partial(_close_reader_on_exit, remote))
             if max_bytes == 0 or (
                 max_bytes is None and self.read_all_max_total_bytes == 0
@@ -7789,33 +7865,100 @@ class VfsiFileSystem(AbstractFileSystem):
 
     def _copy_destination_ids(self, destinations, attrs, positions, *, dangling):
         identities = [_copy_file_identity(attr) for attr in attrs]
+        directory_casefold = {}
+        fold_name = partial(_casefold_copy_name, linux=self.backend == "dummy")
+
+        def ignores_case(parent, index, path):
+            # Ask only when differently spelled names might alias. A false
+            # split can change the source snapshot of a case-sensitive batch.
+            if not self._native_has_casefold_probe:
+                return False
+            if parent not in directory_casefold:
+                try:
+                    insensitive = self._client._directory_ignores_case(
+                        self._native_path(parent)
+                    )
+                except (OSError, NotImplementedError) as error:
+                    if _is_transport_error(error) or (
+                        isinstance(error, OSError) and error.errno is None
+                    ):
+                        _oserror(error, path, index=positions[index])
+                        raise
+                    insensitive = False
+                directory_casefold[parent] = insensitive
+            return directory_casefold[parent]
+
+        def assign_canonical(candidates, *, follow_final=False):
+            if not candidates:
+                return
+            directories = {"/": None}
+            canonical, unknown = self._canonical_namespace_paths(
+                dict.fromkeys(destinations[index] for index in candidates),
+                follow_final=follow_final,
+                directory_ids=directories,
+            )
+            if unknown:
+                for index in candidates:
+                    identities[index] = (
+                        None,
+                        (
+                            None
+                            if follow_final
+                            else posixpath.basename(destinations[index])
+                        ),
+                    )
+                return
+            matches = {}
+            for index in candidates:
+                target = canonical[destinations[index]]
+                parent, name = posixpath.split(target)
+                suffix = [name]
+                while parent not in directories:
+                    # New directories inherit the containing directory's
+                    # policy. Include the missing components in the alias key.
+                    parent, name = posixpath.split(parent)
+                    suffix.append(name)
+                suffix = tuple(reversed(suffix))
+                anchor = directories[parent] or parent
+                folded = tuple(map(fold_name, suffix))
+                matches.setdefault((anchor, folded), []).append((index, parent, suffix))
+            for (anchor, folded), entries in matches.items():
+                multiple_spellings = len({suffix for _, _, suffix in entries}) > 1
+                for index, parent, suffix in entries:
+                    if multiple_spellings and ignores_case(
+                        parent, index, destinations[index]
+                    ):
+                        suffix = folded
+                    identities[index] = (
+                        (anchor, suffix[0]) if len(suffix) == 1 else (anchor, suffix)
+                    )
+
         if dangling:
-            missing_paths = [
-                path for path, attr in zip(destinations, attrs) if attr is None
-            ]
-            if len(missing_paths) > 1:
-                canonical, unknown = self._canonical_namespace_paths(
-                    missing_paths, follow_final=True
-                )
-                for index, (path, attr) in enumerate(zip(destinations, attrs)):
-                    if attr is None:
-                        identities[index] = (None, None if unknown else canonical[path])
+            assign_canonical(
+                [index for index, attr in enumerate(attrs) if attr is None],
+                follow_final=True,
+            )
             return identities
         missing = {}
         for index, (path, attr) in enumerate(zip(destinations, attrs)):
             if attr is None:
-                missing.setdefault(posixpath.basename(path), []).append(index)
-        # New leaves have no inode. Only repeated names can refer to the same
-        # new file through different aliases of an existing parent directory.
+                name = posixpath.basename(path)
+                key = fold_name(name) if self._native_has_casefold_probe else name
+                missing.setdefault(key, []).append(index)
+        # New leaves have no inode. Repeated names and confirmed case-insensitive
+        # spellings can identify one new file under an aliased parent.
         parents = {}
         potential_aliases = []
-        for name, indices in missing.items():
+        for folded, indices in missing.items():
             if len(indices) < 2:
                 continue
+            names = {posixpath.basename(destinations[index]) for index in indices}
             for index in indices:
-                parent = posixpath.dirname(destinations[index])
+                parent, name = posixpath.split(destinations[index])
                 parents.setdefault(parent, positions[index])
-                potential_aliases.append((index, parent, name))
+                potential_aliases.append(
+                    (index, parent, name, folded if len(names) > 1 else None)
+                )
         if parents:
             parent_paths = list(parents)
             parent_attrs, _ = self._copy_metadata(parent_paths, list(parents.values()))
@@ -7824,21 +7967,18 @@ class VfsiFileSystem(AbstractFileSystem):
                 for path, attr in zip(parent_paths, parent_attrs)
                 if attr is not None and attr["type"] == "directory"
             }
-            unresolved = {}
-            for index, parent, name in potential_aliases:
+            unresolved = []
+            for index, parent, name, folded in potential_aliases:
                 parent_id = parent_ids.get(parent)
                 if parent_id is not None:
+                    if folded is not None and ignores_case(
+                        parent, index, destinations[index]
+                    ):
+                        name = folded
                     identities[index] = (parent_id, name)
                 elif self.auto_mkdir:
-                    unresolved[destinations[index]] = (index, name)
-            if unresolved:
-                # Missing intermediate directories can still share an existing
-                # symlinked ancestor. Keep their retry writes in input order.
-                canonical, unknown = self._canonical_namespace_paths(unresolved)
-                for path, (index, name) in unresolved.items():
-                    identities[index] = (
-                        (None, name) if unknown else (None, canonical[path])
-                    )
+                    unresolved.append(index)
+            assign_canonical(unresolved)
         return identities
 
     def _copy_metadata(self, paths, positions, *, symlinks=False):

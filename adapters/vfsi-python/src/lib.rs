@@ -2755,6 +2755,13 @@ impl NfsClient {
         })
     }
 
+    fn _directory_ignores_case(&self, py: Python<'_>, path: PathBuf) -> PyResult<bool> {
+        self.with_fs(py, move |fs| {
+            fs.directory_ignores_case(&path)
+                .map_err(|error| to_py_err(error, Some(path.as_path()), None))
+        })
+    }
+
     fn _directory_is_empty(&self, py: Python<'_>, path: PathBuf) -> PyResult<bool> {
         self.with_fs(py, move |fs| {
             fs.directory_is_empty(&path)
@@ -3125,6 +3132,10 @@ pub fn register(m: &Bound<'_, PyModule>, version: &str) -> PyResult<()> {
 
 // Protocol inspection belongs to the bindings, outside the native operation contracts.
 trait BindingBackend: vfsi_sync::backend::VectorBackend {
+    fn directory_ignores_case(&mut self, _path: &Path) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
     fn directory_is_empty(&mut self, path: &Path) -> std::io::Result<bool> {
         let mut empty = true;
         self.vlistdirs_impl(&[path], AttrMask::MODE, 1, false, &mut |_, _| {
@@ -3169,6 +3180,10 @@ impl BindingBackend for LocalBackend {
     ) -> vfsi_core::VecResult<()> {
         self.remove_entries(files, Some(directories))
     }
+    fn directory_ignores_case(&mut self, path: &Path) -> std::io::Result<bool> {
+        LocalBackend::directory_ignores_case(self, path)
+    }
+
     fn copy_extents_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
         self.copy_data_with_counts(pairs)
     }
@@ -3177,6 +3192,10 @@ impl BindingBackend for LocalBackend {
 impl BindingBackend for vfsi_nfs::NfsVecFs {
     fn directory_is_empty(&mut self, path: &Path) -> std::io::Result<bool> {
         self.directory_is_empty(path)
+    }
+
+    fn directory_ignores_case(&mut self, path: &Path) -> std::io::Result<bool> {
+        vfsi_nfs::NfsVecFs::directory_ignores_case(self, path)
     }
 
     fn copy_extents_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
