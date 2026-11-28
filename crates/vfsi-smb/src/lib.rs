@@ -145,6 +145,7 @@ pub struct SmbVecFs {
     runtime: Runtime,
     client: SmbClient,
     tree: Arc<ShareSession>,
+    last_share_reattach_failure: Option<connection::ShareReattachFailure>,
     cwd: PathBuf,
     next_fd: Fd,
     open_files: HashMap<Fd, SmbOpen>,

@@ -1,5 +1,12 @@
 use super::*;
+use std::time::Instant;
 use vfsi_core::internal::errors::{from_shared, shared_source};
+
+pub(super) struct ShareReattachFailure {
+    share_name: String,
+    when: Instant,
+    cause: Arc<std::io::Error>,
+}
 
 /// Share a failed tree reattachment across one vector of path reads.
 /// A successful reattachment leaves later, independent recovery possible.
@@ -129,6 +136,7 @@ impl SmbVecFs {
             runtime,
             client,
             tree,
+            last_share_reattach_failure: None,
             cwd: PathBuf::new(),
             next_fd: 0,
             open_files: HashMap::new(),
@@ -158,14 +166,26 @@ impl SmbVecFs {
     }
 
     pub(super) fn reconnect_share(&mut self) -> VfRes {
+        // The SDK cools down failed session revival. Successful revival
+        // followed by failed TREE_CONNECT needs the same protection across
+        // separate OPEN cohorts and directory pages on this backend.
+        let cooldown = self.client.connection().reconnect_policy().failure_cooldown;
+        if let Some(failure) = &self.last_share_reattach_failure
+            && failure.share_name == self.tree.share_name
+            && failure.when.elapsed() < cooldown
+        {
+            return Err(from_shared(&failure.cause));
+        }
+        self.last_share_reattach_failure = None;
+        if self.client.is_disconnected()
+            && let Err(error) = self.runtime.block_on(self.client.reconnect())
+        {
+            self.client.connection().mark_dead();
+            return Err(smb_error(error, 0));
+        }
         let tree = self
             .runtime
-            .block_on(async {
-                if self.client.is_disconnected() {
-                    self.client.reconnect().await?;
-                }
-                self.client.connect_share(&self.tree.share_name).await
-            })
+            .block_on(self.client.connect_share(&self.tree.share_name))
             .map_err(|error| smb_error(error, 0))
             .and_then(|tree| {
                 check_share_routing(tree.is_dfs || tree.dfs_origin.is_some(), &tree.share_name)?;
@@ -180,6 +200,13 @@ impl SmbVecFs {
                 // A revived transport without a usable tree must not accept
                 // requests carrying IDs from the old session.
                 self.client.connection().mark_dead();
+                let cause = shared_source(error);
+                let error = from_shared(&cause);
+                self.last_share_reattach_failure = Some(ShareReattachFailure {
+                    share_name: self.tree.share_name.clone(),
+                    when: Instant::now(),
+                    cause,
+                });
                 Err(error)
             }
         }

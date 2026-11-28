@@ -1141,6 +1141,75 @@ fn live_whole_path_reads_share_a_failed_reattachment_across_cohorts() {
 }
 
 #[test]
+fn live_stream_and_directory_cohorts_share_failed_reattachment() {
+    use vfsi_core::api::{ListDirOptions, StreamOptions, Vfsi};
+
+    let mut reconnects = Vec::new();
+    for streaming in [true, false] {
+        let Some(mut fs) = sync_test_backend() else {
+            return;
+        };
+        let reachable = disconnect_with_missing_share(&mut fs);
+        let before = fs.client.diagnostics().primary.metrics.reconnects_succeeded;
+        let client = vfsi_sync::FsClient::new(fs);
+        if streaming {
+            let paths = ["/not-needed"; 65];
+            let outcomes = client
+                .vstream(&paths, StreamOptions::new(), |_, _, _| {
+                    panic!("cannot deliver a stream from a missing share")
+                })
+                .unwrap();
+            assert_eq!(outcomes.len(), paths.len());
+            for outcome in outcomes {
+                assert_eq!(
+                    test_native_code(outcome.expect_err("share unavailable").cause()),
+                    NtStatus::BAD_NETWORK_NAME.0
+                );
+            }
+        } else {
+            let paths = ["/not-needed"; 3];
+            let outcomes = client
+                .vlistdir_pages(
+                    &paths,
+                    vec![None, None, None],
+                    ListDirOptions::new(),
+                    std::num::NonZeroUsize::MIN,
+                )
+                .unwrap();
+            assert_eq!(outcomes.len(), paths.len());
+            for outcome in outcomes {
+                assert_eq!(
+                    test_native_code(outcome.expect_err("share unavailable").cause()),
+                    NtStatus::BAD_NETWORK_NAME.0
+                );
+            }
+        }
+        let mut fs = client.into_inner().unwrap();
+        let after = fs.client.diagnostics().primary.metrics.reconnects_succeeded;
+        reconnects.push(after - before);
+        assert!(fs.client.is_disconnected());
+
+        // Once the configured cooldown has elapsed, the same share can be
+        // retried. A zero policy value makes this deterministic without sleep.
+        let mut policy = fs.client.connection().reconnect_policy();
+        policy.failure_cooldown = Duration::ZERO;
+        fs.client.set_reconnect_policy(policy);
+        assert_eq!(
+            test_native_code(&fs.client_stat("").unwrap_err()),
+            NtStatus::BAD_NETWORK_NAME.0
+        );
+        assert_eq!(
+            fs.client.diagnostics().primary.metrics.reconnects_succeeded,
+            after + 1
+        );
+        fs.tree = reachable;
+        assert!(fs.client_stat("").unwrap().is_directory);
+        fs.shutdown().unwrap();
+    }
+    assert_eq!(reconnects, [1, 1]);
+}
+
+#[test]
 fn live_implicit_read_open_reattaches_a_disconnected_share() {
     let Some(mut fs) = sync_test_backend() else {
         return;
