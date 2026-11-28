@@ -7,3 +7,7 @@ require --features standard-error; no-feature compilation targets only the old
 indexed source archive. Timing, allocation and wire controls are separate.
 `run.py --controls-only` needs only the allocation binaries and does not
 collect timing pairs.
+
+`trace.py` requires a `strace` build with `--kill-on-exit` support. The trace
+commands have a 180-second deadline, and that option stops the syscall
+workload if its tracer is terminated.

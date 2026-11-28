@@ -25,29 +25,34 @@ class Nfs4AbstractFixtures(AbstractFixtures):
     def fs(self, request):
         if request.param == "dummy":
             with tempfile.TemporaryDirectory(prefix="nfs4fs_abstract_") as root:
-                fs = fsspec.filesystem(
-                    "nfs4", backend="dummy", dummy_root=root, auto_mkdir=True
-                )
-                yield fs
-                fs.close()
+                with fsspec.filesystem(
+                    "nfs4",
+                    backend="dummy",
+                    dummy_root=root,
+                    auto_mkdir=True,
+                    skip_instance_cache=True,
+                ) as fs:
+                    yield fs
             return
         host, minor_version = request.getfixturevalue("nfs_parameters")
         nfs_root = f"git/nfs4fs_abstract_{os.getpid()}_{uuid.uuid4().hex[:8]}"
-        fs = fsspec.filesystem(
+        with fsspec.filesystem(
             "nfs4",
             host=host,
             root=nfs_root,
             auto_mkdir=True,
             minor_version=minor_version,
             auth="auth_sys",
-        )
-        fs.mkdir("nfs4:///", create_parents=True)
-        yield fs
-        try:
-            fs.rm("nfs4:///", recursive=True)
-        except Exception:
-            pass
-        fs.close()
+            skip_instance_cache=True,
+        ) as fs:
+            fs.mkdir("nfs4:///", create_parents=True)
+            try:
+                yield fs
+            finally:
+                try:
+                    fs.rm("nfs4:///", recursive=True)
+                except Exception:
+                    pass
 
     @pytest.fixture
     def fs_join(self):

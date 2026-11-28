@@ -43,6 +43,17 @@ fn required(name: &str) -> bool {
     std::env::var(name).as_deref() == Ok("1")
 }
 
+fn require_local_root() -> Option<String> {
+    let path = std::env::var("VFSI_SMB_LOCAL_ROOT")
+        .ok()
+        .filter(|path| !path.is_empty());
+    assert!(
+        path.is_some() || !required("VFSI_SMB_REQUIRED"),
+        "VFSI_SMB_LOCAL_ROOT is required for this SMB test fixture"
+    );
+    path
+}
+
 /// Remove test fixtures through the local backing directory when the server
 /// is running on this host. SMB intentionally lacks no-follow metadata, so the
 /// generic recursive remover rejects these path-based cleanups.
@@ -371,7 +382,7 @@ fn native_directory_visitor_reenters_client_across_snapshot_pages() {
     let Some(backend) = connect() else {
         return;
     };
-    let Ok(local_root) = std::env::var("VFSI_SMB_LOCAL_ROOT") else {
+    let Some(local_root) = require_local_root() else {
         return;
     };
     let name = format!("vfsi-smb-visit-{}", std::process::id());
@@ -435,8 +446,7 @@ fn concurrent_write_preflight_detects_hard_link_aliases() {
         eprintln!("skipping SMB alias test: VFSI_SMB_SERVER/SHARE not set");
         return;
     };
-    let Ok(local_root) = std::env::var("VFSI_SMB_LOCAL_ROOT") else {
-        eprintln!("skipping SMB alias test: VFSI_SMB_LOCAL_ROOT not set");
+    let Some(local_root) = require_local_root() else {
         return;
     };
     let name = format!("vfsi-smb-alias-{}", std::process::id());
@@ -1324,8 +1334,9 @@ fn path_reads_recover_after_server_restart() {
 #[test]
 fn path_metadata_follows_symlinks_for_scalar_and_vector_requests() {
     let Some(mut fs) = connect() else { return };
-    let local_root = std::env::var("VFSI_SMB_LOCAL_ROOT")
-        .expect("this test needs a local Samba backing directory");
+    let Some(local_root) = require_local_root() else {
+        return;
+    };
     let root = PathBuf::from(format!("/vfsi-smb-follow-stat-{}", std::process::id()));
     let local = Path::new(&local_root).join(root.strip_prefix("/").unwrap());
     fs::create_dir_all(local.join("directory")).unwrap();
@@ -1387,7 +1398,7 @@ fn ordered_paging_declines_unsupported_strict_fresh_directory_opens() {
 #[test]
 fn listing_walk_and_tree_copy_do_not_follow_directory_reparse_points() {
     let Some(mut fs) = connect() else { return };
-    let Ok(local_root) = std::env::var("VFSI_SMB_LOCAL_ROOT") else {
+    let Some(local_root) = require_local_root() else {
         return;
     };
     let root = PathBuf::from(format!("/vfsi-smb-reparse-{}", std::process::id()));
@@ -1480,7 +1491,7 @@ fn listing_walk_and_tree_copy_do_not_follow_directory_reparse_points() {
 #[test]
 fn remove_reparse_entries_without_deleting_their_targets() {
     let Some(mut fs) = connect() else { return };
-    let Ok(local_root) = std::env::var("VFSI_SMB_LOCAL_ROOT") else {
+    let Some(local_root) = require_local_root() else {
         return;
     };
     let root = PathBuf::from(format!("/vfsi-smb-remove-reparse-{}", std::process::id()));
@@ -1583,11 +1594,7 @@ fn copy_options_reject_unsupported_symlink_preservation_before_lookup() {
 #[test]
 fn client_extent_copy_rejects_forward_aliases_before_mutation() {
     let Some(mut backend) = connect() else { return };
-    let Ok(local_root) = std::env::var("VFSI_SMB_LOCAL_ROOT") else {
-        assert!(
-            !required("VFSI_SMB_REQUIRED"),
-            "local backing root is required for the hard-link alias fixture"
-        );
+    let Some(local_root) = require_local_root() else {
         return;
     };
     let root = PathBuf::from(format!("/vfsi-copy-alias-{}", std::process::id()));
@@ -1939,7 +1946,7 @@ fn ordinary_descriptor_writes_skip_size_queries_but_end_and_append_require_them(
 #[test]
 fn directory_pages_remain_bounded_and_retain_the_opened_directory_after_rename() {
     let Some(mut backend) = connect() else { return };
-    let Ok(local_root) = std::env::var("VFSI_SMB_LOCAL_ROOT") else {
+    let Some(local_root) = require_local_root() else {
         return;
     };
     let root = PathBuf::from(format!("/vfsi-smb-directory-pages-{}", std::process::id()));
@@ -2028,8 +2035,7 @@ fn directory_pages_remain_bounded_and_retain_the_opened_directory_after_rename()
 #[test]
 fn directory_continuations_classify_original_children_after_rename_and_replacement() {
     let Some(mut backend) = connect() else { return };
-    let Ok(local_root) = std::env::var("VFSI_SMB_LOCAL_ROOT") else {
-        assert!(!required("VFSI_SMB_REQUIRED"), "local SMB fixture required");
+    let Some(local_root) = require_local_root() else {
         return;
     };
     let root = PathBuf::from(format!("/vfsi-smb-renamed-children-{}", std::process::id()));
@@ -2128,8 +2134,7 @@ fn directory_continuations_classify_original_children_after_rename_and_replaceme
 #[test]
 fn directory_continuation_rejects_a_stale_probe_path_after_external_rename() {
     let Some(mut backend) = connect() else { return };
-    let Ok(local_root) = std::env::var("VFSI_SMB_LOCAL_ROOT") else {
-        assert!(!required("VFSI_SMB_REQUIRED"), "local SMB fixture required");
+    let Some(local_root) = require_local_root() else {
         return;
     };
     let root = PathBuf::from(format!("/vfsi-smb-stale-probes-{}", std::process::id()));
@@ -2507,7 +2512,9 @@ fn native_page_vectors_keep_siblings_and_pinned_directory_cursors() {
     let Some(mut backend) = connect() else {
         return;
     };
-    let local_root = std::env::var("VFSI_SMB_LOCAL_ROOT").expect("local SMB fixture required");
+    let Some(local_root) = require_local_root() else {
+        return;
+    };
     let root = PathBuf::from(format!("/vfsi-smb-page-results-{}", std::process::id()));
     let local = Path::new(&local_root).join(root.strip_prefix("/").unwrap());
     fs::create_dir_all(&local).unwrap();

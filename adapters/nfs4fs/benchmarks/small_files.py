@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
 import statistics
 import time
@@ -163,7 +162,6 @@ def main() -> None:
                     (direct_run / local_read_rel / f"file-{index:04}").write_bytes(
                         payload
                     )
-                os.sync()
             nfs_read_paths = [
                 _remote_path(
                     f"{run_name}/{nfs_read_rel}/file-{index:04}",

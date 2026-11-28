@@ -14,6 +14,9 @@ import time
 from pathlib import Path
 
 
+TRACE_TIMEOUT_SECONDS = 180
+
+
 def decode_commands(text, response):
     complete, pending = Counter(), Counter()
     for line in text.splitlines():
@@ -90,6 +93,7 @@ def main():
                 summary = stem.with_suffix(".strace")
                 args = [
                     "strace",
+                    "--kill-on-exit",
                     "-qq",
                     "-f",
                     "-c",
@@ -103,7 +107,7 @@ def main():
                     "3",
                     str(w / "posix"),
                 ]
-                row = json.loads(subprocess.check_output(args, text=True))
+                row = json.loads(subprocess.check_output(args, text=True, timeout=TRACE_TIMEOUT_SECONDS))
                 calls = {}
                 for line in summary.read_text().splitlines():
                     fields = line.split()
@@ -140,6 +144,7 @@ def main():
                             (w / f"{backend}.root").read_text().strip(),
                         ],
                         text=True,
+                        timeout=TRACE_TIMEOUT_SECONDS,
                         env=dict(os.environ, VNFS_STATS="1"),
                     )
                 )
@@ -193,6 +198,7 @@ def main():
                                 (w / "smb.root").read_text().strip(),
                             ],
                             text=True,
+                            timeout=TRACE_TIMEOUT_SECONDS,
                         )
                     )
                     time.sleep(1.5)

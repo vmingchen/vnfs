@@ -17,7 +17,7 @@ def smb_fs():
             pytest.fail("required SMB server/share is not configured")
         pytest.skip("SMB integration server is not configured")
     root = f"vsmbfs-it-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-    fs = fsspec.filesystem(
+    with fsspec.filesystem(
         "vsmbfs",
         host=server,
         share=share,
@@ -27,11 +27,12 @@ def smb_fs():
         root=root,
         auto_mkdir=True,
         skip_instance_cache=True,
-    )
-    fs.mkdir("vsmbfs:///", create_parents=True)
-    yield fs
-    try:
-        fs.rm("vsmbfs:///", recursive=True)
-    except Exception:
-        pass
-    fs.close()
+    ) as fs:
+        fs.mkdir("vsmbfs:///", create_parents=True)
+        try:
+            yield fs
+        finally:
+            try:
+                fs.rm("vsmbfs:///", recursive=True)
+            except Exception:
+                pass

@@ -24,9 +24,13 @@ def nfs_parameters():
 @pytest.fixture
 def dummy_fs(tmp_path):
     """A local-directory backend (no NFS server needed)."""
-    fs = fsspec.filesystem("nfs4", backend="dummy", dummy_root=str(tmp_path / "root"))
-    yield fs
-    fs.close()
+    with fsspec.filesystem(
+        "nfs4",
+        backend="dummy",
+        dummy_root=str(tmp_path / "root"),
+        skip_instance_cache=True,
+    ) as fs:
+        yield fs
 
 
 @pytest.fixture
@@ -34,13 +38,19 @@ def nfs_fs(nfs_parameters):
     """An NFS-backed filesystem under the ubuntu-writable /export/git area."""
     host, minor_version = nfs_parameters
     root = f"git/nfs4fs_it_{os.getpid()}_{uuid.uuid4().hex[:8]}"
-    fs = fsspec.filesystem(
-        "nfs4", host=host, root=root, minor_version=minor_version, auth="auth_sys"
-    )
-    fs.mkdir("nfs4:///", create_parents=True)
-    yield fs
-    try:
-        fs.rm("nfs4:///", recursive=True)
-    except Exception:
-        pass
-    fs.close()
+    with fsspec.filesystem(
+        "nfs4",
+        host=host,
+        root=root,
+        minor_version=minor_version,
+        auth="auth_sys",
+        skip_instance_cache=True,
+    ) as fs:
+        fs.mkdir("nfs4:///", create_parents=True)
+        try:
+            yield fs
+        finally:
+            try:
+                fs.rm("nfs4:///", recursive=True)
+            except Exception:
+                pass
