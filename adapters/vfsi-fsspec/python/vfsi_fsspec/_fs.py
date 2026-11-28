@@ -10,6 +10,7 @@ import operator
 import os
 import posixpath
 import shutil
+import sys
 import tempfile
 import threading
 import uuid
@@ -39,6 +40,7 @@ from ._caching import _Nfs4MMapCache
 __all__ = ["VfsiFile", "VfsiFileSystem"]
 
 _CODEC_INPUT_FLOOR = 1 << 20
+_CODEC_READ_CHUNK = 64 << 10
 _MEMORY_PATH = "<memory>"
 _OPERATION_WRITERS = ContextVar("vfsi_operation_writers", default=None)
 _SCALAR_CACHE_SETUP = ContextVar("vfsi_scalar_cache_setup", default=None)
@@ -184,7 +186,7 @@ def _open_local_transfer(path, mode, index=None):
             raise
         return fd
 
-    return open(path, mode, opener=opener)
+    return open(path, mode, buffering=0 if mode == "wb" else -1, opener=opener)
 
 
 def _rebase_error(error, indices, paths):
@@ -528,12 +530,12 @@ def _finish_group_files(files):
     return first_error
 
 
-def _enter_individually(open_files):
+def _enter_individually(open_files, enter=None):
     """Enter wrappers with primary-error and descriptor ownership preserved."""
     entered = []
     try:
         for open_file in open_files:
-            entered.append(open_file.__enter__())
+            entered.append(open_file.__enter__() if enter is None else enter(open_file))
     except BaseException as primary_error:
         cleanup_error = None
         # The failing entry may already own a handle before wrapper setup fails.
@@ -587,8 +589,46 @@ def _write_fully(file, data, on_progress=None, *, none_is_full=False):
             on_progress(written)
 
 
+class _TextInput:
+    """Supply short binary chunks when the decoder requests read-ahead."""
+
+    def __init__(self, owner, fs):
+        self.owner = owner
+        self.fs = fs
+
+    def __getattr__(self, name):
+        return getattr(self.owner, name)
+
+    def read1(self, size=-1):
+        if size > 0:
+            limit = self.fs.read_all_max_total_bytes
+            if limit == 0:
+                return self.owner.readline(1)  # Probe EOF without returning data.
+            size = min(size, limit)
+        return getattr(self.owner, "read1", self.owner.read)(size)
+
+
 class _TextIOWrapper(PickleableTextIOWrapper):
     """Preserve application failures when text-stream cleanup also fails."""
+
+    def __init__(self, buffer, *args, **kwargs):
+        fs = getattr(buffer, "_policy_fs", None)
+        if isinstance(buffer, VfsiFile):
+            fs = buffer.fs
+        source = (
+            _TextInput(buffer, fs) if fs is not None and buffer.readable() else buffer
+        )
+        super().__init__(source, *args, **kwargs)
+        self.args = (buffer, *self.args[1:])
+
+    @property
+    def buffer(self):
+        owner = super().buffer
+        return owner.owner if isinstance(owner, _TextInput) else owner
+
+    def detach(self):
+        owner = super().detach()
+        return owner.owner if isinstance(owner, _TextInput) else owner
 
     def __exit__(self, *args):
         _close_reader_on_exit(self, *args)
@@ -688,46 +728,74 @@ class _OwnedStream(io.IOBase):
         self._check_open()
         return self._stream.fileno()
 
-    def _read_bounded(self, method, size, *, advances=True):
+    def _read_bounded(self, method, size, *, single=False, line=False, advances=True):
         self._check_open()
         size = -1 if size is None else operator.index(size)
         fs = self._policy_fs
         if fs is None:
             return method(size)
         limit = max(fs.read_all_max_total_bytes, self._input_floor)
-        # A one-byte sentinel distinguishes EOF at the cap from an oversized
-        # decoded result. Never ask a codec to materialize unbounded output.
-        bounded = limit + 1 if size < 0 else min(size, limit + 1)
-        data = method(bounded)
-        if len(data) > limit:
-            error = _allocation_error(self._read_path, len(data), limit)
-            if advances:
-                _rewind_rejected_read(self._stream, len(data), error)
-            raise error
-        return data
+        # Probe past the budget by one byte, without reserving a buffer as
+        # large as the budget or passing an overflowing Py_ssize_t size.
+        remaining = limit + 1 if size < 0 else min(size, limit + 1)
+        chunks = []
+        consumed = 0
+        step = sys.maxsize if single and size >= 0 else _CODEC_READ_CHUNK
+        while True:
+            requested = min(remaining, step)
+            data = method(requested)
+            consumed += len(data)
+            if consumed > limit:
+                error = _allocation_error(self._read_path, consumed, limit)
+                if advances:
+                    _rewind_rejected_read(self._stream, consumed, error)
+                raise error
+            if not chunks and (
+                single
+                or len(data) < requested
+                or len(data) == remaining
+                or (line and data.endswith(b"\n"))
+            ):
+                return data
+            if data:
+                chunks.append(data)
+            if len(data) < requested or (line and data.endswith(b"\n")):
+                break
+            remaining -= len(data)
+            if remaining == 0:
+                break
+            step = min(step * 2, _CODEC_INPUT_FLOOR)
+        return b"".join(chunks)
 
     def read(self, size=-1):
         return self._read_bounded(self._stream.read, size)
 
     def read1(self, size=-1):
         method = getattr(self._stream, "read1", self._stream.read)
-        return self._read_bounded(method, size)
+        return self._read_bounded(method, size, single=True)
+
+    def readinto(self, b):
+        view = _writable_byte_view(b)
+        data = self.read1(len(view))
+        view[: len(data)] = data
+        return len(data)
+
+    def readinto1(self, b):
+        return self.readinto(b)
 
     def peek(self, size=0):
         # Codecs treat size as a hint and may return more; check actual bytes.
-        return self._read_bounded(
-            self._stream.peek, operator.index(size), advances=False
-        )
+        return self._read_bounded(self._stream.peek, size, single=True, advances=False)
 
     def readline(self, size=-1):
-        return self._read_bounded(self._stream.readline, size)
+        return self._read_bounded(self._stream.readline, size, line=True)
 
     def readlines(self, hint=-1):
         self._check_open()
         fs = self._policy_fs
         if fs is None:
             return io.IOBase.readlines(self, hint)
-        return _bounded_readlines(self._stream, hint, fs, self._read_path)
+        return _bounded_readlines(self, hint, fs, self._read_path)
 
 
 def _codec_stream(codec, file, mode, *, fs=None, path=None):
@@ -760,6 +828,8 @@ def _open_with_wrappers(fs, opener, path, mode="rb", compression=None, **kwargs)
         if text and key in kwargs
     }
     binary_mode = mode.replace("t", "") + "b" if text else mode
+    if codec is not None and base_mode == "r":
+        kwargs["_input_floor"] = _CODEC_INPUT_FLOOR
     if text_kwargs and base_mode != "r":
         _validate_text_options(text_kwargs)
     file = None
@@ -1225,13 +1295,18 @@ class _ClientPool:
         if error is not None:
             raise error
 
-    def open(self, path, mode, **kwargs):
+    def open(self, path, mode, *, _nonblocking=False, **kwargs):
         self.ensure_ready()
         self._retry_deferred_closes()
         owner = self._choose_owner()
         with self._client_locks[owner]:
             client = self._active_client(owner)
-            return self._register(owner, client.open(path, mode, **kwargs))
+            fd = (
+                client._open_nonblocking(path)
+                if _nonblocking
+                else client.open(path, mode, **kwargs)
+            )
+            return self._register(owner, fd)
 
     def open_many(self, paths, modes):
         self.ensure_ready()
@@ -1428,7 +1503,7 @@ class _RawVfsiFile(io.RawIOBase):
     ``wb`` truncates and ``ab`` appends at open time, matching POSIX ``open()``.
     """
 
-    def __init__(self, fs, path, mode="rb", fd=None, identity=None):
+    def __init__(self, fs, path, mode="rb", fd=None, identity=None, *, regular=False):
         super().__init__()
         # Set these first so close()/__del__ are safe even if later
         # initialization (e.g. an unsupported mode) raises.
@@ -1436,6 +1511,7 @@ class _RawVfsiFile(io.RawIOBase):
         self._fd = fd  # None until the first I/O (read modes) or __init__ (w/a)
         self._fd_generation = fs._client.generation if fd is not None else None
         self._identity = identity
+        self._require_regular = regular
         self._identity_required = fd is not None
         self._last_attrs = None
         self._broken = False
@@ -1492,8 +1568,8 @@ class _RawVfsiFile(io.RawIOBase):
             if self._identity_required and self._identity is None:
                 raise _stale_handle_error(self.path)
             try:
-                fd = self.fs._client.open(
-                    self.fs._native_path(self.path), self._native_mode()
+                fd = self.fs._open_descriptor(
+                    self.path, self._native_mode(), regular=self._require_regular
                 )
             except FileNotFoundError:
                 if self._identity_required:
@@ -1504,6 +1580,10 @@ class _RawVfsiFile(io.RawIOBase):
             try:
                 if self._readable or self._base_mode.startswith("a"):
                     attrs = self.fs._client.fstat(fd)
+                    if self._require_regular and attrs["type"] != "file":
+                        if self._identity_required:
+                            raise _stale_handle_error(self.path)
+                        raise _oserror(errno.EINVAL, self.path)
                     if self._readable:
                         identity = _handle_identity(attrs)
                         if self._identity_required and (
@@ -1808,6 +1888,9 @@ class VfsiFile(AbstractBufferedFile):
         size=None,
         defer_cache=False,
         identity=None,
+        *,
+        input_floor=0,
+        regular=False,
     ):
         # Validate options before a creating/truncating native OPEN.
         self._closed = True
@@ -1820,7 +1903,10 @@ class VfsiFile(AbstractBufferedFile):
                 # fsspec consumes this map while consolidating ranges. Each
                 # grouped file needs its own copy of the validated data.
                 self._cache_options["data"] = dict(data)
-        self._raw = _RawVfsiFile(fs, path, mode, fd=fd, identity=identity)
+        self._raw = _RawVfsiFile(
+            fs, path, mode, fd=fd, identity=identity, regular=regular
+        )
+        self._raw._input_floor = input_floor
         try:
             if fd is not None and self._base_mode in ("a", "a+") and size is not None:
                 self._raw._pos = size
@@ -4011,6 +4097,9 @@ class VfsiFileSystem(AbstractFileSystem):
             )
         except (AttributeError, TypeError, ValueError):
             self._native_has_create_permissions = False
+        self._nonblocking_download = backend == "dummy" and hasattr(
+            native_module.NfsClient, "_open_nonblocking"
+        )
         self._client = _ClientPool(
             native_module,
             factory_args,
@@ -5901,6 +5990,7 @@ class VfsiFileSystem(AbstractFileSystem):
         from fsspec.implementations.local import LocalFileSystem
 
         open_kwargs.setdefault("cache_type", "none")
+        open_kwargs["_regular_file"] = True
         with ExitStack() as stack:
             if input_index is None:
                 remote = self.open(internal, "rb", **open_kwargs)
@@ -6126,8 +6216,7 @@ class VfsiFileSystem(AbstractFileSystem):
                         with _open_local_transfer(
                             local_path, "wb", public_index
                         ) as out:
-                            out.write(buf)
-                            child.relative_update(len(buf))
+                            _write_fully(out, buf, on_progress=child.relative_update)
                 del buf
                 callback.relative_update()
             # The next batch should not coexist with this batch's payloads.
@@ -6461,6 +6550,14 @@ class VfsiFileSystem(AbstractFileSystem):
                 signature.bind(block_size, None, 0, **options)
         return block_size, cache_type, options
 
+    def _open_descriptor(self, path, mode, *, regular=False):
+        native = self._native_path(path)
+        if regular and self._nonblocking_download:
+            # A local fixture path can turn into a FIFO after metadata
+            # classification. Let OPEN return so fstat can vet the descriptor.
+            return self._client.open(native, mode, _nonblocking=True)
+        return self._client.open(native, mode)
+
     def _open(
         self,
         path,
@@ -6473,6 +6570,8 @@ class VfsiFileSystem(AbstractFileSystem):
         size=None,
         _defer_cache=False,
         _create_parents=False,
+        _input_floor=0,
+        _regular_file=False,
         **kwargs,
     ):
         internal = self._checked_strip_protocol(path)
@@ -6502,12 +6601,16 @@ class VfsiFileSystem(AbstractFileSystem):
                 # A scalar open is the point at which Python promises a file
                 # handle. Pin its native identity here; open_many() retains its
                 # batched OPEN path for multi-file workloads.
-                fd = self._client.open(
-                    self._native_path(internal), "rb+" if base_mode == "r+" else "rb"
+                fd = self._open_descriptor(
+                    internal,
+                    "rb+" if base_mode == "r+" else "rb",
+                    regular=_regular_file,
                 )
                 attrs = self._client.fstat(fd)
                 if attrs["type"] == "directory":
                     raise IsADirectoryError(errno.EISDIR, "Is a directory", internal)
+                if _regular_file and attrs["type"] != "file":
+                    raise _oserror(errno.EINVAL, internal)
                 identity = _handle_identity(attrs)
                 if size is None:
                     size = _require_size(attrs, internal)
@@ -6527,6 +6630,8 @@ class VfsiFileSystem(AbstractFileSystem):
                 size=size,
                 defer_cache=_defer_cache,
                 identity=identity,
+                input_floor=_input_floor,
+                regular=_regular_file,
             )
             setup = _SCALAR_CACHE_SETUP.get()
             if (
@@ -6685,10 +6790,21 @@ class VfsiFileSystem(AbstractFileSystem):
             and effective_cache_options.get("data") is None
         )
         mmap_readers = effective_cache_type == "mmap"
+        input_floors = [
+            (
+                _CODEC_INPUT_FLOOR
+                if mode == "rb" and getattr(file, "compression", None) is not None
+                else 0
+            )
+            for file, mode in zip(open_files, modes)
+        ]
         if eager_readers:
-            for path, mode, size in zip(paths, modes, discovered_sizes):
-                if mode == "rb" and size is not None:
-                    self._check_read_allocation(size, path)
+            for path, mode, size, floor in zip(
+                paths, modes, discovered_sizes, input_floors
+            ):
+                limit = max(self.read_all_max_total_bytes, floor)
+                if mode == "rb" and size is not None and size > limit:
+                    raise _allocation_error(path, size, limit)
         if self._intrans and any(_normalize_mode(mode) != "r" for mode in modes):
             if any("+" in _normalize_mode(mode) for mode in modes):
                 raise NotImplementedError("transactional update modes are unsupported")
@@ -6713,10 +6829,15 @@ class VfsiFileSystem(AbstractFileSystem):
                 raise OSError(errno.EIO, "native fstat returned the wrong result count")
             return attrs
 
-        def open_group(indices, changed_paths):
+        def open_group(indices):
             selected_paths = [paths[index] for index in indices]
+            overwrite = [paths[index] for index in indices if modes[index][0] in "wa"]
+            exclusive = [paths[index] for index in indices if modes[index][0] == "x"]
             try:
-                with self._cache_mutation(changed_paths, namespace=True):
+                with (
+                    self._cache_mutation(overwrite, namespace=True),
+                    self._cache_mutation(exclusive, namespace=True, follow_final=False),
+                ):
                     opened = self._client.open_many(
                         [self._native_path(path) for path in selected_paths],
                         [modes[index] for index in indices],
@@ -6764,6 +6885,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     size=discovered_sizes[index],
                     defer_cache=True,
                     identity=identities.get(index),
+                    input_floor=input_floors[index],
                 )
 
         try:
@@ -6818,7 +6940,7 @@ class VfsiFileSystem(AbstractFileSystem):
                             for index in readers
                             if discovered_sizes[index] is None
                         ]
-                    open_group(readers, [])
+                    open_group(readers)
                     try:
                         _BufferGroup(self, [opened_files[index] for index in readers])
                     except Exception as error:
@@ -6834,7 +6956,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 except Exception as error:
                     _rebase_error(error, mutating_indices, mutating_paths)
                     raise
-            open_group(pending, mutating_paths)
+            open_group(pending)
             if mmap_discovered and any(
                 modes[index][0] == "w" for index in mutating_indices
             ):

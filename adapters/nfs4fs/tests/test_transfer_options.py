@@ -7,6 +7,7 @@ import lzma
 import subprocess
 import sys
 import textwrap
+import tracemalloc
 
 import fsspec
 import pytest
@@ -428,7 +429,19 @@ def test_create_upload_can_target_existing_contents_container(dummy_fs, tmp_path
         ("xz", lzma.compress),
     ],
 )
-@pytest.mark.parametrize("kind", ["raw", "buffered", "grouped", "persistent"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "raw",
+        "buffered",
+        "eager",
+        "grouped",
+        "grouped_eager",
+        "persistent",
+        "persistent_grouped",
+        "persistent_partial_grouped",
+    ],
+)
 @pytest.mark.parametrize("payload", [b"", b"abc"])
 def test_compressed_input_reads_with_small_decoded_budget(
     dummy_fs, tmp_path, compression, encode, kind, payload
@@ -437,15 +450,18 @@ def test_compressed_input_reads_with_small_decoded_budget(
     path = "/encoded"
     encoded = encode(payload)
     fs.pipe_file(path, encoded)
-    if kind == "persistent":
+    if kind.startswith("persistent"):
         fs = fsspec.filesystem(
             "blockcache",
             fs=dummy_fs,
             cache_storage=str(tmp_path / "cache"),
             skip_instance_cache=True,
         )
-        with fs.open(path, "rb") as file:
-            assert file.read() == encoded
+        with fs.open(path, "rb", block_size=4) as file:
+            if kind == "persistent_partial_grouped":
+                assert file.read(1) == encoded[:1]
+            else:
+                assert file.read() == encoded
 
     dummy_fs.read_all_max_total_bytes = int(bool(payload))
 
@@ -460,10 +476,16 @@ def test_compressed_input_reads_with_small_decoded_budget(
         else:
             assert file.read() == b""
 
-    if kind == "grouped":
+    if "grouped" in kind:
         entry = OpenFile(fs, path, mode="rb", compression=compression)
-        with OpenFiles([entry], mode="rb", fs=fs) as files:
-            verify(files[0])
+        if kind == "grouped_eager":
+            with fs.open_many([entry], cache_type="all", sizes=[len(encoded)])[
+                0
+            ] as file:
+                verify(file)
+        else:
+            with OpenFiles([entry], mode="rb", fs=fs) as files:
+                verify(files[0])
     elif kind == "persistent":
         with fs.open(path, "rb", compression=compression) as file:
             verify(file)
@@ -548,3 +570,214 @@ def test_download_to_existing_directory_reports_eisdir(dummy_fs, tmp_path, strea
             dummy_fs.get(["/data"], [directory])
     assert caught.value.filename == directory
     assert not dummy_fs._client._fds
+
+
+@pytest.mark.parametrize("compression", [None, "gzip"])
+@pytest.mark.parametrize("kind", ["raw", "buffered"])
+def test_text_decoder_reads_small_chunks_with_low_byte_budget(
+    dummy_fs, compression, kind
+):
+    data = "😺é\nnext".encode()
+    dummy_fs.pipe_file("/text", gzip.compress(data) if compression else data)
+    dummy_fs.read_all_max_total_bytes = 1
+    with dummy_fs.open(
+        "/text",
+        "rt",
+        encoding="utf-8",
+        compression=compression,
+        cache_type="none" if kind == "raw" else "readahead",
+    ) as file:
+        assert file.read(1) == "😺"
+        cookie = file.tell()
+        assert file.readline() == "é\n"
+        assert file.seek(cookie) == cookie
+        assert file.read(1) == "é"
+        with pytest.raises(OSError) as caught:
+            file.buffer.read()
+        assert caught.value.errno == errno.EFBIG
+        assert file.read(1) == "\n"
+
+
+@pytest.mark.parametrize("limit", [16 << 20, sys.maxsize])
+@pytest.mark.parametrize("method", ["read", "read1", "readline", "readlines"])
+def test_short_codec_read_does_not_allocate_the_configured_limit(
+    dummy_fs, limit, method
+):
+    data = b"x\ny\n"
+    dummy_fs.pipe_file("/compressed", gzip.compress(data))
+    dummy_fs.read_all_max_total_bytes = limit
+    with dummy_fs.open("/compressed", "rb", compression="gzip") as file:
+        tracemalloc.start()
+        try:
+            got = getattr(file, method)()
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    assert got == {"readline": b"x\n", "readlines": [b"x\n", b"y\n"]}.get(method, data)
+    assert peak < 1 << 20
+
+
+@pytest.mark.parametrize("method", ["readinto", "readinto1"])
+def test_codec_readinto_respects_byte_budget(dummy_fs, method):
+    dummy_fs.pipe_file("/compressed", gzip.compress(b"a" * 4096))
+    dummy_fs.read_all_max_total_bytes = 32
+    with dummy_fs.open("/compressed", "rb", compression="gzip") as file:
+        output = bytearray(b"x" * 128)
+        # One byte beyond the budget distinguishes an oversized decoded
+        # result from a short final read.
+        with pytest.raises(OSError) as caught:
+            getattr(file, method)(output)
+        assert caught.value.errno == errno.EFBIG
+        assert file.tell() == 0
+        assert output == bytearray(b"x" * 128)
+        assert getattr(file, method)(memoryview(output)[:32]) == 32
+        assert output == bytearray(b"a" * 32 + b"x" * 96)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_streamed_download_keeps_local_file_if_source_becomes_fifo(tmp_path, grouped):
+    script = textwrap.dedent("""
+        import errno
+        import fsspec
+        import nfs4fs
+        import os
+        import sys
+        from pathlib import Path
+
+        root = Path(sys.argv[1])
+        remote = root / "remote"
+        remote.mkdir()
+        local = root / "output"
+        local.write_bytes(b"retained")
+        original_path = remote / "data"
+        original_path.write_bytes(b"input")
+        with fsspec.filesystem(
+            "nfs4", backend="dummy", dummy_root=str(remote),
+            skip_instance_cache=True,
+        ) as fs:
+            assert fs._nonblocking_download
+            original_open = fs._client.open
+            def replace(path, mode, **kwargs):
+                original_path.unlink()
+                os.mkfifo(original_path)
+                return original_open(path, mode, **kwargs)
+            fs._client.open = replace
+            try:
+                if sys.argv[2] == "True":
+                    fs.get(["/data"], [local], cache_type="none")
+                else:
+                    fs.get_file("/data", local)
+            except OSError as exc:
+                assert exc.errno == errno.EINVAL, exc
+            else:
+                raise AssertionError("transferred a FIFO")
+            assert local.read_bytes() == b"retained"
+            assert not fs._client._fds
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(grouped)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_download_reports_confirmed_bytes_when_local_write_limit_is_hit(
+    tmp_path, grouped
+):
+    script = textwrap.dedent("""
+        import errno
+        import fsspec
+        import nfs4fs
+        import resource
+        import signal
+        import sys
+        from fsspec.callbacks import Callback
+        from pathlib import Path
+
+        root = Path(sys.argv[1])
+        local = root / "out"
+        child = Callback()
+
+        class Parent(Callback):
+            def branch(self, source, dest, kwargs):
+                kwargs["callback"] = child
+
+        with fsspec.filesystem(
+            "nfs4", backend="dummy", dummy_root=str(root / "remote"),
+            skip_instance_cache=True,
+        ) as fs:
+            fs.pipe_file("/data", b"abcde")
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (3, hard))
+            try:
+                if sys.argv[2] == "True":
+                    fs.get(["/data"], [local], callback=Parent())
+                else:
+                    fs.get_file("/data", local, callback=child)
+            except OSError as exc:
+                assert exc.errno == errno.EFBIG, exc
+            else:
+                raise AssertionError("accepted an over-limit write")
+            assert local.read_bytes() == b"abc"
+            assert child.value == 3, child.value
+            assert not fs._client._fds
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(grouped)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_reopened_download_rejects_replacement_fifo_as_stale(
+    dummy_fs, tmp_path, monkeypatch
+):
+    import os
+
+    from fsspec.callbacks import Callback
+
+    fs = dummy_fs
+    fs.pipe_file("/data", b"payload")
+    fs.transfer_chunk_size = 2
+    original_open = fs._client.open
+
+    def checked_open(path, mode, **kwargs):
+        assert kwargs.get("_nonblocking")
+        return original_open(path, mode, **kwargs)
+
+    class ReplaceAfterFirstWrite(Callback):
+        def relative_update(self, increment=1):
+            super().relative_update(increment)
+            if self.value == 2:
+                fs.mv("/data", "/old")
+                os.mkfifo(tmp_path / "root" / "data")
+                fs._client.reconnect()
+
+    monkeypatch.setattr(fs._client, "open", checked_open)
+    output = tmp_path / "output"
+    with pytest.raises(OSError) as caught:
+        fs.get_file("/data", output, callback=ReplaceAfterFirstWrite())
+    assert caught.value.errno == errno.ESTALE
+    assert output.read_bytes() == b"pa"
+    assert not fs._client._fds
+
+
+def test_plain_persistent_openfiles_preserve_text_wrapping(dummy_fs, tmp_path):
+    fs = fsspec.filesystem(
+        "blockcache",
+        fs=dummy_fs,
+        cache_storage=str(tmp_path / "cache"),
+        skip_instance_cache=True,
+    )
+    dummy_fs.pipe_file("/text", "é\n".encode())
+    for mode in ("r", "rt"):
+        entry = OpenFile(fs, "/text", mode=mode, encoding="utf-8")
+        with OpenFiles([entry], mode=mode, fs=fs) as files:
+            assert files[0].read() == "é\n"
+        assert files[0].closed

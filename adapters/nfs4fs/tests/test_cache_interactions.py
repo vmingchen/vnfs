@@ -690,3 +690,28 @@ def test_persistent_reader_retries_cache_close_after_native_close(
         assert file.cache is None
     finally:
         target.close()
+
+
+@pytest.mark.parametrize("mode", ["rb+", "r+b"])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_update_open_writes_remote_and_invalidates_complete_cache(
+    tmp_path, mode, grouped
+):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    try:
+        target.pipe_file("/file", b"original")
+        assert _read(cached, "/file") == b"original"
+        if grouped:
+            entry = OpenFile(cached, "/file", mode=mode)
+            with OpenFiles([entry], mode=mode, fs=cached) as files:
+                assert files[0].write(b"changed!") == 8
+        else:
+            with cached.open("/file", mode) as file:
+                assert file.write(b"changed!") == 8
+        assert target.cat_file("/file") == b"changed!"
+        assert _read(cached, "/file") == b"changed!"
+        assert not target._client._fds
+    finally:
+        target.close()

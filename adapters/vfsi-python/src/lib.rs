@@ -1178,6 +1178,7 @@ fn mount_error(error: std::io::Error, path: &Path) -> PyErr {
 /// One vectorized filesystem client behind a mutex.
 #[pyclass]
 struct NfsClient {
+    owner_pid: u32,
     fs: Mutex<Option<Box<dyn BindingBackend + Send>>>,
     // Updated only while holding fs, including descriptor reuse and cleanup.
     append_fds: Mutex<HashSet<i64>>,
@@ -1185,6 +1186,22 @@ struct NfsClient {
     directory_max_entries: usize,
     directory_max_path_bytes: usize,
     walk_max_depth: usize,
+}
+
+impl Drop for NfsClient {
+    fn drop(&mut self) {
+        if self.owner_pid != std::process::id() {
+            // Dropping a session after fork would tear down the parent's
+            // connection. Exclusive access to the mutex storage lets us
+            // detach it without acquiring a lock inherited from the parent.
+            let backend = self
+                .fs
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            std::mem::forget(backend);
+        }
+    }
 }
 
 impl NfsClient {
@@ -1236,6 +1253,30 @@ impl NfsClient {
 }
 
 impl NfsClient {
+    fn open_with_flags(
+        &self,
+        py: Python<'_>,
+        path: PathBuf,
+        flags: i32,
+        permissions: Option<u32>,
+    ) -> PyResult<i64> {
+        self.with_fs(py, move |fs| {
+            let permissions = permissions.unwrap_or_else(|| {
+                if fs.smb_dialect().is_some() {
+                    0o666
+                } else {
+                    0o644
+                }
+            });
+            let f = fs
+                .open_raw_impl(&path, flags, permissions)
+                .map_err(|e| to_py_err(e, Some(path.as_path()), None))?;
+            let fd = descriptor("open", &f)?;
+            self.remember_open_flags([(fd, flags)])?;
+            Ok(fd)
+        })
+    }
+
     fn vector_writes(
         &self,
         py: Python<'_>,
@@ -1566,6 +1607,7 @@ impl NfsClient {
             }
         })?;
         Ok(NfsClient {
+            owner_pid: std::process::id(),
             fs: Mutex::new(Some(fs)),
             append_fds: Mutex::new(HashSet::new()),
             read_all_max_total_bytes,
@@ -1667,22 +1709,11 @@ impl NfsClient {
         mode: &str,
         permissions: Option<u32>,
     ) -> PyResult<i64> {
-        let flags = mode_to_flags(mode)?;
-        self.with_fs(py, move |fs| {
-            let permissions = permissions.unwrap_or_else(|| {
-                if fs.smb_dialect().is_some() {
-                    0o666
-                } else {
-                    0o644
-                }
-            });
-            let f = fs
-                .open_raw_impl(&path, flags, permissions)
-                .map_err(|e| to_py_err(e, Some(path.as_path()), None))?;
-            let fd = descriptor("open", &f)?;
-            self.remember_open_flags([(fd, flags)])?;
-            Ok(fd)
-        })
+        self.open_with_flags(py, path, mode_to_flags(mode)?, permissions)
+    }
+
+    fn _open_nonblocking(&self, py: Python<'_>, path: PathBuf) -> PyResult<i64> {
+        self.open_with_flags(py, path, libc::O_RDONLY | libc::O_NONBLOCK, None)
     }
 
     fn close(&self, py: Python<'_>, fd: i64) -> PyResult<()> {
@@ -4041,6 +4072,7 @@ mod fork_tests {
             let client = Py::new(
                 py,
                 NfsClient {
+                    owner_pid: std::process::id(),
                     fs: Mutex::new(None),
                     append_fds: Mutex::new(HashSet::new()),
                     read_all_max_total_bytes: 1,

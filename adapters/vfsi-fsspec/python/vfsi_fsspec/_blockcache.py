@@ -22,6 +22,7 @@ from functools import partial
 
 from fsspec import registry
 from fsspec.caching import MMapCache
+from fsspec.core import OpenFile
 from fsspec.exceptions import BlocksizeMismatchError
 from fsspec.implementations.cache_mapper import HashCacheMapper
 from fsspec.implementations.cached import CachingFileSystem, SimpleCacheFileSystem
@@ -694,7 +695,7 @@ def _delegate_commit_many(cache_fs, files):
 
 def _is_plain_read(open_file):
     mode = open_file.mode.replace("t", "").replace("b", "")
-    return mode == "r" and open_file.compression is None
+    return mode == "r" and "b" in open_file.mode and open_file.compression is None
 
 
 def _cached_generation(cache_fs, path, now, uid=None):
@@ -834,7 +835,28 @@ def _open_many_with_cache(cache_fs, open_files):
     _register_cache(cache_fs)
     if not all(_is_plain_read(open_file) for open_file in open_files):
         if all("r" in open_file.mode for open_file in open_files):
-            return _enter_individually(open_files)
+
+            def enter(open_file):
+                if (
+                    type(open_file) is not OpenFile
+                    or open_file.fs is not cache_fs
+                    or _is_plain_read(open_file)
+                ):
+                    return open_file.__enter__()
+                # Open through the cache's text and codec wrappers, including
+                # when the compressed backing is already complete.
+                file = cache_fs.open(
+                    open_file.path,
+                    open_file.mode,
+                    compression=open_file.compression,
+                    encoding=open_file.encoding,
+                    errors=open_file.errors,
+                    newline=open_file.newline,
+                )
+                open_file.fobjects = [file]
+                return file
+
+            return _enter_individually(open_files, enter)
         return _delegate_open_many(cache_fs, open_files)
 
     paths = [_cache_path(cache_fs, open_file.path) for open_file in open_files]
@@ -1105,7 +1127,12 @@ def _install_fsspec_blockcache_wrappers():
             return original_open(cache_fs, path, *args, **kwargs)
         _register_cache(cache_fs)
         mode = kwargs.get("mode", args[0] if args else "rb")
-        if mode.replace("t", "").replace("b", "") != "r":
+        base_mode = _normalize_mode(mode)
+        if base_mode == "r+":
+            # fsspec treats any mode containing 'r' as a cache read. Update
+            # the pinned remote file so writes also invalidate its replicas.
+            return cache_fs.fs._open(cache_fs._strip_protocol(path), *args, **kwargs)
+        if base_mode != "r":
             return original_open(cache_fs, path, *args, **kwargs)
         with _cache_lock(cache_fs):
             cache_fs.load_cache()

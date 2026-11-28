@@ -524,3 +524,14 @@ def test_final_symlink_listing_invalidation_respects_operation(cached_fs, operat
     else:
         fs.touch("/alias")
     assert fs.ls("/real", detail=False) == ["nfs4:///real/created"]
+
+
+def test_grouped_exclusive_open_keeps_dangling_target_listing(cached_fs):
+    fs = cached_fs
+    fs.mkdir("/real")
+    fs.symlink("real/created", "/alias")
+    assert fs.ls("/real", detail=False) == []
+    with pytest.raises(FileExistsError):
+        fs.open_many([SimpleNamespace(path="/alias", mode="xb")])
+    assert "/real" in fs.dircache
+    assert not fs._client._fds

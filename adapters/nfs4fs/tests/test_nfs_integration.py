@@ -2,6 +2,9 @@
 round-trip (compound-count) assertions."""
 
 import os
+import subprocess
+import sys
+import textwrap
 import time
 
 import fsspec
@@ -298,3 +301,50 @@ def test_compound_size_limit_is_configurable(nfs_fs):
                 assert fs.cat_file(p) == data
         finally:
             fs.rm("nfs4:///", recursive=True)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
+def test_discarding_inherited_native_client_keeps_parent_session(nfs_fs):
+    payload = b"parent session survives"
+    nfs_fs.pipe_file("/fork-owner", payload)
+    script = textwrap.dedent("""
+        import gc
+        import os
+        import signal
+        import sys
+
+        from nfs4fs import _native
+
+        host, minor, path = sys.argv[1:]
+        client = _native.NfsClient(
+            host, auth="auth_sys", minor_version=int(minor),
+            auto_reconnect=False,
+        )
+        fd = client.open(path, "rb")
+        pid = os.fork()
+        if pid == 0:
+            signal.alarm(5)
+            del client
+            gc.collect()
+            os._exit(0)
+        try:
+            assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+            assert client.pread(fd, 1024, 0) == b"parent session survives"
+            client.close(fd)
+        finally:
+            client.shutdown()
+        """)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            nfs_fs.host,
+            str(nfs_fs._client.minor_version()),
+            nfs_fs._native_path("/fork-owner"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

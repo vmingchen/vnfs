@@ -519,6 +519,7 @@ impl BindingBackend for FaultBackend {
 }
 pub(crate) fn client(backend: impl BindingBackend + Send + 'static) -> NfsClient {
     NfsClient {
+        owner_pid: std::process::id(),
         fs: Mutex::new(Some(Box::new(backend))),
         append_fds: Mutex::new(HashSet::new()),
         read_all_max_total_bytes: 1024,
