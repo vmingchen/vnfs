@@ -50,6 +50,29 @@ fn copy_acknowledged(chunks: &[CopyChunk], result: SrvCopychunkResponse) -> VfRe
     Ok(u64::from(result.total_bytes_written))
 }
 
+// MS-SMB2 3.3.5.15.6.1 reports complete chunks and a possible
+// partial write of the next chunk. Verify that these describe one prefix.
+fn copy_failure_acknowledged(chunks: &[CopyChunk], result: SrvCopychunkResponse) -> VfResult<u64> {
+    let invalid =
+        || vfsi_core::internal::errors::invalid_reply("invalid SMB COPYCHUNK failure progress");
+    let count = result.chunks_written as usize;
+    let failed_chunk = chunks.get(count).ok_or_else(invalid)?;
+    let complete = &chunks[..count];
+    let partial = result.chunk_bytes_written;
+    if partial >= failed_chunk.length {
+        return Err(invalid());
+    }
+    let copied = complete
+        .iter()
+        .map(|chunk| u64::from(chunk.length))
+        .sum::<u64>()
+        + u64::from(partial);
+    if copied != u64::from(result.total_bytes_written) {
+        return Err(invalid());
+    }
+    Ok(copied)
+}
+
 fn smaller_copy_limits(
     current: ServerSideCopyLimits,
     advertised: ServerSideCopyLimits,
@@ -83,8 +106,8 @@ fn copy_frame_response(
     frame: &smb2::client::Frame,
     dst_id: FileId,
     chunks: &[CopyChunk],
-) -> Result<CopyChunkOutcome, (std::io::Error, bool)> {
-    require_command(frame, Command::Ioctl, 0).map_err(|cause| (cause, false))?;
+) -> Result<CopyChunkOutcome, (OpError, bool)> {
+    require_command(frame, Command::Ioctl, 0).map_err(|cause| (copy_error(cause), false))?;
     copy_response(frame.header.status, &frame.body, dst_id, chunks)
 }
 
@@ -93,7 +116,7 @@ fn copy_response(
     body: &[u8],
     dst_id: FileId,
     chunks: &[CopyChunk],
-) -> Result<CopyChunkOutcome, (std::io::Error, bool)> {
+) -> Result<CopyChunkOutcome, (OpError, bool)> {
     let wire_error = || SmbError::Protocol {
         status,
         command: Command::Ioctl,
@@ -105,30 +128,36 @@ fn copy_response(
             u32::from_le_bytes(body[4..8].try_into().expect("validated SMB error header")) as usize;
         if bytes > body.len() - 8 {
             return Err((
-                vfsi_core::internal::errors::invalid_reply("truncated SMB COPYCHUNK error data"),
+                copy_error(vfsi_core::internal::errors::invalid_reply(
+                    "truncated SMB COPYCHUNK error data",
+                )),
                 false,
             ));
         }
         let error = wire_error();
         let safe = copy_rejected_before_progress(&error, 0);
-        return Err((smb_error(error, None), safe));
+        return Err((copy_error(smb_error(error, None)), safe));
     }
     let output = IoctlResponse::unpack(&mut ReadCursor::new(body))
-        .map_err(|error| (smb_error(error, None), false))?;
+        .map_err(|error| (copy_error(smb_error(error, None)), false))?;
     if output.ctl_code != FSCTL_SRV_COPYCHUNK || output.file_id != dst_id {
         return Err((
-            vfsi_core::internal::errors::invalid_reply("mismatched SMB COPYCHUNK response"),
+            copy_error(vfsi_core::internal::errors::invalid_reply(
+                "mismatched SMB COPYCHUNK response",
+            )),
             false,
         ));
     }
     if output.output_data.len() != SrvCopychunkResponse::SIZE {
         return Err((
-            vfsi_core::internal::errors::invalid_reply("invalid SMB COPYCHUNK response size"),
+            copy_error(vfsi_core::internal::errors::invalid_reply(
+                "invalid SMB COPYCHUNK response size",
+            )),
             false,
         ));
     }
     let response = SrvCopychunkResponse::unpack(&mut ReadCursor::new(&output.output_data))
-        .map_err(|error| (smb_error(error, None), false))?;
+        .map_err(|error| (copy_error(smb_error(error, None)), false))?;
     if status == NtStatus::INVALID_PARAMETER {
         return Ok(CopyChunkOutcome::Rejected {
             limits: ServerSideCopyLimits {
@@ -139,14 +168,16 @@ fn copy_response(
         });
     }
     if status != NtStatus::SUCCESS {
+        let copied = copy_failure_acknowledged(chunks, response)
+            .map_err(|cause| (copy_error(cause), false))?;
         let error = wire_error();
-        let empty = response.chunks_written == 0
-            && response.chunk_bytes_written == 0
-            && response.total_bytes_written == 0;
-        let safe = empty && copy_rejected_before_progress(&error, 0);
-        return Err((smb_error(error, None), safe));
+        let safe = copy_rejected_before_progress(&error, copied);
+        return Err((
+            copy_progress(copy_error(smb_error(error, None)), copied),
+            safe,
+        ));
     }
-    let total = copy_acknowledged(chunks, response).map_err(|error| (error, false))?;
+    let total = copy_acknowledged(chunks, response).map_err(|cause| (copy_error(cause), false))?;
     Ok(CopyChunkOutcome::Copied(
         smb2::client::copy::CopyChunkResult {
             chunks_written: chunks.len() as u32,
@@ -663,7 +694,7 @@ impl SmbVecFs {
         dst_id: FileId,
         key: &smb2::client::copy::ResumeKey,
         chunks: &[CopyChunk],
-    ) -> Result<CopyChunkOutcome, (std::io::Error, bool)> {
+    ) -> Result<CopyChunkOutcome, (OpError, bool)> {
         let mut packed = WriteCursor::new();
         SrvCopychunkCopy {
             source_key: *key.as_bytes(),
@@ -685,7 +716,7 @@ impl SmbVecFs {
                 &request,
                 Some(self.tree.tree_id),
             ))
-            .map_err(|error| (smb_error(error, None), false))?;
+            .map_err(|error| (copy_error(smb_error(error, None)), false))?;
         copy_frame_response(&frame, dst_id, chunks)
     }
 
@@ -729,7 +760,7 @@ impl SmbVecFs {
                     limits = smaller_copy_limits(limits, advertised).map_err(failed)?;
                 }
                 Err((_, true)) if copied == 0 => return Ok(None),
-                Err((error, _)) => return Err(failed(error)),
+                Err((error, _)) => return Err(copy_progress(error, copied)),
             }
         }
         Ok(Some(copied))
@@ -993,6 +1024,46 @@ mod copy_results_tests {
     }
 
     #[test]
+    fn failed_copy_reply_preserves_only_validated_current_prefix() {
+        let id = FileId {
+            persistent: 11,
+            volatile: 22,
+        };
+        let chunks = [CopyChunk::new(0, 4, 2), CopyChunk::new(2, 6, 3)];
+        let status = NtStatus::ACCESS_DENIED;
+        let (error, fallback) =
+            copy_response(status, &response(id, 1, 1, 3), id, &chunks).unwrap_err();
+        assert!(!fallback);
+        assert_eq!(error.state(), FailureState::Failed);
+        assert_eq!(
+            vfsi_core::native_status(error.cause()),
+            Some(vfsi_core::StatusCode::Smb(status.0))
+        );
+        assert_eq!(
+            error.progress(),
+            Some(&vfsi_core::IoProgress::Write { bytes_written: 3 })
+        );
+        let error = copy_progress(error, 8);
+        assert_eq!(
+            error.progress(),
+            Some(&vfsi_core::IoProgress::Write { bytes_written: 11 })
+        );
+
+        for (complete, partial, bytes) in [(3, 0, 5), (2, 0, 5), (2, 1, 6), (1, 3, 5), (1, 1, 4)] {
+            let (error, fallback) =
+                copy_response(status, &response(id, complete, partial, bytes), id, &chunks)
+                    .unwrap_err();
+            assert!(!fallback);
+            assert_eq!(error.state(), FailureState::Unknown);
+            assert!(error.progress().is_none());
+            assert_eq!(
+                vfsi_core::transport_kind(error.cause()),
+                Some(vfsi_core::TransportKind::InvalidReply)
+            );
+        }
+    }
+
+    #[test]
     fn wrong_command_copy_replies_never_authorize_fallback() {
         let id = FileId {
             persistent: 11,
@@ -1013,7 +1084,7 @@ mod copy_results_tests {
             };
             let (cause, fallback) = copy_frame_response(&frame, id, &chunks).unwrap_err();
             assert_eq!(
-                vfsi_core::transport_kind(&(cause)),
+                vfsi_core::transport_kind(cause.cause()),
                 Some(vfsi_core::TransportKind::InvalidReply)
             );
             assert!(!fallback);
@@ -1050,7 +1121,7 @@ mod copy_results_tests {
             )
             .unwrap_err();
             assert_eq!(
-                vfsi_core::transport_kind(&(cause)),
+                vfsi_core::transport_kind(cause.cause()),
                 Some(vfsi_core::TransportKind::InvalidReply)
             );
             assert!(!fallback);
