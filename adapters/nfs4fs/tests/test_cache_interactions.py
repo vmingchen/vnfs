@@ -1,5 +1,7 @@
 """Cross-cache coherence tests anchored to fsspec's local filesystem behavior."""
 
+import errno
+import gzip
 import json
 import multiprocessing
 import threading
@@ -712,6 +714,139 @@ def test_update_open_writes_remote_and_invalidates_complete_cache(
                 assert file.write(b"changed!") == 8
         assert target.cat_file("/file") == b"changed!"
         assert _read(cached, "/file") == b"changed!"
+        assert not target._client._fds
+    finally:
+        target.close()
+
+
+@pytest.mark.parametrize("owner", ["target", "cache"])
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("read_through_cache", [False, True])
+def test_cached_mixed_transaction_group_preserves_staging_and_read_budget(
+    tmp_path, owner, warm, read_through_cache
+):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    try:
+        fs = target if owner == "target" else cached
+        target.read_all_max_total_bytes = 64
+        encoded = gzip.compress(b"z" * 4096)
+        target.pipe_file("/read.gz", encoded)
+        if warm:
+            assert _read(cached, "/read.gz") == encoded
+        with fs.transaction:
+            reader_fs = cached if read_through_cache else target
+            entries = [
+                OpenFile(cached, "/staged", "wb"),
+                OpenFile(reader_fs, "/read.gz", "rb", compression="gzip"),
+            ]
+            with OpenFiles(entries, mode="wb", fs=cached) as (writer, reader):
+                assert writer.write(b"commit") == 6
+                with pytest.raises(OSError) as caught:
+                    reader.read()
+                assert caught.value.errno == errno.EFBIG
+                assert reader.read(4) == b"zzzz"
+                assert not target.exists("/staged")
+            assert not target.exists("/staged")
+        assert target.cat_file("/staged") == b"commit"
+        assert not target._client._fds
+    finally:
+        target.close()
+
+
+@pytest.mark.parametrize("owner", ["target", "cache"])
+def test_cached_transaction_group_failure_removes_only_its_writers(tmp_path, owner):
+    from fsspec.core import OpenFile
+
+    target, cached = _persistent_fs(tmp_path)
+    try:
+        fs = target if owner == "target" else cached
+        with fs.transaction as transaction:
+            with fs.open("/earlier", "wb") as file:
+                file.write(b"keep")
+            with pytest.raises(FileNotFoundError):
+                cached.open_many(
+                    [
+                        OpenFile(cached, "/unopened", "wb"),
+                        OpenFile(cached, "/missing", "rb"),
+                    ]
+                )
+            assert [file.path for file in transaction.files] == ["/earlier"]
+            assert not target.exists("/unopened")
+            assert not target.exists("/earlier")
+        assert target.cat_file("/earlier") == b"keep"
+        assert not target.exists("/unopened")
+        assert not target._client._fds
+    finally:
+        target.close()
+
+
+@pytest.mark.parametrize("owner", ["target", "cache"])
+def test_cached_transaction_group_cancellation_rolls_back_custom_entry(tmp_path, owner):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    entered = []
+
+    class CustomOpenFile(OpenFile):
+        def __enter__(self):
+            entered.append(self.path)
+            return super().__enter__()
+
+    cancel = KeyboardInterrupt("cancel staged writes")
+    try:
+        fs = target if owner == "target" else cached
+        with pytest.raises(KeyboardInterrupt) as caught:
+            with fs.transaction as transaction:
+                with cached.open("/scalar", "wb") as file:
+                    assert file.write(b"scalar") == 6
+                entry = CustomOpenFile(cached, "/grouped", mode="wb")
+                with OpenFiles([entry], mode="wb", fs=cached) as (file,):
+                    assert file.write(b"grouped") == 7
+                assert entered == ["/grouped"]
+                assert [file.path for file in transaction.files] == [
+                    "/scalar",
+                    "/grouped",
+                ]
+                assert not target.exists("/scalar")
+                assert not target.exists("/grouped")
+                raise cancel
+        assert caught.value is cancel
+        assert not target.exists("/scalar")
+        assert not target.exists("/grouped")
+        assert not target._client._fds
+    finally:
+        target.close()
+
+
+def test_cached_transaction_group_failure_clears_both_active_owners(tmp_path):
+    from fsspec.core import OpenFile
+
+    target, cached = _persistent_fs(tmp_path)
+    try:
+        with target.transaction as target_transaction:
+            with target.open("/prior", "wb") as file:
+                file.write(b"target")
+            with cached.transaction as cache_transaction:
+                with cached.open("/cache-prior", "wb") as file:
+                    file.write(b"cache")
+                with pytest.raises(FileNotFoundError):
+                    cached.open_many(
+                        [
+                            OpenFile(target, "/prior", "ab"),
+                            OpenFile(cached, "/cache-prior", "ab"),
+                            OpenFile(cached, "/missing", "rb"),
+                        ]
+                    )
+                assert [(f.path, f.mode) for f in target_transaction.files] == [
+                    ("/prior", "wb")
+                ]
+                assert [(f.path, f.mode) for f in cache_transaction.files] == [
+                    ("/cache-prior", "wb")
+                ]
+        assert target.cat_file("/prior") == b"target"
+        assert target.cat_file("/cache-prior") == b"cache"
         assert not target._client._fds
     finally:
         target.close()

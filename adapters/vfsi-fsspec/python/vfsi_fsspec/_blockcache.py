@@ -865,11 +865,29 @@ def _is_compatible_backend(cache_fs):
 def _open_many_with_cache(cache_fs, open_files):
     if not _is_compatible_backend(cache_fs):
         return _delegate_open_many(cache_fs, open_files)
-    for open_file in open_files:
+    modes = [
         _normalize_mode(
             open_file.mode, compression=getattr(open_file, "compression", None)
         )
+        for open_file in open_files
+    ]
     _register_cache(cache_fs)
+    target = cache_fs.fs
+    if (cache_fs._intrans or target._intrans) and any(mode != "r" for mode in modes):
+        if any("+" in mode for mode in modes):
+            raise NotImplementedError("transactional update modes are unsupported")
+        owner = cache_fs if cache_fs._intrans else target
+
+        def enter(open_file):
+            if getattr(open_file, "fs", None) is target:
+                return _open_file_entry(target, open_file)
+            return _open_file_entry(cache_fs, open_file)
+
+        with target._rollback_transaction_writers(
+            transaction=owner.transaction
+        ) as open_tracked:
+            return open_tracked(_enter_individually, open_files, enter)
+
     if not all(_is_plain_read(open_file) for open_file in open_files):
         if all("r" in open_file.mode for open_file in open_files):
             return _enter_individually(open_files, partial(_open_file_entry, cache_fs))
@@ -1129,6 +1147,23 @@ def _install_fsspec_blockcache_wrappers():
                 **kwargs,
             )
         path = cache_fs._strip_protocol(path)
+        target = cache_fs.fs
+        if (
+            type(cache_fs)._open is open_with_compat
+            and target._intrans
+            and not cache_fs._intrans
+            and _normalize_mode(mode, compression=compression) != "r"
+        ):
+            # The block cache passes writes through to the target. Open there
+            # directly so fsspec enrolls the writer in that target's transaction.
+            return target.open(
+                path,
+                mode,
+                block_size=block_size,
+                cache_options=cache_options,
+                compression=compression,
+                **kwargs,
+            )
         return _open_with_wrappers(
             cache_fs,
             partial(original_public_open, cache_fs),

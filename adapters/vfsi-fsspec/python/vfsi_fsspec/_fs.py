@@ -34,7 +34,7 @@ from urllib.parse import unquote, urlsplit
 from fsspec.caching import AllBytes, BlockCache, KnownPartsOfAFile, caches
 from fsspec.callbacks import DEFAULT_CALLBACK, Callback
 from fsspec.compression import compr
-from fsspec.core import OpenFile, PickleableTextIOWrapper, get_compression
+from fsspec.core import OpenFile, OpenFiles, PickleableTextIOWrapper, get_compression
 from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
 from fsspec.transaction import Transaction
 
@@ -689,11 +689,12 @@ class _CompleteWriter:
 
     def write(self, data):
         self._check_write_state()
-        view = memoryview(data).cast("B")
+        if type(data) is not bytes:
+            data = memoryview(data).cast("B")
         try:
-            if not view:
-                return self.owner.write(view)
-            _write_fully(self.owner, view)
+            if not data:
+                return self.owner.write(data)
+            _write_fully(self.owner, data)
         except BaseException as error:
             # The encoder has already consumed input and cannot reproduce
             # just the unwritten portion. Suppress further writes, including
@@ -705,7 +706,7 @@ class _CompleteWriter:
             ):
                 self.owner._staging_error = error
             raise
-        return len(view)
+        return len(data)
 
 
 class _TextInput(_CompleteWriter):
@@ -2670,7 +2671,7 @@ class VfsiFile(AbstractBufferedFile):
 
     def close(self):
         group = self._buffer_group
-        if group is not None and group._finalizing_wrappers and self._raw.writable():
+        if group is not None and group._finalizing_wrappers:
             # Encoders can close their sink while still producing final bytes.
             # Keep native handles live until the group has drained all spools.
             if self._buffered_write and not self.closed and not self._write_failed:
@@ -2773,14 +2774,14 @@ class _WrappedFiles(list):
         self.group = raw_files[0]._buffer_group
         self.group._wrapped_files = self
 
-    def wrap(self):
+    def wrap(self, *, group_exit):
         for file, open_file in zip(self.raw_files, self.open_files):
-            if "r" not in open_file.mode:
+            if not group_exit and "r" not in open_file.mode:
                 # OpenFiles explicitly invokes each entry's __exit__ before
                 # commit_many. Hand that phase to the existing coordinator;
                 # leave close() and the standalone context-manager protocol alone.
                 open_file._vfsi_previous_exit = open_file.__dict__.get("__exit__")
-                open_file.__exit__ = self.group._exit_wrapped
+                open_file.__exit__ = self.group._exit_group
             open_file.fobjects = [file]
             if open_file.compression is not None:
                 file = _codec_stream(open_file.compression, file, file._base_mode[0])
@@ -2814,6 +2815,7 @@ class _BufferGroup:
         self._close_requested = set()
         self._group_closed = False
         self._wrapped_files = None
+        self._open_files_context = None
         self._finalizing_wrappers = False
         self._finalized = False
         self._finalization_error = None
@@ -3408,6 +3410,13 @@ class _BufferGroup:
                         error, file.path, index=self.files.index(file)
                     )
                     continue
+                except BaseException as error:
+                    # A canceled spool read submits none of this wave. Keep
+                    # its cursor retryable and report all earlier confirmations.
+                    self._report_flush_progress(error, initial_offsets, partial)
+                    if first_error is not None and not isinstance(error, Exception):
+                        raise error from first_error
+                    raise
                 if not data:
                     error = OSError(
                         errno.EIO, "incomplete buffered write spool", file.path
@@ -3538,8 +3547,30 @@ class _BufferGroup:
         if partial:
             error.bytes_written_by_index = partial
 
-    def _exit_wrapped(self, *exc):
-        self.finish()
+    def _exit_group(self, exc_type, primary_error, traceback):
+        try:
+            self.finish()
+        except BaseException as cleanup_error:
+            self.fs._client.defer_close_many(file._fd for file in self.files)
+            if primary_error is not None and primary_error is not cleanup_error:
+                raise primary_error from cleanup_error
+            raise
+
+    def bind_open_files_context(self, entries):
+        entries = tuple(entries)
+        exit_hook = self._exit_group
+        self._open_files_context = entries, exit_hook
+        entries[0].__exit__ = exit_hook
+
+    def _release_open_files_context(self):
+        context = self._open_files_context
+        if context is not None:
+            self._open_files_context = None
+            entries, exit_hook = context
+            if entries[0].__exit__ is exit_hook:
+                del entries[0].__exit__
+            for entry in entries:
+                entry.fobjects.clear()
 
     def finish(self):
         """Finalize encoders once, drain bounded write waves, then close all."""
@@ -3573,6 +3604,7 @@ class _BufferGroup:
                     )
                 finally:
                     self._finalized = True
+                    self._release_open_files_context()
                     if self._wrapped_files is not None:
                         # Encoders have finished even when native CLOSE needs a
                         # retry. Reject new writes; retain descriptors for cleanup.
@@ -3582,6 +3614,17 @@ class _BufferGroup:
             try:
                 self.close_all()
             except BaseException as cleanup_error:
+                if self._wrapped_files is not None:
+                    # Wrapper close ran before native and local cleanup. Keep
+                    # the public stream able to retry a retained read cache.
+                    for file, stream in zip(self.files, self._wrapped_files):
+                        if not file._has_read_cache():
+                            continue
+                        if isinstance(stream, _TextIOWrapper):
+                            stream._close_failed = True
+                            stream = stream.buffer
+                        if isinstance(stream, _OwnedStream):
+                            stream._owner_close_pending = True
                 primary = _prefer_group_error(self._finalization_error, cleanup_error)
                 if primary is not cleanup_error:
                     if primary.__cause__ is None:
@@ -3672,6 +3715,7 @@ class _BufferGroup:
             if local_error is not None:
                 raise local_error
             self._group_closed = True
+            self._release_open_files_context()
             self._ranges.clear()
             self._whole_files.clear()
             self._speculative_order.clear()
@@ -6055,12 +6099,16 @@ class VfsiFileSystem(AbstractFileSystem):
                     report(index)
 
     @contextmanager
-    def _rollback_transaction_writers(self):
-        transaction = self._transaction if self._intrans else None
+    def _rollback_transaction_writers(self, *, transaction=None):
+        active = self._transaction if self._intrans else None
+        transactions = [active] if active is not None else []
+        if transaction is not None and transaction is not active:
+            # Group entries may open through either the cache or its target.
+            transactions.append(transaction)
         opened = []
 
         def open_tracked(opener, *args, **kwargs):
-            if transaction is None:
+            if not transactions:
                 return opener(*args, **kwargs)
             token = _OPERATION_WRITERS.set((self, opened))
             try:
@@ -6071,9 +6119,10 @@ class VfsiFileSystem(AbstractFileSystem):
         try:
             yield open_tracked
         except BaseException as primary:
-            for file in opened:
-                if file in transaction.files:
-                    transaction.files.remove(file)
+            for owner in transactions:
+                for file in opened:
+                    if file in owner.files:
+                        owner.files.remove(file)
             try:
                 _DeferredWriteFile.discard_many(opened)
             except BaseException as cleanup:
@@ -7250,7 +7299,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     file.size = size
                     file.cache.size = size
             files = [opened_files[index] for index in range(len(paths))]
-            _BufferGroup(self, files)
+            group = _BufferGroup(self, files)
         except BaseException as setup_error:
             # Constructors may release an original token. Cache setup may
             # also replace one while recovering, before a later stage fails.
@@ -7263,24 +7312,38 @@ class VfsiFileSystem(AbstractFileSystem):
             if cleanup_error is not None:
                 raise setup_error from cleanup_error
             raise
+        group_exit = (
+            bool(files)
+            and type(open_files) is OpenFiles
+            and open_files.fs is self
+            and all(
+                type(entry) is OpenFile
+                and "__exit__" not in vars(entry)
+                and "close" not in vars(entry)
+                for entry in open_files
+            )
+        )
         if any(f.compression is not None or "b" not in f.mode for f in open_files):
             wrapped = _WrappedFiles(files, open_files)
             try:
-                return wrapped.wrap()
+                opened = wrapped.wrap(group_exit=group_exit)
             except BaseException as error:
                 try:
                     self.commit_many(wrapped)
                 except BaseException as cleanup_error:
                     raise error from cleanup_error
                 raise
-        # Read-mode OpenFiles contexts do not call commit_many on exit;
-        # register the opened files on their OpenFile objects so
-        # OpenFile.__exit__ closes them (matching per-file opens on other
-        # filesystems).
-        for open_file, f in zip(open_files, files):
-            if "r" in open_file.mode:
-                open_file.fobjects = [f]
-        return files
+        else:
+            opened = files
+            for open_file, file in zip(open_files, files):
+                if "r" in open_file.mode:
+                    open_file.fobjects = [file]
+        if group_exit:
+            # OpenFiles passes the body exception to each entry before it
+            # calls close() or commit_many(). Finalize the cohort there so a
+            # failed member cannot skip its siblings or mask the body.
+            group.bind_open_files_context(open_files)
+        return opened
 
     def commit_many(self, open_files):
         """Flush and close a list of files in one closev batch."""
