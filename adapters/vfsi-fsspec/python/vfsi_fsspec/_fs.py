@@ -398,6 +398,19 @@ def _bounded_readlines(stream, hint, fs, path):
         raise
 
 
+def _binary_lines(data):
+    """Split a binary read at LF, retaining each line's terminator."""
+    lines = []
+    start = 0
+    while (end := data.find(b"\n", start)) >= 0:
+        end += 1
+        lines.append(data[start:end])
+        start = end
+    if start < len(data):
+        lines.append(data[start:])
+    return lines
+
+
 def _require_empty_read(remote, path, limit, allocation_base=0):
     # Use the pinned size when available, without allocating a data buffer.
     size = getattr(remote, "size", None)
@@ -2128,7 +2141,41 @@ class VfsiFile(AbstractBufferedFile):
         return self._read_until(b"\n", None, size)
 
     def readlines(self, hint=-1):
-        return _bounded_readlines(self, hint, self.fs, self.path)
+        hint = -1 if hint is None else operator.index(hint)
+        if hint <= 0:
+            return _binary_lines(self.read())
+
+        limit = self.fs.read_all_max_total_bytes
+        if limit == 0:
+            self.readline(1)  # Check for data even when no bytes may be returned.
+            return []
+        start = self.tell()
+        data = bytearray()
+        chunk_size = min(self.blocksize, hint + 1)
+        try:
+            while True:
+                previous = len(data)
+                # Read one extra byte at the budget boundary to recognize EOF.
+                requested = min(chunk_size, limit - previous + 1, limit)
+                part = self.read(requested)
+                if not part:
+                    break
+                data.extend(part)
+                # IOBase stops after the first complete line beyond the hint.
+                end = data.find(b"\n", max(hint, previous)) + 1
+                if end:
+                    self.fs._check_read_allocation(end, self.path)
+                    if end < len(data):
+                        self.seek(start + end)
+                        del data[end:]
+                    break
+                self.fs._check_read_allocation(len(data), self.path)
+                chunk_size = min(self.blocksize, chunk_size * 2)
+        except OSError as error:
+            if error.errno == errno.EFBIG:
+                self.seek(start)
+            raise
+        return _binary_lines(bytes(data))
 
     def readinto(self, b):
         if not self._has_read_cache():

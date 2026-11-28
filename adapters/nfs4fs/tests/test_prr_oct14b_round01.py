@@ -154,3 +154,31 @@ def test_native_binary_readlines_hints_and_budget(dummy_fs, grouped):
         assert error.value.errno == errno.EFBIG
         assert file.tell() == 0
         assert file.readlines(1) == [b"a\n"]
+
+
+@pytest.mark.parametrize("cache_type", ["none", "readahead"])
+def test_binary_readlines_scans_short_lines_in_chunks(
+    dummy_fs, monkeypatch, cache_type
+):
+    line = b"a\r1234567\n"
+    ending = b"ending\r"
+    dummy_fs.pipe_file("/data", line * 10_000 + ending)
+    with dummy_fs.open("/data", "rb", block_size=4096, cache_type=cache_type) as file:
+        calls = []
+        original_read = file.read
+
+        def read(size=-1):
+            calls.append(size)
+            return original_read(size)
+
+        monkeypatch.setattr(file, "read", read)
+        assert file.readlines() == [line] * 10_000 + [ending]
+        assert calls == [-1]
+        assert file.readlines() == []
+
+        file.seek(0)
+        calls.clear()
+        assert file.readlines(50_000) == [line] * 5001
+        assert file.tell() == 50_010
+        assert 1 < len(calls) <= 16
+        assert file.readline() == line
