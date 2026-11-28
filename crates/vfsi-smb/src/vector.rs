@@ -55,6 +55,23 @@ impl SmbVecFs {
         })
     }
 
+    fn listdir_page_outcome(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        cursor: Option<DirPageCursor>,
+        page_size: usize,
+        follow_symlinks: bool,
+    ) -> vfsi_core::OpResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+        if !follow_symlinks && cursor.is_none() {
+            // Ordinary SMB path opens do not guarantee no-follow for every component.
+            return Err(vfsi_core::OpError::not_attempted(
+                std::io::ErrorKind::Unsupported.into(),
+            ));
+        }
+        self.read_directory_page_outcome(dir, masks, cursor, page_size, false)
+    }
+
     fn copy_extent_results(
         &mut self,
         pairs: &[ExtentPair],
@@ -605,11 +622,25 @@ impl VectorBackend for SmbVecFs {
         _max_entries: usize,
         follow_symlinks: bool,
     ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
-        if !follow_symlinks && cursor.is_none() {
-            // Ordinary SMB path opens do not guarantee no-follow for every component.
-            return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
-        }
-        self.read_directory_page(dir, masks, cursor, page_size)
+        self.listdir_page_outcome(dir, masks, cursor, page_size, follow_symlinks)
+            .map_err(vfsi_core::OpError::into_cause)
+    }
+
+    fn vlistdir_pages_impl(
+        &mut self,
+        dirs: &[&Path],
+        masks: AttrMask,
+        cursors: Vec<Option<DirPageCursor>>,
+        page_size: usize,
+        _max_entries: usize,
+        follow_symlinks: bool,
+    ) -> vfsi_core::VecResult<BackendDirectoryPage> {
+        vfsi_sync::backend::helpers::collect_directory_page_outcomes(
+            dirs,
+            cursors,
+            page_size,
+            |dir, cursor| self.listdir_page_outcome(dir, masks, cursor, page_size, follow_symlinks),
+        )
     }
 
     fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::VecResult<()> {

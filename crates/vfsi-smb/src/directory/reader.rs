@@ -22,8 +22,14 @@ pub(super) struct DirectoryReader {
 }
 
 impl DirectoryReader {
-    pub(super) fn open(fs: &mut SmbVecFs, path: &str, index_numbers: bool) -> VfResult<Self> {
-        let mut request = fs.open_request(path, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    pub(super) fn open(
+        fs: &mut SmbVecFs,
+        path: &str,
+        index_numbers: bool,
+    ) -> vfsi_core::OpResult<Self> {
+        let mut request = fs
+            .open_request(path, libc::O_RDONLY | libc::O_DIRECTORY)
+            .map_err(vfsi_core::OpError::not_attempted)?;
         request.create_options = 1; // FILE_DIRECTORY_FILE; preserve ordinary root following.
         let mut retried = false;
         let (connection, frame) = loop {
@@ -37,13 +43,23 @@ impl DirectoryReader {
                 Err(error) if !retried && fs.can_recover_path_read(&error) => {
                     // FILE_OPEN has not mutated the namespace, and no
                     // enumeration has started.
-                    fs.reconnect_share()?;
+                    fs.reconnect_share()
+                        .map_err(|cause| wire_failure(cause, None))?;
                     retried = true;
                 }
-                Err(error) => return Err(smb_error(error, 0)),
+                Err(error) => {
+                    let error = request_wire_error(error, Some(0));
+                    return Err(if retried {
+                        after_prior_dispatch(error)
+                    } else {
+                        error
+                    });
+                }
             }
         };
-        let opened = fs.decode_create_or_retire(&frame, 0)?;
+        let opened = fs
+            .decode_create_or_retire(&frame, 0)
+            .map_err(|cause| wire_failure(cause, None))?;
         Ok(Self {
             buffer_len: connection
                 .params()
@@ -383,7 +399,8 @@ mod tests {
             let error = DirectoryReader::open(&mut fs, &missing, false)
                 .err()
                 .expect("a semantic open failure must not be retried");
-            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(error.state(), vfsi_core::FailureState::Failed);
+            assert_eq!(error.cause().kind(), std::io::ErrorKind::NotFound);
             assert_eq!(fs.client.connection().generation(), generation);
 
             let mut retained = DirectoryReader::open(&mut fs, "", false).unwrap();
@@ -396,10 +413,8 @@ mod tests {
                 fs.runtime.block_on(fresh.next_batch()).unwrap();
                 fs.runtime.block_on(fresh.close()).unwrap();
             } else {
-                assert!(
-                    vfsi_core::transport_kind(&(fresh.err().expect("reconnect is disabled")))
-                        .is_some()
-                );
+                let error = fresh.err().expect("reconnect is disabled");
+                assert!(vfsi_core::transport_kind(error.cause()).is_some());
                 assert_eq!(fs.client.connection().generation(), generation);
                 assert!(fs.client.is_disconnected());
             }

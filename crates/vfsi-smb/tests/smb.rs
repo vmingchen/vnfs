@@ -1947,6 +1947,55 @@ fn ordinary_descriptor_writes_skip_size_queries_but_end_and_append_require_them(
     close.unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn public_directory_pages_distinguish_preflight_rejections_from_server_errors() {
+    use std::num::NonZeroUsize;
+    use std::os::unix::ffi::OsStrExt;
+    use vfsi_core::FailureState;
+    use vfsi_core::api::{ListDirOptions, Vfsi};
+
+    let Some(mut backend) = connect() else { return };
+    let root = PathBuf::from(format!("/vfsi-smb-page-admission-{}", std::process::id()));
+    backend.ensure_dir_impl(&root, 0o777).unwrap();
+    let fs = FsClient::new(backend);
+    let one = NonZeroUsize::MIN;
+    let strict = fs
+        .vlistdir_pages(
+            &[root.as_path()],
+            vec![None],
+            ListDirOptions::new().with_allow_symlink_components(false),
+            one,
+        )
+        .unwrap();
+    let strict_error = strict[0].as_ref().expect_err("strict SMB open rejected");
+    let invalid = Path::new(std::ffi::OsStr::from_bytes(b"/invalid-\xff"));
+    let missing = root.join("missing");
+    let results = fs
+        .vlistdir_pages(
+            &[invalid, missing.as_path(), root.as_path()],
+            vec![None, None, None],
+            ListDirOptions::new(),
+            one,
+        )
+        .unwrap();
+    assert_eq!(results.len(), 3);
+    let invalid_error = results[0].as_ref().expect_err("invalid path rejected");
+    let missing_error = results[1].as_ref().expect_err("missing directory");
+    assert_eq!(strict_error.state(), FailureState::NotAttempted);
+    assert_eq!(strict_error.cause().kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(invalid_error.state(), FailureState::NotAttempted);
+    assert_eq!(
+        vfsi_core::native_status(invalid_error.cause()),
+        Some(vfsi_core::StatusCode::Errno(libc::EILSEQ as u32))
+    );
+    assert_eq!(missing_error.state(), FailureState::Failed);
+    assert_eq!(missing_error.cause().kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(results[2].as_ref().unwrap().listing.path, root);
+    drop(results);
+    cleanup_test_tree(&root);
+}
+
 #[test]
 fn public_directory_pages_preserve_relative_paths_across_continuations() {
     use std::num::NonZeroUsize;
