@@ -3137,16 +3137,13 @@ impl BindingBackend for SmbVecFs {
                     });
                     (data, identity)
                 });
-                match self.copy_whole_file(source, destination, buffered) {
+                match self.copy_whole_file_with_progress(source, destination, buffered) {
                     Ok(Some(bytes)) => copied[index] = Some(bytes),
                     Ok(None) => {
                         errors.insert(index, same_file_error());
                     }
-                    Err(error) if vfsi_core::transport_kind(&error).is_some() => {
-                        return Err(to_py_err(error, None, Some(index)));
-                    }
                     Err(error) => {
-                        errors.insert(index, error);
+                        record_copy_failure(&mut errors, index, error, 0, u64::MAX)?;
                     }
                 }
             }

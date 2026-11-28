@@ -69,13 +69,11 @@ impl SmbVecFs {
                 }
                 let result =
                     self.copy_extent_with_strategy(pair, allow_server && self.server_copy_enabled);
-                result.map_err(|mut cause| {
-                    if vfsi_core::transport_kind(&(cause)).is_some() {
-                        fatal = Some(vfsi_core::internal::errors::share_in_place(&mut cause));
-                        vfsi_core::OpError::unknown(cause, None)
-                    } else {
-                        vfsi_core::OpError::failed(cause, None)
+                result.map_err(|mut error| {
+                    if vfsi_core::transport_kind(error.cause()).is_some() {
+                        fatal = Some(vfsi_core::internal::errors::share_op_cause(&mut error));
                     }
+                    error
                 })
             })
             .collect()

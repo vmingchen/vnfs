@@ -534,7 +534,14 @@ fn unit_results(
                 vfsi_result::item_success(index)
             }
             Err(error) => {
-                let error = if error.progress().is_some() {
+                // COPY may acknowledge a written prefix. The unit ABI has
+                // no count field, but its status and certainty still apply.
+                let valid_progress = match error.progress() {
+                    None => true,
+                    Some(vfsi_sync::IoProgress::Write { .. }) => operation == "copy",
+                    Some(_) => false,
+                };
+                let error = if !valid_progress {
                     OpError::unknown(
                         invalid_backend_reply(format!(
                             "{operation} cannot report I/O byte progress"

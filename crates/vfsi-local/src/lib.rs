@@ -2084,81 +2084,81 @@ impl LocalBackend {
     /// Copy extents and retain the actual byte count for each file.
     #[doc(hidden)]
     pub fn copy_data_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
-        Ok(pairs
-            .iter()
-            .map(|pair| {
-                self.copy_extent(pair)
-                    .map_err(|cause| vfsi_core::OpError::failed(cause, None))
-            })
-            .collect())
+        Ok(pairs.iter().map(|pair| self.copy_extent(pair)).collect())
     }
 
-    fn copy_extent(&self, p: &ExtentPair) -> VfResult<u64> {
-        let source = self.real_path(&self.resolve(&p.src_path))?;
+    fn copy_extent(&self, p: &ExtentPair) -> vfsi_core::OpResult<u64> {
+        let source = self
+            .real_path(&self.resolve(&p.src_path))
+            .map_err(|cause| vfsi_core::OpError::failed(cause, None))?;
         self.copy_extent_from(&source, p)
     }
 
-    fn copy_extent_from(&self, source: &AnchoredPath, p: &ExtentPair) -> VfResult<u64> {
-        let dp = self.real_path(&self.resolve(&p.dst_path))?;
-        // A FIFO must not stall the whole copy vector waiting for a peer.
-        let open_flags = |path: &AnchoredPath| {
-            libc::O_NONBLOCK
-                | if path.nofollow_on_open {
-                    libc::O_NOFOLLOW
+    fn copy_extent_from(&self, source: &AnchoredPath, p: &ExtentPair) -> vfsi_core::OpResult<u64> {
+        let (src, dst, length) = (|| -> VfResult<_> {
+            let dp = self.real_path(&self.resolve(&p.dst_path))?;
+            // A FIFO must not stall the whole copy vector waiting for a peer.
+            let open_flags = |path: &AnchoredPath| {
+                libc::O_NONBLOCK
+                    | if path.nofollow_on_open {
+                        libc::O_NOFOLLOW
+                    } else {
+                        0
+                    }
+            };
+            let src = OpenOptions::new()
+                .read(true)
+                .custom_flags(open_flags(source))
+                .open(source)?;
+            let src_metadata = src.metadata()?;
+            if !src_metadata.is_file() {
+                let errno = if src_metadata.is_dir() {
+                    libc::EISDIR
                 } else {
-                    0
-                }
-        };
-        let src = OpenOptions::new()
-            .read(true)
-            .custom_flags(open_flags(source))
-            .open(source)?;
-        let src_metadata = src.metadata()?;
-        if !src_metadata.is_file() {
-            let errno = if src_metadata.is_dir() {
-                libc::EISDIR
-            } else {
-                libc::EINVAL
-            };
-            return Err(std::io::Error::from_raw_os_error(errno));
-        }
-        if i64::try_from(p.dst_offset).is_err()
-            || (p.length != Some(0) && i64::try_from(p.src_offset).is_err())
-        {
-            // FileExt and set_len use signed offsets. A zero-count copy
-            // never reads the source, but still sets the destination length.
-            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-        }
-        let dst = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(open_flags(&dp))
-            .open(&dp)?;
-        let dst_metadata = dst.metadata()?;
-        if !dst_metadata.is_file() {
-            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-        }
-        let mut length = p.length;
-        if p.dst_offset > p.src_offset
-            && length != Some(0)
-            && src_metadata.dev() == dst_metadata.dev()
-            && src_metadata.ino() == dst_metadata.ino()
-        {
-            let Some(requested) = length else {
-                // A forward to-EOF alias copy can extend its own source.
-                return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-            };
-            let available = src_metadata.len().saturating_sub(p.src_offset);
-            let actual = requested.min(available);
-            if p.dst_offset - p.src_offset < actual {
-                // Do not overwrite bytes that a later chunk still needs.
-                return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+                    libc::EINVAL
+                };
+                return Err(std::io::Error::from_raw_os_error(errno));
             }
-            // A finite alias copy must not consume data or holes created
-            // by its own writes beyond the original source EOF.
-            length = Some(actual);
-        }
+            if i64::try_from(p.dst_offset).is_err()
+                || (p.length != Some(0) && i64::try_from(p.src_offset).is_err())
+            {
+                // FileExt and set_len use signed offsets. A zero-count copy
+                // never reads the source, but still sets the destination length.
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            let dst = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .custom_flags(open_flags(&dp))
+                .open(&dp)?;
+            let dst_metadata = dst.metadata()?;
+            if !dst_metadata.is_file() {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            let mut length = p.length;
+            if p.dst_offset > p.src_offset
+                && length != Some(0)
+                && src_metadata.dev() == dst_metadata.dev()
+                && src_metadata.ino() == dst_metadata.ino()
+            {
+                let Some(requested) = length else {
+                    // A forward to-EOF alias copy can extend its own source.
+                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+                };
+                let available = src_metadata.len().saturating_sub(p.src_offset);
+                let actual = requested.min(available);
+                if p.dst_offset - p.src_offset < actual {
+                    // Do not overwrite bytes that a later chunk still needs.
+                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+                }
+                // A finite alias copy must not consume data or holes created
+                // by its own writes beyond the original source EOF.
+                length = Some(actual);
+            }
+            Ok((src, dst, length))
+        })()
+        .map_err(|cause| vfsi_core::OpError::failed(cause, None))?;
         let mut so = p.src_offset;
         let mut doff = p.dst_offset;
         let mut copied: u64 = 0;
@@ -2172,21 +2172,36 @@ impl LocalBackend {
             let remaining = length.map_or(u64::MAX, |l| l - copied);
             let chunk_len = remaining.min(1 << 20) as usize;
             buf.resize(chunk_len, 0);
-            let n = src.read_at(&mut buf, so)?;
+            let n = src.read_at(&mut buf, so).map_err(|cause| {
+                vfsi_core::internal::add_copy_write_prefix(
+                    vfsi_core::OpError::failed(cause, None),
+                    copied,
+                )
+            })?;
             if n == 0 {
                 break; // EOF
             }
-            dst.write_all_at(&buf[..n], doff)?;
-            so = so.checked_add(n as u64).ok_or_else(|| Self::overflow(0))?;
-            doff = doff
-                .checked_add(n as u64)
-                .ok_or_else(|| Self::overflow(0))?;
-            copied = copied
-                .checked_add(n as u64)
-                .ok_or_else(|| Self::overflow(0))?;
+            let written =
+                io::write_complete(doff, &buf[..n], |data, offset| dst.write_at(data, offset))
+                    .map_err(|error| vfsi_core::internal::add_copy_write_prefix(error, copied))?
+                    as u64;
+            copied += written;
+            let overflow = || {
+                vfsi_core::internal::add_copy_write_prefix(
+                    vfsi_core::OpError::failed(Self::overflow(0), None),
+                    copied,
+                )
+            };
+            so = so.checked_add(written).ok_or_else(overflow)?;
+            doff = doff.checked_add(written).ok_or_else(overflow)?;
         }
         // Truncate any stale tail beyond what was copied (cp semantics).
-        dst.set_len(doff)?;
+        dst.set_len(doff).map_err(|cause| {
+            vfsi_core::internal::add_copy_write_prefix(
+                vfsi_core::OpError::failed(cause, None),
+                copied,
+            )
+        })?;
         Ok(copied)
     }
 }
@@ -3113,23 +3128,29 @@ impl VectorBackend for LocalBackend {
         let mut outcomes = Vec::with_capacity(pairs.len());
         for pair in pairs {
             let result = (|| {
-                let source = self.no_follow_path(&self.resolve(&pair.src_path))?;
-                let metadata = std::fs::symlink_metadata(&source)?;
+                let from_io = |cause| vfsi_core::OpError::failed(cause, None);
+                let source = self
+                    .no_follow_path(&self.resolve(&pair.src_path))
+                    .map_err(from_io)?;
+                let metadata = std::fs::symlink_metadata(&source).map_err(from_io)?;
                 #[cfg(feature = "test-faults")]
                 self.inject_open_fault(OpenFaultPoint::AfterCopySourceAttrs {
                     index: outcomes.len(),
-                })?;
+                })
+                .map_err(from_io)?;
                 if metadata.file_type().is_symlink() {
-                    let target = std::fs::read_link(&source)?;
-                    let destination = self.no_follow_path(&self.resolve(&pair.dst_path))?;
-                    symlink(&target, destination)
+                    let target = std::fs::read_link(&source).map_err(from_io)?;
+                    let destination = self
+                        .no_follow_path(&self.resolve(&pair.dst_path))
+                        .map_err(from_io)?;
+                    symlink(&target, destination).map_err(from_io)
                 } else {
                     // Keep the observed parent and refuse a replacement
                     // final symlink when opening the source.
                     self.copy_extent_from(&source, pair).map(|_| ())
                 }
             })();
-            outcomes.push(result.map_err(|cause| vfsi_core::OpError::failed(cause, None)));
+            outcomes.push(result);
         }
         Ok(outcomes)
     }

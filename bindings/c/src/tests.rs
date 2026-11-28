@@ -4119,3 +4119,23 @@ fn extended_rejections_clear_all_stale_counts_before_dispatch() {
         vfsi_free(fs);
     }
 }
+
+#[test]
+fn copy_unit_projection_preserves_errno_and_certainty_after_progress() {
+    for (state, category) in [
+        (vfsi_sync::FailureState::Failed, VFSI_ERROR_FILESYSTEM),
+        (vfsi_sync::FailureState::Unknown, VFSI_ERROR_INDETERMINATE),
+    ] {
+        let cause = std::io::Error::from_raw_os_error(libc::ENOSPC);
+        let progress = Some(vfsi_sync::IoProgress::Write { bytes_written: 4 });
+        let error = if state == vfsi_sync::FailureState::Unknown {
+            vfsi_sync::OpError::unknown(cause, progress)
+        } else {
+            vfsi_sync::OpError::failed(cause, progress)
+        };
+        let mut items = [vfsi_result::success(0)];
+        let result = unit_results("copy", &mut items, Ok(vec![Err(error)]), |_| {});
+        assert_eq!(result.category, category);
+        assert_eq!(items[0].err_no, libc::ENOSPC as u32);
+    }
+}

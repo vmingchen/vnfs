@@ -130,7 +130,8 @@ run ./scripts/test-libntirpc.sh
 run cargo test -p vnfs --features "posix test-faults" --lib --test posix_backend \
   --test public_api --test application_boundary --test tree_builder \
   --test transfer_helpers --test canonical_examples --test readv --test client_vectors \
-  --test directory_pages --test port_helpers --test posix
+  --test directory_pages --test port_helpers --test posix \
+  --test prr_rust20_round01 --test prr_rust20_round14
 run cargo test -p vnfs --features "posix test-faults" --doc
 run cargo test -p vfsi-c --lib
 

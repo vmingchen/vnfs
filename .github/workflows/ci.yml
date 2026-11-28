@@ -798,7 +798,8 @@ jobs:
           VFSI_NFS_SERVER: 127.0.0.1
           VFSI_NFS_MINOR: ${{ matrix.minor-version }}
         run: |
-          cargo test -p vfsi-nfs --features "server-copy test-faults" --test nfs -- --test-threads=1
+          cargo test -p vfsi-nfs --features "server-copy test-faults" --test nfs --test prr_exclusive_symlinks --test prr_rust20_round11 --test prr_session_identity -- --test-threads=1
+          cargo test -p vnfs --features test-faults --lib auto::tests::live_ -- --test-threads=1
           # Run all non-ignored library regressions with required live fixtures.
           # COPY-specific tests run against patched Ganesha in the COPY job.
           cargo test -p vfsi-nfs --features test-faults --lib -- --test-threads=1

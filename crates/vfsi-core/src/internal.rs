@@ -673,6 +673,55 @@ pub fn add_write_prefix(
     }
 }
 
+/// Preserve confirmed bytes after a destination may have changed during COPY.
+/// The extent can exceed the machine-sized outcome count; in that case report
+/// the largest representable confirmed prefix with the original cause.
+pub fn add_copy_write_prefix(error: crate::OpError, confirmed: u64) -> crate::OpError {
+    use crate::{FailureState, IoProgress, OpError};
+    let (cause, state, progress) = error.into_parts();
+    let confirmed = usize::try_from(confirmed).unwrap_or(usize::MAX);
+    let additional = match progress {
+        Some(IoProgress::Write { bytes_written }) => bytes_written,
+        None => 0,
+        Some(_) => {
+            return OpError::unknown(
+                errors::invalid_reply("invalid COPY progress"),
+                (confirmed != 0).then_some(IoProgress::Write {
+                    bytes_written: confirmed,
+                }),
+            );
+        }
+    };
+    let bytes_written = confirmed.saturating_add(additional);
+    let progress = (bytes_written != 0).then_some(IoProgress::Write { bytes_written });
+    if state == FailureState::Unknown {
+        OpError::unknown(cause, progress)
+    } else {
+        OpError::failed(cause, progress)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn copy_prefix_overflow_preserves_native_cause_and_certainty() {
+    use crate::{FailureState, IoProgress, OpError};
+    let error = add_copy_write_prefix(
+        OpError::failed(
+            std::io::Error::from_raw_os_error(libc::ENOSPC),
+            Some(IoProgress::Write { bytes_written: 4 }),
+        ),
+        u64::MAX,
+    );
+    assert_eq!(error.state(), FailureState::Failed);
+    assert_eq!(error.cause().raw_os_error(), Some(libc::ENOSPC));
+    assert_eq!(
+        error.progress(),
+        Some(&IoProgress::Write {
+            bytes_written: usize::MAX
+        })
+    );
+}
+
 /// Index-free cause construction and adapter diagnostics. These implementation
 /// seams are not an application-facing replacement for std::io::Error.
 pub mod errors {

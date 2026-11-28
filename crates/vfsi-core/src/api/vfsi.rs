@@ -446,6 +446,7 @@ pub trait Vfsi {
     /// symlinks retain ordinary path-resolution behavior.
     /// Avoid aliasing sources/destinations; batching does not make overlapping
     /// copies transactional or safe to replay after ambiguous failure.
+    /// A failed input may report a confirmed destination write prefix.
     ///
     /// ```no_run
     /// use vfsi_core::api::{CopyOptions, Vfsi, VfsiExt, WriteOp};

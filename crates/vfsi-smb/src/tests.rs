@@ -2493,6 +2493,12 @@ fn live_server_copy_keeps_acknowledged_waves_without_fallback_or_replay() {
                 FailureState::Failed
             }
         );
+        assert_eq!(
+            outcomes[1].as_ref().unwrap_err().progress(),
+            Some(&vfsi_core::IoProgress::Write {
+                bytes_written: 16 << 20
+            })
+        );
         if lost {
             assert_eq!(
                 outcomes[2].as_ref().unwrap_err().state(),
@@ -2570,6 +2576,10 @@ fn live_server_copy_surfaces_cleanup_failure_and_retains_exact_owner() {
         assert_eq!(
             results[0].as_ref().unwrap_err().state(),
             FailureState::Failed
+        );
+        assert_eq!(
+            results[0].as_ref().unwrap_err().progress(),
+            Some(&vfsi_core::IoProgress::Write { bytes_written: 6 })
         );
         assert!(fault.is_consumed());
         assert!(fs.open_files.is_empty());

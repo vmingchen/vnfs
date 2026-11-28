@@ -1,36 +1,13 @@
 //! Client-side and server-side extent copying.
 
 use super::*;
+use vfsi_core::internal::add_copy_write_prefix as copy_after_effect;
 
 pub(super) fn copy_error(cause: std::io::Error) -> vfsi_core::OpError {
     if crate::client::uncertain_completion(&cause) {
         vfsi_core::OpError::unknown(cause, None)
     } else {
         vfsi_core::OpError::failed(cause, None)
-    }
-}
-
-// Preparation may create the destination, and a later size/CLOSE failure can
-// follow confirmed writes. Such a logical copy is no longer untouched.
-fn copy_after_effect(error: vfsi_core::OpError, confirmed: u64) -> vfsi_core::OpError {
-    use vfsi_core::IoProgress;
-    let (cause, state, progress) = error.into_parts();
-    // The public count is usize. On narrower platforms report the largest
-    // representable confirmed prefix instead of losing all progress.
-    let confirmed = usize::try_from(confirmed).unwrap_or(usize::MAX);
-    let progress = match progress {
-        Some(IoProgress::Write { bytes_written }) => Some(IoProgress::Write {
-            bytes_written: confirmed.saturating_add(bytes_written),
-        }),
-        None if confirmed > 0 => Some(IoProgress::Write {
-            bytes_written: confirmed,
-        }),
-        progress => progress,
-    };
-    if state == vfsi_core::FailureState::Unknown {
-        vfsi_core::OpError::unknown(cause, progress)
-    } else {
-        vfsi_core::OpError::failed(cause, progress)
     }
 }
 

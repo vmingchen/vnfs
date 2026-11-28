@@ -7543,20 +7543,20 @@ fn copy_results_preserve_siblings_validate_shape_and_dispatch_once() {
         if shape == 0 || shape == 3 {
             assert!(results[0].is_ok() && results[2].is_ok());
             let error = results[1].as_ref().unwrap_err();
-            assert_eq!(
-                error.state(),
-                if shape == 0 {
-                    FailureState::Failed
-                } else {
-                    FailureState::Unknown
-                }
-            );
+            assert_eq!(error.state(), FailureState::Failed);
             let _: &std::io::Error = error.cause();
             assert_eq!(
                 vfsi_core::internal::errors::path(error.cause()),
                 Some(std::path::Path::new("/two"))
             );
-            assert!(error.progress().is_none());
+            assert_eq!(
+                error.progress(),
+                (shape == 3).then_some(&vfsi_sync::IoProgress::Write { bytes_written: 1 })
+            );
+            assert_eq!(
+                vfsi_core::internal::errors::to_errno(error.cause()),
+                libc::EACCES
+            );
         } else {
             if shape == 1 {
                 assert!(results[0].is_ok());
