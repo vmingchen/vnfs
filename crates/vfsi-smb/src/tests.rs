@@ -1879,6 +1879,31 @@ fn write_test_frame(command: Command, status: NtStatus, count: Option<u32>) -> s
 }
 
 #[test]
+fn set_info_errors_retain_server_status_across_uncertain_close() {
+    use vfsi_core::{FailureState, StatusCode};
+
+    let rejected = || write_test_frame(Command::SetInfo, NtStatus::ACCESS_DENIED, None);
+    let uncertain = OpError::unknown(
+        vfsi_core::internal::errors::transport(
+            vfsi_core::TransportKind::Timeout,
+            "lost CLOSE reply",
+        ),
+        None,
+    );
+    for (close, state) in [
+        (Ok(()), FailureState::Failed),
+        (Err(uncertain), FailureState::Unknown),
+    ] {
+        let error = finish_set_info(Ok(rejected()), close).unwrap_err();
+        assert_eq!(error.state(), state);
+        assert_eq!(
+            vfsi_core::native_status(error.cause()),
+            Some(StatusCode::Smb(NtStatus::ACCESS_DENIED.0))
+        );
+    }
+}
+
+#[test]
 fn write_flush_decoder_retains_acknowledged_count_after_later_failures() {
     use vfsi_core::{FailureState, IoProgress};
     for mode in 0..3 {

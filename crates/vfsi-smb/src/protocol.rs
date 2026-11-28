@@ -208,19 +208,29 @@ async fn set_info_on_connection(
         if let Some(error) = cardinality_error {
             return Err(wire_failure(error, None));
         }
-        let set_info_response = operation_responses
+        let set_info = operation_responses
             .into_iter()
             .next()
-            .expect("complete compound contains SET_INFO response")
-            .map_err(|error| wire_failure(smb_error(error, 0), None))?;
-        require_status(&set_info_response, Command::SetInfo, 0)
-            .map_err(|cause| wire_failure(cause, None))?;
-        close_result.map_err(after_prior_dispatch)
+            .expect("complete compound contains SET_INFO response");
+        finish_set_info(set_info, close_result)
     }
     .await;
     CompoundOutcome {
         result,
         deferred_close,
+    }
+}
+
+pub(super) fn finish_set_info(
+    response: Result<smb2::client::Frame, SmbError>,
+    close: OpResult<()>,
+) -> OpResult<()> {
+    let result = response
+        .map_err(|error| smb_error(error, 0))
+        .and_then(|frame| require_status(&frame, Command::SetInfo, 0));
+    match result {
+        Ok(()) => close.map_err(after_prior_dispatch),
+        Err(cause) => Err(merge_cleanup_failure(wire_failure(cause, None), close)),
     }
 }
 
