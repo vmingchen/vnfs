@@ -1,7 +1,6 @@
 //! Client-side and server-side extent copying.
 
 use super::*;
-use std::collections::HashSet;
 use vfsi_core::internal::add_copy_write_prefix as copy_after_effect;
 
 pub(super) fn copy_error(cause: std::io::Error) -> vfsi_core::OpError {
@@ -24,7 +23,20 @@ fn merge_copy_failure(
     }
 }
 
-fn destination_open_failure_after_source(error: vfsi_core::OpError) -> vfsi_core::OpError {
+fn should_copy_payload(
+    source: &NfsFh,
+    destination: &NfsFh,
+    length: Option<u64>,
+) -> vfsi_core::OpResult<bool> {
+    if source == destination {
+        return Err(vfsi_core::OpError::not_attempted(
+            std::io::Error::from_raw_os_error((ERR_INVAL) as i32),
+        ));
+    }
+    Ok(length != Some(0))
+}
+
+fn copy_failure_after_source_open(error: vfsi_core::OpError) -> vfsi_core::OpError {
     if error.state() == vfsi_core::FailureState::NotAttempted {
         vfsi_core::OpError::failed(error.into_cause(), None)
     } else {
@@ -467,6 +479,8 @@ impl NfsVecFs {
             ),
             pairs.len(),
         );
+        let open_attempted = |result: &OpResult<FileOperand>| !matches!(result, Err(error) if error.state() == vfsi_core::FailureState::NotAttempted);
+        let mut source_attempted: Vec<_> = opened.iter().map(open_attempted).collect();
         let mut output: Vec<Option<OpResult<u64>>> = (0..pairs.len()).map(|_| None).collect();
         let mut src = (0..pairs.len()).map(|_| None).collect::<Vec<_>>();
         let mut dst = (0..pairs.len()).map(|_| None).collect::<Vec<_>>();
@@ -495,15 +509,7 @@ impl NfsVecFs {
             }
         }
         let prefix = active.partition_point(|&index| index < retry_from);
-        let mut unsent_destinations = HashSet::new();
-        self.copy_admitted_extents(
-            pairs,
-            &src,
-            &mut dst,
-            &active[..prefix],
-            &mut output,
-            &mut unsent_destinations,
-        );
+        self.copy_admitted_extents(pairs, &src, &mut dst, &active[..prefix], &mut output);
         // An absent source can be created by an earlier copy, including
         // through an alias. Recheck only definite missing sources, in order.
         // Keep already-open owners until cleanup and preserve other failures.
@@ -575,7 +581,9 @@ impl NfsVecFs {
                         &[source_flags],
                         &[0],
                     );
-                    match copy_slots(opened, 1).pop().expect("one source slot") {
+                    let opened = copy_slots(opened, 1).pop().expect("one source slot");
+                    source_attempted[index] |= open_attempted(&opened);
+                    match opened {
                         Ok(file) => {
                             let rejected =
                                 self.pinned_source_rejection(pinned[index].take(), &file);
@@ -620,14 +628,7 @@ impl NfsVecFs {
                         vfsi_core::internal::errors::from_shared(cause),
                     )));
                 } else if src[index].is_some() {
-                    self.copy_admitted_extents(
-                        pairs,
-                        &src,
-                        &mut dst,
-                        &[index],
-                        &mut output,
-                        &mut unsent_destinations,
-                    );
+                    self.copy_admitted_extents(pairs, &src, &mut dst, &[index], &mut output);
                     uncertain = record_copy(
                         self,
                         index,
@@ -660,18 +661,18 @@ impl NfsVecFs {
         }
         output
             .into_iter()
-            .enumerate()
-            .map(|(index, slot)| {
+            .zip(source_attempted)
+            .map(|(slot, source_attempted)| {
                 let outcome = slot.unwrap_or_else(|| {
                     Err(OpError::unknown(
                         vfsi_core::internal::errors::invalid_reply("missing COPY outcome"),
                         None,
                     ))
                 });
-                if unsent_destinations.contains(&index) {
-                    // The source OPEN ran even when the destination OPEN did
-                    // not. Keep the unsent state only for dependency decisions.
-                    outcome.map_err(destination_open_failure_after_source)
+                if source_attempted {
+                    // Dependency planning preserves whether COPY was unsent.
+                    // The public outcome also accounts for the source OPEN.
+                    outcome.map_err(copy_failure_after_source_open)
                 } else {
                     outcome
                 }
@@ -686,7 +687,6 @@ impl NfsVecFs {
         dst: &mut [Option<FileOperand>],
         active: &[usize],
         output: &mut [Option<vfsi_core::OpResult<u64>>],
-        unsent_destinations: &mut HashSet<usize>,
     ) {
         if active.is_empty() {
             return;
@@ -705,18 +705,12 @@ impl NfsVecFs {
         );
         let mut ready = Vec::new();
         for (index, result) in active.iter().copied().zip(opened) {
-            unsent_destinations.remove(&index);
             match result {
                 Ok(file) => {
                     dst[index] = Some(file);
                     ready.push(index);
                 }
-                Err(error) => {
-                    if error.state() == vfsi_core::FailureState::NotAttempted {
-                        unsent_destinations.insert(index);
-                    }
-                    output[index] = Some(Err(error));
-                }
+                Err(error) => output[index] = Some(Err(error)),
             }
         }
         // Identity dependencies retain the existing serial backend semantics;
@@ -822,32 +816,35 @@ impl NfsVecFs {
             })
             .collect();
         let mut totals = vec![0u64; copies.len()];
+        // Reject same-object copies before skipping empty payloads: even a
+        // zero-byte copy can reach the destination resize below.
         let mut pending: Vec<_> = (0..indices.len())
-            .filter(|&position| output[indices[position]].is_none() && lengths[position] != Some(0))
+            .filter(|&position| {
+                let index = indices[position];
+                if output[index].is_some() {
+                    return false;
+                }
+                let op = &copies[position];
+                match should_copy_payload(&op.src_fh, &op.dst_fh, lengths[position]) {
+                    Err(error) => {
+                        output[index] = Some(Err(error));
+                        false
+                    }
+                    Ok(false) => false,
+                    Ok(true) if !self.server_copy_enabled => {
+                        output[index] = Some(self.copy_opened_extent(
+                            &op.src_fh,
+                            &op.src_stateid,
+                            &op.dst_fh,
+                            &op.dst_stateid,
+                            &pairs[index],
+                        ));
+                        false
+                    }
+                    Ok(true) => true,
+                }
+            })
             .collect();
-        // Same-object server COPY remains rejected before dispatch. The
-        // client-only copier retains its separately documented alias rules.
-        pending.retain(|&position| {
-            let op = &copies[position];
-            let index = indices[position];
-            if op.src_fh == op.dst_fh {
-                output[index] = Some(Err(OpError::not_attempted(
-                    std::io::Error::from_raw_os_error((ERR_INVAL) as i32),
-                )));
-                false
-            } else if !self.server_copy_enabled {
-                output[index] = Some(self.copy_opened_extent(
-                    &op.src_fh,
-                    &op.src_stateid,
-                    &op.dst_fh,
-                    &op.dst_stateid,
-                    &pairs[index],
-                ));
-                false
-            } else {
-                true
-            }
-        });
         while !pending.is_empty() {
             let active: Vec<_> = pending
                 .iter()
@@ -1348,9 +1345,28 @@ mod tests {
     }
 
     #[test]
+    fn empty_same_object_copy_is_rejected_before_destination_resize() {
+        let source = NfsFh::test_from_bytes(vec![1]);
+        let distinct = NfsFh::test_from_bytes(vec![2]);
+        let attrs = VfAttrs {
+            size: 4,
+            returned: AttrMask::SIZE,
+            ..Default::default()
+        };
+        for (offset, requested) in [(0, 0), (5, 1)] {
+            let pair = ExtentPair::new("/source", offset, "/destination", 0, Some(requested));
+            let length = effective_copy_length(&pair, &attrs).unwrap();
+            assert_eq!(length, Some(0));
+            let error = should_copy_payload(&source, &source, length).unwrap_err();
+            assert_eq!(crate::test_native_code(error.cause()), ERR_INVAL);
+            assert!(!should_copy_payload(&source, &distinct, length).unwrap());
+        }
+    }
+
+    #[test]
     fn admitted_copy_is_failed_when_its_later_phase_was_unsent() {
         let error = vfsi_core::OpError::not_attempted(std::io::Error::from_raw_os_error(libc::EIO));
-        let error = destination_open_failure_after_source(error);
+        let error = copy_failure_after_source_open(error);
         assert_eq!(error.state(), vfsi_core::FailureState::Failed);
         assert_eq!(crate::test_native_code(error.cause()), ERR_IO);
         assert!(error.progress().is_none());

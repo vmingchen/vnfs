@@ -4878,7 +4878,7 @@ fn copyv_extent_semantics_and_server_telemetry() {
         // sure those errors are surfaced without corrupting or truncating the
         // source file.
         let same = format!("{dir}/same");
-        for (src_offset, dst_offset, length) in [(0, 10, 5), (0, 2, 6)] {
+        for (src_offset, dst_offset, length) in [(0, 10, 5), (0, 2, 6), (11, 0, 1), (0, 0, 0)] {
             write_file(&mut c, Path::new(&same), b"abcdefghij");
             let error = {
                 let copy_pairs = &[ExtentPair::new(
