@@ -4,7 +4,7 @@ Enable the optional Linux backend without bringing in the NFS native library:
 
 ```toml
 [dependencies]
-vnfs = { version = "0.0.38", default-features = false, features = ["uring"] }
+vnfs = { version = "0.0.42", default-features = false, features = ["uring"] }
 ```
 
 The optional uring feature is available on Linux in the published vnfs crate.
@@ -280,8 +280,9 @@ environment. Do not expect io_uring to win on every workload.
 
 
 Fatal submission/drain failures poison that executor. Later executor calls
-reject work without publishing another wave. The client's append, path, and
-ordered vector writes also stop before issuing syscalls. Telemetry exposes `poisoned_executors`,
+reject work without publishing another wave. In the current source tree, append,
+path, and ordered vector writes also stop before issuing syscalls. Telemetry
+exposes `poisoned_executors`,
 `retained_buffer_bytes` (buffer capacities only), and
 `retained_descriptors` (ownership references, not distinct OS descriptors).
 These resources deliberately remain alive when kernel-reference termination
