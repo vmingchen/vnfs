@@ -227,8 +227,7 @@ fn copy_rpc_error_keeps_commit_failure_distinct_from_definite_rejection() {
 #[cfg(feature = "server-copy")]
 #[test]
 fn live_copy_results_preserve_status_sparse_validation_and_submission_boundaries() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     for phase in [
@@ -430,8 +429,7 @@ fn live_copy_results_preserve_status_sparse_validation_and_submission_boundaries
 
 #[test]
 fn copy_pre_dispatch_error_domain_and_empty_validation_are_preserved() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let mut client = NfsClient::connect_minor(&server, 2).unwrap();

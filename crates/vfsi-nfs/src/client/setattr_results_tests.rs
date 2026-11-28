@@ -5,9 +5,7 @@ use vfsi_core::{FailureState, OpError};
 
 #[test]
 fn setattr_vectors_preserve_status_and_submission_boundaries_without_replay() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
-        eprintln!("skipping live SETATTR test: VFSI_NFS_SERVER is not set");
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -215,9 +213,7 @@ fn legacy_setattr_rpc_collection_preserves_status_and_transport_classification()
 
 #[test]
 fn setattr_pre_dispatch_errors_keep_their_original_domain() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
-        eprintln!("skipping live SETATTR test: VFSI_NFS_SERVER is not set");
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -278,9 +274,7 @@ fn missing_setattr_ack_isolated_in_descriptor_and_path_batches() {
     };
     use std::net::TcpListener;
 
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
-        eprintln!("skipping live SETATTR test: VFSI_NFS_SERVER is not set");
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     for paths in [false, true] {

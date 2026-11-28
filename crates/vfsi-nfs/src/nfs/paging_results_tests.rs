@@ -6,10 +6,7 @@ use vfsi_core::{
 };
 
 fn backend() -> Option<NfsVecFs> {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
-        return None;
-    };
+    let server = crate::live_test_server()?;
     let mut fs = NfsVecFs::connect_minor(&server, 1).unwrap();
     fs.auto_reconnect = false;
     Some(fs)

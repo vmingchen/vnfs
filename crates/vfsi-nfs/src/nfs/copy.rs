@@ -23,15 +23,23 @@ fn merge_copy_failure(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CopyAliasPolicy {
+    Reject,
+    AllowSafeExtents,
+}
+
+fn same_file_copy_error() -> std::io::Error {
+    std::io::Error::from_raw_os_error((ERR_INVAL) as i32)
+}
+
 fn should_copy_payload(
     source: &NfsFh,
     destination: &NfsFh,
     length: Option<u64>,
 ) -> vfsi_core::OpResult<bool> {
     if source == destination {
-        return Err(vfsi_core::OpError::not_attempted(
-            std::io::Error::from_raw_os_error((ERR_INVAL) as i32),
-        ));
+        return Err(vfsi_core::OpError::not_attempted(same_file_copy_error()));
     }
     Ok(length != Some(0))
 }
@@ -266,12 +274,13 @@ impl NfsVecFs {
         }
     }
 
-    pub(super) fn copy_extent(
+    fn copy_extent(
         &mut self,
         src_root_rel: &Path,
         dst_root_rel: &Path,
         p: &ExtentPair,
         no_follow_source: bool,
+        alias_policy: CopyAliasPolicy,
     ) -> vfsi_core::OpResult<u64> {
         let pinned = if no_follow_source {
             // Resolve from the caller's namespace before comparing server handles.
@@ -340,7 +349,13 @@ impl NfsVecFs {
 
         let same_file = sfh == dfh;
         let read_state = if same_file { &dsid } else { &ssid };
-        let result = self.copy_opened_extent(&sfh, read_state, &dfh, &dsid, p);
+        // Compare the opened handles before copying or resizing. Different
+        // paths (including hard links) can name the same file.
+        let result = if same_file && matches!(alias_policy, CopyAliasPolicy::Reject) {
+            Err(copy_error(same_file_copy_error()))
+        } else {
+            self.copy_opened_extent(&sfh, read_state, &dfh, &dsid, p)
+        };
         let source_close = if same_file {
             Ok(())
         } else {
@@ -418,6 +433,7 @@ impl NfsVecFs {
         &mut self,
         pairs: &[ExtentPair],
         no_follow_source: bool,
+        alias_policy: CopyAliasPolicy,
     ) -> vfsi_core::VecResult<u64> {
         self.ensure_writable(pairs.len())?;
         let mut fatal: Option<std::sync::Arc<std::io::Error>> = None;
@@ -439,7 +455,7 @@ impl NfsVecFs {
                     let destination = self
                         .follow_target_path(&self.server_path(&pair.dst_path))
                         .map_err(copy_error)?;
-                    self.copy_extent(&source, &destination, pair, no_follow_source)
+                    self.copy_extent(&source, &destination, pair, no_follow_source, alias_policy)
                 })();
                 result.map_err(|mut error| {
                     if error.state() == vfsi_core::FailureState::Unknown {
@@ -976,7 +992,11 @@ impl NfsVecFs {
                 output.extend(self.copy_extents_server_side(batch, !follow_source_symlinks));
             } else {
                 output.extend(copy_slots(
-                    self.copy_data_client_side(batch, !follow_source_symlinks),
+                    self.copy_data_client_side(
+                        batch,
+                        !follow_source_symlinks,
+                        CopyAliasPolicy::Reject,
+                    ),
                     batch.len(),
                 ));
             }

@@ -7,10 +7,7 @@ use std::{net::TcpListener, thread, time::Duration};
 use vfsi_core::{FailureState, StatusCode};
 
 fn live_client() -> Option<NfsClient> {
-    let Ok(host) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
-        return None;
-    };
+    let host = crate::live_test_server()?;
     let minor = std::env::var("VFSI_NFS_MINOR")
         .unwrap_or_else(|_| "2".into())
         .parse()

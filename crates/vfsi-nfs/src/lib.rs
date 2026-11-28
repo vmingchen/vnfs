@@ -36,6 +36,16 @@ pub use nfs::{
     NfsReadPoolOptions, NfsRecoveryPolicy, NfsServerCopyStats, NfsVecFs,
 };
 
+#[cfg(all(test, feature = "ffi"))]
+fn live_test_server() -> Option<String> {
+    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
+        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        eprintln!("skipping NFS integration test: VFSI_NFS_SERVER not set");
+        return None;
+    };
+    Some(server)
+}
+
 #[cfg(feature = "ffi")]
 #[doc(hidden)]
 mod shared_contract_boundary {

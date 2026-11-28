@@ -4,10 +4,7 @@ use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
 use vfsi_core::{FailureState, OpError};
 
 fn fixture(label: &str) -> Option<(NfsClient, NfsFh, NfsFh, String, Vec<NfsFh>)> {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
-        return None;
-    };
+    let server = crate::live_test_server()?;
     let minor = std::env::var("VFSI_NFS_MINOR")
         .unwrap_or_else(|_| "1".into())
         .parse()
@@ -157,8 +154,7 @@ fn live_lookup_type_rejects_short_and_trailing_attribute_bytes() {
         test_support::{accepted_reply, read_record, successful_sequence_reply},
     };
     use std::{net::TcpListener, time::Duration};
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")

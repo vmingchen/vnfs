@@ -7,8 +7,7 @@ mod live_shutdown_tests {
 
     #[test]
     fn shutdown_drains_failed_unregistered_open_cleanup() {
-        let Ok(host) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(host) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -66,8 +65,7 @@ mod live_shutdown_tests {
 
     #[test]
     fn removed_file_in_path_close_queue_does_not_block_independent_open() {
-        let Ok(host) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(host) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -125,8 +123,7 @@ mod live_shutdown_tests {
                 Ok(())
             }
         }
-        let Ok(host) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(host) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -202,8 +199,7 @@ mod unaddressed_open_tests {
 
     #[test]
     fn live_named_open_without_getfh_quarantines_identity_before_any_more_rpc() {
-        let Ok(host) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(host) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -368,8 +364,7 @@ mod lost_open_identity_tests {
 
     #[test]
     fn lost_open_reply_quarantines_named_and_claim_fh_stateids() {
-        let Ok(host) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(host) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -462,8 +457,7 @@ mod replacement_quarantine_tests {
 
     #[test]
     fn live_failed_replacement_preserves_quarantine_only_for_its_shared_identity() {
-        let Ok(host) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(host) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")

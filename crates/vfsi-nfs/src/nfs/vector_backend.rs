@@ -980,12 +980,13 @@ impl VectorBackend for NfsVecFs {
     }
 
     fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<()> {
-        self.copy_data_client_side(pairs, false).map(|results| {
-            results
-                .into_iter()
-                .map(|result| result.map(|_| ()))
-                .collect()
-        })
+        self.copy_data_client_side(pairs, false, super::copy::CopyAliasPolicy::AllowSafeExtents)
+            .map(|results| {
+                results
+                    .into_iter()
+                    .map(|result| result.map(|_| ()))
+                    .collect()
+            })
     }
 
     fn vcopy_impl(
@@ -1464,8 +1465,7 @@ mod adb_path_tests {
     fn live_adb_retains_temporary_close_owners_after_success_and_write_failure() {
         use std::sync::Arc;
         use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")

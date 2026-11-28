@@ -2342,6 +2342,7 @@ fn live_cleanup_drains_a_shared_alias_client_only_once() {
     use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
     let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
         assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        eprintln!("skipping NFS integration test: VFSI_NFS_SERVER not set");
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2432,6 +2433,7 @@ fn live_directory_open_results_keep_siblings_across_route_cohorts() {
     };
     let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
         assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        eprintln!("skipping NFS integration test: VFSI_NFS_SERVER not set");
         return;
     };
     let export = std::env::var("VFSI_NFS_EXPORT").unwrap_or_else(|_| "/".into());

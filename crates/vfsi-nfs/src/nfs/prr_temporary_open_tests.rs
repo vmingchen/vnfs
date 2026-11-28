@@ -4,8 +4,7 @@ use crate::client::{CloseOp, FileRef, PathWriteOp};
 
 #[test]
 fn multi_compound_path_cleanup_closes_latest_states_in_one_batch() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")

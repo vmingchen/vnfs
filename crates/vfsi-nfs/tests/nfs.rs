@@ -2661,6 +2661,69 @@ fn counted_copy_reports_short_and_empty_extents_after_finalization() {
 }
 
 #[test]
+fn native_copy_rejects_same_file_before_copying_or_resizing() {
+    let Some(mut fs) = connect() else { return };
+    let root = PathBuf::from(format!("/vfsi-native-copy-alias-{}", std::process::id()));
+    fs.ensure_dir_impl(&root, 0o700).unwrap();
+    let source = root.join("source");
+    let alias = root.join("alias");
+    let distinct = root.join("distinct");
+    let data = b"0123456789";
+    let file = fs
+        .open_raw_impl(
+            &source,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )
+        .unwrap();
+    assert_eq!(fs.write_raw_impl(&file, 0, data).unwrap(), data.len());
+    fs.close_impl(&file).unwrap();
+    let links = fs.vhardlink_impl(&[&source], &[&alias]).unwrap();
+    links.into_iter().next().unwrap().unwrap();
+
+    for destination in [&source, &alias] {
+        for (src_offset, dst_offset, length) in [(0, 0, 0), (11, 0, 1), (4, 0, 3), (0, 10, 3)] {
+            let pairs = [
+                ExtentPair::from_os_paths(
+                    &source,
+                    src_offset,
+                    destination,
+                    dst_offset,
+                    Some(length),
+                ),
+                ExtentPair::from_os_paths(&source, 0, &distinct, 0, Some(3)),
+            ];
+            for follow in [true, false] {
+                let results = fs
+                    .vcopy_impl(
+                        &pairs,
+                        CopyOptions::new().with_follow_source_symlinks(follow),
+                    )
+                    .unwrap();
+                assert_eq!(results.len(), 2);
+                assert_eq!(
+                    results[0].as_ref().unwrap_err().cause().kind(),
+                    std::io::ErrorKind::InvalidInput
+                );
+                assert!(results[1].is_ok(), "{:?}", results[1]);
+                assert_eq!(
+                    fs.read_file_impl(&FileOperand::from_os_path(&source), 64)
+                        .unwrap(),
+                    data
+                );
+                assert_eq!(
+                    fs.read_file_impl(&FileOperand::from_os_path(&distinct), 64)
+                        .unwrap(),
+                    &data[..3]
+                );
+            }
+        }
+    }
+    let outcomes = fs.remove_paths_impl(&[root.as_path()], true).unwrap();
+    vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).unwrap();
+}
+
+#[test]
 fn client_extent_copy_rejects_forward_aliases_without_mutating_source() {
     let Some(mut fs) = connect() else { return };
     let root = format!("/vfsi-client-copy-alias-{}", std::process::id());

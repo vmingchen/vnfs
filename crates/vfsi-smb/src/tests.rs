@@ -766,21 +766,9 @@ fn cleanup_errors_preserve_read_data_and_completion_certainty() {
 #[test]
 fn live_raw_reads_preserve_chunk_boundaries_short_reads_and_empty_results() {
     use vfsi_sync::test_support::borrow_writes;
-    let (Ok(server), Ok(share)) = (
-        std::env::var("VFSI_SMB_SERVER"),
-        std::env::var("VFSI_SMB_SHARE"),
-    ) else {
-        assert_ne!(std::env::var("VFSI_SMB_REQUIRED").as_deref(), Ok("1"));
+    let Some(mut fs) = sync_test_backend() else {
         return;
     };
-    let mut fs = SmbVecFs::connect(
-        &server,
-        &share,
-        &std::env::var("VFSI_SMB_USERNAME").unwrap_or_default(),
-        &std::env::var("VFSI_SMB_PASSWORD").unwrap_or_default(),
-        &std::env::var("VFSI_SMB_DOMAIN").unwrap_or_default(),
-    )
-    .unwrap();
     let chunk = fs.client.params().unwrap().max_read_size as usize;
     assert!(chunk > 0 && chunk <= 16 * 1024 * 1024);
     let data: Vec<_> = (0..chunk + 17).map(|index| (index % 251) as u8).collect();
@@ -824,21 +812,9 @@ fn live_raw_and_compound_reads_retain_prefix_after_later_chunk_failure() {
     use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
     use vfsi_core::{FailureState, IoProgress};
     use vfsi_sync::test_support::borrow_writes;
-    let (Ok(server), Ok(share)) = (
-        std::env::var("VFSI_SMB_SERVER"),
-        std::env::var("VFSI_SMB_SHARE"),
-    ) else {
-        assert_ne!(std::env::var("VFSI_SMB_REQUIRED").as_deref(), Ok("1"));
+    let Some(mut fs) = sync_test_backend() else {
         return;
     };
-    let mut fs = SmbVecFs::connect(
-        &server,
-        &share,
-        &std::env::var("VFSI_SMB_USERNAME").unwrap_or_default(),
-        &std::env::var("VFSI_SMB_PASSWORD").unwrap_or_default(),
-        &std::env::var("VFSI_SMB_DOMAIN").unwrap_or_default(),
-    )
-    .unwrap();
     let max_read = fs.client.params().unwrap().max_read_size as usize;
     assert!(max_read > 0 && max_read <= 16 * 1024 * 1024);
     let data: Vec<_> = (0..max_read + 17)
@@ -953,21 +929,9 @@ fn live_vector_read_results_preserve_missing_and_invalid_siblings() {
     use std::os::unix::ffi::OsStringExt;
     use vfsi_core::FailureState;
     use vfsi_sync::test_support::borrow_writes;
-    let (Ok(server), Ok(share)) = (
-        std::env::var("VFSI_SMB_SERVER"),
-        std::env::var("VFSI_SMB_SHARE"),
-    ) else {
-        assert_ne!(std::env::var("VFSI_SMB_REQUIRED").as_deref(), Ok("1"));
+    let Some(mut fs) = sync_test_backend() else {
         return;
     };
-    let mut fs = SmbVecFs::connect(
-        &server,
-        &share,
-        &std::env::var("VFSI_SMB_USERNAME").unwrap_or_default(),
-        &std::env::var("VFSI_SMB_PASSWORD").unwrap_or_default(),
-        &std::env::var("VFSI_SMB_DOMAIN").unwrap_or_default(),
-    )
-    .unwrap();
     let path = format!("/vfsi-rich-read-vector-{}", std::process::id());
     fs.vwrite_impl(&borrow_writes(&[WriteOp::from_path(
         &path,
@@ -1018,21 +982,9 @@ fn live_vector_read_results_preserve_missing_and_invalid_siblings() {
 #[cfg(feature = "test-faults")]
 #[test]
 fn live_native_read_hook_preserves_per_input_outcomes() {
-    let (Ok(server), Ok(share)) = (
-        std::env::var("VFSI_SMB_SERVER"),
-        std::env::var("VFSI_SMB_SHARE"),
-    ) else {
-        assert_ne!(std::env::var("VFSI_SMB_REQUIRED").as_deref(), Ok("1"));
+    let Some(mut fs) = sync_test_backend() else {
         return;
     };
-    let mut fs = SmbVecFs::connect(
-        &server,
-        &share,
-        &std::env::var("VFSI_SMB_USERNAME").unwrap_or_default(),
-        &std::env::var("VFSI_SMB_PASSWORD").unwrap_or_default(),
-        &std::env::var("VFSI_SMB_DOMAIN").unwrap_or_default(),
-    )
-    .unwrap();
     vfsi_sync::test_support::read_vector_outcomes(
         &mut fs,
         Path::new(&format!(
@@ -1048,6 +1000,7 @@ fn sync_test_backend() -> Option<SmbVecFs> {
         std::env::var("VFSI_SMB_SHARE"),
     ) else {
         assert_ne!(std::env::var("VFSI_SMB_REQUIRED").as_deref(), Ok("1"));
+        eprintln!("skipping SMB integration test: VFSI_SMB_SERVER/SHARE not set");
         return None;
     };
     Some(
@@ -1255,7 +1208,6 @@ fn live_directory_cursor_drop_after_shutdown_leaves_the_ended_tree_alone() {
 fn live_copy_sources_collects_identity_in_the_close_request() {
     use std::sync::atomic::Ordering;
     let Some(mut fs) = sync_test_backend() else {
-        eprintln!("skipping SMB integration test: VFSI_SMB_SERVER/SHARE not set");
         return;
     };
     let (path, files) = sync_test_files(&mut fs, "copy-source-close");
@@ -1299,7 +1251,6 @@ fn live_copy_source_close_lost_reply_keeps_read_progress_and_sibling() {
     use vfsi_core::{FailureState, IoProgress, TransportKind};
 
     let Some(mut fs) = sync_test_backend() else {
-        eprintln!("skipping SMB integration test: VFSI_SMB_SERVER/SHARE not set");
         return;
     };
     let (path, files) = sync_test_files(&mut fs, "copy-source-close-lost");
@@ -2084,21 +2035,9 @@ fn write_cleanup_retains_prefix_and_primary_error_without_claiming_an_untouched_
 fn live_raw_descriptor_and_path_writes_retain_prefixes_and_cursors_without_replay() {
     use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
     use vfsi_core::{FailureState, IoProgress};
-    let (Ok(server), Ok(share)) = (
-        std::env::var("VFSI_SMB_SERVER"),
-        std::env::var("VFSI_SMB_SHARE"),
-    ) else {
-        assert_ne!(std::env::var("VFSI_SMB_REQUIRED").as_deref(), Ok("1"));
+    let Some(mut fs) = sync_test_backend() else {
         return;
     };
-    let mut fs = SmbVecFs::connect(
-        &server,
-        &share,
-        &std::env::var("VFSI_SMB_USERNAME").unwrap_or_default(),
-        &std::env::var("VFSI_SMB_PASSWORD").unwrap_or_default(),
-        &std::env::var("VFSI_SMB_DOMAIN").unwrap_or_default(),
-    )
-    .unwrap();
     let max_write = fs.client.params().unwrap().max_write_size as usize;
     assert!(max_write > 0 && max_write <= 16 * 1024 * 1024);
     let data: Vec<_> = (0..max_write + 17)
@@ -2197,21 +2136,9 @@ fn live_raw_descriptor_and_path_writes_retain_prefixes_and_cursors_without_repla
 #[test]
 fn live_vector_write_results_keep_successes_after_invalid_and_missing_inputs() {
     use vfsi_core::FailureState;
-    let (Ok(server), Ok(share)) = (
-        std::env::var("VFSI_SMB_SERVER"),
-        std::env::var("VFSI_SMB_SHARE"),
-    ) else {
-        assert_ne!(std::env::var("VFSI_SMB_REQUIRED").as_deref(), Ok("1"));
+    let Some(mut fs) = sync_test_backend() else {
         return;
     };
-    let mut fs = SmbVecFs::connect(
-        &server,
-        &share,
-        &std::env::var("VFSI_SMB_USERNAME").unwrap_or_default(),
-        &std::env::var("VFSI_SMB_PASSWORD").unwrap_or_default(),
-        &std::env::var("VFSI_SMB_DOMAIN").unwrap_or_default(),
-    )
-    .unwrap();
     let paths: Vec<_> = (0..2)
         .map(|index| PathBuf::from(format!("/vfsi-write-vector-{}-{index}", std::process::id())))
         .collect();
@@ -2285,21 +2212,9 @@ fn live_vector_write_results_keep_successes_after_invalid_and_missing_inputs() {
 fn live_concurrent_write_results_isolate_rejections_and_preserve_wire_failures() {
     use std::os::unix::fs::PermissionsExt;
     use vfsi_core::FailureState;
-    let (Ok(server), Ok(share)) = (
-        std::env::var("VFSI_SMB_SERVER"),
-        std::env::var("VFSI_SMB_SHARE"),
-    ) else {
-        assert_ne!(std::env::var("VFSI_SMB_REQUIRED").as_deref(), Ok("1"));
+    let Some(mut fs) = sync_test_backend() else {
         return;
     };
-    let mut fs = SmbVecFs::connect(
-        &server,
-        &share,
-        &std::env::var("VFSI_SMB_USERNAME").unwrap_or_default(),
-        &std::env::var("VFSI_SMB_PASSWORD").unwrap_or_default(),
-        &std::env::var("VFSI_SMB_DOMAIN").unwrap_or_default(),
-    )
-    .unwrap();
     let paths: Vec<_> = (0..3)
         .map(|index| {
             PathBuf::from(format!(
@@ -2414,6 +2329,7 @@ fn live_setattrs_size_and_times_use_one_retained_object() {
     };
     let Ok(backing) = std::env::var("VFSI_SMB_LOCAL_ROOT") else {
         assert_ne!(std::env::var("VFSI_SMB_REQUIRED").as_deref(), Ok("1"));
+        eprintln!("skipping SMB integration test: VFSI_SMB_LOCAL_ROOT not set");
         return;
     };
     let path = PathBuf::from(format!("/setattrs-retained-{}", std::process::id()));
@@ -2451,7 +2367,6 @@ fn live_setattrs_size_and_times_use_one_retained_object() {
 #[test]
 fn live_setattrs_preserves_unrequested_timestamps() {
     let Some(mut fs) = sync_test_backend() else {
-        eprintln!("skipping SMB integration test: VFSI_SMB_SERVER/SHARE not set");
         return;
     };
     let path = PathBuf::from(format!("/setattrs-timestamps-{}", std::process::id()));
@@ -3145,6 +3060,7 @@ fn live_server_copy_finalizes_retained_destination_after_path_replacement() {
     };
     let Ok(backing) = std::env::var("VFSI_SMB_LOCAL_ROOT") else {
         assert_ne!(std::env::var("VFSI_SMB_REQUIRED").as_deref(), Ok("1"));
+        eprintln!("skipping SMB integration test: VFSI_SMB_LOCAL_ROOT not set");
         return;
     };
     let root = PathBuf::from(format!("/copy-identity-{}", std::process::id()));

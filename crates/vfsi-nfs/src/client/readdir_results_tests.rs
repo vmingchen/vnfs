@@ -7,8 +7,7 @@ use vfsi_core::{
 
 #[test]
 fn readdir_vectors_preserve_pages_statuses_and_exact_submission_boundaries() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     for children in [false, true] {
@@ -160,8 +159,7 @@ fn readdir_vectors_preserve_pages_statuses_and_exact_submission_boundaries() {
 
 #[test]
 fn readdir_empty_and_whole_vector_rejection_do_not_dispatch() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let mut client = NfsClient::connect_minor(&server, 1).unwrap();
@@ -205,8 +203,7 @@ fn readdir_response_budgets_follow_each_actual_wire_wave() {
 fn filtered_pages_follow_verifiers_and_bound_continuations() {
     use crate::rpc::{RpcClient, test_support::readdir_filtered_peer};
     use std::{net::TcpListener, time::Duration};
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -305,8 +302,7 @@ fn filtered_pages_follow_verifiers_and_bound_continuations() {
 fn filtered_continuation_failures_preserve_visible_and_independent_siblings() {
     use crate::rpc::{RpcClient, test_support::readdir_filtered_peer};
     use std::{net::TcpListener, time::Duration};
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     for outcome in ["siblings-status", "siblings-lost"] {
