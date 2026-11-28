@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import pickle
+from pathlib import Path
 
 import fsspec
 import pytest
@@ -257,6 +258,55 @@ def test_same_name_cache_entries_keep_independent_backing(tmp_path, check_files)
 
         records = cached._metadata.cached_files[-1]
         assert records["/a/report"]["fn"] != records["/b/report"]["fn"]
+    finally:
+        cached.clear_cache()
+        target.close()
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_scalar_mapper_collision_keeps_published_backing_on_cancellation(
+    tmp_path, monkeypatch, published
+):
+    target, cached = _cached_fs(tmp_path, same_names=True)
+    try:
+        left, right = "/left/report", "/right/report"
+        target.makedirs("/left")
+        target.makedirs("/right")
+        target.pipe({left: b"old data", right: b"new data"})
+        storage = Path(cached.storage[-1])
+        metadata_path = storage / "cache"
+        real_replace = os.replace
+        interrupted = KeyboardInterrupt("cache metadata publication cancelled")
+
+        def interrupt_replace(source, destination):
+            assert Path(destination) == metadata_path
+            if published:
+                real_replace(source, destination)
+            raise interrupted
+
+        with cached.open(left, "rb", block_size=4) as first:
+            assert first.read(4) == b"old "
+            metadata_before = json.loads(metadata_path.read_text(encoding="utf-8"))
+            names_before = set(storage.iterdir())
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "replace", interrupt_replace)
+                with pytest.raises(KeyboardInterrupt) as caught:
+                    cached.open(right, "rb", block_size=4)
+            assert caught.value is interrupted
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if published:
+                assert metadata[left] == metadata_before[left]
+                backing = storage / metadata[right]["fn"]
+                assert set(storage.iterdir()) == names_before | {backing}
+                assert backing.stat().st_size == len(b"new data")
+            else:
+                assert metadata == metadata_before
+                assert set(storage.iterdir()) == names_before
+
+            with cached.open(right, "rb", block_size=4) as second:
+                assert second.read() == b"new data"
+            assert first.read() == b"data"
+        assert not target._client._fds
     finally:
         cached.clear_cache()
         target.close()
