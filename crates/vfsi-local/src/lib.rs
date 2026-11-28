@@ -2519,7 +2519,7 @@ impl HandleBackend for LocalBackend {
 
     fn chdir(&mut self, path: &Path) -> VfResult<()> {
         let p = self.real_path(&self.resolve(path))?;
-        if !p.is_dir() {
+        if !p.metadata()?.is_dir() {
             return Err(std::io::Error::from_raw_os_error((ERR_NOTDIR) as i32));
         }
         self.cwd = self.abs_path(path);

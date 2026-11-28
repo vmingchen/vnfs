@@ -1594,6 +1594,25 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
+    fn chdir_preserves_lookup_errors_and_keeps_the_previous_cwd() {
+        let (root, mut fs) = fs("cwd-errors");
+        fs.mkdir_raw_impl(Path::new("/sub"), 0o755).unwrap();
+        write(&mut fs, "/sub/file", b"x");
+        std::os::unix::fs::symlink("missing", root.0.join("sub/dangling")).unwrap();
+        fs.chdir(Path::new("/sub")).unwrap();
+
+        for (path, errno) in [
+            ("missing", ERR_NOENT),
+            ("dangling", ERR_NOENT),
+            ("file", ERR_NOTDIR),
+        ] {
+            let error = fs.chdir(Path::new(path)).unwrap_err();
+            assert_eq!(test_native_code(&error), errno);
+            assert_eq!(fs.getcwd(), Path::new("/sub"));
+        }
+    }
+
+    #[test]
     fn cwd_relative_unlink_targets_cwd() {
         let (_root, mut fs) = fs("cwd-unlink");
         fs.mkdir_raw_impl(Path::new("/sub"), 0o755).unwrap();
