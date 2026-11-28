@@ -1015,16 +1015,21 @@ fn sync_test_backend() -> Option<SmbVecFs> {
     )
 }
 
-#[test]
-fn live_failed_share_reattachment_keeps_the_client_disconnected() {
-    let Some(mut fs) = sync_test_backend() else {
-        return;
-    };
+fn disconnect_with_missing_share(fs: &mut SmbVecFs) -> Arc<ShareSession> {
     let reachable = fs.tree.clone();
     let mut missing = (**reachable).clone();
     missing.share_name = format!("vfsi-missing-{}", std::process::id());
     fs.tree = Arc::new(ShareSession::new(missing, fs.client.connection().clone()));
     fs.client.connection().mark_dead();
+    reachable
+}
+
+#[test]
+fn live_failed_share_reattachment_keeps_the_client_disconnected() {
+    let Some(mut fs) = sync_test_backend() else {
+        return;
+    };
+    let reachable = disconnect_with_missing_share(&mut fs);
     let before = fs.client.connection().generation();
     let error = fs.client_stat("").unwrap_err();
     assert_eq!(
@@ -1040,6 +1045,98 @@ fn live_failed_share_reattachment_keeps_the_client_disconnected() {
     fs.tree = reachable;
     assert!(fs.client_stat("").unwrap().is_directory);
     assert!(fs.tree.is_current());
+    fs.shutdown().unwrap();
+}
+
+#[test]
+fn live_vector_path_reads_share_a_failed_reattachment() {
+    let mut reconnects = Vec::new();
+    for (metadata, concurrent) in [(true, true), (true, false), (false, true), (false, false)] {
+        let Some(mut fs) = sync_test_backend() else {
+            return;
+        };
+        let reachable = disconnect_with_missing_share(&mut fs);
+        let before = fs.client.diagnostics().primary.metrics.reconnects_succeeded;
+        let mut files = vec![FileOperand::from_path("/not-needed"); 3];
+        if !concurrent {
+            files.push(FileOperand::from_fd(i32::MAX));
+        }
+        let causes: Vec<_> = if metadata {
+            let mut attrs: Vec<_> = files
+                .into_iter()
+                .map(|file| VfAttrs {
+                    file,
+                    masks: AttrMask::SIZE,
+                    ..Default::default()
+                })
+                .collect();
+            fs.vgetattrs_impl(&mut attrs)
+                .unwrap()
+                .into_iter()
+                .map(Result::unwrap_err)
+                .collect()
+        } else {
+            let reads: Vec<_> = files
+                .into_iter()
+                .map(|file| ReadOp::new(file, VfOffset::At(0), 1))
+                .collect();
+            fs.vread_impl(&reads)
+                .unwrap()
+                .into_iter()
+                .map(Result::unwrap_err)
+                .collect()
+        };
+        for cause in &causes[..3] {
+            assert_eq!(
+                vfsi_core::native_status(cause.cause()),
+                Some(vfsi_core::StatusCode::Smb(NtStatus::BAD_NETWORK_NAME.0))
+            );
+        }
+        if !concurrent {
+            assert_eq!(causes[3].state(), vfsi_core::FailureState::NotAttempted);
+            assert_eq!(test_native_code(causes[3].cause()), ERR_EBADF);
+        }
+        let after = fs.client.diagnostics().primary.metrics.reconnects_succeeded;
+        reconnects.push(after - before);
+        assert!(fs.client.is_disconnected());
+
+        // A later call gets another chance to attach a restored share.
+        fs.tree = reachable;
+        assert!(fs.client_stat("").unwrap().is_directory);
+        fs.shutdown().unwrap();
+    }
+    assert_eq!(reconnects, [1, 1, 1, 1]);
+}
+
+#[test]
+fn live_whole_path_reads_share_a_failed_reattachment_across_cohorts() {
+    let Some(mut fs) = sync_test_backend() else {
+        return;
+    };
+    let reachable = disconnect_with_missing_share(&mut fs);
+    let before = fs.client.diagnostics().primary.metrics.reconnects_succeeded;
+    let mut files = vec![FileOperand::from_path("/not-needed"); 33];
+    files.push(FileOperand::from_fd(i32::MAX));
+    files.push(FileOperand::from_path("/not-needed"));
+    let outcomes = fs.vread_all_impl(&files).unwrap();
+    assert_eq!(outcomes.len(), files.len());
+    for (file, result) in files.iter().zip(outcomes) {
+        let error = result.unwrap_err();
+        assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+        if file.is_fd() {
+            assert_eq!(test_native_code(error.cause()), ERR_EBADF);
+        } else {
+            assert_eq!(
+                vfsi_core::native_status(error.cause()),
+                Some(vfsi_core::StatusCode::Smb(NtStatus::BAD_NETWORK_NAME.0))
+            );
+        }
+    }
+    let after = fs.client.diagnostics().primary.metrics.reconnects_succeeded;
+    assert_eq!(after - before, 1);
+
+    fs.tree = reachable;
+    assert!(fs.client_stat("").unwrap().is_directory);
     fs.shutdown().unwrap();
 }
 

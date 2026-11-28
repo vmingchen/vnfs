@@ -22,7 +22,8 @@ impl SmbVecFs {
             .map_or(65_536, |params| params.max_read_size as usize)
             .max(1);
         let chunk = memory.min(1024 * 1024).min(negotiated);
-        vfsi_sync::backend::helpers::read_all_pinned_paths_with_close(
+        let mut recovery = connection::PathReadRecovery::default();
+        vfsi_sync::backend::helpers::read_all_pinned_paths_with_open_and_close(
             self,
             files,
             options,
@@ -30,6 +31,7 @@ impl SmbVecFs {
                 let count = pending.min((memory / chunk).max(1)).min(remaining.max(1));
                 (count, chunk.min((remaining / count).max(1)))
             },
+            |backend, requests| backend.open_with_recovery(requests, &mut recovery),
             close,
         )
     }
@@ -80,10 +82,12 @@ impl SmbVecFs {
             })
             .collect()
     }
-}
 
-impl VectorBackend for SmbVecFs {
-    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::VecResult<FileOperand> {
+    fn open_with_recovery(
+        &mut self,
+        requests: &[OpenOp],
+        recovery: &mut connection::PathReadRecovery,
+    ) -> vfsi_core::VecResult<FileOperand> {
         if !requests.is_empty()
             && self.client.is_disconnected()
             && self.can_recover_path_read(&SmbError::Disconnected)
@@ -92,9 +96,15 @@ impl VectorBackend for SmbVecFs {
                 .all(|request| request.is_positioned_io() && request.flags() == OpenFlags::READ)
         {
             // Reattach before a new implicit read submits any CREATE.
-            self.reconnect_share()?;
+            recovery.reattach(self)?;
         }
         vfsi_sync::backend::helpers::vopen_typed_default(self, requests)
+    }
+}
+
+impl VectorBackend for SmbVecFs {
+    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::VecResult<FileOperand> {
+        self.open_with_recovery(requests, &mut connection::PathReadRecovery::default())
     }
 
     fn vread_all_with_options_impl(
@@ -335,6 +345,7 @@ impl VectorBackend for SmbVecFs {
                 OpError::failed(error, None)
             }
         };
+        let mut recovery = connection::PathReadRecovery::default();
         if attrs.len() > 1 && !self.tree.is_dfs && attrs.iter().all(|attr| !attr.file.is_fd()) {
             let connection = self.client.connection_mut().clone();
             let tree = self.tree.clone();
@@ -368,7 +379,7 @@ impl VectorBackend for SmbVecFs {
                             let path = self
                                 .file_path(&attrs[index].file)
                                 .and_then(|path| self.path_string(&path))?;
-                            self.client_stat(&path)?
+                            self.client_stat_with_recovery(&path, &mut recovery)?
                         }
                         Err(error) => return Err(smb_error(error, index)),
                     };
@@ -424,7 +435,10 @@ impl VectorBackend for SmbVecFs {
                     let info = self.query_handle_info(file_id)?;
                     Self::fill_attrs(attr, &info);
                 } else {
-                    let info = self.client_stat(path.as_deref().expect("path preflighted"))?;
+                    let info = self.client_stat_with_recovery(
+                        path.as_deref().expect("path preflighted"),
+                        &mut recovery,
+                    )?;
                     Self::fill_attrs(attr, &info);
                 }
                 Ok(())
@@ -1145,12 +1159,16 @@ impl SmbVecFs {
         if descriptor_batch {
             return Ok(self.read_positional_descriptors(reads));
         }
+        let mut recovery = connection::PathReadRecovery::default();
         if !positional
             || reads
                 .iter()
                 .any(|read| read.file.is_fd() || matches!(read.file, FileOperand::Saved))
         {
-            return Ok(reads.iter().map(|read| self.read_one(read)).collect());
+            return Ok(reads
+                .iter()
+                .map(|read| self.read_one_with_recovery(read, &mut recovery))
+                .collect());
         }
         let connection = self.client.connection_mut().clone();
         let tree = self.tree.clone();
@@ -1200,14 +1218,15 @@ impl SmbVecFs {
                         && protocol::is_path_read_reconnect_error(error.cause())
                         && error.progress().is_none() =>
                 {
-                    self.read_one(read).map_err(|retry| {
-                        if error.state() == vfsi_core::FailureState::Unknown {
-                            let (cause, _, progress) = retry.into_parts();
-                            OpError::unknown(cause, progress)
-                        } else {
-                            retry
-                        }
-                    })
+                    self.read_one_with_recovery(read, &mut recovery)
+                        .map_err(|retry| {
+                            if error.state() == vfsi_core::FailureState::Unknown {
+                                let (cause, _, progress) = retry.into_parts();
+                                OpError::unknown(cause, progress)
+                            } else {
+                                retry
+                            }
+                        })
                 }
                 result => result.map(|data| {
                     let VfOffset::At(offset) = read.offset else {

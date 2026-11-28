@@ -230,10 +230,18 @@ impl SmbVecFs {
     }
 
     pub(super) fn client_stat(&mut self, path: &str) -> VfResult<smb2::client::FileInfo> {
+        self.client_stat_with_recovery(path, &mut connection::PathReadRecovery::default())
+    }
+
+    pub(super) fn client_stat_with_recovery(
+        &mut self,
+        path: &str,
+        recovery: &mut connection::PathReadRecovery,
+    ) -> VfResult<smb2::client::FileInfo> {
         let mut connection = self.client.connection().clone();
         let info = match self.runtime.block_on(self.tree.stat(&mut connection, path)) {
             Err(error) if self.can_recover_path_read(&error) => {
-                self.reconnect_share()?;
+                recovery.reattach(self)?;
                 let mut connection = self.client.connection().clone();
                 self.runtime.block_on(self.tree.stat(&mut connection, path))
             }

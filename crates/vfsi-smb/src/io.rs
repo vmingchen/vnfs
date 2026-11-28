@@ -325,6 +325,7 @@ impl SmbVecFs {
         offset: u64,
         length: usize,
         error: OpError,
+        recovery: &mut connection::PathReadRecovery,
     ) -> OpResult<Vec<u8>> {
         if !self.client.is_disconnected()
             || !self.path_read_reconnect_enabled()
@@ -345,7 +346,7 @@ impl SmbVecFs {
                 None,
             ));
         }
-        if let Err(cause) = self.client_stat(path) {
+        if let Err(cause) = self.client_stat_with_recovery(path, recovery) {
             return Err(
                 if vfsi_core::transport_kind(&cause).is_some()
                     || original_state == FailureState::Unknown
@@ -379,7 +380,16 @@ impl SmbVecFs {
             })
     }
 
+    #[cfg(all(test, feature = "test-faults"))]
     pub(super) fn read_one(&mut self, op: &ReadOp) -> OpResult<ReadOutput> {
+        self.read_one_with_recovery(op, &mut connection::PathReadRecovery::default())
+    }
+
+    pub(super) fn read_one_with_recovery(
+        &mut self,
+        op: &ReadOp,
+        recovery: &mut connection::PathReadRecovery,
+    ) -> OpResult<ReadOutput> {
         if op.length > isize::MAX as usize {
             return Err(OpError::not_attempted(std::io::Error::from_raw_os_error(
                 libc::EFBIG,
@@ -400,7 +410,7 @@ impl SmbVecFs {
             let offset = match op.offset {
                 VfOffset::At(offset) => offset,
                 VfOffset::End => {
-                    self.client_stat(&path)
+                    self.client_stat_with_recovery(&path, recovery)
                         .map_err(|cause| wire_failure(cause, None))?
                         .size
                 }
@@ -412,7 +422,7 @@ impl SmbVecFs {
             };
             let result = match self.compound_read_path(&path, offset, op.length) {
                 Ok(data) => Ok(data),
-                Err(error) => self.recover_path_read(&path, offset, op.length, error),
+                Err(error) => self.recover_path_read(&path, offset, op.length, error, recovery),
             };
             let data = result.map_err(|error| {
                 if op.offset == VfOffset::End && error.state() == FailureState::NotAttempted {

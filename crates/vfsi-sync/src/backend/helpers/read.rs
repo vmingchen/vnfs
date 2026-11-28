@@ -81,6 +81,26 @@ pub fn read_all_pinned_paths_with_close<F: VectorBackend + ?Sized>(
     files: &[FileOperand],
     options: ReadAllOptions,
     plan: impl Fn(usize, usize) -> (usize, usize),
+    close: impl FnMut(&mut F, usize, Vec<FileOperand>, &[usize], &[OpResult<Vec<u8>>]) -> VecResult<()>,
+) -> VecResult<Vec<u8>> {
+    read_all_pinned_paths_with_open_and_close(
+        backend,
+        files,
+        options,
+        plan,
+        |backend, requests| backend.vopen_impl(requests),
+        close,
+    )
+}
+
+/// Use a caller-owned path admission policy across bounded whole-file cohorts.
+#[doc(hidden)]
+pub fn read_all_pinned_paths_with_open_and_close<F: VectorBackend + ?Sized>(
+    backend: &mut F,
+    files: &[FileOperand],
+    options: ReadAllOptions,
+    plan: impl Fn(usize, usize) -> (usize, usize),
+    mut open: impl FnMut(&mut F, &[OpenOp]) -> VecResult<FileOperand>,
     mut close: impl FnMut(
         &mut F,
         usize,
@@ -114,6 +134,7 @@ pub fn read_all_pinned_paths_with_close<F: VectorBackend + ?Sized>(
                     files,
                     options,
                     &plan,
+                    &mut open,
                     |backend, handles, indices, reads| {
                         close(backend, base, handles, indices, reads)
                     },
@@ -142,6 +163,7 @@ fn read_all_path_cohort<F: VectorBackend + ?Sized>(
     files: &[FileOperand],
     options: ReadAllOptions,
     plan: impl Fn(usize, usize) -> (usize, usize),
+    open: impl FnOnce(&mut F, &[OpenOp]) -> VecResult<FileOperand>,
     close: impl FnOnce(&mut F, Vec<FileOperand>, &[usize], &[OpResult<Vec<u8>>]) -> VecResult<()>,
 ) -> Vec<OpResult<Vec<u8>>> {
     use std::{collections::HashSet, path::Path};
@@ -166,7 +188,7 @@ fn read_all_path_cohort<F: VectorBackend + ?Sized>(
     let raw = if requests.is_empty() {
         Ok(Vec::new())
     } else {
-        backend.vopen_impl(&requests)
+        open(backend, &requests)
     };
     let mut owners = HashSet::new();
     let raw = match raw {

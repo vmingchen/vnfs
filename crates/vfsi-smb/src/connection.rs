@@ -1,4 +1,26 @@
 use super::*;
+use vfsi_core::internal::errors::{from_shared, shared_source};
+
+/// Share a failed tree reattachment across one vector of path reads.
+/// A successful reattachment leaves later, independent recovery possible.
+#[derive(Default)]
+pub(super) struct PathReadRecovery {
+    failed_reattachment: Option<Arc<std::io::Error>>,
+}
+
+impl PathReadRecovery {
+    pub(super) fn reattach(&mut self, backend: &mut SmbVecFs) -> VfRes {
+        if let Some(cause) = &self.failed_reattachment {
+            return Err(from_shared(cause));
+        }
+        backend.reconnect_share().map_err(|cause| {
+            let cause = shared_source(cause);
+            let error = from_shared(&cause);
+            self.failed_reattachment = Some(cause);
+            error
+        })
+    }
+}
 
 impl SmbVecFs {
     /// Whether server-side copy was enabled for this connection.
