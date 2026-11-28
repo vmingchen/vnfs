@@ -941,6 +941,24 @@ def test_paired_copy_orders_alias_created_by_an_earlier_pair(tmp_path):
         assert fs.readlink("/new-link") == "existing"
 
 
+def test_paired_copy_reprobes_after_identity_batch_creates_link(tmp_path):
+    root = tmp_path / "new-identity-alias"
+    with _dummy(root, read_all_max_total_bytes=8) as fs:
+        fs.pipe_file("/target", b"old")
+        fs.pipe_file("/small", b"last")
+        fs.symlink("pending", "/alias")
+        fs.symlink("target", "/source-link")
+        with (root / "large").open("wb") as file:
+            file.truncate((16 << 20) + 1)
+        fs.copy(
+            ["/source-link", "/large", "/small"],
+            ["/pending", "/alias", "/target"],
+            symlinks=True,
+        )
+        assert fs.readlink("/pending") == "target"
+        assert fs.cat_file("/target") == b"last"
+
+
 def test_paired_copy_preserves_exceptions_from_callbacks(tmp_path):
     from fsspec.callbacks import Callback
 
@@ -994,6 +1012,31 @@ def test_ipv6_url_uses_brackets_only_for_explicit_port(tmp_path, port):
     url = f"nfs4://{authority}/file"
     with _dummy(tmp_path / "ipv6", host=host) as fs:
         assert type(fs)._get_kwargs_from_urls(url) == {"host": host}
+        fs.pipe_file("/file", b"ipv6")
+        assert fs.cat_file(url) == b"ipv6"
+        assert fs.cat_file(url.replace("::1", "0:0:0:0:0:0:0:1")) == b"ipv6"
+        different_port = ":" + str(2048 if port is not None else 2049)
+        with pytest.raises(ValueError, match="authority"):
+            fs.cat_file(f"nfs4://[::1]{different_port}/file")
+
+
+def test_ipv6_url_scope_remains_part_of_authority(tmp_path):
+    with _dummy(tmp_path / "ipv6-scope", host="fe80::1%ScopeA") as fs:
+        fs.pipe_file("/file", b"ipv6")
+        escaped = "nfs4://[fe80:0:0:0:0:0:0:1%25ScopeA]/file"
+        assert type(fs)._get_kwargs_from_urls(escaped) == {
+            "host": "fe80:0:0:0:0:0:0:1%ScopeA"
+        }
+        assert fs.cat_file(escaped) == b"ipv6"
+        assert fs.cat_file("nfs4://[fe80::1%ScopeA]/file") == b"ipv6"
+        with pytest.raises(ValueError, match="authority"):
+            fs.cat_file("nfs4://[fe80::1%scopea]/file")
+
+
+def test_ipv6_url_accepts_raw_numeric_scope(tmp_path):
+    with _dummy(tmp_path / "ipv6-numeric-scope", host="fe80::1%25") as fs:
+        url = "nfs4://[fe80::1%25]/file"
+        assert type(fs)._get_kwargs_from_urls(url) == {"host": "fe80::1%25"}
         fs.pipe_file("/file", b"ipv6")
         assert fs.cat_file(url) == b"ipv6"
 

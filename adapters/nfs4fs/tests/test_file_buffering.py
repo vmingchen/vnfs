@@ -683,6 +683,102 @@ def test_grouped_flush_preserves_native_outcomes_on_cache_postflight_error(
         assert fs.cat_file("/third") == b"data"
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_grouped_flush_preserves_progress_and_cancellation_across_waves(
+    tmp_path, monkeypatch, cancel
+):
+    class Cache:
+        pass
+
+    with fsspec.filesystem(
+        "nfs4",
+        backend="dummy",
+        dummy_root=str(tmp_path / "multiwave"),
+        write_buffering=True,
+        batch_size=1,
+        block_size=8,
+        skip_instance_cache=True,
+    ) as fs:
+        paths = ["/first", "/second"]
+        calls = []
+        original = fs._client.pwritev
+        denied = PermissionError(errno.EACCES, "first wave failed")
+        failure = (
+            KeyboardInterrupt("preflight cancelled")
+            if cancel
+            else ValueError("cache postflight")
+        )
+
+        def write(fds, offsets, data):
+            calls.append(list(fds))
+            return [denied] if cancel else original(fds, offsets, data)
+
+        monkeypatch.setattr(fs._client, "pwritev", write)
+        with pytest.raises(type(failure)) as exc:
+            with _open_files(fs, paths, "wb") as files:
+                for file in files:
+                    file.write(b"data")
+                cache = Cache()
+                invalidations = 0
+
+                def invalidate(_cache, _paths, **_kwargs):
+                    nonlocal invalidations
+                    invalidations += 1
+                    if invalidations == (3 if cancel else 4):
+                        raise failure
+
+                fs._register_persistent_cache(cache, invalidate)
+        assert exc.value is failure
+        assert all(file.closed for file in files)
+        assert not fs._client._fds
+        if cancel:
+            assert exc.value.__cause__ is denied
+            assert len(calls) == 1
+            assert [fs.cat_file(path) for path in paths] == [b"", b""]
+        else:
+            assert len(calls) == 2
+            assert exc.value.bytes_written_by_index == {0: 4, 1: 4}
+            assert [fs.cat_file(path) for path in paths] == [b"data", b"data"]
+
+
+def test_grouped_finish_keeps_cancellation_primary_after_staging_error(
+    tmp_path, monkeypatch
+):
+    class Cache:
+        pass
+
+    with fsspec.filesystem(
+        "nfs4",
+        backend="dummy",
+        dummy_root=str(tmp_path / "cancel-finish"),
+        write_buffering=True,
+        block_size=8,
+        skip_instance_cache=True,
+    ) as fs:
+        staged = OSError(errno.ENOSPC, "failed spool")
+        cancelled = KeyboardInterrupt("cache preflight interrupted")
+        calls = _record_calls(monkeypatch, fs._client, "pwritev")
+
+        def fail_staging():
+            raise staged
+
+        def interrupt(_cache, _paths, **_kwargs):
+            raise cancelled
+
+        with pytest.raises(KeyboardInterrupt) as error:
+            with _open_files(fs, ["/first", "/second"], "wb") as files:
+                for file in files:
+                    file.write(b"data")
+                monkeypatch.setattr(files[0], "_stage_buffer", fail_staging)
+                cache = Cache()
+                fs._register_persistent_cache(cache, interrupt)
+        assert error.value is cancelled
+        assert error.value.__cause__ is staged
+        assert not calls
+        assert all(file.closed for file in files)
+        assert not fs._client._fds
+
+
 def test_grouped_append_uses_vector_path(tmp_path, monkeypatch):
     with fsspec.filesystem(
         "nfs4",

@@ -22,6 +22,7 @@ from contextvars import ContextVar
 from copy import copy
 from functools import partial
 from glob import has_magic
+from ipaddress import IPv6Address
 from itertools import groupby
 from urllib.parse import unquote, urlsplit
 
@@ -47,6 +48,28 @@ _NFS_RETRY_UNCACHED_REP = 10068
 def _path_string(path):
     """Coerce scalar paths without losing separators or changing collections."""
     return os.fsdecode(path) if isinstance(path, os.PathLike) else path
+
+
+def _ipv6_endpoint(host):
+    port = None
+    if host.startswith("["):
+        host, closing, suffix = host[1:].partition("]")
+        if not closing or (suffix and not suffix.startswith(":")):
+            raise ValueError("invalid IPv6 endpoint")
+        if suffix:
+            port = int(suffix[1:])
+    return IPv6Address(host), port
+
+
+def _same_host(first, second):
+    if first == second:
+        return True
+    if ":" in first and ":" in second:
+        try:
+            return _ipv6_endpoint(first) == _ipv6_endpoint(second)
+        except ValueError:
+            pass
+    return first.casefold() == second.casefold()
 
 
 def _normalize_mode(mode, *, compression=None):
@@ -2897,6 +2920,8 @@ class _BufferGroup:
     def flush_files(self, files):
         pending = []
         first_error = None
+        initial_offsets = []
+        partial = {}
         for file in files:
             if file._write_failed or file._write_spool is None:
                 continue
@@ -2910,6 +2935,7 @@ class _BufferGroup:
                 continue
             if file._spool_read_offset < end:
                 pending.append((file, end))
+                initial_offsets.append((file, file._spool_read_offset))
         while pending:
             wave = []
             datas = []
@@ -2953,8 +2979,6 @@ class _BufferGroup:
                 break
             dispatched = False
             processed = False
-            initial_offsets = [file._spool_read_offset for file in wave]
-            partial = {}
             try:
                 fds = [file._raw._ensure_open() for file in wave]
                 with self.fs._cache_mutation(
@@ -3032,31 +3056,30 @@ class _BufferGroup:
                             file._spool_read_offset += written
                     processed = True
             except BaseException as error:
-                if not dispatched:
-                    if first_error is not None:
-                        raise first_error from error
-                    raise
-
-                if not processed:
-                    self._rebase_file_error(error, wave)
-                confirmed = partial
-                confirmed.update(
-                    {
-                        self._file_index(file): file._spool_read_offset - previous
-                        for file, previous in zip(wave, initial_offsets)
-                        if file._spool_read_offset > previous
-                    }
-                )
-                for file in wave:
-                    if not file._write_failed:
-                        file._mark_write_failure(error)
+                if dispatched:
+                    if not processed:
+                        self._rebase_file_error(error, wave)
+                    for file in wave:
+                        if not file._write_failed:
+                            file._mark_write_failure(error)
                 primary = (
-                    first_error if processed and first_error is not None else error
+                    first_error
+                    if first_error is not None
+                    and isinstance(error, Exception)
+                    and (processed or not dispatched)
+                    else error
                 )
-                if confirmed:
-                    primary.bytes_written_by_index = confirmed
+                for file, previous in initial_offsets:
+                    written = file._spool_read_offset - previous
+                    if written > 0:
+                        index = self._file_index(file)
+                        partial[index] = partial.get(index, 0) + written
+                if partial:
+                    primary.bytes_written_by_index = partial
                 if primary is not error:
                     raise primary from error
+                if first_error is not None and not isinstance(error, Exception):
+                    raise error from first_error
                 raise
             pending = [
                 (file, end)
@@ -3090,7 +3113,15 @@ class _BufferGroup:
                             buffered.append(file)
                     self.flush_files(buffered)
                 except BaseException as error:
-                    self._finalization_error = self._finalization_error or error
+                    previous = self._finalization_error
+                    if previous is None or not isinstance(error, Exception):
+                        if (
+                            previous is not None
+                            and error is not previous
+                            and error.__cause__ is None
+                        ):
+                            error.__cause__ = previous
+                        self._finalization_error = error
                 finally:
                     self._finalized = True
                     if self._wrapped_files is not None:
@@ -3965,6 +3996,9 @@ class VfsiFileSystem(AbstractFileSystem):
         host = parsed.hostname
         if host is None:
             raise ValueError("explicit URL authority must include a hostname")
+        address, _, scope = host.partition("%")
+        if ":" in address and len(scope) > 2 and scope.startswith("25"):
+            host = address + "%" + unquote(scope[2:], errors="surrogateescape")
         if parsed.port is not None:
             host = f"[{host}]:{parsed.port}" if ":" in host else f"{host}:{parsed.port}"
         return {"host": host}
@@ -4008,10 +4042,7 @@ class VfsiFileSystem(AbstractFileSystem):
         path = _path_string(path)
         if isinstance(path, str):
             requested_host = type(self)._get_kwargs_from_urls(path).get("host")
-            if (
-                requested_host is not None
-                and requested_host.casefold() != self.host.casefold()
-            ):
+            if requested_host is not None and not _same_host(requested_host, self.host):
                 raise ValueError(
                     f"URL authority {requested_host!r} does not match "
                     f"filesystem host {self.host!r}"
@@ -7055,9 +7086,10 @@ class VfsiFileSystem(AbstractFileSystem):
         destinations = [dst for _, dst in pairs]
         no_ids = [None] * len(pairs)
         for start, end in self._copy_batches(destinations, no_ids):
-            self._copy_lexical_batch(
-                pairs[start:end], start, on_error, callback, symlinks, classify
-            )
+            while start < end:
+                start += self._copy_lexical_batch(
+                    pairs[start:end], start, on_error, callback, symlinks, classify
+                )
 
     def _copy_lexical_batch(
         self, pairs, offset, on_error, callback, symlinks, classify
@@ -7131,6 +7163,18 @@ class VfsiFileSystem(AbstractFileSystem):
                 self._copy_paired_batch(
                     batch, offset + start, on_error, callback, stats
                 )
+
+            if (
+                symlinks
+                and end < len(pairs)
+                and any(
+                    attr is not None and attr["type"] == "symlink" for attr in stats
+                )
+            ):
+                # A copied link can change where later destinations resolve.
+                # Reprobe the remaining pairs before sending more writes.
+                return end
+        return len(pairs)
 
     def _copy_destination_ids(self, destinations, attrs, positions, *, dangling):
         identities = [_copy_file_identity(attr) for attr in attrs]
