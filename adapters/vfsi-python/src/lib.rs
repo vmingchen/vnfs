@@ -422,30 +422,31 @@ fn map_err_with_path(error: IndexedError, paths: &[PathBuf]) -> PyErr {
     to_py_err(cause, path, index)
 }
 
-fn check_remove_outcomes(paths: &[PathBuf], result: vfsi_core::VecResult<()>) -> PyResult<()> {
+fn check_namespace_outcomes<'a>(
+    operation: &str,
+    paths: impl ExactSizeIterator<Item = &'a Path>,
+    result: vfsi_core::VecResult<()>,
+) -> PyResult<()> {
     let outcomes = result.map_err(|cause| to_py_err(cause, None, None))?;
     if outcomes.len() != paths.len() {
-        return Err(contract_error(
-            "remove_many",
-            "invalid vector outcome count",
-        ));
+        return Err(contract_error(operation, "invalid vector outcome count"));
     }
     let mut first_known = None;
-    for (index, outcome) in outcomes.into_iter().enumerate() {
+    for (index, (path, outcome)) in paths.zip(outcomes).enumerate() {
         let Err(error) = outcome else { continue };
         let unknown = error.state() == vfsi_core::FailureState::Unknown;
         let cause = error.into_cause();
         if unknown || vfsi_core::transport_kind(&cause).is_some() {
-            let error = to_py_err(cause, Some(&paths[index]), Some(index));
+            let error = to_py_err(cause, Some(path), Some(index));
             if unknown {
                 Python::attach(|py| error.value(py).setattr("failure_state", "unknown"))?;
             }
             return Err(error);
         }
-        first_known.get_or_insert_with(|| IndexedError::at(index, cause));
+        first_known.get_or_insert((index, path, cause));
     }
     match first_known {
-        Some(error) => Err(map_err_with_path(error, paths)),
+        Some((index, path, cause)) => Err(to_py_err(cause, Some(path), Some(index))),
         None => Ok(()),
     }
 }
@@ -1292,7 +1293,7 @@ impl NfsClient {
                 Some(expected) => fs.remove_typed(&files, expected),
                 None => fs.vremove_impl(&files),
             };
-            check_remove_outcomes(&paths, results)
+            check_namespace_outcomes("remove_many", paths.iter().map(PathBuf::as_path), results)
         })
     }
 
@@ -2743,15 +2744,11 @@ impl NfsClient {
             .map(|(a, b)| (FileOperand::from_os_path(a), FileOperand::from_os_path(b)))
             .collect();
         self.with_fs(py, move |fs| {
-            vfsi_core::internal::collect_vec_result(fs.vrename_impl(&files), files.len())
-                .map(|_| ())
-                .map_err(|e| {
-                    let path = e
-                        .index()
-                        .and_then(|index| pairs.get(index))
-                        .map(|(source, _)| source.as_path());
-                    to_py_indexed(e, path)
-                })
+            check_namespace_outcomes(
+                "rename_many",
+                pairs.iter().map(|(source, _)| source.as_path()),
+                fs.vrename_impl(&files),
+            )
         })
     }
 
@@ -3648,7 +3645,12 @@ mod tests {
             ))
         };
         Python::attach(|py| {
-            let known = check_remove_outcomes(&paths, Ok(vec![missing(), Ok(())])).unwrap_err();
+            let known = check_namespace_outcomes(
+                "remove_many",
+                paths.iter().map(PathBuf::as_path),
+                Ok(vec![missing(), Ok(())]),
+            )
+            .unwrap_err();
             assert_eq!(
                 known
                     .value(py)
@@ -3658,8 +3660,9 @@ mod tests {
                     .unwrap(),
                 0
             );
-            let error = check_remove_outcomes(
-                &paths,
+            let error = check_namespace_outcomes(
+                "remove_many",
+                paths.iter().map(PathBuf::as_path),
                 Ok(vec![
                     missing(),
                     Err(vfsi_core::OpError::unknown(
@@ -3689,6 +3692,61 @@ mod tests {
                     .extract::<String>()
                     .unwrap(),
                 "unknown"
+            );
+        });
+    }
+
+    #[test]
+    fn uncertain_rename_outcome_has_priority_and_original_source_index() {
+        Python::initialize();
+        Python::attach(|py| {
+            let root = prr_test_support::TestRoot::new();
+            std::fs::write(root.0.join("known"), b"known").unwrap();
+            std::fs::write(root.0.join("ambiguous"), b"ambiguous").unwrap();
+            let mut backend = prr_test_support::FaultBackend::new(&root.0, None);
+            backend.rename_item_errors.push((
+                2,
+                vfsi_core::OpError::unknown(std::io::Error::from_raw_os_error(libc::EIO), None),
+            ));
+            let client = prr_test_support::client(backend);
+            let error = client
+                .rename_many(
+                    py,
+                    [
+                        ("/missing", "/ignored"),
+                        ("/known", "/moved"),
+                        ("/ambiguous", "/possibly-moved"),
+                    ]
+                    .into_iter()
+                    .map(|(source, target)| (PathBuf::from(source), PathBuf::from(target)))
+                    .collect(),
+                )
+                .unwrap_err();
+            let value = error.value(py);
+            assert_eq!(
+                value.getattr("index").unwrap().extract::<usize>().unwrap(),
+                2
+            );
+            assert_eq!(
+                value
+                    .getattr("filename")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "/ambiguous"
+            );
+            assert_eq!(
+                value
+                    .getattr("failure_state")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "unknown"
+            );
+            assert_eq!(std::fs::read(root.0.join("moved")).unwrap(), b"known");
+            assert_eq!(
+                std::fs::read(root.0.join("possibly-moved")).unwrap(),
+                b"ambiguous"
             );
         });
     }

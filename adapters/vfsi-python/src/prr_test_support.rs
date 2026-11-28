@@ -75,6 +75,7 @@ pub(crate) struct FaultBackend {
     pub(crate) read_all_item_errors: Vec<(usize, vfsi_core::OpError)>,
     pub(crate) write_calls: Arc<Mutex<Vec<Vec<PathBuf>>>>,
     pub(crate) close_item_errors: Vec<(usize, vfsi_core::OpError)>,
+    pub(crate) rename_item_errors: Vec<(usize, vfsi_core::OpError)>,
     pub(crate) consumed_close_error: Option<std::io::Error>,
     deferred_closes: Vec<FileOperand>,
 }
@@ -112,6 +113,7 @@ impl FaultBackend {
             read_all_item_errors: Vec::new(),
             write_calls: Arc::default(),
             close_item_errors: Vec::new(),
+            rename_item_errors: Vec::new(),
             consumed_close_error: None,
             deferred_closes: Vec::new(),
         }
@@ -417,6 +419,14 @@ impl VectorBackend for FaultBackend {
     }
     fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
         self.attrs_results(attrs, false)
+    }
+    fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::VecResult<()> {
+        let mut outcomes = self.inner.vrename_impl(pairs)?;
+        for (index, error) in std::mem::take(&mut self.rename_item_errors) {
+            assert!(outcomes[index].is_ok());
+            outcomes[index] = Err(error);
+        }
+        Ok(outcomes)
     }
     fn vcopy_impl(
         &mut self,

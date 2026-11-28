@@ -139,3 +139,54 @@ def test_transactional_append_does_not_wait_for_fifo_peer(tmp_path, legacy):
         timeout=5,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("/out/DATA", "/out/data"),
+        ("/out/MISSING/data", "/out/missing/data"),
+    ],
+)
+def test_transaction_rejects_append_destination_case_aliases(
+    dummy_fs, monkeypatch, first, second
+):
+    fs = dummy_fs
+    fs.mkdir("/out")
+    fs.pipe_file("/out/data", b"original")
+    monkeypatch.setattr(
+        fs._client, "_directory_ignores_case", lambda path: path == "/out"
+    )
+
+    def unexpected_prepare():
+        pytest.fail("a conflicting transaction cannot prepare a remote stage")
+
+    with pytest.raises(ValueError, match="single writer"):
+        with fs.transaction as transaction:
+            with fs.open(first, "ab") as file:
+                file.write(b"-first")
+            with fs.open(second, "ab") as file:
+                file.write(b"-second")
+            for file in transaction.files:
+                monkeypatch.setattr(file, "prepare", unexpected_prepare)
+
+    assert fs.cat_file("/out/data") == b"original"
+    assert fs.ls("/out", detail=False) == ["nfs4:///out/data"]
+    assert not fs._client._fds
+    assert not fs._intrans
+
+
+def test_transaction_append_keeps_distinct_hardlink_names(dummy_fs):
+    fs = dummy_fs
+    fs.pipe_file("/first", b"original")
+    fs.hardlink("/first", "/second")
+
+    with fs.transaction:
+        with fs.open("/first", "ab") as file:
+            file.write(b"-first")
+        with fs.open("/second", "ab") as file:
+            file.write(b"-second")
+
+    assert fs.cat_file("/first") == b"original-first"
+    assert fs.cat_file("/second") == b"original-second"
+    assert not fs._client._fds

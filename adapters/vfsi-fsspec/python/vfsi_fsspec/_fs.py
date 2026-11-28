@@ -663,15 +663,57 @@ def _write_fully(file, data, on_progress=None, *, none_is_full=False):
             on_progress(written)
 
 
-class _TextInput:
-    """Supply short binary chunks when the decoder requests read-ahead."""
+class _CompleteWriter:
+    """Supply the complete writes expected by text encoders and codecs."""
 
-    def __init__(self, owner, fs):
+    def __init__(self, owner):
         self.owner = owner
-        self.fs = fs
+        self._failed = False
 
     def __getattr__(self, name):
         return getattr(self.owner, name)
+
+    def _check_write_state(self):
+        if self._failed:
+            raise OSError(
+                errno.EIO,
+                "wrapped writer has failed",
+                getattr(self.owner, "path", None),
+            )
+        if isinstance(self.owner, VfsiFile) and self.owner._write_failed:
+            self.owner._raise_write_failure()
+
+    def flush(self):
+        self._check_write_state()
+        return self.owner.flush()
+
+    def write(self, data):
+        self._check_write_state()
+        view = memoryview(data).cast("B")
+        try:
+            if not view:
+                return self.owner.write(view)
+            _write_fully(self.owner, view)
+        except BaseException as error:
+            # The encoder has already consumed input and cannot reproduce
+            # just the unwritten portion. Suppress further writes, including
+            # a misplaced trailer or publication of a partial staged stream.
+            self._failed = True
+            if (
+                isinstance(self.owner, _DeferredWriteFile)
+                and self.owner._staging_error is None
+            ):
+                self.owner._staging_error = error
+            raise
+        return len(view)
+
+
+class _TextInput(_CompleteWriter):
+    """Supply short binary chunks when the decoder requests read-ahead."""
+
+    def __init__(self, owner, fs):
+        super().__init__(owner)
+        self.fs = fs
 
     def read1(self, size=-1):
         if size > 0:
@@ -691,20 +733,29 @@ class _TextIOWrapper(PickleableTextIOWrapper):
         fs = getattr(buffer, "_policy_fs", None)
         if isinstance(buffer, VfsiFile):
             fs = buffer.fs
-        source = (
-            _TextInput(buffer, fs) if fs is not None and buffer.readable() else buffer
-        )
+        source = buffer
+        if fs is not None and buffer.readable():
+            source = _TextInput(buffer, fs)
+        elif isinstance(buffer, (VfsiFile, _DeferredWriteFile)):
+            source = _CompleteWriter(buffer)
         super().__init__(source, *args, **kwargs)
         self.args = (buffer, *self.args[1:])
 
     @property
     def buffer(self):
         owner = super().buffer
-        return owner.owner if isinstance(owner, _TextInput) else owner
+        return owner.owner if isinstance(owner, _CompleteWriter) else owner
 
     def detach(self):
         owner = super().detach()
-        return owner.owner if isinstance(owner, _TextInput) else owner
+        return owner.owner if isinstance(owner, _CompleteWriter) else owner
+
+    def write(self, data):
+        if not self.closed:
+            check = getattr(super().buffer, "_check_write_state", None)
+            if check is not None:
+                check()
+        return super().write(data)
 
     def close(self):
         try:
@@ -735,9 +786,10 @@ class _OwnedStream(io.IOBase):
 
     _input_floor = 0
 
-    def __init__(self, stream, owner, *, fs=None, path=None):
+    def __init__(self, stream, owner, *, fs=None, path=None, writer=None):
         self._stream = stream
         self._owner = owner
+        self._writer = writer
         self._raw = getattr(owner, "_raw", owner)
         self._policy_fs = fs if fs is not None else getattr(self._raw, "fs", None)
         self._read_path = getattr(self._raw, "path", path)
@@ -747,6 +799,10 @@ class _OwnedStream(io.IOBase):
     def _check_open(self):
         if self._closed:
             raise ValueError("I/O operation on closed file")
+
+    def _check_write_state(self):
+        if self._writer is not None:
+            self._writer._check_write_state()
 
     def __getattr__(self, name):
         attribute = getattr(self._stream, name)
@@ -794,6 +850,7 @@ class _OwnedStream(io.IOBase):
         with ExitStack() as stack:
             stack.push(self._close_owner)
             self._stream.close()
+            self._check_write_state()
 
     def __enter__(self):
         self._check_open()
@@ -836,8 +893,14 @@ class _OwnedStream(io.IOBase):
         self._check_open()
         return self._stream.truncate(size)
 
+    def write(self, data):
+        self._check_open()
+        self._check_write_state()
+        return self._stream.write(data)
+
     def flush(self):
         self._check_open()
+        self._check_write_state()
         return self._stream.flush()
 
     def fileno(self):
@@ -923,7 +986,9 @@ def _codec_stream(codec, file, mode, *, fs=None, path=None):
             file._raw._input_floor = _CODEC_INPUT_FLOOR
         elif isinstance(file, _OwnedStream):
             file._input_floor = _CODEC_INPUT_FLOOR
-    return _OwnedStream(compr[codec](file, mode=mode), file, fs=fs, path=path)
+    writer = None if mode == "r" else _CompleteWriter(file)
+    stream = compr[codec](file if writer is None else writer, mode=mode)
+    return _OwnedStream(stream, file, fs=fs, path=path, writer=writer)
 
 
 def _validate_text_options(options):
@@ -3935,16 +4000,10 @@ class _VfsiTransaction(Transaction):
             try:
                 if len(files) > 1 and any("a" in file.mode for file in files):
                     paths = list(dict.fromkeys(file.path for file in files))
-                    canonical = {}
-                    if len(paths) > 1:
-                        canonical, uncertain = fs._canonical_namespace_paths(paths)
-                        if uncertain:
-                            raise ValueError(
-                                "cannot resolve transactional append destination aliases"
-                            )
+                    keys = fs._transaction_entry_keys(paths) if len(paths) > 1 else {}
                     appending_by_path = {}
                     for file in files:
-                        path = canonical.get(file.path, file.path)
+                        path = keys.get(file.path, file.path)
                         appending = "a" in file.mode
                         if path in appending_by_path and (
                             appending or appending_by_path[path]
@@ -4664,6 +4723,63 @@ class VfsiFileSystem(AbstractFileSystem):
             # Cache maintenance must not hide the mutation's actual outcome.
             return {}, True
         return {}, True  # Too many symlinks, including cycles: evict conservatively.
+
+    def _canonical_entry_keys(self, paths, *, ignores_case, follow_final=False):
+        """Identify directory entries by their anchored parent and full suffix."""
+        directories = {"/": None}
+        canonical, uncertain = self._canonical_namespace_paths(
+            paths, follow_final=follow_final, directory_ids=directories
+        )
+        if uncertain:
+            return None
+
+        keys = {}
+        equivalents = {}
+        fold_name = partial(_casefold_copy_name, linux=self.backend == "dummy")
+        for path in paths:
+            parent, name = posixpath.split(canonical[path])
+            suffix = [name]
+            while parent not in directories:
+                # A new directory inherits its containing directory's policy.
+                parent, name = posixpath.split(parent)
+                suffix.append(name)
+            suffix = tuple(reversed(suffix))
+            anchor = directories[parent] or parent
+            keys[path] = (anchor, suffix)
+            if self._native_has_casefold_probe:
+                folded = tuple(map(fold_name, suffix))
+                equivalents.setdefault((anchor, folded), []).append(
+                    (path, parent, suffix)
+                )
+
+        directory_casefold = {}
+        for key, entries in equivalents.items():
+            if len({suffix for _, _, suffix in entries}) < 2:
+                continue
+            for path, parent, _ in entries:
+                if parent not in directory_casefold:
+                    directory_casefold[parent] = ignores_case(parent, path)
+                if directory_casefold[parent]:
+                    keys[path] = key
+        return keys
+
+    def _transaction_entry_keys(self, paths):
+        def ignores_case(parent, _path):
+            try:
+                return self._client._directory_ignores_case(self._native_path(parent))
+            except NotImplementedError:
+                return False
+            except OSError as error:
+                # Filesystems without Linux casefold flags cannot provide them.
+                # Other probe failures leave ambiguity.
+                if error.errno not in (errno.ENOTTY, errno.EOPNOTSUPP):
+                    raise
+                return False
+
+        keys = self._canonical_entry_keys(paths, ignores_case=ignores_case)
+        if keys is None:
+            raise ValueError("cannot resolve transactional append destination aliases")
+        return keys
 
     def _evict_dircache(
         self, subtrees=(), exact=(), identities=(), uncertain=False, namespace=False
@@ -7481,13 +7597,25 @@ class VfsiFileSystem(AbstractFileSystem):
 
         callback.set_size(len(pairs) + len(symlink_pairs) + len(unclassified_pairs))
         self._ensure_dirs(list(dest_dirs))
-        self._copy_pairs(
-            pairs,
-            on_error,
-            callback=callback,
-            callback_is_parent=True,
-            set_callback_size=False,
-        )
+        if self._copy_has_casefold_collision(dst for _, dst in pairs):
+            # The new tree can inherit casefolding from its parent. Use the
+            # paired planner only when destination spellings might coincide.
+            self._copy_ordered_pairs(
+                pairs,
+                on_error,
+                callback,
+                symlinks=False,
+                classify=False,
+                set_callback_size=False,
+            )
+        else:
+            self._copy_pairs(
+                pairs,
+                on_error,
+                callback=callback,
+                callback_is_parent=True,
+                set_callback_size=False,
+            )
         self._copy_symlink_pairs(symlink_pairs, on_error, callback)
         self._copy_classified_pairs(
             unclassified_pairs,
@@ -7648,8 +7776,24 @@ class VfsiFileSystem(AbstractFileSystem):
             pairs, on_error, callback, symlinks=preserve_links, classify=True
         )
 
-    def _copy_ordered_pairs(self, pairs, on_error, callback, *, symlinks, classify):
-        callback.set_size(len(pairs))
+    def _copy_has_casefold_collision(self, paths):
+        if not self._native_has_casefold_probe:
+            return False
+        fold_name = partial(_casefold_copy_name, linux=self.backend == "dummy")
+        seen = set()
+        for path in paths:
+            # An opaque byte name does not affect a descendant's matching.
+            key = tuple(map(fold_name, path.split("/")))
+            if key in seen:
+                return True
+            seen.add(key)
+        return False
+
+    def _copy_ordered_pairs(
+        self, pairs, on_error, callback, *, symlinks, classify, set_callback_size=True
+    ):
+        if set_callback_size:
+            callback.set_size(len(pairs))
         if not pairs:
             return
         destinations = [dst for _, dst in pairs]
@@ -7730,8 +7874,20 @@ class VfsiFileSystem(AbstractFileSystem):
             dangling = any(
                 index >= len(pairs) and attrs[index] is None for index in links
             )
+            creates_alias_parents = (
+                classify
+                and self._copy_has_casefold_collision(destinations)
+                and any(
+                    attr is not None and attr["type"] == "directory"
+                    for attr in source_attrs
+                )
+            )
             dest_ids = self._copy_destination_ids(
-                destinations, dest_attrs, positions, dangling=dangling
+                destinations,
+                dest_attrs,
+                positions,
+                dangling=dangling,
+                creates_alias_parents=creates_alias_parents,
             )
         else:
             source_attrs, errors = self._copy_metadata(
@@ -7863,7 +8019,9 @@ class VfsiFileSystem(AbstractFileSystem):
             return selected
         return range(0) if empty else selected
 
-    def _copy_destination_ids(self, destinations, attrs, positions, *, dangling):
+    def _copy_destination_ids(
+        self, destinations, attrs, positions, *, dangling, creates_alias_parents
+    ):
         identities = [_copy_file_identity(attr) for attr in attrs]
         directory_casefold = {}
         fold_name = partial(_casefold_copy_name, linux=self.backend == "dummy")
@@ -7891,47 +8049,23 @@ class VfsiFileSystem(AbstractFileSystem):
         def assign_canonical(candidates, *, follow_final=False):
             if not candidates:
                 return
-            directories = {"/": None}
-            canonical, unknown = self._canonical_namespace_paths(
-                dict.fromkeys(destinations[index] for index in candidates),
-                follow_final=follow_final,
-                directory_ids=directories,
-            )
-            if unknown:
-                for index in candidates:
-                    identities[index] = (
-                        None,
-                        (
-                            None
-                            if follow_final
-                            else posixpath.basename(destinations[index])
-                        ),
-                    )
-                return
-            matches = {}
+            path_indices = {}
             for index in candidates:
-                target = canonical[destinations[index]]
-                parent, name = posixpath.split(target)
-                suffix = [name]
-                while parent not in directories:
-                    # New directories inherit the containing directory's
-                    # policy. Include the missing components in the alias key.
-                    parent, name = posixpath.split(parent)
-                    suffix.append(name)
-                suffix = tuple(reversed(suffix))
-                anchor = directories[parent] or parent
-                folded = tuple(map(fold_name, suffix))
-                matches.setdefault((anchor, folded), []).append((index, parent, suffix))
-            for (anchor, folded), entries in matches.items():
-                multiple_spellings = len({suffix for _, _, suffix in entries}) > 1
-                for index, parent, suffix in entries:
-                    if multiple_spellings and ignores_case(
-                        parent, index, destinations[index]
-                    ):
-                        suffix = folded
-                    identities[index] = (
-                        (anchor, suffix[0]) if len(suffix) == 1 else (anchor, suffix)
-                    )
+                path_indices.setdefault(destinations[index], index)
+            keys = self._canonical_entry_keys(
+                path_indices,
+                follow_final=follow_final,
+                ignores_case=lambda parent, path: ignores_case(
+                    parent, path_indices[path], path
+                ),
+            )
+            for index in candidates:
+                path = destinations[index]
+                if keys is None:
+                    name = None if follow_final else posixpath.basename(path)
+                    identities[index] = (None, name)
+                else:
+                    identities[index] = keys[path]
 
         if dangling:
             assign_canonical(
@@ -7975,8 +8109,10 @@ class VfsiFileSystem(AbstractFileSystem):
                         parent, index, destinations[index]
                     ):
                         name = folded
-                    identities[index] = (parent_id, name)
-                elif self.auto_mkdir:
+                    identities[index] = (parent_id, (name,))
+                elif self.auto_mkdir or creates_alias_parents:
+                    # Expanded tree copies create their classified directory
+                    # pairs even when auto_mkdir is disabled.
                     unresolved.append(index)
             assign_canonical(unresolved)
         return identities

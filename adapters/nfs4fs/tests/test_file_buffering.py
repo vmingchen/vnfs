@@ -2283,3 +2283,162 @@ def test_binary_context_preserves_body_error_on_close_failure(
     assert dummy_fs.info("/data")["size"] == 7
     assert not pool._fds
     assert not pool._deferred_close
+
+
+@pytest.mark.parametrize("mode", ["w", "w+", "r+", "a+"])
+def test_text_writer_completes_confirmed_short_writes(dummy_fs, monkeypatch, mode):
+    fs = dummy_fs
+    fs.pipe_file("/text-short", b"12345")
+    operations = []
+    if mode == "a+":
+        native_write = fs._client.write_positioned
+
+        def short_write(fd, data):
+            operations.append(len(data))
+            return native_write(fd, data[:2])
+
+        monkeypatch.setattr(fs._client, "write_positioned", short_write)
+    else:
+        native_write = fs._client.pwrite
+
+        def short_write(fd, data, offset):
+            operations.append(len(data))
+            return native_write(fd, data[:2], offset)
+
+        monkeypatch.setattr(fs._client, "pwrite", short_write)
+
+    with fs.open("/text-short", mode, encoding="utf-8") as stream:
+        assert stream.write("abcé") == 4
+        stream.flush()
+        assert stream.buffer.path == "/text-short"
+    prefix = b"12345" if mode == "a+" else b""
+    assert fs.cat_file("/text-short") == prefix + "abcé".encode()
+    assert operations == [5, 3, 1]
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_gzip_writer_completes_confirmed_short_writes(dummy_fs, monkeypatch, grouped):
+    import gzip
+    import random
+
+    fs = dummy_fs
+    path = "/short.gz"
+    payload = random.Random(21).randbytes(90_000)
+    native_write = fs._client.pwrite
+    short_writes = []
+
+    def short_write(fd, data, offset):
+        count = max(1, len(data) // 2)
+        if count < len(data):
+            short_writes.append(offset)
+        return native_write(fd, data[:count], offset)
+
+    monkeypatch.setattr(fs._client, "pwrite", short_write)
+    if grouped:
+        entries = [OpenFile(fs, path, mode="wb", compression="gzip")]
+        with OpenFiles(entries, mode="wb", fs=fs) as files:
+            assert files[0].write(payload) == len(payload)
+            files[0].flush()
+    else:
+        with fs.open(path, "wb", compression="gzip") as stream:
+            assert stream.write(payload) == len(payload)
+            stream.flush()
+
+    assert short_writes
+    assert gzip.decompress(fs.cat_file(path)) == payload
+
+
+@pytest.mark.parametrize("compression", [None, "gzip"])
+def test_wrapped_writer_rejects_zero_progress_without_replaying_cleanup(
+    dummy_fs, monkeypatch, compression
+):
+    fs = dummy_fs
+    path = "/zero-progress"
+    mode, payload = ("wb", b"hello") if compression else ("w", "hello")
+    native_write = fs._client.pwrite
+    attempted = []
+
+    def fail_after_prefix(fd, data, offset):
+        attempted.append(offset)
+        return native_write(fd, data[:1], offset) if len(attempted) == 1 else 0
+
+    with pytest.raises(OSError) as caught:
+        with fs.open(path, mode, compression=compression) as stream:
+            monkeypatch.setattr(fs._client, "pwrite", fail_after_prefix)
+            stream.write(payload)
+            stream.flush()
+    assert caught.value.errno == errno.EIO
+    assert len(attempted) == 2
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize(
+    "mode, compression", [("w", None), ("wb", "gzip"), ("w", "gzip")]
+)
+@pytest.mark.parametrize("buffered", [False, True])
+def test_wrapped_writer_keeps_failed_flush_terminal(
+    dummy_fs, monkeypatch, mode, compression, buffered
+):
+    fs = dummy_fs
+    path = "/terminal"
+    payload = b"hello" if "b" in mode else "hello"
+    stream = fs.open(
+        path, mode, compression=compression, write_buffering=buffered, block_size=4096
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(fs._client, "pwrite", lambda *args: 0)
+        with pytest.raises(OSError) as first:
+            stream.write(payload)
+            stream.flush()
+        assert first.value.errno == errno.EIO
+    with pytest.raises(OSError) as retry:
+        stream.flush()
+    assert retry.value.errno == errno.EIO
+    with pytest.raises(OSError) as retry_write:
+        stream.write(payload)
+    assert retry_write.value.errno == errno.EIO
+    with pytest.raises(OSError):
+        stream.close()
+    with pytest.raises(ValueError):
+        stream.write(payload)
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize(
+    "mode, compression", [("w", None), ("wb", "gzip"), ("w", "gzip")]
+)
+def test_transactional_wrapper_never_publishes_after_failed_complete_write(
+    dummy_fs, monkeypatch, mode, compression
+):
+    fs = dummy_fs
+    path = "/transaction"
+    payload = b"hello" if "b" in mode else "hello"
+    fs.pipe_file(path, b"original")
+    with pytest.raises(OSError) as commit:
+        with fs.transaction:
+            stream = fs.open(path, mode, compression=compression)
+            binary = stream if "b" in mode else stream.buffer
+            owner = binary._owner if compression else binary
+            write = owner.write
+            accepted = []
+
+            def partial_then_stop(data):
+                if not data:
+                    return 0
+                if accepted:
+                    return 0
+                count = write(data[:1])
+                accepted.append(count)
+                return count
+
+            monkeypatch.setattr(owner, "write", partial_then_stop)
+            with pytest.raises(OSError) as writing:
+                stream.write(payload)
+                stream.flush()
+            assert writing.value.errno == errno.EIO
+            with pytest.raises(OSError):
+                stream.close()
+    assert commit.value.errno == errno.EIO
+    assert accepted == [1]
+    assert fs.cat_file(path) == b"original"
+    assert not any("nfs4fs-txn-" in name for name in fs.ls("/", detail=False))
