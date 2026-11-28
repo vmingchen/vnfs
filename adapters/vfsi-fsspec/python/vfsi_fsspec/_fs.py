@@ -31,7 +31,7 @@ from urllib.parse import unquote, urlsplit
 from fsspec.caching import AllBytes, BlockCache, KnownPartsOfAFile, caches
 from fsspec.callbacks import DEFAULT_CALLBACK, Callback
 from fsspec.compression import compr
-from fsspec.core import PickleableTextIOWrapper, get_compression
+from fsspec.core import OpenFile, PickleableTextIOWrapper, get_compression
 from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
 from fsspec.transaction import Transaction
 
@@ -534,6 +534,23 @@ def _finish_group_files(files):
     return first_error
 
 
+def _open_file_entry(fs, entry):
+    if type(entry) is not OpenFile or entry.fs is not fs:
+        return entry.__enter__()
+    # Stock OpenFile applies compression after filesystem.open. Use the
+    # adapter's wrappers so decoding retains the public byte budget.
+    file = fs.open(
+        entry.path,
+        entry.mode,
+        compression=entry.compression,
+        encoding=entry.encoding,
+        errors=entry.errors,
+        newline=entry.newline,
+    )
+    entry.fobjects = [file]
+    return file
+
+
 def _enter_individually(open_files, enter=None):
     """Enter wrappers with primary-error and descriptor ownership preserved."""
     entered = []
@@ -885,7 +902,7 @@ def _open_with_wrappers(fs, opener, path, mode="rb", compression=None, **kwargs)
             stack.push(partial(_close_reader_on_exit, file))
             stream = file
             if codec is not None:
-                stream = _codec_stream(codec, file, binary_mode[0], fs=fs, path=path)
+                stream = _codec_stream(codec, file, base_mode[0], fs=fs, path=path)
                 stack.push(partial(_close_reader_on_exit, stream))
             if text:
                 stream = _TextIOWrapper(stream, **text_kwargs)
@@ -2648,7 +2665,7 @@ class _WrappedFiles(list):
                 open_file.__exit__ = self.group._exit_wrapped
             open_file.fobjects = [file]
             if open_file.compression is not None:
-                file = _codec_stream(open_file.compression, file, open_file.mode[0])
+                file = _codec_stream(open_file.compression, file, file._base_mode[0])
                 open_file.fobjects.append(file)
             if "b" not in open_file.mode:
                 file = _TextIOWrapper(
@@ -4157,6 +4174,9 @@ class VfsiFileSystem(AbstractFileSystem):
             self._native_has_create_permissions = False
         self._nonblocking_download = backend == "dummy" and hasattr(
             native_module.NfsClient, "_open_nonblocking"
+        )
+        self._native_has_typed_remove = backend == "dummy" and hasattr(
+            native_module.NfsClient, "_remove_many_typed"
         )
         self._client = _ClientPool(
             native_module,
@@ -6866,10 +6886,12 @@ class VfsiFileSystem(AbstractFileSystem):
         if self._intrans and any(_normalize_mode(mode) != "r" for mode in modes):
             if any("+" in _normalize_mode(mode) for mode in modes):
                 raise NotImplementedError("transactional update modes are unsupported")
-            # OpenFile already handles text/compression finalization and scalar
-            # transaction enrollment. Reuse it instead of a second coordinator.
+            # Scalar opens enroll their staged writers in the transaction.
+            # Retain adapter text/codec budgets for each stock OpenFile.
             with self._rollback_transaction_writers() as open_tracked:
-                return open_tracked(_enter_individually, open_files)
+                return open_tracked(
+                    _enter_individually, open_files, partial(_open_file_entry, self)
+                )
         mutating_indices = [
             index for index, mode in enumerate(modes) if mode[0] in "wax"
         ]
@@ -7105,6 +7127,12 @@ class VfsiFileSystem(AbstractFileSystem):
     def makedirs(self, path, exist_ok=False):
         self._makedirs_batched([path], exist_ok)
 
+    def _remove_checked(self, paths, *, directories):
+        if self._native_has_typed_remove:
+            self._client._remove_many_typed(paths, directories)
+        else:
+            self._client.remove_many(paths)
+
     def rmdir(self, path):
         internal = self._checked_strip_protocol(path)
         # Use the same capability-aware metadata path as rm and makedirs:
@@ -7116,7 +7144,7 @@ class VfsiFileSystem(AbstractFileSystem):
         if attrs["type"] != "directory":
             raise NotADirectoryError(errno.ENOTDIR, "Not a directory", internal)
         with self._cache_mutation([internal], namespace=True, follow_final=False):
-            self._client.remove_many([self._native_path(internal)])
+            self._remove_checked([self._native_path(internal)], directories=True)
 
     def rm_file(self, path):
         """Remove one non-directory path using the native vector primitive."""
@@ -7147,7 +7175,9 @@ class VfsiFileSystem(AbstractFileSystem):
                     elif s["type"] == "directory":
                         raise ValueError("Cannot delete directory, set recursive=True")
                 if first_error is None:
-                    self._client.remove_many([self._native_path(p) for p in paths])
+                    self._remove_checked(
+                        [self._native_path(p) for p in paths], directories=False
+                    )
                     return
                 # A failed classification cannot authorize removal of that
                 # input, but validated siblings retain independent execution.
@@ -7156,8 +7186,9 @@ class VfsiFileSystem(AbstractFileSystem):
                 ]
                 try:
                     if active:
-                        self._client.remove_many(
-                            [self._native_path(paths[i]) for i in active]
+                        self._remove_checked(
+                            [self._native_path(paths[i]) for i in active],
+                            directories=False,
                         )
                 except Exception as error:
                     position = getattr(error, "index", None)
@@ -7176,71 +7207,116 @@ class VfsiFileSystem(AbstractFileSystem):
                 raise _oserror(error, paths[index], index=index)
 
     def _rm_recursive(self, paths, maxdepth=None):
-        """Recursively remove ``paths`` with a batched walk + removev."""
+        """Recursively remove paths in child-first batches."""
+        # Resolve parent aliases once per requested root. A final symlink
+        # is an entry to remove, and distinct hard links are distinct names.
+        canonical = {}
+        if len(paths) > 1 and self.backend != "smb":
+            canonical, _ = self._canonical_namespace_paths(paths)
         native_paths = [self._native_path(p) for p in paths]
-        lstats, lerrs = self._client.lstat_many(native_paths)
+        resolved_paths = [self._native_path(canonical.get(p, p)) for p in paths]
+        lstats, lerrs = self._client.lstat_many(resolved_paths)
         if lerrs:
             i = min(lerrs)
-            raise _oserror(lerrs[i], paths[i])
+            error = _oserror(lerrs[i], paths[i])
+            if (
+                native_paths[i] != resolved_paths[i]
+                and isinstance(error, OSError)
+                and error.errno is not None
+            ):
+                error.filename = paths[i]
+            raise error
 
-        remove_files = []
-        remove_dirs = []
-        remove_empty_dirs = []
-        for i, p in enumerate(paths):
-            if lstats[i] is None:
+        def walk_for_removal(resolved, original, index, **kwargs):
+            try:
+                return self._client.walk(resolved, **kwargs)
+            except OSError as error:
+                if len(paths) > 1:
+                    error.index = index
+                    if error.errno is not None:
+                        error.filename = self._internalize(original)
+                raise
+
+        remove_files = {}
+        remove_dirs = {}
+        for index, (root, native, resolved, attrs) in enumerate(
+            zip(paths, native_paths, resolved_paths, lstats)
+        ):
+            if attrs is None:
                 continue
-            if lstats[i]["type"] != "directory":
-                remove_files.append(native_paths[i])
+            if attrs["type"] != "directory":
+                remove_files.setdefault(resolved, (native, index))
                 continue
-            if maxdepth is not None:
-                tree = self._client.walk(
-                    native_paths[i],
+            remove_dirs.setdefault(resolved, (native, index))
+            if maxdepth is None:
+                tree = walk_for_removal(resolved, native, index)
+            else:
+                tree = walk_for_removal(
+                    resolved,
+                    native,
+                    index,
                     sort=True,
                     max_depth=min(self.walk_max_depth, maxdepth - 1),
                 )
-                root_depth = _depth(paths[i])
-                if maxdepth > self.walk_max_depth + 1 and any(
-                    entry["type"] == "directory"
-                    and _depth(self._internalize(entry["name"])) - root_depth
-                    > self.walk_max_depth
-                    for _, entries in tree
-                    for entry in entries
-                ):
-                    raise _oserror(errno.EFBIG, paths[i])
-                remove_empty_dirs.append(native_paths[i])
-                for _, entries in tree:
-                    for entry in entries:
-                        internal = self._internalize(entry["name"])
-                        relative_depth = _depth(internal) - root_depth
-                        if entry["type"] == "directory":
-                            if relative_depth <= maxdepth:
-                                remove_empty_dirs.append(entry["name"])
-                        elif relative_depth <= maxdepth:
-                            remove_files.append(entry["name"])
-                continue
-            remove_dirs.append(native_paths[i])
-            tree = self._client.walk(native_paths[i])
+            root_depth = _depth(resolved)
             for _, entries in tree:
-                for e in entries:
-                    if e["type"] == "directory":
-                        remove_dirs.append(e["name"])
-                    else:
-                        remove_files.append(e["name"])
+                for entry in entries:
+                    name = entry["name"]
+                    directory = entry["type"] == "directory"
+                    if maxdepth is not None:
+                        depth = _depth(name) - root_depth
+                        if (
+                            directory
+                            and maxdepth > self.walk_max_depth + 1
+                            and depth > self.walk_max_depth
+                        ):
+                            raise _oserror(errno.EFBIG, root)
+                        if depth > maxdepth:
+                            continue
+                    original = (
+                        name
+                        if resolved == native
+                        else posixpath.join(native, posixpath.relpath(name, resolved))
+                    )
+                    removals = remove_dirs if directory else remove_files
+                    removals.setdefault(name, (original, index))
 
-        if remove_files:
-            self._client.remove_many(list(dict.fromkeys(remove_files)))
-        remove_empty_dirs = list(dict.fromkeys(remove_empty_dirs))
-        remove_empty_dirs.sort(key=lambda p: p.count("/"), reverse=True)
-        for directory in remove_empty_dirs:
-            tree = self._client.walk(directory, sort=True, max_depth=0)
-            if tree and not tree[0][1]:
-                self._client.remove_many([directory])
-        remove_dirs = list(dict.fromkeys(remove_dirs))
-        remove_dirs.sort(key=lambda p: p.count("/"), reverse=True)
-        # A vector may execute in any order. Keep parent/child dependencies
-        # between calls while batching independent directories at each depth.
-        for _, directories in groupby(remove_dirs, key=lambda p: p.count("/")):
-            self._client.remove_many(list(directories))
+        def remove_batch(batch, origins, *, directories):
+            selected = list(batch)
+            if not selected:
+                return
+            try:
+                self._remove_checked(selected, directories=directories)
+            except Exception as error:
+                position = getattr(error, "index", None)
+                if (
+                    len(paths) > 1
+                    and type(position) is int
+                    and 0 <= position < len(selected)
+                ):
+                    original, index = origins[selected[position]]
+                    error.index = index
+                    if isinstance(error, OSError) and error.errno is not None:
+                        error.filename = self._internalize(original)
+                raise
+
+        # A selected symlink may get unlinked before directories are removed.
+        # Canonical dispatch keeps each selected descendant reachable.
+        remove_batch(remove_files, remove_files, directories=False)
+        ordered = sorted(remove_dirs, key=_depth, reverse=True)
+        if maxdepth is not None:
+            for directory in ordered:
+                original, index = remove_dirs[directory]
+                tree = walk_for_removal(
+                    directory, original, index, sort=True, max_depth=0
+                )
+                if tree and not tree[0][1]:
+                    remove_batch([directory], remove_dirs, directories=True)
+        else:
+            # Backends may run vector entries independently, so each wave has
+            # only directories at the same depth.
+            for _, directories in groupby(ordered, key=_depth):
+                remove_batch(directories, remove_dirs, directories=True)
 
     def mv(self, path1, path2, recursive=False, maxdepth=None, **kwargs):
         if isinstance(path1, list) or isinstance(path2, list):

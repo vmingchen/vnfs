@@ -171,17 +171,18 @@ def test_remove_preserves_uncertain_later_reply_over_missing_metadata(
 ):
     fs = dummy_fs
     fs.pipe_file("/file", b"original")
-    native_remove = fs._client.remove_many
+    native_remove = fs._client._remove_many_typed
     error = uncached_nfs_reply()
     error.index = 0
     calls = []
 
-    def apply_then_fail(paths):
+    def apply_then_fail(paths, directories):
+        assert not directories
         calls.extend(paths)
-        native_remove(paths)
+        native_remove(paths, directories)
         raise error
 
-    monkeypatch.setattr(fs._client, "remove_many", apply_then_fail)
+    monkeypatch.setattr(fs._client, "_remove_many_typed", apply_then_fail)
     with pytest.raises(OSError) as caught:
         fs.rm(["/missing", "/file"])
     assert caught.value is error

@@ -305,6 +305,37 @@ impl Drop for PinnedStreamReads<'_> {
 }
 
 impl LocalBackend {
+    /// Remove names with an optional directory constraint at dispatch.
+    #[doc(hidden)]
+    pub fn remove_entries(
+        &mut self,
+        files: &[FileOperand],
+        directories: Option<bool>,
+    ) -> vfsi_core::VecResult<()> {
+        use vfsi_core::OpError;
+        Ok(files
+            .iter()
+            .map(|file| {
+                let path = self
+                    .vf_path(file)
+                    .and_then(|path| self.no_follow_path(&self.root.join(path)))
+                    .map_err(OpError::not_attempted)?;
+                let directory = match directories {
+                    Some(expect_directory) => expect_directory,
+                    None => std::fs::symlink_metadata(&path)
+                        .map_err(|error| OpError::failed(error, None))?
+                        .is_dir(),
+                };
+                let result = if directory {
+                    std::fs::remove_dir(path)
+                } else {
+                    std::fs::remove_file(path)
+                };
+                result.map_err(|error| OpError::failed(error, None))
+            })
+            .collect())
+    }
+
     /// Hold the entire directory, resolving every component in one no-symlink
     /// openat2. Reading through its procfs descriptor closes validation races.
     fn strict_directory_path(&self, dir: &Path) -> VfResult<AnchoredPath> {
@@ -3026,24 +3057,7 @@ impl VectorBackend for LocalBackend {
     }
 
     fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
-        use vfsi_core::OpError;
-        Ok(files
-            .iter()
-            .map(|file| {
-                let path = self
-                    .vf_path(file)
-                    .and_then(|path| self.no_follow_path(&self.root.join(path)))
-                    .map_err(OpError::not_attempted)?;
-                let metadata = std::fs::symlink_metadata(&path)
-                    .map_err(|error| OpError::failed(error, None))?;
-                let result = if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                    std::fs::remove_dir(path)
-                } else {
-                    std::fs::remove_file(path)
-                };
-                result.map_err(|error| OpError::failed(error, None))
-            })
-            .collect())
+        self.remove_entries(files, None)
     }
 
     fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> vfsi_core::VecResult<()> {

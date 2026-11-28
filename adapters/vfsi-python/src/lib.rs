@@ -1277,6 +1277,25 @@ impl NfsClient {
         })
     }
 
+    fn remove_paths(
+        &self,
+        py: Python<'_>,
+        paths: Vec<PathBuf>,
+        directories: Option<bool>,
+    ) -> PyResult<()> {
+        let files: Vec<FileOperand> = paths
+            .iter()
+            .map(|path| FileOperand::from_os_path(path.as_path()))
+            .collect();
+        self.with_fs(py, move |fs| {
+            let results = match directories {
+                Some(expected) => fs.remove_typed(&files, expected),
+                None => fs.vremove_impl(&files),
+            };
+            check_remove_outcomes(&paths, results)
+        })
+    }
+
     fn vector_writes(
         &self,
         py: Python<'_>,
@@ -2705,13 +2724,16 @@ impl NfsClient {
     /// Remove paths through `VectorBackend::vremove_impl`. NFS groups siblings by
     /// parent and splits compounds to respect negotiated limits.
     fn remove_many(&self, py: Python<'_>, paths: Vec<PathBuf>) -> PyResult<()> {
-        let files: Vec<FileOperand> = paths
-            .iter()
-            .map(|path| FileOperand::from_os_path(path.as_path()))
-            .collect();
-        self.with_fs(py, move |fs| {
-            check_remove_outcomes(&paths, fs.vremove_impl(&files))
-        })
+        self.remove_paths(py, paths, None)
+    }
+
+    fn _remove_many_typed(
+        &self,
+        py: Python<'_>,
+        paths: Vec<PathBuf>,
+        directories: bool,
+    ) -> PyResult<()> {
+        self.remove_paths(py, paths, Some(directories))
     }
 
     /// Rename pairs through one `VectorBackend::vrename_impl` vector batch.
@@ -3084,6 +3106,13 @@ pub fn register(m: &Bound<'_, PyModule>, version: &str) -> PyResult<()> {
 
 // Protocol inspection belongs to the bindings, outside the native operation contracts.
 trait BindingBackend: vfsi_sync::backend::VectorBackend {
+    fn remove_typed(
+        &mut self,
+        _files: &[FileOperand],
+        _directories: bool,
+    ) -> vfsi_core::VecResult<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
     fn copy_extents_with_counts(&mut self, _pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
@@ -3105,6 +3134,13 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
 }
 #[cfg(feature = "dummy")]
 impl BindingBackend for LocalBackend {
+    fn remove_typed(
+        &mut self,
+        files: &[FileOperand],
+        directories: bool,
+    ) -> vfsi_core::VecResult<()> {
+        self.remove_entries(files, Some(directories))
+    }
     fn copy_extents_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
         self.copy_data_with_counts(pairs)
     }

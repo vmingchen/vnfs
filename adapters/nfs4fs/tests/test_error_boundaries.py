@@ -187,13 +187,13 @@ def test_nonrecursive_remove_requires_successful_metadata(
 
     with monkeypatch.context() as patch:
         patch.setattr(dummy_fs._client, "lstat_many", metadata)
-        remove = dummy_fs._client.remove_many
+        remove = dummy_fs._client._remove_many_typed
 
-        def remove_many(native_paths):
+        def remove_many(native_paths, directories):
             removed.append(native_paths)
-            return remove(native_paths)
+            return remove(native_paths, directories)
 
-        patch.setattr(dummy_fs._client, "remove_many", remove_many)
+        patch.setattr(dummy_fs._client, "_remove_many_typed", remove_many)
         with pytest.raises(OSError) as caught:
             if operation == "rm_many":
                 dummy_fs.rm(paths)
@@ -347,13 +347,14 @@ def test_remove_combines_sparse_metadata_and_native_errors_in_public_input_order
 
     calls = []
 
-    def remove(native):
+    def remove(native, directories):
+        assert not directories
         calls.append(list(native))
         raise mutation_error
 
     with monkeypatch.context() as patch:
         patch.setattr(dummy_fs._client, "lstat_many", metadata)
-        patch.setattr(dummy_fs._client, "remove_many", remove)
+        patch.setattr(dummy_fs._client, "_remove_many_typed", remove)
         with pytest.raises(PermissionError) as caught:
             dummy_fs.rm(paths)
     expected = metadata_error if metadata_first else mutation_error

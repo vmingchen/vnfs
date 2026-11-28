@@ -22,7 +22,6 @@ from functools import partial
 
 from fsspec import registry
 from fsspec.caching import MMapCache
-from fsspec.core import OpenFile
 from fsspec.exceptions import BlocksizeMismatchError
 from fsspec.implementations.cache_mapper import HashCacheMapper
 from fsspec.implementations.cached import CachingFileSystem, SimpleCacheFileSystem
@@ -34,6 +33,7 @@ from ._fs import (
     _enter_individually,
     _handle_identity,
     _normalize_mode,
+    _open_file_entry,
     _open_with_wrappers,
     _oserror,
     _OwnedStream,
@@ -872,28 +872,7 @@ def _open_many_with_cache(cache_fs, open_files):
     _register_cache(cache_fs)
     if not all(_is_plain_read(open_file) for open_file in open_files):
         if all("r" in open_file.mode for open_file in open_files):
-
-            def enter(open_file):
-                if (
-                    type(open_file) is not OpenFile
-                    or open_file.fs is not cache_fs
-                    or _is_plain_read(open_file)
-                ):
-                    return open_file.__enter__()
-                # Open through the cache's text and codec wrappers, including
-                # when the compressed backing is already complete.
-                file = cache_fs.open(
-                    open_file.path,
-                    open_file.mode,
-                    compression=open_file.compression,
-                    encoding=open_file.encoding,
-                    errors=open_file.errors,
-                    newline=open_file.newline,
-                )
-                open_file.fobjects = [file]
-                return file
-
-            return _enter_individually(open_files, enter)
+            return _enter_individually(open_files, partial(_open_file_entry, cache_fs))
         return _delegate_open_many(cache_fs, open_files)
 
     paths = [_cache_path(cache_fs, open_file.path) for open_file in open_files]

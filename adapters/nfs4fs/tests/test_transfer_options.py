@@ -887,3 +887,40 @@ def test_wrapper_releases_mmap_after_deferred_native_close(dummy_fs, monkeypatch
     assert not dummy_fs._client._fds
     file.close()
     assert mapping.closed
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_alternate_binary_mode_uses_normalized_codec_operation(dummy_fs, grouped):
+    fs = dummy_fs
+    fs.pipe_file("/data", b"original")
+
+    def open_compressed(mode):
+        if grouped:
+            return fs.open_many([OpenFile(fs, "/data", mode, compression="gzip")])[0]
+        return fs.open("/data", mode, compression="gzip")
+
+    with open_compressed("bw") as file:
+        assert file.write(b"replacement") == 11
+    with open_compressed("br") as file:
+        assert file.read() == b"replacement"
+    assert gzip.decompress(fs.cat_file("/data")) == b"replacement"
+
+
+def test_transactional_mixed_open_many_preserves_codec_budget(dummy_fs):
+    fs = dummy_fs
+    fs.pipe_file("/compressed", gzip.compress(b"x" * 100_000))
+    fs.read_all_max_total_bytes = 300
+    with fs.transaction:
+        reader, writer = fs.open_many(
+            [
+                OpenFile(fs, "/compressed", "rb", compression="gzip"),
+                OpenFile(fs, "/new", "bw", compression="gzip"),
+            ]
+        )
+        with reader, writer:
+            with pytest.raises(OSError) as caught:
+                reader.read()
+            assert caught.value.errno == errno.EFBIG
+            assert writer.write(b"new") == 3
+    assert gzip.decompress(fs.cat_file("/new")) == b"new"
+    assert not fs._client._fds

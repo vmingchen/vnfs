@@ -405,6 +405,11 @@ visible when the TTL expires or when the caller requests a refresh. Use
   cannot complete a read on an update-mode
   handle (`rb+`, `wb+`, `ab+`, or `xb+`), the handle becomes unusable and must be
   closed; Python never reopens it with potentially destructive creation flags.
+- NFS removals select entries by parent directory and name. A concurrent
+  replacement can occur between a type check and removal, including within an
+  NFS compound. See the protocol rules for
+  [REMOVE](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.25.1) and
+  [COMPOUND](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.3).
 - A process fork is detected before the next operation and creates a fresh
   native session in the child without sending protocol teardown over the
   parent's inherited connection. Do not fork while an operation is in flight

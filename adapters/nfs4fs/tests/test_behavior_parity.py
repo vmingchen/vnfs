@@ -6,6 +6,7 @@ written to fail on the pre-fix behavior and pass after the fixes.
 """
 
 import datetime
+import errno
 import io
 import shutil
 import time
@@ -365,23 +366,139 @@ def test_recursive_rm_batches_only_independent_directory_levels(fs, monkeypatch)
         fs.mkdir(f"/remove-levels/{branch}/nested", create_parents=True)
         fs.pipe_file(f"/remove-levels/{branch}/nested/file", b"payload")
 
-    original = fs._client
+    original = fs._remove_checked
     calls = []
 
-    class UnorderedRemover:
-        def __getattr__(self, name):
-            return getattr(original, name)
+    def remove_reversed(paths, *, directories):
+        paths = list(paths)
+        calls.append(paths)
+        # A vector's submission order cannot establish parent/child dependencies.
+        return original(list(reversed(paths)), directories=directories)
 
-        def remove_many(self, paths):
-            paths = list(paths)
-            calls.append(paths)
-            # Running a wave backwards must be safe: vector submission order
-            # cannot establish dependencies between a parent and its child.
-            return original.remove_many(list(reversed(paths)))
-
-    monkeypatch.setattr(fs, "_client", UnorderedRemover())
+    monkeypatch.setattr(fs, "_remove_checked", remove_reversed)
     fs.rm("/remove-levels", recursive=True)
     assert not fs.exists("/remove-levels")
     assert [len(paths) for paths in calls] == [2, 2, 2, 1]
     for paths in calls:
         assert len({path.count("/") for path in paths}) == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_recursive_rm_deduplicates_overlapping_roots_through_symlink(fs, reverse):
+    _require_capability(fs, "CAP_SYMLINKS")
+    fs.makedirs("/real/sub")
+    fs.pipe_file("/real/sub/data", b"content")
+    fs.symlink("real", "/alias")
+    paths = ["/real", "/alias/sub"]
+    if reverse:
+        paths.reverse()
+
+    fs.rm(paths, recursive=True)
+
+    assert not fs.exists("/real")
+    assert fs.readlink("/alias") == "real"
+
+
+@pytest.mark.parametrize("maxdepth", [None, 1])
+def test_recursive_rm_retains_access_after_selected_alias_is_removed(fs, maxdepth):
+    _require_capability(fs, "CAP_SYMLINKS")
+    fs.makedirs("/real/sub")
+    fs.pipe_file("/real/sub/data", b"content")
+    fs.symlink("real", "/hop")
+    fs.symlink("hop", "/alias")
+
+    fs.rm(["/hop", "/alias/sub"], recursive=True, maxdepth=maxdepth)
+
+    assert fs.isdir("/real")
+    assert not fs.exists("/real/sub")
+    with pytest.raises(FileNotFoundError):
+        fs.readlink("/hop")
+
+
+def test_recursive_rm_keeps_hardlink_names_distinct(fs):
+    _require_capability(fs, "CAP_SYMLINKS")
+    _require_capability(fs, "CAP_HARDLINKS")
+    fs.makedirs("/real")
+    fs.pipe_file("/real/a", b"content")
+    fs.hardlink("/real/a", "/real/b")
+    fs.symlink("real", "/alias")
+
+    fs.rm(["/real/a", "/alias/a", "/real/b"], recursive=True)
+
+    assert fs.ls("/real", detail=False) == []
+
+
+def test_canonical_recursive_rm_errors_retain_original_selection(fs, monkeypatch):
+    _require_capability(fs, "CAP_SYMLINKS")
+    fs.makedirs("/real/sub")
+    fs.pipe_file("/real/sub/data", b"content")
+    fs.pipe_file("/independent", b"content")
+    fs.symlink("real", "/alias")
+    failure = PermissionError(errno.EACCES, "injected REMOVE denial")
+
+    def remove(paths, *, directories):
+        assert not directories
+        failure.filename = fs._native_path("/real/sub/data")
+        failure.index = paths.index(failure.filename)
+        raise failure
+
+    monkeypatch.setattr(fs, "_remove_checked", remove)
+    with pytest.raises(PermissionError) as caught:
+        fs.rm(["/independent", "/alias/sub"], recursive=True)
+    assert caught.value is failure
+    assert caught.value.index == 1
+    assert caught.value.filename == "/alias/sub/data"
+
+
+def test_recursive_rm_plans_against_resolved_tree_after_parent_retarget(
+    dummy_fs, monkeypatch
+):
+    fs = dummy_fs
+    for name in ("old", "new"):
+        fs.makedirs(f"/{name}/sub")
+        fs.pipe_file(f"/{name}/sub/common", name.encode())
+    fs.pipe_file("/old/sub/old-only", b"old")
+    fs.pipe_file("/anchor", b"anchor")
+    fs.symlink("old", "/alias")
+    walk = fs._client.walk
+
+    def change_parent(path, **kwargs):
+        fs.rm_file("/alias")
+        fs.symlink("new", "/alias")
+        return walk(path, **kwargs)
+
+    monkeypatch.setattr(fs._client, "walk", change_parent)
+    fs.rm(["/anchor", "/alias/sub"], recursive=True)
+    assert not fs.exists("/old/sub")
+    assert fs.cat_file("/new/sub/common") == b"new"
+    assert fs.readlink("/alias") == "new"
+
+
+@pytest.mark.parametrize("during_emptiness_check", [False, True])
+def test_canonical_recursive_walk_error_retains_original_selection(
+    dummy_fs, monkeypatch, during_emptiness_check
+):
+    fs = dummy_fs
+    fs.makedirs("/real/sub")
+    fs.pipe_file("/anchor", b"keep on failed planning")
+    fs.symlink("real", "/alias")
+    walk = fs._client.walk
+    attempts = 0
+    failure = PermissionError(errno.EACCES, "injected walk denial", "/real/sub")
+
+    def fail_walk(path, **kwargs):
+        nonlocal attempts
+        assert path == "/real/sub"
+        attempts += 1
+        if attempts > during_emptiness_check:
+            raise failure
+        return walk(path, **kwargs)
+
+    monkeypatch.setattr(fs._client, "walk", fail_walk)
+    with pytest.raises(PermissionError) as caught:
+        fs.rm(["/anchor", "/alias/sub"], recursive=True, maxdepth=1)
+    assert caught.value is failure
+    assert caught.value.index == 1
+    assert caught.value.filename == "/alias/sub"
+    assert fs.isdir("/real/sub")
+    assert fs.exists("/anchor") is not during_emptiness_check

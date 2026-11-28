@@ -89,13 +89,14 @@ def test_write_open_truncates_eagerly(dummy_fs):
 def test_rm_file_removes_one_file_without_recursive_dispatch(dummy_fs, monkeypatch):
     dummy_fs.pipe_file("/rm-file", b"data")
     removals = []
-    original = dummy_fs._client.remove_many
+    original = dummy_fs._client._remove_many_typed
 
-    def recording(paths):
+    def recording(paths, directories):
+        assert not directories
         removals.append(paths)
-        return original(paths)
+        return original(paths, directories)
 
-    monkeypatch.setattr(dummy_fs._client, "remove_many", recording)
+    monkeypatch.setattr(dummy_fs._client, "_remove_many_typed", recording)
     dummy_fs.rm_file("/rm-file")
 
     assert not dummy_fs.exists("/rm-file")
@@ -221,3 +222,31 @@ def test_pipe_existing_target_and_parent(dummy_fs):
     # Existing target: overwritten and truncated (wb semantics).
     dummy_fs.pipe({"nfs4:///dir1/a.txt": b"hi"})
     assert dummy_fs.cat_file("nfs4:///dir1/a.txt") == b"hi"
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_classified_remove_does_not_unlink_a_different_type(
+    dummy_fs, tmp_path, monkeypatch, directory
+):
+    fs = dummy_fs
+    path = tmp_path / "root" / "change"
+    if directory:
+        fs.mkdir("/change")
+    else:
+        fs.pipe_file("/change", b"file")
+    original = fs._client._remove_many_typed
+
+    def replace(paths, directories):
+        assert directories is directory
+        path.rename(path.with_name("retained"))
+        if directory:
+            path.write_bytes(b"replacement")
+        else:
+            path.mkdir()
+        return original(paths, directories)
+
+    monkeypatch.setattr(fs._client, "_remove_many_typed", replace)
+    with pytest.raises(NotADirectoryError if directory else IsADirectoryError):
+        (fs.rmdir if directory else fs.rm_file)("/change")
+    assert path.is_dir() is not directory
+    assert path.exists()

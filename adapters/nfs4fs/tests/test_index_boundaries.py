@@ -387,11 +387,12 @@ def test_remove_later_transport_takes_precedence_over_metadata_error(
     )
     failure.index = 0
 
-    def remove(paths):
+    def remove(paths, directories):
+        assert not directories
         assert paths == [dummy_fs._native_path("/active")]
         raise failure
 
-    monkeypatch.setattr(dummy_fs._client, "remove_many", remove)
+    monkeypatch.setattr(dummy_fs._client, "_remove_many_typed", remove)
     if transport:
         with pytest.raises(TimeoutError) as caught:
             dummy_fs.rm(["/missing", "/active"])
