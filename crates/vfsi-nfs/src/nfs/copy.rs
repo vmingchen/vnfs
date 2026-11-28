@@ -1,6 +1,7 @@
 //! Client-side and server-side extent copying.
 
 use super::*;
+use std::collections::HashSet;
 use vfsi_core::internal::add_copy_write_prefix as copy_after_effect;
 
 pub(super) fn copy_error(cause: std::io::Error) -> vfsi_core::OpError {
@@ -8,6 +9,37 @@ pub(super) fn copy_error(cause: std::io::Error) -> vfsi_core::OpError {
         vfsi_core::OpError::unknown(cause, None)
     } else {
         vfsi_core::OpError::failed(cause, None)
+    }
+}
+
+fn merge_copy_failure(
+    primary: vfsi_core::OpError,
+    close: vfsi_core::OpResult<()>,
+) -> vfsi_core::OpError {
+    if close.is_err_and(|error| error.state() == vfsi_core::FailureState::Unknown) {
+        let (cause, _, progress) = primary.into_parts();
+        vfsi_core::OpError::unknown(cause, progress)
+    } else {
+        primary
+    }
+}
+
+fn destination_open_failure_after_source(error: vfsi_core::OpError) -> vfsi_core::OpError {
+    if error.state() == vfsi_core::FailureState::NotAttempted {
+        vfsi_core::OpError::failed(error.into_cause(), None)
+    } else {
+        error
+    }
+}
+
+fn finish_copy_cleanup(
+    result: vfsi_core::OpResult<u64>,
+    close: vfsi_core::OpResult<()>,
+) -> vfsi_core::OpResult<u64> {
+    match (result, close) {
+        (Ok(copied), Ok(())) => Ok(copied),
+        (Ok(copied), Err(error)) => Err(copy_after_effect(error, copied)),
+        (Err(error), close) => Err(merge_copy_failure(error, close)),
     }
 }
 
@@ -114,8 +146,8 @@ fn copy_pairs_alias<'a>(pairs: impl ExactSizeIterator<Item = (&'a NfsFh, &'a Nfs
 fn open_destination_with_create_fallback<C, T>(
     client: &mut C,
     mut open: impl FnMut(&mut C, crate::client::OpenCreate) -> VfResult<T>,
-    close_source: impl FnOnce(&mut C),
-) -> VfResult<T> {
+    close_source: impl FnOnce(&mut C) -> VfResult<()>,
+) -> vfsi_core::OpResult<T> {
     let destination = match open(client, crate::client::OpenCreate::NoCreate) {
         Ok(destination) => return Ok(destination),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -133,8 +165,8 @@ fn open_destination_with_create_fallback<C, T>(
         }
         Err(error) => Err(error),
     };
-    destination.inspect_err(|_error| {
-        close_source(client);
+    destination.map_err(|cause| {
+        merge_copy_failure(copy_error(cause), close_source(client).map_err(copy_error))
     })
 }
 
@@ -268,8 +300,15 @@ impl NfsVecFs {
             .map_err(copy_error)?;
         if pinned.as_ref().is_some_and(|expected| &sfh != expected) {
             // The source changed between lookup and OPEN. Do not open the destination.
-            let _ = self.nfs.close_temporary_path(&sfh, &ssid);
-            return Err(copy_error(std::io::Error::from_raw_os_error(libc::ELOOP)));
+            let close = self
+                .nfs
+                .close_temporary_path(&sfh, &ssid)
+                .map_err(vfsi_core::internal::errors::from_rpc)
+                .map_err(copy_error);
+            return Err(merge_copy_failure(
+                copy_error(std::io::Error::from_raw_os_error(libc::ELOOP)),
+                close,
+            ));
         }
 
         // Kernel nfsd rejects CREATE_GUARDED on an existing file, so open the
@@ -282,10 +321,10 @@ impl NfsVecFs {
                     .map_err(vfsi_core::internal::errors::from_rpc)
             },
             |nfs| {
-                let _ = nfs.close_temporary_path(&sfh, &ssid);
+                nfs.close_temporary_path(&sfh, &ssid)
+                    .map_err(vfsi_core::internal::errors::from_rpc)
             },
-        )
-        .map_err(copy_error)?;
+        )?;
 
         let same_file = sfh == dfh;
         let read_state = if same_file { &dsid } else { &ssid };
@@ -301,12 +340,8 @@ impl NfsVecFs {
             .nfs
             .close_temporary_path(&dfh, &dsid)
             .map_err(vfsi_core::internal::errors::from_rpc);
-        result.and_then(|copied| {
-            source_close
-                .and(destination_close)
-                .map(|()| copied)
-                .map_err(|cause| copy_after_effect(copy_error(cause), copied))
-        })
+        let result = finish_copy_cleanup(result, source_close.map_err(copy_error));
+        finish_copy_cleanup(result, destination_close.map_err(copy_error))
     }
 
     fn copy_opened_extent(
@@ -460,7 +495,15 @@ impl NfsVecFs {
             }
         }
         let prefix = active.partition_point(|&index| index < retry_from);
-        self.copy_admitted_extents(pairs, &src, &mut dst, &active[..prefix], &mut output);
+        let mut unsent_destinations = HashSet::new();
+        self.copy_admitted_extents(
+            pairs,
+            &src,
+            &mut dst,
+            &active[..prefix],
+            &mut output,
+            &mut unsent_destinations,
+        );
         // An absent source can be created by an earlier copy, including
         // through an alias. Recheck only definite missing sources, in order.
         // Keep already-open owners until cleanup and preserve other failures.
@@ -577,7 +620,14 @@ impl NfsVecFs {
                         vfsi_core::internal::errors::from_shared(cause),
                     )));
                 } else if src[index].is_some() {
-                    self.copy_admitted_extents(pairs, &src, &mut dst, &[index], &mut output);
+                    self.copy_admitted_extents(
+                        pairs,
+                        &src,
+                        &mut dst,
+                        &[index],
+                        &mut output,
+                        &mut unsent_destinations,
+                    );
                     uncertain = record_copy(
                         self,
                         index,
@@ -603,20 +653,28 @@ impl NfsVecFs {
             .zip(copy_slots(self.close_temporary_descriptors(cleanup), count))
         {
             if let Err(error) = result
-                && let Some(Ok(copied)) = output[index]
+                && let Some(outcome) = output[index].take()
             {
-                output[index] = Some(Err(copy_after_effect(error, copied)));
+                output[index] = Some(finish_copy_cleanup(outcome, Err(error)));
             }
         }
         output
             .into_iter()
-            .map(|slot| {
-                slot.unwrap_or_else(|| {
+            .enumerate()
+            .map(|(index, slot)| {
+                let outcome = slot.unwrap_or_else(|| {
                     Err(OpError::unknown(
                         vfsi_core::internal::errors::invalid_reply("missing COPY outcome"),
                         None,
                     ))
-                })
+                });
+                if unsent_destinations.contains(&index) {
+                    // The source OPEN ran even when the destination OPEN did
+                    // not. Keep the unsent state only for dependency decisions.
+                    outcome.map_err(destination_open_failure_after_source)
+                } else {
+                    outcome
+                }
             })
             .collect()
     }
@@ -628,6 +686,7 @@ impl NfsVecFs {
         dst: &mut [Option<FileOperand>],
         active: &[usize],
         output: &mut [Option<vfsi_core::OpResult<u64>>],
+        unsent_destinations: &mut HashSet<usize>,
     ) {
         if active.is_empty() {
             return;
@@ -646,12 +705,18 @@ impl NfsVecFs {
         );
         let mut ready = Vec::new();
         for (index, result) in active.iter().copied().zip(opened) {
+            unsent_destinations.remove(&index);
             match result {
                 Ok(file) => {
                     dst[index] = Some(file);
                     ready.push(index);
                 }
-                Err(error) => output[index] = Some(Err(error)),
+                Err(error) => {
+                    if error.state() == vfsi_core::FailureState::NotAttempted {
+                        unsent_destinations.insert(index);
+                    }
+                    output[index] = Some(Err(error));
+                }
             }
         }
         // Identity dependencies retain the existing serial backend semantics;
@@ -1000,7 +1065,10 @@ mod tests {
                         None => Ok(17),
                     }
                 },
-                |client| client.1 = true,
+                |client| {
+                    client.1 = true;
+                    Ok(())
+                },
             );
             assert_eq!(
                 client.0,
@@ -1012,7 +1080,9 @@ mod tests {
             );
             assert_eq!(client.1, terminal.is_some());
             match terminal {
-                Some(code) => assert_eq!(crate::test_native_code(&result.unwrap_err()), code),
+                Some(code) => {
+                    assert_eq!(crate::test_native_code(result.unwrap_err().cause()), code)
+                }
                 None => assert_eq!(result.unwrap(), 17),
             }
         }
@@ -1033,12 +1103,15 @@ mod tests {
                     ))
                 }
             },
-            |client| client.1 = true,
+            |client| {
+                client.1 = true;
+                Ok(())
+            },
         );
         assert_eq!(client.0.len(), 2);
         assert!(client.1);
         assert_eq!(
-            vfsi_core::transport_kind(&result.unwrap_err()),
+            vfsi_core::transport_kind(result.unwrap_err().cause()),
             Some(vfsi_core::TransportKind::InvalidReply)
         );
     }
@@ -1064,11 +1137,21 @@ mod tests {
                     }),
                 ))
             },
-            |client| client.source_closed = true,
+            |client| {
+                client.source_closed = true;
+                Err(vfsi_core::internal::errors::transport(
+                    vfsi_core::TransportKind::Timeout,
+                    "lost source CLOSE reply",
+                ))
+            },
         )
         .unwrap_err();
 
-        assert_eq!(crate::test_native_code(&(error)), nfsstat4_NFS4ERR_ACCESS);
+        assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
+        assert_eq!(
+            crate::test_native_code(error.cause()),
+            nfsstat4_NFS4ERR_ACCESS
+        );
         assert_eq!(
             client.attempts,
             [
@@ -1225,6 +1308,52 @@ mod tests {
             error.progress(),
             Some(&vfsi_core::IoProgress::Write { bytes_written: 6 })
         );
+    }
+
+    #[test]
+    fn copy_cleanup_retains_primary_status_and_bytes_across_lost_close() {
+        let rejected = || {
+            vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
+                nfsstat4_NFS4ERR_ACCESS,
+            ))
+        };
+        let uncertain_close = || {
+            Err(copy_error(vfsi_core::internal::errors::transport(
+                vfsi_core::TransportKind::Timeout,
+                "lost destination CLOSE reply",
+            )))
+        };
+        let failed = vfsi_core::OpError::failed(
+            rejected(),
+            Some(vfsi_core::IoProgress::Write { bytes_written: 3 }),
+        );
+        for result in [
+            finish_copy_cleanup(Err(failed), uncertain_close()),
+            finish_copy_cleanup(
+                finish_copy_cleanup(Ok(3), Err(copy_error(rejected()))),
+                uncertain_close(),
+            ),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
+            assert_eq!(
+                crate::test_native_code(error.cause()),
+                nfsstat4_NFS4ERR_ACCESS
+            );
+            assert_eq!(
+                error.progress(),
+                Some(&vfsi_core::IoProgress::Write { bytes_written: 3 })
+            );
+        }
+    }
+
+    #[test]
+    fn admitted_copy_is_failed_when_its_later_phase_was_unsent() {
+        let error = vfsi_core::OpError::not_attempted(std::io::Error::from_raw_os_error(libc::EIO));
+        let error = destination_open_failure_after_source(error);
+        assert_eq!(error.state(), vfsi_core::FailureState::Failed);
+        assert_eq!(crate::test_native_code(error.cause()), ERR_IO);
+        assert!(error.progress().is_none());
     }
 
     #[test]
