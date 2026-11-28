@@ -974,6 +974,22 @@ def _configured_blockcache_codec(cache_fs):
     return cache_fs.compression if type(cache_fs) is CachingFileSystem else None
 
 
+def _open_cache_entry(fs, entry):
+    if (
+        type(entry) is OpenFile
+        and entry.fs is fs
+        and entry.compression is not None
+        and _configured_blockcache_codec(fs)
+        and _normalize_mode(entry.mode) == "r"
+    ):
+        # Keep the explicit outer codec and the cache's configured inner
+        # codec. A direct cache open with an explicit codec selects one layer.
+        return _open_file_entry(
+            fs, entry, opener=partial(_open_with_wrappers, fs, fs.open)
+        )
+    return _open_file_entry(fs, entry)
+
+
 class _RawBlockCache:
     """Keep upstream's sparse block reader on the encoded bytes."""
 
@@ -1000,7 +1016,7 @@ def _open_many_with_cache(cache_fs, open_files):
 
     def enter(open_file):
         fs = target if getattr(open_file, "fs", None) is target else cache_fs
-        return _open_file_entry(fs, open_file)
+        return _open_cache_entry(fs, open_file)
 
     if (cache_fs._intrans or target._intrans) and any(mode != "r" for mode in modes):
         if any("+" in mode for mode in modes):
@@ -1180,19 +1196,8 @@ def _install_fsspec_blockcache_wrappers():
     def enter_open_file_with_compat(entry):
         if not uses_vfsi_open_file(entry):
             return original_open_file_enter(entry)
-        fs = entry.fs
-        opener = None
-        if (
-            entry.compression is not None
-            and _configured_blockcache_codec(fs)
-            and _normalize_mode(entry.mode) == "r"
-        ):
-            # Keep the explicit outer codec and the cache's configured inner
-            # codec. Opening the cache directly with an explicit codec selects
-            # a single layer instead.
-            opener = partial(_open_with_wrappers, fs, fs.open)
         try:
-            return _open_file_entry(fs, entry, opener=opener)
+            return _open_cache_entry(entry.fs, entry)
         except FileNotFoundError as error:
             if has_magic(entry.path):
                 raise FileNotFoundError(

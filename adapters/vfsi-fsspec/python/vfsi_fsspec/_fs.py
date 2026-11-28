@@ -9319,23 +9319,21 @@ class VfsiFileSystem(AbstractFileSystem):
 
     def symlink(self, target, path, **kwargs):
         target = _path_string(target)
-        with self._cache_mutation([path], namespace=True, follow_final=False):
-            link = self._native_path(self._checked_strip_protocol(path))
-            protocols = (
-                (type(self).protocol,)
-                if isinstance(type(self).protocol, str)
-                else type(self).protocol
-            )
-            absolute_target = target.startswith("/") or any(
-                target.startswith((protocol + "://", protocol + "::"))
-                for protocol in protocols
-            )
-            if absolute_target:
-                # Map absolute targets through the configured path prefix.
-                # Relative targets are stored as-is and may resolve outside that
-                # prefix; the server export is the actual security boundary.
-                target = self._native_path(self._checked_strip_protocol(target))
-            self._client.symlink(target, link)
+        protocols = type(self).protocol
+        if isinstance(protocols, str):
+            protocols = (protocols,)
+        scheme, _, suffix = target.partition(":")
+        if (
+            target.startswith("/")
+            or (scheme.lower() in protocols and suffix.startswith("/"))
+            or (scheme in protocols and suffix.startswith(":"))
+        ):
+            # Registered URL targets and absolute names use the configured
+            # root. Relative names (including ordinary colon names) stay literal.
+            target = self._native_path(self._checked_strip_protocol(target))
+        internal = self._checked_strip_protocol(path)
+        with self._cache_mutation([internal], namespace=True, follow_final=False):
+            self._client.symlink(target, self._native_path(internal))
 
     def readlink(self, path):
         return self._client.readlink(

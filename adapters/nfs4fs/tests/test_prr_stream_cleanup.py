@@ -1,7 +1,9 @@
 """Stream exit preserves failures and owns handles whose CLOSE must retry."""
 
+import bz2
 import errno
 import gzip
+from contextlib import ExitStack
 
 import fsspec
 import pytest
@@ -333,8 +335,15 @@ def test_fsspec_lazy_failed_reopen_keeps_original_chain_and_glob_diagnostic(dumm
     assert not fs._client._fds
 
 
-@pytest.mark.parametrize("data", [b"two codec layers", b"p" * 10000])
-def test_fsspec_lazy_open_retains_configured_and_explicit_cache_codecs(tmp_path, data):
+@pytest.mark.parametrize(
+    "data", [b"two codec layers", b"p" * 10000], ids=["small", "too_large"]
+)
+@pytest.mark.parametrize(
+    "route", ["scalar", "group", "target_transaction", "cache_transaction"]
+)
+def test_fsspec_lazy_open_retains_configured_and_explicit_cache_codecs(
+    tmp_path, data, route
+):
     with fsspec.filesystem(
         "nfs4",
         backend="dummy",
@@ -342,7 +351,8 @@ def test_fsspec_lazy_open_retains_configured_and_explicit_cache_codecs(tmp_path,
         skip_instance_cache=True,
         read_all_max_total_bytes=128,
     ) as fs:
-        fs.pipe_file("/data.gz", gzip.compress(gzip.compress(data)))
+        paths = ["/first", "/second"]
+        fs.pipe({path: gzip.compress(bz2.compress(data)) for path in paths})
         cache = fsspec.filesystem(
             "blockcache",
             fs=fs,
@@ -350,14 +360,33 @@ def test_fsspec_lazy_open_retains_configured_and_explicit_cache_codecs(tmp_path,
             compression="gzip",
             skip_instance_cache=True,
         )
-        with OpenFile(cache, "/data.gz", "rb", compression="gzip") as reader:
-            if len(data) > 128:
-                with pytest.raises(OSError) as caught:
-                    reader.read()
-                assert caught.value.errno == errno.EFBIG
-                assert reader.read(4) == data[:4]
+        entries = [OpenFile(cache, path, "rb", compression="bz2") for path in paths]
+        owner = {"target_transaction": fs, "cache_transaction": cache}.get(route)
+        with ExitStack() as stack:
+            if route == "scalar":
+                readers = [stack.enter_context(entries[0])]
             else:
-                assert reader.read() == data
+                if owner is not None:
+                    stack.enter_context(owner.transaction)
+                    entries.append(OpenFile(cache, "/written", "wb"))
+                group = OpenFiles(
+                    entries, mode="wb" if owner is not None else "rb", fs=cache
+                )
+                streams = stack.enter_context(group)
+                readers = streams[:2]
+                if owner is not None:
+                    streams[-1].write(b"staged")
+                    assert not fs.exists("/written")
+            for reader in readers:
+                if len(data) > 128:
+                    with pytest.raises(OSError) as caught:
+                        reader.read()
+                    assert caught.value.errno == errno.EFBIG
+                    assert reader.read(4) == data[:4]
+                else:
+                    assert reader.read() == data
+        if owner is not None:
+            assert fs.cat_file("/written") == b"staged"
         assert not fs._client._fds
 
 

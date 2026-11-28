@@ -56,3 +56,33 @@ def test_percent_encoded_non_utf8_name_does_not_select_replacement_character(dum
     ):
         assert dummy_fs.cat_file(url) == b"raw bytes"
     assert dummy_fs.cat_file(replacement) == b"replacement character"
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["NFS4:///file%2520.txt", "nfs4:/file%2520.txt", "NfS4://{host}/file%2520.txt"],
+)
+def test_symlink_target_uses_registered_url_parsing(fs, url):
+    path = "/file%20.txt"
+    fs.pipe_file(path, b"literal percent")
+    fs.symlink(url.format(host=fs.host), "/link")
+    assert fs.readlink("/link") == fs._native_path(path)
+    assert fs.cat_file("/link") == b"literal percent"
+
+
+@pytest.mark.parametrize("name", ["nfs4:literal", "NFS4::literal"])
+def test_relative_symlink_target_keeps_a_literal_colon(fs, name):
+    fs.pipe_file("/" + name, b"relative")
+    fs.symlink(name, "/link")
+    assert fs.readlink("/link") == name
+    assert fs.cat_file("/link") == b"relative"
+
+
+def test_symlink_rejects_foreign_authority_before_mutation(fs):
+    fs.dircache.use_listings_cache = True
+    original = fs.ls("/", detail=False)
+    with pytest.raises(ValueError, match="URL authority"):
+        fs.symlink("NFS4://other.example/file", "/link")
+    assert "/" in fs.dircache
+    assert fs.ls("/", detail=False) == original
+    assert not fs.exists("/link")
