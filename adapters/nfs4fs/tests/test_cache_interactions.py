@@ -251,6 +251,42 @@ def test_cold_persistent_cache_allows_reads_smaller_than_fixed_block(tmp_path, r
         assert not target._client._fds
 
 
+def test_cold_scalar_empty_cache_reopens_without_backend_metadata(
+    tmp_path, monkeypatch
+):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cache = _persistent_fs(tmp_path)
+    with target:
+        target.pipe_file("/empty", b"")
+        assert _read(cache, "/empty") == b""
+        storage = tmp_path / "cache"
+        with (storage / "cache").open(encoding="utf-8") as metadata:
+            entry = json.load(metadata)["/empty"]
+        assert entry["blocks"] is True
+        assert (storage / entry["fn"]).stat().st_size == 0
+
+        def fail_metadata(*args, **kwargs):
+            pytest.fail("committed empty cache entry reopened through the backend")
+
+        monkeypatch.setattr(target, "info", fail_metadata)
+        monkeypatch.setattr(target, "_info_many", fail_metadata)
+        reopened = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=str(storage),
+            check_files=False,
+            cache_check=0,
+            expiry_time=0,
+            skip_instance_cache=True,
+        )
+        assert _read(reopened, "/empty") == b""
+        entries = [OpenFile(reopened, "/empty", "rb")]
+        with OpenFiles(entries, mode="rb", fs=reopened) as streams:
+            assert streams[0].read() == b""
+        assert not target._client._fds
+
+
 def test_bounded_persistent_read_keeps_warm_bytes_and_unfilled_blocks(tmp_path):
     target, cache = _persistent_fs(tmp_path)
     with target:
