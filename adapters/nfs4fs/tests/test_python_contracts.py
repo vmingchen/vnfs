@@ -318,12 +318,16 @@ def test_wrapper_write_failure_closes_every_handle_without_replay(
     assert all("__exit__" not in entry.__dict__ for entry in entries)
 
 
-def test_wrapper_encoder_failure_attempts_siblings_and_never_retries(fs, monkeypatch):
+@pytest.mark.parametrize("cancel", [False, True])
+def test_wrapper_encoder_failure_attempts_siblings_and_never_retries(
+    fs, monkeypatch, cancel
+):
     from vfsi_fsspec._fs import compr
 
     fs.write_buffering = True
     closed = []
     failure = OSError(errno.EIO, "encoder failure")
+    cancelled = KeyboardInterrupt("encoder cancelled")
 
     class BrokenEncoder:
         def __init__(self, sink, mode):
@@ -336,25 +340,34 @@ def test_wrapper_encoder_failure_attempts_siblings_and_never_retries(fs, monkeyp
         def close(self):
             closed.append(self)
             self.sink.write(b"incomplete-trailer")
+            if cancel and len(closed) == 2:
+                raise cancelled
+            if len(closed) == 3:
+                self.closed = True
+                return
             # Deliberately remain open after a failure, as some codecs do.
             raise failure
 
     monkeypatch.setitem(compr, "review-broken-codec", BrokenEncoder)
     entries = [
         OpenFile(fs, path, mode="wb", compression="review-broken-codec")
-        for path in ["/a", "/b"]
+        for path in ["/a", "/b", "/c"]
     ]
-    with pytest.raises(OSError) as error:
+    expected = cancelled if cancel else failure
+    with pytest.raises(type(expected)) as error:
         with OpenFiles(entries, mode="wb", fs=fs) as files:
             for file in files:
                 file.write(b"payload")
-    assert error.value is failure
-    assert len(closed) == 2
+    assert error.value is expected
+    if cancel:
+        assert error.value.__cause__ is failure
+    assert len(closed) == 3
     assert not fs._client._fds
     assert fs.cat_file("/a") == fs.cat_file("/b") == b""
-    with pytest.raises(OSError):
+    assert fs.cat_file("/c") == (b"" if cancel else b"payloadincomplete-trailer")
+    with pytest.raises(type(expected)):
         fs.commit_many(files)
-    assert len(closed) == 2
+    assert len(closed) == 3
 
 
 @pytest.mark.parametrize("compression", [None, "gzip"])

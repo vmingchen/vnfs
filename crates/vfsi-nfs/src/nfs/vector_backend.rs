@@ -320,13 +320,21 @@ impl VectorBackend for NfsVecFs {
         budget: &mut vfsi_core::internal::TraversalBudget,
         budget_operation: Option<&'static str>,
     ) -> VfResult<Vec<VfAttrs>> {
-        vfsi_sync::backend::helpers::collect_streamed_directory_entries(
-            self,
-            dir,
-            masks,
-            budget,
-            budget_operation,
-        )
+        self.read_with_recovery(|client| {
+            let mut attempt = vfsi_core::internal::TraversalBudget::new(
+                budget.remaining_entries(),
+                budget.remaining_path_bytes(),
+            );
+            let entries = vfsi_sync::backend::helpers::collect_streamed_directory_entries(
+                client,
+                dir,
+                masks,
+                &mut attempt,
+                budget_operation,
+            )?;
+            *budget = attempt;
+            Ok(entries)
+        })
     }
 
     fn visit_dir_impl(

@@ -380,6 +380,42 @@ def test_direct_write_buffer_flushes_explicitly(tmp_path):
         assert fs.cat_file("/buffered") == b"small"
 
 
+@pytest.mark.parametrize("force", [False, True])
+def test_scalar_explicit_flush_can_retry_after_cache_preflight(
+    tmp_path, monkeypatch, force
+):
+    class Cache:
+        pass
+
+    with fsspec.filesystem(
+        "nfs4",
+        backend="dummy",
+        dummy_root=str(tmp_path / "scalar-preflight"),
+        write_buffering=True,
+        block_size=8,
+        skip_instance_cache=True,
+    ) as fs:
+        calls = _record_calls(monkeypatch, fs._client, "pwrite")
+        with fs.open("/output", "wb") as file:
+            file.write(b"data")
+            cache = Cache()
+            invalidations = 0
+
+            def invalidate(_cache, _paths, **_kwargs):
+                nonlocal invalidations
+                invalidations += 1
+                if invalidations == 1:
+                    raise TimeoutError("cache preflight")
+
+            fs._register_persistent_cache(cache, invalidate)
+            with pytest.raises(TimeoutError, match="cache preflight"):
+                file.flush(force=force)
+            assert not calls
+            file.flush(force=force)
+            assert len(calls) == 1
+        assert fs.cat_file("/output") == b"data"
+
+
 def test_direct_write_automatically_flushes_only_complete_blocks(tmp_path):
     with fsspec.filesystem(
         "nfs4",
@@ -777,6 +813,42 @@ def test_grouped_finish_keeps_cancellation_primary_after_staging_error(
         assert not calls
         assert all(file.closed for file in files)
         assert not fs._client._fds
+
+
+def test_grouped_native_close_cancellation_overrides_staging_error(
+    tmp_path, monkeypatch
+):
+    with fsspec.filesystem(
+        "nfs4",
+        backend="dummy",
+        dummy_root=str(tmp_path / "native-close-cancel"),
+        write_buffering=True,
+        block_size=8,
+        skip_instance_cache=True,
+    ) as fs:
+        staged = OSError(errno.ENOSPC, "failed spool")
+        cancelled = KeyboardInterrupt("native close interrupted")
+        close = fs._client._close_live_tokens
+
+        def fail_staging():
+            raise staged
+
+        def close_then_cancel(*args, **kwargs):
+            close(*args, **kwargs)
+            raise cancelled
+
+        with pytest.raises(KeyboardInterrupt) as error:
+            with _open_files(fs, ["/first", "/second"], "wb") as files:
+                for file in files:
+                    file.write(b"data")
+                monkeypatch.setattr(files[0], "_stage_buffer", fail_staging)
+                monkeypatch.setattr(fs._client, "_close_live_tokens", close_then_cancel)
+        assert error.value is cancelled
+        assert error.value.__cause__ is staged
+        assert all(file.closed for file in files)
+        assert not fs._client._fds
+        assert fs.cat_file("/first") == b""
+        assert fs.cat_file("/second") == b"data"
 
 
 def test_grouped_append_uses_vector_path(tmp_path, monkeypatch):

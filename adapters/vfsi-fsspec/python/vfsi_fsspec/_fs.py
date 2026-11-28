@@ -426,6 +426,21 @@ def _close_reader_on_exit(reader, exc_type, primary_error, traceback, *, close=N
         raise
 
 
+def _prefer_group_error(primary, error):
+    """Keep the first failure unless a later cancellation must take priority."""
+    if primary is None:
+        return error
+    if (
+        error is not None
+        and isinstance(primary, Exception)
+        and not isinstance(error, Exception)
+    ):
+        if error.__cause__ is None:
+            error.__cause__ = primary
+        return error
+    return primary
+
+
 def _finish_group_files(files):
     """Release every member's local resources, retaining the first failure."""
     first_error = None
@@ -433,7 +448,7 @@ def _finish_group_files(files):
         try:
             file._finish_group_close()
         except BaseException as error:
-            first_error = first_error or error
+            first_error = _prefer_group_error(first_error, error)
     return first_error
 
 
@@ -1361,6 +1376,7 @@ class _RawVfsiFile(io.RawIOBase):
         self._identity_required = fd is not None
         self._last_attrs = None
         self._broken = False
+        self._write_preflight_failed = False
         self.fs = fs
         self.path = fs._checked_strip_protocol(path)
         self.mode = mode
@@ -1570,6 +1586,7 @@ class _RawVfsiFile(io.RawIOBase):
         return data
 
     def write(self, data):
+        self._write_preflight_failed = False
         if self.closed:
             raise ValueError("I/O operation on closed file")
         if not self._writable:
@@ -1594,6 +1611,7 @@ class _RawVfsiFile(io.RawIOBase):
                     new_pos = self._pos + written
                 self._pos = new_pos
         except BaseException as error:
+            self._write_preflight_failed = not attempted
             if written:
                 # The backend acknowledged the write before cache eviction failed.
                 error.bytes_written = written
@@ -1955,11 +1973,12 @@ class VfsiFile(AbstractBufferedFile):
                 raise error from cleanup
             self._write_spool = None
 
-    def _upload_chunk(self, final=False):
+    def _upload_chunk(self, final=False, *, retry_preflight=False):
         data = self.buffer.getvalue()
         offset = 0
         try:
             while offset < len(data):
+                self._raw._write_preflight_failed = False
                 previous = self._raw.tell()
                 written = self._raw.write(data[offset:])
                 if written <= 0:
@@ -1968,7 +1987,12 @@ class VfsiFile(AbstractBufferedFile):
                     self._reconcile_append_position(previous, written, self._raw.tell())
                 offset += written
         except BaseException as error:
-            self._mark_write_failure(error)
+            if not (
+                (retry_preflight or final)
+                and offset == 0
+                and self._raw._write_preflight_failed
+            ):
+                self._mark_write_failure(error)
             raise
         return True
 
@@ -2189,14 +2213,24 @@ class VfsiFile(AbstractBufferedFile):
             self._raise_write_failure()
         if self._buffer_group is None:
             if force:
-                return super().flush(force=True)
+                was_forced = self.forced
+                try:
+                    return super().flush(force=True)
+                except BaseException:
+                    if (
+                        not was_forced
+                        and not self._write_failed
+                        and self._raw._write_preflight_failed
+                    ):
+                        self.forced = False
+                    raise
             if self.buffer.tell() == 0:
                 return None
             if self.offset is None:
                 self.offset = 0
                 self._initiate_upload()
             buffered = self.buffer.seek(0, io.SEEK_END)
-            if self._upload_chunk(final=False) is not False:
+            if self._upload_chunk(retry_preflight=True) is not False:
                 self.offset += buffered
                 self.buffer = io.BytesIO()
             return None
@@ -2306,12 +2340,17 @@ class VfsiFile(AbstractBufferedFile):
         self._raw._fd_generation = None
         self._raw._closed = True
         self._closed = True
-        # Retain references if a local close fails so explicit cleanup can retry.
-        # ExitStack still attempts both resources and preserves the first error.
-        with ExitStack() as stack:
-            for resource in (self._write_spool, getattr(self, "cache", None)):
-                if callable(getattr(resource, "close", None)):
-                    stack.push(partial(_close_reader_on_exit, resource))
+        # Retain references if local cleanup fails so it can be retried.
+        error = None
+        for resource in (getattr(self, "cache", None), self._write_spool):
+            close = getattr(resource, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except BaseException as cleanup:
+                    error = _prefer_group_error(error, cleanup)
+        if error is not None:
+            raise error
         self._write_spool = None
         self.cache = None
 
@@ -3099,6 +3138,10 @@ class _BufferGroup:
                 try:
                     if self._wrapped_files is not None:
                         self._finalize_wrappers()
+                        if self._finalization_error is not None and not isinstance(
+                            self._finalization_error, Exception
+                        ):
+                            raise self._finalization_error
                     buffered = []
                     for file in self.files:
                         if not file._buffered_write or file.closed:
@@ -3108,20 +3151,16 @@ class _BufferGroup:
                                 file._raise_write_failure()
                             file._stage_buffer()
                         except Exception as error:
-                            self._finalization_error = self._finalization_error or error
+                            self._finalization_error = _prefer_group_error(
+                                self._finalization_error, error
+                            )
                         else:
                             buffered.append(file)
                     self.flush_files(buffered)
                 except BaseException as error:
-                    previous = self._finalization_error
-                    if previous is None or not isinstance(error, Exception):
-                        if (
-                            previous is not None
-                            and error is not previous
-                            and error.__cause__ is None
-                        ):
-                            error.__cause__ = previous
-                        self._finalization_error = error
+                    self._finalization_error = _prefer_group_error(
+                        self._finalization_error, error
+                    )
                 finally:
                     self._finalized = True
                     if self._wrapped_files is not None:
@@ -3133,8 +3172,13 @@ class _BufferGroup:
             try:
                 self.close_all()
             except BaseException as cleanup_error:
-                if self._finalization_error is not None:
-                    raise self._finalization_error from cleanup_error
+                primary = _prefer_group_error(self._finalization_error, cleanup_error)
+                if primary is not cleanup_error:
+                    if primary.__cause__ is None:
+                        raise primary from cleanup_error
+                    raise primary
+                if not isinstance(cleanup_error, Exception):
+                    self._finalization_error = cleanup_error
                 raise
             if self._finalization_error is not None:
                 raise self._finalization_error
@@ -3151,7 +3195,9 @@ class _BufferGroup:
                             if not stream.closed:
                                 stream.close()
                         except BaseException as error:
-                            self._finalization_error = self._finalization_error or error
+                            self._finalization_error = _prefer_group_error(
+                                self._finalization_error, error
+                            )
                             file._write_failed = True
                             file._raw._broken = True
                 finally:
@@ -3195,7 +3241,7 @@ class _BufferGroup:
                         try:
                             client._close_live_tokens(owner, fds)
                         except BaseException as error:
-                            _finish_group_files(
+                            local_error = _finish_group_files(
                                 [
                                     member
                                     for member in batch
@@ -3204,10 +3250,11 @@ class _BufferGroup:
                                     )
                                 ]
                             )
-                            first_error = first_error or error
+                            first_error = _prefer_group_error(first_error, error)
+                            first_error = _prefer_group_error(first_error, local_error)
                         else:
                             local_error = _finish_group_files(batch)
-                            first_error = first_error or local_error
+                            first_error = _prefer_group_error(first_error, local_error)
             if first_error is not None:
                 raise first_error
 
