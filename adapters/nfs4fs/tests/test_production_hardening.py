@@ -1142,22 +1142,23 @@ def test_put_bounds_actual_local_read_after_size_changes(tmp_path, monkeypatch):
     fs = _dummy(tmp_path / "bounded-put", max_batch_bytes=4)
     source = tmp_path / "upload"
     source.write_bytes(b"12345678")
-    original_getsize = os.path.getsize
+    original_stat = os.stat
     original_open = builtins.open
 
-    def stale_getsize(path):
-        return 1 if os.fspath(path) == str(source) else original_getsize(path)
+    def stale_stat(path, *args, **kwargs):
+        result = original_stat(path, *args, **kwargs)
+        if isinstance(path, int) or os.fspath(path) != str(source):
+            return result
+        fields = list(result)
+        fields[6] = 1  # st_size
+        return os.stat_result(fields)
 
     class BoundedReader:
         def __init__(self, file):
             self.file = file
 
-        def __enter__(self):
-            self.file.__enter__()
-            return self
-
-        def __exit__(self, *args):
-            return self.file.__exit__(*args)
+        def close(self):
+            return self.file.close()
 
         def read(self, size=-1):
             assert 0 < size <= fs.max_batch_bytes + 1
@@ -1167,7 +1168,7 @@ def test_put_bounds_actual_local_read_after_size_changes(tmp_path, monkeypatch):
         file = original_open(path, *args, **kwargs)
         return BoundedReader(file) if os.fspath(path) == str(source) else file
 
-    monkeypatch.setattr(os.path, "getsize", stale_getsize)
+    monkeypatch.setattr(os, "stat", stale_stat)
     monkeypatch.setattr(builtins, "open", checked_open)
     fs.put(str(source), "/uploaded")
     assert fs.cat_file("/uploaded") == b"12345678"

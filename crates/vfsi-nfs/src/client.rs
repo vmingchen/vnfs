@@ -4897,6 +4897,29 @@ impl NfsClient {
             .map_err(|error| RpcError::from_io(error.into_cause()))
     }
 
+    /// A positive result requires a complete empty page. Intermediate or final
+    /// symbolic links are left to the caller's regular lookup path.
+    pub(crate) fn directory_is_empty(&mut self, path: &[u8]) -> RpcResult<bool> {
+        const TAG: &[u8] = b"copy_empty_dir";
+        let count = path_components(path).count();
+        if count.saturating_add(3) > self.op_budget_for(TAG, 3).max_ops {
+            return Ok(false);
+        }
+        let mut compound = Compound::new();
+        compound.tag(TAG);
+        compound.putfh(&self.root.as_nfs_fh());
+        for component in path_components(path) {
+            compound.lookup(component);
+        }
+        let (dircount, maxcount) = self.readdir_limits(1);
+        let maxcount = maxcount.min(4096);
+        compound.readdir(0, &[0; 8], dircount.min(maxcount / 4).max(1), maxcount, &[]);
+        let reply = self.call_compound(&mut compound)?;
+        self.session.expect_all_ok(&reply)?;
+        let (entries, cookie) = Self::collect_readdir(reply.readdir(2 + count))?;
+        Ok(entries.is_empty() && cookie.value == 0)
+    }
+
     /// Read one page from a directory. Use DirCookie::default() initially,
     /// then pass the returned cookie/verifier together until value is zero.
     /// Entry attributes are encoded according to each entry's attrmask.

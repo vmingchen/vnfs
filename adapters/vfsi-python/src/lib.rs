@@ -2755,6 +2755,13 @@ impl NfsClient {
         })
     }
 
+    fn _directory_is_empty(&self, py: Python<'_>, path: PathBuf) -> PyResult<bool> {
+        self.with_fs(py, move |fs| {
+            fs.directory_is_empty(&path)
+                .map_err(|error| to_py_err(error, Some(path.as_path()), None))
+        })
+    }
+
     /// Copy whole files in bounded 16 MiB extents.
     /// NFSv4.2 and SMB can use server-side copy, with client-copy fallback.
     /// Returns `(copied_bytes, errors)`.
@@ -2808,47 +2815,59 @@ impl NfsClient {
             // spelling for the source inode. Check the small-file path too:
             // its truncating WRITE would otherwise modify the source itself.
             let candidates: Vec<usize> = (0..n).filter(|&index| data[index].is_some()).collect();
-            // A destination that does not exist cannot alias its source. One
-            // bounded parent listing avoids a failing GETATTR for every new
-            // destination in the common multi-file copy case. If listing is
-            // unavailable or reaches its budget, conservatively check all
-            // candidates by identity instead.
+            // Only a known empty parent proves absence for every spelling.
+            // On a case-insensitive export a nonempty READDIR can omit the
+            // requested spelling of an existing destination.
             let existing_candidates = if candidates.len() > 1 {
-                let parents: Vec<PathBuf> = candidates
+                let parents: Vec<_> = candidates
                     .iter()
-                    .filter_map(|&index| dests[index].parent().map(Path::to_path_buf))
+                    .filter_map(|&index| dests[index].parent())
                     .collect::<HashSet<_>>()
                     .into_iter()
                     .collect();
-                let parent_refs: Vec<&Path> = parents.iter().map(PathBuf::as_path).collect();
-                let mut existing = HashSet::new();
-                let mut entries = 0usize;
-                let mut path_bytes = 0usize;
-                let mut exhausted = false;
-                let listed = fs.vlistdirs_impl(
-                    &parent_refs,
-                    AttrMask::MODE,
-                    max_directory_entries.saturating_add(1),
-                    false,
-                    &mut |attr, _| {
-                        entries += 1;
-                        if let Some(path) = attr.file.path() {
-                            path_bytes = path_bytes.saturating_add(path.as_os_str().len());
-                            existing.insert(path.to_path_buf());
+                if let [parent] = parents.as_slice() {
+                    match fs.directory_is_empty(parent) {
+                        Ok(true) => Vec::new(),
+                        Err(error) if vfsi_core::transport_kind(&error).is_some() => {
+                            return Err(to_py_err(error, Some(parent), None));
                         }
-                        exhausted = entries > max_directory_entries
-                            || path_bytes > max_directory_path_bytes;
-                        !exhausted
-                    },
-                );
-                if listed.is_ok() && !exhausted {
-                    candidates
-                        .iter()
-                        .copied()
-                        .filter(|&index| existing.contains(&dests[index]))
-                        .collect()
+                        _ => candidates,
+                    }
                 } else {
-                    candidates
+                    let mut nonempty = HashSet::new();
+                    let mut entries = 0usize;
+                    let mut path_bytes = 0usize;
+                    let mut exhausted = false;
+                    let listed = fs.vlistdirs_impl(
+                        &parents,
+                        AttrMask::MODE,
+                        max_directory_entries.saturating_add(1),
+                        false,
+                        &mut |attr, parent| {
+                            entries += 1;
+                            if let Some(path) = attr.file.path() {
+                                path_bytes = path_bytes.saturating_add(path.as_os_str().len());
+                            }
+                            if !nonempty.contains(parent) {
+                                nonempty.insert(parent.to_path_buf());
+                            }
+                            exhausted = entries > max_directory_entries
+                                || path_bytes > max_directory_path_bytes;
+                            !exhausted
+                        },
+                    );
+                    if listed.is_ok() && !exhausted {
+                        candidates
+                            .into_iter()
+                            .filter(|&index| {
+                                dests[index]
+                                    .parent()
+                                    .is_none_or(|parent| nonempty.contains(parent))
+                            })
+                            .collect()
+                    } else {
+                        candidates
+                    }
                 }
             } else {
                 candidates
@@ -3106,6 +3125,15 @@ pub fn register(m: &Bound<'_, PyModule>, version: &str) -> PyResult<()> {
 
 // Protocol inspection belongs to the bindings, outside the native operation contracts.
 trait BindingBackend: vfsi_sync::backend::VectorBackend {
+    fn directory_is_empty(&mut self, path: &Path) -> std::io::Result<bool> {
+        let mut empty = true;
+        self.vlistdirs_impl(&[path], AttrMask::MODE, 1, false, &mut |_, _| {
+            empty = false;
+            false
+        })
+        .map_err(IndexedError::into_cause)?;
+        Ok(empty)
+    }
     fn remove_typed(
         &mut self,
         _files: &[FileOperand],
@@ -3147,6 +3175,10 @@ impl BindingBackend for LocalBackend {
 }
 #[cfg(feature = "nfs")]
 impl BindingBackend for vfsi_nfs::NfsVecFs {
+    fn directory_is_empty(&mut self, path: &Path) -> std::io::Result<bool> {
+        self.directory_is_empty(path)
+    }
+
     fn copy_extents_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
         self.copy_data_with_counts(pairs)
     }

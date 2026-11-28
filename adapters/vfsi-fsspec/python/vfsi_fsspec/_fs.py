@@ -4175,6 +4175,9 @@ class VfsiFileSystem(AbstractFileSystem):
         self._nonblocking_download = backend == "dummy" and hasattr(
             native_module.NfsClient, "_open_nonblocking"
         )
+        self._native_has_empty_dir_probe = backend == "nfs" and hasattr(
+            native_module.NfsClient, "_directory_is_empty"
+        )
         self._native_has_typed_remove = backend == "dummy" and hasattr(
             native_module.NfsClient, "_remove_many_typed"
         )
@@ -7617,8 +7620,9 @@ class VfsiFileSystem(AbstractFileSystem):
         sources, destinations = zip(*pairs)
         positions = list(range(offset, offset + len(pairs)))
         if len(pairs) > 1:
-            paths = sources + destinations
-            input_positions = positions + positions
+            dest_indices = self._copy_destination_probe_indices(destinations)
+            paths = sources + tuple(destinations[index] for index in dest_indices)
+            input_positions = positions + [positions[index] for index in dest_indices]
             # SMB has no lstat adapter for ordinary copies. Real metadata
             # already follows names on that backend.
             preserve_metadata_links = symlinks or self.backend != "smb"
@@ -7644,7 +7648,9 @@ class VfsiFileSystem(AbstractFileSystem):
                     if slot in follow_errors:
                         errors[index] = follow_errors[slot]
             source_attrs = attrs[: len(pairs)]
-            dest_attrs = attrs[len(pairs) :]
+            dest_attrs = [None] * len(pairs)
+            for index, attr in zip(dest_indices, attrs[len(pairs) :]):
+                dest_attrs[index] = attr
             dangling = any(
                 index >= len(pairs) and attrs[index] is None for index in links
             )
@@ -7761,6 +7767,25 @@ class VfsiFileSystem(AbstractFileSystem):
                     posixpath.dirname(dest) if dst is None else None
                 )
         return protected
+
+    def _copy_destination_probe_indices(self, destinations):
+        selected = range(len(destinations))
+        if not self._native_has_empty_dir_probe or len(destinations) < 3:
+            return selected
+        parent = posixpath.dirname(destinations[0])
+        if any(posixpath.dirname(path) != parent for path in destinations[1:]):
+            return selected
+        # A missing LOOKUP stops an NFS compound. One small READDIR can
+        # prove an empty parent without probing every missing name.
+        try:
+            empty = self._client._directory_is_empty(self._native_path(parent))
+        except NotImplementedError:
+            return selected
+        except OSError as error:
+            if _is_transport_error(error) or error.errno is None:
+                raise
+            return selected
+        return range(0) if empty else selected
 
     def _copy_destination_ids(self, destinations, attrs, positions, *, dangling):
         identities = [_copy_file_identity(attr) for attr in attrs]

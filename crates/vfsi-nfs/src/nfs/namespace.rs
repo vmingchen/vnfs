@@ -287,6 +287,18 @@ impl NfsVecFs {
         }
     }
 
+    /// Probe a plain directory within the configured export and namespace.
+    #[doc(hidden)]
+    pub fn directory_is_empty(&mut self, path: &Path) -> VfResult<bool> {
+        let normalized = normalize_bytes(path_bytes(&self.server_path(path)));
+        self.read_with_recovery(|client| {
+            client
+                .nfs
+                .directory_is_empty(&normalized)
+                .map_err(vfsi_core::internal::errors::from_rpc)
+        })
+    }
+
     /// Resolve a root-relative path to a file handle, following symlinks in
     /// intermediate components (POSIX pathwalk) and, when `follow_final` is
     /// set, the final component too (for `stat`/`open` semantics).

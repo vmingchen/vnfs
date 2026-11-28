@@ -348,3 +348,20 @@ def test_discarding_inherited_native_client_keeps_parent_session(nfs_fs):
         timeout=10,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_empty_copy_parent_probe_uses_one_compound(nfs_fs):
+    fs = nfs_fs
+    fs.mkdir("/out")
+    native = fs._native_path("/out")
+    empty, count = _measured(fs, lambda: fs._client._directory_is_empty(native))
+    assert empty
+    assert count == 1
+
+    sources = ["/one", "/two", "/three"]
+    fs.pipe(dict.fromkeys(sources, b"payload"))
+    fs.symlink("out", "/alias")
+    destinations = [f"/alias{path}" for path in sources]
+    fs.copy(sources, destinations)
+    assert fs.cat(destinations) == dict.fromkeys(destinations, b"payload")
+    assert not fs._client._directory_is_empty(native)

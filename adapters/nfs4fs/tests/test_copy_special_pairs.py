@@ -298,3 +298,50 @@ def test_same_path_copy_preserves_source_error_precedence(dummy_fs, source_state
             dummy_fs._client.chmod(dummy_fs._native_path("/source"), 0o600)
     if source_state != "missing":
         assert dummy_fs.cat_file("/source") == b"keep"
+
+
+@pytest.mark.parametrize("result", ["empty", "nonempty", "permission", "transport"])
+def test_copy_skips_destination_probes_only_for_confirmed_empty_parent(
+    dummy_fs, monkeypatch, result
+):
+    import errno
+
+    fs = dummy_fs
+    sources = ["/one", "/two", "/three"]
+    destinations = ["/out/first", "/out/second", "/out/third"]
+    fs.pipe(dict.fromkeys(sources, b"payload"))
+    fs.mkdir("/out")
+    if result == "nonempty":
+        fs.pipe_file(destinations[0], b"previous")
+    monkeypatch.setattr(fs, "_native_has_empty_dir_probe", True)
+    original = fs._client.lstat_many
+    metadata = []
+    probe = []
+
+    def record(paths):
+        metadata.append(list(paths))
+        return original(paths)
+
+    failure = ConnectionError("empty directory probe lost connection")
+
+    def directory_is_empty(path):
+        probe.append(path)
+        if result == "permission":
+            raise PermissionError(errno.EACCES, "READDIR denied", path)
+        if result == "transport":
+            raise failure
+        return result == "empty"
+
+    monkeypatch.setattr(fs._client, "lstat_many", record)
+    monkeypatch.setattr(fs._client, "_directory_is_empty", directory_is_empty)
+    if result == "transport":
+        with pytest.raises(ConnectionError) as caught:
+            fs.copy(sources, destinations)
+        assert caught.value is failure
+        assert not hasattr(failure, "index")
+        assert metadata == []
+    else:
+        fs.copy(sources, destinations)
+        assert metadata == [sources if result == "empty" else sources + destinations]
+        assert fs.cat(destinations) == dict.fromkeys(destinations, b"payload")
+    assert probe == ["/out"]
