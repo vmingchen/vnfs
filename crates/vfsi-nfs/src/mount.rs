@@ -275,7 +275,6 @@ pub fn parse_mount(line: &[u8]) -> Option<MountInfo> {
         }
     };
     if value(b"sec=")? != b"sys"
-        || value(b"proto=")? != b"tcp"
         || options
             .iter()
             .any(|option| option.starts_with(b"xprtsec=") && *option != b"xprtsec=none")
@@ -307,6 +306,11 @@ pub fn parse_mount(line: &[u8]) -> Option<MountInfo> {
         .trim_matches(['[', ']'])
         .parse()
         .ok()?;
+    // Linux emits the SunRPC netid, which is tcp6 for an IPv6 TCP peer.
+    match (value(b"proto=")?, address) {
+        (b"tcp", _) | (b"tcp6", IpAddr::V6(_)) => {}
+        _ => return None,
+    }
     let port = if options.iter().any(|option| option.starts_with(b"port=")) {
         std::str::from_utf8(value(b"port=")?)
             .ok()?
@@ -452,6 +456,8 @@ mod tests {
             ("sec=sys", "sec=sys:krb5"),
             ("sec=sys", "sec=sys,sec=krb5"),
             ("proto=tcp", "proto=udp"),
+            ("proto=tcp", "proto=tcp6"),
+            ("proto=tcp", "proto=tcp,proto=tcp6"),
             ("vers=4.2", "vers=4.0"),
             (" / /mnt", " /sub /mnt"),
             ("addr=192.0.2.7", "addr=192.0.2.7,addr=192.0.2.8"),
@@ -480,10 +486,15 @@ mod tests {
         let line = std::str::from_utf8(LINE)
             .unwrap()
             .replace("addr=192.0.2.7", "addr=2001:db8::7,port=2050");
-        assert_eq!(
-            parse_mount(line.as_bytes()).unwrap().server,
-            "[2001:db8::7]:2050"
-        );
+        for protocol in ["tcp", "tcp6"] {
+            let ipv6 = line
+                .replace("proto=tcp", &format!("proto={protocol}"))
+                .replace("server:/export", "[2001:db8::7]:/export");
+            let info = find_mount(ipv6.as_bytes(), 46, Path::new("/mnt/nfs/git")).unwrap();
+            assert_eq!(info.server, "[2001:db8::7]:2050");
+            assert_eq!(info.export, Path::new("/export"));
+        }
+        assert!(parse_mount(line.replace("proto=tcp", "proto=udp6").as_bytes()).is_none());
         let table = [LINE, b"\n47 46 0:46 / /mnt/nfs/nested rw - tmpfs none rw"].concat();
         assert!(find_mount(&table, 46, Path::new("/mnt/nfs")).is_err());
         assert!(find_mount(&table, 47, Path::new("/mnt/nfs/nested")).is_err());
