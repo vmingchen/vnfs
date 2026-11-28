@@ -397,12 +397,12 @@ def test_eager_group_closes_restored_reader_after_writer_open_failure(
             return [ConnectionError("reader connection lost")]
         return preadv(tokens, offsets, lengths)
 
-    def fail_writer(paths, modes):
+    def fail_writer(paths, modes, **kwargs):
         if modes == ["wb"]:
             error = PermissionError(errno.EACCES, "writer open failed")
             error.index = 0
             raise error
-        return open_many(paths, modes)
+        return open_many(paths, modes, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(client, "preadv", reconnect_once)

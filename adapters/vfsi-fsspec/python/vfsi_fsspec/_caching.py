@@ -1,8 +1,48 @@
-"""Validated mmap caching shared by direct files and persistent caches."""
+"""Read caches with bounded fills and explicit prefetch ownership."""
 
 import errno
+from contextvars import ContextVar
 
-from fsspec.caching import MMapCache
+from fsspec.caching import BackgroundBlockCache, MMapCache
+
+_BACKGROUND_PREFETCH = ContextVar("vfsi_background_prefetch", default=False)
+
+
+class _DiscardedPrefetch(Exception):
+    pass
+
+
+class _Nfs4BackgroundCache(BackgroundBlockCache):
+    """Allow independent prefetch without taking the reader group's lock."""
+
+    def _fetch_block(self, block_number, log_info="sync"):
+        if log_info != "async":
+            return super()._fetch_block(block_number, log_info)
+        token = _BACKGROUND_PREFETCH.set(True)
+        try:
+            return super()._fetch_block(block_number, log_info)
+        except OSError as error:
+            # Speculation does not own recovery. Let a later demand read
+            # restore its descriptor rather than caching a failed future.
+            raise _DiscardedPrefetch from error
+        finally:
+            _BACKGROUND_PREFETCH.reset(token)
+
+    def _fetch(self, start, end):
+        try:
+            return super()._fetch(start, end)
+        except _DiscardedPrefetch as error:
+            with self._fetch_future_lock:
+                future = self._fetch_future
+                if (
+                    future is not None
+                    and future.done()
+                    and not future.cancelled()
+                    and future.exception() is error
+                ):
+                    self._fetch_future = None
+                    self._fetch_future_block_number = None
+            return super()._fetch(start, end)
 
 
 class _Nfs4MMapCache(MMapCache):
@@ -13,7 +53,7 @@ class _Nfs4MMapCache(MMapCache):
         if close is not None:
             close()
 
-    def _fetch(self, start, end):
+    def _fetch(self, start, end, *, max_bytes=None):
         if start is None:
             start = 0
         if end is None or end > self.size:
@@ -40,6 +80,15 @@ class _Nfs4MMapCache(MMapCache):
             ranges.append((run_start, min((end_block + 1) * self.blocksize, self.size)))
         self.hit_count += len(requested) - missing
 
+        fill_blocks = (
+            max_bytes is None
+            or sum(stop - begin for begin, stop in ranges) <= max_bytes
+        )
+        if not fill_blocks:
+            # Keep established block geometry and warm data. Read only the
+            # slices the caller asked for and leave these blocks unfilled.
+            ranges = [(max(start, begin), min(end, stop)) for begin, stop in ranges]
+
         multi_fetcher = getattr(self, "multi_fetcher", None)
         if multi_fetcher is not None and len(ranges) > 1:
             fetched = list(multi_fetcher(ranges))
@@ -51,13 +100,22 @@ class _Nfs4MMapCache(MMapCache):
                 for range_start, range_end in ranges
             ]
 
+        pieces = []
+        cursor = start
         for (range_start, range_end), data in zip(ranges, fetched):
             if len(data) != range_end - range_start:
                 raise OSError(errno.EIO, "short read while filling block cache")
+            if not fill_blocks:
+                pieces.extend((self.cache[cursor:range_start], data))
+                cursor = range_end
+                continue
             self.cache[range_start:range_end] = data
             first = range_start // self.blocksize
             stop = (range_end - 1) // self.blocksize + 1
             self.blocks.update(range(first, stop))
             self.miss_count += stop - first
             self.total_requested_bytes += range_end - range_start
-        return self.cache[start:end]
+        if fill_blocks:
+            return self.cache[start:end]
+        pieces.append(self.cache[cursor:end])
+        return b"".join(pieces)

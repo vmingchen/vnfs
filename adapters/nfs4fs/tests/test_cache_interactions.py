@@ -217,6 +217,56 @@ def test_blockcache_new_open_observes_same_target_overwrite_and_fresh_listing(
         target.close()
 
 
+@pytest.mark.parametrize("route", ["scalar", "text", "grouped"])
+def test_cold_persistent_cache_allows_reads_smaller_than_fixed_block(tmp_path, route):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cache = _persistent_fs(tmp_path)
+    with target:
+        target.block_size = 8
+        target.pipe({"/first": b"\naaaabbbbcccc", "/second": b"dddddddd"})
+        target.read_all_max_total_bytes = 2
+        if route == "text":
+            with OpenFile(cache, "/first", "rt") as reader:
+                assert next(reader) == "\n"
+                assert reader.read(1) == "a"
+                assert reader.buffer.cache.blocksize == 8
+                assert not reader.buffer.cache.blocks
+        elif route == "grouped":
+            entries = [OpenFile(cache, path, "rb") for path in ["/first", "/second"]]
+            with OpenFiles(entries, mode="rb", fs=cache) as files:
+                for reader, expected in zip(files, [b"\na", b"dd"]):
+                    assert reader.read(2) == expected
+                    assert reader.cache.blocksize == 8
+                    assert not reader.cache.blocks
+        else:
+            with cache.open("/first", "rb", block_size=8) as reader:
+                with pytest.raises(OSError) as rejected:
+                    reader.read(3)
+                assert rejected.value.errno == errno.EFBIG
+                assert reader.tell() == 0
+                assert reader.read(2) == b"\na"
+                assert reader.cache.blocksize == 8
+                assert not reader.cache.blocks
+        assert not target._client._fds
+
+
+def test_bounded_persistent_read_keeps_warm_bytes_and_unfilled_blocks(tmp_path):
+    target, cache = _persistent_fs(tmp_path)
+    with target:
+        target.pipe_file("/file", b"abcdefghijkl")
+        with cache.open("/file", "rb", block_size=4) as reader:
+            assert reader.read(4) == b"abcd"
+            assert reader.cache.blocks == {0}
+            (tmp_path / "remote" / "file").write_bytes(b"ABCDEFGHIJKL")
+            target.read_all_max_total_bytes = 2
+            reader.seek(3)
+            assert reader.read(2) == b"dE"
+            assert reader.cache.blocks == {0}
+        cache.load_cache()
+        assert cache._metadata.cached_files[-1]["/file"]["blocks"] == {0}
+
+
 def test_blockcache_new_open_observes_wrapper_delete_and_fresh_listing(tmp_path):
     target, cached = _persistent_fs(tmp_path)
     try:

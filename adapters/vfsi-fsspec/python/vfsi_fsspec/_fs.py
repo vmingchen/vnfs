@@ -38,7 +38,7 @@ from fsspec.core import OpenFile, OpenFiles, PickleableTextIOWrapper, get_compre
 from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
 from fsspec.transaction import Transaction
 
-from ._caching import _Nfs4MMapCache
+from ._caching import _BACKGROUND_PREFETCH, _Nfs4BackgroundCache, _Nfs4MMapCache
 
 __all__ = ["VfsiFile", "VfsiFileSystem"]
 
@@ -1961,7 +1961,11 @@ class _RawVfsiFile(io.RawIOBase):
         # A pinned reader still needs its descriptor after a failed reopen.
         return self._fd is not None or self._identity_required
 
+    _read_shutting_down = False
+
     def _ensure_open(self, *, transfer_source=None):
+        if self.closed or self._read_shutting_down:
+            raise ValueError("I/O operation on closed file")
         if self._broken:
             raise ConnectionError("write handle is unusable after a failed operation")
         self.fs._client.ensure_ready()
@@ -2379,10 +2383,27 @@ class VfsiFile(AbstractBufferedFile):
             self._buffer_size = size
             self._requested_read_end = None
             self.cache_type = cache_type
+            self._background_cache_pid = (
+                os.getpid()
+                if self._buffered_read and cache_type == "background"
+                else None
+            )
+            self._background_quiesced = False
             self._deferred_cache_type = (
-                cache_type if defer_cache and self._buffered_read else None
+                cache_type
+                if self._buffered_read
+                and (defer_cache or cache_type in ("mmap", "background"))
+                else None
             )
             effective_block_size = block_size or self.DEFAULT_BLOCK_SIZE
+            if self._buffered_read and cache_type in (
+                "blockcache",
+                "background",
+                "first",
+            ):
+                effective_block_size = min(
+                    effective_block_size, max(1, self._raw._read_limit)
+                )
 
             if self._using_buffer:
                 super().__init__(
@@ -2391,25 +2412,18 @@ class VfsiFile(AbstractBufferedFile):
                     mode=self._raw._native_mode(),
                     block_size=effective_block_size,
                     cache_type=(
-                        "none"
-                        if self._deferred_cache_type is not None or cache_type == "mmap"
-                        else cache_type
+                        "none" if self._deferred_cache_type is not None else cache_type
                     ),
                     cache_options=(
                         {}
-                        if self._deferred_cache_type is not None or cache_type == "mmap"
+                        if self._deferred_cache_type is not None
                         else self._cache_options
                     ),
                     size=size,
                     identity=identity,
                 )
-                if self._buffered_read and cache_type == "mmap" and not defer_cache:
-                    self.cache = _Nfs4MMapCache(
-                        self.blocksize,
-                        self._fetch_range,
-                        self.size,
-                        **self._cache_options,
-                    )
+                if not defer_cache:
+                    self._initialize_read_cache()
                 if self._buffered_write and self._base_mode == "a":
                     append_size = self._raw.tell() if size is None else size
                     self._raw._pos = append_size
@@ -2460,7 +2474,12 @@ class VfsiFile(AbstractBufferedFile):
         if self._deferred_cache_type is not None:
             cache_type = self._deferred_cache_type
             self._deferred_cache_type = None
-            factory = _Nfs4MMapCache if cache_type == "mmap" else caches[cache_type]
+            if cache_type == "mmap":
+                factory = _Nfs4MMapCache
+            elif cache_type == "background":
+                factory = _Nfs4BackgroundCache
+            else:
+                factory = caches[cache_type]
             self.cache = factory(
                 self.blocksize,
                 self._fetch_range,
@@ -2497,13 +2516,26 @@ class VfsiFile(AbstractBufferedFile):
         )
 
     def _fetch_range(self, start, end):
-        if (
-            self._requested_read_end is not None
-            and type(self.cache) is caches["readahead"]
+        if self._requested_read_end is not None and type(self.cache) in (
+            caches["readahead"],
+            caches["bytes"],
         ):
-            # The read-ahead cache records the bytes it actually receives,
-            # so it can skip speculation beyond the active allocation cap.
+            # These caches retain only the bytes they actually receive, so
+            # they can skip speculation beyond the active allocation cap.
             end = min(end, start + self._raw._read_limit)
+        if self._background_cache_pid is not None and _BACKGROUND_PREFETCH.get():
+            # The worker borrows an existing token. Only demand reads can
+            # recover a token, so the worker cannot race grouped reopen.
+            if self._raw._read_shutting_down:
+                raise OSError(errno.EBADF, "background reader is closing", self.path)
+            length = max(0, min(end, self.size) - start)
+            if not length:
+                return b""
+            self._raw._check_file_read(length)
+            data = self.fs._client.pread(self._raw._fd, length, start)
+            if len(data) != length:
+                raise OSError(errno.EIO, "short background read", self.path)
+            return data
         self._raw._check_file_read(max(0, end - start))
         if self._buffer_group is not None and self.fs.vectorized_buffering:
             return self._buffer_group.fetch(self, start, end)
@@ -2645,8 +2677,16 @@ class VfsiFile(AbstractBufferedFile):
     def read(self, size=-1):
         if not self._has_read_cache():
             return self._raw.read(size)
-        if self.closed:
+        if self.closed or self._raw._read_shutting_down:
             raise ValueError("I/O operation on closed file")
+        if (
+            self._background_cache_pid is not None
+            and self._background_cache_pid != os.getpid()
+        ):
+            # Inherited futures and executor locks belong to the parent.
+            self._deferred_cache_type = "background"
+            self._initialize_read_cache()
+            self._background_cache_pid = os.getpid()
         if size is not None:
             size = operator.index(size)
         if (
@@ -2678,8 +2718,35 @@ class VfsiFile(AbstractBufferedFile):
             self.size if size is None or size < 0 else min(self.loc + size, self.size)
         )
         self._raw._check_file_read(max(0, requested_end - self.loc))
+        if requested_end <= self.loc:
+            return b""
+        read_limit = self._raw._read_limit
         self._requested_read_end = requested_end
         try:
+            if isinstance(self.cache, _Nfs4MMapCache):
+                data = self.cache._fetch(self.loc, requested_end, max_bytes=read_limit)
+                self.loc += len(data)
+                return data
+            cold_header = (
+                type(self.cache) is caches["first"]
+                and self.cache.cache is None
+                and self.loc < self.cache.blocksize
+                and requested_end > read_limit
+            )
+            disconnected_window = (
+                type(self.cache) is caches["bytes"]
+                and self.cache.start is not None
+                and (
+                    self.loc < self.cache.start - read_limit
+                    or requested_end > self.cache.end + read_limit
+                )
+            )
+            if cold_header or disconnected_window:
+                # These cache fills would have to read a prefix or bridge a
+                # gap outside the caller's requested range.
+                data = self._fetch_range(self.loc, requested_end)
+                self.loc += len(data)
+                return data
             if size is not None and size >= 0:
                 # fsspec before 2025 did not clamp oversized reads before
                 # BlockCache calculated its inclusive end block. Clamp here
@@ -2952,6 +3019,7 @@ class VfsiFile(AbstractBufferedFile):
             if group is not None and not group._group_closed:
                 group.request_close(self)
             return
+        self._quiesce_background_cache()
         if self._write_failed and self._buffer_group is None:
             # A failed upload may have committed a prefix. Release any remaining
             # descriptor without flushing or replaying its buffered bytes.
@@ -2994,6 +3062,30 @@ class VfsiFile(AbstractBufferedFile):
         self._closed = True
         if self._has_read_cache():
             self._close_read_cache()
+
+    def _quiesce_background_cache(self):
+        if (
+            self._background_cache_pid is None
+            or self._background_quiesced
+            or self.cache is None
+        ):
+            return
+        lock = (
+            self._buffer_group._lock
+            if self._buffer_group is not None
+            else self.fs._client._lock
+        )
+        with lock:
+            # Keep this reader out of future grouped demand reads even if
+            # waiting for the borrowed background read is interrupted.
+            self._raw._read_shutting_down = True
+        if self._background_cache_pid != os.getpid():
+            self.cache = None
+            return
+        # Older fsspec lacks close(). Newer close() marks itself closed before
+        # joining, so call shutdown directly and keep it retryable on interruption.
+        self.cache._thread_executor.shutdown(wait=True, cancel_futures=True)
+        self._background_quiesced = True
 
     def _close_read_cache(self):
         cache = getattr(self, "cache", None)
@@ -3133,6 +3225,7 @@ class _BufferGroup:
             file
             for file in self.files
             if not file.closed
+            and not file._raw._read_shutting_down
             and file._has_read_cache()
             and type(getattr(file, "cache", None)) is type(current_cache)
             and file.blocksize == current.blocksize
@@ -3974,6 +4067,16 @@ class _BufferGroup:
         with self._lock:
             if self._group_closed:
                 return
+            quiesce_error = None
+            for member in self.files:
+                try:
+                    # Background prefetches use scalar reads, so joining
+                    # their workers cannot wait on this group lock.
+                    member._quiesce_background_cache()
+                except BaseException as error:
+                    quiesce_error = _prefer_group_error(quiesce_error, error)
+            if quiesce_error is not None:
+                raise quiesce_error
             members = {
                 member._raw._fd: member
                 for member in self.files

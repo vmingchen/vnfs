@@ -92,9 +92,9 @@ def test_grouped_read_recovery_never_replays_writable_open(
     original_open_many = fs._client.open_many
     recovery_opens = []
 
-    def record_open_many(paths, modes):
+    def record_open_many(paths, modes, **kwargs):
         recovery_opens.append(list(modes))
-        return original_open_many(paths, modes)
+        return original_open_many(paths, modes, **kwargs)
 
     monkeypatch.setattr(fs._client, "open_many", record_open_many)
     original_pread_many = fs._client.preadv
@@ -315,7 +315,7 @@ def test_grouped_restore_transport_failure_does_not_block_live_reader(
         fs.batch_size = 8
         setup_calls = []
 
-        def fail_restore(*args):
+        def fail_restore(*args, **kwargs):
             setup_calls.append(args)
             error = OSError(errno.EIO, "stale reader could not be restored")
             error.transport_kind = kind
@@ -356,7 +356,7 @@ def test_attributed_reader_restore_failure_isolated(fs, monkeypatch, phase):
         method = "open_many" if phase == "open" else "fstat_many"
         calls = []
 
-        def fail_restore(values, *args):
+        def fail_restore(values, *args, **kwargs):
             calls.append(values)
             error = OSError(errno.EIO, "attributed restore failed")
             error.transport_kind = "auth"
@@ -449,11 +449,11 @@ def test_legacy_group_retries_transient_restore_failure(dummy_fs, monkeypatch):
         original = client.open_many
         calls = []
 
-        def transient(paths, modes):
+        def transient(paths, modes, **kwargs):
             calls.append(paths)
             if len(calls) == 1:
                 raise ConnectionError("transient restore rejection")
-            return original(paths, modes)
+            return original(paths, modes, **kwargs)
 
         monkeypatch.setattr(client, "_native_has_vector_outcomes", False)
         monkeypatch.setattr(client, "open_many", transient)
@@ -608,9 +608,9 @@ def test_group_read_recovery_keeps_healthy_readers_vectorized(fs, monkeypatch):
     original_open_many = fs._client.open_many
     open_batches = []
 
-    def record_open_many(paths, modes):
+    def record_open_many(paths, modes, **kwargs):
         open_batches.append((list(paths), list(modes)))
-        return original_open_many(paths, modes)
+        return original_open_many(paths, modes, **kwargs)
 
     monkeypatch.setattr(fs._client, "open_many", record_open_many)
     original_pread_many = fs._client.preadv
