@@ -844,6 +844,10 @@ class _CompleteWriter:
                 self.owner._check_write_process()
             if self.owner._write_failed:
                 self.owner._raise_write_failure()
+            if self.owner._raw._broken:
+                raise ConnectionError(
+                    "write handle is unusable after a failed operation"
+                )
         elif isinstance(self.owner, _DeferredWriteFile):
             self.owner._check_process()
 
@@ -2233,17 +2237,25 @@ class _RawVfsiFile(io.RawIOBase):
         if size < 0:
             raise OSError(errno.EINVAL, "Invalid argument")
         fd = self._ensure_open()
-        with self.fs._cache_mutation([self.path], descriptors=[fd]):
-            try:
+        attempted = confirmed = False
+        try:
+            with self.fs._cache_mutation([self.path], descriptors=[fd]):
+                attempted = True
                 self.fs._client.ftruncate(fd, size)
-            except BaseException as error:
+                confirmed = True
+        except BaseException as error:
+            if confirmed:
+                # Postflight cleanup does not undo an acknowledged truncate.
+                error.truncated_size = size
+                self._broken = True
+            elif attempted:
                 if not isinstance(error, Exception):
                     error.failure_state = "unknown"
                     self._broken = True
                 elif _is_uncertain_mutation(error):
                     # The server may have already applied the size change.
                     self._broken = True
-                raise
+            raise
         return size
 
     def flush(self):
@@ -2826,7 +2838,12 @@ class VfsiFile(AbstractBufferedFile):
             self.flush()
             if size is None:
                 size = self.tell()
-            return self._raw.truncate(size)
+            try:
+                return self._raw.truncate(size)
+            except BaseException as error:
+                if self._raw._broken:
+                    self._mark_write_failure(error)
+                raise
         raise io.UnsupportedOperation("not writable")
 
     def flush(self, force=False):

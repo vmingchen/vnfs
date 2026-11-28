@@ -392,6 +392,63 @@ def test_scalar_write_failure_prevents_replaying_possible_progress(
     assert not dummy_fs._client._fds
 
 
+@pytest.mark.parametrize("error_type", [OSError, KeyboardInterrupt])
+@pytest.mark.parametrize("style", ["binary", "buffered", "text"])
+def test_confirmed_truncate_after_cache_failure_keeps_writer_terminal(
+    dummy_fs, tmp_path, error_type, style
+):
+    fs = dummy_fs
+    fs.pipe_file("/data", b"original")
+    destination = tmp_path / "root" / "data"
+    mode = {"binary": "rb+", "buffered": "wb", "text": "r+"}[style]
+    writer = fs.open("/data", mode, write_buffering=style == "buffered")
+    if style == "buffered":
+        writer.write(b"original")
+        writer.flush()
+
+    class Cache:
+        pass
+
+    cache = Cache()
+    if error_type is KeyboardInterrupt:
+        failure = error_type("cache invalidation interrupted")
+    else:
+        failure = error_type(errno.EIO, "cache invalidation failed")
+    calls = 0
+
+    def invalidate(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise failure
+
+    fs._register_persistent_cache(cache, invalidate)
+    try:
+        with pytest.raises(error_type) as caught:
+            writer.truncate(1)
+        assert caught.value is failure
+        assert failure.truncated_size == 1
+        assert destination.read_bytes() == b"o"
+        assert calls == 2
+
+        with destination.open("ab") as independent_writer:
+            independent_writer.write(b"keep")
+        with pytest.raises(OSError, match="unusable"):
+            writer.truncate(1)
+        with pytest.raises(OSError, match="unusable"):
+            writer.write("replay" if style == "text" else b"replay")
+        assert destination.read_bytes() == b"okeep"
+        assert calls == 2
+    finally:
+        if style == "binary":
+            writer.close()
+        else:
+            with pytest.raises(OSError, match="unusable"):
+                writer.close()
+    assert writer.closed
+    assert not fs._client._fds
+
+
 @pytest.mark.parametrize("operation", ["append", "truncate"])
 @pytest.mark.parametrize("dispatched", [False, True])
 def test_raw_mutation_cancellation_only_poison_after_dispatch(
