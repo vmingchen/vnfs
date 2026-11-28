@@ -281,8 +281,8 @@ environment. Do not expect io_uring to win on every workload.
 
 Fatal submission/drain failures poison that executor. Later executor calls
 reject work without publishing another wave. In the current source tree, append,
-path, and ordered vector writes also stop before issuing syscalls. Telemetry
-exposes `poisoned_executors`,
+path, and ordered vector writes, data copies, and file resizes also stop before
+issuing mutation syscalls. Telemetry exposes `poisoned_executors`,
 `retained_buffer_bytes` (buffer capacities only), and
 `retained_descriptors` (ownership references, not distinct OS descriptors).
 These resources deliberately remain alive when kernel-reference termination

@@ -2106,6 +2106,9 @@ impl LocalBackend {
     }
 
     fn copy_extent_from(&self, source: &AnchoredPath, p: &ExtentPair) -> vfsi_core::OpResult<u64> {
+        self.io
+            .check_write_admission()
+            .map_err(vfsi_core::OpError::not_attempted)?;
         let (src, dst, length) = (|| -> VfResult<_> {
             let dp = self.real_path(&self.resolve(&p.dst_path))?;
             // A FIFO must not stall the whole copy vector waiting for a peer.
@@ -2772,6 +2775,11 @@ impl VectorBackend for LocalBackend {
                         std::io::ErrorKind::Unsupported,
                     )));
                 }
+                if a.masks.contains(AttrMask::SIZE) {
+                    self.io
+                        .check_write_admission()
+                        .map_err(vfsi_core::OpError::not_attempted)?;
+                }
                 (|| {
                     self.setattr_one(a, i)?;
                     Ok(())
@@ -2796,6 +2804,11 @@ impl VectorBackend for LocalBackend {
                     return Err(vfsi_core::OpError::not_attempted(std::io::Error::from(
                         std::io::ErrorKind::Unsupported,
                     )));
+                }
+                if a.masks.contains(AttrMask::SIZE) {
+                    self.io
+                        .check_write_admission()
+                        .map_err(vfsi_core::OpError::not_attempted)?;
                 }
                 let mut applying = false;
                 (|| {
@@ -3197,6 +3210,9 @@ impl VectorBackend for LocalBackend {
     }
 
     fn vwrite_adb_impl(&mut self, patterns: &[Adb]) -> VfResult<Vec<usize>> {
+        if !patterns.is_empty() {
+            self.io.check_write_admission()?;
+        }
         let mut counts = Vec::with_capacity(patterns.len());
         for p in patterns {
             let mut layout = vfsi_core::internal::adb_layout(p)?;

@@ -2482,6 +2482,83 @@ mod tests {
     }
 
     #[test]
+    fn poisoned_executor_rejects_copies_and_resizes_before_side_effects() {
+        use std::os::unix::fs::PermissionsExt;
+        use vfsi_core::api::{CopyOptions, SetAttrsOp, Vfsi, VfsiExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        let destination = root.path().join("existing");
+        std::fs::write(&path, b"source").unwrap();
+        std::fs::write(&destination, b"destination").unwrap();
+        std::os::unix::fs::symlink("file", root.path().join("link")).unwrap();
+
+        let (mut engine, telemetry) = Engine::new(Options::default()).unwrap();
+        engine.ring.take();
+        let mut fs = vfsi_local::LocalBackend::new(root.path().to_path_buf(), engine).unwrap();
+        let adb = vfsi_core::Adb::blocknum_only("/new-adb", 0, 8, 1, 0, 1);
+        assert_eq!(
+            fs.vwrite_adb_impl(&[adb]).unwrap_err().raw_os_error(),
+            Some(libc::EIO)
+        );
+
+        let client = vfsi_sync::FsClient::new(fs);
+        let assert_unattempted = |outcome: &OpResult<()>| {
+            let error = outcome.as_ref().unwrap_err();
+            assert_eq!(error.state(), FailureState::NotAttempted);
+            assert_eq!(
+                vfsi_core::internal::errors::to_errno(error.cause()),
+                libc::EIO
+            );
+        };
+        for follow in [true, false] {
+            let copies = client
+                .vcopy(
+                    &[("/file", "/existing"), ("/file", "/new-copy")],
+                    CopyOptions::new().with_follow_source_symlinks(follow),
+                )
+                .unwrap();
+            assert_unattempted(&copies[0]);
+            assert_unattempted(&copies[1]);
+            let attributes = client
+                .vsetattrs(&[
+                    SetAttrsOp::new("/file")
+                        .with_follow_final_symlink(follow)
+                        .len(1),
+                    SetAttrsOp::new("/existing")
+                        .permissions(vfsi_core::Permissions::from_mode(0o600)),
+                ])
+                .unwrap();
+            assert_unattempted(&attributes[0]);
+            assert!(attributes[1].is_ok());
+        }
+        let error = client.truncate("/file", 1).unwrap_err();
+        assert_eq!(vfsi_core::internal::errors::to_errno(&error), libc::EIO);
+        assert!(
+            client
+                .vcopy(
+                    &[("/link", "/copied-link")],
+                    CopyOptions::new().with_follow_source_symlinks(false),
+                )
+                .unwrap()[0]
+                .is_ok()
+        );
+        assert_eq!(
+            std::fs::read_link(root.path().join("copied-link")).unwrap(),
+            std::path::Path::new("file")
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"source");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"destination");
+        assert_eq!(
+            destination.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!root.path().join("new-copy").exists());
+        assert!(!root.path().join("new-adb").exists());
+        assert_eq!(telemetry.snapshot().submissions, 0);
+    }
+
+    #[test]
     fn native_read_hook_retains_later_successes_across_failed_waves() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("file"), b"abcd").unwrap();
