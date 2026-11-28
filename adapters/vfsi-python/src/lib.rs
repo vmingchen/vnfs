@@ -459,12 +459,13 @@ fn to_py_indexed(error: IndexedError, path: Option<&Path>) -> PyErr {
 /// Project the existing Rust operation error, retaining completion knowledge.
 fn to_py_op_err(
     py: Python<'_>,
+    path: Option<&Path>,
     index: Option<usize>,
     error: vfsi_core::OpError,
 ) -> PyResult<PyErr> {
     use vfsi_core::{FailureState, IoProgress};
     let (cause, state, progress) = error.into_parts();
-    let error = to_py_err(cause, None, index);
+    let error = to_py_err(cause, path, index);
     let value = error.value(py);
     value.setattr(
         "failure_state",
@@ -496,7 +497,7 @@ fn operation_exception(
     index: usize,
     error: vfsi_core::OpError,
 ) -> PyResult<Py<PyAny>> {
-    Ok(to_py_op_err(py, Some(index), error)?
+    Ok(to_py_op_err(py, None, Some(index), error)?
         .into_value(py)
         .into_any())
 }
@@ -590,7 +591,7 @@ fn one_write_result(
             Ok(result)
         }
         Err(error) if valid_write_failure(&error, op.data().len()) => {
-            Python::attach(|py| Err(to_py_op_err(py, None, error)?))
+            Python::attach(|py| Err(to_py_op_err(py, None, None, error)?))
         }
         Err(_) => Err(contract_error(operation, "invalid write failure progress")),
     }
@@ -2425,17 +2426,73 @@ impl NfsClient {
             })
             .collect();
         self.with_fs(py, move |fs| {
-            let res = vfsi_core::internal::collect_vec_result(
-                fs.vwrite_impl(
+            let mut outcomes = fs
+                .vwrite_impl(
                     &ops.iter()
                         .map(vfsi_core::WriteOp::borrowed)
                         .collect::<Vec<_>>(),
-                ),
-                ops.len(),
-            )
-            .map_err(|e| map_err_with_path(e, &paths))?;
-            let res = validate_write_results("write_many", &ops, res, |_| false)?;
-            Ok(res.into_iter().map(|r| r.bytes_written).collect())
+                )
+                .map_err(|cause| to_py_err(cause, None, None))?;
+            if outcomes.len() != paths.len() {
+                return Err(contract_error("write_many", "invalid vector outcome count"));
+            }
+            let failed = outcomes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, result)| {
+                    result.as_ref().err().map(|error| {
+                        let priority = if error.state() == vfsi_core::FailureState::Unknown {
+                            0
+                        } else if vfsi_core::transport_kind(error.cause()).is_some() {
+                            1
+                        } else {
+                            2
+                        };
+                        (index, priority)
+                    })
+                })
+                .min_by_key(|&(_, priority)| priority);
+            if let Some((index, _)) = failed {
+                // An independent successful write may already be visible
+                // even though this compatibility call must raise one error.
+                let completed: Vec<_> = outcomes
+                    .iter()
+                    .zip(&ops)
+                    .enumerate()
+                    .filter_map(|(slot, (outcome, op))| {
+                        outcome.as_ref().ok().and_then(|write| {
+                            (write.bytes_written == op.data().len()
+                                && validate_write_result("write_many", slot, op, write, false)
+                                    .is_ok())
+                            .then_some(slot)
+                        })
+                    })
+                    .collect();
+                let Err(error) = outcomes.swap_remove(index) else {
+                    unreachable!("selected a failed write")
+                };
+                let error = if valid_write_failure(&error, ops[index].data().len()) {
+                    error
+                } else {
+                    vfsi_core::OpError::unknown(
+                        vfsi_core::internal::errors::invalid_reply(
+                            "write_many returned invalid write progress",
+                        ),
+                        None,
+                    )
+                };
+                return Python::attach(|py| {
+                    let error = to_py_op_err(py, Some(&paths[index]), Some(index), error)?;
+                    error.value(py).setattr("_completed_writes", completed)?;
+                    Err(error)
+                });
+            }
+            let writes = outcomes.into_iter().map(Result::unwrap).collect();
+            let writes = validate_write_results("write_many", &ops, writes, |_| false)?;
+            Ok(writes
+                .into_iter()
+                .map(|write| write.bytes_written)
+                .collect())
         })
     }
 
@@ -3748,6 +3805,80 @@ mod tests {
                 std::fs::read(root.0.join("possibly-moved")).unwrap(),
                 b"ambiguous"
             );
+        });
+    }
+
+    #[test]
+    fn uncertain_named_write_reports_original_slot_and_confirmed_prefix() {
+        Python::initialize();
+        Python::attach(|py| {
+            let root = prr_test_support::TestRoot::new();
+            let mut backend = prr_test_support::FaultBackend::new(&root.0, None);
+            backend.write_item_errors.extend([
+                (
+                    0,
+                    vfsi_core::OpError::not_attempted(std::io::Error::from_raw_os_error(
+                        libc::ENOENT,
+                    )),
+                ),
+                (
+                    2,
+                    vfsi_core::OpError::unknown(
+                        std::io::Error::from_raw_os_error(libc::ETIMEDOUT),
+                        Some(vfsi_core::IoProgress::Write { bytes_written: 2 }),
+                    ),
+                ),
+            ]);
+            let client = prr_test_support::client(backend);
+            let error = client
+                .write_many(
+                    py,
+                    ["/missing/file", "/written", "/ambiguous"]
+                        .into_iter()
+                        .map(PathBuf::from)
+                        .collect(),
+                    vec![b"data".to_vec(); 3],
+                    true,
+                )
+                .unwrap_err();
+            let value = error.value(py);
+            assert_eq!(
+                value.getattr("index").unwrap().extract::<usize>().unwrap(),
+                2
+            );
+            assert_eq!(
+                value
+                    .getattr("filename")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "/ambiguous"
+            );
+            assert_eq!(
+                value
+                    .getattr("failure_state")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "unknown"
+            );
+            assert_eq!(
+                value
+                    .getattr("bytes_written")
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
+                value
+                    .getattr("_completed_writes")
+                    .unwrap()
+                    .extract::<Vec<usize>>()
+                    .unwrap(),
+                vec![1]
+            );
+            assert_eq!(std::fs::read(root.0.join("written")).unwrap(), b"data");
         });
     }
 

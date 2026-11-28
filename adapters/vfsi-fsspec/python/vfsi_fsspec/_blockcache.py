@@ -22,7 +22,7 @@ from functools import partial
 
 from fsspec import registry
 from fsspec.caching import MMapCache
-from fsspec.core import get_compression
+from fsspec.core import OpenFile, OpenFiles, get_compression
 from fsspec.exceptions import BlocksizeMismatchError
 from fsspec.implementations.cache_mapper import HashCacheMapper
 from fsspec.implementations.cached import CachingFileSystem, SimpleCacheFileSystem
@@ -39,9 +39,11 @@ from ._fs import (
     _open_with_wrappers,
     _oserror,
     _OwnedStream,
+    _prefer_group_error,
     _rebase_error,
     _require_size,
     _stale_handle_error,
+    _TextIOWrapper,
     _VfsiTransaction,
 )
 
@@ -721,7 +723,34 @@ def _delegate_open_many(cache_fs, open_files):
         fs = nested
 
 
+class _CachedReaders(list):
+    """Retain the fsspec file objects that own a stock cache read group."""
+
+    def __init__(self, readers, entries):
+        super().__init__(readers)
+        # Reopening replaces an OpenFile's list. Keep each original chain,
+        # so closing this group never closes or clears a newer group's files.
+        self._chains = tuple(entry.fobjects for entry in entries)
+
+    def finish(self):
+        chains, self._chains = self._chains, ()
+        error = None
+        for objects in chains:
+            # Stock read entries close their wrapper layers in reverse order.
+            for stream in reversed(objects):
+                owner = stream.buffer if isinstance(stream, _TextIOWrapper) else stream
+                try:
+                    _close_reader_on_exit(owner, None, None, None, close=stream.close)
+                except BaseException as cleanup:
+                    error = _prefer_group_error(error, cleanup)
+            objects.clear()
+        if error is not None:
+            raise error
+
+
 def _delegate_commit_many(cache_fs, files):
+    if isinstance(files, _CachedReaders):
+        return files.finish()
     fs = cache_fs.fs
     while True:
         commit_many = getattr(fs, "commit_many", None)
@@ -1048,6 +1077,20 @@ def _install_fsspec_blockcache_wrappers():
     original_clear_expired_cache = CachingFileSystem.clear_expired_cache
     original_transaction = CachingFileSystem.transaction
     original_start_transaction = CachingFileSystem.start_transaction
+    original_open_files_exit = OpenFiles.__exit__
+
+    def exit_open_files_with_compat(open_files, *exc):
+        if type(open_files) is not OpenFiles or not isinstance(
+            open_files.files, _CachedReaders
+        ):
+            return original_open_files_exit(open_files, *exc)
+        primary = exc[1] if len(exc) > 1 else None
+        try:
+            open_files.files.finish()
+        except BaseException as cleanup:
+            if primary is not None and primary is not cleanup:
+                raise primary from cleanup
+            raise
 
     def uses_vfsi_transaction(cache_fs):
         return (
@@ -1354,7 +1397,22 @@ def _install_fsspec_blockcache_wrappers():
         if not _is_compatible_backend(cache_fs):
             return _delegate_open_many(cache_fs, open_files)
         with _cache_lock(cache_fs):
-            return _open_many_with_cache(cache_fs, open_files)
+            files = _open_many_with_cache(cache_fs, open_files)
+        if (
+            files
+            and type(open_files) is OpenFiles
+            and open_files.fs is cache_fs
+            and "r" in open_files.mode
+            and all(
+                type(entry) is OpenFile
+                and "__exit__" not in vars(entry)
+                and "close" not in vars(entry)
+                and _normalize_mode(entry.mode) == "r"
+                for entry in open_files
+            )
+        ):
+            return _CachedReaders(files, open_files)
+        return files
 
     def pop_from_cache_with_compat(cache_fs, path):
         if not _is_compatible_backend(cache_fs):
@@ -1377,4 +1435,5 @@ def _install_fsspec_blockcache_wrappers():
         transaction_with_compat, doc=original_transaction.__doc__
     )
     CachingFileSystem.start_transaction = start_transaction_with_compat
+    OpenFiles.__exit__ = exit_open_files_with_compat
     setattr(CachingFileSystem, _PATCH_MARKER, True)

@@ -392,6 +392,86 @@ def test_bulk_create_directory_reports_public_index_and_progress(dummy_fs, tmp_p
     assert not fs.exists("/new/child")
 
 
+def test_bulk_create_files_report_confirmed_sibling_before_collision(
+    dummy_fs, tmp_path
+):
+    from fsspec.callbacks import Callback
+
+    fs = dummy_fs
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    local = tmp_path / "payload"
+    local.write_bytes(b"payload")
+    fs.pipe_file("/existing", b"original")
+    children = {}
+
+    class Progress(Callback):
+        def branch(self, path1, path2, kwargs):
+            children[path2] = kwargs["callback"] = Callback()
+
+    callback = Progress()
+    with pytest.raises(FileExistsError) as caught:
+        fs.put(
+            [directory, local, local, local],
+            ["/directory", "/new", "/existing", "/unattempted"],
+            mode="create",
+            callback=callback,
+        )
+
+    assert caught.value.index == 2
+    assert caught.value.filename == "/existing"
+    assert callback.size == 4
+    assert callback.value == 2
+    assert children["/new"].value == len(b"payload")
+    assert children["/existing"].value == 0
+    assert "/unattempted" not in children
+    assert fs.cat_file("/new") == b"payload"
+    assert fs.cat_file("/existing") == b"original"
+    assert not fs.exists("/unattempted")
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("operation", ["put_file", "exclusive_pipe"])
+def test_upload_reports_confirmed_native_error_prefix(
+    dummy_fs, tmp_path, monkeypatch, operation
+):
+    from fsspec.callbacks import Callback
+
+    fs = dummy_fs
+    payload = b"payload"
+    path = "/upload-prefix"
+    local = tmp_path / "source"
+    local.write_bytes(payload)
+    callback = Callback()
+    failure = OSError(errno.ENOSPC, "disk filled during write")
+    failure.bytes_written = 2
+    failure.failure_state = "failed"
+    pwrite = fs._client.pwrite
+    offsets = []
+
+    def write_prefix(fd, data, offset):
+        offsets.append(offset)
+        assert pwrite(fd, data[:2], offset) == 2
+        if len(offsets) == 1:
+            return 2
+        raise failure
+
+    monkeypatch.setattr(fs._client, "pwrite", write_prefix)
+    with pytest.raises(OSError) as caught:
+        if operation == "put_file":
+            fs.put_file(local, path, callback=callback)
+        else:
+            fs.pipe_file(path, payload, mode="create", callback=callback)
+
+    assert caught.value is failure
+    assert caught.value.bytes_written == 2
+    assert callback.size == len(payload)
+    assert callback.value == 4
+    assert offsets == [0, 2]
+    assert fs.cat_file(path) == payload[:4]
+    assert not fs._client._fds
+
+
 def test_recursive_create_refuses_existing_derived_directory(dummy_fs, tmp_path):
     fs = dummy_fs
     local = tmp_path / "local"
@@ -924,3 +1004,76 @@ def test_transactional_mixed_open_many_preserves_codec_budget(dummy_fs):
             assert writer.write(b"new") == 3
     assert gzip.decompress(fs.cat_file("/new")) == b"new"
     assert not fs._client._fds
+
+
+def test_batched_overwrite_reports_confirmed_write_before_sibling_error(
+    dummy_fs, tmp_path
+):
+    from fsspec.callbacks import Callback
+
+    fs = dummy_fs
+    fs.mkdir("/directory")
+    local = tmp_path / "local"
+    local.write_bytes(b"payload")
+    callback = Callback()
+
+    with pytest.raises(IsADirectoryError) as caught:
+        fs.put(
+            [local, local],
+            ["/completed", "/directory"],
+            mode="overwrite",
+            callback=callback,
+        )
+
+    assert caught.value.index == 1
+    assert callback.size == 2
+    assert callback.value == 1
+    assert fs.cat_file("/completed") == b"payload"
+    assert fs.isdir("/directory")
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_batched_named_write_reports_error_prefix_without_completing_file(
+    dummy_fs, tmp_path, monkeypatch, bulk
+):
+    from fsspec.callbacks import Callback
+
+    class Progress(Callback):
+        def branch(self, source, destination, kwargs):
+            self.child = kwargs["callback"] = Callback()
+
+    fs = dummy_fs
+    data = b"payload"
+    local = tmp_path / "local"
+    local.write_bytes(data)
+    callback = Progress()
+    actual = fs._client.write_many
+    failure = OSError(errno.ENOSPC, "disk filled during write")
+    failure.index = 0
+    failure.bytes_written = 2
+    failure.failure_state = "failed"
+    attempts = []
+
+    def short_write(paths, payloads, *, truncate):
+        attempts.append(paths)
+        assert actual(paths, [payloads[0][:2]], truncate=truncate) == [2]
+        raise failure
+
+    monkeypatch.setattr(fs._client, "write_many", short_write)
+    with pytest.raises(OSError) as caught:
+        if bulk:
+            fs.put([local], ["/partial"], callback=callback)
+        else:
+            fs.pipe_file("/partial", data, callback=callback)
+
+    assert caught.value is failure
+    assert attempts == [["/partial"]]
+    assert fs.cat_file("/partial") == b"pa"
+    if bulk:
+        assert callback.size == 1
+        assert callback.value == 0
+        assert callback.child.size == len(data)
+        assert callback.child.value == 2
+    else:
+        assert callback.size == len(data)
+        assert callback.value == 2

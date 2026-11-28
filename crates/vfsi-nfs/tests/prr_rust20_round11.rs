@@ -812,6 +812,119 @@ fn mixed_append_queries_size_only_once_per_independent_descriptor() {
 }
 
 #[test]
+fn named_overwrites_truncate_after_earlier_aliased_writes() {
+    let Some(server) = server() else { return };
+    for mode in ["off", "openwrite", "full"] {
+        for hardlink in [false, true] {
+            let mut fs = NfsVecFs::connect_minor(&server, minor()).unwrap();
+            fs.set_merged_mode(mode);
+            let root = format!(
+                "/prr-named-overwrites-{}-{mode}-{hardlink}",
+                std::process::id()
+            );
+            fs.ensure_dir_impl(Path::new(&root), 0o755).unwrap();
+            let first = format!("{root}/first");
+            let alias = format!("{root}/alias");
+            let missing = format!("{root}/missing/file");
+            let file = fs
+                .open_raw_impl(Path::new(&first), libc::O_CREAT | libc::O_RDWR, 0o600)
+                .unwrap();
+            fs.close_impl(&file).unwrap();
+            let last = if hardlink {
+                let results = fs
+                    .vhardlink_impl(&[Path::new(&first)], &[Path::new(&alias)])
+                    .unwrap();
+                assert!(results.into_iter().next().unwrap().is_ok());
+                &alias
+            } else {
+                &first
+            };
+            let requests = [
+                vfsi_sync::WriteOp::from_os_path(
+                    Path::new(&first),
+                    VfOffset::At(0),
+                    b"old long payload".to_vec(),
+                )
+                .with_creation()
+                .with_truncate(),
+                vfsi_sync::WriteOp::from_os_path(
+                    Path::new(&missing),
+                    VfOffset::At(0),
+                    b"invalid parent".to_vec(),
+                )
+                .with_creation()
+                .with_truncate(),
+                vfsi_sync::WriteOp::from_os_path(Path::new(last), VfOffset::At(0), b"Z".to_vec())
+                    .with_creation()
+                    .with_truncate(),
+            ];
+            let results = fs
+                .vwrite_impl(&vfsi_sync::test_support::borrow_writes(&requests))
+                .unwrap();
+            let actual = fs
+                .read_raw_impl(&FileOperand::from_os_path(Path::new(&first)), 0, 32)
+                .unwrap();
+            let roots = [Path::new(&root)];
+            vfsi_core::internal::collect_vec_result(fs.remove_paths_impl(&roots, true), 1).unwrap();
+
+            assert_eq!(results.len(), requests.len());
+            assert_eq!(results[0].as_ref().unwrap().bytes_written, 16);
+            assert_eq!(
+                results[1].as_ref().unwrap_err().cause().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert_eq!(results[2].as_ref().unwrap().bytes_written, 1);
+            assert_eq!(actual, b"Z", "mode={mode}, hardlink={hardlink}");
+        }
+    }
+}
+
+#[test]
+fn phased_named_truncate_follows_earlier_aliased_positional_descriptor_write() {
+    let Some(server) = server() else { return };
+    for hardlink in [false, true] {
+        let mut fs = NfsVecFs::connect_minor(&server, minor()).unwrap();
+        fs.set_merged_mode("off");
+        let root = format!(
+            "/prr-phased-mixed-overwrites-{}-{hardlink}",
+            std::process::id()
+        );
+        fs.ensure_dir_impl(Path::new(&root), 0o755).unwrap();
+        let first = format!("{root}/first");
+        let alias = format!("{root}/alias");
+        let file = fs
+            .open_raw_impl(Path::new(&first), libc::O_CREAT | libc::O_RDWR, 0o600)
+            .unwrap();
+        let last = if hardlink {
+            let results = fs
+                .vhardlink_impl(&[Path::new(&first)], &[Path::new(&alias)])
+                .unwrap();
+            assert!(results.into_iter().next().unwrap().is_ok());
+            &alias
+        } else {
+            &first
+        };
+        let requests = [
+            vfsi_sync::WriteOp::new(file.clone(), VfOffset::At(0), b"long payload".to_vec()),
+            vfsi_sync::WriteOp::from_os_path(Path::new(last), VfOffset::At(0), b"Z".to_vec())
+                .with_truncate(),
+        ];
+        let outcomes = fs
+            .vwrite_impl(&vfsi_sync::test_support::borrow_writes(&requests))
+            .unwrap();
+        let actual = fs.read_raw_impl(&file, 0, 32).unwrap();
+        fs.close_impl(&file).unwrap();
+        let roots = [Path::new(&root)];
+        vfsi_core::internal::collect_vec_result(fs.remove_paths_impl(&roots, true), 1).unwrap();
+
+        assert_eq!(outcomes.len(), requests.len());
+        assert_eq!(outcomes[0].as_ref().unwrap().bytes_written, 12);
+        assert_eq!(outcomes[1].as_ref().unwrap().bytes_written, 1);
+        assert_eq!(actual, b"Z", "hardlink={hardlink}");
+    }
+}
+
+#[test]
 fn mixed_append_respects_later_path_truncation_boundaries() {
     let Some(server) = server() else { return };
     for mode in ["full", "openwrite", "off"] {

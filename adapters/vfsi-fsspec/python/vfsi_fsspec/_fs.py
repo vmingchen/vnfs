@@ -630,24 +630,41 @@ def _enter_individually(open_files, enter=None):
     return entered
 
 
+def _report_write_error_progress(error, remaining, on_progress, *, native=False):
+    if on_progress is None:
+        return
+    accepted = (
+        getattr(error, "characters_written", 0)
+        if isinstance(error, BlockingIOError)
+        else 0
+    )
+    if native:
+        accepted = getattr(error, "bytes_written", accepted)
+    if (
+        isinstance(accepted, int)
+        and not isinstance(accepted, bool)
+        and 0 < accepted <= remaining
+    ):
+        try:
+            on_progress(accepted)
+        except BaseException as callback_error:
+            raise error from callback_error
+
+
 def _write_fully(file, data, on_progress=None, *, none_is_full=False):
     """Finish a chunk without treating a valid short write as completion."""
     offset = 0
     while offset < len(data):
         try:
             written = file.write(data[offset:])
-        except BlockingIOError as error:
-            accepted = getattr(error, "characters_written", 0)
-            if (
-                on_progress is not None
-                and isinstance(accepted, int)
-                and not isinstance(accepted, bool)
-                and 0 < accepted <= len(data) - offset
-            ):
-                try:
-                    on_progress(accepted)
-                except BaseException as callback_error:
-                    raise error from callback_error
+        except OSError as error:
+            _report_write_error_progress(
+                error,
+                len(data) - offset,
+                on_progress,
+                # Codec and buffered errors can describe different bytes.
+                native=isinstance(file, VfsiFile) and not file._buffered_write,
+            )
             raise
         if written is None:
             if isinstance(file, io.RawIOBase):
@@ -663,7 +680,7 @@ def _write_fully(file, data, on_progress=None, *, none_is_full=False):
             on_progress(written)
 
 
-class _GroupWriteSpool(tempfile.SpooledTemporaryFile):
+class _WriteSpool(tempfile.SpooledTemporaryFile):
     """Keep the rolled spool free of userspace writes and locks at fork."""
 
     def __init__(self, threshold):
@@ -708,6 +725,8 @@ class _CompleteWriter:
                 self.owner._check_write_process()
             if self.owner._write_failed:
                 self.owner._raise_write_failure()
+        elif isinstance(self.owner, _DeferredWriteFile):
+            self.owner._check_process()
 
     def flush(self):
         self._check_write_state()
@@ -2250,7 +2269,7 @@ class VfsiFile(AbstractBufferedFile):
                     self.fs.max_batch_bytes // max(1, len(group.files)),
                 ),
             )
-            self._write_spool = _GroupWriteSpool(threshold)
+            self._write_spool = _WriteSpool(threshold)
             self._group_write_limit = threshold
 
     def _has_read_cache(self):
@@ -3787,9 +3806,8 @@ class _DeferredWriteFile:
         self.path = path  # internal path
         self.mode = mode
         self._create_parents = create_parents
-        self._spool = tempfile.SpooledTemporaryFile(
-            max_size=fs.transaction_spool_threshold, mode="w+b"
-        )
+        self._pid = os.getpid()
+        self._spool = _WriteSpool(fs.transaction_spool_threshold)
         with ExitStack() as stack:
             # Construction can fail before transaction enrollment. Own the
             # local spool until append seeding and initialization both succeed.
@@ -3823,7 +3841,12 @@ class _DeferredWriteFile:
                 del error.index
             raise
 
+    def _check_process(self):
+        if self._pid != os.getpid():
+            raise ConnectionError("transactional writer is unusable after fork")
+
     def _update_spool(self, operation, *args, allow_invalid=False):
+        self._check_process()
         if self._staging_error is not None:
             raise self._staging_error
         try:
@@ -3854,7 +3877,12 @@ class _DeferredWriteFile:
             raise TypeError("a bytes-like object is required, not 'str'")
         if "a" in self.mode:
             self._update_spool(self._spool.seek, 0, io.SEEK_END)
-        return self._update_spool(self._spool.write, data)
+        if type(data) is not bytes:
+            data = memoryview(data).cast("B")
+        if not data:
+            return self._update_spool(self._spool.write, data)
+        self._update_spool(_write_fully, self._spool, data)
+        return len(data)
 
     def seek(self, offset, whence=0):
         if self._closed:
@@ -3864,6 +3892,7 @@ class _DeferredWriteFile:
     def tell(self):
         if self._closed:
             raise ValueError("I/O operation on closed file")
+        self._check_process()
         return self._spool.tell()
 
     def truncate(self, size=None):
@@ -3885,6 +3914,9 @@ class _DeferredWriteFile:
         self.close()
 
     def close(self):
+        if self._pid != os.getpid():
+            self.discard()
+            return
         # The spool is retained until the transaction prepares or discards it.
         self._closed = True
 
@@ -3901,6 +3933,7 @@ class _DeferredWriteFile:
 
     def prepare(self):
         """Upload to a same-directory temporary file without exposing target."""
+        self._check_process()
         if self._staging_error is not None:
             raise self._staging_error
         if self._prepared or self._committed:
@@ -3965,6 +3998,8 @@ class _DeferredWriteFile:
         ]
         if not pending:
             return
+        for _, file in pending:
+            file._check_process()
         fs = pending[0][1].fs
         with fs._cache_mutation(
             (file.path for _, file in pending), namespace=True, follow_final=False
@@ -4021,6 +4056,11 @@ class _DeferredWriteFile:
         self.finalize()
 
     def discard(self):
+        if self._pid != os.getpid():
+            # The parent still owns any remote stage. The rolled spool has
+            # no pending buffered writes, so closing this copy is local.
+            self._stage_owned = False
+            self._prepared = False
         primary = None
         try:
             if self._stage_owned:
@@ -4053,6 +4093,7 @@ class _VfsiTransaction(Transaction):
     """Stage writes, then publish ordered rename batches and exclusive links."""
 
     _started = False
+    _pid = None
 
     def start(self):
         if self.fs is None:
@@ -4062,6 +4103,7 @@ class _VfsiTransaction(Transaction):
         if self._started or self.fs._intrans:
             raise RuntimeError("a transaction is already active")
         super().start()
+        self._pid = os.getpid()
         self._started = True
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -4076,6 +4118,7 @@ class _VfsiTransaction(Transaction):
         files = list(self.files)
         self.files.clear()
         fs = self.fs
+        inherited = self._pid is not None and self._pid != os.getpid()
         # Enrollment ends before preparation; callbacks cannot enqueue writes
         # into the already-drained transaction.
         if fs is not None:
@@ -4086,6 +4129,8 @@ class _VfsiTransaction(Transaction):
                 return
             prepared = []
             try:
+                if inherited:
+                    raise ConnectionError("transaction is unusable after fork")
                 if len(files) > 1 and any("a" in file.mode for file in files):
                     paths = list(dict.fromkeys(file.path for file in files))
                     target = files[0].fs
@@ -4121,8 +4166,9 @@ class _VfsiTransaction(Transaction):
                 # end_transaction path, so flush its deferred invalidations.
                 invalidated = list(fs._invalidated_caches_in_transaction)
                 fs._invalidated_caches_in_transaction.clear()
-                for path in invalidated:
-                    fs.invalidate_cache(path)
+                if not inherited:
+                    for path in invalidated:
+                        fs.invalidate_cache(path)
             self.fs = None
 
 
@@ -6031,6 +6077,7 @@ class VfsiFileSystem(AbstractFileSystem):
         callback=None,
         callback_pairs=None,
         input_indices=None,
+        set_callback_size=True,
     ):
         _validate_write_mode(mode)
         with self._cache_mutation(paths, namespace=True, follow_final=mode != "create"):
@@ -6039,10 +6086,10 @@ class VfsiFileSystem(AbstractFileSystem):
                 v if isinstance(v, bytes) else bytes(memoryview(v)) for v in values
             ]
             is_bulk = callback_pairs is not None
-            if callback is not None:
+            if callback is not None and set_callback_size:
                 callback.set_size(len(paths) if is_bulk else len(datas[0]))
 
-            def report(index, action=None):
+            def report(index, action=None, *, complete=True):
                 size = len(datas[index])
                 if callback is None:
                     if action is not None:
@@ -6055,7 +6102,8 @@ class VfsiFileSystem(AbstractFileSystem):
                             child.relative_update(size)
                         else:
                             action(child)
-                    callback.relative_update()
+                    if complete:
+                        callback.relative_update()
                 elif action is None:
                     callback.relative_update(size)
                 else:
@@ -6118,6 +6166,7 @@ class VfsiFileSystem(AbstractFileSystem):
                         batch_native, batch_datas, truncate=True
                     )
                 except Exception as error:
+                    failed_position = getattr(error, "index", None)
                     _rebase_error(
                         error,
                         (
@@ -6127,6 +6176,25 @@ class VfsiFileSystem(AbstractFileSystem):
                         ),
                         [paths[index] for index in batch],
                     )
+                    if callback is not None:
+                        try:
+                            for position in getattr(error, "_completed_writes", ()):
+                                if type(position) is int and 0 <= position < len(batch):
+                                    report(batch[position])
+                            prefix = getattr(error, "bytes_written", 0)
+                            if (
+                                type(failed_position) is int
+                                and 0 <= failed_position < len(batch)
+                                and type(prefix) is int
+                                and 0 < prefix <= len(batch_datas[failed_position])
+                            ):
+                                report(
+                                    batch[failed_position],
+                                    lambda child: child.relative_update(prefix),
+                                    complete=False,
+                                )
+                        except BaseException as callback_error:
+                            raise error from callback_error
                     raise
                 for position, index in enumerate(batch):
                     expected = len(datas[index])
@@ -6208,30 +6276,55 @@ class VfsiFileSystem(AbstractFileSystem):
                 if input_index is not None:
                     _rebase_error(error, [input_index], [internal])
                 raise
-        fd = self._client.open(self._native_path(internal), "xb")
+
+        def label(error):
+            if input_index is None:
+                return
+            if _is_transport_error(error):
+                _rebase_error(error, [input_index], [internal])
+            else:
+                _oserror(error, internal, index=input_index)
+                if isinstance(error, OSError) and error.errno is not None:
+                    error.filename = internal
+
+        on_progress = callback.relative_update if callback is not None else None
+        try:
+            fd = self._client.open(self._native_path(internal), "xb")
+        except (OSError, NotImplementedError) as error:
+            label(error)
+            raise
         write_error = None
         try:
             view = memoryview(value)
             offset = 0
             while offset < len(view):
                 chunk = view[offset : offset + self.transfer_chunk_size]
-                written = self._client.pwrite(fd, bytes(chunk), offset)
-                if written <= 0:
-                    raise OSError(errno.EIO, "short exclusive write", internal)
+                try:
+                    written = self._client.pwrite(fd, bytes(chunk), offset)
+                    if written <= 0:
+                        raise OSError(errno.EIO, "short exclusive write", internal)
+                except (OSError, NotImplementedError) as error:
+                    label(error)
+                    _report_write_error_progress(
+                        error, len(chunk), on_progress, native=True
+                    )
+                    raise
                 offset += written
-                if callback is not None:
-                    callback.relative_update(written)
+                if on_progress is not None:
+                    on_progress(written)
         except BaseException as exc:
             write_error = exc
             raise
         finally:
             try:
                 self._client._close_live_token(fd)
-            except BaseException:
+            except BaseException as cleanup:
                 # This helper has no file object to retain cleanup ownership.
                 self._client.defer_close_many([fd])
                 # Preserve the mutation error if both the write and CLOSE fail.
                 if write_error is None:
+                    if isinstance(cleanup, (OSError, NotImplementedError)):
+                        label(cleanup)
                     raise
             # The path may now name another writer's file. Retain partial
             # output on failure rather than unlinking a name we no longer own.
@@ -6828,13 +6921,13 @@ class VfsiFileSystem(AbstractFileSystem):
                 ],
                 [data for _, _, data, _ in items],
                 mode=mode,
+                callback=callback,
+                callback_pairs=[
+                    (local_path, remote_path) for local_path, remote_path, _, _ in items
+                ],
                 input_indices=[index for _, _, _, index in items],
+                set_callback_size=False,
             )
-            for local_path, remote_path, data, _ in items:
-                with callback.branched(local_path, remote_path) as child:
-                    child.set_size(len(data))
-                    child.relative_update(len(data))
-                callback.relative_update()
 
         if kwargs:
             for (local_path, remote_path, public_index), size in zip(pairs, sizes):

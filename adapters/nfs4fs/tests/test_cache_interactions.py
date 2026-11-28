@@ -968,3 +968,170 @@ def test_cache_transaction_preserves_independent_cache_policies(tmp_path):
         assert type(local.transaction) is Transaction
     finally:
         target.close()
+
+
+@pytest.mark.parametrize(
+    ("mode", "codec"), [("rb", None), ("rt", None), ("rb", "gzip")]
+)
+@pytest.mark.parametrize("body_fails", [False, True])
+def test_cached_open_files_exit_preserves_primary_and_defers_close(
+    tmp_path, monkeypatch, mode, codec, body_fails
+):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    try:
+        payload = b"payload"
+        content = gzip.compress(payload) if codec else payload
+        paths = ["/first", "/second"]
+        target.pipe({path: content for path in paths})
+        entries = [
+            OpenFile(cached, path, mode=mode, compression=codec) for path in paths
+        ]
+        context = OpenFiles(entries, mode=mode, fs=cached)
+        pool = target._client
+        primary = RuntimeError("context body failed")
+        cleanup = OSError(errno.EIO, "native close failed")
+
+        def fail_close(owner, tokens, **kwargs):
+            raise cleanup
+
+        expected = RuntimeError if body_fails else OSError
+        with monkeypatch.context() as patch:
+            patch.setattr(pool, "_close_live_tokens", fail_close)
+            with pytest.raises(expected) as caught:
+                with context as readers:
+                    value = payload if "b" in mode else payload.decode()
+                    assert [reader.read() for reader in readers] == [value, value]
+                    tokens = set(pool._fds)
+                    assert len(tokens) == 2
+                    if body_fails:
+                        raise primary
+            assert caught.value is (primary if body_fails else cleanup)
+            if body_fails:
+                assert caught.value.__cause__ is cleanup
+            assert set(pool._deferred_close) == tokens
+            assert all(not entry.fobjects for entry in entries)
+        assert target.cat_file("/first") == content
+        assert not pool._fds
+        assert not pool._deferred_close
+    finally:
+        target.close()
+
+
+@pytest.mark.parametrize("manual_commit", [False, True])
+def test_cached_open_files_reuses_entries_after_manual_release(tmp_path, manual_commit):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    try:
+        target.block_size = 4
+        payload = b"abcdefghij"
+        paths = ["/first", "/second"]
+        target.pipe({path: payload for path in paths})
+        entries = [OpenFile(cached, path, mode="rb") for path in paths]
+        context = OpenFiles(entries, mode="rb", fs=cached)
+        readers = cached.open_many(context)
+        assert [reader.read(1) for reader in readers] == [b"a", b"a"]
+        if manual_commit:
+            cached.commit_many(readers)
+            cached.commit_many(readers)
+        else:
+            for reader in readers:
+                reader.close()
+        cached.load_cache()
+        assert [cached._metadata.cached_files[-1][p]["blocks"] for p in paths] == [
+            {0},
+            {0},
+        ]
+        assert not target._client._fds
+
+        with context as reopened:
+            # An old read group's cleanup cannot close a newly opened entry.
+            cached.commit_many(readers)
+            assert [reader.read() for reader in reopened] == [payload, payload]
+        assert all(reader.closed for reader in reopened)
+        assert all(not entry.fobjects for entry in entries)
+        assert not target._client._fds
+    finally:
+        target.close()
+
+
+def test_cached_open_files_respects_custom_entry_exit(tmp_path):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    exits = []
+
+    class CustomOpenFile(OpenFile):
+        def __exit__(self, *exc):
+            exits.append(exc)
+            return super().__exit__(*exc)
+
+    try:
+        target.pipe_file("/custom", b"payload")
+        entry = CustomOpenFile(cached, "/custom", mode="rb")
+        with OpenFiles([entry], mode="rb", fs=cached) as (reader,):
+            assert reader.read() == b"payload"
+        assert exits == [(None, None, None)]
+        assert reader.closed
+        assert not target._client._fds
+    finally:
+        target.close()
+
+
+def test_cached_open_files_local_close_failure_still_releases_sibling(tmp_path):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    borrowed = None
+    try:
+        target.pipe({"/first": b"first", "/second": b"second"})
+        entries = [OpenFile(cached, path, "rb") for path in ("/first", "/second")]
+        context = OpenFiles(entries, mode="rb", fs=cached)
+        primary = RuntimeError("context body failed")
+        with pytest.raises(RuntimeError) as caught:
+            with context as (first, second):
+                assert (first.read(), second.read()) == (b"first", b"second")
+                borrowed = memoryview(first.cache.cache)
+                raise primary
+        assert caught.value is primary
+        assert isinstance(caught.value.__cause__, BufferError)
+        assert second.closed
+        assert not target._client._fds
+        assert not target._client._deferred_close
+        assert all(not entry.fobjects for entry in entries)
+        borrowed.release()
+        borrowed = None
+        first.close()
+        assert first.cache is None
+    finally:
+        if borrowed is not None:
+            borrowed.release()
+        target.close()
+
+
+def test_cached_open_files_owns_each_overlapping_open(tmp_path):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    try:
+        target.pipe({"/first": b"first", "/second": b"second"})
+        entries = [OpenFile(cached, path, "rb") for path in ("/first", "/second")]
+        context = OpenFiles(entries, mode="rb", fs=cached)
+        earlier = cached.open_many(context)
+        earlier_tokens = set(target._client._fds)
+        later = cached.open_many(context)
+        later_tokens = set(target._client._fds) - earlier_tokens
+        assert len(earlier_tokens) == len(later_tokens) == 2
+        cached.commit_many(earlier)
+        assert all(reader.closed for reader in earlier)
+        assert set(target._client._fds) == later_tokens
+        assert [entry.fobjects[0] for entry in entries] == later
+        assert [reader.read() for reader in later] == [b"first", b"second"]
+        cached.commit_many(later)
+        assert all(reader.closed for reader in later)
+        assert all(not entry.fobjects for entry in entries)
+        assert not target._client._fds
+    finally:
+        target.close()

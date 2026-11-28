@@ -1,5 +1,7 @@
 """Production-review regressions for staging ownership and file lifecycles."""
 
+import multiprocessing
+import os
 import subprocess
 import sys
 import textwrap
@@ -100,6 +102,158 @@ def test_transaction_remains_active_during_publication(dummy_fs, monkeypatch):
     assert not dummy_fs.exists("/next")
     dummy_fs.end_transaction()
     assert dummy_fs.cat_file("/next") == b"next"
+
+
+def _run_transaction_child(action):
+    child = multiprocessing.get_context("fork").Process(target=action)
+    child.start()
+    try:
+        child.join(5)
+        assert child.exitcode == 0
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_collecting_inherited_transaction_does_not_flush_parent_spool(tmp_path):
+    script = textwrap.dedent("""
+        import gc
+        import os
+        import sys
+        import weakref
+
+        import fsspec
+        import nfs4fs
+
+        fs = fsspec.filesystem(
+            "nfs4", backend="dummy", dummy_root=sys.argv[1],
+            transaction_spool_threshold=2, skip_instance_cache=True,
+        )
+        transaction = fs.start_transaction()
+        file = fs.open("/staged", "wb")
+        file.write(b"abcdef")
+        file.write(b"gh")
+        assert file._spool._rolled
+
+        child = os.fork()
+        if child == 0:
+            ref = weakref.ref(file)
+            del file, transaction, fs
+            gc.collect()
+            os._exit(int(ref() is not None))
+        assert os.waitpid(child, 0)[1] == 0
+
+        file.close()
+        transaction.complete()
+        assert fs.cat_file("/staged") == b"abcdefgh"
+        fs.close()
+        """)
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "remote")],
+        check=True,
+        timeout=10,
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.parametrize(
+    "mode,compression", [("wb", None), ("wt", None), ("wb", "gzip")]
+)
+def test_forked_staged_writer_cannot_touch_parent_spool(dummy_fs, mode, compression):
+    import gzip
+
+    fs = dummy_fs
+    fs.transaction_spool_threshold = 2
+    payload = b"abcdefgh" if "b" in mode else "abcdefgh"
+    with fs.transaction as transaction:
+        writer = fs.open("/staged", mode, compression=compression)
+        file = transaction.files[0]
+        writer.write(payload[:6])
+        writer.flush()
+        writer.write(payload[6:])
+        assert file._spool._rolled
+
+        def close_inherited_writer():
+            for operation in (
+                lambda: writer.write(payload),
+                writer.flush,
+                lambda: file.seek(0),
+                lambda: file.truncate(0),
+                file.tell,
+                file.prepare,
+            ):
+                with pytest.raises(ConnectionError, match="after fork"):
+                    operation()
+            if writer is file:
+                writer.close()
+            else:
+                with pytest.raises(ConnectionError, match="after fork"):
+                    writer.close()
+            assert file.closed and file._spool.closed
+            file.discard()
+            with pytest.raises(ConnectionError, match="after fork"):
+                transaction.complete()
+
+        _run_transaction_child(close_inherited_writer)
+        assert not fs.exists("/staged")
+        writer.close()
+    data = fs.cat_file("/staged")
+    if compression:
+        data = gzip.decompress(data)
+    assert data == (payload if "b" in mode else payload.encode())
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.parametrize("commit", [False, True])
+def test_forked_transaction_cannot_publish_or_remove_parent_stage(dummy_fs, commit):
+    fs = dummy_fs
+    fs.transaction_spool_threshold = 2
+    with fs.transaction as transaction:
+        writer = fs.open("/staged", "wb")
+        writer.write(b"parent stage")
+        writer.prepare()
+        stage = writer.temp_path
+        assert fs.exists(stage)
+
+        def finish_inherited_transaction():
+            with pytest.raises(ConnectionError, match="after fork"):
+                writer.finalize()
+            if commit:
+                with pytest.raises(ConnectionError, match="after fork"):
+                    transaction.complete()
+            else:
+                transaction.complete(commit=False)
+            assert writer.closed and writer._spool.closed
+            writer.discard()
+
+        _run_transaction_child(finish_inherited_transaction)
+        assert fs.cat_file(stage) == b"parent stage"
+        assert not fs.exists("/staged")
+        writer.close()
+    assert fs.cat_file("/staged") == b"parent stage"
+    assert not fs.exists(stage)
+
+
+def test_transactional_rolled_spool_completes_short_write(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    fs.transaction_spool_threshold = 2
+    with fs.transaction:
+        with fs.open("/staged", "wb") as writer:
+            assert writer.write(b"seed") == 4
+            assert writer._spool._rolled
+            attempts = []
+            write = writer._spool.write
+
+            def short_write(data):
+                attempts.append(bytes(data))
+                return write(data if len(attempts) > 1 else data[:2])
+
+            monkeypatch.setattr(writer._spool, "write", short_write)
+            assert writer.write(b"more") == 4
+            assert attempts == [b"more", b"re"]
+    assert fs.cat_file("/staged") == b"seedmore"
 
 
 @pytest.mark.parametrize("legacy", [False, True])
