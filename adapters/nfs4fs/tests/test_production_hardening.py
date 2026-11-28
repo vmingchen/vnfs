@@ -894,6 +894,19 @@ def test_paired_copy_keeps_aliased_destinations_in_order(tmp_path, link):
         assert fs.cat_file("/alias") == b"last"
 
 
+@pytest.mark.parametrize("symlinks", [False, True])
+def test_paired_copy_orders_new_destinations_under_aliased_parents(tmp_path, symlinks):
+    root = tmp_path / "alias-parent"
+    with _dummy(root, read_all_max_total_bytes=8) as fs:
+        fs.mkdir("/real")
+        fs.symlink("real", "/alias")
+        with (root / "large").open("wb") as file:
+            file.truncate((16 << 20) + 1)
+        fs.pipe_file("/small", b"last")
+        fs.copy(["/large", "/small"], ["/alias/out", "/real/out"], symlinks=symlinks)
+        assert fs.cat_file("/real/out") == b"last"
+
+
 def test_paired_copy_orders_alias_created_by_an_earlier_pair(tmp_path):
     with _dummy(tmp_path / "new-alias", read_all_max_total_bytes=8) as fs:
         fs.pipe_file("/existing", b"old")

@@ -578,6 +578,23 @@ pub trait VectorBackend: HandleBackend {
         )
     }
 
+    /// Collect one directory while accounting for an existing traversal budget.
+    fn listdir_budgeted_impl(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+        budget_operation: Option<&'static str>,
+    ) -> VfResult<Vec<VfAttrs>> {
+        crate::backend::helpers::collect_directory_entries_default(
+            self,
+            dir,
+            masks,
+            budget,
+            budget_operation,
+        )
+    }
+
     fn visit_dir_impl(
         &mut self,
         dir: &Path,

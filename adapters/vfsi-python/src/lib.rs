@@ -979,27 +979,7 @@ fn collect_directory_results(
     max_path_bytes: usize,
 ) -> Result<Vec<VfAttrs>, std::io::Error> {
     let mut budget = vfsi_core::internal::TraversalBudget::new(max_entries, max_path_bytes);
-    let mut entries = Vec::new();
-    let mut overflow = None;
-    fs.visit_dir_impl(
-        path,
-        full_mask(),
-        max_entries.saturating_add(1),
-        &mut |entry| match budget.charge_paths(entry.file.path()) {
-            Ok(()) => {
-                entries.push(entry.clone());
-                true
-            }
-            Err(error) => {
-                overflow = Some(error);
-                false
-            }
-        },
-    )?;
-    match overflow {
-        Some(error) => Err(error),
-        None => Ok(entries),
-    }
+    fs.listdir_budgeted_impl(path, full_mask(), &mut budget, None)
 }
 
 fn set_copy_progress(
@@ -3785,6 +3765,22 @@ mod aggregate_listdir_error_tests {
             }
             Ok(())
         }
+        fn listdir_budgeted_impl(
+            &mut self,
+            dir: &Path,
+            masks: AttrMask,
+            budget: &mut vfsi_core::internal::TraversalBudget,
+            budget_operation: Option<&'static str>,
+        ) -> vfsi_core::VfResult<Vec<VfAttrs>> {
+            vfsi_sync::backend::helpers::collect_streamed_directory_entries(
+                self,
+                dir,
+                masks,
+                budget,
+                budget_operation,
+            )
+        }
+
         fn visit_dir_impl(
             &mut self,
             dir: &Path,
@@ -3831,6 +3827,29 @@ mod aggregate_listdir_error_tests {
         let error =
             collect_directory_results(&mut backend, Path::new("/dir"), 10, limit).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EFBIG));
+        assert_eq!(backend.scalar_entries, 2);
+    }
+
+    #[test]
+    fn cold_default_walk_stops_at_the_first_over_budget_path() {
+        let mut backend = ListingBackend {
+            pages: pages(&["/dir/one", "/dir/two", "/dir/three"]),
+            ..Default::default()
+        };
+        let options = ListDirOptions::new()
+            .with_recursive(true)
+            .with_max_entries(10)
+            .with_max_path_bytes("/dir/one".len());
+        let error = match backend.walk_with_options_impl(
+            Path::new("/dir"),
+            full_mask(),
+            options,
+            &mut |_, _| {},
+        ) {
+            Ok(_) => panic!("walk exceeded its path budget"),
+            Err(error) => error,
+        };
+        assert_eq!(vfsi_core::internal::errors::to_errno(&error), libc::EFBIG);
         assert_eq!(backend.scalar_entries, 2);
     }
 

@@ -2848,6 +2848,22 @@ impl VectorBackend for LocalBackend {
         )
     }
 
+    fn listdir_budgeted_impl(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+        budget_operation: Option<&'static str>,
+    ) -> VfResult<Vec<VfAttrs>> {
+        vfsi_sync::backend::helpers::collect_streamed_directory_entries(
+            self,
+            dir,
+            masks,
+            budget,
+            budget_operation,
+        )
+    }
+
     fn visit_dir_impl(
         &mut self,
         dir: &Path,

@@ -103,6 +103,70 @@ pub fn walk_impl_default<F: VectorBackend + ?Sized>(
     )
 }
 
+fn directory_budget_error(
+    error: std::io::Error,
+    operation: Option<&'static str>,
+    dir: &Path,
+) -> std::io::Error {
+    match operation {
+        Some(operation) => vfsi_core::internal::errors::with_context(error, operation, dir),
+        None => error,
+    }
+}
+
+/// Retain the owned directory vector for backends without a streaming visitor.
+pub fn collect_directory_entries_default<F: VectorBackend + ?Sized>(
+    backend: &mut F,
+    dir: &Path,
+    masks: AttrMask,
+    budget: &mut vfsi_core::internal::TraversalBudget,
+    budget_operation: Option<&'static str>,
+) -> VfResult<Vec<VfAttrs>> {
+    let entries = backend.listdir_impl(
+        dir,
+        masks,
+        budget.remaining_entries().saturating_add(1),
+        false,
+    )?;
+    for entry in &entries {
+        budget
+            .charge_paths(entry.file.path())
+            .map_err(|error| directory_budget_error(error, budget_operation, dir))?;
+    }
+    Ok(entries)
+}
+
+/// Retain only entries admitted by the budget when the backend can stream.
+pub fn collect_streamed_directory_entries<F: VectorBackend + ?Sized>(
+    backend: &mut F,
+    dir: &Path,
+    masks: AttrMask,
+    budget: &mut vfsi_core::internal::TraversalBudget,
+    budget_operation: Option<&'static str>,
+) -> VfResult<Vec<VfAttrs>> {
+    let mut entries = Vec::new();
+    let mut overflow = None;
+    backend.visit_dir_impl(
+        dir,
+        masks,
+        budget.remaining_entries().saturating_add(1),
+        &mut |entry| match budget.charge_paths(entry.file.path()) {
+            Ok(()) => {
+                entries.push(entry.clone());
+                true
+            }
+            Err(error) => {
+                overflow = Some(error);
+                false
+            }
+        },
+    )?;
+    match overflow {
+        Some(error) => Err(directory_budget_error(error, budget_operation, dir)),
+        None => Ok(entries),
+    }
+}
+
 pub fn walk_with_options_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     root: &Path,
@@ -115,41 +179,12 @@ pub fn walk_with_options_impl_default<F: VectorBackend + ?Sized>(
     // stack.
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
-    let mut entry_count = 0usize;
-    let mut path_bytes = 0usize;
+    let mut budget = vfsi_core::internal::TraversalBudget::new(
+        options.max_entries_or(vfsi_core::api::DEFAULT_DIRECTORY_MAX_ENTRIES),
+        options.max_path_bytes_or(vfsi_core::api::DEFAULT_DIRECTORY_MAX_PATH_BYTES),
+    );
     while let Some((dir, depth)) = stack.pop() {
-        let remaining = options
-            .max_entries_or(vfsi_core::api::DEFAULT_DIRECTORY_MAX_ENTRIES)
-            .saturating_sub(entry_count);
-        let request_count = remaining.saturating_add(1);
-        let mut entries = backend.listdir_impl(&dir, masks, request_count, false)?;
-        if entries.len() > remaining {
-            return Err(vfsi_core::internal::errors::with_context(
-                std::io::Error::from_raw_os_error(libc::EFBIG),
-                "walk",
-                &dir,
-            ));
-        }
-        for entry in &entries {
-            let bytes = entry.file.path().map_or(0, |path| path.as_os_str().len());
-            path_bytes = path_bytes.checked_add(bytes).ok_or_else(|| {
-                vfsi_core::internal::errors::with_context(
-                    std::io::Error::from_raw_os_error(libc::EFBIG),
-                    "walk",
-                    &dir,
-                )
-            })?;
-            if path_bytes
-                > options.max_path_bytes_or(vfsi_core::api::DEFAULT_DIRECTORY_MAX_PATH_BYTES)
-            {
-                return Err(vfsi_core::internal::errors::with_context(
-                    std::io::Error::from_raw_os_error(libc::EFBIG),
-                    "walk",
-                    &dir,
-                ));
-            }
-            entry_count += 1;
-        }
+        let mut entries = backend.listdir_budgeted_impl(&dir, masks, &mut budget, Some("walk"))?;
         sort(dir.as_path(), &mut entries);
         let subdirs: Vec<PathBuf> = entries
             .iter()

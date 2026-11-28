@@ -7039,7 +7039,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     )
                     for index, attr in zip(links, followed):
                         dest_attrs[index] = attr
-            dest_ids = [_copy_file_identity(attr) for attr in dest_attrs]
+            dest_ids = self._copy_destination_ids(destinations, dest_attrs, positions)
         else:
             source_attrs, errors = self._copy_metadata(
                 sources, positions, symlinks=symlinks
@@ -7072,6 +7072,37 @@ class VfsiFileSystem(AbstractFileSystem):
                 self._copy_paired_batch(
                     batch, offset + start, on_error, callback, stats
                 )
+
+    def _copy_destination_ids(self, destinations, attrs, positions):
+        identities = [_copy_file_identity(attr) for attr in attrs]
+        missing = {}
+        for index, (path, attr) in enumerate(zip(destinations, attrs)):
+            if attr is None:
+                missing.setdefault(posixpath.basename(path), []).append(index)
+        # New leaves have no inode. Only repeated names can refer to the same
+        # new file through different aliases of an existing parent directory.
+        parents = {}
+        potential_aliases = []
+        for name, indices in missing.items():
+            if len(indices) < 2:
+                continue
+            for index in indices:
+                parent = posixpath.dirname(destinations[index])
+                parents.setdefault(parent, positions[index])
+                potential_aliases.append((index, parent, name))
+        if parents:
+            parent_paths = list(parents)
+            parent_attrs, _ = self._copy_metadata(parent_paths, list(parents.values()))
+            parent_ids = {
+                path: _handle_identity(attr)
+                for path, attr in zip(parent_paths, parent_attrs)
+                if attr is not None and attr["type"] == "directory"
+            }
+            for index, parent, name in potential_aliases:
+                parent_id = parent_ids.get(parent)
+                if parent_id is not None:
+                    identities[index] = (parent_id, name)
+        return identities
 
     def _copy_metadata(self, paths, positions, *, symlinks=False):
         metadata = self._client.lstat_many if symlinks else self._client.stat_many
