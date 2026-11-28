@@ -3,9 +3,15 @@
 import bz2
 import errno
 import gzip
+import lzma
+import subprocess
+import sys
+import textwrap
 
+import fsspec
 import pytest
 from fsspec.compression import compr
+from fsspec.core import OpenFile, OpenFiles
 
 
 @pytest.mark.parametrize("direction", ["get", "put"])
@@ -359,3 +365,186 @@ def test_pipe_rejects_nonbuffer_payloads_before_any_mutation(
 def test_pipe_preserves_supported_buffer_payloads(dummy_fs, factory):
     dummy_fs.pipe({"/buffer": factory(b"payload")})
     assert dummy_fs.cat_file("/buffer") == b"payload"
+
+
+def test_bulk_create_directory_reports_public_index_and_progress(dummy_fs, tmp_path):
+    from fsspec.callbacks import Callback
+
+    fs = dummy_fs
+    local = tmp_path / "source"
+    local.mkdir()
+    child = local / "child"
+    child.mkdir()
+    fs.mkdir("/exists")
+    callback = Callback()
+    with pytest.raises(FileExistsError) as caught:
+        fs.put(
+            [child, local, local],
+            ["/new/child", "/new", "/exists"],
+            mode="create",
+            callback=callback,
+        )
+    assert caught.value.index == 2
+    assert caught.value.filename == "/exists"
+    assert callback.value == 1
+    assert fs.isdir("/new")
+    assert not fs.exists("/new/child")
+
+
+def test_recursive_create_refuses_existing_derived_directory(dummy_fs, tmp_path):
+    fs = dummy_fs
+    local = tmp_path / "local"
+    local.mkdir()
+    (local / "file").write_bytes(b"data")
+    fs.mkdir("/destination/local")
+    with pytest.raises(FileExistsError):
+        fs.put(str(local), "/destination", recursive=True, mode="create")
+    assert not fs.exists("/destination/local/file")
+    fs.put(str(local), "/fresh", recursive=True, mode="create")
+    assert fs.cat_file("/fresh/file") == b"data"
+
+
+def test_create_upload_can_target_existing_contents_container(dummy_fs, tmp_path):
+    fs = dummy_fs
+    local = tmp_path / "local"
+    local.mkdir()
+    (local / "new").write_bytes(b"new")
+    fs.mkdir("/container")
+    fs.put(f"{local}/", "/container", recursive=True, mode="create")
+    assert fs.cat_file("/container/new") == b"new"
+    with pytest.raises(FileExistsError):
+        fs.put(f"{local}/", "/container", recursive=True, mode="create")
+    with pytest.raises(FileExistsError) as caught:
+        fs.put([local, local], ["/child", "/"], mode="create")
+    assert caught.value.index == 1
+    assert not fs.exists("/child")
+
+
+@pytest.mark.parametrize(
+    "compression,encode",
+    [
+        ("gzip", gzip.compress),
+        ("bz2", bz2.compress),
+        ("xz", lzma.compress),
+    ],
+)
+@pytest.mark.parametrize("kind", ["raw", "buffered", "grouped", "persistent"])
+@pytest.mark.parametrize("payload", [b"", b"abc"])
+def test_compressed_input_reads_with_small_decoded_budget(
+    dummy_fs, tmp_path, compression, encode, kind, payload
+):
+    fs = dummy_fs
+    path = "/encoded"
+    encoded = encode(payload)
+    fs.pipe_file(path, encoded)
+    if kind == "persistent":
+        fs = fsspec.filesystem(
+            "blockcache",
+            fs=dummy_fs,
+            cache_storage=str(tmp_path / "cache"),
+            skip_instance_cache=True,
+        )
+        with fs.open(path, "rb") as file:
+            assert file.read() == encoded
+
+    dummy_fs.read_all_max_total_bytes = int(bool(payload))
+
+    def verify(file):
+        if payload:
+            assert file.read(1) == b"a"
+            with pytest.raises(OSError) as caught:
+                file.read()
+            assert caught.value.errno == errno.EFBIG
+            assert file.tell() == 1
+            assert file.read(1) == b"b"
+        else:
+            assert file.read() == b""
+
+    if kind == "grouped":
+        entry = OpenFile(fs, path, mode="rb", compression=compression)
+        with OpenFiles([entry], mode="rb", fs=fs) as files:
+            verify(files[0])
+    elif kind == "persistent":
+        with fs.open(path, "rb", compression=compression) as file:
+            verify(file)
+    else:
+        cache_type = "none" if kind == "raw" else "readahead"
+        with fs.open(
+            path, "rb", compression=compression, cache_type=cache_type
+        ) as file:
+            verify(file)
+    assert not dummy_fs._client._fds
+
+
+@pytest.mark.parametrize(
+    "route",
+    ["put_file", "put", "get_file", "get", "get_local_streamed", "get_local_buffered"],
+)
+def test_path_transfers_reject_fifos_without_waiting_for_a_peer(tmp_path, route):
+    script = textwrap.dedent("""
+        import errno
+        import fsspec
+        import nfs4fs
+        import os
+        import sys
+        from pathlib import Path
+
+        root = Path(sys.argv[1])
+        route = sys.argv[2]
+        local = root / "local"
+        remote = root / "remote"
+        remote.mkdir()
+        with fsspec.filesystem(
+            "nfs4", backend="dummy", dummy_root=str(remote),
+            skip_instance_cache=True,
+        ) as fs:
+            path = "/data"
+            if route.startswith("put"):
+                os.mkfifo(local)
+            elif route.startswith("get_local"):
+                (remote / "data").write_bytes(b"regular")
+                os.mkfifo(local)
+            else:
+                os.mkfifo(remote / "data")
+            try:
+                if route == "put_file":
+                    fs.put_file(local, path)
+                elif route == "put":
+                    fs.put([local], [path])
+                elif route in ("get_file", "get_local_streamed"):
+                    fs.get_file(path, local)
+                else:
+                    fs.get([path], [local])
+            except OSError as exc:
+                assert exc.errno == errno.EINVAL, exc
+                if route in ("put", "get", "get_local_buffered"):
+                    assert exc.index == 0
+            else:
+                raise AssertionError("transfer accepted a FIFO")
+            assert not fs._client._fds
+            if route.startswith("put"):
+                assert not (remote / "data").exists()
+            elif not route.startswith("get_local"):
+                assert not local.exists()
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), route],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_download_to_existing_directory_reports_eisdir(dummy_fs, tmp_path, streamed):
+    dummy_fs.pipe_file("/data", b"payload")
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    with pytest.raises(IsADirectoryError) as caught:
+        if streamed:
+            dummy_fs.get_file("/data", directory)
+        else:
+            dummy_fs.get(["/data"], [directory])
+    assert caught.value.filename == directory
+    assert not dummy_fs._client._fds

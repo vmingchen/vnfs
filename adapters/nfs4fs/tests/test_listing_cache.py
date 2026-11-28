@@ -502,3 +502,25 @@ def test_listing_cache_smoke_on_network_backends(request, fs_fixture):
         "nfs4:///cache-smoke/b",
     ]
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("operation", ["open", "pipe", "touch", "unlink"])
+def test_final_symlink_listing_invalidation_respects_operation(cached_fs, operation):
+    fs = cached_fs
+    fs.mkdir("/real")
+    fs.symlink("real/created", "/alias")
+    assert fs.ls("/real", detail=False) == []
+
+    if operation == "unlink":
+        fs.rm_file("/alias")
+        assert "/real" in fs.dircache
+        assert fs.ls("/real", detail=False) == []
+        return
+    if operation == "open":
+        with fs.open("/alias", "wb"):
+            pass
+    elif operation == "pipe":
+        fs.pipe_file("/alias", b"created")
+    else:
+        fs.touch("/alias")
+    assert fs.ls("/real", detail=False) == ["nfs4:///real/created"]

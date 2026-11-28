@@ -173,10 +173,11 @@ def test_per_call_maxdepth_stops_native_traversal_before_materialization(
     fs.close()
 
 
-def test_failed_close_retains_descriptor_for_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cache_type", ["none", "readahead", "mmap"])
+def test_failed_close_retains_descriptor_for_retry(tmp_path, monkeypatch, cache_type):
     fs = _dummy(tmp_path / "close-retry")
     fs.pipe_file("/file", b"data")
-    file = fs.open("/file", "rb", cache_type="none")
+    file = fs.open("/file", "rb", cache_type=cache_type)
     assert file.read(1) == b"d"
     descriptor = file._fd
     original = fs._client.close
@@ -194,6 +195,7 @@ def test_failed_close_retains_descriptor_for_retry(tmp_path, monkeypatch):
         file.close()
     assert not file.closed
     assert file._fd == descriptor
+    assert file.read(1) == b"a"
     file.close()
     assert file.closed
     assert attempts == 2
@@ -1307,3 +1309,26 @@ def test_shutdown_rejects_inflight_open_registration(operation):
     finally:
         release.set()
         pool.shutdown()
+
+
+@pytest.mark.parametrize("alias", ["path", "hardlink"])
+@pytest.mark.parametrize("buffered_first", [False, True])
+def test_mixed_size_copy_reads_both_sources_before_buffered_write(
+    tmp_path, alias, buffered_first
+):
+    small = b"new"
+    large = b"previous" * 3
+    with _dummy(tmp_path / "mixed-copy", read_all_max_total_bytes=8) as fs:
+        fs.pipe_file("/small", small)
+        fs.pipe_file("/middle", large)
+        destination = "/middle"
+        if alias == "hardlink":
+            destination = "/alias"
+            fs.hardlink("/middle", destination)
+        pairs = [("/small", destination), ("/middle", "/out")]
+        if not buffered_first:
+            pairs.reverse()
+        sources, destinations = zip(*pairs)
+        fs.copy(sources, destinations)
+        assert fs.cat_file("/middle") == small
+        assert (tmp_path / "mixed-copy" / "out").read_bytes() == large

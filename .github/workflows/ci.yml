@@ -418,14 +418,16 @@ jobs:
 
           assert vfsi_fsspec.VfsiFileSystem.protocol == "vfsi"
           PY
+          for protocol in nfs4 vfsi; do
+            "$GITHUB_WORKSPACE/.wheel-nfs4fs/bin/python" \
+              "$GITHUB_WORKSPACE/ci/smoke-nfs4fs.py" "$protocol"
+          done
           "$GITHUB_WORKSPACE/.wheel-nfs4fs/bin/python" - <<'PY'
           import importlib.metadata
           import os
           import pathlib
-          import tempfile
           import tomllib
 
-          import fsspec
           import vfsi
 
           metadata = importlib.metadata.metadata("nfs4fs")
@@ -436,11 +438,6 @@ jobs:
           assert metadata["Version"] == expected_version
           assert metadata["Project-URL"]
           assert vfsi.VfsiFileSystem.protocol == "vfsi"
-          assert fsspec.get_filesystem_class("nfs4").__module__ == "nfs4fs._fs"
-          with tempfile.TemporaryDirectory() as root:
-              fs = fsspec.filesystem("nfs4", backend="dummy", dummy_root=root)
-              fs.pipe_file("/smoke", b"ok")
-              assert fs.cat_file("/smoke") == b"ok"
           PY
           "$GITHUB_WORKSPACE/.wheel-vsmb/bin/python" - <<'PY'
           import importlib.metadata
@@ -469,13 +466,14 @@ jobs:
           .sdist-venv/bin/pip install /tmp/python-sdist-wheels/*.whl
           .sdist-venv/bin/python -m pip check
           cd /tmp
+          for protocol in nfs4 vfsi; do
+            "$GITHUB_WORKSPACE/.sdist-venv/bin/python" \
+              "$GITHUB_WORKSPACE/ci/smoke-nfs4fs.py" "$protocol"
+          done
           "$GITHUB_WORKSPACE/.sdist-venv/bin/python" - <<'PY'
-          import tempfile
-
           import fsspec
 
           discovered = fsspec.get_filesystem_class("vsmbfs")
-          import nfs4fs
           import vfsi_fsspec
           import vsmb
           import vsmbfs
@@ -483,11 +481,6 @@ jobs:
           assert vfsi_fsspec.VfsiFileSystem
           assert vsmb.SmbClient
           assert discovered is vsmbfs.VsmbFileSystem
-          with tempfile.TemporaryDirectory() as root:
-              fs = fsspec.filesystem("nfs4", backend="dummy", dummy_root=root)
-              fs.pipe_file("/sdist-smoke", b"ok")
-              assert fs.cat_file("/sdist-smoke") == b"ok"
-              fs.close()
           PY
       - name: Type-check the installed public API
         run: |

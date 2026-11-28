@@ -1033,6 +1033,62 @@ fn record_copy_failure(
     Ok(())
 }
 
+fn write_buffered_copies(
+    fs: &mut dyn BindingBackend,
+    dests: &[PathBuf],
+    data: Vec<Option<Vec<u8>>>,
+    copied: &mut [Option<u64>],
+    errors: &mut ErrorMap,
+) -> PyResult<()> {
+    let (write_indices, ops): (Vec<_>, Vec<_>) = data
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, payload)| {
+            Some((
+                index,
+                WriteOp::at(FileOperand::from_os_path(&dests[index]), 0, payload?)
+                    .with_creation()
+                    .with_truncate(),
+            ))
+        })
+        .unzip();
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let outcomes = fs
+        .vwrite_impl(&ops.iter().map(WriteOp::borrowed).collect::<Vec<_>>())
+        .map_err(|error| to_py_err(error, None, None))?;
+    if outcomes.len() != ops.len() {
+        return Err(contract_error(
+            "copy_many",
+            format!(
+                "expected {} results, received {}",
+                ops.len(),
+                outcomes.len()
+            ),
+        ));
+    }
+    // Every accepted WRITE has already run independently. Consume
+    // each outcome once; an error index never makes its suffix safe
+    // to resubmit with CREATE/TRUNCATE.
+    for ((&index, op), outcome) in write_indices.iter().zip(&ops).zip(outcomes) {
+        match outcome {
+            Ok(result) => {
+                validate_write_result("copy_many", index, op, &result, false)?;
+                if result.bytes_written == op.data().len() {
+                    copied[index] = Some(result.bytes_written as u64);
+                } else {
+                    errors.insert(index, std::io::Error::from_raw_os_error(libc::EIO));
+                }
+            }
+            Err(error) => {
+                record_copy_failure(errors, index, error, 0, op.data().len() as u64)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn mode_to_flags(mode: &str) -> PyResult<i32> {
     use libc::{O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
     let base: String = mode.chars().filter(|c| *c != 'b' && *c != 't').collect();
@@ -2783,60 +2839,11 @@ impl NfsClient {
                 }
             }
 
-            let write_indices: Vec<usize> = (0..n).filter(|&index| data[index].is_some()).collect();
-            if !write_indices.is_empty() {
-                let ops: Vec<WriteOp> = write_indices
-                    .iter()
-                    .map(|&index| {
-                        WriteOp::at(
-                            FileOperand::from_os_path(&dests[index]),
-                            0,
-                            data[index].take().expect("eligible copy has data"),
-                        )
-                        .with_creation()
-                        .with_truncate()
-                    })
-                    .collect();
-                let outcomes = fs
-                    .vwrite_impl(&ops.iter().map(WriteOp::borrowed).collect::<Vec<_>>())
-                    .map_err(|error| to_py_err(error, None, None))?;
-                if outcomes.len() != ops.len() {
-                    return Err(contract_error(
-                        "copy_many",
-                        format!(
-                            "expected {} results, received {}",
-                            ops.len(),
-                            outcomes.len()
-                        ),
-                    ));
-                }
-                // Every accepted WRITE has already run independently. Consume
-                // each outcome once; an error index never makes its suffix safe
-                // to resubmit with CREATE/TRUNCATE.
-                for ((&index, op), outcome) in write_indices.iter().zip(&ops).zip(outcomes) {
-                    match outcome {
-                        Ok(result) => {
-                            validate_write_result("copy_many", index, op, &result, false)?;
-                            if result.bytes_written == op.data().len() {
-                                copied[index] = Some(result.bytes_written as u64);
-                            } else {
-                                errors.insert(index, std::io::Error::from_raw_os_error(libc::EIO));
-                            }
-                        }
-                        Err(error) => {
-                            record_copy_failure(
-                                &mut errors,
-                                index,
-                                error,
-                                0,
-                                op.data().len() as u64,
-                            )?;
-                        }
-                    }
-                }
-            }
-
+            // Small sources are already buffered. Let oversized sources
+            // finish reading before a truncating small write can overwrite
+            // one of them, including through another name for the same file.
             if oversized.is_empty() {
+                write_buffered_copies(fs, &dests, data, &mut copied, &mut errors)?;
                 return Ok((copied, errors));
             }
             let oversized_sources: Vec<&Path> = oversized
@@ -2966,6 +2973,7 @@ impl NfsClient {
                 }
                 remaining = next;
             }
+            write_buffered_copies(fs, &dests, data, &mut copied, &mut errors)?;
             Ok((copied, errors))
         })
     }

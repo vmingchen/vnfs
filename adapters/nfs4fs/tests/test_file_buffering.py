@@ -2215,3 +2215,71 @@ def test_lazy_reader_without_identity_cannot_reopen_replacement(dummy_fs, monkey
         assert error.value.errno == errno.ESTALE
         assert reader.tell() == 2
     assert not pool._fds
+
+
+@pytest.mark.parametrize("native_prefix", [0, 1])
+def test_scalar_flush_reports_prefix_across_short_writes(
+    dummy_fs, monkeypatch, native_prefix
+):
+    pool = dummy_fs._client
+    write = pool.pwrite
+    failure = OSError(errno.ENOSPC, "injected buffered write failure")
+    failure.failure_state = "completion_unknown" if native_prefix else "not_attempted"
+    if native_prefix:
+        failure.bytes_written = native_prefix
+    calls = []
+
+    def short_then_fail(fd, data, offset):
+        calls.append(offset)
+        if offset == 0:
+            return write(fd, data[:2], offset)
+        if native_prefix:
+            assert write(fd, data[:native_prefix], offset) == native_prefix
+        raise failure
+
+    with dummy_fs.open("/partial", "wb", write_buffering=True, block_size=8) as f:
+        f.write(b"short")
+        with monkeypatch.context() as patch:
+            patch.setattr(pool, "pwrite", short_then_fail)
+            with pytest.raises(OSError, match="injected") as caught:
+                f.flush()
+            assert caught.value is failure
+            assert caught.value.bytes_written == 2 + native_prefix
+            assert caught.value.failure_state == (
+                "completion_unknown" if native_prefix else "failed"
+            )
+            with pytest.raises(OSError, match="unusable"):
+                f.close()
+    assert calls == [0, 2]
+    assert dummy_fs.cat_file("/partial") == b"short"[: 2 + native_prefix]
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_binary_context_preserves_body_error_on_close_failure(
+    dummy_fs, monkeypatch, grouped
+):
+    dummy_fs.pipe_file("/data", b"payload")
+    pool = dummy_fs._client
+    primary = RuntimeError("context body failed")
+    cleanup = OSError(errno.EIO, "close failed")
+
+    def fail_close(*args, **kwargs):
+        raise cleanup
+
+    f = (
+        _open_files(dummy_fs, ["/data"], "rb").__enter__()[0]
+        if grouped
+        else dummy_fs.open("/data", "rb")
+    )
+    fd = f._fd
+    with monkeypatch.context() as patch:
+        patch.setattr(pool, "close_many" if grouped else "close", fail_close)
+        with pytest.raises(RuntimeError, match="context body failed") as caught:
+            with f:
+                raise primary
+        assert caught.value is primary
+        assert caught.value.__cause__ is cleanup
+        assert fd in pool._deferred_close
+    assert dummy_fs.info("/data")["size"] == 7
+    assert not pool._fds
+    assert not pool._deferred_close

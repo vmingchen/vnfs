@@ -53,7 +53,7 @@ _LOCKS_GUARD = threading.RLock()
 _STORAGE_LOCKS = weakref.WeakValueDictionary()
 _ACTIVE_LOCK_FDS = set()
 _HELD_STORAGE = threading.local()
-_PARTIAL_CACHE_OPEN = ContextVar("vfsi_partial_cache_open", default=None)
+_CACHE_METADATA_OPEN = ContextVar("vfsi_cache_metadata_open", default=None)
 _CACHE_GENERATION_OPEN = ContextVar("vfsi_cache_generation_open", default=None)
 
 
@@ -1003,17 +1003,51 @@ def _install_fsspec_blockcache_wrappers():
         return original_check_file(cache_fs, path)
 
     def save_cache_with_compat(cache_fs):
-        opened = _PARTIAL_CACHE_OPEN.get()
-        if opened is not None:
-            owner, path, detail = opened
-            if (
-                cache_fs is owner
-                and cache_fs._metadata.cached_files[-1].get(path) is detail
-            ):
-                # fsspec saves after OPEN even for a partial hit with an
-                # established size and block size. Every field is unchanged.
-                return
-        return original_save_cache(cache_fs)
+        if type(cache_fs) is not CachingFileSystem or not _is_compatible_backend(
+            cache_fs
+        ):
+            return original_save_cache(cache_fs)
+        opened = _CACHE_METADATA_OPEN.get()
+        with _cache_lock(cache_fs):
+            if opened is not None and opened[0] is cache_fs:
+                _, path, partial_detail = opened
+                if (
+                    partial_detail is not None
+                    and cache_fs._metadata.cached_files[-1].get(path) is partial_detail
+                ):
+                    # A partial hit with an established size and block size
+                    # has no new metadata to publish.
+                    return
+                # Scalar setup refreshed metadata under this same lock before
+                # allocating the new sparse backing file.
+                return _save_writable_metadata(cache_fs)
+
+            previous = cache_fs._metadata.cached_files[-1]
+            cache_fs.load_cache()
+            changed = False
+            for path, current in cache_fs._metadata.cached_files[-1].items():
+                local = previous.get(path)
+                if (
+                    local is None
+                    or current.get(_CACHE_FORMAT_KEY) != _CACHE_FORMAT
+                    or local.get(_CACHE_FORMAT_KEY) != _CACHE_FORMAT
+                    or _generation(local) != _generation(current)
+                    or local.get("blocksize") != current.get("blocksize")
+                    or current["blocks"] is True
+                ):
+                    continue
+                if local["blocks"] is True:
+                    current["blocks"] = True
+                    changed = True
+                else:
+                    local_blocks = local["blocks"]
+                    changed = changed or not current["blocks"].issuperset(local_blocks)
+                    # Keep the mmap's live block set connected to this
+                    # generation so a later save can see its new reads.
+                    local_blocks.update(current["blocks"])
+                    current["blocks"] = local_blocks
+            if changed:
+                _save_writable_metadata(cache_fs)
 
     def init_with_compat(cache_fs, *args, **kwargs):
         arguments = init_signature.bind(cache_fs, *args, **kwargs).arguments
@@ -1103,7 +1137,7 @@ def _install_fsspec_blockcache_wrappers():
                     setup.push(partial(_close_failed_scalar_setup, file, file.close))
 
                 partial_hit = (
-                    (cache_fs, normalized, detail)
+                    detail
                     if type(cache_fs) is CachingFileSystem
                     and detail is not None
                     and detail["blocks"] is not True
@@ -1116,13 +1150,15 @@ def _install_fsspec_blockcache_wrappers():
                     else None
                 )
                 opened_generation = _CACHE_GENERATION_OPEN.set(generation)
-                writeback = _PARTIAL_CACHE_OPEN.set(partial_hit)
+                writeback = _CACHE_METADATA_OPEN.set(
+                    (cache_fs, normalized, partial_hit)
+                )
                 token = _SCALAR_CACHE_SETUP.set((cache_fs.fs, normalized, track_open))
                 try:
                     file = original_open(cache_fs, path, *args, **kwargs)
                 finally:
                     _SCALAR_CACHE_SETUP.reset(token)
-                    _PARTIAL_CACHE_OPEN.reset(writeback)
+                    _CACHE_METADATA_OPEN.reset(writeback)
                     _CACHE_GENERATION_OPEN.reset(opened_generation)
                 if file is not opened:
                     setup.push(partial(_close_reader_on_exit, file))
@@ -1137,7 +1173,8 @@ def _install_fsspec_blockcache_wrappers():
         if not _is_compatible_backend(cache_fs):
             return original_close_and_update(cache_fs, file, close)
         if file.closed:
-            return
+            # Native CLOSE may have succeeded before retryable local cleanup.
+            return close()
         initial_blocks = getattr(file, "_vfsi_cache_initial_blocks", None)
         cache = getattr(file, "cache", None)
         if (
@@ -1152,7 +1189,7 @@ def _install_fsspec_blockcache_wrappers():
         try:
             with _cache_lock(cache_fs):
                 if file.closed:
-                    return
+                    return close()
                 _update_complete_blocks(cache_fs, file)
                 close_attempted = True
                 close()

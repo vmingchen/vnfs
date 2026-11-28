@@ -24,6 +24,7 @@ from functools import partial
 from glob import has_magic
 from ipaddress import IPv6Address
 from itertools import groupby
+from stat import S_ISDIR, S_ISREG
 from urllib.parse import unquote, urlsplit
 
 from fsspec.caching import AllBytes, BlockCache, KnownPartsOfAFile, caches
@@ -37,6 +38,7 @@ from ._caching import _Nfs4MMapCache
 
 __all__ = ["VfsiFile", "VfsiFileSystem"]
 
+_CODEC_INPUT_FLOOR = 1 << 20
 _MEMORY_PATH = "<memory>"
 _OPERATION_WRITERS = ContextVar("vfsi_operation_writers", default=None)
 _SCALAR_CACHE_SETUP = ContextVar("vfsi_scalar_cache_setup", default=None)
@@ -152,6 +154,37 @@ def _oserror(errno_code, path, *, index=None):
     if index is not None:
         error.index = index
     return error
+
+
+def _require_regular_local_file(attrs, path, index):
+    mode = attrs.st_mode
+    if not S_ISREG(mode):
+        code = errno.EISDIR if S_ISDIR(mode) else errno.EINVAL
+        raise _oserror(code, path, index=index)
+    return attrs
+
+
+def _open_local_transfer(path, mode, index=None):
+    # Validate twice: a FIFO can replace the path after the first stat. Do
+    # not wait for a peer or truncate a replacement before checking the fd.
+    try:
+        _require_regular_local_file(os.stat(path), path, index)
+    except FileNotFoundError:
+        if mode == "rb":
+            raise
+
+    def opener(filename, flags):
+        fd = os.open(filename, (flags & ~os.O_TRUNC) | os.O_NONBLOCK)
+        try:
+            _require_regular_local_file(os.fstat(fd), filename, index)
+            if flags & os.O_TRUNC:
+                os.ftruncate(fd, 0)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    return open(path, mode, opener=opener)
 
 
 def _rebase_error(error, indices, paths):
@@ -567,6 +600,8 @@ class _TextIOWrapper(PickleableTextIOWrapper):
 class _OwnedStream(io.IOBase):
     """A codec stream whose close also releases its explicitly owned file."""
 
+    _input_floor = 0
+
     def __init__(self, stream, owner, *, fs=None, path=None):
         self._stream = stream
         self._owner = owner
@@ -659,17 +694,16 @@ class _OwnedStream(io.IOBase):
         fs = self._policy_fs
         if fs is None:
             return method(size)
-        limit = fs.read_all_max_total_bytes
+        limit = max(fs.read_all_max_total_bytes, self._input_floor)
         # A one-byte sentinel distinguishes EOF at the cap from an oversized
         # decoded result. Never ask a codec to materialize unbounded output.
         bounded = limit + 1 if size < 0 else min(size, limit + 1)
         data = method(bounded)
-        try:
-            fs._check_read_allocation(len(data), self._read_path)
-        except OSError as error:
+        if len(data) > limit:
+            error = _allocation_error(self._read_path, len(data), limit)
             if advances:
                 _rewind_rejected_read(self._stream, len(data), error)
-            raise
+            raise error
         return data
 
     def read(self, size=-1):
@@ -694,6 +728,18 @@ class _OwnedStream(io.IOBase):
         if fs is None:
             return io.IOBase.readlines(self, hint)
         return _bounded_readlines(self._stream, hint, fs, self._read_path)
+
+
+def _codec_stream(codec, file, mode, *, fs=None, path=None):
+    # A decoder can ask for a full input block or an exact header even
+    # when the caller requests one decoded byte. Limit compressed input
+    # independently and keep the decoded budget on the outer stream.
+    if mode == "r":
+        if isinstance(file, VfsiFile):
+            file._raw._input_floor = _CODEC_INPUT_FLOOR
+        elif isinstance(file, _OwnedStream):
+            file._input_floor = _CODEC_INPUT_FLOOR
+    return _OwnedStream(compr[codec](file, mode=mode), file, fs=fs, path=path)
 
 
 def _validate_text_options(options):
@@ -723,9 +769,7 @@ def _open_with_wrappers(fs, opener, path, mode="rb", compression=None, **kwargs)
             stack.push(partial(_close_reader_on_exit, file))
             stream = file
             if codec is not None:
-                stream = _OwnedStream(
-                    compr[codec](file, mode=binary_mode[0]), file, fs=fs, path=path
-                )
+                stream = _codec_stream(codec, file, binary_mode[0], fs=fs, path=path)
                 stack.push(partial(_close_reader_on_exit, stream))
             if text:
                 stream = _TextIOWrapper(stream, **text_kwargs)
@@ -1405,7 +1449,9 @@ class _RawVfsiFile(io.RawIOBase):
         self._writable = self._base_mode in ("r+", "w", "w+", "a", "a+", "x", "x+")
         if fd is None and self._base_mode in ("w", "w+", "a", "a+", "x", "x+"):
             try:
-                with self.fs._cache_mutation([self.path], namespace=True):
+                with self.fs._cache_mutation(
+                    [self.path], namespace=True, follow_final=self._base_mode[0] != "x"
+                ):
                     self._ensure_open()
             except BaseException as error:
                 _close_reader_on_exit(self, type(error), error, error.__traceback__)
@@ -1532,6 +1578,16 @@ class _RawVfsiFile(io.RawIOBase):
     # -- io.RawIOBase ------------------------------------------------------
 
     _MAX_READ = 1 << 20  # NFS servers cap READ well below 5 MiB
+    _input_floor = 0
+
+    @property
+    def _read_limit(self):
+        return max(self.fs.read_all_max_total_bytes, self._input_floor)
+
+    def _check_file_read(self, size):
+        limit = self._read_limit
+        if size > limit:
+            raise _allocation_error(self.path, size, limit)
 
     @property
     def closed(self):
@@ -1555,7 +1611,7 @@ class _RawVfsiFile(io.RawIOBase):
         if len(view) == 0:
             return 0
         length = min(len(view), self._MAX_READ)
-        self.fs._check_read_allocation(length, self.path)
+        self._check_file_read(length)
         data = self._pread(length)
         n = len(data)
         if n:
@@ -1575,7 +1631,7 @@ class _RawVfsiFile(io.RawIOBase):
                 # Whole-file read: one batched read, no size stat, no OPEN.
                 data, errors = self.fs._client.read_all_many(
                     [self.fs._native_path(self.path)],
-                    self.fs.read_all_max_total_bytes,
+                    self._read_limit,
                 )
                 if errors:
                     raise _oserror(errors[0], self.path)
@@ -1587,7 +1643,7 @@ class _RawVfsiFile(io.RawIOBase):
             size = max(0, self._size() - self._pos)
             if size == 0:
                 return b""
-        self.fs._check_read_allocation(size, self.path)
+        self._check_file_read(size)
         chunks = []
         remaining = size
         position = self._pos
@@ -1910,8 +1966,8 @@ class VfsiFile(AbstractBufferedFile):
         ):
             # The read-ahead cache records the bytes it actually receives,
             # so it can skip speculation beyond the active allocation cap.
-            end = min(end, start + self.fs.read_all_max_total_bytes)
-        self.fs._check_read_allocation(max(0, end - start), self.path)
+            end = min(end, start + self._raw._read_limit)
+        self._raw._check_file_read(max(0, end - start))
         if self._buffer_group is not None and self.fs.vectorized_buffering:
             return self._buffer_group.fetch(self, start, end)
         data = self._raw._pread_at(start, max(0, end - start))
@@ -1930,7 +1986,7 @@ class VfsiFile(AbstractBufferedFile):
     def _fetch_ranges(self, ranges):
         """Fill sparse cache ranges through this file's pinned descriptor."""
         lengths = [end - start for start, end in ranges]
-        self.fs._check_read_allocation(sum(lengths), self.path)
+        self._raw._check_file_read(sum(lengths))
         for batch in _bounded_batches(
             lengths, self.fs.batch_size, self.fs.max_batch_bytes
         ):
@@ -2018,6 +2074,13 @@ class VfsiFile(AbstractBufferedFile):
                 and offset == 0
                 and self._raw._write_preflight_failed
             ):
+                if offset:
+                    prefix = getattr(error, "bytes_written", 0)
+                    if type(prefix) is not int or not 0 < prefix <= len(data) - offset:
+                        prefix = 0
+                    error.bytes_written = offset + prefix
+                    if getattr(error, "failure_state", None) == "not_attempted":
+                        error.failure_state = "failed"
                 self._mark_write_failure(error)
             raise
         return True
@@ -2062,7 +2125,7 @@ class VfsiFile(AbstractBufferedFile):
             else:
                 data, errors = self.fs._client.read_all_many(
                     [self.fs._native_path(self.path)],
-                    self.fs.read_all_max_total_bytes,
+                    self._raw._read_limit,
                 )
                 if errors:
                     raise _oserror(errors[0], self.path)
@@ -2072,7 +2135,7 @@ class VfsiFile(AbstractBufferedFile):
         requested_end = (
             self.size if size is None or size < 0 else min(self.loc + size, self.size)
         )
-        self.fs._check_read_allocation(max(0, requested_end - self.loc), self.path)
+        self._raw._check_file_read(max(0, requested_end - self.loc))
         self._requested_read_end = requested_end
         try:
             if size is not None and size >= 0:
@@ -2335,7 +2398,8 @@ class VfsiFile(AbstractBufferedFile):
                 self._stage_buffer()
             return
         if self.closed:
-            group = self._buffer_group
+            if self._has_read_cache():
+                self._close_read_cache()
             if group is not None and not group._group_closed:
                 group.request_close(self)
             return
@@ -2360,14 +2424,10 @@ class VfsiFile(AbstractBufferedFile):
                         raise error from cleanup
                     self._closed = True
                     raise
-            elif self._has_read_cache():
-                cache = getattr(self, "cache", None)
-                close = getattr(cache, "close", None)
-                if callable(close):
-                    close()
-                self.cache = None
             group.request_close(self)
             self._closed = True
+            if self._has_read_cache():
+                self._close_read_cache()
             return
         if self._buffered_write and not self.forced:
             try:
@@ -2381,14 +2441,20 @@ class VfsiFile(AbstractBufferedFile):
                 )
                 self._closed = True
                 raise
-        elif self._has_read_cache():
-            cache = getattr(self, "cache", None)
-            close = getattr(cache, "close", None)
-            if callable(close):
-                close()
-            self.cache = None
         self._raw.close()
         self._closed = True
+        if self._has_read_cache():
+            self._close_read_cache()
+
+    def _close_read_cache(self):
+        cache = getattr(self, "cache", None)
+        close = getattr(cache, "close", None)
+        if callable(close):
+            close()
+        self.cache = None
+
+    def __exit__(self, *args):
+        _close_reader_on_exit(self, *args)
 
     @property
     def closed(self):
@@ -2438,9 +2504,7 @@ class _WrappedFiles(list):
                 open_file.__exit__ = self.group._exit_wrapped
             open_file.fobjects = [file]
             if open_file.compression is not None:
-                file = _OwnedStream(
-                    compr[open_file.compression](file, mode=open_file.mode[0]), file
-                )
+                file = _codec_stream(open_file.compression, file, open_file.mode[0])
                 open_file.fobjects.append(file)
             if "b" not in open_file.mode:
                 file = _TextIOWrapper(
@@ -2961,7 +3025,7 @@ class _BufferGroup:
 
     def read_all(self, current):
         with self._lock:
-            self.fs._check_read_allocation(current.size, current.path)
+            current._raw._check_file_read(current.size)
             # Buffered readers use their open-time size snapshot. Empty files
             # need neither a READ nor a speculative entry to remember EOF.
             if current.size == 0:
@@ -3535,7 +3599,9 @@ class _DeferredWriteFile:
         if not pending:
             return
         fs = pending[0][1].fs
-        with fs._cache_mutation((file.path for _, file in pending), namespace=True):
+        with fs._cache_mutation(
+            (file.path for _, file in pending), namespace=True, follow_final=False
+        ):
             # Preserve input order and vectorize contiguous overwriting renames.
             # LINK publishes a staged exclusive create atomically without replacing
             # an existing destination, including a dangling symlink.
@@ -4578,7 +4644,9 @@ class VfsiFileSystem(AbstractFileSystem):
                 self.invalidate_cache()
                 return
         if registered or self.dircache:
-            canonical, unknown = self._canonical_namespace_paths(internals)
+            canonical, unknown = self._canonical_namespace_paths(
+                internals, follow_final=follow_final
+            )
             internals.update(canonical.values())
             if unknown:
                 internals.add("/")
@@ -4832,7 +4900,7 @@ class VfsiFileSystem(AbstractFileSystem):
             for native in missing
             if self._native_path(internal := self._internalize(native)) == native
         ]
-        with self._cache_mutation(internal_missing, namespace=True):
+        with self._cache_mutation(internal_missing, namespace=True, follow_final=False):
             for depth in sorted(by_depth):
                 pending = by_depth[depth]
                 while pending:
@@ -5517,7 +5585,7 @@ class VfsiFileSystem(AbstractFileSystem):
         input_indices=None,
     ):
         _validate_write_mode(mode)
-        with self._cache_mutation(paths, namespace=True):
+        with self._cache_mutation(paths, namespace=True, follow_final=mode != "create"):
             native = [self._native_path(p) for p in paths]
             datas = [
                 v if isinstance(v, bytes) else bytes(memoryview(v)) for v in values
@@ -5850,7 +5918,9 @@ class VfsiFileSystem(AbstractFileSystem):
             if outfile is None:
                 local = LocalFileSystem(auto_mkdir=True)
                 local.makedirs(local._parent(lpath), exist_ok=True)
-                outfile = stack.enter_context(open(lpath, "wb"))
+                outfile = stack.enter_context(
+                    _open_local_transfer(lpath, "wb", input_index)
+                )
             if not empty_budget:
                 self._copy_remote_to_fileobj(
                     internal,
@@ -5869,9 +5939,14 @@ class VfsiFileSystem(AbstractFileSystem):
         callback = Callback.as_callback(callback)
         if outfile is None and isfilelike(lpath):
             outfile = lpath
-        elif outfile is None and self.isdir(internal):
-            os.makedirs(lpath, exist_ok=True)
-            return
+        info = self.info(internal)
+        if info["type"] != "file":
+            if info["type"] == "directory":
+                if outfile is not None:
+                    raise _oserror(errno.EISDIR, internal)
+                os.makedirs(lpath, exist_ok=True)
+                return
+            raise _oserror(errno.EINVAL, internal)
         self._download_file_streamed(
             internal, lpath, callback, outfile=outfile, **kwargs
         )
@@ -5975,6 +6050,8 @@ class VfsiFileSystem(AbstractFileSystem):
                 local.makedirs(local_path, exist_ok=True)
                 callback.relative_update()
             else:
+                if stats[i] is not None and stats[i]["type"] != "file":
+                    raise _oserror(errno.EINVAL, remote_path, index=i)
                 pairs.append(
                     (
                         remote_path,
@@ -6046,7 +6123,9 @@ class VfsiFileSystem(AbstractFileSystem):
                     else:
                         child.set_size(len(buf))
                         local.makedirs(local._parent(local_path), exist_ok=True)
-                        with open(local_path, "wb") as out:
+                        with _open_local_transfer(
+                            local_path, "wb", public_index
+                        ) as out:
                             out.write(buf)
                             child.relative_update(len(buf))
                 del buf
@@ -6071,7 +6150,9 @@ class VfsiFileSystem(AbstractFileSystem):
         on_progress = callback.relative_update if callback is not None else None
         internal = self._checked_strip_protocol(remote_path)
         with self._rollback_transaction_writers() as open_tracked, ExitStack() as stack:
-            source = stack.enter_context(open(local_path, "rb"))
+            source = stack.enter_context(
+                _open_local_transfer(local_path, "rb", input_index)
+            )
             callback.set_size(
                 os.fstat(source.fileno()).st_size
                 if source_size is None
@@ -6097,6 +6178,18 @@ class VfsiFileSystem(AbstractFileSystem):
                     break
                 _write_fully(remote, chunk, on_progress=on_progress)
 
+    def _upload_directory(self, path, mode):
+        if self._intrans:
+            raise NotImplementedError("transactional directory uploads are unsupported")
+        if mode == "create":
+            if path == "/" and not self._root:
+                self._client.ensure_ready()
+                raise FileExistsError(errno.EEXIST, "File exists", path)
+            self._ensure_dirs([path], parents_only=True)
+            self.mkdir(path, create_parents=False)
+        else:
+            self.makedirs(path, exist_ok=True)
+
     def put_file(
         self, lpath, rpath, callback=DEFAULT_CALLBACK, mode="overwrite", **kwargs
     ):
@@ -6105,18 +6198,7 @@ class VfsiFileSystem(AbstractFileSystem):
         internal = self._checked_strip_protocol(rpath)
         callback = Callback.as_callback(callback)
         if os.path.isdir(lpath):
-            if self._intrans:
-                raise NotImplementedError(
-                    "transactional directory uploads are unsupported"
-                )
-            if mode == "create":
-                if internal == "/" and not self._root:
-                    self._client.ensure_ready()
-                    raise FileExistsError(errno.EEXIST, "File exists", internal)
-                self._ensure_dirs([internal], parents_only=True)
-                self.mkdir(internal, create_parents=False)
-            else:
-                self.makedirs(internal, exist_ok=True)
+            self._upload_directory(internal, mode)
             return
         self._upload_file_streamed(
             lpath, internal, mode, callback, create_parents=True, **kwargs
@@ -6154,6 +6236,7 @@ class VfsiFileSystem(AbstractFileSystem):
         from fsspec.utils import other_paths
 
         lpath, rpath = _path_string(lpath), _path_string(rpath)
+        shared_directory = None
         if not isinstance(lpath, str) and not isinstance(rpath, str):
             lpath, rpath = list(lpath), list(rpath)
             if len(lpath) != len(rpath):
@@ -6196,6 +6279,16 @@ class VfsiFileSystem(AbstractFileSystem):
                 exists=exists,
                 flatten=not source_is_str,
             )
+            if (
+                mode == "create"
+                and source_is_str
+                and trailing_sep(lpath)
+                and isinstance(rpath, str)
+                and lpaths[0] == lpath.rstrip("/")
+                and rpaths[0] == rpath
+                and self.isdir(rpath)
+            ):
+                shared_directory = rpath
 
         # Expansion has consumed these traversal controls; none configure OPEN.
         for option in ("assume_literal", "on_error", "refresh", "topdown"):
@@ -6215,19 +6308,44 @@ class VfsiFileSystem(AbstractFileSystem):
                 raise NotImplementedError(
                     "transactional directory uploads are unsupported"
                 )
-            try:
-                self._makedirs_batched(remote_dirs, exist_ok=True)
-            except Exception as error:
-                positions = {}
-                for index, directory in zip(directory_indices, remote_dirs):
-                    positions.setdefault(self._checked_strip_protocol(directory), index)
-                _rebase_error(error, list(positions.values()), list(positions))
-                raise
-            for _ in remote_dirs:
-                callback.relative_update()
+            if mode == "create":
+                directories = [
+                    (index, self._checked_strip_protocol(path))
+                    for index, path in zip(directory_indices, remote_dirs)
+                ]
+                # Claim explicit parents before children can create them
+                # implicitly. Preserve input order among equally deep paths.
+                for index, path in sorted(
+                    directories, key=lambda item: _depth(item[1])
+                ):
+                    if index == 0 and path == shared_directory:
+                        callback.relative_update()
+                        continue
+                    try:
+                        self._upload_directory(path, mode)
+                    except Exception as error:
+                        _oserror(error, path, index=index)
+                        raise
+                    callback.relative_update()
+            else:
+                try:
+                    self._makedirs_batched(remote_dirs, exist_ok=True)
+                except Exception as error:
+                    positions = {}
+                    for index, directory in zip(directory_indices, remote_dirs):
+                        positions.setdefault(
+                            self._checked_strip_protocol(directory), index
+                        )
+                    _rebase_error(error, list(positions.values()), list(positions))
+                    raise
+                for _ in remote_dirs:
+                    callback.relative_update()
         if not pairs:
             return
-        sizes = [os.path.getsize(local_path) for local_path, _, _ in pairs]
+        sizes = [
+            _require_regular_local_file(os.stat(path), path, index).st_size
+            for path, _, index in pairs
+        ]
 
         def upload_streamed(local_path, remote_path, size, public_index):
             with callback.branched(local_path, remote_path) as child:
@@ -6275,14 +6393,14 @@ class VfsiFileSystem(AbstractFileSystem):
             for i in batch:
                 local_path, remote_path, public_index = pairs[i]
                 remaining = self.max_batch_bytes - staged_bytes
-                with open(local_path, "rb") as fh:
+                with _open_local_transfer(local_path, "rb", public_index) as fh:
                     data = fh.read(remaining + 1)
                 if len(data) > remaining:
                     upload_batched(staged)
                     staged = []
                     staged_bytes = 0
                     if remaining < self.max_batch_bytes:
-                        with open(local_path, "rb") as fh:
+                        with _open_local_transfer(local_path, "rb", public_index) as fh:
                             data = fh.read(self.max_batch_bytes + 1)
                     if len(data) > self.max_batch_bytes:
                         upload_streamed(local_path, remote_path, sizes[i], public_index)
@@ -6801,7 +6919,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 self._ensure_dirs([internal], verify_existing=True)
                 return
             self._ensure_dirs([posixpath.dirname(internal) or "/"])
-        with self._cache_mutation([internal], namespace=True):
+        with self._cache_mutation([internal], namespace=True, follow_final=False):
             self._client.mkdir(self._native_path(internal), mode)
 
     def makedirs(self, path, exist_ok=False):
@@ -6817,7 +6935,7 @@ class VfsiFileSystem(AbstractFileSystem):
             raise _oserror(errors.get(0, errno.EIO), internal)
         if attrs["type"] != "directory":
             raise NotADirectoryError(errno.ENOTDIR, "Not a directory", internal)
-        with self._cache_mutation([internal], namespace=True):
+        with self._cache_mutation([internal], namespace=True, follow_final=False):
             self._client.remove_many([self._native_path(internal)])
 
     def rm_file(self, path):
@@ -6831,7 +6949,7 @@ class VfsiFileSystem(AbstractFileSystem):
             paths = [self._checked_strip_protocol(path)]
         else:
             paths = [self._checked_strip_protocol(p) for p in path]
-        with self._cache_mutation(paths, namespace=True):
+        with self._cache_mutation(paths, namespace=True, follow_final=False):
             if recursive:
                 self._rm_recursive(paths, maxdepth=maxdepth)
             else:
@@ -6972,7 +7090,9 @@ class VfsiFileSystem(AbstractFileSystem):
                     raise _oserror(errors[0], dst)
             pairs = [(src, dst)]
         with self._cache_mutation(
-            [path for pair in pairs for path in pair], namespace=True
+            [path for pair in pairs for path in pair],
+            namespace=True,
+            follow_final=False,
         ):
             self._client.rename_many(
                 [(self._native_path(a), self._native_path(b)) for a, b in pairs]
@@ -7544,7 +7664,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 parent = posixpath.dirname(dst)
                 if self.auto_mkdir and parent not in ("", "/"):
                     self._ensure_dirs([parent])
-                with self._cache_mutation([dst], namespace=True):
+                with self._cache_mutation([dst], namespace=True, follow_final=False):
                     self._client.symlink(target, self._native_path(dst))
             except (OSError, NotImplementedError, shutil.SameFileError) as error:
                 _oserror(
@@ -7757,7 +7877,7 @@ class VfsiFileSystem(AbstractFileSystem):
 
     def symlink(self, target, path, **kwargs):
         target = _path_string(target)
-        with self._cache_mutation([path], namespace=True):
+        with self._cache_mutation([path], namespace=True, follow_final=False):
             link = self._native_path(self._checked_strip_protocol(path))
             protocols = (
                 (type(self).protocol,)

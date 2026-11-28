@@ -621,3 +621,72 @@ def test_cache_metadata_replace_failure_cleans_up_temporary_file(tmp_path, monke
         assert error.value is failure
         assert list(tmp_path.iterdir()) == [filename]
         assert json.loads(filename.read_text(encoding="utf-8")) == {"old": {}}
+
+
+def test_explicit_blockcache_save_preserves_replacement_generation(tmp_path):
+    first_target, first = _persistent_fs(tmp_path)
+    second_target, second = _persistent_fs(tmp_path)
+    try:
+        first_target.pipe_file("/file", b"old1old2")
+        assert _read(first, "/file") == b"old1old2"
+        second_target.pipe_file("/file", b"new1new2")
+        with second.open("/file", "rb", block_size=4) as file:
+            assert file.read(1) == b"n"
+        replacement = second._metadata.cached_files[-1]["/file"].copy()
+        assert replacement["blocks"] == {0}
+
+        first.save_cache()
+        second.load_cache()
+        assert second._metadata.cached_files[-1]["/file"] == replacement
+        assert _read(second, "/file") == b"new1new2"
+    finally:
+        first_target.close()
+        second_target.close()
+
+
+def test_explicit_blockcache_save_publishes_current_open_read_progress(tmp_path):
+    first_target, first = _persistent_fs(tmp_path)
+    second_target, second = _persistent_fs(tmp_path)
+    try:
+        first_target.pipe_file("/file", b"one1two2")
+        with first.open("/file", "rb", block_size=4) as file:
+            assert file.read(1) == b"o"
+            first.save_cache()
+            second.load_cache()
+            assert second._metadata.cached_files[-1]["/file"]["blocks"] == {0}
+            assert file.read() == b"ne1two2"
+            first.save_cache()
+            second.load_cache()
+            assert second._metadata.cached_files[-1]["/file"]["blocks"] == {0, 1}
+    finally:
+        first_target.close()
+        second_target.close()
+
+
+def test_persistent_reader_retries_cache_close_after_native_close(
+    tmp_path, monkeypatch
+):
+    target, cached = _persistent_fs(tmp_path)
+    try:
+        target.pipe_file("/file", b"cache contents")
+        file = cached.open("/file", "rb", block_size=4)
+        assert file.read(1) == b"c"
+        original_close = file.cache.close
+        attempts = []
+
+        def close_once():
+            attempts.append(None)
+            if len(attempts) == 1:
+                raise OSError("injected mmap close error")
+            original_close()
+
+        monkeypatch.setattr(file.cache, "close", close_once)
+        with pytest.raises(OSError, match="injected mmap close error"):
+            file.close()
+        assert file.closed
+        assert not target._client._fds
+        file.close()
+        assert len(attempts) == 2
+        assert file.cache is None
+    finally:
+        target.close()

@@ -104,20 +104,9 @@ jobs:
                 "vfsi-fsspec==$VFSI_FSSPEC_FLOOR"
               "$py" -m pip check
               cd /tmp
-              "$py" - <<"PY"
-          import tempfile
-          import fsspec
-          import nfs4fs
-
-          with tempfile.TemporaryDirectory() as root:
-              with fsspec.filesystem(
-                  "nfs4", backend="dummy", dummy_root=root,
-                  skip_instance_cache=True,
-              ) as fs:
-                  fs.pipe_file("/smoke", b"wheel-ok")
-                  assert fs.cat_file("/smoke") == b"wheel-ok"
-          print(nfs4fs.__version__)
-          PY
+              for protocol in nfs4 vfsi; do
+                "$py" /io/ci/smoke-nfs4fs.py "$protocol"
+              done
             '
       - name: Verify the wheel bundles the native NFS libraries
         run: python3 ci/check-wheel-bundling.py adapters/nfs4fs/dist/*.whl
