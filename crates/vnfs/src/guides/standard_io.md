@@ -60,5 +60,5 @@ Standard-I/O adapters report the operation's `std::io::Error` cause. Use
 progress. Sparse attribute getters such as `Attrs::len()` return `None` for
 missing fields.
 
-See [failure and recovery](crate::nfs) and
-[resource limits](crate::nfs).
+See [failure and recovery](#failure-partial-progress-and-recovery) and
+[resource limits](#bound-allocations).

@@ -46,4 +46,4 @@ neither mode above encrypts file contents. RPC-over-TLS is also unsupported.
 
 Mount discovery supports `sec=sys`, not Kerberos mounts. Configure a direct
 connection explicitly for RPCSEC_GSS; `Auto` leaves Kerberos mounts on the
-kernel route. See [mount routing](crate::nfs).
+kernel route. See [mount routing](#existing-mounts).
