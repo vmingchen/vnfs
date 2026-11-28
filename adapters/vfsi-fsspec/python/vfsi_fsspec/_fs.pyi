@@ -7,10 +7,13 @@ from typing import (
     BinaryIO,
     Callable,
     Iterator,
+    Literal,
     Optional,
     Sequence,
+    TextIO,
     TypeVar,
     Union,
+    overload,
 )
 
 from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
@@ -57,6 +60,21 @@ class VfsiFile(AbstractBufferedFile):
     def truncate(self, size: Optional[int] = None) -> int: ...
     def flush(self, force: bool = False) -> None: ...
     def close(self) -> None: ...
+
+class _DeferredWriteFile:
+    def readable(self) -> bool: ...
+    def writable(self) -> bool: ...
+    def seekable(self) -> bool: ...
+    def close(self) -> None: ...
+    def write(self, data: BytesLike) -> int: ...
+    def flush(self) -> None: ...
+    def tell(self) -> int: ...
+    def seek(self, offset: int, whence: int = 0) -> int: ...
+    def truncate(self, size: Optional[int] = None) -> int: ...
+    def __enter__(self) -> _DeferredWriteFile: ...
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None: ...
+
+_OpenedFile = Union[VfsiFile, BinaryIO, TextIO, _DeferredWriteFile]
 
 class VfsiFileSystem(AbstractFileSystem):
     protocol: str
@@ -224,6 +242,46 @@ class VfsiFileSystem(AbstractFileSystem):
         maxdepth: Optional[int] = None,
         **kwargs: Any,
     ) -> None: ...
+    @overload
+    def open(
+        self,
+        path: Path,
+        mode: Literal["rb"] = "rb",
+        block_size: Optional[int] = None,
+        cache_options: Optional[dict[str, Any]] = None,
+        compression: None = None,
+        **kwargs: Any,
+    ) -> VfsiFile: ...
+    @overload
+    def open(
+        self,
+        path: Path,
+        mode: Literal["r", "rt", "w", "wt", "a", "at", "x", "xt"],
+        block_size: Optional[int] = None,
+        cache_options: Optional[dict[str, Any]] = None,
+        compression: Optional[str] = None,
+        **kwargs: Any,
+    ) -> TextIO: ...
+    @overload
+    def open(
+        self,
+        path: Path,
+        mode: Literal["rb", "wb", "ab", "xb", "rb+", "wb+", "ab+", "xb+"],
+        block_size: Optional[int] = None,
+        cache_options: Optional[dict[str, Any]] = None,
+        compression: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Union[VfsiFile, BinaryIO, _DeferredWriteFile]: ...
+    @overload
+    def open(
+        self,
+        path: Path,
+        mode: str = "rb",
+        block_size: Optional[int] = None,
+        cache_options: Optional[dict[str, Any]] = None,
+        compression: Optional[str] = None,
+        **kwargs: Any,
+    ) -> _OpenedFile: ...
     def _open(
         self,
         path: Path,
@@ -232,7 +290,7 @@ class VfsiFileSystem(AbstractFileSystem):
         autocommit: bool = True,
         cache_options: Optional[dict[str, Any]] = None,
         **kwargs: Any,
-    ) -> Union[VfsiFile, BinaryIO]: ...
+    ) -> Union[VfsiFile, _DeferredWriteFile]: ...
     def open_many(
         self,
         open_files: Sequence[Any],
@@ -242,8 +300,8 @@ class VfsiFileSystem(AbstractFileSystem):
         cache_options: Optional[dict[str, Any]] = None,
         write_buffering: Optional[bool] = None,
         sizes: Optional[Sequence[Optional[int]]] = None,
-    ) -> list[VfsiFile]: ...
-    def commit_many(self, open_files: Sequence[VfsiFile]) -> None: ...
+    ) -> list[_OpenedFile]: ...
+    def commit_many(self, open_files: Sequence[_OpenedFile]) -> None: ...
     def mkdir(self, path: Path, create_parents: bool = True, **kwargs: Any) -> None: ...
     def makedirs(self, path: Path, exist_ok: bool = False) -> None: ...
     def rmdir(self, path: Path) -> None: ...

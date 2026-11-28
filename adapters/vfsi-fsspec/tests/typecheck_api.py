@@ -2,7 +2,7 @@
 
 from os import PathLike
 from pathlib import Path
-from typing import Mapping, Optional, Union
+from typing import Mapping, Optional, TextIO, Union
 
 from vfsi_fsspec import VfsiFile, VfsiFileSystem, install_fsspec_blockcache_compat
 
@@ -55,3 +55,19 @@ def buffered_file_methods(file: VfsiFile) -> bytes:
     file.flush(force=True)
     file.read(None)
     return file.readuntil(bytearray(b"END"), blocks=8)
+
+
+def file_opening(fs: VfsiFileSystem) -> None:
+    raw: VfsiFile = fs.open(Path("/a"))
+    text: TextIO = fs.open("/a", "rt")
+    raw.close()
+    text.close()
+    writer = fs.open("/a", "wb")
+    writer.writable()
+    writer.write(b"content")
+    writer.close()
+    files = fs.open_many([])
+    fs.commit_many(files)
+    binary_only: list[VfsiFile] = fs.open_many([])  # type: ignore[assignment]
+    fs.commit_many(binary_only)
+    fs.open(123, 456)  # type: ignore[call-overload]
