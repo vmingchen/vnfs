@@ -87,6 +87,27 @@ def test_copy_retry_rebases_filtered_file_indices_without_replaying_success(
     ]
 
 
+def test_copy_does_not_retry_missing_destination_after_partial_progress(
+    dummy_fs, monkeypatch
+):
+    dummy_fs.auto_mkdir = True
+    dummy_fs.pipe_file("/source", b"payload")
+    calls = []
+    failure = FileNotFoundError(errno.ENOENT, "parent moved mid-copy")
+    failure.bytes_written = 3
+
+    def partial(pairs):
+        calls.append(list(pairs))
+        return [None], {0: failure}
+
+    monkeypatch.setattr(dummy_fs._client, "copy_many", partial)
+    with pytest.raises(FileNotFoundError) as error:
+        dummy_fs.copy(["/source"], ["/missing/file"])
+    assert error.value.bytes_written == 3
+    assert calls == [[("/source", "/missing/file")]]
+    assert not dummy_fs.exists("/missing")
+
+
 def test_copy_error_rebases_after_special_source_filter(
     dummy_fs, tmp_path, monkeypatch
 ):

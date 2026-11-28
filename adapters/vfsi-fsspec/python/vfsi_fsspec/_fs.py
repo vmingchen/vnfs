@@ -3921,10 +3921,8 @@ class VfsiFileSystem(AbstractFileSystem):
         host = parsed.hostname
         if host is None:
             raise ValueError("explicit URL authority must include a hostname")
-        if ":" in host:
-            host = f"[{host}]"
         if parsed.port is not None:
-            host = f"{host}:{parsed.port}"
+            host = f"[{host}]:{parsed.port}" if ":" in host else f"{host}:{parsed.port}"
         return {"host": host}
 
     @classmethod
@@ -7010,8 +7008,9 @@ class VfsiFileSystem(AbstractFileSystem):
         callback.set_size(len(pairs))
         if not pairs:
             return
+        destinations = [dst for _, dst in pairs]
         no_ids = [None] * len(pairs)
-        for start, end in self._copy_batches(pairs, no_ids, no_ids):
+        for start, end in self._copy_batches(destinations, no_ids):
             self._copy_lexical_batch(
                 pairs[start:end], start, on_error, callback, symlinks, classify
             )
@@ -7040,15 +7039,14 @@ class VfsiFileSystem(AbstractFileSystem):
                     )
                     for index, attr in zip(links, followed):
                         dest_attrs[index] = attr
-            source_ids = [_copy_file_identity(attr) for attr in source_attrs]
             dest_ids = [_copy_file_identity(attr) for attr in dest_attrs]
         else:
             source_attrs, errors = self._copy_metadata(
                 sources, positions, symlinks=symlinks
             )
-            source_ids = dest_ids = [None]
+            dest_ids = [None]
 
-        for start, end in self._copy_batches(pairs, source_ids, dest_ids):
+        for start, end in self._copy_batches(destinations, dest_ids):
             batch = pairs[start:end]
             if start == 0:
                 stats = source_attrs[:end]
@@ -7084,29 +7082,20 @@ class VfsiFileSystem(AbstractFileSystem):
             raise
 
     @staticmethod
-    def _copy_batches(pairs, source_ids, dest_ids):
+    def _copy_batches(destinations, identities):
         start = 0
-        sources = set()
-        destinations = set()
-        for index, ((src, dst), src_id, dst_id) in enumerate(
-            zip(pairs, source_ids, dest_ids)
-        ):
-            src_keys = {src} if src_id is None else {src, src_id}
-            dst_keys = {dst} if dst_id is None else {dst, dst_id}
-            # Buffered and streamed copies can run in a different order
-            # within one native batch. Finish path and inode dependencies first.
-            if (
-                not src_keys.isdisjoint(destinations)
-                or not dst_keys.isdisjoint(sources)
-                or not dst_keys.isdisjoint(destinations)
-            ):
+        seen = set()
+        for index, (dst, identity) in enumerate(zip(destinations, identities)):
+            # The vector backend can write buffered and streamed copies in
+            # different orders. Separate writes to the same path or object.
+            if dst in seen or (identity is not None and identity in seen):
                 yield start, index
                 start = index
-                sources.clear()
-                destinations.clear()
-            sources.update(src_keys)
-            destinations.update(dst_keys)
-        yield start, len(pairs)
+                seen.clear()
+            seen.add(dst)
+            if identity is not None:
+                seen.add(identity)
+        yield start, len(destinations)
 
     def _copy_paired_batch(self, pairs, start, on_error, callback, stats):
         # Check special sources before native COPY can open a FIFO.
@@ -7316,6 +7305,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     index
                     for index, code in errors.items()
                     if _errno(code) == errno.ENOENT
+                    and not getattr(code, "bytes_written", 0)
                 )
                 if missing:
                     # ENOENT may have come from the source rather than the
@@ -7632,6 +7622,7 @@ class VfsiFileSystem(AbstractFileSystem):
                                 on_error(probe_error)
                             tree = []
                         else:
+                            _WalkBudget(self, internal).account([info])
                             files = {"": info} if detail else [""]
                             yield internal, [], files
                             return

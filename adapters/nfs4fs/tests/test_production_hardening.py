@@ -840,14 +840,6 @@ def test_expanded_copy_keeps_repeated_destinations_in_order(tmp_path):
         assert fs.cat_file("/out/file") == b"last"
 
 
-def test_paired_copy_reads_earlier_destination_as_source(tmp_path):
-    with _dummy(tmp_path / "dependent-copy") as fs:
-        fs.pipe_file("/source", b"new")
-        fs.pipe_file("/intermediate", b"old")
-        fs.copy(["/source", "/intermediate"], ["/intermediate", "/out"])
-        assert fs.cat_file("/out") == b"new"
-
-
 @pytest.mark.parametrize("error_type", [OSError, ValueError])
 def test_append_reports_committed_bytes_when_cache_eviction_fails(tmp_path, error_type):
     class Cache:
@@ -875,14 +867,15 @@ def test_append_reports_committed_bytes_when_cache_eviction_fails(tmp_path, erro
 
 
 @pytest.mark.parametrize("symlinks", [False, True])
-def test_paired_copy_reads_existing_alias_after_earlier_write(tmp_path, symlinks):
+def test_paired_copy_preserves_buffered_source_alias(tmp_path, symlinks):
     root = tmp_path / "alias-source"
     with _dummy(root) as fs:
         fs.pipe_file("/source", b"new")
         fs.pipe_file("/middle", b"old")
         os.link(root / "middle", root / "alias")
         fs.copy(["/source", "/alias"], ["/middle", "/out"], symlinks=symlinks)
-        assert fs.cat_file("/out") == b"new"
+        assert fs.cat_file("/middle") == b"new"
+        assert fs.cat_file("/out") == b"old"
 
 
 @pytest.mark.parametrize("link", ["hardlink", "symlink"])
@@ -902,16 +895,17 @@ def test_paired_copy_keeps_aliased_destinations_in_order(tmp_path, link):
 
 
 def test_paired_copy_orders_alias_created_by_an_earlier_pair(tmp_path):
-    with _dummy(tmp_path / "new-alias") as fs:
+    with _dummy(tmp_path / "new-alias", read_all_max_total_bytes=8) as fs:
         fs.pipe_file("/existing", b"old")
-        fs.pipe_file("/data", b"new")
+        fs.pipe_file("/large", b"L" * 64)
+        fs.pipe_file("/small", b"last")
         fs.symlink("existing", "/src-link")
         fs.copy(
-            ["/src-link", "/data", "/existing"],
-            ["/new-link", "/new-link", "/out"],
+            ["/src-link", "/large", "/small"],
+            ["/new-link", "/new-link", "/existing"],
             symlinks=True,
         )
-        assert fs.cat_file("/out") == b"new"
+        assert fs.cat_file("/existing") == b"last"
         assert fs.readlink("/new-link") == "existing"
 
 
@@ -958,6 +952,31 @@ def test_append_can_retry_when_cache_preflight_fails(tmp_path):
                 stream.write(b"suffix")
             assert stream.write(b"suffix") == 6
         assert fs.cat_file("/file") == b"prefixsuffix"
+
+
+@pytest.mark.parametrize("port", [None, 2049])
+def test_ipv6_url_uses_brackets_only_for_explicit_port(tmp_path, port):
+    literal = "::1"
+    authority = f"[{literal}]:{port}" if port is not None else f"[{literal}]"
+    host = authority if port is not None else literal
+    url = f"nfs4://{authority}/file"
+    with _dummy(tmp_path / "ipv6", host=host) as fs:
+        assert type(fs)._get_kwargs_from_urls(url) == {"host": host}
+        fs.pipe_file("/file", b"ipv6")
+        assert fs.cat_file(url) == b"ipv6"
+
+
+def test_fsspec_url_to_fs_accepts_expanded_ipv6_literal(tmp_path):
+    literal = "0:0:0:0:0:0:0:1"
+    fs, path = fsspec.core.url_to_fs(
+        f"nfs4://[{literal}]/file",
+        backend="dummy",
+        dummy_root=str(tmp_path),
+        skip_instance_cache=True,
+    )
+    with fs:
+        assert fs.host == literal
+        assert path == "/file"
 
 
 def test_instance_rejects_url_for_different_server(tmp_path):

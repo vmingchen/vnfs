@@ -55,6 +55,10 @@ with fsspec.open(
     print(file.read())
 ```
 
+For IPv6, pass the address as `host` when constructing the filesystem.
+Bracketed IPv6 URLs work on that instance. Use expanded IPv6 addresses in
+`fsspec.open()` URLs because fsspec treats `::` as a protocol chain separator.
+
 The `pipe()` call gives both writes to VFSI at once. For these two small files,
 it encodes both independent write chains in one NFSv4 COMPOUND and completes
 them in one network round trip when negotiated limits permit. The following

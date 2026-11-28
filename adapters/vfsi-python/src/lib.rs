@@ -49,31 +49,34 @@ fn rpc_stats() -> (u64, u64) {
 
 /// Complete failures retained until Python exception construction.
 #[derive(Debug, Default)]
-struct ErrorMap(HashMap<usize, std::io::Error>);
+struct ErrorMap {
+    failures: HashMap<usize, std::io::Error>,
+    copy_progress: HashMap<usize, (u64, bool)>,
+}
 impl ErrorMap {
     fn new() -> Self {
         Self::default()
     }
     fn insert(&mut self, index: usize, error: std::io::Error) -> Option<std::io::Error> {
-        self.0.insert(index, error)
+        self.failures.insert(index, error)
     }
 }
 impl std::ops::Deref for ErrorMap {
     type Target = HashMap<usize, std::io::Error>;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.failures
     }
 }
 impl std::ops::DerefMut for ErrorMap {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.failures
     }
 }
 impl IntoIterator for ErrorMap {
     type Item = (usize, std::io::Error);
     type IntoIter = std::collections::hash_map::IntoIter<usize, std::io::Error>;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+        self.failures.into_iter()
     }
 }
 impl<'py> IntoPyObject<'py> for ErrorMap {
@@ -82,8 +85,13 @@ impl<'py> IntoPyObject<'py> for ErrorMap {
     type Error = PyErr;
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         let result = PyDict::new(py);
-        for (index, error) in self {
-            result.set_item(index, to_py_err(error, None, Some(index)).value(py))?;
+        for (index, error) in self.failures {
+            let error = to_py_err(error, None, Some(index));
+            let value = error.value(py);
+            if let Some(&(confirmed, unknown)) = self.copy_progress.get(&index) {
+                set_copy_progress(value, confirmed, unknown)?;
+            }
+            result.set_item(index, value)?;
         }
         Ok(result)
     }
@@ -964,23 +972,83 @@ fn copy_fast_path_budget(configured_limit: usize) -> usize {
     configured_limit.min(COPY_CHUNK_SIZE)
 }
 
-fn validate_directory_results(
-    entries: &[VfAttrs],
+fn collect_directory_results(
+    fs: &mut dyn vfsi_sync::backend::VectorBackend,
+    path: &Path,
     max_entries: usize,
     max_path_bytes: usize,
-) -> Result<(), std::io::Error> {
-    if entries.len() > max_entries {
-        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+) -> Result<Vec<VfAttrs>, std::io::Error> {
+    let mut budget = vfsi_core::internal::TraversalBudget::new(max_entries, max_path_bytes);
+    let mut entries = Vec::new();
+    let mut overflow = None;
+    fs.visit_dir_impl(
+        path,
+        full_mask(),
+        max_entries.saturating_add(1),
+        &mut |entry| match budget.charge_paths(entry.file.path()) {
+            Ok(()) => {
+                entries.push(entry.clone());
+                true
+            }
+            Err(error) => {
+                overflow = Some(error);
+                false
+            }
+        },
+    )?;
+    match overflow {
+        Some(error) => Err(error),
+        None => Ok(entries),
     }
-    let mut path_bytes = 0usize;
-    for entry in entries {
-        let bytes = entry.file.path().map_or(0, |path| path.as_os_str().len());
-        path_bytes = path_bytes
-            .checked_add(bytes)
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
-        if path_bytes > max_path_bytes {
-            return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+}
+
+fn set_copy_progress(
+    value: &Bound<'_, pyo3::exceptions::PyBaseException>,
+    confirmed: u64,
+    unknown: bool,
+) -> PyResult<()> {
+    if unknown {
+        value.setattr("failure_state", "unknown")?;
+    }
+    if confirmed != 0 {
+        value.setattr("bytes_written", confirmed)?;
+    }
+    Ok(())
+}
+
+fn record_copy_failure(
+    errors: &mut ErrorMap,
+    index: usize,
+    error: vfsi_core::OpError,
+    copied: u64,
+    requested: u64,
+) -> PyResult<()> {
+    let (cause, state, progress) = error.into_parts();
+    let partial = match progress {
+        None => 0,
+        Some(vfsi_core::IoProgress::Write { bytes_written })
+            if bytes_written as u64 <= requested =>
+        {
+            bytes_written as u64
         }
+        Some(_) => {
+            return Err(to_py_err(
+                vfsi_core::internal::errors::invalid_reply("invalid copy progress"),
+                None,
+                Some(index),
+            ));
+        }
+    };
+    let confirmed = copied + partial;
+    let unknown = state == vfsi_core::FailureState::Unknown;
+    if vfsi_core::transport_kind(&cause).is_some() {
+        let error = to_py_err(cause, None, Some(index));
+        Python::attach(|py| set_copy_progress(error.value(py), confirmed, unknown))?;
+        return Err(error);
+    }
+    errors.insert(index, cause);
+    if confirmed != 0 || unknown {
+        errors.copy_progress.insert(index, (confirmed, unknown));
     }
     Ok(())
 }
@@ -2439,12 +2507,8 @@ impl NfsClient {
             .unwrap_or(self.directory_max_path_bytes)
             .min(self.directory_max_path_bytes);
         let entries = self.with_fs(py, move |fs| {
-            let entries = fs
-                .listdir_impl(&path, full_mask(), max_entries.saturating_add(1), false)
-                .map_err(|e| to_py_err(e, Some(path.as_path()), None))?;
-            validate_directory_results(&entries, max_entries, max_path_bytes)
-                .map_err(|e| to_py_err(e, Some(path.as_path()), None))?;
-            Ok(entries)
+            collect_directory_results(fs, &path, max_entries, max_path_bytes)
+                .map_err(|e| to_py_err(e, Some(path.as_path()), None))
         })?;
         entries.iter().map(|e| attrs_to_dict(py, e)).collect()
     }
@@ -2498,12 +2562,8 @@ impl NfsClient {
                         .flat_map(|entry| entry.entries)
                         .collect()
                     } else {
-                        let entries = fs
-                            .listdir_impl(p, full_mask(), max_entries.saturating_add(1), false)
-                            .map_err(|e| to_py_err(e, Some(p.as_path()), Some(index)))?;
-                        validate_directory_results(&entries, max_entries, max_path_bytes)
-                            .map_err(|e| to_py_err(e, Some(p.as_path()), Some(index)))?;
-                        entries
+                        collect_directory_results(fs, p, max_entries, max_path_bytes)
+                            .map_err(|e| to_py_err(e, Some(p.as_path()), Some(index)))?
                     };
                     if aggregate {
                         max_entries -= entries.len();
@@ -2784,11 +2844,13 @@ impl NfsClient {
                             }
                         }
                         Err(error) => {
-                            let cause = error.into_cause();
-                            if vfsi_core::transport_kind(&cause).is_some() {
-                                return Err(to_py_err(cause, None, Some(index)));
-                            }
-                            errors.insert(index, cause);
+                            record_copy_failure(
+                                &mut errors,
+                                index,
+                                error,
+                                0,
+                                op.data().len() as u64,
+                            )?;
                         }
                     }
                 }
@@ -2918,11 +2980,7 @@ impl NfsClient {
                             }
                         }
                         Err(error) => {
-                            let cause = error.into_cause();
-                            if vfsi_core::transport_kind(&cause).is_some() {
-                                return Err(to_py_err(cause, None, Some(index)));
-                            }
-                            errors.insert(index, cause);
+                            record_copy_failure(&mut errors, index, error, offsets[index], length)?;
                         }
                     }
                 }
@@ -3533,6 +3591,38 @@ mod tests {
     }
 
     #[test]
+    fn copy_failure_translates_prior_extent_progress() {
+        Python::initialize();
+        let mut errors = ErrorMap::new();
+        let cause = std::io::Error::from_raw_os_error(libc::ENOENT);
+        let partial = vfsi_core::IoProgress::Write { bytes_written: 4 };
+        record_copy_failure(
+            &mut errors,
+            2,
+            vfsi_core::OpError::failed(cause, Some(partial)),
+            16,
+            8,
+        )
+        .unwrap();
+        Python::attach(|py| {
+            let result = errors.into_pyobject(py).unwrap();
+            let error = result.get_item(2).unwrap().unwrap();
+            assert_eq!(
+                error.getattr("errno").unwrap().extract::<i32>().unwrap(),
+                libc::ENOENT
+            );
+            assert_eq!(
+                error
+                    .getattr("bytes_written")
+                    .unwrap()
+                    .extract::<u64>()
+                    .unwrap(),
+                20
+            );
+        });
+    }
+
+    #[test]
     fn path_result_cannot_cross_the_descriptor_boundary() {
         Python::initialize();
         assert!(descriptor("open", &FileOperand::from_path("/not-a-descriptor")).is_err());
@@ -3729,6 +3819,19 @@ mod aggregate_listdir_error_tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn scalar_listing_stops_at_the_first_over_budget_path() {
+        let mut backend = ListingBackend {
+            pages: pages(&["/dir/one", "/dir/two", "/dir/three"]),
+            ..Default::default()
+        };
+        let limit = "/dir/one".len();
+        let error =
+            collect_directory_results(&mut backend, Path::new("/dir"), 10, limit).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EFBIG));
+        assert_eq!(backend.scalar_entries, 2);
     }
 
     #[test]

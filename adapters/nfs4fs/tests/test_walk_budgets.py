@@ -404,3 +404,14 @@ def test_walk_prefetch_keeps_depth_first_budget_order(tmp_path, limit, nested, c
         assert error.value.errno == errno.EFBIG
     finally:
         fs.close()
+
+
+@pytest.mark.parametrize("topdown", [False, True])
+@pytest.mark.parametrize(("entries", "path_bytes"), [(0, 128), (8, 1)])
+def test_walk_file_root_charges_its_budget(dummy_fs, topdown, entries, path_bytes):
+    dummy_fs.pipe_file("/file", b"content")
+    dummy_fs.directory_max_entries = entries
+    dummy_fs.directory_max_path_bytes = path_bytes
+    with pytest.raises(OSError) as error:
+        list(dummy_fs.walk("/file", topdown=topdown))
+    assert error.value.errno == errno.EFBIG
