@@ -454,9 +454,11 @@ jobs:
           PY
           "$GITHUB_WORKSPACE/.wheel-vsmbfs/bin/python" - <<'PY'
           import fsspec
+
+          discovered = fsspec.get_filesystem_class("vsmbfs")
           import vsmbfs
 
-          assert fsspec.get_filesystem_class("vsmbfs") is vsmbfs.VsmbFileSystem
+          assert discovered is vsmbfs.VsmbFileSystem
           PY
       - name: Prove the source distribution can build a wheel
         run: |
@@ -471,6 +473,8 @@ jobs:
           import tempfile
 
           import fsspec
+
+          discovered = fsspec.get_filesystem_class("vsmbfs")
           import nfs4fs
           import vfsi_fsspec
           import vsmb
@@ -478,7 +482,7 @@ jobs:
 
           assert vfsi_fsspec.VfsiFileSystem
           assert vsmb.SmbClient
-          assert fsspec.get_filesystem_class("vsmbfs") is vsmbfs.VsmbFileSystem
+          assert discovered is vsmbfs.VsmbFileSystem
           with tempfile.TemporaryDirectory() as root:
               fs = fsspec.filesystem("nfs4", backend="dummy", dummy_root=root)
               fs.pipe_file("/sdist-smoke", b"ok")
