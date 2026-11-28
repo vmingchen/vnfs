@@ -13,6 +13,7 @@ import shutil
 import statistics
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 import fsspec
@@ -51,31 +52,28 @@ def _summary(samples: list[float]) -> dict[str, float]:
 
 
 def _wait_for_kernel_fixture(
-    local,
     mounted_path: Path,
     fixture_path: Path,
     directories: int,
     files_per_dir: int,
     size: int,
 ) -> None:
-    """Exclude cross-client visibility delay from the timed tree walk."""
+    """Check the last test file without walking the tree before timing."""
+    last_file = (
+        mounted_path / f"dir-{directories - 1:05d}" / f"file-{files_per_dir - 1:05d}"
+    )
     deadline = time.monotonic() + 5.0
     while True:
         try:
-            _check_tree(
-                local.find(str(mounted_path), withdirs=True, detail=True),
-                directories,
-                files_per_dir,
-                size,
-            )
+            if last_file.stat().st_size != size:
+                raise RuntimeError(f"unexpected size for {last_file}")
             return
-        except RuntimeError as error:
+        except (FileNotFoundError, RuntimeError) as error:
             if time.monotonic() >= deadline:
                 raise RuntimeError(
                     f"kernel fixture did not become visible: {error}; "
                     f"mounted_exists={mounted_path.exists()}, "
-                    f"server_exists={fixture_path.exists()}, "
-                    f"server_children={list(fixture_path.iterdir()) if fixture_path.exists() else []}"
+                    f"server_exists={fixture_path.exists()}"
                 ) from error
             time.sleep(0.1)
 
@@ -112,8 +110,6 @@ def main() -> None:
     prefix = args.remote_root.strip("/")
     fixture_run = (args.fixture_root or args.mount_root) / prefix / run_name
     mounted_run = args.mount_root / prefix / run_name
-    nfs = None
-    local = None
     payload = bytes((i % 251 for i in range(args.bytes_per_file)))
     results: dict[str, dict[str, list[float | int]]] = {
         operation: {
@@ -125,8 +121,9 @@ def main() -> None:
         for operation in ("find", "remove_recursive")
     }
 
-    try:
+    with ExitStack() as cleanup:
         fixture_run.mkdir(parents=True)
+        cleanup.callback(shutil.rmtree, fixture_run, ignore_errors=True)
         nfs = fsspec.filesystem(
             "nfs4",
             host=args.host,
@@ -135,7 +132,11 @@ def main() -> None:
             use_listings_cache=False,
             skip_instance_cache=True,
         )
+        cleanup.callback(nfs.close)
         local = fsspec.filesystem("file", skip_instance_cache=True)
+        close_local = getattr(local, "close", None)
+        if close_local is not None:
+            cleanup.callback(close_local)
         probe = b"same-export-" + run_name.encode()
         (fixture_run / "probe").write_bytes(probe)
         if nfs.cat_file(f"/{run_name}/probe") != probe:
@@ -162,7 +163,6 @@ def main() -> None:
                 payload,
             )
             _wait_for_kernel_fixture(
-                local,
                 mounted_run / suffixes[1],
                 fixture_run / suffixes[1],
                 args.directories,
@@ -221,13 +221,6 @@ def main() -> None:
                 else:
                     measure(operation, True)
                     measure(operation, False)
-    finally:
-        if nfs is not None:
-            nfs.close()
-        close_local = getattr(local, "close", None) if local is not None else None
-        if close_local is not None:
-            close_local()
-        shutil.rmtree(fixture_run, ignore_errors=True)
 
     report = {
         "benchmark": "directory_tree",

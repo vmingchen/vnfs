@@ -352,8 +352,8 @@ def build(checkout, output):
 
 
 def main(args):
-    if not (1 <= args.pairs <= 101 and 1 <= args.captures <= 9 and 0 < args.timeout <= 600):
-        raise ValueError('invalid sample counts or timeout')
+    if not (3 <= args.pairs <= 101 and 1 <= args.captures <= 9 and 0 < args.timeout <= 600):
+        raise ValueError('expected 3–101 pairs, 1–9 captures and a timeout in (0, 600]')
     args.output.mkdir(parents=True, exist_ok=False)
     raw = args.output / 'raw'
     raw.mkdir()

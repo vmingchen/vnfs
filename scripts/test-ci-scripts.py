@@ -395,6 +395,9 @@ class RustRunnerTests(unittest.TestCase):
                          "tree_builder", "transfer_helpers", "canonical_examples", "readv",
                          "client_vectors", "directory_pages", "port_helpers", "posix",
                          "prr_rust20_round01", "prr_rust20_round14"})
+        examples = {args[i + 1] for args in facade
+                    for i, arg in enumerate(args) if arg == "--example"}
+        self.assertEqual(examples, {"large_file_read_benchmark", "small_files_benchmark"})
         self.assertTrue(any("--lib" in args for args in facade))
         self.assertTrue(any("--doc" in args for args in facade))
         self.assertTrue(all(args[args.index("--features") + 1:args.index("--features") + 3] == ["posix", "test-faults"]

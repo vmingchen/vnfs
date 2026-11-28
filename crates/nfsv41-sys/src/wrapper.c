@@ -4,8 +4,7 @@
  * compile this translation unit (with libntirpc's headers) into a small
  * static archive that exposes a handful of entry points.
  */
-#include "ganesha_rpc.h"
-#include "nfsv41.h"
+#include "wrapper.h"
 
 bool
 xdr_wrap_COMPOUND4args(XDR *xdrs, COMPOUND4args *objp)

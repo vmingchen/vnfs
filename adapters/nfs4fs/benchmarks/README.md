@@ -52,7 +52,10 @@ does not change `fs.open()`.
 Setup, export checks, and optional warm-ups are excluded from timing. Each
 driver alternates client order across rounds and reports medians. The
 small-file driver uses fresh paths by default; `--reuse-paths` adds an untimed
-warm-up over the same paths. The directory driver makes fresh trees per round.
+warm-up over the same paths. The directory driver makes fresh trees per round
+and checks visibility of the final kernel test file before timing. Fixture
+writes and this metadata probe can warm cache entries. Each client's timed
+`find` also precedes its recursive removal of the same tree.
 The large-file driver reads one identical file through both clients each
 round. `--warmups 0` skips application warm-up but does **not** guarantee cold
 kernel or server caches. These numbers describe the specified workload and

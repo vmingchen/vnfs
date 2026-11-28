@@ -19,8 +19,6 @@ from fsspec.tests.abstract.open import AbstractOpenTests
 from fsspec.tests.abstract.pipe import AbstractPipeTests
 from fsspec.tests.abstract.put import AbstractPutTests
 
-from ._servers import nfs_config, nfs_reachable
-
 
 class Nfs4AbstractFixtures(AbstractFixtures):
     @pytest.fixture(params=["dummy", "nfs"])
@@ -33,11 +31,7 @@ class Nfs4AbstractFixtures(AbstractFixtures):
                 yield fs
                 fs.close()
             return
-        host, minor_version = nfs_config()
-        if not nfs_reachable(host, minor_version):
-            if os.environ.get("VFSI_NFS_REQUIRED") == "1":
-                pytest.fail(f"required NFS server {host!r} is not reachable")
-            pytest.skip(f"NFS server {host!r} is not reachable")
+        host, minor_version = request.getfixturevalue("nfs_parameters")
         nfs_root = f"git/nfs4fs_abstract_{os.getpid()}_{uuid.uuid4().hex[:8]}"
         fs = fsspec.filesystem(
             "nfs4",

@@ -41,8 +41,8 @@ def build_candidate(checkout, output):
 def main(args):
     if not __debug__:
         raise RuntimeError("benchmark validation assertions must be enabled")
-    if not (1 <= args.pairs <= 101 and 1 <= args.captures <= 9):
-        raise ValueError('invalid sample counts')
+    if not (3 <= args.pairs <= 101 and 1 <= args.captures <= 9):
+        raise ValueError('expected 3–101 pairs and 1–9 captures')
     args.output.mkdir(parents=True, exist_ok=False)
     raw = args.output/'raw'
     raw.mkdir()

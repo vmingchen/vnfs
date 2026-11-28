@@ -1,7 +1,7 @@
 //! Complete-write scheduler timing with an acknowledging sink and real POSIX I/O.
 //! Run via scripts/benchmark-write-scheduler.py for paired release comparisons.
 
-use std::{hint::black_box, path::Path, time::Instant};
+use std::{hint::black_box, io, path::Path, time::Instant};
 use vfsi_sync::VfsiExt;
 use vfsi_sync::backend::{HandleBackend, VectorBackend};
 use vfsi_sync::{
@@ -74,15 +74,11 @@ impl HandleBackend for Sink {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
     fn write_impl(&mut self, request: WriteOp<&FileOperand, &[u8]>) -> VfResult<WriteOutput> {
-        Ok(self
-            .vwrite_impl(&[request])
-            .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
-            .map_err(vfsi_core::IndexedError::into_cause)?
-            .remove(0))
+        Ok(
+            vfsi_sync::internal::collect_vec_result(self.vwrite_impl(&[request]), 1)
+                .map_err(vfsi_core::IndexedError::into_cause)?
+                .remove(0),
+        )
     }
     fn seek_impl(&mut self, _: &FileOperand, _: std::io::SeekFrom) -> VfResult<u64> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
@@ -171,8 +167,13 @@ struct Plan {
     append: bool,
 }
 
-fn plan(scenario: &str, count: usize) -> Plan {
-    assert!(count > 0);
+fn plan(scenario: &str, count: usize) -> io::Result<Plan> {
+    if count == 0 || count > i32::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "COUNT is outside the descriptor range",
+        ));
+    }
     let mut max_write = usize::MAX;
     let mut append = false;
     let items: Vec<_> = (0..count)
@@ -204,22 +205,27 @@ fn plan(scenario: &str, count: usize) -> Plan {
                     append = true;
                     (0, index as u64 * 64, 32)
                 }
-                _ => panic!("unknown scenario {scenario}"),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("unknown scenario: {scenario}"),
+                    ));
+                }
             };
-            Item {
+            Ok(Item {
                 file,
                 offset,
                 length,
-            }
+            })
         })
-        .collect();
+        .collect::<io::Result<_>>()?;
     let files = items.iter().map(|item| item.file).max().unwrap() + 1;
-    Plan {
+    Ok(Plan {
         items,
         files,
         max_write,
         append,
-    }
+    })
 }
 
 fn measure<F: VectorBackend + 'static>(
@@ -258,14 +264,10 @@ fn measure<F: VectorBackend + 'static>(
         .collect();
     // Setup, correctness checks, file open/close, and fixture removal are
     // outside the timed region. Both binaries run the same monomorphized API.
-    let before = client
-        .vwrite_all_native(&requests)
-        .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
-        .expect("verify write results");
+    let write_all = |requests: &[_]| {
+        vfsi_sync::internal::collect_vec_result(client.vwrite_all_native(requests), requests.len())
+    };
+    let before = write_all(&requests).expect("verify write results");
     assert_eq!(before.len(), plan.items.len());
     for (result, item) in before.iter().zip(&plan.items) {
         assert_eq!(result.bytes_written, item.length);
@@ -274,39 +276,14 @@ fn measure<F: VectorBackend + 'static>(
         }
     }
     for _ in 0..warmups {
-        black_box(
-            client
-                .vwrite_all_native(black_box(&requests))
-                .map_err(vfsi_core::IndexedError::unattributed)
-                .and_then(|outcomes| {
-                    let count = outcomes.len();
-                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-                })
-                .expect("warmup writes"),
-        );
+        black_box(write_all(black_box(&requests)).expect("warmup writes"));
     }
     let start = Instant::now();
     for _ in 0..iterations {
-        black_box(
-            client
-                .vwrite_all_native(black_box(&requests))
-                .map_err(vfsi_core::IndexedError::unattributed)
-                .and_then(|outcomes| {
-                    let count = outcomes.len();
-                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-                })
-                .expect("measured writes"),
-        );
+        black_box(write_all(black_box(&requests)).expect("measured writes"));
     }
     let elapsed = start.elapsed().as_nanos();
-    let after = client
-        .vwrite_all_native(&requests)
-        .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
-        .expect("verify final write results");
+    let after = write_all(&requests).expect("verify final write results");
     assert_eq!(after.len(), plan.items.len());
     assert!(
         after
@@ -351,8 +328,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let count: usize = args[3].parse()?;
     let iterations: usize = args[4].parse()?;
     let warmups: usize = args[5].parse()?;
-    assert!(iterations > 0);
-    let plan = plan(scenario, count);
+    if iterations == 0 {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "ITERATIONS must be positive").into(),
+        );
+    }
+    let plan = plan(scenario, count)?;
     let (elapsed, dispatches) = match backend {
         "sink" => {
             let (elapsed, sink) = measure(
@@ -369,8 +350,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (elapsed, Some(sink.dispatches))
         }
         "posix" => {
-            assert_eq!(plan.max_write, usize::MAX, "short writes need the sink");
-            assert!(!plan.append, "append timing uses the sink");
+            if plan.max_write != usize::MAX || plan.append {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "append and short-write scenarios require the sink backend",
+                )
+                .into());
+            }
             let root = tempfile::Builder::new()
                 .prefix("write-schedule-")
                 .tempdir_in(&args[6])?;

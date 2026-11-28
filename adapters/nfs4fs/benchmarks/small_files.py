@@ -15,6 +15,7 @@ import shutil
 import statistics
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Callable, TypeVar
 
@@ -60,8 +61,6 @@ def main() -> None:
     run_name = f"nfs4fs-benchmark-{uuid.uuid4().hex}"
     direct_run = args.direct_root / args.remote_root.strip("/") / run_name
     mount_run = args.mount_root / args.remote_root.strip("/") / run_name
-    nfs = None
-    local = None
     payload = bytes((index % 251 for index in range(args.bytes)))
 
     nfs_write_ms: list[float] = []
@@ -73,8 +72,9 @@ def main() -> None:
     write_rpcs: list[int] = []
     read_rpcs: list[int] = []
 
-    try:
+    with ExitStack() as cleanup:
         direct_run.mkdir(parents=True)
+        cleanup.callback(shutil.rmtree, direct_run, ignore_errors=True)
         nfs = fsspec.filesystem(
             "nfs4",
             host=args.host,
@@ -83,7 +83,11 @@ def main() -> None:
             batch_size=args.batch_size,
             skip_instance_cache=True,
         )
+        cleanup.callback(nfs.close)
         local = fsspec.filesystem("file", skip_instance_cache=True)
+        close_local = getattr(local, "close", None)
+        if close_local is not None:
+            cleanup.callback(close_local)
         probe = b"same-export-" + run_name.encode()
         (direct_run / "mapping-probe").write_bytes(probe)
         if nfs.cat_file(f"/{run_name}/mapping-probe") != probe:
@@ -200,13 +204,6 @@ def main() -> None:
             else:
                 measure_nfs_read()
                 measure_local_read()
-    finally:
-        if nfs is not None:
-            nfs.close()
-        close_local = getattr(local, "close", None) if local is not None else None
-        if close_local is not None:
-            close_local()
-        shutil.rmtree(direct_run, ignore_errors=True)
 
     result = {
         "files": args.files,

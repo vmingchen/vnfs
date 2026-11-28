@@ -17,6 +17,11 @@ Run `ci/ports/check-c-headers.sh` for native C99, C11, and C++ header checks,
 optional-symbol loader checks, and POSIX field projection on Linux or macOS.
 This check uses the checked-in headers and does not build a backend library.
 
+The optional `include/vfsi_posix.h` helpers project SDK attributes into
+native `struct stat` fields. When compiling in strict C mode, enable the
+POSIX.1-2008 declarations before any system header, for example with
+`cc -std=c11 -D_POSIX_C_SOURCE=200809L -I path/to/include -c consumer.c`.
+
 Applications that keep VFSI optional at runtime can include
 `include/vfsi_dynamic.h` after the library is installed. Its
 `vfsi_dynamic_load()` resolves the common optional port-facing symbols and

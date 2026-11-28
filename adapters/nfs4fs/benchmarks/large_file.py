@@ -16,6 +16,7 @@ import shutil
 import statistics
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 import fsspec
@@ -101,9 +102,7 @@ def main() -> None:
     mounted_file = str(mounted_run / "large.bin")
     size_bytes = args.size_mib * 1024 * 1024
     chunk_bytes = args.chunk_kib * 1024
-    nfs = None
     nfs_pool = None
-    local = None
     nfs_ms: list[float] = []
     kernel_ms: list[float] = []
     nfs_rpcs: list[int] = []
@@ -112,8 +111,9 @@ def main() -> None:
     pipeline_compounds: list[int] = []
     pipeline_rpcs: list[int] = []
 
-    try:
+    with ExitStack() as cleanup:
         fixture_run.mkdir(parents=True)
+        cleanup.callback(shutil.rmtree, fixture_run, ignore_errors=True)
         nfs = fsspec.filesystem(
             "nfs4",
             host=args.host,
@@ -121,6 +121,7 @@ def main() -> None:
             auth="auth_sys",
             skip_instance_cache=True,
         )
+        cleanup.callback(nfs.close)
         if args.pipeline_workers:
             nfs_pool = fsspec.filesystem(
                 "nfs4",
@@ -130,7 +131,11 @@ def main() -> None:
                 connection_pool_size=args.pipeline_workers,
                 skip_instance_cache=True,
             )
+            cleanup.callback(nfs_pool.close)
         local = fsspec.filesystem("file", skip_instance_cache=True)
+        close_local = getattr(local, "close", None)
+        if close_local is not None:
+            cleanup.callback(close_local)
         probe = b"same-export-" + run_name.encode()
         (fixture_run / "probe").write_bytes(probe)
         if nfs.cat_file(f"/{run_name}/probe") != probe:
@@ -226,15 +231,6 @@ def main() -> None:
             order = index % len(actions)
             for action in actions[order:] + actions[:order]:
                 action()
-    finally:
-        if nfs is not None:
-            nfs.close()
-        if nfs_pool is not None:
-            nfs_pool.close()
-        close_local = getattr(local, "close", None) if local is not None else None
-        if close_local is not None:
-            close_local()
-        shutil.rmtree(fixture_run, ignore_errors=True)
 
     report = {
         "benchmark": "single_large_file_sequential_read",

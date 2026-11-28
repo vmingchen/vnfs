@@ -73,16 +73,6 @@ def test_failed_mixed_mmap_setup_closes_descriptors_by_owner(tmp_path, monkeypat
         assert not client._deferred_close
 
 
-@pytest.fixture
-def nfs_parameters():
-    from ._servers import nfs_config, nfs_reachable
-
-    host, minor_version = nfs_config()
-    if not nfs_reachable(host, minor_version):
-        pytest.skip(f"NFS server {host!r} is not reachable")
-    return host, minor_version
-
-
 @pytest.mark.parametrize("mode", ["rb+", "wb+", "ab+", "xb+"])
 @pytest.mark.parametrize("auto_reconnect", [False, True])
 def test_grouped_read_recovery_never_replays_writable_open(
