@@ -63,7 +63,13 @@ fn stream_error(
     offset: u64,
 ) {
     use vfsi_core::{FailureState, IoProgress, OpError};
-    if result.is_err() {
+    if let Err(primary) = result {
+        // An uncertain CLOSE can add unknown effects after a definite read
+        // or callback failure. Keep the primary cause and delivered offset.
+        if error.state() == FailureState::Unknown && primary.state() != FailureState::Unknown {
+            let (cause, _, progress) = std::mem::replace(primary, error).into_parts();
+            *primary = OpError::unknown(cause, progress);
+        }
         return;
     }
     let (cause, state, _) = error.into_parts();

@@ -3651,18 +3651,36 @@ fn stream_cohorts_keep_cleanup_failures_and_isolate_callback_errors() {
         );
         let facts = error_facts(&expected);
         let mut causes = vfsi_core::internal::errors::fanout(expected, 3);
-        let error = client
+        let outcomes = client
             .vstream(
                 &["/a", "/b", "/c"],
-                vfsi_sync::StreamOptions::new(),
-                |_, _, _| Err(causes.next().expect("one callback per root")),
+                vfsi_sync::StreamOptions::new().with_chunk_size(2.try_into().unwrap()),
+                |_, offset, _| {
+                    if offset == 0 {
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    } else {
+                        assert_eq!(offset, 2);
+                        Err(causes.next().expect("one failed callback per root"))
+                    }
+                },
             )
             .unwrap();
-        assert_eq!(error.len(), 3);
-        for outcome in error {
+        assert_eq!(outcomes.len(), 3);
+        for (index, outcome) in outcomes.into_iter().enumerate() {
             let error = outcome.unwrap_err();
-            let _: &std::io::Error = error.cause();
             assert_eq!(error_facts(error.cause()), facts);
+            assert_eq!(
+                error.state(),
+                if close_index == Some(index) {
+                    vfsi_core::FailureState::Unknown
+                } else {
+                    vfsi_core::FailureState::Failed
+                }
+            );
+            assert_eq!(
+                error.progress(),
+                Some(&vfsi_core::IoProgress::Stream { next_offset: 2 })
+            );
         }
         assert_eq!(client.into_inner().unwrap().scalar.close_calls, 3);
     }
