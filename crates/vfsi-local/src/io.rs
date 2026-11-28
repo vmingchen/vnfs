@@ -61,6 +61,11 @@ pub trait DescriptorIo: Send {
         read_owned_via_borrowed(self, operations)
     }
     fn write(&mut self, operations: &[Write<'_>]) -> Vec<OpResult<usize>>;
+    /// Reject ordered writes and mutating opens when interrupted executor I/O
+    /// may still be active.
+    fn check_write_admission(&self) -> io::Result<()> {
+        Ok(())
+    }
     fn sync(&mut self, files: &[&Arc<File>], data_only: bool) -> Vec<OpResult<()>>;
 }
 

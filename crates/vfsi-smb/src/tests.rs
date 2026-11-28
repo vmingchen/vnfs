@@ -1493,7 +1493,6 @@ fn live_typed_smb_close_retry_retires_the_handle_without_replay() {
     drop(file);
     let mut fs = client
         .into_inner()
-        .ok()
         .expect("typed handle released its client");
     assert!(fs.close_receipts.is_empty());
     assert_eq!(submissions.load(Ordering::Relaxed), before + 1);

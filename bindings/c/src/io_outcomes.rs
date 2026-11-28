@@ -72,11 +72,15 @@ pub unsafe extern "C" fn vfsi_preadv_ex(
         }
         // SAFETY: the documented C pointer and lifetime contract holds for this synchronous call.
         let results = unsafe { initialize_io_results(results, count) };
-        // SAFETY: the non-null operation array has count live aligned exclusive elements by the C contract.
+        for index in 0..count {
+            // SAFETY: the C contract supplies exclusive output storage. Initialize
+            // the count field before creating references to the entire records.
+            unsafe { std::ptr::addr_of_mut!((*ops.add(index)).got).write(0) };
+        }
+        // SAFETY: the live, aligned records now have every field initialized.
         let ops = unsafe { std::slice::from_raw_parts_mut(ops, count) };
         let mut invalid_payload = None;
-        for (index, op) in ops.iter_mut().enumerate() {
-            op.got = 0;
+        for (index, op) in ops.iter().enumerate() {
             if op.len > 0 && op.buf.is_null() && invalid_payload.is_none() {
                 invalid_payload = Some(index);
             }
@@ -240,11 +244,15 @@ pub unsafe extern "C" fn vfsi_pwritev_ex(
         }
         // SAFETY: the documented C pointer and lifetime contract holds for this synchronous call.
         let results = unsafe { initialize_io_results(results, count) };
-        // SAFETY: the non-null operation array has count live aligned exclusive elements by the C contract.
+        for index in 0..count {
+            // SAFETY: the C contract supplies exclusive output storage. Initialize
+            // the count field before creating references to the entire records.
+            unsafe { std::ptr::addr_of_mut!((*ops.add(index)).wrote).write(0) };
+        }
+        // SAFETY: the live, aligned records now have every field initialized.
         let ops = unsafe { std::slice::from_raw_parts_mut(ops, count) };
         let mut invalid_payload = None;
-        for (index, op) in ops.iter_mut().enumerate() {
-            op.wrote = 0;
+        for (index, op) in ops.iter().enumerate() {
             if op.len > 0 && op.buf.is_null() && invalid_payload.is_none() {
                 invalid_payload = Some(index);
             }

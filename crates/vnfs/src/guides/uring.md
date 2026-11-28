@@ -279,8 +279,9 @@ physical media. See `docs/uring-benchmark.md` in the repository for results and
 environment. Do not expect io_uring to win on every workload.
 
 
-Fatal submission/drain failures poison that executor. Future calls reject work
-without publishing another wave. Telemetry exposes `poisoned_executors`,
+Fatal submission/drain failures poison that executor. Later executor calls
+reject work without publishing another wave. The client's append, path, and
+ordered vector writes also stop before issuing syscalls. Telemetry exposes `poisoned_executors`,
 `retained_buffer_bytes` (buffer capacities only), and
 `retained_descriptors` (ownership references, not distinct OS descriptors).
 These resources deliberately remain alive when kernel-reference termination

@@ -2042,7 +2042,18 @@ impl LocalBackend {
         }
         // Aliases, append/cursor modes and path mutations retain syscall order.
         // An ordinary input failure does not suppress independent later inputs.
+        self.io.check_write_admission()?;
         Ok(writes.iter().map(|write| self.writev_one(*write)).collect())
+    }
+
+    fn check_mutating_open(&self, flags: i32) -> VfResult<()> {
+        let mutates = flags & (libc::O_CREAT | libc::O_TRUNC) != 0;
+        #[cfg(target_os = "linux")]
+        let mutates = mutates || flags & libc::O_TMPFILE == libc::O_TMPFILE;
+        if mutates {
+            self.io.check_write_admission()?;
+        }
+        Ok(())
     }
 
     fn listdir_rec(
@@ -2359,6 +2370,7 @@ impl HandleBackend for LocalBackend {
         mode: u32,
     ) -> VfResult<FileOperand> {
         use libc::O_CREAT;
+        self.check_mutating_open(flags)?;
         // `VfPathBase::Abs` treats the path as root-relative (like NFS);
         // `Cwd` resolves against the current directory.
         let resolved = match base {
@@ -2557,6 +2569,8 @@ impl VectorBackend for LocalBackend {
             .zip(modes)
             .enumerate()
             .map(|(index, ((path, flags), mode))| {
+                self.check_mutating_open(*flags)
+                    .map_err(OpError::not_attempted)?;
                 #[cfg(not(feature = "test-faults"))]
                 let _ = index;
                 #[cfg(feature = "test-faults")]

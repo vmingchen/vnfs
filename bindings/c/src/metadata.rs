@@ -110,24 +110,19 @@ pub unsafe extern "C" fn vfsi_statv(
             Ok(results) => results,
             Err(error) => return error,
         };
-        // SAFETY: non-null inputs point to live, aligned ABI objects for this call;
-        // mutable outputs are exclusive.
-        let Some(ops) = (unsafe { ops.as_mut() }) else {
+        if ops.is_null() {
             fail_batch!(
                 results,
                 vfsi_result::invalid(0, "null operation array"),
                 false
             );
-        };
-        // SAFETY: the C contract supplies count aligned, live array elements; mutable
-        // arrays are exclusively borrowed for this call.
-        let ops = unsafe { std::slice::from_raw_parts_mut(ops, count) };
+        }
         let mut attrs = Vec::with_capacity(count);
         let mut targets = Vec::with_capacity(count);
-        for (index, op) in ops.iter().enumerate() {
-            // SAFETY: non-null C strings are NUL-terminated and readable throughout this
-            // call, as required by the exported ABI.
-            let Some(path) = (unsafe { cstr_path(op.path) }) else {
+        for index in 0..count {
+            // SAFETY: only path is an initialized input. Its non-null C
+            // string remains readable throughout the call.
+            let Some(path) = (unsafe { cstr_path((*ops.add(index)).path) }) else {
                 fail_batch!(results, vfsi_result::invalid(index, "null path"), false);
             };
             let path = match vpath_for(fs, &path) {
@@ -154,8 +149,10 @@ pub unsafe extern "C" fn vfsi_statv(
             Ok(Err(error)) => fail_batch!(results, vfsi_result::from_error(error), false),
             Err(failure) => return failure,
         };
-        for op in ops.iter_mut() {
-            op.attrs = vfsi_attrs::from_vf(&VfAttrs::default());
+        let empty = vfsi_attrs::from_vf(&VfAttrs::default());
+        for index in 0..count {
+            // SAFETY: attrs is exclusive writable output, possibly uninitialized.
+            unsafe { std::ptr::addr_of_mut!((*ops.add(index)).attrs).write(empty) };
         }
         if outcomes.len() <= count
             && outcomes
@@ -192,7 +189,11 @@ pub unsafe extern "C" fn vfsi_statv(
             outcomes
         };
         unit_results("stat", results, Ok(outcomes), |index| {
-            ops[index].attrs = vfsi_attrs::from_vf(&attrs[index]);
+            // SAFETY: unit_results only visits slots inside the C output array.
+            unsafe {
+                std::ptr::addr_of_mut!((*ops.add(index)).attrs)
+                    .write(vfsi_attrs::from_vf(&attrs[index]));
+            }
         })
     })
 }
@@ -231,14 +232,13 @@ pub unsafe extern "C" fn vfsi_setattrv(
                 false
             );
         }
-        // SAFETY: the C contract supplies count aligned, live array elements; mutable
-        // arrays are exclusively borrowed for this call.
-        let ops = unsafe { std::slice::from_raw_parts(ops, count) };
         let mut attrs = Vec::with_capacity(count);
-        for (index, op) in ops.iter().enumerate() {
-            // SAFETY: non-null C strings are NUL-terminated and readable throughout this
-            // call, as required by the exported ABI.
-            let Some(path) = (unsafe { cstr_path(op.path) }) else {
+        for index in 0..count {
+            // SAFETY: the caller supplies count aligned records. The path
+            // and mask are initialized, while unselected values may be unset.
+            let op = unsafe { ops.add(index) };
+            // SAFETY: path points to a C string readable through the call.
+            let Some(path) = (unsafe { cstr_path((*op).path) }) else {
                 fail_batch!(results, vfsi_result::invalid(index, "null path"), false);
             };
             let path = match vpath_for(fs, &path) {
@@ -247,7 +247,8 @@ pub unsafe extern "C" fn vfsi_setattrv(
                     fail_batch!(results, vfsi_result::from_cause(&error, Some(index)), false)
                 }
             };
-            let Some(masks) = AttrMask::from_bits(op.mask).filter(|masks| {
+            // SAFETY: mask is an initialized input.
+            let Some(masks) = AttrMask::from_bits(unsafe { (*op).mask }).filter(|masks| {
                 masks
                     .difference(AttrMask::MODE | AttrMask::SIZE | AttrMask::ATIME | AttrMask::MTIME)
                     .is_empty()
@@ -261,17 +262,29 @@ pub unsafe extern "C" fn vfsi_setattrv(
                     false
                 );
             };
-            attrs.push(VfAttrs {
+            let mut attr = VfAttrs {
                 file: FileOperand::from_os_path(&path),
                 masks,
-                mode: op.mode,
-                size: op.size,
-                atime_sec: op.atime_sec,
-                atime_nsec: op.atime_nsec,
-                mtime_sec: op.mtime_sec,
-                mtime_nsec: op.mtime_nsec,
                 ..VfAttrs::default()
-            });
+            };
+            // SAFETY: every accessed value is required by its selected mask bit.
+            unsafe {
+                if masks.contains(AttrMask::MODE) {
+                    attr.mode = (*op).mode;
+                }
+                if masks.contains(AttrMask::SIZE) {
+                    attr.size = (*op).size;
+                }
+                if masks.contains(AttrMask::ATIME) {
+                    attr.atime_sec = (*op).atime_sec;
+                    attr.atime_nsec = (*op).atime_nsec;
+                }
+                if masks.contains(AttrMask::MTIME) {
+                    attr.mtime_sec = (*op).mtime_sec;
+                    attr.mtime_nsec = (*op).mtime_nsec;
+                }
+            }
+            attrs.push(attr);
         }
         dispatch_unit_results(fs, "setattrs", results, |backend| {
             backend.vsetattrs_raw_impl(&attrs)

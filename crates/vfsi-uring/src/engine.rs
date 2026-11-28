@@ -688,6 +688,12 @@ impl Engine {
 }
 
 impl DescriptorIo for Engine {
+    fn check_write_admission(&self) -> std::io::Result<()> {
+        if self.ring.is_none() {
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        }
+        Ok(())
+    }
     fn path_read_batch_size(&self) -> Option<std::num::NonZeroUsize> {
         std::num::NonZeroUsize::new(self.options.queue_depth.get() as usize)
     }
@@ -2431,6 +2437,50 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         assert_eq!(telemetry.snapshot().submissions, 0);
     }
+    #[test]
+    fn poisoned_executor_rejects_ordered_writes_before_side_effects() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        std::fs::write(&path, b"old").unwrap();
+        let (mut engine, telemetry) = Engine::new(Options::default()).unwrap();
+        engine.ring.take();
+        let mut fs = vfsi_local::LocalBackend::new(root.path().to_path_buf(), engine).unwrap();
+        let append = fs
+            .open_raw_impl(
+                std::path::Path::new("/file"),
+                libc::O_WRONLY | libc::O_APPEND,
+                0,
+            )
+            .unwrap();
+        let positional = fs
+            .open_raw_impl(std::path::Path::new("/file"), libc::O_WRONLY, 0)
+            .unwrap();
+        let new_path = vfsi_core::FileOperand::from_path("/new-file");
+        let write = |file| WriteOp::new(file, VfOffset::At(0), b"new".as_slice());
+        for requests in [
+            vec![write(&append)],
+            vec![write(&positional), write(&positional)],
+            vec![write(&new_path).with_creation()],
+        ] {
+            let error = fs.vwrite_impl(&requests).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        }
+        use vfsi_core::api::VfsiExt;
+        let client = vfsi_sync::FsClient::new(fs);
+        let error = client.write("/file", b"new").unwrap_err();
+        assert_eq!(vfsi_core::internal::errors::to_errno(&error), libc::EIO);
+        let error = client
+            .write_files(&[("/new-file", b"new"), ("/file", b"new")])
+            .unwrap_err();
+        assert_eq!(
+            vfsi_core::internal::errors::to_errno(&error.into_cause()),
+            libc::EIO
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert!(!root.path().join("new-file").exists());
+        assert_eq!(telemetry.snapshot().submissions, 0);
+    }
+
     #[test]
     fn native_read_hook_retains_later_successes_across_failed_waves() {
         let root = tempfile::tempdir().unwrap();
