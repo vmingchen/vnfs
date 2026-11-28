@@ -1375,11 +1375,13 @@ fn path_metadata_follows_symlinks_for_scalar_and_vector_requests() {
 #[test]
 fn ordered_paging_declines_unsupported_strict_fresh_directory_opens() {
     use vfsi_core::api::{ListDirOptions, VfsiExt};
-    let Some(fs) = connect() else { return };
+    let Some(mut fs) = connect() else { return };
+    let root = PathBuf::from(format!("/vfsi-strict-paging-{}", std::process::id()));
+    fs.ensure_dir_impl(&root, 0o777).unwrap();
     let client = vfsi_sync::FsClient::new(fs);
     let error = client
         .visit_dirs_ordered(
-            "/",
+            &root,
             ListDirOptions::new(),
             |_, _| std::cmp::Ordering::Equal,
             |_| false,
@@ -1387,10 +1389,13 @@ fn ordered_paging_declines_unsupported_strict_fresh_directory_opens() {
         )
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-    assert!(
-        client.read_dir("/").is_ok(),
-        "ordinary shallow listing follows roots"
-    );
+    assert!(client.read_dir(&root).unwrap().is_empty());
+    client
+        .into_inner()
+        .ok()
+        .unwrap()
+        .unlink_impl(&root)
+        .unwrap();
 }
 
 #[cfg(unix)]
@@ -1940,6 +1945,57 @@ fn ordinary_descriptor_writes_skip_size_queries_but_end_and_append_require_them(
     cleanup_test_tree(&root);
     operation.unwrap();
     close.unwrap();
+}
+
+#[test]
+fn public_directory_pages_preserve_relative_paths_across_continuations() {
+    use std::num::NonZeroUsize;
+    use vfsi_core::api::{ListDirOptions, Vfsi, VfsiExt};
+
+    let Some(mut backend) = connect() else { return };
+    let root = PathBuf::from(format!("/vfsi-smb-relative-pages-{}", std::process::id()));
+    let source = root.join("source");
+    backend.ensure_dir_impl(&source, 0o777).unwrap();
+    backend.chdir(&root).unwrap();
+    let fs = FsClient::new(backend);
+    for name in ["a", "b", "c"] {
+        fs.write(source.join(name), b"x").unwrap();
+    }
+    for parent in [Path::new("source"), Path::new("source/../source")] {
+        let mut names = Vec::new();
+        let mut next = None;
+        loop {
+            let page = fs
+                .vlistdir_pages(
+                    &[parent],
+                    vec![next],
+                    ListDirOptions::new(),
+                    NonZeroUsize::new(1).unwrap(),
+                )
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.listing.path, parent);
+            assert!(page.listing.entries.len() <= 1);
+            for entry in page.listing.entries {
+                assert_eq!(entry.path().parent(), Some(parent));
+                names.push(entry.file_name().unwrap().to_os_string());
+            }
+            next = page.continuation;
+            if next.is_none() {
+                break;
+            }
+        }
+        names.sort();
+        assert_eq!(names, ["a", "b", "c"]);
+    }
+    let mut backend = fs.into_inner().ok().unwrap();
+    for name in ["a", "b", "c"] {
+        backend.unlink_impl(&source.join(name)).unwrap();
+    }
+    backend.unlink_impl(&source).unwrap();
+    backend.unlink_impl(&root).unwrap();
 }
 
 #[test]

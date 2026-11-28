@@ -30,7 +30,7 @@ fn directory_attrs(directory: &Path, entry: DirectoryEntry, masks: AttrMask) -> 
     // symlinks; the bounded fallback probe fills them before projection.
     let reparse = entry.attributes.is_reparse_point();
     let mut attrs = VfAttrs {
-        file: FileOperand::from_os_path(&Path::new("/").join(directory).join(&entry.name)),
+        file: FileOperand::from_os_path(&directory.join(&entry.name)),
         masks,
         ftype: if reparse {
             VfType::Symlink
@@ -161,6 +161,8 @@ impl SmbVecFs {
                 state
             }
             None => {
+                // A listing-only client must also retry deferred cursor CLOSEs.
+                let _ = self.drain_deferred_closes();
                 let path = self.path_string(&directory)?;
                 let reader = DirectoryReader::open(self, &path, masks.contains(AttrMask::FILEID))?;
                 SmbDirectoryCursor {
@@ -243,7 +245,9 @@ impl SmbVecFs {
                 if reparse {
                     entry.attributes.0 |= FILE_ATTRIBUTE_REPARSE_POINT;
                 }
-                directory_attrs(&state.directory, entry, masks)
+                // The cursor keeps the resolved share path for SMB requests.
+                // The public page is validated against the caller's parent.
+                directory_attrs(dir, entry, masks)
             })
             .collect::<VfResult<Vec<_>>>()?;
         if complete {
@@ -323,7 +327,7 @@ mod tests {
             let attrs = directory_attrs(Path::new("source"), entry, AttrMask::MODE).unwrap();
             assert_eq!(attrs.ftype, VfType::Symlink);
             assert_eq!(attrs.mode & libc::S_IFMT, libc::S_IFLNK);
-            assert_eq!(attrs.file.path(), Some(Path::new("/source/link")));
+            assert_eq!(attrs.file.path(), Some(Path::new("source/link")));
         }
         let mut entry = DirectoryEntry::default();
         entry.name = "file".into();

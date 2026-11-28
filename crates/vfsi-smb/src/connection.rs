@@ -176,7 +176,7 @@ impl SmbVecFs {
             return Ok(());
         }
         self.close_receipts.clear();
-        let mut owners = std::mem::take(&mut self.deferred_closes);
+        let mut owners = self.take_cleanup_owners();
         owners.extend(
             self.open_files
                 .drain()
@@ -296,8 +296,19 @@ impl SmbVecFs {
         })
     }
 
+    fn take_cleanup_owners(&mut self) -> Vec<DeferredClose> {
+        let mut pending = std::mem::take(&mut self.deferred_closes);
+        pending.extend(
+            self.tree
+                .take_directory_closes()
+                .into_iter()
+                .map(|state| DeferredClose::new(self.tree.clone(), state)),
+        );
+        pending
+    }
+
     pub(super) fn drain_deferred_closes(&mut self) -> VfResult<()> {
-        let pending = std::mem::take(&mut self.deferred_closes);
+        let pending = self.take_cleanup_owners();
         let mut first = None;
         for mut owner in pending {
             if !owner.tree.is_current() {

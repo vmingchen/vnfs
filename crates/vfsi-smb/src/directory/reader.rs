@@ -151,13 +151,23 @@ impl DirectoryReader {
     }
 
     pub(super) async fn close(&mut self) -> VfRes {
-        if let Some(file_id) = self.file_id.take() {
-            self.tree
-                .close_handle(&mut self.connection, file_id)
-                .await
-                .map_err(|error| smb_error(error, 0))?;
+        if let Some(owner) = self.take_close_owner() {
+            Self::close_owner(owner).await?;
         }
         Ok(())
+    }
+
+    fn take_close_owner(&mut self) -> Option<DeferredClose> {
+        self.file_id
+            .take()
+            .map(|file_id| DeferredClose::new(self.tree.clone(), CloseState::Ready(file_id)))
+    }
+
+    async fn close_owner(mut owner: DeferredClose) -> VfRes {
+        owner.attempt().await.map_err(|error| {
+            owner.tree.retain_directory_close(owner.state);
+            error.into_cause()
+        })
     }
 
     pub(super) async fn next_batch(&mut self) -> VfResult<Option<Vec<DirectoryEntry>>> {
@@ -224,13 +234,9 @@ impl DirectoryReader {
 
 impl Drop for DirectoryReader {
     fn drop(&mut self) {
-        if let Some(file_id) = self.file_id.take() {
-            let tree = self.tree.clone();
-            let mut connection = self.connection.clone();
-            // The retained Tree pins CLOSE to its original session. Never
-            // retry a CLOSE already attempted, even after an ambiguous failure.
+        if let Some(owner) = self.take_close_owner() {
             let mut close = Box::pin(async move {
-                let _ = tree.close_handle(&mut connection, file_id).await;
+                let _ = Self::close_owner(owner).await;
             });
             // Queue CLOSE before the owner's next request when credits permit,
             // without blocking Drop. Keep the same future if it must wait.

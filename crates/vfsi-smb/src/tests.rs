@@ -1178,6 +1178,46 @@ fn sync_test_files(fs: &mut SmbVecFs, name: &str) -> (PathBuf, Vec<FileOperand>)
 }
 
 #[test]
+fn live_opening_a_directory_drains_its_session_cleanup_queue() {
+    use std::sync::atomic::Ordering;
+
+    let Some(mut fs) = sync_test_backend() else {
+        return;
+    };
+    let directory = PathBuf::from(format!("/vfsi-dir-cleanup-{}", std::process::id()));
+    fs.ensure_dir_impl(&directory, 0o777).unwrap();
+    let file = directory.join("entry");
+    let handle = fs
+        .open_raw_impl(&file, libc::O_CREAT | libc::O_RDWR, 0o666)
+        .unwrap();
+    fs.close_impl(&handle).unwrap();
+
+    let wire = fs.path_string(&fs.abs_path(&directory)).unwrap();
+    let (file_id, _) = fs
+        .raw_open(&wire, libc::O_RDONLY | libc::O_DIRECTORY)
+        .unwrap();
+    fs.tree.retain_directory_close(CloseState::Ready(file_id));
+    let before = fs.tree.close_submissions.load(Ordering::Relaxed);
+
+    let (entries, cursor) = fs
+        .read_directory_page(&directory, AttrMask::MODE, None, 1)
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        fs.tree.close_submissions.load(Ordering::Relaxed),
+        before + 1
+    );
+    assert!(fs.deferred_closes.is_empty());
+    assert!(fs.tree.take_directory_closes().is_empty());
+    let (_, end) = fs
+        .read_directory_page(&directory, AttrMask::MODE, cursor, 1)
+        .unwrap();
+    assert!(end.is_none());
+    fs.unlink_impl(&file).unwrap();
+    fs.unlink_impl(&directory).unwrap();
+}
+
+#[test]
 fn live_copy_sources_collects_identity_in_the_close_request() {
     use std::sync::atomic::Ordering;
     let Some(mut fs) = sync_test_backend() else {

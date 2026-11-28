@@ -1,7 +1,10 @@
 //! Session-scoped ownership for handles whose CLOSE must not be replayed.
 use super::*;
 use smb2::types::SessionId;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use vfsi_core::OpResult;
 
 /// Shared once per connected share, rather than copying the SDK Tree's strings
@@ -11,6 +14,7 @@ pub(super) struct ShareSession {
     connection: Connection,
     epoch: (u64, SessionId),
     retired: AtomicBool,
+    directory_closes: Mutex<Vec<CloseState>>,
     #[cfg(test)]
     pub(super) close_submissions: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -39,6 +43,7 @@ impl ShareSession {
             connection,
             epoch,
             retired: AtomicBool::new(false),
+            directory_closes: Mutex::new(Vec::new()),
             #[cfg(test)]
             close_submissions: Arc::default(),
         }
@@ -60,6 +65,7 @@ impl ShareSession {
 
     pub(super) fn is_current(&self) -> bool {
         !self.retired.load(Ordering::Acquire)
+            && !self.connection.is_disconnected()
             && self.epoch == (self.connection.generation(), self.connection.session_id())
     }
 
@@ -67,6 +73,24 @@ impl ShareSession {
     pub(super) fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         self.connection.mark_dead();
+    }
+
+    // Directory cursors can be dropped outside the backend lock. Keep their
+    // remaining CLOSE obligation on the original session for the next drain.
+    pub(super) fn retain_directory_close(&self, state: CloseState) {
+        self.directory_closes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(state);
+    }
+
+    pub(super) fn take_directory_closes(&self) -> Vec<CloseState> {
+        std::mem::take(
+            &mut *self
+                .directory_closes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
     }
 
     pub(super) async fn close_file(&self, file_id: FileId) -> OpResult<()> {
