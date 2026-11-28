@@ -5,6 +5,7 @@ import gzip
 
 import fsspec
 import pytest
+from fsspec.compression import compr
 from fsspec.core import OpenFile, OpenFiles
 
 
@@ -396,3 +397,39 @@ def test_fsspec_lazy_open_keeps_older_vector_chain(dummy_fs):
     finally:
         fs.commit_many(group)
     assert not older_objects and not pool._fds
+
+
+@pytest.mark.parametrize("cache_owned", [False, True])
+def test_lazy_codec_setup_failure_leaves_existing_transaction_append(
+    dummy_fs, monkeypatch, tmp_path, cache_owned
+):
+    target = dummy_fs
+    cache = fsspec.filesystem(
+        "blockcache",
+        fs=target,
+        cache_storage=str(tmp_path / "cache"),
+        compression="gzip",
+        skip_instance_cache=True,
+    )
+    owner = cache if cache_owned else target
+    target.pipe_file("/data", b"seed")
+    failed_setup = OSError(errno.EIO, "codec initialization failed")
+
+    def fail_setup(file, mode):
+        raise failed_setup
+
+    codec = "test-codec-setup-failure"
+    monkeypatch.setitem(compr, codec, fail_setup)
+    entry = OpenFile(cache, "/data", "wt", compression=codec)
+    with owner.transaction as transaction:
+        with owner.open("/data", "ab") as writer:
+            writer.write(b"+healthy")
+        (retained,) = transaction.files
+        with pytest.raises(OSError) as caught:
+            entry.open()
+        assert caught.value is failed_setup
+        assert not entry.fobjects
+        assert list(transaction.files) == [retained]
+        assert target.cat_file("/data") == b"seed"
+    assert target.cat_file("/data") == b"seed+healthy"
+    assert target.ls("/", detail=False) == ["nfs4:///data"]

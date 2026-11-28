@@ -1084,7 +1084,11 @@ def _install_fsspec_blockcache_wrappers():
             return original_open_file_enter(entry)
         fs = entry.fs
         opener = None
-        if entry.compression is not None and _configured_blockcache_codec(fs):
+        if (
+            entry.compression is not None
+            and _configured_blockcache_codec(fs)
+            and _normalize_mode(entry.mode) == "r"
+        ):
             # Keep the explicit outer codec and the cache's configured inner
             # codec. Opening the cache directly with an explicit codec selects
             # a single layer instead.
