@@ -138,6 +138,8 @@ impl<F: HandleBackend> OpenFile<F> {
     /// After an ambiguous close failure, remote state is unknown: do not resume
     /// data I/O just because `is_closed()` is false. This is local ownership,
     /// not proof that the server still has the descriptor open.
+    /// A successful retry can acknowledge backend-owned cleanup and retire the
+    /// local handle while remote cleanup remains pending until session teardown.
     pub fn try_close(&mut self) -> VfResult<()> {
         let Some(file) = self.file.as_ref() else {
             return Ok(());

@@ -6,29 +6,41 @@ impl SmbVecFs {
     fn close_results<T>(
         &mut self,
         files: &[FileOperand],
+        retain_receipts: bool,
         close: impl AsyncFn(usize, Arc<ShareSession>, FileId) -> (Option<T>, vfsi_core::OpResult<()>),
         mut store_metadata: impl FnMut(usize, T),
     ) -> vfsi_core::VecResult<()> {
         use vfsi_core::OpError;
         #[cfg(feature = "test-faults")]
         self.inject_open_fault(OpenFaultPoint::BeforeCloseDispatch { index: 0 })?;
+        let mut seen = HashSet::new();
         let jobs = files.iter().enumerate().map(|(index, file)| {
             let close = &close;
             let prepared = file
                 .fd()
                 .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
                 .and_then(|fd| {
+                    if files.len() > 1 && !seen.insert(fd) {
+                        return Err(std::io::Error::from_raw_os_error(ERR_EBADF as i32));
+                    }
+                    if self.close_receipts.contains(&fd) {
+                        return Ok(None);
+                    }
                     self.open_files
                         .get(&fd)
-                        .map(|open| (open.file_id, open.tree.clone()))
-                        .ok_or_else(|| std::io::Error::from_raw_os_error((ERR_EBADF) as i32))
+                        .map(|open| Some((open.file_id, open.tree.clone())))
+                        .ok_or_else(|| std::io::Error::from_raw_os_error(ERR_EBADF as i32))
                 });
             #[cfg(feature = "test-faults")]
             let injector = self.fault_injector.clone();
             async move {
                 let mut metadata = None;
                 let result: vfsi_core::OpResult<()> = async {
-                    let (file_id, tree) = prepared.map_err(OpError::not_attempted)?;
+                    let Some((file_id, tree)) = prepared.map_err(OpError::not_attempted)? else {
+                        // A retry acknowledges session-owned cleanup and
+                        // retires the token without sending another CLOSE.
+                        return Ok(());
+                    };
                     #[cfg(feature = "test-faults")]
                     if let Some(injector) = &injector {
                         injector
@@ -63,10 +75,14 @@ impl SmbVecFs {
                     match &outcome {
                         Ok(()) => {
                             self.open_files.remove(&fd);
+                            self.close_receipts.remove(&fd);
                         }
                         Err(error) if error.state() != vfsi_core::FailureState::NotAttempted => {
                             // Submitted closes retain ownership until original-tree teardown.
                             if let Some(open) = self.open_files.remove(&fd) {
+                                if retain_receipts {
+                                    self.close_receipts.insert(fd);
+                                }
                                 self.deferred_closes.push(DeferredClose::new(
                                     open.tree,
                                     CloseState::NoReplay(open.file_id),
@@ -81,11 +97,12 @@ impl SmbVecFs {
             .collect())
     }
 
-    fn retain_unsent_closes(&mut self, files: Vec<FileOperand>) {
+    fn retain_unsent_closes(&mut self, files: &[FileOperand]) {
         // Submitted failures have already moved to NoReplay. Keep cleanup
         // ownership of unsent slots without issuing another CLOSE here.
-        for file in files {
-            if let Some(open) = file.fd().and_then(|fd| self.open_files.remove(&fd)) {
+        for fd in files.iter().filter_map(FileOperand::fd) {
+            self.close_receipts.remove(&fd);
+            if let Some(open) = self.open_files.remove(&fd) {
                 self.deferred_closes.push(DeferredClose::new(
                     open.tree,
                     CloseState::Ready(open.file_id),
@@ -102,6 +119,7 @@ impl SmbVecFs {
     ) -> vfsi_core::VecResult<()> {
         let outcomes = self.close_results(
             &files,
+            false,
             async |index, tree, file_id| {
                 if reads[index].is_ok() {
                     let (identity, close) = tree.close_copy_source(file_id).await;
@@ -112,23 +130,32 @@ impl SmbVecFs {
             },
             store_identity,
         );
-        self.retain_unsent_closes(files);
+        self.retain_unsent_closes(&files);
         outcomes
+    }
+
+    fn close_files(
+        &mut self,
+        files: &[FileOperand],
+        retain_receipts: bool,
+    ) -> vfsi_core::VecResult<()> {
+        self.close_results(
+            files,
+            retain_receipts,
+            async |_, tree, file_id| (None, tree.close_file(file_id).await),
+            |_, ()| {},
+        )
     }
 }
 
 impl HandleBackend for SmbVecFs {
     fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
-        self.close_results(
-            files,
-            async |_, tree, file_id| (None, tree.close_file(file_id).await),
-            |_, ()| {},
-        )
+        self.close_files(files, true)
     }
 
     fn vclose_owned_impl(&mut self, files: Vec<FileOperand>) -> vfsi_core::VecResult<()> {
-        let outcomes = self.vclose_impl(&files);
-        self.retain_unsent_closes(files);
+        let outcomes = self.close_files(&files, false);
+        self.retain_unsent_closes(&files);
         outcomes
     }
 
@@ -136,11 +163,12 @@ impl HandleBackend for SmbVecFs {
         let fd = file
             .fd()
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        if self.close_receipts.remove(&fd) {
+            return Ok(());
+        }
         if self.open_files.contains_key(&fd) {
             self.close_impl(file)
         } else {
-            // Submitted closes transfer uncertain ownership to the backend;
-            // draining never resubmits an already-attempted FileId.
             self.drain_deferred_closes()
         }
     }
@@ -201,20 +229,15 @@ impl HandleBackend for SmbVecFs {
 
     fn close_impl(&mut self, file: &FileOperand) -> VfResult<()> {
         let result = vfsi_core::internal::collect_vec_result(
-            self.vclose_impl(std::slice::from_ref(file)),
+            self.close_files(std::slice::from_ref(file), false),
             1,
         )
         .map_err(vfsi_core::IndexedError::into_cause)
         .map(|_| ());
-        if result.is_err()
-            && let Some(open) = file.fd().and_then(|fd| self.open_files.remove(&fd))
-        {
+        if result.is_err() {
             // A scalar backend close consumes cleanup ownership even if
             // submission was rejected. Borrowed vclose keeps unsent handles.
-            self.deferred_closes.push(DeferredClose::new(
-                open.tree,
-                CloseState::Ready(open.file_id),
-            ));
+            self.retain_unsent_closes(std::slice::from_ref(file));
         }
         result
     }

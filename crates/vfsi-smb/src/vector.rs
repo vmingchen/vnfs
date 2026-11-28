@@ -133,8 +133,14 @@ impl VectorBackend for SmbVecFs {
                     .map_err(OpError::not_attempted)
             },
         );
-        let jobs = requests.map(|request| {
+        let malformed_create = std::cell::Cell::new(false);
+        #[cfg(feature = "test-faults")]
+        let injector = self.fault_injector.clone();
+        let jobs = requests.enumerate().map(|(index, request)| {
             let connection = connection.clone();
+            let malformed_create = &malformed_create;
+            #[cfg(feature = "test-faults")]
+            let injector = injector.clone();
 
             async move {
                 let request = request?;
@@ -142,15 +148,23 @@ impl VectorBackend for SmbVecFs {
                     .execute(Command::Create, &request, Some(tree_id))
                     .await
                     .map_err(|error| protocol::wire_failure(smb_error(error, 0), None))?;
-                require_status(&frame, Command::Create, 0)
+                require_status(&frame, Command::Create, index)
                     .map_err(|error| protocol::wire_failure(error, None))?;
-                let response =
-                    CreateResponse::unpack(&mut ReadCursor::new(&frame.body)).map_err(|error| {
-                        OpError::unknown(
-                            vfsi_core::internal::errors::invalid_reply(error.to_string()),
-                            None,
-                        )
-                    })?;
+                let body = frame.body.as_slice();
+                #[cfg(feature = "test-faults")]
+                let body = if injector.as_ref().is_some_and(|injector| {
+                    injector
+                        .check(&OpenFaultPoint::MalformedSmbCreateReply { index })
+                        .is_err()
+                }) {
+                    &[]
+                } else {
+                    body
+                };
+                let response = protocol::decode_standalone_create(body).map_err(|error| {
+                    malformed_create.set(true);
+                    OpError::unknown(error, None)
+                })?;
                 Ok::<_, OpError>((response.file_id, response.end_of_file))
             }
         });
@@ -181,6 +195,26 @@ impl VectorBackend for SmbVecFs {
             }
             results
         });
+        if malformed_create.get() {
+            // Wait for confirmed siblings before retiring the shared epoch
+            // so ordinary server errors and the unsent suffix keep their
+            // original outcomes. No successful handle survives retirement.
+            self.tree.retire();
+            return Ok(results
+                .into_iter()
+                .map(|result| {
+                    result.and_then(|_| {
+                        Err(OpError::failed(
+                            vfsi_core::internal::errors::transport(
+                                vfsi_core::TransportKind::Connection,
+                                "SMB CREATE handle invalidated by session retirement",
+                            ),
+                            None,
+                        ))
+                    })
+                })
+                .collect());
+        }
         #[cfg(feature = "test-faults")]
         if let Err(error) = self.inject_open_fault(OpenFaultPoint::AfterReply { chunk: 0 }) {
             let closes = results.iter().filter_map(|result| {

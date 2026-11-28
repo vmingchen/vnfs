@@ -195,9 +195,7 @@ impl SmbVecFs {
                 Some(tree_id),
             ))
             .map_err(|e| smb_error(e, index))?;
-        require_status(&frame, Command::Create, index)?;
-        let response = CreateResponse::unpack(&mut ReadCursor::new(&frame.body))
-            .map_err(|e| smb_error(e, index))?;
+        let response = self.decode_create_or_retire(&frame, index)?;
         let result = self.set_times_handle(response.file_id, atime, mtime, index);
         let close = self.close_temporary_handle(response.file_id);
         result.and(close)
@@ -250,9 +248,7 @@ impl SmbVecFs {
                 Some(self.tree.tree_id),
             ))
             .map_err(|error| smb_error(error, 0))?;
-        require_status(&frame, Command::Create, 0)?;
-        let opened = CreateResponse::unpack(&mut ReadCursor::new(&frame.body))
-            .map_err(|error| smb_error(error, 0))?;
+        let opened = self.decode_create_or_retire(&frame, 0)?;
         let result = self.query_handle_info(opened.file_id);
         let close = self.close_temporary_handle(opened.file_id);
         result.and_then(|info| close.map(|()| info))

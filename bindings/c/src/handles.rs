@@ -269,7 +269,7 @@ pub unsafe extern "C" fn vfsi_openv(
                 }
             }
             if let Ok(mut backend) = fs.fs.lock() {
-                let _ = backend.vclose_impl(&opened);
+                let _ = backend.vclose_owned_impl(opened);
             }
             fail_batch!(results, vfsi_result::from_indexed(error), true);
         }
@@ -279,6 +279,8 @@ pub unsafe extern "C" fn vfsi_openv(
 }
 
 /// Close a descriptor array in one backend vector call.
+/// A successful retry can release the descriptor after an earlier failure
+/// transferred remote cleanup to the backend's original session.
 ///
 /// # Safety
 /// All pointers, buffers and callbacks must satisfy the module-level C

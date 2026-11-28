@@ -403,6 +403,8 @@ pub trait Vfsi {
     /// Unlike [`close_files`](super::VfsiExt::close_files), this borrows the handles. After an error,
     /// `is_closed()` reports local cleanup ownership only; reconcile/close the
     /// retained handles rather than resuming ordinary I/O as if nothing happened.
+    /// A successful retry can retire a local handle after cleanup has already
+    /// transferred to the backend and remains pending until session teardown.
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt, FileHandle, OpenFlags, OpenOp, WriteOp};

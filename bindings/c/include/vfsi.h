@@ -831,6 +831,8 @@ struct vfsi_result vfsi_openv(struct vfsi_fs *fs,
 
 /**
  * Close a descriptor array in one backend vector call.
+ * A successful retry can release the descriptor after an earlier failure
+ * transferred remote cleanup to the backend's original session.
  *
  * # Safety
  * All pointers, buffers and callbacks must satisfy the module-level C

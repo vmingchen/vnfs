@@ -9,13 +9,11 @@ use smb2::msg::directory_info::parse_entries;
 use smb2::msg::query_directory::{
     FileInformationClass, QueryDirectoryFlags, QueryDirectoryRequest, QueryDirectoryResponse,
 };
-use smb2::types::SessionId;
 
 pub(super) struct DirectoryReader {
     connection: Connection,
     tree: Arc<ShareSession>,
     runtime: tokio::runtime::Handle,
-    session: (u64, SessionId),
     file_id: Option<FileId>,
     class: FileInformationClass,
     restart: bool,
@@ -28,15 +26,14 @@ impl DirectoryReader {
         let mut request = fs.open_request(path, libc::O_RDONLY | libc::O_DIRECTORY)?;
         request.create_options = 1; // FILE_DIRECTORY_FILE; preserve ordinary root following.
         let mut retried = false;
-        let (connection, session, frame) = loop {
+        let (connection, frame) = loop {
             let connection = fs.client.connection_mut().clone();
-            let session = (connection.generation(), connection.session_id());
             match fs.runtime.block_on(connection.execute(
                 Command::Create,
                 &request,
                 Some(fs.tree.tree_id),
             )) {
-                Ok(frame) => break (connection, session, frame),
+                Ok(frame) => break (connection, frame),
                 Err(error) if !retried && fs.can_recover_path_read(&error) => {
                     // FILE_OPEN has not mutated the namespace, and no
                     // enumeration has started.
@@ -46,9 +43,7 @@ impl DirectoryReader {
                 Err(error) => return Err(smb_error(error, 0)),
             }
         };
-        require_status(&frame, Command::Create, 0)?;
-        let opened = CreateResponse::unpack(&mut ReadCursor::new(&frame.body))
-            .map_err(|error| smb_error(error, 0))?;
+        let opened = fs.decode_create_or_retire(&frame, 0)?;
         Ok(Self {
             buffer_len: connection
                 .params()
@@ -56,7 +51,6 @@ impl DirectoryReader {
             connection,
             tree: fs.tree.clone(),
             runtime: fs.runtime.handle().clone(),
-            session,
             file_id: Some(opened.file_id),
             class: if index_numbers {
                 FileInformationClass::FileIdBothDirectoryInformation
@@ -69,7 +63,7 @@ impl DirectoryReader {
     }
 
     fn file_id(&self) -> VfResult<FileId> {
-        if self.session != (self.connection.generation(), self.connection.session_id()) {
+        if !self.tree.is_current() {
             return Err(vfsi_core::internal::errors::transport(
                 vfsi_core::TransportKind::Other,
                 "SMB directory cursor session was invalidated",

@@ -920,6 +920,19 @@ pub(super) fn require_status(
     }
 }
 
+/// Decode a confirmed standalone CREATE. If this fails, a usable FileId
+/// cannot be established and cleanup must retire the original session.
+pub(super) fn decode_standalone_create(body: &[u8]) -> VfResult<CreateResponse> {
+    let response = CreateResponse::unpack(&mut ReadCursor::new(body))
+        .map_err(|error| vfsi_core::internal::errors::invalid_reply(error.to_string()))?;
+    if response.file_id == FileId::SENTINEL {
+        return Err(vfsi_core::internal::errors::invalid_reply(
+            "standalone SMB CREATE returned a related-operation FileId",
+        ));
+    }
+    Ok(response)
+}
+
 pub(super) struct OpenCompoundResponseState<T, E> {
     pub(super) file_id: FileId,
     pub(super) operation_responses: Vec<Result<T, E>>,

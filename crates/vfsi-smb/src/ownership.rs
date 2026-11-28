@@ -1,15 +1,16 @@
 //! Session-scoped ownership for handles whose CLOSE must not be replayed.
 use super::*;
 use smb2::types::SessionId;
+use std::sync::atomic::{AtomicBool, Ordering};
 use vfsi_core::OpResult;
 
 /// Shared once per connected share, rather than copying the SDK Tree's strings
 /// into each retained file or error owner.
-#[derive(Clone)]
 pub(super) struct ShareSession {
     tree: Tree,
     connection: Connection,
     epoch: (u64, SessionId),
+    retired: AtomicBool,
     #[cfg(test)]
     pub(super) close_submissions: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -37,6 +38,7 @@ impl ShareSession {
             tree,
             connection,
             epoch,
+            retired: AtomicBool::new(false),
             #[cfg(test)]
             close_submissions: Arc::default(),
         }
@@ -51,11 +53,20 @@ impl ShareSession {
     /// generation load is atomic; do not lock SDK crypto once per input merely
     /// to reread the session ID already captured in each tree's epoch.
     pub(super) fn owns_live_file(&self, owner: &Self) -> bool {
-        self.same_tree(owner) && self.epoch.0 == self.connection.generation()
+        self.same_tree(owner)
+            && !owner.retired.load(Ordering::Acquire)
+            && self.epoch.0 == self.connection.generation()
     }
 
     pub(super) fn is_current(&self) -> bool {
-        self.epoch == (self.connection.generation(), self.connection.session_id())
+        !self.retired.load(Ordering::Acquire)
+            && self.epoch == (self.connection.generation(), self.connection.session_id())
+    }
+
+    /// Retire an epoch that can no longer account for its remote handles.
+    pub(super) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.connection.mark_dead();
     }
 
     pub(super) async fn close_file(&self, file_id: FileId) -> OpResult<()> {

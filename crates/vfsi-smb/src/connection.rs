@@ -110,6 +110,7 @@ impl SmbVecFs {
             cwd: PathBuf::new(),
             next_fd: 0,
             open_files: HashMap::new(),
+            close_receipts: HashSet::new(),
             deferred_closes: Vec::new(),
             server_copy_enabled: cfg!(feature = "server-copy"),
             disconnected: false,
@@ -174,6 +175,7 @@ impl SmbVecFs {
         if self.disconnected {
             return Ok(());
         }
+        self.close_receipts.clear();
         let mut owners = std::mem::take(&mut self.deferred_closes);
         owners.extend(
             self.open_files
@@ -289,7 +291,9 @@ impl SmbVecFs {
     }
 
     pub(super) fn insert_open_file(&mut self, open: SmbOpen) -> VfResult<Fd> {
-        vfsi_core::insert_fd(&mut self.next_fd, &mut self.open_files, open)
+        vfsi_core::insert_fd_unreserved(&mut self.next_fd, &mut self.open_files, open, |fd| {
+            self.close_receipts.contains(&fd)
+        })
     }
 
     pub(super) fn drain_deferred_closes(&mut self) -> VfResult<()> {
@@ -382,8 +386,30 @@ impl SmbVecFs {
                 Some(tree_id),
             ))
             .map_err(|e| smb_error(e, 0))?;
-        require_status(&frame, Command::Create, 0)?;
-        CreateResponse::unpack(&mut ReadCursor::new(&frame.body)).map_err(|e| smb_error(e, 0))
+        self.decode_create_or_retire(&frame, 0)
+    }
+
+    pub(super) fn decode_create_or_retire(
+        &self,
+        frame: &smb2::client::Frame,
+        index: usize,
+    ) -> VfResult<CreateResponse> {
+        require_status(frame, Command::Create, index)?;
+        let body = frame.body.as_slice();
+        #[cfg(feature = "test-faults")]
+        let body = if self
+            .inject_open_fault(OpenFaultPoint::MalformedSmbCreateReply { index })
+            .is_err()
+        {
+            &[]
+        } else {
+            body
+        };
+        protocol::decode_standalone_create(body).inspect_err(|_| {
+            // End the socket to release non-durable opens on this epoch.
+            // The malformed reply cannot be used to send a targeted CLOSE.
+            self.tree.retire();
+        })
     }
 
     #[cfg(all(test, feature = "test-faults"))]

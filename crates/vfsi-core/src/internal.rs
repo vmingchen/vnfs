@@ -279,6 +279,9 @@ pub mod faults {
         BeforeCopyCleanup {
             destination: bool,
         },
+        MalformedSmbCreateReply {
+            index: usize,
+        },
         BeforeGetattrDispatch,
         BeforeCopySourceAttrs,
         AfterCopySourceAttrs {

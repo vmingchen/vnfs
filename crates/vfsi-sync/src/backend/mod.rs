@@ -223,7 +223,7 @@ pub trait HandleBackend {
 
     fn open_impl(&mut self, request: &OpenOp) -> VfResult<FileOperand>;
 
-    /// Close independent descriptors, retiring only confirmed successes.
+    /// Close independent descriptors, retiring confirmed successes and acknowledged cleanup handoffs.
     /// Failure retains the backend's cleanup ownership.
     fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()>;
 

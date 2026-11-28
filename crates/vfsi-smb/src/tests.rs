@@ -1390,7 +1390,10 @@ fn live_close_lost_reply_retains_only_uncertain_owner() {
     assert!(!fs.deferred_closes[0].can_attempt());
     assert!(fs.read_raw_impl(&files[1], 0, 1).is_err());
 
+    let lost_fd = files[1].fd().unwrap();
+    fs.next_fd = lost_fd - 1;
     let replacement = fs.open_raw_impl(&path, libc::O_RDWR, 0o666).unwrap();
+    assert_ne!(replacement.fd(), Some(lost_fd));
     fs.write_raw_impl(&replacement, 0, b"replacement").unwrap();
     // Model server FileId reuse deterministically: a replay of this quarantined
     // owner would close the healthy replacement handle.
@@ -1401,6 +1404,16 @@ fn live_close_lost_reply_retains_only_uncertain_owner() {
         .close_submissions
         .load(std::sync::atomic::Ordering::Relaxed);
     fs.drain_deferred_closes().unwrap();
+    let retried = fs
+        .vclose_impl(&[files[1].clone(), files[1].clone()])
+        .unwrap();
+    assert!(retried[0].is_ok());
+    assert_eq!(
+        retried[1].as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::NotAttempted
+    );
+    assert!(fs.close_receipts.is_empty());
+    assert_eq!(fs.deferred_closes.len(), 1);
     fs.drain_deferred_closes().unwrap();
     assert_eq!(
         fs.tree
@@ -1425,6 +1438,119 @@ fn live_close_lost_reply_retains_only_uncertain_owner() {
         return;
     };
     fs.unlink_impl(&path).unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
+fn live_typed_smb_close_retry_retires_the_handle_without_replay() {
+    use std::sync::atomic::Ordering;
+    use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
+    let Some(mut fs) = sync_test_backend() else {
+        return;
+    };
+    let (path, files) = sync_test_files(&mut fs, "typed-close-retry");
+    fs.vclose_owned_impl(files).unwrap();
+    let script = Arc::new(FaultScript::one(
+        OpenFaultPoint::AfterCloseReply { index: 0 },
+        vfsi_core::internal::errors::transport(vfsi_core::TransportKind::Other, "lost CLOSE reply"),
+    ));
+    fs.set_fault_injector(script.clone());
+    let submissions = fs.tree.close_submissions.clone();
+    let before = submissions.load(Ordering::Relaxed);
+    let client = vfsi_sync::FsClient::new(fs);
+    let mut file = client.open(&path).unwrap();
+    assert!(file.try_close().is_err());
+    assert!(script.is_consumed());
+    assert!(!file.is_closed());
+    assert_eq!(submissions.load(Ordering::Relaxed), before + 1);
+    file.try_close().unwrap();
+    assert!(file.is_closed());
+    drop(file);
+    let mut fs = client
+        .into_inner()
+        .ok()
+        .expect("typed handle released its client");
+    assert!(fs.close_receipts.is_empty());
+    assert_eq!(submissions.load(Ordering::Relaxed), before + 1);
+    fs.unlink_impl(&path).unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
+fn live_malformed_standalone_create_retires_the_original_session() {
+    use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
+    use vfsi_core::{FailureState, TransportKind, transport_kind};
+    let Some(mut fs) = sync_test_backend() else {
+        return;
+    };
+    let (path, files) = sync_test_files(&mut fs, "malformed-create");
+    fs.vclose_owned_impl(files).unwrap();
+    let missing = path.with_extension("missing");
+
+    let missing_error = fs.open_raw_impl(&missing, libc::O_RDONLY, 0).unwrap_err();
+    assert_eq!(missing_error.kind(), std::io::ErrorKind::NotFound);
+    assert!(!fs.client.is_disconnected());
+    let retained = fs.open_raw_impl(&path, libc::O_RDONLY, 0).unwrap();
+    let old_tree = fs.tree.clone();
+    let generation = fs.client.connection().generation();
+    let script = Arc::new(FaultScript::one(
+        OpenFaultPoint::MalformedSmbCreateReply { index: 0 },
+        std::io::Error::from_raw_os_error(libc::EIO),
+    ));
+    fs.set_fault_injector(script.clone());
+    let error = fs.open_raw_impl(&path, libc::O_RDONLY, 0).unwrap_err();
+    assert!(script.is_consumed());
+    assert_eq!(transport_kind(&error), Some(TransportKind::InvalidReply));
+    assert!(fs.client.is_disconnected());
+    assert!(fs.read_raw_impl(&retained, 0, 1).is_err());
+    let before = old_tree
+        .close_submissions
+        .load(std::sync::atomic::Ordering::Relaxed);
+    fs.close_impl(&retained).unwrap();
+    assert_eq!(
+        old_tree
+            .close_submissions
+            .load(std::sync::atomic::Ordering::Relaxed),
+        before
+    );
+    assert!(fs.open_files.is_empty());
+    let request = OpenOp::for_positioned_io(&path, OpenFlags::READ);
+    let opened = fs.vopen_impl(&[request]).unwrap().remove(0).unwrap();
+    assert!(fs.client.connection().generation() > generation);
+    fs.close_impl(&opened).unwrap();
+
+    let mut fs = sync_test_backend().unwrap();
+    let script = Arc::new(FaultScript::one(
+        OpenFaultPoint::MalformedSmbCreateReply { index: 2 },
+        std::io::Error::from_raw_os_error(libc::EIO),
+    ));
+    fs.set_fault_injector(script.clone());
+    let paths = [
+        missing.as_path(),
+        path.as_path(),
+        path.as_path(),
+        path.as_path(),
+    ];
+    let outcomes = fs
+        .vopen_raw_impl(&paths, &[libc::O_RDONLY; 4], &[0; 4])
+        .unwrap();
+    assert!(script.is_consumed());
+    let errors: Vec<_> = outcomes.into_iter().map(Result::unwrap_err).collect();
+    assert_eq!(errors[0].cause().kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(errors[1].state(), FailureState::Failed);
+    assert_eq!(
+        transport_kind(errors[1].cause()),
+        Some(TransportKind::Connection)
+    );
+    assert_eq!(errors[2].state(), FailureState::Unknown);
+    assert_eq!(
+        transport_kind(errors[2].cause()),
+        Some(TransportKind::InvalidReply)
+    );
+    assert_eq!(errors[3].state(), FailureState::NotAttempted);
+    assert!(fs.client.is_disconnected());
+    assert!(fs.open_files.is_empty());
+    sync_test_backend().unwrap().unlink_impl(&path).unwrap();
 }
 
 #[cfg(feature = "test-faults")]
