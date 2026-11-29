@@ -1684,6 +1684,11 @@ impl NfsClient {
         self.with_fs(py, |fs| Ok(fs.smb_dialect()))
     }
 
+    /// Maximum READ operations this server safely accepts in one compound.
+    fn max_reads_per_compound(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_fs(py, |fs| Ok(fs.max_reads_per_compound()))
+    }
+
     /// Current backend capability bitset (see CAP_SERVER_COPY).
     fn capabilities(&self, py: Python<'_>) -> PyResult<u64> {
         self.with_fs(py, |fs| Ok(fs.capabilities().bits()))
@@ -3196,6 +3201,9 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
     fn nfs_minorversion(&self) -> Option<u32> {
         None
     }
+    fn max_reads_per_compound(&self) -> usize {
+        usize::MAX
+    }
     fn smb_dialect(&self) -> Option<u16> {
         None
     }
@@ -3223,6 +3231,10 @@ impl BindingBackend for vfsi_nfs::NfsVecFs {
 
     fn nfs_minorversion(&self) -> Option<u32> {
         Some(self.minorversion())
+    }
+
+    fn max_reads_per_compound(&self) -> usize {
+        vfsi_nfs::NfsVecFs::max_reads_per_compound(self)
     }
 }
 #[cfg(feature = "smb")]

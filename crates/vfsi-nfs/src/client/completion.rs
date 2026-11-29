@@ -102,13 +102,18 @@ impl super::NfsClient {
                 vfsi_core::StatusCode::Nfs(nfsv41_sys::nfsstat4_NFS4ERR_REQ_TOO_BIG),
             ));
         }
+        let read_limit = if tag == b"readv" {
+            self.session.read_ops_per_compound()
+        } else {
+            usize::MAX
+        };
         let mut out = Vec::with_capacity(ops.len());
         let mut dispatched = false;
         let mut max_items = usize::MAX;
         while out.len() < ops.len() {
             let start = out.len();
             let capacity = match self.op_budget_for(tag, 1 + OPS).batch_capacity(OPS) {
-                Ok(capacity) => capacity.min(max_items),
+                Ok(capacity) => capacity.min(max_items).min(read_limit),
                 Err(error) => {
                     let cause = vfsi_core::internal::errors::from_rpc(error);
                     if !dispatched {

@@ -3,9 +3,72 @@
 import bz2
 import errno
 import gzip
+import sys
+import tracemalloc
 
+import fsspec
 import pytest
 from fsspec.compression import compr
+
+
+@pytest.mark.parametrize("method", ["read", "read1", "readline", "readlines"])
+@pytest.mark.parametrize("limit", [16 << 20, sys.maxsize])
+def test_lazy_codec_reads_small_files_with_large_budget(tmp_path, method, limit):
+    data = b"tiny\n"
+    (tmp_path / "tiny.gz").write_bytes(gzip.compress(data))
+    opened = fsspec.open(
+        "nfs4:///tiny.gz",
+        "rb",
+        compression="gzip",
+        backend="dummy",
+        dummy_root=str(tmp_path),
+        read_all_max_total_bytes=limit,
+        skip_instance_cache=True,
+    )
+    try:
+        with opened as file:
+            tracemalloc.start()
+            try:
+                got = getattr(file, method)()
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+    finally:
+        opened.fs.close()
+
+    assert got == ([data] if method == "readlines" else data)
+    assert peak < 1 << 20
+
+
+@pytest.mark.parametrize("method", ["read", "readline", "readlines"])
+def test_lazy_codec_rewinds_on_multi_chunk_budget_failure(tmp_path, method):
+    data = b"a" * (100 << 10)
+    if method == "readlines":
+        data = b"first line\n" + data
+    (tmp_path / "large.gz").write_bytes(gzip.compress(data))
+    opened = fsspec.open(
+        "nfs4:///large.gz",
+        "rb",
+        compression="gzip",
+        backend="dummy",
+        dummy_root=str(tmp_path),
+        read_all_max_total_bytes=80 << 10,
+        skip_instance_cache=True,
+    )
+    try:
+        with opened as file:
+            with pytest.raises(OSError) as caught:
+                getattr(file, method)()
+            assert caught.value.errno == errno.EFBIG
+            assert file.tell() == 0
+            assert file.read(4) == data[:4]
+
+            file.seek(0)
+            opened.fs.read_all_max_total_bytes = len(data)
+            expected = data.splitlines(keepends=True) if method == "readlines" else data
+            assert getattr(file, method)() == expected
+    finally:
+        opened.fs.close()
 
 
 @pytest.mark.parametrize("direction", ["get", "put"])

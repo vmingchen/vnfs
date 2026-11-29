@@ -616,6 +616,12 @@ impl NfsVecFs {
         self.nfs.minorversion()
     }
 
+    /// Maximum READ operations this server safely accepts in one compound.
+    #[doc(hidden)]
+    pub fn max_reads_per_compound(&self) -> usize {
+        self.nfs.max_reads_per_compound()
+    }
+
     /// Whether this connection will currently attempt NFSv4.2 server COPY.
     /// The value becomes false if the server rejects COPY at runtime.
     pub fn server_copy_enabled(&self) -> bool {

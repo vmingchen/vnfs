@@ -24,13 +24,15 @@ def dummy_fs(tmp_path):
 
 @pytest.fixture
 def nfs_fs():
-    """An NFS-backed filesystem under the ubuntu-writable /export/git area."""
+    """An NFS-backed filesystem under a writable directory on the export."""
     host, minor_version = nfs_config()
     if not nfs_reachable(host, minor_version):
         if _required("VFSI_NFS_REQUIRED"):
             pytest.fail(f"required NFS server {host!r} is not reachable")
         pytest.skip(f"NFS server {host!r} is not reachable")
-    root = f"git/nfs4fs_it_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    parent = os.environ.get("VFSI_NFS_TEST_ROOT", "git").strip("/")
+    name = f"nfs4fs_it_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    root = f"{parent}/{name}" if parent else name
     fs = fsspec.filesystem(
         "nfs4", host=host, root=root, minor_version=minor_version, auth="auth_sys"
     )

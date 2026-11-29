@@ -11,6 +11,7 @@ import os
 import posixpath
 import shutil
 import stat
+import sys
 import tempfile
 import threading
 import uuid
@@ -37,6 +38,8 @@ from ._caching import _BACKGROUND_PREFETCH, _Nfs4BackgroundCache, _Nfs4MMapCache
 
 __all__ = ["VfsiFile", "VfsiFileSystem"]
 
+_CODEC_READ_CHUNK = 64 << 10
+_CODEC_MAX_READ_CHUNK = 1 << 20
 _MEMORY_PATH = "<memory>"
 _OPERATION_WRITERS = ContextVar("vfsi_operation_writers", default=None)
 _SCALAR_CACHE_SETUP = ContextVar("vfsi_scalar_cache_setup", default=None)
@@ -713,24 +716,41 @@ class _OwnedStream(io.IOBase):
         self._check_open()
         return self._stream.fileno()
 
-    def _read_bounded(self, method, size, *, advances=True):
+    def _read_bounded(self, method, size, *, single=False, line=False, advances=True):
         self._check_open()
         size = -1 if size is None else operator.index(size)
         fs = self._policy_fs
         if fs is None:
             return method(size)
         limit = fs.read_all_max_total_bytes
-        # A one-byte sentinel distinguishes EOF at the cap from an oversized
-        # decoded result. Never ask a codec to materialize unbounded output.
-        bounded = limit + 1 if size < 0 else min(size, limit + 1)
-        data = method(bounded)
-        try:
-            fs._check_read_allocation(len(data), self._read_path)
-        except OSError as error:
-            if advances:
-                self._rewind_rejected_read(len(data), error)
-            raise
-        return data
+        # Probe one byte past the budget while keeping each decoder request
+        # within Py_ssize_t and avoiding a budget-sized allocation for tiny files.
+        remaining = limit + 1 if size < 0 else min(size, limit + 1)
+        step = sys.maxsize if single and size >= 0 else _CODEC_READ_CHUNK
+        chunks = []
+        consumed = 0
+        while True:
+            requested = min(remaining, step)
+            data = method(requested)
+            consumed += len(data)
+            if consumed > limit:
+                error = _allocation_error(self._read_path, consumed, limit)
+                if advances:
+                    self._rewind_rejected_read(consumed, error)
+                raise error
+            if (
+                single
+                or len(data) < requested
+                or len(data) >= remaining
+                or (line and data.endswith(b"\n"))
+            ):
+                if not chunks:
+                    return data
+                chunks.append(data)
+                return b"".join(chunks)
+            chunks.append(data)
+            remaining -= len(data)
+            step = min(step * 2, _CODEC_MAX_READ_CHUNK)
 
     def _rewind_rejected_read(self, consumed, error):
         try:
@@ -744,16 +764,16 @@ class _OwnedStream(io.IOBase):
 
     def read1(self, size=-1):
         method = getattr(self._stream, "read1", self._stream.read)
-        return self._read_bounded(method, size)
+        return self._read_bounded(method, size, single=True)
 
     def peek(self, size=0):
         # Codecs treat size as a hint and may return more; check actual bytes.
         return self._read_bounded(
-            self._stream.peek, operator.index(size), advances=False
+            self._stream.peek, operator.index(size), single=True, advances=False
         )
 
     def readline(self, size=-1):
-        return self._read_bounded(self._stream.readline, size)
+        return self._read_bounded(self._stream.readline, size, line=True)
 
     def readlines(self, hint=-1):
         self._check_open()
@@ -767,7 +787,7 @@ class _OwnedStream(io.IOBase):
         while True:
             # Read one byte past the remaining budget to distinguish EOF from
             # a line that would put the returned list over the limit.
-            line = self._stream.readline(limit - consumed + 1)
+            line = self.readline(limit - consumed + 1)
             if not line:
                 return lines
             consumed += len(line)
