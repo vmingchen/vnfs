@@ -3425,6 +3425,27 @@ mod tests {
     }
 
     #[test]
+    fn recursive_copy_rejects_destination_child_alias_into_source() {
+        let (root, mut backend) = fs("copy-child-alias-loop");
+        std::fs::create_dir_all(root.0.join("source/sub/deeper")).unwrap();
+        std::fs::create_dir(root.0.join("destination")).unwrap();
+        std::os::unix::fs::symlink("../source/sub/deeper", root.0.join("destination/sub")).unwrap();
+        let result = backend.copy_tree_impl(
+            Path::new("/source"),
+            Path::new("/destination"),
+            false,
+            false,
+        );
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::read_dir(root.0.join("source/sub/deeper"))
+                .unwrap()
+                .count(),
+            0,
+        );
+    }
+
+    #[test]
     fn recursive_copy_preserves_unrelated_destination_aliases() {
         let (root, mut backend) = fs("copy-benign-alias");
         std::fs::create_dir_all(root.0.join("source/sub")).unwrap();
@@ -3436,6 +3457,16 @@ mod tests {
             .unwrap();
         assert_eq!(
             std::fs::read(root.0.join("external/new/sub/file")).unwrap(),
+            b"payload"
+        );
+
+        std::fs::create_dir(root.0.join("existing")).unwrap();
+        std::os::unix::fs::symlink("../external", root.0.join("existing/sub")).unwrap();
+        backend
+            .copy_tree_impl(Path::new("/source"), Path::new("/existing"), false, false)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(root.0.join("external/file")).unwrap(),
             b"payload"
         );
     }
@@ -3461,6 +3492,28 @@ mod tests {
                 std::fs::read(root.0.join("parent/source/file")).unwrap(),
                 b"payload"
             );
+        }
+    }
+
+    #[test]
+    fn recursive_copy_rejects_ancestor_merge_back_into_source() {
+        let (root, mut backend) = fs("copy-overlapping-ancestor");
+        let source = root.0.join("parent/source");
+        std::fs::create_dir_all(source.join("source")).unwrap();
+        std::fs::write(source.join("file"), b"original").unwrap();
+        std::fs::write(source.join("source/file"), b"nested").unwrap();
+        std::os::unix::fs::symlink("parent", root.0.join("alias")).unwrap();
+        for destination in ["/parent", "/alias"] {
+            let error = backend
+                .copy_tree_impl(
+                    Path::new("/parent/source"),
+                    Path::new(destination),
+                    false,
+                    false,
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(std::fs::read(source.join("file")).unwrap(), b"original");
         }
     }
 
