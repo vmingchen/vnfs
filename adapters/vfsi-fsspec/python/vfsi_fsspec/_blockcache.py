@@ -23,10 +23,11 @@ from glob import has_magic
 
 from fsspec import registry
 from fsspec.caching import MMapCache
-from fsspec.core import OpenFile
+from fsspec.core import OpenFile, get_compression
 from fsspec.exceptions import BlocksizeMismatchError
 from fsspec.implementations.cache_mapper import HashCacheMapper
 from fsspec.implementations.cached import CachingFileSystem, SimpleCacheFileSystem
+from fsspec.transaction import Transaction
 
 from ._caching import _Nfs4MMapCache
 from ._fs import (
@@ -41,6 +42,7 @@ from ._fs import (
     _rebase_error,
     _require_size,
     _stale_handle_error,
+    _VfsiTransaction,
 )
 
 _CACHE_FORMAT_KEY = "nfs4fs_blockcache_format"
@@ -899,14 +901,52 @@ def _is_compatible_backend(cache_fs):
     return isinstance(getattr(cache_fs, "fs", None), _TARGET_TYPES)
 
 
+def _configured_codec(fs):
+    return fs.compression if type(fs) is CachingFileSystem else None
+
+
+class _RawBlockCache:
+    """Use upstream's sparse cache on the stored byte stream."""
+
+    compression = None
+
+    def __init__(self, cache_fs):
+        self._cache_fs = cache_fs
+
+    def __getattr__(self, name):
+        return getattr(self._cache_fs, name)
+
+
 def _open_many_with_cache(cache_fs, open_files):
     if not _is_compatible_backend(cache_fs):
         return _delegate_open_many(cache_fs, open_files)
-    for open_file in open_files:
+    modes = [
         _normalize_mode(
             open_file.mode, compression=getattr(open_file, "compression", None)
         )
+        for open_file in open_files
+    ]
     _register_cache(cache_fs)
+    target = cache_fs.fs
+    if type(cache_fs) is CachingFileSystem and any(mode != "r" for mode in modes):
+        owner = cache_fs if cache_fs._intrans else target
+        if owner._intrans:
+            if any("+" in mode for mode in modes):
+                raise NotImplementedError("transactional update modes are unsupported")
+            with target._rollback_transaction_writers(
+                transaction=owner.transaction
+            ) as open_tracked:
+                return open_tracked(_enter_individually, open_files)
+    configured = _configured_codec(cache_fs)
+    if (
+        configured
+        and all(mode == "r" for mode in modes)
+        and any(
+            get_compression(cache_fs._strip_protocol(entry.path), configured)
+            for entry in open_files
+        )
+    ):
+        return _enter_individually(open_files)
     if not all(_is_plain_read(open_file) for open_file in open_files):
         if all("r" in open_file.mode for open_file in open_files):
             return _enter_individually(open_files)
@@ -1034,6 +1074,8 @@ def _install_fsspec_blockcache_wrappers():
     original_save_cache = CachingFileSystem.save_cache
     original_clear_cache = CachingFileSystem.clear_cache
     original_clear_expired_cache = CachingFileSystem.clear_expired_cache
+    original_transaction = CachingFileSystem.transaction
+    original_start_transaction = CachingFileSystem.start_transaction
     original_open_file_enter = OpenFile.__enter__
     original_open_file_exit = OpenFile.__exit__
     original_open_file_close = OpenFile.close
@@ -1048,8 +1090,17 @@ def _install_fsspec_blockcache_wrappers():
         )
         if not stock or not target or ("b" in entry.mode and entry.compression is None):
             return original_open_file_enter(entry)
+        opener = fs.open
+        if (
+            entry.compression is not None
+            and _configured_codec(fs)
+            and _normalize_mode(entry.mode) == "r"
+        ):
+            # Lazy fsspec open applies its codec outside the filesystem's
+            # configured decoder. Direct cache.open selects just one codec.
+            opener = partial(_open_with_wrappers, fs, fs.open)
         try:
-            file = fs.open(
+            file = opener(
                 entry.path,
                 entry.mode,
                 compression=entry.compression,
@@ -1092,6 +1143,26 @@ def _install_fsspec_blockcache_wrappers():
         if file is None:
             return original_open_file_exit(entry, *exc)
         _close_reader_on_exit(file, *exc, close=entry.close)
+
+    def uses_vfsi_transaction(cache_fs):
+        return (
+            type(cache_fs) is CachingFileSystem
+            and _is_compatible_backend(cache_fs)
+            and type(cache_fs).transaction_type is Transaction
+            and type(cache_fs.fs).transaction_type is _VfsiTransaction
+        )
+
+    def transaction_with_compat(cache_fs):
+        if uses_vfsi_transaction(cache_fs) and cache_fs._transaction is None:
+            cache_fs._transaction = _VfsiTransaction(cache_fs)
+        return original_transaction.__get__(cache_fs)
+
+    def start_transaction_with_compat(cache_fs):
+        if uses_vfsi_transaction(cache_fs):
+            transaction = cache_fs.transaction
+            transaction.start()
+            return transaction
+        return original_start_transaction(cache_fs)
 
     def clear_cache_with_compat(cache_fs):
         if isinstance(cache_fs, SimpleCacheFileSystem) or not _is_compatible_backend(
@@ -1179,6 +1250,25 @@ def _install_fsspec_blockcache_wrappers():
                 **kwargs,
             )
         path = cache_fs._strip_protocol(path)
+        base_mode = _normalize_mode(mode)
+        if compression is None and base_mode == "r":
+            compression = _configured_codec(cache_fs)
+        if type(cache_fs) is CachingFileSystem and base_mode != "r":
+            target = cache_fs.fs
+            autocommit = kwargs.get(
+                "autocommit", not (cache_fs._intrans or target._intrans)
+            )
+            if not autocommit and "+" in base_mode:
+                raise NotImplementedError("transactional update modes are unsupported")
+            if target._intrans and not cache_fs._intrans:
+                return target.open(
+                    path,
+                    mode,
+                    block_size=block_size,
+                    cache_options=cache_options,
+                    compression=compression,
+                    **kwargs,
+                )
         return _open_with_wrappers(
             cache_fs,
             partial(original_public_open, cache_fs),
@@ -1259,7 +1349,12 @@ def _install_fsspec_blockcache_wrappers():
                             )
 
                         cache_fs._mapper = pinned_mapper
-                    file = original_open(cache_fs, path, *args, **kwargs)
+                    raw_cache = (
+                        _RawBlockCache(cache_fs)
+                        if _configured_codec(cache_fs)
+                        else cache_fs
+                    )
+                    file = original_open(raw_cache, path, *args, **kwargs)
                 finally:
                     if new_backing is not None:
                         cache_fs._mapper = mapper
@@ -1343,6 +1438,10 @@ def _install_fsspec_blockcache_wrappers():
     CachingFileSystem.save_cache = save_cache_with_compat
     CachingFileSystem.clear_cache = clear_cache_with_compat
     CachingFileSystem.clear_expired_cache = clear_expired_cache_with_compat
+    CachingFileSystem.transaction = property(
+        transaction_with_compat, doc=original_transaction.__doc__
+    )
+    CachingFileSystem.start_transaction = start_transaction_with_compat
     OpenFile.__enter__ = enter_open_file_with_compat
     OpenFile.__exit__ = exit_open_file_with_compat
     OpenFile.close = close_open_file_with_compat

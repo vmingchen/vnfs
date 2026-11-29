@@ -5896,8 +5896,9 @@ class VfsiFileSystem(AbstractFileSystem):
                     report(index)
 
     @contextmanager
-    def _rollback_transaction_writers(self):
-        transaction = self._transaction if self._intrans else None
+    def _rollback_transaction_writers(self, *, transaction=None):
+        if transaction is None and self._intrans:
+            transaction = self._transaction
         opened = []
 
         def open_tracked(opener, *args, **kwargs):
