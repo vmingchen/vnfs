@@ -618,8 +618,7 @@ mod tests {
     fn remote_mount_identity_preserves_getattr_item_failures() {
         use std::sync::Arc;
         use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")

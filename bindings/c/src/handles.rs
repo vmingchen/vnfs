@@ -178,25 +178,24 @@ pub unsafe extern "C" fn vfsi_openv(
             Ok(results) => results,
             Err(error) => return error,
         };
-        // SAFETY: non-null inputs point to live, aligned ABI objects for this call;
-        // mutable outputs are exclusive.
-        let Some(ops) = (unsafe { ops.as_mut() }) else {
+        if ops.is_null() {
             fail_batch!(
                 results,
                 vfsi_result::invalid(0, "null operation array"),
                 false
             );
-        };
-        // SAFETY: the C contract supplies count aligned, live array elements; mutable
-        // arrays are exclusively borrowed for this call.
-        let ops = unsafe { std::slice::from_raw_parts_mut(ops, count) };
+        }
         let mut paths = Vec::with_capacity(count);
         let mut flags = Vec::with_capacity(count);
         let mut modes = Vec::with_capacity(count);
-        for (index, op) in ops.iter().enumerate() {
-            // SAFETY: non-null C strings are NUL-terminated and readable throughout this
-            // call, as required by the exported ABI.
-            let Some(path) = (unsafe { cstr_path(op.path) }) else {
+        for index in 0..count {
+            // SAFETY: the C array has count live elements with initialized
+            // inputs. The output fd need not be initialized.
+            let (path, open_flags, mode) = unsafe {
+                let op = ops.add(index);
+                (cstr_path((*op).path), (*op).flags, (*op).mode)
+            };
+            let Some(path) = path else {
                 fail_batch!(results, vfsi_result::invalid(index, "null path"), false);
             };
             match vpath_for(fs, &path) {
@@ -205,10 +204,11 @@ pub unsafe extern "C" fn vfsi_openv(
                     fail_batch!(results, vfsi_result::from_cause(&error, Some(index)), false)
                 }
             }
-            flags.push(op.flags);
-            modes.push(op.mode);
+            flags.push(open_flags);
+            modes.push(mode);
         }
         let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let open_flags = &flags;
         let opened = {
             let mut backend = match lock_or_io(&fs.fs) {
                 Ok(backend) => backend,
@@ -220,7 +220,12 @@ pub unsafe extern "C" fn vfsi_openv(
                 return failure;
             }
             match catch_submitted(results, move || {
-                vfsi_sync::backend::helpers::open_raw_batch(&mut **backend, &refs, &flags, &modes)
+                vfsi_sync::backend::helpers::open_raw_batch(
+                    &mut **backend,
+                    &refs,
+                    open_flags,
+                    &modes,
+                )
             }) {
                 Ok(Ok(opened)) => opened,
                 Err(failure) => return failure,
@@ -247,17 +252,18 @@ pub unsafe extern "C" fn vfsi_openv(
         let mut registered = Vec::with_capacity(count);
         let registration = (|| -> Result<(), vfsi_core::IndexedError> {
             let mut files = lock_or_io(&fs.files).map_err(vfsi_core::IndexedError::unattributed)?;
-            for (index, (op, file)) in ops.iter_mut().zip(&opened).enumerate() {
+            for (index, file) in opened.iter().enumerate() {
                 let fd = insert_c_file(
                     fs,
                     &mut files,
                     CFile {
                         file: file.clone(),
-                        append: op.flags & libc::O_APPEND != 0,
+                        append: flags[index] & libc::O_APPEND != 0,
                     },
                 )
                 .map_err(|(error, _)| vfsi_core::IndexedError::at(index, error))?;
-                op.fd = fd;
+                // SAFETY: index is inside the exclusive C output array.
+                unsafe { std::ptr::addr_of_mut!((*ops.add(index)).fd).write(fd) };
                 registered.push(fd);
             }
             Ok(())

@@ -1454,8 +1454,7 @@ mod verifier_tests {
 
     #[test]
     fn live_directory_continuations_keep_verifiers_and_returned_attribute_masks() {
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1521,8 +1520,7 @@ mod verifier_tests {
     fn live_mutating_scan_restarts_invalid_cookies_with_zero_verifier() {
         use std::sync::Arc;
         use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")

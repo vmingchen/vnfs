@@ -39,10 +39,7 @@ impl FaultInjector for SelectedRemoveFault {
 }
 
 fn backend() -> Option<NfsVecFs> {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
-        return None;
-    };
+    let server = crate::live_test_server()?;
     Some(NfsVecFs::connect_minor(&server, 1).unwrap())
 }
 fn create(fs: &mut NfsVecFs, path: &Path) {

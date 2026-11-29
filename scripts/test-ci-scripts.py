@@ -393,7 +393,11 @@ class RustRunnerTests(unittest.TestCase):
                    for i, arg in enumerate(args) if arg == "--test"]
         self.assertEqual(set(targets), {"posix_backend", "public_api", "application_boundary",
                          "tree_builder", "transfer_helpers", "canonical_examples", "readv",
-                         "client_vectors", "directory_pages", "port_helpers", "posix"})
+                         "client_vectors", "directory_pages", "port_helpers", "posix",
+                         "prr_rust20_round01", "prr_rust20_round14"})
+        examples = {args[i + 1] for args in facade
+                    for i, arg in enumerate(args) if arg == "--example"}
+        self.assertEqual(examples, {"large_file_read_benchmark", "small_files_benchmark"})
         self.assertTrue(any("--lib" in args for args in facade))
         self.assertTrue(any("--doc" in args for args in facade))
         self.assertTrue(all(args[args.index("--features") + 1:args.index("--features") + 3] == ["posix", "test-faults"]
@@ -466,6 +470,16 @@ class RustRunnerTests(unittest.TestCase):
         calls = [line.strip().split("run: ", 1)[1] for line in workflow.splitlines()
                  if "run: ./scripts/test-rust.sh" in line]
         self.assertEqual(calls, ["./scripts/test-rust.sh --full"])
+
+    def test_hosted_live_nfs_exercises_direct_and_auto_regressions(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+        live = workflow.split("- name: Run vfsi-nfs directly against NFS", 1)[1]
+        live = live.split("- name:", 1)[0]
+        self.assertIn("VFSI_NFS_REQUIRED: 1", live)
+        self.assertIn("VFSI_NFS_SERVER: 127.0.0.1", live)
+        for target in ("prr_exclusive_symlinks", "prr_rust20_round11", "prr_session_identity"):
+            self.assertIn("--test " + target, live)
+        self.assertIn("-p vnfs --features test-faults --lib auto::tests::live_", live)
 
     def test_full_stops_at_a_failed_backend_and_records_subsecond_timings(self):
         cargo = self.bin / "cargo"

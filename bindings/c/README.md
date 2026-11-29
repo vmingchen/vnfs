@@ -153,7 +153,7 @@ itself requires an existing directory):
 
 ```sh
 cc -I bindings/c/include bindings/c/tests/smoke.c \
-   -L target/debug -lvfsi_c -ldl \
+   -L target/debug -Wl,-rpath,"$PWD/target/debug" -lvfsi_c -ldl \
    -o /tmp/vfsi_smoke
 /tmp/vfsi_smoke /tmp/vfsi_root
 ```

@@ -110,8 +110,7 @@ fn create_session_preserves_server_exchange_sequence() {
 
 #[test]
 fn rejected_reused_identity_setup_does_not_destroy_original_client() {
-    let Ok(host) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(host) = crate::live_test_server() else {
         return;
     };
     let minorversion = std::env::var("VFSI_NFS_MINOR")

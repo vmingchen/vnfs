@@ -1137,8 +1137,7 @@ mod tests {
     }
     #[test]
     fn phased_metadata_preserves_grouping_masks_duplicates_and_error_indices() {
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1240,8 +1239,7 @@ mod tests {
             },
         };
         use std::{net::TcpListener, thread, time::Duration};
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1366,8 +1364,7 @@ mod tests {
             test_support::{accepted_reply, read_record, successful_sequence_reply},
         };
         use std::{net::TcpListener, time::Duration};
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")

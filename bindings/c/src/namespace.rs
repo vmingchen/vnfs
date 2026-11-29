@@ -361,12 +361,13 @@ pub unsafe extern "C" fn vfsi_copyv(
                 false
             );
         }
-        // SAFETY: the C contract supplies count aligned, live array elements; mutable
-        // arrays are exclusively borrowed for this call.
-        let ops = unsafe { std::slice::from_raw_parts(ops, count) };
         let mut pairs = Vec::with_capacity(count);
-        for (index, op) in ops.iter().enumerate() {
-            let Some(to_eof) = parse_c_bool(op.to_eof) else {
+        for index in 0..count {
+            // SAFETY: each aligned C record has initialized inputs with
+            // the exception of length, which is optional for a copy to EOF.
+            let op = unsafe { ops.add(index) };
+            // SAFETY: to_eof is a required initialized field.
+            let Some(to_eof) = parse_c_bool(unsafe { (*op).to_eof }) else {
                 fail_batch!(
                     results,
                     vfsi_result::invalid(index, "to_eof must be 0 or 1"),
@@ -375,9 +376,9 @@ pub unsafe extern "C" fn vfsi_copyv(
             };
             // SAFETY: non-null C strings are NUL-terminated and readable throughout this
             // call, as required by the exported ABI.
-            let (Some(src), Some(dst)) =
-                (unsafe { cstr_path(op.src) }, unsafe { cstr_path(op.dst) })
-            else {
+            let (Some(src), Some(dst)) = (unsafe { cstr_path((*op).src) }, unsafe {
+                cstr_path((*op).dst)
+            }) else {
                 fail_batch!(results, vfsi_result::invalid(index, "null path"), false);
             };
             let (Some(src), Some(dst)) = (path_for(fs, &src), path_for(fs, &dst)) else {
@@ -390,13 +391,17 @@ pub unsafe extern "C" fn vfsi_copyv(
                     false
                 );
             };
-            pairs.push(ExtentPair::from_os_paths(
-                &src,
-                op.src_offset,
-                &dst,
-                op.dst_offset,
-                (!to_eof).then_some(op.length),
-            ));
+            // SAFETY: offsets are initialized, and length is read only for
+            // a finite copy where the caller must supply it.
+            pairs.push(unsafe {
+                ExtentPair::from_os_paths(
+                    &src,
+                    (*op).src_offset,
+                    &dst,
+                    (*op).dst_offset,
+                    (!to_eof).then(|| (*op).length),
+                )
+            });
         }
         dispatch_unit_results(fs, "copy", results, |backend| {
             backend.vcopy_impl(&pairs, vfsi_sync::CopyOptions::new())

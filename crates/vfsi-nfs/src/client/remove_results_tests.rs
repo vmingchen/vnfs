@@ -7,8 +7,7 @@ use vfsi_core::{
 
 #[test]
 fn remove_results_preserve_chained_packing_status_and_submission_boundaries() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     for paths in [false, true] {
@@ -149,8 +148,7 @@ fn remove_results_preserve_chained_packing_status_and_submission_boundaries() {
 
 #[test]
 fn remove_empty_invalid_and_predispatch_rejection_never_send_mutations() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     for paths in [false, true] {

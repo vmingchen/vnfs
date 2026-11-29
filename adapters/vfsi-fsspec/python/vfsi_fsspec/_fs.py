@@ -1622,6 +1622,19 @@ class _RawVfsiFile(io.RawIOBase):
         return self._size()
 
 
+def _binary_lines(data):
+    """Split a binary read at LF, retaining each line's terminator."""
+    lines = []
+    start = 0
+    while (end := data.find(b"\n", start)) >= 0:
+        end += 1
+        lines.append(data[start:end])
+        start = end
+    if start < len(data):
+        lines.append(data[start:])
+    return lines
+
+
 class VfsiFile(AbstractBufferedFile):
     """fsspec-compatible buffered facade over a native VFSI descriptor.
 
@@ -1797,6 +1810,12 @@ class VfsiFile(AbstractBufferedFile):
         )
 
     def _fetch_range(self, start, end):
+        if (
+            self._requested_read_end is not None
+            and type(self.cache) is caches["readahead"]
+        ):
+            # ReadAheadCache records the actual data returned by the fetcher.
+            end = min(end, start + self.fs.read_all_max_total_bytes)
         self.fs._check_read_allocation(max(0, end - start), self.path)
         if self._buffer_group is not None and self.fs.vectorized_buffering:
             return self._buffer_group.fetch(self, start, end)
@@ -2019,6 +2038,43 @@ class VfsiFile(AbstractBufferedFile):
     def readline(self, size=-1):
         size = -1 if size is None else operator.index(size)
         return self._read_until(b"\n", None, size)
+
+    def readlines(self, hint=-1):
+        hint = -1 if hint is None else operator.index(hint)
+        if hint <= 0:
+            return _binary_lines(self.read())
+
+        limit = self.fs.read_all_max_total_bytes
+        if limit == 0:
+            self.readline(1)  # Check for data even when no bytes may be returned.
+            return []
+        start = self.tell()
+        data = bytearray()
+        chunk_size = min(self.blocksize, hint + 1)
+        try:
+            while True:
+                previous = len(data)
+                # Read one extra byte at the budget boundary to recognize EOF.
+                requested = min(chunk_size, limit - previous + 1, limit)
+                part = self.read(requested)
+                if not part:
+                    break
+                data.extend(part)
+                # IOBase stops after the first complete line beyond the hint.
+                end = data.find(b"\n", max(hint, previous)) + 1
+                if end:
+                    self.fs._check_read_allocation(end, self.path)
+                    if end < len(data):
+                        self.seek(start + end)
+                        del data[end:]
+                    break
+                self.fs._check_read_allocation(len(data), self.path)
+                chunk_size = min(self.blocksize, chunk_size * 2)
+        except OSError as error:
+            if error.errno == errno.EFBIG:
+                self.seek(start)
+            raise
+        return _binary_lines(bytes(data))
 
     def readinto(self, b):
         if not self._has_read_cache():
@@ -3175,7 +3231,8 @@ class _DeferredWriteFile:
             raise self._staging_error
         try:
             return operation(*args)
-        except (OSError, KeyboardInterrupt, SystemExit) as error:
+        except (OSError, MemoryError, KeyboardInterrupt, SystemExit) as error:
+            # A failed rollover may leave newly accepted bytes in the spool.
             # Rolled spools report invalid seeks/truncations as EINVAL.
             if not (
                 allow_invalid
@@ -3216,6 +3273,13 @@ class _DeferredWriteFile:
     def truncate(self, size=None):
         if self._closed:
             raise ValueError("I/O operation on closed file")
+        size = self.tell() if size is None else operator.index(size)
+        if not self._spool._rolled:
+            with self._spool._file.getbuffer() as buffer:
+                grows = size > len(buffer)
+            if grows:
+                # BytesIO.truncate reports growth without extending its data.
+                self._update_spool(self._spool.rollover)
         return self._update_spool(self._spool.truncate, size, allow_invalid=True)
 
     def flush(self):
@@ -3431,8 +3495,9 @@ class _VfsiTransaction(Transaction):
                 return
             prepared = []
             try:
-                if len(files) > 1 and any("a" in file.mode for file in files):
-                    paths = list(dict.fromkeys(file.path for file in files))
+                pending = [file for file in files if not file._committed]
+                if len(pending) > 1 and any("a" in file.mode for file in pending):
+                    paths = list(dict.fromkeys(file.path for file in pending))
                     canonical = {}
                     if len(paths) > 1:
                         canonical, uncertain = fs._canonical_namespace_paths(paths)
@@ -3441,7 +3506,7 @@ class _VfsiTransaction(Transaction):
                                 "cannot resolve transactional append destination aliases"
                             )
                     appending_by_path = {}
-                    for file in files:
+                    for file in pending:
                         path = canonical.get(file.path, file.path)
                         appending = "a" in file.mode
                         if path in appending_by_path and (

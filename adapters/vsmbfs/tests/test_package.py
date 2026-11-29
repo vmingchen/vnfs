@@ -5,7 +5,6 @@ import subprocess
 import sys
 from importlib.metadata import version
 
-import fsspec
 import pytest
 import vsmbfs
 
@@ -14,9 +13,23 @@ def test_reports_the_adapter_distribution_version():
     assert vsmbfs.__version__ == version("vsmbfs")
 
 
-def test_registers_dedicated_fsspec_protocol():
-    assert fsspec.get_filesystem_class("vsmbfs") is vsmbfs.VsmbFileSystem
-    assert vsmbfs.VsmbFileSystem.protocol == "vsmbfs"
+def test_discovers_dedicated_fsspec_protocol_before_import():
+    script = """
+import fsspec
+
+discovered = fsspec.get_filesystem_class("vsmbfs")
+from vsmbfs import VsmbFileSystem
+
+assert discovered is VsmbFileSystem
+assert discovered.protocol == "vsmbfs"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_rejects_non_smb_backend_before_connecting():

@@ -3651,18 +3651,36 @@ fn stream_cohorts_keep_cleanup_failures_and_isolate_callback_errors() {
         );
         let facts = error_facts(&expected);
         let mut causes = vfsi_core::internal::errors::fanout(expected, 3);
-        let error = client
+        let outcomes = client
             .vstream(
                 &["/a", "/b", "/c"],
-                vfsi_sync::StreamOptions::new(),
-                |_, _, _| Err(causes.next().expect("one callback per root")),
+                vfsi_sync::StreamOptions::new().with_chunk_size(2.try_into().unwrap()),
+                |_, offset, _| {
+                    if offset == 0 {
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    } else {
+                        assert_eq!(offset, 2);
+                        Err(causes.next().expect("one failed callback per root"))
+                    }
+                },
             )
             .unwrap();
-        assert_eq!(error.len(), 3);
-        for outcome in error {
+        assert_eq!(outcomes.len(), 3);
+        for (index, outcome) in outcomes.into_iter().enumerate() {
             let error = outcome.unwrap_err();
-            let _: &std::io::Error = error.cause();
             assert_eq!(error_facts(error.cause()), facts);
+            assert_eq!(
+                error.state(),
+                if close_index == Some(index) {
+                    vfsi_core::FailureState::Unknown
+                } else {
+                    vfsi_core::FailureState::Failed
+                }
+            );
+            assert_eq!(
+                error.progress(),
+                Some(&vfsi_core::IoProgress::Stream { next_offset: 2 })
+            );
         }
         assert_eq!(client.into_inner().unwrap().scalar.close_calls, 3);
     }
@@ -6261,7 +6279,9 @@ impl VectorBackend for OwnedOpenProbe {
         flags: &[i32],
         modes: &[u32],
     ) -> vfsi_core::VecResult<FileOperand> {
-        self.scalar.vopen_raw_impl(paths, flags, modes)
+        self.response
+            .take()
+            .unwrap_or_else(|| self.scalar.vopen_raw_impl(paths, flags, modes))
     }
     fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::VecResult<FileOperand> {
         self.opens.lock().unwrap().push(requests.len());
@@ -6273,6 +6293,34 @@ impl VectorBackend for OwnedOpenProbe {
         self.scalar.vread_impl(requests)
     }
 }
+#[test]
+fn raw_batch_open_rejects_invalid_and_duplicate_descriptors_and_closes_valid_ones() {
+    let paths = ["/first", "/invalid", "/last"].map(std::path::Path::new);
+    for invalid in [
+        FileOperand::from_fd(1),
+        FileOperand::from_fd(-1),
+        FileOperand::from_path("/not-a-descriptor"),
+    ] {
+        let mut backend = OwnedOpenProbe {
+            response: Some(Ok(vec![
+                Ok(FileOperand::from_fd(1)),
+                Ok(invalid),
+                Ok(FileOperand::from_fd(2)),
+            ])),
+            ..Default::default()
+        };
+        let error = vfsi_sync::backend::helpers::open_raw_batch(
+            &mut backend,
+            &paths,
+            &[libc::O_RDONLY; 3],
+            &[0; 3],
+        )
+        .unwrap_err();
+        assert_eq!(error.index(), Some(1));
+        assert_eq!(backend.scalar.close_calls, 2);
+    }
+}
+
 fn owned_open_requests() -> [OpenOp<'static>; 3] {
     ["/first", "/missing", "/last"].map(|path| OpenOp::new(path, OpenFlags::READ))
 }

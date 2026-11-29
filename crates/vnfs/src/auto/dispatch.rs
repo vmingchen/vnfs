@@ -832,7 +832,7 @@ impl Auto {
                 return saved.route.clone();
             }
             // Fresh pages and child seeds still resolve the current route.
-            self.resolve(path, mounts.get_or_insert_with(|| read_mounts(false)))
+            self.resolve_directory_page(path, mounts.get_or_insert_with(|| read_mounts(true)))
                 .route
         };
         let first = route(path, cursor);
@@ -868,7 +868,7 @@ impl Auto {
                 .as_ref()
                 .is_none_or(|cursor| cursor.is::<RoutedChildDirectoryCursor>())
         }) {
-            read_mounts(false)
+            read_mounts(true)
         } else {
             MountTable::default()
         };
@@ -897,7 +897,7 @@ impl Auto {
                             ));
                         }
                         if child {
-                            let resolved = self.resolve(path, &mounts);
+                            let resolved = self.resolve_directory_page(path, &mounts);
                             if saved.route.same_backend(&resolved.route)
                                 && saved.backend_path == resolved.path
                             {
@@ -910,7 +910,7 @@ impl Auto {
                         }
                     }
                     None => {
-                        let resolved = self.resolve(path, &mounts);
+                        let resolved = self.resolve_directory_page(path, &mounts);
                         (resolved.route, resolved.path, None)
                     }
                 })

@@ -499,8 +499,7 @@ fn client_pool_validates_size_and_gives_explicit_owners_distinct_ids() {
 
 #[test]
 fn shutdown_closes_the_healthy_suffix_after_a_definite_close_failure() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1046,8 +1045,7 @@ fn recursive_readdir_rejects_nonadjacent_cookie_cycles() {
 fn live_close_status_failure_preserves_prefix_and_resumes_only_unexecuted_suffix() {
     use crate::compound::thread_compound_stats;
     use vfsi_core::FailureState;
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1093,8 +1091,7 @@ fn live_close_status_failure_preserves_prefix_and_resumes_only_unexecuted_suffix
 fn live_close_lost_reply_retains_only_uncertain_owner() {
     use vfsi_core::FailureState;
     use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1134,8 +1131,7 @@ fn live_close_lost_reply_retains_only_uncertain_owner() {
 
 #[test]
 fn live_native_open_read_only_policy_rejects_only_mutating_inputs() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1187,8 +1183,7 @@ fn live_native_open_read_only_policy_rejects_only_mutating_inputs() {
 #[test]
 fn live_descriptor_write_results_isolate_invalid_inputs_and_wire_failures() {
     use vfsi_core::FailureState;
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1305,8 +1300,7 @@ fn live_descriptor_write_results_keep_prefixes_and_never_replay_uncertain_chunks
             Ok(())
         }
     }
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1397,8 +1391,7 @@ fn live_descriptor_write_results_keep_prefixes_and_never_replay_uncertain_chunks
 #[test]
 fn live_path_write_close_failure_never_replays_data_and_retains_cleanup_owner() {
     use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1467,8 +1460,7 @@ fn live_path_write_close_failure_never_replays_data_and_retains_cleanup_owner() 
 #[cfg(feature = "test-faults")]
 #[test]
 fn live_path_close_recovery_resumes_only_unwritten_bytes_and_preserves_later_flags() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1557,8 +1549,7 @@ fn live_path_close_recovery_resumes_only_unwritten_bytes_and_preserves_later_fla
 #[cfg(feature = "test-faults")]
 #[test]
 fn live_path_write_minimal_budget_preserves_cleanup_and_completes_without_replay() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1614,8 +1605,7 @@ fn live_path_write_minimal_budget_preserves_cleanup_and_completes_without_replay
 fn live_readlink_retains_other_parent_cohorts_after_lookup_reply_loss() {
     use vfsi_core::FailureState;
     use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1693,8 +1683,7 @@ fn live_readlink_retains_other_parent_cohorts_after_lookup_reply_loss() {
 fn live_link_lookup_loss_never_claims_an_unsubmitted_mutation_is_uncertain() {
     use vfsi_core::FailureState;
     use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1771,8 +1760,7 @@ fn live_link_lookup_loss_never_claims_an_unsubmitted_mutation_is_uncertain() {
 #[cfg(feature = "test-faults")]
 #[test]
 fn live_directory_modes_need_only_the_create_phase() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1814,8 +1802,7 @@ fn live_directory_modes_need_only_the_create_phase() {
 #[test]
 fn live_setattr_guard_repair_preserves_alias_order_and_ancestor_following() {
     use vfsi_core::FailureState;
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -1894,8 +1881,7 @@ fn live_native_setattrs_preserve_valid_siblings_across_preparation_and_wire_erro
         FailureState,
         internal::faults::{FaultScript, OpenFaultPoint},
     };
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2022,8 +2008,7 @@ fn live_native_setattrs_preserve_valid_siblings_across_preparation_and_wire_erro
 #[cfg(feature = "test-faults")]
 #[test]
 fn live_rename_ancestor_repair_precedes_later_alias_mutations() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2093,8 +2078,7 @@ fn live_native_rename_preserves_sparse_preparation_errors_and_failed_statuses() 
         FailureState,
         internal::faults::{FaultScript, OpenFaultPoint},
     };
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2177,8 +2161,7 @@ fn live_rename_parent_type_failure_is_not_resubmitted_to_rename() {
         FailureState,
         internal::faults::{FaultScript, OpenFaultPoint},
     };
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2241,8 +2224,7 @@ fn live_rename_parent_type_failure_is_not_resubmitted_to_rename() {
 #[test]
 fn live_server_copy_attribute_failure_reports_original_sparse_input() {
     use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     for after in [false, true] {
@@ -2337,8 +2319,7 @@ fn live_server_copy_attribute_failure_reports_original_sparse_input() {
 
 #[test]
 fn live_nofollow_copy_from_configured_root_and_cwd() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     for minor in [1, 2] {
@@ -2440,8 +2421,7 @@ fn live_nofollow_copy_rejects_source_replaced_by_symlink_after_stat() {
         }
     }
 
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     for minor in [1, 2] {
@@ -2517,8 +2497,7 @@ fn live_nofollow_copy_rejects_symlink_to_pinned_source_at_open() {
         }
     }
 
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let mut fs = NfsVecFs::connect_minor(&server, 2).unwrap();
@@ -2565,8 +2544,7 @@ fn live_server_copy_lost_reply_never_replays_or_forgets_temporary_owners() {
         FailureState,
         internal::faults::{FaultScript, OpenFaultPoint},
     };
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let mut fs = NfsVecFs::connect_minor(&server, 2).unwrap();
@@ -2629,8 +2607,7 @@ fn live_server_copy_lost_reply_never_replays_or_forgets_temporary_owners() {
 
 #[test]
 fn live_object_reference_preparation_rejects_failed_identity_slots_without_caching_them() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let mut fs = NfsVecFs::connect_minor(&server, 1).unwrap();
@@ -2681,8 +2658,7 @@ fn phased_remove_rejects_non_directory_parents_before_mutation() {
         FailureState,
         internal::faults::{FaultScript, OpenFaultPoint},
     };
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let mut fs = NfsVecFs::connect_minor(&server, 1).unwrap();
@@ -2727,8 +2703,7 @@ fn phased_remove_rejects_non_directory_parents_before_mutation() {
 #[cfg(feature = "test-faults")]
 #[test]
 fn live_quarantined_identity_reconnects_fresh_and_reopens_exact_retained_objects() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2796,10 +2771,7 @@ fn live_quarantined_identity_reconnects_fresh_and_reopens_exact_retained_objects
 
 #[cfg(feature = "test-faults")]
 fn cleanup_test_backend() -> Option<NfsVecFs> {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
-        return None;
-    };
+    let server = crate::live_test_server()?;
     let minor = std::env::var("VFSI_NFS_MINOR")
         .unwrap_or_else(|_| "1".into())
         .parse()
@@ -2993,8 +2965,7 @@ fn live_cleanup_partial_path_open_failure_retains_failed_batch_cleanup() {
 #[test]
 fn live_directory_visit_continuation_reuses_resolved_nfs_handle() {
     use vfsi_core::api::{ListDirOptions, VfsiExt};
-    let Ok(host) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(host) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")

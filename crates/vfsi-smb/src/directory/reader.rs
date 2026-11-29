@@ -354,6 +354,7 @@ mod tests {
                     Ok("1"),
                     "live SMB directory recovery requires server and share"
                 );
+                eprintln!("skipping SMB integration test: VFSI_SMB_SERVER/SHARE not set");
                 return;
             }
         };

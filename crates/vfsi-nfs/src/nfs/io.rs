@@ -2027,8 +2027,7 @@ mod descriptor_outcome_tests {
     use super::*;
     #[test]
     fn live_descriptor_plans_allocate_failure_slots_only_after_rejection() {
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2103,8 +2102,7 @@ mod descriptor_outcome_tests {
     fn live_dependent_cursor_reads_publish_progress_before_later_inputs() {
         use std::sync::Arc;
         use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2296,8 +2294,7 @@ mod descriptor_outcome_tests {
     fn live_path_read_does_not_reconnect_after_confirmed_bytes() {
         use std::sync::Arc;
         use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2376,8 +2373,7 @@ mod descriptor_outcome_tests {
         use std::sync::Arc;
         use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
         use vfsi_sync::test_support::borrow_writes;
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2497,8 +2493,7 @@ mod descriptor_outcome_tests {
         use std::sync::Arc;
         use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
         use vfsi_sync::test_support::borrow_writes;
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2604,8 +2599,7 @@ mod descriptor_outcome_tests {
     #[cfg(feature = "test-faults")]
     #[test]
     fn live_native_read_hook_preserves_outcomes_for_every_merged_mode() {
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2634,8 +2628,7 @@ mod phased_write_tests {
 
     #[test]
     fn live_path_writes_require_only_write_access_in_every_mode() {
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2712,8 +2705,7 @@ mod phased_write_tests {
     #[test]
     fn live_full_data_failure_retains_exact_owner_after_unlink() {
         use crate::client::{FileRef, PathReadOp, PathWriteOp};
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2834,8 +2826,7 @@ mod phased_write_tests {
     #[test]
     fn live_full_alias_close_retires_an_earlier_failed_open() {
         use crate::client::{FileRef, PathWriteOp};
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2886,8 +2877,7 @@ mod phased_write_tests {
 
     #[test]
     fn live_inline_close_failure_resumes_the_untouched_input() {
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -2993,8 +2983,7 @@ mod phased_write_tests {
 
     #[test]
     fn live_phased_writes_keep_healthy_siblings_and_cleanup_owners() {
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -3071,8 +3060,7 @@ mod phased_write_tests {
     }
     #[test]
     fn live_symlink_write_repair_precedes_later_alias_mutations() {
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -3136,8 +3124,7 @@ mod phased_write_tests {
     }
     #[test]
     fn live_native_write_hook_retains_per_input_outcomes_in_every_mode() {
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -3159,8 +3146,7 @@ mod phased_write_tests {
     }
     #[test]
     fn live_stateid_write_recovery_never_replays_confirmed_bytes_or_later_aliases() {
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -3246,8 +3232,7 @@ mod phased_write_tests {
 
     #[test]
     fn live_stateid_truncate_recovery_preserves_the_unexecuted_size_update() {
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -3296,8 +3281,7 @@ mod phased_write_tests {
     }
     #[test]
     fn live_phased_write_does_not_call_a_created_path_unattempted_after_wave_stop() {
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -3362,8 +3346,7 @@ mod phased_write_tests {
 
     #[test]
     fn live_later_stateid_failure_never_replays_an_earlier_failed_short_repair() {
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")
@@ -3416,8 +3399,7 @@ mod phased_write_tests {
     }
     #[test]
     fn live_mixed_cursor_writes_observe_earlier_writes_in_every_mode() {
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")

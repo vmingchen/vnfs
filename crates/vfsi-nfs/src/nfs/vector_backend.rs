@@ -313,6 +313,37 @@ impl VectorBackend for NfsVecFs {
         self.vlistdir_pages_nfs(dirs, masks, cursors, page_size, symlinks)
     }
 
+    fn listdir_budgeted_impl(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+        budget_operation: Option<&'static str>,
+    ) -> VfResult<Vec<VfAttrs>> {
+        let mut collect = |client: &mut Self| {
+            // This collector has no public callback until it has the whole
+            // directory. A retried attempt must start with the same budget.
+            let mut attempt = vfsi_core::internal::TraversalBudget::new(
+                budget.remaining_entries(),
+                budget.remaining_path_bytes(),
+            );
+            let entries = vfsi_sync::backend::helpers::collect_streamed_directory_entries(
+                client,
+                dir,
+                masks,
+                &mut attempt,
+                budget_operation,
+            )?;
+            *budget = attempt;
+            Ok(entries)
+        };
+        if self.recovery_in_progress {
+            collect(self)
+        } else {
+            self.read_with_recovery(collect)
+        }
+    }
+
     fn visit_dir_impl(
         &mut self,
         dir: &Path,
@@ -956,12 +987,13 @@ impl VectorBackend for NfsVecFs {
     }
 
     fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<()> {
-        self.copy_data_client_side(pairs, false).map(|results| {
-            results
-                .into_iter()
-                .map(|result| result.map(|_| ()))
-                .collect()
-        })
+        self.copy_data_client_side(pairs, false, super::copy::CopyAliasPolicy::AllowSafeExtents)
+            .map(|results| {
+                results
+                    .into_iter()
+                    .map(|result| result.map(|_| ()))
+                    .collect()
+            })
     }
 
     fn vcopy_impl(
@@ -1440,8 +1472,7 @@ mod adb_path_tests {
     fn live_adb_retains_temporary_close_owners_after_success_and_write_failure() {
         use std::sync::Arc;
         use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
-        let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-            assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+        let Some(server) = crate::live_test_server() else {
             return;
         };
         let minor = std::env::var("VFSI_NFS_MINOR")

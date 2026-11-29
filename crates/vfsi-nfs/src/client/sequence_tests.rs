@@ -2,8 +2,7 @@ use super::*;
 
 #[test]
 fn file_review_path_owner_sequences_wrap_for_scalar_batched_and_merged_io() {
-    let Ok(host) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(host) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")

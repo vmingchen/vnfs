@@ -7,8 +7,7 @@ use vfsi_core::{
 
 #[test]
 fn rename_results_preserve_independent_names_and_submission_boundaries() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")
@@ -187,8 +186,7 @@ fn rename_results_preserve_independent_names_and_submission_boundaries() {
 
 #[test]
 fn rename_pre_dispatch_faults_preserve_error_domain_and_do_not_send_mutations() {
-    let Ok(server) = std::env::var("VFSI_NFS_SERVER") else {
-        assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
+    let Some(server) = crate::live_test_server() else {
         return;
     };
     let minor = std::env::var("VFSI_NFS_MINOR")

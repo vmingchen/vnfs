@@ -44,8 +44,8 @@ Traditional filesystem APIs issue operations one path at a time. On a remote
 filesystem, latency can dominate when an application touches many small files.
 VFSI accepts arrays of paths, ranges, or rename/copy pairs and lets the backend
 combine them into protocol-native compounds. One `fs.cat([...])` or
-`fs.pipe({...})` can therefore complete in a bounded number of network round
-trips instead of scaling linearly with the file count.
+`fs.pipe({...})` can issue work for many files per round trip, up to the
+backend's operation and payload limits.
 
 The [frozen `du` benchmark](docs/du-benchmark.md) compares kernel and VFSI
 traversal on one NFS tree, with output parity, measured RPC counts, and native

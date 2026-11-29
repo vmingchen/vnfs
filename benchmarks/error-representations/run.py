@@ -7,7 +7,6 @@ import json
 import math
 from pathlib import Path
 import random
-import shutil
 import statistics
 import subprocess
 import tempfile
@@ -49,12 +48,15 @@ def checked(args):
     return subprocess.check_output([str(x) for x in args], text=True).strip()
 
 
-def execute(binary, cpu, representation, scenario, count, fixture):
+def execute(binary, cpu, representation, scenario, count, fixture, *, instrumented):
     row = json.loads(
         checked(
-            ["taskset", "-c", cpu, binary, representation, scenario, count, fixture]
+            ["taskset", "-c", cpu, binary, representation, scenario, count, fixture],
         )
     )
+    if row["allocation_instrumented"] is not instrumented:
+        mode = "allocation-instrumented" if instrumented else "uninstrumented timing"
+        raise ValueError(f"{binary} is not an {mode} binary")
     assert row["retained_extra_bytes"] == 0
     assert row["iterations"] == count
     if scenario.startswith(("posix", "ring", "vec")):
@@ -96,46 +98,46 @@ def main():
         parser.error("at least seven pairs and positive finite duration required")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    fixture = Path(tempfile.mkdtemp(prefix="fixture-", dir=output))
-    for i in range(64):
-        (fixture / f"file-{i}").write_bytes(bytes([i]) * 4096)
-    (fixture / "directory").mkdir()
-    before = fingerprint(fixture)
-    root = Path(__file__).resolve().parents[2]
-    evidence = {
-        "schema": 1,
-        "baseline": checked(["git", "-C", root, "rev-parse", "HEAD"]),
-        "scope": "Isolated prototypes and equal-work descriptor reads, not a full vnfs backend migration.",
-        "representations": REPRS,
-        "pairs": args.pairs,
-        "cpu": args.cpu,
-        "toolchain": checked(["rustc", "-Vv"]),
-        "cargo": checked(["cargo", "-vV"]),
-        "uname": checked(["uname", "-a"]),
-        "timing_binary_sha256": sha(args.timing),
-        "allocation_binary_sha256": sha(args.allocations),
-        "sources": {
-            name: sha(Path(__file__).parent / name)
-            for name in (
-                "src/main.rs",
-                "build.rs",
-                "Cargo.toml",
-                "Cargo.lock",
-                "run.py",
-            )
-        },
-        "layout": json.loads(checked([args.timing, "layout"])),
-        "fixture": {"files": 64, "bytes_each": 4096, "hashes": before},
-        "allocations": {},
-        "timings": {},
-        "summary": {},
-    }
-    rng = random.Random(20261114)
-    try:
+    with tempfile.TemporaryDirectory(prefix="fixture-", dir=output) as fixture_path:
+        fixture = Path(fixture_path)
+        for i in range(64):
+            (fixture / f"file-{i}").write_bytes(bytes([i]) * 4096)
+        (fixture / "directory").mkdir()
+        before = fingerprint(fixture)
+        root = Path(__file__).resolve().parents[2]
+        evidence = {
+            "schema": 1,
+            "baseline": checked(["git", "-C", root, "rev-parse", "HEAD"]),
+            "scope": "Isolated prototypes and equal-work descriptor reads, not a full vnfs backend migration.",
+            "representations": REPRS,
+            "pairs": args.pairs,
+            "cpu": args.cpu,
+            "toolchain": checked(["rustc", "-Vv"]),
+            "cargo": checked(["cargo", "-vV"]),
+            "uname": checked(["uname", "-a"]),
+            "timing_binary_sha256": sha(args.timing),
+            "allocation_binary_sha256": sha(args.allocations),
+            "sources": {
+                name: sha(Path(__file__).parent / name)
+                for name in (
+                    "src/main.rs",
+                    "build.rs",
+                    "Cargo.toml",
+                    "Cargo.lock",
+                    "run.py",
+                )
+            },
+            "layout": json.loads(checked([args.timing, "layout"])),
+            "fixture": {"files": 64, "bytes_each": 4096, "hashes": before},
+            "allocations": {},
+            "timings": {},
+            "summary": {},
+        }
+        rng = random.Random(20261114)
         # Separate instrumented runs: no instrumented durations become timing data.
         for scenario in SCENARIOS:
             evidence["allocations"][scenario] = {
-                rep: execute(args.allocations, args.cpu, rep, scenario, 10, fixture)
+                rep: execute(args.allocations, args.cpu, rep, scenario, 10, fixture, instrumented=True)
                 for rep in REPRS
             }
         for scenario in SCENARIOS:
@@ -147,10 +149,10 @@ def main():
                     scenario,
                     100 if scenario.startswith(("posix", "ring")) else 10000,
                     fixture,
+                    instrumented=False,
                 )
                 for rep in REPRS
             }
-            assert all(not row["allocation_instrumented"] for row in pilots.values())
             # Same iteration count for all candidates within a paired scenario.
             slowest = max(row["ns_per_iteration"] for row in pilots.values())
             count = max(100, min(2000000, int(args.seconds * 1e9 / slowest)))
@@ -159,10 +161,9 @@ def main():
                 order = REPRS.copy()
                 rng.shuffle(order)
                 rows = {
-                    rep: execute(args.timing, args.cpu, rep, scenario, count, fixture)
+                    rep: execute(args.timing, args.cpu, rep, scenario, count, fixture, instrumented=False)
                     for rep in order
                 }
-                assert all(not row["allocation_instrumented"] for row in rows.values())
                 pairs.append({"pair": pair, "order": order, "rows": rows})
             evidence["timings"][scenario] = pairs
             medians = {
@@ -194,8 +195,6 @@ def main():
         evidence["fixture_unchanged"] = True
         evidence["finished_unix"] = time.time()
         (output / "results.json").write_text(json.dumps(evidence, indent=2) + "\n")
-    finally:
-        shutil.rmtree(fixture)
 
 
 if __name__ == "__main__":

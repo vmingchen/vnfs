@@ -165,7 +165,7 @@ fn failed_copy_does_not_publish_a_previously_missing_source() {
         assert_eq!(results[0].as_ref().unwrap_err().state(), expected);
         assert_eq!(
             results[1].as_ref().unwrap_err().state(),
-            FailureState::NotAttempted
+            FailureState::Failed
         );
         assert!(intermediate_exists);
         assert_eq!(preserved, b"keep");
@@ -175,7 +175,7 @@ fn failed_copy_does_not_publish_a_previously_missing_source() {
         } else {
             assert_eq!(
                 results[2].as_ref().unwrap_err().state(),
-                FailureState::NotAttempted
+                FailureState::Failed
             );
         }
     }
@@ -238,7 +238,7 @@ fn chained_copy_does_not_propagate_a_failed_destination() {
         );
         assert_eq!(
             outcomes[failed + 1].as_ref().unwrap_err().state(),
-            FailureState::NotAttempted
+            FailureState::Failed
         );
         assert!(outcomes[3].is_ok());
         let [b, c, d, e] = contents;
@@ -341,7 +341,7 @@ fn only_a_full_replacement_repairs_a_failed_copy_dependency() {
         } else {
             assert_eq!(
                 outcomes[2].as_ref().unwrap_err().state(),
-                FailureState::NotAttempted
+                FailureState::Failed
             );
             assert_eq!(data.unwrap_err().kind(), std::io::ErrorKind::NotFound);
         }

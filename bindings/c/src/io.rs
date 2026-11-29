@@ -216,18 +216,13 @@ pub unsafe extern "C" fn vfsi_preadv(
             Ok(results) => results,
             Err(error) => return error,
         };
-        // SAFETY: non-null inputs point to live, aligned ABI objects for this call;
-        // mutable outputs are exclusive.
-        let Some(ops) = (unsafe { ops.as_mut() }) else {
+        if ops.is_null() {
             fail_batch!(
                 item_results,
                 vfsi_result::invalid(0, "null operation array"),
                 false
             );
-        };
-        // SAFETY: the C contract supplies count aligned, live array elements; mutable
-        // arrays are exclusively borrowed for this call.
-        let ops = unsafe { std::slice::from_raw_parts_mut(ops, count) };
+        }
         let table = match lock_or_io(&fs.files) {
             Ok(table) => table,
             Err(error) => {
@@ -235,15 +230,20 @@ pub unsafe extern "C" fn vfsi_preadv(
             }
         };
         let mut reads = Vec::with_capacity(count);
-        for (index, op) in ops.iter().enumerate() {
-            if op.len > 0 && op.buf.is_null() {
+        for index in 0..count {
+            // SAFETY: read only the initialized inputs in each C record.
+            let (fd, buf, len, offset) = unsafe {
+                let op = ops.add(index);
+                ((*op).fd, (*op).buf, (*op).len, (*op).offset)
+            };
+            if len > 0 && buf.is_null() {
                 fail_batch!(
                     item_results,
                     vfsi_result::invalid(index, "null read buffer"),
                     false
                 );
             }
-            let Some(file) = table.get(&op.fd).cloned() else {
+            let Some(file) = table.get(&fd).cloned() else {
                 fail_batch!(
                     item_results,
                     vfsi_result::from_cause(
@@ -253,7 +253,7 @@ pub unsafe extern "C" fn vfsi_preadv(
                     false
                 );
             };
-            reads.push(ReadOp::at(file.file, op.offset, op.len));
+            reads.push(ReadOp::at(file.file, offset, len));
         }
         drop(table);
         let mut backend = match lock_or_io(&fs.fs) {
@@ -277,9 +277,12 @@ pub unsafe extern "C" fn vfsi_preadv(
         if let Err(error) = validate_c_read_results(&reads, &results) {
             fail_batch!(item_results, vfsi_result::from_error(error), true);
         }
-        for (op, result) in ops.iter_mut().zip(results) {
+        for (index, result) in results.into_iter().enumerate() {
+            // SAFETY: result count matches the number of exclusive C records.
+            let op = unsafe { ops.add(index) };
             if !result.data.is_empty() {
-                if result.data.len() > op.len {
+                // SAFETY: len is an initialized input.
+                if result.data.len() > unsafe { (*op).len } {
                     fail_batch!(
                         item_results,
                         vfsi_result::from_error(vfsi_core::internal::errors::transport(
@@ -296,12 +299,13 @@ pub unsafe extern "C" fn vfsi_preadv(
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         result.data.as_ptr(),
-                        op.buf.cast::<u8>(),
+                        (*op).buf.cast::<u8>(),
                         result.data.len(),
                     )
                 };
             }
-            op.got = result.data.len();
+            // SAFETY: got is exclusive writable output, possibly uninitialized.
+            unsafe { std::ptr::addr_of_mut!((*op).got).write(result.data.len()) };
         }
         complete_results(item_results);
         vfsi_result::success(count)
@@ -335,18 +339,13 @@ pub unsafe extern "C" fn vfsi_pwritev(
             Ok(results) => results,
             Err(error) => return error,
         };
-        // SAFETY: non-null inputs point to live, aligned ABI objects for this call;
-        // mutable outputs are exclusive.
-        let Some(ops) = (unsafe { ops.as_mut() }) else {
+        if ops.is_null() {
             fail_batch!(
                 item_results,
                 vfsi_result::invalid(0, "null operation array"),
                 false
             );
-        };
-        // SAFETY: the C contract supplies count aligned, live array elements; mutable
-        // arrays are exclusively borrowed for this call.
-        let ops = unsafe { std::slice::from_raw_parts_mut(ops, count) };
+        }
         let table = match lock_or_io(&fs.files) {
             Ok(table) => table,
             Err(error) => {
@@ -354,15 +353,20 @@ pub unsafe extern "C" fn vfsi_pwritev(
             }
         };
         let mut files = Vec::with_capacity(count);
-        for (index, op) in ops.iter().enumerate() {
-            if op.len > 0 && op.buf.is_null() {
+        for index in 0..count {
+            // SAFETY: read only the initialized inputs in each C record.
+            let (fd, buf, len) = unsafe {
+                let op = ops.add(index);
+                ((*op).fd, (*op).buf, (*op).len)
+            };
+            if len > 0 && buf.is_null() {
                 fail_batch!(
                     item_results,
                     vfsi_result::invalid(index, "null write buffer"),
                     false
                 );
             }
-            let Some(file) = table.get(&op.fd).cloned() else {
+            let Some(file) = table.get(&fd).cloned() else {
                 fail_batch!(
                     item_results,
                     vfsi_result::from_cause(
@@ -378,16 +382,21 @@ pub unsafe extern "C" fn vfsi_pwritev(
         // All handles and buffers are validated before dispatch. The C caller
         // owns payload storage until this synchronous call returns; no copy is
         // needed, and a zero-length buffer need not have a non-null pointer.
-        let writes: Vec<WriteOp<&FileOperand, &[u8]>> = ops
+        let writes: Vec<WriteOp<&FileOperand, &[u8]>> = files
             .iter()
-            .zip(&files)
-            .map(|(op, file)| {
-                let data = if op.len == 0 {
+            .enumerate()
+            .map(|(index, file)| {
+                // SAFETY: each C record supplies initialized inputs.
+                let (buf, len, offset) = unsafe {
+                    let op = ops.add(index);
+                    ((*op).buf, (*op).len, (*op).offset)
+                };
+                let data = if len == 0 {
                     &[][..]
                 } else {
                     // SAFETY: the C contract supplies count aligned, live array elements;
                     // mutable arrays are exclusively borrowed for this call.
-                    unsafe { std::slice::from_raw_parts(op.buf.cast::<u8>(), op.len) }
+                    unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) }
                 };
                 // Backends honor O_APPEND even for positioned writes. Express
                 // that policy in the request so validation accepts its actual
@@ -395,7 +404,7 @@ pub unsafe extern "C" fn vfsi_pwritev(
                 let offset = if file.append {
                     vfsi_sync::VfOffset::End
                 } else {
-                    vfsi_sync::VfOffset::At(op.offset)
+                    vfsi_sync::VfOffset::At(offset)
                 };
                 WriteOp::new(&file.file, offset, data)
             })
@@ -421,8 +430,9 @@ pub unsafe extern "C" fn vfsi_pwritev(
         if let Err(error) = validate_c_write_results(&writes, &results) {
             fail_batch!(item_results, vfsi_result::from_error(error), true);
         }
-        for (op, result) in ops.iter_mut().zip(results) {
-            op.wrote = result.bytes_written;
+        for (index, result) in results.into_iter().enumerate() {
+            // SAFETY: wrote is exclusive writable output, possibly uninitialized.
+            unsafe { std::ptr::addr_of_mut!((*ops.add(index)).wrote).write(result.bytes_written) };
         }
         complete_results(item_results);
         vfsi_result::success(count)

@@ -2,6 +2,7 @@
 
 import errno
 import os
+import tempfile
 
 import pytest
 from fsspec.core import OpenFile
@@ -378,3 +379,41 @@ def test_transaction_discard_preserves_remote_failure_if_spool_close_also_fails(
         file.discard()
     assert not fs.exists(file.temp_path)
     assert file._spool.closed
+
+
+def test_failed_transaction_spool_rollover_never_publishes_unacknowledged_bytes(
+    dummy_fs, monkeypatch
+):
+    fs = dummy_fs
+    fs.transaction_spool_threshold = 4
+    fs.pipe_file("/target", b"original")
+    failure = MemoryError("spool rollover allocation failed")
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    with pytest.raises(MemoryError) as raised:
+        with fs.transaction:
+            with fs.open("/target", "wb") as file:
+                assert file.write(b"good") == 4
+                with monkeypatch.context() as patch:
+                    patch.setattr(tempfile, "TemporaryFile", fail)
+                    with pytest.raises(MemoryError) as rejected:
+                        file.write(b"bad")
+                    assert rejected.value is failure
+    assert raised.value is failure
+    assert fs.cat_file("/target") == b"original"
+    assert not fs._client._fds
+    assert not any(".nfs4fs-txn-" in path for path in fs.ls("/", detail=False))
+
+
+def test_transactional_truncate_grows_with_zeroes_and_preserves_position(dummy_fs):
+    fs = dummy_fs
+    fs.transaction_spool_threshold = 64
+    with fs.transaction:
+        with fs.open("/target", "wb") as file:
+            assert file.write(b"x") == 1
+            assert file.truncate(5) == 5
+            assert file.tell() == 1
+    assert fs.cat_file("/target") == b"x\0\0\0\0"
+    assert not fs._client._fds

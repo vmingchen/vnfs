@@ -82,6 +82,59 @@ mod tests {
         (root, fs)
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_reports_prefix_at_file_size_limit() {
+        const CHILD: &str = "VFSI_TEST_COPY_FSIZE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "contract_tests::tests::copy_reports_prefix_at_file_size_limit",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "{}
+{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+        let (root, mut backend) = fs("copy-file-size-limit");
+        std::fs::write(root.0.join("source"), vec![0x35; 8192]).unwrap();
+        let limit = libc::rlimit {
+            rlim_cur: 4096,
+            rlim_max: 4096,
+        };
+        // SAFETY: only the isolated test subprocess changes its signal disposition
+        // and file-size limit. The kernel reads a live, initialized rlimit object.
+        unsafe {
+            assert_ne!(libc::signal(libc::SIGXFSZ, libc::SIG_IGN), libc::SIG_ERR);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        let result = backend
+            .copy_data_with_counts(&[ExtentPair::new("/source", 0, "/destination", 0, None)])
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(result.cause().raw_os_error(), Some(libc::EFBIG));
+        assert_eq!(
+            result.progress(),
+            Some(&vfsi_core::IoProgress::Write {
+                bytes_written: 4096
+            })
+        );
+        assert_eq!(
+            std::fs::read(root.0.join("destination")).unwrap(),
+            vec![0x35; 4096]
+        );
+    }
+
     #[test]
     fn page_results_keep_valid_siblings_and_retained_directory_identity() {
         let (root, mut backend) = fs("page-results");
@@ -1539,6 +1592,53 @@ mod tests {
     // ------------------------------------------------------------------
     // FileOperand base/cwd resolution is honored by every path-taking method
     // ------------------------------------------------------------------
+
+    #[test]
+    fn chdir_preserves_lookup_errors_and_keeps_the_previous_cwd() {
+        let (root, mut fs) = fs("cwd-errors");
+        fs.mkdir_raw_impl(Path::new("/sub"), 0o755).unwrap();
+        write(&mut fs, "/sub/file", b"x");
+        std::os::unix::fs::symlink("missing", root.0.join("sub/dangling")).unwrap();
+        fs.chdir(Path::new("/sub")).unwrap();
+
+        for (path, errno) in [
+            ("missing", ERR_NOENT),
+            ("dangling", ERR_NOENT),
+            ("file", ERR_NOTDIR),
+        ] {
+            let error = fs.chdir(Path::new(path)).unwrap_err();
+            assert_eq!(test_native_code(&error), errno);
+            assert_eq!(fs.getcwd(), Path::new("/sub"));
+        }
+    }
+
+    #[test]
+    fn chdir_checks_search_permission_without_requiring_read_permission() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, mut fs) = fs("cwd-permission");
+        let target = root.0.join("dir");
+        std::fs::create_dir(&target).unwrap();
+        for mode in [0, 0o100] {
+            fs.chdir(Path::new("/")).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+            let expected = std::fs::metadata(target.join("."));
+            let result = fs.chdir(Path::new("dir"));
+            // Restore access even when the assertions fail.
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+            match expected {
+                Ok(_) => {
+                    result.unwrap();
+                    assert_eq!(fs.getcwd(), Path::new("/dir"));
+                }
+                Err(error) => {
+                    assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+                    assert_eq!(result.unwrap_err().raw_os_error(), error.raw_os_error());
+                    assert_eq!(fs.getcwd(), Path::new("/"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn cwd_relative_unlink_targets_cwd() {

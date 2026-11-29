@@ -380,6 +380,20 @@ def test_recovery_policy_controls_native_rpc_reconnects(nfs_fs, reconnect, opera
                     reader.close()
 
 
+@pytest.mark.parametrize("action", ["commit", "discard"])
+def test_transaction_allows_append_after_manual_finalization(fs, action):
+    fs.pipe_file("/shared", b"original")
+    with fs.transaction:
+        with fs.open("/shared", "ab") as first:
+            first.write(b"-first")
+        getattr(first, action)()
+        with fs.open("/shared", "ab") as second:
+            second.write(b"-second")
+    expected = b"original-first" if action == "commit" else b"original"
+    assert fs.cat_file("/shared") == expected + b"-second"
+    assert not fs._client._fds
+
+
 @pytest.mark.parametrize("modes", [("ab", "ab"), ("wb", "ab"), ("ab", "wb")])
 def test_transaction_rejects_conflicting_append_before_publication(fs, modes):
     fs.pipe_file("/shared", b"original")

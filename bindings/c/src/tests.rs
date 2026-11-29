@@ -1448,6 +1448,103 @@ fn result_arrays_initialize_uninitialized_foreign_storage() {
 }
 
 #[test]
+fn c_vectors_accept_uninitialized_outputs_and_unused_inputs() {
+    use std::mem::MaybeUninit;
+    use std::ptr::addr_of_mut;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("file"), b"old").unwrap();
+    let fs = make_fs(
+        Box::new(vfsi_posix::backend(root.path()).unwrap()),
+        PathBuf::from("/"),
+        PathBuf::from("/"),
+    );
+    let path = CString::new("/file").unwrap();
+    let mut item = MaybeUninit::<vfsi_result>::uninit();
+    let mut open = MaybeUninit::<vfsi_open_op>::uninit();
+    let mut stat = MaybeUninit::<vfsi_stat_op>::uninit();
+    // SAFETY: this fixture initializes every input field and provides valid
+    // exclusive storage for each output, which is read only after success.
+    unsafe {
+        let op = open.as_mut_ptr();
+        addr_of_mut!((*op).path).write(path.as_ptr());
+        addr_of_mut!((*op).flags).write(libc::O_RDWR);
+        addr_of_mut!((*op).mode).write(0);
+        assert_eq!(
+            vfsi_openv(fs, op, 1, item.as_mut_ptr()).category,
+            VFSI_ERROR_NONE
+        );
+        let fd = open.assume_init().fd;
+        let op = stat.as_mut_ptr();
+        addr_of_mut!((*op).path).write(path.as_ptr());
+        assert_eq!(
+            vfsi_statv(fs, op, 1, item.as_mut_ptr()).category,
+            VFSI_ERROR_NONE
+        );
+        assert_eq!(stat.assume_init().attrs.size, 3);
+
+        for extended in [false, true] {
+            let mut outcome = MaybeUninit::<vfsi_io_result>::uninit();
+            let mut write = MaybeUninit::<vfsi_pwrite_op>::uninit();
+            let op = write.as_mut_ptr();
+            addr_of_mut!((*op).fd).write(fd);
+            addr_of_mut!((*op).buf).write(b"new".as_ptr().cast());
+            addr_of_mut!((*op).len).write(3);
+            addr_of_mut!((*op).offset).write(0);
+            let result = if extended {
+                vfsi_pwritev_ex(fs, op, 1, outcome.as_mut_ptr())
+            } else {
+                vfsi_pwritev(fs, op, 1, item.as_mut_ptr())
+            };
+            assert_eq!(result.category, VFSI_ERROR_NONE);
+            assert_eq!(write.assume_init().wrote, 3);
+
+            let mut read = MaybeUninit::<vfsi_pread_op>::uninit();
+            let mut buf = [0u8; 3];
+            let op = read.as_mut_ptr();
+            addr_of_mut!((*op).fd).write(fd);
+            addr_of_mut!((*op).buf).write(buf.as_mut_ptr().cast());
+            addr_of_mut!((*op).len).write(3);
+            addr_of_mut!((*op).offset).write(0);
+            let result = if extended {
+                vfsi_preadv_ex(fs, op, 1, outcome.as_mut_ptr())
+            } else {
+                vfsi_preadv(fs, op, 1, item.as_mut_ptr())
+            };
+            assert_eq!(result.category, VFSI_ERROR_NONE);
+            assert_eq!(read.assume_init().got, 3);
+            assert_eq!(&buf, b"new");
+        }
+        assert_eq!(vfsi_close(fs, fd), 0);
+
+        let mut update = MaybeUninit::<vfsi_setattr_op>::uninit();
+        let op = update.as_mut_ptr();
+        addr_of_mut!((*op).path).write(path.as_ptr());
+        addr_of_mut!((*op).mask).write(AttrMask::SIZE.bits());
+        addr_of_mut!((*op).size).write(2);
+        assert_eq!(
+            vfsi_setattrv(fs, op, 1, item.as_mut_ptr()).category,
+            VFSI_ERROR_NONE
+        );
+
+        let target = CString::new("/copy").unwrap();
+        let mut copy = MaybeUninit::<vfsi_copy_op>::uninit();
+        let op = copy.as_mut_ptr();
+        addr_of_mut!((*op).src).write(path.as_ptr());
+        addr_of_mut!((*op).src_offset).write(0);
+        addr_of_mut!((*op).dst).write(target.as_ptr());
+        addr_of_mut!((*op).dst_offset).write(0);
+        addr_of_mut!((*op).to_eof).write(1);
+        assert_eq!(
+            vfsi_copyv(fs, op, 1, item.as_mut_ptr()).category,
+            VFSI_ERROR_NONE
+        );
+        assert_eq!(std::fs::read(root.path().join("copy")).unwrap(), b"ne");
+        vfsi_free(fs);
+    }
+}
+
+#[test]
 fn c_vector_reads_never_copy_beyond_the_requested_output_length() {
     for returned in [2, 3] {
         let fixture = ListingFixture {

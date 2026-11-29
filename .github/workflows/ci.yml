@@ -454,9 +454,11 @@ jobs:
           PY
           "$GITHUB_WORKSPACE/.wheel-vsmbfs/bin/python" - <<'PY'
           import fsspec
+
+          discovered = fsspec.get_filesystem_class("vsmbfs")
           import vsmbfs
 
-          assert fsspec.get_filesystem_class("vsmbfs") is vsmbfs.VsmbFileSystem
+          assert discovered is vsmbfs.VsmbFileSystem
           PY
       - name: Prove the source distribution can build a wheel
         run: |
@@ -471,6 +473,8 @@ jobs:
           import tempfile
 
           import fsspec
+
+          discovered = fsspec.get_filesystem_class("vsmbfs")
           import nfs4fs
           import vfsi_fsspec
           import vsmb
@@ -478,7 +482,7 @@ jobs:
 
           assert vfsi_fsspec.VfsiFileSystem
           assert vsmb.SmbClient
-          assert fsspec.get_filesystem_class("vsmbfs") is vsmbfs.VsmbFileSystem
+          assert discovered is vsmbfs.VsmbFileSystem
           with tempfile.TemporaryDirectory() as root:
               fs = fsspec.filesystem("nfs4", backend="dummy", dummy_root=root)
               fs.pipe_file("/sdist-smoke", b"ok")
@@ -702,7 +706,7 @@ jobs:
           printf 'preserve\n' > "$nested_root/child/hidden"
           sudo mount --bind "$nested_source" "$nested_root/child"
           VFSI_AUTO_TEST_MOUNT=/mnt/vnfs-ci-auto VFSI_AUTO_TEST_ALIAS_MOUNT=/mnt/vnfs-ci-auto-alias VFSI_AUTO_TEST_READONLY_MOUNT=/mnt/vnfs-ci-discovery-ro VFSI_AUTO_TEST_BIND="$bind_target" VFSI_AUTO_TEST_NESTED_ROOT="$nested_root" \
-            cargo test -p vnfs --lib auto::tests::live_ -- --ignored --nocapture --test-threads=1 \
+            cargo test -p vnfs --features test-faults --lib auto::tests::live_ -- --ignored --nocapture --test-threads=1 \
               --skip live_retained_directory_cursor_rechecks_filesystem_credentials
           # This regression changes fsuid and must run alone as root; never
           # elevate Cargo or the rest of the mount tests with it.
@@ -714,10 +718,11 @@ jobs:
               --exact --ignored --nocapture --test-threads=1
           VFSI_NFS_TEST_MOUNT=/mnt/vnfs-ci-auto VFSI_NFS_TEST_MOUNT_RO=/mnt/vnfs-ci-discovery-ro \
             cargo test -p vnfs --lib native_nfs::mount_tests -- --ignored --nocapture --test-threads=1
-          VFSI_NFS_TEST_MOUNT=/mnt/vnfs-ci-auto VFSI_NFS_TEST_MOUNT_RO=/mnt/vnfs-ci-discovery-ro \
-            cargo test -p vfsi-nfs --lib nfs::tests::live_read_only_mount -- --ignored --nocapture
+          VFSI_NFS_TEST_MOUNT=/mnt/vnfs-ci-auto-alias VFSI_NFS_TEST_MOUNT_RO=/mnt/vnfs-ci-discovery-ro \
+            cargo test -p vfsi-nfs --lib nfs::tests::live_ -- --ignored --nocapture --test-threads=1
           VFSI_AUTO_TEST_MOUNT=/mnt/vnfs-ci-auto \
-            cargo test -p vnfs --test nfs shared_pruning_contract_on_auto_nfs -- --exact --ignored --nocapture --test-threads=1
+            cargo test -p vnfs --test nfs -- --exact --ignored --nocapture --test-threads=1 \
+              shared_pruning_contract_on_auto_nfs portable_auto_directory_vectors_preflight_and_retain_identity
       - name: Protect transfer sources behind directory bind mounts
         run: |
           fixture=$(mktemp -d "${TMPDIR:-/tmp}/vnfs transfer.XXXXXXXX")
@@ -798,7 +803,8 @@ jobs:
           VFSI_NFS_SERVER: 127.0.0.1
           VFSI_NFS_MINOR: ${{ matrix.minor-version }}
         run: |
-          cargo test -p vfsi-nfs --features "server-copy test-faults" --test nfs -- --test-threads=1
+          cargo test -p vfsi-nfs --features "server-copy test-faults" --test nfs --test prr_exclusive_symlinks --test prr_rust20_round11 --test prr_session_identity -- --test-threads=1
+          cargo test -p vnfs --features test-faults --lib auto::tests::live_ -- --test-threads=1
           # Run all non-ignored library regressions with required live fixtures.
           # COPY-specific tests run against patched Ganesha in the COPY job.
           cargo test -p vfsi-nfs --features test-faults --lib -- --test-threads=1
