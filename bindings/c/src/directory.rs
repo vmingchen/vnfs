@@ -1,5 +1,8 @@
 //! Optional retained child cursors for application-owned directory frontiers.
-use super::listing::{deliver_listing, plan_directories, prepare_listing_entry, ListingBudget};
+use super::listing::{
+    deliver_listing, plan_directories, retain_listing_entry, ListingBudget, ListingName,
+    ListingNames,
+};
 use super::*;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -60,7 +63,7 @@ pub unsafe extern "C" fn vfsi_dir_cursor_free(cursor: *mut vfsi_dir_cursor) {
 
 struct Row {
     index: usize,
-    name: CString,
+    name: ListingName,
     attrs: vfsi_attrs,
     child: Option<Box<vfsi_dir_cursor>>,
 }
@@ -245,6 +248,7 @@ unsafe fn cursor_snapshot<const IDS: bool>(
         // Ordinary cursor users retain the compact Row layout; allocate IDs
         // separately only when the caller requested scoped identities.
         let mut identities = IDS.then(Vec::new);
+        let mut names = ListingNames::default();
         let snapshot = (|| -> Result<Vec<Row>, std::io::Error> {
             let mut backend = lock_or_io(&fs.fs)?;
             let width = backend
@@ -293,7 +297,7 @@ unsafe fn cursor_snapshot<const IDS: bool>(
                             ));
                         }
                         budget.charge(Some(path), 1)?;
-                        let (projected, name) = prepare_listing_entry(&attrs, fields)?;
+                        let (projected, name) = retain_listing_entry(&attrs, fields, &mut names)?;
                         if let Some(ids) = &mut identities {
                             ids.push(vfsi_object_id::from_attrs(fs.namespace_id, &attrs)?);
                         }
@@ -334,7 +338,7 @@ unsafe fn cursor_snapshot<const IDS: bool>(
                 cb(
                     index,
                     plan.originals[index].as_ptr(),
-                    row.name.as_ptr(),
+                    names.as_ptr(row.name),
                     &row.attrs,
                     identities.as_ref().map(|ids| &ids[offset]),
                     child,
