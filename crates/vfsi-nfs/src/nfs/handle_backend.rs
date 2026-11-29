@@ -64,12 +64,10 @@ impl HandleBackend for NfsVecFs {
         // Query complete IDs once per live descriptor, in a vector, then cache
         // only immutable identity. Close/reuse and reconnect invalidate it.
         let mut seen = std::collections::HashSet::new();
-        let mut indices = Vec::new();
         let mut attrs = Vec::new();
-        for (index, file) in files.iter().enumerate() {
+        for file in files {
             let fd = file.fd().unwrap();
             if !self.open_object_ids.contains_key(&fd) && seen.insert(fd) {
-                indices.push(index);
                 attrs.push(VfAttrs {
                     file: (*file).clone(),
                     masks: AttrMask::identity(),
@@ -78,11 +76,7 @@ impl HandleBackend for NfsVecFs {
             }
         }
         vfsi_core::internal::collect_vec_result(self.vgetattrs_impl(&mut attrs), attrs.len())
-            .map_err(|error| {
-                error
-                    .map_index(|index| indices.get(index).copied().unwrap_or(index))
-                    .into_cause()
-            })?;
+            .map_err(vfsi_core::IndexedError::into_cause)?;
         for attr in attrs {
             let fd = attr.file.fd().unwrap();
             self.open_object_ids
