@@ -124,6 +124,13 @@ def test_mount_discovery_roundtrip_and_pooled_reconnect():
     directory = Path(mount) / (".nfs4fs-mount-" + uuid.uuid4().hex)
     directory.mkdir()
     try:
+        config = _native.discover_mount(directory)
+        client = _native.NfsClient(config.host, auth="auth_sys", mount_config=config)
+        try:
+            assert client.minor_version() == config.minor_version
+            assert client.stat("/")["type"] == "directory"
+        finally:
+            client.shutdown()
         with fsspec.filesystem(
             "nfs4",
             mount=str(directory),

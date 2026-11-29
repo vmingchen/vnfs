@@ -311,3 +311,27 @@ def test_group_read_reopens_after_retirement_before_dispatch(
         assert data == [b"abcd", b"efgh"]
         assert len(calls) == 2 and calls[0] != calls[1]
         assert pool.generation == generation + 1
+
+
+def test_native_append_rejects_non_append_descriptors(dummy_fs):
+    fs = dummy_fs
+    fs.pipe({"/regular": b"abcd", "/append": b"1234"})
+    client = fs._client
+    regular = client.open("/regular", "r+b")
+    append = client.open("/append", "ab")
+    try:
+        client.fseek(regular, 1, 0)
+        outcomes = client.appendv([regular, append], [b"!", b"?"])
+        assert isinstance(outcomes[0], OSError)
+        assert outcomes[0].errno == errno.EBADF
+        assert outcomes[0].index == 0
+        assert outcomes[0].failure_state == "not_attempted"
+        assert outcomes[1] == (1, 5)
+        with pytest.raises(OSError) as error:
+            client.append_many([regular], [b"!"])
+        assert error.value.errno == errno.EBADF
+        assert client.fseek(regular, 0, 1) == 1
+    finally:
+        client.close_many([regular, append])
+    assert fs.cat_file("/regular") == b"abcd"
+    assert fs.cat_file("/append") == b"1234?"

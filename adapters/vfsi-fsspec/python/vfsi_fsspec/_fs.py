@@ -4845,7 +4845,7 @@ class VfsiFileSystem(AbstractFileSystem):
         factory_args = (
             host,
             backend,
-            dummy_root,
+            dummy_root if backend == "dummy" else None,
             compound_size_limit,
             minor_version,
             share,
@@ -5977,6 +5977,8 @@ class VfsiFileSystem(AbstractFileSystem):
                         break
                     except FileExistsError as collision:
                         self._rebase_directory_error(collision, pending, native_paths)
+                        if _is_uncertain_mutation(collision):
+                            raise
                         # A concurrent mkdir-p may have won after exists_many.
                         # Accept only paths that now resolve to directories and
                         # retry siblings that remain absent.

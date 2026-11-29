@@ -539,3 +539,46 @@ fn first_ranged_read_reuses_exact_payload_without_retaining_spare_capacity() {
         });
     }
 }
+
+#[test]
+fn legacy_append_preserves_later_uncertain_outcome() {
+    Python::initialize();
+    let root = TestRoot::new();
+    std::fs::write(root.0.join("file"), b"original").unwrap();
+    let mut backend = FaultBackend::new(&root.0, None);
+    backend.write_item_errors.push((
+        0,
+        vfsi_core::OpError::unknown(std::io::Error::from_raw_os_error(libc::EIO), None),
+    ));
+    let flags = libc::O_WRONLY | libc::O_APPEND;
+    let file = backend
+        .inner
+        .open_raw_impl(Path::new("/file"), flags, 0)
+        .unwrap();
+    let fd = i64::from(file.fd().unwrap());
+    Python::attach(|py| {
+        let client = client(backend);
+        client.remember_open_flags([(fd, flags)]).unwrap();
+        let error = client
+            .append_many(py, vec![i64::from(i32::MAX), fd], vec![vec![1], vec![2]])
+            .unwrap_err();
+        assert_eq!(
+            error
+                .value(py)
+                .getattr("index")
+                .unwrap()
+                .extract::<usize>()
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            error
+                .value(py)
+                .getattr("failure_state")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "unknown"
+        );
+    });
+}
