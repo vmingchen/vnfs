@@ -2770,10 +2770,10 @@ class VfsiFile(AbstractBufferedFile):
             raise
 
     def read(self, size=-1):
-        if not self._has_read_cache():
-            return self._raw.read(size)
         if self.closed or self._raw._read_shutting_down:
             raise ValueError("I/O operation on closed file")
+        if not self._has_read_cache():
+            return self._raw.read(size)
         if (
             self._background_cache_pid is not None
             and self._background_cache_pid != os.getpid()
@@ -2945,10 +2945,10 @@ class VfsiFile(AbstractBufferedFile):
         return _binary_lines(bytes(data))
 
     def readinto(self, b):
-        if not self._has_read_cache():
-            return self._raw.readinto(b)
         if self.closed:
             raise ValueError("I/O operation on closed file")
+        if not self._has_read_cache():
+            return self._raw.readinto(b)
         return super().readinto(_writable_byte_view(b))
 
     def write(self, data):
@@ -3022,6 +3022,8 @@ class VfsiFile(AbstractBufferedFile):
         return super().tell()
 
     def truncate(self, size=None):
+        if self.closed:
+            raise ValueError("I/O operation on closed file")
         if not self._using_buffer:
             return self._raw.truncate(size)
         if self._buffered_write:
@@ -3086,16 +3088,22 @@ class VfsiFile(AbstractBufferedFile):
         return None
 
     def readable(self):
+        if self.closed:
+            return False
         if not self._has_read_cache() and not self._buffered_write:
             return self._raw.readable()
         return super().readable()
 
     def writable(self):
+        if self.closed:
+            return False
         if not self._using_buffer:
             return self._raw.writable()
         return super().writable()
 
     def seekable(self):
+        if self.closed:
+            return False
         if not self._has_read_cache() and not self._buffered_write:
             return self._raw.seekable()
         return super().seekable()
@@ -7416,6 +7424,10 @@ class VfsiFileSystem(AbstractFileSystem):
             lpath, rpath = list(lpath), list(rpath)
             if len(lpath) != len(rpath):
                 raise ValueError("lpath and rpath must have equal length")
+            # Admit every destination before any directory or file mutation.
+            # Keep the supplied spelling for callback and error reporting.
+            for remote_path in rpath:
+                self._checked_strip_protocol(remote_path)
             rpaths = rpath
             lpaths = lpath
         else:

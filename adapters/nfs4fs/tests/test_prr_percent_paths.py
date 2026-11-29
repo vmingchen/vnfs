@@ -286,3 +286,23 @@ def test_explicit_cache_paths_carry_nested_nfs_authorities(tmp_path, expand):
     with pytest.raises(ValueError, match="URL authority"):
         with fsspec.open_files(urls, "rb", expand=expand, **options):
             pytest.fail("explicit cache path bypassed authority checks")
+
+
+@pytest.mark.parametrize("options", [{}, {"block_size": 4}])
+@pytest.mark.parametrize("first_directory", [False, True])
+def test_paired_upload_checks_all_authorities_before_mutation(
+    dummy_fs, tmp_path, options, first_directory
+):
+    dummy_fs.batch_size = 1
+    source = tmp_path / "source"
+    source.write_bytes(b"unpublished")
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    first = directory if first_directory else source
+    with pytest.raises(ValueError, match="URL authority"):
+        dummy_fs.put(
+            [first, source],
+            ["/first", "nfs4://wrong-server/later"],
+            **options,
+        )
+    assert not dummy_fs.exists("/first")

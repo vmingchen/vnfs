@@ -417,7 +417,9 @@ def _reset_stale_generation(cache_fs, path):
             detail = valid[0]
             size = detail.get("size")
             try:
-                if size is None or os.path.getsize(selected) == size:
+                # Legacy whole-file caches may omit size. Their backing
+                # cannot be verified against the recorded source generation.
+                if size is not None and os.path.getsize(selected) == size:
                     return detail, selected
             except OSError:
                 pass
@@ -478,6 +480,26 @@ def _check_cache_identity(detail, file, path, *, index=None):
         raise _oserror(_stale_handle_error(path), path, index=index)
 
 
+def _mmap_blocks(cache_fs, path, detail, blocks=None):
+    # Keep one live set per writable generation even when metadata is
+    # reloaded. The open mmaps and current metadata own its lifetime.
+    fields = object.__getattribute__(cache_fs, "__dict__")
+    active = fields.get("_vfsi_open_mmap_blocks")
+    if active is None:
+        if blocks is None:
+            return None
+        active = fields["_vfsi_open_mmap_blocks"] = weakref.WeakValueDictionary()
+    key = path, _generation(detail), detail.get("blocksize")
+    live = active.get(key)
+    if blocks is None:
+        return live
+    if live is None:
+        active[key] = blocks
+        return blocks
+    live.update(blocks)
+    return live
+
+
 def _mark_compatible_cache(cache_fs, path, file):
     cache = getattr(file, "cache", None)
     if isinstance(cache, MMapCache):
@@ -522,6 +544,10 @@ def _mark_compatible_cache(cache_fs, path, file):
         if changed:
             _save_writable_metadata(cache_fs)
         file._vfsi_cache_generation = _generation(detail)
+        if isinstance(cache, _Nfs4MMapCache) and isinstance(detail["blocks"], set):
+            cache.blocks = detail["blocks"] = _mmap_blocks(
+                cache_fs, path, detail, cache.blocks
+            )
 
 
 def _close_failed_scalar_setup(file, close, exc_type, error, traceback):
@@ -1139,6 +1165,9 @@ def _open_many_with_cache(cache_fs, open_files):
                     detail["blocksize"] = file.blocksize
                     metadata_changed = True
                 file._vfsi_cache_generation = _generation(detail)
+                detail["blocks"] = _mmap_blocks(
+                    cache_fs, paths[index], detail, detail["blocks"]
+                )
                 file.cache = _Nfs4MMapCache(
                     file.blocksize,
                     file._fetch_range,
@@ -1451,24 +1480,31 @@ def _install_fsspec_blockcache_wrappers():
             cache_fs.load_cache()
             changed = False
             for path, current in cache_fs._metadata.cached_files[-1].items():
-                local = previous.get(path)
                 if (
-                    local is None
-                    or current.get(_CACHE_FORMAT_KEY) != _CACHE_FORMAT
-                    or local.get(_CACHE_FORMAT_KEY) != _CACHE_FORMAT
-                    or _generation(local) != _generation(current)
-                    or local.get("blocksize") != current.get("blocksize")
+                    current.get(_CACHE_FORMAT_KEY) != _CACHE_FORMAT
                     or current["blocks"] is True
                 ):
                     continue
-                if local["blocks"] is True:
+                local = previous.get(path)
+                local_blocks = None
+                if (
+                    local is not None
+                    and local.get(_CACHE_FORMAT_KEY) == _CACHE_FORMAT
+                    and _generation(local) == _generation(current)
+                    and local.get("blocksize") == current.get("blocksize")
+                ):
+                    local_blocks = local["blocks"]
+                if local_blocks is True:
                     current["blocks"] = True
                     changed = True
-                else:
-                    local_blocks = local["blocks"]
+                    continue
+                live = _mmap_blocks(cache_fs, path, current)
+                if live is not None:
+                    if local_blocks is not None:
+                        live.update(local_blocks)
+                    local_blocks = live
+                if local_blocks is not None:
                     changed = changed or not current["blocks"].issuperset(local_blocks)
-                    # Keep the mmap's live block set connected to this
-                    # generation so a later save can see its new reads.
                     local_blocks.update(current["blocks"])
                     current["blocks"] = local_blocks
             if changed:

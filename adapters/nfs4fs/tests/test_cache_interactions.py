@@ -1938,3 +1938,60 @@ def test_blockcache_infer_keeps_plain_group_vectorized(tmp_path, monkeypatch):
             assert [file.read() for file in files] == [b"plain"] * len(paths)
         assert calls == [paths]
         assert not target._client._fds
+
+
+def test_complete_readonly_seed_without_size_is_not_trusted(tmp_path):
+    target, _ = _persistent_fs(tmp_path)
+    with target:
+        payload = b"complete source contents"
+        target.pipe_file("/data", payload)
+        seed_storage = tmp_path / "seed"
+        seed = fsspec.filesystem(
+            "filecache",
+            fs=target,
+            cache_storage=str(seed_storage),
+            skip_instance_cache=True,
+        )
+        assert _read(seed, "/data") == payload
+        cache_file = seed_storage / "cache"
+        records = json.loads(cache_file.read_text())
+        detail = records["/data"]
+        detail.pop("size", None)
+        cache_file.write_text(json.dumps(records))
+        backing = seed_storage / detail["fn"]
+        backing.write_bytes(b"truncated")
+        cached = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=[str(seed_storage), str(tmp_path / "writable")],
+            check_files=True,
+            skip_instance_cache=True,
+        )
+        assert _read(cached, "/data") == payload
+        assert backing.read_bytes() == b"truncated"
+        assert json.loads(cache_file.read_text()) == records
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_explicit_cache_save_checkpoint_includes_all_live_readers(tmp_path, grouped):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cache = _persistent_fs(tmp_path)
+    observer_target, observer = _persistent_fs(tmp_path)
+    with target, observer_target:
+        target.pipe_file("/data", b"one1two2")
+        with cache.open("/data", "rb", block_size=4) as first:
+            assert first.read(1) == b"o"
+            files = OpenFiles([OpenFile(cache, "/data", "rb")], mode="rb", fs=cache)
+            with (
+                files if grouped else cache.open("/data", "rb", block_size=4)
+            ) as opened:
+                second = opened[0] if grouped else opened
+                second.seek(4)
+                assert second.read(1) == b"t"
+                # Even a public reload must not disconnect the checkpoint from
+                # the live mmaps for the currently published generation.
+                cache.load_cache()
+                cache.save_cache()
+                observer.load_cache()
+                assert observer._metadata.cached_files[-1]["/data"]["blocks"] == {0, 1}

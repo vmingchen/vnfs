@@ -3066,3 +3066,26 @@ def test_group_spool_read_cancellation_reports_confirmed_prefix(dummy_fs, monkey
         assert fs.cat_file(path) == b"abcdef"
     finally:
         fs.commit_many(files)
+
+
+@pytest.mark.parametrize("mode", ["rb", "r+b"])
+def test_closed_group_member_never_reuses_its_retained_descriptor(dummy_fs, mode):
+    fs = dummy_fs
+    fs.cache_type = "none"
+    paths = ["/closed", "/sibling"]
+    fs.pipe({path: b"payload" for path in paths})
+    with _open_files(fs, paths, mode) as (closed, sibling):
+        closed.close()
+        assert closed.closed
+        assert not closed.readable()
+        assert not closed.writable()
+        assert not closed.seekable()
+        for operation in (
+            lambda: closed.read(1),
+            lambda: closed.readinto(bytearray(1)),
+            lambda: closed.truncate(1),
+        ):
+            with pytest.raises(ValueError, match="closed file"):
+                operation()
+        assert sibling.read() == b"payload"
+    assert fs.cat_file(paths[0]) == b"payload"
