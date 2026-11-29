@@ -51,6 +51,7 @@ pub(crate) struct FaultBackend {
     pub(crate) attrs_errors: std::collections::VecDeque<Option<IndexedError>>,
     pub(crate) attrs_item_errors: Vec<(usize, std::io::Error)>,
     pub(crate) attrs_omit_size: Option<usize>,
+    pub(crate) attrs_omit_fileid: Option<PathBuf>,
     pub(crate) listing_omission: Option<PathBuf>,
     pub(crate) attrs_calls: Arc<Mutex<Vec<Vec<PathBuf>>>>,
     pub(crate) extent_errors: std::collections::VecDeque<IndexedError>,
@@ -91,6 +92,7 @@ impl FaultBackend {
             attrs_calls: Default::default(),
             attrs_item_errors: Default::default(),
             attrs_omit_size: None,
+            attrs_omit_fileid: None,
             listing_omission: None,
             extent_errors: Default::default(),
             extent_item_errors: Default::default(),
@@ -151,6 +153,14 @@ impl FaultBackend {
             assert!(results[index].is_ok());
             attrs[index].returned.remove(AttrMask::SIZE);
             attrs[index].size = 0;
+        }
+        if let Some(path) = &self.attrs_omit_fileid {
+            for attr in attrs
+                .iter_mut()
+                .filter(|attr| attr.file.path() == Some(path))
+            {
+                attr.returned.remove(AttrMask::FILEID);
+            }
         }
         for (index, error) in injected {
             // Read-only fault injection: actual sibling results come from the

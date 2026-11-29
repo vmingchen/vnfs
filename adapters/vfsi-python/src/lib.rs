@@ -682,6 +682,22 @@ fn fs_obj_id(attrs: &VfAttrs) -> Option<vfsi_core::FsObjId> {
         .then(|| vfsi_core::FsObjId::new(attrs.fs_id, attrs.fileid))
 }
 
+fn check_copy_destination_identity(
+    source: Option<vfsi_core::FsObjId>,
+    destination: &VfAttrs,
+) -> std::io::Result<()> {
+    match (source, fs_obj_id(destination)) {
+        (Some(source), Some(destination)) if source == destination => Err(same_file_error()),
+        (Some(_), Some(_)) => Ok(()),
+        // A successful GETATTR can omit optional identity fields. The
+        // destination exists, so a truncating write cannot safely proceed.
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cannot verify that copy source and existing destination are different files",
+        )),
+    }
+}
+
 fn checked_depth(depth: usize) -> PyResult<vfsi_core::api::DepthLimit> {
     if depth == usize::MAX {
         Ok(vfsi_core::api::DepthLimit::unlimited())
@@ -3112,12 +3128,12 @@ impl NfsClient {
                     }
                     let source = attrs[2 * pair_index].as_ref();
                     let destination = attrs[2 * pair_index + 1].as_ref();
-                    if let (Some(source), Some(destination)) = (source, destination)
-                        && fs_obj_id(source).is_some()
-                        && fs_obj_id(source) == fs_obj_id(destination)
+                    if let Some(destination) = destination
+                        && let Err(error) =
+                            check_copy_destination_identity(source.and_then(fs_obj_id), destination)
                     {
                         data[index] = None;
-                        errors.insert(index, same_file_error());
+                        errors.insert(index, error);
                     }
                 }
             }
@@ -3154,10 +3170,9 @@ impl NfsClient {
                         continue;
                     }
                     sizes[index] = Some(attrs.size);
-                    if attrs.returned.contains(AttrMask::identity()) {
-                        identity_candidates.push(index);
-                        source_ids
-                            .insert(index, fs_obj_id(&attrs).expect("identity mask was checked"));
+                    identity_candidates.push(index);
+                    if let Some(id) = fs_obj_id(&attrs) {
+                        source_ids.insert(index, id);
                     }
                 }
             }
@@ -3181,11 +3196,12 @@ impl NfsClient {
                     }
                 }
                 for (&index, attrs) in identity_candidates.iter().zip(dest_attrs) {
-                    if attrs.is_some_and(|attrs| {
-                        fs_obj_id(&attrs).is_some_and(|id| source_ids.get(&index) == Some(&id))
-                    }) {
+                    if let Some(attrs) = attrs
+                        && let Err(error) =
+                            check_copy_destination_identity(source_ids.get(&index).copied(), &attrs)
+                    {
                         sizes[index] = None;
-                        errors.insert(index, same_file_error());
+                        errors.insert(index, error);
                     }
                 }
             }
