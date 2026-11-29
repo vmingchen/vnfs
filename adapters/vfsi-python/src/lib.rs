@@ -964,6 +964,72 @@ fn copy_fast_path_budget(configured_limit: usize) -> usize {
     configured_limit.min(COPY_CHUNK_SIZE)
 }
 
+#[derive(Eq, Hash, PartialEq)]
+enum CopyDestination<'a> {
+    Object(vfsi_core::FsObjId),
+    MissingName(&'a std::ffi::OsStr),
+    DanglingOrUnresolved,
+    UnidentifiedObject,
+}
+
+fn copy_destination_boundaries(
+    fs: &mut dyn BindingBackend,
+    dests: &[PathBuf],
+) -> PyResult<Vec<usize>> {
+    let (attrs, _) = attrs_many_impl(fs, dests, AttrMask::identity(), true)
+        .map_err(|error| to_py_indexed(error, None))?;
+    let missing: Vec<_> = attrs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, attr)| attr.is_none().then_some(index))
+        .collect();
+    let unresolved_alias = if fs.smb_dialect().is_some() {
+        // SMB shares can resolve differently cased names to the same file.
+        true
+    } else if missing.len() > 1 {
+        let paths: Vec<_> = missing
+            .iter()
+            .map(|&index| dests[index].as_path())
+            .collect();
+        let (entries, errors) = attrs_many_impl(fs, &paths, AttrMask::MODE, false)
+            .map_err(|error| to_py_indexed(remap_subset_error(error, &missing), None))?;
+        // Dangling links can select the same future file even when none of
+        // their names match. Avoid interleaving extents across such targets.
+        entries
+            .iter()
+            .flatten()
+            .any(|attrs| attrs.ftype == VfType::Symlink)
+            || errors.values().any(|error| {
+                !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                )
+            })
+    } else {
+        false
+    };
+    let mut seen = HashSet::new();
+    let mut ends = Vec::new();
+    for (index, (destination, attrs)) in dests.iter().zip(attrs).enumerate() {
+        let key = match attrs {
+            Some(attrs) => fs_obj_id(&attrs)
+                .map_or(CopyDestination::UnidentifiedObject, CopyDestination::Object),
+            None if unresolved_alias => CopyDestination::DanglingOrUnresolved,
+            // New basename matches can alias through a shared parent.
+            None => CopyDestination::MissingName(
+                destination.file_name().unwrap_or(destination.as_os_str()),
+            ),
+        };
+        if seen.contains(&key) {
+            ends.push(index);
+            seen.clear();
+        }
+        seen.insert(key);
+    }
+    ends.push(dests.len());
+    Ok(ends)
+}
+
 fn validate_directory_results(
     entries: &[VfAttrs],
     max_entries: usize,
@@ -2748,190 +2814,216 @@ impl NfsClient {
                 }
             }
 
-            let write_indices: Vec<usize> = (0..n).filter(|&index| data[index].is_some()).collect();
-            if !write_indices.is_empty() {
-                let ops: Vec<WriteOp> = write_indices
-                    .iter()
-                    .map(|&index| {
-                        WriteOp::at(
-                            FileOperand::from_os_path(&dests[index]),
-                            0,
-                            data[index].take().expect("eligible copy has data"),
-                        )
-                        .with_creation()
-                        .with_truncate()
-                    })
+            let ends = if oversized.is_empty() || n < 2 {
+                vec![n]
+            } else {
+                copy_destination_boundaries(fs, &dests)?
+            };
+            let extent_slots = if oversized.is_empty() { 0 } else { n };
+            let mut sizes = vec![None; extent_slots];
+            let mut offsets = vec![0u64; extent_slots];
+            let mut start = 0;
+            // All buffered sources were read before any destination changes.
+            // Order shared destinations across both the buffered and extent paths.
+            for end in ends {
+                let wave = start..end;
+                start = end;
+                let write_indices: Vec<usize> = wave
+                    .clone()
+                    .filter(|&index| data[index].is_some())
                     .collect();
-                let outcomes = fs
-                    .vwrite_impl(&ops.iter().map(WriteOp::borrowed).collect::<Vec<_>>())
-                    .map_err(|error| to_py_err(error, None, None))?;
-                if outcomes.len() != ops.len() {
-                    return Err(contract_error(
-                        "copy_many",
-                        format!(
-                            "expected {} results, received {}",
-                            ops.len(),
-                            outcomes.len()
-                        ),
-                    ));
-                }
-                // Every accepted WRITE has already run independently. Consume
-                // each outcome once; an error index never makes its suffix safe
-                // to resubmit with CREATE/TRUNCATE.
-                for ((&index, op), outcome) in write_indices.iter().zip(&ops).zip(outcomes) {
-                    match outcome {
-                        Ok(result) => {
-                            validate_write_result("copy_many", index, op, &result, false)?;
-                            if result.bytes_written == op.data().len() {
-                                copied[index] = Some(result.bytes_written as u64);
-                            } else {
-                                errors.insert(index, std::io::Error::from_raw_os_error(libc::EIO));
-                            }
-                        }
-                        Err(error) => {
-                            let cause = error.into_cause();
-                            if vfsi_core::transport_kind(&cause).is_some() {
-                                return Err(to_py_err(cause, None, Some(index)));
-                            }
-                            errors.insert(index, cause);
-                        }
-                    }
-                }
-            }
-
-            if oversized.is_empty() {
-                return Ok((copied, errors));
-            }
-            let oversized_sources: Vec<&Path> = oversized
-                .iter()
-                .map(|&index| sources[index].as_path())
-                .collect();
-            let identity_mask = AttrMask::SIZE | AttrMask::identity();
-            let (attrs, stat_errors) = attrs_many_impl(fs, &oversized_sources, identity_mask, true)
-                .map_err(|e| to_py_indexed(remap_subset_error(e, &oversized), None))?;
-            for (subset_index, err_no) in stat_errors {
-                errors.insert(oversized[subset_index], err_no);
-            }
-            let mut sizes = vec![None; n];
-            let mut identity_candidates = Vec::new();
-            let mut source_ids = HashMap::new();
-            for (&index, attrs) in oversized.iter().zip(attrs) {
-                if let Some(attrs) = attrs {
-                    if !attrs.returned.contains(AttrMask::SIZE) {
-                        errors.insert(
-                            index,
-                            vfsi_core::internal::errors::invalid_reply(
-                                "copy source metadata omitted its size",
+                if !write_indices.is_empty() {
+                    let ops: Vec<WriteOp> = write_indices
+                        .iter()
+                        .map(|&index| {
+                            WriteOp::at(
+                                FileOperand::from_os_path(&dests[index]),
+                                0,
+                                data[index].take().expect("eligible copy has data"),
+                            )
+                            .with_creation()
+                            .with_truncate()
+                        })
+                        .collect();
+                    let outcomes = fs
+                        .vwrite_impl(&ops.iter().map(WriteOp::borrowed).collect::<Vec<_>>())
+                        .map_err(|error| to_py_err(error, None, None))?;
+                    if outcomes.len() != ops.len() {
+                        return Err(contract_error(
+                            "copy_many",
+                            format!(
+                                "expected {} results, received {}",
+                                ops.len(),
+                                outcomes.len()
                             ),
-                        );
-                        continue;
+                        ));
                     }
-                    sizes[index] = Some(attrs.size);
-                    if attrs.returned.contains(AttrMask::identity()) {
-                        identity_candidates.push(index);
-                        source_ids
-                            .insert(index, fs_obj_id(&attrs).expect("identity mask was checked"));
+                    // Every accepted WRITE has already run independently. Consume
+                    // each outcome once; an error index never makes its suffix safe
+                    // to resubmit with CREATE/TRUNCATE.
+                    for ((&index, op), outcome) in write_indices.iter().zip(&ops).zip(outcomes) {
+                        match outcome {
+                            Ok(result) => {
+                                validate_write_result("copy_many", index, op, &result, false)?;
+                                if result.bytes_written == op.data().len() {
+                                    copied[index] = Some(result.bytes_written as u64);
+                                } else {
+                                    errors.insert(
+                                        index,
+                                        std::io::Error::from_raw_os_error(libc::EIO),
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                let cause = error.into_cause();
+                                if vfsi_core::transport_kind(&cause).is_some() {
+                                    return Err(to_py_err(cause, None, Some(index)));
+                                }
+                                errors.insert(index, cause);
+                            }
+                        }
                     }
                 }
-            }
 
-            // Symlink aliases do not increase nlink. Check every oversized
-            // source before any extent can truncate the shared inode.
-            if !identity_candidates.is_empty() {
-                let candidate_dests: Vec<&Path> = identity_candidates
-                    .iter()
-                    .map(|&index| dests[index].as_path())
-                    .collect();
-                let (dest_attrs, dest_errors) =
-                    attrs_many_impl(fs, &candidate_dests, AttrMask::identity(), true).map_err(
-                        |e| to_py_indexed(remap_subset_error(e, &identity_candidates), None),
-                    )?;
-                for (subset_index, err_no) in dest_errors {
-                    if err_no.kind() != std::io::ErrorKind::NotFound {
-                        let index = identity_candidates[subset_index];
-                        sizes[index] = None;
-                        errors.insert(index, err_no);
-                    }
+                let first_extent = oversized.partition_point(|&index| index < wave.start);
+                let end_extent = oversized.partition_point(|&index| index < wave.end);
+                let oversized = &oversized[first_extent..end_extent];
+                if oversized.is_empty() {
+                    continue;
                 }
-                for (&index, attrs) in identity_candidates.iter().zip(dest_attrs) {
-                    if attrs.is_some_and(|attrs| {
-                        fs_obj_id(&attrs).is_some_and(|id| source_ids.get(&index) == Some(&id))
-                    }) {
-                        sizes[index] = None;
-                        errors.insert(index, same_file_error());
-                    }
-                }
-            }
-            let mut offsets = vec![0u64; n];
-            let mut remaining: Vec<usize> = oversized
-                .into_iter()
-                .filter(|&index| sizes[index].is_some())
-                .collect();
-            while !remaining.is_empty() {
-                let chunks: Vec<u64> = remaining
+                let oversized_sources: Vec<&Path> = oversized
                     .iter()
-                    .map(|&index| {
-                        sizes[index]
-                            .unwrap_or(0)
-                            .saturating_sub(offsets[index])
-                            .min(COPY_CHUNK_SIZE as u64)
-                    })
+                    .map(|&index| sources[index].as_path())
                     .collect();
-                let ops: Vec<ExtentPair> = remaining
-                    .iter()
-                    .zip(&chunks)
-                    .map(|(&index, &length)| {
-                        ExtentPair::from_os_paths(
-                            &sources[index],
-                            offsets[index],
-                            &dests[index],
-                            offsets[index],
-                            Some(length),
-                        )
-                    })
-                    .collect();
-                let outcomes = fs
-                    .copy_extents_with_counts(&ops)
-                    .map_err(|cause| to_py_err(cause, None, None))?;
-                if outcomes.len() != remaining.len() {
-                    return Err(to_py_err(
-                        vfsi_core::internal::errors::invalid_reply(
-                            "copy outcome count differs from requests",
-                        ),
-                        None,
-                        None,
-                    ));
+                let identity_mask = AttrMask::SIZE | AttrMask::identity();
+                let (attrs, stat_errors) =
+                    attrs_many_impl(fs, &oversized_sources, identity_mask, true)
+                        .map_err(|e| to_py_indexed(remap_subset_error(e, oversized), None))?;
+                for (subset_index, err_no) in stat_errors {
+                    errors.insert(oversized[subset_index], err_no);
                 }
-                let mut next = Vec::new();
-                for ((&index, &length), result) in remaining.iter().zip(&chunks).zip(outcomes) {
-                    match result {
-                        Ok(count) => {
-                            if count > length {
-                                return Err(to_py_err(
-                                    vfsi_core::internal::errors::invalid_reply(
-                                        "copy returned more bytes than requested",
-                                    ),
-                                    None,
-                                    Some(index),
-                                ));
-                            }
-                            offsets[index] += count;
-                            if count < length || offsets[index] == sizes[index].unwrap_or(0) {
-                                copied[index] = Some(offsets[index]);
-                            } else {
-                                next.push(index);
-                            }
+                let mut identity_candidates = Vec::new();
+                let mut source_ids = HashMap::new();
+                for (&index, attrs) in oversized.iter().zip(attrs) {
+                    if let Some(attrs) = attrs {
+                        if !attrs.returned.contains(AttrMask::SIZE) {
+                            errors.insert(
+                                index,
+                                vfsi_core::internal::errors::invalid_reply(
+                                    "copy source metadata omitted its size",
+                                ),
+                            );
+                            continue;
                         }
-                        Err(error) => {
-                            let cause = error.into_cause();
-                            if vfsi_core::transport_kind(&cause).is_some() {
-                                return Err(to_py_err(cause, None, Some(index)));
-                            }
-                            errors.insert(index, cause);
+                        sizes[index] = Some(attrs.size);
+                        if attrs.returned.contains(AttrMask::identity()) {
+                            identity_candidates.push(index);
+                            source_ids.insert(
+                                index,
+                                fs_obj_id(&attrs).expect("identity mask was checked"),
+                            );
                         }
                     }
                 }
-                remaining = next;
+
+                // Symlink aliases do not increase nlink. Check every oversized
+                // source before any extent can truncate the shared inode.
+                if !identity_candidates.is_empty() {
+                    let candidate_dests: Vec<&Path> = identity_candidates
+                        .iter()
+                        .map(|&index| dests[index].as_path())
+                        .collect();
+                    let (dest_attrs, dest_errors) =
+                        attrs_many_impl(fs, &candidate_dests, AttrMask::identity(), true).map_err(
+                            |e| to_py_indexed(remap_subset_error(e, &identity_candidates), None),
+                        )?;
+                    for (subset_index, err_no) in dest_errors {
+                        if err_no.kind() != std::io::ErrorKind::NotFound {
+                            let index = identity_candidates[subset_index];
+                            sizes[index] = None;
+                            errors.insert(index, err_no);
+                        }
+                    }
+                    for (&index, attrs) in identity_candidates.iter().zip(dest_attrs) {
+                        if attrs.is_some_and(|attrs| {
+                            fs_obj_id(&attrs).is_some_and(|id| source_ids.get(&index) == Some(&id))
+                        }) {
+                            sizes[index] = None;
+                            errors.insert(index, same_file_error());
+                        }
+                    }
+                }
+                let mut remaining: Vec<usize> = oversized
+                    .iter()
+                    .copied()
+                    .filter(|&index| sizes[index].is_some())
+                    .collect();
+                while !remaining.is_empty() {
+                    let chunks: Vec<u64> = remaining
+                        .iter()
+                        .map(|&index| {
+                            sizes[index]
+                                .unwrap_or(0)
+                                .saturating_sub(offsets[index])
+                                .min(COPY_CHUNK_SIZE as u64)
+                        })
+                        .collect();
+                    let ops: Vec<ExtentPair> = remaining
+                        .iter()
+                        .zip(&chunks)
+                        .map(|(&index, &length)| {
+                            ExtentPair::from_os_paths(
+                                &sources[index],
+                                offsets[index],
+                                &dests[index],
+                                offsets[index],
+                                Some(length),
+                            )
+                        })
+                        .collect();
+                    let outcomes = fs
+                        .copy_extents_with_counts(&ops)
+                        .map_err(|cause| to_py_err(cause, None, None))?;
+                    if outcomes.len() != remaining.len() {
+                        return Err(to_py_err(
+                            vfsi_core::internal::errors::invalid_reply(
+                                "copy outcome count differs from requests",
+                            ),
+                            None,
+                            None,
+                        ));
+                    }
+                    let mut next = Vec::new();
+                    for ((&index, &length), result) in remaining.iter().zip(&chunks).zip(outcomes) {
+                        match result {
+                            Ok(count) => {
+                                if count > length {
+                                    return Err(to_py_err(
+                                        vfsi_core::internal::errors::invalid_reply(
+                                            "copy returned more bytes than requested",
+                                        ),
+                                        None,
+                                        Some(index),
+                                    ));
+                                }
+                                offsets[index] += count;
+                                if count < length || offsets[index] == sizes[index].unwrap_or(0) {
+                                    copied[index] = Some(offsets[index]);
+                                } else {
+                                    next.push(index);
+                                }
+                            }
+                            Err(error) => {
+                                let cause = error.into_cause();
+                                if vfsi_core::transport_kind(&cause).is_some() {
+                                    return Err(to_py_err(cause, None, Some(index)));
+                                }
+                                errors.insert(index, cause);
+                            }
+                        }
+                    }
+                    remaining = next;
+                }
             }
             Ok((copied, errors))
         })
@@ -3079,41 +3171,56 @@ impl BindingBackend for SmbVecFs {
             ))
             .map_err(|error| to_py_indexed(error, None))?;
             let mut copied = vec![None; sources.len()];
-            // Finish the bounded snapshot copies before reading oversized slots.
-            let indices = (0..data.len())
-                .filter(|&index| data[index].is_some())
-                .chain((0..data.len()).filter(|&index| data[index].is_none()));
-            for index in indices {
-                let source = &sources[index];
-                let destination = &dests[index];
-                if let Some(error) = errors.get(&index) {
-                    if error.kind() != std::io::ErrorKind::FileTooLarge {
+            let ends = if sources.len() > 1
+                && errors
+                    .values()
+                    .any(|error| error.kind() == std::io::ErrorKind::FileTooLarge)
+            {
+                copy_destination_boundaries(self, dests)?
+            } else {
+                vec![sources.len()]
+            };
+            let mut start = 0;
+            for end in ends {
+                let wave = start..end;
+                start = end;
+                // Reuse buffered bytes captured before any destination changes.
+                let indices = wave
+                    .clone()
+                    .filter(|&index| data[index].is_some())
+                    .chain(wave.filter(|&index| data[index].is_none()));
+                for index in indices {
+                    let source = &sources[index];
+                    let destination = &dests[index];
+                    if let Some(error) = errors.get(&index) {
+                        if error.kind() != std::io::ErrorKind::FileTooLarge {
+                            continue;
+                        }
+                        errors.remove(&index);
+                    }
+                    if source == destination {
+                        errors.insert(index, same_file_error());
                         continue;
                     }
-                    errors.remove(&index);
-                }
-                if source == destination {
-                    errors.insert(index, same_file_error());
-                    continue;
-                }
-                let buffered = data[index].as_deref().map(|data| {
-                    let identity = identities[index].take().unwrap_or_else(|| {
-                        Err(vfsi_core::internal::errors::invalid_reply(
-                            "SMB buffered copy is missing source identity",
-                        ))
+                    let buffered = data[index].as_deref().map(|data| {
+                        let identity = identities[index].take().unwrap_or_else(|| {
+                            Err(vfsi_core::internal::errors::invalid_reply(
+                                "SMB buffered copy is missing source identity",
+                            ))
+                        });
+                        (data, identity)
                     });
-                    (data, identity)
-                });
-                match self.copy_whole_file(source, destination, buffered) {
-                    Ok(Some(bytes)) => copied[index] = Some(bytes),
-                    Ok(None) => {
-                        errors.insert(index, same_file_error());
-                    }
-                    Err(error) if vfsi_core::transport_kind(&error).is_some() => {
-                        return Err(to_py_err(error, None, Some(index)));
-                    }
-                    Err(error) => {
-                        errors.insert(index, error);
+                    match self.copy_whole_file(source, destination, buffered) {
+                        Ok(Some(bytes)) => copied[index] = Some(bytes),
+                        Ok(None) => {
+                            errors.insert(index, same_file_error());
+                        }
+                        Err(error) if vfsi_core::transport_kind(&error).is_some() => {
+                            return Err(to_py_err(error, None, Some(index)));
+                        }
+                        Err(error) => {
+                            errors.insert(index, error);
+                        }
                     }
                 }
             }

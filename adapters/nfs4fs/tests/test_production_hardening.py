@@ -456,7 +456,9 @@ def test_inherited_filesystem_reconnects_in_child_without_harming_parent(tmp_pat
     # fork contract and can deadlock before nfs4fs gets control.
     code = r"""
 import os
+import signal
 import sys
+import threading
 import fsspec
 import nfs4fs
 
@@ -465,18 +467,39 @@ fs = fsspec.filesystem(
 )
 fs.pipe_file("/file", b"from-parent")
 read_fd, write_fd = os.pipe()
-pid = os.fork()
-if pid == 0:
-    try:
+locked = threading.Event()
+release = threading.Event()
+
+def hold_cache_locks():
+    with fs._dircache_lock, fs._persistent_cache_lock:
+        locked.set()
+        release.wait()
+
+thread = threading.Thread(target=hold_cache_locks)
+thread.start()
+try:
+    assert locked.wait(5)
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(5)
         os.close(read_fd)
-        os.write(write_fd, fs.cat_file("/file"))
-    finally:
+        try:
+            assert fs.ls("/", detail=False) == ["nfs4:///file"]
+            fs.pipe_file("/child", b"child")
+            os.write(write_fd, fs.cat_file("/file"))
+            fs.close()
+        except BaseException:
+            os._exit(1)
         os._exit(0)
-os.close(write_fd)
-assert os.read(read_fd, 64) == b"from-parent"
-_, status = os.waitpid(pid, 0)
-assert os.waitstatus_to_exitcode(status) == 0
+    os.close(write_fd)
+    assert os.read(read_fd, 64) == b"from-parent"
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+finally:
+    release.set()
+    thread.join()
 assert fs.cat_file("/file") == b"from-parent"
+assert fs.cat_file("/child") == b"child"
 fs.close()
 """
     subprocess.run(
@@ -1004,3 +1027,114 @@ def test_shutdown_rejects_inflight_open_registration(operation):
     finally:
         release.set()
         pool.shutdown()
+
+
+def test_append_can_retry_when_cache_preflight_fails(tmp_path):
+    class Cache:
+        pass
+
+    with _dummy(tmp_path / "append-preflight") as fs:
+        fs.pipe_file("/file", b"prefix")
+        with fs.open("/file", "ab", cache_type="none") as stream:
+            calls = 0
+
+            def invalidate(_cache, _paths, **_kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise TimeoutError("injected preflight failure")
+
+            cache = Cache()
+            fs._register_persistent_cache(cache, invalidate)
+            with pytest.raises(TimeoutError, match="injected preflight failure"):
+                stream.write(b"suffix")
+            assert stream.write(b"suffix") == 6
+        assert fs.cat_file("/file") == b"prefixsuffix"
+
+
+@pytest.mark.parametrize("error_type", [OSError, ValueError])
+def test_append_reports_committed_bytes_when_cache_eviction_fails(tmp_path, error_type):
+    class Cache:
+        pass
+
+    with _dummy(tmp_path / "append-eviction") as fs:
+        fs.pipe_file("/file", b"prefix")
+        with fs.open("/file", "ab", cache_type="none") as stream:
+            calls = 0
+
+            def invalidate(_cache, _paths, **_kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise error_type("injected eviction failure")
+
+            cache = Cache()
+            fs._register_persistent_cache(cache, invalidate)
+            with pytest.raises(error_type, match="injected eviction failure") as exc:
+                stream.write(b"suffix")
+            assert exc.value.bytes_written == 6
+            with pytest.raises(ConnectionError, match="write handle is unusable"):
+                stream.write(b"suffix")
+        assert fs.cat_file("/file") == b"prefixsuffix"
+
+
+def test_bracketed_export_path_with_two_leading_slashes(tmp_path):
+    with _dummy(tmp_path / "bracketed-path") as fs:
+        fs.makedirs("/[report]")
+        fs.pipe_file("/[report]/file", b"report")
+        assert fs.cat_file("//[report]/file") == b"report"
+
+
+@pytest.mark.parametrize("alias", ["same", "parent", "hardlink", "dangling"])
+def test_mixed_size_copy_replaces_full_shared_destination(tmp_path, alias):
+    with _dummy(tmp_path / "size-copy", read_all_max_total_bytes=8) as fs:
+        extent = 16 << 20
+        with fs.open("/large", "wb") as file:
+            file.truncate(extent + 1)
+        fs.pipe_file("/small", b"last")
+        if alias == "parent":
+            fs.mkdir("/dest")
+            fs.symlink("/dest", "/through")
+            paths = ["/dest/file", "/through/file"]
+        elif alias == "hardlink":
+            fs.pipe_file("/out", b"original")
+            fs.hardlink("/out", "/other")
+            paths = ["/out", "/other"]
+        elif alias == "dangling":
+            fs.symlink("/out", "/left")
+            fs.symlink("/out", "/right")
+            paths = ["/left", "/right"]
+        else:
+            paths = ["/out", "/out"]
+        fs.copy(["/large", "/small"], paths)
+        assert fs.info(paths[1])["size"] == 4
+        assert fs.cat_file(paths[1]) == b"last"
+
+
+def test_mixed_size_copy_retains_buffered_source_snapshot(tmp_path):
+    with _dummy(tmp_path / "copy-snapshot", read_all_max_total_bytes=64) as fs:
+        with fs.open("/large", "wb") as file:
+            file.truncate((16 << 20) + 1)
+        fs.pipe({"/small": b"last", "/target": b"original"})
+        fs.copy(
+            ["/small", "/target", "/large"],
+            ["/target", "/observed", "/target"],
+        )
+        assert fs.info("/target")["size"] == (16 << 20) + 1
+        assert fs.cat_file("/observed") == b"original"
+
+
+def test_known_copy_failure_does_not_skip_other_destination_writes(tmp_path):
+    with _dummy(tmp_path / "copy-siblings", read_all_max_total_bytes=64) as fs:
+        size = (16 << 20) + 1
+        with fs.open("/large", "wb") as file:
+            file.truncate(size)
+        fs.pipe_file("/small", b"independent")
+        with pytest.raises(FileNotFoundError) as caught:
+            fs.copy(
+                ["/absent", "/large", "/small"],
+                ["/target", "/target", "/observed"],
+            )
+        assert caught.value.index == 0
+        assert fs.info("/target")["size"] == size
+        assert fs.cat_file("/observed") == b"independent"

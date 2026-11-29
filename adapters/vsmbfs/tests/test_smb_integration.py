@@ -259,3 +259,13 @@ def test_namespace_eviction_without_persistent_caches_needs_no_metadata(
         if fs.exists("/mixed/new"):
             fs.rmdir("/mixed/new")
         fs.rmdir("/MiXeD")
+
+
+@pytest.mark.parametrize("destination", ["/target", "/TARGET"])
+def test_mixed_size_copy_orders_shared_destinations(smb_fs, destination):
+    with smb_fs.open("/large", "wb") as file:
+        file.truncate((16 << 20) + 1)
+    smb_fs.pipe_file("/small", b"last")
+    smb_fs.copy(["/large", "/small"], ["/target", destination])
+    assert smb_fs.info("/target")["size"] == 4
+    assert smb_fs.cat_file("/target") == b"last"

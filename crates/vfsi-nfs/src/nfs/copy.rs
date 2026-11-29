@@ -148,6 +148,12 @@ fn effective_copy_length(pair: &ExtentPair, source: &VfAttrs) -> VfResult<Option
     }
 }
 
+fn copy_range_may_overflow(pair: &ExtentPair) -> bool {
+    let source_limit = u64::MAX - pair.src_offset;
+    let upper_length = pair.length.unwrap_or(source_limit).min(source_limit);
+    pair.dst_offset.checked_add(upper_length).is_none()
+}
+
 // Compare borrowed object identities, never stateids or allocation addresses.
 // A source/destination alias within one pair is handled by that pair's copier.
 fn copy_pairs_alias<'a>(pairs: impl ExactSizeIterator<Item = (&'a NfsFh, &'a NfsFh)>) -> bool {
@@ -332,6 +338,17 @@ impl NfsVecFs {
             ));
         }
 
+        if copy_range_may_overflow(p)
+            && let Err(cause) = self.validate_copy_destination_range(p, &sfh)
+        {
+            let closed = self
+                .nfs
+                .close_temporary_path(&sfh, &ssid)
+                .map_err(vfsi_core::internal::errors::from_rpc)
+                .map_err(copy_error);
+            return Err(merge_copy_failure(copy_error(cause), closed));
+        }
+
         // Kernel nfsd rejects CREATE_GUARDED on an existing file, so open the
         // destination without create and fall back to create only on NOENT.
         // Any failed destination open must release the already-open source.
@@ -369,6 +386,15 @@ impl NfsVecFs {
             .map_err(vfsi_core::internal::errors::from_rpc);
         let result = finish_copy_cleanup(result, source_close.map_err(copy_error));
         finish_copy_cleanup(result, destination_close.map_err(copy_error))
+    }
+
+    fn validate_copy_destination_range(&mut self, pair: &ExtentPair, source: &NfsFh) -> VfRes {
+        let available = self.file_size(source)?.saturating_sub(pair.src_offset);
+        let length = pair.length.unwrap_or(available).min(available);
+        pair.dst_offset
+            .checked_add(length)
+            .map(|_| ())
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))
     }
 
     fn copy_opened_extent(
@@ -704,8 +730,37 @@ impl NfsVecFs {
         active: &[usize],
         output: &mut [Option<vfsi_core::OpResult<u64>>],
     ) {
+        for group in active.chunk_by(|&left, &right| {
+            !copy_range_may_overflow(&pairs[left]) && !copy_range_may_overflow(&pairs[right])
+        }) {
+            // The surrounding batch owns dependency outcomes and source OPENs.
+            self.copy_admitted_group(pairs, src, dst, group, output);
+        }
+    }
+
+    fn copy_admitted_group(
+        &mut self,
+        pairs: &[ExtentPair],
+        src: &[Option<FileOperand>],
+        dst: &mut [Option<FileOperand>],
+        active: &[usize],
+        output: &mut [Option<vfsi_core::OpResult<u64>>],
+    ) {
         if active.is_empty() {
             return;
+        }
+        if let &[index] = active
+            && copy_range_may_overflow(&pairs[index])
+        {
+            let fd = src[index]
+                .as_ref()
+                .and_then(FileOperand::fd)
+                .expect("admitted source");
+            let source = self.open_files[&fd].fh.clone();
+            if let Err(cause) = self.validate_copy_destination_range(&pairs[index], &source) {
+                output[index] = Some(Err(copy_error(cause)));
+                return;
+            }
         }
         let paths: Vec<_> = active
             .iter()

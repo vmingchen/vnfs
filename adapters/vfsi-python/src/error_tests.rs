@@ -214,7 +214,9 @@ fn positioned_python_writes_honor_append_handles_without_false_errors() {
         std::fs::write(root.0.join("append"), b"abc").unwrap();
         std::fs::write(root.0.join("position"), b"uvw").unwrap();
         let client = prr_test_support::client(vfsi_posix::backend(&root.0).unwrap());
-        let fd = client.open(py, "/append".into(), "ab", None).unwrap();
+        let fd = client
+            .open(py, "/append".into(), "ab", None, false)
+            .unwrap();
         client.fseek(py, fd, 1, 0).unwrap();
         assert_eq!(client.pwrite(py, fd, b"x".to_vec(), 0).unwrap(), 1);
         assert_eq!(client.fseek(py, fd, 0, 1).unwrap(), 1);

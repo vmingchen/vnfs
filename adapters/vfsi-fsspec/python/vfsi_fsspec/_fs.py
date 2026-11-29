@@ -973,6 +973,7 @@ class _ClientPool:
         self._generation = 0
         self._pid = os.getpid()
         self._cwd = "/"
+        self._filesystem_ref = None
         if hasattr(os, "register_at_fork"):
             _FORK_POOLS.add(self)
 
@@ -981,6 +982,9 @@ class _ClientPool:
         self._lock = threading.RLock()
         self._reconnect_lock = threading.RLock()
         self._client_locks = [threading.RLock() for _ in self._clients]
+        fs = self._filesystem_ref() if self._filesystem_ref is not None else None
+        if fs is not None:
+            fs._reset_cache_locks()
 
     @property
     def generation(self):
@@ -1687,22 +1691,31 @@ class _RawVfsiFile(io.RawIOBase):
             # as a sequence of integers, one integer per element.
             data = bytes(memoryview(data))
         fd = self._ensure_open()
-        with self.fs._cache_mutation([self.path], descriptors=[fd]):
-            try:
+        attempted = False
+        written = None
+        try:
+            with self.fs._cache_mutation([self.path], descriptors=[fd]):
+                attempted = True
                 if self._base_mode.startswith("a"):
                     # O_APPEND: the backend appends regardless of the requested offset.
-                    n, new_pos = self.fs._client.write_positioned(fd, data)
+                    written, new_pos = self.fs._client.write_positioned(fd, data)
                 else:
-                    n = self.fs._client.pwrite(fd, data, self._pos)
-                    new_pos = self._pos + n
-            except (OSError, NotImplementedError) as error:
-                if not (
+                    written = self.fs._client.pwrite(fd, data, self._pos)
+                    new_pos = self._pos + written
+                self._pos = new_pos
+        except BaseException as error:
+            if written:
+                # The backend acknowledged the write before cache eviction failed.
+                error.bytes_written = written
+                self._broken = True
+            elif (
+                attempted
+                and written is None
+                and isinstance(error, (OSError, NotImplementedError))
+                and (
                     _is_uncertain_mutation(error) or getattr(error, "bytes_written", 0)
-                ):
-                    raise
-                # A failed write may already have changed the file, even with a
-                # definite partial result. The caller can close this handle, but
-                # must reconcile the file before attempting more writes.
+                )
+            ):
                 self._broken = True
                 try:
                     if (
@@ -1712,17 +1725,15 @@ class _RawVfsiFile(io.RawIOBase):
                     ):
                         self.fs._client.reconnect_descriptor(fd)
                 except BaseException:
-                    # Preserve the ambiguous mutation error; reconnect is cleanup.
+                    # Preserve the mutation error; reconnect is cleanup.
                     pass
                 finally:
-                    # A disabled or failed reconnect can leave the original token
-                    # live. Retain it for CLOSE; _broken prevents mutation replay.
+                    # Retain live tokens for CLOSE. A broken writer cannot replay.
                     if not self.fs._client.descriptor_valid(fd):
                         self._fd = None
                         self._fd_generation = None
-                raise
-            self._pos = new_pos
-            return n
+            raise
+        return written
 
     def seek(self, offset, whence=0):
         if self.closed:
@@ -4102,12 +4113,16 @@ class VfsiFileSystem(AbstractFileSystem):
             size=self.connection_pool_size,
             auto_reconnect=self.auto_reconnect,
         )
-        self._dircache_lock = threading.RLock()
+        self._reset_cache_locks()
         self._dircache_generation = self._client.generation
         self._dircache_epoch = 0
         self._dircache_fill_generation = 0
-        self._persistent_cache_lock = threading.RLock()
         self._persistent_cache_refs = []
+        self._client._filesystem_ref = weakref.ref(self)
+
+    def _reset_cache_locks(self):
+        self._dircache_lock = threading.RLock()
+        self._persistent_cache_lock = threading.RLock()
 
     def _check_read_allocation(self, requested, path=None):
         """Bound every public operation that returns newly allocated bytes."""
@@ -4243,9 +4258,12 @@ class VfsiFileSystem(AbstractFileSystem):
         urlpath = _path_string(urlpath)
         if not isinstance(urlpath, str):
             return {}
-        parsed = urlsplit(urlpath)
         protos = (cls.protocol,) if isinstance(cls.protocol, str) else cls.protocol
-        if parsed.scheme not in protos or not parsed.netloc:
+        scheme, separator, _ = urlpath.partition(":")
+        if not separator or scheme.lower() not in protos:
+            return {}
+        parsed = urlsplit(urlpath)
+        if not parsed.netloc:
             return {}
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("credentials in VFSI URLs are not supported")
@@ -4268,8 +4286,9 @@ class VfsiFileSystem(AbstractFileSystem):
         if not isinstance(path, str):
             path = str(path)
         protos = (cls.protocol,) if isinstance(cls.protocol, str) else cls.protocol
-        parsed = urlsplit(path)
-        if parsed.scheme in protos:
+        scheme, separator, _ = path.partition(":")
+        if separator and scheme.lower() in protos:
+            parsed = urlsplit(path)
             if parsed.netloc and (parsed.query or parsed.fragment):
                 raise ValueError("query strings and fragments are not supported")
             if not parsed.netloc and "://" in path:
