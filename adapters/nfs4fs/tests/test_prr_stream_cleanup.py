@@ -361,6 +361,7 @@ def test_overlapping_openfiles_close_only_their_returned_streams(dummy_fs, mode)
 @pytest.mark.parametrize("body_fails", [False, True])
 def test_openfiles_retains_writing_commit_hook(dummy_fs, monkeypatch, body_fails):
     from contextlib import nullcontext
+
     from fsspec.core import OpenFiles
 
     fs = dummy_fs

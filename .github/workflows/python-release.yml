@@ -105,17 +105,34 @@ jobs:
               "$py" -m pip check
               cd /tmp
               "$py" - <<"PY"
+          import pathlib
           import tempfile
+
           import fsspec
-          import nfs4fs
 
           with tempfile.TemporaryDirectory() as root:
+              urls = [
+                  "nfs4://server-a/new/first",
+                  "nfs4://server-b/new/second",
+              ]
+              try:
+                  fsspec.open_files(
+                      urls, "wb", expand=False, auto_mkdir=True,
+                      backend="dummy", dummy_root=root,
+                  )
+              except ValueError as error:
+                  assert "URL authority" in str(error)
+              else:
+                  raise AssertionError("mixed authorities were accepted")
+              assert not (pathlib.Path(root) / "new").exists()
               with fsspec.filesystem(
                   "nfs4", backend="dummy", dummy_root=root,
                   skip_instance_cache=True,
               ) as fs:
                   fs.pipe_file("/smoke", b"wheel-ok")
                   assert fs.cat_file("/smoke") == b"wheel-ok"
+          import nfs4fs
+
           print(nfs4fs.__version__)
           PY
             '
