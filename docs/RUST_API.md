@@ -462,9 +462,10 @@ positional vectors. The adapter uses singleton `vread`, `vwrite`, `vgetattrs`,
 and `vfsync` calls against the retained handle; rename does not redirect it.
 Each adapter has an independent cursor. Its `read_to_end` and `read_to_string`
 limit newly collected bytes to the client's read budget. On overflow,
-`read_to_end` retains the appended prefix, while `read_to_string` leaves the
-string unchanged. The cursor can advance, including a one-byte EOF probe;
-these methods do not roll back the cursor. These limits bound logical payloads,
+`read_to_end` retains the appended bytes. `read_to_string` appends the collected
+prefix if it is valid UTF-8, and returns the overflow error in either case.
+Both methods leave the cursor at its advanced position, including after a
+one-byte EOF probe. These limits bound logical payloads,
 not process RSS or collection performed by arbitrary standard-I/O wrappers.
 
 Directory operations share the same default metadata selection, with or without
