@@ -23,6 +23,25 @@ from vfsi_fsspec._fs import (
 from . import _native
 
 
+class _LegacyLocalPipelineReader(_RawVfsiFile):
+    """Preflight reopens for shared engines without nonblocking OPEN."""
+
+    def _ensure_open(self):
+        if not self.closed:
+            client = self.fs._client
+            client.ensure_ready()
+            if self._fd is None or not client.descriptor_valid(self._fd):
+                if self._identity is None:
+                    raise _stale_handle_error(self.path)
+                try:
+                    attrs = client.stat(self.fs._native_path(self.path))
+                except FileNotFoundError:
+                    raise _stale_handle_error(self.path) from None
+                if attrs["type"] != "file" or _handle_identity(attrs) != self._identity:
+                    raise _stale_handle_error(self.path)
+        return super()._ensure_open()
+
+
 class Nfs4FileSystem(_VfsiFileSystem):
     """Vectorized NFSv4 filesystem, with a local dummy backend for testing."""
 
@@ -142,6 +161,25 @@ class Nfs4FileSystem(_VfsiFileSystem):
 
         internal = self._checked_strip_protocol(path)
         native_path = self._native_path(internal)
+        nonblocking = (
+            self.backend == "dummy"
+            and hasattr(self._native_module.NfsClient, "_open_nonblocking")
+            and getattr(type(self._client), "_supports_nonblocking_open_many", False)
+        )
+        open_options = {"nonblocking": True} if nonblocking else {}
+
+        def check_regular(attrs):
+            if attrs["type"] == "directory":
+                raise IsADirectoryError(errno.EISDIR, "Is a directory", internal)
+            if attrs["type"] != "file":
+                raise OSError(
+                    errno.EINVAL, "pipelined read requires a regular file", internal
+                )
+
+        reader_type = _RawVfsiFile
+        if self.backend == "dummy" and not nonblocking:
+            check_regular(self._client.stat(native_path))
+            reader_type = _LegacyLocalPipelineReader
         total = 0
         lifecycle = Lock()
         running = set()
@@ -156,12 +194,12 @@ class Nfs4FileSystem(_VfsiFileSystem):
 
         with ExitStack() as stack:
             fds = self._client.open_many_independent(
-                [native_path] * workers, ["rb"] * workers
+                [native_path] * workers, ["rb"] * workers, **open_options
             )
             readers = []
             try:
                 for fd in fds:
-                    reader = _RawVfsiFile(self, internal, "rb", fd=fd)
+                    reader = reader_type(self, internal, "rb", fd=fd, **open_options)
                     readers.append(reader)
 
                     stack.push(partial(close_reader, reader))
@@ -196,14 +234,13 @@ class Nfs4FileSystem(_VfsiFileSystem):
                         # identity still could not be captured, reopening by path
                         # could switch to a replacement file.
                         raise _stale_handle_error(internal)
+                check_regular(attrs)
                 reader._last_attrs = attrs
                 reader._identity = _handle_identity(attrs)
                 reader._identity_required = True
                 attrs_by_reader.append(attrs)
             identity = readers[0]._identity
             attrs = attrs_by_reader[0]
-            if attrs["type"] == "directory":
-                raise IsADirectoryError(errno.EISDIR, "Is a directory", internal)
             size = attrs.get("size")
             if size is None:
                 raise OSError(

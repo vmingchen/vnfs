@@ -1229,6 +1229,30 @@ struct NfsClient {
 }
 
 impl NfsClient {
+    fn open_with_flags(
+        &self,
+        py: Python<'_>,
+        path: PathBuf,
+        flags: i32,
+        permissions: Option<u32>,
+    ) -> PyResult<i64> {
+        self.with_fs(py, move |fs| {
+            let permissions = permissions.unwrap_or_else(|| {
+                if fs.smb_dialect().is_some() {
+                    0o666
+                } else {
+                    0o644
+                }
+            });
+            let f = fs
+                .open_raw_impl(&path, flags, permissions)
+                .map_err(|e| to_py_err(e, Some(path.as_path()), None))?;
+            let fd = descriptor("open", &f)?;
+            self.remember_open_flags([(fd, flags)])?;
+            Ok(fd)
+        })
+    }
+
     fn remember_open_flags(
         &self,
         descriptors: impl IntoIterator<Item = (i64, i32)>,
@@ -1714,21 +1738,12 @@ impl NfsClient {
         if _defer_truncate {
             flags &= !libc::O_TRUNC;
         }
-        self.with_fs(py, move |fs| {
-            let permissions = permissions.unwrap_or_else(|| {
-                if fs.smb_dialect().is_some() {
-                    0o666
-                } else {
-                    0o644
-                }
-            });
-            let f = fs
-                .open_raw_impl(&path, flags, permissions)
-                .map_err(|e| to_py_err(e, Some(path.as_path()), None))?;
-            let fd = descriptor("open", &f)?;
-            self.remember_open_flags([(fd, flags)])?;
-            Ok(fd)
-        })
+        self.open_with_flags(py, path, flags, permissions)
+    }
+
+    /// Open a local reader without waiting for a peer on a special file.
+    fn _open_nonblocking(&self, py: Python<'_>, path: PathBuf) -> PyResult<i64> {
+        self.open_with_flags(py, path, libc::O_RDONLY | libc::O_NONBLOCK, None)
     }
 
     fn close(&self, py: Python<'_>, fd: i64) -> PyResult<()> {

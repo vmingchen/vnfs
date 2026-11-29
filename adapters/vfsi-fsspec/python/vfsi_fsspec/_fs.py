@@ -1046,6 +1046,40 @@ class _ClientPool:
             self._fds[token] = (owner, native_fd)
             return token
 
+    def _defer_opened(self, owner, descriptors, first):
+        if owner >= len(self._clients):
+            # After shutdown clears the pool, it owns native cleanup.
+            return ()
+        self._next_fd = first - len(descriptors)
+        tokens = range(first, self._next_fd, -1)
+        for token, fd in zip(tokens, descriptors):
+            self._fds[token] = (owner, fd)
+        self._deferred_close.update(tokens)
+        return tokens
+
+    def _register_opened(self, owner, descriptors):
+        # Caller holds the owner lock. Retain the complete native result if
+        # cancellation interrupts the pool lock or registration of a handle.
+        first = None
+        pending = ()
+        try:
+            with self._lock:
+                first = self._next_fd
+                try:
+                    return [self._register(owner, fd) for fd in descriptors]
+                except BaseException:
+                    pending = self._defer_opened(owner, descriptors, first)
+                    raise
+        except BaseException as error:
+            if first is None:
+                with self._lock:
+                    pending = self._defer_opened(owner, descriptors, self._next_fd)
+            if pending:
+                cleanup = self._close_setup_handles(pending, len(pending))
+                if cleanup is not None and cleanup is not error:
+                    raise error from cleanup
+            raise
+
     def _resolve(self, token):
         with self._lock:
             try:
@@ -1260,13 +1294,18 @@ class _ClientPool:
         if error is not None:
             raise error
 
-    def open(self, path, mode, **kwargs):
+    def open(self, path, mode, *, nonblocking=False, **kwargs):
         self.ensure_ready()
         self._retry_deferred_closes()
         owner = self._choose_owner()
         with self._client_locks[owner]:
             client = self._active_client(owner)
-            return self._register(owner, client.open(path, mode, **kwargs))
+            fd = (
+                client._open_nonblocking(path)
+                if nonblocking
+                else client.open(path, mode, **kwargs)
+            )
+            return self._register_opened(owner, (fd,))[0]
 
     def open_many(self, paths, modes):
         self.ensure_ready()
@@ -1274,9 +1313,11 @@ class _ClientPool:
         owner = self._choose_owner()
         with self._client_locks[owner]:
             client = self._active_client(owner)
-            return [self._register(owner, fd) for fd in client.open_many(paths, modes)]
+            return self._register_opened(owner, client.open_many(paths, modes))
 
-    def open_many_independent(self, paths, modes):
+    _supports_nonblocking_open_many = True
+
+    def open_many_independent(self, paths, modes, *, nonblocking=False):
         """Open descriptors concurrently across independent pooled sessions.
 
         Unlike open_many, this does not make one vector OPEN: every file
@@ -1304,22 +1345,20 @@ class _ClientPool:
             owner = owners[index]
             with self._client_locks[owner]:
                 client = self._active_client(owner)
-                native_fd = client.open(paths[index], modes[index])
-                try:
-                    with self._lock:
-                        token = self._register(owner, native_fd)
-                        if abandoned:
-                            # Shutdown may itself have been interrupted. Late
-                            # successes still retain explicit cleanup ownership.
+                native_fd = (
+                    client._open_nonblocking(paths[index])
+                    if nonblocking
+                    else client.open(paths[index], modes[index])
+                )
+                token = self._register_opened(owner, (native_fd,))[0]
+                with self._lock:
+                    if abandoned:
+                        # Shutdown may itself have been interrupted. Late
+                        # successes still retain explicit cleanup ownership.
+                        if token in self._fds:
                             self._deferred_close.add(token)
-                        else:
-                            opened[index] = token
-                except BaseException:
-                    try:
-                        client.close(native_fd)
-                    except BaseException:
-                        pass
-                    raise
+                    else:
+                        opened[index] = token
 
         failures = []
         futures = []
@@ -1464,7 +1503,14 @@ class _RawVfsiFile(io.RawIOBase):
     """
 
     def __init__(
-        self, fs, path, mode="rb", fd=None, identity=None, transfer_source=None
+        self,
+        fs,
+        path,
+        mode="rb",
+        fd=None,
+        identity=None,
+        transfer_source=None,
+        nonblocking=False,
     ):
         super().__init__()
         # Set these first so close()/__del__ are safe even if later
@@ -1474,6 +1520,7 @@ class _RawVfsiFile(io.RawIOBase):
         self._fd_generation = fs._client.generation if fd is not None else None
         self._identity = identity
         self._identity_required = fd is not None
+        self._nonblocking_read = nonblocking
         self._last_attrs = None
         self._broken = False
         self.fs = fs
@@ -1530,6 +1577,8 @@ class _RawVfsiFile(io.RawIOBase):
             if self._identity_required and self._identity is None:
                 raise _stale_handle_error(self.path)
             open_options = {"_defer_truncate": True} if transfer_source else {}
+            if self._nonblocking_read:
+                open_options["nonblocking"] = True
             try:
                 fd = self.fs._client.open(
                     self.fs._native_path(self.path), self._native_mode(), **open_options
@@ -1561,6 +1610,8 @@ class _RawVfsiFile(io.RawIOBase):
                         )
                         if attrs["type"] == "file":
                             self.fs._client.ftruncate(fd, 0)
+                    if self._nonblocking_read and attrs["type"] != "file":
+                        raise _stale_handle_error(self.path)
                     if self._readable:
                         identity = _handle_identity(attrs)
                         if self._identity_required and (

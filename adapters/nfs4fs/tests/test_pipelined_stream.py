@@ -1,6 +1,9 @@
 """Bounded ordered single-file read-ahead for nfs4fs."""
 
 import errno
+import os
+import subprocess
+import sys
 import threading
 import time
 import tracemalloc
@@ -20,6 +23,63 @@ def fs(tmp_path):
         skip_instance_cache=True,
     ) as filesystem:
         yield filesystem
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires FIFO support")
+@pytest.mark.parametrize("legacy_engine", [False, True])
+def test_pipelined_stream_rejects_fifo_without_waiting(tmp_path, legacy_engine):
+    os.mkfifo(tmp_path / "fifo")
+    program = """
+import errno
+import sys
+import fsspec
+import nfs4fs
+
+with fsspec.filesystem("nfs4", backend="dummy", dummy_root=sys.argv[1]) as fs:
+    legacy = sys.argv[2] == "True"
+    if legacy:
+        type(fs._client)._supports_nonblocking_open_many = False
+    fs.pipe_file("/regular", b"ok")
+    chunks = []
+    assert fs.read_stream_pipelined("/regular", lambda _, data: chunks.append(data)) == 2
+    assert chunks == [b"ok"]
+    open_many = fs._client.open_many_independent
+
+    def replace_during_admission(*args, **kwargs):
+        fs.mv("/regular", "/previous")
+        fs.symlink("/fifo", "/regular")
+        return open_many(*args, **kwargs)
+
+    cases = ("fifo", "reopen") if legacy else ("fifo", "replace", "reopen")
+    for kind in cases:
+        if kind == "replace":
+            fs._client.open_many_independent = replace_during_admission
+        if kind == "reopen":
+            fs._client.open_many_independent = open_many
+            fs.rm("/regular")
+            fs.pipe_file("/regular", b"reopen")
+        try:
+            def cancel_after_chunk(*_):
+                fs.mv("/regular", "/retained")
+                fs.symlink("/fifo", "/regular")
+                fs._client.reconnect()
+            fs.read_stream_pipelined(
+                "/fifo" if kind == "fifo" else "/regular",
+                cancel_after_chunk if kind == "reopen" else lambda *_: None,
+                workers=1,
+                chunk_size=2,
+            )
+        except OSError as error:
+            assert error.errno == (errno.ESTALE if kind == "reopen" else errno.EINVAL)
+        else:
+            raise AssertionError("nonregular source was accepted")
+        assert not fs._client._fds
+"""
+    subprocess.run(
+        [sys.executable, "-c", program, str(tmp_path), str(legacy_engine)],
+        check=True,
+        timeout=8,
+    )
 
 
 def test_pipelined_stream_is_ordered_and_bounded(fs, monkeypatch):
@@ -64,13 +124,13 @@ def test_pipelined_stream_opens_worker_sessions_concurrently(fs, monkeypatch):
     barrier = threading.Barrier(3)
 
     for client in fs._client._clients:
-        original = client.open
+        original = client._open_nonblocking
 
-        def synchronized_open(path, mode, _open=original):
+        def synchronized_open(path, _open=original):
             barrier.wait(timeout=2)
-            return _open(path, mode)
+            return _open(path)
 
-        monkeypatch.setattr(client, "open", synchronized_open)
+        monkeypatch.setattr(client, "_open_nonblocking", synchronized_open)
 
     chunks = []
     assert fs.read_stream_pipelined(
@@ -86,10 +146,10 @@ def test_pipelined_stream_open_failure_closes_successful_siblings(fs, monkeypatc
     fs.pipe_file("/data", b"opened")
     failed_client = fs._client._clients[1]
 
-    def fail_open(_path, _mode):
+    def fail_open(_path):
         raise PermissionError("injected OPEN failure")
 
-    monkeypatch.setattr(failed_client, "open", fail_open)
+    monkeypatch.setattr(failed_client, "_open_nonblocking", fail_open)
     with pytest.raises(PermissionError, match="injected OPEN failure"):
         fs.read_stream_pipelined("/data", lambda *_: None, workers=3, chunk_size=2)
     assert fs._client._fds == {}
