@@ -340,3 +340,58 @@ def test_remove_combines_sparse_metadata_and_native_errors_in_public_input_order
     assert caught.value.index == 0
     assert calls == [[dummy_fs._native_path("/remove-denied")]]
     assert all(dummy_fs.cat_file(path) == b"keep" for path in paths)
+
+
+@pytest.mark.parametrize("copy_budget", [4, 16])
+def test_copy_error_preserves_confirmed_bytes(tmp_path, copy_budget):
+    import resource
+    import signal
+
+    root = tmp_path / "limited-copy"
+    with fsspec.filesystem(
+        "nfs4",
+        backend="dummy",
+        dummy_root=str(root),
+        read_all_max_total_bytes=copy_budget,
+        skip_instance_cache=True,
+    ) as fs:
+        fs.pipe_file("/source", b"abcdefgh")
+        original = resource.getrlimit(resource.RLIMIT_FSIZE)
+        original_signal = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        try:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (5, original[1]))
+            copied, failures = fs._client.copy_many([("/source", "/native")])
+            with pytest.raises(OSError) as error:
+                fs.cp_file("/source", "/public")
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, original)
+            signal.signal(signal.SIGXFSZ, original_signal)
+        assert copied == [None]
+        for failure in (failures[0], error.value):
+            assert failure.errno in (errno.EFBIG, errno.EIO)
+            assert failure.bytes_written == 5
+            assert failure.failure_state == "failed"
+    assert (root / "native").read_bytes() == b"abcde"
+    assert (root / "public").read_bytes() == b"abcde"
+
+
+def test_copy_with_progress_does_not_retry_missing_destination(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    fs.auto_mkdir = True
+    fs.pipe_file("/source", b"payload")
+    failure = FileNotFoundError(errno.ENOENT, "destination changed after copy started")
+    failure.bytes_written = 3
+    failure.failure_state = "failed"
+    calls = []
+
+    def copy_many(pairs):
+        calls.append(pairs)
+        return [None], {0: failure}
+
+    monkeypatch.setattr(fs._client, "copy_many", copy_many)
+    with pytest.raises(FileNotFoundError) as caught:
+        fs.copy(["/source"], ["/missing/out"])
+    assert caught.value is failure
+    assert caught.value.index == 0
+    assert len(calls) == 1
+    assert not fs.exists("/missing")

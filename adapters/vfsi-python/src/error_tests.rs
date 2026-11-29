@@ -500,3 +500,48 @@ fn scalar_write_errors_preserve_mutation_certainty_and_prefix() {
         }
     }
 }
+
+#[test]
+fn malformed_copy_progress_preserves_the_previous_extent_prefix() {
+    use vfsi_core::{IoProgress, OpError};
+
+    Python::initialize();
+    let mut failures = ErrorMap::new();
+    let invalid = OpError::failed(
+        std::io::Error::from_raw_os_error(libc::EIO),
+        Some(IoProgress::Write { bytes_written: 5 }),
+    );
+    let error = record_copy_failure(&mut failures, 2, invalid, 17, Some(4)).unwrap_err();
+    assert!(failures.is_empty());
+    Python::attach(|py| {
+        let value = error.value(py);
+        assert_eq!(
+            value.getattr("index").unwrap().extract::<usize>().unwrap(),
+            2
+        );
+        assert_eq!(
+            value
+                .getattr("bytes_written")
+                .unwrap()
+                .extract::<u64>()
+                .unwrap(),
+            17
+        );
+        assert_eq!(
+            value
+                .getattr("failure_state")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "unknown"
+        );
+        assert_eq!(
+            value
+                .getattr("transport_kind")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "invalid_reply"
+        );
+    });
+}

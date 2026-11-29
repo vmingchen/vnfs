@@ -49,31 +49,34 @@ fn rpc_stats() -> (u64, u64) {
 
 /// Complete failures retained until Python exception construction.
 #[derive(Debug, Default)]
-struct ErrorMap(HashMap<usize, std::io::Error>);
+struct ErrorMap {
+    failures: HashMap<usize, std::io::Error>,
+    copy_progress: HashMap<usize, (vfsi_core::FailureState, u64)>,
+}
 impl ErrorMap {
     fn new() -> Self {
         Self::default()
     }
     fn insert(&mut self, index: usize, error: std::io::Error) -> Option<std::io::Error> {
-        self.0.insert(index, error)
+        self.failures.insert(index, error)
     }
 }
 impl std::ops::Deref for ErrorMap {
     type Target = HashMap<usize, std::io::Error>;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.failures
     }
 }
 impl std::ops::DerefMut for ErrorMap {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.failures
     }
 }
 impl IntoIterator for ErrorMap {
     type Item = (usize, std::io::Error);
     type IntoIter = std::collections::hash_map::IntoIter<usize, std::io::Error>;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+        self.failures.into_iter()
     }
 }
 impl<'py> IntoPyObject<'py> for ErrorMap {
@@ -82,8 +85,13 @@ impl<'py> IntoPyObject<'py> for ErrorMap {
     type Error = PyErr;
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         let result = PyDict::new(py);
-        for (index, error) in self {
-            result.set_item(index, to_py_err(error, None, Some(index)).value(py))?;
+        for (index, cause) in self.failures {
+            let error = to_py_err(cause, None, Some(index));
+            let value = error.value(py);
+            if let Some(&(state, confirmed)) = self.copy_progress.get(&index) {
+                set_copy_progress(value, state, confirmed)?;
+            }
+            result.set_item(index, value)?;
         }
         Ok(result)
     }
@@ -447,24 +455,26 @@ fn to_py_indexed(error: IndexedError, path: Option<&Path>) -> PyErr {
     to_py_err(cause, path, index)
 }
 
+fn failure_state_name(state: vfsi_core::FailureState) -> &'static str {
+    use vfsi_core::FailureState;
+    match state {
+        FailureState::NotAttempted => "not_attempted",
+        FailureState::Failed => "failed",
+        FailureState::Unknown => "unknown",
+    }
+}
+
 /// Project the existing Rust operation error, retaining completion knowledge.
 fn to_py_op_err(
     py: Python<'_>,
     index: Option<usize>,
     error: vfsi_core::OpError,
 ) -> PyResult<PyErr> {
-    use vfsi_core::{FailureState, IoProgress};
+    use vfsi_core::IoProgress;
     let (cause, state, progress) = error.into_parts();
     let error = to_py_err(cause, None, index);
     let value = error.value(py);
-    value.setattr(
-        "failure_state",
-        match state {
-            FailureState::NotAttempted => "not_attempted",
-            FailureState::Failed => "failed",
-            FailureState::Unknown => "unknown",
-        },
-    )?;
+    value.setattr("failure_state", failure_state_name(state))?;
     if let Some(progress) = progress {
         match progress {
             IoProgress::Read(read) => {
@@ -962,6 +972,75 @@ const COPY_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
 fn copy_fast_path_budget(configured_limit: usize) -> usize {
     configured_limit.min(COPY_CHUNK_SIZE)
+}
+
+fn set_copy_progress(
+    value: &Bound<'_, pyo3::exceptions::PyBaseException>,
+    state: vfsi_core::FailureState,
+    confirmed: u64,
+) -> PyResult<()> {
+    value.setattr("failure_state", failure_state_name(state))?;
+    if confirmed != 0 {
+        value.setattr("bytes_written", confirmed)?;
+    }
+    Ok(())
+}
+
+fn invalid_copy_reply(index: usize, confirmed: u64, message: &'static str) -> PyResult<PyErr> {
+    let error = to_py_err(
+        vfsi_core::internal::errors::invalid_reply(message),
+        None,
+        Some(index),
+    );
+    Python::attach(|py| {
+        set_copy_progress(error.value(py), vfsi_core::FailureState::Unknown, confirmed)
+    })?;
+    Ok(error)
+}
+
+fn record_copy_failure(
+    errors: &mut ErrorMap,
+    index: usize,
+    error: vfsi_core::OpError,
+    already_copied: u64,
+    requested: Option<u64>,
+) -> PyResult<()> {
+    use vfsi_core::{FailureState, IoProgress};
+    let (cause, mut state, progress) = error.into_parts();
+    let partial = match progress {
+        None => 0,
+        Some(IoProgress::Write { bytes_written })
+            if state != FailureState::NotAttempted
+                && requested.is_none_or(|limit| bytes_written as u64 <= limit) =>
+        {
+            bytes_written as u64
+        }
+        Some(_) => {
+            return Err(invalid_copy_reply(
+                index,
+                already_copied,
+                "invalid copy progress",
+            )?);
+        }
+    };
+    let Some(confirmed) = already_copied.checked_add(partial) else {
+        return Err(invalid_copy_reply(
+            index,
+            already_copied,
+            "copy progress overflow",
+        )?);
+    };
+    if confirmed != 0 && state == FailureState::NotAttempted {
+        state = FailureState::Failed;
+    }
+    if state == FailureState::Unknown || vfsi_core::transport_kind(&cause).is_some() {
+        let error = to_py_err(cause, None, Some(index));
+        Python::attach(|py| set_copy_progress(error.value(py), state, confirmed))?;
+        return Err(error);
+    }
+    errors.insert(index, cause);
+    errors.copy_progress.insert(index, (state, confirmed));
+    Ok(())
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -2868,18 +2947,28 @@ impl NfsClient {
                                 if result.bytes_written == op.data().len() {
                                     copied[index] = Some(result.bytes_written as u64);
                                 } else {
-                                    errors.insert(
+                                    record_copy_failure(
+                                        &mut errors,
                                         index,
-                                        std::io::Error::from_raw_os_error(libc::EIO),
-                                    );
+                                        vfsi_core::OpError::failed(
+                                            std::io::Error::from_raw_os_error(libc::EIO),
+                                            Some(vfsi_core::IoProgress::Write {
+                                                bytes_written: result.bytes_written,
+                                            }),
+                                        ),
+                                        0,
+                                        Some(op.data().len() as u64),
+                                    )?;
                                 }
                             }
                             Err(error) => {
-                                let cause = error.into_cause();
-                                if vfsi_core::transport_kind(&cause).is_some() {
-                                    return Err(to_py_err(cause, None, Some(index)));
-                                }
-                                errors.insert(index, cause);
+                                record_copy_failure(
+                                    &mut errors,
+                                    index,
+                                    error,
+                                    0,
+                                    Some(op.data().len() as u64),
+                                )?;
                             }
                         }
                     }
@@ -2998,13 +3087,11 @@ impl NfsClient {
                         match result {
                             Ok(count) => {
                                 if count > length {
-                                    return Err(to_py_err(
-                                        vfsi_core::internal::errors::invalid_reply(
-                                            "copy returned more bytes than requested",
-                                        ),
-                                        None,
-                                        Some(index),
-                                    ));
+                                    return Err(invalid_copy_reply(
+                                        index,
+                                        offsets[index],
+                                        "copy returned more bytes than requested",
+                                    )?);
                                 }
                                 offsets[index] += count;
                                 if count < length || offsets[index] == sizes[index].unwrap_or(0) {
@@ -3014,11 +3101,13 @@ impl NfsClient {
                                 }
                             }
                             Err(error) => {
-                                let cause = error.into_cause();
-                                if vfsi_core::transport_kind(&cause).is_some() {
-                                    return Err(to_py_err(cause, None, Some(index)));
-                                }
-                                errors.insert(index, cause);
+                                record_copy_failure(
+                                    &mut errors,
+                                    index,
+                                    error,
+                                    offsets[index],
+                                    Some(length),
+                                )?;
                             }
                         }
                     }
@@ -3210,16 +3299,14 @@ impl BindingBackend for SmbVecFs {
                         });
                         (data, identity)
                     });
-                    match self.copy_whole_file(source, destination, buffered) {
+                    let requested = buffered.as_ref().map(|(data, _)| data.len() as u64);
+                    match self.copy_whole_file_with_progress(source, destination, buffered) {
                         Ok(Some(bytes)) => copied[index] = Some(bytes),
                         Ok(None) => {
                             errors.insert(index, same_file_error());
                         }
-                        Err(error) if vfsi_core::transport_kind(&error).is_some() => {
-                            return Err(to_py_err(error, None, Some(index)));
-                        }
                         Err(error) => {
-                            errors.insert(index, error);
+                            record_copy_failure(&mut errors, index, error, 0, requested)?;
                         }
                     }
                 }

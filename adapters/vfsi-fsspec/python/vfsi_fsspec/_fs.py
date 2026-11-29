@@ -7604,6 +7604,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     index
                     for index, code in errors.items()
                     if _errno(code) == errno.ENOENT
+                    and not getattr(code, "bytes_written", 0)
                 )
                 if missing:
                     # ENOENT may have come from the source rather than the
