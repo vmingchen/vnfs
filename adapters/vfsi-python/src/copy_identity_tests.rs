@@ -100,6 +100,34 @@ fn small_copy_checks_lookup_aliases_omitted_by_directory_listing() {
 }
 
 #[test]
+fn copy_skips_lookup_only_for_fully_enumerated_empty_parents() {
+    let root = TestRoot::new();
+    std::fs::create_dir(root.0.join("one")).unwrap();
+    std::fs::create_dir(root.0.join("two")).unwrap();
+    let mut backend = FaultBackend::new(&root.0, None);
+    let paths = [Path::new("/one/first"), Path::new("/two/second")];
+    assert!(copy_destination_parents_are_empty(
+        &mut backend,
+        paths.into_iter()
+    ));
+    assert!(!copy_destination_parents_are_empty(
+        &mut backend,
+        [paths[0], Path::new("/missing/second")].into_iter()
+    ));
+    for path in ["/two/..", "/two/.", "/two/"] {
+        assert!(!copy_destination_parents_are_empty(
+            &mut backend,
+            [paths[0], Path::new(path)].into_iter()
+        ));
+    }
+    std::fs::write(root.0.join("two/SECOND"), b"lookup candidate").unwrap();
+    assert!(!copy_destination_parents_are_empty(
+        &mut backend,
+        paths.into_iter()
+    ));
+}
+
+#[test]
 fn copy_waves_order_missing_paths_without_splitting_proven_distinct_objects() {
     let root = TestRoot::new();
     std::fs::write(root.0.join("one"), b"one").unwrap();

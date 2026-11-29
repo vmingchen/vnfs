@@ -1043,6 +1043,40 @@ fn record_copy_failure(
     Ok(())
 }
 
+fn copy_destination_parents_are_empty<'a>(
+    fs: &mut dyn BindingBackend,
+    destinations: impl Iterator<Item = &'a Path>,
+) -> bool {
+    let Some(parents) = destinations
+        .map(|path| {
+            let name = path
+                .as_os_str()
+                .as_encoded_bytes()
+                .rsplit(|&byte| byte == b'/')
+                .next()?;
+            match name {
+                b"" | b"." | b".." => None,
+                _ => path.parent(),
+            }
+        })
+        .collect::<Option<HashSet<_>>>()
+    else {
+        return false;
+    };
+    if parents.is_empty() {
+        return false;
+    }
+    let parents: Vec<_> = parents.into_iter().collect();
+    let mut has_entry = false;
+    let result = fs.vlistdirs_impl(&parents, AttrMask::MODE, 1, false, &mut |_, _| {
+        has_entry = true;
+        false
+    });
+    // Only successful enumeration through EOF with no entries certifies
+    // emptiness. A missing spelling in a nonempty directory proves nothing.
+    result.is_ok() && !has_entry
+}
+
 fn copy_destination_boundaries(
     fs: &mut dyn BindingBackend,
     dests: &[PathBuf],
@@ -2763,6 +2797,8 @@ impl NfsClient {
         let n = pairs.len();
         let (sources, dests): (Vec<PathBuf>, Vec<PathBuf>) = pairs.into_iter().unzip();
         let max_total_bytes = self.read_all_max_total_bytes;
+        let allow_directory_probe =
+            self.directory_max_entries != 0 && self.directory_max_path_bytes != 0;
         self.with_fs(py, move |fs| {
             #[cfg(feature = "smb")]
             if let Some(result) =
@@ -2803,9 +2839,16 @@ impl NfsClient {
             // spelling for the source inode. Check the small-file path too:
             // its truncating WRITE would otherwise modify the source itself.
             let candidates: Vec<usize> = (0..n).filter(|&index| data[index].is_some()).collect();
-            // A native lookup follows the server's name comparison rules.
-            // READDIR spelling alone cannot rule out aliases.
-            if !candidates.is_empty() {
+            // An empty parent avoids a failing LOOKUP compound per new
+            // destination. Otherwise use the server's actual lookup semantics.
+            let empty_parents = candidates.len() > 1
+                && allow_directory_probe
+                && fs.nfs_minorversion().is_some()
+                && copy_destination_parents_are_empty(
+                    fs,
+                    candidates.iter().map(|&index| dests[index].as_path()),
+                );
+            if !candidates.is_empty() && !empty_parents {
                 let identity_paths: Vec<&Path> = candidates
                     .iter()
                     .flat_map(|&index| [sources[index].as_path(), dests[index].as_path()])
