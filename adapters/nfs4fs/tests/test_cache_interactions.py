@@ -1,5 +1,6 @@
 """Cross-cache coherence tests anchored to fsspec's local filesystem behavior."""
 
+import errno
 import json
 import multiprocessing
 import threading
@@ -621,3 +622,152 @@ def test_cache_metadata_replace_failure_cleans_up_temporary_file(tmp_path, monke
         assert error.value is failure
         assert list(tmp_path.iterdir()) == [filename]
         assert json.loads(filename.read_text(encoding="utf-8")) == {"old": {}}
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_interrupted_expiry_rotation_only_retires_replaced_backing(
+    tmp_path, monkeypatch, published
+):
+    target, cached = _persistent_fs(tmp_path)
+    try:
+        target.pipe_file("/data", b"old-data")
+        storage = Path(cached.storage[-1])
+        metadata_path = storage / "cache"
+        real_replace = _blockcache.os.replace
+        interrupted = KeyboardInterrupt("expiry metadata publication cancelled")
+
+        def interrupt_replace(source, destination):
+            assert Path(destination) == metadata_path
+            if published:
+                real_replace(source, destination)
+            raise interrupted
+
+        with cached.open("/data", "rb", block_size=4) as first:
+            assert first.read(4) == b"old-"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            old_backing = storage / metadata["/data"]["fn"]
+            metadata["/data"]["time"] -= 120
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+            cached.expiry = 60
+            names_before = set(storage.iterdir())
+            replacement = tmp_path / "remote" / "replacement"
+            replacement.write_bytes(b"new-data")
+            real_replace(replacement, tmp_path / "remote" / "data")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(_blockcache.os, "replace", interrupt_replace)
+                with pytest.raises(KeyboardInterrupt) as caught:
+                    cached.open("/data", "rb", block_size=4)
+            assert caught.value is interrupted
+            if published:
+                recorded = json.loads(metadata_path.read_text(encoding="utf-8"))
+                new_backing = storage / recorded["/data"]["fn"]
+                assert new_backing != old_backing
+                assert set(storage.iterdir()) == (names_before - {old_backing}) | {
+                    new_backing
+                }
+            else:
+                assert set(storage.iterdir()) == names_before
+                assert old_backing.is_file()
+            assert first.read() == b"data"
+            first.seek(0)
+            assert first.read() == b"old-data"
+            assert _read(cached, "/data") == b"new-data"
+        assert not old_backing.exists()
+        assert not target._client._fds
+    finally:
+        target.close()
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_cold_scalar_cache_open_cleans_only_unpublished_backing(
+    tmp_path, monkeypatch, published
+):
+    target, cache = _persistent_fs(tmp_path)
+    try:
+        target.pipe_file("/existing", b"existing data")
+        target.pipe_file("/new", b"new data")
+        assert _read(cache, "/existing") == b"existing data"
+        storage = Path(cache.storage[-1])
+        metadata_path = storage / "cache"
+        metadata_before = json.loads(metadata_path.read_text(encoding="utf-8"))
+        names_before = set(storage.iterdir())
+        backing = storage / cache._mapper("/new")
+        real_replace = _blockcache.os.replace
+        failure = OSError(errno.ENOSPC, "cache metadata publication failed")
+
+        def fail_replace(source, destination):
+            assert Path(destination) == metadata_path
+            assert backing.is_file()
+            if published:
+                real_replace(source, destination)
+            raise failure
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_blockcache.os, "replace", fail_replace)
+            with pytest.raises(OSError) as error:
+                cache.open("/new", "rb", block_size=4)
+        assert error.value is failure
+        assert not target._client._fds
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        assert metadata["/existing"] == metadata_before["/existing"]
+        if published:
+            assert metadata["/new"]["fn"] == backing.name
+            assert set(storage.iterdir()) == names_before | {backing}
+        else:
+            assert metadata == metadata_before
+            assert "/new" not in cache._metadata.cached_files[-1]
+            assert set(storage.iterdir()) == names_before
+
+        assert _read(cache, "/new") == b"new data"
+        assert _read(cache, "/existing") == b"existing data"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        recovered_backing = storage / metadata["/new"]["fn"]
+        assert set(storage.iterdir()) == names_before | {recovered_backing}
+    finally:
+        target.close()
+
+
+def test_failed_scalar_cache_setup_releases_mmap_after_close_cancellation(
+    tmp_path, monkeypatch
+):
+    target, cache = _persistent_fs(tmp_path)
+    try:
+        target.pipe_file("/data", b"data" * 2048)
+        storage = Path(cache.storage[-1])
+        names_before = set(storage.iterdir())
+        pool = target._client
+        make_mmap = _blockcache.MMapCache._makefile
+        maps = []
+        failure = OSError(errno.ENOSPC, "cache metadata publication failed")
+        interrupted = KeyboardInterrupt("native close cancelled")
+
+        def capture_mmap(cache):
+            mmap = make_mmap(cache)
+            maps.append(mmap)
+            return mmap
+
+        def fail_replace(source, destination):
+            assert Path(destination) == storage / "cache"
+            raise failure
+
+        def interrupt_close(owner, tokens, **kwargs):
+            raise interrupted
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_blockcache.MMapCache, "_makefile", capture_mmap)
+            patch.setattr(_blockcache.os, "replace", fail_replace)
+            patch.setattr(pool, "_close_live_tokens", interrupt_close)
+            with pytest.raises(OSError) as caught:
+                cache.open("/data", "rb", block_size=4)
+            assert caught.value is failure
+            assert caught.value.__cause__ is interrupted
+            (mapped,) = maps
+            assert mapped.closed
+            assert set(storage.iterdir()) == names_before
+            assert len(pool._fds) == 1 and set(pool._deferred_close) == set(pool._fds)
+        assert target.exists("/data")
+        assert not pool._fds and not pool._deferred_close
+        assert _read(cache, "/data") == b"data" * 2048
+    finally:
+        target.close()

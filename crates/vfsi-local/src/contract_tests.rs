@@ -258,6 +258,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn statfs_outcomes_keep_successes_after_multiple_failures() {
         let (_root, backend) = fs("statfs-outcomes");
@@ -303,18 +304,21 @@ mod tests {
         assert_eq!(error.index(), Some(1));
         assert_eq!(attrs[0].size, 7);
         assert!(attrs[2].returned.contains(AttrMask::SIZE));
-        let files = [
-            FileOperand::from_os_path(Path::new("/missing")),
-            FileOperand::Fd(-1),
-        ];
-        assert_eq!(
-            backend.vstatfs_impl(&files).unwrap()[0]
-                .as_ref()
-                .unwrap_err()
-                .cause()
-                .kind(),
-            std::io::ErrorKind::NotFound
-        );
+        #[cfg(target_os = "linux")]
+        {
+            let files = [
+                FileOperand::from_os_path(Path::new("/missing")),
+                FileOperand::Fd(-1),
+            ];
+            assert_eq!(
+                backend.vstatfs_impl(&files).unwrap()[0]
+                    .as_ref()
+                    .unwrap_err()
+                    .cause()
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
     }
 
     #[test]

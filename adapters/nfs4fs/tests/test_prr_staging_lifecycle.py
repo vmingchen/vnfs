@@ -1,5 +1,7 @@
 """Production-review regressions for staging ownership and file lifecycles."""
 
+import errno
+import tempfile
 from contextlib import ExitStack
 
 import pytest
@@ -97,3 +99,37 @@ def test_transaction_remains_active_during_publication(dummy_fs, monkeypatch):
     assert not dummy_fs.exists("/next")
     dummy_fs.end_transaction()
     assert dummy_fs.cat_file("/next") == b"next"
+
+
+@pytest.mark.parametrize("operation", ["truncate", "flush"])
+def test_staged_text_writer_rejects_data_after_spool_failure(
+    fs, monkeypatch, operation
+):
+    fs.transaction_spool_threshold = 4
+    fs.pipe_file("/target", b"old")
+    allocation = OSError(errno.ENOSPC, "transaction spool allocation failed")
+
+    def fail_rollover(*args, **kwargs):
+        raise allocation
+
+    with pytest.raises(OSError) as transaction_error:
+        with fs.transaction:
+            with fs.open("/target", "wt") as writer:
+                assert writer.write("good") == 4
+                writer.flush()
+                if operation == "flush":
+                    writer.write("buffered")
+                with monkeypatch.context() as patch:
+                    patch.setattr(tempfile, "TemporaryFile", fail_rollover)
+                    with pytest.raises(OSError) as operation_error:
+                        if operation == "truncate":
+                            writer.truncate(9)
+                        else:
+                            writer.flush()
+                assert operation_error.value is allocation
+                with pytest.raises(OSError) as write_error:
+                    writer.write("unacknowledged")
+                assert write_error.value is allocation
+    assert transaction_error.value is allocation
+    assert fs.cat_file("/target") == b"old"
+    assert not fs._client._fds

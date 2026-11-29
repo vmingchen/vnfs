@@ -203,6 +203,36 @@ def _record_backing_path(cache_fs, path, detail, filename):
     raise ValueError("unsafe path in fsspec block-cache metadata")
 
 
+def _persisted_backing_paths(cache_fs):
+    """Read published backing references while the storage lock is held."""
+    storage = cache_fs.storage[-1]
+    try:
+        records = _load_json_metadata(os.path.join(storage, "cache"))
+        return {
+            os.path.realpath(os.path.join(storage, detail["fn"]))
+            for detail in records.values()
+        }
+    except FileNotFoundError:
+        return set()
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _invalidate_shared_backings(cache_fs):
+    """Discard cache hits whose backing was shared by distinct paths."""
+    for records in cache_fs._metadata.cached_files:
+        seen = {}
+        for detail in records.values():
+            name = detail.get("fn")
+            if not isinstance(name, str):
+                continue
+            name = os.path.normpath(name)
+            previous = seen.setdefault(name, detail)
+            if previous is not detail:
+                previous[_CACHE_FORMAT_KEY] = _INVALID_CACHE_FORMAT
+                detail[_CACHE_FORMAT_KEY] = _INVALID_CACHE_FORMAT
+
+
 def _generation(detail):
     return detail.get("fn"), detail.get("time"), detail.get("uid")
 
@@ -235,45 +265,69 @@ def _invalidate_readonly_generation(cache_fs, layer, path):
     invalidated.setdefault(storage, {})[path] = _generation(detail)
 
 
+def _unlink_cache_backings(filenames):
+    error = None
+    for filename in filenames:
+        try:
+            os.remove(filename)
+        except FileNotFoundError:
+            pass
+        except BaseException as cause:
+            error = error or cause
+    if error is not None:
+        raise error
+
+
+def _retired_backings(records, retained):
+    for record in records:
+        old = record.get("old_filename")
+        if old is not None and os.path.realpath(old) not in retained:
+            yield old
+
+
 def _publish_generations(cache_fs, records, previous):
     """Allocate private backing files before publishing replacement metadata."""
     created = []
+    saving = False
+    writable = cache_fs._metadata.cached_files[-1]
     try:
         for record in records:
             with open(record["filename"], "xb") as file:
                 created.append(record["filename"])
                 file.truncate(record["detail"]["size"])
+        saving = True
         _save_writable_metadata(cache_fs)
     except BaseException as primary:
-        writable = cache_fs._metadata.cached_files[-1]
-        writable.clear()
-        writable.update(previous)
-        cleanup = None
-        for filename in created:
-            try:
-                os.remove(filename)
-            except FileNotFoundError:
-                pass
-            except BaseException as error:
-                cleanup = cleanup or error
-        if cleanup is not None:
-            raise primary from cleanup
+        try:
+            # A cancellation can arrive after the atomic rename. Follow disk
+            # metadata when deciding whether each backing is still in use.
+            retained = _persisted_backing_paths(cache_fs) if saving else set()
+            if retained is not None:
+                unpublished = [
+                    name for name in created if os.path.realpath(name) not in retained
+                ]
+                if len(unpublished) == len(created):
+                    writable.clear()
+                    writable.update(previous)
+                retired = (
+                    _retired_backings(records, retained)
+                    if len(unpublished) < len(created)
+                    else ()
+                )
+                _unlink_cache_backings([*unpublished, *retired])
+        except BaseException as cleanup:
+            if primary.__cause__ is None:
+                raise primary from cleanup
         raise
-    # Retiring published generations only unlinks their names. Existing mmap
-    # readers retain their own inode, which must never be truncated in place.
-    retirement_error = None
-    for record in records:
-        filename = record.get("old_filename")
-        if filename is not None and filename != record["filename"]:
-            try:
-                os.remove(filename)
-            except FileNotFoundError:
-                pass
-            except BaseException as error:
-                if retirement_error is None:
-                    retirement_error = error
-    if retirement_error is not None:
-        raise retirement_error
+    # Existing mmap readers retain the old inode. Other cache records may
+    # also retain the old backing name when repairing shared generations.
+    if any(record.get("old_filename") is not None for record in records):
+        storage = cache_fs.storage[-1]
+        retained = {
+            os.path.realpath(os.path.join(storage, detail["fn"]))
+            for detail in writable.values()
+        }
+        _unlink_cache_backings(_retired_backings(records, retained))
 
 
 def _reset_stale_generation(cache_fs, path):
@@ -412,7 +466,18 @@ def _close_failed_scalar_setup(file, close, exc_type, error, traceback):
     cache = getattr(file, "cache", None)
     if type(cache) is MMapCache:
         cache.__class__ = _Nfs4MMapCache
-    _close_reader_on_exit(file, exc_type, error, traceback, close=close)
+    try:
+        _close_reader_on_exit(file, exc_type, error, traceback, close=close)
+    except BaseException as primary:
+        # Deferred CLOSE belongs to the pool. The failed facade alone owns
+        # the mmap and should release it without retrying metadata writes.
+        file.closed = True
+        try:
+            file._close_read_cache()
+        except BaseException as cleanup:
+            if primary.__cause__ is None:
+                raise primary from cleanup
+        raise
 
 
 def _update_complete_blocks(cache_fs, file):
@@ -757,10 +822,7 @@ def _prepare_cache_records(cache_fs, paths):
             record["old_filename"] = _backing_path(cache_fs, existing)
             replacement = existing.copy()
         else:
-            replacement = {
-                "original": path,
-                "fn": cache_fs._mapper(path),
-            }
+            replacement = {"original": path}
         replacement.update(
             {
                 "fn": f"vfsi-{uuid.uuid4().hex}",
@@ -783,6 +845,43 @@ def _prepare_cache_records(cache_fs, paths):
             writable_cache[path] = record["detail"]
         _publish_generations(cache_fs, replacements.values(), previous)
     return records
+
+
+def _unused_mapper_backing(cache_fs, path):
+    name = cache_fs._mapper(path)
+    try:
+        filename = _backing_path(cache_fs, {"fn": name})
+    except ValueError:
+        return None
+    if os.path.lexists(filename):
+        return None
+    key = os.path.normpath(name)
+    if any(
+        isinstance(detail.get("fn"), str) and os.path.normpath(detail["fn"]) == key
+        for detail in cache_fs._metadata.cached_files[-1].values()
+    ):
+        return None
+    return name, filename
+
+
+def _discard_unpublished_scalar_backing(cache_fs, path, filename, exc_type, error, _):
+    if exc_type is None:
+        return
+    writable = cache_fs._metadata.cached_files[-1]
+    detail = writable.get(path)
+    if detail is None:
+        return
+    try:
+        if _backing_path(cache_fs, detail) != filename:
+            return
+        persisted = _persisted_backing_paths(cache_fs)
+        if persisted is None or os.path.realpath(filename) in persisted:
+            return
+        _unlink_cache_backings([filename])
+        writable.pop(path)
+    except BaseException as cleanup:
+        if error.__cause__ is None:
+            raise error from cleanup
 
 
 def _open_complete_generation(cache_fs, path, filename):
@@ -960,6 +1059,7 @@ def _install_fsspec_blockcache_wrappers():
                 metadata._load = _load_json_metadata
                 metadata._save = _save_json_metadata
             result = original_load_cache(cache_fs)
+            _invalidate_shared_backings(cache_fs)
             _filter_readonly_generations(
                 cache_fs,
                 include_partial_seeds=fields.get("_vfsi_include_partial_seeds", False),
@@ -1041,6 +1141,16 @@ def _install_fsspec_blockcache_wrappers():
             cache_fs.load_cache()
             normalized = _cache_path(cache_fs, path)
             detail, filename = _reset_stale_generation(cache_fs, normalized)
+            new_backing = None
+            if (
+                type(cache_fs) is CachingFileSystem
+                and detail is None
+                and normalized not in cache_fs._metadata.cached_files[-1]
+            ):
+                new_backing = _unused_mapper_backing(cache_fs, normalized)
+                if new_backing is None:
+                    record = _prepare_cache_records(cache_fs, [normalized])[0]
+                    detail, filename = record["detail"], record["filename"]
             if (
                 type(cache_fs) is CachingFileSystem
                 and mode == "rb"
@@ -1051,6 +1161,16 @@ def _install_fsspec_blockcache_wrappers():
                 return _open_complete_generation(cache_fs, normalized, filename)
             args, kwargs = _reuse_generation_blocksize(detail, args, kwargs)
             with ExitStack() as setup:
+                if new_backing is not None:
+                    name, backing = new_backing
+                    setup.push(
+                        partial(
+                            _discard_unpublished_scalar_backing,
+                            cache_fs,
+                            normalized,
+                            backing,
+                        )
+                    )
                 opened = None
 
                 def track_open(file):
@@ -1068,9 +1188,21 @@ def _install_fsspec_blockcache_wrappers():
                 )
                 writeback = _PARTIAL_CACHE_OPEN.set(partial_hit)
                 token = _SCALAR_CACHE_SETUP.set((cache_fs.fs, normalized, track_open))
+                mapper = cache_fs._mapper
                 try:
+                    if new_backing is not None:
+                        # fsspec calls the mapper again on a cold open.
+                        # Hold the validated name under the storage lock.
+                        def pinned_mapper(requested):
+                            return (
+                                name if requested == normalized else mapper(requested)
+                            )
+
+                        cache_fs._mapper = pinned_mapper
                     file = original_open(cache_fs, path, *args, **kwargs)
                 finally:
+                    if new_backing is not None:
+                        cache_fs._mapper = mapper
                     _SCALAR_CACHE_SETUP.reset(token)
                     _PARTIAL_CACHE_OPEN.reset(writeback)
                 if file is not opened:

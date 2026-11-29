@@ -400,7 +400,7 @@ def _close_reader_on_exit(reader, exc_type, primary_error, traceback, *, close=N
                     if len(group._close_requested) == len(group.files):
                         tokens = [member._raw._fd for member in group.files]
             raw.fs._client.defer_close_many(tokens)
-        if primary_error is not None:
+        if primary_error is not None and primary_error is not cleanup_error:
             raise primary_error from cleanup_error
         raise
 
@@ -458,6 +458,13 @@ def _write_fully(file, data, on_progress=None, *, none_is_full=False):
 
 class _TextIOWrapper(PickleableTextIOWrapper):
     """Preserve application failures when text-stream cleanup also fails."""
+
+    def write(self, data):
+        if not self.closed:
+            owner = getattr(self.buffer, "_raw", self.buffer)
+            if isinstance(owner, _DeferredWriteFile):
+                owner._check_staging_state()
+        return super().write(data)
 
     def __exit__(self, *args):
         _close_reader_on_exit(self, *args)
@@ -542,6 +549,12 @@ class _OwnedStream(io.IOBase):
     def tell(self):
         self._check_open()
         return self._stream.tell()
+
+    def write(self, data):
+        self._check_open()
+        if isinstance(self._raw, _DeferredWriteFile):
+            self._raw._check_staging_state()
+        return self._stream.write(data)
 
     def truncate(self, size=None):
         self._check_open()
@@ -2278,11 +2291,7 @@ class VfsiFile(AbstractBufferedFile):
                     self._closed = True
                     raise
             elif self._has_read_cache():
-                cache = getattr(self, "cache", None)
-                close = getattr(cache, "close", None)
-                if callable(close):
-                    close()
-                self.cache = None
+                self._close_read_cache()
             group.request_close(self)
             self._closed = True
             return
@@ -2299,11 +2308,7 @@ class VfsiFile(AbstractBufferedFile):
                 self._closed = True
                 raise
         elif self._has_read_cache():
-            cache = getattr(self, "cache", None)
-            close = getattr(cache, "close", None)
-            if callable(close):
-                close()
-            self.cache = None
+            self._close_read_cache()
         self._raw.close()
         self._closed = True
 
@@ -2314,6 +2319,12 @@ class VfsiFile(AbstractBufferedFile):
     @closed.setter
     def closed(self, value):
         self._closed = value
+
+    def _close_read_cache(self):
+        close = getattr(getattr(self, "cache", None), "close", None)
+        if callable(close):
+            close()
+        self.cache = None
 
     def _finish_group_close(self):
         self._raw._fd = None
@@ -3305,10 +3316,13 @@ class _DeferredWriteFile:
         if self._pid != os.getpid():
             raise ConnectionError("transactional writer is unusable after fork")
 
-    def _update_spool(self, operation, *args, allow_invalid=False):
+    def _check_staging_state(self):
         self._check_process()
         if self._staging_error is not None:
             raise self._staging_error
+
+    def _update_spool(self, operation, *args, allow_invalid=False):
+        self._check_staging_state()
         try:
             return operation(*args)
         except (OSError, MemoryError, KeyboardInterrupt, SystemExit) as error:
@@ -3394,9 +3408,7 @@ class _DeferredWriteFile:
 
     def prepare(self):
         """Upload to a same-directory temporary file without exposing target."""
-        self._check_process()
-        if self._staging_error is not None:
-            raise self._staging_error
+        self._check_staging_state()
         if self._prepared or self._committed:
             return
         if "x" in self.mode and self._run_scalar(self.fs.exists, self.path):
@@ -3569,7 +3581,7 @@ class _VfsiTransaction(Transaction):
         try:
             return super().__exit__(exc_type, exc_value, traceback)
         except BaseException as cleanup:
-            if exc_value is not None:
+            if exc_value is not None and exc_value is not cleanup:
                 raise exc_value from cleanup
             raise
 

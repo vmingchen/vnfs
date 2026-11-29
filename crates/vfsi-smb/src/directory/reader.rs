@@ -186,7 +186,11 @@ impl DirectoryReader {
         })
     }
 
-    pub(super) async fn next_batch(&mut self) -> VfResult<Option<Vec<DirectoryEntry>>> {
+    pub(super) async fn next_batch(
+        &mut self,
+        mut dispatched: bool,
+    ) -> vfsi_core::OpResult<Option<Vec<DirectoryEntry>>> {
+        let wire = |cause| wire_failure(cause, None);
         loop {
             let request = QueryDirectoryRequest {
                 file_information_class: self.class,
@@ -196,7 +200,7 @@ impl DirectoryReader {
                     0
                 }),
                 file_index: 0,
-                file_id: self.file_id()?,
+                file_id: self.file_id().map_err(wire)?,
                 output_buffer_length: self.buffer_len,
                 file_name: "*".to_owned(),
             };
@@ -204,8 +208,8 @@ impl DirectoryReader {
                 .connection
                 .execute(Command::QueryDirectory, &request, Some(self.tree.tree_id))
                 .await
-                .map_err(|error| smb_error(error, 0))?;
-            match directory_query_reply(&frame, self.restart, self.class)? {
+                .map_err(|error| directory_query_error(error, dispatched))?;
+            match directory_query_reply(&frame, self.restart, self.class).map_err(wire)? {
                 DirectoryQueryReply::Exhausted => {
                     // Keep the handle for final-page metadata probes. The caller
                     // closes it after projection (or Drop closes it on failure).
@@ -213,18 +217,19 @@ impl DirectoryReader {
                 }
                 DirectoryQueryReply::RetryWithoutFileIds => {
                     self.class = FileInformationClass::FileBothDirectoryInformation;
+                    dispatched = true;
                     continue;
                 }
                 DirectoryQueryReply::Data => {}
             }
             let response = QueryDirectoryResponse::unpack(&mut ReadCursor::new(&frame.body))
-                .map_err(|error| smb_error(error, 0))?;
+                .map_err(|error| wire(smb_error(error, 0)))?;
             let raw = parse_entries(self.class, &response.output_buffer)
-                .map_err(|error| smb_error(error, 0))?;
+                .map_err(|error| wire(smb_error(error, 0)))?;
             if raw.is_empty() {
-                return Err(vfsi_core::internal::errors::invalid_reply(
+                return Err(wire(vfsi_core::internal::errors::invalid_reply(
                     "SMB directory page made no progress",
-                ));
+                )));
             }
             self.restart = false;
             return Ok(Some(
@@ -261,6 +266,15 @@ impl Drop for DirectoryReader {
                 self.runtime.spawn(close);
             }
         }
+    }
+}
+
+fn directory_query_error(error: SmbError, dispatched: bool) -> vfsi_core::OpError {
+    let error = request_wire_error(error, Some(0));
+    if dispatched {
+        after_prior_dispatch(error)
+    } else {
+        error
     }
 }
 
@@ -328,6 +342,35 @@ fn directory_name(bytes: &[u8]) -> VfResult<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_query_credit_starvation_allows_later_pages() {
+        use vfsi_core::FailureState;
+        use vfsi_sync::backend::helpers::collect_directory_page_outcomes;
+
+        let starved = || SmbError::CreditStarvation {
+            needed: 1,
+            available: 0,
+            waited: Duration::from_millis(1),
+        };
+        let dirs = [Path::new("/starved"), Path::new("/buffered")];
+        for (dispatched, expected) in [
+            (false, FailureState::NotAttempted),
+            (true, FailureState::Failed),
+        ] {
+            let outcomes = collect_directory_page_outcomes(&dirs, vec![None, None], 1, |dir, _| {
+                if dir == dirs[0] {
+                    return Err(directory_query_error(starved(), dispatched));
+                }
+                Ok((vec![VfAttrs::default()], None))
+            })
+            .unwrap();
+            let error = outcomes[0].as_ref().err().expect("credit failure");
+            assert_eq!(error.state(), expected);
+            assert!(vfsi_core::transport_kind(error.cause()).is_some());
+            assert_eq!(outcomes[1].as_ref().unwrap().0.len(), 1);
+        }
+    }
 
     #[test]
     fn no_such_file_is_eof_only_for_the_first_directory_query() {
@@ -410,7 +453,7 @@ mod tests {
             if auto_reconnect {
                 let mut fresh = fresh.expect("a fresh directory open must reconnect");
                 assert_eq!(fs.client.connection().generation(), generation + 1);
-                fs.runtime.block_on(fresh.next_batch()).unwrap();
+                fs.runtime.block_on(fresh.next_batch(false)).unwrap();
                 fs.runtime.block_on(fresh.close()).unwrap();
             } else {
                 let error = fresh.err().expect("reconnect is disabled");
@@ -418,8 +461,8 @@ mod tests {
                 assert_eq!(fs.client.connection().generation(), generation);
                 assert!(fs.client.is_disconnected());
             }
-            let error = fs.runtime.block_on(retained.next_batch()).unwrap_err();
-            assert!(vfsi_core::transport_kind(&(error)).is_some());
+            let error = fs.runtime.block_on(retained.next_batch(false)).unwrap_err();
+            assert!(vfsi_core::transport_kind(error.cause()).is_some());
             if auto_reconnect {
                 assert!(
                     error.to_string().contains("session was invalidated"),

@@ -167,6 +167,7 @@ impl SmbVecFs {
             ));
         }
         let directory = self.abs_path(dir);
+        let dispatched = cursor.is_none();
         let state = match cursor {
             Some(cursor) => {
                 let state = cursor
@@ -194,8 +195,7 @@ impl SmbVecFs {
                 }
             }
         };
-        self.read_opened_directory_page(dir, masks, state, page_size)
-            .map_err(|cause| wire_failure(cause, None))
+        self.read_opened_directory_page(dir, masks, state, page_size, dispatched)
     }
 
     fn read_opened_directory_page(
@@ -204,7 +204,9 @@ impl SmbVecFs {
         masks: AttrMask,
         mut state: SmbDirectoryCursor,
         page_size: usize,
-    ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+        mut dispatched: bool,
+    ) -> vfsi_core::OpResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+        let wire = |cause| wire_failure(cause, None);
         let probe_files = state.probe_files;
         let mut page = Vec::with_capacity(page_size.min(256));
         let mut complete = false;
@@ -213,11 +215,14 @@ impl SmbVecFs {
                 if matches!(entry.name.as_str(), "." | "..") {
                     continue;
                 }
-                validate_entry_name(&entry.name)?;
+                validate_entry_name(&entry.name).map_err(wire)?;
                 page.push(entry);
             } else {
-                match self.runtime.block_on(state.reader.next_batch())? {
-                    Some(batch) => state.buffered = batch.into(),
+                match self.runtime.block_on(state.reader.next_batch(dispatched))? {
+                    Some(batch) => {
+                        dispatched = true;
+                        state.buffered = batch.into();
+                    }
                     None => {
                         complete = true;
                         break;
@@ -234,8 +239,9 @@ impl SmbVecFs {
         let probe_directory = if needs_probe {
             let (path, identity) = self
                 .runtime
-                .block_on(state.reader.current_path(&state.directory))?;
-            self.verify_probe_directory(&path, identity)?;
+                .block_on(state.reader.current_path(&state.directory))
+                .map_err(wire)?;
+            self.verify_probe_directory(&path, identity).map_err(wire)?;
             Some((path, identity))
         } else {
             None
@@ -255,21 +261,23 @@ impl SmbVecFs {
                 .expect("probe directory queried")
                 .0
                 .join(&entry.name);
-            let path = self.path_string(&child)?;
-            let mut create = self.open_request(&path, libc::O_RDONLY)?;
+            let path = self.path_string(&child).map_err(wire)?;
+            let mut create = self.open_request(&path, libc::O_RDONLY).map_err(wire)?;
             create.create_options = FILE_OPEN_REPARSE_POINT;
             create.desired_access = FileAccessMask::new(
                 FileAccessMask::FILE_READ_ATTRIBUTES | FileAccessMask::SYNCHRONIZE,
             );
             probes.push((index, create));
             if probes.len() == 32 {
-                self.probe_reparse_point_batch(&probes, &mut reparse)?;
+                self.probe_reparse_point_batch(&probes, &mut reparse)
+                    .map_err(wire)?;
                 probes.clear();
             }
         }
-        self.probe_reparse_point_batch(&probes, &mut reparse)?;
+        self.probe_reparse_point_batch(&probes, &mut reparse)
+            .map_err(wire)?;
         if let Some((path, identity)) = probe_directory {
-            self.verify_probe_directory(&path, identity)?;
+            self.verify_probe_directory(&path, identity).map_err(wire)?;
         }
         let entries = page
             .into_iter()
@@ -282,9 +290,10 @@ impl SmbVecFs {
                 // The public page is validated against the caller's parent.
                 directory_attrs(dir, entry, masks)
             })
-            .collect::<VfResult<Vec<_>>>()?;
+            .collect::<VfResult<Vec<_>>>()
+            .map_err(wire)?;
         if complete {
-            self.runtime.block_on(state.reader.close())?;
+            self.runtime.block_on(state.reader.close()).map_err(wire)?;
         }
         let next = (!complete).then(|| DirPageCursor::new(state));
         Ok((entries, next))
