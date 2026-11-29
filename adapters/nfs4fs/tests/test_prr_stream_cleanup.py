@@ -204,3 +204,105 @@ def test_failed_text_close_defers_reopened_descriptor(
 
     fs.commit_many(files)
     assert not pool._fds and not pool._deferred_close
+
+
+@pytest.mark.parametrize("source", ["nfs4", "vfsi", "blockcache"])
+@pytest.mark.parametrize("mode", ["rb", "rt"])
+def test_fsspec_lazy_read_obeys_decoded_limit(tmp_path, source, mode):
+    options = {
+        "backend": "dummy",
+        "dummy_root": str(tmp_path / "root"),
+        "read_all_max_total_bytes": 128,
+        "skip_instance_cache": True,
+    }
+    target = fsspec.filesystem("nfs4", **options)
+    try:
+        target.pipe_file("/data.gz", gzip.compress(b"x" * 10_000))
+        if source == "blockcache":
+            wrapped = fsspec.filesystem(
+                "blockcache", fs=target, cache_storage=str(tmp_path / "cache")
+            )
+            entry = OpenFile(wrapped, "/data.gz", mode, compression="gzip")
+        else:
+            entry = fsspec.open(
+                f"{source}:///data.gz", mode, compression="infer", **options
+            )
+        with entry as stream:
+            with pytest.raises(OSError) as error:
+                stream.read()
+            assert error.value.errno == errno.EFBIG
+            assert stream.read(4) == (b"xxxx" if mode == "rb" else "xxxx")
+        with entry as stream:
+            assert stream.read(4) == (b"xxxx" if mode == "rb" else "xxxx")
+        assert not entry.fobjects
+        assert not target._client._fds
+    finally:
+        target.close()
+
+
+@pytest.mark.parametrize("route", ["direct", "lazy", "group"])
+@pytest.mark.parametrize("codec", [None, "gzip"])
+def test_text_wrappers_complete_short_writes(dummy_fs, monkeypatch, route, codec):
+    fs = dummy_fs
+    pwrite = fs._client.pwrite
+
+    def write_prefix(token, data, offset):
+        return pwrite(token, data[:2], offset)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fs._client, "pwrite", write_prefix)
+        if route == "group":
+            entries = [OpenFile(fs, "/data", "wt", compression=codec)]
+            files = fs.open_many(entries)
+            assert files[0].write("payload") == 7
+            fs.commit_many(files)
+        else:
+            opened = (
+                fs.open("/data", "wt", compression=codec)
+                if route == "direct"
+                else OpenFile(fs, "/data", "wt", compression=codec)
+            )
+            with opened as stream:
+                assert stream.write("payload") == 7
+
+    stored = fs.cat_file("/data")
+    assert (gzip.decompress(stored) if codec else stored) == b"payload"
+    assert not fs._client._fds
+
+
+def test_failed_lazy_open_group_preserves_primary_close_error(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    fs.pipe_file("/present", b"data")
+    cleanup = KeyboardInterrupt("interrupted reader cleanup")
+
+    def interrupt_close(*args, **kwargs):
+        raise cleanup
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fs._client, "_close_live_tokens", interrupt_close)
+        with pytest.raises(FileNotFoundError) as error:
+            with fs.transaction:
+                fs.open_many(
+                    [
+                        OpenFile(fs, "/present", "rt"),
+                        OpenFile(fs, "/absent", "rt"),
+                        OpenFile(fs, "/new", "wb"),
+                    ]
+                )
+        assert error.value.__cause__ is cleanup
+        assert set(fs._client._fds) == fs._client._deferred_close
+        assert fs._client._deferred_close
+    assert fs.exists("/present")
+    assert not fs._client._fds
+
+
+def test_lazy_entry_reuse_does_not_retain_previous_scalar_owner(dummy_fs):
+    fs = dummy_fs
+    fs.pipe({"/first": b"first", "/second": b"second"})
+    entry = OpenFile(fs, "/first", "rt")
+    entry.open()
+    grouped = fs.open_many([entry, OpenFile(fs, "/second", "rt")])
+    assert [stream.read() for stream in grouped] == ["first", "second"]
+    fs.commit_many(grouped)
+    entry.close()
+    assert not fs._client._fds

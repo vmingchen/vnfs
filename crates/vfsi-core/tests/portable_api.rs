@@ -1433,3 +1433,24 @@ fn scalar_stream_rejects_foreign_callback_indices_before_delivery() {
         assert_eq!(fs.streams.get(), 1, "never replay a malformed stream");
     }
 }
+
+#[test]
+fn native_operand_preserves_vfsi_slash_base_and_path_spelling() {
+    use vfsi_core::{FileOperand, VfPathBase};
+
+    for (text, expected) in [
+        ("/file//./entry", VfPathBase::Abs),
+        ("file//./entry", VfPathBase::Cwd),
+    ] {
+        let native_path = std::path::Path::new(text);
+        let operand = FileOperand::from_os_path(native_path);
+        assert_eq!(operand, FileOperand::from_path(text));
+        match operand {
+            FileOperand::Path { base, path } => {
+                assert_eq!(base, expected);
+                assert_eq!(path.as_os_str(), native_path.as_os_str());
+            }
+            _ => panic!("path operand must retain its spelling"),
+        }
+    }
+}

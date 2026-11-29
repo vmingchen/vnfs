@@ -435,7 +435,9 @@ def _enter_individually(open_files):
                     type(primary_error), primary_error, primary_error.__traceback__
                 )
             except BaseException as error:
-                cleanup_error = cleanup_error or error
+                cleanup_error = cleanup_error or (
+                    error.__cause__ if error is primary_error else error
+                )
                 for stream in open_file.fobjects:
                     raw = getattr(stream, "_raw", stream)
                     if isinstance(raw, _RawVfsiFile):
@@ -460,14 +462,108 @@ def _write_fully(file, data, on_progress=None, *, none_is_full=False):
             on_progress(written)
 
 
+class _CompleteWriter:
+    """Supply the complete writes expected by text encoders and codecs."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self._failed = False
+
+    def __getattr__(self, name):
+        return getattr(self.owner, name)
+
+    def _check_write_state(self):
+        if isinstance(self.owner, _DeferredWriteFile):
+            self.owner._check_staging_state()
+        if self._failed:
+            raise OSError(
+                errno.EIO,
+                "wrapped writer has failed",
+                getattr(self.owner, "path", None),
+            )
+        if isinstance(self.owner, VfsiFile):
+            if self.owner._write_failed:
+                self.owner._raise_write_failure()
+            if self.owner._raw._broken:
+                raise ConnectionError(
+                    "write handle is unusable after a failed operation"
+                )
+
+    def flush(self):
+        self._check_write_state()
+        return self.owner.flush()
+
+    def write(self, data):
+        self._check_write_state()
+        if type(data) is not bytes:
+            data = memoryview(data).cast("B")
+        try:
+            if not data:
+                return self.owner.write(data)
+            _write_fully(self.owner, data)
+        except BaseException as error:
+            # The encoder has already consumed input and cannot reproduce
+            # just the unwritten portion. Suppress further writes, including
+            # a misplaced trailer or publication of a partial staged stream.
+            self._failed = True
+            if (
+                isinstance(self.owner, _DeferredWriteFile)
+                and self.owner._staging_error is None
+            ):
+                self.owner._staging_error = error
+            raise
+        return len(data)
+
+
+class _TextInput(_CompleteWriter):
+    """Serve the decoder's internal read-ahead in bounded binary chunks."""
+
+    def __init__(self, owner, fs):
+        super().__init__(owner)
+        self.fs = fs
+
+    def read1(self, size=-1):
+        if size > 0:
+            limit = self.fs.read_all_max_total_bytes
+            if limit == 0:
+                return self.owner.readline(1)
+            size = min(size, limit)
+        return getattr(self.owner, "read1", self.owner.read)(size)
+
+
 class _TextIOWrapper(PickleableTextIOWrapper):
     """Preserve application failures when text-stream cleanup also fails."""
 
+    def __init__(self, buffer, *args, **kwargs):
+        source = buffer
+        fs = (
+            buffer.fs
+            if isinstance(buffer, VfsiFile)
+            else getattr(buffer, "_policy_fs", None)
+        )
+        if fs is not None and buffer.readable():
+            source = _TextInput(buffer, fs)
+        elif isinstance(buffer, (VfsiFile, _DeferredWriteFile)) and buffer.writable():
+            source = _CompleteWriter(buffer)
+        super().__init__(source, *args, **kwargs)
+        self.args = (buffer, *self.args[1:])
+
+    @property
+    def buffer(self):
+        source = super().buffer
+        return source.owner if isinstance(source, _CompleteWriter) else source
+
+    def detach(self):
+        source = super().detach()
+        return source.owner if isinstance(source, _CompleteWriter) else source
+
     def write(self, data):
         if not self.closed:
-            owner = getattr(self.buffer, "_raw", self.buffer)
-            if isinstance(owner, _DeferredWriteFile):
-                owner._check_staging_state()
+            source = super().buffer
+            if isinstance(source, _CompleteWriter):
+                source._check_write_state()
+            elif isinstance(source, _OwnedStream):
+                source._check_write_state()
         return super().write(data)
 
     def __exit__(self, *args):
@@ -480,9 +576,10 @@ class _TextIOWrapper(PickleableTextIOWrapper):
 class _OwnedStream(io.IOBase):
     """A codec stream whose close also releases its explicitly owned file."""
 
-    def __init__(self, stream, owner, *, fs=None, path=None):
+    def __init__(self, stream, owner, *, fs=None, path=None, writer=None):
         self._stream = stream
         self._owner = owner
+        self._writer = writer
         self._raw = getattr(owner, "_raw", owner)
         self._policy_fs = fs if fs is not None else getattr(self._raw, "fs", None)
         self._read_path = getattr(self._raw, "path", path)
@@ -554,10 +651,15 @@ class _OwnedStream(io.IOBase):
         self._check_open()
         return self._stream.tell()
 
+    def _check_write_state(self):
+        if self._writer is not None:
+            self._writer._check_write_state()
+        elif isinstance(self._raw, _DeferredWriteFile):
+            self._raw._check_staging_state()
+
     def write(self, data):
         self._check_open()
-        if isinstance(self._raw, _DeferredWriteFile):
-            self._raw._check_staging_state()
+        self._check_write_state()
         return self._stream.write(data)
 
     def truncate(self, size=None):
@@ -666,8 +768,13 @@ def _open_with_wrappers(fs, opener, path, mode="rb", compression=None, **kwargs)
             stack.push(partial(_close_reader_on_exit, file))
             stream = file
             if codec is not None:
+                writer = None if base_mode == "r" else _CompleteWriter(file)
                 stream = _OwnedStream(
-                    compr[codec](file, mode=binary_mode[0]), file, fs=fs, path=path
+                    compr[codec](file if writer is None else writer, mode=base_mode[0]),
+                    file,
+                    fs=fs,
+                    path=path,
+                    writer=writer,
                 )
                 stack.push(partial(_close_reader_on_exit, stream))
             if text:
@@ -2436,8 +2543,16 @@ class _WrappedFiles(list):
                 open_file.__exit__ = self.group._exit_wrapped
             open_file.fobjects = [file]
             if open_file.compression is not None:
+                base_mode = _normalize_mode(
+                    open_file.mode, compression=open_file.compression
+                )
+                writer = None if base_mode == "r" else _CompleteWriter(file)
                 file = _OwnedStream(
-                    compr[open_file.compression](file, mode=open_file.mode[0]), file
+                    compr[open_file.compression](
+                        file if writer is None else writer, mode=base_mode[0]
+                    ),
+                    file,
+                    writer=writer,
                 )
                 open_file.fobjects.append(file)
             if "b" not in open_file.mode:
@@ -7316,18 +7431,18 @@ class VfsiFileSystem(AbstractFileSystem):
         symlink_pairs = []
         symlink_indices = []
         first_error = None
-        for i, ((src, dst), stat) in enumerate(zip(pairs, stats)):
+        for i, ((src, dst), attrs) in enumerate(zip(pairs, stats)):
             if i in errors:
                 callback.relative_update()
                 if on_error == "raise" and first_error is None:
                     first_error = _oserror(errors[i], src)
-            elif stat is not None and stat["type"] == "directory":
+            elif attrs is not None and attrs["type"] == "directory":
                 dir_pairs.append((src, dst))
                 dir_indices.append(i)
-            elif stat is not None and stat["type"] == "file":
+            elif attrs is not None and attrs["type"] == "file":
                 file_pairs.append((src, dst))
                 file_indices.append(i)
-            elif symlinks and stat is not None and stat["type"] == "symlink":
+            elif symlinks and attrs is not None and attrs["type"] == "symlink":
                 symlink_pairs.append((src, dst))
                 symlink_indices.append(i)
             else:

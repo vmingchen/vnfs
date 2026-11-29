@@ -3,11 +3,12 @@
 //! Unix filenames are byte strings. `PathBuf`/`OsStr` store them losslessly,
 //! but NFS component operations and caches are easier with byte slices.
 
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-
 #[cfg(unix)]
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::{
+    ffi::OsString,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+};
 
 /// View a native Unix path as its raw bytes.
 #[cfg(unix)]
@@ -108,6 +109,7 @@ pub fn cstring_from_bytes(bytes: &[u8]) -> Option<std::ffi::CString> {
     std::ffi::CString::new(bytes).ok()
 }
 
+#[cfg(unix)]
 fn trim_slashes(path: &[u8]) -> &[u8] {
     let start = path.iter().position(|&b| b != b'/').unwrap_or(path.len());
     let end = path
@@ -139,6 +141,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn allocation_path_split_preserves_separators_and_arbitrary_bytes() {
         let cases: &[(&[u8], &[u8], &[u8])] = &[
@@ -166,6 +169,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_utf8_components_roundtrip() {
         let (dir, name) = split_path_bytes(b"/a/b\xff/c").unwrap();
@@ -175,6 +179,7 @@ mod tests {
         assert_eq!(normalize_bytes(b"a/./b/../c\xff"), b"a/c\xff");
     }
 
+    #[cfg(unix)]
     #[test]
     fn native_path_roundtrip() {
         let p = path_from_bytes(b"a\xffb/c");

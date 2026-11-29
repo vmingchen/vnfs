@@ -191,7 +191,11 @@ pub(crate) fn errno_for(kind: std::io::ErrorKind, status: Option<StatusCode>) ->
         K::WouldBlock => libc::EAGAIN,
         K::Interrupted => libc::EINTR,
         K::StorageFull => libc::ENOSPC,
+        #[cfg(windows)]
+        K::QuotaExceeded => libc::ENOSPC,
+        #[cfg(not(windows))]
         K::QuotaExceeded => libc::EDQUOT,
+        #[cfg(not(windows))]
         K::StaleNetworkFileHandle => libc::ESTALE,
         K::FileTooLarge => libc::EFBIG,
         K::ReadOnlyFilesystem => libc::EROFS,

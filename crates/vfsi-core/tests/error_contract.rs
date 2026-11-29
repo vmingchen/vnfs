@@ -38,6 +38,10 @@ fn io_sources_and_semantic_diagnostics_survive_moving_and_context() {
 
 #[test]
 fn errno_translation_never_relabels_a_native_status() {
+    #[cfg(windows)]
+    let (quota, stale) = (libc::ENOSPC, libc::EIO);
+    #[cfg(not(windows))]
+    let (quota, stale) = (libc::EDQUOT, libc::ESTALE);
     for (error, errno) in [
         (
             vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(63)),
@@ -45,11 +49,11 @@ fn errno_translation_never_relabels_a_native_status() {
         ),
         (
             vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(69)),
-            libc::EDQUOT,
+            quota,
         ),
         (
             vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(70)),
-            libc::ESTALE,
+            stale,
         ),
         (
             vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Smb(0xc000_0043)),

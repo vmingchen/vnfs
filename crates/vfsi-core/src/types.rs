@@ -51,7 +51,7 @@ pub type ReadStreamCallback<'a> = dyn FnMut(usize, u64, &[u8], bool) -> bool + '
 /// Local backends can use OS descriptors; remote backends use client-side
 /// slots. The number is scoped to its owning backend and does not own the open
 /// instance or identify the underlying filesystem object.
-pub type Fd = std::os::fd::RawFd;
+pub type Fd = libc::c_int;
 
 bitflags::bitflags! {
     /// Typed file-open behavior for the Rust-native API.
@@ -257,7 +257,7 @@ pub enum FileOperand {
 
 impl FileOperand {
     pub fn from_path(path: &str) -> FileOperand {
-        Self::from_path_bytes(path.as_bytes())
+        Self::from_os_path(Path::new(path))
     }
 
     /// Construct from arbitrary Unix path bytes.
@@ -274,9 +274,17 @@ impl FileOperand {
         }
     }
 
-    /// Construct from a native Unix path.
+    /// Construct from a native path, preserving its original spelling.
     pub fn from_os_path(path: &Path) -> FileOperand {
-        Self::from_path_bytes(crate::path::path_bytes(path))
+        let base = if path.as_os_str().as_encoded_bytes().starts_with(b"/") {
+            VfPathBase::Abs
+        } else {
+            VfPathBase::Cwd
+        };
+        FileOperand::Path {
+            base,
+            path: path.to_path_buf(),
+        }
     }
 
     pub fn from_fd(fd: Fd) -> FileOperand {

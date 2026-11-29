@@ -19,9 +19,11 @@ import weakref
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import partial
+from glob import has_magic
 
 from fsspec import registry
 from fsspec.caching import MMapCache
+from fsspec.core import OpenFile
 from fsspec.exceptions import BlocksizeMismatchError
 from fsspec.implementations.cache_mapper import HashCacheMapper
 from fsspec.implementations.cached import CachingFileSystem, SimpleCacheFileSystem
@@ -1032,6 +1034,64 @@ def _install_fsspec_blockcache_wrappers():
     original_save_cache = CachingFileSystem.save_cache
     original_clear_cache = CachingFileSystem.clear_cache
     original_clear_expired_cache = CachingFileSystem.clear_expired_cache
+    original_open_file_enter = OpenFile.__enter__
+    original_open_file_exit = OpenFile.__exit__
+    original_open_file_close = OpenFile.close
+
+    def enter_open_file_with_compat(entry):
+        fs = entry.fs
+        stock = type(entry) is OpenFile and vars(entry).keys().isdisjoint(
+            ("__enter__", "__exit__", "close")
+        )
+        target = type(fs) in _TARGET_TYPES or (
+            type(fs) is CachingFileSystem and _is_compatible_backend(fs)
+        )
+        if not stock or not target or ("b" in entry.mode and entry.compression is None):
+            return original_open_file_enter(entry)
+        try:
+            file = fs.open(
+                entry.path,
+                entry.mode,
+                compression=entry.compression,
+                encoding=entry.encoding,
+                errors=entry.errors,
+                newline=entry.newline,
+            )
+        except FileNotFoundError as error:
+            if has_magic(entry.path):
+                raise FileNotFoundError(
+                    f"{entry.path!r} not found. The URL contains glob characters. "
+                    "Pass expand=True to fsspec.open() to enable expansion."
+                ) from error
+            raise
+        entry.fobjects = [file]
+        entry._vfsi_lazy_owner = weakref.ref(file)
+        return file
+
+    def owned_lazy_stream(entry):
+        owner = vars(entry).get("_vfsi_lazy_owner") if type(entry) is OpenFile else None
+        if owner is not None and len(entry.fobjects) == 1:
+            file = owner()
+            if entry.fobjects[0] is file:
+                return file
+        return None
+
+    def close_open_file_with_compat(entry):
+        file = owned_lazy_stream(entry)
+        if file is None:
+            return original_open_file_close(entry)
+        with ExitStack() as stack:
+            stack.push(partial(_close_reader_on_exit, file))
+            if "r" not in entry.mode and not file.closed:
+                file.flush()
+        entry.fobjects.clear()
+        del entry._vfsi_lazy_owner
+
+    def exit_open_file_with_compat(entry, *exc):
+        file = owned_lazy_stream(entry)
+        if file is None:
+            return original_open_file_exit(entry, *exc)
+        _close_reader_on_exit(file, *exc, close=entry.close)
 
     def clear_cache_with_compat(cache_fs):
         if isinstance(cache_fs, SimpleCacheFileSystem) or not _is_compatible_backend(
@@ -1271,4 +1331,7 @@ def _install_fsspec_blockcache_wrappers():
     CachingFileSystem.save_cache = save_cache_with_compat
     CachingFileSystem.clear_cache = clear_cache_with_compat
     CachingFileSystem.clear_expired_cache = clear_expired_cache_with_compat
+    OpenFile.__enter__ = enter_open_file_with_compat
+    OpenFile.__exit__ = exit_open_file_with_compat
+    OpenFile.close = close_open_file_with_compat
     setattr(CachingFileSystem, _PATCH_MARKER, True)

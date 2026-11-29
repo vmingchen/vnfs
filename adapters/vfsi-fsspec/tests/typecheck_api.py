@@ -2,7 +2,7 @@
 
 from os import PathLike
 from pathlib import Path
-from typing import Mapping, Optional, Union
+from typing import Mapping, Optional, TextIO, Union
 
 from vfsi_fsspec import VfsiFile, VfsiFileSystem, install_fsspec_blockcache_compat
 
@@ -55,3 +55,35 @@ def buffered_file_methods(file: VfsiFile) -> bytes:
     file.flush(force=True)
     file.read(None)
     return file.readuntil(bytearray(b"END"), blocks=8)
+
+
+def file_opening(fs: VfsiFileSystem) -> None:
+    raw: VfsiFile = fs.open(Path("/a"))
+    text: TextIO = fs.open("/a", "rt")
+    raw.close()
+    text.close()
+    gzip_reader = fs.open("/a.gz", "rb", compression="gzip")
+    read_data: bytes = gzip_reader.read()
+    gzip_reader.close()
+    default_mode = fs.open("/a.gz", compression="gzip")
+    assert default_mode.read() == read_data
+    default_mode.close()
+    updater: VfsiFile = fs.open("/a", "r+b")
+    assert updater.read() == read_data
+    updater.close()
+    text_updater: TextIO = fs.open("/a", "r+t")
+    text_updater.close()
+    writer = fs.open("/a", "wb")
+    writer.writable()
+    writer.write(b"content")
+    writer.close()
+    files = fs.open_many([])
+    fs.commit_many(files)
+    binary_only: list[VfsiFile] = fs.open_many([])  # type: ignore[assignment]
+    fs.commit_many(binary_only)
+    fs.open(123, 456)  # type: ignore[call-overload]
+
+
+def scalar_context_reads(fs: VfsiFileSystem) -> tuple[bytes, list[bytes]]:
+    with fs.open("/a", "rb") as stream:
+        return stream.read(), stream.readlines(None)

@@ -12,6 +12,7 @@ fn measured<T>(run: impl FnOnce() -> T) -> (T, usize) {
 }
 struct File;
 
+#[cfg(unix)]
 #[test]
 fn path_split_borrows_both_components_without_allocating() {
     let path = b"/parent/\xff//leaf///";

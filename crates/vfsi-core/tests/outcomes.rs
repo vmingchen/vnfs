@@ -1,3 +1,6 @@
+// The projection uses the protocol's unsigned mode field.
+const REGULAR_MODE: u32 = 0o100000;
+
 use std::path::Path;
 use vfsi_core::internal::errors;
 use vfsi_core::{native_status, transport_kind};
@@ -336,13 +339,13 @@ fn metadata_distinguishes_unavailable_fields_from_zero_and_false() {
 
     let present = vfsi_core::metadata_from_attrs(VfAttrs {
         returned: AttrMask::MODE | AttrMask::BLOCKS | AttrMask::RDEV | AttrMask::NAMED_ATTR,
-        mode: libc::S_IFREG,
+        mode: REGULAR_MODE,
         blocks: 0,
         rdev: 0,
         has_named_attr: false,
         ..VfAttrs::default()
     });
-    assert_eq!(present.mode(), Some(libc::S_IFREG));
+    assert_eq!(present.mode(), Some(REGULAR_MODE));
     assert_eq!(present.blocks(), Some(0));
     assert_eq!(present.device_id(), Some(0));
     assert_eq!(present.has_named_attributes(), Some(false));
@@ -353,7 +356,7 @@ fn metadata_exposes_present_and_absent_masks() {
     let requested = AttrMask::MODE | AttrMask::UID | AttrMask::MTIME;
     let metadata = vfsi_core::metadata_from_attrs(VfAttrs {
         returned: AttrMask::MODE | AttrMask::MTIME,
-        mode: libc::S_IFREG | 0o644,
+        mode: REGULAR_MODE | 0o644,
         mtime_sec: 1,
         ..VfAttrs::default()
     });
