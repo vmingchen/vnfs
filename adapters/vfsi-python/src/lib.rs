@@ -1043,14 +1043,6 @@ fn record_copy_failure(
     Ok(())
 }
 
-#[derive(Eq, Hash, PartialEq)]
-enum CopyDestination<'a> {
-    Object(vfsi_core::FsObjId),
-    MissingName(&'a std::ffi::OsStr),
-    DanglingOrUnresolved,
-    UnidentifiedObject,
-}
-
 fn copy_destination_boundaries(
     fs: &mut dyn BindingBackend,
     dests: &[PathBuf],
@@ -1060,56 +1052,39 @@ fn copy_destination_boundaries(
         return Ok(vec![dests.len()]);
     }
     let paths: Vec<&Path> = active.iter().map(|&index| dests[index].as_path()).collect();
-    let (attrs, _) = attrs_many_impl(fs, &paths, AttrMask::identity(), true)
+    let (attrs, errors) = attrs_many_impl(fs, &paths, AttrMask::identity(), true)
         .map_err(|error| to_py_indexed(remap_subset_error(error, active), None))?;
-    let missing: Vec<_> = active
+    let identities: Vec<_> = attrs
         .iter()
-        .zip(&attrs)
-        .filter_map(|(&index, attr)| attr.is_none().then_some(index))
+        .map(|attrs| attrs.as_ref().and_then(fs_obj_id))
         .collect();
-    let unresolved_alias = if fs.smb_dialect().is_some() {
-        // SMB shares can resolve differently cased names to the same file.
-        true
-    } else if missing.len() > 1 {
-        let paths: Vec<_> = missing
+    if attrs
+        .iter()
+        .zip(&identities)
+        .any(|(attrs, identity)| attrs.is_some() && identity.is_none())
+        || errors
+            .values()
+            .any(|error| error.kind() != std::io::ErrorKind::NotFound)
+    {
+        // A failed lookup or an existing object without identity may alias
+        // any other destination. Keep the original order in separate waves.
+        return Ok(active
             .iter()
-            .map(|&index| dests[index].as_path())
-            .collect();
-        let (entries, errors) = attrs_many_impl(fs, &paths, AttrMask::MODE, false)
-            .map_err(|error| to_py_indexed(remap_subset_error(error, &missing), None))?;
-        // Dangling links can select the same future file even when none of
-        // their names match. Avoid interleaving extents across such targets.
-        entries
-            .iter()
-            .flatten()
-            .any(|attrs| attrs.ftype == VfType::Symlink)
-            || errors.values().any(|error| {
-                !matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                )
-            })
-    } else {
-        false
-    };
+            .copied()
+            .skip(1)
+            .chain([dests.len()])
+            .collect());
+    }
     let mut seen = HashSet::new();
     let mut ends = Vec::new();
-    for (&index, attrs) in active.iter().zip(attrs) {
-        let destination = &dests[index];
-        let key = match attrs {
-            Some(attrs) => fs_obj_id(&attrs)
-                .map_or(CopyDestination::UnidentifiedObject, CopyDestination::Object),
-            None if unresolved_alias => CopyDestination::DanglingOrUnresolved,
-            // New basename matches can alias through a shared parent.
-            None => CopyDestination::MissingName(
-                destination.file_name().unwrap_or(destination.as_os_str()),
-            ),
-        };
-        if seen.contains(&key) {
+    for (&index, identity) in active.iter().zip(identities) {
+        // Missing names can select the same future object through a dangling
+        // link or server-specific filename comparison rules.
+        if !seen.insert(identity) {
             ends.push(index);
             seen.clear();
+            seen.insert(identity);
         }
-        seen.insert(key);
     }
     ends.push(dests.len());
     Ok(ends)
@@ -2788,8 +2763,6 @@ impl NfsClient {
         let n = pairs.len();
         let (sources, dests): (Vec<PathBuf>, Vec<PathBuf>) = pairs.into_iter().unzip();
         let max_total_bytes = self.read_all_max_total_bytes;
-        let max_directory_entries = self.directory_max_entries;
-        let max_directory_path_bytes = self.directory_max_path_bytes;
         self.with_fs(py, move |fs| {
             #[cfg(feature = "smb")]
             if let Some(result) =
@@ -2830,65 +2803,22 @@ impl NfsClient {
             // spelling for the source inode. Check the small-file path too:
             // its truncating WRITE would otherwise modify the source itself.
             let candidates: Vec<usize> = (0..n).filter(|&index| data[index].is_some()).collect();
-            // A destination that does not exist cannot alias its source. One
-            // bounded parent listing avoids a failing GETATTR for every new
-            // destination in the common multi-file copy case. If listing is
-            // unavailable or reaches its budget, conservatively check all
-            // candidates by identity instead.
-            let existing_candidates = if candidates.len() > 1 {
-                let parents: Vec<PathBuf> = candidates
-                    .iter()
-                    .filter_map(|&index| dests[index].parent().map(Path::to_path_buf))
-                    .collect::<HashSet<_>>()
-                    .into_iter()
-                    .collect();
-                let parent_refs: Vec<&Path> = parents.iter().map(PathBuf::as_path).collect();
-                let mut existing = HashSet::new();
-                let mut entries = 0usize;
-                let mut path_bytes = 0usize;
-                let mut exhausted = false;
-                let listed = fs.vlistdirs_impl(
-                    &parent_refs,
-                    AttrMask::MODE,
-                    max_directory_entries.saturating_add(1),
-                    false,
-                    &mut |attr, _| {
-                        entries += 1;
-                        if let Some(path) = attr.file.path() {
-                            path_bytes = path_bytes.saturating_add(path.as_os_str().len());
-                            existing.insert(path.to_path_buf());
-                        }
-                        exhausted = entries > max_directory_entries
-                            || path_bytes > max_directory_path_bytes;
-                        !exhausted
-                    },
-                );
-                if listed.is_ok() && !exhausted {
-                    candidates
-                        .iter()
-                        .copied()
-                        .filter(|&index| existing.contains(&dests[index]))
-                        .collect()
-                } else {
-                    candidates
-                }
-            } else {
-                candidates
-            };
-            if !existing_candidates.is_empty() {
-                let identity_paths: Vec<&Path> = existing_candidates
+            // A native lookup follows the server's name comparison rules.
+            // READDIR spelling alone cannot rule out aliases.
+            if !candidates.is_empty() {
+                let identity_paths: Vec<&Path> = candidates
                     .iter()
                     .flat_map(|&index| [sources[index].as_path(), dests[index].as_path()])
                     .collect();
-                let identity_positions: Vec<usize> = existing_candidates
+                let identity_positions: Vec<usize> = candidates
                     .iter()
                     .flat_map(|&index| [index, index])
                     .collect();
                 let (attrs, mut identity_errors) =
-                    attrs_many_impl(fs, &identity_paths, AttrMask::stat(), true).map_err(|e| {
-                        to_py_indexed(remap_subset_error(e, &identity_positions), None)
-                    })?;
-                for (pair_index, &index) in existing_candidates.iter().enumerate() {
+                    attrs_many_impl(fs, &identity_paths, AttrMask::identity(), true).map_err(
+                        |e| to_py_indexed(remap_subset_error(e, &identity_positions), None),
+                    )?;
+                for (pair_index, &index) in candidates.iter().enumerate() {
                     // An absent destination cannot alias its source. Other
                     // identity failures must stop this pair before a truncating
                     // WRITE rather than silently bypass the alias check.
