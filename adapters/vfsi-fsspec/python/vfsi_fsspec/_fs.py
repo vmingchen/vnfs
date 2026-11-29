@@ -462,6 +462,29 @@ def _write_fully(file, data, on_progress=None, *, none_is_full=False):
             on_progress(written)
 
 
+class _GroupWriteSpool(tempfile.SpooledTemporaryFile):
+    """Keep the rolled spool free of userspace writes and locks at fork."""
+
+    def __init__(self, threshold):
+        super().__init__(max_size=threshold, mode="w+b", buffering=0)
+
+    def rollover(self):
+        if self._rolled:
+            return
+        buffer = self._file
+        with ExitStack() as stack:
+            file = stack.enter_context(
+                tempfile.TemporaryFile(**self._TemporaryFileArgs)
+            )
+            # The stdlib rollover assumes one write consumes the full buffer.
+            _write_fully(file, buffer.getbuffer())
+            file.seek(buffer.tell())
+            self._file = file
+            self._rolled = True
+            del self._TemporaryFileArgs
+            stack.pop_all()
+
+
 class _CompleteWriter:
     """Supply the complete writes expected by text encoders and codecs."""
 
@@ -482,6 +505,8 @@ class _CompleteWriter:
                 getattr(self.owner, "path", None),
             )
         if isinstance(self.owner, VfsiFile):
+            if self.owner._buffered_write:
+                self.owner._check_write_process()
             if self.owner._write_failed:
                 self.owner._raise_write_failure()
             if self.owner._raw._broken:
@@ -974,6 +999,7 @@ class _ClientPool:
         self._pid = os.getpid()
         self._cwd = "/"
         self._filesystem_ref = None
+        self._buffer_groups = weakref.WeakSet()
         if hasattr(os, "register_at_fork"):
             _FORK_POOLS.add(self)
 
@@ -982,6 +1008,8 @@ class _ClientPool:
         self._lock = threading.RLock()
         self._reconnect_lock = threading.RLock()
         self._client_locks = [threading.RLock() for _ in self._clients]
+        for group in self._buffer_groups:
+            group._reset_after_fork()
         fs = self._filesystem_ref() if self._filesystem_ref is not None else None
         if fs is not None:
             fs._reset_cache_locks()
@@ -1867,6 +1895,7 @@ class VfsiFile(AbstractBufferedFile):
             self._using_buffer = self._buffered_read or self._buffered_write
             self._buffer_group = None
             self._write_spool = None
+            self._write_pid = os.getpid() if self._buffered_write else None
             self._spool_read_offset = 0
             self._write_failed = False
             self._write_failure_errno = None
@@ -1980,9 +2009,7 @@ class VfsiFile(AbstractBufferedFile):
                     self.fs.max_batch_bytes // max(1, len(group.files)),
                 ),
             )
-            self._write_spool = tempfile.SpooledTemporaryFile(
-                max_size=threshold, mode="w+b"
-            )
+            self._write_spool = _GroupWriteSpool(threshold)
             self._group_write_limit = threshold
 
     def _has_read_cache(self):
@@ -2126,7 +2153,12 @@ class VfsiFile(AbstractBufferedFile):
             raise
         return True
 
+    def _check_write_process(self):
+        if self._write_pid != os.getpid():
+            raise ConnectionError("buffered writer is unusable after fork")
+
     def _stage_buffer(self):
+        self._check_write_process()
         if self.buffer.tell() == 0:
             return
         if self._write_spool is None:
@@ -2303,6 +2335,7 @@ class VfsiFile(AbstractBufferedFile):
             return self._raw.write(data)
         if not self._buffered_write:
             return super().write(data)
+        self._check_write_process()
         if isinstance(data, str):
             raise TypeError("a bytes-like object is required, not 'str'")
         if self._write_failed:
@@ -2384,6 +2417,7 @@ class VfsiFile(AbstractBufferedFile):
             return self._raw.flush()
         if self._buffered_read:
             return None
+        self._check_write_process()
         if self._write_failed:
             self._raise_write_failure()
         if self._buffer_group is None:
@@ -2600,6 +2634,15 @@ class _BufferGroup:
         self._finalization_error = None
         for file in self.files:
             file._attach_group(self)
+        fs._client._buffer_groups.add(self)
+
+    def _reset_after_fork(self):
+        self._lock = threading.RLock()
+        self._finalizing_wrappers = False
+        self._ranges.clear()
+        self._whole_files.clear()
+        self._speculative_order.clear()
+        self._speculative_bytes = 0
 
     def _take_speculative(self, whole, key):
         store = self._whole_files if whole else self._ranges

@@ -1270,6 +1270,18 @@ def _install_fsspec_blockcache_wrappers():
                 if getattr(file, "_raw", None) is None:
                     file = _OwnedStream(file, file, fs=cache_fs.fs, path=normalized)
                 else:
+                    if (
+                        new_backing is not None
+                        and isinstance(file.cache, MMapCache)
+                        and file.cache.size == 0
+                        and file.cache.location is not None
+                        and os.path.realpath(file.cache.location)
+                        == os.path.realpath(backing)
+                    ):
+                        # fsspec skips creating the mmap file for empty input.
+                        # A complete generation still needs its backing name.
+                        with open(backing, "xb"):
+                            pass
                     _mark_compatible_cache(cache_fs, normalized, file)
                 setup.pop_all()
                 return file

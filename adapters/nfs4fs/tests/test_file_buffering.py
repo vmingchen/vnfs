@@ -2,6 +2,8 @@
 
 import errno
 import io
+import multiprocessing
+import os
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +29,123 @@ def _record_calls(monkeypatch, target, name):
 
     monkeypatch.setattr(target, name, recording)
     return calls
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_grouped_reader_recovers_after_fork_while_parent_prefetches(
+    dummy_fs, monkeypatch
+):
+    fs = dummy_fs
+    fs.block_size = 2
+    paths = ["/first", "/second"]
+    fs.pipe(dict(zip(paths, (b"abcdef", b"fedcba"))))
+    parent = os.getpid()
+    entered = threading.Event()
+    release = threading.Event()
+    observed = []
+    preadv = fs._client.preadv
+
+    def hold_parent_fetch(*args, **kwargs):
+        if os.getpid() == parent:
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError("parent read was not released")
+        return preadv(*args, **kwargs)
+
+    monkeypatch.setattr(fs._client, "preadv", hold_parent_fetch)
+    with _open_files(fs, paths, "rb") as files:
+
+        def read_and_close_in_child():
+            assert files[1].read(1) == b"f"
+            fs.commit_many(files)
+            assert not fs._client._fds
+
+        child = multiprocessing.get_context("fork").Process(
+            target=read_and_close_in_child
+        )
+        worker = threading.Thread(target=lambda: observed.append(files[0].read(1)))
+        worker.start()
+        try:
+            assert entered.wait(5)
+            child.start()
+            child.join(5)
+            assert child.exitcode == 0
+        finally:
+            release.set()
+            worker.join(5)
+            if child.is_alive():
+                child.kill()
+                child.join(5)
+        assert observed == [b"a"]
+        assert files[0].read() == b"bcdef"
+        assert files[1].read() == b"fedcba"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.parametrize("compression", [None, "gzip"])
+def test_forked_buffered_writer_does_not_touch_parent_spool(dummy_fs, compression):
+    import gzip
+
+    fs = dummy_fs
+    fs.block_size = 2
+    fs.write_buffering = True
+    path = "/group-writer"
+    files = fs.open_many([OpenFile(fs, path, mode="wb", compression=compression)])
+    file = files[0]
+    raw = file._buffer_group.files[0]
+    payload = b"abcdefgh"
+    assert file.write(payload) == len(payload)
+    assert raw._write_spool._rolled
+
+    def reject_inherited_writer():
+        with pytest.raises(ConnectionError, match="after fork"):
+            file.write(b"ZZZZ")
+        with pytest.raises(ConnectionError, match="after fork"):
+            file.flush()
+        with pytest.raises(ConnectionError, match="after fork"):
+            fs.commit_many(files)
+        assert file.closed
+        assert raw._write_spool is None
+        assert not fs._client._fds
+
+    child = multiprocessing.get_context("fork").Process(target=reject_inherited_writer)
+    child.start()
+    try:
+        child.join(5)
+        assert child.exitcode == 0
+        assert fs.cat_file(path) == b""
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+        fs.commit_many(files)
+    output = fs.cat_file(path)
+    assert (gzip.decompress(output) if compression else output) == payload
+
+
+def test_grouped_spool_rollover_completes_short_disk_write(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    fs.block_size = 4
+    fs.write_buffering = True
+    make_temporary_file = tempfile.TemporaryFile
+    attempts = []
+
+    def short_temporary_file(**kwargs):
+        rolled = make_temporary_file(**kwargs)
+        write = rolled.write
+
+        def short_write(data):
+            attempts.append(bytes(data))
+            return write(data if len(attempts) > 1 else data[:2])
+
+        rolled.write = short_write
+        return rolled
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", short_temporary_file)
+    with _open_files(fs, ["/rollover"], "wb") as (file,):
+        assert file.write(b"abcdefgh") == 8
+    assert attempts == [b"abcdefgh", b"cdefgh"]
+    assert fs.cat_file("/rollover") == b"abcdefgh"
 
 
 def test_default_read_buffer_reuses_remote_range(dummy_fs, monkeypatch):

@@ -48,6 +48,42 @@ def _persistent_fs(tmp_path):
     return target, cached
 
 
+def test_cold_scalar_empty_cache_reopens_without_backend_metadata(
+    tmp_path, monkeypatch
+):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cache = _persistent_fs(tmp_path)
+    with target:
+        target.pipe_file("/empty", b"")
+        assert _read(cache, "/empty") == b""
+        storage = tmp_path / "cache"
+        with (storage / "cache").open(encoding="utf-8") as metadata:
+            entry = json.load(metadata)["/empty"]
+        assert entry["blocks"] is True
+        assert (storage / entry["fn"]).stat().st_size == 0
+
+        def fail_metadata(*args, **kwargs):
+            pytest.fail("committed empty cache entry reopened through the backend")
+
+        monkeypatch.setattr(target, "info", fail_metadata)
+        monkeypatch.setattr(target, "_info_many", fail_metadata)
+        reopened = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=str(storage),
+            check_files=False,
+            cache_check=0,
+            expiry_time=0,
+            skip_instance_cache=True,
+        )
+        assert _read(reopened, "/empty") == b""
+        entries = [OpenFile(reopened, "/empty", "rb")]
+        with OpenFiles(entries, mode="rb", fs=reopened) as streams:
+            assert streams[0].read() == b""
+        assert not target._client._fds
+
+
 @pytest.mark.parametrize("reverse_registration", [False, True])
 def test_persistent_cache_registers_multiple_backend_types(
     tmp_path, reverse_registration

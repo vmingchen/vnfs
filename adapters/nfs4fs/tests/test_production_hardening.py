@@ -105,8 +105,9 @@ def test_read_limit_covers_raw_buffered_range_and_aggregate_apis(tmp_path):
         assert exc_info.value.errno == errno.EFBIG
 
     with fs.open("/first", "rb", cache_type="readahead", block_size=8) as file:
+        assert file.read(1) == b"1"
         with pytest.raises(OSError) as exc_info:
-            file.read(1)
+            file.read(5)
         assert exc_info.value.errno == errno.EFBIG
 
     with pytest.raises(OSError) as exc_info:
@@ -876,6 +877,9 @@ def test_put_bounds_actual_local_read_after_size_changes(tmp_path, monkeypatch):
 
         def __exit__(self, *args):
             return self.file.__exit__(*args)
+
+        def fileno(self):
+            return self.file.fileno()
 
         def read(self, size=-1):
             assert 0 < size <= fs.max_batch_bytes + 1
