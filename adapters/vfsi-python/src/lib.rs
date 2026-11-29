@@ -1076,6 +1076,20 @@ fn record_copy_failure(
     Ok(())
 }
 
+fn copy_error_with_completed(error: PyErr, copied: &[Option<u64>]) -> PyErr {
+    let completed: Vec<_> = copied
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, count)| count.map(|count| (slot, count)))
+        .collect();
+    if !completed.is_empty() {
+        Python::attach(|py| {
+            let _ = error.value(py).setattr("_completed_copies", completed);
+        });
+    }
+    error
+}
+
 fn copy_destination_parents_are_empty<'a>(
     fs: &mut dyn BindingBackend,
     destinations: impl Iterator<Item = &'a Path>,
@@ -1184,36 +1198,48 @@ fn write_buffered_copies(
     }
     let outcomes = fs
         .vwrite_impl(&ops.iter().map(WriteOp::borrowed).collect::<Vec<_>>())
-        .map_err(|error| to_py_err(error, None, None))?;
+        .map_err(|error| copy_error_with_completed(to_py_err(error, None, None), copied))?;
     if outcomes.len() != ops.len() {
-        return Err(contract_error(
-            "copy_many",
-            format!(
-                "expected {} results, received {}",
-                ops.len(),
-                outcomes.len()
+        return Err(copy_error_with_completed(
+            contract_error(
+                "copy_many",
+                format!(
+                    "expected {} results, received {}",
+                    ops.len(),
+                    outcomes.len()
+                ),
             ),
+            copied,
         ));
     }
     // Every accepted WRITE has already run independently. Consume
     // each outcome once; an error index never makes its suffix safe
     // to resubmit with CREATE/TRUNCATE.
+    let mut terminal_error = None;
     for ((&index, op), outcome) in write_indices.iter().zip(&ops).zip(outcomes) {
         match outcome {
             Ok(result) => {
-                validate_write_result("copy_many", index, op, &result, false)?;
-                if result.bytes_written == op.data().len() {
+                if let Err(error) = validate_write_result("copy_many", index, op, &result, false) {
+                    terminal_error.get_or_insert(error);
+                } else if result.bytes_written == op.data().len() {
                     copied[index] = Some(result.bytes_written as u64);
                 } else {
                     errors.insert(index, std::io::Error::from_raw_os_error(libc::EIO));
                 }
             }
             Err(error) => {
-                record_copy_failure(errors, index, error, 0, Some(op.data().len() as u64))?;
+                if let Err(error) =
+                    record_copy_failure(errors, index, error, 0, Some(op.data().len() as u64))
+                {
+                    terminal_error.get_or_insert(error);
+                }
             }
         }
     }
-    Ok(())
+    match terminal_error {
+        Some(error) => Err(copy_error_with_completed(error, copied)),
+        None => Ok(()),
+    }
 }
 
 fn mode_to_flags(mode: &str) -> PyResult<i32> {
@@ -3247,30 +3273,35 @@ impl NfsClient {
                             )
                         })
                         .collect();
-                    let outcomes = fs
-                        .copy_extents_with_counts(&ops)
-                        .map_err(|cause| to_py_err(cause, None, None))?;
+                    let outcomes = fs.copy_extents_with_counts(&ops).map_err(|cause| {
+                        copy_error_with_completed(to_py_err(cause, None, None), &copied)
+                    })?;
                     if outcomes.len() != remaining.len() {
-                        return Err(to_py_err(
+                        let error = to_py_err(
                             vfsi_core::internal::errors::invalid_reply(
                                 "copy outcome count differs from requests",
                             ),
                             None,
                             None,
-                        ));
+                        );
+                        return Err(copy_error_with_completed(error, &copied));
                     }
                     let mut next = Vec::new();
+                    let mut terminal_error = None;
                     for ((&index, &length), result) in remaining.iter().zip(&chunks).zip(outcomes) {
                         match result {
                             Ok(count) => {
                                 if count > length {
-                                    return Err(to_py_err(
-                                        vfsi_core::internal::errors::invalid_reply(
-                                            "copy returned more bytes than requested",
-                                        ),
-                                        None,
-                                        Some(index),
-                                    ));
+                                    terminal_error.get_or_insert_with(|| {
+                                        to_py_err(
+                                            vfsi_core::internal::errors::invalid_reply(
+                                                "copy returned more bytes than requested",
+                                            ),
+                                            None,
+                                            Some(index),
+                                        )
+                                    });
+                                    continue;
                                 }
                                 offsets[index] += count;
                                 if count < length || offsets[index] == sizes[index].unwrap_or(0) {
@@ -3280,15 +3311,20 @@ impl NfsClient {
                                 }
                             }
                             Err(error) => {
-                                record_copy_failure(
+                                if let Err(error) = record_copy_failure(
                                     &mut errors,
                                     index,
                                     error,
                                     offsets[index],
                                     Some(length),
-                                )?;
+                                ) {
+                                    terminal_error.get_or_insert(error);
+                                }
                             }
                         }
+                    }
+                    if let Some(error) = terminal_error {
+                        return Err(copy_error_with_completed(error, &copied));
                     }
                     remaining = next;
                 }
@@ -3559,7 +3595,8 @@ impl BindingBackend for SmbVecFs {
                             errors.insert(index, same_file_error());
                         }
                         Err(error) => {
-                            record_copy_failure(&mut errors, index, error, 0, requested)?;
+                            record_copy_failure(&mut errors, index, error, 0, requested)
+                                .map_err(|error| copy_error_with_completed(error, &copied))?;
                         }
                     }
                 }

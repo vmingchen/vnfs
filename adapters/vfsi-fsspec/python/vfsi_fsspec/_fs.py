@@ -9348,6 +9348,9 @@ class VfsiFileSystem(AbstractFileSystem):
                 (self._native_path(a), self._native_path(b)) for a, b in pairs
             ]
 
+            copied = None
+            errors = {}
+
             def copy_batch(batch, indices):
                 try:
                     return self._client.copy_many(batch)
@@ -9361,6 +9364,18 @@ class VfsiFileSystem(AbstractFileSystem):
                         ),
                         [pairs[i][0] for i in indices],
                     )
+                    completed = [None] * len(pairs) if copied is None else copied
+                    for slot, count in getattr(error, "_completed_copies", ()):
+                        if (
+                            type(slot) is int
+                            and 0 <= slot < len(indices)
+                            and type(count) is int
+                            and count >= 0
+                        ):
+                            index = indices[slot]
+                            completed[index] = count
+                            errors.pop(index, None)
+                    report_progress(completed, errors, error)
                     raise
 
             def report_progress(copied, errors, primary=None):
@@ -9533,14 +9548,9 @@ class VfsiFileSystem(AbstractFileSystem):
                     else:
                         ready.append(index)
                 if ready:
-                    try:
-                        retried, retry_errors = copy_batch(
-                            [native_pairs[index] for index in ready], ready
-                        )
-                    except Exception as error:
-                        if _is_uncertain_mutation(error):
-                            report_progress(copied, errors, error)
-                        raise
+                    retried, retry_errors = copy_batch(
+                        [native_pairs[index] for index in ready], ready
+                    )
                     for position, index in enumerate(ready):
                         copied[index] = retried[position]
                         errors.pop(index, None)
