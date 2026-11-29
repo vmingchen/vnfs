@@ -9,5 +9,5 @@ indexed source archive. Timing, allocation and wire controls are separate.
 collect timing pairs.
 
 `trace.py` requires a `strace` build with `--kill-on-exit` support. The trace
-commands have a 180-second deadline, and that option stops the syscall
-workload if its tracer is terminated.
+workloads and capture decoding each have a 180-second deadline.
+The strace option stops the syscall workload if its tracer is terminated.

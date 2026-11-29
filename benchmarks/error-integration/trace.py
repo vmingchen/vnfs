@@ -107,7 +107,9 @@ def main():
                     "3",
                     str(w / "posix"),
                 ]
-                row = json.loads(subprocess.check_output(args, text=True, timeout=TRACE_TIMEOUT_SECONDS))
+                row = json.loads(
+                    subprocess.check_output(args, text=True, timeout=TRACE_TIMEOUT_SECONDS)
+                )
                 calls = {}
                 for line in summary.read_text().splitlines():
                     fields = line.split()
@@ -225,6 +227,7 @@ def main():
                     ],
                     text=True,
                     stderr=subprocess.DEVNULL,
+                    timeout=TRACE_TIMEOUT_SECONDS,
                 )
                 counter, pending = decode_commands(text, response == "1")
                 assert counter, "empty SMB dissection"
