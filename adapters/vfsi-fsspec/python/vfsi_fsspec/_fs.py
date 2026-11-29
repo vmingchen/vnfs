@@ -554,8 +554,12 @@ def _casefold_copy_name(name, *, linux):
     return "".join(map_table_b2(ch) for ch in name if not in_table_b1(ch))
 
 
-def _is_copyable_source(kind, *, symlinks=False):
-    return kind in ("file", "directory") or (symlinks and kind == "symlink")
+def _is_copyable_source(kind, *, symlinks=False, directories=True):
+    return (
+        kind == "file"
+        or (directories and kind == "directory")
+        or (symlinks and kind == "symlink")
+    )
 
 
 def _copy_file_identity(attrs):
@@ -681,17 +685,11 @@ class _VectorOpenFiles(list):
 class _OpenFileChains(list):
     """Own the file-object chains needed to close a stock OpenFiles group."""
 
-    @classmethod
-    def retain(cls, open_files, fs, files):
-        if files and _stock_open_files(open_files, fs, allow_older_hook=True):
-            return cls(files, open_files)
-        return files
-
-    def __init__(self, files, entries):
+    def __init__(self, files, chains):
         super().__init__(files)
-        # Reopening replaces fobjects. Retain the original list to avoid
-        # clearing or closing a newer group's files.
-        self._chains = tuple((entry.mode, entry.fobjects) for entry in entries)
+        # An entry can be opened again in this group or a later one. Keep
+        # the fobjects list assigned for each successful open.
+        self._chains = chains
 
     def finish(self):
         chains, self._chains = self._chains, ()
@@ -735,10 +733,16 @@ def _open_file_entry(fs, entry, *, opener=None):
     return file
 
 
-def _enter_individually(open_files, enter=None):
+def _enter_individually(open_files, enter=None, *, owner=None):
     """Enter wrappers with primary-error and descriptor ownership preserved."""
     entered = []
     attempted = []
+    chains = (
+        []
+        if owner is not None
+        and _stock_open_files(open_files, owner, allow_older_hook=True)
+        else None
+    )
     try:
         for open_file in open_files:
             previous = None
@@ -749,6 +753,8 @@ def _enter_individually(open_files, enter=None):
                 open_file.fobjects = []
             attempted.append((open_file, previous))
             entered.append(open_file.__enter__() if enter is None else enter(open_file))
+            if chains is not None:
+                chains.append((open_file.mode, open_file.fobjects))
     except BaseException as primary_error:
         cleanup_error = None
         exc = type(primary_error), primary_error, primary_error.__traceback__
@@ -778,7 +784,7 @@ def _enter_individually(open_files, enter=None):
         if cleanup_error is not None:
             raise primary_error from cleanup_error
         raise
-    return entered
+    return _OpenFileChains(entered, chains) if chains else entered
 
 
 def _report_write_error_progress(error, remaining, on_progress, *, native=False):
@@ -7872,10 +7878,12 @@ class VfsiFileSystem(AbstractFileSystem):
             # Scalar opens enroll their staged writers in the transaction.
             # Retain adapter text/codec budgets for each stock OpenFile.
             with self._rollback_transaction_writers() as open_tracked:
-                files = open_tracked(
-                    _enter_individually, open_files, partial(_open_file_entry, self)
+                return open_tracked(
+                    _enter_individually,
+                    open_files,
+                    partial(_open_file_entry, self),
+                    owner=self,
                 )
-                return _OpenFileChains.retain(open_files, self, files)
         mutating_indices = [
             index for index, mode in enumerate(modes) if mode[0] in "wax"
         ]
@@ -8743,13 +8751,15 @@ class VfsiFileSystem(AbstractFileSystem):
             skipped_sources = {
                 index
                 for index, error in errors.items()
-                if index < len(pairs) and _errno(error) == errno.ENOENT
+                if index < len(pairs) and _errno(error) in (errno.ENOENT, errno.ENOTDIR)
             }
             skipped_sources.update(
                 index
                 for index, attr in enumerate(source_attrs)
                 if attr is not None
-                and not _is_copyable_source(attr["type"], symlinks=symlinks)
+                and not _is_copyable_source(
+                    attr["type"], symlinks=symlinks, directories=classify
+                )
             )
             dangling = any(
                 index >= len(pairs)
@@ -8785,7 +8795,9 @@ class VfsiFileSystem(AbstractFileSystem):
                 if any(
                     index in skipped_sources
                     and attr is not None
-                    and _is_copyable_source(attr["type"], symlinks=symlinks)
+                    and _is_copyable_source(
+                        attr["type"], symlinks=symlinks, directories=classify
+                    )
                     for index, attr in enumerate(stats, start)
                 ):
                     # An earlier wave made a skipped source viable. It was
@@ -8921,7 +8933,11 @@ class VfsiFileSystem(AbstractFileSystem):
         creates_alias_parents,
         skipped_sources,
     ):
-        identities = [_copy_file_identity(attr) for attr in attrs]
+        # A rejected source cannot write through an existing destination.
+        identities = [
+            None if index in skipped_sources else _copy_file_identity(attr)
+            for index, attr in enumerate(attrs)
+        ]
         directory_casefold = {}
         fold_name = partial(_casefold_copy_name, linux=self.backend == "dummy")
 

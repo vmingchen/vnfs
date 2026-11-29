@@ -1539,6 +1539,68 @@ def test_copy_skips_fifo_before_probing_nfs_case_policy(
     assert not fs.exists("/out/new")
 
 
+@pytest.mark.parametrize("source_kind", ["directory", "not-a-directory"])
+@pytest.mark.parametrize("on_error", ["ignore", "raise"])
+def test_copy_leaves_native_source_errors_in_charge_of_rejected_pairs(
+    dummy_fs, monkeypatch, source_kind, on_error
+):
+    fs = dummy_fs
+    fs.mkdir("/out")
+    fs.pipe_file("/source", b"source")
+    if source_kind == "directory":
+        fs.mkdir("/directory")
+        invalid_source = "/directory"
+        expected = IsADirectoryError
+    else:
+        invalid_source = "/source/child"
+        expected = NotADirectoryError
+
+    def unexpected_case_probe(path):
+        pytest.fail(f"rejected source probed case sensitivity for {path}")
+
+    monkeypatch.setattr(fs, "backend", "nfs")
+    monkeypatch.setattr(fs._client, "_directory_ignores_case", unexpected_case_probe)
+    callback = fsspec.callbacks.Callback()
+
+    def copy():
+        fs.copy(
+            ["/source", invalid_source],
+            ["/out/NEW", "/out/new"],
+            on_error=on_error,
+            callback=callback,
+        )
+
+    if on_error == "raise":
+        with pytest.raises(expected) as caught:
+            copy()
+        assert caught.value.index == 1
+    else:
+        copy()
+    assert callback.size == callback.value == 2
+    assert fs.cat_file("/out/NEW") == b"source"
+    assert not fs.exists("/out/new")
+
+
+@pytest.mark.parametrize("alias", ["hardlink", "symlink"])
+def test_ignored_source_does_not_split_buffered_copies_at_existing_alias(
+    dummy_fs, tmp_path, alias
+):
+    fs = dummy_fs
+    fs.pipe({"/source": b"new", "/middle": b"old"})
+    getattr(fs, alias)("/middle", "/alias")
+    os.mkfifo(tmp_path / "root" / "fifo")
+    callback = fsspec.callbacks.Callback()
+    fs.copy(
+        ["/source", "/fifo", "/middle"],
+        ["/middle", "/alias", "/observed"],
+        on_error="ignore",
+        callback=callback,
+    )
+    assert callback.size == callback.value == 3
+    assert fs.cat_file("/middle") == b"new"
+    assert fs.cat_file("/observed") == b"old"
+
+
 @pytest.mark.parametrize("initially_fifo", [False, True])
 def test_copy_rechecks_case_policy_after_source_becomes_viable_in_later_wave(
     dummy_fs, tmp_path, monkeypatch, initially_fifo

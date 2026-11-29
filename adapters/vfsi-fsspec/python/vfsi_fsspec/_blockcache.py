@@ -1039,9 +1039,15 @@ def _open_many_with_cache(cache_fs, open_files):
         with target._rollback_transaction_writers(
             transaction=owner.transaction
         ) as open_tracked:
-            files = open_tracked(_enter_individually, open_files, enter)
-            return _OpenFileChains.retain(open_files, cache_fs, files)
+            return open_tracked(_enter_individually, open_files, enter, owner=cache_fs)
 
+    read_owner = (
+        cache_fs
+        if type(open_files) is OpenFiles
+        and "r" in open_files.mode
+        and all(mode == "r" for mode in modes)
+        else None
+    )
     configured_codec = _configured_blockcache_codec(cache_fs)
     if configured_codec and any(
         mode == "r"
@@ -1051,11 +1057,13 @@ def _open_many_with_cache(cache_fs, open_files):
         )
         for entry, mode in zip(open_files, modes)
     ):
-        return _enter_individually(open_files, enter)
+        return _enter_individually(open_files, enter, owner=read_owner)
 
     if not all(_is_plain_read(open_file) for open_file in open_files):
         if all("r" in open_file.mode for open_file in open_files):
-            return _enter_individually(open_files, partial(_open_file_entry, cache_fs))
+            return _enter_individually(
+                open_files, partial(_open_file_entry, cache_fs), owner=read_owner
+            )
         return _delegate_open_many(cache_fs, open_files)
 
     paths = [_cache_path(cache_fs, open_file.path) for open_file in open_files]
@@ -1132,9 +1140,15 @@ def _open_many_with_cache(cache_fs, open_files):
         if metadata_changed:
             # Preserve the block size just established by vectorized open.
             _save_writable_metadata(cache_fs)
+        retain_chains = read_owner is not None and _stock_open_files(
+            open_files, read_owner, allow_older_hook=True
+        )
+        chains = []
         for open_file, file in zip(open_files, results):
             open_file.fobjects = [file]
-        return results
+            if retain_chains:
+                chains.append((open_file.mode, open_file.fobjects))
+        return _OpenFileChains(results, chains) if chains else results
     except BaseException as primary:
         for file in [*results, *(file for file in remote_files if file not in results)]:
             if file is not None:
@@ -1678,15 +1692,7 @@ def _install_fsspec_blockcache_wrappers():
         if not _is_compatible_backend(cache_fs):
             return _delegate_open_many(cache_fs, open_files)
         with _cache_lock(cache_fs):
-            files = _open_many_with_cache(cache_fs, open_files)
-        if (
-            type(open_files) is OpenFiles
-            and not isinstance(files, _OpenFileChains)
-            and "r" in open_files.mode
-            and all(_normalize_mode(entry.mode) == "r" for entry in open_files)
-        ):
-            return _OpenFileChains.retain(open_files, cache_fs, files)
-        return files
+            return _open_many_with_cache(cache_fs, open_files)
 
     def pop_from_cache_with_compat(cache_fs, path):
         if not _is_compatible_backend(cache_fs):

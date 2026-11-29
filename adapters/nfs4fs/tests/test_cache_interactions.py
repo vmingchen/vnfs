@@ -1425,6 +1425,52 @@ def test_cached_open_files_local_close_failure_still_releases_sibling(tmp_path):
         target.close()
 
 
+@pytest.mark.parametrize(
+    ("mode", "codec"), [("rb", None), ("rt", None), ("rb", "gzip")]
+)
+def test_cached_open_files_closes_each_use_of_the_same_entry(tmp_path, mode, codec):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    with target:
+        data = b"payload"
+        target.pipe_file("/source", gzip.compress(data) if codec else data)
+        entry = OpenFile(cached, "/source", mode, compression=codec)
+        with OpenFiles([entry, entry], mode=mode, fs=cached) as (first, second):
+            expected = data if "b" in mode else data.decode()
+            assert first is not second
+            assert first.read() == second.read() == expected
+        assert first.closed and second.closed
+        assert not target._client._fds
+        assert not entry.fobjects
+
+
+@pytest.mark.parametrize("route", ["target", "cache"])
+def test_mixed_transaction_closes_each_use_of_the_same_entry(tmp_path, route):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    fs = cached if route == "cache" else target
+    with target:
+        target.pipe_file("/source", b"payload")
+        reader = OpenFile(fs, "/source", "rt")
+        writer = OpenFile(fs, "/destination", "wb")
+        with fs.transaction:
+            with OpenFiles([reader, reader, writer], mode="wb", fs=fs) as (
+                first,
+                second,
+                output,
+            ):
+                assert first is not second
+                assert first.read() == second.read() == "payload"
+                output.write(b"staged")
+            assert first.closed and second.closed
+            assert not target._client._fds
+        assert not reader.fobjects
+        assert not writer.fobjects
+        assert target.cat_file("/destination") == b"staged"
+
+
 def test_cached_open_files_owns_each_overlapping_open(tmp_path):
     from fsspec.core import OpenFile, OpenFiles
 
