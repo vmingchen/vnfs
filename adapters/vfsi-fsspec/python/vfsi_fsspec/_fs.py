@@ -54,6 +54,8 @@ _NFS_RETRY_UNCACHED_REP = 10068
 
 def _path_string(path):
     """Coerce scalar paths without losing separators or changing collections."""
+    if type(path) is str:
+        return path
     return os.fsdecode(path) if isinstance(path, os.PathLike) else path
 
 
@@ -550,6 +552,10 @@ def _casefold_copy_name(name, *, linux):
         return _LINUX_CASEFOLD_IGNORABLE.sub("", "".join(parts))
     # RFC 8881 §14.1.3 uses stringprep mapping on NFS case-insensitive exports.
     return "".join(map_table_b2(ch) for ch in name if not in_table_b1(ch))
+
+
+def _is_copyable_source(kind, *, symlinks=False):
+    return kind in ("file", "directory") or (symlinks and kind == "symlink")
 
 
 def _copy_file_identity(attrs):
@@ -4991,6 +4997,8 @@ class VfsiFileSystem(AbstractFileSystem):
         through logs, tracebacks, or copied URLs. A port is retained for SMB,
         whose native backend accepts ``host:port``.
         """
+        if type(urlpath) is str and ":" not in urlpath:
+            return None
         urlpath = _path_string(urlpath)
         if not isinstance(urlpath, str):
             return None
@@ -5022,25 +5030,26 @@ class VfsiFileSystem(AbstractFileSystem):
         path = _path_string(path)
         if not isinstance(path, str):
             path = str(path)
-        protos = (cls.protocol,) if isinstance(cls.protocol, str) else cls.protocol
         scheme, separator, _ = path.partition(":")
-        if separator and scheme.lower() in protos:
-            parsed = urlsplit(path)
-            if parsed.netloc and (parsed.query or parsed.fragment):
-                raise ValueError("query strings and fragments are not supported")
-            if not parsed.netloc and "://" in path:
-                # Protocol paths produced by _fullpath have an empty authority.
-                # Preserve literal query/fragment characters in their filename.
-                path = path.split("://", 1)[1]
-            else:
-                path = parsed.path
-            # Unix filenames may contain bytes that are not valid UTF-8.
-            path = unquote(path, errors="surrogateescape")
-        for protocol in protos:
-            if path.startswith(protocol + "://"):
-                path = path[len(protocol) + 3 :]
-            elif path.startswith(protocol + "::"):
-                path = path[len(protocol) + 2 :]
+        if separator:
+            protos = (cls.protocol,) if isinstance(cls.protocol, str) else cls.protocol
+            if scheme.lower() in protos:
+                parsed = urlsplit(path)
+                if parsed.netloc and (parsed.query or parsed.fragment):
+                    raise ValueError("query strings and fragments are not supported")
+                if not parsed.netloc and "://" in path:
+                    # Protocol paths produced by _fullpath have an empty authority.
+                    # Preserve literal query/fragment characters in their filename.
+                    path = path.split("://", 1)[1]
+                else:
+                    path = parsed.path
+                # Unix filenames may contain bytes that are not valid UTF-8.
+                path = unquote(path, errors="surrogateescape")
+            for protocol in protos:
+                if path.startswith(protocol + "://"):
+                    path = path[len(protocol) + 3 :]
+                elif path.startswith(protocol + "::"):
+                    path = path[len(protocol) + 2 :]
         # The server/share is configured separately; export paths have one
         # root separator. normpath alone preserves exactly two leading slashes.
         path = "/" + path.lstrip("/")
@@ -8690,7 +8699,7 @@ class VfsiFileSystem(AbstractFileSystem):
     ):
         sources, destinations = zip(*pairs)
         positions = list(range(offset, offset + len(pairs)))
-        missing_sources = set()
+        skipped_sources = set()
         if len(pairs) > 1:
             dest_indices = self._copy_destination_probe_indices(destinations)
             paths = sources + tuple(destinations[index] for index in dest_indices)
@@ -8723,9 +8732,6 @@ class VfsiFileSystem(AbstractFileSystem):
             dest_attrs = [None] * len(pairs)
             for index, attr in zip(dest_indices, attrs[len(pairs) :]):
                 dest_attrs[index] = attr
-            dangling = any(
-                index >= len(pairs) and attrs[index] is None for index in links
-            )
             creates_alias_parents = (
                 classify
                 and self._copy_has_casefold_collision(destinations)
@@ -8734,18 +8740,30 @@ class VfsiFileSystem(AbstractFileSystem):
                     for attr in source_attrs
                 )
             )
-            missing_sources = {
+            skipped_sources = {
                 index
                 for index, error in errors.items()
                 if index < len(pairs) and _errno(error) == errno.ENOENT
             }
+            skipped_sources.update(
+                index
+                for index, attr in enumerate(source_attrs)
+                if attr is not None
+                and not _is_copyable_source(attr["type"], symlinks=symlinks)
+            )
+            dangling = any(
+                index >= len(pairs)
+                and dest_indices[index - len(pairs)] not in skipped_sources
+                and attrs[index] is None
+                for index in links
+            )
             dest_ids = self._copy_destination_ids(
                 destinations,
                 dest_attrs,
                 positions,
                 dangling=dangling,
                 creates_alias_parents=creates_alias_parents,
-                missing_sources=missing_sources,
+                skipped_sources=skipped_sources,
             )
         else:
             source_attrs, errors = self._copy_metadata(
@@ -8765,11 +8783,13 @@ class VfsiFileSystem(AbstractFileSystem):
                     symlinks=symlinks,
                 )
                 if any(
-                    row is not None and index in missing_sources
-                    for index, row in enumerate(stats, start)
+                    index in skipped_sources
+                    and attr is not None
+                    and _is_copyable_source(attr["type"], symlinks=symlinks)
+                    for index, attr in enumerate(stats, start)
                 ):
-                    # An earlier wave supplied a source that was excluded
-                    # from alias planning. Replan the remaining inputs.
+                    # An earlier wave made a skipped source viable. It was
+                    # excluded from alias planning. Replan the remaining inputs.
                     return start
             link_end = None
             if symlinks:
@@ -8899,7 +8919,7 @@ class VfsiFileSystem(AbstractFileSystem):
         *,
         dangling,
         creates_alias_parents,
-        missing_sources,
+        skipped_sources,
     ):
         identities = [_copy_file_identity(attr) for attr in attrs]
         directory_casefold = {}
@@ -8952,14 +8972,14 @@ class VfsiFileSystem(AbstractFileSystem):
                 [
                     index
                     for index, attr in enumerate(attrs)
-                    if attr is None and index not in missing_sources
+                    if attr is None and index not in skipped_sources
                 ],
                 follow_final=True,
             )
             return identities
         missing = {}
         for index, (path, attr) in enumerate(zip(destinations, attrs)):
-            if attr is None and index not in missing_sources:
+            if attr is None and index not in skipped_sources:
                 name = posixpath.basename(path)
                 key = fold_name(name) if self._native_has_casefold_probe else name
                 missing.setdefault(key, []).append(index)
@@ -9042,7 +9062,7 @@ class VfsiFileSystem(AbstractFileSystem):
         positions = []
         first_special = None
         for index, (pair, info) in enumerate(zip(pairs, stats), start):
-            if info is not None and info["type"] not in ("file", "directory"):
+            if info is not None and not _is_copyable_source(info["type"]):
                 callback.relative_update()
                 if first_special is None:
                     first_special = FileNotFoundError(pair[0])

@@ -1502,13 +1502,65 @@ def test_copy_does_not_probe_case_policy_for_independent_destinations(
         assert fs.cat_file(second_destination) == b"source"
 
 
-def test_copy_rechecks_case_policy_after_source_appears_in_later_wave(
-    dummy_fs, monkeypatch
+@pytest.mark.parametrize("preserve_links", [False, True])
+@pytest.mark.parametrize("on_error", ["ignore", "raise"])
+def test_copy_skips_fifo_before_probing_nfs_case_policy(
+    dummy_fs, tmp_path, monkeypatch, preserve_links, on_error
+):
+    fs = dummy_fs
+    fs.mkdir("/out")
+    fs.pipe_file("/source", b"payload")
+    os.mkfifo(tmp_path / "root" / "fifo")
+    probes = []
+
+    def missing_case_policy(path):
+        probes.append(path)
+        raise NotImplementedError("server did not report case sensitivity")
+
+    monkeypatch.setattr(fs, "backend", "nfs")
+    monkeypatch.setattr(fs._client, "_directory_ignores_case", missing_case_policy)
+
+    def copy():
+        fs.copy(
+            ["/source", "/fifo"],
+            ["/out/NEW", "/out/new"],
+            symlinks=preserve_links,
+            on_error=on_error,
+        )
+
+    if on_error == "raise":
+        with pytest.raises(FileNotFoundError) as caught:
+            copy()
+        assert caught.value.index == 1
+    else:
+        copy()
+    assert not probes
+    assert fs.cat_file("/out/NEW") == b"payload"
+    assert not fs.exists("/out/new")
+
+
+@pytest.mark.parametrize("initially_fifo", [False, True])
+def test_copy_rechecks_case_policy_after_source_becomes_viable_in_later_wave(
+    dummy_fs, tmp_path, monkeypatch, initially_fifo
 ):
     fs = dummy_fs
     fs.mkdir("/out")
     fs.pipe({"/source": b"source", "/existing": b"old"})
     fs.hardlink("/existing", "/alias")
+    first_destination = "/created"
+    if initially_fifo:
+        root = tmp_path / "root"
+        os.mkfifo(root / "created")
+        first_destination = "/replacement"
+        native_copy = fs._client.copy_many
+
+        def replace_fifo_after_copy(pairs):
+            outcomes = native_copy(pairs)
+            if ("/source", first_destination) in pairs:
+                (root / "replacement").replace(root / "created")
+            return outcomes
+
+        monkeypatch.setattr(fs._client, "copy_many", replace_fifo_after_copy)
 
     def missing_case_policy(path):
         raise NotImplementedError("server did not report case sensitivity")
@@ -1520,7 +1572,7 @@ def test_copy_rechecks_case_policy_after_source_appears_in_later_wave(
     ) as rejected:
         fs.copy(
             ["/source", "/source", "/source", "/created", "/source"],
-            ["/created", "/existing", "/alias", "/out/NEW", "/out/new"],
+            [first_destination, "/existing", "/alias", "/out/NEW", "/out/new"],
         )
     assert rejected.value.index == 3
     assert fs.cat_file("/created") == b"source"
