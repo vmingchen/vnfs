@@ -395,3 +395,27 @@ def test_copy_with_progress_does_not_retry_missing_destination(dummy_fs, monkeyp
     assert caught.value.index == 0
     assert len(calls) == 1
     assert not fs.exists("/missing")
+
+
+@pytest.mark.parametrize("maxdepth", [None, 1])
+def test_recursive_remove_reports_owning_input_for_missing_descendant(
+    dummy_fs, tmp_path, monkeypatch, maxdepth
+):
+    fs = dummy_fs
+    fs.mkdir("/first")
+    fs.mkdir("/second")
+    fs.pipe({f"/first/{name}": b"value" for name in ("a", "b", "c")})
+    fs.pipe_file("/second/z", b"value")
+    remove = fs._client.remove_many
+
+    def remove_after_external_unlink(paths):
+        if "/second/z" in paths:
+            assert paths.index("/second/z") == 3
+            (tmp_path / "root" / "second" / "z").unlink()
+        return remove(paths)
+
+    monkeypatch.setattr(fs._client, "remove_many", remove_after_external_unlink)
+    with pytest.raises(FileNotFoundError) as caught:
+        fs.rm(["/first", "/second"], recursive=True, maxdepth=maxdepth)
+    assert caught.value.filename == "/second/z"
+    assert caught.value.index == 1

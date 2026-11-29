@@ -7100,20 +7100,39 @@ class VfsiFileSystem(AbstractFileSystem):
         lstats, lerrs = self._client.lstat_many(native_paths)
         if lerrs:
             i = min(lerrs)
-            raise _oserror(lerrs[i], paths[i])
+            raise _oserror(lerrs[i], paths[i], index=i)
 
-        remove_files = []
-        remove_dirs = []
-        remove_empty_dirs = []
+        def walk(path, index, **options):
+            try:
+                return self._client.walk(path, **options)
+            except (OSError, NotImplementedError) as error:
+                _oserror(error, self._internalize(path), index=index)
+                raise
+
+        def remove(entries):
+            names, indices = zip(*entries)
+            try:
+                self._client.remove_many(list(names))
+            except Exception as error:
+                _rebase_error(
+                    error, indices, [self._internalize(name) for name in names]
+                )
+                raise
+
+        # Preserve the first caller input that owns each discovered entry.
+        remove_files = {}
+        remove_dirs = {}
+        remove_empty_dirs = {}
         for i, p in enumerate(paths):
             if lstats[i] is None:
                 continue
             if lstats[i]["type"] != "directory":
-                remove_files.append(native_paths[i])
+                remove_files.setdefault(native_paths[i], i)
                 continue
             if maxdepth is not None:
-                tree = self._client.walk(
+                tree = walk(
                     native_paths[i],
+                    i,
                     sort=True,
                     max_depth=min(self.walk_max_depth, maxdepth - 1),
                 )
@@ -7125,41 +7144,44 @@ class VfsiFileSystem(AbstractFileSystem):
                     for _, entries in tree
                     for entry in entries
                 ):
-                    raise _oserror(errno.EFBIG, paths[i])
-                remove_empty_dirs.append(native_paths[i])
+                    raise _oserror(errno.EFBIG, paths[i], index=i)
+                remove_empty_dirs.setdefault(native_paths[i], i)
                 for _, entries in tree:
                     for entry in entries:
                         internal = self._internalize(entry["name"])
                         relative_depth = _depth(internal) - root_depth
                         if entry["type"] == "directory":
                             if relative_depth <= maxdepth:
-                                remove_empty_dirs.append(entry["name"])
+                                remove_empty_dirs.setdefault(entry["name"], i)
                         elif relative_depth <= maxdepth:
-                            remove_files.append(entry["name"])
+                            remove_files.setdefault(entry["name"], i)
                 continue
-            remove_dirs.append(native_paths[i])
-            tree = self._client.walk(native_paths[i])
+            remove_dirs.setdefault(native_paths[i], i)
+            tree = walk(native_paths[i], i)
             for _, entries in tree:
                 for e in entries:
                     if e["type"] == "directory":
-                        remove_dirs.append(e["name"])
+                        remove_dirs.setdefault(e["name"], i)
                     else:
-                        remove_files.append(e["name"])
+                        remove_files.setdefault(e["name"], i)
 
         if remove_files:
-            self._client.remove_many(list(dict.fromkeys(remove_files)))
-        remove_empty_dirs = list(dict.fromkeys(remove_empty_dirs))
-        remove_empty_dirs.sort(key=lambda p: p.count("/"), reverse=True)
-        for directory in remove_empty_dirs:
-            tree = self._client.walk(directory, sort=True, max_depth=0)
+            remove(remove_files.items())
+
+        def depth(entry):
+            return entry[0].count("/")
+
+        for directory, index in sorted(
+            remove_empty_dirs.items(), key=depth, reverse=True
+        ):
+            tree = walk(directory, index, sort=True, max_depth=0)
             if tree and not tree[0][1]:
-                self._client.remove_many([directory])
-        remove_dirs = list(dict.fromkeys(remove_dirs))
-        remove_dirs.sort(key=lambda p: p.count("/"), reverse=True)
+                remove([(directory, index)])
+        directories = sorted(remove_dirs.items(), key=depth, reverse=True)
         # A vector may execute in any order. Keep parent/child dependencies
         # between calls while batching independent directories at each depth.
-        for _, directories in groupby(remove_dirs, key=lambda p: p.count("/")):
-            self._client.remove_many(list(directories))
+        for _, group in groupby(directories, key=depth):
+            remove(group)
 
     def mv(self, path1, path2, recursive=False, maxdepth=None, **kwargs):
         if isinstance(path1, list) or isinstance(path2, list):
