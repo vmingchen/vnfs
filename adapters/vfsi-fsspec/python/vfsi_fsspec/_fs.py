@@ -2633,16 +2633,32 @@ def _stock_open_file_group(entries, fs):
     )
 
 
+def _restore_entry_exit(entry, hook, previous):
+    if hook is not None and vars(entry).get("__exit__") is hook:
+        if previous is None:
+            del entry.__exit__
+        else:
+            entry.__exit__ = previous
+
+
 class _ContextFiles(list):
     """Retain the cohort and entry chains returned to one stock OpenFiles."""
 
     def __init__(self, streams, group, entries):
         super().__init__(streams)
         self.group = group
-        self._chains = tuple(entry.fobjects for entry in entries)
+        self._chains = tuple(
+            entry.fobjects
+            for entry, stream in zip(entries, streams)
+            if entry.fobjects and entry.fobjects[-1] is stream
+        )
         if isinstance(streams, _WrappedFiles):
             self.raw_files = streams.raw_files
             self.open_files = streams.open_files
+            # A cache wrapper can adopt a delegated result after wrapping.
+            # Restore entry hooks now so later contexts can reuse the entries.
+            for entry, _, hook, previous in reversed(streams.chains):
+                _restore_entry_exit(entry, hook, previous)
 
     def finish(self, primary=None):
         try:
@@ -3509,9 +3525,7 @@ class _BufferGroup:
     def _finalize_wrappers(self):
         self._finalizing_wrappers = True
         try:
-            for file, (entry, objects, exit_hook, previous_exit) in zip(
-                self.files, self._wrapped_files.chains
-            ):
+            for file, (_, objects, _, _) in zip(self.files, self._wrapped_files.chains):
                 try:
                     # Continue down the chain after an encoder fails, and then
                     # continue with every sibling. Never retry failed encoders.
@@ -3525,15 +3539,9 @@ class _BufferGroup:
                             file._raw._broken = True
                 finally:
                     objects.clear()
-                    if (
-                        exit_hook is not None
-                        and vars(entry).get("__exit__") is exit_hook
-                    ):
-                        if previous_exit is None:
-                            del entry.__exit__
-                        else:
-                            entry.__exit__ = previous_exit
         finally:
+            for entry, _, hook, previous in reversed(self._wrapped_files.chains):
+                _restore_entry_exit(entry, hook, previous)
             self._finalizing_wrappers = False
 
     def request_close(self, file):

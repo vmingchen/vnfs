@@ -442,3 +442,105 @@ def test_custom_openfiles_commit_receives_live_binary_writers(dummy_fs, monkeypa
     assert observed == [[False, False]]
     assert fs.cat(paths) == dict.fromkeys(paths, b"published")
     assert not fs._client._fds
+
+
+@pytest.mark.parametrize("mode, codec", [("wb", None), ("wt", "gzip")])
+def test_delegated_cached_writer_exit_defers_interrupted_closes(
+    dummy_fs, monkeypatch, tmp_path, mode, codec
+):
+    from fsspec.core import OpenFiles
+
+    fs = dummy_fs
+    cache = fsspec.filesystem(
+        "blockcache", fs=fs, cache_storage=str(tmp_path / "cache")
+    )
+    paths = ["/first", "/second"]
+    entries = [OpenFile(cache, path, mode, compression=codec) for path in paths]
+    primary = RuntimeError("cache writer body failed")
+    cleanup = KeyboardInterrupt("native group close interrupted")
+    pool = fs._client
+
+    def interrupt(*args, **kwargs):
+        raise cleanup
+
+    with monkeypatch.context() as patch:
+        with pytest.raises(RuntimeError) as caught:
+            with OpenFiles(entries, mode=mode, fs=cache) as files:
+                for file in files:
+                    file.write("data" if codec else b"data")
+                patch.setattr(pool, "_close_live_tokens", interrupt)
+                raise primary
+        assert caught.value is primary and primary.__cause__ is cleanup
+        assert set(pool._fds) == pool._deferred_close
+        assert len(pool._deferred_close) == len(paths)
+    values = fs.cat(paths)
+    for value in values.values():
+        assert (gzip.decompress(value) if codec else value) == b"data"
+    assert not pool._fds
+    assert not pool._deferred_close
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_scalar_binary_openfile_preserves_body_and_defers_native_close(
+    dummy_fs, monkeypatch, tmp_path, cached
+):
+    fs = dummy_fs
+    fs.pipe_file("/data", b"binary")
+    source = fs
+    if cached:
+        source = fsspec.filesystem(
+            "blockcache", fs=fs, cache_storage=str(tmp_path / "cache")
+        )
+    primary = RuntimeError("binary lazy body failed")
+    cleanup = KeyboardInterrupt("binary lazy close interrupted")
+    pool = fs._client
+
+    def interrupt(*args, **kwargs):
+        raise cleanup
+
+    with monkeypatch.context() as patch:
+        with pytest.raises(RuntimeError) as caught:
+            with OpenFile(source, "/data", "rb") as file:
+                assert file.read() == b"binary"
+                patch.setattr(pool, "_close_live_tokens", interrupt)
+                raise primary
+        assert caught.value is primary and primary.__cause__ is cleanup
+        assert set(pool._fds) == pool._deferred_close
+        assert len(pool._deferred_close) == 1
+    assert fs.info("/data")["size"] == 6
+    assert not pool._fds
+    assert not pool._deferred_close
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_overlapping_cached_writers_do_not_restore_stale_entry_hooks(
+    dummy_fs, tmp_path, duplicate
+):
+    from fsspec.core import OpenFiles
+
+    fs = dummy_fs
+    cache = fsspec.filesystem(
+        "blockcache", fs=fs, cache_storage=str(tmp_path / "cache")
+    )
+    paths = ["/first", "/second"]
+    entries = [OpenFile(cache, path, "wt", compression="gzip") for path in paths]
+    if duplicate:
+        entries[1] = entries[0]
+        paths = paths[:1]
+    older = OpenFiles(entries, mode="wt", fs=cache)
+    newer = OpenFiles(entries, mode="wt", fs=cache)
+    old_files = older.__enter__()
+    try:
+        for file in old_files:
+            file.write("older")
+        with newer as new_files:
+            older.__exit__(None, None, None)
+            assert all(file.closed for file in old_files)
+            assert not any(file.closed for file in new_files)
+            for file in new_files:
+                file.write("newer")
+    finally:
+        fs.commit_many(old_files)
+    assert all("__exit__" not in vars(entry) for entry in entries)
+    assert all(gzip.decompress(value) == b"newer" for value in fs.cat(paths).values())
+    assert not fs._client._fds

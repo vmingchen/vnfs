@@ -44,7 +44,10 @@ from ._fs import (
     _rebase_error,
     _require_size,
     _stale_handle_error,
+    _stock_open_file_group,
     _VfsiTransaction,
+    _WrappedFiles,
+    VfsiFileSystem,
 )
 
 _CACHE_FORMAT_KEY = "nfs4fs_blockcache_format"
@@ -1090,8 +1093,16 @@ def _install_fsspec_blockcache_wrappers():
         target = type(fs) in _TARGET_TYPES or (
             type(fs) is CachingFileSystem and _is_compatible_backend(fs)
         )
-        if not stock or not target or ("b" in entry.mode and entry.compression is None):
+        if not stock or not target:
             return original_open_file_enter(entry)
+        if "b" in entry.mode and entry.compression is None:
+            file = original_open_file_enter(entry)
+            try:
+                entry._vfsi_lazy_owner = weakref.ref(file)
+            except TypeError:
+                # A registered custom filesystem may return a non-weakrefable object.
+                pass
+            return file
         opener = fs.open
         if (
             entry.compression is not None
@@ -1437,14 +1448,28 @@ def _install_fsspec_blockcache_wrappers():
     def open_many_with_compat(cache_fs, open_files):
         if not _is_compatible_backend(cache_fs):
             return _delegate_open_many(cache_fs, open_files)
+        context_owned = type(cache_fs) is CachingFileSystem and _stock_open_file_group(
+            open_files, cache_fs
+        )
         with _cache_lock(cache_fs):
             opened = _open_many_with_cache(cache_fs, open_files)
-        if type(cache_fs) is CachingFileSystem and (
+        if not context_owned or not opened:
+            return opened
+        target = cache_fs.fs
+        if (
             cache_fs._intrans
-            or cache_fs.fs._intrans
+            or target._intrans
             or all(_normalize_mode(entry.mode) == "r" for entry in open_files)
         ):
-            return _ContextFileChains.retain(opened, open_files, cache_fs)
+            return _ContextFileChains(opened, open_files)
+        # Ordinary cache writes are delegated to the target's native group.
+        # Keep any user-supplied binary commit hook on the stock live-handle path.
+        if getattr(target.open_many, "__func__", None) is VfsiFileSystem.open_many and (
+            isinstance(opened, _WrappedFiles)
+            or getattr(target.commit_many, "__func__", None)
+            is VfsiFileSystem.commit_many
+        ):
+            return _ContextFiles(opened, opened[0]._buffer_group, open_files)
         return opened
 
     def pop_from_cache_with_compat(cache_fs, path):
