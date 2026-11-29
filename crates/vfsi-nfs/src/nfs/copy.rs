@@ -111,6 +111,39 @@ pub(super) fn copy_slots<T>(
     results
 }
 
+fn copy_extent_batches(
+    pairs: &[ExtentPair],
+    mut copy_batch: impl FnMut(&[ExtentPair]) -> Vec<vfsi_core::OpResult<u64>>,
+) -> Vec<vfsi_core::OpResult<u64>> {
+    let mut output = Vec::with_capacity(pairs.len());
+    // Admission recovery is scoped to an OPEN batch. Use separate calls
+    // for dependencies that require completion of an earlier copy.
+    for batch in pairs.chunks(8) {
+        let start = output.len();
+        output.extend(copy_batch(batch));
+        if output.len() < pairs.len()
+            && let Some(error) = output[start..]
+                .iter_mut()
+                .filter_map(|result| result.as_mut().err())
+                .find(|error| {
+                    error.state() == vfsi_core::FailureState::Unknown
+                        || vfsi_core::transport_kind(error.cause()).is_some()
+                })
+        {
+            // Keep every known result from the submitted batch. Later
+            // batches have not opened or modified their destinations.
+            let cause = vfsi_core::internal::errors::share_op_cause(error);
+            output.resize_with(pairs.len(), || {
+                Err(vfsi_core::OpError::not_attempted(
+                    vfsi_core::internal::errors::from_shared(&cause),
+                ))
+            });
+            break;
+        }
+    }
+    output
+}
+
 fn is_server_copy_fallback_status(status: u32) -> bool {
     matches!(
         status,
@@ -1039,24 +1072,20 @@ impl NfsVecFs {
         follow_source_symlinks: bool,
     ) -> vfsi_core::VecResult<u64> {
         self.ensure_writable(pairs.len())?;
-        let mut output = Vec::with_capacity(pairs.len());
-        // Admission recovery is scoped to an OPEN batch. Use separate calls
-        // for dependencies that require completion of an earlier copy.
-        for batch in pairs.chunks(8) {
+        Ok(copy_extent_batches(pairs, |batch| {
             if self.server_copy_enabled {
-                output.extend(self.copy_extents_server_side(batch, !follow_source_symlinks));
+                self.copy_extents_server_side(batch, !follow_source_symlinks)
             } else {
-                output.extend(copy_slots(
+                copy_slots(
                     self.copy_data_client_side(
                         batch,
                         !follow_source_symlinks,
                         CopyAliasPolicy::Reject,
                     ),
                     batch.len(),
-                ));
+                )
             }
-        }
-        Ok(output)
+        }))
     }
 }
 
@@ -1494,6 +1523,84 @@ mod tests {
 #[cfg(test)]
 mod uncached_reply_tests {
     use super::*;
+
+    #[test]
+    fn uncertain_copy_stops_dispatch_after_current_batch() {
+        use vfsi_core::{FailureState, IoProgress, OpError, StatusCode};
+
+        let pairs: Vec<_> = (0..18)
+            .map(|index| {
+                ExtentPair::from_os_paths(
+                    Path::new("/source"),
+                    0,
+                    &PathBuf::from(format!("/destination-{index}")),
+                    0,
+                    Some(12),
+                )
+            })
+            .collect();
+        for unknown in [false, true] {
+            let cause = if unknown {
+                StatusCode::Nfs(nfsstat4_NFS4ERR_RETRY_UNCACHED_REP)
+            } else {
+                StatusCode::Errno(libc::EACCES as u32)
+            };
+            let mut dispatched = Vec::new();
+            let results = copy_extent_batches(&pairs, |batch| {
+                dispatched.push(batch.len());
+                (0..batch.len())
+                    .map(|index| {
+                        if dispatched.len() != 1 || index != 2 {
+                            return Ok(12);
+                        }
+                        let error = vfsi_core::internal::errors::from_status(cause);
+                        let progress = Some(IoProgress::Write { bytes_written: 5 });
+                        Err(if unknown {
+                            OpError::unknown(error, progress)
+                        } else {
+                            OpError::failed(error, progress)
+                        })
+                    })
+                    .collect()
+            });
+
+            assert_eq!(results.len(), pairs.len());
+            let error = results[2].as_ref().unwrap_err();
+            assert_eq!(
+                error.progress(),
+                Some(&IoProgress::Write { bytes_written: 5 })
+            );
+            assert_eq!(vfsi_core::native_status(error.cause()), Some(cause));
+            assert_eq!(
+                error.state(),
+                if unknown {
+                    FailureState::Unknown
+                } else {
+                    FailureState::Failed
+                }
+            );
+            for slot in [0, 1, 3, 4, 5, 6, 7] {
+                assert_eq!(*results[slot].as_ref().unwrap(), 12);
+            }
+
+            if unknown {
+                assert_eq!(dispatched, [8]);
+                for result in &results[8..] {
+                    let skipped = result.as_ref().unwrap_err();
+                    assert_eq!(skipped.state(), FailureState::NotAttempted);
+                    assert_eq!(skipped.progress(), None);
+                    assert_eq!(vfsi_core::native_status(skipped.cause()), Some(cause));
+                }
+            } else {
+                assert_eq!(dispatched, [8, 8, 2]);
+                assert!(
+                    results[8..]
+                        .iter()
+                        .all(|result| result.as_ref().is_ok_and(|count| *count == 12))
+                );
+            }
+        }
+    }
 
     #[test]
     fn lost_cached_copy_reply_is_unknown_and_cannot_fall_back() {
