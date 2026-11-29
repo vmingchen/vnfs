@@ -313,17 +313,13 @@ impl NfsVecFs {
             if hops > 40 {
                 return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
             }
-            match self.nfs.resolve(&path) {
-                Ok(fh) => {
-                    if !follow_final {
-                        return Ok((fh, 0));
-                    }
-                    let attrs = self
-                        .nfs
-                        .getattr(&fh, &[FATTR4_TYPE])
-                        .map_err(vfsi_core::internal::errors::from_rpc)?;
-                    let ftype = crate::client::decode_type_attribute(&attrs)
-                        .map_err(vfsi_core::internal::errors::from_rpc)?;
+            let resolved = if follow_final {
+                self.nfs.resolve_with_type(&path)
+            } else {
+                self.nfs.resolve(&path).map(|handle| (handle, 0))
+            };
+            match resolved {
+                Ok((fh, ftype)) => {
                     if ftype != nfs_ftype4_NF4LNK {
                         return Ok((fh, ftype));
                     }

@@ -1974,6 +1974,44 @@ impl NfsClient {
         Ok(current)
     }
 
+    /// Resolve the ordinary path and query its final type in one compound.
+    pub(crate) fn resolve_with_type(&mut self, path: &[u8]) -> RpcResult<(NfsFh, u32)> {
+        const TAG: &[u8] = b"resolve_type";
+        let components = path_components(path);
+        let count = components.clone().count();
+        // SEQUENCE, PUTFH, GETFH, and GETATTR are in addition to the LOOKUPs.
+        if count != 0 && count <= self.op_budget_for(TAG, 4).max_ops.saturating_sub(4) {
+            let mut compound = Compound::new();
+            compound.tag(TAG);
+            compound.putfh(&self.root.as_nfs_fh());
+            for component in components {
+                compound.lookup(component);
+            }
+            compound.getfh();
+            compound.getattr(&[FATTR4_TYPE]);
+            if self.compound_request_fits(&compound)? {
+                let reply = self.call_compound(&mut compound)?;
+                // An oversized read-only compound can be retried with the
+                // normal chunked lookup and a separate final GETATTR.
+                if !matches!(
+                    reply.status(),
+                    nfsstat4_NFS4ERR_RESOURCE
+                        | nfsstat4_NFS4ERR_TOO_MANY_OPS
+                        | nfsstat4_NFS4ERR_REQ_TOO_BIG
+                        | nfsstat4_NFS4ERR_REP_TOO_BIG
+                ) {
+                    self.session.expect_all_ok(&reply)?;
+                    let handle = NfsFh::from_nfs_fh(reply.getfh(2 + count));
+                    let ftype = decode_type_attribute(reply.getattr(3 + count))?;
+                    return Ok((handle, ftype));
+                }
+            }
+        }
+        let handle = self.resolve(path)?;
+        let attrs = self.getattr(&handle, &[FATTR4_TYPE])?;
+        Ok((handle, decode_type_attribute(&attrs)?))
+    }
+
     /// READ several `[PUTFH, READ]` pairs in as few compounds as possible.
     /// Each i-th read in a compound is at resop `2 + 2*i` (SEQUENCE, PUTFH,
     /// READ, PUTFH, READ, ...). The kernel nfsd does not serve multiple READ
