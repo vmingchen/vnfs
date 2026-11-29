@@ -306,3 +306,139 @@ def test_lazy_entry_reuse_does_not_retain_previous_scalar_owner(dummy_fs):
     fs.commit_many(grouped)
     entry.close()
     assert not fs._client._fds
+
+
+@pytest.mark.parametrize("codec", [None, "gzip"])
+def test_openfiles_preserves_body_error_and_retires_siblings(
+    dummy_fs, monkeypatch, codec
+):
+    from fsspec.core import OpenFiles
+
+    fs = dummy_fs
+    paths = ["/first", "/second"]
+    fs.pipe({path: gzip.compress(b"data") if codec else b"data" for path in paths})
+    entries = [OpenFile(fs, path, "rt", compression=codec) for path in paths]
+    primary = RuntimeError("group body failed")
+    cleanup = OSError("first close failed")
+
+    def fail_close():
+        raise cleanup
+
+    with monkeypatch.context() as patch:
+        with pytest.raises(RuntimeError) as caught:
+            with OpenFiles(entries, mode="rt", fs=fs) as (first, second):
+                patch.setattr(first, "close", fail_close)
+                assert first.read() == second.read() == "data"
+                raise primary
+        assert caught.value is primary and primary.__cause__ is cleanup
+        assert second.closed
+        assert all(not entry.fobjects for entry in entries)
+        assert not fs._client._fds
+
+
+@pytest.mark.parametrize("mode", ["rb", "rt"])
+def test_overlapping_openfiles_close_only_their_returned_streams(dummy_fs, mode):
+    from fsspec.core import OpenFiles
+
+    fs = dummy_fs
+    fs.pipe({"/first": b"first", "/second": b"second"})
+    entries = [OpenFile(fs, path, mode) for path in ("/first", "/second")]
+    older = OpenFiles(entries, mode=mode, fs=fs)
+    newer = OpenFiles(entries, mode=mode, fs=fs)
+    old_files = older.__enter__()
+    try:
+        with newer as new_files:
+            older.__exit__(None, None, None)
+            assert all(file.closed for file in old_files)
+            assert not any(file.closed for file in new_files)
+            expected = [b"first", b"second"] if mode == "rb" else ["first", "second"]
+            assert [file.read() for file in new_files] == expected
+    finally:
+        fs.commit_many(old_files)
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("body_fails", [False, True])
+def test_openfiles_retains_writing_commit_hook(dummy_fs, monkeypatch, body_fails):
+    from contextlib import nullcontext
+    from fsspec.core import OpenFiles
+
+    fs = dummy_fs
+    entry = OpenFile(fs, "/data", "wt", compression="gzip")
+    original_commit = fs.commit_many
+    calls = []
+
+    def commit_many(files):
+        calls.append(files)
+        original_commit(files)
+        return len(files)
+
+    monkeypatch.setattr(fs, "commit_many", commit_many)
+    guard = (
+        pytest.raises(RuntimeError, match="write body failed")
+        if body_fails
+        else nullcontext()
+    )
+    with guard:
+        with OpenFiles([entry], mode="wt", fs=fs) as files:
+            files[0].write("text")
+            if body_fails:
+                raise RuntimeError("write body failed")
+    assert calls == [files]
+    assert gzip.decompress(fs.cat_file("/data")) == b"text"
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("codec", [None, "gzip"])
+def test_cached_openfiles_body_error_closes_all_readers(
+    dummy_fs, monkeypatch, tmp_path, codec
+):
+    from fsspec.core import OpenFiles
+
+    fs = dummy_fs
+    paths = ["/first", "/second"]
+    fs.pipe({path: gzip.compress(b"data") if codec else b"data" for path in paths})
+    cache = fsspec.filesystem(
+        "blockcache", fs=fs, cache_storage=str(tmp_path / "cache"), compression=codec
+    )
+    entries = [OpenFile(cache, path, "rt") for path in paths]
+    primary = RuntimeError("cached group body failed")
+    cleanup = OSError("first cached close failed")
+
+    def fail_close():
+        raise cleanup
+
+    with monkeypatch.context() as patch:
+        with pytest.raises(RuntimeError) as caught:
+            with OpenFiles(entries, mode="rt", fs=cache) as (first, second):
+                patch.setattr(first, "close", fail_close)
+                assert first.read() == second.read() == "data"
+                raise primary
+        assert caught.value is primary and primary.__cause__ is cleanup
+        assert second.closed
+    assert fs.info(paths[0])["type"] == "file"
+    assert not fs._client._fds
+
+
+def test_custom_openfiles_commit_receives_live_binary_writers(dummy_fs, monkeypatch):
+    from fsspec.core import OpenFiles
+
+    fs = dummy_fs
+    paths = ["/first", "/second"]
+    entries = [OpenFile(fs, path, "wb") for path in paths]
+    original_commit = fs.commit_many
+    observed = []
+
+    def commit_many(files):
+        observed.append([file.closed for file in files])
+        for file in files:
+            file.flush()
+        return original_commit(files)
+
+    monkeypatch.setattr(fs, "commit_many", commit_many)
+    with OpenFiles(entries, mode="wb", fs=fs) as files:
+        for file in files:
+            file.write(b"published")
+    assert observed == [[False, False]]
+    assert fs.cat(paths) == dict.fromkeys(paths, b"published")
+    assert not fs._client._fds

@@ -29,7 +29,7 @@ from urllib.parse import unquote, urlsplit
 from fsspec.caching import AllBytes, BlockCache, KnownPartsOfAFile, caches
 from fsspec.callbacks import DEFAULT_CALLBACK, Callback
 from fsspec.compression import compr
-from fsspec.core import PickleableTextIOWrapper, get_compression
+from fsspec.core import OpenFile, OpenFiles, PickleableTextIOWrapper, get_compression
 from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
 from fsspec.transaction import Transaction
 
@@ -382,6 +382,8 @@ def _stale_handle_error(path):
 def _close_reader_on_exit(reader, exc_type, primary_error, traceback, *, close=None):
     """Preserve file failures and retain native cleanup ownership on exit."""
     owner = reader.buffer if isinstance(reader, _TextIOWrapper) else reader
+    while isinstance(owner, _OwnedStream):
+        owner = owner._owner
     raw = getattr(owner, "_raw", owner)
     fd = getattr(raw, "_fd", None)
     try:
@@ -2619,25 +2621,102 @@ class VfsiFile(AbstractBufferedFile):
         self.cache = None
 
 
+def _stock_open_file_group(entries, fs):
+    return (
+        type(entries) is OpenFiles
+        and entries.fs is fs
+        and all(
+            type(entry) is OpenFile
+            and vars(entry).keys().isdisjoint(("__enter__", "__exit__", "close"))
+            for entry in entries
+        )
+    )
+
+
+class _ContextFiles(list):
+    """Retain the cohort and entry chains returned to one stock OpenFiles."""
+
+    def __init__(self, streams, group, entries):
+        super().__init__(streams)
+        self.group = group
+        self._chains = tuple(entry.fobjects for entry in entries)
+        if isinstance(streams, _WrappedFiles):
+            self.raw_files = streams.raw_files
+            self.open_files = streams.open_files
+
+    def finish(self, primary=None):
+        try:
+            self.group.finish()
+        except BaseException as cleanup:
+            self.group.fs._client.defer_close_many(
+                file._fd for file in self.group.files
+            )
+            if primary is not None and primary is not cleanup:
+                raise primary from cleanup
+            raise
+        finally:
+            for chain in self._chains:
+                chain.clear()
+
+
+class _ContextFileChains(list):
+    """Own scalar entry chains when a stock group has no native coordinator."""
+
+    @classmethod
+    def retain(cls, streams, entries, fs):
+        if streams and _stock_open_file_group(entries, fs):
+            return cls(streams, entries)
+        return streams
+
+    def __init__(self, streams, entries):
+        super().__init__(streams)
+        self._chains = tuple((entry.mode, entry.fobjects) for entry in entries)
+
+    def finish(self, primary=None):
+        first_error = None
+        chains, self._chains = self._chains, ()
+        for mode, chain in chains:
+            for stream in reversed(chain):
+                if "r" not in mode and not stream.closed:
+                    try:
+                        stream.flush()
+                    except BaseException as error:
+                        first_error = first_error or error
+                try:
+                    _close_reader_on_exit(stream, None, None, None)
+                except BaseException as error:
+                    first_error = first_error or error
+            chain.clear()
+        if first_error is not None:
+            if primary is not None and primary is not first_error:
+                raise primary from first_error
+            raise first_error
+
+
 class _WrappedFiles(list):
     """Grouped binary handles and their fsspec text/compression wrappers."""
 
-    def __init__(self, raw_files, open_files):
+    def __init__(self, raw_files, open_files, *, context_owned=False):
         super().__init__()
         self.raw_files = raw_files
         self.open_files = open_files
+        self.chains = []
+        self.context_owned = context_owned
         self.group = raw_files[0]._buffer_group
         self.group._wrapped_files = self
 
     def wrap(self):
         for file, open_file in zip(self.raw_files, self.open_files):
-            if "r" not in open_file.mode:
-                # OpenFiles explicitly invokes each entry's __exit__ before
-                # commit_many. Hand that phase to the existing coordinator;
-                # leave close() and the standalone context-manager protocol alone.
-                open_file._vfsi_previous_exit = open_file.__dict__.get("__exit__")
-                open_file.__exit__ = self.group._exit_wrapped
+            exit_hook = previous_exit = None
+            if "r" not in open_file.mode and not self.context_owned:
+                # Direct open_many callers can still exit through an entry.
+                previous_exit = vars(open_file).get("__exit__")
+                exit_hook = self.group._exit_wrapped
+                open_file.__exit__ = exit_hook
             open_file.fobjects = [file]
+            self.chains.append(
+                (open_file, open_file.fobjects, exit_hook, previous_exit)
+            )
             if open_file.compression is not None:
                 base_mode = _normalize_mode(
                     open_file.mode, compression=open_file.compression
@@ -3430,11 +3509,13 @@ class _BufferGroup:
     def _finalize_wrappers(self):
         self._finalizing_wrappers = True
         try:
-            for file, entry in zip(self.files, self._wrapped_files.open_files):
+            for file, (entry, objects, exit_hook, previous_exit) in zip(
+                self.files, self._wrapped_files.chains
+            ):
                 try:
                     # Continue down the chain after an encoder fails, and then
                     # continue with every sibling. Never retry failed encoders.
-                    for stream in reversed(entry.fobjects):
+                    for stream in reversed(objects):
                         try:
                             if not stream.closed:
                                 stream.close()
@@ -3443,14 +3524,15 @@ class _BufferGroup:
                             file._write_failed = True
                             file._raw._broken = True
                 finally:
-                    entry.fobjects.clear()
-                    if hasattr(entry, "_vfsi_previous_exit"):
-                        previous = entry._vfsi_previous_exit
-                        if previous is None:
+                    objects.clear()
+                    if (
+                        exit_hook is not None
+                        and vars(entry).get("__exit__") is exit_hook
+                    ):
+                        if previous_exit is None:
                             del entry.__exit__
                         else:
-                            entry.__exit__ = previous
-                        del entry._vfsi_previous_exit
+                            entry.__exit__ = previous_exit
         finally:
             self._finalizing_wrappers = False
 
@@ -6889,7 +6971,8 @@ class VfsiFileSystem(AbstractFileSystem):
             # OpenFile already handles text/compression finalization and scalar
             # transaction enrollment. Reuse it instead of a second coordinator.
             with self._rollback_transaction_writers() as open_tracked:
-                return open_tracked(_enter_individually, open_files)
+                opened = open_tracked(_enter_individually, open_files)
+                return _ContextFileChains.retain(opened, open_files, self)
         mutating_indices = [
             index for index, mode in enumerate(modes) if mode[0] in "wax"
         ]
@@ -7047,7 +7130,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     file.size = size
                     file.cache.size = size
             files = [opened_files[index] for index in range(len(paths))]
-            _BufferGroup(self, files)
+            group = _BufferGroup(self, files)
         except BaseException as setup_error:
             # Constructors may release an original token. Cache setup may
             # also replace one while recovering, before a later stage fails.
@@ -7060,27 +7143,44 @@ class VfsiFileSystem(AbstractFileSystem):
             if cleanup_error is not None:
                 raise setup_error from cleanup_error
             raise
-        if any(f.compression is not None or "b" not in f.mode for f in open_files):
-            wrapped = _WrappedFiles(files, open_files)
+        context_owned = bool(files) and _stock_open_file_group(open_files, self)
+        wrapped_modes = any(
+            f.compression is not None or "b" not in f.mode for f in open_files
+        )
+        if (
+            context_owned
+            and not wrapped_modes
+            and "r" not in open_files.mode
+            and getattr(self.commit_many, "__func__", None)
+            is not VfsiFileSystem.commit_many
+        ):
+            # These hooks historically receive live unwrapped writers.
+            context_owned = False
+        opened = files
+        if wrapped_modes:
+            wrapped = _WrappedFiles(files, open_files, context_owned=context_owned)
             try:
-                return wrapped.wrap()
+                opened = wrapped.wrap()
             except BaseException as error:
                 try:
                     self.commit_many(wrapped)
                 except BaseException as cleanup_error:
                     raise error from cleanup_error
                 raise
-        # Read-mode OpenFiles contexts do not call commit_many on exit;
-        # register the opened files on their OpenFile objects so
-        # OpenFile.__exit__ closes them (matching per-file opens on other
-        # filesystems).
-        for open_file, f in zip(open_files, files):
-            if "r" in open_file.mode:
-                open_file.fobjects = [f]
-        return files
+        else:
+            for open_file, file in zip(open_files, files):
+                if "r" in open_file.mode:
+                    open_file.fobjects = [file]
+                elif context_owned:
+                    open_file.fobjects = []
+        if context_owned:
+            return _ContextFiles(opened, group, open_files)
+        return opened
 
     def commit_many(self, open_files):
         """Flush and close a list of files in one closev batch."""
+        if isinstance(open_files, (_ContextFiles, _ContextFileChains)):
+            return open_files.finish()
         if isinstance(open_files, _WrappedFiles):
             return open_files.group.finish()
         error = None

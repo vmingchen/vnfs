@@ -23,7 +23,7 @@ from glob import has_magic
 
 from fsspec import registry
 from fsspec.caching import MMapCache
-from fsspec.core import OpenFile, get_compression
+from fsspec.core import OpenFile, OpenFiles, get_compression
 from fsspec.exceptions import BlocksizeMismatchError
 from fsspec.implementations.cache_mapper import HashCacheMapper
 from fsspec.implementations.cached import CachingFileSystem, SimpleCacheFileSystem
@@ -33,6 +33,8 @@ from ._caching import _Nfs4MMapCache
 from ._fs import (
     _SCALAR_CACHE_SETUP,
     _close_reader_on_exit,
+    _ContextFileChains,
+    _ContextFiles,
     _enter_individually,
     _handle_identity,
     _normalize_mode,
@@ -752,8 +754,7 @@ def _delegate_commit_many(cache_fs, files):
 
 
 def _is_plain_read(open_file):
-    mode = open_file.mode.replace("t", "").replace("b", "")
-    return mode == "r" and open_file.compression is None
+    return open_file.mode == "rb" and open_file.compression is None
 
 
 def _cached_generation(cache_fs, path, now, uid=None):
@@ -1079,6 +1080,7 @@ def _install_fsspec_blockcache_wrappers():
     original_open_file_enter = OpenFile.__enter__
     original_open_file_exit = OpenFile.__exit__
     original_open_file_close = OpenFile.close
+    original_open_files_exit = OpenFiles.__exit__
 
     def enter_open_file_with_compat(entry):
         fs = entry.fs
@@ -1143,6 +1145,22 @@ def _install_fsspec_blockcache_wrappers():
         if file is None:
             return original_open_file_exit(entry, *exc)
         _close_reader_on_exit(file, *exc, close=entry.close)
+
+    def exit_open_files_with_compat(open_files, *exc):
+        if type(open_files) is OpenFiles and isinstance(
+            open_files.files, (_ContextFiles, _ContextFileChains)
+        ):
+            primary = exc[1] if len(exc) > 1 else None
+            try:
+                open_files.files.finish(primary)
+                if "r" not in open_files.mode:
+                    open_files.fs.commit_many(open_files.files)
+            except BaseException as cleanup:
+                if primary is not None and cleanup is not primary:
+                    raise primary from cleanup
+                raise
+            return None
+        return original_open_files_exit(open_files, *exc)
 
     def uses_vfsi_transaction(cache_fs):
         return (
@@ -1420,7 +1438,14 @@ def _install_fsspec_blockcache_wrappers():
         if not _is_compatible_backend(cache_fs):
             return _delegate_open_many(cache_fs, open_files)
         with _cache_lock(cache_fs):
-            return _open_many_with_cache(cache_fs, open_files)
+            opened = _open_many_with_cache(cache_fs, open_files)
+        if type(cache_fs) is CachingFileSystem and (
+            cache_fs._intrans
+            or cache_fs.fs._intrans
+            or all(_normalize_mode(entry.mode) == "r" for entry in open_files)
+        ):
+            return _ContextFileChains.retain(opened, open_files, cache_fs)
+        return opened
 
     def pop_from_cache_with_compat(cache_fs, path):
         if not _is_compatible_backend(cache_fs):
@@ -1445,4 +1470,5 @@ def _install_fsspec_blockcache_wrappers():
     OpenFile.__enter__ = enter_open_file_with_compat
     OpenFile.__exit__ = exit_open_file_with_compat
     OpenFile.close = close_open_file_with_compat
+    OpenFiles.__exit__ = exit_open_files_with_compat
     setattr(CachingFileSystem, _PATCH_MARKER, True)
