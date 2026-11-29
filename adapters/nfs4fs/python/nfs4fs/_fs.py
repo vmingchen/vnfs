@@ -7,7 +7,6 @@ import os
 from collections import deque
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import ExitStack
-from functools import partial
 from threading import Lock
 
 from vfsi_fsspec import VfsiFile
@@ -210,34 +209,47 @@ class Nfs4FileSystem(_VfsiFileSystem):
         running = set()
         closing = set()
 
-        def close_reader(reader, *exc):
-            with lifecycle:
-                closing.add(reader)
-                if reader in running:
-                    return
-            _close_reader_on_exit(reader, *exc)
+        fds = []
+        readers = [None] * workers
 
-        with ExitStack() as stack:
-            fds = self._client.open_many_independent(
-                [native_path] * workers, ["rb"] * workers, **open_options
-            )
-            readers = []
-            try:
-                for fd in fds:
-                    reader = reader_type(self, internal, "rb", fd=fd, **reader_options)
-                    readers.append(reader)
-
-                    stack.push(partial(close_reader, reader))
-            except BaseException:
-                # Close handles not yet transferred to a reader; callbacks
-                # already registered on the ExitStack own the earlier ones.
-                for fd in fds[len(readers) :]:
-                    if self._client.descriptor_valid(fd):
+        def close_readers(_exc_type, primary, _traceback):
+            cleanup_error = None
+            for index in reversed(range(len(fds))):
+                fd = fds[index]
+                reader = readers[index] if index < len(readers) else None
+                try:
+                    if reader is not None:
+                        with lifecycle:
+                            closing.add(reader)
+                            if reader in running:
+                                continue
+                        _close_reader_on_exit(reader, None, None, None)
+                    elif self._client.descriptor_valid(fd):
                         try:
                             self._client.close(fd)
                         except BaseException:
                             self._client.defer_close_many([fd])
-                raise
+                            raise
+                except BaseException as error:
+                    if cleanup_error is None:
+                        cleanup_error = error
+            if cleanup_error is not None:
+                if primary is not None and primary is not cleanup_error:
+                    raise primary from cleanup_error
+                raise cleanup_error
+
+        with ExitStack() as stack:
+            # One callback owns the whole batch before any OPEN succeeds.
+            stack.push(close_readers)
+            fds = self._client.open_many_independent(
+                [native_path] * workers, ["rb"] * workers, **open_options
+            )
+            if len(fds) != workers:
+                raise OSError(errno.EIO, "invalid pipelined reader count", internal)
+            for index, fd in enumerate(fds):
+                readers[index] = reader_type(
+                    self, internal, "rb", fd=fd, **reader_options
+                )
             attrs_by_reader = []
             for reader in readers:
                 fd = reader._ensure_open()

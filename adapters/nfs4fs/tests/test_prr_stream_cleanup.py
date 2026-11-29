@@ -4,11 +4,51 @@ import bz2
 import errno
 import gzip
 from contextlib import ExitStack
+from io import BytesIO
 
 import fsspec
 import pytest
 from fsspec.compression import compr
 from fsspec.core import OpenFile, OpenFiles
+
+
+@pytest.mark.parametrize("route", ["download", "wrappers", "pipeline"])
+def test_interrupted_cleanup_registration_keeps_descriptor_ownership(
+    dummy_fs, monkeypatch, route
+):
+    from nfs4fs import _fs as nfs_impl
+    from vfsi_fsspec import _fs as shared_impl
+
+    fs = dummy_fs
+    fs.pipe_file("/data", b"reader data")
+    interrupted = KeyboardInterrupt("cleanup registration interrupted")
+    stacks = []
+
+    class InterruptedStack(ExitStack):
+        def __enter__(self):
+            stacks.append(self)
+            return super().__enter__()
+
+        def push(self, callback):
+            if self is stacks[0]:
+                raise interrupted
+            return super().push(callback)
+
+    with monkeypatch.context() as patch:
+        if route == "pipeline":
+            patch.setattr(nfs_impl, "ExitStack", InterruptedStack)
+        else:
+            patch.setattr(shared_impl, "ExitStack", InterruptedStack)
+        with pytest.raises(KeyboardInterrupt) as error:
+            if route == "download":
+                fs.get_file("/data", outfile=BytesIO())
+            elif route == "wrappers":
+                fs.open("/data", "rt")
+            else:
+                fs.read_stream_pipelined("/data", lambda *_: None, workers=1)
+        assert error.value is interrupted
+        assert not fs._client._fds
+        assert not fs._client._deferred_close
 
 
 @pytest.mark.parametrize(

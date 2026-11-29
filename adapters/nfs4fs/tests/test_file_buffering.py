@@ -598,6 +598,52 @@ def test_group_read_reconnects_and_reopens_once(dummy_fs, monkeypatch):
     assert attempts == 2
 
 
+@pytest.mark.parametrize(
+    "cache_type", ["first", "blockcache", "background", "mmap", "bytes", "readahead"]
+)
+def test_group_read_after_short_speculation(dummy_fs, monkeypatch, cache_type):
+    fs = dummy_fs
+    fs.cache_type = cache_type
+    fs.block_size = 4
+    payload = b"abcdefghij"
+    fs.pipe({"/short": b"xy", "/long": payload})
+    calls = _record_calls(monkeypatch, fs._client, "preadv")
+
+    with _open_files(fs, ["/short", "/long"], "rb") as (short, long):
+        assert short.read(1) == b"x"
+        before = len(calls)
+        assert long.read(1) == b"a"
+        if cache_type in ("bytes", "readahead"):
+            assert len(calls) == before
+        assert [long.read(1) for _ in payload[1:]] == [
+            bytes((value,)) for value in payload[1:]
+        ]
+        assert long.tell() == len(payload)
+        assert long.read(1) == b""
+    assert not fs._client._fds
+
+
+def test_group_bytes_cache_keeps_offsets_when_prepending(dummy_fs):
+    fs = dummy_fs
+    fs.cache_type = "bytes"
+    fs.block_size = 4
+    paths = ["/end-primer", "/start-primer", "/long"]
+    fs.pipe(dict(zip(paths, (b"ABCDEF", b"ABC", b"abcdefghij"))))
+
+    with _open_files(fs, paths, "rb") as (end_primer, start_primer, long):
+        end_primer.seek(4)
+        long.seek(4)
+        assert end_primer.read(1) == b"E"
+        assert long.read(1) == b"e"
+
+        start_primer.seek(2)
+        long.seek(2)
+        assert start_primer.read(1) == b"C"
+        assert long.read(1) == b"c"
+        assert long.read(1) == b"d"
+        assert long.read() == b"efghij"
+
+
 def test_group_read_to_eof_after_speculative_prefix(dummy_fs):
     contents = {
         "/tail-primer": b"A" * 20,

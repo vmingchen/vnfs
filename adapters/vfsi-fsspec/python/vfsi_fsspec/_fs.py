@@ -31,7 +31,14 @@ from stringprep import in_table_b1, map_table_b2
 from unicodedata import normalize, unidata_version
 from urllib.parse import unquote, urlsplit
 
-from fsspec.caching import AllBytes, BlockCache, KnownPartsOfAFile, caches
+from fsspec.caching import (
+    AllBytes,
+    BlockCache,
+    BytesCache,
+    KnownPartsOfAFile,
+    ReadAheadCache,
+    caches,
+)
 from fsspec.callbacks import DEFAULT_CALLBACK, Callback
 from fsspec.compression import compr
 from fsspec.core import OpenFile, OpenFiles, PickleableTextIOWrapper, get_compression
@@ -50,6 +57,16 @@ _SCALAR_CACHE_SETUP = ContextVar("vfsi_scalar_cache_setup", default=None)
 _ERR_SAME_FILE = 0xFFFF_FFFD
 _ERR_UNSUPPORTED = 0xFFFF_FFFE
 _NFS_RETRY_UNCACHED_REP = 10068
+
+
+def _allows_partial_fetch(cache, start, end):
+    if type(cache) is ReadAheadCache:
+        return True
+    # BytesCache can extend a prefix, but prepending must bridge the
+    # entire gap before the existing range to preserve its offsets.
+    return type(cache) is BytesCache and not (
+        cache.start is not None and start < cache.start and end == cache.start
+    )
 
 
 def _path_string(path):
@@ -209,8 +226,9 @@ def _open_local_transfer(path, mode, index=None, *, transfer_source=None):
         return fd
 
     with ExitStack() as stack:
-        file = open(path, mode, buffering=0 if mode == "wb" else -1, opener=opener)
-        stack.push(partial(_close_reader_on_exit, file))
+        file = _open_with_cleanup(
+            stack, open, path, mode, buffering=0 if mode == "wb" else -1, opener=opener
+        )
         yield file, attrs
 
 
@@ -601,6 +619,19 @@ def _close_reader_on_exit(reader, exc_type, primary_error, traceback, *, close=N
         if primary_error is not None and primary_error is not cleanup_error:
             raise primary_error from cleanup_error
         raise
+
+
+def _open_with_cleanup(stack, opener, /, *args, **kwargs):
+    """Reserve cleanup before an opener can acquire a descriptor."""
+    stream = None
+
+    def close_stream(*exc):
+        if stream is not None:
+            _close_reader_on_exit(stream, *exc)
+
+    stack.push(close_stream)
+    stream = opener(*args, **kwargs)
+    return stream
 
 
 def _prefer_group_error(primary, error):
@@ -1246,12 +1277,12 @@ def _open_with_wrappers(fs, opener, path, mode="rb", compression=None, **kwargs)
     file = None
     try:
         with ExitStack() as stack:
-            file = opener(path, binary_mode, **kwargs)
-            stack.push(partial(_close_reader_on_exit, file))
+            file = _open_with_cleanup(stack, opener, path, binary_mode, **kwargs)
             stream = file
             if codec is not None:
-                stream = _codec_stream(codec, file, base_mode[0], fs=fs, path=path)
-                stack.push(partial(_close_reader_on_exit, stream))
+                stream = _open_with_cleanup(
+                    stack, _codec_stream, codec, file, base_mode[0], fs=fs, path=path
+                )
             if text:
                 stream = _TextIOWrapper(stream, **text_kwargs)
             stack.pop_all()
@@ -2575,9 +2606,8 @@ class VfsiFile(AbstractBufferedFile):
         )
 
     def _fetch_range(self, start, end):
-        if self._requested_read_end is not None and type(self.cache) in (
-            caches["readahead"],
-            caches["bytes"],
+        if self._requested_read_end is not None and _allows_partial_fetch(
+            self.cache, start, end
         ):
             # These caches retain only the bytes they actually receive, so
             # they can skip speculation beyond the active allocation cap.
@@ -3672,6 +3702,7 @@ class _BufferGroup:
         return self._read_vector_with_recovery("pread_many", files, offsets, lengths)
 
     def fetch(self, current, start, end):
+        end = min(end, current.size)
         if end <= start:
             return b""  # mmap may request an empty block exactly at EOF.
         with self._lock:
@@ -3679,16 +3710,15 @@ class _BufferGroup:
             prefetched = self._take_speculative(False, key)
             if prefetched is not None:
                 return prefetched
-            # Persistent mmap fills must cover the fetcher's complete range
-            # because they mark whole blocks present. Other fsspec caches may
-            # safely consume a speculative prefix that covers the caller's
-            # requested bytes and fetch more on a later miss.
+            # Fixed-size fills must cover the complete range before they
+            # can be cached. BytesCache and ReadAheadCache retain the actual
+            # extent and can fetch another range on a later miss.
             required_end = current._requested_read_end
             coverage_end = (
-                end
-                if getattr(getattr(current, "cache", None), "name", None) == "mmap"
-                or required_end is None
-                else required_end
+                required_end
+                if required_end is not None
+                and _allows_partial_fetch(current.cache, start, end)
+                else end
             )
             for cached_key, value in list(self._ranges.items()):
                 identity, cached_start, cached_end = cached_key
@@ -3699,9 +3729,7 @@ class _BufferGroup:
                 ):
                     self._take_speculative(False, cached_key)
                     offset = start - cached_start
-                    if coverage_end == end:
-                        return value[offset : offset + end - start]
-                    return value[offset:]
+                    return value[offset : offset + end - start]
 
             files = []
             offsets = []
@@ -4202,11 +4230,12 @@ class _DeferredWriteFile:
         self.mode = mode
         self._create_parents = create_parents
         self._pid = os.getpid()
-        self._spool = _WriteSpool(fs.transaction_spool_threshold)
         with ExitStack() as stack:
             # Construction can fail before transaction enrollment. Own the
             # local spool until append seeding and initialization both succeed.
-            stack.push(partial(_close_reader_on_exit, self._spool))
+            self._spool = _open_with_cleanup(
+                stack, _WriteSpool, fs.transaction_spool_threshold
+            )
             self._closed = False
             self._committed = False
             self._prepared = False
@@ -6796,12 +6825,19 @@ class VfsiFileSystem(AbstractFileSystem):
             open_kwargs["_regular_file"] = True
         with self._rollback_transaction_writers() as open_tracked, ExitStack() as stack:
             if input_index is None:
-                remote = open_tracked(self.open, path, mode, **open_kwargs)
-            else:
-                remote = open_tracked(
-                    self._open_transfer_file, path, mode, input_index, **open_kwargs
+                remote = _open_with_cleanup(
+                    stack, open_tracked, self.open, path, mode, **open_kwargs
                 )
-            stack.push(partial(_close_reader_on_exit, remote))
+            else:
+                remote = _open_with_cleanup(
+                    stack,
+                    open_tracked,
+                    self._open_transfer_file,
+                    path,
+                    mode,
+                    input_index,
+                    **open_kwargs,
+                )
             for offset in range(0, len(view), self.transfer_chunk_size):
                 _write_fully(
                     remote,
@@ -6894,8 +6930,9 @@ class VfsiFileSystem(AbstractFileSystem):
                     if kind != "file":
                         code = errno.EISDIR if kind == "directory" else errno.EINVAL
                         raise _oserror(code, path)
-                remote = self.open(path, "rb", cache_type="none", _regular_file=True)
-                stack.push(partial(_close_reader_on_exit, remote))
+                remote = _open_with_cleanup(
+                    stack, self.open, path, "rb", cache_type="none", _regular_file=True
+                )
             if max_bytes == 0 or (
                 max_bytes is None and self.read_all_max_total_bytes == 0
             ):
@@ -6999,12 +7036,18 @@ class VfsiFileSystem(AbstractFileSystem):
         open_kwargs["_regular_file"] = True
         with ExitStack() as stack:
             if input_index is None:
-                remote = self.open(internal, "rb", **open_kwargs)
-            else:
-                remote = self._open_transfer_file(
-                    internal, "rb", input_index, **open_kwargs
+                remote = _open_with_cleanup(
+                    stack, self.open, internal, "rb", **open_kwargs
                 )
-            stack.push(partial(_close_reader_on_exit, remote))
+            else:
+                remote = _open_with_cleanup(
+                    stack,
+                    self._open_transfer_file,
+                    internal,
+                    "rb",
+                    input_index,
+                    **open_kwargs,
+                )
             if source_size is None:
                 source_size = getattr(remote, "size", None)
             callback.set_size(source_size)
@@ -7275,16 +7318,19 @@ class VfsiFileSystem(AbstractFileSystem):
                 open_kwargs["_create_parents"] = True
             native_mode = "xb" if mode == "create" else "wb"
             if input_index is None:
-                remote = open_tracked(self.open, internal, native_mode, **open_kwargs)
+                remote = _open_with_cleanup(
+                    stack, open_tracked, self.open, internal, native_mode, **open_kwargs
+                )
             else:
-                remote = open_tracked(
+                remote = _open_with_cleanup(
+                    stack,
+                    open_tracked,
                     self._open_transfer_file,
                     internal,
                     native_mode,
                     input_index,
                     **open_kwargs,
                 )
-            stack.push(partial(_close_reader_on_exit, remote))
             while True:
                 chunk = source.read(min(self.transfer_chunk_size, self.max_batch_bytes))
                 if not chunk:
