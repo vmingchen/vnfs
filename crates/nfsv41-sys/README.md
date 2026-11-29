@@ -43,18 +43,29 @@ native compilation so the public API can be rendered without system packages.
 use nfsv41_sys::*;
 use std::os::raw::c_char;
 
+let mut handle = [1u8, 2, 3, 4];
+let mut buffer = [0u32; 32];
+
+// The handle, operation and output buffer outlive the encode call.
 unsafe {
-    let mut argop: nfs_argop4 = std::mem::zeroed();
-    argop.argop = nfs_opnum4_NFS4_OP_PUTFH;
-    argop.nfs_argop4_u.opputfh.object.nfs_fh4_len = 4;
-    argop.nfs_argop4_u.opputfh.object.nfs_fh4_val = fh.as_ptr() as *mut c_char;
+    let mut op: nfs_argop4 = std::mem::zeroed();
+    op.argop = nfs_opnum4_NFS4_OP_PUTFH;
+    op.nfs_argop4_u.opputfh.object.nfs_fh4_len = handle.len() as u32;
+    op.nfs_argop4_u.opputfh.object.nfs_fh4_val = handle.as_mut_ptr().cast::<c_char>();
 
     let mut args: COMPOUND4args = std::mem::zeroed();
-    // ... wire up tag / argarray ...
+    args.minorversion = 1;
+    args.argarray.argarray_len = 1;
+    args.argarray.argarray_val = &mut op;
 
     let mut xdr: XDR = std::mem::zeroed();
-    xdrmem_ncreate(&mut xdr, buf.as_mut_ptr() as *mut c_char, BUF, xdr_op_XDR_ENCODE);
-    xdr_wrap_COMPOUND4args(&mut xdr, &mut args);
+    xdrmem_ncreate(
+        &mut xdr,
+        buffer.as_mut_ptr().cast::<c_char>(),
+        std::mem::size_of_val(&buffer) as u32,
+        xdr_op_XDR_ENCODE,
+    );
+    assert!(xdr_wrap_COMPOUND4args(&mut xdr, &mut args));
 }
 ```
 

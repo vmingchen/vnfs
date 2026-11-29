@@ -502,3 +502,20 @@ def test_listing_cache_smoke_on_network_backends(request, fs_fixture):
         "nfs4:///cache-smoke/b",
     ]
     assert len(calls) == 2
+
+
+def test_rmdir_invalidates_listing_through_directory_before_dotdot(cached_fs):
+    fs = cached_fs
+    fs.mkdir("/gate")
+    fs.makedirs("/data/sub")
+    fs.pipe_file("/data/sub/file", b"payload")
+    fs.symlink("gate/../data", "/public")
+    assert len(fs.ls("/public/sub")) == 1
+    assert len(fs.ls("/data/sub")) == 1
+
+    fs.rmdir("/gate")
+
+    assert "/data/sub" in fs.dircache
+    assert "/public/sub" not in fs.dircache
+    with pytest.raises(FileNotFoundError):
+        fs.ls("/public/sub")

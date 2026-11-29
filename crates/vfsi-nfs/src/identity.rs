@@ -60,7 +60,9 @@ pub(crate) fn name_to_id(value: &[u8], is_group: bool) -> Option<u32> {
     {
         return value;
     }
-    let value = lookup(name, is_group);
+    // Only a successful lookup can establish definitive absence. NSS
+    // failures are retryable on the next use of this name.
+    let value = lookup(name, is_group).ok()?;
     cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -86,12 +88,12 @@ fn initial_buffer_size(is_group: bool) -> usize {
     }
 }
 
-fn lookup(name: &str, is_group: bool) -> Option<u32> {
-    let name = CString::new(name).ok()?;
+fn lookup(name: &str, is_group: bool) -> std::io::Result<Option<u32>> {
+    let name = CString::new(name)?;
     let mut size = initial_buffer_size(is_group);
     loop {
         let mut buffer = vec![0u8; size];
-        let result = if is_group {
+        let (status, id) = if is_group {
             let mut entry = std::mem::MaybeUninit::<libc::group>::uninit();
             let mut found = std::ptr::null_mut();
             // SAFETY: the CString and writable entry, result pointer and scratch
@@ -105,15 +107,11 @@ fn lookup(name: &str, is_group: bool) -> Option<u32> {
                     &mut found,
                 )
             };
-            if status == 0 && !found.is_null() {
-                // SAFETY: NSS returned success and a non-null result, proving that the
-                // pointed-to entry was initialized in the still-live output storage.
-                Some(unsafe { (*found).gr_gid })
-            } else if status == libc::ERANGE {
-                None
-            } else {
-                return None;
-            }
+            let id = (status == 0 && !found.is_null()).then(|| {
+                // SAFETY: success and the non-null result prove initialization.
+                unsafe { (*found).gr_gid }
+            });
+            (status, id)
         } else {
             let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
             let mut found = std::ptr::null_mut();
@@ -128,23 +126,19 @@ fn lookup(name: &str, is_group: bool) -> Option<u32> {
                     &mut found,
                 )
             };
-            if status == 0 && !found.is_null() {
-                // SAFETY: NSS returned success and a non-null result, proving that the
-                // pointed-to entry was initialized in the still-live output storage.
-                Some(unsafe { (*found).pw_uid })
-            } else if status == libc::ERANGE {
-                None
-            } else {
-                return None;
-            }
+            let id = (status == 0 && !found.is_null()).then(|| {
+                // SAFETY: success and the non-null result prove initialization.
+                unsafe { (*found).pw_uid }
+            });
+            (status, id)
         };
-        if let Some(id) = result {
-            return Some(id);
+        match status {
+            0 => return Ok(id),
+            libc::ERANGE if size < MAX_NSS_BUFFER => {
+                size = (size * 2).min(MAX_NSS_BUFFER);
+            }
+            status => return Err(std::io::Error::from_raw_os_error(status)),
         }
-        if size >= MAX_NSS_BUFFER {
-            return None;
-        }
-        size = size.saturating_mul(2).min(MAX_NSS_BUFFER);
     }
 }
 
@@ -215,6 +209,14 @@ mod tests {
         assert_eq!(name_to_id(b"4294967295", false), Some(u32::MAX));
         assert_eq!(name_to_id(b"42", true), Some(42));
         assert_eq!(name_to_id(b" 42 \n", true), Some(42));
+    }
+
+    #[test]
+    fn failed_name_resolution_does_not_insert_a_negative_cache_entry() {
+        let name = "vfsi-test-owner\0invalid";
+        assert!(lookup(name, false).is_err());
+        assert_eq!(name_to_id(name.as_bytes(), false), None);
+        assert_eq!(cache().lock().unwrap().get(name, false), None);
     }
 
     #[test]

@@ -1555,15 +1555,20 @@ impl NfsClient {
     }
 
     /// Open a file; returns the backend descriptor (an int).
-    #[pyo3(signature = (path, mode, *, permissions=None))]
+    /// Defer truncation when the caller needs to inspect the opened object first.
+    #[pyo3(signature = (path, mode, *, permissions=None, _defer_truncate=false))]
     fn open(
         &self,
         py: Python<'_>,
         path: PathBuf,
         mode: &str,
         permissions: Option<u32>,
+        _defer_truncate: bool,
     ) -> PyResult<i64> {
-        let flags = mode_to_flags(mode)?;
+        let mut flags = mode_to_flags(mode)?;
+        if _defer_truncate {
+            flags &= !libc::O_TRUNC;
+        }
         self.with_fs(py, move |fs| {
             let permissions = permissions.unwrap_or_else(|| {
                 if fs.smb_dialect().is_some() {

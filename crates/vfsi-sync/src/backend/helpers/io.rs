@@ -90,6 +90,15 @@ pub fn open_raw_batch<F: VectorBackend + ?Sized>(
     let results = backend
         .vopen_raw_impl(paths, flags, modes)
         .map_err(vfsi_core::IndexedError::unattributed)?;
+    let mut previous = -1;
+    let ordered = results
+        .iter()
+        .filter_map(|result| result.as_ref().ok()?.fd())
+        .all(|fd| {
+            let increasing = fd > previous;
+            previous = fd;
+            increasing
+        });
     let mut seen = std::collections::HashSet::new();
     let results = ManyResults::new(
         paths.len(),
@@ -97,7 +106,10 @@ pub fn open_raw_batch<F: VectorBackend + ?Sized>(
             .into_iter()
             .map(|result| {
                 let file = result.map_err(vfsi_core::OpError::into_cause)?;
-                if file.fd().is_some_and(|fd| fd >= 0 && seen.insert(fd)) {
+                if file
+                    .fd()
+                    .is_some_and(|fd| fd >= 0 && (ordered || seen.insert(fd)))
+                {
                     Ok(file)
                 } else {
                     Err(vfsi_core::internal::errors::invalid_reply(

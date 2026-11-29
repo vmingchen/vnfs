@@ -392,3 +392,36 @@ def test_dummy_download_preserves_character_device_output(dummy_fs):
     dummy_fs.pipe_file("/input", b"data")
     dummy_fs.get_file("/input", os.devnull)
     assert dummy_fs.cat_file("/input") == b"data"
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_dummy_upload_checks_the_opened_destination(
+    dummy_fs, tmp_path, monkeypatch, bulk
+):
+    import os
+    import shutil
+
+    if not dummy_fs._native_has_deferred_truncate:
+        pytest.skip("requires native deferred truncation")
+    dummy_fs.max_batch_bytes = 8
+    source = tmp_path / "source"
+    payload = b"the input contents must survive"
+    source.write_bytes(payload)
+    dummy_fs.pipe_file("/target", b"original destination")
+    target = tmp_path / "root" / "target"
+    native_open = dummy_fs._client.open
+
+    def replace_at_open(path, mode, **kwargs):
+        if kwargs.get("_defer_truncate"):
+            target.unlink()
+            os.link(source, target)
+        return native_open(path, mode, **kwargs)
+
+    monkeypatch.setattr(dummy_fs._client, "open", replace_at_open)
+    with pytest.raises(shutil.SameFileError):
+        if bulk:
+            dummy_fs.put([str(source)], ["/target"])
+        else:
+            dummy_fs.put_file(str(source), "/target")
+    assert source.read_bytes() == target.read_bytes() == payload
+    assert not dummy_fs._client._fds

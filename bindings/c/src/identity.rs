@@ -116,13 +116,17 @@ unsafe fn validate_output(out: *mut vfsi_object_id) -> bool {
 /// output payloads are cleared before dispatch, including on backend failure.
 /// Missing identity components report Unsupported, never fabricated zeros.
 /// Follow/no-follow policy changes partition the batch into contiguous runs.
+/// A failed backend run retains confirmed sibling identities and leaves later
+/// runs not attempted.
 /// Planning is bounded by the default directory entry/path-byte limits.
+/// A count above the entry limit returns EFBIG with VFSI_INDEX_UNKNOWN
+/// without accessing either array.
 ///
 /// # Safety
 /// Follow the module C pointer contract. Each out supplies a readable 8-byte
 /// header and exclusive storage for its declared size, at least the v1 layout.
 /// Older/smaller headers are rejected without reading/writing past the header.
-/// No pointers/outputs may alias. count zero permits null arrays.
+/// No pointers/outputs may alias. Zero and oversized counts permit null arrays.
 #[no_mangle]
 pub unsafe extern "C" fn vfsi_get_object_idv(
     fs: *mut vfsi_fs,
@@ -140,7 +144,7 @@ pub unsafe extern "C" fn vfsi_get_object_idv(
         }
         if count > vfsi_sync::DEFAULT_DIRECTORY_MAX_ENTRIES {
             return vfsi_result::base(
-                0,
+                C_INDEX_UNKNOWN,
                 VFSI_ERROR_FILESYSTEM,
                 libc::EFBIG as u32,
                 "identity request count exceeds planning limit",
@@ -263,59 +267,114 @@ pub unsafe extern "C" fn vfsi_get_object_idv(
             Ok(backend) => backend,
             Err(error) => fail_batch!(results, vfsi_result::from_error(error), false),
         };
+        let mut first_failure = None;
         let mut start = 0;
         while start < count {
             let mut end = start + 1;
             while end < count && ops[end].flags == ops[start].flags {
                 end += 1;
             }
-            let result = if ops[start].flags == VFSI_OBJECT_ID_NOFOLLOW {
-                backend.vgetattrs_nofollow_impl(&mut attrs[start..end])
-            } else {
-                backend.vgetattrs_impl(&mut attrs[start..end])
+            let run = &mut results[start..end];
+            let nofollow = ops[start].flags == VFSI_OBJECT_ID_NOFOLLOW;
+            let requests = &mut attrs[start..end];
+            // Move the guard into the submission so a panicking backend
+            // poisons the lock while unwinding.
+            let outcome = catch_submitted(run, move || {
+                let result = if nofollow {
+                    backend.vgetattrs_nofollow_impl(requests)
+                } else {
+                    backend.vgetattrs_impl(requests)
+                };
+                (backend, result)
+            });
+            let fail_run = |run: &mut [vfsi_result], failure| {
+                fail_results(run, failure, true);
+                for item in run {
+                    item.index += start;
+                }
+                first_failure.unwrap_or(failure)
             };
-            if let Err(error) = vfsi_sync::internal::collect_vec_result(result, end - start) {
-                fail_batch!(
-                    results,
-                    vfsi_result::from_indexed(error.map_index(|index| start + index)),
-                    true
+            let outcomes = match outcome {
+                Ok((guard, Ok(outcomes))) if outcomes.len() == run.len() => {
+                    backend = guard;
+                    outcomes
+                }
+                Ok((_, Ok(outcomes))) => {
+                    let error = invalid_backend_result_count("identity", run.len(), outcomes.len());
+                    return fail_run(run, vfsi_result::from_error(error));
+                }
+                Ok((_, Err(error))) => return fail_run(run, vfsi_result::from_error(error)),
+                Err(failure) => return fail_run(run, failure),
+            };
+            if outcomes.iter().enumerate().any(|(offset, outcome)| {
+                let index = start + offset;
+                outcome.is_ok() && attrs[index].file != targets[index]
+            }) {
+                return fail_run(
+                    run,
+                    vfsi_result::from_error(invalid_backend_reply(
+                        "identity reply target mismatch",
+                    )),
                 );
             }
-            start = end;
-        }
-        if attrs
-            .iter()
-            .zip(&targets)
-            .any(|(attrs, target)| attrs.file != *target)
-        {
-            fail_batch!(
-                results,
-                vfsi_result::from_error(invalid_backend_reply("identity reply target mismatch")),
-                true
-            );
-        }
-        let mut first_failure = None;
-        for (index, (op, attrs)) in ops.iter().zip(&attrs).enumerate() {
-            let identity = vfsi_object_id::from_attrs(fs.namespace_id, attrs);
-            if identity.is_err() || (!op.attrs.is_null() && !attrs.returned.contains(mask())) {
-                let failure = vfsi_result::base(
-                    index,
-                    VFSI_ERROR_UNSUPPORTED,
-                    libc::ENOTSUP as u32,
-                    "backend omitted requested identity/stat attributes",
-                );
-                results[index] = failure;
-                first_failure.get_or_insert(failure);
-            } else {
-                // SAFETY: all output storage was preflighted and is exclusive.
-                unsafe {
-                    op.out.write(identity.expect("checked identity fields"));
-                    if !op.attrs.is_null() {
-                        op.attrs.write(vfsi_attrs::from_vf(attrs));
+            let mut failed_backend = false;
+            for (offset, outcome) in outcomes.into_iter().enumerate() {
+                let index = start + offset;
+                let op = &ops[index];
+                let attrs = &attrs[index];
+                if let Err(error) = outcome {
+                    use vfsi_sync::FailureState;
+                    let (mut failure, state) = if error.progress().is_some() {
+                        (
+                            vfsi_result::from_cause(
+                                &invalid_backend_reply("identity reply cannot report I/O progress"),
+                                Some(index),
+                            ),
+                            FailureState::Unknown,
+                        )
+                    } else {
+                        (
+                            vfsi_result::from_cause(error.cause(), Some(index)),
+                            error.state(),
+                        )
+                    };
+                    first_failure.get_or_insert(failure);
+                    match state {
+                        FailureState::NotAttempted => failure.category = VFSI_ERROR_NOT_ATTEMPTED,
+                        FailureState::Unknown => failure.category = VFSI_ERROR_INDETERMINATE,
+                        FailureState::Failed => {}
+                    }
+                    run[offset] = failure;
+                    failed_backend = true;
+                    continue;
+                }
+                match vfsi_object_id::from_attrs(fs.namespace_id, attrs) {
+                    Ok(identity) if op.attrs.is_null() || attrs.returned.contains(mask()) => {
+                        // SAFETY: preflight validated exclusive identity and stat outputs.
+                        unsafe {
+                            op.out.write(identity);
+                            if !op.attrs.is_null() {
+                                op.attrs.write(vfsi_attrs::from_vf(attrs));
+                            }
+                        }
+                        run[offset] = vfsi_result::item_success(index);
+                    }
+                    _ => {
+                        let failure = vfsi_result::base(
+                            index,
+                            VFSI_ERROR_UNSUPPORTED,
+                            libc::ENOTSUP as u32,
+                            "backend omitted requested identity/stat attributes",
+                        );
+                        run[offset] = failure;
+                        first_failure.get_or_insert(failure);
                     }
                 }
-                results[index] = vfsi_result::item_success(index);
             }
+            if failed_backend {
+                break;
+            }
+            start = end;
         }
         first_failure.unwrap_or_else(|| vfsi_result::success(count))
     })

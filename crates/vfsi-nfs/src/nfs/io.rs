@@ -1579,6 +1579,47 @@ impl NfsVecFs {
             .collect()
     }
 
+    fn phased_write_needs_truncate_order(
+        &mut self,
+        writes: &[WriteOp<&FileOperand, &[u8]>],
+    ) -> bool {
+        let Some(first_path) = writes.iter().position(|write| !write.file().is_fd()) else {
+            return false;
+        };
+        // A later named truncate may alias an earlier named write. Keep
+        // those mutations separate without probing the whole vector.
+        if writes[first_path + 1..]
+            .iter()
+            .any(|write| !write.file().is_fd() && write.truncates())
+        {
+            return true;
+        }
+
+        let path_write = &writes[first_path];
+        let earlier_descriptors = || {
+            writes[..first_path]
+                .iter()
+                .filter_map(|write| write.file().fd())
+        };
+        if !path_write.truncates()
+            || !earlier_descriptors().any(|fd| self.open_files.contains_key(&fd))
+        {
+            return false;
+        }
+
+        // A first named truncate only needs ordering if an earlier open
+        // descriptor addresses the same file. A missing target still uses
+        // the phased OPEN path, including its per-input outcome reporting.
+        match self.resolve_tcfile(path_write.file(), true) {
+            Ok(target) => earlier_descriptors().any(|fd| {
+                self.open_files
+                    .get(&fd)
+                    .is_some_and(|open| open.fh == target)
+            }),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
     /// Dispatch the native WRITE vector without collapsing sibling outcomes.
     pub(super) fn write_results(
         &mut self,
@@ -1591,17 +1632,20 @@ impl NfsVecFs {
         if writes.iter().all(|write| write.file().is_fd()) {
             return self.vwrite_batch_nfs(writes);
         }
-        // Cursor/end/append offsets depend on preceding writes, which can
-        // alias pathname operands. Resolve them at execution time and keep
-        // mutation boundaries while retaining every group's outcomes.
-        if writes.iter().any(|write| {
+        // Cursor/end/append offsets depend on preceding writes. Resolve
+        // them at execution time while retaining every group's outcomes.
+        let dependent_offsets = writes.iter().any(|write| {
             matches!(write.offset(), VfOffset::Cur | VfOffset::End)
                 || write
                     .file()
                     .fd()
                     .and_then(|fd| self.open_files.get(&fd))
                     .is_some_and(|open| open.append)
-        }) {
+        });
+        if dependent_offsets
+            || (self.merged_mode == MergedIoMode::Off
+                && self.phased_write_needs_truncate_order(writes))
+        {
             let mut output = Vec::with_capacity(writes.len());
             for group in path_write_groups(writes) {
                 match self.vwrite_path_fallback_nfs(&writes[group.clone()]) {

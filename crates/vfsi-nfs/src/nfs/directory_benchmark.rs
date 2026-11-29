@@ -3,6 +3,7 @@ use super::*;
 use crate::client::DirEntry;
 use crate::telemetry::Telemetry;
 use std::collections::{BTreeMap, VecDeque};
+use std::io::Write as _;
 use std::time::Instant;
 
 const PAGE_BYTES: usize = 32 * 1024;
@@ -201,7 +202,10 @@ fn scan(backend: &mut NfsVecFs, root: &NfsFh, strategy: Strategy) -> Scan {
     result
 }
 
-struct Fixture(PathBuf);
+struct Fixture {
+    path: PathBuf,
+    entries: BTreeMap<Vec<u8>, u32>,
+}
 impl Fixture {
     fn create(mount: &Path, directories: usize, files: usize) -> (Self, String) {
         let unique = std::time::SystemTime::now()
@@ -211,23 +215,49 @@ impl Fixture {
         let name = format!("vfsi-directory-measurement-{}-{unique}", std::process::id());
         let path = mount.join(&name);
         std::fs::create_dir(&path).unwrap();
-        let fixture = Self(path);
+        let mut fixture = Self {
+            path,
+            entries: BTreeMap::new(),
+        };
         for index in 0..directories {
-            let child = fixture.0.join(format!("d-{index:04}"));
+            let directory = format!("d-{index:04}");
+            let child = fixture.path.join(&directory);
             std::fs::create_dir(&child).unwrap();
             for leaf in 0..8 {
-                std::fs::write(child.join(format!("leaf-{leaf:02}")), b"x").unwrap();
+                let leaf = format!("leaf-{leaf:02}");
+                std::fs::write(child.join(&leaf), b"x").unwrap();
+                let relative = format!("{directory}/{leaf}");
+                fixture
+                    .entries
+                    .insert(relative.into_bytes(), nfs_ftype4_NF4REG);
             }
+            fixture
+                .entries
+                .insert(directory.into_bytes(), nfs_ftype4_NF4DIR);
         }
         for index in 0..files {
-            std::fs::write(fixture.0.join(format!("file-{index:04}")), b"x").unwrap();
+            let filename = format!("file-{index:04}");
+            std::fs::write(fixture.path.join(&filename), b"x").unwrap();
+            fixture
+                .entries
+                .insert(filename.into_bytes(), nfs_ftype4_NF4REG);
         }
         (fixture, name)
     }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).expect("remove only the benchmark's owned fixture");
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            if std::thread::panicking() {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "remove benchmark fixture {:?}: {error}",
+                    self.path
+                );
+            } else {
+                panic!("remove benchmark fixture {:?}: {error}", self.path);
+            }
+        }
     }
 }
 
@@ -269,11 +299,11 @@ fn compare_returned_filehandles_to_parent_name_seeds() {
         },
     ];
     for (case, directories, files) in [("directory_dense", 64, 0), ("file_dense", 4, 4096)] {
-        let (_fixture, name) = Fixture::create(&mount, directories, files);
+        let (fixture, name) = Fixture::create(&mount, directories, files);
         // Resolve once outside timing: both variants start with the same root FH.
         let root = backend.nfs.resolve(name.as_bytes()).unwrap();
-        let expected = scan(&mut backend, &root, strategies[0]).entries;
-        assert_eq!(expected.len(), directories * 9 + files);
+        let expected = &fixture.entries;
+        assert_eq!(&scan(&mut backend, &root, strategies[0]).entries, expected);
         let c_fields = AttrMask::MODE
             | AttrMask::SIZE
             | AttrMask::NLINK
@@ -293,7 +323,7 @@ fn compare_returned_filehandles_to_parent_name_seeds() {
             }
             // Warm all tagged compound planners and server data before paired samples.
             for strategy in strategies {
-                assert_eq!(scan(&mut backend, &root, strategy).entries, expected);
+                assert_eq!(&scan(&mut backend, &root, strategy).entries, expected);
             }
             for sample in 0..6 {
                 // Alternate forward/reverse order to avoid always measuring a candidate last.
@@ -311,7 +341,7 @@ fn compare_returned_filehandles_to_parent_name_seeds() {
                     let after = telemetry.snapshot();
                     assert_eq!(after.transport_errors, before.transport_errors);
                     assert_eq!(after.nfs_errors, before.nfs_errors);
-                    assert_eq!(result.entries, expected, "complete traversal parity");
+                    assert_eq!(&result.entries, expected, "complete traversal parity");
                     println!(
                         "READDIR_HANDLES {{\"minor\":{minor},\"fixture\":\"{case}\",\"profile\":\"{}\",\"strategy\":\"{}\",\"width\":{},\"sample\":{sample},\"rpc_attempts\":{},\"operations\":{},\"request_bytes\":{},\"returned_attr_bytes\":{},\"entries\":{},\"elapsed_us\":{elapsed}}}",
                         strategy.profile(),
@@ -342,7 +372,7 @@ fn compare_parent_name_cohorts_and_page_budgets() {
         .unwrap();
     assert!(matches!(minor, 1 | 2));
     for (case, directories, files) in [("directory_dense", 128, 0), ("file_dense", 4, 4096)] {
-        let (_fixture, name) = Fixture::create(&mount, directories, files);
+        let (fixture, name) = Fixture::create(&mount, directories, files);
         let mut strategies: Vec<_> = [8, 16, 24, 31, 32]
             .into_iter()
             .flat_map(|width| {
@@ -374,10 +404,9 @@ fn compare_parent_name_cohorts_and_page_budgets() {
                     backend.nfs.test_limit_compound_operations(operation_limit);
                 }
                 let root = backend.nfs.resolve(name.as_bytes()).unwrap();
-                let expected = scan(&mut backend, &root, strategy).entries;
-                assert_eq!(expected.len(), directories * 9 + files);
-                for _ in 0..2 {
-                    assert_eq!(scan(&mut backend, &root, strategy).entries, expected);
+                let expected = &fixture.entries;
+                for _ in 0..3 {
+                    assert_eq!(&scan(&mut backend, &root, strategy).entries, expected);
                 }
                 for sample in 0..3 {
                     let before = telemetry.snapshot();
@@ -386,7 +415,7 @@ fn compare_parent_name_cohorts_and_page_budgets() {
                     let elapsed = start.elapsed().as_micros();
                     let after = telemetry.snapshot();
                     assert_eq!(
-                        result.entries, expected,
+                        &result.entries, expected,
                         "complete name/type traversal parity"
                     );
                     assert_eq!(after.transport_errors, before.transport_errors);

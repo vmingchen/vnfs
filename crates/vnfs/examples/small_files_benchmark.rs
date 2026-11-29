@@ -6,13 +6,14 @@ use std::env;
 use std::error::Error;
 use std::fs;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use vfsi_sync::backend::VectorBackend;
 
 use vfsi_nfs::NfsVecFs;
 use vfsi_sync::{ReadOp, VfOffset, WriteOp};
-use vnfs::files::VfsiExt;
+use vnfs::files::{ReadOptions, VfsiExt};
 use vnfs::nfs::{Nfs, NfsClient, NfsVersion};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -82,7 +83,7 @@ impl BenchmarkFs {
             Self::Public(fs) => fs
                 .read_batch(
                     paths.iter().map(vnfs::files::ReadOp::whole),
-                    Default::default(),
+                    ReadOptions::new().with_max_total_bytes(fixture_bytes(paths.len(), length)?),
                 )?
                 .into_iter()
                 .map(|result| {
@@ -203,7 +204,15 @@ fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<Args> {
         )
         .into());
     }
+    fixture_bytes(parsed.files, parsed.bytes)?;
     Ok(parsed)
+}
+
+fn fixture_bytes(files: usize, bytes: usize) -> io::Result<NonZeroUsize> {
+    files
+        .checked_mul(bytes)
+        .and_then(NonZeroUsize::new)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid fixture byte count"))
 }
 
 fn remote_path(root: &str, relative: &str) -> String {
@@ -552,5 +561,7 @@ mod tests {
             [Api::Backend]
         );
         assert!(parse_args(["--api", "unknown"].map(String::from)).is_err());
+        assert_eq!(fixture_bytes(5_000, 4_096).unwrap().get(), 20_480_000);
+        assert!(fixture_bytes(usize::MAX, 2).is_err());
     }
 }

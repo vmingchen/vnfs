@@ -437,13 +437,17 @@ extern "C" {
  * output payloads are cleared before dispatch, including on backend failure.
  * Missing identity components report Unsupported, never fabricated zeros.
  * Follow/no-follow policy changes partition the batch into contiguous runs.
+ * A failed backend run retains confirmed sibling identities and leaves later
+ * runs not attempted.
  * Planning is bounded by the default directory entry/path-byte limits.
+ * A count above the entry limit returns EFBIG with VFSI_INDEX_UNKNOWN
+ * without accessing either array.
  *
  * # Safety
  * Follow the module C pointer contract. Each out supplies a readable 8-byte
  * header and exclusive storage for its declared size, at least the v1 layout.
  * Older/smaller headers are rejected without reading/writing past the header.
- * No pointers/outputs may alias. count zero permits null arrays.
+ * No pointers/outputs may alias. Zero and oversized counts permit null arrays.
  */
 struct vfsi_result vfsi_get_object_idv(struct vfsi_fs *fs,
                                        const struct vfsi_object_id_op *ops,

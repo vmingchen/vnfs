@@ -1296,7 +1296,9 @@ class _RawVfsiFile(io.RawIOBase):
     ``wb`` truncates and ``ab`` appends at open time, matching POSIX ``open()``.
     """
 
-    def __init__(self, fs, path, mode="rb", fd=None, identity=None):
+    def __init__(
+        self, fs, path, mode="rb", fd=None, identity=None, transfer_source=None
+    ):
         super().__init__()
         # Set these first so close()/__del__ are safe even if later
         # initialization (e.g. an unsupported mode) raises.
@@ -1317,7 +1319,7 @@ class _RawVfsiFile(io.RawIOBase):
         if fd is None and self._base_mode in ("w", "w+", "a", "a+", "x", "x+"):
             try:
                 with self.fs._cache_mutation([self.path], namespace=True):
-                    self._ensure_open()
+                    self._ensure_open(transfer_source)
             except BaseException as error:
                 _close_reader_on_exit(self, type(error), error, error.__traceback__)
                 raise
@@ -1341,7 +1343,7 @@ class _RawVfsiFile(io.RawIOBase):
         # A pinned reader still needs its descriptor after a failed reopen.
         return self._fd is not None or self._identity_required
 
-    def _ensure_open(self):
+    def _ensure_open(self, transfer_source=None):
         if self._broken:
             raise ConnectionError("write handle is unusable after a failed operation")
         self.fs._client.ensure_ready()
@@ -1356,9 +1358,10 @@ class _RawVfsiFile(io.RawIOBase):
         if self._fd is None:
             if self._identity_required and self._identity is None:
                 raise _stale_handle_error(self.path)
+            open_options = {"_defer_truncate": True} if transfer_source else {}
             try:
                 fd = self.fs._client.open(
-                    self.fs._native_path(self.path), self._native_mode()
+                    self.fs._native_path(self.path), self._native_mode(), **open_options
                 )
             except FileNotFoundError:
                 if self._identity_required:
@@ -1367,8 +1370,26 @@ class _RawVfsiFile(io.RawIOBase):
             attrs = None
             identity = None
             try:
-                if self._readable or self._base_mode.startswith("a"):
+                if transfer_source or self._readable or self._base_mode.startswith("a"):
                     attrs = self.fs._client.fstat(fd)
+                    if transfer_source:
+                        local_path, source_identity, input_index = transfer_source
+                        destination_identity = _handle_identity(attrs)
+                        if destination_identity is None:
+                            raise OSError(
+                                errno.EIO,
+                                "missing upload destination identity",
+                                self.path,
+                            )
+                        _reject_same_transfer_inode(
+                            local_path,
+                            source_identity,
+                            self.path,
+                            destination_identity,
+                            input_index,
+                        )
+                        if attrs["type"] == "file":
+                            self.fs._client.ftruncate(fd, 0)
                     if self._readable:
                         identity = _handle_identity(attrs)
                         if self._identity_required and (
@@ -1667,6 +1688,7 @@ class VfsiFile(AbstractBufferedFile):
         size=None,
         defer_cache=False,
         identity=None,
+        transfer_source=None,
     ):
         # Validate options before a creating/truncating native OPEN.
         self._closed = True
@@ -1679,7 +1701,9 @@ class VfsiFile(AbstractBufferedFile):
                 # fsspec consumes this map while consolidating ranges. Each
                 # grouped file needs its own copy of the validated data.
                 self._cache_options["data"] = dict(data)
-        self._raw = _RawVfsiFile(fs, path, mode, fd=fd, identity=identity)
+        self._raw = _RawVfsiFile(
+            fs, path, mode, fd=fd, identity=identity, transfer_source=transfer_source
+        )
         try:
             if fd is not None and self._base_mode in ("a", "a+") and size is not None:
                 self._raw._pos = size
@@ -3854,12 +3878,11 @@ class VfsiFileSystem(AbstractFileSystem):
                 "upgrade nfs4fs or vsmbfs alongside vfsi-fsspec"
             )
         try:
-            self._native_has_create_permissions = (
-                "permissions"
-                in inspect.signature(native_module.NfsClient.open).parameters
-            )
+            open_parameters = inspect.signature(native_module.NfsClient.open).parameters
         except (AttributeError, TypeError, ValueError):
-            self._native_has_create_permissions = False
+            open_parameters = {}
+        self._native_has_create_permissions = "permissions" in open_parameters
+        self._native_has_deferred_truncate = "_defer_truncate" in open_parameters
         self._client = _ClientPool(
             native_module,
             factory_args,
@@ -4143,8 +4166,10 @@ class VfsiFileSystem(AbstractFileSystem):
             self._dircache_fill_generation += 1
             return True
 
-    def _canonical_namespace_paths(self, paths, *, follow_final=False):
-        """Resolve namespace paths in bounded waves."""
+    def _canonical_namespace_paths(
+        self, paths, *, follow_final=False, parent_steps=None
+    ):
+        """Resolve namespace paths and optionally record directories crossed by ".."."""
         mapped = {}
         known = {}
         targets = {}
@@ -4194,6 +4219,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     )
                     if link is not None:
                         if link not in targets:
+                            traversed = []
                             target = self._client.readlink(link)
                             parts = target.split("/")
                             if ".." in parts:
@@ -4220,12 +4246,18 @@ class VfsiFileSystem(AbstractFileSystem):
                                             or attrs["type"] != "directory"
                                         ):
                                             return {}, True
+                                        if parent_steps is not None:
+                                            traversed.append(
+                                                self._internalize(resolved)
+                                            )
                                 target = posixpath.join(
                                     resolved, *parts[last_parent + 1 :]
                                 )
-                            targets[link] = target
+                            targets[link] = target, traversed
                         suffix = parent[len(link) :].lstrip("/")
-                        target = targets[link]
+                        target, traversed = targets[link]
+                        if traversed:
+                            parent_steps.setdefault(path, set()).update(traversed)
                         if follow_final and not suffix and target.endswith(("/", "/.")):
                             # A grouped reader needs a regular file. Normalizing
                             # away the directory requirement can admit a writer
@@ -4277,9 +4309,13 @@ class VfsiFileSystem(AbstractFileSystem):
                 return
             keys = list(self.dircache)
             canonical = {}
+            parent_steps = {}
+            probes = {}
             if namespace and keys:
                 probes = {key: posixpath.join(key, ".vfsi-cache-entry") for key in keys}
-                resolved, unknown = self._canonical_namespace_paths(probes.values())
+                resolved, unknown = self._canonical_namespace_paths(
+                    probes.values(), parent_steps=parent_steps
+                )
                 if unknown:
                     self.dircache.clear()
                     return
@@ -4296,7 +4332,11 @@ class VfsiFileSystem(AbstractFileSystem):
                     ):
                         exact.add(key)
                 in_subtree = False
-                for candidate in {key, canonical.get(key, key)}:
+                for candidate in {
+                    key,
+                    canonical.get(key, key),
+                    *parent_steps.get(probes.get(key), ()),
+                }:
                     while candidate != "/":
                         if candidate in subtrees:
                             in_subtree = True
@@ -5999,18 +6039,27 @@ class VfsiFileSystem(AbstractFileSystem):
             attrs = os.fstat(source.fileno())
             callback.set_size(attrs.st_size if source_size is None else source_size)
             if self.backend == "dummy" and mode == "overwrite" and not self._intrans:
-                try:
-                    destination = self._client.stat(self._native_path(internal))
-                except FileNotFoundError:
-                    pass
-                else:
-                    _reject_same_transfer_inode(
+                source_identity = (attrs.st_dev, attrs.st_ino)
+                if self._native_has_deferred_truncate:
+                    open_kwargs["_transfer_source"] = (
                         local_path,
-                        (attrs.st_dev, attrs.st_ino),
-                        internal,
-                        _handle_identity(destination),
+                        source_identity,
                         input_index,
                     )
+                else:
+                    # Older native adapters only support truncating OPEN.
+                    try:
+                        destination = self._client.stat(self._native_path(internal))
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        _reject_same_transfer_inode(
+                            local_path,
+                            source_identity,
+                            internal,
+                            _handle_identity(destination),
+                            input_index,
+                        )
             if create_parents:
                 open_kwargs["_create_parents"] = True
             native_mode = "xb" if mode == "create" else "wb"
@@ -6289,6 +6338,7 @@ class VfsiFileSystem(AbstractFileSystem):
         size=None,
         _defer_cache=False,
         _create_parents=False,
+        _transfer_source=None,
         **kwargs,
     ):
         internal = self._checked_strip_protocol(path)
@@ -6343,6 +6393,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 size=size,
                 defer_cache=_defer_cache,
                 identity=identity,
+                transfer_source=_transfer_source,
             )
             setup = _SCALAR_CACHE_SETUP.get()
             if (
@@ -7459,23 +7510,21 @@ class VfsiFileSystem(AbstractFileSystem):
 
     def symlink(self, target, path, **kwargs):
         target = _path_string(target)
-        with self._cache_mutation([path], namespace=True):
-            link = self._native_path(self._checked_strip_protocol(path))
-            protocols = (
-                (type(self).protocol,)
-                if isinstance(type(self).protocol, str)
-                else type(self).protocol
-            )
-            absolute_target = target.startswith("/") or any(
-                target.startswith((protocol + "://", protocol + "::"))
-                for protocol in protocols
-            )
-            if absolute_target:
-                # Map absolute targets through the configured path prefix.
-                # Relative targets are stored as-is and may resolve outside that
-                # prefix; the server export is the actual security boundary.
-                target = self._native_path(self._checked_strip_protocol(target))
-            self._client.symlink(target, link)
+        protocols = type(self).protocol
+        if isinstance(protocols, str):
+            protocols = (protocols,)
+        scheme, _, suffix = target.partition(":")
+        if (
+            target.startswith("/")
+            or (scheme.lower() in protocols and suffix.startswith("/"))
+            or (scheme in protocols and suffix.startswith(":"))
+        ):
+            # Registered URLs and absolute paths use the configured root.
+            # Relative names, including ordinary colon names, stay literal.
+            target = self._native_path(self._checked_strip_protocol(target))
+        internal = self._checked_strip_protocol(path)
+        with self._cache_mutation([internal], namespace=True, follow_final=False):
+            self._client.symlink(target, self._native_path(internal))
 
     def readlink(self, path):
         return self._client.readlink(
