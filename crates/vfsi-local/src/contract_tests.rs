@@ -3446,6 +3446,60 @@ mod tests {
     }
 
     #[test]
+    fn recursive_copy_rechecks_destination_alias_after_rename() {
+        let (root, mut backend) = fs("copy-alias-rename");
+        std::fs::create_dir_all(root.0.join("source/a")).unwrap();
+        std::fs::create_dir(root.0.join("source/c")).unwrap();
+        std::fs::write(root.0.join("source/b-trigger"), b"trigger").unwrap();
+        std::fs::write(root.0.join("source/c/payload"), b"payload").unwrap();
+        std::fs::create_dir(root.0.join("external")).unwrap();
+        std::fs::create_dir(root.0.join("destination")).unwrap();
+        std::os::unix::fs::symlink("../external", root.0.join("destination/a")).unwrap();
+        std::os::unix::fs::symlink("../source/relocated", root.0.join("destination/c")).unwrap();
+
+        let mut moved = false;
+        let result = vfsi_sync::backend::helpers::copy_tree_batches_with_pages(
+            &mut backend,
+            Path::new("/source"),
+            Path::new("/destination"),
+            false,
+            AttrMask::MODE,
+            |backend, path, masks, cursor| {
+                let (mut entries, next) =
+                    backend.listdir_page_impl(path, masks, cursor, 256, usize::MAX, true)?;
+                entries.sort_by(|a, b| a.file.path().cmp(&b.file.path()));
+                let seeds = (0..entries.len()).map(|_| None).collect();
+                Ok((entries, next, seeds))
+            },
+            |backend, pairs| {
+                // The file between the two directory entries makes the
+                // rename deterministic after checking a and before checking c.
+                if pairs
+                    .iter()
+                    .any(|pair| pair.src_path == Path::new("/source/b-trigger"))
+                {
+                    std::fs::rename(root.0.join("external"), root.0.join("source/relocated"))?;
+                    std::fs::create_dir(root.0.join("external"))?;
+                    moved = true;
+                }
+                vfsi_core::internal::collect_vec_result(backend.vcopy_data_impl(pairs), pairs.len())
+                    .map(|_| ())
+                    .map_err(vfsi_core::IndexedError::into_cause)
+            },
+            std::convert::identity,
+        );
+
+        assert!(moved);
+        assert_eq!(
+            (
+                result.map_err(|error| error.kind()),
+                root.0.join("source/relocated/payload").exists(),
+            ),
+            (Err(std::io::ErrorKind::InvalidInput), false)
+        );
+    }
+
+    #[test]
     fn recursive_copy_preserves_unrelated_destination_aliases() {
         let (root, mut backend) = fs("copy-benign-alias");
         std::fs::create_dir_all(root.0.join("source/sub")).unwrap();
@@ -3461,13 +3515,21 @@ mod tests {
         );
 
         std::fs::create_dir(root.0.join("existing")).unwrap();
-        std::os::unix::fs::symlink("../external", root.0.join("existing/sub")).unwrap();
+        std::fs::create_dir(root.0.join("source/other")).unwrap();
+        std::fs::write(root.0.join("source/other/second"), b"other payload").unwrap();
+        for child in ["sub", "other"] {
+            std::os::unix::fs::symlink("../external", root.0.join("existing").join(child)).unwrap();
+        }
         backend
             .copy_tree_impl(Path::new("/source"), Path::new("/existing"), false, false)
             .unwrap();
         assert_eq!(
             std::fs::read(root.0.join("external/file")).unwrap(),
             b"payload"
+        );
+        assert_eq!(
+            std::fs::read(root.0.join("external/second")).unwrap(),
+            b"other payload"
         );
     }
 

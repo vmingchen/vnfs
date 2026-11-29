@@ -308,8 +308,8 @@ pub fn copy_tree_batches_with_pages<F: VectorBackend + ?Sized>(
                         )
                         .map_err(&map_error)?
                         {
-                            // A directory link can resolve to a source child that
-                            // the copy has not listed yet. Stop as soon as it is found.
+                            // Check each alias against the current source tree.
+                            // A directory can move without changing its identity.
                             if source_identity == Some(id)
                                 || source_contains_directory(backend, source_root, id, &mut page)
                                     .map_err(&map_error)?
