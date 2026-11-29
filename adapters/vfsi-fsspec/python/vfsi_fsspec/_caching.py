@@ -1,8 +1,48 @@
-"""Validated mmap caching shared by direct files and persistent caches."""
+"""Read caches with bounded fills and explicit prefetch ownership."""
 
 import errno
+from contextvars import ContextVar
 
-from fsspec.caching import MMapCache
+from fsspec.caching import BackgroundBlockCache, MMapCache
+
+_BACKGROUND_PREFETCH = ContextVar("vfsi_background_prefetch", default=False)
+
+
+class _DiscardedPrefetch(Exception):
+    pass
+
+
+class _Nfs4BackgroundCache(BackgroundBlockCache):
+    """Allow independent prefetch without taking the reader group's lock."""
+
+    def _fetch_block(self, block_number, log_info="sync"):
+        if log_info != "async":
+            return super()._fetch_block(block_number, log_info)
+        token = _BACKGROUND_PREFETCH.set(True)
+        try:
+            return super()._fetch_block(block_number, log_info)
+        except OSError as error:
+            # Speculation does not own recovery. Let a later demand read
+            # restore its descriptor rather than caching a failed future.
+            raise _DiscardedPrefetch from error
+        finally:
+            _BACKGROUND_PREFETCH.reset(token)
+
+    def _fetch(self, start, end):
+        try:
+            return super()._fetch(start, end)
+        except _DiscardedPrefetch as error:
+            with self._fetch_future_lock:
+                future = self._fetch_future
+                if (
+                    future is not None
+                    and future.done()
+                    and not future.cancelled()
+                    and future.exception() is error
+                ):
+                    self._fetch_future = None
+                    self._fetch_future_block_number = None
+            return super()._fetch(start, end)
 
 
 class _Nfs4MMapCache(MMapCache):

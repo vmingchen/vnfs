@@ -312,7 +312,7 @@ pub(super) async fn concurrent_file_identity(
     connection: Connection,
     tree: Arc<ShareSession>,
     create: CreateRequest,
-) -> CompoundOutcome<u64> {
+) -> CompoundOutcome<u64, OpError> {
     let mut deferred_close = None;
     let result =
         concurrent_file_identity_inner(connection, tree, create, &mut deferred_close).await;
@@ -322,12 +322,13 @@ pub(super) async fn concurrent_file_identity(
     }
 }
 
-pub(super) async fn concurrent_file_identity_inner(
+async fn concurrent_file_identity_inner(
     connection: Connection,
     tree: Arc<ShareSession>,
     create: CreateRequest,
     deferred_close: &mut Option<CloseState>,
-) -> VfResult<u64> {
+) -> OpResult<u64> {
+    let wire = |cause| wire_failure(cause, None);
     let tree_id = tree.tree_id;
     let query = QueryInfoRequest {
         info_type: InfoType::File,
@@ -365,7 +366,7 @@ pub(super) async fn concurrent_file_identity_inner(
     let responses = connection
         .execute_compound(&operations)
         .await
-        .map_err(|error| smb_error(error, 0))?;
+        .map_err(|error| request_wire_error(error, Some(0)))?;
     let OpenCompoundResponseState {
         file_id,
         operation_responses,
@@ -385,7 +386,8 @@ pub(super) async fn concurrent_file_identity_inner(
             require_status(response, Command::Close, 0).map_err(|cause| wire_failure(cause, None))
         },
         |error| smb_error(error, 0),
-    )?;
+    )
+    .map_err(wire)?;
     let identity = if let Some(error) = cardinality_error {
         Err(error)
     } else {
@@ -413,11 +415,8 @@ pub(super) async fn concurrent_file_identity_inner(
     };
     let close = close_compound_on_connection(&tree, file_id, close_result, deferred_close).await;
     match identity {
-        Ok(identity) => close.map(|()| identity).map_err(OpError::into_cause),
-        Err(error) => {
-            let _ = close;
-            Err(error)
-        }
+        Ok(identity) => close.map(|()| identity).map_err(after_prior_dispatch),
+        Err(error) => Err(merge_cleanup_failure(wire(error), close)),
     }
 }
 

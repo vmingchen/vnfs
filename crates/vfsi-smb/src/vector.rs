@@ -1357,7 +1357,7 @@ impl SmbVecFs {
                 queue_deferred_closes(&outcomes, &mut self.deferred_closes, |state| {
                     DeferredClose::new(self.tree.clone(), state)
                 });
-                let identities: VfResult<Vec<_>> =
+                let identities: vfsi_core::OpResult<Vec<_>> =
                     outcomes.into_iter().map(|outcome| outcome.result).collect();
                 identities.as_deref().is_ok_and(identities_are_independent)
             };

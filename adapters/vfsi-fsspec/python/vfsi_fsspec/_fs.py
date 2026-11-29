@@ -33,7 +33,7 @@ from fsspec.core import PickleableTextIOWrapper, get_compression
 from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
 from fsspec.transaction import Transaction
 
-from ._caching import _Nfs4MMapCache
+from ._caching import _BACKGROUND_PREFETCH, _Nfs4BackgroundCache, _Nfs4MMapCache
 
 __all__ = ["VfsiFile", "VfsiFileSystem"]
 
@@ -381,14 +381,18 @@ def _stale_handle_error(path):
 
 def _close_reader_on_exit(reader, exc_type, primary_error, traceback, *, close=None):
     """Preserve file failures and retain native cleanup ownership on exit."""
-    raw = getattr(reader, "_raw", reader)
+    owner = reader.buffer if isinstance(reader, _TextIOWrapper) else reader
+    raw = getattr(owner, "_raw", owner)
     fd = getattr(raw, "_fd", None)
     try:
         (reader.close if close is None else close)()
     except BaseException as cleanup_error:
-        if fd is not None:
-            group = getattr(reader, "_buffer_group", None)
-            tokens = [fd]
+        current_fd = getattr(raw, "_fd", None)
+        if fd is not None or current_fd is not None:
+            group = getattr(reader, "_buffer_group", None) or getattr(
+                owner, "_buffer_group", None
+            )
+            tokens = [fd, current_fd]
             if group is not None:
                 with group._lock:
                     # A failed member exit is still a close request. Its token
@@ -398,7 +402,7 @@ def _close_reader_on_exit(reader, exc_type, primary_error, traceback, *, close=N
                             group._close_requested.add(id(member))
                             break
                     if len(group._close_requested) == len(group.files):
-                        tokens = [member._raw._fd for member in group.files]
+                        tokens.extend(member._raw._fd for member in group.files)
             raw.fs._client.defer_close_many(tokens)
         if primary_error is not None and primary_error is not cleanup_error:
             raise primary_error from cleanup_error
@@ -879,13 +883,20 @@ class _ClientPool:
     def closed(self):
         return not self._clients
 
-    def _choose(self):
+    def _choose_owner(self):
         with self._lock:
             if not self._clients:
                 raise ValueError("filesystem is closed")
             index = self._next_client % len(self._clients)
             self._next_client += 1
-            return index, self._clients[index]
+            return index
+
+    def _active_client(self, owner):
+        # Shutdown clears the session list before waiting on the owner locks.
+        clients = self._clients
+        if not clients:
+            raise ValueError("filesystem is closed")
+        return clients[owner]
 
     def _register(self, owner, native_fd):
         with self._lock:
@@ -1113,15 +1124,17 @@ class _ClientPool:
     def open(self, path, mode, **kwargs):
         self.ensure_ready()
         self._retry_deferred_closes()
-        owner, client = self._choose()
+        owner = self._choose_owner()
         with self._client_locks[owner]:
+            client = self._active_client(owner)
             return self._register(owner, client.open(path, mode, **kwargs))
 
     def open_many(self, paths, modes):
         self.ensure_ready()
         self._retry_deferred_closes()
-        owner, client = self._choose()
+        owner = self._choose_owner()
         with self._client_locks[owner]:
+            client = self._active_client(owner)
             return [self._register(owner, fd) for fd in client.open_many(paths, modes)]
 
     def open_many_independent(self, paths, modes):
@@ -1151,11 +1164,7 @@ class _ClientPool:
         def open_one(index):
             owner = owners[index]
             with self._client_locks[owner]:
-                # Shutdown replaces the list before retiring each session.
-                clients = self._clients
-                if not clients:
-                    raise ValueError("filesystem is closed")
-                client = clients[owner]
+                client = self._active_client(owner)
                 native_fd = client.open(paths[index], modes[index])
                 try:
                     with self._lock:
@@ -1205,7 +1214,10 @@ class _ClientPool:
             with ExitStack() as stack:
                 for lock in self._client_locks:
                     stack.enter_context(lock)
-                for client in self._clients:
+                clients = self._clients
+                if not clients:
+                    raise ValueError("filesystem is closed")
+                for client in clients:
                     client.chdir(path)
                 self._cwd = path
         except BaseException:
@@ -1217,7 +1229,7 @@ class _ClientPool:
     def getcwd(self):
         self.ensure_ready()
         with self._client_locks[0]:
-            return self._clients[0].getcwd()
+            return self._active_client(0).getcwd()
 
     def __getattr__(self, name):
         if name in self._FD_METHODS:
@@ -1252,7 +1264,7 @@ class _ClientPool:
                 if len(owners) > 1:
                     raise ValueError("descriptor vector spans multiple native sessions")
                 if not resolved:
-                    owner, client = self._choose()
+                    owner = self._choose_owner()
                     native_fds = []
                 else:
                     owner = resolved[0][0]
@@ -1261,6 +1273,8 @@ class _ClientPool:
                         resolved = self._resolve_many(tokens)
                         client = resolved[0][2]
                         native_fds = [native_fd for _, native_fd, _ in resolved]
+                    else:
+                        client = self._active_client(owner)
                     try:
                         if (
                             name == "close_many"
@@ -1283,8 +1297,9 @@ class _ClientPool:
         def path_call(*args, **kwargs):
             self.ensure_ready()
             self._retry_deferred_closes()
-            owner, client = self._choose()
+            owner = self._choose_owner()
             with self._client_locks[owner]:
+                client = self._active_client(owner)
                 try:
                     return getattr(client, name)(*args, **kwargs)
                 except OSError as error:
@@ -1356,7 +1371,11 @@ class _RawVfsiFile(io.RawIOBase):
         # A pinned reader still needs its descriptor after a failed reopen.
         return self._fd is not None or self._identity_required
 
+    _read_shutting_down = False
+
     def _ensure_open(self, transfer_source=None):
+        if self.closed or self._read_shutting_down:
+            raise ValueError("I/O operation on closed file")
         if self._broken:
             raise ConnectionError("write handle is unusable after a failed operation")
         self.fs._client.ensure_ready()
@@ -1736,8 +1755,17 @@ class VfsiFile(AbstractBufferedFile):
             self._buffer_size = size
             self._requested_read_end = None
             self.cache_type = cache_type
+            self._background_cache_pid = (
+                os.getpid()
+                if self._buffered_read and cache_type == "background"
+                else None
+            )
+            self._background_quiesced = False
             self._deferred_cache_type = (
-                cache_type if defer_cache and self._buffered_read else None
+                cache_type
+                if self._buffered_read
+                and (defer_cache or cache_type in ("mmap", "background"))
+                else None
             )
             effective_block_size = block_size or self.DEFAULT_BLOCK_SIZE
 
@@ -1748,25 +1776,18 @@ class VfsiFile(AbstractBufferedFile):
                     mode=self._raw._native_mode(),
                     block_size=effective_block_size,
                     cache_type=(
-                        "none"
-                        if self._deferred_cache_type is not None or cache_type == "mmap"
-                        else cache_type
+                        "none" if self._deferred_cache_type is not None else cache_type
                     ),
                     cache_options=(
                         {}
-                        if self._deferred_cache_type is not None or cache_type == "mmap"
+                        if self._deferred_cache_type is not None
                         else self._cache_options
                     ),
                     size=size,
                     identity=identity,
                 )
-                if self._buffered_read and cache_type == "mmap" and not defer_cache:
-                    self.cache = _Nfs4MMapCache(
-                        self.blocksize,
-                        self._fetch_range,
-                        self.size,
-                        **self._cache_options,
-                    )
+                if not defer_cache:
+                    self._initialize_read_cache()
                 if self._buffered_write and self._base_mode == "a":
                     append_size = self._raw.tell() if size is None else size
                     self._raw._pos = append_size
@@ -1817,7 +1838,12 @@ class VfsiFile(AbstractBufferedFile):
         if self._deferred_cache_type is not None:
             cache_type = self._deferred_cache_type
             self._deferred_cache_type = None
-            factory = _Nfs4MMapCache if cache_type == "mmap" else caches[cache_type]
+            if cache_type == "mmap":
+                factory = _Nfs4MMapCache
+            elif cache_type == "background":
+                factory = _Nfs4BackgroundCache
+            else:
+                factory = caches[cache_type]
             self.cache = factory(
                 self.blocksize,
                 self._fetch_range,
@@ -1856,6 +1882,21 @@ class VfsiFile(AbstractBufferedFile):
         )
 
     def _fetch_range(self, start, end):
+        if _BACKGROUND_PREFETCH.get():
+            # A worker borrows the current token. Only a demand read may
+            # restore a retired descriptor or enter the reader group.
+            fd = self._raw._fd
+            if self._raw._read_shutting_down or fd is None:
+                raise OSError(errno.EBADF, "background reader is closing", self.path)
+            size = self._buffer_size
+            length = max(0, (min(end, size) if size is not None else end) - start)
+            if not length:
+                return b""
+            self.fs._check_read_allocation(length, self.path)
+            data = self.fs._client.pread(fd, length, start)
+            if len(data) != length:
+                raise OSError(errno.EIO, "short background read", self.path)
+            return data
         if (
             self._requested_read_end is not None
             and type(self.cache) is caches["readahead"]
@@ -1983,10 +2024,18 @@ class VfsiFile(AbstractBufferedFile):
             raise
 
     def read(self, size=-1):
+        if self.closed or self._raw._read_shutting_down:
+            raise ValueError("I/O operation on closed file")
         if not self._has_read_cache():
             return self._raw.read(size)
-        if self.closed:
-            raise ValueError("I/O operation on closed file")
+        if (
+            self._background_cache_pid is not None
+            and self._background_cache_pid != os.getpid()
+        ):
+            # The child cannot use executor locks or futures from the parent.
+            self._deferred_cache_type = "background"
+            self._initialize_read_cache()
+            self._background_cache_pid = os.getpid()
         if size is not None:
             size = operator.index(size)
         if (
@@ -2256,6 +2305,9 @@ class VfsiFile(AbstractBufferedFile):
             return self._raw.seekable()
         return super().seekable()
 
+    def __exit__(self, *args):
+        _close_reader_on_exit(self, *args)
+
     def close(self):
         group = self._buffer_group
         if group is not None and group._finalizing_wrappers and self._raw.writable():
@@ -2269,6 +2321,7 @@ class VfsiFile(AbstractBufferedFile):
             if group is not None and not group._group_closed:
                 group.request_close(self)
             return
+        self._quiesce_background_cache()
         if self._write_failed and self._buffer_group is None:
             # A failed upload may have committed a prefix. Release any remaining
             # descriptor without flushing or replaying its buffered bytes.
@@ -2319,6 +2372,28 @@ class VfsiFile(AbstractBufferedFile):
     @closed.setter
     def closed(self, value):
         self._closed = value
+
+    def _quiesce_background_cache(self):
+        if (
+            self._background_cache_pid is None
+            or self._background_quiesced
+            or self.cache is None
+        ):
+            return
+        lock = (
+            self._buffer_group._lock
+            if self._buffer_group is not None
+            else self.fs._client._lock
+        )
+        with lock:
+            self._raw._read_shutting_down = True
+        if self._background_cache_pid != os.getpid():
+            self.cache = None
+            return
+        # fsspec 2024.12 lacks close(). Join here before releasing the token.
+        # Direct shutdown also permits a retry if joining was interrupted.
+        self.cache._thread_executor.shutdown(wait=True, cancel_futures=True)
+        self._background_quiesced = True
 
     def _close_read_cache(self):
         close = getattr(getattr(self, "cache", None), "close", None)
@@ -2428,6 +2503,7 @@ class _BufferGroup:
             file
             for file in self.files
             if not file.closed
+            and not file._raw._read_shutting_down
             and file._has_read_cache()
             and type(getattr(file, "cache", None)) is type(current_cache)
             and file.blocksize == current.blocksize
@@ -3171,6 +3247,16 @@ class _BufferGroup:
         with self._lock:
             if self._group_closed:
                 return
+            quiesce_error = None
+            for member in self.files:
+                try:
+                    # Workers only borrow scalar handles, so joining cannot
+                    # wait on the group lock held here.
+                    member._quiesce_background_cache()
+                except BaseException as error:
+                    quiesce_error = quiesce_error or error
+            if quiesce_error is not None:
+                raise quiesce_error
             members = {
                 member._raw._fd: member
                 for member in self.files

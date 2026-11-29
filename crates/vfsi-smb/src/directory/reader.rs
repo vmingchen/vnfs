@@ -78,7 +78,7 @@ impl DirectoryReader {
         })
     }
 
-    fn file_id(&self) -> VfResult<FileId> {
+    pub(super) fn file_id(&self) -> VfResult<FileId> {
         if !self.tree.is_current() {
             return Err(vfsi_core::internal::errors::transport(
                 vfsi_core::TransportKind::Other,
@@ -89,8 +89,12 @@ impl DirectoryReader {
             .ok_or_else(|| std::io::Error::from_raw_os_error((ERR_EBADF) as i32))
     }
 
-    pub(super) async fn current_path(&mut self, fallback: &Path) -> VfResult<(PathBuf, u64)> {
-        let file_id = self.file_id()?;
+    pub(super) async fn current_path(
+        &mut self,
+        fallback: &Path,
+    ) -> vfsi_core::OpResult<(PathBuf, u64)> {
+        let wire = |cause| wire_failure(cause, None);
+        let file_id = self.file_id().map_err(vfsi_core::OpError::not_attempted)?;
         // Put the mandatory identity query first so an unsupported name class
         // cannot cascade into it. Older servers can use the saved spelling
         // only while the caller verifies that it still names this identity.
@@ -128,24 +132,26 @@ impl DirectoryReader {
             .connection
             .execute_compound(&operations)
             .await
-            .map_err(|error| smb_error(error, 0))?;
-        let frames = collect_compound(frames, count)?;
-        require_status(&frames[0], Command::QueryInfo, 0)?;
+            .map_err(|error| request_wire_error(error, Some(0)))?;
+        let frames = collect_compound(frames, count).map_err(wire)?;
+        require_status(&frames[0], Command::QueryInfo, 0).map_err(wire)?;
         let identity = QueryInfoResponse::unpack(&mut ReadCursor::new(&frames[0].body))
-            .map_err(|error| smb_error(error, 0))?;
+            .map_err(|error| wire(smb_error(error, 0)))?;
         let identity = u64::from_le_bytes(
             identity
                 .output_buffer
                 .get(..8)
                 .ok_or_else(|| {
-                    vfsi_core::internal::errors::invalid_reply("short SMB directory identity")
+                    wire(vfsi_core::internal::errors::invalid_reply(
+                        "short SMB directory identity",
+                    ))
                 })?
                 .try_into()
                 .expect("identity length checked"),
         );
         let path = if self.names_supported {
             let frame = &frames[1];
-            require_command(frame, Command::QueryInfo, 0)?;
+            require_command(frame, Command::QueryInfo, 0).map_err(wire)?;
             if matches!(
                 frame.header.status,
                 NtStatus::INVALID_INFO_CLASS
@@ -155,10 +161,10 @@ impl DirectoryReader {
                 self.names_supported = false;
                 fallback.to_path_buf()
             } else {
-                require_status(frame, Command::QueryInfo, 0)?;
+                require_status(frame, Command::QueryInfo, 0).map_err(wire)?;
                 let response = QueryInfoResponse::unpack(&mut ReadCursor::new(&frame.body))
-                    .map_err(|error| smb_error(error, 0))?;
-                directory_name(&response.output_buffer)?
+                    .map_err(|error| wire(smb_error(error, 0)))?;
+                directory_name(&response.output_buffer).map_err(wire)?
             }
         } else {
             fallback.to_path_buf()
@@ -166,7 +172,7 @@ impl DirectoryReader {
         Ok((path, identity))
     }
 
-    pub(super) async fn close(&mut self) -> VfRes {
+    pub(super) async fn close(&mut self) -> vfsi_core::OpResult<()> {
         if let Some(owner) = self.take_close_owner() {
             Self::close_owner(owner).await?;
         }
@@ -179,10 +185,9 @@ impl DirectoryReader {
             .map(|file_id| DeferredClose::new(self.tree.clone(), CloseState::Ready(file_id)))
     }
 
-    async fn close_owner(mut owner: DeferredClose) -> VfRes {
-        owner.attempt().await.map_err(|error| {
+    async fn close_owner(mut owner: DeferredClose) -> vfsi_core::OpResult<()> {
+        owner.attempt().await.inspect_err(|_| {
             owner.tree.retain_directory_close(owner.state);
-            error.into_cause()
         })
     }
 
@@ -200,7 +205,13 @@ impl DirectoryReader {
                     0
                 }),
                 file_index: 0,
-                file_id: self.file_id().map_err(wire)?,
+                file_id: self.file_id().map_err(|cause| {
+                    if dispatched {
+                        vfsi_core::OpError::failed(cause, None)
+                    } else {
+                        vfsi_core::OpError::not_attempted(cause)
+                    }
+                })?,
                 output_buffer_length: self.buffer_len,
                 file_name: "*".to_owned(),
             };
@@ -463,11 +474,38 @@ mod tests {
             }
             let error = fs.runtime.block_on(retained.next_batch(false)).unwrap_err();
             assert!(vfsi_core::transport_kind(error.cause()).is_some());
+            assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
             if auto_reconnect {
                 assert!(
                     error.to_string().contains("session was invalidated"),
                     "{error}"
                 );
+                let root = Path::new("/");
+                let stale = DirPageCursor::new(SmbDirectoryCursor {
+                    reader: retained,
+                    buffered: VecDeque::from([{
+                        let mut entry = DirectoryEntry::default();
+                        entry.name = "valid-entry".into();
+                        entry
+                    }]),
+                    directory: fs.abs_path(root),
+                    probe_files: false,
+                });
+                let results = fs
+                    .vlistdir_pages_impl(
+                        &[root, root],
+                        AttrMask::MODE,
+                        vec![Some(stale), None],
+                        1,
+                        1,
+                        true,
+                    )
+                    .unwrap();
+                assert_eq!(results.len(), 2);
+                let error = results[0].as_ref().err().expect("stale cursor");
+                assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+                assert!(vfsi_core::transport_kind(error.cause()).is_some());
+                assert!(results[1].is_ok());
             }
         }
     }

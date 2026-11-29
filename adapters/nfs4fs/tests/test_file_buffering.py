@@ -4,6 +4,7 @@ import errno
 import io
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import fsspec
 import pytest
@@ -1906,3 +1907,129 @@ def test_lazy_reader_without_identity_cannot_reopen_replacement(dummy_fs, monkey
         assert error.value.errno == errno.ESTALE
         assert reader.tell() == 2
     assert not pool._fds
+
+
+@pytest.mark.parametrize("cancel_close", [False, True])
+def test_background_reader_close_keeps_descriptor_until_prefetch_stops(
+    dummy_fs, monkeypatch, cancel_close
+):
+    fs = dummy_fs
+    fs.pipe_file("/background", b"0123456789abcdef")
+    reader = fs.open("/background", "rb", block_size=4, cache_type="background")
+    cache = reader.cache
+    main = threading.get_ident()
+    prefetch_entered = threading.Event()
+    release_prefetch = threading.Event()
+    shutdown_entered = threading.Event()
+    original_fetch = cache.fetcher
+    shutdown = cache._thread_executor.shutdown
+    cancelled = KeyboardInterrupt("interrupted background shutdown")
+
+    def pause_prefetch(start, end):
+        if threading.get_ident() != main:
+            prefetch_entered.set()
+            assert release_prefetch.wait(5)
+        return original_fetch(start, end)
+
+    def record_shutdown(*args, **kwargs):
+        shutdown_entered.set()
+        if cancel_close and not release_prefetch.is_set():
+            raise cancelled
+        return shutdown(*args, **kwargs)
+
+    monkeypatch.setattr(cache, "fetcher", pause_prefetch)
+    monkeypatch.setattr(cache._thread_executor, "shutdown", record_shutdown)
+    try:
+        assert reader.read(1) == b"0"
+        assert prefetch_entered.wait(5)
+        token = reader._fd
+        if cancel_close:
+            with pytest.raises(KeyboardInterrupt) as failure:
+                reader.__exit__(None, None, None)
+            assert failure.value is cancelled
+            assert fs._client._deferred_close == {token}
+            fs.info("/background")
+            assert not fs._client._fds
+        else:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                closing = executor.submit(reader.close)
+                try:
+                    assert shutdown_entered.wait(5)
+                    assert fs._client.descriptor_valid(token)
+                    assert not reader._raw.closed
+                finally:
+                    release_prefetch.set()
+                closing.result(timeout=5)
+    finally:
+        release_prefetch.set()
+        reader.close()
+    assert reader.closed
+    assert not fs._client._fds and not fs._client._deferred_close
+
+
+def test_background_cache_keeps_grouped_foreground_reads(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    paths = ["/first", "/second"]
+    fs.pipe(dict(zip(paths, [b"0123456789abc", b"abcdefghijklm"])))
+    vectors = _record_calls(monkeypatch, fs._client, "preadv")
+    files = fs.open_many(
+        [OpenFile(fs, path, "rb") for path in paths],
+        block_size=4,
+        cache_type="background",
+    )
+    try:
+        assert files[0].read(1) == b"0"
+        assert files[1].read(1) == b"a"
+        assert len(vectors) == 1
+        assert vectors[0][0][2] == [4, 4]
+    finally:
+        fs.commit_many(files)
+    assert not fs._client._fds
+
+
+def test_background_prefetch_reconnect_leaves_reopen_to_grouped_reader(
+    dummy_fs, monkeypatch
+):
+    fs = dummy_fs
+    paths = ["/first", "/second"]
+    fs.pipe(dict(zip(paths, [b"0123456789abcdef", b"abcdefghijklmnop"])))
+    files = fs.open_many(
+        [OpenFile(fs, path, "rb") for path in paths],
+        block_size=4,
+        cache_type="background",
+    )
+    reader = files[0]
+    entered = threading.Event()
+    release = threading.Event()
+    pread = fs._client.pread
+    main = threading.get_ident()
+
+    def pause_prefetch(token, length, offset):
+        if threading.get_ident() != main and not release.is_set():
+            entered.set()
+            assert release.wait(5)
+        return pread(token, length, offset)
+
+    monkeypatch.setattr(fs._client, "pread", pause_prefetch)
+    try:
+        assert reader.read(1) == b"0"
+        assert entered.wait(5)
+        future = reader.cache._fetch_future
+        original = reader._fd
+        fs._client.reconnect()
+        reader.seek(8)
+        assert reader.read(1) == b"8"
+        reopened = reader._fd
+        assert reopened != original
+        release.set()
+        assert future.exception(timeout=5) is not None
+
+        reader.seek(4)
+        assert reader.read(1) == b"4"
+        assert reader._fd == reopened
+        assert fs._client.descriptor_valid(reopened)
+        assert set(fs._client._fds) <= {file._fd for file in files}
+    finally:
+        release.set()
+        fs.commit_many(files)
+    assert not fs._client._fds

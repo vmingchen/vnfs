@@ -4,6 +4,7 @@
 //! returns ESTALE; it must never redirect probes into a replacement directory.
 use super::*;
 use smb2::client::DirectoryEntry;
+use vfsi_core::{FailureState, OpError, OpResult};
 mod reader;
 use reader::DirectoryReader;
 use std::collections::VecDeque;
@@ -73,7 +74,7 @@ impl SmbVecFs {
         &mut self,
         requests: &[(usize, CreateRequest)],
         reparse_points: &mut [bool],
-    ) -> VfRes {
+    ) -> OpResult<()> {
         if requests.is_empty() {
             return Ok(());
         }
@@ -86,14 +87,30 @@ impl SmbVecFs {
         queue_deferred_closes(&outcomes, &mut self.deferred_closes, |id| {
             DeferredClose::new(self.tree.clone(), id)
         });
+        let mut first_error = None;
         for ((index, _), outcome) in requests.iter().zip(outcomes) {
-            reparse_points[*index] = outcome.result.map_err(OpError::into_cause)?;
+            match outcome.result {
+                Ok(reparse) => reparse_points[*index] = reparse,
+                Err(error) => {
+                    // All jobs were submitted. An early known-unsent item
+                    // must not conceal a later uncertain transport failure.
+                    if error.state() == FailureState::Unknown
+                        && vfsi_core::transport_kind(error.cause()).is_some()
+                    {
+                        return Err(error);
+                    }
+                    first_error = first_error.or(Some(error));
+                }
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
-    fn verify_probe_directory(&mut self, path: &Path, identity: u64) -> VfRes {
-        let mut request = self.open_request(&self.path_string(path)?, libc::O_RDONLY)?;
+    fn verify_probe_directory(&mut self, path: &Path, identity: u64) -> OpResult<()> {
+        let path = self.path_string(path).map_err(OpError::not_attempted)?;
+        let mut request = self
+            .open_request(&path, libc::O_RDONLY)
+            .map_err(OpError::not_attempted)?;
         // This is an identity check, so a root operand reached through an
         // ordinary directory symlink must retain its normal follow semantics.
         request.create_options = 1; // FILE_DIRECTORY_FILE.
@@ -109,22 +126,30 @@ impl SmbVecFs {
             self.deferred_closes
                 .push(DeferredClose::new(self.tree.clone(), file_id));
         }
+        let stale = |message| {
+            OpError::failed(
+                vfsi_core::internal::errors::with_message(
+                    std::io::Error::from_raw_os_error(libc::ESTALE),
+                    message,
+                ),
+                None,
+            )
+        };
         match outcome.result {
             Ok(actual) if actual == identity => Ok(()),
-            Ok(_) => Err(vfsi_core::internal::errors::with_message(
-                std::io::Error::from_raw_os_error(libc::ESTALE),
-                "SMB directory probe path no longer names the retained directory",
+            Ok(_) => Err(stale(
+                "SMB directory probe path no longer names the retained directory".to_owned(),
             )),
             Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
+                if error.state() == FailureState::Failed
+                    && matches!(
+                        error.cause().kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
             {
-                Err(vfsi_core::internal::errors::with_message(
-                    std::io::Error::from_raw_os_error(libc::ESTALE),
-                    format!("SMB directory probe path is unavailable: {error}"),
-                ))
+                Err(stale(format!(
+                    "SMB directory probe path is unavailable: {error}"
+                )))
             }
             Err(error) => Err(error),
         }
@@ -160,7 +185,6 @@ impl SmbVecFs {
         page_size: usize,
         probe_files: bool,
     ) -> vfsi_core::OpResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
-        use vfsi_core::OpError;
         if page_size == 0 {
             return Err(OpError::not_attempted(
                 std::io::ErrorKind::InvalidInput.into(),
@@ -178,6 +202,7 @@ impl SmbVecFs {
                         std::io::ErrorKind::InvalidInput.into(),
                     ));
                 }
+                state.reader.file_id().map_err(OpError::not_attempted)?;
                 state
             }
             None => {
@@ -224,6 +249,7 @@ impl SmbVecFs {
                         state.buffered = batch.into();
                     }
                     None => {
+                        dispatched = true;
                         complete = true;
                         break;
                     }
@@ -240,8 +266,15 @@ impl SmbVecFs {
             let (path, identity) = self
                 .runtime
                 .block_on(state.reader.current_path(&state.directory))
-                .map_err(wire)?;
-            self.verify_probe_directory(&path, identity).map_err(wire)?;
+                .map_err(|error| {
+                    if dispatched {
+                        after_prior_dispatch(error)
+                    } else {
+                        error
+                    }
+                })?;
+            self.verify_probe_directory(&path, identity)
+                .map_err(after_prior_dispatch)?;
             Some((path, identity))
         } else {
             None
@@ -270,14 +303,15 @@ impl SmbVecFs {
             probes.push((index, create));
             if probes.len() == 32 {
                 self.probe_reparse_point_batch(&probes, &mut reparse)
-                    .map_err(wire)?;
+                    .map_err(after_prior_dispatch)?;
                 probes.clear();
             }
         }
         self.probe_reparse_point_batch(&probes, &mut reparse)
-            .map_err(wire)?;
+            .map_err(after_prior_dispatch)?;
         if let Some((path, identity)) = probe_directory {
-            self.verify_probe_directory(&path, identity).map_err(wire)?;
+            self.verify_probe_directory(&path, identity)
+                .map_err(after_prior_dispatch)?;
         }
         let entries = page
             .into_iter()
@@ -293,7 +327,9 @@ impl SmbVecFs {
             .collect::<VfResult<Vec<_>>>()
             .map_err(wire)?;
         if complete {
-            self.runtime.block_on(state.reader.close()).map_err(wire)?;
+            self.runtime
+                .block_on(state.reader.close())
+                .map_err(after_prior_dispatch)?;
         }
         let next = (!complete).then(|| DirPageCursor::new(state));
         Ok((entries, next))
