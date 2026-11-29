@@ -619,6 +619,7 @@ handle_contract!(PagedBackend);
 #[derive(Default)]
 struct LegacyDirectoryBackend {
     scalar: ScalarOnly,
+    entries: Vec<VfAttrs>,
     calls: usize,
     last_fields: Option<vfsi_sync::AttrMask>,
 }
@@ -645,8 +646,33 @@ impl VectorBackend for LegacyDirectoryBackend {
     ) -> VfResult<Vec<VfAttrs>> {
         self.calls += 1;
         self.last_fields = Some(fields);
-        Ok(Vec::new())
+        Ok(std::mem::take(&mut self.entries))
     }
+}
+
+#[test]
+fn budgeted_listing_reuses_the_backend_owned_vector() {
+    let dir = std::path::Path::new("/tree");
+    let entry = dir.join("entry");
+    let mut backend = LegacyDirectoryBackend {
+        entries: vec![VfAttrs {
+            file: FileOperand::from_os_path(&entry),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let allocation = backend.entries.as_ptr();
+    let mut budget = vfsi_core::internal::TraversalBudget::new(1, entry.as_os_str().len());
+    let entries = backend
+        .listdir_budgeted_impl(dir, vfsi_sync::AttrMask::MODE, &mut budget, None)
+        .unwrap();
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].file.path(), Some(entry.as_path()));
+    assert_eq!(entries.as_ptr(), allocation);
+    assert_eq!(budget.remaining_entries(), 0);
+    assert_eq!(budget.remaining_path_bytes(), 0);
+    assert_eq!(backend.calls, 1);
 }
 
 #[test]

@@ -3,6 +3,7 @@
 import bz2
 import errno
 import gzip
+import io
 import lzma
 import os
 import shutil
@@ -697,6 +698,32 @@ def test_short_codec_read_does_not_allocate_the_configured_limit(
             tracemalloc.stop()
     assert got == {"readline": b"x\n", "readlines": [b"x\n", b"y\n"]}.get(method, data)
     assert peak < 1 << 20
+
+
+def test_codec_readinto_fills_buffer_across_short_raw_reads(dummy_fs, monkeypatch):
+    class ShortReads(io.RawIOBase):
+        def __init__(self, source):
+            self.source = source
+
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            return self.source.readinto(memoryview(buffer)[:2])
+
+    monkeypatch.setitem(
+        compr, "prr_short_reads", lambda file, mode: io.BufferedReader(ShortReads(file))
+    )
+    dummy_fs.pipe_file("/compressed", b"abcdefghij")
+    with dummy_fs.open("/compressed", "rb", compression="prr_short_reads") as file:
+        output = bytearray(b"!" * 6)
+        assert file.readinto1(output) == 2
+        assert output == b"ab!!!!"
+        assert file.readinto(output) == 6
+        assert output == b"cdefgh"
+        assert file.readinto(output) == 2
+        assert output == b"ijefgh"
+        assert file.readinto(output) == 0
 
 
 @pytest.mark.parametrize("method", ["readinto", "readinto1"])

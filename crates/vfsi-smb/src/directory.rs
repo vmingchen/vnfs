@@ -290,30 +290,28 @@ impl SmbVecFs {
         Ok((entries, next))
     }
 
-    pub(super) fn listdir_collect(
+    pub(super) fn visit_directory_entries(
         &mut self,
         dir: &Path,
         masks: AttrMask,
         max_count: usize,
         recursive: bool,
-    ) -> VfResult<Vec<VfAttrs>> {
-        let mut output = Vec::new();
+        mut visit: impl FnMut(VfAttrs) -> bool,
+    ) -> VfResult<()> {
+        let mut remaining = if max_count == 0 {
+            usize::MAX
+        } else {
+            max_count
+        };
         let mut pending = vec![Path::new("/").join(self.abs_path(dir))];
         while let Some(current) = pending.pop() {
             let mut cursor = None;
             let mut children = Vec::new();
             loop {
-                let remaining = if max_count == 0 {
-                    usize::MAX
-                } else {
-                    max_count.saturating_sub(output.len())
-                };
-                if remaining == 0 {
-                    break;
-                }
                 let (entries, next) =
                     self.read_directory_page(&current, masks, cursor, remaining.min(256))?;
-                for entry in &entries {
+                remaining -= entries.len();
+                for entry in entries {
                     if recursive && entry.ftype == VfType::Directory {
                         children.push(
                             entry
@@ -323,19 +321,21 @@ impl SmbVecFs {
                                 .to_path_buf(),
                         );
                     }
+                    if !visit(entry) {
+                        return Ok(());
+                    }
                 }
-                output.extend(entries);
+                if remaining == 0 {
+                    return Ok(());
+                }
                 cursor = next;
                 if cursor.is_none() {
                     break;
                 }
             }
             pending.extend(children.into_iter().rev());
-            if max_count != 0 && output.len() >= max_count {
-                break;
-            }
         }
-        Ok(output)
+        Ok(())
     }
 }
 

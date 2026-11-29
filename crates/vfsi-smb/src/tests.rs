@@ -4020,6 +4020,47 @@ fn live_prr_concurrent_path_reads_recover_every_disconnected_sibling() {
 }
 
 #[test]
+fn live_budgeted_listing_stops_before_fetching_the_whole_directory() {
+    let Some(mut fs) = sync_test_backend() else {
+        return;
+    };
+    let local_root = std::env::var("VFSI_SMB_LOCAL_ROOT").unwrap();
+    let name = format!("vfsi-list-budget-{}", std::process::id());
+    let directory = Path::new("/").join(&name);
+    let local = Path::new(&local_root).join(&name);
+    std::fs::create_dir(&local).unwrap();
+    let suffix = "x".repeat(180);
+    let count = 768;
+    for index in 0..count {
+        std::fs::write(local.join(format!("{index:04}-{suffix}")), []).unwrap();
+    }
+
+    let masks = AttrMask::MODE;
+    let sent = |fs: &SmbVecFs| fs.client.diagnostics().primary.metrics.requests_sent;
+    let start = sent(&fs);
+    assert_eq!(
+        fs.listdir_impl(&directory, masks, 0, false).unwrap().len(),
+        count
+    );
+    let full_requests = sent(&fs) - start;
+
+    let mut budget = vfsi_core::internal::TraversalBudget::new(count, 1);
+    let start = sent(&fs);
+    let error = fs
+        .listdir_budgeted_impl(&directory, masks, &mut budget, None)
+        .unwrap_err();
+    let bounded_requests = sent(&fs) - start;
+    fs.shutdown().unwrap();
+    std::fs::remove_dir_all(local).unwrap();
+
+    assert_eq!(error.raw_os_error(), Some(libc::EFBIG));
+    assert!(
+        bounded_requests < full_requests,
+        "over-budget listing sent {bounded_requests} requests; full listing sent {full_requests}"
+    );
+}
+
+#[test]
 fn live_collected_directory_paths_resolve_once_after_chdir() {
     let Some(mut fs) = sync_test_backend() else {
         return;

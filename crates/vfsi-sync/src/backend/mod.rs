@@ -579,6 +579,10 @@ pub trait VectorBackend: HandleBackend {
     }
 
     /// Collect one directory while accounting for an existing traversal budget.
+    ///
+    /// The default checks the vector returned by `listdir_impl` in place.
+    /// Backends with incremental listings should override this method to stop
+    /// fetching entries when the budget is exhausted.
     fn listdir_budgeted_impl(
         &mut self,
         dir: &Path,

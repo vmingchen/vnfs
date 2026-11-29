@@ -1152,14 +1152,17 @@ class _OwnedStream(io.IOBase):
         method = getattr(self._stream, "read1", self._stream.read)
         return self._read_bounded(method, size, single=True)
 
-    def readinto(self, b):
+    def _readinto(self, b, read):
         view = _writable_byte_view(b)
-        data = self.read1(len(view))
+        data = read(len(view))
         view[: len(data)] = data
         return len(data)
 
+    def readinto(self, b):
+        return self._readinto(b, self.read)
+
     def readinto1(self, b):
-        return self.readinto(b)
+        return self._readinto(b, self.read1)
 
     def peek(self, size=0):
         # Codecs treat size as a hint and may return more; check actual bytes.
