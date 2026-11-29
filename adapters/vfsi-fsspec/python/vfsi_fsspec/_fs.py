@@ -2705,11 +2705,11 @@ class _ContextFileChains(list):
         chains, self._chains = self._chains, ()
         for mode, chain in chains:
             for stream in reversed(chain):
-                if "r" not in mode and not stream.closed:
-                    try:
+                try:
+                    if "r" not in mode and not stream.closed:
                         stream.flush()
-                    except BaseException as error:
-                        first_error = first_error or error
+                except BaseException as error:
+                    first_error = first_error or error
                 try:
                     _close_reader_on_exit(stream, None, None, None)
                 except BaseException as error:

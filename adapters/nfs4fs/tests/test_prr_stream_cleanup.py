@@ -336,6 +336,43 @@ def test_openfiles_preserves_body_error_and_retires_siblings(
         assert not fs._client._fds
 
 
+@pytest.mark.parametrize("transaction_owner", ["direct", "target", "cache"])
+@pytest.mark.parametrize("body_fails", [False, True])
+def test_detached_transaction_text_stream_still_finishes_its_siblings(
+    dummy_fs, tmp_path, transaction_owner, body_fails
+):
+    from fsspec.core import OpenFiles
+
+    fs = dummy_fs
+    source = fs
+    if transaction_owner != "direct":
+        source = fsspec.filesystem(
+            "blockcache", fs=fs, cache_storage=str(tmp_path / "cache")
+        )
+    owner = source if transaction_owner == "cache" else fs
+    entries = [OpenFile(source, path, "wt") for path in ("/first", "/second")]
+    primary = RuntimeError("body error before transactional cleanup")
+    error_type = RuntimeError if body_fails else ValueError
+    with owner.transaction:
+        with pytest.raises(error_type) as caught:
+            with OpenFiles(entries, mode="wt", fs=source) as (first, second):
+                detached = first.detach()
+                second.write("second text")
+                if body_fails:
+                    raise primary
+        if body_fails:
+            assert caught.value is primary
+            assert isinstance(primary.__cause__, ValueError)
+        assert second.closed
+        assert all(not entry.fobjects for entry in entries)
+        # detach() transferred the binary stream back to the caller.
+        detached.write(b"first data")
+
+    assert fs.cat_file("/first") == b"first data"
+    assert fs.cat_file("/second") == b"second text"
+    assert not fs._client._fds
+
+
 @pytest.mark.parametrize("mode", ["rb", "rt"])
 def test_overlapping_openfiles_close_only_their_returned_streams(dummy_fs, mode):
     from fsspec.core import OpenFiles
