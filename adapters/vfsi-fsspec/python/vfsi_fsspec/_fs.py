@@ -1264,6 +1264,9 @@ def _open_with_wrappers(fs, opener, path, mode="rb", compression=None, **kwargs)
     codec = get_compression(path, compression) if compression is not None else None
     base_mode = _normalize_mode(mode, compression=codec)
     text = "b" not in mode
+    if codec is None and not text:
+        # The opener transfers the binary stream directly to the caller.
+        return opener(path, mode, **kwargs)
     text_kwargs = {
         key: kwargs.pop(key)
         for key in ("encoding", "errors", "newline")
@@ -1573,12 +1576,15 @@ class _ClientPool:
 
     def _resolve_many(self, tokens):
         resolved = []
-        for index, token in enumerate(tokens):
-            try:
-                resolved.append(self._resolve(token))
-            except _RetiredDescriptorError as error:
-                error.index = index
-                raise
+        with self._lock:
+            for index, token in enumerate(tokens):
+                try:
+                    owner, native_fd = self._fds[token]
+                    resolved.append((owner, native_fd, self._clients[owner]))
+                except (KeyError, IndexError):
+                    error = _RetiredDescriptorError(errno.EBADF, "Bad file descriptor")
+                    error.index = index
+                    raise error from None
         return resolved
 
     def descriptor_valid(self, token):
@@ -5095,6 +5101,14 @@ class VfsiFileSystem(AbstractFileSystem):
 
     @classmethod
     def _strip_protocol(cls, path):
+        if (
+            type(path) is str
+            and path.startswith("/")
+            and not path.endswith("/")
+            and "//" not in path
+            and "/." not in path
+        ):
+            return path
         if isinstance(path, list):
             return [cls._strip_protocol(p) for p in path]
         path = _path_string(path)

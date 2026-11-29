@@ -57,6 +57,8 @@ from ._fs import (
 _CACHE_FORMAT_KEY = "nfs4fs_blockcache_format"
 _CACHE_FORMAT = 1
 _MAX_FAST_JSON_BLOCKS = 4096
+_MAX_FAST_JSON_RECORDS = 128
+_MAX_BLOCKS_PER_SMALL_RECORD = _MAX_FAST_JSON_BLOCKS // _MAX_FAST_JSON_RECORDS
 _CACHE_LOCK_NAME = ".vfsi-cache.lock"
 _SEED_INVALIDATIONS_NAME = ".vfsi-invalidated-seeds.json"
 _PATCH_MARKER = "_nfs4fs_blockcache_compat"
@@ -120,25 +122,30 @@ def _load_json_metadata(filename):
     try:
         with open(filename, encoding="utf-8") as file:
             records = json.load(file)
-        if not isinstance(records, dict) or not all(
-            isinstance(detail, dict) for detail in records.values()
-        ):
+        if not isinstance(records, dict):
             raise ValueError("Cache metadata must map paths to records")
+        names = set()
+        collisions = set()
+        for detail in records.values():
+            if not isinstance(detail, dict):
+                raise ValueError("Cache metadata must map paths to records")
+            name = detail.get("fn")
+            if isinstance(name, str):
+                if "/" in name or not name:
+                    name = os.path.normpath(name)
+                if name in names:
+                    collisions.add(name)
+                names.add(name)
+            blocks = detail.get("blocks")
+            if isinstance(blocks, list):
+                try:
+                    detail["blocks"] = set(blocks)
+                except TypeError as error:
+                    raise ValueError("Cache block entries must be hashable") from error
     except ValueError as error:
         raise ValueError(
             f"Invalid JSON metadata in persistent cache {filename!r}"
         ) from error
-    names = set()
-    collisions = set()
-    for detail in records.values():
-        name = detail.get("fn")
-        if isinstance(name, str):
-            name = os.path.normpath(name)
-            if name in names:
-                collisions.add(name)
-            names.add(name)
-        if isinstance(detail.get("blocks"), list):
-            detail["blocks"] = set(detail["blocks"])
     if collisions:
         # Cache versions that used the mapper directly could publish several
         # objects into one backing file. None of those records can be trusted.
@@ -164,19 +171,29 @@ def _save_json_metadata(records, filename):
     try:
         with ExitStack() as stack:
             stack.push(partial(_close_reader_on_exit, file))
-            file.write("{")
-            separator = ""
-            for path, detail in records.items():
-                file.write(separator)
-                file.write(encoder.encode(path))
-                file.write(":")
-                blocks = detail.get("blocks")
-                if isinstance(blocks, list) and len(blocks) > _MAX_FAST_JSON_BLOCKS:
-                    file.writelines(encoder.iterencode(detail))
-                else:
-                    file.write(encoder.encode(detail))
-                separator = ","
-            file.write("}")
+            # Bound the one-shot encoder and stream large block lists.
+            if len(records) <= _MAX_FAST_JSON_RECORDS and all(
+                (blocks := detail.get("blocks")) is True
+                or (
+                    type(blocks) is list and len(blocks) <= _MAX_BLOCKS_PER_SMALL_RECORD
+                )
+                for detail in records.values()
+            ):
+                file.write(encoder.encode(records))
+            else:
+                file.write("{")
+                separator = ""
+                for path, detail in records.items():
+                    file.write(separator)
+                    file.write(encoder.encode(path))
+                    file.write(":")
+                    blocks = detail.get("blocks")
+                    if isinstance(blocks, list) and len(blocks) > _MAX_FAST_JSON_BLOCKS:
+                        file.writelines(encoder.iterencode(detail))
+                    else:
+                        file.write(encoder.encode(detail))
+                    separator = ","
+                file.write("}")
         os.replace(file.name, filename)
     except BaseException as primary:
         try:

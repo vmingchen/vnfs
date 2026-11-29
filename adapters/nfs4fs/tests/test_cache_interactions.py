@@ -727,10 +727,18 @@ def test_blockcache_uses_json_on_initial_load_and_reload(
         )
         try:
             assert reopened._metadata.cached_files[-1]["/file"]["blocks"] == {0}
-            for invalid in ("invalid JSON\n", "[]", '{"/file":null}'):
-                (storage / "cache").write_text(invalid, encoding="utf-8")
-                with pytest.raises(ValueError, match="Invalid JSON metadata"):
+            metadata = storage / "cache"
+            for invalid in (
+                "invalid JSON\n",
+                "[]",
+                '{"/file":null}',
+                '{"/file":{"blocks":[[]]}}',
+                '{"/file":{"blocks":[[]]},"/other":null}',
+            ):
+                metadata.write_text(invalid, encoding="utf-8")
+                with pytest.raises(ValueError, match="Invalid JSON metadata") as error:
                     reopened.load_cache()
+                assert str(metadata) in str(error.value)
         finally:
             if target_by_protocol:
                 reopened.fs.close()
