@@ -192,6 +192,18 @@ def _depth(path):
     return path.count("/")
 
 
+class _AuthorityPath(str):
+    """A normalized fsspec path that still carries its URL authority."""
+
+    def __new__(cls, path, authority):
+        value = super().__new__(cls, path)
+        value.authority = authority
+        return value
+
+    def __getnewargs__(self):
+        return str(self), self.authority
+
+
 class _WalkBudget:
     """One traversal's remaining materialized-entry and native-path budgets."""
 
@@ -4494,13 +4506,24 @@ class VfsiFileSystem(AbstractFileSystem):
         path = posixpath.normpath(path).rstrip("/")
         return path or cls.root_marker
 
+    @classmethod
+    def _parent(cls, path):
+        parent = super()._parent(path)
+        if isinstance(path, _AuthorityPath):
+            return _AuthorityPath(parent, path.authority)
+        return parent
+
     def _checked_strip_protocol(self, path):
         """Normalize an instance path without silently changing its server."""
         if isinstance(path, list):
             return [self._checked_strip_protocol(item) for item in path]
         path = _path_string(path)
         if isinstance(path, str):
-            requested_host = type(self)._get_kwargs_from_urls(path).get("host")
+            requested_host = (
+                path.authority
+                if isinstance(path, _AuthorityPath)
+                else type(self)._get_kwargs_from_urls(path).get("host")
+            )
             if (
                 requested_host is not None
                 and requested_host.casefold() != self.host.casefold()

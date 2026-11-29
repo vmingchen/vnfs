@@ -82,3 +82,149 @@ def test_symlink_rejects_foreign_authority_before_mutation(fs):
     assert "/" in fs.dircache
     assert fs.ls("/", detail=False) == original
     assert not fs.exists("/link")
+
+
+@pytest.mark.parametrize("protocol", ["nfs4", "vfsi"])
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("expand", [False, True])
+@pytest.mark.parametrize("mode", ["rb", "wb"])
+def test_fsspec_url_lists_reject_foreign_authority(
+    tmp_path, protocol, cached, expand, mode
+):
+    import fsspec
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "first").write_bytes(b"first")
+    (root / "second").write_bytes(b"second")
+    options = {"backend": "dummy", "dummy_root": str(root), "skip_instance_cache": True}
+    prefix = ""
+    if cached:
+        prefix = "blockcache::"
+        options = {
+            protocol: options,
+            "blockcache": {"cache_storage": str(tmp_path / "cache")},
+        }
+
+    def urls(other):
+        return [
+            f"{prefix}{protocol}://server-a/first",
+            f"{prefix}{protocol}://{other}/second",
+        ]
+
+    with pytest.raises(ValueError, match="URL authority"):
+        with fsspec.open_files(
+            urls("server-b"), mode, expand=expand, **options
+        ) as files:
+            # A write OPEN would already have truncated the inputs.
+            assert not files
+
+    assert (root / "first").read_bytes() == b"first"
+    assert (root / "second").read_bytes() == b"second"
+    with fsspec.open_files(urls("SERVER-A"), "rb", expand=expand, **options) as files:
+        assert [file.read() for file in files] == [b"first", b"second"]
+
+
+@pytest.mark.parametrize("expand", [False, True])
+def test_fsspec_first_lazy_load_preserves_batch_authority(tmp_path, expand):
+    import subprocess
+    import sys
+
+    for name in ("first", "second"):
+        (tmp_path / name).write_text(name, encoding="utf-8")
+    program = """
+import sys
+import fsspec
+
+assert "nfs4fs" not in sys.modules
+root, expand = sys.argv[1:]
+urls = ["nfs4://server-a/first", "nfs4://server-b/second"]
+try:
+    with fsspec.open_files(
+        urls, "wb", backend="dummy", dummy_root=root, expand=expand == "True"
+    ):
+        raise AssertionError("foreign authority passed admission")
+except ValueError as error:
+    assert "URL authority" in str(error)
+assert "nfs4fs" in sys.modules
+"""
+    subprocess.run(
+        [sys.executable, "-c", program, str(tmp_path), str(expand)],
+        check=True,
+        timeout=8,
+    )
+    assert (tmp_path / "first").read_text(encoding="utf-8") == "first"
+    assert (tmp_path / "second").read_text(encoding="utf-8") == "second"
+
+
+def test_fsspec_batch_honors_an_explicit_host_override(tmp_path):
+    import fsspec
+
+    (tmp_path / "first").write_bytes(b"first")
+    (tmp_path / "second").write_bytes(b"second")
+    urls = ["vfsi://override/first", "vfsi:///second"]
+    with fsspec.open_files(
+        urls, "rb", backend="dummy", dummy_root=str(tmp_path), host="override"
+    ) as files:
+        assert files[0].fs.host == "override"
+        assert [file.read() for file in files] == [b"first", b"second"]
+
+
+@pytest.mark.parametrize(
+    "chain",
+    [
+        "blockcache",
+        "filecache",
+        "simplecache",
+        "blockcache::filecache",
+        "simplecache::blockcache",
+    ],
+)
+@pytest.mark.parametrize("expand", [False, True])
+def test_warm_fsspec_caches_check_batch_authority(tmp_path, chain, expand):
+    import fsspec
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "first").write_bytes(b"first")
+    (root / "second").write_bytes(b"second")
+    options = {
+        "nfs4": {"backend": "dummy", "dummy_root": str(root)},
+        **{
+            protocol: {"cache_storage": str(tmp_path / protocol)}
+            for protocol in chain.split("::")
+        },
+    }
+
+    def urls(other):
+        return [
+            f"{chain}::nfs4://server-a/first",
+            f"{chain}::nfs4://{other}/second",
+        ]
+
+    with fsspec.open_files(urls("server-a"), "rb", expand=expand, **options) as files:
+        assert [file.read() for file in files] == [b"first", b"second"]
+    with pytest.raises(ValueError, match="URL authority"):
+        with fsspec.open_files(urls("server-b"), "rb", expand=expand, **options):
+            pytest.fail("warm cache bypassed authority checks")
+
+
+@pytest.mark.parametrize("expand", [False, True])
+def test_explicit_cache_paths_carry_nested_nfs_authorities(tmp_path, expand):
+    import fsspec
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "first").write_bytes(b"first")
+    (root / "second").write_bytes(b"second")
+    options = {
+        "nfs4": {"backend": "dummy", "dummy_root": str(root)},
+        "blockcache": {"cache_storage": str(tmp_path / "cache")},
+    }
+    urls = [
+        "blockcache:///first::nfs4://server-a/backend-one",
+        "blockcache:///second::nfs4://server-b/backend-two",
+    ]
+    with pytest.raises(ValueError, match="URL authority"):
+        with fsspec.open_files(urls, "rb", expand=expand, **options):
+            pytest.fail("explicit cache path bypassed authority checks")

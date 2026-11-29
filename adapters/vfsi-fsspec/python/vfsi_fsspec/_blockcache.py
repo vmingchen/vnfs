@@ -21,6 +21,7 @@ from contextvars import ContextVar
 from functools import partial
 from glob import has_magic
 
+from fsspec import core as fsspec_core
 from fsspec import registry
 from fsspec.caching import MMapCache
 from fsspec.core import OpenFile, OpenFiles, get_compression
@@ -31,6 +32,7 @@ from fsspec.transaction import Transaction
 
 from ._caching import _Nfs4MMapCache
 from ._fs import (
+    _AuthorityPath,
     _SCALAR_CACHE_SETUP,
     _close_reader_on_exit,
     _ContextFileChains,
@@ -1068,6 +1070,47 @@ def install_fsspec_blockcache_compat(target_type):
 
 
 def _install_fsspec_blockcache_wrappers():
+    original_un_chain = fsspec_core._un_chain
+    original_expand_paths = fsspec_core.expand_paths_if_needed
+
+    def retain_nfs_authority(path, kwargs):
+        chain = original_un_chain(path, kwargs)
+        _, protocol, options = chain[-1]
+        target = registry.get(protocol)
+        if protocol not in {"nfs4", "vfsi"} or target not in _TARGET_TYPES:
+            return chain
+        if any(
+            layer not in {"blockcache", "filecache", "simplecache"}
+            for _, layer, _ in chain[:-1]
+        ):
+            return chain
+        authority = options.get("host")
+        if not isinstance(authority, str) or not authority:
+            return chain
+        # _un_chain feeds the path list separately from the connection
+        # options, which fsspec takes from only its first URL.
+        return [
+            (_AuthorityPath(value, authority), layer, kw) for value, layer, kw in chain
+        ]
+
+    def authority_target(fs):
+        while isinstance(fs, CachingFileSystem):
+            fs = fs.fs
+        return fs if type(fs) in _TARGET_TYPES else None
+
+    def expand_checked_paths(paths, mode, num, fs, name_function):
+        target = authority_target(fs)
+        if target is not None:
+            paths = [
+                (
+                    target._checked_strip_protocol(path)
+                    if isinstance(path, _AuthorityPath)
+                    else path
+                )
+                for path in paths
+            ]
+        return original_expand_paths(paths, mode, num, fs, name_function)
+
     original_init = CachingFileSystem.__init__
     init_signature = inspect.signature(original_init)
     original_open = CachingFileSystem._open
@@ -1083,6 +1126,7 @@ def _install_fsspec_blockcache_wrappers():
     original_open_file_enter = OpenFile.__enter__
     original_open_file_exit = OpenFile.__exit__
     original_open_file_close = OpenFile.close
+    original_open_files_enter = OpenFiles.__enter__
     original_open_files_exit = OpenFiles.__exit__
 
     def enter_open_file_with_compat(entry):
@@ -1156,6 +1200,15 @@ def _install_fsspec_blockcache_wrappers():
         if file is None:
             return original_open_file_exit(entry, *exc)
         _close_reader_on_exit(file, *exc, close=entry.close)
+
+    def enter_open_files_with_compat(open_files):
+        if type(open_files) is OpenFiles:
+            target = authority_target(open_files.fs)
+            if target is not None:
+                for entry in open_files:
+                    if isinstance(entry.path, _AuthorityPath):
+                        target._checked_strip_protocol(entry.path)
+        return original_open_files_enter(open_files)
 
     def exit_open_files_with_compat(open_files, *exc):
         if type(open_files) is OpenFiles and isinstance(
@@ -1258,6 +1311,16 @@ def _install_fsspec_blockcache_wrappers():
 
             cache_fs._strip_protocol = strip_checked
             _register_cache(cache_fs)
+        target = authority_target(cache_fs)
+        if target is not None:
+            strip = cache_fs._strip_protocol
+
+            def strip_authority(path):
+                if isinstance(path, _AuthorityPath):
+                    return target._checked_strip_protocol(path)
+                return strip(path)
+
+            cache_fs._strip_protocol = strip_authority
 
     def public_open_with_compat(
         cache_fs,
@@ -1495,5 +1558,8 @@ def _install_fsspec_blockcache_wrappers():
     OpenFile.__enter__ = enter_open_file_with_compat
     OpenFile.__exit__ = exit_open_file_with_compat
     OpenFile.close = close_open_file_with_compat
+    OpenFiles.__enter__ = enter_open_files_with_compat
     OpenFiles.__exit__ = exit_open_files_with_compat
+    fsspec_core._un_chain = retain_nfs_authority
+    fsspec_core.expand_paths_if_needed = expand_checked_paths
     setattr(CachingFileSystem, _PATCH_MARKER, True)
