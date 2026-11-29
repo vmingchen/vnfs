@@ -4334,7 +4334,7 @@ class _DeferredWriteFile:
     def prepare(self):
         """Upload to a same-directory temporary file without exposing target."""
         self._check_staging_state()
-        if self._prepared or self._committed:
+        if self._prepared or self._published or self._committed:
             return
         if "x" in self.mode and self._run_scalar(self.fs.exists, self.path):
             raise FileExistsError(errno.EEXIST, "File exists", self.path)
@@ -4355,15 +4355,36 @@ class _DeferredWriteFile:
             self.fs._native_path(self.temp_path), "xb", permissions=0o600
         )
         self._stage_owned = True
+        remote = None
+        write_error = None
         try:
-            with ExitStack() as stack:
+            try:
                 remote = VfsiFile(self.fs, self.temp_path, "xb", fd=fd)
-                stack.push(partial(_close_reader_on_exit, remote))
                 while True:
                     chunk = self._spool.read(self.fs.transfer_chunk_size)
                     if not chunk:
                         break
                     _write_fully(remote, chunk)
+            except BaseException as error:
+                write_error = error
+                raise
+            finally:
+                if remote is not None:
+                    _close_reader_on_exit(remote, None, write_error, None)
+                else:
+                    # A partially initialized stream may already have
+                    # transferred cleanup to the pool.
+                    client = self.fs._client
+                    with client._lock:
+                        deferred = fd in client._deferred_close
+                    if not deferred:
+                        try:
+                            client._close_live_token(fd)
+                        except BaseException as cleanup:
+                            client.defer_close_many([fd])
+                            if write_error is not None and write_error is not cleanup:
+                                raise write_error from cleanup
+                            raise
             if permissions is not None:
                 self.fs._client.chmod(self.fs._native_path(self.temp_path), permissions)
         except BaseException as primary:
@@ -4400,26 +4421,30 @@ class _DeferredWriteFile:
             file._check_process()
         fs = pending[0][1].fs
         with fs._cache_mutation(
-            (file.path for _, file in pending), namespace=True, follow_final=False
+            (file.path for _, file in pending if not file._published),
+            namespace=True,
+            follow_final=False,
         ):
             # Preserve input order and vectorize contiguous overwriting renames.
             # LINK publishes a staged exclusive create atomically without replacing
             # an existing destination, including a dangling symlink.
-            for exclusive, run in groupby(
-                pending, key=lambda item: "x" in item[1].mode
+            for (published, exclusive), run in groupby(
+                pending, key=lambda item: (item[1]._published, "x" in item[1].mode)
             ):
-                if exclusive:
+                if published:
+                    _DeferredWriteFile.discard_many(file for _, file in run)
+                elif exclusive:
                     for index, file in run:
-                        if not file._published:
-                            try:
-                                fs._client.hardlink(
-                                    fs._native_path(file.temp_path),
-                                    fs._native_path(file.path),
-                                )
-                            except (OSError, NotImplementedError) as error:
-                                file._label_publication_error(error, index)
-                                raise
-                            file._published = True
+                        try:
+                            fs._client.hardlink(
+                                fs._native_path(file.temp_path),
+                                fs._native_path(file.path),
+                            )
+                        except (OSError, NotImplementedError) as error:
+                            file._label_publication_error(error, index)
+                            raise
+                        file._published = True
+                        file._closed = True
                         file.discard()  # unlink only our staging name and close spool
                 else:
                     batch = list(run)
@@ -4439,9 +4464,11 @@ class _DeferredWriteFile:
                             index, file = batch[position]
                             file._label_publication_error(error, index)
                         raise
-                    # Retire every acknowledged stage before closing any
-                    # spool, which can fail and enter transaction cleanup.
+                    # Record every acknowledged publication before cleanup
+                    # that may fail and be retried.
                     for _, file in batch:
+                        file._published = True
+                        file._closed = True
                         file._prepared = False
                         file._stage_owned = False
                     for _, file in batch:

@@ -10,6 +10,8 @@ import textwrap
 from contextlib import ExitStack
 
 import pytest
+from vfsi_fsspec import VfsiFile
+from vfsi_fsspec._fs import _RawVfsiFile
 
 
 @pytest.fixture(params=["dummy_fs", "nfs_fs"])
@@ -157,6 +159,137 @@ def test_staged_text_writer_rejects_data_after_spool_failure(
                 assert write_error.value is allocation
     assert transaction_error.value is allocation
     assert fs.cat_file("/target") == b"old"
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("mode", ["wb", "xb"])
+@pytest.mark.parametrize("retry", ["manual", "transaction"])
+def test_published_transaction_writer_retries_only_cleanup(
+    fs, monkeypatch, mode, retry
+):
+    fs.transaction_spool_threshold = 4
+    attempts = []
+    method = "rename_many" if mode == "wb" else "hardlink"
+    publish = getattr(fs._client, method)
+
+    def record(*args):
+        attempts.append(args)
+        return publish(*args)
+
+    monkeypatch.setattr(fs._client, method, record)
+    with fs.transaction:
+        writer = fs.open("/target", mode)
+        writer.write(b"published")
+        close = writer._spool.close
+
+        def fail_once():
+            monkeypatch.setattr(writer._spool, "close", close)
+            raise OSError(errno.EIO, "spool close failed")
+
+        monkeypatch.setattr(writer._spool, "close", fail_once)
+        with pytest.raises(OSError, match="spool close failed"):
+            writer.commit()
+        assert fs.cat_file("/target") == b"published"
+
+        # This write is outside the transaction and must survive either retry.
+        with fs.open("/target", "wb", autocommit=True) as other:
+            other.write(b"independent update")
+        if retry == "manual":
+            writer.commit()
+
+    assert len(attempts) == 1
+    assert writer.closed and writer._spool.closed
+    assert fs.cat_file("/target") == b"independent update"
+    assert not fs.exists(writer.temp_path)
+    assert not fs._client._fds
+
+
+def test_published_writer_still_rejects_conflicting_staged_append(fs, monkeypatch):
+    fs.pipe_file("/target", b"original")
+    with pytest.raises(ValueError, match="single writer"):
+        with fs.transaction:
+            writer = fs.open("/target", "wb")
+            writer.write(b"published")
+            # This append captured the old contents before the overwrite.
+            with fs.open("/target", "ab") as append:
+                append.write(b"-tail")
+
+            def fail_close():
+                raise OSError(errno.EIO, "spool close failed")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(writer._spool, "close", fail_close)
+                with pytest.raises(OSError, match="spool close failed"):
+                    writer.commit()
+            assert fs.cat_file("/target") == b"published"
+
+    assert writer.closed and writer._spool.closed
+    assert fs.cat_file("/target") == b"published"
+    assert not fs.exists(writer.temp_path)
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("interrupt_at", ["initialize", "tell", "write"])
+@pytest.mark.parametrize("fail_close", [False, True])
+def test_staged_stream_interruption_keeps_descriptor_cleanup(
+    fs, monkeypatch, interrupt_at, fail_close
+):
+    writer = fs.open("/target", "wb", autocommit=False)
+    writer.write(b"staged")
+    interrupted = KeyboardInterrupt("staged stream interrupted")
+    close_error = OSError(errno.EIO, "stage descriptor close failed")
+    initialize = VfsiFile.__init__
+    tell = _RawVfsiFile.tell
+    write = VfsiFile.write
+    close_attempts = []
+    deferred = []
+    defer_close = fs._client.defer_close_many
+
+    def interrupt(file, filesystem, path, *args, **kwargs):
+        if path == writer.temp_path:
+            raise interrupted
+        return initialize(file, filesystem, path, *args, **kwargs)
+
+    def interrupt_tell(file):
+        if file.path == writer.temp_path:
+            raise interrupted
+        return tell(file)
+
+    def interrupt_write(file, data):
+        if file.path == writer.temp_path:
+            raise interrupted
+        return write(file, data)
+
+    def fail(fd):
+        close_attempts.append(fd)
+        raise close_error
+
+    def record_deferred(tokens):
+        deferred.append(set(tokens))
+        return defer_close(tokens)
+
+    with monkeypatch.context() as patch:
+        if interrupt_at == "initialize":
+            patch.setattr(VfsiFile, "__init__", interrupt)
+        elif interrupt_at == "tell":
+            patch.setattr(_RawVfsiFile, "tell", interrupt_tell)
+        else:
+            patch.setattr(VfsiFile, "write", interrupt_write)
+        if fail_close:
+            patch.setattr(fs._client, "close", fail)
+            patch.setattr(fs._client, "defer_close_many", record_deferred)
+        with pytest.raises(KeyboardInterrupt) as error:
+            writer.commit()
+        assert error.value is interrupted
+        assert set(fs._client._fds) == fs._client._deferred_close
+        if fail_close:
+            assert error.value.__cause__ is close_error
+            assert len(close_attempts) == 1
+            assert deferred == [set(close_attempts)]
+    writer.discard()
+    fs._client._retry_deferred_closes()
+    assert not fs.exists(writer.temp_path)
+    assert not fs.exists("/target")
     assert not fs._client._fds
 
 
