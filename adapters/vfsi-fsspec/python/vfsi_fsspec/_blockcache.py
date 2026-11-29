@@ -32,8 +32,9 @@ from fsspec.transaction import Transaction
 
 from ._caching import _Nfs4MMapCache
 from ._fs import (
-    _AuthorityPath,
     _SCALAR_CACHE_SETUP,
+    VfsiFileSystem,
+    _AuthorityPath,
     _close_reader_on_exit,
     _ContextFileChains,
     _ContextFiles,
@@ -49,7 +50,6 @@ from ._fs import (
     _stock_open_file_group,
     _VfsiTransaction,
     _WrappedFiles,
-    VfsiFileSystem,
 )
 
 _CACHE_FORMAT_KEY = "nfs4fs_blockcache_format"
@@ -1084,7 +1084,7 @@ def _install_fsspec_blockcache_wrappers():
             for _, layer, _ in chain[:-1]
         ):
             return chain
-        authority = options.get("host")
+        authority = options.get("_url_host", options.get("host"))
         if not isinstance(authority, str) or not authority:
             return chain
         # _un_chain feeds the path list separately from the connection

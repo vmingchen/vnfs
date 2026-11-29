@@ -49,6 +49,17 @@ class Nfs4FileSystem(_VfsiFileSystem):
     _native_module = _native
     _supported_backends = frozenset({"nfs", "dummy"})
 
+    @classmethod
+    def _get_kwargs_from_urls(cls, urlpath):
+        options = super()._get_kwargs_from_urls(urlpath)
+        if not hasattr(_VfsiFileSystem, "_url_authority"):
+            # Released shared engines use the host option to check paths.
+            return options
+        # fsspec merges URL and explicit options before calling the adapter
+        # and compares duplicate values case-sensitively.
+        host = options.get("host")
+        return {"_url_host": host} if host is not None else {}
+
     def __init__(self, *args, mount=None, **kwargs):
         """Optionally infer a direct NFS connection from a Linux mounted directory.
 
@@ -57,6 +68,13 @@ class Nfs4FileSystem(_VfsiFileSystem):
         """
         if "_mount_config" in kwargs:
             raise ValueError("_mount_config is internal; use mount= instead")
+        url_host = kwargs.pop("_url_host", None)
+        if url_host is not None:
+            host = args[0] if args else kwargs.setdefault("host", url_host)
+            if not isinstance(host, str) or host.casefold() != url_host.casefold():
+                raise ValueError(
+                    f"URL authority {url_host!r} does not match filesystem host {host!r}"
+                )
         self.mount = None
         self.read_only = False
         if mount is not None:

@@ -4221,6 +4221,18 @@ class VfsiFileSystem(AbstractFileSystem):
         )
         self.host = host
         self.backend = backend
+        if self.protocol in ("nfs4", "vfsi"):
+            parent = type(self)._parent
+            filesystem = weakref.ref(self)
+
+            def checked_parent(path):
+                # fsspec computes all parents before its first automatic
+                # mkdir, including on the first lazy plugin import.
+                if isinstance(path, _AuthorityPath):
+                    path = filesystem()._checked_strip_protocol(path)
+                return parent(path)
+
+            self._parent = checked_parent
         # Like LocalFileSystem: write-mode operations create missing parent
         # directories only when auto_mkdir is set.
         self.auto_mkdir = auto_mkdir
@@ -4445,6 +4457,11 @@ class VfsiFileSystem(AbstractFileSystem):
 
     @classmethod
     def _get_kwargs_from_urls(cls, urlpath):
+        host = cls._url_authority(urlpath)
+        return {"host": host} if host is not None else {}
+
+    @classmethod
+    def _url_authority(cls, urlpath):
         """Extract a server from ``nfs4://server/path`` style URLs.
 
         Credentials remain explicit constructor options so they do not leak
@@ -4453,14 +4470,14 @@ class VfsiFileSystem(AbstractFileSystem):
         """
         urlpath = _path_string(urlpath)
         if not isinstance(urlpath, str):
-            return {}
+            return None
         protos = (cls.protocol,) if isinstance(cls.protocol, str) else cls.protocol
         scheme, separator, _ = urlpath.partition(":")
         if not separator or scheme.lower() not in protos:
-            return {}
+            return None
         parsed = urlsplit(urlpath)
         if not parsed.netloc:
-            return {}
+            return None
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("credentials in VFSI URLs are not supported")
         if parsed.query or parsed.fragment:
@@ -4472,7 +4489,7 @@ class VfsiFileSystem(AbstractFileSystem):
             host = f"[{host}]"
         if parsed.port is not None:
             host = f"{host}:{parsed.port}"
-        return {"host": host}
+        return host
 
     @classmethod
     def _strip_protocol(cls, path):
@@ -4522,7 +4539,7 @@ class VfsiFileSystem(AbstractFileSystem):
             requested_host = (
                 path.authority
                 if isinstance(path, _AuthorityPath)
-                else type(self)._get_kwargs_from_urls(path).get("host")
+                else type(self)._url_authority(path)
             )
             if (
                 requested_host is not None

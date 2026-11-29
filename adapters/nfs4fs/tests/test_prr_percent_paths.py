@@ -125,36 +125,90 @@ def test_fsspec_url_lists_reject_foreign_authority(
         assert [file.read() for file in files] == [b"first", b"second"]
 
 
+@pytest.mark.parametrize("chain", ["", "blockcache", "simplecache::blockcache"])
 @pytest.mark.parametrize("expand", [False, True])
-def test_fsspec_first_lazy_load_preserves_batch_authority(tmp_path, expand):
+def test_fsspec_first_lazy_load_preserves_batch_authority(tmp_path, chain, expand):
     import subprocess
     import sys
 
-    for name in ("first", "second"):
-        (tmp_path / name).write_text(name, encoding="utf-8")
     program = """
 import sys
 import fsspec
 
 assert "nfs4fs" not in sys.modules
-root, expand = sys.argv[1:]
-urls = ["nfs4://server-a/first", "nfs4://server-b/second"]
+root, chain, expand = sys.argv[1:]
+target_options = {"backend": "dummy", "dummy_root": root}
+prefix = f"{chain}::" if chain else ""
+options = (
+    {
+        "nfs4": target_options,
+        **{
+            protocol: {"cache_storage": f"{root}/cache-{protocol}"}
+            for protocol in chain.split("::")
+        },
+    }
+    if chain
+    else target_options
+)
+urls = [
+    f"{prefix}nfs4://server-a/new/first",
+    f"{prefix}nfs4://server-b/new/second",
+    f"{prefix}nfs4:///other/third",
+]
 try:
-    with fsspec.open_files(
-        urls, "wb", backend="dummy", dummy_root=root, expand=expand == "True"
-    ):
-        raise AssertionError("foreign authority passed admission")
+    fsspec.open_files(urls, "wb", expand=expand == "True", auto_mkdir=True, **options)
 except ValueError as error:
     assert "URL authority" in str(error)
+else:
+    raise AssertionError("foreign authority passed admission")
 assert "nfs4fs" in sys.modules
 """
     subprocess.run(
-        [sys.executable, "-c", program, str(tmp_path), str(expand)],
+        [sys.executable, "-c", program, str(tmp_path), chain, str(expand)],
         check=True,
         timeout=8,
     )
-    assert (tmp_path / "first").read_text(encoding="utf-8") == "first"
-    assert (tmp_path / "second").read_text(encoding="utf-8") == "second"
+    assert not (tmp_path / "new").exists()
+    assert not (tmp_path / "other").exists()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("host", ["SERVER-A", "server-b"])
+def test_fsspec_first_lazy_load_checks_explicit_host(tmp_path, cached, host):
+    import subprocess
+    import sys
+
+    (tmp_path / "first").write_bytes(b"first")
+    program = """
+import sys
+import fsspec
+
+assert "nfs4fs" not in sys.modules
+root, cached, host = sys.argv[1:]
+target_options = {"backend": "dummy", "dummy_root": root, "host": host}
+url = "nfs4://server-a/first"
+if cached == "True":
+    url = "blockcache::" + url
+    options = {"nfs4": target_options, "blockcache": {"cache_storage": root + "/cache"}}
+else:
+    options = target_options
+
+if host == "SERVER-A":
+    with fsspec.open(url, "rb", **options) as file:
+        assert file.read() == b"first"
+else:
+    try:
+        fsspec.open(url, "rb", **options)
+    except ValueError as error:
+        assert "URL authority" in str(error)
+    else:
+        raise AssertionError("conflicting explicit host passed admission")
+"""
+    subprocess.run(
+        [sys.executable, "-c", program, str(tmp_path), str(cached), host],
+        check=True,
+        timeout=8,
+    )
 
 
 def test_fsspec_batch_honors_an_explicit_host_override(tmp_path):
