@@ -367,6 +367,15 @@ def _mark_compatible_cache(cache_fs, path, file):
     detail = cache_fs._metadata.cached_files[-1].get(path)
     if detail is not None:
         _check_cache_identity(detail, file, path)
+        if isinstance(cache, MMapCache) and cache.size == 0 and cache.location:
+            backing = _backing_path(cache_fs, detail)
+            if os.path.realpath(cache.location) == os.path.realpath(backing):
+                # fsspec does not create an mmap backing for empty content.
+                try:
+                    with open(backing, "xb"):
+                        pass
+                except FileExistsError:
+                    pass
     if isinstance(cache, MMapCache) and not isinstance(cache, _Nfs4MMapCache):
         cache.__class__ = _Nfs4MMapCache
         block_count = (cache.size + cache.blocksize - 1) // cache.blocksize

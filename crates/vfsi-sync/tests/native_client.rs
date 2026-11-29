@@ -1554,7 +1554,7 @@ impl VectorBackend for ReplacingPathReader {
             .map(|request| {
                 assert!(request.is_positioned_io());
                 match request.path().to_str() {
-                    Some("/changing") => Ok(FileOperand::from_fd(8)),
+                    Some("/changing" | "/alias") => Ok(FileOperand::from_fd(8)),
                     Some("/healthy") => Ok(FileOperand::from_fd(9)),
                     Some("/missing") => Err(vfsi_sync::OpError::failed(
                         std::io::Error::from_raw_os_error(libc::ENOENT),
@@ -1599,6 +1599,26 @@ impl VectorBackend for ReplacingPathReader {
         self.replaced = true;
         Ok(results)
     }
+}
+
+#[test]
+fn pinned_whole_paths_reject_all_slots_with_a_duplicate_descriptor() {
+    let mut backend = ReplacingPathReader::default();
+    let paths = ["/changing", "/healthy", "/alias"].map(FileOperand::from_path);
+    let outcomes = vfsi_sync::backend::helpers::read_all_pinned_paths(
+        &mut backend,
+        &paths,
+        vfsi_sync::ReadAllOptions::new().with_max_total_bytes(8),
+        |pending, remaining| (pending.min(remaining.max(1)), remaining.clamp(1, 2)),
+    )
+    .unwrap();
+    assert_eq!(outcomes[1].as_ref().unwrap(), b"xyz");
+    for index in [0, 2] {
+        let error = outcomes[index].as_ref().unwrap_err();
+        assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
+        assert!(error.progress().is_none());
+    }
+    assert_eq!(backend.closed, [8, 9]);
 }
 
 #[test]
@@ -7591,20 +7611,20 @@ fn copy_results_preserve_siblings_validate_shape_and_dispatch_once() {
         if shape == 0 || shape == 3 {
             assert!(results[0].is_ok() && results[2].is_ok());
             let error = results[1].as_ref().unwrap_err();
-            assert_eq!(
-                error.state(),
-                if shape == 0 {
-                    FailureState::Failed
-                } else {
-                    FailureState::Unknown
-                }
-            );
+            assert_eq!(error.state(), FailureState::Failed);
             let _: &std::io::Error = error.cause();
             assert_eq!(
                 vfsi_core::internal::errors::path(error.cause()),
                 Some(std::path::Path::new("/two"))
             );
-            assert!(error.progress().is_none());
+            assert_eq!(
+                error.progress(),
+                (shape == 3).then_some(&vfsi_sync::IoProgress::Write { bytes_written: 1 })
+            );
+            assert_eq!(
+                vfsi_core::internal::errors::to_errno(error.cause()),
+                libc::EACCES
+            );
         } else {
             if shape == 1 {
                 assert!(results[0].is_ok());

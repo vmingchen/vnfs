@@ -22,7 +22,8 @@ impl SmbVecFs {
             .map_or(65_536, |params| params.max_read_size as usize)
             .max(1);
         let chunk = memory.min(1024 * 1024).min(negotiated);
-        vfsi_sync::backend::helpers::read_all_pinned_paths_with_close(
+        let mut recovery = connection::PathReadRecovery::default();
+        vfsi_sync::backend::helpers::read_all_pinned_paths_with_open_and_close(
             self,
             files,
             options,
@@ -30,6 +31,7 @@ impl SmbVecFs {
                 let count = pending.min((memory / chunk).max(1)).min(remaining.max(1));
                 (count, chunk.min((remaining / count).max(1)))
             },
+            |backend, requests| backend.open_with_recovery(requests, &mut recovery),
             close,
         )
     }
@@ -53,6 +55,23 @@ impl SmbVecFs {
         })
     }
 
+    fn listdir_page_outcome(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        cursor: Option<DirPageCursor>,
+        page_size: usize,
+        follow_symlinks: bool,
+    ) -> vfsi_core::OpResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+        if !follow_symlinks && cursor.is_none() {
+            // Ordinary SMB path opens do not guarantee no-follow for every component.
+            return Err(vfsi_core::OpError::not_attempted(
+                std::io::ErrorKind::Unsupported.into(),
+            ));
+        }
+        self.read_directory_page_outcome(dir, masks, cursor, page_size, false)
+    }
+
     fn copy_extent_results(
         &mut self,
         pairs: &[ExtentPair],
@@ -69,21 +88,23 @@ impl SmbVecFs {
                 }
                 let result =
                     self.copy_extent_with_strategy(pair, allow_server && self.server_copy_enabled);
-                result.map_err(|mut cause| {
-                    if vfsi_core::transport_kind(&(cause)).is_some() {
-                        fatal = Some(vfsi_core::internal::errors::share_in_place(&mut cause));
-                        vfsi_core::OpError::unknown(cause, None)
-                    } else {
-                        vfsi_core::OpError::failed(cause, None)
+                result.map_err(|mut error| {
+                    if error.state() == vfsi_core::FailureState::Unknown
+                        || self.client.is_disconnected()
+                    {
+                        fatal = Some(vfsi_core::internal::errors::share_op_cause(&mut error));
                     }
+                    error
                 })
             })
             .collect()
     }
-}
 
-impl VectorBackend for SmbVecFs {
-    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::VecResult<FileOperand> {
+    fn open_with_recovery(
+        &mut self,
+        requests: &[OpenOp],
+        recovery: &mut connection::PathReadRecovery,
+    ) -> vfsi_core::VecResult<FileOperand> {
         if !requests.is_empty()
             && self.client.is_disconnected()
             && self.can_recover_path_read(&SmbError::Disconnected)
@@ -92,9 +113,15 @@ impl VectorBackend for SmbVecFs {
                 .all(|request| request.is_positioned_io() && request.flags() == OpenFlags::READ)
         {
             // Reattach before a new implicit read submits any CREATE.
-            self.reconnect_share()?;
+            recovery.reattach(self)?;
         }
         vfsi_sync::backend::helpers::vopen_typed_default(self, requests)
+    }
+}
+
+impl VectorBackend for SmbVecFs {
+    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::VecResult<FileOperand> {
+        self.open_with_recovery(requests, &mut connection::PathReadRecovery::default())
     }
 
     fn vread_all_with_options_impl(
@@ -135,24 +162,40 @@ impl VectorBackend for SmbVecFs {
                     .map_err(OpError::not_attempted)
             },
         );
-        let jobs = requests.map(|request| {
+        let malformed_create = std::cell::Cell::new(false);
+        #[cfg(feature = "test-faults")]
+        let injector = self.fault_injector.clone();
+        let jobs = requests.enumerate().map(|(index, request)| {
             let connection = connection.clone();
+            let malformed_create = &malformed_create;
+            #[cfg(feature = "test-faults")]
+            let injector = injector.clone();
 
             async move {
                 let request = request?;
                 let frame = connection
                     .execute(Command::Create, &request, Some(tree_id))
                     .await
-                    .map_err(|error| protocol::wire_failure(smb_error(error, 0), None))?;
-                require_status(&frame, Command::Create, 0)
-                    .map_err(|error| protocol::wire_failure(error, None))?;
-                let response =
-                    CreateResponse::unpack(&mut ReadCursor::new(&frame.body)).map_err(|error| {
-                        OpError::unknown(
-                            vfsi_core::internal::errors::invalid_reply(error.to_string()),
-                            None,
-                        )
-                    })?;
+                    .map_err(|error| request_wire_error(error, Some(index)))?;
+                let response = protocol::decode_standalone_create(&frame, index, |body| {
+                    #[cfg(feature = "test-faults")]
+                    if injector.as_ref().is_some_and(|injector| {
+                        injector
+                            .check(&OpenFaultPoint::MalformedSmbCreateReply { index })
+                            .is_err()
+                    }) {
+                        return &[];
+                    }
+                    body
+                })
+                .map_err(|error| {
+                    if vfsi_core::transport_kind(&error)
+                        == Some(vfsi_core::TransportKind::InvalidReply)
+                    {
+                        malformed_create.set(true);
+                    }
+                    protocol::wire_failure(error, None)
+                })?;
                 Ok::<_, OpError>((response.file_id, response.end_of_file))
             }
         });
@@ -183,6 +226,26 @@ impl VectorBackend for SmbVecFs {
             }
             results
         });
+        if malformed_create.get() {
+            // Wait for confirmed siblings before retiring the shared epoch
+            // so ordinary server errors and the unsent suffix keep their
+            // original outcomes. No successful handle survives retirement.
+            self.tree.retire();
+            return Ok(results
+                .into_iter()
+                .map(|result| {
+                    result.and_then(|_| {
+                        Err(OpError::failed(
+                            vfsi_core::internal::errors::transport(
+                                vfsi_core::TransportKind::Connection,
+                                "SMB CREATE handle invalidated by session retirement",
+                            ),
+                            None,
+                        ))
+                    })
+                })
+                .collect());
+        }
         #[cfg(feature = "test-faults")]
         if let Err(error) = self.inject_open_fault(OpenFaultPoint::AfterReply { chunk: 0 }) {
             let closes = results.iter().filter_map(|result| {
@@ -196,10 +259,10 @@ impl VectorBackend for SmbVecFs {
                 })
             });
             for (file_id, result) in self.runtime.block_on(join_all(closes)) {
-                if result.is_err() {
+                if let Err(error) = result {
                     self.deferred_closes.push(DeferredClose::new(
                         self.tree.clone(),
-                        CloseState::NoReplay(file_id),
+                        CloseState::after_failure(file_id, &error),
                     ));
                 }
             }
@@ -299,6 +362,7 @@ impl VectorBackend for SmbVecFs {
                 OpError::failed(error, None)
             }
         };
+        let mut recovery = connection::PathReadRecovery::default();
         if attrs.len() > 1 && !self.tree.is_dfs && attrs.iter().all(|attr| !attr.file.is_fd()) {
             let connection = self.client.connection_mut().clone();
             let tree = self.tree.clone();
@@ -332,7 +396,7 @@ impl VectorBackend for SmbVecFs {
                             let path = self
                                 .file_path(&attrs[index].file)
                                 .and_then(|path| self.path_string(&path))?;
-                            self.client_stat(&path)?
+                            self.client_stat_with_recovery(&path, &mut recovery)?
                         }
                         Err(error) => return Err(smb_error(error, index)),
                     };
@@ -388,7 +452,10 @@ impl VectorBackend for SmbVecFs {
                     let info = self.query_handle_info(file_id)?;
                     Self::fill_attrs(attr, &info);
                 } else {
-                    let info = self.client_stat(path.as_deref().expect("path preflighted"))?;
+                    let info = self.client_stat_with_recovery(
+                        path.as_deref().expect("path preflighted"),
+                        &mut recovery,
+                    )?;
                     Self::fill_attrs(attr, &info);
                 }
                 Ok(())
@@ -482,10 +549,18 @@ impl VectorBackend for SmbVecFs {
                 let size = attrs.masks.contains(AttrMask::SIZE).then_some(attrs.size);
                 let update_handle = |backend: &mut Self, id| {
                     if let Some(size) = size {
-                        backend.set_size_handle(id, size)?;
+                        backend.set_size_outcome(id, size, index)?;
                     }
                     if atime != 0 || mtime != 0 {
-                        backend.set_times_handle(id, atime, mtime, index)?;
+                        backend
+                            .set_times_handle(id, atime, mtime, index)
+                            .map_err(|error| {
+                                if size.is_some() {
+                                    after_prior_dispatch(error)
+                                } else {
+                                    error
+                                }
+                            })?;
                     }
                     Ok(())
                 };
@@ -501,13 +576,13 @@ impl VectorBackend for SmbVecFs {
                         self.set_times_path(path, atime, mtime, index)
                     }
                 }
-                .map_err(|mut cause: std::io::Error| {
-                    if vfsi_core::transport_kind(&(cause)).is_some() {
-                        unavailable = Some(vfsi_core::internal::errors::share_in_place(&mut cause));
-                        OpError::unknown(cause, None)
-                    } else {
-                        OpError::failed(cause, None)
+                .map_err(|mut error| {
+                    if error.state() == vfsi_core::FailureState::Unknown
+                        || self.client.is_disconnected()
+                    {
+                        unavailable = Some(vfsi_core::internal::errors::share_op_cause(&mut error));
                     }
+                    error
                 })
             })
             .collect())
@@ -547,11 +622,25 @@ impl VectorBackend for SmbVecFs {
         _max_entries: usize,
         follow_symlinks: bool,
     ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
-        if !follow_symlinks && cursor.is_none() {
-            // Ordinary SMB path opens do not guarantee no-follow for every component.
-            return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
-        }
-        self.read_directory_page(dir, masks, cursor, page_size)
+        self.listdir_page_outcome(dir, masks, cursor, page_size, follow_symlinks)
+            .map_err(vfsi_core::OpError::into_cause)
+    }
+
+    fn vlistdir_pages_impl(
+        &mut self,
+        dirs: &[&Path],
+        masks: AttrMask,
+        cursors: Vec<Option<DirPageCursor>>,
+        page_size: usize,
+        _max_entries: usize,
+        follow_symlinks: bool,
+    ) -> vfsi_core::VecResult<BackendDirectoryPage> {
+        vfsi_sync::backend::helpers::collect_directory_page_outcomes(
+            dirs,
+            cursors,
+            page_size,
+            |dir, cursor| self.listdir_page_outcome(dir, masks, cursor, page_size, follow_symlinks),
+        )
     }
 
     fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::VecResult<()> {
@@ -588,13 +677,6 @@ impl VectorBackend for SmbVecFs {
                 Err(cause) => slots[index] = Some(Err(OpError::not_attempted(cause))),
             }
         }
-        let classify = |cause: std::io::Error| {
-            if vfsi_core::transport_kind(&(cause)).is_some() {
-                OpError::unknown(cause, None)
-            } else {
-                OpError::failed(cause, None)
-            }
-        };
         let connection = self.client.connection_mut().clone();
         let tree = self.tree.clone();
         if prepared.len() > 1 && paths_are_independent(&dependency_paths) {
@@ -628,7 +710,7 @@ impl VectorBackend for SmbVecFs {
                                 &destination,
                             )
                             .await;
-                            let result = outcome.result.map_err(classify);
+                            let result = outcome.result;
                             #[cfg(feature = "test-faults")]
                             let result = result.and_then(|()| {
                                 if let Some(injector) = &injector {
@@ -667,7 +749,7 @@ impl VectorBackend for SmbVecFs {
                     slots[index] = Some(Err(OpError::not_attempted(cause)));
                     continue;
                 }
-                let result = if let Some(cause) = &unavailable {
+                let mut result = if let Some(cause) = &unavailable {
                     slots[index] = Some(Err(OpError::not_attempted(
                         vfsi_core::internal::errors::from_shared(cause),
                     )));
@@ -685,7 +767,6 @@ impl VectorBackend for SmbVecFs {
                     }
                     outcome.result
                 };
-                let mut result = result.map_err(classify);
                 #[cfg(feature = "test-faults")]
                 {
                     result = result.and_then(|()| {
@@ -696,7 +777,7 @@ impl VectorBackend for SmbVecFs {
                     });
                 }
                 if let Err(error) = &mut result
-                    && vfsi_core::transport_kind(error.cause()).is_some()
+                    && error.state() == vfsi_core::FailureState::Unknown
                 {
                     unavailable = Some(vfsi_core::internal::errors::share_op_cause(error));
                 }
@@ -728,13 +809,6 @@ impl VectorBackend for SmbVecFs {
         let paths: Vec<_> = prepared.iter().map(|(_, path, _)| path.clone()).collect();
         let connection = self.client.connection_mut().clone();
         let tree = self.tree.clone();
-        let classify = |cause: std::io::Error| {
-            if vfsi_core::transport_kind(&(cause)).is_some() {
-                OpError::unknown(cause, None)
-            } else {
-                OpError::failed(cause, None)
-            }
-        };
         if prepared.len() > 1 && paths_are_independent(&paths) {
             let jobs = prepared.into_iter().map(|(index, _, create)| {
                 let connection = connection.clone();
@@ -757,7 +831,7 @@ impl VectorBackend for SmbVecFs {
                     }
                     let outcome =
                         delete_entry_on_connection(connection, tree.clone(), create).await;
-                    let result = outcome.result.map_err(classify);
+                    let result = outcome.result;
                     #[cfg(feature = "test-faults")]
                     let result = result.and_then(|()| {
                         if let Some(injector) = &injector {
@@ -808,7 +882,7 @@ impl VectorBackend for SmbVecFs {
                     self.deferred_closes
                         .push(DeferredClose::new(self.tree.clone(), id));
                 }
-                let mut result = outcome.result.map_err(classify);
+                let mut result = outcome.result;
                 #[cfg(feature = "test-faults")]
                 {
                     result = result.and_then(|()| {
@@ -819,7 +893,7 @@ impl VectorBackend for SmbVecFs {
                     });
                 }
                 if let Err(error) = &mut result
-                    && vfsi_core::transport_kind(error.cause()).is_some()
+                    && error.state() == vfsi_core::FailureState::Unknown
                 {
                     fatal = Some(vfsi_core::internal::errors::share_op_cause(error));
                 }
@@ -872,13 +946,7 @@ impl VectorBackend for SmbVecFs {
                     self.deferred_closes
                         .push(DeferredClose::new(self.tree.clone(), file_id));
                 }
-                slots[index] = Some(outcome.result.map(|_| ()).map_err(|cause| {
-                    if vfsi_core::transport_kind(&(cause)).is_some() {
-                        OpError::unknown(cause, None)
-                    } else {
-                        OpError::failed(cause, None)
-                    }
-                }));
+                slots[index] = Some(outcome.result.map(|_| ()));
             }
         } else {
             let mut fatal: Option<Arc<std::io::Error>> = None;
@@ -898,14 +966,13 @@ impl VectorBackend for SmbVecFs {
                     self.deferred_closes
                         .push(DeferredClose::new(self.tree.clone(), file_id));
                 }
-                slots[index] = Some(outcome.result.map(|_| ()).map_err(|mut cause| {
-                    if vfsi_core::transport_kind(&(cause)).is_some() {
-                        fatal = Some(vfsi_core::internal::errors::share_in_place(&mut cause));
-                        OpError::unknown(cause, None)
-                    } else {
-                        OpError::failed(cause, None)
-                    }
-                }));
+                let mut result = outcome.result.map(|_| ());
+                if let Err(error) = &mut result
+                    && error.state() == vfsi_core::FailureState::Unknown
+                {
+                    fatal = Some(vfsi_core::internal::errors::share_op_cause(error));
+                }
+                slots[index] = Some(result);
             }
         }
         Ok(slots
@@ -1077,7 +1144,7 @@ impl SmbVecFs {
                     read.length as u32,
                 )
                 .await
-                .map_err(|cause| read_wire_error(cause, offset, None))?;
+                .map_err(after_prior_dispatch)?;
                 let eof = (!data.is_empty() && offset + data.len() as u64 >= size)
                     || data.len() < read.length;
                 Ok(ReadOutput {
@@ -1123,12 +1190,16 @@ impl SmbVecFs {
         if descriptor_batch {
             return Ok(self.read_positional_descriptors(reads));
         }
+        let mut recovery = connection::PathReadRecovery::default();
         if !positional
             || reads
                 .iter()
                 .any(|read| read.file.is_fd() || matches!(read.file, FileOperand::Saved))
         {
-            return Ok(reads.iter().map(|read| self.read_one(read)).collect());
+            return Ok(reads
+                .iter()
+                .map(|read| self.read_one_with_recovery(read, &mut recovery))
+                .collect());
         }
         let connection = self.client.connection_mut().clone();
         let tree = self.tree.clone();
@@ -1178,14 +1249,15 @@ impl SmbVecFs {
                         && protocol::is_path_read_reconnect_error(error.cause())
                         && error.progress().is_none() =>
                 {
-                    self.read_one(read).map_err(|retry| {
-                        if error.state() == vfsi_core::FailureState::Unknown {
-                            let (cause, _, progress) = retry.into_parts();
-                            OpError::unknown(cause, progress)
-                        } else {
-                            retry
-                        }
-                    })
+                    self.read_one_with_recovery(read, &mut recovery)
+                        .map_err(|retry| {
+                            if error.state() == vfsi_core::FailureState::Unknown {
+                                let (cause, _, progress) = retry.into_parts();
+                                OpError::unknown(cause, progress)
+                            } else {
+                                retry
+                            }
+                        })
                 }
                 result => result.map(|data| {
                     let VfOffset::At(offset) = read.offset else {

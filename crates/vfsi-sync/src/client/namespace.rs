@@ -166,8 +166,8 @@ impl<F: VectorBackend> FsClient<F> {
     }
 }
 
-// Namespace and metadata operations cannot report byte progress. Preserve independently
-// validated siblings, and attach each failure to the caller's original path.
+// COPY can confirm a written prefix. Other namespace and metadata operations
+// cannot report byte progress. Preserve validated siblings and caller paths.
 pub(super) fn namespace_results<T>(
     result: vfsi_core::VecResult<T>,
     paths: &[&Path],
@@ -193,7 +193,12 @@ pub(super) fn namespace_results<T>(
         .zip(paths)
         .map(|(result, path)| {
             result.map_err(|error| {
-                let error = if error.progress().is_some() {
+                let valid_progress = match error.progress() {
+                    None => true,
+                    Some(vfsi_core::IoProgress::Write { .. }) => operation == "vcopy",
+                    Some(_) => false,
+                };
+                let error = if !valid_progress {
                     OpError::unknown(
                         vfsi_core::internal::errors::invalid_reply(format!(
                             "{operation} cannot report I/O byte progress"

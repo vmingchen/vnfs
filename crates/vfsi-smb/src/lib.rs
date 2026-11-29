@@ -145,9 +145,13 @@ pub struct SmbVecFs {
     runtime: Runtime,
     client: SmbClient,
     tree: Arc<ShareSession>,
+    last_share_reattach_failure: Option<connection::ShareReattachFailure>,
     cwd: PathBuf,
     next_fd: Fd,
     open_files: HashMap<Fd, SmbOpen>,
+    // Borrowed CLOSE transferred cleanup to the original session. Keep
+    // the descriptor reserved until the caller acknowledges the handoff.
+    close_receipts: HashSet<Fd>,
     deferred_closes: Vec<DeferredClose>,
     server_copy_enabled: bool,
     disconnected: bool,

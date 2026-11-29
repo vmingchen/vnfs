@@ -1,6 +1,6 @@
 //! Detect transfer overlap concealed by Linux mount aliases.
 use crate::open_rooted_path_with_flags;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
@@ -30,11 +30,14 @@ struct Extent<'a> {
     directory: bool,
 }
 
+struct SourceExtents<'a> {
+    first_mount: u64,
+    spans_mounts: bool,
+    extents: Vec<Extent<'a>>,
+}
+
 impl Extent<'_> {
     fn overlap_path<'a>(&'a self, other: &'a Self) -> Option<&'a Path> {
-        if self.mount.id == other.mount.id || self.mount.namespace != other.mount.namespace {
-            return None;
-        }
         if self.path == other.path || (self.directory && other.path.starts_with(&self.path)) {
             Some(&other.path)
         } else if other.directory && self.path.starts_with(&other.path) {
@@ -72,7 +75,8 @@ pub(super) fn check(
         mounts: &mounts,
         aliases: &aliases,
     };
-    let mut sources = Vec::new();
+    let mut projected = Vec::new();
+    let mut sources = HashMap::new();
     let mut source_bytes = 0;
     for root in roots {
         view.project(
@@ -81,9 +85,20 @@ pub(super) fn check(
             false,
             &mut source_bytes,
             max_projection_bytes,
-            &mut sources,
+            &mut projected,
         )
         .map_err(|error| attributed(root.index, root.source, error))?;
+        for extent in projected.drain(..) {
+            let source = sources
+                .entry(extent.mount.namespace)
+                .or_insert_with(|| SourceExtents {
+                    first_mount: extent.mount.id,
+                    spans_mounts: false,
+                    extents: Vec::new(),
+                });
+            source.spans_mounts |= source.first_mount != extent.mount.id;
+            source.extents.push(extent);
+        }
     }
     let mut checked = HashSet::new();
     let mut destinations = Vec::new();
@@ -104,7 +119,18 @@ pub(super) fn check(
         )
         .map_err(|error| attributed(root.index, destination, error))?;
         for extent in &destinations {
-            for source in &sources {
+            let Some(source) = sources.get(&extent.mount.namespace) else {
+                continue;
+            };
+            if !source.spans_mounts && source.first_mount == extent.mount.id {
+                continue;
+            }
+            // Retain source projection order because route verification can fail.
+            for source in source
+                .extents
+                .iter()
+                .filter(|source| source.mount.id != extent.mount.id)
+            {
                 if view
                     .overlaps_alias(extent, source)
                     .map_err(|error| attributed(root.index, destination, error))?

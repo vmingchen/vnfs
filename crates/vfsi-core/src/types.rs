@@ -181,10 +181,23 @@ pub fn insert_fd<T>(
     open_files: &mut std::collections::HashMap<Fd, T>,
     open: T,
 ) -> VfResult<Fd> {
+    insert_fd_unreserved(next_fd, open_files, open, |_| false)
+}
+
+/// Allocate a descriptor while excluding caller-held cleanup receipts.
+#[doc(hidden)]
+pub fn insert_fd_unreserved<T>(
+    next_fd: &mut Fd,
+    open_files: &mut std::collections::HashMap<Fd, T>,
+    open: T,
+    is_reserved: impl Fn(Fd) -> bool,
+) -> VfResult<Fd> {
     for _ in 0..i32::MAX {
         let candidate = next_fd.checked_add(1).unwrap_or(1);
         *next_fd = candidate;
-        if let std::collections::hash_map::Entry::Vacant(entry) = open_files.entry(candidate) {
+        if !is_reserved(candidate)
+            && let std::collections::hash_map::Entry::Vacant(entry) = open_files.entry(candidate)
+        {
             entry.insert(open);
             return Ok(candidate);
         }

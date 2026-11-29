@@ -417,9 +417,10 @@ Prefer `try_close()` and `vclose(&mut files)` when cleanup errors matter.
 The vector returns one outcome per input and retires every confirmed success,
 including siblings after a failure. `close_batch` deliberately selects the
 first error in input order; it preserves that cleanup bookkeeping.
-Unsuccessful inputs retain ownership. `is_closed() == false` only means local
-cleanup ownership remains, not that a remotely ambiguous close failed to take
-effect. Consuming `close`/`close_files` perform best-effort cleanup on error, and
+Unsuccessful inputs retain local cleanup ownership. After an ambiguous reply,
+use the retained handle for cleanup only. A successful retry can retire the
+local handle after cleanup transfers to the backend for session teardown.
+Consuming `close` and `close_files` perform best-effort cleanup on error.
 `Drop` queues cleanup while a client remains alive. Use `drain_cleanup` to
 observe queued failures; final-owner teardown remains synchronous.
 

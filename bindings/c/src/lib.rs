@@ -536,7 +536,14 @@ fn unit_results(
                 vfsi_result::item_success(index)
             }
             Err(error) => {
-                let error = if error.progress().is_some() {
+                // COPY may acknowledge a written prefix. The unit ABI has
+                // no count field, but its status and certainty still apply.
+                let valid_progress = match error.progress() {
+                    None => true,
+                    Some(vfsi_sync::IoProgress::Write { .. }) => operation == "copy",
+                    Some(_) => false,
+                };
+                let error = if !valid_progress {
                     OpError::unknown(
                         invalid_backend_reply(format!(
                             "{operation} cannot report I/O byte progress"
@@ -547,14 +554,16 @@ fn unit_results(
                     error
                 };
                 let mut item = vfsi_result::from_cause(error.cause(), Some(index));
-                if error.state() == FailureState::Unknown {
+                if error.state() == FailureState::Unknown && operation != "stat" {
                     item.category = VFSI_ERROR_INDETERMINATE;
                 }
                 // Keep the aggregate diagnostic for callers selecting a
                 // fallback, but expose per-item completion to vector callers.
                 first_error.get_or_insert(item);
-                if error.state() == FailureState::NotAttempted {
-                    item.category = VFSI_ERROR_NOT_ATTEMPTED;
+                match error.state() {
+                    FailureState::NotAttempted => item.category = VFSI_ERROR_NOT_ATTEMPTED,
+                    FailureState::Unknown => item.category = VFSI_ERROR_INDETERMINATE,
+                    FailureState::Failed => {}
                 }
                 item
             }

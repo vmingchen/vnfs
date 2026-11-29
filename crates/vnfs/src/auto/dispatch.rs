@@ -7,25 +7,88 @@ impl Auto {
         self.limits
     }
     /// Drain Drop cleanup on mounted and already-connected NFS backends.
-    /// Each connected backend is drained once, including when mount aliases share it.
+    /// Each connected backend is drained once, including aliases and live
+    /// handles retained after their mount disappears. This also retires cached
+    /// sessions for removed mounts and may wait for their teardown RPCs.
     /// No new connections are created; failed targets retain cleanup ownership.
     pub fn drain_cleanup(&self) -> VfResult<()> {
+        self.drain_cleanup_with_mounts(|| routing::read_mount_table(false, false))
+    }
+
+    pub(super) fn drain_cleanup_with_mounts(
+        &self,
+        snapshot: impl FnOnce() -> VfResult<MountTable>,
+    ) -> VfResult<()> {
+        let (routes, obsolete) = {
+            let active = self
+                .connections
+                .lock()
+                .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
+            // Capture the table under the publication lock. A stale snapshot
+            // must not choose a route created by a newer mount observation.
+            let obsolete: Vec<_> = snapshot()
+                .ok()
+                .into_iter()
+                .flat_map(|mounts| {
+                    active
+                        .values()
+                        .filter(move |route| !mounts.eligible.contains(&route.spec))
+                        .cloned()
+                })
+                .collect();
+            let mut retired = self
+                .retired_connections
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            retired.retain(|route| route.strong_count() > 0);
+            let routes: Vec<_> = active
+                .values()
+                .cloned()
+                .chain(retired.iter().filter_map(Weak::upgrade))
+                .collect();
+            (routes, obsolete)
+        };
         let mut seen = HashSet::new();
-        let clients: Vec<_> = self
-            .connections
-            .lock()
-            .map_err(|_| std::io::Error::from_raw_os_error(libc::EIO))?
-            .values()
-            .filter(|connection| seen.insert(Arc::as_ptr(&connection.identity)))
-            .map(|connection| connection.client.clone())
-            .collect();
+        let mut drained = HashSet::new();
         let mut result = self.mounted.drain_cleanup();
-        for client in clients {
-            if let Err(error) = client.drain_cleanup()
-                && result.is_ok()
-            {
-                result = Err(error);
+        for route in &routes {
+            let identity = Arc::as_ptr(&route.identity);
+            if !seen.insert(identity) {
+                continue;
             }
+            match route.client.drain_cleanup() {
+                Ok(()) => {
+                    drained.insert(identity);
+                }
+                Err(error) if result.is_ok() => result = Err(error),
+                Err(_) => {}
+            }
+        }
+        if !obsolete.is_empty() {
+            let mut active = self
+                .connections
+                .lock()
+                .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
+            let retired: Vec<_> = obsolete
+                .iter()
+                .filter_map(|route| {
+                    let id = route.spec.id;
+                    if drained.contains(&Arc::as_ptr(&route.identity))
+                        && active
+                            .get(&id)
+                            .is_some_and(|current| Arc::ptr_eq(route, current))
+                    {
+                        active.remove(&id)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            self.track_retired_connections(&retired);
+            // Both snapshots still retain their owners. Their eventual
+            // teardown must run after releasing the route cache lock.
+            drop(active);
+            drop(retired);
         }
         result
     }
@@ -1481,13 +1544,19 @@ impl Auto {
         use vfsi_core::OpError;
         let mut output: Vec<_> = files
             .iter()
-            .enumerate()
-            .map(|(index, file)| match self.check_owner(file, index) {
-                Err(error) => Some(Err(
-                    OpError::not_attempted(error).with_context("vclose", &file.path)
-                )),
-                Ok(()) if file.is_closed() => Some(Ok(())),
-                Ok(()) => None,
+            .map(|file| {
+                if !Arc::ptr_eq(&self.owner, &file.owner) {
+                    let error = io::Error::from(io::ErrorKind::InvalidInput);
+                    Some(Err(
+                        OpError::not_attempted(error).with_context("vclose", &file.path)
+                    ))
+                } else if file.is_closed() {
+                    Some(Ok(()))
+                } else {
+                    file.check_credentials().err().map(|error| {
+                        Err(OpError::not_attempted(error).with_context("vclose", &file.path))
+                    })
+                }
             })
             .collect();
         let mut start = 0;
@@ -1513,6 +1582,10 @@ impl Auto {
                 .iter()
                 .filter(|slot| slot.is_none())
                 .count();
+            if count == 0 {
+                start = end;
+                continue;
+            }
             let result = match &route {
                 Route::Posix => self.mounted.vclose(batch!(Posix)),
                 Route::Nfs(connection) => connection.client.vclose(batch!(Nfs)),

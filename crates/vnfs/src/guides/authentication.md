@@ -7,7 +7,7 @@ Use it only on trusted networks with appropriate server export policies.
 ## Enable RPCSEC_GSS
 
 ```toml
-vnfs = { version = "0.0.36", features = ["rpcsec-gss"] }
+vnfs = { version = "0.0.42", features = ["rpcsec-gss"] }
 ```
 
 Install `libkrb5-dev` in addition to the Linux build prerequisites. Configure a
@@ -46,4 +46,4 @@ neither mode above encrypts file contents. RPC-over-TLS is also unsupported.
 
 Mount discovery supports `sec=sys`, not Kerberos mounts. Configure a direct
 connection explicitly for RPCSEC_GSS; `Auto` leaves Kerberos mounts on the
-kernel route. See [mount routing](crate::nfs).
+kernel route. See [mount routing](#existing-mounts).

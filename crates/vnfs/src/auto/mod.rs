@@ -9,7 +9,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::{
     DirEntry, Nfs, OpenFlags, OpenOp, OwnedReadResult as ReadOutput, Posix, ReadIntoResult,
@@ -39,6 +39,7 @@ impl Auto {
             mounted: Posix::new(&root)?.inner,
             root,
             connections: Mutex::new(HashMap::new()),
+            retired_connections: Mutex::new(Vec::new()),
             owner: Arc::new(()),
             limits: ResourceLimits::default(),
         })
@@ -49,12 +50,19 @@ impl Auto {
         self.mounted = self.mounted.with_limits(limits);
         // Keep the connection/route identities: already-open handles still
         // belong to these clients. Only replace their per-clone policies.
+        let retired = self
+            .retired_connections
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
         for connection in self
             .connections
             .get_mut()
             .unwrap_or_else(|error| error.into_inner())
             .values_mut()
         {
+            if Arc::strong_count(connection) > 1 {
+                retired.push(Arc::downgrade(connection));
+            }
             let connection = Arc::make_mut(connection);
             connection.client = connection.client.clone().with_limits(limits);
         }
@@ -100,6 +108,7 @@ pub struct Auto {
     root: PathBuf,
     mounted: FsClient<LocalBackend>,
     connections: Mutex<HashMap<u64, NfsConnection>>,
+    retired_connections: Mutex<Vec<Weak<routing::NfsConnectionState>>>,
     owner: Arc<()>,
     limits: ResourceLimits,
 }

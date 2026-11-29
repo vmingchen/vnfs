@@ -3534,6 +3534,7 @@ fn abi_v3_vector_io_and_bounded_streaming() {
             attrs: unsafe { std::mem::zeroed() },
         },
     ];
+    failed_stats[0].attrs.size = 999;
     let failed = unsafe {
         vfsi_statv(
             fs,
@@ -3545,7 +3546,9 @@ fn abi_v3_vector_io_and_bounded_streaming() {
     assert_eq!(failed.index, 0);
     assert_eq!(failed.category, VFSI_ERROR_FILESYSTEM);
     assert_eq!(item_results[0].category, VFSI_ERROR_FILESYSTEM);
-    assert_eq!(item_results[1].category, VFSI_ERROR_INDETERMINATE);
+    assert_eq!(item_results[1].category, VFSI_ERROR_NONE);
+    assert_eq!(failed_stats[0].attrs.size, 0);
+    assert_eq!(failed_stats[1].attrs.mode & libc::S_IFMT, libc::S_IFDIR);
     unsafe { vfsi_free(fs) };
 }
 
@@ -4203,5 +4206,25 @@ fn extended_rejections_clear_all_stale_counts_before_dispatch() {
     assert_cancelled(&statuses);
     unsafe {
         vfsi_free(fs);
+    }
+}
+
+#[test]
+fn copy_unit_projection_preserves_errno_and_certainty_after_progress() {
+    for (state, category) in [
+        (vfsi_sync::FailureState::Failed, VFSI_ERROR_FILESYSTEM),
+        (vfsi_sync::FailureState::Unknown, VFSI_ERROR_INDETERMINATE),
+    ] {
+        let cause = std::io::Error::from_raw_os_error(libc::ENOSPC);
+        let progress = Some(vfsi_sync::IoProgress::Write { bytes_written: 4 });
+        let error = if state == vfsi_sync::FailureState::Unknown {
+            vfsi_sync::OpError::unknown(cause, progress)
+        } else {
+            vfsi_sync::OpError::failed(cause, progress)
+        };
+        let mut items = [vfsi_result::success(0)];
+        let result = unit_results("copy", &mut items, Ok(vec![Err(error)]), |_| {});
+        assert_eq!(result.category, category);
+        assert_eq!(items[0].err_no, libc::ENOSPC as u32);
     }
 }

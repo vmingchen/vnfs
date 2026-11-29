@@ -118,6 +118,7 @@ pub unsafe extern "C" fn vfsi_statv(
             );
         }
         let mut attrs = Vec::with_capacity(count);
+        let mut targets = Vec::with_capacity(count);
         for index in 0..count {
             // SAFETY: only path is an initialized input. Its non-null C
             // string remains readable throughout the call.
@@ -130,8 +131,10 @@ pub unsafe extern "C" fn vfsi_statv(
                     fail_batch!(results, vfsi_result::from_cause(&error, Some(index)), false)
                 }
             };
+            let file = FileOperand::from_os_path(&path);
+            targets.push(file.clone());
             attrs.push(VfAttrs {
-                file: FileOperand::from_os_path(&path),
+                file,
                 masks: mask(),
                 ..VfAttrs::default()
             });
@@ -146,33 +149,52 @@ pub unsafe extern "C" fn vfsi_statv(
             Ok(Err(error)) => fail_batch!(results, vfsi_result::from_error(error), false),
             Err(failure) => return failure,
         };
-        if let Err(error) = vfsi_sync::internal::collect_vec_result(Ok(outcomes), attrs.len()) {
-            fail_batch!(results, vfsi_result::from_indexed(error), true);
+        let empty = vfsi_attrs::from_vf(&VfAttrs::default());
+        for index in 0..count {
+            // SAFETY: attrs is exclusive writable output, possibly uninitialized.
+            unsafe { std::ptr::addr_of_mut!((*ops.add(index)).attrs).write(empty) };
         }
-        let mut first_failure = None;
-        for (index, attrs) in attrs.iter().enumerate() {
-            // SAFETY: the caller provided count exclusive writable slots.
-            let output = unsafe { std::ptr::addr_of_mut!((*ops.add(index)).attrs) };
-            if attrs.returned.contains(mask()) {
-                // SAFETY: attrs is writable output and may be uninitialized.
-                unsafe { output.write(vfsi_attrs::from_vf(attrs)) };
-                results[index] = vfsi_result::item_success(index);
-            } else {
-                // Clear stale caller data when this item cannot satisfy the C
-                // struct's all-fields contract.
-                // SAFETY: attrs is writable output and may be uninitialized.
-                unsafe { output.write(vfsi_attrs::from_vf(&VfAttrs::default())) };
-                let failure = vfsi_result::base(
-                    index,
-                    VFSI_ERROR_UNSUPPORTED,
-                    libc::ENOTSUP as u32,
-                    "backend omitted requested stat attributes",
-                );
-                results[index] = failure;
-                first_failure.get_or_insert(failure);
+        if outcomes.len() <= count
+            && outcomes
+                .iter()
+                .zip(&attrs)
+                .zip(&targets)
+                .any(|((outcome, attrs), target)| outcome.is_ok() && attrs.file != *target)
+        {
+            fail_batch!(
+                results,
+                vfsi_result::from_error(invalid_backend_reply("stat reply target mismatch")),
+                true
+            );
+        }
+        let outcomes = if outcomes.len() <= count {
+            outcomes
+                .into_iter()
+                .zip(&attrs)
+                .map(|(outcome, attrs)| {
+                    outcome.and_then(|()| {
+                        if attrs.returned.contains(mask()) {
+                            Ok(())
+                        } else {
+                            let cause = vfsi_core::internal::errors::with_message(
+                                std::io::Error::from_raw_os_error(libc::ENOTSUP),
+                                "backend omitted requested stat attributes",
+                            );
+                            Err(vfsi_sync::OpError::failed(cause, None))
+                        }
+                    })
+                })
+                .collect()
+        } else {
+            outcomes
+        };
+        unit_results("stat", results, Ok(outcomes), |index| {
+            // SAFETY: unit_results only visits slots inside the C output array.
+            unsafe {
+                std::ptr::addr_of_mut!((*ops.add(index)).attrs)
+                    .write(vfsi_attrs::from_vf(&attrs[index]));
             }
-        }
-        first_failure.unwrap_or_else(|| vfsi_result::success(count))
+        })
     })
 }
 

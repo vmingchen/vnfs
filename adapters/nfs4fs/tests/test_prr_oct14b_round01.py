@@ -157,3 +157,21 @@ def test_binary_readlines_readahead_respects_the_active_limit(dummy_fs, grouped)
             file.readlines(4)
         assert error.value.errno == errno.EFBIG
         assert file.tell() == 2
+
+
+def test_empty_persistent_generation_has_an_offline_backing(
+    dummy_fs, tmp_path, monkeypatch
+):
+    cached = complete_cache(dummy_fs, tmp_path, b"")
+    detail = cached._metadata.cached_files[-1]["/data"]
+    backing = tmp_path / "cache" / detail["fn"]
+    assert backing.read_bytes() == b""
+
+    def unavailable(*args, **kwargs):
+        raise AssertionError("complete generation consulted the backend")
+
+    monkeypatch.setattr(dummy_fs, "ukey", unavailable)
+    monkeypatch.setattr(dummy_fs, "open", unavailable)
+    cached.check_files = False
+    with cached.open("/data", "rb") as file:
+        assert file.read() == b""

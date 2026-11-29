@@ -417,3 +417,58 @@ def test_transactional_truncate_grows_with_zeroes_and_preserves_position(dummy_f
             assert file.tell() == 1
     assert fs.cat_file("/target") == b"x\0\0\0\0"
     assert not fs._client._fds
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_forked_writer_cannot_change_parent_transaction_spool(dummy_fs):
+    fs = dummy_fs
+    fs.transaction_spool_threshold = 1
+    with fs.transaction:
+        with fs.open("/target", "wb") as file:
+            file.write(b"parent")
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    file.seek(0)
+                except ConnectionError:
+                    file.discard()
+                    os._exit(0)
+                except BaseException:
+                    os._exit(2)
+                else:
+                    file.write(b"child!")
+                    file.flush()
+                    os._exit(1)
+            _, status = os.waitpid(pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 0
+    assert fs.cat_file("/target") == b"parent"
+
+
+def test_rolled_transaction_finishes_short_local_writes(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    fs.transaction_spool_threshold = 2
+    temporary_file = tempfile.TemporaryFile
+
+    class ShortFile:
+        def __init__(self, *args, **kwargs):
+            self.file = temporary_file(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self.file, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self.file.__exit__(*exc)
+
+        def write(self, data):
+            return self.file.write(data[:3])
+
+    with fs.transaction:
+        with fs.open("/target", "wb") as file:
+            with monkeypatch.context() as patch:
+                patch.setattr(tempfile, "TemporaryFile", ShortFile)
+                assert file.write(b"12345678") == 8
+                assert file.write(b"abcd") == 4
+    assert fs.cat_file("/target") == b"12345678abcd"

@@ -279,6 +279,9 @@ pub mod faults {
         BeforeCopyCleanup {
             destination: bool,
         },
+        MalformedSmbCreateReply {
+            index: usize,
+        },
         BeforeGetattrDispatch,
         BeforeCopySourceAttrs,
         AfterCopySourceAttrs {
@@ -336,6 +339,9 @@ pub mod faults {
             continuation: bool,
         },
         BeforeSizeQuery,
+        BeforeSmbSetInfo {
+            index: usize,
+        },
         AfterSmbSetSize,
         BeforeFollowSymlink {
             index: usize,

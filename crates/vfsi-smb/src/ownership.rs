@@ -1,15 +1,20 @@
 //! Session-scoped ownership for handles whose CLOSE must not be replayed.
 use super::*;
 use smb2::types::SessionId;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use vfsi_core::OpResult;
 
 /// Shared once per connected share, rather than copying the SDK Tree's strings
 /// into each retained file or error owner.
-#[derive(Clone)]
 pub(super) struct ShareSession {
     tree: Tree,
     connection: Connection,
     epoch: (u64, SessionId),
+    retired: AtomicBool,
+    directory_closes: Mutex<Vec<CloseState>>,
     #[cfg(test)]
     pub(super) close_submissions: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -37,6 +42,8 @@ impl ShareSession {
             tree,
             connection,
             epoch,
+            retired: AtomicBool::new(false),
+            directory_closes: Mutex::new(Vec::new()),
             #[cfg(test)]
             close_submissions: Arc::default(),
         }
@@ -51,11 +58,39 @@ impl ShareSession {
     /// generation load is atomic; do not lock SDK crypto once per input merely
     /// to reread the session ID already captured in each tree's epoch.
     pub(super) fn owns_live_file(&self, owner: &Self) -> bool {
-        self.same_tree(owner) && self.epoch.0 == self.connection.generation()
+        self.same_tree(owner)
+            && !owner.retired.load(Ordering::Acquire)
+            && self.epoch.0 == self.connection.generation()
     }
 
     pub(super) fn is_current(&self) -> bool {
-        self.epoch == (self.connection.generation(), self.connection.session_id())
+        !self.retired.load(Ordering::Acquire)
+            && !self.connection.is_disconnected()
+            && self.epoch == (self.connection.generation(), self.connection.session_id())
+    }
+
+    /// Retire an epoch that can no longer account for its remote handles.
+    pub(super) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.connection.mark_dead();
+    }
+
+    // Directory cursors can be dropped outside the backend lock. Keep their
+    // remaining CLOSE obligation on the original session for the next drain.
+    pub(super) fn retain_directory_close(&self, state: CloseState) {
+        self.directory_closes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(state);
+    }
+
+    pub(super) fn take_directory_closes(&self) -> Vec<CloseState> {
+        std::mem::take(
+            &mut *self
+                .directory_closes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
     }
 
     pub(super) async fn close_file(&self, file_id: FileId) -> OpResult<()> {
@@ -71,7 +106,7 @@ impl ShareSession {
         match self.tree.close_handle(&mut connection, file_id).await {
             Ok(()) => Ok(()),
             Err(_) if !self.is_current() => Ok(()),
-            Err(error) => Err(protocol::wire_failure(smb_error(error, None), None)),
+            Err(error) => Err(protocol::request_wire_error(error, None)),
         }
     }
 
@@ -106,7 +141,11 @@ impl ShareSession {
         self.tree
             .disconnect(&mut connection)
             .await
-            .map_err(|error| smb_error(error, None))
+            .map_err(|error| smb_error(error, None))?;
+        // TREE_DISCONNECT released this share's handles. Retained cursors
+        // can still outlive the backend while the connection remains live.
+        self.retired.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -118,6 +157,14 @@ pub(super) enum CloseState {
     NoReplay(FileId),
 }
 impl CloseState {
+    pub(super) fn after_failure(file_id: FileId, error: &vfsi_core::OpError) -> Self {
+        if error.state() == vfsi_core::FailureState::NotAttempted {
+            Self::Ready(file_id)
+        } else {
+            Self::NoReplay(file_id)
+        }
+    }
+
     pub(super) fn file_id(self) -> FileId {
         match self {
             Self::Ready(file_id) | Self::NoReplay(file_id) => file_id,
@@ -151,6 +198,8 @@ impl DeferredClose {
         }
         let id = self.state.file_id();
         self.state = CloseState::NoReplay(id);
-        self.tree.close_file(id).await
+        self.tree.close_file(id).await.inspect_err(|error| {
+            self.state = CloseState::after_failure(id, error);
+        })
     }
 }

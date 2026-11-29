@@ -262,12 +262,9 @@ fn readdir_args_roundtrip() {
             cookieverf: cbytes([1, 2, 3, 4, 5, 6, 7, 8]),
             dircount: 4096,
             maxcount: 8192,
-            // The codec's xdr_bitmap4 drops decoded words on XDR_DECODE (the
-            // malloc'd array is never copied back into map[3]); keep len 0
-            // for the roundtrip. Encode-only coverage below.
             attr_request: bitmap4 {
-                bitmap4_len: 0,
-                map: [0; 3],
+                bitmap4_len: 3,
+                map: [3, 1, 4],
             },
         };
         roundtrip_argop(argop, b"readdir", |d| {
@@ -276,15 +273,15 @@ fn readdir_args_roundtrip() {
             assert_eq!(r.cookieverf, cbytes([1, 2, 3, 4, 5, 6, 7, 8]));
             assert_eq!(r.dircount, 4096);
             assert_eq!(r.maxcount, 8192);
-            assert_eq!(r.attr_request.bitmap4_len, 0);
+            assert_eq!(r.attr_request.bitmap4_len, 3);
+            assert_eq!(r.attr_request.map, [3, 1, 4]);
         });
     }
 }
 
 #[test]
 fn readdir_args_bitmap_encode() {
-    // Golden-byte check for a non-empty bitmap4 on the encode path (the
-    // decode path of xdr_bitmap4 does not preserve the words, see above).
+    // Pin the wire encoding independently of the codec's decode path.
     unsafe {
         let mut argop: nfs_argop4 = std::mem::zeroed();
         argop.argop = nfs_opnum4_NFS4_OP_READDIR;
@@ -559,10 +556,15 @@ fn getattr_args_roundtrip() {
     unsafe {
         let mut argop: nfs_argop4 = std::mem::zeroed();
         argop.argop = nfs_opnum4_NFS4_OP_GETATTR;
-        // Empty attribute request (bitmap len 0 roundtrips; see readdir test).
-        argop.nfs_argop4_u.opgetattr.attr_request.bitmap4_len = 0;
+        let mask = [1 << FATTR4_TYPE, 0, 0];
+        argop.nfs_argop4_u.opgetattr.attr_request = bitmap4 {
+            bitmap4_len: 1,
+            map: mask,
+        };
         roundtrip_argop(argop, b"getattr", |d| {
-            assert_eq!(d.nfs_argop4_u.opgetattr.attr_request.bitmap4_len, 0);
+            let request = d.nfs_argop4_u.opgetattr.attr_request;
+            assert_eq!(request.bitmap4_len, 1);
+            assert_eq!(request.map, mask);
         });
     }
 }
@@ -570,7 +572,8 @@ fn getattr_args_roundtrip() {
 #[test]
 fn getattr_res_roundtrip() {
     unsafe {
-        let attr_data: [u8; 4] = [1, 2, 3, 4];
+        let mut attr_data = nfs_ftype4_NF4REG.to_be_bytes();
+        let mask = [1 << FATTR4_TYPE, 0, 0];
         let mut resop: nfs_resop4 = std::mem::zeroed();
         resop.resop = nfs_opnum4_NFS4_OP_GETATTR;
         resop.nfs_resop4_u.opgetattr.status = nfsstat4_NFS4_OK;
@@ -581,19 +584,20 @@ fn getattr_res_roundtrip() {
             .resok4
             .obj_attributes = fattr4 {
             attrmask: bitmap4 {
-                bitmap4_len: 0,
-                map: [0; 3],
+                bitmap4_len: 1,
+                map: mask,
             },
             attr_vals: attrlist4 {
                 attrlist4_len: attr_data.len() as u32,
-                attrlist4_val: attr_data.as_ptr() as *mut c_char,
+                attrlist4_val: attr_data.as_mut_ptr().cast::<c_char>(),
             },
         };
         roundtrip_resop(resop, b"getattr", |d| {
             let g = &d.nfs_resop4_u.opgetattr;
             assert_eq!(g.status, nfsstat4_NFS4_OK);
             let attrs = &g.GETATTR4res_u.resok4.obj_attributes;
-            assert_eq!(attrs.attrmask.bitmap4_len, 0);
+            assert_eq!(attrs.attrmask.bitmap4_len, 1);
+            assert_eq!(attrs.attrmask.map, mask);
             assert_eq!(attrs.attr_vals.attrlist4_len, attr_data.len() as u32);
             let got = std::slice::from_raw_parts(
                 attrs.attr_vals.attrlist4_val as *const u8,

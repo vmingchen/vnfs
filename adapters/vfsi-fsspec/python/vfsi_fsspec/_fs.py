@@ -10,6 +10,7 @@ import operator
 import os
 import posixpath
 import shutil
+import stat
 import tempfile
 import threading
 import uuid
@@ -352,6 +353,14 @@ def _require_empty_read(remote, path, limit, allocation_base=0):
         size = len(remote.read(1))
     if size:
         raise _allocation_error(path, allocation_base + 1, limit)
+
+
+def _reject_same_transfer_inode(source, source_identity, destination, identity, index):
+    if source_identity is not None and source_identity == identity:
+        error = shutil.SameFileError(
+            f"{source!r} and {destination!r} are the same file"
+        )
+        raise _oserror(error, destination, index=index)
 
 
 def _handle_identity(attrs):
@@ -3169,6 +3178,49 @@ class _BufferGroup:
             self._speculative_bytes = 0
 
 
+class _WriteSpool(tempfile.SpooledTemporaryFile):
+    """Keep the rolled spool free of userspace writes and locks at fork."""
+
+    def __init__(self, threshold):
+        super().__init__(max_size=threshold, mode="w+b", buffering=0)
+
+    def truncate(self, size=None):
+        position = self.tell()
+        size = position if size is None else operator.index(size)
+        if not self._rolled:
+            with self._file.getbuffer() as buffer:
+                grows = size > len(buffer)
+            if grows:
+                if size > self._max_size:
+                    self.rollover()
+                else:
+                    # BytesIO.truncate reports growth without extending. A
+                    # write past EOF supplies the same zero fill as ftruncate.
+                    try:
+                        self._file.seek(size - 1)
+                        self._file.write(b"\0")
+                    finally:
+                        self._file.seek(position)
+                    return size
+        return self._file.truncate(size)
+
+    def rollover(self):
+        if self._rolled:
+            return
+        buffer = self._file
+        with ExitStack() as stack:
+            file = stack.enter_context(
+                tempfile.TemporaryFile(**self._TemporaryFileArgs)
+            )
+            # The stdlib rollover assumes one write consumes the full buffer.
+            _write_fully(file, buffer.getbuffer())
+            file.seek(buffer.tell())
+            self._file = file
+            self._rolled = True
+            del self._TemporaryFileArgs
+            stack.pop_all()
+
+
 class _DeferredWriteFile:
     """Disk-spooled transactional write staged beside its destination."""
 
@@ -3190,9 +3242,8 @@ class _DeferredWriteFile:
         self.path = path  # internal path
         self.mode = mode
         self._create_parents = create_parents
-        self._spool = tempfile.SpooledTemporaryFile(
-            max_size=fs.transaction_spool_threshold, mode="w+b"
-        )
+        self._pid = os.getpid()
+        self._spool = _WriteSpool(fs.transaction_spool_threshold)
         with ExitStack() as stack:
             # Construction can fail before transaction enrollment. Own the
             # local spool until append seeding and initialization both succeed.
@@ -3226,7 +3277,12 @@ class _DeferredWriteFile:
                 del error.index
             raise
 
+    def _check_process(self):
+        if self._pid != os.getpid():
+            raise ConnectionError("transactional writer is unusable after fork")
+
     def _update_spool(self, operation, *args, allow_invalid=False):
+        self._check_process()
         if self._staging_error is not None:
             raise self._staging_error
         try:
@@ -3258,7 +3314,12 @@ class _DeferredWriteFile:
             raise TypeError("a bytes-like object is required, not 'str'")
         if "a" in self.mode:
             self._update_spool(self._spool.seek, 0, io.SEEK_END)
-        return self._update_spool(self._spool.write, data)
+        if type(data) is not bytes:
+            data = memoryview(data).cast("B")
+        if not data:
+            return self._update_spool(self._spool.write, data)
+        self._update_spool(_write_fully, self._spool, data)
+        return len(data)
 
     def seek(self, offset, whence=0):
         if self._closed:
@@ -3268,18 +3329,12 @@ class _DeferredWriteFile:
     def tell(self):
         if self._closed:
             raise ValueError("I/O operation on closed file")
+        self._check_process()
         return self._spool.tell()
 
     def truncate(self, size=None):
         if self._closed:
             raise ValueError("I/O operation on closed file")
-        size = self.tell() if size is None else operator.index(size)
-        if not self._spool._rolled:
-            with self._spool._file.getbuffer() as buffer:
-                grows = size > len(buffer)
-            if grows:
-                # BytesIO.truncate reports growth without extending its data.
-                self._update_spool(self._spool.rollover)
         return self._update_spool(self._spool.truncate, size, allow_invalid=True)
 
     def flush(self):
@@ -3296,6 +3351,9 @@ class _DeferredWriteFile:
         self.close()
 
     def close(self):
+        if self._pid != os.getpid():
+            self.discard()
+            return
         # The spool is retained until the transaction prepares or discards it.
         self._closed = True
 
@@ -3312,6 +3370,7 @@ class _DeferredWriteFile:
 
     def prepare(self):
         """Upload to a same-directory temporary file without exposing target."""
+        self._check_process()
         if self._staging_error is not None:
             raise self._staging_error
         if self._prepared or self._committed:
@@ -3376,6 +3435,8 @@ class _DeferredWriteFile:
         ]
         if not pending:
             return
+        for _, file in pending:
+            file._check_process()
         fs = pending[0][1].fs
         with fs._cache_mutation((file.path for _, file in pending), namespace=True):
             # Preserve input order and vectorize contiguous overwriting renames.
@@ -3430,6 +3491,11 @@ class _DeferredWriteFile:
         self.finalize()
 
     def discard(self):
+        if self._pid != os.getpid():
+            # The parent still owns any remote stage. Closing this copy of
+            # the unbuffered spool has no pending writes to flush.
+            self._stage_owned = False
+            self._prepared = False
         primary = None
         try:
             if self._stage_owned:
@@ -3462,6 +3528,7 @@ class _VfsiTransaction(Transaction):
     """Stage writes, then publish ordered rename batches and exclusive links."""
 
     _started = False
+    _pid = None
 
     def start(self):
         if self.fs is None:
@@ -3471,6 +3538,7 @@ class _VfsiTransaction(Transaction):
         if self._started or self.fs._intrans:
             raise RuntimeError("a transaction is already active")
         super().start()
+        self._pid = os.getpid()
         self._started = True
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -3485,6 +3553,7 @@ class _VfsiTransaction(Transaction):
         files = list(self.files)
         self.files.clear()
         fs = self.fs
+        inherited = self._pid is not None and self._pid != os.getpid()
         # Enrollment ends before preparation; callbacks cannot enqueue writes
         # into the already-drained transaction.
         if fs is not None:
@@ -3495,6 +3564,8 @@ class _VfsiTransaction(Transaction):
                 return
             prepared = []
             try:
+                if inherited:
+                    raise ConnectionError("transaction is unusable after fork")
                 pending = [file for file in files if not file._committed]
                 if len(pending) > 1 and any("a" in file.mode for file in pending):
                     paths = list(dict.fromkeys(file.path for file in pending))
@@ -3534,8 +3605,9 @@ class _VfsiTransaction(Transaction):
                 # end_transaction path, so flush its deferred invalidations.
                 invalidated = list(fs._invalidated_caches_in_transaction)
                 fs._invalidated_caches_in_transaction.clear()
-                for path in invalidated:
-                    fs.invalidate_cache(path)
+                if not inherited:
+                    for path in invalidated:
+                        fs.invalidate_cache(path)
             self.fs = None
 
 
@@ -5678,7 +5750,31 @@ class VfsiFileSystem(AbstractFileSystem):
             if outfile is None:
                 local = LocalFileSystem(auto_mkdir=True)
                 local.makedirs(local._parent(lpath), exist_ok=True)
-                outfile = stack.enter_context(open(lpath, "wb"))
+                owner = getattr(remote, "_owner", remote)
+                source_identity = getattr(
+                    getattr(owner, "_raw", None), "_identity", None
+                )
+
+                def open_destination(path, flags):
+                    fd = os.open(path, flags & ~os.O_TRUNC)
+                    try:
+                        attrs = os.fstat(fd)
+                        _reject_same_transfer_inode(
+                            internal,
+                            source_identity,
+                            path,
+                            (attrs.st_dev, attrs.st_ino),
+                            input_index,
+                        )
+                        if stat.S_ISREG(attrs.st_mode):
+                            os.ftruncate(fd, 0)
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    return fd
+
+                opener = open_destination if self.backend == "dummy" else None
+                outfile = stack.enter_context(open(lpath, "wb", opener=opener))
             if not empty_budget:
                 self._copy_remote_to_fileobj(
                     internal,
@@ -5900,11 +5996,21 @@ class VfsiFileSystem(AbstractFileSystem):
         internal = self._checked_strip_protocol(remote_path)
         with self._rollback_transaction_writers() as open_tracked, ExitStack() as stack:
             source = stack.enter_context(open(local_path, "rb"))
-            callback.set_size(
-                os.fstat(source.fileno()).st_size
-                if source_size is None
-                else source_size
-            )
+            attrs = os.fstat(source.fileno())
+            callback.set_size(attrs.st_size if source_size is None else source_size)
+            if self.backend == "dummy" and mode == "overwrite" and not self._intrans:
+                try:
+                    destination = self._client.stat(self._native_path(internal))
+                except FileNotFoundError:
+                    pass
+                else:
+                    _reject_same_transfer_inode(
+                        local_path,
+                        (attrs.st_dev, attrs.st_ino),
+                        internal,
+                        _handle_identity(destination),
+                        input_index,
+                    )
             if create_parents:
                 open_kwargs["_create_parents"] = True
             native_mode = "xb" if mode == "create" else "wb"

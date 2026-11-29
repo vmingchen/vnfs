@@ -18,15 +18,7 @@ pub(super) async fn query_size_on(
     let frame = connection
         .execute(Command::QueryInfo, &request, Some(tree_id))
         .await
-        .map_err(|error| {
-            let unsent = matches!(error, SmbError::CreditStarvation { .. });
-            let cause = smb_error(error, 0);
-            if unsent {
-                OpError::not_attempted(cause)
-            } else {
-                read_wire_error(cause, 0, None)
-            }
-        })?;
+        .map_err(|error| request_wire_error(error, Some(0)))?;
     let decoded = (|| {
         require_status(&frame, Command::QueryInfo, 0)?;
         let response = QueryInfoResponse::unpack(&mut ReadCursor::new(&frame.body))
@@ -38,20 +30,19 @@ pub(super) async fn query_size_on(
             size.try_into().expect("size field length"),
         ))
     })();
-    decoded.map_err(|cause| read_wire_error(cause, 0, None))
+    decoded.map_err(|cause| wire_failure(cause, None))
 }
 
 impl SmbVecFs {
-    pub(super) fn query_size(&mut self, file_id: FileId) -> VfResult<u64> {
+    pub(super) fn query_size_outcome(&mut self, file_id: FileId) -> OpResult<u64> {
         #[cfg(feature = "test-faults")]
-        self.inject_open_fault(OpenFaultPoint::BeforeSizeQuery)?;
-        self.runtime
-            .block_on(query_size_on(
-                self.client.connection(),
-                self.tree.tree_id,
-                file_id,
-            ))
-            .map_err(OpError::into_cause)
+        self.inject_open_fault(OpenFaultPoint::BeforeSizeQuery)
+            .map_err(OpError::not_attempted)?;
+        self.runtime.block_on(query_size_on(
+            self.client.connection(),
+            self.tree.tree_id,
+            file_id,
+        ))
     }
 
     /// Query the retained object, never its possibly stale saved pathname.
@@ -95,8 +86,13 @@ impl SmbVecFs {
         i64::try_from(size).map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))
     }
 
-    pub(super) fn set_size_handle(&mut self, file_id: FileId, size: u64) -> VfResult<()> {
-        let size = Self::file_end_of_file(size)?;
+    pub(super) fn set_size_outcome(
+        &mut self,
+        file_id: FileId,
+        size: u64,
+        index: usize,
+    ) -> OpResult<()> {
+        let size = Self::file_end_of_file(size).map_err(OpError::not_attempted)?;
         let request = SetInfoRequest {
             info_type: InfoType::File,
             file_info_class: FILE_END_OF_FILE_INFORMATION,
@@ -104,18 +100,10 @@ impl SmbVecFs {
             file_id,
             buffer: size.to_le_bytes().to_vec(),
         };
-        let tree_id = self.tree.tree_id;
-        let frame = self
-            .runtime
-            .block_on(self.client.connection_mut().execute(
-                Command::SetInfo,
-                &request,
-                Some(tree_id),
-            ))
-            .map_err(|e| smb_error(e, 0))?;
-        require_status(&frame, Command::SetInfo, 0)?;
+        self.execute_set_info(&request, index)?;
         #[cfg(feature = "test-faults")]
-        self.inject_open_fault(OpenFaultPoint::AfterSmbSetSize)?;
+        self.inject_open_fault(OpenFaultPoint::AfterSmbSetSize)
+            .map_err(|cause| wire_failure(cause, None))?;
         Ok(())
     }
 
@@ -140,7 +128,7 @@ impl SmbVecFs {
         atime: u64,
         mtime: u64,
         index: usize,
-    ) -> VfResult<()> {
+    ) -> OpResult<()> {
         let mut buffer = Vec::with_capacity(40);
         buffer.extend_from_slice(&0u64.to_le_bytes()); // creation: unchanged
         buffer.extend_from_slice(&atime.to_le_bytes());
@@ -155,16 +143,23 @@ impl SmbVecFs {
             file_id,
             buffer,
         };
+        self.execute_set_info(&request, index)
+    }
+
+    fn execute_set_info(&mut self, request: &SetInfoRequest, index: usize) -> OpResult<()> {
+        #[cfg(feature = "test-faults")]
+        self.inject_open_fault(OpenFaultPoint::BeforeSmbSetInfo { index })
+            .map_err(OpError::not_attempted)?;
         let tree_id = self.tree.tree_id;
         let frame = self
             .runtime
             .block_on(self.client.connection_mut().execute(
                 Command::SetInfo,
-                &request,
+                request,
                 Some(tree_id),
             ))
-            .map_err(|e| smb_error(e, index))?;
-        require_status(&frame, Command::SetInfo, index)
+            .map_err(|error| request_wire_error(error, Some(index)))?;
+        require_status(&frame, Command::SetInfo, index).map_err(|cause| wire_failure(cause, None))
     }
 
     pub(super) fn set_times_path(
@@ -173,52 +168,80 @@ impl SmbVecFs {
         atime: u64,
         mtime: u64,
         index: usize,
-    ) -> VfResult<()> {
-        let is_directory = self.client_stat(path)?.is_directory;
-        let flags = if is_directory {
-            libc::O_RDONLY | libc::O_DIRECTORY
-        } else {
-            libc::O_RDONLY
-        };
-        let mut request = self.open_request(path, flags)?;
+    ) -> OpResult<()> {
+        let mut request = self
+            .open_request(path, libc::O_RDONLY)
+            .map_err(OpError::not_attempted)?;
+        // FILE_OPEN accepts either file type and follows the final link.
+        request.create_options = 0;
         request.desired_access = FileAccessMask::new(
             FileAccessMask::FILE_READ_ATTRIBUTES
                 | FileAccessMask::FILE_WRITE_ATTRIBUTES
                 | FileAccessMask::SYNCHRONIZE,
         );
-        let tree_id = self.tree.tree_id;
-        let frame = self
-            .runtime
-            .block_on(self.client.connection_mut().execute(
+        let mut retried = false;
+        let frame = loop {
+            let result = self.runtime.block_on(self.client.connection_mut().execute(
                 Command::Create,
                 &request,
-                Some(tree_id),
-            ))
-            .map_err(|e| smb_error(e, index))?;
-        require_status(&frame, Command::Create, index)?;
-        let response = CreateResponse::unpack(&mut ReadCursor::new(&frame.body))
-            .map_err(|e| smb_error(e, index))?;
+                Some(self.tree.tree_id),
+            ));
+            match result {
+                Ok(frame) => break frame,
+                Err(error) if !retried && self.can_recover_path_read(&error) => {
+                    // Preserve path-stat recovery without replaying SET_INFO.
+                    self.reconnect_share()
+                        .map_err(|cause| wire_failure(cause, None))?;
+                    retried = true;
+                }
+                Err(error) => {
+                    let error = request_wire_error(error, Some(index));
+                    return Err(if retried {
+                        after_prior_dispatch(error)
+                    } else {
+                        error
+                    });
+                }
+            }
+        };
+        let response = self
+            .decode_create_or_retire(&frame, index)
+            .map_err(|cause| wire_failure(cause, None))?;
         let result = self.set_times_handle(response.file_id, atime, mtime, index);
-        let close = self.close_temporary_handle(response.file_id);
-        result.and(close)
+        self.finish_temporary_update(response.file_id, result)
     }
 
     pub(super) fn with_temporary_write_handle(
         &mut self,
         path: &str,
-        update: impl FnOnce(&mut Self, FileId) -> VfResult<()>,
-    ) -> VfResult<()> {
-        let (file_id, _) = self.raw_open(path, libc::O_WRONLY)?;
+        update: impl FnOnce(&mut Self, FileId) -> OpResult<()>,
+    ) -> OpResult<()> {
+        let file_id = self.open_response_outcome(path, libc::O_WRONLY)?.file_id;
         let result = update(self, file_id);
-        let close = self.close_temporary_handle(file_id);
-        result.and(close)
+        self.finish_temporary_update(file_id, result)
+    }
+
+    fn finish_temporary_update(&mut self, file_id: FileId, result: OpResult<()>) -> OpResult<()> {
+        let close = self.close_temporary_handle_outcome(file_id);
+        match result {
+            Ok(()) => close.map_err(after_prior_dispatch),
+            Err(error) => Err(merge_cleanup_failure(error, close)),
+        }
     }
 
     pub(super) fn client_stat(&mut self, path: &str) -> VfResult<smb2::client::FileInfo> {
+        self.client_stat_with_recovery(path, &mut connection::PathReadRecovery::default())
+    }
+
+    pub(super) fn client_stat_with_recovery(
+        &mut self,
+        path: &str,
+        recovery: &mut connection::PathReadRecovery,
+    ) -> VfResult<smb2::client::FileInfo> {
         let mut connection = self.client.connection().clone();
         let info = match self.runtime.block_on(self.tree.stat(&mut connection, path)) {
             Err(error) if self.can_recover_path_read(&error) => {
-                self.reconnect_share()?;
+                recovery.reattach(self)?;
                 let mut connection = self.client.connection().clone();
                 self.runtime.block_on(self.tree.stat(&mut connection, path))
             }
@@ -250,9 +273,7 @@ impl SmbVecFs {
                 Some(self.tree.tree_id),
             ))
             .map_err(|error| smb_error(error, 0))?;
-        require_status(&frame, Command::Create, 0)?;
-        let opened = CreateResponse::unpack(&mut ReadCursor::new(&frame.body))
-            .map_err(|error| smb_error(error, 0))?;
+        let opened = self.decode_create_or_retire(&frame, 0)?;
         let result = self.query_handle_info(opened.file_id);
         let close = self.close_temporary_handle(opened.file_id);
         result.and_then(|info| close.map(|()| info))

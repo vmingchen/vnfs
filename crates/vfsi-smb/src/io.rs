@@ -7,7 +7,7 @@ pub(super) async fn read_chunk_on(
     file_id: FileId,
     offset: u64,
     length: u32,
-) -> VfResult<Vec<u8>> {
+) -> OpResult<Vec<u8>> {
     let request = ReadRequest {
         padding: 0x50,
         flags: 0,
@@ -27,8 +27,8 @@ pub(super) async fn read_chunk_on(
             CreditCharge(credit_charge(length as usize)),
         )
         .await
-        .map_err(|error| smb_error(error, 0))?;
-    decode_read_response(&frame, length as usize, 0)
+        .map_err(|error| request_wire_error(error, Some(0)))?;
+    decode_read_response(&frame, length as usize, 0).map_err(|cause| wire_failure(cause, None))
 }
 
 impl SmbVecFs {
@@ -73,16 +73,11 @@ impl SmbVecFs {
                 if let Err(cause) =
                     self.inject_open_fault(OpenFaultPoint::BeforeReadChunk { chunk: chunk_index })
                 {
-                    return Err(if data.is_empty() {
-                        OpError::not_attempted(cause)
-                    } else {
-                        OpError::failed(
-                            cause,
-                            Some(vfsi_core::IoProgress::Read(
-                                vfsi_core::api::ReadOutput::owned(offset, data, false),
-                            )),
-                        )
-                    });
+                    return Err(read_error_with_prefix(
+                        OpError::not_attempted(cause),
+                        offset,
+                        data,
+                    ));
                 }
                 chunk_index += 1;
             }
@@ -96,13 +91,7 @@ impl SmbVecFs {
             ));
             let response = match result {
                 Ok(response) => response,
-                Err(cause) => {
-                    return Err(read_wire_error(
-                        cause,
-                        offset,
-                        (!data.is_empty()).then_some(data),
-                    ));
-                }
+                Err(error) => return Err(read_error_with_prefix(error, offset, data)),
             };
             if single_chunk {
                 return Ok(response);
@@ -153,16 +142,7 @@ impl SmbVecFs {
             if let Err(cause) =
                 self.inject_open_fault(OpenFaultPoint::BeforeWriteChunk { chunk: chunk_index })
             {
-                return Err(if written == 0 {
-                    OpError::not_attempted(cause)
-                } else {
-                    OpError::failed(
-                        cause,
-                        Some(IoProgress::Write {
-                            bytes_written: written,
-                        }),
-                    )
-                });
+                return Err(unsent_write_error(cause, written));
             }
             let end = (written + max_write).min(data.len());
             let chunk = &data[written..end];
@@ -185,7 +165,7 @@ impl SmbVecFs {
                     Some(tree_id),
                     CreditCharge(credit_charge(chunk.len())),
                 ))
-                .map_err(|e| write_wire_error(smb_error(e, 0), written))?;
+                .map_err(|error| write_dispatch_error(error, written))?;
             require_status(&frame, Command::Write, 0)
                 .map_err(|cause| write_wire_error(cause, written))?;
             let response = WriteResponse::unpack(&mut ReadCursor::new(&frame.body))
@@ -244,11 +224,9 @@ impl SmbVecFs {
             .map(|params| params.max_read_size as usize)
             .unwrap_or(65_536);
         if length > max_read || length > u32::MAX as usize {
-            let (file_id, _) = self
-                .raw_open(path, libc::O_RDONLY)
-                .map_err(|cause| read_wire_error(cause, offset, None))?;
+            let file_id = self.open_response_outcome(path, libc::O_RDONLY)?.file_id;
             let result = self.raw_read(file_id, offset, length);
-            let close = self.close_temporary_handle(file_id);
+            let close = self.close_temporary_handle_outcome(file_id);
             return finish_read_result(result, close, None, offset, length);
         }
         let create = self
@@ -300,21 +278,23 @@ impl SmbVecFs {
             .map(|params| params.max_write_size as usize)
             .unwrap_or(65_536);
         if data.is_empty() || data.len() > max_write || data.len() > u32::MAX as usize {
-            let (file_id, _) = self.raw_open(path, flags).map_err(|cause| {
-                if let Some(collision) = create_collision {
-                    *collision = vfsi_core::native_status(&cause)
-                        == Some(vfsi_core::StatusCode::Smb(
-                            NtStatus::OBJECT_NAME_COLLISION.0,
-                        ));
-                }
-                write_wire_error(cause, 0)
-            })?;
+            let opened = self
+                .open_response_outcome(path, flags)
+                .inspect_err(|error| {
+                    if let Some(collision) = create_collision {
+                        *collision = vfsi_core::native_status(error.cause())
+                            == Some(vfsi_core::StatusCode::Smb(
+                                NtStatus::OBJECT_NAME_COLLISION.0,
+                            ));
+                    }
+                })?;
+            let file_id = opened.file_id;
             let result = self.raw_write(file_id, offset, data).and_then(|written| {
-                self.raw_flush(file_id)
+                self.flush_outcome(file_id)
                     .map(|()| written)
-                    .map_err(|cause| write_wire_error(cause, written))
+                    .map_err(|error| write_cleanup_error(error, written))
             });
-            let close = self.close_temporary_handle(file_id);
+            let close = self.close_temporary_handle_outcome(file_id);
             return finish_write_result(result, close, None);
         }
         let create = self
@@ -345,6 +325,7 @@ impl SmbVecFs {
         offset: u64,
         length: usize,
         error: OpError,
+        recovery: &mut connection::PathReadRecovery,
     ) -> OpResult<Vec<u8>> {
         if !self.client.is_disconnected()
             || !self.path_read_reconnect_enabled()
@@ -365,7 +346,7 @@ impl SmbVecFs {
                 None,
             ));
         }
-        if let Err(cause) = self.client_stat(path) {
+        if let Err(cause) = self.client_stat_with_recovery(path, recovery) {
             return Err(
                 if vfsi_core::transport_kind(&cause).is_some()
                     || original_state == FailureState::Unknown
@@ -399,7 +380,16 @@ impl SmbVecFs {
             })
     }
 
+    #[cfg(all(test, feature = "test-faults"))]
     pub(super) fn read_one(&mut self, op: &ReadOp) -> OpResult<ReadOutput> {
+        self.read_one_with_recovery(op, &mut connection::PathReadRecovery::default())
+    }
+
+    pub(super) fn read_one_with_recovery(
+        &mut self,
+        op: &ReadOp,
+        recovery: &mut connection::PathReadRecovery,
+    ) -> OpResult<ReadOutput> {
         if op.length > isize::MAX as usize {
             return Err(OpError::not_attempted(std::io::Error::from_raw_os_error(
                 libc::EFBIG,
@@ -420,8 +410,8 @@ impl SmbVecFs {
             let offset = match op.offset {
                 VfOffset::At(offset) => offset,
                 VfOffset::End => {
-                    self.client_stat(&path)
-                        .map_err(|cause| read_wire_error(cause, 0, None))?
+                    self.client_stat_with_recovery(&path, recovery)
+                        .map_err(|cause| wire_failure(cause, None))?
                         .size
                 }
                 _ => {
@@ -432,7 +422,7 @@ impl SmbVecFs {
             };
             let result = match self.compound_read_path(&path, offset, op.length) {
                 Ok(data) => Ok(data),
-                Err(error) => self.recover_path_read(&path, offset, op.length, error),
+                Err(error) => self.recover_path_read(&path, offset, op.length, error, recovery),
             };
             let data = result.map_err(|error| {
                 if op.offset == VfOffset::End && error.state() == FailureState::NotAttempted {
@@ -455,19 +445,13 @@ impl SmbVecFs {
             )));
         }
         let file_id = open.file_id;
-        let size = self
-            .query_size(file_id)
-            .map_err(|cause| read_wire_error(cause, 0, None))?;
+        let size = self.query_size_outcome(file_id)?;
         let offset = self
             .resolve_offset(Some(fd), op.offset, size)
             .map_err(|cause| OpError::failed(cause, None))?;
-        let result = self.raw_read(file_id, offset, op.length).map_err(|error| {
-            if error.state() == FailureState::NotAttempted {
-                OpError::failed(error.into_cause(), None)
-            } else {
-                error
-            }
-        });
+        let result = self
+            .raw_read(file_id, offset, op.length)
+            .map_err(after_prior_dispatch);
         let count = match &result {
             Ok(data) => data.len(),
             Err(error) => match error.progress() {
@@ -536,8 +520,16 @@ impl SmbVecFs {
             )));
         }
         let (file_id, append) = (open.file_id, open.append);
-        let size = if append || op.offset() == VfOffset::End {
-            self.query_size(file_id).map_err(OpError::not_attempted)?
+        let needs_size = append || op.offset() == VfOffset::End;
+        let size = if needs_size {
+            self.query_size_outcome(file_id).map_err(|error| {
+                if error.state() == FailureState::Unknown {
+                    // A lost size-query reply cannot conceal a WRITE.
+                    OpError::failed(error.into_cause(), None)
+                } else {
+                    error
+                }
+            })?
         } else {
             0
         };
@@ -545,10 +537,31 @@ impl SmbVecFs {
             size
         } else {
             self.resolve_offset(Some(fd), op.offset(), size)
-                .map_err(OpError::not_attempted)?
+                .map_err(|cause| {
+                    if needs_size {
+                        OpError::failed(cause, None)
+                    } else {
+                        OpError::not_attempted(cause)
+                    }
+                })?
         };
-        let write_result = self.raw_write(file_id, offset, op.data());
-        let confirmed = match &write_result {
+        let mut write_result = self.raw_write(file_id, offset, op.data());
+        if needs_size {
+            write_result = write_result.map_err(after_prior_dispatch);
+        }
+        let completed = write_result.and_then(|written| {
+            self.flush_outcome(file_id)
+                .map(|()| written)
+                .map_err(|error| {
+                    if written == 0 && !needs_size {
+                        // With no payload or size query, FLUSH is the first request.
+                        error
+                    } else {
+                        write_cleanup_error(error, written)
+                    }
+                })
+        });
+        let confirmed = match &completed {
             Ok(written) => *written,
             Err(error) => match error.progress() {
                 Some(IoProgress::Write { bytes_written }) => *bytes_written,
@@ -556,13 +569,12 @@ impl SmbVecFs {
             },
         };
         if (append || !matches!(op.offset(), VfOffset::At(_)))
+            && (completed.is_ok() || confirmed != 0)
             && let Some(open) = self.open_files.get_mut(&fd)
         {
             open.cur_offset = offset + confirmed as u64;
         }
-        let written = write_result?;
-        self.raw_flush(file_id)
-            .map_err(|cause| write_wire_error(cause, written))?;
+        let written = completed?;
         Ok(WriteOutput {
             file: op.file().clone(),
             offset,

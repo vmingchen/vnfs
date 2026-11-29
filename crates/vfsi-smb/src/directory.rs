@@ -30,7 +30,7 @@ fn directory_attrs(directory: &Path, entry: DirectoryEntry, masks: AttrMask) -> 
     // symlinks; the bounded fallback probe fills them before projection.
     let reparse = entry.attributes.is_reparse_point();
     let mut attrs = VfAttrs {
-        file: FileOperand::from_os_path(&Path::new("/").join(directory).join(&entry.name)),
+        file: FileOperand::from_os_path(&directory.join(&entry.name)),
         masks,
         ftype: if reparse {
             VfType::Symlink
@@ -87,7 +87,7 @@ impl SmbVecFs {
             DeferredClose::new(self.tree.clone(), id)
         });
         for ((index, _), outcome) in requests.iter().zip(outcomes) {
-            reparse_points[*index] = outcome.result?;
+            reparse_points[*index] = outcome.result.map_err(OpError::into_cause)?;
         }
         Ok(())
     }
@@ -148,20 +148,43 @@ impl SmbVecFs {
         page_size: usize,
         probe_files: bool,
     ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+        self.read_directory_page_outcome(dir, masks, cursor, page_size, probe_files)
+            .map_err(vfsi_core::OpError::into_cause)
+    }
+
+    pub(super) fn read_directory_page_outcome(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        cursor: Option<DirPageCursor>,
+        page_size: usize,
+        probe_files: bool,
+    ) -> vfsi_core::OpResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+        use vfsi_core::OpError;
         if page_size == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+            return Err(OpError::not_attempted(
+                std::io::ErrorKind::InvalidInput.into(),
+            ));
         }
         let directory = self.abs_path(dir);
-        let mut state = match cursor {
+        let state = match cursor {
             Some(cursor) => {
-                let state = cursor.into_state::<SmbDirectoryCursor>()?;
+                let state = cursor
+                    .into_state::<SmbDirectoryCursor>()
+                    .map_err(OpError::not_attempted)?;
                 if state.directory != directory || state.probe_files != probe_files {
-                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+                    return Err(OpError::not_attempted(
+                        std::io::ErrorKind::InvalidInput.into(),
+                    ));
                 }
                 state
             }
             None => {
-                let path = self.path_string(&directory)?;
+                let path = self
+                    .path_string(&directory)
+                    .map_err(OpError::not_attempted)?;
+                // A listing-only client must also retry deferred cursor CLOSEs.
+                let _ = self.drain_deferred_closes();
                 let reader = DirectoryReader::open(self, &path, masks.contains(AttrMask::FILEID))?;
                 SmbDirectoryCursor {
                     reader,
@@ -171,6 +194,18 @@ impl SmbVecFs {
                 }
             }
         };
+        self.read_opened_directory_page(dir, masks, state, page_size)
+            .map_err(|cause| wire_failure(cause, None))
+    }
+
+    fn read_opened_directory_page(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        mut state: SmbDirectoryCursor,
+        page_size: usize,
+    ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+        let probe_files = state.probe_files;
         let mut page = Vec::with_capacity(page_size.min(256));
         let mut complete = false;
         while page.len() < page_size {
@@ -243,7 +278,9 @@ impl SmbVecFs {
                 if reparse {
                     entry.attributes.0 |= FILE_ATTRIBUTE_REPARSE_POINT;
                 }
-                directory_attrs(&state.directory, entry, masks)
+                // The cursor keeps the resolved share path for SMB requests.
+                // The public page is validated against the caller's parent.
+                directory_attrs(dir, entry, masks)
             })
             .collect::<VfResult<Vec<_>>>()?;
         if complete {
@@ -323,7 +360,7 @@ mod tests {
             let attrs = directory_attrs(Path::new("source"), entry, AttrMask::MODE).unwrap();
             assert_eq!(attrs.ftype, VfType::Symlink);
             assert_eq!(attrs.mode & libc::S_IFMT, libc::S_IFLNK);
-            assert_eq!(attrs.file.path(), Some(Path::new("/source/link")));
+            assert_eq!(attrs.file.path(), Some(Path::new("source/link")));
         }
         let mut entry = DirectoryEntry::default();
         entry.name = "file".into();

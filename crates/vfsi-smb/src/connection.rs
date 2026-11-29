@@ -1,4 +1,33 @@
 use super::*;
+use std::time::Instant;
+use vfsi_core::internal::errors::{from_shared, shared_source};
+
+pub(super) struct ShareReattachFailure {
+    share_name: String,
+    when: Instant,
+    cause: Arc<std::io::Error>,
+}
+
+/// Share a failed tree reattachment across one vector of path reads.
+/// A successful reattachment leaves later, independent recovery possible.
+#[derive(Default)]
+pub(super) struct PathReadRecovery {
+    failed_reattachment: Option<Arc<std::io::Error>>,
+}
+
+impl PathReadRecovery {
+    pub(super) fn reattach(&mut self, backend: &mut SmbVecFs) -> VfRes {
+        if let Some(cause) = &self.failed_reattachment {
+            return Err(from_shared(cause));
+        }
+        backend.reconnect_share().map_err(|cause| {
+            let cause = shared_source(cause);
+            let error = from_shared(&cause);
+            self.failed_reattachment = Some(cause);
+            error
+        })
+    }
+}
 
 impl SmbVecFs {
     /// Whether server-side copy was enabled for this connection.
@@ -107,9 +136,11 @@ impl SmbVecFs {
             runtime,
             client,
             tree,
+            last_share_reattach_failure: None,
             cwd: PathBuf::new(),
             next_fd: 0,
             open_files: HashMap::new(),
+            close_receipts: HashSet::new(),
             deferred_closes: Vec::new(),
             server_copy_enabled: cfg!(feature = "server-copy"),
             disconnected: false,
@@ -135,14 +166,26 @@ impl SmbVecFs {
     }
 
     pub(super) fn reconnect_share(&mut self) -> VfRes {
+        // The SDK cools down failed session revival. Successful revival
+        // followed by failed TREE_CONNECT needs the same protection across
+        // separate OPEN cohorts and directory pages on this backend.
+        let cooldown = self.client.connection().reconnect_policy().failure_cooldown;
+        if let Some(failure) = &self.last_share_reattach_failure
+            && failure.share_name == self.tree.share_name
+            && failure.when.elapsed() < cooldown
+        {
+            return Err(from_shared(&failure.cause));
+        }
+        self.last_share_reattach_failure = None;
+        if self.client.is_disconnected()
+            && let Err(error) = self.runtime.block_on(self.client.reconnect())
+        {
+            self.client.connection().mark_dead();
+            return Err(smb_error(error, 0));
+        }
         let tree = self
             .runtime
-            .block_on(async {
-                if self.client.is_disconnected() {
-                    self.client.reconnect().await?;
-                }
-                self.client.connect_share(&self.tree.share_name).await
-            })
+            .block_on(self.client.connect_share(&self.tree.share_name))
             .map_err(|error| smb_error(error, 0))
             .and_then(|tree| {
                 check_share_routing(tree.is_dfs || tree.dfs_origin.is_some(), &tree.share_name)?;
@@ -157,6 +200,13 @@ impl SmbVecFs {
                 // A revived transport without a usable tree must not accept
                 // requests carrying IDs from the old session.
                 self.client.connection().mark_dead();
+                let cause = shared_source(error);
+                let error = from_shared(&cause);
+                self.last_share_reattach_failure = Some(ShareReattachFailure {
+                    share_name: self.tree.share_name.clone(),
+                    when: Instant::now(),
+                    cause,
+                });
                 Err(error)
             }
         }
@@ -174,7 +224,8 @@ impl SmbVecFs {
         if self.disconnected {
             return Ok(());
         }
-        let mut owners = std::mem::take(&mut self.deferred_closes);
+        self.close_receipts.clear();
+        let mut owners = self.take_cleanup_owners();
         owners.extend(
             self.open_files
                 .drain()
@@ -289,11 +340,24 @@ impl SmbVecFs {
     }
 
     pub(super) fn insert_open_file(&mut self, open: SmbOpen) -> VfResult<Fd> {
-        vfsi_core::insert_fd(&mut self.next_fd, &mut self.open_files, open)
+        vfsi_core::insert_fd_unreserved(&mut self.next_fd, &mut self.open_files, open, |fd| {
+            self.close_receipts.contains(&fd)
+        })
+    }
+
+    fn take_cleanup_owners(&mut self) -> Vec<DeferredClose> {
+        let mut pending = std::mem::take(&mut self.deferred_closes);
+        pending.extend(
+            self.tree
+                .take_directory_closes()
+                .into_iter()
+                .map(|state| DeferredClose::new(self.tree.clone(), state)),
+        );
+        pending
     }
 
     pub(super) fn drain_deferred_closes(&mut self) -> VfResult<()> {
-        let pending = std::mem::take(&mut self.deferred_closes);
+        let pending = self.take_cleanup_owners();
         let mut first = None;
         for mut owner in pending {
             if !owner.tree.is_current() {
@@ -367,12 +431,20 @@ impl SmbVecFs {
     }
 
     pub(super) fn raw_open(&mut self, path: &str, flags: i32) -> VfResult<(FileId, u64)> {
-        let response = self.raw_open_response(path, flags)?;
+        let response = self
+            .open_response_outcome(path, flags)
+            .map_err(OpError::into_cause)?;
         Ok((response.file_id, response.end_of_file))
     }
 
-    pub(super) fn raw_open_response(&mut self, path: &str, flags: i32) -> VfResult<CreateResponse> {
-        let request = self.open_request(path, flags)?;
+    pub(super) fn open_response_outcome(
+        &mut self,
+        path: &str,
+        flags: i32,
+    ) -> OpResult<CreateResponse> {
+        let request = self
+            .open_request(path, flags)
+            .map_err(OpError::not_attempted)?;
         let tree_id = self.tree.tree_id;
         let frame = self
             .runtime
@@ -381,9 +453,33 @@ impl SmbVecFs {
                 &request,
                 Some(tree_id),
             ))
-            .map_err(|e| smb_error(e, 0))?;
-        require_status(&frame, Command::Create, 0)?;
-        CreateResponse::unpack(&mut ReadCursor::new(&frame.body)).map_err(|e| smb_error(e, 0))
+            .map_err(|error| request_wire_error(error, Some(0)))?;
+        self.decode_create_or_retire(&frame, 0)
+            .map_err(|cause| wire_failure(cause, None))
+    }
+
+    pub(super) fn decode_create_or_retire(
+        &self,
+        frame: &smb2::client::Frame,
+        index: usize,
+    ) -> VfResult<CreateResponse> {
+        protocol::decode_standalone_create(frame, index, |body| {
+            #[cfg(feature = "test-faults")]
+            if self
+                .inject_open_fault(OpenFaultPoint::MalformedSmbCreateReply { index })
+                .is_err()
+            {
+                return &[];
+            }
+            body
+        })
+        .inspect_err(|error| {
+            if vfsi_core::transport_kind(error) == Some(vfsi_core::TransportKind::InvalidReply) {
+                // Without a usable FileId, end the socket to release
+                // the non-durable opens on this epoch.
+                self.tree.retire();
+            }
+        })
     }
 
     #[cfg(all(test, feature = "test-faults"))]
@@ -394,18 +490,28 @@ impl SmbVecFs {
     }
 
     pub(super) fn close_temporary_handle(&mut self, file_id: FileId) -> VfResult<()> {
+        self.close_temporary_handle_outcome(file_id)
+            .map_err(vfsi_core::OpError::into_cause)
+    }
+
+    pub(super) fn close_temporary_handle_outcome(
+        &mut self,
+        file_id: FileId,
+    ) -> vfsi_core::OpResult<()> {
         let mut owner = DeferredClose::new(self.tree.clone(), CloseState::Ready(file_id));
         let result = self.runtime.block_on(owner.attempt());
         if result.is_err() {
             self.deferred_closes.push(owner);
         }
-        result.map_err(vfsi_core::OpError::into_cause)
+        result
     }
 
-    pub(super) fn raw_flush(&mut self, file_id: FileId) -> VfResult<()> {
+    pub(super) fn flush_outcome(&mut self, file_id: FileId) -> vfsi_core::OpResult<()> {
+        #[cfg(feature = "test-faults")]
+        self.inject_open_fault(OpenFaultPoint::BeforeSyncDispatch { index: 0 })
+            .map_err(vfsi_core::OpError::not_attempted)?;
         let connection = self.client.connection_mut().clone();
         self.runtime
             .block_on(flush_file(connection, self.tree.tree_id, file_id))
-            .map_err(|error| error.into_cause())
     }
 }

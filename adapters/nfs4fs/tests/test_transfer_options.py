@@ -359,3 +359,36 @@ def test_pipe_rejects_nonbuffer_payloads_before_any_mutation(
 def test_pipe_preserves_supported_buffer_payloads(dummy_fs, factory):
     dummy_fs.pipe({"/buffer": factory(b"payload")})
     assert dummy_fs.cat_file("/buffer") == b"payload"
+
+
+@pytest.mark.parametrize("operation", ["get_file", "get", "put_file"])
+@pytest.mark.parametrize("hardlink", [False, True])
+def test_streamed_transfer_rejects_same_inode(dummy_fs, tmp_path, operation, hardlink):
+    import os
+    import shutil
+
+    dummy_fs.read_all_max_total_bytes = 3
+    dummy_fs.max_batch_bytes = 8
+    payload = b"long input that must stay"
+    dummy_fs.pipe_file("/target", payload)
+    original = tmp_path / "root" / "target"
+    local = tmp_path / "alias" if hardlink else original
+    if hardlink:
+        os.link(original, local)
+    with pytest.raises(shutil.SameFileError):
+        if operation == "put_file":
+            dummy_fs.put_file(str(local), "/target")
+        elif operation == "get":
+            dummy_fs.get(["/target"], [str(local)])
+        else:
+            dummy_fs.get_file("/target", str(local))
+    assert local.read_bytes() == original.read_bytes() == payload
+    assert not dummy_fs._client._fds
+
+
+def test_dummy_download_preserves_character_device_output(dummy_fs):
+    import os
+
+    dummy_fs.pipe_file("/input", b"data")
+    dummy_fs.get_file("/input", os.devnull)
+    assert dummy_fs.cat_file("/input") == b"data"

@@ -58,6 +58,29 @@ pub fn collect_directory_pages(
         Option<DirPageCursor>,
     ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)>,
 ) -> vfsi_core::VecResult<BackendDirectoryPage> {
+    use vfsi_core::OpError;
+    collect_directory_page_outcomes(dirs, cursors, page_size, |dir, cursor| {
+        fetch(dir, cursor).map_err(|cause| {
+            if vfsi_core::transport_kind(&cause).is_some() {
+                OpError::unknown(cause, None)
+            } else {
+                OpError::failed(cause, None)
+            }
+        })
+    })
+}
+
+/// Collect native page outcomes with explicit admission and dispatch states.
+#[doc(hidden)]
+pub fn collect_directory_page_outcomes(
+    dirs: &[&Path],
+    cursors: Vec<Option<DirPageCursor>>,
+    page_size: usize,
+    mut fetch: impl FnMut(
+        &Path,
+        Option<DirPageCursor>,
+    ) -> vfsi_core::OpResult<(Vec<VfAttrs>, Option<DirPageCursor>)>,
+) -> vfsi_core::VecResult<BackendDirectoryPage> {
     if dirs.len() != cursors.len() || page_size == 0 {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
@@ -77,13 +100,13 @@ pub fn collect_directory_pages(
                     let children = (0..entries.len()).map(|_| None).collect();
                     (entries, next, children)
                 })
-                .map_err(|mut cause| {
-                    if vfsi_core::transport_kind(&(cause)).is_some() {
-                        fatal = Some(vfsi_core::internal::errors::share_in_place(&mut cause));
-                        OpError::unknown(cause, None)
-                    } else {
-                        OpError::failed(cause, None)
+                .map_err(|mut error| {
+                    if error.state() == vfsi_core::FailureState::Unknown
+                        && vfsi_core::transport_kind(error.cause()).is_some()
+                    {
+                        fatal = Some(vfsi_core::internal::errors::share_op_cause(&mut error));
                     }
+                    error
                 })
         })
         .collect())
