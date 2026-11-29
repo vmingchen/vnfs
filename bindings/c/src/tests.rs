@@ -798,10 +798,10 @@ fn c_openv_rejects_backend_result_cardinality_mismatch_and_cleans_handles() {
 
 #[test]
 fn c_openv_rejects_duplicate_and_non_handle_results() {
-    for (malformed_reply, expected_closes) in [
-        (MalformedReply::OpenDuplicate, vec![10_000]),
-        (MalformedReply::OpenPath, vec![10_000]),
-        (MalformedReply::OpenNegativeFd, vec![]),
+    for (malformed_reply, invalid_index, expected_closes) in [
+        (MalformedReply::OpenDuplicate, 1, vec![10_000]),
+        (MalformedReply::OpenPath, 1, vec![10_000]),
+        (MalformedReply::OpenNegativeFd, 0, vec![]),
     ] {
         let close_attempts = std::sync::Arc::new(Mutex::new(Vec::new()));
         let fs = make_fs(
@@ -846,9 +846,11 @@ fn c_openv_rejects_duplicate_and_non_handle_results() {
         let result = unsafe { vfsi_openv(fs, ops.as_mut_ptr(), ops.len(), items.as_mut_ptr()) };
 
         assert_eq!(result.category, VFSI_ERROR_TRANSPORT);
-        assert!(items
-            .iter()
-            .all(|item| item.category == VFSI_ERROR_INDETERMINATE));
+        assert_eq!(result.index, invalid_index);
+        assert_eq!(result.err_no, LEGACY_ERROR_RPC);
+        assert_eq!(items[invalid_index].category, VFSI_ERROR_TRANSPORT);
+        assert_eq!(items[invalid_index].index, invalid_index);
+        assert_eq!(items[1 - invalid_index].category, VFSI_ERROR_INDETERMINATE);
         assert_eq!(ops.map(|op| op.fd), [-1, -1]);
         assert!(unsafe { &*fs }.files.lock().unwrap().is_empty());
         assert_eq!(*close_attempts.lock().unwrap(), expected_closes);
