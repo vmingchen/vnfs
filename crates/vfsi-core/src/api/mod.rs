@@ -80,7 +80,8 @@ pub enum RemoveMode {
     /// Remove the entry and, for directories, its descendants.
     Tree,
     /// Remove descendants while retaining the directory root. Final symlinks
-    /// are not followed; execution uses the backend's anchored removal path.
+    /// are not followed at admission. Path-based backends can resolve names
+    /// again while removing entries.
     Contents,
 }
 

@@ -465,11 +465,15 @@ pub trait Vfsi {
     ) -> crate::VecResult<()>;
     /// Remove entries, recursive trees, or directory contents with explicit policy.
     ///
-    /// Contents mode retains each root and uses native anchored removal without
-    /// following final symlinks. Failures may follow partial mutations; no mode
-    /// provides rollback. Each root retains its own outcome. Ordinary failures
-    /// do not suppress independent roots. Options control bounded retries and
-    /// continuation within each root; fatal errors may leave later roots untouched.
+    /// Contents mode preserves each root entry and rejects final root symlinks
+    /// at admission. Path-based backends can resolve names again during removal.
+    /// When directory identity must remain stable, use
+    /// [`Self::vremove_dir_contents`] on a backend that supports retained handles.
+    ///
+    /// Failures may follow partial mutations, without rollback. Each root retains
+    /// its own outcome. Ordinary failures do not suppress independent roots.
+    /// Options control bounded retries and continuation within each root. Fatal
+    /// errors may leave later roots untouched.
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt, RemoveMode, RemoveOptions};

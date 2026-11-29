@@ -82,10 +82,12 @@ client policy. Metadata selection is pushed into paged enumeration, without
 per-entry stat requests. Recursive traversal does not follow entry symlinks.
 
 Removal uses `vremove(paths, mode, options)`, with explicit
-`RemoveMode::Entry`, `Tree`, or `Contents`. Contents mode retains roots and
-delegates to native anchored removal, never a list-then-delete extension loop.
-Vector result positions identify failed inputs. The strict helper returns an
-indexed error and partial mutations may remain.
+`RemoveMode::Entry`, `Tree`, or `Contents`. Contents mode preserves root entries
+and rejects final root symlinks at admission. A path-based backend can resolve names
+again during removal. When directory identity must remain stable, use
+`vremove_dir_contents` on a backend that supports retained directory handles.
+Vector result positions identify failed inputs. The strict helper returns an indexed error and partial mutations
+may remain.
 
 `NfsClient`, `NfsFile`, `NfsDir`, and their borrowed vector requests are opaque
 application handles. `Posix` provides the corresponding local/kernel-backed
