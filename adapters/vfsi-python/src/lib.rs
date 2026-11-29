@@ -984,13 +984,18 @@ fn copy_fast_path_budget(configured_limit: usize) -> usize {
 }
 
 fn collect_directory_results(
-    fs: &mut dyn vfsi_sync::backend::VectorBackend,
+    fs: &mut dyn BindingBackend,
     path: &Path,
     max_entries: usize,
     max_path_bytes: usize,
+    follow_final: bool,
 ) -> Result<Vec<VfAttrs>, std::io::Error> {
     let mut budget = vfsi_core::internal::TraversalBudget::new(max_entries, max_path_bytes);
-    fs.listdir_budgeted_impl(path, full_mask(), &mut budget, None)
+    if follow_final {
+        fs.listdir_following_path(path, full_mask(), &mut budget)
+    } else {
+        fs.listdir_budgeted_impl(path, full_mask(), &mut budget, None)
+    }
 }
 
 fn failure_state_name(state: vfsi_core::FailureState) -> &'static str {
@@ -2791,13 +2796,14 @@ impl NfsClient {
     }
 
     /// List one directory; returns entry attribute dicts.
-    #[pyo3(signature = (path, *, max_entries=None, max_path_bytes=None))]
+    #[pyo3(signature = (path, *, max_entries=None, max_path_bytes=None, follow_final=false))]
     fn listdir(
         &self,
         py: Python<'_>,
         path: PathBuf,
         max_entries: Option<usize>,
         max_path_bytes: Option<usize>,
+        follow_final: bool,
     ) -> PyResult<Vec<Py<PyDict>>> {
         let max_entries = max_entries
             .unwrap_or(self.directory_max_entries)
@@ -2806,7 +2812,7 @@ impl NfsClient {
             .unwrap_or(self.directory_max_path_bytes)
             .min(self.directory_max_path_bytes);
         let entries = self.with_fs(py, move |fs| {
-            collect_directory_results(fs, &path, max_entries, max_path_bytes)
+            collect_directory_results(fs, &path, max_entries, max_path_bytes, follow_final)
                 .map_err(|e| to_py_err(e, Some(path.as_path()), None))
         })?;
         entries.iter().map(|e| attrs_to_dict(py, e)).collect()
@@ -2861,7 +2867,7 @@ impl NfsClient {
                         .flat_map(|entry| entry.entries)
                         .collect()
                     } else {
-                        collect_directory_results(fs, p, max_entries, max_path_bytes)
+                        collect_directory_results(fs, p, max_entries, max_path_bytes, false)
                             .map_err(|e| to_py_err(e, Some(p.as_path()), Some(index)))?
                     };
                     if aggregate {
@@ -3368,6 +3374,15 @@ pub fn register(m: &Bound<'_, PyModule>, version: &str) -> PyResult<()> {
 
 // Protocol inspection belongs to the bindings, outside the native operation contracts.
 trait BindingBackend: vfsi_sync::backend::VectorBackend {
+    fn listdir_following_path(
+        &mut self,
+        path: &Path,
+        masks: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+    ) -> vfsi_core::VfResult<Vec<VfAttrs>> {
+        self.listdir_budgeted_impl(path, masks, budget, None)
+    }
+
     fn directory_ignores_case(&mut self, _path: &Path) -> std::io::Result<bool> {
         Ok(false)
     }
@@ -3412,6 +3427,15 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
 }
 #[cfg(feature = "dummy")]
 impl BindingBackend for LocalBackend {
+    fn listdir_following_path(
+        &mut self,
+        path: &Path,
+        masks: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+    ) -> vfsi_core::VfResult<Vec<VfAttrs>> {
+        LocalBackend::listdir_following_path(self, path, masks, budget)
+    }
+
     fn remove_typed(
         &mut self,
         files: &[FileOperand],
@@ -4326,6 +4350,8 @@ mod aggregate_listdir_error_tests {
         }
     }
 
+    impl BindingBackend for ListingBackend {}
+
     fn pages(names: &[&str]) -> Vec<(PathBuf, VfAttrs)> {
         names
             .iter()
@@ -4349,8 +4375,8 @@ mod aggregate_listdir_error_tests {
             ..Default::default()
         };
         let limit = "/dir/one".len();
-        let error =
-            collect_directory_results(&mut backend, Path::new("/dir"), 10, limit).unwrap_err();
+        let error = collect_directory_results(&mut backend, Path::new("/dir"), 10, limit, true)
+            .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EFBIG));
         assert_eq!(backend.scalar_entries, 2);
     }

@@ -167,11 +167,22 @@ pub fn collect_streamed_directory_entries<F: VectorBackend + ?Sized>(
     budget: &mut vfsi_core::internal::TraversalBudget,
     budget_operation: Option<&'static str>,
 ) -> VfResult<Vec<VfAttrs>> {
+    collect_streamed_directory_entries_with(dir, budget, budget_operation, |limit, visit| {
+        backend.visit_dir_impl(dir, masks, limit, visit)
+    })
+}
+
+/// Collect a bounded listing from a visitor with its own path resolution policy.
+#[doc(hidden)]
+pub fn collect_streamed_directory_entries_with(
+    dir: &Path,
+    budget: &mut vfsi_core::internal::TraversalBudget,
+    budget_operation: Option<&'static str>,
+    visit: impl FnOnce(usize, &mut dyn FnMut(&VfAttrs) -> bool) -> VfRes,
+) -> VfResult<Vec<VfAttrs>> {
     let mut entries = Vec::new();
     let mut overflow = None;
-    backend.visit_dir_impl(
-        dir,
-        masks,
+    visit(
         budget.remaining_entries().saturating_add(1),
         &mut |entry| match budget.charge_paths(entry.file.path()) {
             Ok(()) => {

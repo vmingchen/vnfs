@@ -1,5 +1,6 @@
 """fsspec-compatible TTL directory listing cache tests."""
 
+import errno
 import pickle
 import sys
 import threading
@@ -39,6 +40,60 @@ def _count_calls(obj, name):
 
     setattr(obj, name, recording)
     return calls
+
+
+@pytest.mark.parametrize("root", ["", "configured"])
+@pytest.mark.parametrize("target", ["real", "/real"])
+def test_listing_follows_explicit_directory_symlink(tmp_path, root, target):
+    (tmp_path / root).mkdir(exist_ok=True)
+    with _cached_fs(tmp_path, root=root) as fs:
+        fs.makedirs("/real/subdir")
+        fs.pipe_file("/real/file", b"data")
+        fs.symlink(target, "/alias")
+
+        assert set(fs.ls("/alias", detail=False)) == {
+            "nfs4:///alias/file",
+            "nfs4:///alias/subdir",
+        }
+        with pytest.raises(OSError) as error:
+            fs._client.listdir(
+                fs._native_path("/alias"), max_entries=1, follow_final=True
+            )
+        assert error.value.errno == errno.EFBIG
+
+        fs.pipe_file("/real/new", b"new")
+        assert "nfs4:///alias/new" in fs.ls("/alias", detail=False)
+        assert all("/alias" not in directory for directory, _, _ in fs.walk("/"))
+
+
+@pytest.mark.parametrize("explicit_first", [False, True])
+def test_walk_does_not_follow_replaced_child_symlink(cached_fs, explicit_first):
+    fs = cached_fs
+    fs.makedirs("/tree/child")
+    fs.makedirs("/replacement")
+    fs.pipe_file("/replacement/unrelated", b"data")
+    walk = fs.walk("/tree", on_error="raise")
+    assert next(walk) == ("/tree", ["child"], [])
+    fs.mv("/tree/child", "/old-child")
+    fs.symlink("/replacement", "/tree/child")
+
+    expected = ["nfs4:///tree/child/unrelated"]
+    if explicit_first:
+        assert fs.ls("/tree/child", detail=False) == expected
+    with pytest.raises(PermissionError):
+        next(walk)
+    assert fs.ls("/tree/child", detail=False) == expected
+
+
+def test_explicit_symlink_listing_stays_under_dummy_root(tmp_path):
+    dummy = tmp_path / "dummy"
+    dummy.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "unrelated").write_bytes(b"outside")
+    (dummy / "alias").symlink_to(outside)
+    with _cached_fs(dummy) as fs, pytest.raises(OSError):
+        fs.ls("/alias")
 
 
 def test_listing_cache_is_disabled_by_default(tmp_path):

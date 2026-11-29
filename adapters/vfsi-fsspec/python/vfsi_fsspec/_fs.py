@@ -4859,6 +4859,14 @@ class VfsiFileSystem(AbstractFileSystem):
             )
         except (AttributeError, TypeError, ValueError):
             self._native_has_create_permissions = False
+        try:
+            self._native_has_listdir_follow_final = (
+                backend == "dummy"
+                and "follow_final"
+                in inspect.signature(native_module.NfsClient.listdir).parameters
+            )
+        except (AttributeError, TypeError, ValueError):
+            self._native_has_listdir_follow_final = False
         self._nonblocking_download = backend == "dummy" and hasattr(
             native_module.NfsClient, "_open_nonblocking"
         )
@@ -6069,18 +6077,28 @@ class VfsiFileSystem(AbstractFileSystem):
             self._evict_dircache(exact={internal})
         fill_epoch = self._dircache_epoch_snapshot()
         native_path = self._native_path(internal)
+        followed_final = False
         try:
-            entries = (
-                self._client.listdir(native_path)
-                if budget is None
-                else budget.listdir(native_path)
-            )
+            try:
+                entries = (
+                    self._client.listdir(native_path)
+                    if budget is None
+                    else budget.listdir(native_path)
+                )
+            except PermissionError:
+                if budget is not None or not self._native_has_listdir_follow_final:
+                    raise
+                entries = self._client.listdir(native_path, follow_final=True)
+                followed_final = True
         except NotADirectoryError:
             # The path is a file (or symlink to one): report it directly.
             info = self.info(internal, **kwargs)
             return [info] if detail else [info["name"]]
         infos = self._infos_from_native_entries(entries)
-        self._store_listing(internal, infos, fill_epoch)
+        # Walks also use this cache. Only retain listings admitted by the
+        # original path resolution policy.
+        if not followed_final:
+            self._store_listing(internal, infos, fill_epoch)
         if detail:
             return infos
         return [d["name"] for d in infos]

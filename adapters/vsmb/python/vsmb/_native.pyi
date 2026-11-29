@@ -101,6 +101,7 @@ class _ClientMethods:
         *,
         max_entries: Optional[int] = None,
         max_path_bytes: Optional[int] = None,
+        follow_final: bool = False,
     ) -> List[Dict[str, Any]]: ...
     def listdir_many(
         self,

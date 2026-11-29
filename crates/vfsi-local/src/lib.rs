@@ -2153,6 +2153,49 @@ impl LocalBackend {
         Ok(())
     }
 
+    /// List an explicitly supplied path, including its final symlink.
+    #[doc(hidden)]
+    pub fn listdir_following_path(
+        &self,
+        dir: &Path,
+        masks: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+    ) -> VfResult<Vec<VfAttrs>> {
+        vfsi_sync::backend::helpers::collect_streamed_directory_entries_with(
+            dir,
+            budget,
+            None,
+            |limit, visit| self.visit_listing_directory(dir, masks, limit, true, visit),
+        )
+    }
+
+    fn visit_listing_directory(
+        &self,
+        dir: &Path,
+        masks: AttrMask,
+        max_entries: usize,
+        follow_final: bool,
+        cb: &mut dyn FnMut(&VfAttrs) -> bool,
+    ) -> VfRes {
+        let p = self.open_listing_directory(&self.resolve(dir), follow_final)?;
+        let entries = std::fs::read_dir(&p)?;
+        let limit = if max_entries == 0 {
+            usize::MAX
+        } else {
+            max_entries
+        };
+        for entry in entries.take(limit) {
+            let entry = entry?;
+            let name = entry.file_name();
+            let path = dir.join(&name);
+            let attrs = self.directory_entry_attrs(&p, &path, &name, masks)?;
+            if !cb(&attrs) {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     /// Copy extents and retain the actual byte count for each file.
     #[doc(hidden)]
     pub fn copy_data_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
@@ -2974,23 +3017,7 @@ impl VectorBackend for LocalBackend {
         max_entries: usize,
         cb: &mut dyn FnMut(&VfAttrs) -> bool,
     ) -> VfRes {
-        let p = self.open_listing_directory(&self.resolve(dir), false)?;
-        let entries = std::fs::read_dir(&p)?;
-        let limit = if max_entries == 0 {
-            usize::MAX
-        } else {
-            max_entries
-        };
-        for entry in entries.take(limit) {
-            let entry = entry?;
-            let name = entry.file_name();
-            let path = dir.join(&name);
-            let attrs = self.directory_entry_attrs(&p, &path, &name, masks)?;
-            if !cb(&attrs) {
-                return Ok(());
-            }
-        }
-        Ok(())
+        self.visit_listing_directory(dir, masks, max_entries, false, cb)
     }
 
     fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::VecResult<()> {
