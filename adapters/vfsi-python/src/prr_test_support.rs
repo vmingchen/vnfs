@@ -139,7 +139,11 @@ impl FaultBackend {
         } else {
             self.inner.vgetattrs_nofollow_impl(attrs)?
         };
-        if let Some(index) = self.attrs_omit_size.take() {
+        if attrs
+            .first()
+            .is_some_and(|attrs| attrs.masks.contains(AttrMask::SIZE))
+            && let Some(index) = self.attrs_omit_size.take()
+        {
             assert!(results[index].is_ok());
             attrs[index].returned.remove(AttrMask::SIZE);
             attrs[index].size = 0;

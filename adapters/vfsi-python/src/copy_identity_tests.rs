@@ -156,22 +156,39 @@ fn small_copy_keeps_nonprefix_successes_without_replaying_truncating_writes() {
             Some((root.0.join("three"), b"intervening writer".to_vec()));
         let calls = backend.write_calls.clone();
         Python::attach(|py| {
-            let (copied, errors) = client(backend)
-                .copy_many(
-                    py,
-                    vec![
-                        ("/missing".into(), "/unused".into()),
-                        ("/first".into(), "/one".into()),
-                        ("/bad".into(), "/two".into()),
-                        ("/last".into(), "/three".into()),
-                    ],
-                )
-                .unwrap();
-            assert_eq!(copied, vec![None, Some(5), None, Some(4)]);
-            assert_eq!(
-                error_codes(&errors),
-                HashMap::from([(0, ERR_NOENT), (2, ERR_ACCES)])
+            let result = client(backend).copy_many(
+                py,
+                vec![
+                    ("/missing".into(), "/unused".into()),
+                    ("/first".into(), "/one".into()),
+                    ("/bad".into(), "/two".into()),
+                    ("/last".into(), "/three".into()),
+                ],
             );
+            if uncertain {
+                let error = result.unwrap_err();
+                let value = error.value(py);
+                assert!(error.is_instance_of::<PyPermissionError>(py));
+                assert_eq!(
+                    value.getattr("index").unwrap().extract::<usize>().unwrap(),
+                    2
+                );
+                assert_eq!(
+                    value
+                        .getattr("failure_state")
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    "unknown"
+                );
+            } else {
+                let (copied, errors) = result.unwrap();
+                assert_eq!(copied, vec![None, Some(5), None, Some(4)]);
+                assert_eq!(
+                    error_codes(&errors),
+                    HashMap::from([(0, ERR_NOENT), (2, ERR_ACCES)])
+                );
+            }
         });
         assert_eq!(
             *calls.lock().unwrap(),
@@ -238,6 +255,7 @@ fn oversized_copy_rejects_missing_size_without_truncating_destination() {
     let mut backend = FaultBackend::new(&root.0, None);
     backend.attrs_omit_size = Some(0);
     let calls = backend.extent_calls.clone();
+    let attrs = backend.attrs_calls.clone();
     Python::attach(|py| {
         let (copied, errors) = client(backend)
             .copy_many(
@@ -266,6 +284,14 @@ fn oversized_copy_rejects_missing_size_without_truncating_destination() {
         b"retained destination"
     );
     assert_eq!(std::fs::read(root.0.join("new")).unwrap(), vec![b'h'; 2048]);
+    assert!(
+        attrs
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .all(|path| path != Path::new("/unused"))
+    );
 }
 
 #[test]

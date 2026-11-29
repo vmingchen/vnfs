@@ -1054,13 +1054,18 @@ enum CopyDestination<'a> {
 fn copy_destination_boundaries(
     fs: &mut dyn BindingBackend,
     dests: &[PathBuf],
+    active: &[usize],
 ) -> PyResult<Vec<usize>> {
-    let (attrs, _) = attrs_many_impl(fs, dests, AttrMask::identity(), true)
-        .map_err(|error| to_py_indexed(error, None))?;
-    let missing: Vec<_> = attrs
+    if active.len() < 2 {
+        return Ok(vec![dests.len()]);
+    }
+    let paths: Vec<&Path> = active.iter().map(|&index| dests[index].as_path()).collect();
+    let (attrs, _) = attrs_many_impl(fs, &paths, AttrMask::identity(), true)
+        .map_err(|error| to_py_indexed(remap_subset_error(error, active), None))?;
+    let missing: Vec<_> = active
         .iter()
-        .enumerate()
-        .filter_map(|(index, attr)| attr.is_none().then_some(index))
+        .zip(&attrs)
+        .filter_map(|(&index, attr)| attr.is_none().then_some(index))
         .collect();
     let unresolved_alias = if fs.smb_dialect().is_some() {
         // SMB shares can resolve differently cased names to the same file.
@@ -1089,7 +1094,8 @@ fn copy_destination_boundaries(
     };
     let mut seen = HashSet::new();
     let mut ends = Vec::new();
-    for (index, (destination, attrs)) in dests.iter().zip(attrs).enumerate() {
+    for (&index, attrs) in active.iter().zip(attrs) {
+        let destination = &dests[index];
         let key = match attrs {
             Some(attrs) => fs_obj_id(&attrs)
                 .map_or(CopyDestination::UnidentifiedObject, CopyDestination::Object),
@@ -2911,7 +2917,10 @@ impl NfsClient {
             let ends = if oversized.is_empty() || n < 2 {
                 vec![n]
             } else {
-                copy_destination_boundaries(fs, &dests)?
+                // A rejected source cannot mutate its destination. Do not
+                // let that path interfere with independently viable copies.
+                let active: Vec<_> = (0..n).filter(|index| !errors.contains_key(index)).collect();
+                copy_destination_boundaries(fs, &dests, &active)?
             };
             let extent_slots = if oversized.is_empty() { 0 } else { n };
             let mut sizes = vec![None; extent_slots];
@@ -3280,7 +3289,15 @@ impl BindingBackend for SmbVecFs {
                     .values()
                     .any(|error| error.kind() == std::io::ErrorKind::FileTooLarge)
             {
-                copy_destination_boundaries(self, dests)?
+                let active: Vec<_> = (0..sources.len())
+                    .filter(|&index| {
+                        sources[index] != dests[index]
+                            && errors.get(&index).is_none_or(|error| {
+                                error.kind() == std::io::ErrorKind::FileTooLarge
+                            })
+                    })
+                    .collect();
+                copy_destination_boundaries(self, dests, &active)?
             } else {
                 vec![sources.len()]
             };
