@@ -5357,11 +5357,14 @@ class VfsiFileSystem(AbstractFileSystem):
             try:
                 return self._client._directory_ignores_case(self._native_path(parent))
             except NotImplementedError:
+                if self.backend == "nfs":
+                    raise
                 return False
             except OSError as error:
-                # Filesystems without Linux casefold flags cannot provide them.
-                # Other probe failures leave ambiguity.
-                if error.errno not in (errno.ENOTTY, errno.EOPNOTSUPP):
+                if self.backend == "nfs" or error.errno not in (
+                    errno.ENOTTY,
+                    errno.EOPNOTSUPP,
+                ):
                     raise
                 return False
 
@@ -8650,7 +8653,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     classify,
                     copy_errors,
                 )
-                if start < end:
+                if symlinks and start < end:
                     stop = self._copy_prefix_after_link(pairs, start, end)
         if copy_errors:
             raise min(copy_errors, key=lambda error: error.index)
@@ -8687,6 +8690,7 @@ class VfsiFileSystem(AbstractFileSystem):
     ):
         sources, destinations = zip(*pairs)
         positions = list(range(offset, offset + len(pairs)))
+        missing_sources = set()
         if len(pairs) > 1:
             dest_indices = self._copy_destination_probe_indices(destinations)
             paths = sources + tuple(destinations[index] for index in dest_indices)
@@ -8730,12 +8734,18 @@ class VfsiFileSystem(AbstractFileSystem):
                     for attr in source_attrs
                 )
             )
+            missing_sources = {
+                index
+                for index, error in errors.items()
+                if index < len(pairs) and _errno(error) == errno.ENOENT
+            }
             dest_ids = self._copy_destination_ids(
                 destinations,
                 dest_attrs,
                 positions,
                 dangling=dangling,
                 creates_alias_parents=creates_alias_parents,
+                missing_sources=missing_sources,
             )
         else:
             source_attrs, errors = self._copy_metadata(
@@ -8754,6 +8764,13 @@ class VfsiFileSystem(AbstractFileSystem):
                     range(offset + start, offset + end),
                     symlinks=symlinks,
                 )
+                if any(
+                    row is not None and index in missing_sources
+                    for index, row in enumerate(stats, start)
+                ):
+                    # An earlier wave supplied a source that was excluded
+                    # from alias planning. Replan the remaining inputs.
+                    return start
             link_end = None
             if symlinks:
                 for index, preserved in enumerate(
@@ -8875,7 +8892,14 @@ class VfsiFileSystem(AbstractFileSystem):
         return range(0) if empty else selected
 
     def _copy_destination_ids(
-        self, destinations, attrs, positions, *, dangling, creates_alias_parents
+        self,
+        destinations,
+        attrs,
+        positions,
+        *,
+        dangling,
+        creates_alias_parents,
+        missing_sources,
     ):
         identities = [_copy_file_identity(attr) for attr in attrs]
         directory_casefold = {}
@@ -8892,11 +8916,12 @@ class VfsiFileSystem(AbstractFileSystem):
                         self._native_path(parent)
                     )
                 except (OSError, NotImplementedError) as error:
-                    if _is_transport_error(error) or (
-                        isinstance(error, OSError) and error.errno is None
+                    if (
+                        self.backend == "nfs"
+                        or _is_transport_error(error)
+                        or (isinstance(error, OSError) and error.errno is None)
                     ):
-                        _oserror(error, path, index=positions[index])
-                        raise
+                        raise _oserror(error, path, index=positions[index])
                     insensitive = False
                 directory_casefold[parent] = insensitive
             return directory_casefold[parent]
@@ -8924,13 +8949,17 @@ class VfsiFileSystem(AbstractFileSystem):
 
         if dangling:
             assign_canonical(
-                [index for index, attr in enumerate(attrs) if attr is None],
+                [
+                    index
+                    for index, attr in enumerate(attrs)
+                    if attr is None and index not in missing_sources
+                ],
                 follow_final=True,
             )
             return identities
         missing = {}
         for index, (path, attr) in enumerate(zip(destinations, attrs)):
-            if attr is None:
+            if attr is None and index not in missing_sources:
                 name = posixpath.basename(path)
                 key = fold_name(name) if self._native_has_casefold_probe else name
                 missing.setdefault(key, []).append(index)
@@ -8956,12 +8985,20 @@ class VfsiFileSystem(AbstractFileSystem):
                 for path, attr in zip(parent_paths, parent_attrs)
                 if attr is not None and attr["type"] == "directory"
             }
+            case_variants = {}
+            for _, parent, name, folded in potential_aliases:
+                parent_id = parent_ids.get(parent)
+                if parent_id is not None and folded is not None:
+                    case_variants.setdefault((parent_id, folded), set()).add(name)
+
             unresolved = []
             for index, parent, name, folded in potential_aliases:
                 parent_id = parent_ids.get(parent)
                 if parent_id is not None:
-                    if folded is not None and ignores_case(
-                        parent, index, destinations[index]
+                    if (
+                        folded is not None
+                        and len(case_variants[parent_id, folded]) > 1
+                        and ignores_case(parent, index, destinations[index])
                     ):
                         name = folded
                     identities[index] = (parent_id, (name,))

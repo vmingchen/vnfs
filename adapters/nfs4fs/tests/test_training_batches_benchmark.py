@@ -18,7 +18,7 @@ def test_shuffled_batches_deliver_every_sample_once(tmp_path):
     assert shuffled != samples
     assert benchmark["_batches"](samples, 4, 1729) == batches
 
-    reader = benchmark["Reader"]("kernel", "", "", "", tmp_path, 4)
+    reader = benchmark["Reader"]("kernel", "", "", "", tmp_path, 4, 200)
     epoch = benchmark["_run_epoch"](batches, reader, None, 0, None)
     assert len(epoch["wait_ms"]) == len(epoch["read_ms"]) == 3
     assert epoch["read_rpcs"] == 0
@@ -55,3 +55,10 @@ def test_throughput_and_rpc_rate_cover_all_epochs():
     assert summary["mib_per_s"] == 0.5
     assert summary["read_rpcs_per_epoch"] == [12, 8]
     assert summary["read_rpcs_per_1000_samples"] == 1000
+
+
+@pytest.mark.parametrize("batch_api, expected_mib", [("open-many", 17), ("cat", 26)])
+def test_read_budget_covers_every_batch_in_every_epoch(batch_api, expected_mib):
+    samples = [("first", b"", 17 << 20), ("second", b"", 9 << 20)]
+    epochs = [[[samples[0]], [samples[1]]], [samples]]
+    assert benchmark["_read_budget"](epochs, batch_api) == expected_mib << 20

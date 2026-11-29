@@ -17,11 +17,17 @@ from vfsi_fsspec._fs import (
     _close_reader_on_exit,
     _handle_identity,
     _RawVfsiFile,
-    _same_host,
     _stale_handle_error,
 )
 
 from . import _native
+
+try:
+    from vfsi_fsspec._fs import _same_host
+except ImportError:
+    # Earlier shared engines compared host spellings by case alone.
+    def _same_host(first, second):
+        return first.casefold() == second.casefold()
 
 
 class _LegacyLocalPipelineReader(_RawVfsiFile):

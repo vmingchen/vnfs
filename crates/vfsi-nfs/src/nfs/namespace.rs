@@ -5,7 +5,11 @@ use super::*;
 fn decode_case_insensitive(bitmap: &bitmap4, attrs: &[u8]) -> VfResult<bool> {
     const CASE_INSENSITIVE: u32 = 1 << FATTR4_CASE_INSENSITIVE;
     match (crate::compound::bitmap_words(bitmap), attrs) {
-        (Some([]), []) | (Some([CASE_INSENSITIVE]), [0, 0, 0, 0]) => Ok(false),
+        (Some([]), []) => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "server did not report directory filename case sensitivity",
+        )),
+        (Some([CASE_INSENSITIVE]), [0, 0, 0, 0]) => Ok(false),
         (Some([CASE_INSENSITIVE]), [0, 0, 0, 1]) => Ok(true),
         _ => Err(vfsi_core::internal::errors::invalid_reply(
             "invalid case-insensitive directory attribute",
@@ -861,7 +865,10 @@ mod tests {
             bitmap4_len: 0,
             map: [0; 3],
         };
-        assert!(!decode_case_insensitive(&bitmap, &[]).unwrap());
+        assert_eq!(
+            decode_case_insensitive(&bitmap, &[]).unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
         assert!(decode_case_insensitive(&bitmap, &[0, 0, 0, 1]).is_err());
         bitmap.bitmap4_len = 2; // A trailing zero word is valid.
         bitmap.map[0] = 1 << FATTR4_CASE_INSENSITIVE;

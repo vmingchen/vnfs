@@ -1446,6 +1446,87 @@ def test_casefold_ordering_does_not_reopen_initially_missing_source(
     assert not fs.exists("/out/mixed")
 
 
+@pytest.mark.parametrize("operation", ["copy", "append"])
+def test_unknown_nfs_case_policy_rejects_ambiguous_destinations(
+    dummy_fs, monkeypatch, operation
+):
+    fs = dummy_fs
+    fs.mkdir("/out")
+    fs.pipe_file("/source", b"source")
+
+    def missing_case_policy(path):
+        raise NotImplementedError("server did not report case sensitivity")
+
+    monkeypatch.setattr(fs, "backend", "nfs")
+    monkeypatch.setattr(fs._client, "_directory_ignores_case", missing_case_policy)
+    with pytest.raises(
+        NotImplementedError, match="did not report case sensitivity"
+    ) as rejected:
+        if operation == "copy":
+            fs.copy(["/source", "/source"], ["/out/NEW", "/out/new"])
+        else:
+            with fs.transaction:
+                with fs.open("/out/NEW", "ab") as first:
+                    first.write(b"first")
+                with fs.open("/out/new", "ab") as second:
+                    second.write(b"second")
+    if operation == "copy":
+        assert rejected.value.index == 0
+    assert not fs.ls("/out")
+    assert fs.cat_file("/source") == b"source"
+
+
+@pytest.mark.parametrize("missing_source", [False, True])
+def test_copy_does_not_probe_case_policy_for_independent_destinations(
+    dummy_fs, monkeypatch, missing_source
+):
+    fs = dummy_fs
+    fs.mkdir("/left")
+    fs.mkdir("/right")
+    fs.pipe_file("/source", b"source")
+
+    def unexpected_probe(path):
+        pytest.fail(f"independent copies queried case sensitivity for {path}")
+
+    monkeypatch.setattr(fs, "backend", "nfs")
+    monkeypatch.setattr(fs._client, "_directory_ignores_case", unexpected_probe)
+    second_source = "/absent" if missing_source else "/source"
+    second_destination = "/left/new" if missing_source else "/right/new"
+    fs.copy(
+        ["/source", second_source], ["/left/NEW", second_destination], on_error="ignore"
+    )
+    assert fs.cat_file("/left/NEW") == b"source"
+    if missing_source:
+        assert not fs.exists(second_destination)
+    else:
+        assert fs.cat_file(second_destination) == b"source"
+
+
+def test_copy_rechecks_case_policy_after_source_appears_in_later_wave(
+    dummy_fs, monkeypatch
+):
+    fs = dummy_fs
+    fs.mkdir("/out")
+    fs.pipe({"/source": b"source", "/existing": b"old"})
+    fs.hardlink("/existing", "/alias")
+
+    def missing_case_policy(path):
+        raise NotImplementedError("server did not report case sensitivity")
+
+    monkeypatch.setattr(fs, "backend", "nfs")
+    monkeypatch.setattr(fs._client, "_directory_ignores_case", missing_case_policy)
+    with pytest.raises(
+        NotImplementedError, match="did not report case sensitivity"
+    ) as rejected:
+        fs.copy(
+            ["/source", "/source", "/source", "/created", "/source"],
+            ["/created", "/existing", "/alias", "/out/NEW", "/out/new"],
+        )
+    assert rejected.value.index == 3
+    assert fs.cat_file("/created") == b"source"
+    assert not fs.ls("/out")
+
+
 def test_case_sensitive_destination_spellings_preserve_buffered_sources(dummy_fs):
     fs = dummy_fs
     fs.mkdir("/out")

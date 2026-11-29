@@ -70,8 +70,18 @@ def _batches(samples, batch_size: int, seed: int):
     return [ordered[i : i + batch_size] for i in range(0, len(ordered), batch_size)]
 
 
+def _read_budget(epochs, batch_api):
+    if batch_api == "cat":
+        return max(
+            sum(size for _, _, size in batch) for epoch in epochs for batch in epoch
+        )
+    return max(size for epoch in epochs for batch in epoch for _, _, size in batch)
+
+
 class Reader:
-    def __init__(self, case, host, remote_root, prefix, kernel_directory, batch_size):
+    def __init__(
+        self, case, host, remote_root, prefix, kernel_directory, batch_size, read_budget
+    ):
         self.case = case
         if case == "kernel":
             self.fs = fsspec.filesystem("file", skip_instance_cache=True)
@@ -83,6 +93,7 @@ class Reader:
                 root=remote_root,
                 auth="auth_sys",
                 batch_size=batch_size,
+                read_all_max_total_bytes=read_budget,
                 skip_instance_cache=True,
             )
             self.directory = f"/{prefix}"
@@ -292,6 +303,7 @@ def main():
                 )
                 for i in range(args.epochs)
             ]
+            read_budget = _read_budget(epochs, args.batch_api)
             first = round_index % len(cases)
             order = cases[first:] + cases[:first]
             for case in order:
@@ -303,6 +315,7 @@ def main():
                     f"{fixture.name}/{directory.name}",
                     mounted / directory.name,
                     args.batch_size,
+                    read_budget,
                 )
                 if args.workers:
                     with ProcessPoolExecutor(
