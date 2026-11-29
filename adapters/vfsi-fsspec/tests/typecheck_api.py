@@ -82,3 +82,8 @@ def file_opening(fs: VfsiFileSystem) -> None:
     binary_only: list[VfsiFile] = fs.open_many([])  # type: ignore[assignment]
     fs.commit_many(binary_only)
     fs.open(123, 456)  # type: ignore[call-overload]
+
+
+def scalar_context_reads(fs: VfsiFileSystem) -> tuple[bytes, list[bytes]]:
+    with fs.open("/a", "rb") as stream:
+        return stream.read(), stream.readlines(None)

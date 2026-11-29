@@ -325,6 +325,9 @@ fn oversized_extent_transport_maps_again_after_semantic_filtering() {
     let root = TestRoot::new();
     let mut backend = oversized_backend(&root);
     std::fs::write(root.0.join("other"), vec![43; 2048]).unwrap();
+    for destination in ["destination", "destination2"] {
+        std::fs::write(root.0.join(destination), b"retained").unwrap();
+    }
     backend.extent_item_errors.extend([
         (
             0,

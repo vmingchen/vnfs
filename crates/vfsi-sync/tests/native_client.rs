@@ -619,6 +619,7 @@ handle_contract!(PagedBackend);
 #[derive(Default)]
 struct LegacyDirectoryBackend {
     scalar: ScalarOnly,
+    entries: Vec<VfAttrs>,
     calls: usize,
     last_fields: Option<vfsi_sync::AttrMask>,
 }
@@ -645,8 +646,33 @@ impl VectorBackend for LegacyDirectoryBackend {
     ) -> VfResult<Vec<VfAttrs>> {
         self.calls += 1;
         self.last_fields = Some(fields);
-        Ok(Vec::new())
+        Ok(std::mem::take(&mut self.entries))
     }
+}
+
+#[test]
+fn budgeted_listing_reuses_the_backend_owned_vector() {
+    let dir = std::path::Path::new("/tree");
+    let entry = dir.join("entry");
+    let mut backend = LegacyDirectoryBackend {
+        entries: vec![VfAttrs {
+            file: FileOperand::from_os_path(&entry),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let allocation = backend.entries.as_ptr();
+    let mut budget = vfsi_core::internal::TraversalBudget::new(1, entry.as_os_str().len());
+    let entries = backend
+        .listdir_budgeted_impl(dir, vfsi_sync::AttrMask::MODE, &mut budget, None)
+        .unwrap();
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].file.path(), Some(entry.as_path()));
+    assert_eq!(entries.as_ptr(), allocation);
+    assert_eq!(budget.remaining_entries(), 0);
+    assert_eq!(budget.remaining_path_bytes(), 0);
+    assert_eq!(backend.calls, 1);
 }
 
 #[test]
@@ -1554,7 +1580,7 @@ impl VectorBackend for ReplacingPathReader {
             .map(|request| {
                 assert!(request.is_positioned_io());
                 match request.path().to_str() {
-                    Some("/changing") => Ok(FileOperand::from_fd(8)),
+                    Some("/changing" | "/alias") => Ok(FileOperand::from_fd(8)),
                     Some("/healthy") => Ok(FileOperand::from_fd(9)),
                     Some("/missing") => Err(vfsi_sync::OpError::failed(
                         std::io::Error::from_raw_os_error(libc::ENOENT),
@@ -1599,6 +1625,26 @@ impl VectorBackend for ReplacingPathReader {
         self.replaced = true;
         Ok(results)
     }
+}
+
+#[test]
+fn pinned_whole_paths_reject_all_slots_with_a_duplicate_descriptor() {
+    let mut backend = ReplacingPathReader::default();
+    let paths = ["/changing", "/healthy", "/alias"].map(FileOperand::from_path);
+    let outcomes = vfsi_sync::backend::helpers::read_all_pinned_paths(
+        &mut backend,
+        &paths,
+        vfsi_sync::ReadAllOptions::new().with_max_total_bytes(8),
+        |pending, remaining| (pending.min(remaining.max(1)), remaining.clamp(1, 2)),
+    )
+    .unwrap();
+    assert_eq!(outcomes[1].as_ref().unwrap(), b"xyz");
+    for index in [0, 2] {
+        let error = outcomes[index].as_ref().unwrap_err();
+        assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
+        assert!(error.progress().is_none());
+    }
+    assert_eq!(backend.closed, [8, 9]);
 }
 
 #[test]
@@ -6279,7 +6325,9 @@ impl VectorBackend for OwnedOpenProbe {
         flags: &[i32],
         modes: &[u32],
     ) -> vfsi_core::VecResult<FileOperand> {
-        self.scalar.vopen_raw_impl(paths, flags, modes)
+        self.response
+            .take()
+            .unwrap_or_else(|| self.scalar.vopen_raw_impl(paths, flags, modes))
     }
     fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::VecResult<FileOperand> {
         self.opens.lock().unwrap().push(requests.len());
@@ -6291,6 +6339,34 @@ impl VectorBackend for OwnedOpenProbe {
         self.scalar.vread_impl(requests)
     }
 }
+#[test]
+fn raw_batch_open_rejects_invalid_and_duplicate_descriptors_and_closes_valid_ones() {
+    let paths = ["/first", "/invalid", "/last"].map(std::path::Path::new);
+    for invalid in [
+        FileOperand::from_fd(1),
+        FileOperand::from_fd(-1),
+        FileOperand::from_path("/not-a-descriptor"),
+    ] {
+        let mut backend = OwnedOpenProbe {
+            response: Some(Ok(vec![
+                Ok(FileOperand::from_fd(1)),
+                Ok(invalid),
+                Ok(FileOperand::from_fd(2)),
+            ])),
+            ..Default::default()
+        };
+        let error = vfsi_sync::backend::helpers::open_raw_batch(
+            &mut backend,
+            &paths,
+            &[libc::O_RDONLY; 3],
+            &[0; 3],
+        )
+        .unwrap_err();
+        assert_eq!(error.index(), Some(1));
+        assert_eq!(backend.scalar.close_calls, 2);
+    }
+}
+
 fn owned_open_requests() -> [OpenOp<'static>; 3] {
     ["/first", "/missing", "/last"].map(|path| OpenOp::new(path, OpenFlags::READ))
 }

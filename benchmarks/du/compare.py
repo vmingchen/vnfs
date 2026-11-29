@@ -13,6 +13,7 @@ from pathlib import Path
 import pwd
 import signal
 import statistics
+import subprocess
 import sys
 
 import run
@@ -38,6 +39,15 @@ def build_candidate(checkout, output):
                         cargo=run.checked(['cargo', '-V'], cwd=checkout))
 
 
+def source_patch(checkout):
+    return subprocess.check_output(
+        ['git', '-C', str(checkout), 'diff', '--binary', '--no-ext-diff',
+         '--no-textconv', '--no-color', '--src-prefix=a/', '--dst-prefix=b/',
+         'HEAD', '--'],
+        timeout=300,
+    )
+
+
 def main(args):
     if not __debug__:
         raise RuntimeError("benchmark validation assertions must be enabled")
@@ -52,10 +62,10 @@ def main(args):
         raise ValueError('frozen binary differs from published baseline')
     candidate, candidate_build = build_candidate(args.candidate, args.output)
     candidate_hash = candidate_build['binary_sha256']
-    source = run.checked(['git','-C', args.candidate,'diff','--binary','HEAD'])
-    library = run.checked(['git','-C', args.library,'diff','--binary','HEAD','--','crates'])
-    (args.output/'candidate-port.patch').write_text(source)
-    (args.output/'candidate-library.patch').write_text(library)
+    source = source_patch(args.candidate)
+    library = source_patch(args.library)
+    (args.output/'candidate-port.patch').write_bytes(source)
+    (args.output/'candidate-library.patch').write_bytes(library)
     (args.output/'candidate-Cargo.lock').write_bytes((args.candidate/'Cargo.lock').read_bytes())
     fixture = json.loads((args.fixture/'fixture.json').read_text())
     expected = fingerprint(args.fixture/'tree')
@@ -65,8 +75,8 @@ def main(args):
                   candidate=dict(binary_sha256=candidate_hash, build=candidate_build,
                     port_head=run.checked(['git','-C',args.candidate,'rev-parse','HEAD']).strip(),
                     library_head=run.checked(['git','-C',args.library,'rev-parse','HEAD']).strip(),
-                    port_patch_sha256=hashlib.sha256(source.encode()).hexdigest(),
-                    library_patch_sha256=hashlib.sha256(library.encode()).hexdigest(),
+                    port_patch_sha256=hashlib.sha256(source).hexdigest(),
+                    library_patch_sha256=hashlib.sha256(library).hexdigest(),
                     lock_sha256=run.sha(args.candidate/'Cargo.lock')))
     parity = None
     cases = [('kernel',frozen,'kernel'), ('frozen-vfsi',frozen,'vfsi'), ('candidate-vfsi',candidate,'vfsi')]
@@ -99,8 +109,8 @@ def main(args):
                         (args.output/'results.json').write_text(json.dumps(result,indent=2)+'\n')
                         print(stem.name,round(row['elapsed_ns']/1e6,3),row.get('wire',{}).get('rpc_calls'),flush=True)
     assert run.sha(candidate)==candidate_hash
-    assert source==run.checked(['git','-C',args.candidate,'diff','--binary','HEAD'])
-    assert library==run.checked(['git','-C',args.library,'diff','--binary','HEAD','--','crates'])
+    assert source == source_patch(args.candidate)
+    assert library == source_patch(args.library)
     assert fingerprint(args.fixture/'tree')==expected
     result['output_parity']=result['post_order']=True
     result['summary']=[]

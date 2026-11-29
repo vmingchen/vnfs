@@ -3,6 +3,7 @@
 
 import argparse
 import sys
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import fsspec
@@ -21,6 +22,21 @@ def main():
     assert discovered is getattr(nfs4fs, exports[protocol])
     assert discovered.protocol == protocol
     with TemporaryDirectory() as root:
+        urls = [f"{protocol}://{host}/new/{host}" for host in ("server-a", "server-b")]
+        try:
+            fsspec.open_files(
+                urls,
+                "wb",
+                expand=False,
+                auto_mkdir=True,
+                backend="dummy",
+                dummy_root=root,
+            )
+        except ValueError as error:
+            assert "URL authority" in str(error)
+        else:
+            raise AssertionError("mixed authorities were accepted")
+        assert not (Path(root) / "new").exists()
         with fsspec.filesystem(
             protocol, backend="dummy", dummy_root=root, skip_instance_cache=True
         ) as fs:

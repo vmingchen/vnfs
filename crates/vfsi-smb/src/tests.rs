@@ -13,6 +13,11 @@ use proptest::prelude::*;
 
 use super::*;
 
+const COMPOUND_TEST_FILE_ID: FileId = FileId {
+    persistent: 1,
+    volatile: 2,
+};
+
 fn test_close_result(succeeded: bool) -> vfsi_core::OpResult<()> {
     if succeeded {
         Ok(())
@@ -86,7 +91,7 @@ fn create_handle_survives_later_compound_waiter_errors() {
 
     let set_info_failed = decode_open_compound_responses(
         vec![
-            Ok(Response::Create(FileId::SENTINEL)),
+            Ok(Response::Create(COMPOUND_TEST_FILE_ID)),
             Err("SET_INFO waiter failed"),
             Ok(Response::Close(true)),
         ],
@@ -94,9 +99,10 @@ fn create_handle_survives_later_compound_waiter_errors() {
         parse_create,
         |response| test_close_result(matches!(response, Response::Close(true))),
         map_error,
+        || panic!("known FileId retains cleanup ownership"),
     )
     .unwrap();
-    assert_eq!(set_info_failed.file_id, FileId::SENTINEL);
+    assert_eq!(set_info_failed.file_id, COMPOUND_TEST_FILE_ID);
     assert!(matches!(
         set_info_failed.operation_responses.as_slice(),
         [Err("SET_INFO waiter failed")]
@@ -106,7 +112,7 @@ fn create_handle_survives_later_compound_waiter_errors() {
 
     let close_failed = decode_open_compound_responses(
         vec![
-            Ok(Response::Create(FileId::SENTINEL)),
+            Ok(Response::Create(COMPOUND_TEST_FILE_ID)),
             Ok(Response::SetInfo),
             Err("CLOSE waiter failed"),
         ],
@@ -114,9 +120,10 @@ fn create_handle_survives_later_compound_waiter_errors() {
         parse_create,
         |response| test_close_result(matches!(response, Response::Close(true))),
         map_error,
+        || panic!("known FileId retains cleanup ownership"),
     )
     .unwrap();
-    assert_eq!(close_failed.file_id, FileId::SENTINEL);
+    assert_eq!(close_failed.file_id, COMPOUND_TEST_FILE_ID);
     assert!(matches!(
         close_failed.operation_responses.as_slice(),
         [Ok(Response::SetInfo)]
@@ -131,7 +138,10 @@ fn create_handle_survives_later_compound_waiter_errors() {
         close_failed.close_result,
     );
     assert!(vfsi_core::transport_kind(close_result.unwrap_err().cause()).is_some());
-    assert_eq!(deferred_close, Some(CloseState::NoReplay(FileId::SENTINEL)));
+    assert_eq!(
+        deferred_close,
+        Some(CloseState::NoReplay(COMPOUND_TEST_FILE_ID))
+    );
 }
 
 #[test]
@@ -142,16 +152,17 @@ fn create_handle_survives_truncated_compound_response() {
 
     let truncated = decode_open_compound_responses(
         vec![
-            Ok(Response::Create(FileId::SENTINEL)),
+            Ok(Response::Create(COMPOUND_TEST_FILE_ID)),
             Err("READ waiter failed"),
         ],
         3,
         |Response::Create(file_id)| Ok(*file_id),
         |_| test_close_result(false),
         |error| vfsi_core::internal::errors::transport(vfsi_core::TransportKind::Other, error),
+        || panic!("known FileId retains cleanup ownership"),
     )
     .unwrap();
-    assert_eq!(truncated.file_id, FileId::SENTINEL);
+    assert_eq!(truncated.file_id, COMPOUND_TEST_FILE_ID);
     assert!(matches!(
         truncated.operation_responses.as_slice(),
         [Err("READ waiter failed")]
@@ -166,7 +177,10 @@ fn create_handle_survives_truncated_compound_response() {
         truncated.close_result,
     );
     assert!(vfsi_core::transport_kind(close_result.unwrap_err().cause()).is_some());
-    assert_eq!(deferred_close, Some(CloseState::NoReplay(FileId::SENTINEL)));
+    assert_eq!(
+        deferred_close,
+        Some(CloseState::NoReplay(COMPOUND_TEST_FILE_ID))
+    );
 }
 
 #[test]
@@ -898,9 +912,10 @@ fn truncated_compound_keeps_validated_read_bytes_while_reporting_structure_error
     let decoded = decode_open_compound_responses::<_, &str>(
         vec![Ok(Reply::Create), Ok(Reply::Read(vec![1, 2, 3]))],
         3,
-        |_| Ok(FileId::SENTINEL),
+        |_| Ok(COMPOUND_TEST_FILE_ID),
         |_| test_close_result(false),
         |error| vfsi_core::internal::errors::transport(vfsi_core::TransportKind::Other, error),
+        || panic!("known FileId retains cleanup ownership"),
     )
     .unwrap();
     assert!(decoded.close_result.is_err());
@@ -2109,9 +2124,10 @@ fn truncated_write_compound_keeps_validated_count_and_cleanup_ownership() {
         let decoded = decode_open_compound_responses::<_, SmbError>(
             responses,
             4,
-            |_| Ok(FileId::SENTINEL),
+            |_| Ok(COMPOUND_TEST_FILE_ID),
             |_| test_close_result(true),
             |error| smb_error(error, 0),
+            || panic!("known FileId retains cleanup ownership"),
         )
         .unwrap();
         assert!(
@@ -2128,7 +2144,10 @@ fn truncated_write_compound_keeps_validated_count_and_cleanup_ownership() {
             error.progress(),
             Some(&IoProgress::Write { bytes_written: 3 })
         );
-        assert_eq!(deferred_close, Some(CloseState::NoReplay(FileId::SENTINEL)));
+        assert_eq!(
+            deferred_close,
+            Some(CloseState::NoReplay(COMPOUND_TEST_FILE_ID))
+        );
     }
 }
 
@@ -4020,6 +4039,47 @@ fn live_prr_concurrent_path_reads_recover_every_disconnected_sibling() {
 }
 
 #[test]
+fn live_budgeted_listing_stops_before_fetching_the_whole_directory() {
+    let Some(mut fs) = sync_test_backend() else {
+        return;
+    };
+    let local_root = std::env::var("VFSI_SMB_LOCAL_ROOT").unwrap();
+    let name = format!("vfsi-list-budget-{}", std::process::id());
+    let directory = Path::new("/").join(&name);
+    let local = Path::new(&local_root).join(&name);
+    std::fs::create_dir(&local).unwrap();
+    let suffix = "x".repeat(180);
+    let count = 768;
+    for index in 0..count {
+        std::fs::write(local.join(format!("{index:04}-{suffix}")), []).unwrap();
+    }
+
+    let masks = AttrMask::MODE;
+    let sent = |fs: &SmbVecFs| fs.client.diagnostics().primary.metrics.requests_sent;
+    let start = sent(&fs);
+    assert_eq!(
+        fs.listdir_impl(&directory, masks, 0, false).unwrap().len(),
+        count
+    );
+    let full_requests = sent(&fs) - start;
+
+    let mut budget = vfsi_core::internal::TraversalBudget::new(count, 1);
+    let start = sent(&fs);
+    let error = fs
+        .listdir_budgeted_impl(&directory, masks, &mut budget, None)
+        .unwrap_err();
+    let bounded_requests = sent(&fs) - start;
+    fs.shutdown().unwrap();
+    std::fs::remove_dir_all(local).unwrap();
+
+    assert_eq!(error.raw_os_error(), Some(libc::EFBIG));
+    assert!(
+        bounded_requests < full_requests,
+        "over-budget listing sent {bounded_requests} requests; full listing sent {full_requests}"
+    );
+}
+
+#[test]
 fn live_collected_directory_paths_resolve_once_after_chdir() {
     let Some(mut fs) = sync_test_backend() else {
         return;
@@ -4056,4 +4116,39 @@ fn live_collected_directory_paths_resolve_once_after_chdir() {
     }
     fs.shutdown().unwrap();
     std::fs::remove_dir_all(local).unwrap();
+}
+
+#[test]
+fn compound_create_without_identity_retires_only_unaccounted_handles() {
+    use std::cell::Cell;
+    use std::io;
+
+    for (create_confirmed_rejection, close, retire) in [
+        (false, None, true),
+        (false, Some(false), true),
+        (false, Some(true), false),
+        (true, None, false),
+    ] {
+        let retired = Cell::new(false);
+        let mut replies: Vec<Result<bool, &'static str>> = vec![Ok(false)];
+        if let Some(closed) = close {
+            replies.push(Ok(closed));
+        }
+        let failure = decode_open_compound_responses(
+            replies,
+            2,
+            |_| {
+                if create_confirmed_rejection {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(FileId::SENTINEL)
+                }
+            },
+            |confirmed| test_close_result(*confirmed),
+            |error| vfsi_core::internal::errors::transport(vfsi_core::TransportKind::Other, error),
+            || retired.set(true),
+        );
+        assert!(failure.is_err());
+        assert_eq!(retired.get(), retire);
+    }
 }

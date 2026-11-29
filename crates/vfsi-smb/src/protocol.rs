@@ -200,6 +200,7 @@ async fn set_info_on_connection(
                     .map_err(|cause| wire_failure(cause, None))
             },
             |error| smb_error(error, 0),
+            || tree.retire(),
         )
         .map_err(|cause| wire_failure(cause, None))?;
         let close_result =
@@ -287,6 +288,7 @@ pub(super) async fn open_close_on_connection(
                     .map_err(|cause| wire_failure(cause, None))
             },
             |error| smb_error(error, 0),
+            || tree.retire(),
         )
         .map_err(|cause| wire_failure(cause, None))?;
         let close_result =
@@ -312,7 +314,7 @@ pub(super) async fn concurrent_file_identity(
     connection: Connection,
     tree: Arc<ShareSession>,
     create: CreateRequest,
-) -> CompoundOutcome<u64> {
+) -> CompoundOutcome<u64, OpError> {
     let mut deferred_close = None;
     let result =
         concurrent_file_identity_inner(connection, tree, create, &mut deferred_close).await;
@@ -322,12 +324,13 @@ pub(super) async fn concurrent_file_identity(
     }
 }
 
-pub(super) async fn concurrent_file_identity_inner(
+async fn concurrent_file_identity_inner(
     connection: Connection,
     tree: Arc<ShareSession>,
     create: CreateRequest,
     deferred_close: &mut Option<CloseState>,
-) -> VfResult<u64> {
+) -> OpResult<u64> {
+    let wire = |cause| wire_failure(cause, None);
     let tree_id = tree.tree_id;
     let query = QueryInfoRequest {
         info_type: InfoType::File,
@@ -365,7 +368,7 @@ pub(super) async fn concurrent_file_identity_inner(
     let responses = connection
         .execute_compound(&operations)
         .await
-        .map_err(|error| smb_error(error, 0))?;
+        .map_err(|error| request_wire_error(error, Some(0)))?;
     let OpenCompoundResponseState {
         file_id,
         operation_responses,
@@ -385,7 +388,9 @@ pub(super) async fn concurrent_file_identity_inner(
             require_status(response, Command::Close, 0).map_err(|cause| wire_failure(cause, None))
         },
         |error| smb_error(error, 0),
-    )?;
+        || tree.retire(),
+    )
+    .map_err(wire)?;
     let identity = if let Some(error) = cardinality_error {
         Err(error)
     } else {
@@ -413,11 +418,8 @@ pub(super) async fn concurrent_file_identity_inner(
     };
     let close = close_compound_on_connection(&tree, file_id, close_result, deferred_close).await;
     match identity {
-        Ok(identity) => close.map(|()| identity).map_err(OpError::into_cause),
-        Err(error) => {
-            let _ = close;
-            Err(error)
-        }
+        Ok(identity) => close.map(|()| identity).map_err(after_prior_dispatch),
+        Err(error) => Err(merge_cleanup_failure(wire(error), close)),
     }
 }
 
@@ -723,6 +725,7 @@ pub(super) async fn concurrent_compound_read_inner(
             require_status(response, Command::Close, 0).map_err(|cause| wire_failure(cause, None))
         },
         |error| smb_error(error, 0),
+        || tree.retire(),
     )
     .map_err(|error| wire_failure(error, None))?;
     // A missing CLOSE does not invalidate the already-validated READ slot.
@@ -888,6 +891,7 @@ pub(super) async fn concurrent_compound_write_inner(
             require_status(response, Command::Close, 0).map_err(|cause| wire_failure(cause, None))
         },
         |error| smb_error(error, 0),
+        || tree.retire(),
     )
     .map_err(|cause| write_wire_error(cause, 0))?;
     let write_result = decode_write_flush(operation_responses, write.data.len());
@@ -1005,12 +1009,17 @@ pub(super) fn decode_standalone_create(
     require_status(frame, Command::Create, index)?;
     let response = CreateResponse::unpack(&mut ReadCursor::new(select_body(&frame.body)))
         .map_err(|error| vfsi_core::internal::errors::invalid_reply(error.to_string()))?;
-    if response.file_id == FileId::SENTINEL {
+    validate_create_file_id(response.file_id)?;
+    Ok(response)
+}
+
+fn validate_create_file_id(file_id: FileId) -> VfResult<FileId> {
+    if file_id == FileId::SENTINEL {
         return Err(vfsi_core::internal::errors::invalid_reply(
-            "standalone SMB CREATE returned a related-operation FileId",
+            "SMB CREATE returned a related-operation FileId",
         ));
     }
-    Ok(response)
+    Ok(file_id)
 }
 
 pub(super) struct OpenCompoundResponseState<T, E> {
@@ -1022,13 +1031,16 @@ pub(super) struct OpenCompoundResponseState<T, E> {
 
 /// Keep a successful CREATE response and its FileId even when a later waiter
 /// fails or the compound response vector is truncated. Callers can then
-/// retain cleanup ownership without replaying an uncertain CLOSE.
+/// retain cleanup ownership without replaying an uncertain CLOSE. Retire the
+/// owner when neither a FileId nor a confirmed CLOSE accounts for a possibly
+/// acquired handle.
 pub(super) fn decode_open_compound_responses<T, E>(
     responses: Vec<Result<T, E>>,
     expected: usize,
     parse_create: impl FnOnce(&T) -> VfResult<FileId>,
     close_result: impl Fn(&T) -> OpResult<()>,
     mut map_error: impl FnMut(E) -> std::io::Error,
+    retire_untracked: impl FnOnce(),
 ) -> VfResult<OpenCompoundResponseState<T, E>> {
     let response_count = responses.len();
     let mut responses = responses;
@@ -1039,12 +1051,32 @@ pub(super) fn decode_open_compound_responses<T, E>(
         ));
     }
     if responses.is_empty() {
+        retire_untracked();
         return Err(compound_cardinality_error(response_count, expected));
     }
-    let create_response = responses.remove(0).map_err(&mut map_error)?;
-    let file_id = parse_create(&create_response)?;
-
     let operation_count = expected - 2;
+    let created = responses
+        .remove(0)
+        .map_err(&mut map_error)
+        .and_then(|response| parse_create(&response))
+        .and_then(validate_create_file_id);
+    let file_id = created.inspect_err(|cause| {
+        // The SDK returns pre-dispatch failures outside the reply vector.
+        // A definite CREATE rejection cannot have acquired a handle.
+        if vfsi_core::transport_kind(cause).is_none() {
+            return;
+        }
+        let confirmed_close = response_count == expected
+            && responses.get(operation_count).is_some_and(|response| {
+                response
+                    .as_ref()
+                    .is_ok_and(|reply| close_result(reply).is_ok())
+            });
+        if !confirmed_close {
+            retire_untracked();
+        }
+    })?;
+
     // A short response vector is a prefix, so its final response cannot be
     // assumed to be CLOSE. Only trust the expected CLOSE slot when present.
     let close_result = if responses.len() > operation_count {

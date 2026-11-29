@@ -69,7 +69,7 @@ mod shared_contract_boundary {
 }
 
 // Unit assertions inspect real native values; category-only errors have none.
-#[cfg(test)]
+#[cfg(all(test, feature = "ffi"))]
 fn test_native_code(error: &std::io::Error) -> u32 {
     match vfsi_core::native_status(error) {
         Some(

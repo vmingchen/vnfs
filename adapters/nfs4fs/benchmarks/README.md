@@ -127,3 +127,43 @@ should serve local files, while checked hits compare the source identity.
 Partial hits reuse the cached first block while leaving the rest incomplete.
 Use the same inputs and native extension for source-only comparisons, and
 alternate process order to estimate run-to-run noise.
+
+
+## Shuffled training batches
+
+Run this driver on Linux with a server-local fixture directory and a kernel
+NFS mount of the same export. Existing clients may share the server, but use
+an idle mount for clean mountstats deltas.
+
+```sh
+for workers in 0 2 8; do
+  python adapters/nfs4fs/benchmarks/training_batches.py \
+    --host 127.0.0.1:2049 --fixture-root /export --remote-root du-bench \
+    --mount-root /mnt/nfs --workers "$workers" > "training-${workers}.json"
+done
+```
+
+Each round generates the same seeded, variable-size payloads under fresh
+paths. All three cases consume the same shuffled batches in the same order.
+The kernel and nfs4fs scalar cases open and read each file. The nfs4fs batch
+case groups opens and closes with open_many and commit_many, and reads
+each handle without a Python data cache. To exercise bulk cat instead,
+use --batch-api cat. A parity failure exits without producing a timing
+report. Zero workers runs inline.
+Multiprocess runs use one client per worker, permit up to two outstanding
+batches per worker by default, and keep the worker pool across epochs. This
+driver has no model compute, decoding, or PyTorch dependency.
+
+Reports separate the first epoch on fresh paths from repeat epochs. They
+include samples and MiB per second, time to first batch, batch wait and
+read latency, individual samples, and RPC counts. Batch wait includes
+ordered delivery and checksum validation, plus process startup where
+applicable. Batch read latency covers the filesystem calls alone. Payloads
+are SHA-256 checked in the worker; only timings and counters cross process
+boundaries. A repeat epoch may use a warm kernel page cache. The benchmark
+does not clear server caches.
+
+Kernel RPC counts are per-mount transmissions from /proc/self/mountstats.
+nfs4fs counts are accumulated from its reset-on-read native counters in
+each worker, excluding client setup. The report includes epoch wall-clock
+boundaries for correlating optional packet captures.

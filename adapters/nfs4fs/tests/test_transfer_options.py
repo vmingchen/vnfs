@@ -3,6 +3,7 @@
 import bz2
 import errno
 import gzip
+import io
 import lzma
 import os
 import shutil
@@ -15,6 +16,66 @@ import fsspec
 import pytest
 from fsspec.compression import compr
 from fsspec.core import OpenFile, OpenFiles
+
+
+@pytest.mark.parametrize("method", ["read", "read1", "readline", "readlines"])
+@pytest.mark.parametrize("limit", [16 << 20, sys.maxsize])
+def test_lazy_codec_reads_small_files_with_large_budget(tmp_path, method, limit):
+    data = b"tiny\n"
+    (tmp_path / "tiny.gz").write_bytes(gzip.compress(data))
+    opened = fsspec.open(
+        "nfs4:///tiny.gz",
+        "rb",
+        compression="gzip",
+        backend="dummy",
+        dummy_root=str(tmp_path),
+        read_all_max_total_bytes=limit,
+        skip_instance_cache=True,
+    )
+    try:
+        with opened as file:
+            tracemalloc.start()
+            try:
+                got = getattr(file, method)()
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+    finally:
+        opened.fs.close()
+
+    assert got == ([data] if method == "readlines" else data)
+    assert peak < 1 << 20
+
+
+@pytest.mark.parametrize("method", ["read", "readline", "readlines"])
+def test_lazy_codec_rewinds_on_multi_chunk_budget_failure(tmp_path, method):
+    data = b"a" * (100 << 10)
+    if method == "readlines":
+        data = b"first line\n" + data
+    (tmp_path / "large.gz").write_bytes(gzip.compress(data))
+    opened = fsspec.open(
+        "nfs4:///large.gz",
+        "rb",
+        compression="gzip",
+        backend="dummy",
+        dummy_root=str(tmp_path),
+        read_all_max_total_bytes=80 << 10,
+        skip_instance_cache=True,
+    )
+    try:
+        with opened as file:
+            with pytest.raises(OSError) as caught:
+                getattr(file, method)()
+            assert caught.value.errno == errno.EFBIG
+            assert file.tell() == 0
+            assert file.read(4) == data[:4]
+
+            file.seek(0)
+            opened.fs.read_all_max_total_bytes = len(data)
+            expected = data.splitlines(keepends=True) if method == "readlines" else data
+            assert getattr(file, method)() == expected
+    finally:
+        opened.fs.close()
 
 
 @pytest.mark.parametrize("direction", ["get", "put"])
@@ -699,6 +760,32 @@ def test_short_codec_read_does_not_allocate_the_configured_limit(
     assert peak < 1 << 20
 
 
+def test_codec_readinto_fills_buffer_across_short_raw_reads(dummy_fs, monkeypatch):
+    class ShortReads(io.RawIOBase):
+        def __init__(self, source):
+            self.source = source
+
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            return self.source.readinto(memoryview(buffer)[:2])
+
+    monkeypatch.setitem(
+        compr, "prr_short_reads", lambda file, mode: io.BufferedReader(ShortReads(file))
+    )
+    dummy_fs.pipe_file("/compressed", b"abcdefghij")
+    with dummy_fs.open("/compressed", "rb", compression="prr_short_reads") as file:
+        output = bytearray(b"!" * 6)
+        assert file.readinto1(output) == 2
+        assert output == b"ab!!!!"
+        assert file.readinto(output) == 6
+        assert output == b"cdefgh"
+        assert file.readinto(output) == 2
+        assert output == b"ijefgh"
+        assert file.readinto(output) == 0
+
+
 @pytest.mark.parametrize("method", ["readinto", "readinto1"])
 def test_codec_readinto_respects_byte_budget(dummy_fs, method):
     dummy_fs.pipe_file("/compressed", gzip.compress(b"a" * 4096))
@@ -1335,3 +1422,68 @@ def test_batched_named_write_reports_error_prefix_without_completing_file(
     else:
         assert callback.size == len(data)
         assert callback.value == 2
+
+
+@pytest.mark.parametrize("operation", ["get_file", "get", "put_file"])
+@pytest.mark.parametrize("hardlink", [False, True])
+def test_streamed_transfer_rejects_same_inode(dummy_fs, tmp_path, operation, hardlink):
+    import os
+    import shutil
+
+    dummy_fs.read_all_max_total_bytes = 3
+    dummy_fs.max_batch_bytes = 8
+    payload = b"long input that must stay"
+    dummy_fs.pipe_file("/target", payload)
+    original = tmp_path / "root" / "target"
+    local = tmp_path / "alias" if hardlink else original
+    if hardlink:
+        os.link(original, local)
+    with pytest.raises(shutil.SameFileError):
+        if operation == "put_file":
+            dummy_fs.put_file(str(local), "/target")
+        elif operation == "get":
+            dummy_fs.get(["/target"], [str(local)])
+        else:
+            dummy_fs.get_file("/target", str(local))
+    assert local.read_bytes() == original.read_bytes() == payload
+    assert not dummy_fs._client._fds
+
+
+def test_dummy_download_preserves_character_device_output(dummy_fs):
+    import os
+
+    dummy_fs.pipe_file("/input", b"data")
+    dummy_fs.get_file("/input", os.devnull)
+    assert dummy_fs.cat_file("/input") == b"data"
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_dummy_upload_checks_the_opened_destination(
+    dummy_fs, tmp_path, monkeypatch, bulk
+):
+    import os
+    import shutil
+
+    assert dummy_fs._nonblocking_upload
+    dummy_fs.max_batch_bytes = 8
+    source = tmp_path / "source"
+    payload = b"the input contents must survive"
+    source.write_bytes(payload)
+    dummy_fs.pipe_file("/target", b"original destination")
+    target = tmp_path / "root" / "target"
+    native_open = dummy_fs._client.open
+
+    def replace_at_open(path, mode, **kwargs):
+        if kwargs.get("_nonblocking") and mode == "wb":
+            target.unlink()
+            os.link(source, target)
+        return native_open(path, mode, **kwargs)
+
+    monkeypatch.setattr(dummy_fs._client, "open", replace_at_open)
+    with pytest.raises(shutil.SameFileError):
+        if bulk:
+            dummy_fs.put([str(source)], ["/target"])
+        else:
+            dummy_fs.put_file(str(source), "/target")
+    assert source.read_bytes() == target.read_bytes() == payload
+    assert not dummy_fs._client._fds

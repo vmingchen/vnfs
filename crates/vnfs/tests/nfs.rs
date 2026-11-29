@@ -5008,10 +5008,11 @@ fn client_side_copy_surfaces_close_failure_and_continues_cleanup() {
     client.set_fault_injector(script.clone());
     let before = client.test_confirmed_path_closes();
     let copy_pairs = &[ExtentPair::new(&src, 0, &dst, 0, None)];
-    let mut outcomes = client
+    let results = client
         .vcopy_impl(copy_pairs, vfsi_core::CopyOptions::new())
         .unwrap();
-    let error = outcomes.pop().unwrap().unwrap_err();
+    assert_eq!(results.len(), copy_pairs.len());
+    let error = results[0].as_ref().unwrap_err();
     assert!(vfsi_core::transport_kind(error.cause()).is_some());
     assert_eq!(
         error.progress(),
@@ -5182,6 +5183,31 @@ fn cp_recursive_copies_tree() {
     assert_eq!(
         read_all(&mut c, Path::new(&format!("{}/sub/b.txt", dst))),
         b"bbbb"
+    );
+    // An ordinary merge still works after all destination directories exist.
+    c.copy_tree_impl(Path::new(&src), Path::new(&dst), true, false)
+        .expect("cp_recursive merge");
+}
+
+#[test]
+fn cp_recursive_rejects_destination_directory_link_into_source() {
+    let dir = setup_dir("cp_rec_alias");
+    let src = Path::new(&dir).join("src");
+    let dst = Path::new(&dir).join("dst");
+    let mut c = client();
+    let deeper = src.join("sub/deeper");
+    c.ensure_dir_impl(&deeper, 0o755).unwrap();
+    write_file(&mut c, &src.join("sub/contents"), b"payload");
+    c.ensure_dir_impl(&dst, 0o755).unwrap();
+    c.symlink_raw_impl(Path::new("../src/sub/deeper"), &dst.join("sub"))
+        .unwrap();
+
+    let error = c.copy_tree_impl(&src, &dst, false, false).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        c.listdir_impl(&deeper, AttrMask::MODE, 0, false)
+            .unwrap()
+            .is_empty()
     );
 }
 

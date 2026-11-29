@@ -49,6 +49,42 @@ def _persistent_fs(tmp_path):
     return target, cached
 
 
+def test_cold_scalar_empty_cache_reopens_without_backend_metadata(
+    tmp_path, monkeypatch
+):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cache = _persistent_fs(tmp_path)
+    with target:
+        target.pipe_file("/empty", b"")
+        assert _read(cache, "/empty") == b""
+        storage = tmp_path / "cache"
+        with (storage / "cache").open(encoding="utf-8") as metadata:
+            entry = json.load(metadata)["/empty"]
+        assert entry["blocks"] is True
+        assert (storage / entry["fn"]).stat().st_size == 0
+
+        def fail_metadata(*args, **kwargs):
+            pytest.fail("committed empty cache entry reopened through the backend")
+
+        monkeypatch.setattr(target, "info", fail_metadata)
+        monkeypatch.setattr(target, "_info_many", fail_metadata)
+        reopened = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=str(storage),
+            check_files=False,
+            cache_check=0,
+            expiry_time=0,
+            skip_instance_cache=True,
+        )
+        assert _read(reopened, "/empty") == b""
+        entries = [OpenFile(reopened, "/empty", "rb")]
+        with OpenFiles(entries, mode="rb", fs=reopened) as streams:
+            assert streams[0].read() == b""
+        assert not target._client._fds
+
+
 @pytest.mark.parametrize("reverse_registration", [False, True])
 def test_persistent_cache_registers_multiple_backend_types(
     tmp_path, reverse_registration
@@ -248,42 +284,6 @@ def test_cold_persistent_cache_allows_reads_smaller_than_fixed_block(tmp_path, r
                 assert reader.read(2) == b"\na"
                 assert reader.cache.blocksize == 8
                 assert not reader.cache.blocks
-        assert not target._client._fds
-
-
-def test_cold_scalar_empty_cache_reopens_without_backend_metadata(
-    tmp_path, monkeypatch
-):
-    from fsspec.core import OpenFile, OpenFiles
-
-    target, cache = _persistent_fs(tmp_path)
-    with target:
-        target.pipe_file("/empty", b"")
-        assert _read(cache, "/empty") == b""
-        storage = tmp_path / "cache"
-        with (storage / "cache").open(encoding="utf-8") as metadata:
-            entry = json.load(metadata)["/empty"]
-        assert entry["blocks"] is True
-        assert (storage / entry["fn"]).stat().st_size == 0
-
-        def fail_metadata(*args, **kwargs):
-            pytest.fail("committed empty cache entry reopened through the backend")
-
-        monkeypatch.setattr(target, "info", fail_metadata)
-        monkeypatch.setattr(target, "_info_many", fail_metadata)
-        reopened = fsspec.filesystem(
-            "blockcache",
-            fs=target,
-            cache_storage=str(storage),
-            check_files=False,
-            cache_check=0,
-            expiry_time=0,
-            skip_instance_cache=True,
-        )
-        assert _read(reopened, "/empty") == b""
-        entries = [OpenFile(reopened, "/empty", "rb")]
-        with OpenFiles(entries, mode="rb", fs=reopened) as streams:
-            assert streams[0].read() == b""
         assert not target._client._fds
 
 
@@ -1741,3 +1741,146 @@ def test_stock_vector_context_closes_its_returned_cohort(
             assert (gzip.decompress(data) if wrapped else data) == expected
     finally:
         target.close()
+
+
+@pytest.mark.parametrize("owner_kind", ["target", "cache"])
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("commit", [False, True])
+def test_blockcache_writes_follow_transaction_owner(
+    tmp_path, owner_kind, grouped, commit
+):
+    from contextlib import ExitStack
+
+    from fsspec.core import OpenFile, OpenFiles
+
+    class Rollback(Exception):
+        pass
+
+    target, cache = _persistent_fs(tmp_path)
+    owner = target if owner_kind == "target" else cache
+    paths = ["/existing", "/new"]
+    with target:
+        target.pipe_file(paths[0], b"original")
+        assert _read(cache, paths[0]) == b"original"
+        with ExitStack() as rollback:
+            if not commit:
+                rollback.enter_context(pytest.raises(Rollback))
+            with owner.transaction as transaction:
+                with ExitStack() as files:
+                    if grouped:
+                        entries = [OpenFile(cache, path, "wb") for path in paths]
+                        streams = files.enter_context(
+                            OpenFiles(entries, mode="wb", fs=cache)
+                        )
+                    else:
+                        streams = [
+                            files.enter_context(cache.open(path, "wb"))
+                            for path in paths
+                        ]
+                    for stream in streams:
+                        stream.write(b"staged")
+                assert len(transaction.files) == len(paths)
+                assert target.cat_file(paths[0]) == b"original"
+                assert not target.exists(paths[1])
+                if not commit:
+                    raise Rollback
+        assert target.cat_file(paths[0]) == (b"staged" if commit else b"original")
+        assert target.exists(paths[1]) == commit
+        assert _read(cache, paths[0]) == (b"staged" if commit else b"original")
+        assert not target._client._fds
+
+
+@pytest.mark.parametrize("route", ["direct", "lazy", "group"])
+@pytest.mark.parametrize("configured", ["gzip", "infer"])
+@pytest.mark.parametrize("outer", [False, True])
+def test_blockcache_codecs_wrap_encoded_generations(tmp_path, route, configured, outer):
+    import bz2
+    import gzip
+    from contextlib import ExitStack
+
+    from fsspec.core import OpenFile, OpenFiles
+
+    payload = b"decoded bytes"
+    encoded = gzip.compress(
+        bz2.compress(payload) if outer and route != "direct" else payload
+    )
+    if outer and route == "direct":
+        encoded = bz2.compress(payload)
+    target, _ = _persistent_fs(tmp_path)
+    with target:
+        paths = ["/one.gz", "/two.gz"]
+        target.pipe(dict.fromkeys(paths, encoded))
+        cache = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=str(tmp_path / "encoded"),
+            compression=configured,
+            skip_instance_cache=True,
+        )
+        codec = "bz2" if outer else None
+        for _ in range(2):
+            with ExitStack() as stack:
+                if route == "direct":
+                    readers = [
+                        stack.enter_context(cache.open(paths[0], compression=codec))
+                    ]
+                else:
+                    entries = [
+                        OpenFile(cache, path, "rb", compression=codec) for path in paths
+                    ]
+                    if route == "lazy":
+                        readers = [stack.enter_context(entries[0])]
+                    else:
+                        readers = stack.enter_context(
+                            OpenFiles(entries, mode="rb", fs=cache)
+                        )
+                assert all(file.read() == payload for file in readers)
+        metadata = json.loads((tmp_path / "encoded" / "cache").read_text())
+        assert set(metadata) == set(paths if route == "group" else paths[:1])
+        for detail in metadata.values():
+            assert (tmp_path / "encoded" / detail["fn"]).read_bytes() == encoded
+        assert not target._client._fds
+
+
+@pytest.mark.parametrize("owner_kind", ["target", "cache"])
+def test_blockcache_update_can_explicitly_autocommit_in_transaction(
+    tmp_path, owner_kind
+):
+    target, cache = _persistent_fs(tmp_path)
+    owner = target if owner_kind == "target" else cache
+    with target, owner.transaction as transaction:
+        with cache.open("/file", "w+b", autocommit=True) as file:
+            file.write(b"published")
+            file.seek(0)
+            assert file.read() == b"published"
+        assert not transaction.files
+        assert target.cat_file("/file") == b"published"
+
+
+def test_blockcache_infer_keeps_plain_group_vectorized(tmp_path, monkeypatch):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, _ = _persistent_fs(tmp_path)
+    paths = ["/one.bin", "/two.bin", "/three.bin"]
+    with target:
+        target.pipe(dict.fromkeys(paths, b"plain"))
+        cache = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=str(tmp_path / "infer"),
+            compression="infer",
+            skip_instance_cache=True,
+        )
+        open_many = target._client.open_many
+        calls = []
+
+        def record(paths, modes):
+            calls.append(list(paths))
+            return open_many(paths, modes)
+
+        monkeypatch.setattr(target._client, "open_many", record)
+        entries = [OpenFile(cache, path, "rb") for path in paths]
+        with OpenFiles(entries, mode="rb", fs=cache) as files:
+            assert [file.read() for file in files] == [b"plain"] * len(paths)
+        assert calls == [paths]
+        assert not target._client._fds

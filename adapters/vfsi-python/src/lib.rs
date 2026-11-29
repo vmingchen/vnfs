@@ -51,7 +51,7 @@ fn rpc_stats() -> (u64, u64) {
 #[derive(Debug, Default)]
 struct ErrorMap {
     failures: HashMap<usize, std::io::Error>,
-    copy_progress: HashMap<usize, (u64, bool)>,
+    copy_progress: HashMap<usize, (vfsi_core::FailureState, u64)>,
 }
 impl ErrorMap {
     fn new() -> Self {
@@ -88,8 +88,8 @@ impl<'py> IntoPyObject<'py> for ErrorMap {
         for (index, error) in self.failures {
             let error = to_py_err(error, None, Some(index));
             let value = error.value(py);
-            if let Some(&(confirmed, unknown)) = self.copy_progress.get(&index) {
-                set_copy_progress(value, confirmed, unknown)?;
+            if let Some(&(state, confirmed)) = self.copy_progress.get(&index) {
+                set_copy_progress(value, state, confirmed)?;
             }
             result.set_item(index, value)?;
         }
@@ -463,18 +463,11 @@ fn to_py_op_err(
     index: Option<usize>,
     error: vfsi_core::OpError,
 ) -> PyResult<PyErr> {
-    use vfsi_core::{FailureState, IoProgress};
+    use vfsi_core::IoProgress;
     let (cause, state, progress) = error.into_parts();
     let error = to_py_err(cause, path, index);
     let value = error.value(py);
-    value.setattr(
-        "failure_state",
-        match state {
-            FailureState::NotAttempted => "not_attempted",
-            FailureState::Failed => "failed",
-            FailureState::Unknown => "unknown",
-        },
-    )?;
+    value.setattr("failure_state", failure_state_name(state))?;
     if let Some(progress) = progress {
         match progress {
             IoProgress::Read(read) => {
@@ -984,73 +977,184 @@ fn collect_directory_results(
     fs.listdir_budgeted_impl(path, full_mask(), &mut budget, None)
 }
 
+fn failure_state_name(state: vfsi_core::FailureState) -> &'static str {
+    use vfsi_core::FailureState;
+    match state {
+        FailureState::NotAttempted => "not_attempted",
+        FailureState::Failed => "failed",
+        FailureState::Unknown => "unknown",
+    }
+}
+
 fn set_copy_progress(
     value: &Bound<'_, pyo3::exceptions::PyBaseException>,
+    state: vfsi_core::FailureState,
     confirmed: u64,
-    unknown: bool,
 ) -> PyResult<()> {
-    if unknown {
-        value.setattr("failure_state", "unknown")?;
-    }
+    value.setattr("failure_state", failure_state_name(state))?;
     if confirmed != 0 {
         value.setattr("bytes_written", confirmed)?;
     }
     Ok(())
 }
 
+fn invalid_copy_reply(index: usize, confirmed: u64, message: &'static str) -> PyResult<PyErr> {
+    let error = to_py_err(
+        vfsi_core::internal::errors::invalid_reply(message),
+        None,
+        Some(index),
+    );
+    Python::attach(|py| {
+        set_copy_progress(error.value(py), vfsi_core::FailureState::Unknown, confirmed)
+    })?;
+    Ok(error)
+}
+
 fn record_copy_failure(
     errors: &mut ErrorMap,
     index: usize,
     error: vfsi_core::OpError,
-    copied: u64,
-    requested: u64,
+    already_copied: u64,
+    requested: Option<u64>,
 ) -> PyResult<()> {
-    let (cause, state, progress) = error.into_parts();
+    use vfsi_core::{FailureState, IoProgress};
+    let (cause, mut state, progress) = error.into_parts();
     let partial = match progress {
         None => 0,
-        Some(vfsi_core::IoProgress::Write { bytes_written })
-            if bytes_written as u64 <= requested =>
+        Some(IoProgress::Write { bytes_written })
+            if state != FailureState::NotAttempted
+                && requested.is_none_or(|limit| bytes_written as u64 <= limit) =>
         {
             bytes_written as u64
         }
         Some(_) => {
-            return Err(to_py_err(
-                vfsi_core::internal::errors::invalid_reply("invalid copy progress"),
-                None,
-                Some(index),
-            ));
+            return Err(invalid_copy_reply(
+                index,
+                already_copied,
+                "invalid copy progress",
+            )?);
         }
     };
-    let confirmed = copied + partial;
-    let unknown = state == vfsi_core::FailureState::Unknown;
-    if vfsi_core::transport_kind(&cause).is_some() {
+    let Some(confirmed) = already_copied.checked_add(partial) else {
+        return Err(invalid_copy_reply(
+            index,
+            already_copied,
+            "copy progress overflow",
+        )?);
+    };
+    if confirmed != 0 && state == FailureState::NotAttempted {
+        state = FailureState::Failed;
+    }
+    if state == FailureState::Unknown || vfsi_core::transport_kind(&cause).is_some() {
         let error = to_py_err(cause, None, Some(index));
-        Python::attach(|py| set_copy_progress(error.value(py), confirmed, unknown))?;
+        Python::attach(|py| set_copy_progress(error.value(py), state, confirmed))?;
         return Err(error);
     }
     errors.insert(index, cause);
-    if confirmed != 0 || unknown {
-        errors.copy_progress.insert(index, (confirmed, unknown));
-    }
+    errors.copy_progress.insert(index, (state, confirmed));
     Ok(())
+}
+
+fn copy_destination_parents_are_empty<'a>(
+    fs: &mut dyn BindingBackend,
+    destinations: impl Iterator<Item = &'a Path>,
+) -> bool {
+    let Some(parents) = destinations
+        .map(|path| {
+            let name = path
+                .as_os_str()
+                .as_encoded_bytes()
+                .rsplit(|&byte| byte == b'/')
+                .next()?;
+            match name {
+                b"" | b"." | b".." => None,
+                _ => path.parent(),
+            }
+        })
+        .collect::<Option<HashSet<_>>>()
+    else {
+        return false;
+    };
+    if parents.is_empty() {
+        return false;
+    }
+    let parents: Vec<_> = parents.into_iter().collect();
+    let mut has_entry = false;
+    let result = fs.vlistdirs_impl(&parents, AttrMask::MODE, 1, false, &mut |_, _| {
+        has_entry = true;
+        false
+    });
+    // Only successful enumeration through EOF with no entries certifies
+    // emptiness. A missing spelling in a nonempty directory proves nothing.
+    result.is_ok() && !has_entry
+}
+
+fn copy_destination_boundaries(
+    fs: &mut dyn BindingBackend,
+    dests: &[PathBuf],
+    active: &[usize],
+) -> PyResult<Vec<usize>> {
+    if active.len() < 2 {
+        return Ok(vec![dests.len()]);
+    }
+    let paths: Vec<&Path> = active.iter().map(|&index| dests[index].as_path()).collect();
+    let (attrs, errors) = attrs_many_impl(fs, &paths, AttrMask::identity(), true)
+        .map_err(|error| to_py_indexed(remap_subset_error(error, active), None))?;
+    let identities: Vec<_> = attrs
+        .iter()
+        .map(|attrs| attrs.as_ref().and_then(fs_obj_id))
+        .collect();
+    if attrs
+        .iter()
+        .zip(&identities)
+        .any(|(attrs, identity)| attrs.is_some() && identity.is_none())
+        || errors
+            .values()
+            .any(|error| error.kind() != std::io::ErrorKind::NotFound)
+    {
+        // A failed lookup or an existing object without identity may alias
+        // any other destination. Keep the original order in separate waves.
+        return Ok(active
+            .iter()
+            .copied()
+            .skip(1)
+            .chain([dests.len()])
+            .collect());
+    }
+    let mut seen = HashSet::new();
+    let mut ends = Vec::new();
+    for (&index, identity) in active.iter().zip(identities) {
+        // Missing names can select the same future object through a dangling
+        // link or server-specific filename comparison rules.
+        if !seen.insert(identity) {
+            ends.push(index);
+            seen.clear();
+            seen.insert(identity);
+        }
+    }
+    ends.push(dests.len());
+    Ok(ends)
 }
 
 fn write_buffered_copies(
     fs: &mut dyn BindingBackend,
     dests: &[PathBuf],
-    data: Vec<Option<Vec<u8>>>,
+    data: &mut [Option<Vec<u8>>],
+    indices: std::ops::Range<usize>,
     copied: &mut [Option<u64>],
     errors: &mut ErrorMap,
 ) -> PyResult<()> {
-    let (write_indices, ops): (Vec<_>, Vec<_>) = data
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, payload)| {
+    let (write_indices, ops): (Vec<_>, Vec<_>) = indices
+        .filter_map(|index| {
             Some((
                 index,
-                WriteOp::at(FileOperand::from_os_path(&dests[index]), 0, payload?)
-                    .with_creation()
-                    .with_truncate(),
+                WriteOp::at(
+                    FileOperand::from_os_path(&dests[index]),
+                    0,
+                    data[index].take()?,
+                )
+                .with_creation()
+                .with_truncate(),
             ))
         })
         .unzip();
@@ -1084,7 +1188,7 @@ fn write_buffered_copies(
                 }
             }
             Err(error) => {
-                record_copy_failure(errors, index, error, 0, op.data().len() as u64)?;
+                record_copy_failure(errors, index, error, 0, Some(op.data().len() as u64))?;
             }
         }
     }
@@ -1698,6 +1802,11 @@ impl NfsClient {
         self.with_fs(py, |fs| Ok(fs.smb_dialect()))
     }
 
+    /// Maximum READ operations this server safely accepts in one compound.
+    fn max_reads_per_compound(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_fs(py, |fs| Ok(fs.max_reads_per_compound()))
+    }
+
     /// Current backend capability bitset (see CAP_SERVER_COPY).
     fn capabilities(&self, py: Python<'_>) -> PyResult<u64> {
         self.with_fs(py, |fs| Ok(fs.capabilities().bits()))
@@ -1753,15 +1862,20 @@ impl NfsClient {
     }
 
     /// Open a file; returns the backend descriptor (an int).
-    #[pyo3(signature = (path, mode, *, permissions=None))]
+    #[pyo3(signature = (path, mode, *, permissions=None, _defer_truncate=false))]
     fn open(
         &self,
         py: Python<'_>,
         path: PathBuf,
         mode: &str,
         permissions: Option<u32>,
+        _defer_truncate: bool,
     ) -> PyResult<i64> {
-        self.open_with_flags(py, path, mode_to_flags(mode)?, permissions)
+        let mut flags = mode_to_flags(mode)?;
+        if _defer_truncate {
+            flags &= !libc::O_TRUNC;
+        }
+        self.open_with_flags(py, path, flags, permissions)
     }
 
     fn _open_nonblocking(&self, py: Python<'_>, path: PathBuf) -> PyResult<i64> {
@@ -2904,7 +3018,11 @@ impl NfsClient {
             // Only a known empty parent proves absence for every spelling.
             // On a case-insensitive export a nonempty READDIR can omit the
             // requested spelling of an existing destination.
-            let existing_candidates = if candidates.len() > 1 {
+            let existing_candidates = if candidates.len() > 1
+                && fs.nfs_minorversion().is_some()
+                && max_directory_entries != 0
+                && max_directory_path_bytes != 0
+            {
                 let parents: Vec<_> = candidates
                     .iter()
                     .filter_map(|&index| dests[index].parent())
@@ -2919,6 +3037,13 @@ impl NfsClient {
                         }
                         _ => candidates,
                     }
+                } else if parents.len() > 1
+                    && copy_destination_parents_are_empty(
+                        fs,
+                        candidates.iter().map(|&index| dests[index].as_path()),
+                    )
+                {
+                    Vec::new()
                 } else {
                     let mut nonempty = HashSet::new();
                     let mut entries = 0usize;
@@ -2968,9 +3093,9 @@ impl NfsClient {
                     .flat_map(|&index| [index, index])
                     .collect();
                 let (attrs, mut identity_errors) =
-                    attrs_many_impl(fs, &identity_paths, AttrMask::stat(), true).map_err(|e| {
-                        to_py_indexed(remap_subset_error(e, &identity_positions), None)
-                    })?;
+                    attrs_many_impl(fs, &identity_paths, AttrMask::identity(), true).map_err(
+                        |e| to_py_indexed(remap_subset_error(e, &identity_positions), None),
+                    )?;
                 for (pair_index, &index) in existing_candidates.iter().enumerate() {
                     // An absent destination cannot alias its source. Other
                     // identity failures must stop this pair before a truncating
@@ -3001,7 +3126,7 @@ impl NfsClient {
             // finish reading before a truncating small write can overwrite
             // one of them, including through another name for the same file.
             if oversized.is_empty() {
-                write_buffered_copies(fs, &dests, data, &mut copied, &mut errors)?;
+                write_buffered_copies(fs, &dests, &mut data, 0..n, &mut copied, &mut errors)?;
                 return Ok((copied, errors));
             }
             let oversized_sources: Vec<&Path> = oversized
@@ -3065,73 +3190,89 @@ impl NfsClient {
                 }
             }
             let mut offsets = vec![0u64; n];
-            let mut remaining: Vec<usize> = oversized
-                .into_iter()
-                .filter(|&index| sizes[index].is_some())
+            let active: Vec<_> = (0..n)
+                .filter(|&index| sizes[index].is_some() || data[index].is_some())
                 .collect();
-            while !remaining.is_empty() {
-                let chunks: Vec<u64> = remaining
-                    .iter()
-                    .map(|&index| {
-                        sizes[index]
-                            .unwrap_or(0)
-                            .saturating_sub(offsets[index])
-                            .min(COPY_CHUNK_SIZE as u64)
-                    })
+            let ends = copy_destination_boundaries(fs, &dests, &active)?;
+            let mut start = 0;
+            // Finish extent reads before buffered writes within a wave, so
+            // independent copies can still read the original source contents.
+            // Complete aliased destinations in their original request order.
+            for end in ends {
+                let mut remaining: Vec<_> = (start..end)
+                    .filter(|&index| sizes[index].is_some())
                     .collect();
-                let ops: Vec<ExtentPair> = remaining
-                    .iter()
-                    .zip(&chunks)
-                    .map(|(&index, &length)| {
-                        ExtentPair::from_os_paths(
-                            &sources[index],
-                            offsets[index],
-                            &dests[index],
-                            offsets[index],
-                            Some(length),
-                        )
-                    })
-                    .collect();
-                let outcomes = fs
-                    .copy_extents_with_counts(&ops)
-                    .map_err(|cause| to_py_err(cause, None, None))?;
-                if outcomes.len() != remaining.len() {
-                    return Err(to_py_err(
-                        vfsi_core::internal::errors::invalid_reply(
-                            "copy outcome count differs from requests",
-                        ),
-                        None,
-                        None,
-                    ));
-                }
-                let mut next = Vec::new();
-                for ((&index, &length), result) in remaining.iter().zip(&chunks).zip(outcomes) {
-                    match result {
-                        Ok(count) => {
-                            if count > length {
-                                return Err(to_py_err(
-                                    vfsi_core::internal::errors::invalid_reply(
-                                        "copy returned more bytes than requested",
-                                    ),
-                                    None,
-                                    Some(index),
-                                ));
+                while !remaining.is_empty() {
+                    let chunks: Vec<u64> = remaining
+                        .iter()
+                        .map(|&index| {
+                            sizes[index]
+                                .unwrap_or(0)
+                                .saturating_sub(offsets[index])
+                                .min(COPY_CHUNK_SIZE as u64)
+                        })
+                        .collect();
+                    let ops: Vec<ExtentPair> = remaining
+                        .iter()
+                        .zip(&chunks)
+                        .map(|(&index, &length)| {
+                            ExtentPair::from_os_paths(
+                                &sources[index],
+                                offsets[index],
+                                &dests[index],
+                                offsets[index],
+                                Some(length),
+                            )
+                        })
+                        .collect();
+                    let outcomes = fs
+                        .copy_extents_with_counts(&ops)
+                        .map_err(|cause| to_py_err(cause, None, None))?;
+                    if outcomes.len() != remaining.len() {
+                        return Err(to_py_err(
+                            vfsi_core::internal::errors::invalid_reply(
+                                "copy outcome count differs from requests",
+                            ),
+                            None,
+                            None,
+                        ));
+                    }
+                    let mut next = Vec::new();
+                    for ((&index, &length), result) in remaining.iter().zip(&chunks).zip(outcomes) {
+                        match result {
+                            Ok(count) => {
+                                if count > length {
+                                    return Err(to_py_err(
+                                        vfsi_core::internal::errors::invalid_reply(
+                                            "copy returned more bytes than requested",
+                                        ),
+                                        None,
+                                        Some(index),
+                                    ));
+                                }
+                                offsets[index] += count;
+                                if count < length || offsets[index] == sizes[index].unwrap_or(0) {
+                                    copied[index] = Some(offsets[index]);
+                                } else {
+                                    next.push(index);
+                                }
                             }
-                            offsets[index] += count;
-                            if count < length || offsets[index] == sizes[index].unwrap_or(0) {
-                                copied[index] = Some(offsets[index]);
-                            } else {
-                                next.push(index);
+                            Err(error) => {
+                                record_copy_failure(
+                                    &mut errors,
+                                    index,
+                                    error,
+                                    offsets[index],
+                                    Some(length),
+                                )?;
                             }
-                        }
-                        Err(error) => {
-                            record_copy_failure(&mut errors, index, error, offsets[index], length)?;
                         }
                     }
+                    remaining = next;
                 }
-                remaining = next;
+                write_buffered_copies(fs, &dests, &mut data, start..end, &mut copied, &mut errors)?;
+                start = end;
             }
-            write_buffered_copies(fs, &dests, data, &mut copied, &mut errors)?;
             Ok((copied, errors))
         })
     }
@@ -3237,6 +3378,9 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
     fn nfs_minorversion(&self) -> Option<u32> {
         None
     }
+    fn max_reads_per_compound(&self) -> usize {
+        usize::MAX
+    }
     fn smb_dialect(&self) -> Option<u16> {
         None
     }
@@ -3284,6 +3428,10 @@ impl BindingBackend for vfsi_nfs::NfsVecFs {
     fn nfs_minorversion(&self) -> Option<u32> {
         Some(self.minorversion())
     }
+
+    fn max_reads_per_compound(&self) -> usize {
+        vfsi_nfs::NfsVecFs::max_reads_per_compound(self)
+    }
 }
 #[cfg(feature = "smb")]
 impl BindingBackend for SmbVecFs {
@@ -3317,38 +3465,62 @@ impl BindingBackend for SmbVecFs {
             ))
             .map_err(|error| to_py_indexed(error, None))?;
             let mut copied = vec![None; sources.len()];
-            // Finish the bounded snapshot copies before reading oversized slots.
-            let indices = (0..data.len())
-                .filter(|&index| data[index].is_some())
-                .chain((0..data.len()).filter(|&index| data[index].is_none()));
-            for index in indices {
-                let source = &sources[index];
-                let destination = &dests[index];
-                if let Some(error) = errors.get(&index) {
-                    if error.kind() != std::io::ErrorKind::FileTooLarge {
+            let ends = if sources.len() > 1
+                && errors
+                    .values()
+                    .any(|error| error.kind() == std::io::ErrorKind::FileTooLarge)
+            {
+                let active: Vec<_> = (0..sources.len())
+                    .filter(|&index| {
+                        sources[index] != dests[index]
+                            && errors.get(&index).is_none_or(|error| {
+                                error.kind() == std::io::ErrorKind::FileTooLarge
+                            })
+                    })
+                    .collect();
+                copy_destination_boundaries(self, dests, &active)?
+            } else {
+                vec![sources.len()]
+            };
+            let mut start = 0;
+            for end in ends {
+                let wave = start..end;
+                start = end;
+                // Reuse buffered bytes captured before any destination changes.
+                let indices = wave
+                    .clone()
+                    .filter(|&index| data[index].is_some())
+                    .chain(wave.filter(|&index| data[index].is_none()));
+                for index in indices {
+                    let source = &sources[index];
+                    let destination = &dests[index];
+                    if let Some(error) = errors.get(&index) {
+                        if error.kind() != std::io::ErrorKind::FileTooLarge {
+                            continue;
+                        }
+                        errors.remove(&index);
+                    }
+                    if source == destination {
+                        errors.insert(index, same_file_error());
                         continue;
                     }
-                    errors.remove(&index);
-                }
-                if source == destination {
-                    errors.insert(index, same_file_error());
-                    continue;
-                }
-                let buffered = data[index].as_deref().map(|data| {
-                    let identity = identities[index].take().unwrap_or_else(|| {
-                        Err(vfsi_core::internal::errors::invalid_reply(
-                            "SMB buffered copy is missing source identity",
-                        ))
+                    let buffered = data[index].as_deref().map(|data| {
+                        let identity = identities[index].take().unwrap_or_else(|| {
+                            Err(vfsi_core::internal::errors::invalid_reply(
+                                "SMB buffered copy is missing source identity",
+                            ))
+                        });
+                        (data, identity)
                     });
-                    (data, identity)
-                });
-                match self.copy_whole_file_with_progress(source, destination, buffered) {
-                    Ok(Some(bytes)) => copied[index] = Some(bytes),
-                    Ok(None) => {
-                        errors.insert(index, same_file_error());
-                    }
-                    Err(error) => {
-                        record_copy_failure(&mut errors, index, error, 0, u64::MAX)?;
+                    let requested = buffered.as_ref().map(|(data, _)| data.len() as u64);
+                    match self.copy_whole_file_with_progress(source, destination, buffered) {
+                        Ok(Some(bytes)) => copied[index] = Some(bytes),
+                        Ok(None) => {
+                            errors.insert(index, same_file_error());
+                        }
+                        Err(error) => {
+                            record_copy_failure(&mut errors, index, error, 0, requested)?;
+                        }
                     }
                 }
             }
@@ -3918,7 +4090,7 @@ mod tests {
             2,
             vfsi_core::OpError::failed(cause, Some(partial)),
             16,
-            8,
+            Some(8),
         )
         .unwrap();
         Python::attach(|py| {

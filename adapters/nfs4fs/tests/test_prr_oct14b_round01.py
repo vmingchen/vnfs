@@ -182,3 +182,49 @@ def test_binary_readlines_scans_short_lines_in_chunks(
         assert file.tell() == 50_010
         assert 1 < len(calls) <= 16
         assert file.readline() == line
+
+
+@pytest.mark.parametrize(
+    ("payload", "hint"), [(b"", -1), (b"a\nbb\nz", 1), (b"a\nbb\nz", 2)]
+)
+def test_binary_readlines_matches_buffered_reader(dummy_fs, payload, hint):
+    from io import BufferedReader, BytesIO
+
+    dummy_fs.pipe_file("/text", payload)
+    with (
+        dummy_fs.open("/text", "rb") as actual,
+        BufferedReader(BytesIO(payload)) as expected,
+    ):
+        assert actual.readlines(hint) == expected.readlines(hint)
+        assert actual.tell() == expected.tell()
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_binary_readlines_readahead_respects_the_active_limit(dummy_fs, grouped):
+    dummy_fs.pipe_file("/data", b"a\nbb\n" + b"x" * 20)
+    dummy_fs.read_all_max_total_bytes = 3
+    with reader(dummy_fs, grouped) as file:
+        assert file.readlines(1) == [b"a\n"]
+        assert file.tell() == 2
+        with pytest.raises(OSError) as error:
+            file.readlines(4)
+        assert error.value.errno == errno.EFBIG
+        assert file.tell() == 2
+
+
+def test_empty_persistent_generation_has_an_offline_backing(
+    dummy_fs, tmp_path, monkeypatch
+):
+    cached = complete_cache(dummy_fs, tmp_path, b"")
+    detail = cached._metadata.cached_files[-1]["/data"]
+    backing = tmp_path / "cache" / detail["fn"]
+    assert backing.read_bytes() == b""
+
+    def unavailable(*args, **kwargs):
+        raise AssertionError("complete generation consulted the backend")
+
+    monkeypatch.setattr(dummy_fs, "ukey", unavailable)
+    monkeypatch.setattr(dummy_fs, "open", unavailable)
+    cached.check_files = False
+    with cached.open("/data", "rb") as file:
+        assert file.read() == b""

@@ -26,7 +26,7 @@ from functools import partial
 from glob import has_magic
 from ipaddress import IPv6Address
 from itertools import groupby
-from stat import S_ISDIR, S_ISREG
+from stat import S_ISCHR, S_ISDIR, S_ISREG
 from stringprep import in_table_b1, map_table_b2
 from unicodedata import normalize, unidata_version
 from urllib.parse import unquote, urlsplit
@@ -161,9 +161,9 @@ def _oserror(errno_code, path, *, index=None):
     return error
 
 
-def _require_regular_local_file(attrs, path, index):
+def _require_regular_local_file(attrs, path, index, *, allow_character=False):
     mode = attrs.st_mode
-    if not S_ISREG(mode):
+    if not (S_ISREG(mode) or (allow_character and S_ISCHR(mode))):
         code = errno.EISDIR if S_ISDIR(mode) else errno.EINVAL
         raise _oserror(code, path, index=index)
     return attrs
@@ -180,7 +180,9 @@ def _open_local_transfer(path, mode, index=None, *, transfer_source=None):
     # Validate twice: a FIFO can replace the path after the first stat. Do
     # not wait for a peer or truncate a replacement before checking the fd.
     try:
-        _require_regular_local_file(os.stat(path), path, index)
+        _require_regular_local_file(
+            os.stat(path), path, index, allow_character=mode == "wb"
+        )
     except FileNotFoundError:
         if mode == "rb":
             raise
@@ -191,8 +193,10 @@ def _open_local_transfer(path, mode, index=None, *, transfer_source=None):
         nonlocal attrs
         fd = os.open(filename, (flags & ~os.O_TRUNC) | os.O_NONBLOCK)
         try:
-            attrs = _require_regular_local_file(os.fstat(fd), filename, index)
-            if flags & os.O_TRUNC:
+            attrs = _require_regular_local_file(
+                os.fstat(fd), filename, index, allow_character=mode == "wb"
+            )
+            if flags & os.O_TRUNC and S_ISREG(attrs.st_mode):
                 _check_transfer_destination(
                     transfer_source, filename, (attrs.st_dev, attrs.st_ino), index
                 )
@@ -266,6 +270,18 @@ def _depth(path):
     if path == "/":
         return 0
     return path.count("/")
+
+
+class _AuthorityPath(str):
+    """A normalized fsspec path that still carries its URL authority."""
+
+    def __new__(cls, path, authority):
+        value = super().__new__(cls, path)
+        value.authority = authority
+        return value
+
+    def __getnewargs__(self):
+        return str(self), self.authority
 
 
 class _WalkBudget:
@@ -1152,14 +1168,17 @@ class _OwnedStream(io.IOBase):
         method = getattr(self._stream, "read1", self._stream.read)
         return self._read_bounded(method, size, single=True)
 
-    def readinto(self, b):
+    def _readinto(self, b, read):
         view = _writable_byte_view(b)
-        data = self.read1(len(view))
+        data = read(len(view))
         view[: len(data)] = data
         return len(data)
 
+    def readinto(self, b):
+        return self._readinto(b, self.read)
+
     def readinto1(self, b):
-        return self.readinto(b)
+        return self._readinto(b, self.read1)
 
     def peek(self, size=0):
         # Codecs treat size as a hint and may return more; check actual bytes.
@@ -1465,6 +1484,40 @@ class _ClientPool:
             self._fds[token] = (owner, native_fd)
             return token
 
+    def _defer_opened(self, owner, descriptors, first):
+        if owner >= len(self._clients):
+            # After shutdown clears the pool, it owns native cleanup.
+            return ()
+        self._next_fd = first - len(descriptors)
+        tokens = range(first, self._next_fd, -1)
+        for token, fd in zip(tokens, descriptors):
+            self._fds[token] = (owner, fd)
+        self._deferred_close.update(tokens)
+        return tokens
+
+    def _register_opened(self, owner, descriptors):
+        # Caller holds the owner lock. Retain the complete native result if
+        # cancellation interrupts the pool lock or registration of a handle.
+        first = None
+        pending = ()
+        try:
+            with self._lock:
+                first = self._next_fd
+                try:
+                    return [self._register(owner, fd) for fd in descriptors]
+                except BaseException:
+                    pending = self._defer_opened(owner, descriptors, first)
+                    raise
+        except BaseException as error:
+            if first is None:
+                with self._lock:
+                    pending = self._defer_opened(owner, descriptors, self._next_fd)
+            if pending:
+                cleanup = self._close_setup_handles(pending, len(pending))
+                if cleanup is not None and cleanup is not error:
+                    raise error from cleanup
+            raise
+
     def _resolve(self, token):
         with self._lock:
             try:
@@ -1690,7 +1743,7 @@ class _ClientPool:
                 fd = client._open_nonblocking(path)
             else:
                 fd = client.open(path, mode, **kwargs)
-            return self._register(owner, fd)
+            return self._register_opened(owner, (fd,))[0]
 
     def open_many(self, paths, modes, *, _nonblocking=False):
         if _nonblocking and (
@@ -1707,7 +1760,7 @@ class _ClientPool:
                 if _nonblocking
                 else client.open_many(paths, modes)
             )
-            return [self._register(owner, fd) for fd in fds]
+            return self._register_opened(owner, fds)
 
     _supports_nonblocking_open_many = True
 
@@ -1744,21 +1797,15 @@ class _ClientPool:
                     if nonblocking
                     else client.open(paths[index], modes[index])
                 )
-                try:
-                    with self._lock:
-                        token = self._register(owner, native_fd)
-                        if abandoned:
-                            # Shutdown may itself have been interrupted. Late
-                            # successes still retain explicit cleanup ownership.
+                token = self._register_opened(owner, (native_fd,))[0]
+                with self._lock:
+                    if abandoned:
+                        # Shutdown may itself have been interrupted. Late
+                        # successes still retain explicit cleanup ownership.
+                        if token in self._fds:
                             self._deferred_close.add(token)
-                        else:
-                            opened[index] = token
-                except BaseException:
-                    try:
-                        client.close(native_fd)
-                    except BaseException:
-                        pass
-                    raise
+                    else:
+                        opened[index] = token
 
         failures = []
         futures = []
@@ -4678,6 +4725,18 @@ class VfsiFileSystem(AbstractFileSystem):
         )
         self.host = host
         self.backend = backend
+        if self.protocol in ("nfs4", "vfsi"):
+            parent = type(self)._parent
+            filesystem = weakref.ref(self)
+
+            def checked_parent(path):
+                # fsspec computes all parents before its first automatic
+                # mkdir, including on the first lazy plugin import.
+                if isinstance(path, _AuthorityPath):
+                    path = filesystem()._checked_strip_protocol(path)
+                return parent(path)
+
+            self._parent = checked_parent
         # Like LocalFileSystem: write-mode operations create missing parent
         # directories only when auto_mkdir is set.
         self.auto_mkdir = auto_mkdir
@@ -4921,6 +4980,11 @@ class VfsiFileSystem(AbstractFileSystem):
 
     @classmethod
     def _get_kwargs_from_urls(cls, urlpath):
+        host = cls._url_authority(urlpath)
+        return {"host": host} if host is not None else {}
+
+    @classmethod
+    def _url_authority(cls, urlpath):
         """Extract a server from ``nfs4://server/path`` style URLs.
 
         Credentials remain explicit constructor options so they do not leak
@@ -4929,14 +4993,14 @@ class VfsiFileSystem(AbstractFileSystem):
         """
         urlpath = _path_string(urlpath)
         if not isinstance(urlpath, str):
-            return {}
+            return None
         protos = (cls.protocol,) if isinstance(cls.protocol, str) else cls.protocol
         scheme, separator, _ = urlpath.partition(":")
         if not separator or scheme.lower() not in protos:
-            return {}
+            return None
         parsed = urlsplit(urlpath)
         if not parsed.netloc:
-            return {}
+            return None
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("credentials in VFSI URLs are not supported")
         if parsed.query or parsed.fragment:
@@ -4949,7 +5013,7 @@ class VfsiFileSystem(AbstractFileSystem):
             host = address + "%" + unquote(scope[2:], errors="surrogateescape")
         if parsed.port is not None:
             host = f"[{host}]:{parsed.port}" if ":" in host else f"{host}:{parsed.port}"
-        return {"host": host}
+        return host
 
     @classmethod
     def _strip_protocol(cls, path):
@@ -4983,13 +5047,24 @@ class VfsiFileSystem(AbstractFileSystem):
         path = posixpath.normpath(path).rstrip("/")
         return path or cls.root_marker
 
+    @classmethod
+    def _parent(cls, path):
+        parent = super()._parent(path)
+        if isinstance(path, _AuthorityPath):
+            return _AuthorityPath(parent, path.authority)
+        return parent
+
     def _checked_strip_protocol(self, path):
         """Normalize an instance path without silently changing its server."""
         if isinstance(path, list):
             return [self._checked_strip_protocol(item) for item in path]
         path = _path_string(path)
         if isinstance(path, str):
-            requested_host = type(self)._get_kwargs_from_urls(path).get("host")
+            requested_host = (
+                path.authority
+                if isinstance(path, _AuthorityPath)
+                else type(self)._url_authority(path)
+            )
             if requested_host is not None and not _same_host(requested_host, self.host):
                 raise ValueError(
                     f"URL authority {requested_host!r} does not match "
@@ -8560,16 +8635,25 @@ class VfsiFileSystem(AbstractFileSystem):
             callback.set_size(len(pairs))
         if not pairs:
             return
+        copy_errors = []
         destinations = [dst for _, dst in pairs]
         no_ids = [None] * len(pairs)
         for start, end in self._copy_batches(destinations, no_ids):
             stop = end
             while start < end:
                 start += self._copy_lexical_batch(
-                    pairs[start:stop], start, on_error, callback, symlinks, classify
+                    pairs[start:stop],
+                    start,
+                    on_error,
+                    callback,
+                    symlinks,
+                    classify,
+                    copy_errors,
                 )
                 if start < end:
                     stop = self._copy_prefix_after_link(pairs, start, end)
+        if copy_errors:
+            raise min(copy_errors, key=lambda error: error.index)
 
     def _copy_prefix_after_link(self, pairs, start, end):
         # Read classifications in bounded windows after a created link.
@@ -8599,7 +8683,7 @@ class VfsiFileSystem(AbstractFileSystem):
         )
 
     def _copy_lexical_batch(
-        self, pairs, offset, on_error, callback, symlinks, classify
+        self, pairs, offset, on_error, callback, symlinks, classify, copy_errors
     ):
         sources, destinations = zip(*pairs)
         positions = list(range(offset, offset + len(pairs)))
@@ -8720,10 +8804,17 @@ class VfsiFileSystem(AbstractFileSystem):
                     start=offset + start,
                     metadata=(stats, source_errors),
                     alias_parents=alias_parents,
+                    copy_errors=copy_errors,
                 )
             else:
                 self._copy_paired_batch(
-                    batch, offset + start, on_error, callback, stats, alias_parents
+                    batch,
+                    offset + start,
+                    on_error,
+                    callback,
+                    stats,
+                    alias_parents,
+                    copy_errors,
                 )
 
             if link_end is not None and end < len(pairs):
@@ -8906,7 +8997,7 @@ class VfsiFileSystem(AbstractFileSystem):
         yield start, len(destinations)
 
     def _copy_paired_batch(
-        self, pairs, start, on_error, callback, stats, alias_parents
+        self, pairs, start, on_error, callback, stats, alias_parents, copy_errors
     ):
         # Check special sources before native COPY can open a FIFO.
         # Native COPY retains its existing per-item path errors.
@@ -8917,10 +9008,12 @@ class VfsiFileSystem(AbstractFileSystem):
             if info is not None and info["type"] not in ("file", "directory"):
                 callback.relative_update()
                 if first_special is None:
-                    first_special = pair[0]
+                    first_special = FileNotFoundError(pair[0])
+                    first_special.index = index
             else:
                 pending.append(pair)
                 positions.append(index)
+        prior_errors = len(copy_errors)
         self._copy_pairs(
             pending,
             on_error,
@@ -8929,9 +9022,14 @@ class VfsiFileSystem(AbstractFileSystem):
             set_callback_size=False,
             positions=positions,
             alias_parents=alias_parents,
+            copy_errors=copy_errors,
         )
-        if first_special is not None and on_error == "raise":
-            raise FileNotFoundError(first_special)
+        if (
+            first_special is not None
+            and on_error == "raise"
+            and len(copy_errors) == prior_errors
+        ):
+            copy_errors.append(first_special)
 
     def _copy_classified_pairs(
         self,
@@ -8944,6 +9042,7 @@ class VfsiFileSystem(AbstractFileSystem):
         start=0,
         metadata=None,
         alias_parents=None,
+        copy_errors=None,
     ):
         if set_callback_size:
             callback.set_size(len(pairs))
@@ -8981,6 +9080,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 callback.relative_update()
                 if on_error == "raise" and first_error is None:
                     first_error = FileNotFoundError(src)
+                    first_error.index = start + i
         if dir_pairs:
             try:
                 self._makedirs_batched([dst for _, dst in dir_pairs], exist_ok=True)
@@ -9000,12 +9100,15 @@ class VfsiFileSystem(AbstractFileSystem):
             set_callback_size=False,
             positions=file_indices,
             alias_parents=alias_parents,
+            copy_errors=copy_errors,
         )
         self._copy_symlink_pairs(
             symlink_pairs, on_error, callback, positions=symlink_indices
         )
         if first_error is not None:
-            raise first_error
+            if copy_errors is None:
+                raise first_error
+            copy_errors.append(first_error)
 
     def _copy_symlink_pairs(self, pairs, on_error, callback, *, positions=None):
         """Copy stored targets without following links or adding the root twice."""
@@ -9070,6 +9173,7 @@ class VfsiFileSystem(AbstractFileSystem):
         set_callback_size=True,
         positions=None,
         alias_parents=None,
+        copy_errors=None,
     ):
         if callback is not None and set_callback_size and callback_is_parent:
             callback.set_size(len(pairs))
@@ -9294,7 +9398,9 @@ class VfsiFileSystem(AbstractFileSystem):
                 else:
                     exc = _oserror(errors[i], pairs[i][0], index=index)
                 if on_error == "raise":
-                    raise exc
+                    if copy_errors is None:
+                        raise exc
+                    copy_errors.append(exc)
 
     def touch(self, path, truncate=True, **kwargs):
         internal = self._checked_strip_protocol(path)

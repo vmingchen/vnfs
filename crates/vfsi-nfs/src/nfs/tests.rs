@@ -724,6 +724,37 @@ fn distinct_nfs_filehandles_can_group_as_the_same_filesystem_object() {
     assert_eq!(object_ref_for_group(&[1], None, false), None);
 }
 
+#[cfg(feature = "test-faults")]
+#[test]
+fn live_followed_directory_resolution_combines_lookup_and_type_within_budget() {
+    let Some(server) = crate::live_test_server() else {
+        return;
+    };
+    let minor = std::env::var("VFSI_NFS_MINOR")
+        .unwrap_or_else(|_| "1".into())
+        .parse()
+        .unwrap();
+    let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
+    let root = PathBuf::from(format!("/vfsi-resolve-type-{}", std::process::id()));
+    let path = root.join("a/b/c/d");
+    fs.ensure_dir_impl(&path, 0o755).unwrap();
+    let stats = crate::compound::thread_compound_stats;
+    let _ = stats();
+    let combined = fs.resolve_path_and_type(&path, true);
+    let combined_count = stats().0;
+    fs.nfs.test_limit_compound_operations(8);
+    let separate = fs.resolve_path_and_type(&path, true);
+    let separate_count = stats().0;
+
+    let mut cleanup = NfsVecFs::connect_minor(&server, minor).unwrap();
+    cleanup.remove_impl(&root, true).unwrap();
+    let (handle, ftype) = combined.unwrap();
+    assert_eq!(ftype, nfs_ftype4_NF4DIR);
+    assert_eq!(separate.unwrap(), (handle, ftype));
+    assert_eq!(combined_count, 1);
+    assert_eq!(separate_count, 2);
+}
+
 #[test]
 fn path_setattrs_resolve_symlink_policy_before_mutation() {
     assert!(nofollow_symlink_setattr_is_unsupported(

@@ -486,3 +486,67 @@ def test_published_cache_retires_all_old_files_after_unlink_error(
     finally:
         cached.clear_cache()
         target.close()
+
+
+@pytest.mark.parametrize("legacy_shared", [False, True])
+def test_scalar_cache_keeps_same_basename_contents_separate(tmp_path, legacy_shared):
+    import json
+    from pathlib import Path
+
+    target, cache = _cached_fs(tmp_path, check_files=False, same_names=True)
+    try:
+        left, right = "/left/report", "/right/report"
+        target.makedirs("/left")
+        target.makedirs("/right")
+        target.pipe_file(left, b"LEFT")
+        target.pipe_file(right, b"RITE")
+        with cache.open(left, "rb", block_size=4) as file:
+            assert file.read() == b"LEFT"
+        storage = Path(cache.storage[-1])
+        filename = storage / "cache"
+        if legacy_shared:
+            records = json.loads(filename.read_text())
+            records[right] = {**records[left], "original": right}
+            filename.write_text(json.dumps(records))
+            (storage / records[left]["fn"]).write_bytes(b"RITE")
+            with cache.open(left, "rb", block_size=4) as file:
+                assert file.read() == b"LEFT"
+            # Repairing the first record must leave the still-referenced
+            # original backing alone until the second record is replaced.
+            assert (storage / records[left]["fn"]).exists()
+        with cache.open(right, "rb", block_size=4) as file:
+            assert file.read() == b"RITE"
+        with cache.open(left, "rb", block_size=4) as file:
+            assert file.read() == b"LEFT"
+        records = json.loads(filename.read_text())
+        assert records[left]["fn"] != records[right]["fn"]
+    finally:
+        target.close()
+
+
+def test_scalar_cache_uses_one_mapping_for_each_cold_open(tmp_path):
+    from fsspec.implementations.cache_mapper import AbstractCacheMapper
+
+    class AlternatingMapper(AbstractCacheMapper):
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, path):
+            self.calls.append(path)
+            return f"slot-{len(self.calls) % 2}"
+
+    mapper = AlternatingMapper()
+    target, cache = _cached_fs(tmp_path, check_files=False, cache_mapper=mapper)
+    try:
+        target.pipe_file("/a", b"AAAA")
+        target.pipe_file("/b", b"BBBB")
+        with cache.open("/a", "rb", block_size=4) as first:
+            assert first.read() == b"AAAA"
+            with cache.open("/b", "rb", block_size=4) as second:
+                assert second.read() == b"BBBB"
+                first.seek(0)
+                assert first.read() == b"AAAA"
+        assert mapper.calls == ["/a", "/b"]
+        assert cache._mapper is mapper
+    finally:
+        target.close()

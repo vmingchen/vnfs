@@ -3,6 +3,16 @@
 This project follows [Semantic Versioning](https://semver.org/) for the
 `nfs4fs` package. Rust crate and C ABI versions are tracked independently.
 
+## Unreleased
+
+Publish vfsi-fsspec 0.1.21 before nfs4fs 0.3.22 so the adapter receives
+the shared authority validation, transaction, and stream cleanup fixes.
+
+- Validate all NFS authorities in a grouped URL write before creating parent
+  directories, including when fsspec first discovers the adapter.
+- Preserve write transaction ownership and the original error when finishing
+  grouped streams, and plan native COPY batches around failed source opens.
+
 ## 2026-11-27 — copy safety and Python I/O contracts
 
 Rust releases include vnfs 0.0.42, the VFSI backend and core crates 0.5.3,

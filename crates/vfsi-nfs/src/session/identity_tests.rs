@@ -14,6 +14,7 @@ fn established_test_session(rpc: RpcClient, slot_seqid: u32) -> Session {
         max_requestsize: 4096,
         max_responsesize: 4096,
         max_operations: 16,
+        linux_nfsd: false,
         open_owner: OpenOwner {
             name: Vec::new(),
             seqid: 0,
@@ -153,6 +154,7 @@ fn rejected_reused_identity_setup_does_not_destroy_original_client() {
         max_requestsize: 4 * 1024 * 1024,
         max_responsesize: 4 * 1024 * 1024,
         max_operations: 256,
+        linux_nfsd: false,
         open_owner: OpenOwner {
             name: b"unused".to_vec(),
             seqid: 0,

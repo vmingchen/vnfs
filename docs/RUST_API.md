@@ -82,10 +82,12 @@ client policy. Metadata selection is pushed into paged enumeration, without
 per-entry stat requests. Recursive traversal does not follow entry symlinks.
 
 Removal uses `vremove(paths, mode, options)`, with explicit
-`RemoveMode::Entry`, `Tree`, or `Contents`. Contents mode retains roots and
-delegates to native anchored removal, never a list-then-delete extension loop.
-Vector result positions identify failed inputs. The strict helper returns an
-indexed error and partial mutations may remain.
+`RemoveMode::Entry`, `Tree`, or `Contents`. Contents mode preserves root entries
+and rejects final root symlinks at admission. A path-based backend can resolve names
+again during removal. When directory identity must remain stable, use
+`vremove_dir_contents` on a backend that supports retained directory handles.
+Vector result positions identify failed inputs. The strict helper returns an indexed error and partial mutations
+may remain.
 
 `NfsClient`, `NfsFile`, `NfsDir`, and their borrowed vector requests are opaque
 application handles. `Posix` provides the corresponding local/kernel-backed
@@ -460,9 +462,10 @@ positional vectors. The adapter uses singleton `vread`, `vwrite`, `vgetattrs`,
 and `vfsync` calls against the retained handle; rename does not redirect it.
 Each adapter has an independent cursor. Its `read_to_end` and `read_to_string`
 limit newly collected bytes to the client's read budget. On overflow,
-`read_to_end` retains the appended prefix, while `read_to_string` leaves the
-string unchanged. The cursor can advance, including a one-byte EOF probe;
-these methods do not roll back the cursor. These limits bound logical payloads,
+`read_to_end` retains the appended bytes. `read_to_string` appends the collected
+prefix if it is valid UTF-8, and returns the overflow error in either case.
+Both methods leave the cursor at its advanced position, including after a
+one-byte EOF probe. These limits bound logical payloads,
 not process RSS or collection performed by arbitrary standard-I/O wrappers.
 
 Directory operations share the same default metadata selection, with or without

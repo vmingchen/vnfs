@@ -37,7 +37,9 @@ def dummy_fs(tmp_path):
 def nfs_fs(nfs_parameters):
     """An NFS-backed filesystem under the ubuntu-writable /export/git area."""
     host, minor_version = nfs_parameters
-    root = f"git/nfs4fs_it_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    parent = os.environ.get("VFSI_NFS_TEST_ROOT", "git").strip("/")
+    name = f"nfs4fs_it_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    root = f"{parent}/{name}" if parent else name
     with fsspec.filesystem(
         "nfs4",
         host=host,

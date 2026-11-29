@@ -486,6 +486,7 @@ impl LocalBackend {
         })
     }
 
+    #[cfg(target_os = "linux")]
     fn statfs_results<'a>(
         &'a self,
         files: &'a [FileOperand],
@@ -496,6 +497,7 @@ impl LocalBackend {
         })
     }
 
+    #[cfg(target_os = "linux")]
     fn statfs_one_impl(&self, file: &FileOperand, index: usize) -> VfResult<FilesystemStats> {
         use std::os::fd::AsRawFd;
         let anchored;

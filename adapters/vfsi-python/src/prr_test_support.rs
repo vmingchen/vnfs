@@ -51,6 +51,7 @@ pub(crate) struct FaultBackend {
     pub(crate) attrs_errors: std::collections::VecDeque<Option<IndexedError>>,
     pub(crate) attrs_item_errors: Vec<(usize, std::io::Error)>,
     pub(crate) attrs_omit_size: Option<usize>,
+    pub(crate) listing_omission: Option<PathBuf>,
     pub(crate) attrs_calls: Arc<Mutex<Vec<Vec<PathBuf>>>>,
     pub(crate) extent_errors: std::collections::VecDeque<IndexedError>,
     pub(crate) extent_item_errors: Vec<(usize, vfsi_core::OpError)>,
@@ -90,6 +91,7 @@ impl FaultBackend {
             attrs_calls: Default::default(),
             attrs_item_errors: Default::default(),
             attrs_omit_size: None,
+            listing_omission: None,
             extent_errors: Default::default(),
             extent_item_errors: Default::default(),
             extent_calls: Default::default(),
@@ -141,7 +143,11 @@ impl FaultBackend {
         } else {
             self.inner.vgetattrs_nofollow_impl(attrs)?
         };
-        if let Some(index) = self.attrs_omit_size.take() {
+        if attrs
+            .first()
+            .is_some_and(|attrs| attrs.masks.contains(AttrMask::SIZE))
+            && let Some(index) = self.attrs_omit_size.take()
+        {
             assert!(results[index].is_ok());
             attrs[index].returned.remove(AttrMask::SIZE);
             attrs[index].size = 0;
@@ -336,6 +342,21 @@ impl VectorBackend for FaultBackend {
         }
         Ok(results)
     }
+    fn vlistdirs_impl(
+        &mut self,
+        dirs: &[&Path],
+        masks: AttrMask,
+        max_entries: usize,
+        recursive: bool,
+        cb: &mut dyn FnMut(&VfAttrs, &Path) -> bool,
+    ) -> Result<(), IndexedError> {
+        let omission = self.listing_omission.as_deref();
+        self.inner
+            .vlistdirs_impl(dirs, masks, max_entries, recursive, &mut |attrs, parent| {
+                omission.is_some_and(|path| attrs.file.path() == Some(path)) || cb(attrs, parent)
+            })
+    }
+
     fn vwrite_impl(
         &mut self,
         ops: &[WriteOp<&FileOperand, &[u8]>],

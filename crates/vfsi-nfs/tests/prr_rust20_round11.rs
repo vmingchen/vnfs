@@ -1000,3 +1000,50 @@ fn mixed_append_respects_later_path_truncation_boundaries() {
         }
     }
 }
+
+#[test]
+fn copy_range_overflow_does_not_create_missing_destinations() {
+    use vfsi_sync::{CopyOptions, ExtentPair};
+
+    let Some(server) = server() else { return };
+    let mut fs = NfsVecFs::connect_minor(&server, minor()).unwrap();
+    let root = std::path::PathBuf::from(format!("/prr-copy-overflow-{}", std::process::id()));
+    fs.ensure_dir_impl(&root, 0o755).unwrap();
+    let src = root.join("source");
+    let fd = fs
+        .open_raw_impl(&src, libc::O_CREAT | libc::O_WRONLY, 0o600)
+        .unwrap();
+    assert_eq!(fs.write_raw_impl(&fd, 0, b"ab").unwrap(), 2);
+    fs.close_impl(&fd).unwrap();
+
+    for path_copy in [false, true] {
+        let invalid = root.join(format!("invalid-{path_copy}"));
+        let valid = root.join(format!("valid-{path_copy}"));
+        let pairs = [
+            ExtentPair::from_os_paths(&src, 0, &invalid, u64::MAX, Some(1)),
+            ExtentPair::from_os_paths(&src, 0, &valid, 1, Some(u64::MAX)),
+        ];
+        let results = if path_copy {
+            fs.vcopy_impl(&pairs, CopyOptions::new())
+        } else {
+            fs.vcopy_data_impl(&pairs)
+        }
+        .unwrap();
+        assert_eq!(results.len(), pairs.len());
+        let error = results[0].as_ref().unwrap_err();
+        assert_eq!(
+            vfsi_core::native_status(error.cause()),
+            Some(vfsi_core::StatusCode::Errno(libc::EOVERFLOW as u32))
+        );
+        assert!(!fs.exists_impl(&invalid).unwrap());
+        assert!(results[1].is_ok(), "{:?}", results[1]);
+        assert_eq!(
+            fs.read_raw_impl(&FileOperand::from_os_path(&valid), 0, 3)
+                .unwrap(),
+            b"\0ab"
+        );
+    }
+
+    let results = fs.remove_paths_impl(&[root.as_path()], true);
+    vfsi_core::internal::collect_vec_result(results, 1).unwrap();
+}

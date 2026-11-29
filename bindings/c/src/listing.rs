@@ -92,10 +92,10 @@ impl<'a> ListingBudget<'a> {
     }
 }
 
-pub(super) fn prepare_listing_entry(
+fn project_listing_entry(
     attrs: &VfAttrs,
     fields: AttrMask,
-) -> Result<(vfsi_attrs, CString), std::io::Error> {
+) -> Result<(vfsi_attrs, &[u8]), std::io::Error> {
     if !attrs.returned.contains(fields | AttrMask::MODE) {
         return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
     }
@@ -103,9 +103,69 @@ pub(super) fn prepare_listing_entry(
         .file
         .path()
         .and_then(Path::file_name)
-        .and_then(|name| cstr_from_os(name.as_bytes()))
-        .ok_or_else(|| vfsi_core::internal::errors::invalid_reply("invalid listing entry name"))?;
-    Ok((vfsi_attrs::from_vf(attrs), name))
+        .ok_or_else(invalid_listing_name)?;
+    Ok((vfsi_attrs::from_vf(attrs), name.as_bytes()))
+}
+
+fn invalid_listing_name() -> std::io::Error {
+    vfsi_core::internal::errors::invalid_reply("invalid listing entry name")
+}
+
+pub(super) fn prepare_listing_entry(
+    attrs: &VfAttrs,
+    fields: AttrMask,
+) -> Result<(vfsi_attrs, CString), std::io::Error> {
+    let (attrs, name) = project_listing_entry(attrs, fields)?;
+    Ok((attrs, cstr_from_os(name).ok_or_else(invalid_listing_name)?))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ListingName {
+    chunk: usize,
+    offset: usize,
+}
+
+/// Keep retained C strings in bounded-size chunks to avoid one allocation per
+/// name and repeated copies of the accumulated snapshot as it grows.
+#[derive(Default)]
+pub(super) struct ListingNames {
+    chunks: Vec<Vec<u8>>,
+}
+
+impl ListingNames {
+    fn push(&mut self, name: &[u8]) -> ListingName {
+        let len = name.len() + 1;
+        if self
+            .chunks
+            .last()
+            .is_none_or(|chunk| chunk.capacity() - chunk.len() < len)
+        {
+            let preferred = if self.chunks.is_empty() { 256 } else { 4096 };
+            self.chunks.push(Vec::with_capacity(len.max(preferred)));
+        }
+        let chunk = self.chunks.len() - 1;
+        let storage = &mut self.chunks[chunk];
+        let offset = storage.len();
+        storage.extend_from_slice(name);
+        storage.push(0);
+        ListingName { chunk, offset }
+    }
+
+    pub(super) fn as_ptr(&self, name: ListingName) -> *const c_char {
+        self.chunks[name.chunk][name.offset..].as_ptr().cast()
+    }
+}
+
+pub(super) fn retain_listing_entry(
+    attrs: &VfAttrs,
+    fields: AttrMask,
+    names: &mut ListingNames,
+) -> Result<(vfsi_attrs, ListingName), std::io::Error> {
+    let (attrs, name) = project_listing_entry(attrs, fields)?;
+    if name.contains(&0) {
+        return Err(invalid_listing_name());
+    }
+    Ok((attrs, names.push(name)))
 }
 
 /// All collection/validation precedes this step; dropping a stopped iterator
@@ -270,6 +330,7 @@ unsafe fn listdirs_snapshot(
         }
         let refs: Vec<&Path> = index.keys().copied().collect();
         let mut rows = Vec::new();
+        let mut names = ListingNames::default();
         // Legacy callbacks receive compact projected rows, just like cursor
         // callbacks. Keep scoped IDs separate so ordinary listings pay no
         // per-entry identity-storage cost.
@@ -302,8 +363,8 @@ unsafe fn listdirs_snapshot(
                                     return false;
                                 }
                                 if projection_error.is_none() {
-                                    let prepared =
-                                        prepare_listing_entry(attrs, fields).and_then(|entry| {
+                                    let prepared = retain_listing_entry(attrs, fields, &mut names)
+                                        .and_then(|entry| {
                                             if let Some(identities) = &mut identities {
                                                 identities.push(vfsi_object_id::from_attrs(
                                                     fs.namespace_id,
@@ -344,17 +405,17 @@ unsafe fn listdirs_snapshot(
         }
         // All collection and validation precede callbacks; rows borrow only
         // stable operand-index groups, never backend paths or attributes.
-        let deliveries = rows
-            .iter()
-            .enumerate()
-            .flat_map(|(row, (attrs, name, indices))| {
-                indices.iter().map(move |&i| (i, (row, attrs, name)))
-            });
-        deliver_listing(results, deliveries, |i, (row, attrs, name)| {
+        let deliveries =
+            rows.iter()
+                .enumerate()
+                .flat_map(|(row, (attrs, name_offset, indices))| {
+                    indices.iter().map(move |&i| (i, (row, attrs, name_offset)))
+                });
+        deliver_listing(results, deliveries, |i, (row, attrs, name_offset)| {
             cb(
                 i,
                 plan.originals[i].as_ptr(),
-                name.as_ptr(),
+                names.as_ptr(*name_offset),
                 attrs,
                 identities.as_ref().map(|ids| &ids[row]),
             )

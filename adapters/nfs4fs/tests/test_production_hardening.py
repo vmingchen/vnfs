@@ -1053,7 +1053,7 @@ def test_ipv6_url_uses_brackets_only_for_explicit_port(tmp_path, port):
     host = authority if port is not None else literal
     url = f"nfs4://{authority}/file"
     with _dummy(tmp_path / "ipv6", host=host) as fs:
-        assert type(fs)._get_kwargs_from_urls(url) == {"host": host}
+        assert type(fs)._url_authority(url) == host
         fs.pipe_file("/file", b"ipv6")
         assert fs.cat_file(url) == b"ipv6"
         assert fs.cat_file(url.replace("::1", "0:0:0:0:0:0:0:1")) == b"ipv6"
@@ -1066,9 +1066,7 @@ def test_ipv6_url_scope_remains_part_of_authority(tmp_path):
     with _dummy(tmp_path / "ipv6-scope", host="fe80::1%ScopeA") as fs:
         fs.pipe_file("/file", b"ipv6")
         escaped = "nfs4://[fe80:0:0:0:0:0:0:1%25ScopeA]/file"
-        assert type(fs)._get_kwargs_from_urls(escaped) == {
-            "host": "fe80:0:0:0:0:0:0:1%ScopeA"
-        }
+        assert type(fs)._url_authority(escaped) == "fe80:0:0:0:0:0:0:1%ScopeA"
         assert fs.cat_file(escaped) == b"ipv6"
         assert fs.cat_file("nfs4://[fe80::1%ScopeA]/file") == b"ipv6"
         with pytest.raises(ValueError, match="authority"):
@@ -1078,7 +1076,7 @@ def test_ipv6_url_scope_remains_part_of_authority(tmp_path):
 def test_ipv6_url_accepts_raw_numeric_scope(tmp_path):
     with _dummy(tmp_path / "ipv6-numeric-scope", host="fe80::1%25") as fs:
         url = "nfs4://[fe80::1%25]/file"
-        assert type(fs)._get_kwargs_from_urls(url) == {"host": "fe80::1%25"}
+        assert type(fs)._url_authority(url) == "fe80::1%25"
         fs.pipe_file("/file", b"ipv6")
         assert fs.cat_file(url) == b"ipv6"
 
@@ -1159,6 +1157,9 @@ def test_put_bounds_actual_local_read_after_size_changes(tmp_path, monkeypatch):
 
         def close(self):
             return self.file.close()
+
+        def fileno(self):
+            return self.file.fileno()
 
         def read(self, size=-1):
             assert 0 < size <= fs.max_batch_bytes + 1
@@ -1538,3 +1539,58 @@ def test_nfs_casefold_copy_uses_protocol_mapping_without_normalizing():
     assert _casefold_copy_name("SoFT\u00ad", linux=False) == "soft"
     assert _casefold_copy_name("CAFÉ", linux=False) == "café"
     assert _casefold_copy_name("CAFE\u0301", linux=False) == "cafe\u0301"
+
+
+@pytest.mark.parametrize("alias", ["same", "parent", "hardlink", "dangling"])
+def test_mixed_size_copy_replaces_full_shared_destination(tmp_path, alias):
+    with _dummy(tmp_path / "size-copy", read_all_max_total_bytes=8) as fs:
+        extent = 16 << 20
+        with fs.open("/large", "wb") as file:
+            file.truncate(extent + 1)
+        fs.pipe_file("/small", b"last")
+        if alias == "parent":
+            fs.mkdir("/dest")
+            fs.symlink("/dest", "/through")
+            paths = ["/dest/file", "/through/file"]
+        elif alias == "hardlink":
+            fs.pipe_file("/out", b"original")
+            fs.hardlink("/out", "/other")
+            paths = ["/out", "/other"]
+        elif alias == "dangling":
+            fs.symlink("/out", "/left")
+            fs.symlink("/out", "/right")
+            paths = ["/left", "/right"]
+        else:
+            paths = ["/out", "/out"]
+        fs.copy(["/large", "/small"], paths)
+        assert fs.info(paths[1])["size"] == 4
+        assert fs.cat_file(paths[1]) == b"last"
+
+
+def test_mixed_size_copy_retains_buffered_source_snapshot(tmp_path):
+    with _dummy(tmp_path / "copy-snapshot", read_all_max_total_bytes=64) as fs:
+        with fs.open("/large", "wb") as file:
+            file.truncate((16 << 20) + 1)
+        fs.pipe({"/small": b"last", "/target": b"original"})
+        fs.copy(
+            ["/small", "/target", "/large"],
+            ["/target", "/observed", "/target"],
+        )
+        assert fs.info("/target")["size"] == (16 << 20) + 1
+        assert fs.cat_file("/observed") == b"original"
+
+
+def test_known_copy_failure_does_not_skip_other_destination_writes(tmp_path):
+    with _dummy(tmp_path / "copy-siblings", read_all_max_total_bytes=64) as fs:
+        size = (16 << 20) + 1
+        with fs.open("/large", "wb") as file:
+            file.truncate(size)
+        fs.pipe_file("/small", b"independent")
+        with pytest.raises(FileNotFoundError) as caught:
+            fs.copy(
+                ["/absent", "/large", "/small"],
+                ["/target", "/target", "/observed"],
+            )
+        assert caught.value.index == 0
+        assert fs.info("/target")["size"] == size
+        assert fs.cat_file("/observed") == b"independent"

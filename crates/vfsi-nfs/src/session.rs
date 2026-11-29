@@ -40,6 +40,8 @@ pub struct Session {
     /// compound, since READ payloads travel in the reply).
     pub max_responsesize: usize,
     pub max_operations: usize,
+    // Linux nfsd can encode corrupt payloads when a COMPOUND has multiple READs.
+    linux_nfsd: bool,
     /// The open owner for user-visible descriptors (`open_path_impl` /
     /// `vopen_impl`).
     pub open_owner: OpenOwner,
@@ -137,6 +139,7 @@ impl Session {
             max_requestsize: 4 * 1024 * 1024,
             max_responsesize: 4 * 1024 * 1024,
             max_operations: 256,
+            linux_nfsd: false,
             open_owner: OpenOwner {
                 name: b"vnfs-open-owner".to_vec(),
                 seqid: 0,
@@ -202,10 +205,15 @@ impl Session {
             return Err(RpcError::op(0, st));
         }
         let exchanged = res.exchange_id(0);
+        self.linux_nfsd = is_linux_nfsd(exchanged);
         self.clientid = exchanged.eir_clientid;
         self.create_session_seqid = exchanged.eir_sequenceid;
         self.owns_clientid = exchanged.eir_flags & EXCHGID4_FLAG_CONFIRMED_R == 0;
         Ok(())
+    }
+
+    pub(crate) fn read_ops_per_compound(&self) -> usize {
+        if self.linux_nfsd { 1 } else { usize::MAX }
     }
 
     fn create_session(&mut self) -> RpcResult<()> {
@@ -412,6 +420,35 @@ fn first_compound_failure(
         .or_else(|| (compound_status != nfsstat4_NFS4_OK).then_some((0, compound_status)))
 }
 
+fn is_linux_nfsd(reply: &EXCHANGE_ID4resok) -> bool {
+    let id = &reply.eir_server_impl_id;
+    if id.eir_server_impl_id_len != 1 || id.eir_server_impl_id_val.is_null() {
+        return false;
+    }
+    // SAFETY: the successful EXCHANGE_ID XDR decoder owns a single initialized
+    // nfs_impl_id4 and its counted strings for the lifetime of the reply.
+    let id = unsafe { &*id.eir_server_impl_id_val };
+    let domain = &id.nii_domain;
+    let name = &id.nii_name;
+    let linux_domain = b"kernel.org";
+    let linux_name = b"Linux ";
+    if domain.utf8string_len as usize != linux_domain.len()
+        || (name.utf8string_len as usize) < linux_name.len()
+        || domain.utf8string_val.is_null()
+        || name.utf8string_val.is_null()
+    {
+        return false;
+    }
+    // SAFETY: XDR decoded the counted byte strings, and the lengths above
+    // cover exactly the domain and at least the tested name prefix.
+    unsafe {
+        std::slice::from_raw_parts(domain.utf8string_val.cast::<u8>(), linux_domain.len())
+            == linux_domain
+            && std::slice::from_raw_parts(name.utf8string_val.cast::<u8>(), linux_name.len())
+                == linux_name
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.destroy();
@@ -574,6 +611,58 @@ mod tests {
             );
         }
         assert_eq!(first_compound_failure(ok, [ok, ok].into_iter()), None);
+    }
+
+    #[test]
+    fn linux_nfsd_implementation_id_is_recognized_conservatively() {
+        use std::ffi::CString;
+
+        let reply_for = |domain: &str, name: &str| {
+            let domain = CString::new(domain).unwrap();
+            let name = CString::new(name).unwrap();
+            let mut implementation = Box::new(nfs_impl_id4 {
+                nii_domain: utf8str_cis {
+                    utf8string_len: domain.as_bytes().len() as u32,
+                    utf8string_val: domain.as_ptr() as *mut c_char,
+                },
+                nii_name: utf8str_cs {
+                    utf8string_len: name.as_bytes().len() as u32,
+                    utf8string_val: name.as_ptr() as *mut c_char,
+                },
+                // SAFETY: nfstime4 is a plain C data structure; all-zero is
+                // its unused placeholder for this identity check.
+                nii_date: unsafe { std::mem::zeroed() },
+            });
+            // SAFETY: EXCHANGE_ID4resok is a plain C data structure; only the
+            // implementation-id field is read by this test.
+            let mut reply = unsafe { std::mem::zeroed::<EXCHANGE_ID4resok>() };
+            reply.eir_server_impl_id.eir_server_impl_id_len = 1;
+            reply.eir_server_impl_id.eir_server_impl_id_val = &mut *implementation;
+            (reply, domain, name, implementation)
+        };
+
+        let (reply, _domain, _name, _implementation) = reply_for("kernel.org", "Linux 6.8.0");
+        assert!(is_linux_nfsd(&reply));
+
+        let (reply, _domain, _name, _implementation) =
+            reply_for("kernel.org", "Linux 6.8.0 (custom)");
+        assert!(is_linux_nfsd(&reply));
+
+        for (domain, name) in [
+            ("kernel.org", "Linux"),
+            ("kernel.org", "linux 6.8.0"),
+            ("example.org", "Linux 6.8.0"),
+            ("kernel.org.extra", "Linux 6.8.0"),
+        ] {
+            let (reply, _domain, _name, _implementation) = reply_for(domain, name);
+            assert!(!is_linux_nfsd(&reply), "{domain} {name}");
+        }
+
+        let (mut reply, _domain, _name, _implementation) = reply_for("kernel.org", "Linux 6.8.0");
+        reply.eir_server_impl_id.eir_server_impl_id_len = 0;
+        assert!(!is_linux_nfsd(&reply));
+        reply.eir_server_impl_id.eir_server_impl_id_len = 2;
+        assert!(!is_linux_nfsd(&reply));
     }
 
     #[test]

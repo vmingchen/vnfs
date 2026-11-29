@@ -29,6 +29,22 @@ vfsi-sync = { workspace = true }
 proptest = "1"
 vfsi-sync = { workspace = true, features = ["test-support"] }
 
+[[example]]
+name = "io-outcome-consumer"
+required-features = ["ffi"]
+
+[[test]]
+name = "nfs"
+required-features = ["ffi"]
+
+[[test]]
+name = "prr_exclusive_symlinks"
+required-features = ["ffi"]
+
+[[test]]
+name = "prr_session_identity"
+required-features = ["ffi"]
+
 [package.metadata.docs.rs]
 all-features = true
 

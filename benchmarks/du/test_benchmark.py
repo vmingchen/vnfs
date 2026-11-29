@@ -10,6 +10,7 @@ import shutil
 import subprocess
 from types import SimpleNamespace
 
+from compare import source_patch
 from generate import generate, geometry, fingerprint
 
 spec = importlib.util.spec_from_file_location('runner', Path(__file__).with_name('run.py'))
@@ -22,6 +23,30 @@ def row(src, sport, dport, kind, xid, programs='', procs='', ops=''):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_source_patch_replays_tracked_non_crate_changes_byte_for_byte(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as scratch:
+            root = Path(scratch)
+            config = root / "Cargo.toml"
+            original = b"[workspace]\r\nresolver = '2'\r\n"
+            changed = b"[workspace]\r\nresolver = '3'\r\n"
+
+            def git(*args, **kwargs):
+                return subprocess.run(["git", "-C", str(root), *args], check=True, **kwargs)
+
+            git("init", "-q")
+            git("config", "core.autocrlf", "false")
+            git("config", "color.diff", "always")
+            git("config", "diff.noprefix", "true")
+            config.write_bytes(original)
+            git("add", config.name)
+            git("-c", "user.name=Benchmark Test", "-c", "user.email=benchmark@example.invalid",
+                "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base")
+            config.write_bytes(changed)
+            patch = source_patch(root)
+            config.write_bytes(original)
+            git("apply", "-", input=patch)
+            self.assertEqual(config.read_bytes(), changed)
+
     def test_failed_unmount_preserves_source_and_reports_the_primary_error(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as scratch:
             mount = Path(scratch) / "mount"
@@ -116,6 +141,7 @@ class BenchmarkTests(unittest.TestCase):
                  mock.patch.object(compare, 'build_candidate', return_value=(binary,
                     {'binary_sha256': runner.sha(binary)})), \
                  mock.patch.object(compare.run, 'checked', return_value='source'), \
+                 mock.patch.object(compare, 'source_patch', return_value=b'source'), \
                  mock.patch.object(compare.run, 'Link') as network, \
                  mock.patch('builtins.print'):
                 network.return_value.__enter__.return_value = link
@@ -156,15 +182,15 @@ class BenchmarkTests(unittest.TestCase):
                 rebuilt.write_bytes(b'rebuilt executable')
                 kwargs['stdout'].write(json.dumps({'reason': 'compiler-artifact',
                     'target': {'name': 'du', 'kind': ['bin']}, 'executable': str(rebuilt)})+'\n')
-            def snapshot(command, **kwargs):
-                if command[0] == 'git':
-                    self.assertTrue(rebuilt.exists(), 'candidate must be rebuilt before snapshot')
-                    raise SnapshotReached
-                return 'toolchain'
+            def snapshot(path):
+                self.assertEqual(path, checkout)
+                self.assertTrue(rebuilt.exists(), 'candidate must be rebuilt before snapshot')
+                raise SnapshotReached
             with mock.patch.object(compare.run, 'build', return_value=(root/'frozen-du',
                     {'binary_sha256': 'frozen'})), \
                  mock.patch('subprocess.run', side_effect=build) as build_command, \
-                 mock.patch.object(compare.run, 'checked', side_effect=snapshot), \
+                 mock.patch.object(compare.run, 'checked', return_value='toolchain'), \
+                 mock.patch.object(compare, 'source_patch', side_effect=snapshot), \
                  mock.patch.object(compare.run, 'sha', wraps=compare.run.sha) as digest:
                 with self.assertRaises(SnapshotReached):
                     compare.main(args)
@@ -187,7 +213,7 @@ class BenchmarkTests(unittest.TestCase):
             with mock.patch.object(compare.run, 'build', return_value=(root/'frozen-du',
                     {'binary_sha256': 'frozen'})), \
                  mock.patch('subprocess.run', side_effect=subprocess.CalledProcessError(101, ['cargo','build'])), \
-                 mock.patch.object(compare.run, 'checked', return_value='') as snapshot, \
+                 mock.patch.object(compare, 'source_patch') as snapshot, \
                  mock.patch.object(compare.run, 'Link') as link:
                 with self.assertRaises(subprocess.CalledProcessError):
                     compare.main(args)

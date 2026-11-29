@@ -1,8 +1,7 @@
 use vnfs::files::{OpenFlags, OpenOp, Vfsi, VfsiExt};
 use vnfs::nfs::Nfs;
 
-// A range read may be short: exact reads must advance by actual progress
-// until their target length or EOF is reached.
+// Read one bounded range per handle and keep the bytes actually read.
 pub fn run(fs: &impl Vfsi, paths: &[String]) -> vnfs::Result<Vec<Vec<u8>>> {
     let requests: Vec<_> = paths
         .iter()

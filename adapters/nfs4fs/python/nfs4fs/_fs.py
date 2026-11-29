@@ -17,10 +17,30 @@ from vfsi_fsspec._fs import (
     _close_reader_on_exit,
     _handle_identity,
     _RawVfsiFile,
+    _same_host,
     _stale_handle_error,
 )
 
 from . import _native
+
+
+class _LegacyLocalPipelineReader(_RawVfsiFile):
+    """Preflight reopens for shared engines without nonblocking OPEN."""
+
+    def _ensure_open(self):
+        if not self.closed:
+            client = self.fs._client
+            client.ensure_ready()
+            if self._fd is None or not client.descriptor_valid(self._fd):
+                if self._identity is None:
+                    raise _stale_handle_error(self.path)
+                try:
+                    attrs = client.stat(self.fs._native_path(self.path))
+                except FileNotFoundError:
+                    raise _stale_handle_error(self.path) from None
+                if attrs["type"] != "file" or _handle_identity(attrs) != self._identity:
+                    raise _stale_handle_error(self.path)
+        return super()._ensure_open()
 
 
 class Nfs4FileSystem(_VfsiFileSystem):
@@ -30,6 +50,17 @@ class Nfs4FileSystem(_VfsiFileSystem):
     _native_module = _native
     _supported_backends = frozenset({"nfs", "dummy"})
 
+    @classmethod
+    def _get_kwargs_from_urls(cls, urlpath):
+        options = super()._get_kwargs_from_urls(urlpath)
+        if not hasattr(_VfsiFileSystem, "_url_authority"):
+            # Released shared engines use the host option to check paths.
+            return options
+        # fsspec merges URL and explicit options before calling the adapter
+        # and compares duplicate values case-sensitively.
+        host = options.get("host")
+        return {"_url_host": host} if host is not None else {}
+
     def __init__(self, *args, mount=None, **kwargs):
         """Optionally infer a direct NFS connection from a Linux mounted directory.
 
@@ -38,6 +69,13 @@ class Nfs4FileSystem(_VfsiFileSystem):
         """
         if "_mount_config" in kwargs:
             raise ValueError("_mount_config is internal; use mount= instead")
+        url_host = kwargs.pop("_url_host", None)
+        if url_host is not None:
+            host = args[0] if args else kwargs.setdefault("host", url_host)
+            if not isinstance(host, str) or not _same_host(host, url_host):
+                raise ValueError(
+                    f"URL authority {url_host!r} does not match filesystem host {host!r}"
+                )
         self.mount = None
         self.read_only = False
         if mount is not None:
@@ -156,8 +194,11 @@ class Nfs4FileSystem(_VfsiFileSystem):
                     errno.EINVAL, "pipelined read requires a regular file", internal
                 )
 
+        reader_type = _RawVfsiFile
         if self.backend == "dummy" and not nonblocking:
-            check_file(self.info(internal))
+            check_file(self._client.stat(native_path))
+            if not reader_options:
+                reader_type = _LegacyLocalPipelineReader
         total = 0
         lifecycle = Lock()
         running = set()
@@ -177,7 +218,7 @@ class Nfs4FileSystem(_VfsiFileSystem):
             readers = []
             try:
                 for fd in fds:
-                    reader = _RawVfsiFile(self, internal, "rb", fd=fd, **reader_options)
+                    reader = reader_type(self, internal, "rb", fd=fd, **reader_options)
                     readers.append(reader)
 
                     stack.push(partial(close_reader, reader))

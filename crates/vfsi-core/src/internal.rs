@@ -151,7 +151,7 @@ impl<T> ManyResults<T> {
     }
 
     /// Apply the strict public policy while cleaning every successful value
-    /// if any request failed or the backend returned a short result set.
+    /// if any request failed or the result cardinality is invalid.
     ///
     /// Cleanup is best-effort and deliberately cannot replace the primary
     /// operation error. This is used by handle-producing vector operations,

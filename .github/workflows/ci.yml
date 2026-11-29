@@ -711,7 +711,7 @@ jobs:
               --exact --ignored --nocapture --test-threads=1
           VFSI_NFS_TEST_MOUNT=/mnt/vnfs-ci-auto VFSI_NFS_TEST_MOUNT_RO=/mnt/vnfs-ci-discovery-ro \
             cargo test -p vnfs --lib native_nfs::mount_tests -- --ignored --nocapture --test-threads=1
-          VFSI_NFS_TEST_MOUNT=/mnt/vnfs-ci-auto VFSI_NFS_TEST_MOUNT_RO=/mnt/vnfs-ci-discovery-ro \
+          VFSI_NFS_TEST_MOUNT=/mnt/vnfs-ci-auto-alias VFSI_NFS_TEST_MOUNT_RO=/mnt/vnfs-ci-discovery-ro \
             cargo test -p vfsi-nfs --lib nfs::tests::live_ -- --ignored --nocapture --test-threads=1
           VFSI_AUTO_TEST_MOUNT=/mnt/vnfs-ci-auto \
             cargo test -p vnfs --test nfs -- --exact --ignored --nocapture --test-threads=1 \

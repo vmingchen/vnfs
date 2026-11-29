@@ -610,7 +610,38 @@ impl VectorBackend for SmbVecFs {
         max_count: usize,
         recursive: bool,
     ) -> VfResult<Vec<VfAttrs>> {
-        self.listdir_collect(dir, masks, max_count, recursive)
+        let mut entries = Vec::new();
+        self.visit_directory_entries(dir, masks, max_count, recursive, |entry| {
+            entries.push(entry);
+            true
+        })?;
+        Ok(entries)
+    }
+
+    fn listdir_budgeted_impl(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+        budget_operation: Option<&'static str>,
+    ) -> VfResult<Vec<VfAttrs>> {
+        vfsi_sync::backend::helpers::collect_streamed_directory_entries(
+            self,
+            dir,
+            masks,
+            budget,
+            budget_operation,
+        )
+    }
+
+    fn visit_dir_impl(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        max_entries: usize,
+        visit: &mut dyn FnMut(&VfAttrs) -> bool,
+    ) -> VfResult<()> {
+        self.visit_directory_entries(dir, masks, max_entries, false, |entry| visit(&entry))
     }
 
     fn listdir_page_impl(
@@ -1357,7 +1388,7 @@ impl SmbVecFs {
                 queue_deferred_closes(&outcomes, &mut self.deferred_closes, |state| {
                     DeferredClose::new(self.tree.clone(), state)
                 });
-                let identities: VfResult<Vec<_>> =
+                let identities: vfsi_core::OpResult<Vec<_>> =
                     outcomes.into_iter().map(|outcome| outcome.result).collect();
                 identities.as_deref().is_ok_and(identities_are_independent)
             };

@@ -320,7 +320,9 @@ impl VectorBackend for NfsVecFs {
         budget: &mut vfsi_core::internal::TraversalBudget,
         budget_operation: Option<&'static str>,
     ) -> VfResult<Vec<VfAttrs>> {
-        self.read_with_recovery(|client| {
+        let mut collect = |client: &mut Self| {
+            // This collector has no public callback until it has the whole
+            // directory. A retried attempt must start with the same budget.
             let mut attempt = vfsi_core::internal::TraversalBudget::new(
                 budget.remaining_entries(),
                 budget.remaining_path_bytes(),
@@ -334,7 +336,12 @@ impl VectorBackend for NfsVecFs {
             )?;
             *budget = attempt;
             Ok(entries)
-        })
+        };
+        if self.recovery_in_progress {
+            collect(self)
+        } else {
+            self.read_with_recovery(collect)
+        }
     }
 
     fn visit_dir_impl(

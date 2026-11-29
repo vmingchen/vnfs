@@ -1,51 +1,6 @@
 //! C file-handle registration, opening, and closing.
 use super::*;
 
-fn validate_c_open_results(opened: &[FileOperand], expected: usize) -> Result<(), std::io::Error> {
-    if opened.len() != expected {
-        return Err(invalid_backend_result_count(
-            "vopen_raw_impl",
-            expected,
-            opened.len(),
-        ));
-    }
-    for (index, file) in opened.iter().enumerate() {
-        let Some(fd) = file.fd() else {
-            return Err(invalid_backend_reply(format!(
-                "vopen_raw_impl result {index} is not an open file handle",
-            )));
-        };
-        if fd < 0 {
-            return Err(invalid_backend_reply(format!(
-                "vopen_raw_impl result {index} has a negative file handle",
-            )));
-        }
-    }
-    if opened.len() > 1 {
-        let mut seen = std::collections::HashSet::with_capacity(opened.len());
-        for (index, file) in opened.iter().enumerate() {
-            let fd = file
-                .fd()
-                .expect("open results were checked to be file handles");
-            if !seen.insert(fd) {
-                return Err(invalid_backend_reply(format!(
-                    "vopen_raw_impl returned the same open handle more than once (result {index})",
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn unique_open_handles_for_cleanup(opened: &[FileOperand]) -> Vec<FileOperand> {
-    let mut seen = std::collections::HashSet::with_capacity(opened.len());
-    opened
-        .iter()
-        .filter(|file| file.fd().is_some_and(|fd| fd >= 0 && seen.insert(fd)))
-        .cloned()
-        .collect()
-}
-
 fn insert_c_file(
     fs: &vfsi_fs,
     files: &mut std::collections::HashMap<i32, CFile>,
@@ -219,6 +174,8 @@ pub unsafe extern "C" fn vfsi_openv(
                 fail_results(results, failure, false);
                 return failure;
             }
+            // The shared collector validates the count and handle identities
+            // and closes confirmed handles on failure before returning.
             match catch_submitted(results, move || {
                 vfsi_sync::backend::helpers::open_raw_batch(
                     &mut **backend,
@@ -236,19 +193,6 @@ pub unsafe extern "C" fn vfsi_openv(
                 }
             }
         };
-        if let Err(error) = validate_c_open_results(&opened, count) {
-            // Do not register ambiguous or non-handle results. Close each
-            // distinct handle at most once during best-effort cleanup.
-            let cleanup = unique_open_handles_for_cleanup(&opened);
-            if !cleanup.is_empty() {
-                if let Ok(mut backend) = fs.fs.lock() {
-                    for file in &cleanup {
-                        let _ = backend.close_impl(file);
-                    }
-                }
-            }
-            fail_batch!(results, vfsi_result::from_error(error), true);
-        }
         let mut registered = Vec::with_capacity(count);
         let registration = (|| -> Result<(), vfsi_core::IndexedError> {
             let mut files = lock_or_io(&fs.files).map_err(vfsi_core::IndexedError::unattributed)?;

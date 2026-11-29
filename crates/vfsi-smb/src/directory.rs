@@ -4,6 +4,7 @@
 //! returns ESTALE; it must never redirect probes into a replacement directory.
 use super::*;
 use smb2::client::DirectoryEntry;
+use vfsi_core::{FailureState, OpError, OpResult};
 mod reader;
 use reader::DirectoryReader;
 use std::collections::VecDeque;
@@ -73,7 +74,7 @@ impl SmbVecFs {
         &mut self,
         requests: &[(usize, CreateRequest)],
         reparse_points: &mut [bool],
-    ) -> VfRes {
+    ) -> OpResult<()> {
         if requests.is_empty() {
             return Ok(());
         }
@@ -86,14 +87,30 @@ impl SmbVecFs {
         queue_deferred_closes(&outcomes, &mut self.deferred_closes, |id| {
             DeferredClose::new(self.tree.clone(), id)
         });
+        let mut first_error = None;
         for ((index, _), outcome) in requests.iter().zip(outcomes) {
-            reparse_points[*index] = outcome.result.map_err(OpError::into_cause)?;
+            match outcome.result {
+                Ok(reparse) => reparse_points[*index] = reparse,
+                Err(error) => {
+                    // All jobs were submitted. An early known-unsent item
+                    // must not conceal a later uncertain transport failure.
+                    if error.state() == FailureState::Unknown
+                        && vfsi_core::transport_kind(error.cause()).is_some()
+                    {
+                        return Err(error);
+                    }
+                    first_error = first_error.or(Some(error));
+                }
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
-    fn verify_probe_directory(&mut self, path: &Path, identity: u64) -> VfRes {
-        let mut request = self.open_request(&self.path_string(path)?, libc::O_RDONLY)?;
+    fn verify_probe_directory(&mut self, path: &Path, identity: u64) -> OpResult<()> {
+        let path = self.path_string(path).map_err(OpError::not_attempted)?;
+        let mut request = self
+            .open_request(&path, libc::O_RDONLY)
+            .map_err(OpError::not_attempted)?;
         // This is an identity check, so a root operand reached through an
         // ordinary directory symlink must retain its normal follow semantics.
         request.create_options = 1; // FILE_DIRECTORY_FILE.
@@ -109,22 +126,30 @@ impl SmbVecFs {
             self.deferred_closes
                 .push(DeferredClose::new(self.tree.clone(), file_id));
         }
+        let stale = |message| {
+            OpError::failed(
+                vfsi_core::internal::errors::with_message(
+                    std::io::Error::from_raw_os_error(libc::ESTALE),
+                    message,
+                ),
+                None,
+            )
+        };
         match outcome.result {
             Ok(actual) if actual == identity => Ok(()),
-            Ok(_) => Err(vfsi_core::internal::errors::with_message(
-                std::io::Error::from_raw_os_error(libc::ESTALE),
-                "SMB directory probe path no longer names the retained directory",
+            Ok(_) => Err(stale(
+                "SMB directory probe path no longer names the retained directory".to_owned(),
             )),
             Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
+                if error.state() == FailureState::Failed
+                    && matches!(
+                        error.cause().kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
             {
-                Err(vfsi_core::internal::errors::with_message(
-                    std::io::Error::from_raw_os_error(libc::ESTALE),
-                    format!("SMB directory probe path is unavailable: {error}"),
-                ))
+                Err(stale(format!(
+                    "SMB directory probe path is unavailable: {error}"
+                )))
             }
             Err(error) => Err(error),
         }
@@ -160,13 +185,13 @@ impl SmbVecFs {
         page_size: usize,
         probe_files: bool,
     ) -> vfsi_core::OpResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
-        use vfsi_core::OpError;
         if page_size == 0 {
             return Err(OpError::not_attempted(
                 std::io::ErrorKind::InvalidInput.into(),
             ));
         }
         let directory = self.abs_path(dir);
+        let dispatched = cursor.is_none();
         let state = match cursor {
             Some(cursor) => {
                 let state = cursor
@@ -177,6 +202,7 @@ impl SmbVecFs {
                         std::io::ErrorKind::InvalidInput.into(),
                     ));
                 }
+                state.reader.file_id().map_err(OpError::not_attempted)?;
                 state
             }
             None => {
@@ -194,8 +220,7 @@ impl SmbVecFs {
                 }
             }
         };
-        self.read_opened_directory_page(dir, masks, state, page_size)
-            .map_err(|cause| wire_failure(cause, None))
+        self.read_opened_directory_page(dir, masks, state, page_size, dispatched)
     }
 
     fn read_opened_directory_page(
@@ -204,7 +229,9 @@ impl SmbVecFs {
         masks: AttrMask,
         mut state: SmbDirectoryCursor,
         page_size: usize,
-    ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+        mut dispatched: bool,
+    ) -> vfsi_core::OpResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+        let wire = |cause| wire_failure(cause, None);
         let probe_files = state.probe_files;
         let mut page = Vec::with_capacity(page_size.min(256));
         let mut complete = false;
@@ -213,12 +240,16 @@ impl SmbVecFs {
                 if matches!(entry.name.as_str(), "." | "..") {
                     continue;
                 }
-                validate_entry_name(&entry.name)?;
+                validate_entry_name(&entry.name).map_err(wire)?;
                 page.push(entry);
             } else {
-                match self.runtime.block_on(state.reader.next_batch())? {
-                    Some(batch) => state.buffered = batch.into(),
+                match self.runtime.block_on(state.reader.next_batch(dispatched))? {
+                    Some(batch) => {
+                        dispatched = true;
+                        state.buffered = batch.into();
+                    }
                     None => {
+                        dispatched = true;
                         complete = true;
                         break;
                     }
@@ -234,8 +265,16 @@ impl SmbVecFs {
         let probe_directory = if needs_probe {
             let (path, identity) = self
                 .runtime
-                .block_on(state.reader.current_path(&state.directory))?;
-            self.verify_probe_directory(&path, identity)?;
+                .block_on(state.reader.current_path(&state.directory))
+                .map_err(|error| {
+                    if dispatched {
+                        after_prior_dispatch(error)
+                    } else {
+                        error
+                    }
+                })?;
+            self.verify_probe_directory(&path, identity)
+                .map_err(after_prior_dispatch)?;
             Some((path, identity))
         } else {
             None
@@ -255,21 +294,24 @@ impl SmbVecFs {
                 .expect("probe directory queried")
                 .0
                 .join(&entry.name);
-            let path = self.path_string(&child)?;
-            let mut create = self.open_request(&path, libc::O_RDONLY)?;
+            let path = self.path_string(&child).map_err(wire)?;
+            let mut create = self.open_request(&path, libc::O_RDONLY).map_err(wire)?;
             create.create_options = FILE_OPEN_REPARSE_POINT;
             create.desired_access = FileAccessMask::new(
                 FileAccessMask::FILE_READ_ATTRIBUTES | FileAccessMask::SYNCHRONIZE,
             );
             probes.push((index, create));
             if probes.len() == 32 {
-                self.probe_reparse_point_batch(&probes, &mut reparse)?;
+                self.probe_reparse_point_batch(&probes, &mut reparse)
+                    .map_err(after_prior_dispatch)?;
                 probes.clear();
             }
         }
-        self.probe_reparse_point_batch(&probes, &mut reparse)?;
+        self.probe_reparse_point_batch(&probes, &mut reparse)
+            .map_err(after_prior_dispatch)?;
         if let Some((path, identity)) = probe_directory {
-            self.verify_probe_directory(&path, identity)?;
+            self.verify_probe_directory(&path, identity)
+                .map_err(after_prior_dispatch)?;
         }
         let entries = page
             .into_iter()
@@ -282,38 +324,39 @@ impl SmbVecFs {
                 // The public page is validated against the caller's parent.
                 directory_attrs(dir, entry, masks)
             })
-            .collect::<VfResult<Vec<_>>>()?;
+            .collect::<VfResult<Vec<_>>>()
+            .map_err(wire)?;
         if complete {
-            self.runtime.block_on(state.reader.close())?;
+            self.runtime
+                .block_on(state.reader.close())
+                .map_err(after_prior_dispatch)?;
         }
         let next = (!complete).then(|| DirPageCursor::new(state));
         Ok((entries, next))
     }
 
-    pub(super) fn listdir_collect(
+    pub(super) fn visit_directory_entries(
         &mut self,
         dir: &Path,
         masks: AttrMask,
         max_count: usize,
         recursive: bool,
-    ) -> VfResult<Vec<VfAttrs>> {
-        let mut output = Vec::new();
+        mut visit: impl FnMut(VfAttrs) -> bool,
+    ) -> VfResult<()> {
+        let mut remaining = if max_count == 0 {
+            usize::MAX
+        } else {
+            max_count
+        };
         let mut pending = vec![Path::new("/").join(self.abs_path(dir))];
         while let Some(current) = pending.pop() {
             let mut cursor = None;
             let mut children = Vec::new();
             loop {
-                let remaining = if max_count == 0 {
-                    usize::MAX
-                } else {
-                    max_count.saturating_sub(output.len())
-                };
-                if remaining == 0 {
-                    break;
-                }
                 let (entries, next) =
                     self.read_directory_page(&current, masks, cursor, remaining.min(256))?;
-                for entry in &entries {
+                remaining -= entries.len();
+                for entry in entries {
                     if recursive && entry.ftype == VfType::Directory {
                         children.push(
                             entry
@@ -323,19 +366,21 @@ impl SmbVecFs {
                                 .to_path_buf(),
                         );
                     }
+                    if !visit(entry) {
+                        return Ok(());
+                    }
                 }
-                output.extend(entries);
+                if remaining == 0 {
+                    return Ok(());
+                }
                 cursor = next;
                 if cursor.is_none() {
                     break;
                 }
             }
             pending.extend(children.into_iter().rev());
-            if max_count != 0 && output.len() >= max_count {
-                break;
-            }
         }
-        Ok(output)
+        Ok(())
     }
 }
 

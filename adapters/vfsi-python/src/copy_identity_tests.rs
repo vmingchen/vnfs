@@ -71,6 +71,90 @@ fn small_copy_allows_missing_destinations_but_still_rejects_aliases() {
 }
 
 #[test]
+fn small_copy_checks_lookup_aliases_omitted_by_directory_listing() {
+    Python::initialize();
+    let root = TestRoot::new();
+    let source = root.0.join("report");
+    std::fs::write(&source, b"protected").unwrap();
+    // Model a case-preserving directory whose lookup accepts another spelling.
+    std::fs::hard_link(&source, root.0.join("REPORT")).unwrap();
+    let mut backend = FaultBackend::new(&root.0, None);
+    backend.listing_omission = Some("/REPORT".into());
+    let writes = backend.write_calls.clone();
+    Python::attach(|py| {
+        let (copied, errors) = client(backend)
+            .copy_many(
+                py,
+                vec![
+                    ("/report".into(), "/REPORT".into()),
+                    ("/report".into(), "/new".into()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(copied, vec![None, Some(9)]);
+        assert_eq!(error_codes(&errors), HashMap::from([(0, ERR_SAME_FILE)]));
+    });
+    assert_eq!(*writes.lock().unwrap(), vec![vec![PathBuf::from("/new")]]);
+    assert_eq!(std::fs::read(source).unwrap(), b"protected");
+    assert_eq!(std::fs::read(root.0.join("new")).unwrap(), b"protected");
+}
+
+#[test]
+fn copy_skips_lookup_only_for_fully_enumerated_empty_parents() {
+    let root = TestRoot::new();
+    std::fs::create_dir(root.0.join("one")).unwrap();
+    std::fs::create_dir(root.0.join("two")).unwrap();
+    let mut backend = FaultBackend::new(&root.0, None);
+    let paths = [Path::new("/one/first"), Path::new("/two/second")];
+    assert!(copy_destination_parents_are_empty(
+        &mut backend,
+        paths.into_iter()
+    ));
+    assert!(!copy_destination_parents_are_empty(
+        &mut backend,
+        [paths[0], Path::new("/missing/second")].into_iter()
+    ));
+    for path in ["/two/..", "/two/.", "/two/"] {
+        assert!(!copy_destination_parents_are_empty(
+            &mut backend,
+            [paths[0], Path::new(path)].into_iter()
+        ));
+    }
+    std::fs::write(root.0.join("two/SECOND"), b"lookup candidate").unwrap();
+    assert!(!copy_destination_parents_are_empty(
+        &mut backend,
+        paths.into_iter()
+    ));
+}
+
+#[test]
+fn copy_waves_order_missing_paths_without_splitting_proven_distinct_objects() {
+    let root = TestRoot::new();
+    std::fs::write(root.0.join("one"), b"one").unwrap();
+    std::fs::write(root.0.join("two"), b"two").unwrap();
+    let mut backend = FaultBackend::new(&root.0, None);
+    let dests = ["/new", "/failed", "/one", "/NEW", "/two"].map(PathBuf::from);
+    let ends = copy_destination_boundaries(&mut backend, &dests, &[0, 2, 3, 4]).unwrap();
+    assert_eq!(ends, vec![3, 5]);
+}
+
+#[test]
+fn copy_waves_keep_order_when_destination_identity_lookup_fails() {
+    let root = TestRoot::new();
+    let source = root.0.join("one");
+    std::fs::write(&source, b"one").unwrap();
+    std::fs::write(root.0.join("two"), b"two").unwrap();
+    std::fs::hard_link(source, root.0.join("one-alias")).unwrap();
+    let mut backend = FaultBackend::new(&root.0, None);
+    backend
+        .attrs_item_errors
+        .push((2, std::io::Error::from_raw_os_error(libc::EACCES)));
+    let dests = ["/one", "/two", "/one-alias"].map(PathBuf::from);
+    let ends = copy_destination_boundaries(&mut backend, &dests, &[0, 1, 2]).unwrap();
+    assert_eq!(ends, vec![1, 2, 3]);
+}
+
+#[test]
 fn single_small_copy_allows_missing_destination_identity_attributes() {
     Python::initialize();
     let root = TestRoot::new();
@@ -100,6 +184,9 @@ fn large_copy_keeps_nonprefix_successes_without_replaying_or_claiming_failed_inp
     for name in ["first", "bad", "last"] {
         std::fs::write(root.0.join(name), vec![name.as_bytes()[0]; 2048]).unwrap();
     }
+    for dest in ["one", "two", "three"] {
+        std::fs::write(root.0.join(dest), b"retained").unwrap();
+    }
     let mut backend = FaultBackend::new(&root.0, None);
     backend.extent_item_errors.push((
         1,
@@ -128,7 +215,7 @@ fn large_copy_keeps_nonprefix_successes_without_replaying_or_claiming_failed_inp
         *calls.lock().unwrap(),
         vec![vec![PathBuf::from("/first"), "/bad".into(), "/last".into()]]
     );
-    assert!(!root.0.join("two").exists());
+    assert_eq!(std::fs::read(root.0.join("two")).unwrap(), b"retained");
     assert_eq!(std::fs::read(root.0.join("one")).unwrap(), vec![b'f'; 2048]);
     assert_eq!(
         std::fs::read(root.0.join("three")).unwrap(),
@@ -156,22 +243,39 @@ fn small_copy_keeps_nonprefix_successes_without_replaying_truncating_writes() {
             Some((root.0.join("three"), b"intervening writer".to_vec()));
         let calls = backend.write_calls.clone();
         Python::attach(|py| {
-            let (copied, errors) = client(backend)
-                .copy_many(
-                    py,
-                    vec![
-                        ("/missing".into(), "/unused".into()),
-                        ("/first".into(), "/one".into()),
-                        ("/bad".into(), "/two".into()),
-                        ("/last".into(), "/three".into()),
-                    ],
-                )
-                .unwrap();
-            assert_eq!(copied, vec![None, Some(5), None, Some(4)]);
-            assert_eq!(
-                error_codes(&errors),
-                HashMap::from([(0, ERR_NOENT), (2, ERR_ACCES)])
+            let result = client(backend).copy_many(
+                py,
+                vec![
+                    ("/missing".into(), "/unused".into()),
+                    ("/first".into(), "/one".into()),
+                    ("/bad".into(), "/two".into()),
+                    ("/last".into(), "/three".into()),
+                ],
             );
+            if uncertain {
+                let error = result.unwrap_err();
+                let value = error.value(py);
+                assert!(error.is_instance_of::<PyPermissionError>(py));
+                assert_eq!(
+                    value.getattr("index").unwrap().extract::<usize>().unwrap(),
+                    2
+                );
+                assert_eq!(
+                    value
+                        .getattr("failure_state")
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    "unknown"
+                );
+            } else {
+                let (copied, errors) = result.unwrap();
+                assert_eq!(copied, vec![None, Some(5), None, Some(4)]);
+                assert_eq!(
+                    error_codes(&errors),
+                    HashMap::from([(0, ERR_NOENT), (2, ERR_ACCES)])
+                );
+            }
         });
         assert_eq!(
             *calls.lock().unwrap(),
@@ -238,6 +342,7 @@ fn oversized_copy_rejects_missing_size_without_truncating_destination() {
     let mut backend = FaultBackend::new(&root.0, None);
     backend.attrs_omit_size = Some(0);
     let calls = backend.extent_calls.clone();
+    let attrs = backend.attrs_calls.clone();
     Python::attach(|py| {
         let (copied, errors) = client(backend)
             .copy_many(
@@ -266,6 +371,14 @@ fn oversized_copy_rejects_missing_size_without_truncating_destination() {
         b"retained destination"
     );
     assert_eq!(std::fs::read(root.0.join("new")).unwrap(), vec![b'h'; 2048]);
+    assert!(
+        attrs
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .all(|path| path != Path::new("/unused"))
+    );
 }
 
 #[test]
@@ -287,8 +400,6 @@ fn zero_listing_quotas_never_authorize_copying_to_source_aliases() {
                 pairs.push((PathBuf::from("/source"), PathBuf::from(format!("/{alias}"))));
             }
             pairs.push(("/source".into(), "/healthy".into()));
-            // Use the real listing implementation: the fault backend's
-            // unsupported listing deliberately takes the safe identity fallback.
             let backend = vfsi_posix::backend(&root.0).unwrap();
             Python::attach(|py| {
                 let mut client = client(backend);

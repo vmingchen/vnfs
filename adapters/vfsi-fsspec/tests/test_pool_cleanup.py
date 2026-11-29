@@ -617,3 +617,62 @@ def test_stale_reconnect_does_not_replace_a_recovered_session(monkeypatch):
         assert len(live) == 1 and pool.descriptor_valid(live[0])
     finally:
         pool.shutdown()
+
+
+@pytest.mark.parametrize("vector", [False, True])
+@pytest.mark.parametrize("after_register", [False, True])
+@pytest.mark.parametrize("close_fails_once", [False, True])
+def test_cancelled_open_registration_reclaims_native_fds(
+    monkeypatch, vector, after_register, close_fails_once
+):
+    class Native:
+        def __init__(self):
+            self.opened = set()
+            self.close_fails = close_fails_once
+
+        def open(self, path, mode):
+            self.opened.add(11)
+            return 11
+
+        def open_many(self, paths, modes):
+            self.opened.update((11, 12))
+            return [11, 12]
+
+        def close_many(self, fds, *, _deferred=False):
+            if self.close_fails:
+                self.close_fails = False
+                raise OSError("close interrupted")
+            self.opened.difference_update(fds)
+
+        def shutdown(self):
+            assert not self.opened
+
+    pool = _ClientPool(SimpleNamespace(NfsClient=Native), ())
+    native = pool._clients[0]._native
+    cancelled = KeyboardInterrupt("registration interrupted")
+    register = pool._register
+
+    def interrupted_register(owner, fd):
+        if fd != (12 if vector else 11):
+            return register(owner, fd)
+        if after_register:
+            register(owner, fd)
+        raise cancelled
+
+    monkeypatch.setattr(pool, "_register", interrupted_register)
+    try:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            if vector:
+                pool.open_many(["a", "b"], ["rb", "rb"])
+            else:
+                pool.open("a", "rb")
+        assert caught.value is cancelled
+        if close_fails_once:
+            assert isinstance(caught.value.__cause__, OSError)
+            assert len(pool._deferred_close) == (2 if vector else 1)
+            pool._retry_deferred_closes()
+        assert not pool._fds
+        assert not pool._deferred_close
+        assert not native.opened
+    finally:
+        pool.shutdown()

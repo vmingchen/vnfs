@@ -49,6 +49,10 @@ pub(crate) fn uncertain_completion(cause: &std::io::Error) -> bool {
             ))
 }
 
+/// Mode for native path writes that create a file without an explicit mode.
+/// Keep this aligned with the fallback path-write OPEN and the Python default.
+const PATH_WRITE_CREATE_MODE: u32 = 0o644;
+
 pub(crate) fn decode_type_attribute(bytes: &[u8]) -> RpcResult<u32> {
     let bytes = bytes.try_into().map_err(|_| {
         RpcError::transport_with_kind(
@@ -1565,8 +1569,22 @@ impl NfsClient {
                         self.session.clientid,
                         &self.session.path_owner.name,
                         leaf,
-                        None,
+                        Some(PATH_WRITE_CREATE_MODE),
                         true,
+                    );
+                } else if open.create == OpenCreate::Unchecked {
+                    // A creation-mode attribute is required even without
+                    // truncation; otherwise the server creates the file with
+                    // mode zero and the caller cannot reopen it.
+                    target.compound.open_claim_null_create_mode(
+                        seqid,
+                        open.access,
+                        OPEN4_SHARE_DENY_NONE,
+                        self.session.clientid,
+                        &self.session.path_owner.name,
+                        leaf,
+                        Some(PATH_WRITE_CREATE_MODE),
+                        false,
                     );
                 } else {
                     target.compound.open_claim_null(
@@ -1974,14 +1992,60 @@ impl NfsClient {
         Ok(current)
     }
 
+    /// Resolve the ordinary path and query its final type in one compound.
+    pub(crate) fn resolve_with_type(&mut self, path: &[u8]) -> RpcResult<(NfsFh, u32)> {
+        const TAG: &[u8] = b"resolve_type";
+        let components = path_components(path);
+        let count = components.clone().count();
+        // SEQUENCE, PUTFH, GETFH, and GETATTR are in addition to the LOOKUPs.
+        if count != 0 && count <= self.op_budget_for(TAG, 4).max_ops.saturating_sub(4) {
+            let mut compound = Compound::new();
+            compound.tag(TAG);
+            compound.putfh(&self.root.as_nfs_fh());
+            for component in components {
+                compound.lookup(component);
+            }
+            compound.getfh();
+            compound.getattr(&[FATTR4_TYPE]);
+            if self.compound_request_fits(&compound)? {
+                let reply = self.call_compound(&mut compound)?;
+                // An oversized read-only compound can be retried with the
+                // normal chunked lookup and a separate final GETATTR.
+                if !matches!(
+                    reply.status(),
+                    nfsstat4_NFS4ERR_RESOURCE
+                        | nfsstat4_NFS4ERR_TOO_MANY_OPS
+                        | nfsstat4_NFS4ERR_REQ_TOO_BIG
+                        | nfsstat4_NFS4ERR_REP_TOO_BIG
+                ) {
+                    self.session.expect_all_ok(&reply)?;
+                    let handle = NfsFh::from_nfs_fh(reply.getfh(2 + count));
+                    let ftype = decode_type_attribute(reply.getattr(3 + count))?;
+                    return Ok((handle, ftype));
+                }
+            }
+        }
+        let handle = self.resolve(path)?;
+        let attrs = self.getattr(&handle, &[FATTR4_TYPE])?;
+        Ok((handle, decode_type_attribute(&attrs)?))
+    }
+
     /// READ several `[PUTFH, READ]` pairs in as few compounds as possible.
     /// Each i-th read in a compound is at resop `2 + 2*i` (SEQUENCE, PUTFH,
-    /// READ, PUTFH, READ, ...). The kernel nfsd does not serve multiple READ
-    /// ops per compound correctly; use an nfs-ganesha server for this.
+    /// READ, PUTFH, READ, ...). Linux nfsd gets only one READ per compound
+    /// because it can return corrupt payloads for multiple READs.
     /// Returns the data and the server's EOF flag per request, in request
     /// order.
     pub fn readv(&mut self, ops: &[ReadOp]) -> vfsi_core::VecResult<(Vec<u8>, bool)> {
         self.readv_decode(ops, |_, data, eof| Ok((data.to_vec(), eof)))
+    }
+
+    /// Maximum READ operations this server safely accepts in one compound.
+    /// Linux nfsd requires one; other servers may use the full negotiated
+    /// operation budget.
+    #[doc(hidden)]
+    pub fn max_reads_per_compound(&self) -> usize {
+        self.session.read_ops_per_compound()
     }
 
     /// Decode READ replies into caller storage while the compound reply is
@@ -3648,6 +3712,7 @@ impl NfsClient {
         let mut close_failed: Option<u32> = None;
         let reserve = 8;
         let per_op = self.read_per_op_bytes();
+        let read_limit = self.session.read_ops_per_compound();
 
         let mut errors = Vec::new();
         let mut submitted = Vec::new();
@@ -3684,7 +3749,11 @@ impl NfsClient {
                 let mut expected_read_lengths = [0; MAX_COMPOUND_OPS];
                 let mut expected_read_count = 0usize;
 
-                while global < n && map.ranges.len() < max_items && map.next + per_file <= budget {
+                while global < n
+                    && expected_read_count < read_limit
+                    && map.ranges.len() < max_items
+                    && map.next + per_file <= budget
+                {
                     if data.len() <= global {
                         data.resize_with(global + 1, || None);
                         eof.resize_with(global + 1, || None);
@@ -3707,7 +3776,9 @@ impl NfsClient {
                         op.count,
                         per_op,
                         room,
-                        budget.saturating_sub(map.next + 3),
+                        budget
+                            .saturating_sub(map.next + 3)
+                            .min(read_limit - expected_read_count),
                         map.next == 0 && payload == 0,
                     ) {
                         Some(end) => end,
@@ -5344,6 +5415,28 @@ fn make_open_how(create: OpenCreate) -> openflag4 {
 #[cfg(test)]
 #[allow(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 mod tests {
+
+    #[test]
+    fn path_read_chunks_obey_the_per_compound_read_cap() {
+        let per = 1024;
+        let total = 4 * per;
+        // A Linux nfsd session admits one READ per compound even when the
+        // input spans several chunks or the response budget allows more.
+        assert_eq!(
+            super::path_io_chunk_end(0, total, per, usize::MAX, 1, true),
+            Some(per)
+        );
+        assert_eq!(
+            super::path_io_chunk_end(per, total, per, usize::MAX, 1, true),
+            Some(2 * per)
+        );
+        // Servers that safely return multiple READ payloads still pack the
+        // whole request into one compound.
+        assert_eq!(
+            super::path_io_chunk_end(0, total, per, usize::MAX, usize::MAX, true),
+            Some(total)
+        );
+    }
 
     #[test]
     fn mkdir_never_reports_success_without_requested_mode_acknowledgement() {

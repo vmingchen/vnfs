@@ -21,6 +21,7 @@ from contextvars import ContextVar
 from functools import partial
 from glob import has_magic
 
+from fsspec import core as fsspec_core
 from fsspec import registry
 from fsspec.caching import MMapCache
 from fsspec.core import OpenFile, OpenFiles, get_compression
@@ -32,6 +33,8 @@ from fsspec.transaction import Transaction
 from ._caching import _Nfs4MMapCache
 from ._fs import (
     _SCALAR_CACHE_SETUP,
+    VfsiFileSystem,
+    _AuthorityPath,
     _close_open_file_chain,
     _close_reader_on_exit,
     _enter_individually,
@@ -46,6 +49,7 @@ from ._fs import (
     _rebase_error,
     _require_size,
     _stale_handle_error,
+    _stock_open_files,
     _VectorOpenFiles,
     _VfsiTransaction,
 )
@@ -792,6 +796,14 @@ def _delegate_open_many(cache_fs, open_files):
     while True:
         open_many = getattr(fs, "open_many", None)
         if callable(open_many):
+            if (
+                type(cache_fs) is CachingFileSystem
+                and _stock_open_files(open_files, cache_fs)
+                and getattr(open_many, "__func__", None) is VfsiFileSystem.open_many
+            ):
+                # The native cohort owns the returned streams even though
+                # the outer context and its entries refer to the cache.
+                open_files = OpenFiles(open_files, mode=open_files.mode, fs=fs)
             return open_many(open_files)
         nested = getattr(fs, "fs", None)
         if nested is None:
@@ -925,13 +937,14 @@ def _unused_mapper_backing(cache_fs, path):
         return None
     if os.path.lexists(filename):
         return None
-    name = os.path.normpath(name)
+    normalized_name = os.path.normpath(name)
     if any(
-        isinstance(detail.get("fn"), str) and os.path.normpath(detail["fn"]) == name
+        isinstance(detail.get("fn"), str)
+        and os.path.normpath(detail["fn"]) == normalized_name
         for detail in cache_fs._metadata.cached_files[-1].values()
     ):
         return None
-    return filename
+    return name, filename
 
 
 def _discard_unpublished_scalar_backing(cache_fs, path, filename, exc_type, error, _):
@@ -1157,6 +1170,47 @@ def install_fsspec_blockcache_compat(target_type):
 
 
 def _install_fsspec_blockcache_wrappers():
+    original_un_chain = fsspec_core._un_chain
+    original_expand_paths = fsspec_core.expand_paths_if_needed
+
+    def retain_nfs_authority(path, kwargs):
+        chain = original_un_chain(path, kwargs)
+        _, protocol, options = chain[-1]
+        target = registry.get(protocol)
+        if protocol not in {"nfs4", "vfsi"} or target not in _TARGET_TYPES:
+            return chain
+        if any(
+            layer not in {"blockcache", "filecache", "simplecache"}
+            for _, layer, _ in chain[:-1]
+        ):
+            return chain
+        authority = options.get("_url_host", options.get("host"))
+        if not isinstance(authority, str) or not authority:
+            return chain
+        # _un_chain feeds the path list separately from the connection
+        # options, which fsspec takes from only its first URL.
+        return [
+            (_AuthorityPath(value, authority), layer, kw) for value, layer, kw in chain
+        ]
+
+    def authority_target(fs):
+        while isinstance(fs, CachingFileSystem):
+            fs = fs.fs
+        return fs if type(fs) in _TARGET_TYPES else None
+
+    def expand_checked_paths(paths, mode, num, fs, name_function):
+        target = authority_target(fs)
+        if target is not None:
+            paths = [
+                (
+                    target._checked_strip_protocol(path)
+                    if isinstance(path, _AuthorityPath)
+                    else path
+                )
+                for path in paths
+            ]
+        return original_expand_paths(paths, mode, num, fs, name_function)
+
     original_init = CachingFileSystem.__init__
     init_signature = inspect.signature(original_init)
     original_open = CachingFileSystem._open
@@ -1173,6 +1227,7 @@ def _install_fsspec_blockcache_wrappers():
     original_open_file_enter = OpenFile.__enter__
     original_open_file_exit = OpenFile.__exit__
     original_open_file_close = OpenFile.close
+    original_open_files_enter = OpenFiles.__enter__
     original_open_files_exit = OpenFiles.__exit__
 
     def uses_vfsi_open_file(entry):
@@ -1229,18 +1284,46 @@ def _install_fsspec_blockcache_wrappers():
                 raise primary from cleanup
             raise
 
+    def enter_open_files_with_compat(open_files):
+        if type(open_files) is OpenFiles:
+            target = authority_target(open_files.fs)
+            if target is not None:
+                for entry in open_files:
+                    if isinstance(entry.path, _AuthorityPath):
+                        target._checked_strip_protocol(entry.path)
+        return original_open_files_enter(open_files)
+
     def exit_open_files_with_compat(open_files, *exc):
         if type(open_files) is not OpenFiles or not isinstance(
             open_files.files, (_OpenFileChains, _VectorOpenFiles)
         ):
             return original_open_files_exit(open_files, *exc)
         primary = exc[1] if len(exc) > 1 else None
+        files = open_files.files
+        writing = "r" not in open_files.mode
+        commit = open_files.fs.commit_many if writing else None
+        commit_before_close = (
+            writing
+            and isinstance(files, _VectorOpenFiles)
+            and not hasattr(files, "raw_files")
+            and getattr(commit, "__func__", None) is not VfsiFileSystem.commit_many
+        )
         try:
-            open_files.files.finish()
-            if "r" not in open_files.mode:
-                return open_files.fs.commit_many(open_files.files)
+            if commit_before_close:
+                try:
+                    commit(files)
+                except BaseException as error:
+                    try:
+                        files.finish()
+                    except BaseException as cleanup:
+                        if cleanup is not error:
+                            raise error from cleanup
+                    raise
+            files.finish()
+            if writing and not commit_before_close:
+                commit(files)
         except BaseException as cleanup:
-            if primary is not None and primary is not cleanup:
+            if primary is not None and cleanup is not primary:
                 raise primary from cleanup
             raise
 
@@ -1379,6 +1462,16 @@ def _install_fsspec_blockcache_wrappers():
 
             cache_fs._strip_protocol = strip_checked
             _register_cache(cache_fs)
+        target = authority_target(cache_fs)
+        if target is not None:
+            strip = cache_fs._strip_protocol
+
+            def strip_authority(path):
+                if isinstance(path, _AuthorityPath):
+                    return target._checked_strip_protocol(path)
+                return strip(path)
+
+            cache_fs._strip_protocol = strip_authority
 
     def public_open_with_compat(
         cache_fs,
@@ -1467,12 +1560,13 @@ def _install_fsspec_blockcache_wrappers():
             args, kwargs = _reuse_generation_blocksize(detail, args, kwargs)
             with ExitStack() as setup:
                 if new_backing is not None:
+                    name, backing = new_backing
                     setup.push(
                         partial(
                             _discard_unpublished_scalar_backing,
                             cache_fs,
                             normalized,
-                            new_backing,
+                            backing,
                         )
                     )
                 opened = None
@@ -1500,7 +1594,17 @@ def _install_fsspec_blockcache_wrappers():
                     (cache_fs, normalized, partial_hit)
                 )
                 token = _SCALAR_CACHE_SETUP.set((cache_fs.fs, normalized, track_open))
+                mapper = cache_fs._mapper
                 try:
+                    if new_backing is not None:
+                        # Use the validated name when upstream maps the path
+                        # again. A mapper may depend on invocation order.
+                        def pinned_mapper(requested):
+                            return (
+                                name if requested == normalized else mapper(requested)
+                            )
+
+                        cache_fs._mapper = pinned_mapper
                     raw_cache = (
                         _RawBlockCache(cache_fs)
                         if _configured_blockcache_codec(cache_fs)
@@ -1508,6 +1612,8 @@ def _install_fsspec_blockcache_wrappers():
                     )
                     file = original_open(raw_cache, path, *args, **kwargs)
                 finally:
+                    if new_backing is not None:
+                        cache_fs._mapper = mapper
                     _SCALAR_CACHE_SETUP.reset(token)
                     _CACHE_METADATA_OPEN.reset(writeback)
                     _CACHE_GENERATION_OPEN.reset(opened_generation)
@@ -1522,11 +1628,11 @@ def _install_fsspec_blockcache_wrappers():
                         and file.cache.size == 0
                         and file.cache.location is not None
                         and os.path.realpath(file.cache.location)
-                        == os.path.realpath(new_backing)
+                        == os.path.realpath(backing)
                     ):
                         # fsspec does not mmap or create backing for an empty
                         # file. Complete generations still need a local name.
-                        with open(new_backing, "xb"):
+                        with open(backing, "xb"):
                             pass
                     _mark_compatible_cache(cache_fs, normalized, file)
                 setup.pop_all()
@@ -1606,5 +1712,8 @@ def _install_fsspec_blockcache_wrappers():
     OpenFile.__enter__ = enter_open_file_with_compat
     OpenFile.__exit__ = exit_open_file_with_compat
     OpenFile.close = close_open_file_with_compat
+    OpenFiles.__enter__ = enter_open_files_with_compat
     OpenFiles.__exit__ = exit_open_files_with_compat
+    fsspec_core._un_chain = retain_nfs_authority
+    fsspec_core.expand_paths_if_needed = expand_checked_paths
     setattr(CachingFileSystem, _PATCH_MARKER, True)

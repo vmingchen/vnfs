@@ -2,6 +2,7 @@
 round-trip (compound-count) assertions."""
 
 import os
+import random
 import subprocess
 import sys
 import textwrap
@@ -15,6 +16,29 @@ from .common import run_correctness_suite
 
 def test_correctness_suite_on_nfs(nfs_fs):
     run_correctness_suite(nfs_fs)
+
+
+def test_bulk_cat_preserves_shuffled_unaligned_file_contents(nfs_fs):
+    rng = random.Random(1729)
+    payloads = {
+        f"/{index:08d}.bin": rng.randbytes(rng.randint(16 * 1024, 64 * 1024))
+        for index in range(9)
+    }
+    paths = list(payloads)
+    random.Random(1729).shuffle(paths)
+    for path, data in payloads.items():
+        with nfs_fs.open(path, "wb") as stream:
+            stream.write(data)
+
+    # The first compound can return each expected length even when later
+    # READ payloads are corrupt. Compare the contents by path.
+    paths = paths[:4]
+    batch = nfs_fs.cat(paths)
+    for path in paths:
+        assert batch[path] == payloads[path], path
+    assert nfs_fs.cat_ranges(paths, 3, 15_006, on_error="raise") == [
+        payloads[path][3:15_006] for path in paths
+    ]
 
 
 def test_nfs_identity_and_required_server_copy(nfs_fs):
@@ -95,11 +119,18 @@ def test_native_walk_does_not_visit_directories_beyond_depth(
     assert len(tree[-1][1]) == 1
 
 
+def _read_waves(fs, files):
+    """Number of READ compounds needed for `files` independent inputs."""
+    per_compound = fs._client.max_reads_per_compound()
+    return max(1, (files + per_compound - 1) // per_compound)
+
+
 def test_round_trip_bounds(nfs_fs):
     """Bulk operations must use a bounded number of compounds regardless of
     how many files they touch (one-dir batches are constant)."""
     fs = nfs_fs
     n = 20
+    read_waves = _read_waves(fs, n)
     for d in ("rt", "mv", "mv2", "cp", "tree"):
         fs.mkdir(f"nfs4:///{d}", create_parents=True)
     for i in range(5):
@@ -118,14 +149,15 @@ def test_round_trip_bounds(nfs_fs):
     assert warm_pipe_count <= 3, warm_pipe_count
 
     # cat: one size-discovery compound, followed by batched OPEN, READ,
-    # and CLOSE. The handles pin each object's identity through EOF.
+    # and CLOSE. Linux nfsd permits one READ per compound to avoid corrupting
+    # multi-file payloads; other servers batch all reads into one wave.
     out, cat_count = _measured(fs, lambda: fs.cat(paths))
     assert out == {fs._strip_protocol(path): data for path, data in payloads.items()}
-    assert cat_count <= 4, cat_count
+    assert cat_count <= read_waves + 3, (cat_count, read_waves)
 
-    # cat_ranges: at most two merged READ waves, without a stat.
+    # cat_ranges: the merged READ waves, without a stat.
     _, ranges_count = _measured(fs, lambda: fs.cat_ranges(paths, [0] * n, [6] * n))
-    assert ranges_count <= 2, ranges_count
+    assert ranges_count <= read_waves + 1, (ranges_count, read_waves)
 
     # OpenFiles: one merged openv compound on enter, one closev on exit.
     open_files = fsspec.open_files(
@@ -166,7 +198,7 @@ def test_round_trip_bounds(nfs_fs):
         fs,
         lambda: fs.cp(dsts, [_unique(nfs_fs, f"cp/{i}.txt") for i in range(n)]),
     )
-    assert cp_count <= 11, cp_count
+    assert cp_count <= read_waves + 10, (cp_count, read_waves)
 
     # Walk batches the 30-node tree: root resolution/type and READDIR/EOF (4),
     # then parent resolution/type, sibling LOOKUPs, and sibling READDIR (4).
@@ -217,7 +249,11 @@ def test_round_trips_do_not_scale_with_file_count(nfs_fs):
         assert cold_c <= large_c + 2, (cold_large, large)
     assert small[0] == 1, small
     assert large[0] <= small[0] + 2, (small, large)
-    for small_c, large_c in zip(small[1:], large[1:]):
+    # READ waves follow the server's safe reads-per-compound limit. The other
+    # batched phases must still stay independent of the number of files.
+    assert small[1] <= _read_waves(fs, 5) + 3, small
+    assert large[1] <= _read_waves(fs, 20) + 3, large
+    for small_c, large_c in zip(small[2:], large[2:]):
         assert large_c <= small_c + 1, (small, large)
 
 
