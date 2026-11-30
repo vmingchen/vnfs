@@ -1053,7 +1053,7 @@ class _TextIOWrapper(PickleableTextIOWrapper):
         try:
             if self._close_failed and self.closed:
                 # The binary layer may be closed to I/O while it still owns
-                # local cache cleanup. Do not repeat text encoder flushing.
+                # local cleanup. Do not repeat text encoder flushing.
                 buffer = self.buffer
                 buffer.close()
                 self._close_failed = (
@@ -1117,12 +1117,13 @@ class _OwnedStream(io.IOBase):
             _close_reader_on_exit(owner, *exc)
         except BaseException:
             # Live native descriptors now belong to the deferred-close pool.
-            # A closed owner can still retain its local mmap or cache object.
+            # A closed owner can still retain its local cache or write spool.
             group = owner._buffer_group if isinstance(owner, VfsiFile) else None
             self._owner_close_pending = (
                 isinstance(owner, VfsiFile)
                 and (
                     getattr(owner, "cache", None) is not None
+                    or owner._write_spool is not None
                     or (
                         group is not None and group._finalized and owner._fd is not None
                     )
@@ -1427,15 +1428,25 @@ class _ResilientClient:
 
     def shutdown(self):
         old = self._native
-        self._native = None
-        self._generation += 1
-        if old is not None:
+        if old is None:
+            return
+        retired = False
+        try:
             if self._pid != os.getpid():
                 # A child must not CLOSE handles or destroy its parent's session.
                 old._abandon_after_fork()
             else:
                 old.shutdown()
-        del old
+            retired = True
+        except Exception:
+            retired = True
+            raise
+        finally:
+            # Cancellation may have arrived before native cleanup began.
+            # Keep the owner retryable until cleanup returns or fails normally.
+            if retired:
+                self._native = None
+                self._generation += 1
 
     def __getattr__(self, name):
         self.ensure_ready()
@@ -1547,6 +1558,7 @@ class _ClientPool:
         # Serialize post-fork recovery across the child's threads.
         self._reconnect_lock = threading.RLock()
         self._client_locks = [threading.RLock() for _ in self._clients]
+        self._closing_clients = {}
         self._next_client = 0
         # Keep ordinary invalid descriptors such as -1 invalid at the public
         # seam. Virtual handles occupy a remote, monotonically decreasing range.
@@ -1565,7 +1577,7 @@ class _ClientPool:
         """Discard locks that may be owned by threads absent in the child."""
         self._lock = threading.RLock()
         self._reconnect_lock = threading.RLock()
-        self._client_locks = [threading.RLock() for _ in self._clients]
+        self._client_locks = [threading.RLock() for _ in self._client_locks]
         for group in self._buffer_groups:
             group._reset_after_fork()
         fs = self._filesystem_ref() if self._filesystem_ref is not None else None
@@ -1848,15 +1860,29 @@ class _ClientPool:
 
     def shutdown(self):
         with self._lock:
-            clients, self._clients = self._clients, []
+            if self._clients:
+                # Reject new I/O while keeping sessions reachable for a later
+                # close if interrupted before their owner lock is acquired.
+                self._closing_clients.update(enumerate(self._clients))
+                self._clients = []
+                self._generation += 1
             self._fds.clear()
             self._deferred_close.clear()
-            self._generation += 1
+            owners = tuple(self._closing_clients)
         error = None
-        for owner, client in enumerate(clients):
+        for owner in owners:
             try:
                 with self._client_locks[owner]:
-                    client.shutdown()
+                    with self._lock:
+                        client = self._closing_clients.get(owner)
+                    if client is not None:
+                        try:
+                            if not client.closed:
+                                client.shutdown()
+                        finally:
+                            if client.closed:
+                                with self._lock:
+                                    del self._closing_clients[owner]
             except BaseException as exc:
                 error = error or exc
         if error is not None:
@@ -4259,6 +4285,7 @@ class _BufferGroup:
                     for file, stream in zip(self.files, self._wrapped_files):
                         if (
                             not file._has_read_cache()
+                            and file._write_spool is None
                             and not self.fs._client.descriptor_valid(file._fd)
                         ):
                             continue
@@ -5124,7 +5151,7 @@ class VfsiFileSystem(AbstractFileSystem):
 
     @property
     def closed(self):
-        """Whether this filesystem's native session has been released."""
+        """Whether this filesystem is closed to new I/O."""
         return self._client.closed
 
     def close(self):
@@ -5133,7 +5160,7 @@ class VfsiFileSystem(AbstractFileSystem):
             self._dircache_epoch += 1
             self.dircache.clear()
         try:
-            if not self._client.closed:
+            if not self._client.closed or self._client._closing_clients:
                 self._client.shutdown()
         finally:
             # _ClientPool.shutdown() invalidates the pool before releasing

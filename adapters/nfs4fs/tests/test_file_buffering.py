@@ -2872,6 +2872,60 @@ def test_wrapped_open_files_can_retry_retained_mmap_cleanup(
     assert raw.cache is None
 
 
+@pytest.mark.parametrize(
+    ("mode", "compression"), [("wt", None), ("wb", "gzip"), ("wt", "gzip")]
+)
+def test_wrapped_open_files_retry_retained_write_spool(
+    dummy_fs, monkeypatch, mode, compression
+):
+    fs = dummy_fs
+    fs.write_buffering = True
+    paths = ["/first", "/second"]
+    entries = [OpenFile(fs, path, mode=mode, compression=compression) for path in paths]
+    payload = b"payload"
+    close_calls = 0
+    error = OSError(errno.EIO, "local spool close failed")
+
+    with pytest.raises(OSError) as caught:
+        with OpenFiles(entries, mode=mode, fs=fs) as (first, second):
+            raw, sibling = first._buffer_group.files
+            spool = raw._write_spool
+            spool.rollover()
+            close = spool.close
+
+            def close_after_two_failures():
+                nonlocal close_calls
+                close_calls += 1
+                if close_calls <= 2:
+                    raise error
+                close()
+
+            monkeypatch.setattr(spool, "close", close_after_two_failures)
+            for stream in (first, second):
+                stream.write(payload if "b" in mode else payload.decode())
+
+    assert caught.value is error
+    assert close_calls == 1
+    assert not spool.closed
+    assert sibling._write_spool is None
+    assert first.closed and second.closed
+    assert not fs._client._fds
+    with pytest.raises(OSError) as retry:
+        first.close()
+    assert retry.value is error
+    first.close()
+    first.close()
+    assert close_calls == 3
+    assert spool.closed
+    assert raw._write_spool is None
+    if compression:
+        import gzip
+
+    for path in paths:
+        data = fs.cat_file(path)
+        assert (gzip.decompress(data) if compression else data) == payload
+
+
 @pytest.mark.parametrize("close_individually", [False, True])
 def test_open_files_can_be_reused_after_manual_release(dummy_fs, close_individually):
     fs = dummy_fs

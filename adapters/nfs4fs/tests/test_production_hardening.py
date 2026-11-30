@@ -1257,6 +1257,56 @@ def test_open_many_rejects_bad_sizes_before_truncating(tmp_path):
     fs.close()
 
 
+@pytest.mark.parametrize("stage", ["owner_lock", "native_shutdown"])
+def test_filesystem_close_retries_interrupted_shutdown(tmp_path, monkeypatch, stage):
+    fs = _dummy(tmp_path / "close-retry", connection_pool_size=2)
+    pool = fs._client
+    first, second = pool._clients
+    lock = pool._client_locks[0]
+    native = first._native
+    attempts = 0
+    cancellation = KeyboardInterrupt("session shutdown interrupted")
+
+    def interrupt_once():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise cancellation
+
+    class InterruptedLock:
+        def __enter__(self):
+            interrupt_once()
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
+    def interrupt_native_shutdown():
+        interrupt_once()
+        native.shutdown()
+
+    if stage == "owner_lock":
+        monkeypatch.setattr(
+            pool, "_client_locks", [InterruptedLock(), pool._client_locks[1]]
+        )
+    else:
+        first._native = SimpleNamespace(shutdown=interrupt_native_shutdown)
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        fs.close()
+    assert caught.value is cancellation
+    assert fs.closed
+    assert not first.closed
+    assert second.closed
+    with pytest.raises(ValueError, match="filesystem is closed"):
+        fs.info("/")
+
+    fs.close()
+    fs.close()
+    assert first.closed
+    assert attempts == 2
+
+
 @pytest.mark.parametrize("operation", ["open", "open_many", "open_many_independent"])
 def test_shutdown_rejects_inflight_open_registration(operation):
     entered = threading.Event()
