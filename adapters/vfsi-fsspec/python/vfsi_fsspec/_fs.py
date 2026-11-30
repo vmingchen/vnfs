@@ -1518,7 +1518,8 @@ class _ClientPool:
             _ResilientClient(native_module, factory_args, auto_reconnect=False)
             for _ in range(size)
         ]
-        if len({client._server_identity for client in self._clients}) > 1:
+        identities = {client._server_identity for client in self._clients}
+        if len(identities) > 1:
             error = OSError(
                 errno.ESTALE, "NFS sessions negotiated different server identities"
             )
@@ -1529,6 +1530,7 @@ class _ClientPool:
                 except BaseException as cleanup:
                     cleanup_error = cleanup_error or cleanup
             raise error from cleanup_error
+        self._server_identity = next(iter(identities), None)
         self._auto_reconnect = auto_reconnect
         self._native_has_vector_outcomes = all(
             hasattr(native_module.NfsClient, name)
@@ -2233,50 +2235,53 @@ class _RawVfsiFile(io.RawIOBase):
         fd = self._ensure_open()
         try:
             return self.fs._client.pread(fd, length, offset)
-        except (ConnectionError, OSError) as error:
-            stale = not self.fs._client.descriptor_valid(fd)
-            if isinstance(error, OSError) and not _is_transport_error(error):
-                if error.errno != errno.EBADF or not stale:
-                    raise
-            if self._writable:
-                # Reopening an update handle can repeat create/truncate or
-                # switch its identity. Retain the descriptor only for cleanup.
-                self._broken = True
-                raise
-            if not self.fs.auto_reconnect or (
-                _is_transport_error(error) and not _can_reconnect(error)
-            ):
-                raise
-            prefix = getattr(error, "read_prefix", b"")
-            if (
-                type(prefix) is not bytes
-                or len(prefix) > length
-                or getattr(error, "read_offset", offset) != offset
-            ):
-                prefix = b""
-            if getattr(error, "read_eof", False) or (prefix and len(prefix) == length):
-                raise
-            try:
-                if not stale:
-                    self.fs._client.reconnect_descriptor(fd)
+        except OSError as error:
+            return self._recover_pread(fd, offset, length, error)
+
+    def _recover_pread(self, fd, offset, length, error):
+        stale = not self.fs._client.descriptor_valid(fd)
+        if not _is_transport_error(error) and (error.errno != errno.EBADF or not stale):
+            raise error
+        if self._writable:
+            # Reopening an update handle can repeat create/truncate or
+            # switch its identity. Retain the descriptor only for cleanup.
+            self._broken = True
+            raise error
+        if not self.fs.auto_reconnect or (
+            _is_transport_error(error) and not _can_reconnect(error)
+        ):
+            raise error
+        prefix = getattr(error, "read_prefix", b"")
+        if (
+            type(prefix) is not bytes
+            or len(prefix) > length
+            or getattr(error, "read_offset", offset) != offset
+        ):
+            prefix = b""
+        if getattr(error, "read_eof", False) or (prefix and len(prefix) == length):
+            raise error
+        try:
+            if not stale:
+                self.fs._client.reconnect_descriptor(fd)
+            if self._fd == fd:
                 self._fd = None
                 self._fd_generation = None
-                fd = self._ensure_open()
-            except (OSError, NotImplementedError) as recovery:
-                if prefix and recovery is not error:
-                    raise error from recovery
-                raise
-            try:
-                suffix = self.fs._client.pread(
-                    fd, length - len(prefix), offset + len(prefix)
-                )
-            except (OSError, NotImplementedError) as retry:
-                if prefix and retry is not error:
-                    if getattr(retry, "failure_state", None) == "not_attempted":
-                        raise error from retry
-                    _prepend_read_prefix(retry, prefix, offset)
-                raise
-            return prefix + suffix if prefix else suffix
+            fd = self._ensure_open()
+        except (OSError, NotImplementedError) as recovery:
+            if prefix and recovery is not error:
+                raise error from recovery
+            raise
+        try:
+            suffix = self.fs._client.pread(
+                fd, length - len(prefix), offset + len(prefix)
+            )
+        except (OSError, NotImplementedError) as retry:
+            if prefix and retry is not error:
+                if getattr(retry, "failure_state", None) == "not_attempted":
+                    raise error from retry
+                _prepend_read_prefix(retry, prefix, offset)
+            raise
+        return prefix + suffix if prefix else suffix
 
     def _pread(self, length):
         return self._pread_at(self._pos, length)
@@ -2755,7 +2760,13 @@ class VfsiFile(AbstractBufferedFile):
         # receive the complete range before marking its blocks as populated.
         result = bytearray(data)
         while len(result) < end - start:
-            chunk = self._raw._pread_at(start + len(result), end - start - len(result))
+            try:
+                chunk = self._raw._pread_at(
+                    start + len(result), end - start - len(result)
+                )
+            except (OSError, NotImplementedError) as error:
+                _prepend_read_prefix(error, result, start)
+                raise
             if not chunk:
                 break
             result.extend(chunk)
@@ -2765,37 +2776,63 @@ class VfsiFile(AbstractBufferedFile):
         """Fill sparse cache ranges through this file's pinned descriptor."""
         lengths = [end - start for start, end in ranges]
         self._raw._check_file_read(sum(lengths))
+        client = self.fs._client
+        vector = getattr(client, "_native_has_vector_outcomes", False)
         for batch in _bounded_batches(
             lengths, self.fs.batch_size, self.fs.max_batch_bytes
         ):
             fd = self._raw._ensure_open()
+            fds = [fd] * len(batch)
+            offsets = [ranges[index][0] for index in batch]
+            counts = [lengths[index] for index in batch]
             try:
-                data, errors = self.fs._client.pread_many(
-                    [fd] * len(batch),
-                    [ranges[index][0] for index in batch],
-                    [lengths[index] for index in batch],
-                )
+                if vector:
+                    outcomes = client.preadv(fds, offsets, counts)
+                else:
+                    data, errors = client.pread_many(fds, offsets, counts)
+                    outcomes = [
+                        (
+                            _oserror(errors[position], self.path)
+                            if position in errors
+                            else value
+                        )
+                        for position, value in enumerate(data)
+                    ]
             except OSError as error:
                 if not self.fs.auto_reconnect or (
                     not isinstance(error, _RetiredDescriptorError)
                     and not _can_reconnect(error)
                 ):
                     raise
-                # Read-only recovery reuses the scalar identity/retry engine.
                 for index in batch:
                     yield self._fetch_range(*ranges[index])
                 continue
-            for position, index in enumerate(batch):
+            if len(outcomes) != len(batch):
+                raise OSError(errno.EIO, "invalid sparse read outcome count", self.path)
+            for index, outcome in zip(batch, outcomes):
                 start, end = ranges[index]
-                if position in errors:
-                    error = _oserror(errors[position], self.path)
-                    if not self.fs.auto_reconnect or not _can_reconnect(error):
-                        raise error
-                    yield self._fetch_range(start, end)
-                    continue
-                value = data[position] or b""
+                if isinstance(outcome, BaseException):
+                    outcome = _oserror(outcome, self.path)
+                    if vector and isinstance(outcome, OSError):
+                        outcome = self._raw._recover_pread(
+                            fd, start, lengths[index], outcome
+                        )
+                    elif (
+                        not vector
+                        and self.fs.auto_reconnect
+                        and _can_reconnect(outcome)
+                    ):
+                        yield self._fetch_range(start, end)
+                        continue
+                    else:
+                        raise outcome
+                value = outcome or b""
                 if value and len(value) < lengths[index]:
-                    value += self._fetch_range(start + len(value), end)
+                    try:
+                        value += self._fetch_range(start + len(value), end)
+                    except (OSError, NotImplementedError) as error:
+                        _prepend_read_prefix(error, value, start)
+                        raise
                 yield value
 
     def _initiate_upload(self):
@@ -6327,27 +6364,33 @@ class VfsiFileSystem(AbstractFileSystem):
     def ukey(self, path):
         return self._ukey_from_info(self.info(path))
 
-    @classmethod
-    def _ukey_from_info(cls, info):
+    def _ukey_from_info(self, info):
         # Like LocalFileSystem (a hash of `info`, which includes the name),
         # the key changes when the file is renamed as well as when its
         # contents change.
         return hashlib.sha256(
-            f"{info.get('name')}:{cls._version_token(info)}".encode(
+            f"{info.get('name')}:{self._version_token(info)}".encode(
                 "utf-8", "surrogateescape"
             )
         ).hexdigest()
 
-    @staticmethod
-    def _version_token(info):
+    def _version_token(self, info):
         """Best available identity for one version of a filesystem object."""
+        # NFS numeric object IDs can coincide on different servers. Older
+        # adapters and other backends keep their existing version keys.
+        server = self._client._server_identity
+        prefix = ""
+        if server is not None:
+            scope, owner = server
+            prefix = f"nfs:{scope.hex()}:{owner.hex()}:"
         change = info.get("change")
         if change is not None:
             return (
-                f"fs_id:{info.get('fs_id')}:change:{change}:fileid:{info.get('fileid')}"
+                f"{prefix}fs_id:{info.get('fs_id')}:change:{change}:"
+                f"fileid:{info.get('fileid')}"
             )
         return (
-            f"fs_id:{info.get('fs_id')}:fileid:{info.get('fileid')}:"
+            f"{prefix}fs_id:{info.get('fs_id')}:fileid:{info.get('fileid')}:"
             f"mtime_ns:{info.get('modified_ns')}:"
             f"ctime_ns:{info.get('created_ns')}:size:{info.get('size')}"
         )

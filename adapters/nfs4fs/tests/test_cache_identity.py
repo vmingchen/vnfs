@@ -126,10 +126,10 @@ def test_sparse_scalar_cache_fills_use_pinned_descriptor(
                 path.unlink()
             vector_calls = []
             path_calls = []
-            original_vector = target._client.pread_many
+            original_vector = target._client.preadv
             original_paths = target._client.read_many
 
-            def pread_many(fds, offsets, lengths):
+            def preadv(fds, offsets, lengths):
                 vector_calls.append((list(fds), list(offsets), list(lengths)))
                 return original_vector(fds, offsets, lengths)
 
@@ -137,7 +137,7 @@ def test_sparse_scalar_cache_fills_use_pinned_descriptor(
                 path_calls.append(args)
                 return original_paths(*args, **kwargs)
 
-            monkeypatch.setattr(target._client, "pread_many", pread_many)
+            monkeypatch.setattr(target._client, "preadv", preadv)
             monkeypatch.setattr(target._client, "read_many", read_many)
             file.seek(0)
             assert file.read() == original_data
@@ -176,6 +176,7 @@ def test_sparse_cache_vector_faults_preserve_scalar_read_contracts(
             for offset in (4, 12):
                 file.seek(offset)
                 assert file.read(1) == data[offset : offset + 1]
+            monkeypatch.setattr(target._client, "_native_has_vector_outcomes", False)
             original = target._client.pread_many
             if fault == "semantic":
                 failure = PermissionError(errno.EACCES, "read denied")
@@ -210,6 +211,134 @@ def test_sparse_cache_vector_faults_preserve_scalar_read_contracts(
                 assert raised.value is failure
             assert len(calls) == 1
         assert not target._client._fds
+    finally:
+        cached.clear_cache()
+        target.close()
+
+
+def test_sparse_native_read_recovers_only_unconfirmed_suffixes(tmp_path, monkeypatch):
+    target, cached = _cached_fs(tmp_path)
+    try:
+        target.pipe_file("/data", b"abcdefghijkl")
+        with cached.open("/data", "rb", block_size=4) as file:
+            calls = []
+            reconnects = []
+            client = target._client
+            original_read = client.pread
+            original_reconnect = client.reconnect_descriptor
+
+            def preadv(fds, offsets, lengths):
+                assert offsets == [0, 4, 8]
+                assert lengths == [4, 4, 4]
+                outcomes = [b"ABCD"]
+                for offset, prefix in [(4, b"EF"), (8, b"IJ")]:
+                    error = TimeoutError("reply lost after confirmed bytes")
+                    error.read_prefix = prefix
+                    error.read_offset = offset
+                    outcomes.append(error)
+                return outcomes
+
+            def pread(fd, length, offset):
+                calls.append((offset, length))
+                return original_read(fd, length, offset)
+
+            def reconnect(fd):
+                reconnects.append(fd)
+                return original_reconnect(fd)
+
+            monkeypatch.setattr(client, "preadv", preadv)
+            monkeypatch.setattr(client, "pread", pread)
+            monkeypatch.setattr(client, "reconnect_descriptor", reconnect)
+            assert list(file._fetch_ranges([(0, 4), (4, 8), (8, 12)])) == [
+                b"ABCD",
+                b"EFgh",
+                b"IJkl",
+            ]
+            assert calls == [(6, 2), (10, 2)]
+            assert len(reconnects) == 1
+            assert len(client._fds) == 1
+        assert not target._client._fds
+    finally:
+        cached.clear_cache()
+        target.close()
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("failure_type", [PermissionError, NotImplementedError])
+def test_sparse_and_scalar_short_reads_keep_prefix_on_suffix_error(
+    tmp_path, monkeypatch, sparse, failure_type
+):
+    target, cached = _cached_fs(tmp_path)
+    try:
+        target.pipe_file("/data", b"abcdef")
+        with cached.open("/data", "rb", block_size=4) as file:
+            denied = failure_type("read unavailable")
+            denied.failure_state = "not_attempted"
+
+            def pread(fd, length, offset):
+                if offset == 0:
+                    return b"ab"
+                assert offset == 2
+                raise denied
+
+            monkeypatch.setattr(target._client, "pread", pread)
+            monkeypatch.setattr(target._client, "preadv", lambda *_: [b"ab"])
+            with pytest.raises(failure_type) as error:
+                if sparse:
+                    list(file._fetch_ranges([(0, 4)]))
+                else:
+                    file._fetch_range(0, 4)
+            assert error.value is denied
+            assert denied.read_prefix == b"ab"
+            assert denied.read_offset == 0
+            assert denied.failure_state == "failed"
+    finally:
+        cached.clear_cache()
+        target.close()
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("server_changed", [False, True])
+def test_checked_cache_keys_include_negotiated_nfs_server_identity(
+    tmp_path, monkeypatch, grouped, server_changed
+):
+    target, cached = _cached_fs(tmp_path)
+    try:
+        target._client._server_identity = (b"scope", b"first")
+        target.pipe_file("/data", b"old!")
+        metadata = target.info("/data")
+        checksum = target.checksum("/data")
+        with cached.open("/data", "rb", block_size=4) as file:
+            assert file.read() == b"old!"
+
+        # The replacement advertises the same numeric IDs and version.
+        (tmp_path / "remote" / "data").write_bytes(b"new!")
+        replacement, reopened = _cached_fs(tmp_path)
+        try:
+            replacement._client._server_identity = (
+                b"scope",
+                b"second" if server_changed else b"first",
+            )
+            monkeypatch.setattr(replacement, "info", lambda _: metadata.copy())
+            monkeypatch.setattr(
+                replacement,
+                "_info_many",
+                lambda paths: [metadata.copy() for _ in paths],
+            )
+            assert (replacement.checksum("/data") != checksum) == server_changed
+            expected = b"new!" if server_changed else b"old!"
+            if grouped:
+                entries = OpenFiles(
+                    [OpenFile(reopened, "/data", mode="rb")], mode="rb", fs=reopened
+                )
+                with entries as files:
+                    assert files[0].read() == expected
+            else:
+                with reopened.open("/data", "rb", block_size=4) as file:
+                    assert file.read() == expected
+        finally:
+            reopened.clear_cache()
+            replacement.close()
     finally:
         cached.clear_cache()
         target.close()

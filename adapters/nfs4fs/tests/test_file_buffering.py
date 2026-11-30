@@ -2607,13 +2607,13 @@ def test_sparse_fetch_reopens_after_retirement_before_dispatch(dummy_fs, monkeyp
         file._raw._ensure_open()
         pool = dummy_fs._client
         generation = pool.generation
-        pread_many = pool.pread_many
+        preadv = pool.preadv
 
         def retire_then_read(tokens, offsets, lengths):
             pool.reconnect_descriptor(tokens[0])
-            return pread_many(tokens, offsets, lengths)
+            return preadv(tokens, offsets, lengths)
 
-        monkeypatch.setattr(pool, "pread_many", retire_then_read)
+        monkeypatch.setattr(pool, "preadv", retire_then_read)
         assert list(file._fetch_ranges([(0, 3), (6, 9)])) == [b"abc", b"ghi"]
         assert pool.generation == generation + 1
 
