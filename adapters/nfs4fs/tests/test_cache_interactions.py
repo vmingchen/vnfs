@@ -1971,6 +1971,19 @@ def test_complete_readonly_seed_without_size_is_not_trusted(tmp_path):
         assert backing.read_bytes() == b"truncated"
         assert json.loads(cache_file.read_text()) == records
 
+        reopened = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=cached.storage,
+            check_files=True,
+            skip_instance_cache=True,
+        )
+        # An unusable seed cannot shadow eviction of the verified copy.
+        reopened.pop_from_cache("/data")
+        reopened.load_cache()
+        assert "/data" not in reopened._metadata.cached_files[-1]
+        assert backing.read_bytes() == b"truncated"
+
 
 @pytest.mark.parametrize("grouped", [False, True])
 def test_explicit_cache_save_checkpoint_includes_all_live_readers(tmp_path, grouped):

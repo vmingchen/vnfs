@@ -198,7 +198,19 @@ def _require_regular_local_file(attrs, path, index, *, allow_character=False):
 
 
 def _check_transfer_destination(source, path, identity, index=None):
-    if source is not None and source[1] == identity:
+    if source is None:
+        return
+    original = source[1]
+    same = (
+        identity in original
+        if isinstance(original, frozenset)
+        else (
+            original in identity
+            if isinstance(identity, frozenset)
+            else original == identity
+        )
+    )
+    if same:
         error = shutil.SameFileError(f"{source[0]!r} and {path!r} are the same file")
         raise _oserror(error, path, index=index)
 
@@ -848,13 +860,26 @@ def _report_write_error_progress(error, remaining, on_progress, *, native=False)
             raise error from callback_error
 
 
-def _write_fully(file, data, on_progress=None, *, none_is_full=False):
+def _read_transfer_chunk(file, length, path, index):
+    try:
+        return file.read(length)
+    except (OSError, NotImplementedError) as error:
+        if index is not None:
+            _oserror(error, path, index=index)
+        raise
+
+
+def _write_fully(
+    file, data, on_progress=None, *, none_is_full=False, path=None, index=None
+):
     """Finish a chunk without treating a valid short write as completion."""
     offset = 0
     while offset < len(data):
         try:
             written = file.write(data[offset:])
         except OSError as error:
+            if index is not None:
+                _oserror(error, path, index=index)
             _report_write_error_progress(
                 error,
                 len(data) - offset,
@@ -6980,6 +7005,7 @@ class VfsiFileSystem(AbstractFileSystem):
         allocation_limit=None,
         *,
         source=None,
+        input_index=None,
     ):
         """Stream one remote file into a writable local file object."""
         streamed = 0
@@ -7008,7 +7034,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 request = self._stream_read_size()
                 if max_bytes is not None:
                     request = min(request, max_bytes - streamed + 1)
-                chunk = remote.read(request)
+                chunk = _read_transfer_chunk(remote, request, path, input_index)
                 if not chunk:
                     break
                 if max_bytes is not None and streamed + len(chunk) > max_bytes:
@@ -7088,9 +7114,24 @@ class VfsiFileSystem(AbstractFileSystem):
         if identity is None or self.backend == "dummy":
             return identity
         domain = self._mount_identity_domain
-        if domain is not None and identity[0] == domain[1]:
-            return domain[0], identity[1]
-        return None
+        if domain is None or identity[0] != domain[1]:
+            return None
+        device, fileid = domain[0], identity[1]
+        if fileid <= 0xFFFFFFFF:
+            return device, fileid
+        # Linux can report a folded FILEID when enable_ino64 is disabled.
+        # Retain the full value too for kernels without compat-width folding.
+        try:
+            with open(
+                "/sys/module/nfs/parameters/enable_ino64", encoding="ascii"
+            ) as flag:
+                if flag.read(2).strip() == "Y":
+                    return device, fileid
+        except OSError:
+            # A container may have the NFS mount without its module sysfs.
+            pass
+        folded = (fileid & 0xFFFFFFFF) ^ (fileid >> 32)
+        return frozenset(((device, fileid), (device, folded)))
 
     def _download_file_streamed(
         self,
@@ -7124,7 +7165,9 @@ class VfsiFileSystem(AbstractFileSystem):
                 )
             if source_size is None:
                 source_size = getattr(remote, "size", None)
-            callback.set_size(source_size)
+            index = input_index if buffer_limit is not None else None
+            if buffer_limit is None:
+                callback.set_size(source_size)
             empty_budget = self.read_all_max_total_bytes == 0
             if empty_budget:
                 _require_empty_read(remote, internal, 0)
@@ -7138,11 +7181,17 @@ class VfsiFileSystem(AbstractFileSystem):
             ):
                 # Probe past the pinned size so growth cannot look like EOF.
                 first = min(source_size + 1, buffer_limit)
-                buffered = remote.read(first)
+                buffered = _read_transfer_chunk(remote, first, internal, index)
                 if len(buffered) == first and first < buffer_limit:
-                    buffered += remote.read(buffer_limit - first)
+                    buffered += _read_transfer_chunk(
+                        remote, buffer_limit - first, internal, index
+                    )
                 if len(buffered) == buffer_limit:
-                    tail = remote.read(1)
+                    tail = _read_transfer_chunk(remote, 1, internal, index)
+            if buffer_limit is not None:
+                callback.set_size(
+                    len(buffered) if buffered is not None and not tail else source_size
+                )
             if outfile is None:
                 identity = self._local_transfer_identity(
                     getattr(getattr(remote, "_raw", None), "_identity", None)
@@ -7167,6 +7216,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     outfile,
                     on_progress=callback.relative_update,
                     source=remote,
+                    input_index=index,
                 )
 
     def get_file(
@@ -7413,12 +7463,16 @@ class VfsiFileSystem(AbstractFileSystem):
             source, attrs = stack.enter_context(
                 _open_local_transfer(local_path, "rb", input_index)
             )
-            callback.set_size(attrs.st_size if source_size is None else source_size)
+            size = attrs.st_size if source_size is None else source_size
+            index = input_index if buffer_limit is not None else None
             buffered = (
-                source.read(buffer_limit + 1)
+                _read_transfer_chunk(source, buffer_limit + 1, local_path, index)
                 if buffer_limit is not None and attrs.st_size <= buffer_limit
                 else None
             )
+            if buffered is not None and len(buffered) <= buffer_limit:
+                size = len(buffered)
+            callback.set_size(size)
             if mode == "overwrite" and (
                 self.backend == "dummy" or self._on_mounted_device(attrs.st_dev)
             ):
@@ -7445,16 +7499,25 @@ class VfsiFileSystem(AbstractFileSystem):
                     **open_kwargs,
                 )
             if buffered is not None:
-                _write_fully(remote, buffered, on_progress=on_progress)
+                _write_fully(
+                    remote,
+                    buffered,
+                    on_progress=on_progress,
+                    path=internal,
+                    index=index,
+                )
                 if len(buffered) <= buffer_limit:
                     return
                 del buffered
 
             while True:
-                chunk = source.read(min(self.transfer_chunk_size, self.max_batch_bytes))
+                length = min(self.transfer_chunk_size, self.max_batch_bytes)
+                chunk = _read_transfer_chunk(source, length, local_path, index)
                 if not chunk:
                     break
-                _write_fully(remote, chunk, on_progress=on_progress)
+                _write_fully(
+                    remote, chunk, on_progress=on_progress, path=internal, index=index
+                )
 
     def _upload_directory(self, path, mode):
         if self._intrans:

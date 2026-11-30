@@ -320,7 +320,10 @@ def _filter_readonly_generations(cache_fs, *, include_partial_seeds=False):
         stale = [
             path
             for path, detail in records.items()
-            if (not include_partial_seeds and detail.get("blocks") is not True)
+            if (
+                not include_partial_seeds
+                and (detail.get("blocks") is not True or detail.get("size") is None)
+            )
             or detail.get(_CACHE_FORMAT_KEY) == _INVALID_CACHE_FORMAT
             or rejected.get(path) == _generation(detail)
             or committed.get(path) == _generation(detail)

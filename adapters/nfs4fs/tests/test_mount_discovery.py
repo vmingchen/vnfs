@@ -276,6 +276,7 @@ def test_mounted_bounded_get_keeps_local_data_on_read_error(tmp_path, monkeypatc
     try:
         with fsspec.filesystem("nfs4", mount=directory, skip_instance_cache=True) as fs:
             fs.pipe_file("/source", b"new data")
+            fs.mkdir("/directory")
             destination = tmp_path / "destination"
             destination.write_bytes(b"original data")
 
@@ -283,8 +284,10 @@ def test_mounted_bounded_get_keeps_local_data_on_read_error(tmp_path, monkeypatc
                 raise OSError(errno.EIO, "injected READ failure")
 
             monkeypatch.setattr(fs._client, "pread", broken_read)
-            with pytest.raises(OSError, match="injected READ failure"):
-                fs.get(["/source"], [destination])
+            with pytest.raises(OSError, match="injected READ failure") as error:
+                fs.get(["/directory", "/source"], [tmp_path / "directory", destination])
+            assert error.value.index == 1
+            assert error.value.filename == "/source"
             assert destination.read_bytes() == b"original data"
     finally:
         shutil.rmtree(directory)
@@ -327,6 +330,8 @@ def test_mounted_bounded_put_keeps_remote_data_on_read_error(monkeypatch):
 def test_mounted_bounded_get_completes_file_that_grew_at_open(
     tmp_path, monkeypatch, batch_limit
 ):
+    from .test_callbacks import RecordingCallback
+
     mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
     if not mount:
         pytest.skip("set VFSI_NFS_TEST_MOUNT to require live mount coverage")
@@ -353,7 +358,79 @@ def test_mounted_bounded_get_completes_file_that_grew_at_open(
 
             monkeypatch.setattr(fs._client, "pread", grow_then_read)
             destination = tmp_path / "destination"
-            fs.get(["/source"], [destination])
+            progress = RecordingCallback()
+            fs.get(["/source"], [destination], callback=progress)
             assert destination.read_bytes() == payload
+            (child,) = progress.children
+            assert child.value == len(payload)
+            if len(payload) <= batch_limit:
+                assert child.size == len(payload)
+    finally:
+        shutil.rmtree(directory)
+
+
+def test_folded_linux_inode_still_matches_mounted_file(monkeypatch):
+    import io
+
+    from vfsi_fsspec import _fs
+
+    fs = SimpleNamespace(backend="nfs", _mount_identity_domain=(17, 23))
+    fileid = (2 << 32) | 5
+    monkeypatch.setattr(
+        _fs, "open", lambda *args, **kwargs: io.StringIO("N\n"), raising=False
+    )
+    identity = _fs.VfsiFileSystem._local_transfer_identity(fs, (23, fileid))
+    for inode in (fileid, 7):
+        with pytest.raises(shutil.SameFileError):
+            _fs._check_transfer_destination(
+                ("source", (17, inode)), "destination", identity
+            )
+        with pytest.raises(shutil.SameFileError):
+            _fs._check_transfer_destination(
+                ("source", identity), "destination", (17, inode)
+            )
+    _fs._check_transfer_destination(("source", identity), "destination", (18, 7))
+    assert _fs.VfsiFileSystem._local_transfer_identity(fs, (24, fileid)) is None
+
+
+@pytest.mark.parametrize("failure", ["write", "callback"])
+def test_mounted_put_labels_only_native_write_errors(failure, monkeypatch):
+    from .test_callbacks import RecordingCallback
+
+    mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
+    if not mount:
+        pytest.skip("set VFSI_NFS_TEST_MOUNT to require live mount coverage")
+    directory = Path(mount) / (".nfs4fs-transfer-" + uuid.uuid4().hex)
+    directory.mkdir()
+    try:
+        with fsspec.filesystem("nfs4", mount=directory, skip_instance_cache=True) as fs:
+            fs.pipe_file("/source", b"data")
+            fs.mkdir("/local-dir")
+            injected = OSError(errno.EIO, "injected failure")
+
+            class Progress(RecordingCallback):
+                def relative_update(self, inc=1):
+                    if failure == "callback" and self.paths is not None:
+                        raise injected
+                    return super().relative_update(inc)
+
+            def broken_write(*args):
+                raise injected
+
+            if failure == "write":
+                monkeypatch.setattr(fs._client, "pwrite", broken_write)
+            with pytest.raises(OSError, match="injected failure") as error:
+                fs.put(
+                    [directory / "local-dir", directory / "source"],
+                    ["/remote-dir", "/destination"],
+                    callback=Progress(),
+                )
+            assert error.value is injected
+            if failure == "write":
+                assert error.value.index == 1
+                assert error.value.filename == "/destination"
+            else:
+                assert not hasattr(error.value, "index")
+                assert error.value.filename is None
     finally:
         shutil.rmtree(directory)
