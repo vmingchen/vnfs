@@ -1232,6 +1232,7 @@ def test_grouped_flush_preserves_progress_and_cancellation_across_waves(
         assert exc.value is failure
         assert all(file.closed for file in files)
         assert not fs._client._fds
+        assert getattr(exc.value, "failure_state", None) is None
         if cancel:
             assert exc.value.__cause__ is denied
             assert len(calls) == 1
@@ -1240,6 +1241,44 @@ def test_grouped_flush_preserves_progress_and_cancellation_across_waves(
             assert len(calls) == 2
             assert exc.value.bytes_written_by_index == {0: 4, 1: 4}
             assert [fs.cat_file(path) for path in paths] == [b"data", b"data"]
+
+
+@pytest.mark.parametrize("mode", ["wb", "ab"])
+def test_grouped_flush_marks_dispatched_cancellation_unknown(
+    dummy_fs, monkeypatch, mode
+):
+    fs = dummy_fs
+    fs.write_buffering = True
+    fs.batch_size = 1
+    fs.block_size = 8
+    paths = ["/first", "/second"]
+    prefix = b"old" if mode == "ab" else b""
+    fs.pipe({path: prefix for path in paths})
+    method = "appendv" if mode == "ab" else "pwritev"
+    original = getattr(fs._client, method)
+    cancellation = KeyboardInterrupt("write outcome interrupted")
+    calls = []
+
+    def interrupt_second_wave(fds, *args):
+        calls.append(args[-1])
+        result = original(fds, *args)
+        if len(calls) == 2:
+            raise cancellation
+        return result
+
+    monkeypatch.setattr(fs._client, method, interrupt_second_wave)
+    with pytest.raises(KeyboardInterrupt) as exc:
+        with _open_files(fs, paths, mode) as files:
+            for file in files:
+                file.write(b"data")
+
+    assert exc.value is cancellation
+    assert cancellation.failure_state == "unknown"
+    assert cancellation.bytes_written_by_index == {0: 4}
+    assert calls == [[b"data"], [b"data"]]
+    assert all(file.closed for file in files)
+    assert not fs._client._fds
+    assert [fs.cat_file(path) for path in paths] == [prefix + b"data"] * 2
 
 
 def test_grouped_finish_keeps_cancellation_primary_after_staging_error(

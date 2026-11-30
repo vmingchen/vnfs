@@ -4148,6 +4148,13 @@ class _BufferGroup:
             except BaseException as error:
                 if dispatched:
                     if not processed:
+                        # A signal may interrupt the native call before Python
+                        # receives outcomes for writes that already applied.
+                        if (
+                            not isinstance(error, Exception)
+                            and getattr(error, "failure_state", None) is None
+                        ):
+                            error.failure_state = "unknown"
                         self._rebase_file_error(error, wave)
                     for file in wave:
                         if not file._write_failed:
