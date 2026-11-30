@@ -611,6 +611,12 @@ impl NfsVecFs {
         self.nfs.set_max_compound_bytes(bytes);
     }
 
+    /// Filehandle namespace returned by the server in EXCHANGE_ID.
+    #[doc(hidden)]
+    pub fn server_scope(&self) -> &[u8] {
+        self.nfs.server_scope()
+    }
+
     /// Negotiated NFS minor version for this connection.
     pub fn minorversion(&self) -> u32 {
         self.nfs.minorversion()

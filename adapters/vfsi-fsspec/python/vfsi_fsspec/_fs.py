@@ -1372,8 +1372,14 @@ class _ResilientClient:
         self._factory_args = factory_args
         self._auto_reconnect = auto_reconnect
         self._native = native_module.NfsClient(*factory_args)
+        self._server_scope = self._read_scope(self._native)
         self._pid = os.getpid()
         self._generation = 0
+
+    @staticmethod
+    def _read_scope(client):
+        scope = getattr(client, "_nfs_server_scope", None)
+        return scope() if scope is not None else None
 
     @property
     def generation(self):
@@ -1393,7 +1399,19 @@ class _ResilientClient:
         old = self._native
         pid = os.getpid()
         inherited = self._pid != pid
-        self._native = self._native_module.NfsClient(*self._factory_args)
+        replacement = self._native_module.NfsClient(*self._factory_args)
+        try:
+            scope = self._read_scope(replacement)
+            if self._server_scope is not None and scope != self._server_scope:
+                raise OSError(errno.ESTALE, "NFS server scope changed during reconnect")
+        except BaseException as error:
+            try:
+                replacement.shutdown()
+            except BaseException as cleanup:
+                raise error from cleanup
+            raise
+        self._native = replacement
+        self._server_scope = scope
         self._pid = pid
         self._generation += 1
         if old is not None:
@@ -1498,6 +1516,17 @@ class _ClientPool:
             _ResilientClient(native_module, factory_args, auto_reconnect=False)
             for _ in range(size)
         ]
+        if len({client._server_scope for client in self._clients}) > 1:
+            error = OSError(
+                errno.ESTALE, "NFS sessions negotiated different server scopes"
+            )
+            cleanup_error = None
+            for client in self._clients:
+                try:
+                    client.shutdown()
+                except BaseException as cleanup:
+                    cleanup_error = cleanup_error or cleanup
+            raise error from cleanup_error
         self._auto_reconnect = auto_reconnect
         self._native_has_vector_outcomes = all(
             hasattr(native_module.NfsClient, name)

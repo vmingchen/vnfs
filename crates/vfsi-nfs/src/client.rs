@@ -1211,8 +1211,16 @@ impl NfsClient {
 
     /// Keep newly acquired user OPEN owners distinct from the old identity's
     /// still-live state while replacement is being prepared.
-    pub(crate) fn prepare_reconnect(&mut self, previous: &Self) {
+    pub(crate) fn prepare_reconnect(&mut self, previous: &Self) -> vfsi_core::VfRes {
+        if !self.session.shares_filehandle_scope(&previous.session) {
+            return Err(vfsi_core::internal::errors::with_context(
+                std::io::Error::from_raw_os_error(libc::ESTALE),
+                "reconnect server scope",
+                std::path::Path::new("/"),
+            ));
+        }
         self.next_public_open_owner_id = previous.next_public_open_owner_id;
+        Ok(())
     }
 
     pub(crate) fn retire_replaced_connection(&mut self, previous: &Self, mut closes: Vec<CloseOp>) {
@@ -1405,6 +1413,10 @@ impl NfsClient {
             #[cfg(feature = "test-faults")]
             fail_merged_truncate_once: false,
         })
+    }
+
+    pub(crate) fn server_scope(&self) -> &[u8] {
+        self.session.server_scope()
     }
 
     /// Minor version negotiated for this session.

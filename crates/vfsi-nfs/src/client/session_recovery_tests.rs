@@ -6,6 +6,34 @@ mod live_shutdown_tests {
     use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
 
     #[test]
+    fn reconnect_scope_mismatch_rejects_old_handle_namespace() {
+        let Some(host) = crate::live_test_server() else {
+            return;
+        };
+        let minor = std::env::var("VFSI_NFS_MINOR")
+            .unwrap_or_else(|_| "2".into())
+            .parse()
+            .unwrap();
+        let mut previous = NfsClient::connect_minor(&host, minor).unwrap();
+        let mut replacement = NfsClient::connect_minor(&host, minor).unwrap();
+        previous.next_public_open_owner_id = 3;
+        replacement.prepare_reconnect(&previous).unwrap();
+        assert_eq!(replacement.next_public_open_owner_id, 3);
+
+        // IDs alone can coincide between unrelated scopes.
+        previous.next_public_open_owner_id = 7;
+        previous.session.change_server_scope_for_test();
+        let error = replacement.prepare_reconnect(&previous).unwrap_err();
+        assert_eq!(
+            vfsi_core::native_status(&error),
+            Some(vfsi_core::StatusCode::Errno(libc::ESTALE as u32))
+        );
+        assert_eq!(replacement.next_public_open_owner_id, 3);
+        replacement.shutdown().unwrap();
+        previous.shutdown().unwrap();
+    }
+
+    #[test]
     fn shutdown_drains_failed_unregistered_open_cleanup() {
         let Some(host) = crate::live_test_server() else {
             return;

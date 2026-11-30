@@ -309,7 +309,7 @@ impl NfsVecFs {
         }
         let nfs = Self::connect_client(&connection)?;
         let mut replacement = Self::from_client(nfs, connection);
-        replacement.nfs.prepare_reconnect(&self.nfs);
+        replacement.nfs.prepare_reconnect(&self.nfs)?;
         replacement.read_only = self.read_only;
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount_source {

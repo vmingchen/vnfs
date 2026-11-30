@@ -1919,6 +1919,12 @@ impl NfsClient {
         self.with_fs(py, |fs| Ok(fs.nfs_minorversion()))
     }
 
+    /// Filehandle namespace for NFS session replacement in the shared adapter.
+    fn _nfs_server_scope(&self, py: Python<'_>) -> PyResult<Option<Py<PyBytes>>> {
+        let scope = self.with_fs(py, |fs| Ok(fs.nfs_server_scope().map(<[u8]>::to_vec)))?;
+        Ok(scope.map(|scope| PyBytes::new(py, &scope).unbind()))
+    }
+
     /// Negotiated SMB dialect revision, or None for non-SMB backends.
     fn smb_dialect(&self, py: Python<'_>) -> PyResult<Option<u16>> {
         self.with_fs(py, |fs| Ok(fs.smb_dialect()))
@@ -3506,6 +3512,9 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
     fn nfs_minorversion(&self) -> Option<u32> {
         None
     }
+    fn nfs_server_scope(&self) -> Option<&[u8]> {
+        None
+    }
     fn max_reads_per_compound(&self) -> usize {
         usize::MAX
     }
@@ -3564,6 +3573,10 @@ impl BindingBackend for vfsi_nfs::NfsVecFs {
 
     fn nfs_minorversion(&self) -> Option<u32> {
         Some(self.minorversion())
+    }
+
+    fn nfs_server_scope(&self) -> Option<&[u8]> {
+        Some(self.server_scope())
     }
 
     fn max_reads_per_compound(&self) -> usize {

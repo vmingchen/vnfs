@@ -19,6 +19,13 @@ pub struct OpenOwner {
     pub seqid: u32,
 }
 
+#[derive(Default)]
+struct ServerIdentity {
+    scope: Box<[u8]>,
+    major_owner: Box<[u8]>,
+    minor_owner: u64,
+}
+
 pub struct Session {
     pub rpc: RpcClient,
     pub clientid: clientid4,
@@ -50,6 +57,7 @@ pub struct Session {
     /// caller still holds (kernel nfsd reuses one stateid per owner+file).
     pub path_owner: OpenOwner,
     client_owner: Option<Box<[u8]>>,
+    server: ServerIdentity,
 }
 
 impl Session {
@@ -149,6 +157,7 @@ impl Session {
                 seqid: 0,
             },
             client_owner: client_owner.map(Box::from),
+            server: ServerIdentity::default(),
         };
         s.exchange_id(client_verifier)?;
         s.create_session()?;
@@ -205,6 +214,20 @@ impl Session {
             return Err(RpcError::op(0, st));
         }
         let exchanged = res.exchange_id(0);
+        let scope = &exchanged.eir_server_scope;
+        let owner = &exchanged.eir_server_owner;
+        // SAFETY: a successful XDR decode owns both counted byte strings
+        // until the reply is dropped.
+        self.server = unsafe {
+            ServerIdentity {
+                scope: copy_identity_bytes(scope.eir_server_scope_val, scope.eir_server_scope_len)?,
+                major_owner: copy_identity_bytes(
+                    owner.so_major_id.so_major_id_val,
+                    owner.so_major_id.so_major_id_len,
+                )?,
+                minor_owner: owner.so_minor_id,
+            }
+        };
         self.linux_nfsd = is_linux_nfsd(exchanged);
         self.clientid = exchanged.eir_clientid;
         self.create_session_seqid = exchanged.eir_sequenceid;
@@ -363,23 +386,43 @@ impl Session {
         first_error.map_or(Ok(()), Err)
     }
 
+    #[cfg(all(test, feature = "test-faults"))]
+    pub(crate) fn change_server_scope_for_test(&mut self) {
+        let mut scope = self.server.scope.to_vec();
+        scope.push(0);
+        self.server.scope = scope.into_boxed_slice();
+    }
+
+    pub(crate) fn server_scope(&self) -> &[u8] {
+        &self.server.scope
+    }
+
+    pub(crate) fn shares_filehandle_scope(&self, previous: &Self) -> bool {
+        self.server.scope == previous.server.scope
+    }
+
     pub(crate) fn shares_identity(&self, previous: &Self) -> bool {
-        self.clientid != 0 && self.clientid == previous.clientid
+        self.clientid != 0
+            && self.clientid == previous.clientid
+            && self.shares_filehandle_scope(previous)
+            && self.server.major_owner == previous.server.major_owner
     }
 
     pub(crate) fn retire_previous_session(&mut self, previous: &Self) {
         debug_assert!(self.shares_identity(previous));
         // Use the new working transport, never the possibly dead old socket.
         // Cleanup is best effort, just like ordinary session destruction.
-        let mut bind = Compound::new();
-        bind.args.minorversion = self.minorversion;
-        bind.tag(b"bind_retired_session");
-        bind.bind_fore_channel(previous.sessionid);
-        if bind
-            .call(&self.rpc)
-            .is_ok_and(|result| result.status() == nfsstat4_NFS4_OK)
-        {
-            let _ = self.destroy_session(previous.sessionid);
+        if self.server.minor_owner == previous.server.minor_owner {
+            let mut bind = Compound::new();
+            bind.args.minorversion = self.minorversion;
+            bind.tag(b"bind_retired_session");
+            bind.bind_fore_channel(previous.sessionid);
+            if bind
+                .call(&self.rpc)
+                .is_ok_and(|result| result.status() == nfsstat4_NFS4_OK)
+            {
+                let _ = self.destroy_session(previous.sessionid);
+            }
         }
         self.owns_clientid = previous.owns_clientid;
     }
@@ -418,6 +461,22 @@ fn first_compound_failure(
         .enumerate()
         .find(|(_, status)| *status != nfsstat4_NFS4_OK)
         .or_else(|| (compound_status != nfsstat4_NFS4_OK).then_some((0, compound_status)))
+}
+
+// The caller owns the decoded XDR buffer containing length initialized bytes.
+unsafe fn copy_identity_bytes(data: *const c_char, length: u32) -> RpcResult<Box<[u8]>> {
+    if length == 0 {
+        return Ok(Box::default());
+    }
+    if length > NFS4_OPAQUE_LIMIT || data.is_null() {
+        return Err(RpcError::transport_with_kind(
+            vfsi_core::TransportKind::InvalidReply,
+            "invalid EXCHANGE_ID server identity",
+        ));
+    }
+    // SAFETY: EXCHANGE_ID supplies initialized XDR bytes for the bounded
+    // nonzero length, and this copy does not outlive the decoded reply.
+    Ok(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length as usize) }.into())
 }
 
 fn is_linux_nfsd(reply: &EXCHANGE_ID4resok) -> bool {

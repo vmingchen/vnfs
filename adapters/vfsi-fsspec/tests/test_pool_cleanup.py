@@ -676,3 +676,74 @@ def test_cancelled_open_registration_reclaims_native_fds(
         assert not native.opened
     finally:
         pool.shutdown()
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_reconnect_rejects_changed_nfs_scope_without_retiring_tokens(
+    monkeypatch, inherited
+):
+    scopes = iter((b"original", b"replacement", b"original"))
+    sessions = []
+
+    class Native:
+        def __init__(self):
+            self.scope = next(scopes)
+            self.shutdowns = 0
+            self.abandons = 0
+            sessions.append(self)
+
+        def _nfs_server_scope(self):
+            assert self is not sessions[0] or len(sessions) == 1
+            return self.scope
+
+        def shutdown(self):
+            self.shutdowns += 1
+
+        def _abandon_after_fork(self):
+            self.abandons += 1
+
+    pool = _ClientPool(SimpleNamespace(NfsClient=Native), ())
+    token = pool._register(0, 11)
+    if inherited:
+        monkeypatch.setattr("vfsi_fsspec._fs.os.getpid", lambda: pool._pid + 1)
+
+    generation = pool.generation
+    with pytest.raises(OSError) as caught:
+        pool.reconnect_descriptor(token)
+    assert caught.value.errno == errno.ESTALE
+    assert pool._clients[0]._native is sessions[0]
+    assert pool.generation == generation
+    assert pool.descriptor_valid(token)
+    assert (sessions[0].shutdowns, sessions[0].abandons) == (0, 0)
+    assert sessions[1].shutdowns == 1
+
+    pool.reconnect_descriptor(token)
+    assert pool._clients[0]._native is sessions[2]
+    assert pool.generation == generation + 1
+    assert not pool.descriptor_valid(token)
+    assert (sessions[0].shutdowns, sessions[0].abandons) == (
+        (0, 1) if inherited else (1, 0)
+    )
+    pool.shutdown()
+
+
+def test_pool_rejects_concurrent_sessions_with_different_nfs_scopes():
+    scopes = iter((b"original", b"replacement"))
+    sessions = []
+
+    class Native:
+        def __init__(self):
+            self.scope = next(scopes)
+            self.shutdowns = 0
+            sessions.append(self)
+
+        def _nfs_server_scope(self):
+            return self.scope
+
+        def shutdown(self):
+            self.shutdowns += 1
+
+    with pytest.raises(OSError) as caught:
+        _ClientPool(SimpleNamespace(NfsClient=Native), (), size=2)
+    assert caught.value.errno == errno.ESTALE
+    assert [session.shutdowns for session in sessions] == [1, 1]
