@@ -7163,6 +7163,36 @@ class VfsiFileSystem(AbstractFileSystem):
                     input_index,
                     **open_kwargs,
                 )
+            identity = self._local_transfer_identity(
+                getattr(getattr(remote, "_raw", None), "_identity", None)
+            )
+            transfer_source = None if identity is None else (internal, identity)
+            if (
+                outfile is not None
+                and transfer_source is not None
+                and (
+                    not isinstance(outfile, tempfile.SpooledTemporaryFile)
+                    or outfile._rolled
+                )
+            ):
+                try:
+                    attrs = os.fstat(outfile.fileno())
+                except (
+                    AttributeError,
+                    NotImplementedError,
+                    OSError,
+                    TypeError,
+                    ValueError,
+                ):
+                    # In-memory and custom sinks need not expose a descriptor.
+                    pass
+                else:
+                    _check_transfer_destination(
+                        transfer_source,
+                        getattr(outfile, "name", "outfile"),
+                        (attrs.st_dev, attrs.st_ino),
+                        input_index,
+                    )
             if source_size is None:
                 source_size = getattr(remote, "size", None)
             index = input_index if buffer_limit is not None else None
@@ -7193,10 +7223,6 @@ class VfsiFileSystem(AbstractFileSystem):
                     len(buffered) if buffered is not None and not tail else source_size
                 )
             if outfile is None:
-                identity = self._local_transfer_identity(
-                    getattr(getattr(remote, "_raw", None), "_identity", None)
-                )
-                transfer_source = None if identity is None else (internal, identity)
                 local = LocalFileSystem(auto_mkdir=True)
                 local.makedirs(local._parent(lpath), exist_ok=True)
                 outfile, _ = stack.enter_context(

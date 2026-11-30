@@ -1940,7 +1940,8 @@ def test_blockcache_infer_keeps_plain_group_vectorized(tmp_path, monkeypatch):
         assert not target._client._fds
 
 
-def test_complete_readonly_seed_without_size_is_not_trusted(tmp_path):
+@pytest.mark.parametrize("record_size", [False, True])
+def test_damaged_readonly_seed_does_not_shadow_writes(tmp_path, record_size):
     target, _ = _persistent_fs(tmp_path)
     with target:
         payload = b"complete source contents"
@@ -1956,7 +1957,10 @@ def test_complete_readonly_seed_without_size_is_not_trusted(tmp_path):
         cache_file = seed_storage / "cache"
         records = json.loads(cache_file.read_text())
         detail = records["/data"]
-        detail.pop("size", None)
+        if record_size:
+            detail["size"] = len(payload)
+        else:
+            detail.pop("size", None)
         cache_file.write_text(json.dumps(records))
         backing = seed_storage / detail["fn"]
         backing.write_bytes(b"truncated")

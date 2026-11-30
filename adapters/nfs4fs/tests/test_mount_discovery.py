@@ -228,6 +228,13 @@ def test_mounted_transfers_reject_same_file_without_truncation(alias):
                     copy()
                 assert fs.cat_file("/data") == payload
                 assert local.read_bytes() == payload
+            with local.open("ab") as sink:
+                with pytest.raises(shutil.SameFileError):
+                    fs.get_file("/data", outfile=sink)
+                with pytest.raises(shutil.SameFileError):
+                    fs.get_file("/data", sink)
+                assert not sink.closed
+            assert local.read_bytes() == payload
     finally:
         shutil.rmtree(directory)
 
@@ -434,3 +441,23 @@ def test_mounted_put_labels_only_native_write_errors(failure, monkeypatch):
                 assert error.value.filename is None
     finally:
         shutil.rmtree(directory)
+
+
+def test_transfer_output_does_not_require_fileno(dummy_fs):
+    import io
+    import tempfile
+
+    class DescriptorlessSink(io.BytesIO):
+        def fileno(self):
+            raise NotImplementedError("in-memory writer")
+
+    dummy_fs.pipe_file("/data", b"preserve stream support")
+    with DescriptorlessSink() as out:
+        dummy_fs.get_file("/data", outfile=out)
+        assert not out.closed
+        assert out.getvalue() == b"preserve stream support"
+    with tempfile.SpooledTemporaryFile(max_size=1024) as out:
+        dummy_fs.get_file("/data", outfile=out)
+        assert not out._rolled
+        out.seek(0)
+        assert out.read() == b"preserve stream support"

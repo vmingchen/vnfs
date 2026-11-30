@@ -410,6 +410,14 @@ def _publish_generations(cache_fs, records, previous):
         raise retirement_error
 
 
+def _seed_size_matches(detail, filename):
+    size = detail.get("size")
+    try:
+        return size is not None and os.path.getsize(filename) == size
+    except OSError:
+        return False
+
+
 def _reset_stale_generation(cache_fs, path):
     selected_writable = None
     raw = cache_fs._metadata.check_file(path, None)
@@ -424,14 +432,8 @@ def _reset_stale_generation(cache_fs, path):
                 break
 
             detail = valid[0]
-            size = detail.get("size")
-            try:
-                # Legacy whole-file caches may omit size. Their backing
-                # cannot be verified against the recorded source generation.
-                if size is not None and os.path.getsize(selected) == size:
-                    return detail, selected
-            except OSError:
-                pass
+            if _seed_size_matches(detail, selected):
+                return detail, selected
             # Discard a damaged seed for this wrapper without writing its storage.
             _invalidate_readonly_generation(cache_fs, layer, path)
             valid = cache_fs._check_file(path)
@@ -771,12 +773,16 @@ def _pop_writable_cache_file(cache_fs, path):
     with _cache_lock(cache_fs):
         cache_fs.load_cache()
         selected = cache_fs._metadata.check_file(normalized, None)
-        if selected:
-            layer, _ = _record_backing_path(cache_fs, normalized, *selected)
-            if layer != len(cache_fs.storage) - 1:
+        while selected:
+            layer, filename = _record_backing_path(cache_fs, normalized, *selected)
+            if layer == len(cache_fs.storage) - 1:
+                break
+            if _seed_size_matches(selected[0], filename):
                 raise PermissionError(
                     "Can only delete cached file in last, writable cache location"
                 )
+            _invalidate_readonly_generation(cache_fs, layer, normalized)
+            selected = cache_fs._metadata.check_file(normalized, None)
         writable = cache_fs._metadata.cached_files[-1]
         detail = writable.get(normalized)
         if detail is None:
