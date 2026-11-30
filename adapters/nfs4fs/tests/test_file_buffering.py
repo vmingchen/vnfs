@@ -3146,3 +3146,74 @@ def test_group_close_attributes_failure_after_waves_or_filtered_tokens(
     assert set(pool._fds) == {affected._fd}
     affected.close()
     assert not pool._fds
+
+
+def test_group_retry_after_interrupted_background_shutdown(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    fs.cache_type = "background"
+    fs.block_size = 4
+    fs.pipe({"/affected": b"0123456789", "/second": b"0123456789"})
+    files = _open_files(fs, ["/affected", "/second"], "rb")
+    first, second = files.__enter__()
+    assert first.read(1) == b"0"
+    executor = first.cache._thread_executor
+    shutdown = executor.shutdown
+
+    def interrupt(*args, **kwargs):
+        monkeypatch.setattr(executor, "shutdown", shutdown)
+        raise KeyboardInterrupt("interrupted executor shutdown")
+
+    monkeypatch.setattr(executor, "shutdown", interrupt)
+    with pytest.raises(KeyboardInterrupt, match="interrupted executor shutdown"):
+        files.__exit__(None, None, None)
+    assert len(fs._client._fds) == 2
+    first.close()
+    assert first.closed and second.closed
+    assert first.cache is None and second.cache is None
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("cache_type", ["none", "readahead"])
+@pytest.mark.parametrize("mode", ["rb", "rt"])
+def test_grouped_codec_close_retries_backing_cleanup(
+    dummy_fs, monkeypatch, cache_type, mode
+):
+    import gzip
+
+    fs = dummy_fs
+    fs.cache_type = cache_type
+    fs.batch_size = 1
+    paths = ["/first.gz", "/affected.gz"]
+    fs.pipe({path: gzip.compress(b"payload") for path in paths})
+    files = OpenFiles(
+        [OpenFile(fs, path, mode, compression="gzip") for path in paths],
+        mode=mode,
+        fs=fs,
+    )
+    first, affected = files.__enter__()
+    pool = fs._client
+    pending = list(pool._fds)[-1]
+    _, fd, client = pool._resolve(pending)
+    original_close = client.close_many
+    attempts = 0
+
+    def fail_close(fds, **kwargs):
+        nonlocal attempts
+        if fd in fds:
+            attempts += 1
+            if attempts < 3:
+                error = OSError(errno.EIO, "injected codec backing close")
+                error.index = fds.index(fd)
+                raise error
+        return original_close(fds, **kwargs)
+
+    monkeypatch.setattr(client, "close_many", fail_close)
+    with pytest.raises(OSError, match="injected codec backing close"):
+        files.__exit__(None, None, None)
+    assert set(pool._fds) == {pending}
+    with pytest.raises(OSError, match="injected codec backing close"):
+        affected.close()
+    assert set(pool._fds) == {pending}
+    affected.close()
+    assert first.closed and affected.closed
+    assert not pool._fds

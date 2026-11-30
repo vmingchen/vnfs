@@ -1118,9 +1118,15 @@ class _OwnedStream(io.IOBase):
         except BaseException:
             # Live native descriptors now belong to the deferred-close pool.
             # A closed owner can still retain its local mmap or cache object.
+            group = owner._buffer_group if isinstance(owner, VfsiFile) else None
             self._owner_close_pending = (
                 isinstance(owner, VfsiFile)
-                and getattr(owner, "cache", None) is not None
+                and (
+                    getattr(owner, "cache", None) is not None
+                    or (
+                        group is not None and group._finalized and owner._fd is not None
+                    )
+                )
             ) or (isinstance(owner, _OwnedStream) and owner._owner_close_pending)
             raise
         self._owner_close_pending = False
@@ -1129,10 +1135,12 @@ class _OwnedStream(io.IOBase):
         if self._closed:
             if self._owner_close_pending:
                 owner = self._owner
+                group = owner._buffer_group if isinstance(owner, VfsiFile) else None
                 if (
                     isinstance(owner, VfsiFile)
                     and not owner.closed
                     and owner.fs._client.descriptor_valid(owner._fd)
+                    and (group is None or not group._finalized)
                 ):
                     return  # The pool still owns the deferred native close.
                 self._close_owner(None, None, None)
@@ -4167,11 +4175,17 @@ class _BufferGroup:
             try:
                 self.close_all()
             except BaseException as cleanup_error:
+                # Bulk context exit requested all closes even if quiescence
+                # or local cleanup failed before reaching native CLOSE.
+                self._close_requested.update(map(id, self.files))
                 if self._wrapped_files is not None:
-                    # Wrapper close ran before native and local cleanup. Keep
-                    # the public stream able to retry a retained read cache.
+                    # Encoder finalization already ran. Keep the public
+                    # stream able to retry only its owner's cleanup.
                     for file, stream in zip(self.files, self._wrapped_files):
-                        if not file._has_read_cache():
+                        if (
+                            not file._has_read_cache()
+                            and not self.fs._client.descriptor_valid(file._fd)
+                        ):
                             continue
                         if isinstance(stream, _TextIOWrapper):
                             stream._close_failed = True
@@ -4284,9 +4298,6 @@ class _BufferGroup:
                             local_error = _finish_group_files(batch)
                             first_error = _prefer_group_error(first_error, local_error)
             if first_error is not None:
-                # Bulk context exit already requested every close. Allow a
-                # surviving member to retry without waiting for its siblings.
-                self._close_requested.update(map(id, self.files))
                 raise first_error
 
             local_error = _finish_group_files(self.files)
