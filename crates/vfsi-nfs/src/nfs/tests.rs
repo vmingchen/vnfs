@@ -2039,6 +2039,26 @@ fn live_native_setattrs_preserve_valid_siblings_across_preparation_and_wire_erro
 #[cfg(feature = "test-faults")]
 #[test]
 fn live_rename_ancestor_repair_precedes_later_alias_mutations() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vfsi_core::FailureState;
+    use vfsi_core::internal::faults::{FaultInjector, OpenFaultPoint};
+
+    struct LoseRepairReply(AtomicUsize);
+
+    impl FaultInjector for LoseRepairReply {
+        fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+            if matches!(point, OpenFaultPoint::AfterRenameCompoundReply { .. })
+                && self.0.fetch_add(1, Ordering::Relaxed) == 1
+            {
+                return Err(vfsi_core::internal::errors::transport(
+                    vfsi_core::TransportKind::Other,
+                    "lost repaired RENAME reply",
+                ));
+            }
+            Ok(())
+        }
+    }
+
     let Some(server) = crate::live_test_server() else {
         return;
     };
@@ -2046,7 +2066,7 @@ fn live_rename_ancestor_repair_precedes_later_alias_mutations() {
         .unwrap_or_else(|_| "1".into())
         .parse()
         .unwrap();
-    for source_link in [false, true] {
+    for (source_link, lost_reply) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
         let root = PathBuf::from(format!(
             "/vfsi-rename-repair-{}-{source_link}",
@@ -2085,15 +2105,33 @@ fn live_rename_ancestor_repair_precedes_later_alias_mutations() {
                 FileOperand::from_os_path(&real.join("final")),
             ),
         ];
+        let fault = Arc::new(LoseRepairReply(AtomicUsize::new(0)));
+        if lost_reply {
+            fs.set_fault_injector(fault.clone());
+        }
         let results = fs.vrename_nfs(&pairs).unwrap();
-        assert!(
-            results.iter().all(Result::is_ok),
-            "{source_link}: {results:?}"
-        );
+        let (present, absent) = if lost_reply {
+            assert_eq!(fault.0.load(Ordering::Relaxed), 2);
+            assert_eq!(
+                results[0].as_ref().unwrap_err().state(),
+                FailureState::Unknown
+            );
+            assert_eq!(
+                results[1].as_ref().unwrap_err().state(),
+                FailureState::NotAttempted
+            );
+            ("middle", "final")
+        } else {
+            assert!(
+                results.iter().all(Result::is_ok),
+                "{source_link}: {results:?}"
+            );
+            ("final", "middle")
+        };
         assert!(!fs.exists_impl(&real.join("old")).unwrap());
-        assert!(!fs.exists_impl(&real.join("middle")).unwrap());
+        assert!(!fs.exists_impl(&real.join(absent)).unwrap());
         let file = fs
-            .open_raw_impl(&real.join("final"), libc::O_RDONLY, 0)
+            .open_raw_impl(&real.join(present), libc::O_RDONLY, 0)
             .unwrap();
         assert_eq!(fs.read_raw_impl(&file, 0, 32).unwrap(), b"identity");
         fs.close_impl(&file).unwrap();
