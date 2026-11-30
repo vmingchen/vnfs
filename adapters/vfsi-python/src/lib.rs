@@ -1331,6 +1331,10 @@ impl MountConfiguration {
     fn read_only(&self) -> bool {
         self.spec.read_only()
     }
+    #[getter]
+    fn _local_identity_domain(&self) -> Option<(u64, u128)> {
+        self.resolved.get()?.local_identity_domain()
+    }
 }
 
 #[cfg(feature = "nfs")]
@@ -2820,7 +2824,7 @@ impl NfsClient {
         self.with_fs(py, move |fs| {
             // Only the owning pool uses this cleanup path, after a failed
             // close may already have transferred ownership into the backend.
-            let outcomes = if _deferred {
+            let mut outcomes = if _deferred {
                 Ok(files
                     .iter()
                     .map(|file| {
@@ -2845,7 +2849,21 @@ impl NfsClient {
                     .filter(|(_, outcome)| outcome.is_ok())
                     .map(|(file, _)| file.fd().expect("validated descriptor") as i64),
             )?;
-            let Some(index) = outcomes.iter().position(Result::is_err) else {
+            // Report a lost session even if an earlier deferred cleanup
+            // failure is also uncertain. The pool uses it to retire the owner.
+            let lost_session = outcomes.iter().position(|result| {
+                result.as_ref().err().is_some_and(|error| {
+                    error.state() == vfsi_core::FailureState::Unknown
+                        && vfsi_core::transport_kind(error.cause()).is_some_and(|kind| {
+                            !matches!(
+                                kind,
+                                vfsi_core::TransportKind::InvalidReply
+                                    | vfsi_core::TransportKind::Auth
+                            )
+                        })
+                })
+            });
+            let Some(index) = lost_session.or_else(|| preferred_failed_slot(&outcomes)) else {
                 return Ok(());
             };
             // Independent successes can follow the selected failure. Keep
@@ -2856,17 +2874,12 @@ impl NfsClient {
                 .enumerate()
                 .filter_map(|(index, result)| result.is_ok().then_some(index))
                 .collect();
-            let cause = outcomes
-                .into_iter()
-                .nth(index)
-                .unwrap()
-                .unwrap_err()
-                .into_cause();
-            let error = to_py_err(cause, None, Some(index));
+            let error = outcomes.swap_remove(index).unwrap_err();
             Python::attach(|py| {
-                let _ = error.value(py).setattr("_closed_indices", closed);
-            });
-            Err(error)
+                let error = to_py_op_err(py, None, Some(index), error)?;
+                error.value(py).setattr("_closed_indices", closed)?;
+                Err(error)
+            })
         })
     }
 

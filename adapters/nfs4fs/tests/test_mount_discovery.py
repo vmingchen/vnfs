@@ -199,3 +199,161 @@ def test_replaced_mount_directory_is_rejected_before_reconnecting():
         original.rmdir()
         if saved.exists():
             saved.rmdir()
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_mounted_transfers_reject_same_file_without_truncation(alias):
+    mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
+    if not mount:
+        pytest.skip("set VFSI_NFS_TEST_MOUNT to require live mount coverage")
+    directory = Path(mount) / (".nfs4fs-transfer-" + uuid.uuid4().hex)
+    directory.mkdir()
+    try:
+        with fsspec.filesystem("nfs4", mount=directory, skip_instance_cache=True) as fs:
+            payload = b"keep the original data"
+            fs.pipe_file("/data", payload)
+            local = directory / "data"
+            if alias:
+                local = directory / "alias"
+                os.link(directory / "data", local)
+            for copy in (
+                lambda: fs.get_file("/data", local),
+                lambda: fs.get(["/data"], [local]),
+                lambda: fs.get(["/data"], [local], block_size=4),
+                lambda: fs.put_file(local, "/data"),
+                lambda: fs.put([local], ["/data"]),
+                lambda: fs.put([local], ["/data"], block_size=4),
+            ):
+                with pytest.raises(shutil.SameFileError):
+                    copy()
+                assert fs.cat_file("/data") == payload
+                assert local.read_bytes() == payload
+    finally:
+        shutil.rmtree(directory)
+
+
+@pytest.mark.parametrize("method", ["get", "put"])
+def test_mounted_pair_checks_opened_identity_after_path_replacement(
+    method, monkeypatch
+):
+    mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
+    if not mount:
+        pytest.skip("set VFSI_NFS_TEST_MOUNT to require live mount coverage")
+    directory = Path(mount) / (".nfs4fs-transfer-" + uuid.uuid4().hex)
+    directory.mkdir()
+    try:
+        with fsspec.filesystem("nfs4", mount=directory, skip_instance_cache=True) as fs:
+            payload = b"keep the original data"
+            fs.pipe({"/protected": payload, "/candidate": b"other file"})
+            protected = directory / "protected"
+            candidate = directory / "candidate"
+            open_descriptor = fs._open_descriptor
+
+            def open_replacement(path, mode, **kwargs):
+                if path == "/candidate":
+                    candidate.unlink()
+                    os.link(protected, candidate)
+                return open_descriptor(path, mode, **kwargs)
+
+            monkeypatch.setattr(fs, "_open_descriptor", open_replacement)
+            with pytest.raises(shutil.SameFileError):
+                if method == "get":
+                    fs.get(["/candidate"], [protected])
+                else:
+                    fs.put([protected], ["/candidate"])
+            assert protected.read_bytes() == payload
+            assert candidate.read_bytes() == payload
+    finally:
+        shutil.rmtree(directory)
+
+
+def test_mounted_bounded_get_keeps_local_data_on_read_error(tmp_path, monkeypatch):
+    mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
+    if not mount:
+        pytest.skip("set VFSI_NFS_TEST_MOUNT to require live mount coverage")
+    directory = Path(mount) / (".nfs4fs-transfer-" + uuid.uuid4().hex)
+    directory.mkdir()
+    try:
+        with fsspec.filesystem("nfs4", mount=directory, skip_instance_cache=True) as fs:
+            fs.pipe_file("/source", b"new data")
+            destination = tmp_path / "destination"
+            destination.write_bytes(b"original data")
+
+            def broken_read(*args):
+                raise OSError(errno.EIO, "injected READ failure")
+
+            monkeypatch.setattr(fs._client, "pread", broken_read)
+            with pytest.raises(OSError, match="injected READ failure"):
+                fs.get(["/source"], [destination])
+            assert destination.read_bytes() == b"original data"
+    finally:
+        shutil.rmtree(directory)
+
+
+def test_mounted_bounded_put_keeps_remote_data_on_read_error(monkeypatch):
+    from contextlib import contextmanager
+
+    from vfsi_fsspec import _fs
+
+    mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
+    if not mount:
+        pytest.skip("set VFSI_NFS_TEST_MOUNT to require live mount coverage")
+    directory = Path(mount) / (".nfs4fs-transfer-" + uuid.uuid4().hex)
+    directory.mkdir()
+    try:
+        with fsspec.filesystem("nfs4", mount=directory, skip_instance_cache=True) as fs:
+            fs.pipe({"/source": b"new data", "/destination": b"original data"})
+            source_path = directory / "source"
+            open_transfer = _fs._open_local_transfer
+
+            class BrokenReader:
+                def read(self, size):
+                    raise OSError(errno.EIO, "injected local read failure")
+
+            @contextmanager
+            def open_broken(path, mode, *args, **kwargs):
+                with open_transfer(path, mode, *args, **kwargs) as (file, attrs):
+                    yield (BrokenReader() if path == source_path else file), attrs
+
+            monkeypatch.setattr(_fs, "_open_local_transfer", open_broken)
+            with pytest.raises(OSError, match="injected local read failure"):
+                fs.put([source_path], ["/destination"])
+            assert fs.cat_file("/destination") == b"original data"
+    finally:
+        shutil.rmtree(directory)
+
+
+@pytest.mark.parametrize("batch_limit", [4, 32])
+def test_mounted_bounded_get_completes_file_that_grew_at_open(
+    tmp_path, monkeypatch, batch_limit
+):
+    mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
+    if not mount:
+        pytest.skip("set VFSI_NFS_TEST_MOUNT to require live mount coverage")
+    directory = Path(mount) / (".nfs4fs-transfer-" + uuid.uuid4().hex)
+    directory.mkdir()
+    try:
+        with fsspec.filesystem(
+            "nfs4",
+            mount=directory,
+            max_batch_bytes=batch_limit,
+            skip_instance_cache=True,
+        ) as fs:
+            fs.pipe_file("/source", b"one")
+            pread = fs._client.pread
+            payload = b"one and a grown tail"
+            grown = False
+
+            def grow_then_read(*args):
+                nonlocal grown
+                if not grown:
+                    grown = True
+                    fs.pipe_file("/source", payload)
+                return pread(*args)
+
+            monkeypatch.setattr(fs._client, "pread", grow_then_read)
+            destination = tmp_path / "destination"
+            fs.get(["/source"], [destination])
+            assert destination.read_bytes() == payload
+    finally:
+        shutil.rmtree(directory)

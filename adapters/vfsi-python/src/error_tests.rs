@@ -124,7 +124,12 @@ fn scalar_errors_use_portable_categories_and_linux_errno() {
 fn vector_close_errors_preserve_exact_successful_indices() {
     Python::initialize();
     Python::attach(|py| {
-        for transport in [false, true] {
+        for (transport, earlier_uncertain, invalid_reply) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let root = prr_test_support::TestRoot::new();
             let mut backend = prr_test_support::FaultBackend::new(&root.0, None);
             let files: Vec<_> = (0..3)
@@ -141,19 +146,44 @@ fn vector_close_errors_preserve_exact_successful_indices() {
                         .unwrap() as i64
                 })
                 .collect();
-            let cause = if transport {
-                vfsi_core::internal::errors::transport(
-                    vfsi_core::TransportKind::Other,
-                    "lost close",
-                )
+            let cause = if invalid_reply {
+                vfsi_core::internal::errors::invalid_reply("malformed CLOSE reply")
             } else {
                 std::io::Error::from_raw_os_error(libc::EACCES)
             };
-            backend
-                .close_item_errors
-                .push((0, vfsi_core::OpError::not_attempted(cause)));
+            let earlier = if earlier_uncertain {
+                vfsi_core::OpError::unknown(cause, None)
+            } else {
+                vfsi_core::OpError::not_attempted(cause)
+            };
+            backend.close_item_errors.push((0, earlier));
+            if transport {
+                backend.close_item_errors.push((
+                    1,
+                    vfsi_core::OpError::unknown(
+                        vfsi_core::internal::errors::transport(
+                            vfsi_core::TransportKind::Other,
+                            "lost close",
+                        ),
+                        None,
+                    ),
+                ));
+            }
             let client = prr_test_support::client(backend);
             let error = client.close_many(py, files, false).unwrap_err();
+            assert_eq!(
+                error
+                    .value(py)
+                    .getattr("failure_state")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                if transport {
+                    "unknown"
+                } else {
+                    "not_attempted"
+                }
+            );
             assert_eq!(
                 error
                     .value(py)
@@ -161,7 +191,7 @@ fn vector_close_errors_preserve_exact_successful_indices() {
                     .unwrap()
                     .extract::<usize>()
                     .unwrap(),
-                0
+                usize::from(transport)
             );
             assert_eq!(
                 error
@@ -170,7 +200,7 @@ fn vector_close_errors_preserve_exact_successful_indices() {
                     .unwrap()
                     .extract::<Vec<usize>>()
                     .unwrap(),
-                [1, 2]
+                if transport { vec![2] } else { vec![1, 2] }
             );
         }
     });

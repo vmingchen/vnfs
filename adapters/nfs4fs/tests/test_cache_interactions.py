@@ -1995,3 +1995,125 @@ def test_explicit_cache_save_checkpoint_includes_all_live_readers(tmp_path, grou
                 cache.save_cache()
                 observer.load_cache()
                 assert observer._metadata.cached_files[-1]["/data"]["blocks"] == {0, 1}
+
+
+def test_pop_cache_respects_readonly_seed_precedence(tmp_path):
+    target, writable = _persistent_fs(tmp_path)
+    with target:
+        payload = b"cached in two layers"
+        target.pipe_file("/data", payload)
+        seed_storage = tmp_path / "seed"
+        seed = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=str(seed_storage),
+            skip_instance_cache=True,
+        )
+        assert _read(seed, "/data") == payload
+        assert _read(writable, "/data") == payload
+        writable_storage = tmp_path / "cache"
+        backing = writable_storage / writable._metadata.cached_files[-1]["/data"]["fn"]
+        layered = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=[str(seed_storage), str(writable_storage)],
+            skip_instance_cache=True,
+        )
+        with pytest.raises(PermissionError, match="writable cache location"):
+            layered.pop_from_cache("/data")
+        assert backing.read_bytes() == payload
+        writable.load_cache()
+        assert "/data" in writable._metadata.cached_files[-1]
+        assert _read(layered, "/data") == payload
+
+
+@pytest.mark.parametrize("access", ["rb", "br", "grouped"])
+@pytest.mark.parametrize("recreate", [False, True])
+def test_evicted_readonly_seed_falls_back_to_source(
+    tmp_path, monkeypatch, access, recreate
+):
+    from fsspec.core import OpenFile, OpenFiles
+    from vfsi_fsspec import _blockcache
+
+    target, _ = _persistent_fs(tmp_path)
+    with target:
+        payload = b"seed can disappear during open"
+        target.pipe_file("/data", payload)
+        seed_storage = tmp_path / "seed"
+        seed = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=str(seed_storage),
+            skip_instance_cache=True,
+        )
+        assert _read(seed, "/data") == payload
+        layered = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=[str(seed_storage), str(tmp_path / "writable")],
+            skip_instance_cache=True,
+        )
+        open_generation = _blockcache._open_complete_generation
+        evicted = False
+
+        def evict_before_open(cache_fs, path, detail, filename):
+            nonlocal evicted
+            if not evicted:
+                evicted = True
+                seed.pop_from_cache(path)
+                if recreate:
+                    with seed.open(path, "rb"):
+                        assert (seed_storage / detail["fn"]).exists()
+            return open_generation(cache_fs, path, detail, filename)
+
+        monkeypatch.setattr(_blockcache, "_open_complete_generation", evict_before_open)
+        if access == "grouped":
+            files = [OpenFile(layered, "/data", "rb") for _ in range(2)]
+            with OpenFiles(files, mode="rb", fs=layered) as opened:
+                assert [file.read() for file in opened] == [payload, payload]
+        else:
+            with layered.open("/data", access) as file:
+                assert file.read() == payload
+        assert evicted
+
+
+def test_missing_readonly_seed_source_rebases_group_error(tmp_path, monkeypatch):
+    from fsspec.core import OpenFile, OpenFiles
+    from vfsi_fsspec import _blockcache
+
+    target, _ = _persistent_fs(tmp_path)
+    with target:
+        target.pipe({"/first": b"one", "/later": b"two"})
+        seed_storage = tmp_path / "seed"
+        seed = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=str(seed_storage),
+            skip_instance_cache=True,
+        )
+        for path in ("/first", "/later"):
+            _read(seed, path)
+        layered = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=[str(seed_storage), str(tmp_path / "writable")],
+            skip_instance_cache=True,
+        )
+        open_generation = _blockcache._open_complete_generation
+
+        def remove_before_open(cache_fs, path, detail, filename):
+            if path == "/later":
+                seed.pop_from_cache(path)
+                (tmp_path / "remote" / "later").unlink()
+            return open_generation(cache_fs, path, detail, filename)
+
+        monkeypatch.setattr(
+            _blockcache, "_open_complete_generation", remove_before_open
+        )
+        files = [OpenFile(layered, path, "rb") for path in ("/first", "/later")]
+        with pytest.raises(FileNotFoundError) as error, OpenFiles(
+            files, mode="rb", fs=layered
+        ):
+            pytest.fail("missing source unexpectedly opened")
+        assert error.value.index == 1
+        assert error.value.filename == "/later"

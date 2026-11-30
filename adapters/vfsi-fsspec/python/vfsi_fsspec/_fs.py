@@ -147,6 +147,15 @@ def _is_uncertain_mutation(error):
     )
 
 
+def _prepend_read_prefix(error, prefix, offset):
+    error.read_prefix = bytes(prefix) + getattr(error, "read_prefix", b"")
+    error.read_offset = offset
+    if not hasattr(error, "read_eof"):
+        error.read_eof = False
+    if getattr(error, "failure_state", None) == "not_attempted":
+        error.failure_state = "failed"
+
+
 def _can_reconnect(error):
     return _is_transport_error(error) and getattr(
         error, "transport_kind", None
@@ -2117,10 +2126,15 @@ class _RawVfsiFile(io.RawIOBase):
                     if (
                         self._require_regular
                         and self._base_mode == "w"
-                        and self.fs._nonblocking_upload
+                        and (
+                            self.fs._nonblocking_upload
+                            or self.fs._mount_identity_domain is not None
+                        )
                     ):
                         _check_transfer_destination(
-                            transfer_source, self.path, _handle_identity(attrs)
+                            transfer_source,
+                            self.path,
+                            self.fs._local_transfer_identity(_handle_identity(attrs)),
                         )
                         self.fs._client.ftruncate(fd, 0)
             except BaseException:
@@ -2162,12 +2176,36 @@ class _RawVfsiFile(io.RawIOBase):
                 _is_transport_error(error) and not _can_reconnect(error)
             ):
                 raise
-            if not stale:
-                self.fs._client.reconnect_descriptor(fd)
-            self._fd = None
-            self._fd_generation = None
-            fd = self._ensure_open()
-            return self.fs._client.pread(fd, length, offset)
+            prefix = getattr(error, "read_prefix", b"")
+            if (
+                type(prefix) is not bytes
+                or len(prefix) > length
+                or getattr(error, "read_offset", offset) != offset
+            ):
+                prefix = b""
+            if getattr(error, "read_eof", False) or (prefix and len(prefix) == length):
+                raise
+            try:
+                if not stale:
+                    self.fs._client.reconnect_descriptor(fd)
+                self._fd = None
+                self._fd_generation = None
+                fd = self._ensure_open()
+            except (OSError, NotImplementedError) as recovery:
+                if prefix and recovery is not error:
+                    raise error from recovery
+                raise
+            try:
+                suffix = self.fs._client.pread(
+                    fd, length - len(prefix), offset + len(prefix)
+                )
+            except (OSError, NotImplementedError) as retry:
+                if prefix and retry is not error:
+                    if getattr(retry, "failure_state", None) == "not_attempted":
+                        raise error from retry
+                    _prepend_read_prefix(retry, prefix, offset)
+                raise
+            return prefix + suffix if prefix else suffix
 
     def _pread(self, length):
         return self._pread_at(self._pos, length)
@@ -2258,13 +2296,18 @@ class _RawVfsiFile(io.RawIOBase):
         chunks = []
         remaining = size
         position = self._pos
-        while remaining > 0:
-            chunk = self._pread_at(position, min(remaining, self._MAX_READ))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            position += len(chunk)
-            remaining -= len(chunk)
+        try:
+            while remaining > 0:
+                chunk = self._pread_at(position, min(remaining, self._MAX_READ))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                position += len(chunk)
+                remaining -= len(chunk)
+        except (OSError, NotImplementedError) as error:
+            if chunks:
+                _prepend_read_prefix(error, b"".join(chunks), self._pos)
+            raise
         # An exception from a later chunk leaves the cursor at the start of
         # the call, since no bytes were returned to the application.
         data = b"".join(chunks)
@@ -3577,15 +3620,6 @@ class _BufferGroup:
             file._raw._fd_generation = client.generation
         return errors or None
 
-    @staticmethod
-    def _prepend_read_prefix(error, prefix, offset):
-        error.read_prefix = bytes(prefix) + getattr(error, "read_prefix", b"")
-        error.read_offset = offset
-        if not hasattr(error, "read_eof"):
-            error.read_eof = False
-        if getattr(error, "failure_state", None) == "not_attempted":
-            error.failure_state = "failed"
-
     def _read_error_matches_file(self, error, file):
         index = getattr(error, "index", None)
         if index is not None and (
@@ -3629,13 +3663,13 @@ class _BufferGroup:
                 if len(pending) == 1:
                     index = pending[0]
                     if self._read_error_matches_file(error, files[index]):
-                        self._prepend_read_prefix(error, partial[index], offsets[index])
+                        _prepend_read_prefix(error, partial[index], offsets[index])
                 raise
             remaining = []
             for position, index in enumerate(pending):
                 if position in failures:
                     error = _oserror(failures[position], files[index].path)
-                    self._prepend_read_prefix(error, partial[index], offsets[index])
+                    _prepend_read_prefix(error, partial[index], offsets[index])
                     errors[index] = error
                     data[index] = None
                 elif more[position]:
@@ -3708,7 +3742,7 @@ class _BufferGroup:
                             # A rejected suffix did not replace the first read failure.
                             continue
                         if prefix:
-                            self._prepend_read_prefix(result, prefix, offsets[index])
+                            _prepend_read_prefix(result, prefix, offsets[index])
                     else:
                         result = prefix + result
                     outcomes[index] = result
@@ -4933,6 +4967,9 @@ class VfsiFileSystem(AbstractFileSystem):
             factory_args,
             size=self.connection_pool_size,
             auto_reconnect=self.auto_reconnect,
+        )
+        self._mount_identity_domain = getattr(
+            _mount_config, "_local_identity_domain", None
         )
         self._reset_cache_locks()
         self._dircache_generation = self._client.generation
@@ -7043,6 +7080,18 @@ class VfsiFileSystem(AbstractFileSystem):
         # Codec construction is application code; only the bare OPEN is indexed.
         return _open_with_wrappers(self, open_native, path, mode, **open_kwargs)
 
+    def _on_mounted_device(self, device):
+        domain = self._mount_identity_domain
+        return domain is not None and device == domain[0]
+
+    def _local_transfer_identity(self, identity):
+        if identity is None or self.backend == "dummy":
+            return identity
+        domain = self._mount_identity_domain
+        if domain is not None and identity[0] == domain[1]:
+            return domain[0], identity[1]
+        return None
+
     def _download_file_streamed(
         self,
         internal,
@@ -7052,6 +7101,7 @@ class VfsiFileSystem(AbstractFileSystem):
         outfile=None,
         input_index=None,
         source_size=None,
+        buffer_limit=None,
         **open_kwargs,
     ):
         from fsspec.implementations.local import LocalFileSystem
@@ -7078,12 +7128,26 @@ class VfsiFileSystem(AbstractFileSystem):
             empty_budget = self.read_all_max_total_bytes == 0
             if empty_budget:
                 _require_empty_read(remote, internal, 0)
+            buffered = None
+            tail = b""
+            if (
+                buffer_limit is not None
+                and not empty_budget
+                and source_size is not None
+                and source_size <= buffer_limit
+            ):
+                # Probe past the pinned size so growth cannot look like EOF.
+                first = min(source_size + 1, buffer_limit)
+                buffered = remote.read(first)
+                if len(buffered) == first and first < buffer_limit:
+                    buffered += remote.read(buffer_limit - first)
+                if len(buffered) == buffer_limit:
+                    tail = remote.read(1)
             if outfile is None:
-                transfer_source = None
-                if self.backend == "dummy":
-                    identity = getattr(getattr(remote, "_raw", None), "_identity", None)
-                    if identity is not None:
-                        transfer_source = (internal, identity)
+                identity = self._local_transfer_identity(
+                    getattr(getattr(remote, "_raw", None), "_identity", None)
+                )
+                transfer_source = None if identity is None else (internal, identity)
                 local = LocalFileSystem(auto_mkdir=True)
                 local.makedirs(local._parent(lpath), exist_ok=True)
                 outfile, _ = stack.enter_context(
@@ -7091,6 +7155,12 @@ class VfsiFileSystem(AbstractFileSystem):
                         lpath, "wb", input_index, transfer_source=transfer_source
                     )
                 )
+            if buffered is not None:
+                _write_fully(outfile, buffered, on_progress=callback.relative_update)
+                if not tail:
+                    return
+                del buffered
+                _write_fully(outfile, tail, on_progress=callback.relative_update)
             if not empty_budget:
                 self._copy_remote_to_fileobj(
                     internal,
@@ -7232,7 +7302,15 @@ class VfsiFileSystem(AbstractFileSystem):
                 )
         if not pairs:
             return
-        if kwargs:
+        if kwargs or self._mount_identity_domain is not None:
+            # With a kernel mount, source metadata from before a path read
+            # cannot identify the object actually read. Pin it before opening
+            # any local destination that might alias it.
+            buffer_limit = (
+                None
+                if kwargs
+                else min(self.max_batch_bytes, self.read_all_max_total_bytes)
+            )
             for remote_path, local_path, _, public_index in pairs:
                 with callback.branched(remote_path, local_path) as child:
                     self._download_file_streamed(
@@ -7240,6 +7318,7 @@ class VfsiFileSystem(AbstractFileSystem):
                         local_path,
                         child,
                         input_index=public_index,
+                        buffer_limit=buffer_limit,
                         **kwargs,
                     )
                 callback.relative_update()
@@ -7295,8 +7374,10 @@ class VfsiFileSystem(AbstractFileSystem):
                         local.makedirs(local._parent(local_path), exist_ok=True)
                         transfer_source = None
                         attrs = stats[public_index]
-                        if self.backend == "dummy" and attrs is not None:
-                            identity = _handle_identity(attrs)
+                        if attrs is not None:
+                            identity = self._local_transfer_identity(
+                                _handle_identity(attrs)
+                            )
                             if identity is not None:
                                 transfer_source = (remote_path, identity)
                         with _open_local_transfer(
@@ -7319,6 +7400,7 @@ class VfsiFileSystem(AbstractFileSystem):
         callback,
         *,
         source_size=None,
+        buffer_limit=None,
         create_parents=False,
         input_index=None,
         **open_kwargs,
@@ -7332,7 +7414,14 @@ class VfsiFileSystem(AbstractFileSystem):
                 _open_local_transfer(local_path, "rb", input_index)
             )
             callback.set_size(attrs.st_size if source_size is None else source_size)
-            if mode == "overwrite" and self.backend == "dummy":
+            buffered = (
+                source.read(buffer_limit + 1)
+                if buffer_limit is not None and attrs.st_size <= buffer_limit
+                else None
+            )
+            if mode == "overwrite" and (
+                self.backend == "dummy" or self._on_mounted_device(attrs.st_dev)
+            ):
                 open_kwargs["_regular_file"] = True
                 open_kwargs["_transfer_source"] = (
                     local_path,
@@ -7355,6 +7444,12 @@ class VfsiFileSystem(AbstractFileSystem):
                     input_index,
                     **open_kwargs,
                 )
+            if buffered is not None:
+                _write_fully(remote, buffered, on_progress=on_progress)
+                if len(buffered) <= buffer_limit:
+                    return
+                del buffered
+
             while True:
                 chunk = source.read(min(self.transfer_chunk_size, self.max_batch_bytes))
                 if not chunk:
@@ -7534,7 +7629,9 @@ class VfsiFileSystem(AbstractFileSystem):
             for path, _, index in pairs
         ]
 
-        def upload_streamed(local_path, remote_path, size, public_index):
+        def upload_streamed(
+            local_path, remote_path, size, public_index, *, buffer_limit=None
+        ):
             with callback.branched(local_path, remote_path) as child:
                 self._upload_file_streamed(
                     local_path,
@@ -7542,6 +7639,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     mode,
                     child,
                     source_size=size,
+                    buffer_limit=buffer_limit,
                     input_index=public_index,
                     **kwargs,
                 )
@@ -7578,7 +7676,7 @@ class VfsiFileSystem(AbstractFileSystem):
                             _check_transfer_destination(
                                 (local_path, identity),
                                 path,
-                                _handle_identity(attr),
+                                self._local_transfer_identity(_handle_identity(attr)),
                                 index,
                             )
                     except shutil.SameFileError as error:
@@ -7633,7 +7731,27 @@ class VfsiFileSystem(AbstractFileSystem):
                     fh,
                     attrs,
                 ):
-                    data = fh.read(remaining + 1)
+                    same_mount = (
+                        mode == "overwrite"
+                        and not self._intrans
+                        and self._on_mounted_device(attrs.st_dev)
+                    )
+                    if not same_mount:
+                        data = fh.read(remaining + 1)
+                if same_mount:
+                    # Check the actual remote descriptor before truncating.
+                    # A path-based write can reach a replacement hard link.
+                    upload_batched(staged)
+                    staged = []
+                    staged_bytes = 0
+                    upload_streamed(
+                        local_path,
+                        remote_path,
+                        sizes[i],
+                        public_index,
+                        buffer_limit=self.max_batch_bytes,
+                    )
+                    continue
                 if len(data) > remaining:
                     upload_batched(staged)
                     staged = []
@@ -7643,6 +7761,19 @@ class VfsiFileSystem(AbstractFileSystem):
                             fh,
                             attrs,
                         ):
+                            if (
+                                mode == "overwrite"
+                                and not self._intrans
+                                and self._on_mounted_device(attrs.st_dev)
+                            ):
+                                upload_streamed(
+                                    local_path,
+                                    remote_path,
+                                    sizes[i],
+                                    public_index,
+                                    buffer_limit=self.max_batch_bytes,
+                                )
+                                continue
                             data = fh.read(self.max_batch_bytes + 1)
                     if len(data) > self.max_batch_bytes:
                         upload_streamed(local_path, remote_path, sizes[i], public_index)
@@ -7713,6 +7844,8 @@ class VfsiFileSystem(AbstractFileSystem):
 
     def _open_descriptor(self, path, mode, *, regular=False, transfer_source=None):
         native = self._native_path(path)
+        if regular and mode == "wb" and self._mount_identity_domain is not None:
+            return self._client.open(native, mode, _defer_truncate=True)
         if regular and mode == "wb" and self.backend == "dummy":
             if self._nonblocking_upload:
                 try:

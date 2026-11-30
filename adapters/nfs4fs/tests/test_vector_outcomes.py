@@ -335,3 +335,52 @@ def test_native_append_rejects_non_append_descriptors(dummy_fs):
         client.close_many([regular, append])
     assert fs.cat_file("/regular") == b"abcd"
     assert fs.cat_file("/append") == b"1234?"
+
+
+@pytest.mark.parametrize(
+    "outcome", ["success", "retry_failure", "not_attempted", "reopen_failure", "eof"]
+)
+def test_scalar_recovery_preserves_confirmed_prefix(dummy_fs, monkeypatch, outcome):
+    fs = dummy_fs
+    fs.pipe_file("/data", b"abcdefgh")
+    with fs.open("/data", "rb", cache_type="none") as file:
+        calls = []
+        first = failure(b"abc", eof=outcome == "eof")
+        second = failure(b"d")
+        second.read_offset = 3
+        if outcome == "not_attempted":
+            second = ConnectionError("retry rejected")
+            second.failure_state = "not_attempted"
+        reconnect = fs._client.reconnect_descriptor
+
+        def pread(fd, length, offset):
+            calls.append((length, offset))
+            if len(calls) == 1:
+                raise first
+            if outcome in ("retry_failure", "not_attempted"):
+                raise second
+            return b"defgh"
+
+        def reconnect_descriptor(token):
+            if outcome == "reopen_failure":
+                raise ConnectionError("reconnect failed")
+            return reconnect(token)
+
+        monkeypatch.setattr(fs._client, "pread", pread)
+        monkeypatch.setattr(fs._client, "reconnect_descriptor", reconnect_descriptor)
+        if outcome == "success":
+            assert file.read(8) == b"abcdefgh"
+            assert file.tell() == 8
+        else:
+            with pytest.raises(ConnectionError) as caught:
+                file.read(8)
+            assert caught.value is (second if outcome == "retry_failure" else first)
+            assert caught.value.read_prefix == (
+                b"abcd" if outcome == "retry_failure" else b"abc"
+            )
+            assert caught.value.read_offset == 0
+            assert file.tell() == 0
+        expected = [(8, 0)]
+        if outcome in ("success", "retry_failure", "not_attempted"):
+            expected.append((5, 3))
+        assert calls == expected

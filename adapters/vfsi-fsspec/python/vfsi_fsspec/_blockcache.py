@@ -117,11 +117,17 @@ def _cache_path(cache_fs, path):
     return cache_fs.fs._checked_strip_protocol(path)
 
 
-def _load_json_metadata(filename):
+def _metadata_version(attrs):
+    return attrs.st_dev, attrs.st_ino, attrs.st_size, attrs.st_mtime_ns
+
+
+def _load_json_metadata(filename, *, seed_versions=None):
     # fsspec versions that still support Python 3.9 can fall back to pickle.
     try:
         with open(filename, encoding="utf-8") as file:
             records = json.load(file)
+            if seed_versions is not None and filename in seed_versions:
+                seed_versions[filename] = _metadata_version(os.fstat(file.fileno()))
         if not isinstance(records, dict):
             raise ValueError("Cache metadata must map paths to records")
         names = set()
@@ -761,15 +767,19 @@ def _pop_writable_cache_file(cache_fs, path):
     normalized = _cache_path(cache_fs, path)
     with _cache_lock(cache_fs):
         cache_fs.load_cache()
-        writable = cache_fs._metadata.cached_files[-1]
-        detail = writable.pop(normalized, None)
-        if detail is None:
-            if cache_fs._metadata.check_file(normalized, None):
+        selected = cache_fs._metadata.check_file(normalized, None)
+        if selected:
+            layer, _ = _record_backing_path(cache_fs, normalized, *selected)
+            if layer != len(cache_fs.storage) - 1:
                 raise PermissionError(
                     "Can only delete cached file in last, writable cache location"
                 )
+        writable = cache_fs._metadata.cached_files[-1]
+        detail = writable.get(normalized)
+        if detail is None:
             return
         filename = _backing_path(cache_fs, detail)
+        del writable[normalized]
         # CacheMetadata.save() merges entries from the previous on-disk file,
         # which resurrects a deletion. Replace the writable generation first.
         _save_writable_metadata(cache_fs)
@@ -1013,9 +1023,42 @@ def _discard_unpublished_scalar_backing(cache_fs, path, filename, exc_type, erro
             raise error from cleanup
 
 
-def _open_complete_generation(cache_fs, path, filename):
-    file = open(filename, "rb")
+def _open_complete_generation(cache_fs, path, detail, filename):
     try:
+        file = open(filename, "rb")
+    except FileNotFoundError:
+        layer, _ = _record_backing_path(cache_fs, path, detail, filename)
+        if layer == len(cache_fs.storage) - 1:
+            raise
+        _invalidate_readonly_generation(cache_fs, layer, path)
+        return None
+    try:
+        if len(cache_fs.storage) > 1:
+            layer, _ = _record_backing_path(cache_fs, path, detail, filename)
+            if layer < len(cache_fs.storage) - 1:
+                # A separate writer can retire the seed while we hold only our
+                # own writable lock, then reuse its mapper name. Verify the
+                # metadata still describes the open fd before serving it.
+                metadata = os.path.join(cache_fs.storage[layer], "cache")
+                versions = cache_fs.__dict__.get("_vfsi_seed_versions", {})
+                try:
+                    version = _metadata_version(os.stat(metadata))
+                    if versions.get(metadata) == version:
+                        current = detail
+                    else:
+                        current = _load_json_metadata(metadata).get(path)
+                except FileNotFoundError:
+                    current = None
+                if (
+                    current is None
+                    or current.get("blocks") is not True
+                    or current.get(_CACHE_FORMAT_KEY) == _INVALID_CACHE_FORMAT
+                    or _generation(current) != _generation(detail)
+                    or os.fstat(file.fileno()).st_size != detail.get("size")
+                ):
+                    _invalidate_readonly_generation(cache_fs, layer, path)
+                    file.close()
+                    return None
         return _OwnedStream(file, file, fs=cache_fs.fs, path=path)
     except BaseException as error:
         _close_reader_on_exit(file, type(error), error, error.__traceback__)
@@ -1118,12 +1161,22 @@ def _open_many_with_cache(cache_fs, open_files):
     remote_files = []
     metadata_changed = False
     try:
-        for index, record in enumerate(records):
-            if record["detail"]["blocks"] is True:
+        refreshed = {}
+        for index, path in enumerate(paths):
+            record = records[index] = refreshed.get(path, records[index])
+            while record["detail"]["blocks"] is True:
                 results[index] = _open_complete_generation(
-                    cache_fs, paths[index], record["filename"]
+                    cache_fs, path, record["detail"], record["filename"]
                 )
-            else:
+                if results[index] is not None:
+                    break
+                try:
+                    record = _prepare_cache_records(cache_fs, [path])[0]
+                except Exception as error:
+                    _rebase_error(error, [index], [path])
+                    raise
+                records[index] = refreshed[path] = record
+            if results[index] is None:
                 remote_indices.append(index)
 
         if remote_indices:
@@ -1435,8 +1488,21 @@ def _install_fsspec_blockcache_wrappers():
             return original_load_cache(cache_fs)
         with _cache_lock(cache_fs):
             metadata = cache_fs._metadata
-            if metadata._load is not _load_json_metadata:
-                metadata._load = _load_json_metadata
+            versions = fields.get("_vfsi_seed_versions")
+            if versions is not None:
+                for filename in versions:
+                    versions[filename] = None
+            elif metadata._load is not _load_json_metadata:
+                if len(cache_fs.storage) > 1:
+                    versions = fields["_vfsi_seed_versions"] = dict.fromkeys(
+                        os.path.join(storage, "cache")
+                        for storage in cache_fs.storage[:-1]
+                    )
+                    metadata._load = partial(
+                        _load_json_metadata, seed_versions=versions
+                    )
+                else:
+                    metadata._load = _load_json_metadata
                 metadata._save = _save_json_metadata
             result = original_load_cache(cache_fs)
             if len(cache_fs.storage) > 1:
@@ -1606,6 +1672,16 @@ def _install_fsspec_blockcache_wrappers():
             cache_fs.load_cache()
             normalized = _cache_path(cache_fs, path)
             detail, filename = _reset_stale_generation(cache_fs, normalized)
+            while (
+                type(cache_fs) is CachingFileSystem
+                and "b" in mode
+                and detail is not None
+                and detail["blocks"] is True
+            ):
+                file = _open_complete_generation(cache_fs, normalized, detail, filename)
+                if file is not None:
+                    return file
+                detail, filename = _reset_stale_generation(cache_fs, normalized)
             new_backing = None
             if (
                 type(cache_fs) is CachingFileSystem
@@ -1616,14 +1692,6 @@ def _install_fsspec_blockcache_wrappers():
                 if new_backing is None:
                     record = _prepare_cache_records(cache_fs, [normalized])[0]
                     detail, filename = record["detail"], record["filename"]
-            if (
-                type(cache_fs) is CachingFileSystem
-                and mode == "rb"
-                and detail is not None
-                and detail["blocks"] is True
-            ):
-                # Lookup and validation already selected this local file.
-                return _open_complete_generation(cache_fs, normalized, filename)
             args, kwargs = _reuse_generation_blocksize(detail, args, kwargs)
             with ExitStack() as setup:
                 if new_backing is not None:
