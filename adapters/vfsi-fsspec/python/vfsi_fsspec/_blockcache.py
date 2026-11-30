@@ -55,6 +55,7 @@ from ._fs import (
 )
 
 _CACHE_FORMAT_KEY = "nfs4fs_blockcache_format"
+_CACHE_SERVER_KEY = "vfsi_server_identity"
 _CACHE_FORMAT = 1
 _MAX_FAST_JSON_BLOCKS = 4096
 _MAX_FAST_JSON_RECORDS = 128
@@ -419,6 +420,7 @@ def _seed_size_matches(detail, filename):
 
 
 def _reset_stale_generation(cache_fs, path):
+    server = cache_fs.fs._cache_server_identity()
     selected_writable = None
     raw = cache_fs._metadata.check_file(path, None)
     if raw:
@@ -427,14 +429,16 @@ def _reset_stale_generation(cache_fs, path):
             _record_backing_path(cache_fs, path, *raw)
         while valid:
             layer, selected = _record_backing_path(cache_fs, path, *valid)
+            detail = valid[0]
+            same_server = detail.get(_CACHE_SERVER_KEY) == server
             if layer == len(cache_fs.storage) - 1:
-                selected_writable = selected
+                if same_server:
+                    selected_writable = selected
                 break
 
-            detail = valid[0]
-            if _seed_size_matches(detail, selected):
+            if same_server and _seed_size_matches(detail, selected):
                 return detail, selected
-            # Discard a damaged seed for this wrapper without writing its storage.
+            # Ignore unsuitable seeds without writing their storage.
             _invalidate_readonly_generation(cache_fs, layer, path)
             valid = cache_fs._check_file(path)
 
@@ -464,6 +468,7 @@ def _reset_stale_generation(cache_fs, path):
             "uid": cache_fs.fs._ukey_from_info(info),
             "identity": _handle_identity(info),
             _CACHE_FORMAT_KEY: _CACHE_FORMAT,
+            _CACHE_SERVER_KEY: server,
         }
     )
     replacement.pop("blocksize", None)
@@ -541,6 +546,10 @@ def _mark_compatible_cache(cache_fs, path, file):
             changed = True
         if detail.get(_CACHE_FORMAT_KEY) != _CACHE_FORMAT:
             detail[_CACHE_FORMAT_KEY] = _CACHE_FORMAT
+            changed = True
+        server = cache_fs.fs._cache_server_identity()
+        if server is not None and detail.get(_CACHE_SERVER_KEY) != server:
+            detail[_CACHE_SERVER_KEY] = server
             changed = True
         # fsspec 2024.12 does not add size to scalar blockcache metadata.
         # Persist it so compatibility checks do not discard a valid partial
@@ -770,6 +779,7 @@ def _invalidate_registered_paths(
 def _pop_writable_cache_file(cache_fs, path):
     """Remove one writable generation without fsspec's merge-on-save."""
     normalized = _cache_path(cache_fs, path)
+    server = cache_fs.fs._cache_server_identity()
     with _cache_lock(cache_fs):
         cache_fs.load_cache()
         selected = cache_fs._metadata.check_file(normalized, None)
@@ -777,7 +787,9 @@ def _pop_writable_cache_file(cache_fs, path):
             layer, filename = _record_backing_path(cache_fs, normalized, *selected)
             if layer == len(cache_fs.storage) - 1:
                 break
-            if _seed_size_matches(selected[0], filename):
+            if selected[0].get(_CACHE_SERVER_KEY) == server and _seed_size_matches(
+                selected[0], filename
+            ):
                 raise PermissionError(
                     "Can only delete cached file in last, writable cache location"
                 )
@@ -785,7 +797,7 @@ def _pop_writable_cache_file(cache_fs, path):
             selected = cache_fs._metadata.check_file(normalized, None)
         writable = cache_fs._metadata.cached_files[-1]
         detail = writable.get(normalized)
-        if detail is None:
+        if detail is None or detail.get(_CACHE_SERVER_KEY) != server:
             return
         filename = _backing_path(cache_fs, detail)
         del writable[normalized]
@@ -893,11 +905,13 @@ def _is_plain_read(open_file):
 
 
 def _cached_generation(cache_fs, path, now, uid=None):
+    server = cache_fs.fs._cache_server_identity()
     for storage, layer in zip(cache_fs.storage, cache_fs._metadata.cached_files):
         detail = layer.get(path)
         if (
             detail is None
             or detail.get(_CACHE_FORMAT_KEY) != _CACHE_FORMAT
+            or detail.get(_CACHE_SERVER_KEY) != server
             or (cache_fs.expiry and now - detail.get("time", 0) > cache_fs.expiry)
             or (uid is not None and detail.get("uid") != uid)
         ):
@@ -975,6 +989,7 @@ def _prepare_cache_records(cache_fs, paths):
                 "uid": cache_fs.fs._ukey_from_info(info),
                 "identity": _handle_identity(info),
                 _CACHE_FORMAT_KEY: _CACHE_FORMAT,
+                _CACHE_SERVER_KEY: cache_fs.fs._cache_server_identity(),
             }
         )
         replacement.pop("blocksize", None)

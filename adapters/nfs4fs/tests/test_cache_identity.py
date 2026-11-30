@@ -12,7 +12,7 @@ import pytest
 from fsspec.core import OpenFile, OpenFiles
 
 
-def _cached_fs(tmp_path, check_files=True, **cache_options):
+def _cached_fs(tmp_path, check_files=True, cache_storage=None, **cache_options):
     target = fsspec.filesystem(
         "nfs4",
         backend="dummy",
@@ -23,7 +23,7 @@ def _cached_fs(tmp_path, check_files=True, **cache_options):
     cached = fsspec.filesystem(
         "blockcache",
         fs=target,
-        cache_storage=str(tmp_path / "cache"),
+        cache_storage=cache_storage or str(tmp_path / "cache"),
         cache_check=0,
         check_files=check_files,
         expiry_time=0,
@@ -298,13 +298,18 @@ def test_sparse_and_scalar_short_reads_keep_prefix_on_suffix_error(
 
 
 @pytest.mark.parametrize("grouped", [False, True])
-@pytest.mark.parametrize("server_changed", [False, True])
-def test_checked_cache_keys_include_negotiated_nfs_server_identity(
-    tmp_path, monkeypatch, grouped, server_changed
+@pytest.mark.parametrize(
+    "origin", ["matching", "foreign", "unmarked", "unknown_target"]
+)
+@pytest.mark.parametrize("check_files", [False, True])
+@pytest.mark.parametrize("layered", [False, True])
+def test_cache_keys_include_negotiated_nfs_server_identity(
+    tmp_path, monkeypatch, grouped, origin, check_files, layered
 ):
-    target, cached = _cached_fs(tmp_path)
+    target, cached = _cached_fs(tmp_path, check_files=check_files)
     try:
-        target._client._server_identity = (b"scope", b"first")
+        if origin != "unmarked":
+            target._client._server_identity = (b"scope", b"first")
         target.pipe_file("/data", b"old!")
         metadata = target.info("/data")
         checksum = target.checksum("/data")
@@ -313,20 +318,26 @@ def test_checked_cache_keys_include_negotiated_nfs_server_identity(
 
         # The replacement advertises the same numeric IDs and version.
         (tmp_path / "remote" / "data").write_bytes(b"new!")
-        replacement, reopened = _cached_fs(tmp_path)
+        storage = (
+            [str(tmp_path / "cache"), str(tmp_path / "writable")] if layered else None
+        )
+        replacement, reopened = _cached_fs(
+            tmp_path, check_files=check_files, cache_storage=storage
+        )
         try:
-            replacement._client._server_identity = (
-                b"scope",
-                b"second" if server_changed else b"first",
-            )
+            if origin != "unknown_target":
+                replacement._client._server_identity = (
+                    b"scope",
+                    b"second" if origin == "foreign" else b"first",
+                )
             monkeypatch.setattr(replacement, "info", lambda _: metadata.copy())
             monkeypatch.setattr(
                 replacement,
                 "_info_many",
                 lambda paths: [metadata.copy() for _ in paths],
             )
-            assert (replacement.checksum("/data") != checksum) == server_changed
-            expected = b"new!" if server_changed else b"old!"
+            assert (replacement.checksum("/data") != checksum) == (origin != "matching")
+            expected = b"old!" if origin == "matching" else b"new!"
             if grouped:
                 entries = OpenFiles(
                     [OpenFile(reopened, "/data", mode="rb")], mode="rb", fs=reopened
@@ -336,6 +347,14 @@ def test_checked_cache_keys_include_negotiated_nfs_server_identity(
             else:
                 with reopened.open("/data", "rb", block_size=4) as file:
                     assert file.read() == expected
+            if layered and origin == "foreign":
+                reopened.pop_from_cache("/data")
+                reopened.load_cache()
+                assert "/data" not in reopened._metadata.cached_files[-1]
+                seed = json.loads((tmp_path / "cache" / "cache").read_text())
+                assert (
+                    tmp_path / "cache" / seed["/data"]["fn"]
+                ).read_bytes() == b"old!"
         finally:
             reopened.clear_cache()
             replacement.close()

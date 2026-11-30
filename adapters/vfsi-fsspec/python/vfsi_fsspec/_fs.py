@@ -6374,15 +6374,19 @@ class VfsiFileSystem(AbstractFileSystem):
             )
         ).hexdigest()
 
+    def _cache_server_identity(self):
+        server = self._client._server_identity
+        if server is None:
+            return None
+        scope, owner = server
+        return f"{scope.hex()}:{owner.hex()}"
+
     def _version_token(self, info):
         """Best available identity for one version of a filesystem object."""
         # NFS numeric object IDs can coincide on different servers. Older
         # adapters and other backends keep their existing version keys.
-        server = self._client._server_identity
-        prefix = ""
-        if server is not None:
-            scope, owner = server
-            prefix = f"nfs:{scope.hex()}:{owner.hex()}:"
+        server = self._cache_server_identity()
+        prefix = f"nfs:{server}:" if server is not None else ""
         change = info.get("change")
         if change is not None:
             return (

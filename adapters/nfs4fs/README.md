@@ -306,11 +306,14 @@ cached = fsspec.filesystem(
 
 With `check_files=True`, each open compares the saved source identity with
 nfs4fs's `ukey()` and starts a fresh local cache generation when it changes.
-For NFS this identity uses `FATTR4_CHANGE` and the file ID; the dummy backend
-uses file ID, nanosecond timestamps, and size. Validation happens at
-open, not on every read. With fsspec's default `check_files=False`, persistent
-entries are reused without source validation until `expiry_time`, so that mode
-is appropriate only when external clients use immutable or versioned paths.
+NFS keys include the negotiated server identity, `FATTR4_CHANGE`, and the
+file ID. The dummy backend uses file ID, nanosecond timestamps, and size.
+Metadata validation happens at open. With fsspec's default
+`check_files=False`, persistent entries can remain stale until `expiry_time`.
+Use immutable or versioned paths when external clients may write. Both modes
+require the cache record and current adapter to agree on NFS server identity.
+A record is fetched again if only one side has an identity or the identities
+differ. Older adapters can still reuse unmarked records.
 Use a separate `cache_storage` directory for each server, export root, and
 access identity. The cache stores local copies keyed by path within that target.
 Mutations made through the same nfs4fs target invalidate registered persistent
