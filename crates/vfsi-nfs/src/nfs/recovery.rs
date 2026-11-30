@@ -16,9 +16,14 @@ fn retry_reconnect(
         };
         remaining_attempts -= 1;
         let remaining_time = policy.max_elapsed.saturating_sub(elapsed());
-        let identity_changed = vfsi_core::native_status(&error)
-            == Some(vfsi_core::StatusCode::Errno(libc::ESTALE as u32));
-        if remaining_attempts == 0 || remaining_time.is_zero() || identity_changed {
+        let cannot_reopen = match vfsi_core::native_status(&error) {
+            Some(vfsi_core::StatusCode::Errno(errno)) => errno == libc::ESTALE as u32,
+            Some(vfsi_core::StatusCode::Nfs(status)) => {
+                crate::client::is_unusable_filehandle_status(status)
+            }
+            _ => false,
+        };
+        if remaining_attempts == 0 || remaining_time.is_zero() || cannot_reopen {
             return Err(error);
         }
         let delay = backoff.min(policy.max_backoff).min(remaining_time);
@@ -607,5 +612,23 @@ fn reconnect_retry_window_stops_before_starting_another_attempt() {
         } else {
             result.unwrap();
         }
+    }
+}
+
+#[test]
+fn reconnect_stops_on_an_unusable_retained_handle() {
+    for status in [
+        nfsv41_sys::nfsstat4_NFS4ERR_STALE,
+        nfsv41_sys::nfsstat4_NFS4ERR_FHEXPIRED,
+    ] {
+        let native = vfsi_core::StatusCode::Nfs(status);
+        let error = retry_reconnect(
+            NfsRecoveryPolicy::new(),
+            || Duration::ZERO,
+            |_| panic!("unusable handle cannot be retried"),
+            || Err(vfsi_core::internal::errors::from_status(native)),
+        )
+        .unwrap_err();
+        assert_eq!(vfsi_core::native_status(&error), Some(native));
     }
 }

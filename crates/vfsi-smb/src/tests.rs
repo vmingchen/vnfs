@@ -2217,6 +2217,96 @@ fn write_cleanup_retains_prefix_and_primary_error_without_claiming_an_untouched_
 
 #[cfg(feature = "test-faults")]
 #[test]
+fn live_serial_writes_stop_after_an_uncertain_reply_on_a_live_connection() {
+    use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
+    use vfsi_core::{FailureState, IoProgress, TransportKind};
+    let Some(mut fs) = sync_test_backend() else {
+        return;
+    };
+    let chunk_size = fs.client.params().unwrap().max_write_size as usize;
+    let path = PathBuf::from(format!("/vfsi-serial-write-reply-{}", std::process::id()));
+    let data = vec![b'a'; chunk_size + 5];
+    for chunk in 0..2 {
+        let file = fs
+            .open_raw_impl(&path, libc::O_CREAT | libc::O_TRUNC | libc::O_RDWR, 0o666)
+            .unwrap();
+        let fault = Arc::new(FaultScript::one(
+            OpenFaultPoint::AfterWriteReply { chunk },
+            vfsi_core::internal::errors::transport(
+                TransportKind::Timeout,
+                "timed out waiting for WRITE reply",
+            ),
+        ));
+        fs.set_fault_injector(fault.clone());
+        let results = fs
+            .write_results(&[
+                WriteOp::new(&file, VfOffset::Cur, data.as_slice()),
+                WriteOp::new(&file, VfOffset::Cur, b"late".as_slice()),
+                WriteOp::at(&FileOperand::from_fd(i32::MAX), 0, b"bad".as_slice()),
+                WriteOp::at(&FileOperand::Saved, 0, b"bad".as_slice()),
+                WriteOp::at(&file, u64::MAX, b"overflow".as_slice()),
+                WriteOp::at(
+                    &FileOperand::from_os_path(&path),
+                    u64::MAX,
+                    b"overflow".as_slice(),
+                ),
+            ])
+            .unwrap();
+        assert_eq!(results.len(), 6);
+        for error in results[2..]
+            .iter()
+            .map(|result| result.as_ref().unwrap_err())
+        {
+            assert_eq!(error.state(), FailureState::NotAttempted);
+        }
+        assert_eq!(
+            results[2].as_ref().unwrap_err().cause().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        assert_eq!(
+            results[3].as_ref().unwrap_err().cause().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        for error in results[4..]
+            .iter()
+            .map(|result| result.as_ref().unwrap_err())
+        {
+            assert_eq!(error.cause().raw_os_error(), Some(libc::EOVERFLOW));
+        }
+        assert!(fault.is_consumed());
+        assert!(!fs.client.is_disconnected());
+        let first = results[0].as_ref().unwrap_err();
+        let second = results[1].as_ref().unwrap_err();
+        assert_eq!(first.state(), FailureState::Unknown);
+        assert_eq!(second.state(), FailureState::NotAttempted);
+        for error in [first, second] {
+            assert_eq!(
+                vfsi_core::transport_kind(error.cause()),
+                Some(TransportKind::Timeout)
+            );
+        }
+        let confirmed = chunk * chunk_size;
+        assert_eq!(
+            first.progress(),
+            (chunk != 0).then_some(&IoProgress::Write {
+                bytes_written: confirmed
+            })
+        );
+        assert!(second.progress().is_none());
+        assert_eq!(
+            fs.seek_raw_impl(&file, 0, SeekFrom::Cur).unwrap(),
+            confirmed as i64
+        );
+        let on_disk = fs.read_raw_impl(&file, 0, data.len()).unwrap();
+        let expected = if chunk == 0 { chunk_size } else { data.len() };
+        assert_eq!(on_disk, data[..expected]);
+        fs.close_impl(&file).unwrap();
+    }
+    fs.unlink_impl(&path).unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
 fn live_raw_descriptor_and_path_writes_retain_prefixes_and_cursors_without_replay() {
     use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
     use vfsi_core::{FailureState, IoProgress};

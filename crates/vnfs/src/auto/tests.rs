@@ -1352,6 +1352,49 @@ fn live_relative_directory_pages_preserve_public_child_paths() {
 
 #[test]
 #[ignore = "requires configured NFS mount fixtures"]
+fn live_child_seed_retains_renamed_parent_on_the_same_mount() {
+    use crate::Attributes;
+    let mount = std::env::var("VFSI_AUTO_TEST_MOUNT").expect("NFS mount fixture");
+    for replacement in ["missing", "symlink", "regular"] {
+        let fixture = tempfile::tempdir_in(&mount).unwrap();
+        fs::create_dir_all(fixture.path().join("parent/child")).unwrap();
+        fs::write(fixture.path().join("parent/child/retained"), b"data").unwrap();
+        let client = Auto::new(fixture.path()).unwrap();
+        let parent = Path::new("parent");
+        let child = Path::new("parent/child");
+        require_live_direct_route(&client, parent);
+        let (_, _, mut children) = client
+            .read_dir_pages_with_fields(&[parent], Attributes::MODE, vec![None], 4, 4, false)
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let (observed, seed) = children.pop().unwrap();
+        assert_eq!(observed, child);
+        fs::rename(fixture.path().join(parent), fixture.path().join("renamed")).unwrap();
+        assert!(!fixture.path().join(parent).exists());
+        match replacement {
+            "symlink" => {
+                fs::create_dir_all(fixture.path().join("replacement/child")).unwrap();
+                fs::write(fixture.path().join("replacement/child/wrong"), b"new").unwrap();
+                std::os::unix::fs::symlink("replacement", fixture.path().join(parent)).unwrap();
+            }
+            "regular" => fs::write(fixture.path().join(parent), b"new").unwrap(),
+            _ => {}
+        }
+
+        let (listing, _, _) = client
+            .read_dir_pages_with_fields(&[child], Attributes::MODE, vec![Some(seed)], 4, 4, false)
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        assert_eq!(listing.path, child);
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].path(), child.join("retained"));
+    }
+}
+
+#[test]
+#[ignore = "requires configured NFS mount fixtures"]
 fn live_recursive_paging_follows_nfs_ancestors_only() {
     let mount = std::env::var("VFSI_AUTO_TEST_MOUNT").expect("NFS mount fixture");
     let fixture = tempfile::tempdir_in(mount).unwrap();

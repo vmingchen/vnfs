@@ -1191,6 +1191,8 @@ impl NfsVecFs {
         let mut activated = vec![false; writes.len()];
         let mut stable = vec![true; writes.len()];
         let byte_limit = self.nfs.max_request_arg_bytes().saturating_sub(1024);
+        let mut uncertain =
+            std::collections::HashMap::<_, (WriteWaveAccess, Arc<std::io::Error>)>::new();
         #[cfg(feature = "test-faults")]
         let mut wave = 0;
         while done.iter().any(|done| !done) {
@@ -1203,7 +1205,17 @@ impl NfsVecFs {
                     continue;
                 }
                 let range = offsets[index]..offsets[index] + request.data().len() as u64;
-                match active_files.entry(&handles[index]) {
+                let handle = handles[index].as_ref().expect("validated WRITE handle");
+                if let Some((access, cause)) = uncertain.get(handle)
+                    && access.conflicts(&range, positional[index])
+                {
+                    failures[index] = Some(OpError::not_attempted(
+                        vfsi_core::internal::errors::from_shared(cause),
+                    ));
+                    done[index] = true;
+                    continue;
+                }
+                match active_files.entry(handle) {
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         entry.insert(WriteWaveAccess::new(range, positional[index]));
                     }
@@ -1345,12 +1357,30 @@ impl NfsVecFs {
                         stable[index] &= committed == stable_how4_FILE_SYNC4;
                     }
                     Err(mut error) => {
-                        if error.state() == FailureState::Unknown
-                            || vfsi_core::transport_kind(error.cause()).is_some()
-                        {
+                        if vfsi_core::transport_kind(error.cause()).is_some() {
                             stopped.get_or_insert_with(|| {
                                 vfsi_core::internal::errors::share_op_cause(&mut error)
                             });
+                        } else if error.state() == FailureState::Unknown {
+                            // A native uncached result leaves the session usable.
+                            // Later independent ranges can still complete.
+                            let handle = handles[index].as_ref().expect("validated WRITE handle");
+                            let range =
+                                offsets[index]..offsets[index] + writes[index].data().len() as u64;
+                            match uncertain.entry(handle) {
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    entry.insert((
+                                        WriteWaveAccess::new(range, positional[index]),
+                                        vfsi_core::internal::errors::share_op_cause(&mut error),
+                                    ));
+                                }
+                                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                                    // Multiple uncertain chunks may share one
+                                    // logical range. Other inputs in the wave
+                                    // were already checked for independence.
+                                    entry.get_mut().0.admit(range, positional[index]);
+                                }
+                            }
                         }
                         // Several wire chunks may belong to one logical write.
                         // Unknown effects dominate definite failures, which in

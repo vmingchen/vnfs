@@ -28,14 +28,17 @@ use io_progress::{complete_read_suffix, complete_write_suffix};
 #[cfg(feature = "test-faults")]
 use vfsi_core::internal::faults::{FaultInjector, OpenFaultPoint};
 
-// A deferred CLOSE has no remaining target once the server rejects its
-// stateid or invalidates its filehandle. FHEXPIRED allows a volatile handle
-// to expire while the object still exists.
+// A deferred CLOSE cannot be retried with a rejected stateid or an
+// invalid filehandle. Cleanup only retains the original stateid and handle.
 pub(crate) fn is_terminal_close_status(status: u32) -> bool {
     matches!(
         status,
-        nfsstat4_NFS4ERR_BAD_STATEID | nfsstat4_NFS4ERR_OLD_STATEID | nfsstat4_NFS4ERR_STALE
-    )
+        nfsstat4_NFS4ERR_BAD_STATEID | nfsstat4_NFS4ERR_OLD_STATEID
+    ) || is_unusable_filehandle_status(status)
+}
+
+pub(crate) fn is_unusable_filehandle_status(status: u32) -> bool {
+    matches!(status, nfsstat4_NFS4ERR_STALE | nfsstat4_NFS4ERR_FHEXPIRED)
 }
 
 /// An uncached duplicate reply hides the entire original compound, even
@@ -681,29 +684,31 @@ impl WriteWaveAccess {
         }
     }
 
-    pub(crate) fn admit(&mut self, range: std::ops::Range<u64>, positional: bool) -> bool {
+    pub(crate) fn conflicts(&self, range: &std::ops::Range<u64>, positional: bool) -> bool {
         if !self.positional || !positional {
-            return false;
-        }
-        // Empty writes do not overlap, and must not replace a nonempty
-        // interval with the same start in the overlap index.
-        if range.is_empty() {
             return true;
         }
-        if !self.first.is_empty() && range.start < self.first.end && self.first.start < range.end {
+        if range.is_empty() {
             return false;
         }
         // Already admitted intervals are disjoint: only the predecessor of
         // this range's end can overlap it, even for nonmonotonic offsets.
-        if self
-            .additional
-            .range(..range.end)
-            .next_back()
-            .is_some_and(|(_, &end)| end > range.start)
-        {
+        (!self.first.is_empty() && range.start < self.first.end && self.first.start < range.end)
+            || self
+                .additional
+                .range(..range.end)
+                .next_back()
+                .is_some_and(|(_, &end)| end > range.start)
+    }
+
+    pub(crate) fn admit(&mut self, range: std::ops::Range<u64>, positional: bool) -> bool {
+        if self.conflicts(&range, positional) {
             return false;
         }
-        self.additional.insert(range.start, range.end);
+        // An empty interval must not replace a nonempty range with the same start.
+        if !range.is_empty() {
+            self.additional.insert(range.start, range.end);
+        }
         true
     }
 }
@@ -4810,7 +4815,10 @@ impl NfsClient {
         if let Some(injector) = &self.fault_injector
             && let Err(error) = injector.check(&OpenFaultPoint::BeforePathClose)
         {
-            return Err(RpcError::transport(error.to_string()));
+            return Err(match vfsi_core::native_status(&error) {
+                Some(vfsi_core::StatusCode::Nfs(status)) => RpcError::op(1, status),
+                _ => RpcError::transport(error.to_string()),
+            });
         }
         self.close_slot(fh, stateid, slot)?;
         #[cfg(feature = "test-faults")]

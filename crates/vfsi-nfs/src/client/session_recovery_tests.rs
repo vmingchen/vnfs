@@ -72,36 +72,53 @@ mod live_shutdown_tests {
             .unwrap_or_else(|_| "2".into())
             .parse()
             .unwrap();
-        let mut client = NfsClient::connect_minor(&host, minor).unwrap();
-        let root = client.root().clone();
-        let name = format!("prr-removed-deferred-{}-{minor}", std::process::id());
-        let dir = client.mkdir(&root, &name).unwrap();
-        let (fh, stateid) = client
-            .open(
-                &dir,
-                b"closed",
-                nfsv41_sys::OPEN4_SHARE_ACCESS_BOTH,
-                OpenCreate::Unchecked,
-            )
-            .unwrap();
-        client.close(&fh, &stateid).unwrap();
-        // Retain the owner as if the successful CLOSE reply were lost.
-        client.deferred_path_closes.push(CloseOp { fh, stateid });
-        client.remove(&dir, "closed").unwrap();
-        let open = super::super::PathOpenOp {
-            path: format!("{name}/next").into_bytes(),
-            access: nfsv41_sys::OPEN4_SHARE_ACCESS_BOTH,
-            create: OpenCreate::Unchecked,
-            mode: Some(0o600),
-            truncate: false,
-        };
-        let mut outcomes = client.openv_path_compound(&[open]).unwrap();
-        let (fh, stateid) = outcomes.remove(0).unwrap();
-        assert_eq!(client.deferred_path_close_count(), 0);
-        client.close(&fh, &stateid).unwrap();
-        client.remove(&dir, "next").unwrap();
-        client.remove(&root, &name).unwrap();
-        client.shutdown().unwrap();
+        for expired in [false, true] {
+            let mut client = NfsClient::connect_minor(&host, minor).unwrap();
+            let root = client.root().clone();
+            let name = format!(
+                "prr-removed-deferred-{}-{minor}-{expired}",
+                std::process::id()
+            );
+            let dir = client.mkdir(&root, &name).unwrap();
+            let (fh, stateid) = client
+                .open(
+                    &dir,
+                    b"closed",
+                    nfsv41_sys::OPEN4_SHARE_ACCESS_BOTH,
+                    OpenCreate::Unchecked,
+                )
+                .unwrap();
+            client.close(&fh, &stateid).unwrap();
+            // Retain the owner as if the successful CLOSE reply were lost.
+            client.deferred_path_closes.push(CloseOp { fh, stateid });
+            client.remove(&dir, "closed").unwrap();
+            let open = super::super::PathOpenOp {
+                path: format!("{name}/next").into_bytes(),
+                access: nfsv41_sys::OPEN4_SHARE_ACCESS_BOTH,
+                create: OpenCreate::Unchecked,
+                mode: Some(0o600),
+                truncate: false,
+            };
+            let fault = Arc::new(FaultScript::one(
+                OpenFaultPoint::BeforePathClose,
+                vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
+                    nfsv41_sys::nfsstat4_NFS4ERR_FHEXPIRED,
+                )),
+            ));
+            if expired {
+                client.set_fault_injector(fault.clone());
+            }
+            let mut outcomes = client.openv_path_compound(&[open]).unwrap();
+            if expired {
+                assert!(fault.is_consumed());
+            }
+            let (fh, stateid) = outcomes.remove(0).unwrap();
+            assert_eq!(client.deferred_path_close_count(), 0);
+            client.close(&fh, &stateid).unwrap();
+            client.remove(&dir, "next").unwrap();
+            client.remove(&root, &name).unwrap();
+            client.shutdown().unwrap();
+        }
     }
 
     #[test]

@@ -168,6 +168,9 @@ impl SmbVecFs {
                 .map_err(|error| write_dispatch_error(error, written))?;
             require_status(&frame, Command::Write, 0)
                 .map_err(|cause| write_wire_error(cause, written))?;
+            #[cfg(feature = "test-faults")]
+            self.inject_open_fault(OpenFaultPoint::AfterWriteReply { chunk: chunk_index })
+                .map_err(|cause| write_wire_error(cause, written))?;
             let response = WriteResponse::unpack(&mut ReadCursor::new(&frame.body))
                 .map_err(|e| write_wire_error(smb_error(e, 0), written))?;
             let count = response.count as usize;
@@ -475,16 +478,32 @@ impl SmbVecFs {
         })
     }
 
+    pub(super) fn writable_file(&self, fd: Fd) -> VfResult<&SmbOpen> {
+        let open = self.live_file(fd)?;
+        if !open.writable {
+            return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+        }
+        Ok(open)
+    }
+
+    pub(super) fn prepare_write_path(
+        &self,
+        file: &FileOperand,
+        offset: VfOffset,
+    ) -> VfResult<String> {
+        let path = self
+            .file_path(file)
+            .and_then(|path| self.path_string(&path))?;
+        if !matches!(offset, VfOffset::At(_) | VfOffset::End) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(path)
+    }
+
     pub(super) fn write_one(&mut self, op: WriteOp<&FileOperand, &[u8]>) -> OpResult<WriteOutput> {
         let Some(fd) = op.file().fd() else {
-            if matches!(op.file(), FileOperand::Saved) {
-                return Err(OpError::not_attempted(std::io::Error::from(
-                    std::io::ErrorKind::Unsupported,
-                )));
-            }
             let path = self
-                .file_path(op.file())
-                .and_then(|path| self.path_string(&path))
+                .prepare_write_path(op.file(), op.offset())
                 .map_err(OpError::not_attempted)?;
             let offset = match op.offset() {
                 VfOffset::At(offset) => offset,
@@ -493,16 +512,7 @@ impl SmbVecFs {
                         .map_err(OpError::not_attempted)?
                         .size
                 }
-                VfOffset::Cur => {
-                    return Err(OpError::not_attempted(std::io::Error::from(
-                        std::io::ErrorKind::InvalidInput,
-                    )));
-                }
-                _ => {
-                    return Err(OpError::not_attempted(std::io::Error::from(
-                        std::io::ErrorKind::InvalidInput,
-                    )));
-                }
+                _ => unreachable!("prepared WRITE offset"),
             };
             let written =
                 self.compound_write_path(&path, offset, op.data(), op.creates(), op.truncates())?;
@@ -513,12 +523,7 @@ impl SmbVecFs {
                 stable: true,
             });
         };
-        let open = self.live_file(fd).map_err(OpError::not_attempted)?;
-        if !open.writable {
-            return Err(OpError::not_attempted(std::io::Error::from_raw_os_error(
-                (ERR_EBADF) as i32,
-            )));
-        }
+        let open = self.writable_file(fd).map_err(OpError::not_attempted)?;
         let (file_id, append) = (open.file_id, open.append);
         let needs_size = append || op.offset() == VfOffset::End;
         let size = if needs_size {

@@ -1382,19 +1382,32 @@ fn live_descriptor_write_results_keep_prefixes_and_never_replay_uncertain_chunks
         fs.set_fault_injector(injector);
         let writes = [
             WriteOp::new(&files[0], VfOffset::Cur, payload.as_slice()),
-            WriteOp::at(&files[1], 0, b"untouched".as_slice()),
+            WriteOp::at(
+                if uncached { &files[0] } else { &files[1] },
+                per as u64,
+                b"untouched".as_slice(),
+            ),
+            WriteOp::at(&files[1], 0, b"independent".as_slice()),
         ];
         let _ = crate::compound::thread_compound_stats();
-        let results = fs.vwrite_batch_nfs(&writes).unwrap();
+        let results = fs
+            .vwrite_batch_nfs(&writes[..if uncached { 3 } else { 2 }])
+            .unwrap();
         let stats = crate::compound::thread_compound_stats();
-        let calls = if lost_reply { 2 } else { 1 };
+        let calls = if uncached {
+            3
+        } else if lost_reply {
+            2
+        } else {
+            1
+        };
         assert_eq!(
             (stats.0, stats.1),
             (calls, calls * 3),
             "no replay after failure"
         );
         if lost_reply {
-            assert_eq!(lost.calls.load(Ordering::Relaxed), 2);
+            assert_eq!(lost.calls.load(Ordering::Relaxed), calls as usize);
         } else {
             assert!(known.is_consumed());
         }
@@ -1426,9 +1439,18 @@ fn live_descriptor_write_results_keep_prefixes_and_never_replay_uncertain_chunks
             fs.seek_raw_impl(&files[0], 0, SeekFrom::Cur).unwrap(),
             per as i64
         );
-        assert!(fs.read_raw_impl(&files[1], 0, 16).unwrap().is_empty());
+        let sibling = fs.read_raw_impl(&files[1], 0, 16).unwrap();
+        if uncached {
+            assert_eq!(
+                results[2].as_ref().unwrap().bytes_written,
+                b"independent".len()
+            );
+            assert_eq!(sibling, b"independent");
+        } else {
+            assert!(sibling.is_empty());
+        }
         let on_disk = fs.read_raw_impl(&files[0], 0, payload.len()).unwrap();
-        assert_eq!(on_disk, vec![b'a'; per * calls as usize]);
+        assert_eq!(on_disk, vec![b'a'; per * if lost_reply { 2 } else { 1 }]);
         assert!(fs.vclose_impl(&files).unwrap().iter().all(Result::is_ok));
         for path in &paths {
             fs.unlink_impl(path).unwrap();

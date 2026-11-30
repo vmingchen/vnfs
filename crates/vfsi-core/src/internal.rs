@@ -248,6 +248,9 @@ pub mod faults {
         AfterWriteChunk {
             chunk: usize,
         },
+        AfterWriteReply {
+            chunk: usize,
+        },
         BeforeWriteCompound {
             first: usize,
         },

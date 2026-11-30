@@ -332,17 +332,39 @@ impl Auto {
     }
 
     /// READDIR on the direct session sees the entry beneath a covering mount.
-    /// Open fresh pages through the kernel when any immediate entry is mounted.
-    pub(super) fn resolve_directory_page(&self, path: &Path, mounts: &MountTable) -> Resolved {
+    /// Use kernel routing when an immediate entry has its own mount.
+    pub(super) fn resolve_directory_page(
+        &self,
+        path: &Path,
+        mounts: &MountTable,
+        seed: Option<&RoutedDirectoryCursor>,
+    ) -> Resolved {
         if !mounts.eligible.is_empty()
-            && self.host_path(path).is_some_and(|host| {
-                mounts
-                    .mount_points
-                    .iter()
-                    .any(|point| point.parent() == Some(host.as_path()))
-            })
+            && let Some(host) = self.host_path(path)
         {
-            return Resolved::posix(path);
+            if mounts
+                .mount_points
+                .iter()
+                .any(|point| point.parent() == Some(host.as_path()))
+            {
+                return Resolved::posix(path);
+            }
+            // A seed owns the observed parent. Its old pathname may now be
+            // absent or name a replacement. Recheck mount boundaries using
+            // the mount root, without resolving the old spelling.
+            if let Some(seed) = seed
+                && let Route::Nfs(connection) = &seed.route
+                && let Ok(suffix) = host.strip_prefix(&connection.spec.mount_point)
+                && Path::new("/").join(suffix) == seed.backend_path
+                && mounts.eligible.contains(&connection.spec)
+                && covered_by_visible_parent(mounts, &connection.spec.mount_point, &host)
+                && path_mount_id(&connection.spec.mount_point) == Some(connection.spec.id)
+            {
+                return Resolved {
+                    route: seed.route.clone(),
+                    path: seed.backend_path.clone(),
+                };
+            }
         }
         self.resolve(path, mounts)
     }

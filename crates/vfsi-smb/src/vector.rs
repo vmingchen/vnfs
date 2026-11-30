@@ -1433,7 +1433,7 @@ impl SmbVecFs {
             let mut stopped = None;
             for (index, write) in writes.iter().enumerate() {
                 if output[index].is_none() {
-                    output[index] = Some(self.write_unless_disconnected(*write, &mut stopped));
+                    output[index] = Some(self.write_ordered(*write, &mut stopped));
                 }
             }
             return Ok(output
@@ -1444,11 +1444,11 @@ impl SmbVecFs {
         let mut stopped = None;
         Ok(writes
             .iter()
-            .map(|write| self.write_unless_disconnected(*write, &mut stopped))
+            .map(|write| self.write_ordered(*write, &mut stopped))
             .collect())
     }
 
-    fn write_unless_disconnected(
+    fn write_ordered(
         &mut self,
         write: WriteOp<&FileOperand, &[u8]>,
         stopped: &mut Option<Arc<std::io::Error>>,
@@ -1463,13 +1463,24 @@ impl SmbVecFs {
             ));
         }
         if let Some(cause) = stopped {
+            let append = match write.file().fd() {
+                Some(fd) => self.writable_file(fd).map(|open| open.append),
+                None => self
+                    .prepare_write_path(write.file(), write.offset())
+                    .map(|_| false),
+            }
+            .map_err(OpError::not_attempted)?;
+            if !append && let VfOffset::At(offset) = write.offset() {
+                checked_offset(offset, write.data().len() as u64)
+                    .map_err(OpError::not_attempted)?;
+            }
             return Err(OpError::not_attempted(
                 vfsi_core::internal::errors::from_shared(cause),
             ));
         }
         let mut result = self.write_one(write);
-        if self.client.is_disconnected()
-            && let Err(error) = &mut result
+        if let Err(error) = &mut result
+            && (error.state() == vfsi_core::FailureState::Unknown || self.client.is_disconnected())
         {
             *stopped = Some(vfsi_core::internal::errors::share_op_cause(error));
         }
