@@ -519,9 +519,10 @@ fn missing_or_malformed_identity_and_transport_failures_clear_outputs_without_re
         }
         if failure {
             assert_eq!(result.index, C_INDEX_UNKNOWN);
-            assert!(results
-                .iter()
-                .all(|item| item.category == VFSI_ERROR_INDETERMINATE));
+            for (index, item) in results.iter().enumerate() {
+                assert_eq!(item.category, VFSI_ERROR_NOT_ATTEMPTED);
+                assert_eq!(item.index, index);
+            }
         }
         unsafe {
             vfsi_free(fs);

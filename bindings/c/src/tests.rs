@@ -545,6 +545,15 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
         result
     }
 
+    fn listdir_budgeted_nofollow_impl(
+        &mut self,
+        path: &Path,
+        fields: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+    ) -> vfsi_sync::VfResult<Vec<VfAttrs>> {
+        self.listdir_budgeted_impl(path, fields, budget, None)
+    }
+
     fn visit_dir_impl(
         &mut self,
         path: &Path,
@@ -745,7 +754,16 @@ fn close_validation_missing_descriptor_keeps_its_input_index_without_retiring_si
 
 #[test]
 fn openv_preflight_failure_preserves_not_attempted_items() {
-    let fixture = ListingFixture::with_failure(0, AttrMask::empty(), 0, None, true);
+    assert_openv_rejection_stays_not_attempted(true);
+}
+
+#[test]
+fn openv_submission_rejection_preserves_not_attempted_items() {
+    assert_openv_rejection_stays_not_attempted(false);
+}
+
+fn assert_openv_rejection_stays_not_attempted(preflight: bool) {
+    let fixture = ListingFixture::with_failure(0, AttrMask::empty(), 0, None, preflight);
     let first = CString::new("/first").unwrap();
     let second = CString::new("/second").unwrap();
     let mut ops = [
@@ -2011,6 +2029,84 @@ fn c_attribute_options_reject_unrepresentable_rdev() {
         libc::ENOTSUP
     );
     assert_eq!(calls, 0);
+}
+
+#[test]
+#[ignore = "requires a writable NFSv4 server; run via ci/test-c-nfs.sh"]
+fn live_nfs_c_walk_rejects_a_replaced_directory() {
+    use std::os::unix::ffi::OsStrExt;
+    use vfsi_sync::backend::VectorBackend;
+
+    struct Context {
+        fs: *mut vfsi_fs,
+        root: PathBuf,
+        changed: Option<std::io::Result<()>>,
+        entries: usize,
+    }
+    unsafe extern "C" fn replace_on_enter(
+        _path: *const c_char,
+        kind: u32,
+        depth: usize,
+        _attrs: *const vfsi_attrs,
+        data: *mut c_void,
+    ) -> u32 {
+        let ctx = unsafe { &mut *data.cast::<Context>() };
+        if depth == 0 && kind == 0 {
+            ctx.changed = Some((|| {
+                let mut backend = lock_or_io(unsafe { &(*ctx.fs).fs })?;
+                backend.rename_impl(&ctx.root, &ctx.root.with_file_name("original"))?;
+                backend.symlink_impl(Path::new("replacement"), &ctx.root)
+            })());
+        } else if depth != 0 {
+            ctx.entries += 1;
+        }
+        0
+    }
+
+    let server = std::env::var("VFSI_NFS_SERVER").expect("writable NFS server");
+    let minor = std::env::var("VFSI_NFS_MINOR")
+        .unwrap_or_else(|_| "1".into())
+        .parse()
+        .unwrap();
+    let mut backend = vfsi_nfs::NfsVecFs::connect_minor(&server, minor).unwrap();
+    let fixture = PathBuf::from(format!("/vfsi-c-walk-{}-{minor}", std::process::id()));
+    let root = fixture.join("root");
+    backend.ensure_dir_impl(&root, 0o755).unwrap();
+    backend
+        .ensure_dir_impl(&fixture.join("replacement/child"), 0o755)
+        .unwrap();
+    let fs = make_fs(Box::new(backend), PathBuf::from("/"), PathBuf::from("/"));
+    let nfs_root = CString::new(root.as_os_str().as_bytes()).unwrap();
+    let mut context = Context {
+        fs,
+        root,
+        changed: None,
+        entries: 0,
+    };
+    let options = vfsi_walk_options {
+        max_entries: 16,
+        max_path_bytes: 4096,
+        max_depth: 10,
+        attributes: VFSI_ATTR_MODE,
+        sort_by_name: 1,
+    };
+    let status = unsafe {
+        vfsi_walk(
+            fs,
+            nfs_root.as_ptr(),
+            &options,
+            Some(replace_on_enter),
+            (&mut context as *mut Context).cast(),
+        )
+    };
+    lock_or_io(unsafe { &(*fs).fs })
+        .unwrap()
+        .remove_impl(&fixture, true)
+        .unwrap();
+    unsafe { vfsi_free(fs) };
+    context.changed.expect("root Enter event").unwrap();
+    assert_ne!(status, 0);
+    assert_eq!(context.entries, 0);
 }
 
 #[test]

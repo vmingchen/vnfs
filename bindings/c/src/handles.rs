@@ -177,16 +177,17 @@ pub unsafe extern "C" fn vfsi_openv(
             // The shared collector validates the count and handle identities
             // and closes confirmed handles on failure before returning.
             match catch_submitted(results, move || {
-                vfsi_sync::backend::helpers::open_raw_batch(
+                let outcomes = backend.vopen_raw_impl(&refs, open_flags, &modes)?;
+                Ok(vfsi_sync::backend::helpers::collect_raw_open_results(
                     &mut **backend,
-                    &refs,
-                    open_flags,
-                    &modes,
-                )
+                    count,
+                    outcomes,
+                ))
             }) {
-                Ok(Ok(opened)) => opened,
+                Ok(Ok(Ok(opened))) => opened,
                 Err(failure) => return failure,
-                Ok(Err(error)) => {
+                Ok(Err(error)) => return vfsi_result::from_error(error),
+                Ok(Ok(Err(error))) => {
                     let failure = vfsi_result::from_indexed(error);
                     fail_results(results, failure, true);
                     return failure;

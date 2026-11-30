@@ -46,6 +46,7 @@ enum Fault {
     DirectoryCallbacksReverse,
     DirectoryCallbacksForward,
     DestinationDenied,
+    AliasAncestryDenied,
     ShortDestinationMetadata,
     ExtraDestinationMetadata,
 }
@@ -188,6 +189,16 @@ impl Vfsi for Harness {
                 .push(destinations.clone());
         }
         let mut results = self.fs.vgetattrs(p, o)?;
+        if self.fault.get() == Fault::AliasAncestryDenied && !o.follow_final_symlink() {
+            for (target, result) in p.iter().zip(&mut results) {
+                if matches!(target.as_target(), Target::Path(path) if path == Path::new("/step")) {
+                    *result = Err(OpError::failed(
+                        std::io::ErrorKind::PermissionDenied.into(),
+                        None,
+                    ));
+                }
+            }
+        }
         if self.fault.get() == Fault::OversizedSource {
             for (target, result) in p.iter().zip(&mut results) {
                 if matches!(target.as_target(), Target::Path(path) if path == Path::new("/src/a")) {
@@ -2490,6 +2501,27 @@ fn replacement_preflight_skips_new_directory_destinations() {
     .unwrap();
     assert!(fs.calls.borrow().destination_probes.is_empty());
     assert_eq!(fs.calls.borrow().removes, 0);
+}
+
+#[test]
+fn alias_parent_step_preserves_metadata_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = Harness::new(root.path());
+    fs.fs.create_dir("/step").unwrap();
+    fs.fs.create_dir_all("/target/tree").unwrap();
+    fs.fs.write("/target/tree/child", b"tree").unwrap();
+    fs.fs.symlink("step/../target", "/alias").unwrap();
+    fs.fault.set(Fault::AliasAncestryDenied);
+
+    let error = copy_items(&fs, &["/alias/tree"], "/dest", TransferOptions::new()).unwrap_err();
+
+    assert_eq!(error.index(), Some(0));
+    assert_eq!(error.cause().kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        vfsi_core::internal::errors::path(error.cause()),
+        Some(Path::new("/alias/tree"))
+    );
+    assert!(!root.path().join("dest").exists());
 }
 
 #[test]

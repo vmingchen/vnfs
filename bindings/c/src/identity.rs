@@ -303,7 +303,9 @@ pub unsafe extern "C" fn vfsi_get_object_idv(
                     let error = invalid_backend_result_count("identity", run.len(), outcomes.len());
                     return fail_run(run, vfsi_result::from_error(error));
                 }
-                Ok((_, Err(error))) => return fail_run(run, vfsi_result::from_error(error)),
+                Ok((_, Err(error))) => {
+                    return first_failure.unwrap_or_else(|| vfsi_result::from_error(error));
+                }
                 Err(failure) => return fail_run(run, failure),
             };
             if outcomes.iter().enumerate().any(|(offset, outcome)| {

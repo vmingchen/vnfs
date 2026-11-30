@@ -599,6 +599,45 @@ pub trait VectorBackend: HandleBackend {
         )
     }
 
+    /// Collect a fresh walk directory without following any symlink component.
+    fn listdir_budgeted_nofollow_impl(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+    ) -> VfResult<Vec<VfAttrs>> {
+        crate::backend::helpers::collect_streamed_directory_entries_with(
+            dir,
+            budget,
+            None,
+            |limit, visit| {
+                let mut cursor = None;
+                let mut remaining = limit;
+                while remaining != 0 {
+                    let page_size = remaining.min(256);
+                    let (entries, next) =
+                        self.listdir_page_impl(dir, masks, cursor, page_size, limit, false)?;
+                    if entries.len() > page_size || (entries.is_empty() && next.is_some()) {
+                        return Err(vfsi_core::internal::errors::invalid_reply(
+                            "invalid no-follow directory page",
+                        ));
+                    }
+                    remaining -= entries.len();
+                    for entry in &entries {
+                        if !visit(entry) {
+                            return Ok(());
+                        }
+                    }
+                    if next.is_none() {
+                        break;
+                    }
+                    cursor = next;
+                }
+                Ok(())
+            },
+        )
+    }
+
     fn visit_dir_impl(
         &mut self,
         dir: &Path,

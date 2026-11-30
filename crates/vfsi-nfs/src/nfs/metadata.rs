@@ -398,6 +398,18 @@ impl NfsVecFs {
         Ok(open)
     }
 
+    fn prepare_setattr_target(&self, attr: &VfAttrs) -> VfResult<crate::client::FileRef> {
+        if !attr.masks.difference(SETTABLE).is_empty() {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        } else if let Some(fd) = attr.file.fd() {
+            self.setattr_handle(fd, attr.masks)
+                .map(|open| crate::client::FileRef::Handle(open.fh.clone()))
+        } else {
+            self.server_vf_path(&attr.file)
+                .map(|path| crate::client::FileRef::Path(path_bytes(&path).to_vec()))
+        }
+    }
+
     /// Preserve independent updates while ownership-dependent resolution
     /// remains a separate phase. Ordinary updates retain their merged path.
     pub(super) fn vsetattrs_nfs(
@@ -426,9 +438,27 @@ impl NfsVecFs {
                 self.vsetattrs_merged_nfs(&attrs[start..start + count], follow)
             };
             match result {
-                Ok(results) => output.extend(results),
+                Ok(mut results) => {
+                    let uncertain = results
+                        .iter_mut()
+                        .filter_map(|result| result.as_mut().err())
+                        .find(|error| error.state() == vfsi_core::FailureState::Unknown)
+                        .map(vfsi_core::internal::errors::share_op_cause);
+                    output.extend(results);
+                    if let Some(cause) = uncertain {
+                        // Later ownership phases may target the same object.
+                        output.extend(attrs[start + count..].iter().map(|attr| {
+                            Err(vfsi_core::OpError::not_attempted(
+                                self.prepare_setattr_target(attr).err().unwrap_or_else(|| {
+                                    vfsi_core::internal::errors::from_shared(&cause)
+                                }),
+                            ))
+                        }));
+                        break;
+                    }
+                }
                 Err(cause) => output.extend(
-                    vfsi_core::internal::errors::fanout(cause, (0..count).len())
+                    vfsi_core::internal::errors::fanout(cause, count)
                         .map(|cause| Err(vfsi_core::OpError::not_attempted(cause))),
                 ),
             }
@@ -448,16 +478,7 @@ impl NfsVecFs {
         let mut indices = Vec::with_capacity(attrs.len());
         let mut guards = Vec::with_capacity(attrs.len());
         for (index, attr) in attrs.iter().enumerate() {
-            let file = if !attr.masks.difference(SETTABLE).is_empty() {
-                Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-            } else if let Some(fd) = attr.file.fd() {
-                self.setattr_handle(fd, attr.masks)
-                    .map(|open| crate::client::FileRef::Handle(open.fh.clone()))
-            } else {
-                self.server_vf_path(&attr.file)
-                    .map(|path| crate::client::FileRef::Path(path_bytes(&path).to_vec()))
-            };
-            match file {
+            match self.prepare_setattr_target(attr) {
                 Ok(file) => {
                     indices.push(index);
                     guards.push(path_setattrs_require_type_resolution(
@@ -533,7 +554,7 @@ impl NfsVecFs {
             } else {
                 None
             };
-            slots[index] = Some(match cause {
+            let mut repaired = match cause {
                 Some(error) => Err(error),
                 None => {
                     match self.vsetattrs_phased_nfs(std::slice::from_ref(&attrs[index]), follow) {
@@ -547,8 +568,22 @@ impl NfsVecFs {
                         Err(cause) => Err(OpError::not_attempted(cause)),
                     }
                 }
-            });
+            };
             start += relative + 1;
+            let uncertain = repaired
+                .as_mut()
+                .err()
+                .filter(|error| error.state() == vfsi_core::FailureState::Unknown)
+                .map(vfsi_core::internal::errors::share_op_cause);
+            slots[index] = Some(repaired);
+            if let Some(cause) = uncertain {
+                for &pending in &indices[start..] {
+                    slots[pending] = Some(Err(OpError::not_attempted(
+                        vfsi_core::internal::errors::from_shared(&cause),
+                    )));
+                }
+                break;
+            }
         }
         Ok(slots
             .into_iter()

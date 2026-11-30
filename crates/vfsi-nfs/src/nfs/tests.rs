@@ -1314,15 +1314,23 @@ fn live_descriptor_write_results_keep_prefixes_and_never_replay_uncertain_chunks
     use std::sync::atomic::{AtomicUsize, Ordering};
     use vfsi_core::internal::faults::{FaultInjector, FaultScript, OpenFaultPoint};
     use vfsi_core::{FailureState, IoProgress};
-    struct LoseSecondReply(AtomicUsize);
+    struct LoseSecondReply {
+        calls: AtomicUsize,
+        uncached: bool,
+    }
     impl FaultInjector for LoseSecondReply {
         fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
             if matches!(point, OpenFaultPoint::BeforeWriteCompound { .. }) {
-                self.0.fetch_add(1, Ordering::Relaxed);
+                self.calls.fetch_add(1, Ordering::Relaxed);
             }
             if matches!(point, OpenFaultPoint::AfterWriteCompoundReply { .. })
-                && self.0.load(Ordering::Relaxed) == 2
+                && self.calls.load(Ordering::Relaxed) == 2
             {
+                if self.uncached {
+                    return Err(vfsi_core::internal::errors::from_rpc(
+                        vfsi_core::RpcError::op(1, nfsv41_sys::nfsstat4_NFS4ERR_RETRY_UNCACHED_REP),
+                    ));
+                }
                 return Err(vfsi_core::internal::errors::transport(
                     vfsi_core::TransportKind::Other,
                     "lost second WRITE reply",
@@ -1338,12 +1346,12 @@ fn live_descriptor_write_results_keep_prefixes_and_never_replay_uncertain_chunks
         .unwrap_or_else(|_| "1".into())
         .parse()
         .unwrap();
-    for lost_reply in [false, true] {
+    for (lost_reply, uncached) in [(false, false), (true, false), (true, true)] {
         let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
         let paths: Vec<_> = (0..2)
             .map(|index| {
                 PathBuf::from(format!(
-                    "/vfsi-write-prefix-{}-{lost_reply}-{index}",
+                    "/vfsi-write-prefix-{}-{lost_reply}-{uncached}-{index}",
                     std::process::id()
                 ))
             })
@@ -1358,7 +1366,10 @@ fn live_descriptor_write_results_keep_prefixes_and_never_replay_uncertain_chunks
         fs.set_max_compound_bytes(64 * 1024);
         let per = fs.nfs.per_op_bytes();
         let payload = vec![b'a'; per * 2 + 17];
-        let lost = Arc::new(LoseSecondReply(AtomicUsize::new(0)));
+        let lost = Arc::new(LoseSecondReply {
+            calls: AtomicUsize::new(0),
+            uncached,
+        });
         let known = Arc::new(FaultScript::one(
             OpenFaultPoint::AfterWriteChunk { chunk: 0 },
             std::io::Error::from_raw_os_error(libc::ENOSPC),
@@ -1383,7 +1394,7 @@ fn live_descriptor_write_results_keep_prefixes_and_never_replay_uncertain_chunks
             "no replay after failure"
         );
         if lost_reply {
-            assert_eq!(lost.0.load(Ordering::Relaxed), 2);
+            assert_eq!(lost.calls.load(Ordering::Relaxed), 2);
         } else {
             assert!(known.is_consumed());
         }
@@ -1396,7 +1407,14 @@ fn live_descriptor_write_results_keep_prefixes_and_never_replay_uncertain_chunks
                 FailureState::Failed
             }
         );
-        let _: &std::io::Error = error.cause();
+        if uncached {
+            assert_eq!(
+                vfsi_core::native_status(error.cause()),
+                Some(vfsi_core::StatusCode::Nfs(
+                    nfsv41_sys::nfsstat4_NFS4ERR_RETRY_UNCACHED_REP,
+                ))
+            );
+        }
         assert_eq!(
             error.progress(),
             Some(&IoProgress::Write { bytes_written: per })
@@ -1832,7 +1850,26 @@ fn live_directory_modes_need_only_the_create_phase() {
 #[cfg(feature = "test-faults")]
 #[test]
 fn live_setattr_guard_repair_preserves_alias_order_and_ancestor_following() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use vfsi_core::FailureState;
+    use vfsi_core::internal::faults::{FaultInjector, OpenFaultPoint};
+
+    struct LoseRepairReply(AtomicUsize);
+
+    impl FaultInjector for LoseRepairReply {
+        fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+            if matches!(point, OpenFaultPoint::AfterSetattrCompoundReply { .. })
+                && self.0.fetch_add(1, Ordering::Relaxed) == 1
+            {
+                return Err(vfsi_core::internal::errors::transport(
+                    vfsi_core::TransportKind::Other,
+                    "lost repaired SETATTR reply",
+                ));
+            }
+            Ok(())
+        }
+    }
+
     let Some(server) = crate::live_test_server() else {
         return;
     };
@@ -1840,7 +1877,13 @@ fn live_setattr_guard_repair_preserves_alias_order_and_ancestor_following() {
         .unwrap_or_else(|_| "1".into())
         .parse()
         .unwrap();
-    for case in ["follow-final", "nofollow-final", "nofollow-ancestor"] {
+    for (case, lost_reply, mixed_ownership) in [
+        ("follow-final", false, false),
+        ("nofollow-final", false, false),
+        ("nofollow-ancestor", false, false),
+        ("follow-final", true, false),
+        ("nofollow-ancestor", true, true),
+    ] {
         let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
         let root = PathBuf::from(format!("/vfsi-setattr-guard-{}-{case}", std::process::id()));
         let real = root.join("real");
@@ -1868,7 +1911,7 @@ fn live_setattr_guard_repair_preserves_alias_order_and_ancestor_following() {
         } else {
             link.clone()
         };
-        let attrs = [
+        let mut attrs = [
             VfAttrs {
                 file: FileOperand::from_os_path(&through_link),
                 masks: AttrMask::MODE | AttrMask::SIZE,
@@ -1883,23 +1926,54 @@ fn live_setattr_guard_repair_preserves_alias_order_and_ancestor_following() {
                 size: 1,
                 ..Default::default()
             },
+            VfAttrs {
+                file: FileOperand::from_os_path(&alias),
+                masks: AttrMask::CTIME,
+                ..Default::default()
+            },
         ];
+        if mixed_ownership {
+            attrs[1].masks |= AttrMask::UID;
+            attrs[1].uid = fs.stat_impl(&target).unwrap().uid;
+        }
+        let fault = Arc::new(LoseRepairReply(AtomicUsize::new(0)));
+        if lost_reply {
+            fs.set_fault_injector(fault.clone());
+        }
         let results = fs.vsetattrs_nfs(&attrs, case == "follow-final").unwrap();
-        assert_eq!(results.len(), 2);
-        if case == "nofollow-final" {
+        assert_eq!(results.len(), attrs.len());
+        let rejected = results[2].as_ref().unwrap_err();
+        assert_eq!(rejected.state(), FailureState::NotAttempted);
+        assert_eq!(rejected.cause().kind(), std::io::ErrorKind::Unsupported);
+        if lost_reply {
+            assert_eq!(fault.0.load(Ordering::Relaxed), 2);
+            assert_eq!(
+                results[0].as_ref().unwrap_err().state(),
+                FailureState::Unknown
+            );
+            assert_eq!(
+                results[1].as_ref().unwrap_err().state(),
+                FailureState::NotAttempted
+            );
+        } else if case == "nofollow-final" {
             let error = results[0].as_ref().unwrap_err();
             assert_eq!(error.state(), FailureState::NotAttempted);
             assert_eq!(error.cause().kind(), std::io::ErrorKind::Unsupported);
         } else {
             assert!(results[0].is_ok(), "{case}: {results:?}");
         }
-        assert!(results[1].is_ok());
         let target_attrs = fs.stat_impl(&target).unwrap();
-        assert_eq!(
-            target_attrs.size, 1,
-            "guard repair must precede the later alias update"
-        );
-        assert_eq!(target_attrs.mode & 0o7777, 0o600);
+        if lost_reply {
+            assert_eq!(target_attrs.size, 3);
+            assert_eq!(target_attrs.mode & 0o7777, 0o640);
+        } else {
+            assert!(results[1].is_ok());
+            assert_eq!(
+                target_attrs.size, 1,
+                "guard repair must precede the later alias update"
+            );
+            assert_eq!(target_attrs.mode & 0o7777, 0o600);
+        }
         assert!(fs.lstat_impl(&link).unwrap().ftype == VfType::Symlink);
         fs.remove_impl(&root, true).unwrap();
     }
@@ -3163,4 +3237,72 @@ fn live_directory_visit_continuation_reuses_resolved_nfs_handle() {
         collection_calls, rpc_counts[0].0,
         "collecting must stop at the same limit"
     );
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
+fn live_path_write_uncertainty_stops_later_aliased_truncate() {
+    use vfsi_core::{
+        FailureState, TransportKind,
+        internal::faults::{FaultScript, OpenFaultPoint},
+    };
+
+    let Some(server) = crate::live_test_server() else {
+        return;
+    };
+    let minor = std::env::var("VFSI_NFS_MINOR")
+        .unwrap_or_else(|_| "1".into())
+        .parse()
+        .unwrap();
+    for mode in ["off", "full"] {
+        let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
+        fs.set_merged_mode(mode);
+        let root = PathBuf::from(format!("/vfsi-write-repair-{}-{mode}", std::process::id()));
+        fs.ensure_dir_impl(&root, 0o755).unwrap();
+        let path = root.join("target");
+        let alias = root.join("alias");
+        let file = fs
+            .open_raw_impl(&path, libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC, 0o600)
+            .unwrap();
+        fs.close_impl(&file).unwrap();
+        fs.symlink_impl(Path::new("target"), &alias).unwrap();
+        let alias = FileOperand::from_os_path(&alias);
+        let target = FileOperand::from_os_path(&path);
+        let root_operand = FileOperand::from_path("/");
+        let invalid_fd = FileOperand::from_fd(i32::MAX);
+        let fault = Arc::new(FaultScript::one(
+            OpenFaultPoint::AfterWriteCompoundReply { first: 0 },
+            vfsi_core::internal::errors::transport(TransportKind::Other, "lost path WRITE reply"),
+        ));
+        fs.set_fault_injector(fault.clone());
+        let outcomes = fs
+            .write_results(&[
+                WriteOp::at(&alias, 0, b"first write".as_slice()),
+                WriteOp::at(&target, 0, b"late".as_slice()).with_truncate(),
+                WriteOp::at(&root_operand, 0, b"root".as_slice()),
+                WriteOp::at(&invalid_fd, 0, b"missing".as_slice()),
+            ])
+            .unwrap();
+        assert!(fault.is_consumed(), "{mode}: {outcomes:?}");
+        assert_eq!(outcomes.len(), 4);
+        for (outcome, errno) in outcomes[2..].iter().zip([libc::EISDIR, libc::EBADF]) {
+            let error = outcome.as_ref().unwrap_err();
+            assert_eq!(error.state(), FailureState::NotAttempted, "{mode}");
+            assert_eq!(error.cause().raw_os_error(), Some(errno), "{mode}");
+        }
+        assert_eq!(
+            outcomes[0].as_ref().unwrap_err().state(),
+            FailureState::Unknown,
+            "{mode}"
+        );
+        assert_eq!(
+            outcomes[1].as_ref().unwrap_err().state(),
+            FailureState::NotAttempted,
+            "{mode}"
+        );
+        let file = fs.open_raw_impl(&path, libc::O_RDONLY, 0).unwrap();
+        assert_eq!(fs.read_raw_impl(&file, 0, 32).unwrap(), b"first write");
+        fs.close_impl(&file).unwrap();
+        fs.remove_impl(&root, true).unwrap();
+    }
 }

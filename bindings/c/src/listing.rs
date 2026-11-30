@@ -504,13 +504,16 @@ pub unsafe extern "C" fn vfsi_walk(
                 walk_options,
                 sort_by_name,
                 |path, limits| {
-                    let entries = bounded_listdir(
-                        fs,
-                        path,
-                        fields,
+                    let mut budget = vfsi_core::internal::TraversalBudget::new(
                         limits.max_entries_or(vfsi_sync::api::DEFAULT_DIRECTORY_MAX_ENTRIES),
                         limits.max_path_bytes_or(vfsi_sync::api::DEFAULT_DIRECTORY_MAX_PATH_BYTES),
+                    );
+                    let entries = lock_or_io(&fs.fs)?.listdir_budgeted_nofollow_impl(
+                        path,
+                        fields,
+                        &mut budget,
                     )?;
+
                     entries
                         .into_iter()
                         .map(|attrs| {
