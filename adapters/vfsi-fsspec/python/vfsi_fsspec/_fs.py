@@ -1117,16 +1117,14 @@ class _OwnedStream(io.IOBase):
             _close_reader_on_exit(owner, *exc)
         except BaseException:
             # Live native descriptors now belong to the deferred-close pool.
-            # A closed owner can still retain its local cache or write spool.
+            # A closed group member can still own local or sibling cleanup.
             group = owner._buffer_group if isinstance(owner, VfsiFile) else None
             self._owner_close_pending = (
                 isinstance(owner, VfsiFile)
                 and (
                     getattr(owner, "cache", None) is not None
                     or owner._write_spool is not None
-                    or (
-                        group is not None and group._finalized and owner._fd is not None
-                    )
+                    or (group is not None and group._close_pending())
                 )
             ) or (isinstance(owner, _OwnedStream) and owner._owner_close_pending)
             raise
@@ -1141,7 +1139,7 @@ class _OwnedStream(io.IOBase):
                     isinstance(owner, VfsiFile)
                     and not owner.closed
                     and owner.fs._client.descriptor_valid(owner._fd)
-                    and (group is None or not group._finalized)
+                    and (group is None or not group._close_pending())
                 ):
                     return  # The pool still owns the deferred native close.
                 self._close_owner(None, None, None)
@@ -4326,21 +4324,7 @@ class _BufferGroup:
                 # Bulk context exit requested all closes even if quiescence
                 # or local cleanup failed before reaching native CLOSE.
                 self._close_requested.update(map(id, self.files))
-                if self._wrapped_files is not None:
-                    # Encoder finalization already ran. Keep the public
-                    # stream able to retry only its owner's cleanup.
-                    for file, stream in zip(self.files, self._wrapped_files):
-                        if (
-                            not file._has_read_cache()
-                            and file._write_spool is None
-                            and not self.fs._client.descriptor_valid(file._fd)
-                        ):
-                            continue
-                        if isinstance(stream, _TextIOWrapper):
-                            stream._close_failed = True
-                            stream = stream.buffer
-                        if isinstance(stream, _OwnedStream):
-                            stream._owner_close_pending = True
+                self._retain_wrapper_closes()
                 primary = _prefer_group_error(self._finalization_error, cleanup_error)
                 if primary is not cleanup_error:
                     if primary.__cause__ is None:
@@ -4384,14 +4368,32 @@ class _BufferGroup:
         finally:
             self._finalizing_wrappers = False
 
+    def _close_pending(self):
+        return not self._group_closed and len(self._close_requested) == len(self.files)
+
+    def _retain_wrapper_closes(self):
+        if self._wrapped_files is None:
+            return
+        # A failure can belong to a sibling that closed before the final
+        # member requested group cleanup. Let any public stream retry it.
+        for stream in self._wrapped_files:
+            if isinstance(stream, _TextIOWrapper):
+                stream._close_failed = True
+                stream = stream.buffer
+            if isinstance(stream, _OwnedStream):
+                stream._owner_close_pending = True
+
     def request_close(self, file):
         with self._lock:
             if self._group_closed:
                 return
             self._close_requested.add(id(file))
-            if len(self._close_requested) != len(self.files):
-                return
-            self.close_all()
+            if self._close_pending():
+                try:
+                    self.close_all()
+                except BaseException:
+                    self._retain_wrapper_closes()
+                    raise
 
     def close_all(self):
         with self._lock:

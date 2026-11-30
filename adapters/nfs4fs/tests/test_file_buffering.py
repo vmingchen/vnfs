@@ -2926,6 +2926,90 @@ def test_wrapped_open_files_retry_retained_write_spool(
         assert (gzip.decompress(data) if compression else data) == payload
 
 
+@pytest.mark.parametrize("retry_index", [0, 1])
+def test_individually_closed_gzip_writers_can_retry_sibling_spool(
+    dummy_fs, monkeypatch, retry_index
+):
+    fs = dummy_fs
+    fs.write_buffering = True
+    entries = [
+        OpenFile(fs, path, mode="wt", compression="gzip") for path in ("/a", "/b")
+    ]
+    streams = fs.open_many(entries)
+    first, last = streams
+    spool = first._buffer_group.files[0]._write_spool
+    spool.rollover()
+    close = spool.close
+    error = OSError(errno.EIO, "spool close failed")
+    attempts = 0
+
+    def fail_once():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise error
+        close()
+
+    monkeypatch.setattr(spool, "close", fail_once)
+    first.write("first")
+    last.write("last")
+    first.close()
+    with pytest.raises(OSError) as caught:
+        last.close()
+    assert caught.value is error
+    assert not fs._client._fds
+    assert first.closed and last.closed and not spool.closed
+
+    streams[retry_index].close()
+    assert spool.closed
+    assert attempts == 2
+    import gzip
+
+    assert gzip.decompress(fs.cat_file("/a")) == b"first"
+    assert gzip.decompress(fs.cat_file("/b")) == b"last"
+
+
+@pytest.mark.parametrize("retry_index", [0, 1])
+def test_individually_closed_gzip_readers_can_retry_sibling_descriptor(
+    dummy_fs, monkeypatch, retry_index
+):
+    import gzip
+
+    fs = dummy_fs
+    fs.cache_type = "none"
+    fs.batch_size = 1
+    paths = ["/a", "/b"]
+    fs.pipe({path: gzip.compress(b"data") for path in paths})
+    streams = fs.open_many(
+        [OpenFile(fs, path, mode="rb", compression="gzip") for path in paths]
+    )
+    first, last = streams
+    token = first._buffer_group.files[0]._fd
+    close = fs._client.close_many
+    error = OSError(errno.EIO, "native close failed")
+    attempts = 0
+
+    def fail_once(fds):
+        nonlocal attempts
+        if token in fds:
+            attempts += 1
+            if attempts == 1:
+                raise error
+        return close(fds)
+
+    monkeypatch.setattr(fs._client, "close_many", fail_once)
+    first.close()
+    with pytest.raises(OSError) as caught:
+        last.close()
+    assert caught.value is error
+    assert first.closed and last.closed
+    assert fs._client.descriptor_valid(token)
+
+    streams[retry_index].close()
+    assert not fs._client._fds
+    assert attempts == 2
+
+
 @pytest.mark.parametrize("close_individually", [False, True])
 def test_open_files_can_be_reused_after_manual_release(dummy_fs, close_individually):
     fs = dummy_fs
