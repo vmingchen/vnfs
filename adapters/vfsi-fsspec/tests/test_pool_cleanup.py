@@ -43,6 +43,65 @@ def test_shutdown_retries_session_retirement_interrupted_by_reconnect():
     assert all(native.released for native in natives)
 
 
+def test_interrupted_reconnect_prune_cannot_reuse_old_descriptor(monkeypatch):
+    natives = []
+    cancellation = KeyboardInterrupt("interrupted pruning retired tokens")
+
+    class Native:
+        def __init__(self):
+            self.closes = []
+            natives.append(self)
+
+        def open(self, path, mode):
+            return 17
+
+        def close_many(self, fds):
+            self.closes.extend(fds)
+
+        def shutdown(self):
+            pass
+
+    pool = _ClientPool(SimpleNamespace(NfsClient=Native), (), size=1)
+    old = pool.open("/old", "rb")
+    pool.defer_close_many([old])
+    generation = pool.generation
+    lock = pool._lock
+
+    class InterruptedLock:
+        acquisitions = 0
+
+        def __enter__(self):
+            self.acquisitions += 1
+            if self.acquisitions == 2:
+                raise cancellation
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(pool, "_lock", InterruptedLock())
+            with pytest.raises(KeyboardInterrupt) as caught:
+                pool._reconnect_client(0)
+        assert caught.value is cancellation
+        assert len(natives) == 2
+        assert pool.generation == generation + 1
+
+        new = pool.open("/new", "rb")
+        assert not natives[1].closes
+        assert not pool.descriptor_valid(old)
+        assert pool.descriptor_valid(new)
+        with pytest.raises(OSError) as rejected:
+            pool.close_many([old])
+        assert rejected.value.errno == errno.EBADF
+        assert rejected.value.index == 0
+        assert not natives[1].closes
+        assert not pool._deferred_close
+    finally:
+        pool.shutdown()
+
+
 def test_failed_reconnect_state_allocation_releases_the_candidate(monkeypatch):
     natives = []
 

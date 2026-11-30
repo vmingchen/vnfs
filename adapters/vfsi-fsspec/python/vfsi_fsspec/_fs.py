@@ -1569,7 +1569,7 @@ class _ClientPool:
         self._next_fd = -(1 << 62)
         self._fds = {}
         self._deferred_close = set()
-        self._generation = 0
+        self._closed_generation = 0
         self._pid = os.getpid()
         self._cwd = "/"
         self._filesystem_ref = None
@@ -1613,7 +1613,12 @@ class _ClientPool:
 
     @property
     def generation(self):
-        return self._generation
+        clients = self._clients
+        if not clients:
+            return self._closed_generation
+        if len(clients) == 1:
+            return clients[0].generation
+        return sum(client.generation for client in clients)
 
     @property
     def closed(self):
@@ -1641,7 +1646,7 @@ class _ClientPool:
                 raise ValueError("filesystem is closed")
             token = self._next_fd
             self._next_fd -= 1
-            self._fds[token] = (owner, native_fd)
+            self._fds[token] = (owner, native_fd, self._clients[owner].generation)
             return token
 
     def _defer_opened(self, owner, descriptors, first):
@@ -1650,8 +1655,9 @@ class _ClientPool:
             return ()
         self._next_fd = first - len(descriptors)
         tokens = range(first, self._next_fd, -1)
+        generation = self._clients[owner].generation
         for token, fd in zip(tokens, descriptors):
-            self._fds[token] = (owner, fd)
+            self._fds[token] = (owner, fd, generation)
         self._deferred_close.update(tokens)
         return tokens
 
@@ -1678,44 +1684,59 @@ class _ClientPool:
                     raise error from cleanup
             raise
 
+    def _live_descriptor(self, token):
+        # Caller holds the pool lock. Reconnect may publish a new session
+        # before it can acquire this lock to prune the old descriptors.
+        mapping = self._fds.get(token)
+        if mapping is not None:
+            owner, _, generation = mapping
+            if (
+                owner < len(self._clients)
+                and self._clients[owner].generation == generation
+            ):
+                return mapping
+            self._fds.pop(token)
+            self._deferred_close.discard(token)
+        return None
+
     def _resolve(self, token):
         with self._lock:
-            try:
-                owner, native_fd = self._fds[token]
-                return owner, native_fd, self._clients[owner]
-            except (KeyError, IndexError):
-                raise _RetiredDescriptorError(
-                    errno.EBADF, "Bad file descriptor"
-                ) from None
+            mapping = self._live_descriptor(token)
+            if mapping is None:
+                raise _RetiredDescriptorError(errno.EBADF, "Bad file descriptor")
+            owner, native_fd, _ = mapping
+            return owner, native_fd, self._clients[owner]
 
     def _resolve_many(self, tokens):
         resolved = []
         with self._lock:
             for index, token in enumerate(tokens):
-                try:
-                    owner, native_fd = self._fds[token]
-                    resolved.append((owner, native_fd, self._clients[owner]))
-                except (KeyError, IndexError):
+                mapping = self._live_descriptor(token)
+                if mapping is None:
                     error = _RetiredDescriptorError(errno.EBADF, "Bad file descriptor")
                     error.index = index
-                    raise error from None
+                    raise error
+                owner, native_fd, _ = mapping
+                resolved.append((owner, native_fd, self._clients[owner]))
         return resolved
 
     def descriptor_valid(self, token):
         """Return whether a virtual descriptor still belongs to a live session."""
         with self._lock:
-            return token in self._fds
+            return self._live_descriptor(token) is not None
 
     def defer_close_many(self, tokens):
         """Retain cleanup ownership when setup fails and CLOSE is unavailable."""
         with self._lock:
-            self._deferred_close.update(token for token in tokens if token in self._fds)
+            self._deferred_close.update(
+                token for token in tokens if self._live_descriptor(token) is not None
+            )
 
     def _tokens_by_owner(self, tokens):
         with self._lock:
             by_owner = {}
             for token in dict.fromkeys(tokens):
-                mapping = self._fds.get(token)
+                mapping = self._live_descriptor(token)
                 if mapping is not None:
                     by_owner.setdefault(mapping[0], []).append(token)
             return by_owner
@@ -1788,7 +1809,7 @@ class _ClientPool:
         with self._lock:
             by_owner = {}
             for token in tuple(self._deferred_close):
-                mapping = self._fds.get(token)
+                mapping = self._live_descriptor(token)
                 if mapping is not None:
                     by_owner.setdefault(mapping[0], []).append(token)
                 else:
@@ -1796,11 +1817,11 @@ class _ClientPool:
         for owner, tokens in by_owner.items():
             with self._client_locks[owner]:
                 with self._lock:
-                    live = [
-                        (token, self._fds[token][1])
-                        for token in tokens
-                        if token in self._fds and self._fds[token][0] == owner
-                    ]
+                    live = []
+                    for token in tokens:
+                        mapping = self._live_descriptor(token)
+                        if mapping is not None and mapping[0] == owner:
+                            live.append((token, mapping[1]))
                     if not live:
                         continue
                     client = self._clients[owner]
@@ -1853,11 +1874,10 @@ class _ClientPool:
                     with self._lock:
                         stale = [
                             token
-                            for token, (token_owner, _) in self._fds.items()
+                            for token, (token_owner, _, _) in self._fds.items()
                             if token_owner == owner
                         ]
                         self._discard_tokens(stale)
-                        self._generation += 1
 
     def reconnect_descriptor(self, token):
         """Reconnect only if the token still belongs to the affected session."""
@@ -1891,8 +1911,8 @@ class _ClientPool:
                 # Reject new I/O while keeping sessions reachable for a later
                 # close if interrupted before their owner lock is acquired.
                 self._closing_clients.update(enumerate(self._clients))
+                self._closed_generation = self.generation + 1
                 self._clients = []
-                self._generation += 1
             self._fds.clear()
             self._deferred_close.clear()
             owners = tuple(self._closing_clients)
@@ -1986,7 +2006,7 @@ class _ClientPool:
                     if abandoned:
                         # Shutdown may itself have been interrupted. Late
                         # successes still retain explicit cleanup ownership.
-                        if token in self._fds:
+                        if self._live_descriptor(token) is not None:
                             self._deferred_close.add(token)
                     else:
                         opened[index] = token
