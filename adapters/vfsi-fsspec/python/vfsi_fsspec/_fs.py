@@ -1657,11 +1657,18 @@ class _ClientPool:
                         self.close(live[0])
                     else:
                         self.close_many(live)
-                except (OSError, ValueError) as error:
-                    if not self.closed or (
-                        isinstance(error, OSError) and error.errno != errno.EBADF
+                except (OSError, ValueError, NotImplementedError) as error:
+                    if self.closed and (
+                        isinstance(error, ValueError)
+                        or (isinstance(error, OSError) and error.errno == errno.EBADF)
                     ):
-                        raise
+                        return
+                    position = getattr(error, "index", None)
+                    if type(position) is int and 0 <= position < len(live):
+                        # close_many already reconciled confirmed slots
+                        # against the exact tokens it submitted.
+                        error.index = tokens.index(live[position])
+                    raise
 
     def _close_setup_handles(self, tokens, batch_size):
         first_error = None
@@ -4253,6 +4260,15 @@ class _BufferGroup:
                         try:
                             client._close_live_tokens(owner, fds)
                         except BaseException as error:
+                            if (
+                                isinstance(error, OSError)
+                                and error.errno is None
+                                and error.filename is None
+                            ):
+                                # Adding a filename changes OSError formatting
+                                # from args to the separate strerror field.
+                                error.strerror = str(error)
+                            self._rebase_file_error(error, batch)
                             local_error = _finish_group_files(
                                 [
                                     member
@@ -4268,6 +4284,9 @@ class _BufferGroup:
                             local_error = _finish_group_files(batch)
                             first_error = _prefer_group_error(first_error, local_error)
             if first_error is not None:
+                # Bulk context exit already requested every close. Allow a
+                # surviving member to retry without waiting for its siblings.
+                self._close_requested.update(map(id, self.files))
                 raise first_error
 
             local_error = _finish_group_files(self.files)

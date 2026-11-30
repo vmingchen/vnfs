@@ -3089,3 +3089,60 @@ def test_closed_group_member_never_reuses_its_retained_descriptor(dummy_fs, mode
                 operation()
         assert sibling.read() == b"payload"
     assert fs.cat_file(paths[0]) == b"payload"
+
+
+@pytest.mark.parametrize("retire_first", [False, True])
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_group_close_attributes_failure_after_waves_or_filtered_tokens(
+    dummy_fs, monkeypatch, retire_first, unsupported
+):
+    paths = ["/first", "/affected", "/last"]
+    dummy_fs.pipe({path: b"data" for path in paths})
+    dummy_fs.batch_size = 3 if retire_first else 1
+    files = _open_files(dummy_fs, paths, "rb")
+    first, affected, last = files.__enter__()
+    pool = dummy_fs._client
+    first_token = first._fd
+    _, failing_fd, client = pool._resolve(affected._fd)
+    native_close = client.close_many
+    original_close = pool._close_live_tokens
+    error = (
+        NotImplementedError("injected close failure")
+        if unsupported
+        else OSError(errno.EIO, "injected close failure")
+    )
+
+    def close_with_retired_prefix(owner, tokens, **kwargs):
+        if (
+            retire_first
+            and first_token in tokens
+            and pool.descriptor_valid(first_token)
+        ):
+            pool.close(first_token)
+        return original_close(owner, tokens, **kwargs)
+
+    def fail_close(fds, **kwargs):
+        if failing_fd not in fds:
+            return native_close(fds, **kwargs)
+        if not hasattr(error, "index"):
+            index = fds.index(failing_fd)
+            completed = [i for i in range(len(fds)) if i != index]
+            if completed:
+                native_close([fds[i] for i in completed], **kwargs)
+            error.index = index
+            error._closed_indices = completed
+            raise error
+        return native_close(fds, **kwargs)
+
+    monkeypatch.setattr(pool, "_close_live_tokens", close_with_retired_prefix)
+    monkeypatch.setattr(client, "close_many", fail_close)
+    with pytest.raises(type(error), match="injected close failure") as caught:
+        files.__exit__(None, None, None)
+    assert caught.value is error
+    assert error.index == 1
+    if not unsupported:
+        assert error.filename == "/affected"
+    assert first.closed and last.closed
+    assert set(pool._fds) == {affected._fd}
+    affected.close()
+    assert not pool._fds
