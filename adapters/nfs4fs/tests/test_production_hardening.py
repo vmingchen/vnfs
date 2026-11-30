@@ -1290,7 +1290,9 @@ def test_filesystem_close_retries_interrupted_shutdown(tmp_path, monkeypatch, st
             pool, "_client_locks", [InterruptedLock(), pool._client_locks[1]]
         )
     else:
-        first._native = SimpleNamespace(shutdown=interrupt_native_shutdown)
+        first._session = first._session._replace(
+            native=SimpleNamespace(shutdown=interrupt_native_shutdown)
+        )
 
     with pytest.raises(KeyboardInterrupt) as caught:
         fs.close()

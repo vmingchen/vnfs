@@ -148,7 +148,7 @@ def test_reconnected_scalar_reader_does_not_switch_to_replacement_file(fs):
 
                 return fail_once
 
-        client._native = FailOnceProxy()
+        client._session = client._session._replace(native=FailOnceProxy())
         fs.info("/data")
 
         with pytest.raises(OSError) as error:
@@ -238,7 +238,7 @@ def _replace_path_after_reconnect_trigger(fs):
 
             return fail_once
 
-    client._native = FailOnceProxy()
+    client._session = client._session._replace(native=FailOnceProxy())
     fs.info("/data")
 
 

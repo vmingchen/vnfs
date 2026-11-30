@@ -1,8 +1,10 @@
 from os import PathLike
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Optional, TypeVar, Union
 
 from vfsi_fsspec import VfsiFile
 from vfsi_fsspec import VfsiFileSystem as _VfsiFileSystem
+
+_Nfs4FileSystemT = TypeVar("_Nfs4FileSystemT", bound="Nfs4FileSystem")
 
 class Nfs4FileSystem(_VfsiFileSystem):
     protocol: str
@@ -47,6 +49,7 @@ class Nfs4FileSystem(_VfsiFileSystem):
         mount: Optional[Union[str, PathLike[str]]] = None,
         **kwargs: Any,
     ) -> None: ...
+    def __enter__(self: _Nfs4FileSystemT) -> _Nfs4FileSystemT: ...
     def read_stream_pipelined(
         self,
         path: Union[str, PathLike[str]],

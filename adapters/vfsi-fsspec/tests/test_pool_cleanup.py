@@ -6,7 +6,94 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
+from vfsi_fsspec import _fs
 from vfsi_fsspec._fs import _ClientPool
+
+
+def test_shutdown_retries_session_retirement_interrupted_by_reconnect():
+    natives = []
+    cancellation = KeyboardInterrupt("interrupted retiring previous session")
+
+    class Native:
+        def __init__(self):
+            self.shutdowns = 0
+            self.released = False
+            natives.append(self)
+
+        def open(self, path, mode):
+            return 17
+
+        def shutdown(self):
+            self.shutdowns += 1
+            if self is natives[0] and self.shutdowns == 1:
+                raise cancellation
+            self.released = True
+
+    pool = _ClientPool(SimpleNamespace(NfsClient=Native), (), size=1)
+    token = pool.open("/file", "rb")
+    with pytest.raises(KeyboardInterrupt) as caught:
+        pool.reconnect()
+    assert caught.value is cancellation
+    assert not pool.descriptor_valid(token)
+    assert pool.open("/file", "rb") != token
+
+    pool.shutdown()
+    pool.shutdown()
+    assert [native.shutdowns for native in natives] == [2, 1]
+    assert all(native.released for native in natives)
+
+
+def test_failed_reconnect_state_allocation_releases_the_candidate(monkeypatch):
+    natives = []
+
+    class Native:
+        def __init__(self):
+            self.released = False
+            natives.append(self)
+
+        def open(self, path, mode):
+            return 17
+
+        def shutdown(self):
+            self.released = True
+
+    pool = _ClientPool(SimpleNamespace(NfsClient=Native), (), size=1)
+    try:
+        token = pool.open("/file", "rb")
+
+        def fail_allocation(*args):
+            raise MemoryError("replacement state allocation failed")
+
+        monkeypatch.setattr(_fs, "_NativeSession", fail_allocation)
+        with pytest.raises(MemoryError, match="replacement state allocation failed"):
+            pool.reconnect()
+        assert [native.released for native in natives] == [False, True]
+        assert pool.descriptor_valid(token)
+    finally:
+        pool.shutdown()
+
+
+def test_failed_session_identity_probe_releases_the_partial_pool():
+    natives = []
+    failure = OSError(errno.EIO, "identity probe failed")
+
+    class Native:
+        def __init__(self):
+            self.shutdowns = 0
+            natives.append(self)
+
+        def _nfs_server_identity(self):
+            if len(natives) == 2:
+                raise failure
+            return (b"scope", b"owner")
+
+        def shutdown(self):
+            self.shutdowns += 1
+
+    with pytest.raises(OSError) as caught:
+        _ClientPool(SimpleNamespace(NfsClient=Native), (), size=2)
+    assert caught.value is failure
+    assert [native.shutdowns for native in natives] == [1, 1]
 
 
 @pytest.mark.parametrize("action", ["shutdown", "retire_all", "retire_first"])

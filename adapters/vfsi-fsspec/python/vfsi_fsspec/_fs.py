@@ -16,7 +16,7 @@ import tempfile
 import threading
 import uuid
 import weakref
-from collections import OrderedDict, deque
+from collections import OrderedDict, deque, namedtuple
 from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
@@ -1345,6 +1345,9 @@ def _open_with_wrappers(fs, opener, path, mode="rb", compression=None, **kwargs)
         raise
 
 
+_NativeSession = namedtuple("_NativeSession", "native identity pid generation")
+
+
 class _ResilientClient:
     """Own a native session with fork detection and safe read reconnects."""
 
@@ -1372,81 +1375,97 @@ class _ResilientClient:
         self._native_module = native_module
         self._factory_args = factory_args
         self._auto_reconnect = auto_reconnect
-        self._native = native_module.NfsClient(*factory_args)
-        self._server_identity = self._read_server_identity(self._native)
-        self._pid = os.getpid()
-        self._generation = 0
+        self._session = None
+        self._retiring = None
+        with self._connect_native() as (native, identity):
+            self._session = _NativeSession(native, identity, os.getpid(), 0)
 
-    @staticmethod
-    def _read_server_identity(client):
-        identity = getattr(client, "_nfs_server_identity", None)
-        return identity() if identity is not None else None
-
-    @property
-    def generation(self):
-        return self._generation
-
-    @property
-    def closed(self):
-        return self._native is None
-
-    def ensure_ready(self):
-        if self.closed:
-            raise ValueError("filesystem is closed")
-        if self._pid != os.getpid():
-            self.reconnect()
-
-    def reconnect(self):
-        old = self._native
-        pid = os.getpid()
-        inherited = self._pid != pid
-        replacement = self._native_module.NfsClient(*self._factory_args)
+    @contextmanager
+    def _connect_native(self):
+        current = self._session
+        native = None
         try:
-            identity = self._read_server_identity(replacement)
-            if self._server_identity is not None and identity != self._server_identity:
+            native = self._native_module.NfsClient(*self._factory_args)
+            probe = getattr(native, "_nfs_server_identity", None)
+            identity = probe() if probe is not None else None
+            if (
+                current is not None
+                and current.identity is not None
+                and identity != current.identity
+            ):
                 raise OSError(
                     errno.ESTALE, "NFS server identity changed during reconnect"
                 )
+            yield native, identity
         except BaseException as error:
-            try:
-                replacement.shutdown()
-            except BaseException as cleanup:
-                raise error from cleanup
+            # Keep ownership of a candidate until its state is published.
+            if native is not None and (current is None or self._session is current):
+                try:
+                    native.shutdown()
+                except BaseException as cleanup:
+                    raise error from cleanup
             raise
-        self._native = replacement
-        self._server_identity = identity
-        self._pid = pid
-        self._generation += 1
-        if old is not None:
-            if inherited:
-                # Sending CLOSE/DESTROY_SESSION over the inherited connection
-                # would corrupt the parent's live protocol state.
-                old._abandon_after_fork()
+
+    @property
+    def _native(self):
+        return self._session.native
+
+    @property
+    def generation(self):
+        return self._session.generation
+
+    @property
+    def closed(self):
+        return self._native is None and self._retiring is None
+
+    def ensure_ready(self):
+        if self._native is None:
+            raise ValueError("filesystem is closed")
+        if self._session.pid != os.getpid():
+            self.reconnect()
+
+    def _release_retiring(self):
+        session = self._retiring
+        if session is None:
+            return
+        if session is self._session:
+            # Cancellation arrived before replacement was published.
+            self._retiring = None
+            return
+        try:
+            if session.pid != os.getpid():
+                # A child must not CLOSE handles or destroy its parent's session.
+                session.native._abandon_after_fork()
             else:
-                old.shutdown()
-        del old
+                session.native.shutdown()
+        except Exception:
+            self._retiring = None
+            raise
+        self._retiring = None
+
+    def reconnect(self):
+        self._release_retiring()
+        current = self._session
+        with self._connect_native() as (native, identity):
+            replacement = _NativeSession(
+                native, identity, os.getpid(), current.generation + 1
+            )
+            # Publish the generation with the native handle so interruption cannot
+            # leave old descriptor tokens referring to the replacement session.
+            if current.native is not None:
+                self._retiring = current
+            self._session = replacement
+        self._release_retiring()
 
     def shutdown(self):
-        old = self._native
-        if old is None:
-            return
-        retired = False
-        try:
-            if self._pid != os.getpid():
-                # A child must not CLOSE handles or destroy its parent's session.
-                old._abandon_after_fork()
-            else:
-                old.shutdown()
-            retired = True
-        except Exception:
-            retired = True
-            raise
-        finally:
-            # Cancellation may have arrived before native cleanup began.
-            # Keep the owner retryable until cleanup returns or fails normally.
-            if retired:
-                self._native = None
-                self._generation += 1
+        self._release_retiring()
+        current = self._session
+        if current.native is not None:
+            self._retiring = current
+            self._session = current._replace(
+                native=None, generation=current.generation + 1
+            )
+            self._release_retiring()
 
     def __getattr__(self, name):
         self.ensure_ready()
@@ -1525,23 +1544,8 @@ class _ClientPool:
     )
 
     def __init__(self, native_module, factory_args, size=1, auto_reconnect=True):
-        self._clients = [
-            _ResilientClient(native_module, factory_args, auto_reconnect=False)
-            for _ in range(size)
-        ]
-        identities = {client._server_identity for client in self._clients}
-        if len(identities) > 1:
-            error = OSError(
-                errno.ESTALE, "NFS sessions negotiated different server identities"
-            )
-            cleanup_error = None
-            for client in self._clients:
-                try:
-                    client.shutdown()
-                except BaseException as cleanup:
-                    cleanup_error = cleanup_error or cleanup
-            raise error from cleanup_error
-        self._server_identity = next(iter(identities), None)
+        # Allocate the pool before opening any native resources.
+        self._clients = [None] * size
         self._auto_reconnect = auto_reconnect
         self._native_has_vector_outcomes = all(
             hasattr(native_module.NfsClient, name)
@@ -1570,8 +1574,31 @@ class _ClientPool:
         self._cwd = "/"
         self._filesystem_ref = None
         self._buffer_groups = weakref.WeakSet()
-        if hasattr(os, "register_at_fork"):
-            _FORK_POOLS.add(self)
+        try:
+            for index in range(size):
+                self._clients[index] = _ResilientClient(
+                    native_module, factory_args, auto_reconnect=False
+                )
+            identities = {client._session.identity for client in self._clients}
+            if len(identities) > 1:
+                raise OSError(
+                    errno.ESTALE, "NFS sessions negotiated different server identities"
+                )
+            self._server_identity = next(iter(identities), None)
+            if hasattr(os, "register_at_fork"):
+                _FORK_POOLS.add(self)
+        except BaseException as error:
+            cleanup_error = None
+            for client in self._clients:
+                if client is None:
+                    break
+                try:
+                    client.shutdown()
+                except BaseException as cleanup:
+                    cleanup_error = _prefer_group_error(cleanup_error, cleanup)
+            if cleanup_error is not None:
+                raise error from cleanup_error
+            raise
 
     def _reset_locks_after_fork(self):
         """Discard locks that may be owned by threads absent in the child."""
