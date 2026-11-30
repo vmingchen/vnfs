@@ -2867,6 +2867,70 @@ fn phased_remove_rejects_non_directory_parents_before_mutation() {
 
 #[cfg(feature = "test-faults")]
 #[test]
+fn live_failed_stable_reconnect_retains_its_confirmed_open_cleanup() {
+    use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
+
+    let Some(server) = crate::live_test_server() else {
+        return;
+    };
+    let minor = std::env::var("VFSI_NFS_MINOR")
+        .unwrap_or_else(|_| "2".into())
+        .parse()
+        .unwrap();
+    let name = format!(
+        "vfsi-failed-reconnect-cleanup-{}-{minor}",
+        std::process::id()
+    );
+    let mut fs = NfsVecFs::builder(&server)
+        .minor_version(Some(minor))
+        .client_owner(name.as_bytes())
+        .recovery_policy(
+            NfsRecoveryPolicy::new().with_reconnect_attempts(std::num::NonZeroUsize::MIN),
+        )
+        .connect()
+        .unwrap();
+    let root = Path::new("/").join(name);
+    fs.ensure_dir_impl(&root, 0o700).unwrap();
+    let files: Vec<_> = ["first", "second"]
+        .into_iter()
+        .map(|name| {
+            let file = fs
+                .open_raw_impl(&root.join(name), libc::O_CREAT | libc::O_RDWR, 0o600)
+                .unwrap();
+            fs.write_raw_impl(&file, 0, name.as_bytes()).unwrap();
+            (file, name)
+        })
+        .collect();
+
+    // Make only the last retained handle reject CLAIM_FH. The first OPEN
+    // succeeds on the borrowed client ID before the compound stops.
+    let bad = *fs.open_files.keys().last().unwrap();
+    let directory = fs.nfs.root().clone();
+    let original = std::mem::replace(&mut fs.open_files.get_mut(&bad).unwrap().fh, directory);
+    let fault = Arc::new(FaultScript::one(
+        OpenFaultPoint::BeforePathCloseBatch,
+        vfsi_core::internal::errors::transport(
+            vfsi_core::TransportKind::Other,
+            "replacement cleanup unavailable",
+        ),
+    ));
+    fs.set_fault_injector(fault.clone());
+    let error = fs.reconnect().unwrap_err();
+    fs.open_files.get_mut(&bad).unwrap().fh = original;
+    assert!(vfsi_core::native_status(&error).is_some());
+    assert!(fault.is_consumed());
+    assert_eq!(fs.nfs.deferred_path_close_count(), 1);
+
+    for (file, name) in files {
+        assert_eq!(fs.read_raw_impl(&file, 0, 16).unwrap(), name.as_bytes());
+        fs.close_impl(&file).unwrap();
+    }
+    fs.remove_impl(&root, true).unwrap();
+    fs.shutdown().unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
 fn live_quarantined_identity_reconnects_fresh_and_reopens_exact_retained_objects() {
     let Some(server) = crate::live_test_server() else {
         return;

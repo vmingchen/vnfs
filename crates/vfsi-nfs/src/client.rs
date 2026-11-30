@@ -1232,6 +1232,19 @@ impl NfsClient {
         Ok(())
     }
 
+    pub(crate) fn retain_failed_reconnect(&mut self, attempted: &mut Self) {
+        if !self.session.shares_identity(&attempted.session) {
+            return;
+        }
+        // The original session still owns the shared client ID. Keep the
+        // attempted OPEN owners unique and retain cleanup after this session
+        // is dropped.
+        self.inherit_open_quarantine(attempted);
+        self.next_public_open_owner_id = attempted.next_public_open_owner_id;
+        self.deferred_path_closes
+            .append(&mut attempted.deferred_path_closes);
+    }
+
     pub(crate) fn retire_replaced_connection(&mut self, previous: &Self, mut closes: Vec<CloseOp>) {
         if !self.session.shares_identity(&previous.session) {
             return;

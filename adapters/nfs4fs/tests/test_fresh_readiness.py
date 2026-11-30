@@ -700,6 +700,38 @@ def test_walk_rejects_depth_beyond_hard_limit_without_silent_truncation(tmp_path
         fs.close()
 
 
+@pytest.mark.parametrize("operand", ["/", "/missing/..", ["keep", "/"]])
+def test_recursive_rm_rejects_native_root_before_deleting_descendants(
+    dummy_fs, operand
+):
+    dummy_fs.pipe_file("/keep", b"safe")
+    with pytest.raises(OSError) as caught:
+        dummy_fs.rm(operand, recursive=True)
+    assert caught.value.errno == errno.EBUSY
+    if isinstance(operand, list):
+        assert caught.value.index == 1
+    assert dummy_fs.cat_file("/keep") == b"safe"
+
+
+def test_recursive_rm_can_delete_a_prefixed_presentation_root(tmp_path):
+    from nfs4fs import Nfs4FileSystem
+
+    dummy_root = tmp_path / "root"
+    prefix = dummy_root / "folder"
+    prefix.mkdir(parents=True)
+    (prefix / "child").write_bytes(b"remove")
+    (dummy_root / "keep").write_bytes(b"preserve")
+    with Nfs4FileSystem(
+        backend="dummy",
+        dummy_root=str(dummy_root),
+        root="folder",
+        skip_instance_cache=True,
+    ) as fs:
+        fs.rm("/", recursive=True)
+    assert not prefix.exists()
+    assert (dummy_root / "keep").read_bytes() == b"preserve"
+
+
 def test_recursive_rm_respects_maxdepth(dummy_fs):
     root = "/rm-maxdepth"
     dummy_fs.mkdir(f"{root}/child/deep", create_parents=True)

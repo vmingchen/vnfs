@@ -8559,6 +8559,12 @@ class VfsiFileSystem(AbstractFileSystem):
             paths = [self._checked_strip_protocol(path)]
         else:
             paths = [self._checked_strip_protocol(p) for p in path]
+        if recursive:
+            for index, internal in enumerate(paths):
+                if posixpath.normpath(self._native_path(internal)) == "/":
+                    raise _oserror(
+                        errno.EBUSY, internal, index=index if len(paths) > 1 else None
+                    )
         with self._cache_mutation(paths, namespace=True, follow_final=False):
             if recursive:
                 self._rm_recursive(paths, maxdepth=maxdepth)

@@ -346,12 +346,28 @@ impl NfsVecFs {
                 .iter()
                 .map(|(_, recipe, _, fh)| (fh.clone(), Self::flags_to_access(recipe.flags)))
                 .collect();
-            let outcome = replacement.nfs.openv_handle_compound(&ops);
-            // A failed replacement may already have acquired unaddressable
-            // state under our stable client ID. Carry that quarantine back
-            // before retrying; dropping the replacement must not forget it.
-            self.nfs.inherit_open_quarantine(&replacement.nfs);
-            let outcome = outcome.map_err(vfsi_core::internal::errors::from_rpc)?;
+            let outcome = match replacement.nfs.openv_handle_compound(&ops) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    self.nfs.retain_failed_reconnect(&mut replacement.nfs);
+                    return Err(vfsi_core::internal::errors::from_rpc(error));
+                }
+            };
+            if let Some((index, status)) = outcome.failed {
+                let closes = outcome
+                    .opened
+                    .into_iter()
+                    .flatten()
+                    .map(|(fh, stateid)| crate::client::CloseOp { fh, stateid })
+                    .collect();
+                replacement.nfs.close_path_or_defer(closes);
+                self.nfs.retain_failed_reconnect(&mut replacement.nfs);
+                return Err(vfsi_core::internal::errors::with_context(
+                    vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(status)),
+                    "reconnect retained object",
+                    &snapshots[index].1.path,
+                ));
+            }
             for ((old_fd, recipe, offset, _), opened) in snapshots.iter().zip(outcome.opened) {
                 if let Some((fh, stateid)) = opened {
                     replacement.open_files.insert(
@@ -365,13 +381,6 @@ impl NfsVecFs {
                         },
                     );
                 }
-            }
-            if let Some((index, status)) = outcome.failed {
-                return Err(vfsi_core::internal::errors::with_context(
-                    vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(status)),
-                    "reconnect retained object",
-                    &snapshots[index].1.path,
-                ));
             }
         }
         replacement.next_fd = self.next_fd;
