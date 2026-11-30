@@ -1211,11 +1211,20 @@ impl NfsClient {
 
     /// Keep newly acquired user OPEN owners distinct from the old identity's
     /// still-live state while replacement is being prepared.
-    pub(crate) fn prepare_reconnect(&mut self, previous: &Self) -> vfsi_core::VfRes {
-        if !self.session.shares_filehandle_scope(&previous.session) {
+    pub(crate) fn prepare_reconnect(
+        &mut self,
+        previous: &Self,
+        pin_server_owner: bool,
+    ) -> vfsi_core::VfRes {
+        if !self.session.shares_filehandle_scope(&previous.session)
+            || (pin_server_owner
+                && !self
+                    .server_identity()
+                    .matches_server(previous.server_identity()))
+        {
             return Err(vfsi_core::internal::errors::with_context(
                 std::io::Error::from_raw_os_error(libc::ESTALE),
-                "reconnect server scope",
+                "reconnect server identity",
                 std::path::Path::new("/"),
             ));
         }
@@ -1415,8 +1424,8 @@ impl NfsClient {
         })
     }
 
-    pub(crate) fn server_scope(&self) -> &[u8] {
-        self.session.server_scope()
+    pub(crate) fn server_identity(&self) -> &crate::session::ServerIdentity {
+        self.session.server_identity()
     }
 
     /// Minor version negotiated for this session.

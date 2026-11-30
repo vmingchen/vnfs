@@ -17,18 +17,31 @@ mod live_shutdown_tests {
         let mut previous = NfsClient::connect_minor(&host, minor).unwrap();
         let mut replacement = NfsClient::connect_minor(&host, minor).unwrap();
         previous.next_public_open_owner_id = 3;
-        replacement.prepare_reconnect(&previous).unwrap();
+        replacement.prepare_reconnect(&previous, false).unwrap();
         assert_eq!(replacement.next_public_open_owner_id, 3);
 
-        // IDs alone can coincide between unrelated scopes.
-        previous.next_public_open_owner_id = 7;
-        previous.session.change_server_scope_for_test();
-        let error = replacement.prepare_reconnect(&previous).unwrap_err();
+        // Exact filehandles remain usable within the scope. Pooled users
+        // also compare numeric file IDs and require the same major owner.
+        previous.session.change_server_owner_for_test();
+        previous.next_public_open_owner_id = 5;
+        let error = replacement.prepare_reconnect(&previous, true).unwrap_err();
         assert_eq!(
             vfsi_core::native_status(&error),
             Some(vfsi_core::StatusCode::Errno(libc::ESTALE as u32))
         );
         assert_eq!(replacement.next_public_open_owner_id, 3);
+        replacement.prepare_reconnect(&previous, false).unwrap();
+        assert_eq!(replacement.next_public_open_owner_id, 5);
+
+        // IDs alone can coincide between unrelated scopes.
+        previous.next_public_open_owner_id = 7;
+        previous.session.change_server_scope_for_test();
+        let error = replacement.prepare_reconnect(&previous, false).unwrap_err();
+        assert_eq!(
+            vfsi_core::native_status(&error),
+            Some(vfsi_core::StatusCode::Errno(libc::ESTALE as u32))
+        );
+        assert_eq!(replacement.next_public_open_owner_id, 5);
         replacement.shutdown().unwrap();
         previous.shutdown().unwrap();
     }

@@ -344,9 +344,14 @@ impl LocalBackend {
         Ok(files
             .iter()
             .map(|file| {
+                let relative = self.vf_path(file).map_err(OpError::not_attempted)?;
+                if relative.as_os_str().is_empty() {
+                    return Err(OpError::not_attempted(std::io::Error::from_raw_os_error(
+                        libc::EBUSY,
+                    )));
+                }
                 let path = self
-                    .vf_path(file)
-                    .and_then(|path| self.no_follow_path(&self.root.join(path)))
+                    .no_follow_path(&self.root.join(relative))
                     .map_err(OpError::not_attempted)?;
                 let directory = match directories {
                     Some(expect_directory) => expect_directory,
@@ -3274,6 +3279,14 @@ impl VectorBackend for LocalBackend {
             |error| error,
         )
     }
+    fn remove_tree_preflight(&self, path: &Path) -> VfResult<()> {
+        if self.abs_path(path).as_os_str().is_empty() {
+            Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+        } else {
+            Ok(())
+        }
+    }
+
     fn before_remove_type(&mut self, _index: usize) -> VfResult<()> {
         #[cfg(feature = "test-faults")]
         self.inject_open_fault(OpenFaultPoint::BeforeRemoveType { index: _index })?;

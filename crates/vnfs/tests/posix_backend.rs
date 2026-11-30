@@ -1624,3 +1624,41 @@ fn test_native_code(error: &std::io::Error) -> u32 {
         _ => panic!("expected a native error, got {error:?}"),
     }
 }
+
+#[test]
+fn recursive_removal_rejects_the_root_before_deleting_descendants() {
+    use vnfs::directory::{RemoveMode, RemoveOptions};
+
+    let root = tempfile::tempdir().unwrap();
+    let fs = vnfs::posix::Posix::new(root.path()).unwrap();
+    std::fs::write(root.path().join("keep"), b"preserve").unwrap();
+    std::fs::create_dir(root.path().join("valid")).unwrap();
+    std::fs::write(root.path().join("valid/child"), b"remove").unwrap();
+
+    let results = fs
+        .vremove(
+            &["/", "/omitted/..", ".", "/valid"],
+            RemoveMode::Tree,
+            RemoveOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(results.len(), 4);
+    for result in &results[..3] {
+        let error = result.as_ref().unwrap_err();
+        assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+        assert_eq!(
+            vfsi_core::native_status(error.cause()),
+            Some(vfsi_core::StatusCode::Errno(libc::EBUSY as u32))
+        );
+    }
+    assert!(results[3].is_ok());
+    assert!(!root.path().join("valid").exists());
+    assert_eq!(
+        std::fs::read(root.path().join("keep")).unwrap(),
+        b"preserve"
+    );
+
+    fs.remove_dir_contents("/").unwrap();
+    assert!(!root.path().join("keep").exists());
+    assert!(root.path().is_dir());
+}

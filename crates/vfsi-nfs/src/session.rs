@@ -19,11 +19,30 @@ pub struct OpenOwner {
     pub seqid: u32,
 }
 
-#[derive(Default)]
-struct ServerIdentity {
+#[derive(Clone, Default)]
+pub(crate) struct ServerIdentity {
     scope: Box<[u8]>,
     major_owner: Box<[u8]>,
     minor_owner: u64,
+}
+
+impl ServerIdentity {
+    #[cfg(test)]
+    pub(crate) fn test_identity(scope: &[u8], owner: &[u8]) -> Self {
+        Self {
+            scope: scope.into(),
+            major_owner: owner.into(),
+            minor_owner: 0,
+        }
+    }
+
+    pub(crate) fn scope_and_owner(&self) -> (&[u8], &[u8]) {
+        (&self.scope, &self.major_owner)
+    }
+
+    pub(crate) fn matches_server(&self, other: &Self) -> bool {
+        self.scope_and_owner() == other.scope_and_owner()
+    }
 }
 
 pub struct Session {
@@ -393,8 +412,15 @@ impl Session {
         self.server.scope = scope.into_boxed_slice();
     }
 
-    pub(crate) fn server_scope(&self) -> &[u8] {
-        &self.server.scope
+    #[cfg(all(test, feature = "test-faults"))]
+    pub(crate) fn change_server_owner_for_test(&mut self) {
+        let mut owner = self.server.major_owner.to_vec();
+        owner.push(0);
+        self.server.major_owner = owner.into_boxed_slice();
+    }
+
+    pub(crate) fn server_identity(&self) -> &ServerIdentity {
+        &self.server
     }
 
     pub(crate) fn shares_filehandle_scope(&self, previous: &Self) -> bool {
@@ -404,8 +430,7 @@ impl Session {
     pub(crate) fn shares_identity(&self, previous: &Self) -> bool {
         self.clientid != 0
             && self.clientid == previous.clientid
-            && self.shares_filehandle_scope(previous)
-            && self.server.major_owner == previous.server.major_owner
+            && self.server.matches_server(&previous.server)
     }
 
     pub(crate) fn retire_previous_session(&mut self, previous: &Self) {

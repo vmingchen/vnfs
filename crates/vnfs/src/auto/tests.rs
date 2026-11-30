@@ -2031,6 +2031,39 @@ fn live_remove_contents_respects_nested_mounts() {
 
 #[test]
 #[ignore = "requires configured NFS mount fixtures"]
+fn live_tree_remove_rejects_auto_root_below_nfs_export() {
+    use crate::{RemoveMode, RemoveOptions};
+
+    let mount = std::env::var("VFSI_AUTO_TEST_MOUNT").expect("NFS mount fixture");
+    let fixture = tempfile::tempdir_in(mount).unwrap();
+    fs::write(fixture.path().join("keep"), b"keep").unwrap();
+    fs::create_dir(fixture.path().join("remove")).unwrap();
+    let client = Auto::new(fixture.path()).unwrap();
+    require_live_direct_route(&client, Path::new("/"));
+
+    let results = client
+        .vremove(
+            &["/", "/remove"],
+            RemoveMode::Tree,
+            RemoveOptions::default(),
+        )
+        .unwrap();
+    let root = results[0].as_ref().unwrap_err();
+    assert_eq!(root.state(), vfsi_core::FailureState::NotAttempted);
+    assert_eq!(
+        vfsi_core::native_status(root.cause()),
+        Some(vfsi_core::StatusCode::Errno(libc::EBUSY as u32))
+    );
+    assert!(results[1].is_ok());
+    assert_eq!(fs::read(fixture.path().join("keep")).unwrap(), b"keep");
+    assert_eq!(
+        client.attrs("/remove").unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+#[ignore = "requires configured NFS mount fixtures"]
 fn live_file_bind_mount_uses_covering_mount() {
     let path = std::env::var("VFSI_AUTO_TEST_BIND")
         .expect("VFSI_AUTO_TEST_BIND is required for this ignored integration test");

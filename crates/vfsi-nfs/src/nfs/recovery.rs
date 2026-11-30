@@ -168,6 +168,7 @@ impl NfsVecFs {
             request_timeout: options.request_timeout,
             authentication: options.authentication,
             client_owner: options.client_owner.map(Vec::into_boxed_slice),
+            pin_server_owner: options.flags.pin_server_owner(),
             client_verifier: make_verifier(),
         };
         let nfs = Self::connect_client(&connection)?;
@@ -309,7 +310,9 @@ impl NfsVecFs {
         }
         let nfs = Self::connect_client(&connection)?;
         let mut replacement = Self::from_client(nfs, connection);
-        replacement.nfs.prepare_reconnect(&self.nfs)?;
+        replacement
+            .nfs
+            .prepare_reconnect(&self.nfs, self.connection.pin_server_owner)?;
         replacement.read_only = self.read_only;
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount_source {

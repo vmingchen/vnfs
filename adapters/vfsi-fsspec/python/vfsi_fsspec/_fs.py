@@ -1372,14 +1372,14 @@ class _ResilientClient:
         self._factory_args = factory_args
         self._auto_reconnect = auto_reconnect
         self._native = native_module.NfsClient(*factory_args)
-        self._server_scope = self._read_scope(self._native)
+        self._server_identity = self._read_server_identity(self._native)
         self._pid = os.getpid()
         self._generation = 0
 
     @staticmethod
-    def _read_scope(client):
-        scope = getattr(client, "_nfs_server_scope", None)
-        return scope() if scope is not None else None
+    def _read_server_identity(client):
+        identity = getattr(client, "_nfs_server_identity", None)
+        return identity() if identity is not None else None
 
     @property
     def generation(self):
@@ -1401,9 +1401,11 @@ class _ResilientClient:
         inherited = self._pid != pid
         replacement = self._native_module.NfsClient(*self._factory_args)
         try:
-            scope = self._read_scope(replacement)
-            if self._server_scope is not None and scope != self._server_scope:
-                raise OSError(errno.ESTALE, "NFS server scope changed during reconnect")
+            identity = self._read_server_identity(replacement)
+            if self._server_identity is not None and identity != self._server_identity:
+                raise OSError(
+                    errno.ESTALE, "NFS server identity changed during reconnect"
+                )
         except BaseException as error:
             try:
                 replacement.shutdown()
@@ -1411,7 +1413,7 @@ class _ResilientClient:
                 raise error from cleanup
             raise
         self._native = replacement
-        self._server_scope = scope
+        self._server_identity = identity
         self._pid = pid
         self._generation += 1
         if old is not None:
@@ -1516,9 +1518,9 @@ class _ClientPool:
             _ResilientClient(native_module, factory_args, auto_reconnect=False)
             for _ in range(size)
         ]
-        if len({client._server_scope for client in self._clients}) > 1:
+        if len({client._server_identity for client in self._clients}) > 1:
             error = OSError(
-                errno.ESTALE, "NFS sessions negotiated different server scopes"
+                errno.ESTALE, "NFS sessions negotiated different server identities"
             )
             cleanup_error = None
             for client in self._clients:

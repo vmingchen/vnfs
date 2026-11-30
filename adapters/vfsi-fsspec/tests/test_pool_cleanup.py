@@ -679,10 +679,12 @@ def test_cancelled_open_registration_reclaims_native_fds(
 
 
 @pytest.mark.parametrize("inherited", [False, True])
-def test_reconnect_rejects_changed_nfs_scope_without_retiring_tokens(
+def test_reconnect_rejects_changed_nfs_identity_without_retiring_tokens(
     monkeypatch, inherited
 ):
-    scopes = iter((b"original", b"replacement", b"original"))
+    scopes = iter(
+        ((b"scope", b"original"), (b"scope", b"replacement"), (b"scope", b"original"))
+    )
     sessions = []
 
     class Native:
@@ -692,7 +694,7 @@ def test_reconnect_rejects_changed_nfs_scope_without_retiring_tokens(
             self.abandons = 0
             sessions.append(self)
 
-        def _nfs_server_scope(self):
+        def _nfs_server_identity(self):
             assert self is not sessions[0] or len(sessions) == 1
             return self.scope
 
@@ -727,8 +729,8 @@ def test_reconnect_rejects_changed_nfs_scope_without_retiring_tokens(
     pool.shutdown()
 
 
-def test_pool_rejects_concurrent_sessions_with_different_nfs_scopes():
-    scopes = iter((b"original", b"replacement"))
+def test_pool_rejects_concurrent_sessions_with_different_nfs_identities():
+    scopes = iter(((b"original", b"owner"), (b"replacement", b"owner")))
     sessions = []
 
     class Native:
@@ -737,7 +739,7 @@ def test_pool_rejects_concurrent_sessions_with_different_nfs_scopes():
             self.shutdowns = 0
             sessions.append(self)
 
-        def _nfs_server_scope(self):
+        def _nfs_server_identity(self):
             return self.scope
 
         def shutdown(self):

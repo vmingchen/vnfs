@@ -830,6 +830,12 @@ pub trait VectorBackend: HandleBackend {
     }
 
     // Recursive removal and retained directory lifecycle.
+
+    /// Reject a tree root that cannot be removed before scanning its contents.
+    fn remove_tree_preflight(&self, _path: &Path) -> VfResult<()> {
+        Ok(())
+    }
+
     fn before_remove_type(&mut self, _index: usize) -> VfResult<()> {
         crate::backend::helpers::before_remove_type_default(self, _index)
     }

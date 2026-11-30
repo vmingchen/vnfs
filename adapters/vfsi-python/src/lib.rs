@@ -1808,6 +1808,7 @@ impl NfsClient {
                         .connect_timeout(connect_timeout)
                         .request_timeout(request_timeout)
                         .auto_reconnect(auto_reconnect)
+                        .pin_server_owner()
                         .authentication(nfs_authentication);
                     if let Some(root) = root {
                         builder = builder.root(root);
@@ -1919,10 +1920,19 @@ impl NfsClient {
         self.with_fs(py, |fs| Ok(fs.nfs_minorversion()))
     }
 
-    /// Filehandle namespace for NFS session replacement in the shared adapter.
-    fn _nfs_server_scope(&self, py: Python<'_>) -> PyResult<Option<Py<PyBytes>>> {
-        let scope = self.with_fs(py, |fs| Ok(fs.nfs_server_scope().map(<[u8]>::to_vec)))?;
-        Ok(scope.map(|scope| PyBytes::new(py, &scope).unbind()))
+    /// File ID namespace for NFS session replacement in the shared adapter.
+    fn _nfs_server_identity(&self, py: Python<'_>) -> PyResult<Option<(Py<PyBytes>, Py<PyBytes>)>> {
+        let identity = self.with_fs(py, |fs| {
+            Ok(fs
+                .nfs_server_identity()
+                .map(|(scope, owner)| (scope.to_vec(), owner.to_vec())))
+        })?;
+        Ok(identity.map(|(scope, owner)| {
+            (
+                PyBytes::new(py, &scope).unbind(),
+                PyBytes::new(py, &owner).unbind(),
+            )
+        }))
     }
 
     /// Negotiated SMB dialect revision, or None for non-SMB backends.
@@ -3512,7 +3522,7 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
     fn nfs_minorversion(&self) -> Option<u32> {
         None
     }
-    fn nfs_server_scope(&self) -> Option<&[u8]> {
+    fn nfs_server_identity(&self) -> Option<(&[u8], &[u8])> {
         None
     }
     fn max_reads_per_compound(&self) -> usize {
@@ -3575,8 +3585,8 @@ impl BindingBackend for vfsi_nfs::NfsVecFs {
         Some(self.minorversion())
     }
 
-    fn nfs_server_scope(&self) -> Option<&[u8]> {
-        Some(self.server_scope())
+    fn nfs_server_identity(&self) -> Option<(&[u8], &[u8])> {
+        Some(self.server_identity())
     }
 
     fn max_reads_per_compound(&self) -> usize {

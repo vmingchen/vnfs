@@ -734,7 +734,13 @@ impl Auto {
         let resolved: Vec<_> = paths
             .iter()
             .map(|path| {
-                if mode == vfsi_core::api::RemoveMode::Entry {
+                if mode != vfsi_core::api::RemoveMode::Contents
+                    && self.host_path(path).as_deref() == Some(self.root.as_path())
+                {
+                    // The Auto root may sit below the backend export root.
+                    // Preserve local namespace admission on this operand.
+                    Resolved::posix(path)
+                } else if mode == vfsi_core::api::RemoveMode::Entry {
                     self.resolve(path, &mounts)
                 } else {
                     self.resolve_tree(path, &mounts)

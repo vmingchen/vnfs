@@ -127,6 +127,12 @@ pub fn remove_paths_with_options_impl_default<F: VectorBackend + ?Sized>(
     let mut attrs = Vec::new();
     let mut fatal: Option<std::sync::Arc<std::io::Error>> = None;
     for (index, file) in files.iter().enumerate() {
+        if mode == RemoveMode::Tree
+            && let Err(cause) = backend.remove_tree_preflight(objs[index])
+        {
+            output[index] = Some(Err(OpError::not_attempted(cause)));
+            continue;
+        }
         if let Some(cause) = &fatal {
             output[index] = Some(Err(OpError::not_attempted(
                 vfsi_core::internal::errors::from_shared(cause),
