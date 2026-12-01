@@ -1332,7 +1332,7 @@ def _install_fsspec_blockcache_wrappers():
 
     def authority_target(fs):
         while isinstance(fs, CachingFileSystem):
-            fs = fs.fs
+            fs = getattr(fs, "fs", None)
         return fs if type(fs) in _TARGET_TYPES else None
 
     def expand_checked_paths(paths, mode, num, fs, name_function):
@@ -1610,25 +1610,43 @@ def _install_fsspec_blockcache_wrappers():
             # fsspec loads metadata before assigning cache_fs.fs.
             cache_fs._vfsi_metadata_is_json = True
         original_init(cache_fs, *args, **kwargs)
-        if type(cache_fs) is CachingFileSystem and _is_compatible_backend(cache_fs):
-            # fsspec installs an instance-level path stripper that discards
-            # the target URL authority before the backend can validate it.
+
+    original_setattr = CachingFileSystem.__setattr__
+
+    def setattr_with_compat(cache_fs, name, value):
+        if name != "_strip_protocol":
+            return original_setattr(cache_fs, name, value)
+        fields = object.__getattribute__(cache_fs, "__dict__")
+        if name in fields:
+            return original_setattr(cache_fs, name, value)
+        # fsspec sets the instance stripper after resolving its target. That
+        # resolution can import the first adapter partway through __init__.
+        blockcache = type(cache_fs) is CachingFileSystem and _is_compatible_backend(
+            cache_fs
+        )
+        if blockcache:
+
             def strip_checked(path):
                 outer = type(cache_fs)._strip_protocol(path)
                 return cache_fs.fs._checked_strip_protocol(outer)
 
-            cache_fs._strip_protocol = strip_checked
-            _register_cache(cache_fs)
+            value = strip_checked
         target = authority_target(cache_fs)
         if target is not None:
-            strip = cache_fs._strip_protocol
+            strip = value
 
             def strip_authority(path):
                 if isinstance(path, _AuthorityPath):
                     return target._checked_strip_protocol(path)
                 return strip(path)
 
-            cache_fs._strip_protocol = strip_authority
+            value = strip_authority
+        original_setattr(cache_fs, name, value)
+        if blockcache:
+            if not fields.get("_vfsi_metadata_is_json"):
+                fields["_vfsi_metadata_is_json"] = True
+                cache_fs.load_cache()
+            _register_cache(cache_fs)
 
     def public_open_with_compat(
         cache_fs,
@@ -1867,4 +1885,5 @@ def _install_fsspec_blockcache_wrappers():
     OpenFiles.__exit__ = exit_open_files_with_compat
     fsspec_core._un_chain = retain_url_authority
     fsspec_core.expand_paths_if_needed = expand_checked_paths
+    CachingFileSystem.__setattr__ = setattr_with_compat
     setattr(CachingFileSystem, _PATCH_MARKER, True)

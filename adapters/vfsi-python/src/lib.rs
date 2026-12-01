@@ -1453,6 +1453,29 @@ impl NfsClient {
 }
 
 impl NfsClient {
+    fn check_open_signals(&self, py: Python<'_>, descriptors: &[i64]) -> PyResult<()> {
+        // A Python signal handler can reenter the client. Run it after releasing
+        // the backend lock, while this call still owns the unpublished handles.
+        let Err(interrupted) = py.check_signals() else {
+            return Ok(());
+        };
+        let cleanup = self.with_fs(py, |fs| {
+            let files = descriptors
+                .iter()
+                .map(|&fd| file_operand_from_fd(fd))
+                .collect::<PyResult<Vec<_>>>()?;
+            let closed = fs.vclose_owned_impl(files);
+            self.forget_closed(descriptors.iter().copied())?;
+            vfsi_core::internal::collect_vec_result(closed, descriptors.len())
+                .map(|_| ())
+                .map_err(|error| to_py_err(error.into_cause(), None, None))
+        });
+        if let Err(cleanup) = cleanup {
+            interrupted.set_cause(py, Some(cleanup));
+        }
+        Err(interrupted)
+    }
+
     fn open_with_flags(
         &self,
         py: Python<'_>,
@@ -1460,7 +1483,7 @@ impl NfsClient {
         flags: i32,
         permissions: Option<u32>,
     ) -> PyResult<i64> {
-        self.with_fs(py, move |fs| {
+        let fd = self.with_fs(py, move |fs| {
             let permissions = permissions.unwrap_or_else(|| {
                 if fs.smb_dialect().is_some() {
                     0o666
@@ -1474,7 +1497,9 @@ impl NfsClient {
             let fd = descriptor("open", &f)?;
             self.remember_open_flags([(fd, flags)])?;
             Ok(fd)
-        })
+        })?;
+        self.check_open_signals(py, &[fd])?;
+        Ok(fd)
     }
 
     fn open_many_with_flags(
@@ -1483,7 +1508,7 @@ impl NfsClient {
         paths: Vec<PathBuf>,
         flags: Vec<i32>,
     ) -> PyResult<Vec<i64>> {
-        self.with_fs(py, move |fs| {
+        let descriptors = self.with_fs(py, move |fs| {
             let permissions = if fs.smb_dialect().is_some() {
                 0o666
             } else {
@@ -1505,7 +1530,9 @@ impl NfsClient {
                 .collect::<PyResult<Vec<_>>>()?;
             self.remember_open_flags(descriptors.iter().copied().zip(flags))?;
             Ok(descriptors)
-        })
+        })?;
+        self.check_open_signals(py, &descriptors)?;
+        Ok(descriptors)
     }
 
     fn remove_paths(

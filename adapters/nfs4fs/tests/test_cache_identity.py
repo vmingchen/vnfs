@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import pickle
+import subprocess
+import sys
 from pathlib import Path
 
 import fsspec
@@ -698,3 +700,51 @@ def test_scalar_cache_uses_one_mapping_for_each_cold_open(tmp_path):
         assert cache._mapper is mapper
     finally:
         target.close()
+
+
+def test_first_lazy_blockcache_validates_authority_and_registers_invalidation(tmp_path):
+    root = tmp_path / "remote"
+    root.mkdir()
+    (root / "data").write_bytes(b"old")
+    code = """
+import sys
+
+import fsspec
+
+phase, root, cache = sys.argv[1:]
+assert "nfs4fs" not in sys.modules
+if phase == "seed":
+    import nfs4fs
+cached = fsspec.filesystem(
+    "blockcache",
+    target_protocol="nfs4",
+    target_options={"host": "server-a", "backend": "dummy", "dummy_root": root},
+    cache_storage=cache,
+    check_files=False,
+)
+assert "nfs4fs" in sys.modules
+try:
+    if phase == "seed":
+        with cached.open("/data") as file:
+            assert file.read() == b"old"
+    else:
+        if phase == "invalidation":
+            cached.fs.pipe_file("/data", b"new")
+            with cached.open("/data") as file:
+                assert file.read() == b"new"
+        else:
+            try:
+                with cached.open("nfs4://server-b/data"):
+                    raise AssertionError("foreign authority was admitted")
+            except ValueError as error:
+                assert "URL authority" in str(error)
+finally:
+    cached.fs.close()
+"""
+    cache = tmp_path / "cache"
+    for phase in ("seed", "authority", "invalidation"):
+        subprocess.run(
+            [sys.executable, "-c", code, phase, str(root), str(cache)],
+            check=True,
+            timeout=10,
+        )

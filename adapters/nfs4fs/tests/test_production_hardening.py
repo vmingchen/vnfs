@@ -1841,3 +1841,74 @@ def test_known_copy_failure_does_not_skip_other_destination_writes(tmp_path):
         assert caught.value.index == 0
         assert fs.info("/target")["size"] == size
         assert fs.cat_file("/observed") == b"independent"
+
+
+@pytest.mark.parametrize("vector", [False, True])
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires FIFO support")
+def test_native_interrupted_open_releases_unpublished_descriptors(tmp_path, vector):
+    os.mkfifo(tmp_path / "fifo")
+    code = """
+import errno
+import os
+import signal
+import sys
+import threading
+import time
+
+from nfs4fs import Nfs4FileSystem
+
+root, vector = sys.argv[1:]
+fifo = os.path.join(root, "fifo")
+main = threading.get_ident()
+writer_opened = threading.Event()
+
+def interrupt_open():
+    time.sleep(0.1)
+    signal.pthread_kill(main, signal.SIGINT)
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as error:
+            if error.errno != errno.ENXIO or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+        else:
+            os.close(fd)
+            writer_opened.set()
+            return
+
+with Nfs4FileSystem(backend="dummy", dummy_root=root) as fs:
+    native = fs._client._clients[0]._native
+
+    def handle_interrupt(_signum, _frame):
+        assert native.stat("/")["type"] == "directory"
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, handle_interrupt)
+    writer = threading.Thread(target=interrupt_open, daemon=True)
+    writer.start()
+    try:
+        if vector == "True":
+            native.open_many(["/fifo"], ["rb"])
+        else:
+            native.open("/fifo", "rb")
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("OPEN did not surface KeyboardInterrupt")
+    writer.join(2)
+    assert writer_opened.is_set()
+    try:
+        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as error:
+        assert error.errno == errno.ENXIO
+    else:
+        os.close(fd)
+        raise AssertionError("unpublished descriptor still owns the FIFO")
+"""
+    subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path), str(vector)],
+        check=True,
+        timeout=8,
+    )

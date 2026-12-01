@@ -277,6 +277,11 @@ class Nfs4FileSystem(_VfsiFileSystem):
                 reader._identity_required = True
                 attrs_by_reader.append(attrs)
             identity = readers[0]._identity
+            if len(readers) > 1 and (
+                identity is None
+                or any(reader._identity != identity for reader in readers[1:])
+            ):
+                raise _stale_handle_error(internal)
             attrs = attrs_by_reader[0]
             size = attrs.get("size")
             if size is None:
