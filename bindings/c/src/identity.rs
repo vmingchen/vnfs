@@ -268,15 +268,18 @@ pub unsafe extern "C" fn vfsi_get_object_idv(
             Ok(backend) => backend,
             Err(error) => fail_batch!(results, vfsi_result::from_error(error), false),
         };
+        // A directory-qualified symlink is an intermediate component.
+        let nofollow_at =
+            |index: usize| ops[index].flags == VFSI_OBJECT_ID_NOFOLLOW && !targets[index].1;
         let mut first_failure = None;
         let mut start = 0;
         while start < count {
+            let nofollow = nofollow_at(start);
             let mut end = start + 1;
-            while end < count && ops[end].flags == ops[start].flags {
+            while end < count && nofollow_at(end) == nofollow {
                 end += 1;
             }
             let run = &mut results[start..end];
-            let nofollow = ops[start].flags == VFSI_OBJECT_ID_NOFOLLOW;
             let requests = &mut attrs[start..end];
             // Move the guard into the submission so a panicking backend
             // poisons the lock while unwinding.

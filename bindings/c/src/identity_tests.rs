@@ -61,6 +61,44 @@ fn hardlinks_mount_views_nofollow_and_retained_rename_use_complete_identity() {
     }
 }
 
+#[test]
+fn directory_qualified_identity_follows_intermediate_symlinks() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("directory")).unwrap();
+    std::os::unix::fs::symlink("directory", root.path().join("link")).unwrap();
+    let fs = local(root.path(), "/view");
+    let target = query(fs, "/view/directory", 0);
+    let link = query(fs, "/view/link", VFSI_OBJECT_ID_NOFOLLOW);
+    assert_ne!(target, link);
+    let paths = [
+        c"/view/link",
+        c"/view/link/",
+        c"/view/link/.",
+        c"/view/link",
+    ];
+    let mut ids = [vfsi_object_id::empty(); 4];
+    let ops: Vec<_> = paths
+        .iter()
+        .zip(&mut ids)
+        .map(|(path, id)| vfsi_object_id_op {
+            path: path.as_ptr(),
+            fd: -1,
+            flags: VFSI_OBJECT_ID_NOFOLLOW,
+            out: id,
+            attrs: std::ptr::null_mut(),
+        })
+        .collect();
+    let mut items = [vfsi_result::success(0); 4];
+    let result = unsafe { vfsi_get_object_idv(fs, ops.as_ptr(), ops.len(), items.as_mut_ptr()) };
+    assert_eq!(result.category, VFSI_ERROR_NONE);
+    assert!(items
+        .iter()
+        .all(|result| result.category == VFSI_ERROR_NONE));
+    assert_eq!(ids, [link, target, target, link]);
+    assert_eq!(query(fs, "/view/link/.", VFSI_OBJECT_ID_NOFOLLOW), target);
+    unsafe { vfsi_free(fs) };
+}
+
 struct IdentityBackend {
     namespace: Option<&'static str>,
     calls: Arc<AtomicUsize>,
