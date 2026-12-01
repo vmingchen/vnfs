@@ -37,6 +37,24 @@ pub unsafe extern "C" fn vfsi_mkdir(
     })
 }
 
+fn namespace_path(fs: &vfsi_fs, path: &Path) -> std::io::Result<PathBuf> {
+    let mut mapped = vpath_for(fs, path)?;
+    if path_ends_in_dot(path) {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    if path_requires_directory(path) {
+        if !lock_or_io(&fs.fs)?.supports_directory_qualified_mutations() {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTSUP));
+        }
+        mapped.as_mut_os_string().push("/");
+    }
+    Ok(mapped)
+}
+
+fn rename_paths(fs: &vfsi_fs, old: &Path, new: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+    Ok((namespace_path(fs, old)?, namespace_path(fs, new)?))
+}
+
 /// Remove a path (directories must be empty).
 ///
 /// # Safety
@@ -53,7 +71,7 @@ pub unsafe extern "C" fn vfsi_remove(fs: *mut vfsi_fs, path: *const c_char) -> c
             return libc::EINVAL;
         };
         let result: Result<(), std::io::Error> = (|| {
-            let path = vpath_for(fs, &path)?;
+            let path = namespace_path(fs, &path)?;
             lock_or_io(&fs.fs)?.unlink_impl(&path)
         })();
         match result {
@@ -85,8 +103,7 @@ pub unsafe extern "C" fn vfsi_rename(
             return libc::EINVAL;
         };
         let result: Result<(), std::io::Error> = (|| {
-            let old = vpath_for(fs, &old)?;
-            let new = vpath_for(fs, &new)?;
+            let (old, new) = rename_paths(fs, &old, &new)?;
             lock_or_io(&fs.fs)?.rename_impl(&old, &new)
         })();
         match result {
@@ -124,8 +141,11 @@ pub unsafe extern "C" fn vfsi_copy(
         let (Some(src), Some(dst)) = (unsafe { cstr_path(src) }, unsafe { cstr_path(dst) }) else {
             return libc::EINVAL;
         };
-        let (Some(src), Some(dst)) = (path_for(fs, &src), path_for(fs, &dst)) else {
-            return libc::ENOENT;
+        let (src, dst) = match file_vpath_for(fs, &src)
+            .and_then(|src| file_vpath_for(fs, &dst).map(|dst| (src, dst)))
+        {
+            Ok(paths) => paths,
+            Err(error) => return vf_code(&error),
         };
         let pair = ExtentPair::from_os_paths(
             &src,
@@ -249,7 +269,7 @@ pub unsafe extern "C" fn vfsi_removev(
             let Some(path) = (unsafe { cstr_path(*path) }) else {
                 fail_batch!(results, vfsi_result::invalid(index, "null path"), false);
             };
-            let path = match vpath_for(fs, &path) {
+            let path = match namespace_path(fs, &path) {
                 Ok(path) => path,
                 Err(error) => {
                     fail_batch!(results, vfsi_result::from_cause(&error, Some(index)), false)
@@ -309,9 +329,9 @@ pub unsafe extern "C" fn vfsi_renamev(
             }) else {
                 fail_batch!(results, vfsi_result::invalid(index, "null path"), false);
             };
-            let (oldpath, newpath) = match (vpath_for(fs, &oldpath), vpath_for(fs, &newpath)) {
-                (Ok(oldpath), Ok(newpath)) => (oldpath, newpath),
-                (Err(error), _) | (_, Err(error)) => {
+            let (oldpath, newpath) = match rename_paths(fs, &oldpath, &newpath) {
+                Ok(paths) => paths,
+                Err(error) => {
                     fail_batch!(results, vfsi_result::from_cause(&error, Some(index)), false);
                 }
             };
@@ -381,15 +401,13 @@ pub unsafe extern "C" fn vfsi_copyv(
             }) else {
                 fail_batch!(results, vfsi_result::invalid(index, "null path"), false);
             };
-            let (Some(src), Some(dst)) = (path_for(fs, &src), path_for(fs, &dst)) else {
-                fail_batch!(
-                    results,
-                    vfsi_result::from_cause(
-                        &std::io::Error::from_raw_os_error((ERR_NOENT) as i32),
-                        Some(index)
-                    ),
-                    false
-                );
+            let (src, dst) = match file_vpath_for(fs, &src)
+                .and_then(|src| file_vpath_for(fs, &dst).map(|dst| (src, dst)))
+            {
+                Ok(paths) => paths,
+                Err(error) => {
+                    fail_batch!(results, vfsi_result::from_cause(&error, Some(index)), false)
+                }
             };
             // SAFETY: offsets are initialized, and length is read only for
             // a finite copy where the caller must supply it.

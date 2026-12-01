@@ -180,7 +180,7 @@ pub unsafe extern "C" fn vfsi_get_object_idv(
                     false
                 );
             }
-            let file = if !op.path.is_null() && op.fd == -1 {
+            let (file, directory_only) = if !op.path.is_null() && op.fd == -1 {
                 // SAFETY: non-null paths are NUL-terminated and readable.
                 let path = unsafe { CStr::from_ptr(op.path) };
                 bytes = match bytes.checked_add(path.to_bytes().len()) {
@@ -197,6 +197,7 @@ pub unsafe extern "C" fn vfsi_get_object_idv(
                     ),
                 };
                 let path = Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()));
+                let directory_only = path_requires_directory(path);
                 let path = match vpath_for(fs, path) {
                     Ok(path) => path,
                     Err(error) => {
@@ -221,10 +222,10 @@ pub unsafe extern "C" fn vfsi_get_object_idv(
                         false
                     ),
                 };
-                FileOperand::from_os_path(&path)
+                (FileOperand::from_os_path(&path), directory_only)
             } else if op.path.is_null() && op.fd >= 0 && op.flags == 0 {
                 match table.get(&op.fd) {
-                    Some(file) => file.file.clone(),
+                    Some(file) => (file.file.clone(), false),
                     None => fail_batch!(
                         results,
                         vfsi_result::from_cause(
@@ -241,7 +242,7 @@ pub unsafe extern "C" fn vfsi_get_object_idv(
                     false
                 );
             };
-            targets.push(file.clone());
+            targets.push((file.clone(), directory_only));
             attrs.push(VfAttrs {
                 file,
                 masks: AttrMask::identity()
@@ -310,7 +311,7 @@ pub unsafe extern "C" fn vfsi_get_object_idv(
             };
             if outcomes.iter().enumerate().any(|(offset, outcome)| {
                 let index = start + offset;
-                outcome.is_ok() && attrs[index].file != targets[index]
+                outcome.is_ok() && attrs[index].file != targets[index].0
             }) {
                 return fail_run(
                     run,
@@ -348,6 +349,15 @@ pub unsafe extern "C" fn vfsi_get_object_idv(
                     }
                     run[offset] = failure;
                     failed_backend = true;
+                    continue;
+                }
+                if targets[index].1 && attrs.ftype != vfsi_sync::VfType::Directory {
+                    let failure = vfsi_result::from_cause(
+                        &std::io::Error::from_raw_os_error(libc::ENOTDIR),
+                        Some(index),
+                    );
+                    run[offset] = failure;
+                    first_failure.get_or_insert(failure);
                     continue;
                 }
                 match vfsi_object_id::from_attrs(fs.namespace_id, attrs) {

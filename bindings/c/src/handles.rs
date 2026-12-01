@@ -26,13 +26,32 @@ fn insert_c_file(
     Err((std::io::Error::from_raw_os_error(libc::EMFILE), file))
 }
 
+fn open_path(fs: &vfsi_fs, path: &Path, mut flags: c_int) -> std::io::Result<(PathBuf, c_int)> {
+    let mapped = vpath_for(fs, path)?;
+    if path_requires_directory(path) {
+        let mut backend = lock_or_io(&fs.fs)?;
+        let attrs = backend.stat_impl(&mapped)?;
+        if attrs.ftype != vfsi_sync::VfType::Directory {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        // NFS OPEN only supports regular files and cannot enforce O_DIRECTORY.
+        if backend.nfs_minorversion().is_some()
+            || flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) != libc::O_RDONLY
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        flags |= libc::O_DIRECTORY;
+    }
+    Ok((mapped, flags))
+}
+
 fn open_impl(
     fs: &vfsi_fs,
     path: &std::path::Path,
     flags: c_int,
     mode: u32,
 ) -> Result<i32, std::io::Error> {
-    let vpath = vpath_for(fs, path)?;
+    let (vpath, flags) = open_path(fs, path, flags)?;
     let file = CFile {
         file: lock_or_io(&fs.fs)?.open_raw_impl(&vpath, flags, mode)?,
         append: flags & libc::O_APPEND != 0,
@@ -153,13 +172,15 @@ pub unsafe extern "C" fn vfsi_openv(
             let Some(path) = path else {
                 fail_batch!(results, vfsi_result::invalid(index, "null path"), false);
             };
-            match vpath_for(fs, &path) {
-                Ok(path) => paths.push(path),
+            match open_path(fs, &path, open_flags) {
+                Ok((path, open_flags)) => {
+                    paths.push(path);
+                    flags.push(open_flags);
+                }
                 Err(error) => {
                     fail_batch!(results, vfsi_result::from_cause(&error, Some(index)), false)
                 }
             }
-            flags.push(open_flags);
             modes.push(mode);
         }
         let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();

@@ -493,6 +493,9 @@ pub unsafe extern "C" fn vfsi_walk(
             if !root_attrs.returned.contains(fields) {
                 return Err(std::io::Error::from_raw_os_error(libc::ENOTSUP));
             }
+            if path_requires_directory(&root) && root_attrs.ftype != vfsi_sync::VfType::Directory {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
             let metadata = vfsi_sync::metadata_from_attrs(root_attrs);
             let walk_options = vfsi_sync::ListDirOptions::new()
                 .with_recursive(true)

@@ -2704,6 +2704,83 @@ fn live_nofollow_copy_rejects_symlink_to_pinned_source_at_open() {
 
 #[cfg(all(feature = "test-faults", feature = "server-copy"))]
 #[test]
+fn live_server_copy_interruption_stops_preopened_aliases() {
+    use vfsi_core::{
+        FailureState, TransportKind,
+        internal::{
+            errors::transport,
+            faults::{FaultScript, OpenFaultPoint},
+        },
+    };
+    let Some(server) = crate::live_test_server() else {
+        return;
+    };
+    for after_reply in [false, true] {
+        let mut fs = NfsVecFs::connect_minor(&server, 2).unwrap();
+        assert!(fs.server_copy_enabled());
+        let root = PathBuf::from(format!(
+            "/vfsi-copy-aliased-fault-{}-{after_reply}",
+            std::process::id()
+        ));
+        fs.ensure_dir_impl(&root, 0o755).unwrap();
+        let source = root.join("source");
+        let intermediate = root.join("intermediate");
+        let destination = root.join("destination");
+        for (path, bytes) in [
+            (&source, b"fresh".as_slice()),
+            (&intermediate, b"stale".as_slice()),
+            (&destination, b"keep".as_slice()),
+        ] {
+            let file = fs
+                .open_raw_impl(path, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600)
+                .unwrap();
+            fs.write_raw_impl(&file, 0, bytes).unwrap();
+            fs.close_impl(&file).unwrap();
+        }
+        let point = if after_reply {
+            OpenFaultPoint::AfterCopyCompoundReply { first: 0 }
+        } else {
+            OpenFaultPoint::BeforeCopyCompound { first: 0 }
+        };
+        let fault = Arc::new(FaultScript::one(
+            point,
+            transport(TransportKind::Other, "predecessor COPY interrupted"),
+        ));
+        fs.set_fault_injector(fault.clone());
+        let pairs = [
+            ExtentPair::from_os_paths(&source, 0, &intermediate, 0, Some(3)),
+            ExtentPair::from_os_paths(&intermediate, 0, &destination, 0, Some(3)),
+        ];
+        let before = fs.server_copy_stats();
+        let outcomes = fs.vcopy_impl(&pairs, CopyOptions::new()).unwrap();
+        let after = fs.server_copy_stats();
+        let preserved = fs
+            .read_raw_impl(&FileOperand::from_os_path(&destination), 0, 8)
+            .unwrap();
+        fs.remove_impl(&root, true).unwrap();
+        assert!(fault.is_consumed());
+        assert_eq!(
+            outcomes[0].as_ref().unwrap_err().state(),
+            if after_reply {
+                FailureState::Unknown
+            } else {
+                FailureState::Failed
+            }
+        );
+        assert_eq!(
+            outcomes[1].as_ref().unwrap_err().state(),
+            FailureState::Failed
+        );
+        assert_eq!(after.requests - before.requests, 1);
+        assert_eq!(after.fallbacks, before.fallbacks);
+        assert_eq!(preserved, b"keep");
+        assert!(fs.open_files.is_empty());
+        assert!(fs.deferred_descriptor_closes.is_empty());
+    }
+}
+
+#[cfg(all(feature = "test-faults", feature = "server-copy"))]
+#[test]
 fn live_server_copy_lost_reply_never_replays_or_forgets_temporary_owners() {
     use vfsi_core::{
         FailureState,

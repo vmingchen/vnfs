@@ -52,6 +52,121 @@ fn c_scalar_and_vector_opens_honor_directory_and_nofollow_flags() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn directory_qualified_c_paths_preserve_regular_files() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("source"), b"keep").unwrap();
+    std::fs::write(root.path().join("destination"), b"old").unwrap();
+    std::fs::create_dir(root.path().join("directory")).unwrap();
+    let fs = make_fs(
+        Box::new(vfsi_posix::backend(root.path()).unwrap()),
+        PathBuf::from("/"),
+        PathBuf::from("/"),
+    );
+    let dst = c"/destination";
+    for source in [c"/source/", c"/source/.", c"/source/.//"] {
+        assert_eq!(
+            unsafe { vfsi_open(fs, source.as_ptr(), libc::O_RDWR | libc::O_TRUNC, 0) },
+            -libc::ENOTDIR
+        );
+        let mut op = vfsi_open_op {
+            path: source.as_ptr(),
+            flags: libc::O_RDONLY,
+            mode: 0,
+            fd: -1,
+        };
+        let mut item = vfsi_result::success(0);
+        let result = unsafe { vfsi_openv(fs, &mut op, 1, &mut item) };
+        assert_eq!(result.err_no, libc::ENOTDIR as u32);
+        assert_eq!(item.err_no, libc::ENOTDIR as u32);
+        assert_eq!(op.fd, -1);
+        let mut attrs = std::mem::MaybeUninit::<vfsi_attrs>::uninit();
+        assert_eq!(
+            unsafe { vfsi_stat(fs, source.as_ptr(), attrs.as_mut_ptr()) },
+            libc::ENOTDIR
+        );
+        let mut id = vfsi_object_id {
+            struct_size: std::mem::size_of::<vfsi_object_id>() as u32,
+            version: VFSI_OBJECT_ID_VERSION,
+            namespace_id: 0,
+            fs_id: [0; 2],
+            fileid: 0,
+        };
+        assert_eq!(
+            unsafe { vfsi_get_object_id(fs, source.as_ptr(), 0, &mut id) }.err_no,
+            libc::ENOTDIR as u32
+        );
+        assert_ne!(unsafe { vfsi_remove(fs, source.as_ptr()) }, 0);
+        let result = unsafe { vfsi_removev(fs, &source.as_ptr(), 1, &mut item) };
+        assert_ne!(result.category, VFSI_ERROR_NONE);
+        assert_ne!(unsafe { vfsi_rename(fs, source.as_ptr(), dst.as_ptr()) }, 0);
+        assert_eq!(
+            unsafe { vfsi_copy(fs, source.as_ptr(), 0, dst.as_ptr(), 0, 0, true) },
+            libc::ENOTDIR
+        );
+    }
+    let renamed = c"/renamed/";
+    let pair = vfsi_rename_op {
+        oldpath: c"/source".as_ptr(),
+        newpath: renamed.as_ptr(),
+    };
+    let mut item = vfsi_result::success(0);
+    assert_eq!(
+        unsafe { vfsi_renamev(fs, &pair, 1, &mut item) }.err_no,
+        libc::ENOTDIR as u32
+    );
+    assert_eq!(std::fs::read(root.path().join("source")).unwrap(), b"keep");
+    assert_eq!(
+        std::fs::read(root.path().join("destination")).unwrap(),
+        b"old"
+    );
+    assert_ne!(unsafe { vfsi_remove(fs, c"/directory/.".as_ptr()) }, 0);
+    assert_eq!(
+        unsafe { vfsi_rename(fs, c"/directory/".as_ptr(), renamed.as_ptr()) },
+        0
+    );
+    let staged = c"/staged";
+    let staged_directory = c"/staged/";
+    let ordered_pairs = [
+        vfsi_rename_op {
+            oldpath: renamed.as_ptr(),
+            newpath: staged.as_ptr(),
+        },
+        vfsi_rename_op {
+            oldpath: staged_directory.as_ptr(),
+            newpath: renamed.as_ptr(),
+        },
+    ];
+    let mut items = [vfsi_result::success(0); 2];
+    let result = unsafe { vfsi_renamev(fs, ordered_pairs.as_ptr(), 2, items.as_mut_ptr()) };
+    assert_eq!(result.category, VFSI_ERROR_NONE);
+    let ordered_pairs = [
+        vfsi_rename_op {
+            oldpath: renamed.as_ptr(),
+            newpath: staged.as_ptr(),
+        },
+        vfsi_rename_op {
+            oldpath: c"/source".as_ptr(),
+            newpath: c"/renamed".as_ptr(),
+        },
+        vfsi_rename_op {
+            oldpath: renamed.as_ptr(),
+            newpath: c"/bad".as_ptr(),
+        },
+    ];
+    let mut items = [vfsi_result::success(0); 3];
+    let result = unsafe { vfsi_renamev(fs, ordered_pairs.as_ptr(), 3, items.as_mut_ptr()) };
+    assert_ne!(result.category, VFSI_ERROR_NONE);
+    assert_eq!(items[0].category, VFSI_ERROR_NONE);
+    assert_eq!(items[1].category, VFSI_ERROR_NONE);
+    assert_eq!(items[2].err_no, libc::ENOTDIR as u32);
+    assert_eq!(std::fs::read(root.path().join("renamed")).unwrap(), b"keep");
+    assert!(!root.path().join("bad").exists());
+    assert_eq!(unsafe { vfsi_remove(fs, staged_directory.as_ptr()) }, 0);
+    unsafe { vfsi_free(fs) };
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn free_releases_handle_when_stats_cannot_be_written() {
     const CHILD: &str = "VFSI_FREE_STATS_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {

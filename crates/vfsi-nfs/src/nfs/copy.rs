@@ -111,6 +111,35 @@ pub(super) fn copy_slots<T>(
     results
 }
 
+fn copy_blocks_later_admission(error: &vfsi_core::OpError) -> bool {
+    error.state() == vfsi_core::FailureState::Unknown
+        || vfsi_core::transport_kind(error.cause()).is_some()
+}
+
+fn copy_admitted_in_order<'a>(
+    groups: impl IntoIterator<Item = &'a [usize]>,
+    output: &mut [Option<vfsi_core::OpResult<u64>>],
+    mut copy_group: impl FnMut(&[usize], &mut [Option<vfsi_core::OpResult<u64>>]),
+) {
+    let mut blocker = None;
+    for group in groups {
+        if let Some(cause) = &blocker {
+            for &index in group {
+                output[index] = Some(Err(vfsi_core::OpError::not_attempted(
+                    vfsi_core::internal::errors::from_shared(cause),
+                )));
+            }
+        } else {
+            copy_group(group, output);
+            blocker = group.iter().find_map(|&index| {
+                let error = output[index].as_mut()?.as_mut().err()?;
+                copy_blocks_later_admission(error)
+                    .then(|| vfsi_core::internal::errors::share_op_cause(error))
+            });
+        }
+    }
+}
+
 fn copy_extent_batches(
     pairs: &[ExtentPair],
     mut copy_batch: impl FnMut(&[ExtentPair]) -> Vec<vfsi_core::OpResult<u64>>,
@@ -125,10 +154,7 @@ fn copy_extent_batches(
             && let Some(error) = output[start..]
                 .iter_mut()
                 .filter_map(|result| result.as_mut().err())
-                .find(|error| {
-                    error.state() == vfsi_core::FailureState::Unknown
-                        || vfsi_core::transport_kind(error.cause()).is_some()
-                })
+                .find(|error| copy_blocks_later_admission(error))
         {
             // Keep every known result from the submitted batch. Later
             // batches have not opened or modified their destinations.
@@ -517,7 +543,7 @@ impl NfsVecFs {
                     self.copy_extent(&source, &destination, pair, no_follow_source, alias_policy)
                 })();
                 result.map_err(|mut error| {
-                    if error.state() == vfsi_core::FailureState::Unknown {
+                    if copy_blocks_later_admission(&error) {
                         fatal = Some(vfsi_core::internal::errors::share_op_cause(&mut error));
                     }
                     error
@@ -610,10 +636,10 @@ impl NfsVecFs {
                             }
                             None
                         }
+                        Err(error) if copy_blocks_later_admission(error) => {
+                            Some(vfsi_core::internal::errors::share_op_cause(error))
+                        }
                         Err(error) => match error.state() {
-                            FailureState::Unknown => {
-                                Some(vfsi_core::internal::errors::share_op_cause(error))
-                            }
                             FailureState::Failed => {
                                 failed.push((
                                     index,
@@ -621,7 +647,7 @@ impl NfsVecFs {
                                 ));
                                 None
                             }
-                            FailureState::NotAttempted => None,
+                            _ => None,
                         },
                     }
                 };
@@ -763,12 +789,13 @@ impl NfsVecFs {
         active: &[usize],
         output: &mut [Option<vfsi_core::OpResult<u64>>],
     ) {
-        for group in active.chunk_by(|&left, &right| {
+        let groups = active.chunk_by(|&left, &right| {
             !copy_range_may_overflow(&pairs[left]) && !copy_range_may_overflow(&pairs[right])
-        }) {
-            // The surrounding batch owns dependency outcomes and source OPENs.
+        });
+        // The surrounding batch owns dependency outcomes and source OPENs.
+        copy_admitted_in_order(groups, output, |group, output| {
             self.copy_admitted_group(pairs, src, dst, group, output);
-        }
+        });
     }
 
     fn copy_admitted_group(
@@ -825,10 +852,9 @@ impl NfsVecFs {
             (&source.fh, &destination.fh)
         }));
         if aliases {
-            for (position, &index) in ready.iter().enumerate() {
-                self.copy_opened_batch(pairs, src, dst, &ready[position..position + 1], output);
-                debug_assert!(output[index].is_some());
-            }
+            copy_admitted_in_order(ready.chunks(1), output, |group, output| {
+                self.copy_opened_batch(pairs, src, dst, group, output);
+            });
         } else {
             self.copy_opened_batch(pairs, src, dst, &ready, output);
         }

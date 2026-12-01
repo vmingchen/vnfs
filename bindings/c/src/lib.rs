@@ -756,6 +756,26 @@ fn vpath_for(fs: &vfsi_fs, path: &std::path::Path) -> Result<PathBuf, std::io::E
     path_for(fs, path).ok_or_else(|| std::io::Error::from_raw_os_error((ERR_NOENT) as i32))
 }
 
+fn path_ends_in_dot(path: &Path) -> bool {
+    path.as_os_str()
+        .as_bytes()
+        .rsplit(|&byte| byte == b'/')
+        .find(|component| !component.is_empty())
+        .is_some_and(|component| component == b".")
+}
+
+fn path_requires_directory(path: &Path) -> bool {
+    path.as_os_str().as_bytes().ends_with(b"/") || path_ends_in_dot(path)
+}
+
+fn file_vpath_for(fs: &vfsi_fs, path: &Path) -> std::io::Result<PathBuf> {
+    let mapped = vpath_for(fs, path)?;
+    if path_requires_directory(path) {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    Ok(mapped)
+}
+
 /// Version of the additive validated Linux NFS mount discovery callback.
 pub const VFSI_MOUNT_INFO_VERSION: u32 = 1;
 /// Borrowed server endpoint, export root and local mount point, respectively.
@@ -793,8 +813,15 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
     fn smb_dialect(&self) -> Option<u16> {
         None
     }
+    fn supports_directory_qualified_mutations(&self) -> bool {
+        false
+    }
 }
 impl BindingBackend for LocalBackend {
+    fn supports_directory_qualified_mutations(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
     fn identity_namespace(&self) -> Option<std::borrow::Cow<'_, str>> {
         Some(std::borrow::Cow::Borrowed("posix"))
     }

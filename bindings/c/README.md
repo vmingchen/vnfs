@@ -54,6 +54,11 @@ that was skipped and retain the cause in `err_no` and `message`. The overall
 result keeps the selected failure's diagnostic category. Some other calls
 mark sibling outcomes indeterminate when their completion cannot be established.
 
+A trailing slash or final `/.` requires a directory. Omit the trailing slash
+for removal and rename on remote backends and for attribute updates on all
+backends. Linux local removal and rename can also enforce a trailing slash
+at mutation time. Removal and rename reject final `/.` operands.
+
 ## Scoped object identity (additive ABI v3)
 
 `vfsi_attrs` is frozen at its ABI-v3 size. Its `fileid` alone is not an object

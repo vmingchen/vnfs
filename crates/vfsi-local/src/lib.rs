@@ -355,6 +355,12 @@ impl LocalBackend {
                     .map_err(OpError::not_attempted)?;
                 let directory = match directories {
                     Some(expect_directory) => expect_directory,
+                    None if file
+                        .path()
+                        .is_some_and(|path| path_bytes(path).ends_with(b"/")) =>
+                    {
+                        true
+                    }
                     None => std::fs::symlink_metadata(&path)
                         .map_err(|error| OpError::failed(error, None))?
                         .is_dir(),
@@ -2249,6 +2255,11 @@ impl LocalBackend {
                 // never reads the source, but still sets the destination length.
                 return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
             }
+            let available = src_metadata.len().saturating_sub(p.src_offset);
+            let copy_len = p.length.unwrap_or(available).min(available);
+            if copy_len > i64::MAX as u64 - p.dst_offset {
+                return Err(std::io::Error::from_raw_os_error(libc::EOVERFLOW));
+            }
             let dst = OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -2269,7 +2280,6 @@ impl LocalBackend {
                     // A forward to-EOF alias copy can extend its own source.
                     return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
                 };
-                let available = src_metadata.len().saturating_sub(p.src_offset);
                 let actual = requested.min(available);
                 if p.dst_offset - p.src_offset < actual {
                     // Do not overwrite bytes that a later chunk still needs.
@@ -2303,6 +2313,16 @@ impl LocalBackend {
             })?;
             if n == 0 {
                 break; // EOF
+            }
+            // The source may have grown after admission.
+            if n as u64 > i64::MAX as u64 - doff {
+                return Err(vfsi_core::internal::add_copy_write_prefix(
+                    vfsi_core::OpError::failed(
+                        std::io::Error::from_raw_os_error(libc::EOVERFLOW),
+                        None,
+                    ),
+                    copied,
+                ));
             }
             let written =
                 io::write_complete(doff, &buf[..n], |data, offset| dst.write_at(data, offset))
@@ -3046,8 +3066,22 @@ impl VectorBackend for LocalBackend {
                 let paths = (|| {
                     let source_path = self.vf_path(src)?;
                     let destination_path = self.vf_path(dst)?;
-                    let source = self.no_follow_path(&self.root.join(&source_path))?;
-                    let destination = self.no_follow_path(&self.root.join(&destination_path))?;
+                    let mut source = self.no_follow_path(&self.root.join(&source_path))?;
+                    let mut destination =
+                        self.no_follow_path(&self.root.join(&destination_path))?;
+                    // Keep directory intent until the kernel executes the rename.
+                    if src
+                        .path()
+                        .is_some_and(|path| path_bytes(path).ends_with(b"/"))
+                    {
+                        source.path.as_mut_os_string().push("/");
+                    }
+                    if dst
+                        .path()
+                        .is_some_and(|path| path_bytes(path).ends_with(b"/"))
+                    {
+                        destination.path.as_mut_os_string().push("/");
+                    }
                     Ok((source_path, destination_path, source, destination))
                 })()
                 .map_err(OpError::not_attempted)?;

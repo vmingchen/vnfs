@@ -1681,14 +1681,36 @@ class ReleaseCiGateTests(unittest.TestCase):
             )
             return result, int(count.read_text())
 
-    def row(self, ref, conclusion, *, event="push"):
-        return dict(headBranch=ref, event=event, status="completed", conclusion=conclusion)
+    def row(self, ref, conclusion, *, event="push", status="completed", database_id=1):
+        return dict(headBranch=ref, event=event, status=status, conclusion=conclusion,
+                    createdAt="2026-11-30T00:00:00Z", databaseId=database_id)
 
     def test_tag_push_waits_for_delayed_ci_run(self):
         historical = self.row("main", "failure")
         result, queries = self.run_gate([
             [historical, self.row(self.tag, "failure", event="workflow_dispatch")],
             [historical, self.row(self.tag, "success")],
+        ])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(queries, 2)
+
+    def test_ci_from_other_refs_does_not_authorize_tag_release(self):
+        historical = self.row("main", "success")
+        unrelated = self.row("other", "", status="in_progress")
+        result, queries = self.run_gate([
+            [historical, self.row(self.tag, "success", event="workflow_dispatch")],
+            [unrelated, historical, self.row(self.tag, "failure")],
+        ])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("did not succeed", result.stderr)
+        self.assertEqual(queries, 2)
+
+    def test_latest_tag_ci_run_supersedes_older_tag_success(self):
+        old = self.row(self.tag, "success")
+        queued = self.row(self.tag, "", status="queued", database_id=2)
+        result, queries = self.run_gate([
+            [queued, old],
+            [old, dict(queued, status="completed", conclusion="success")],
         ])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(queries, 2)
