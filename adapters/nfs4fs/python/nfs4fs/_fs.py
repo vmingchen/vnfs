@@ -22,6 +22,19 @@ from vfsi_fsspec._fs import (
 from . import _native
 
 try:
+    from vfsi_fsspec._fs import _prepend_read_prefix
+except ImportError:
+    # Retain compatibility with the released minimum shared engine.
+    def _prepend_read_prefix(error, prefix, offset):
+        error.read_prefix = bytes(prefix) + getattr(error, "read_prefix", b"")
+        error.read_offset = offset
+        if not hasattr(error, "read_eof"):
+            error.read_eof = False
+        if getattr(error, "failure_state", None) == "not_attempted":
+            error.failure_state = "failed"
+
+
+try:
     from vfsi_fsspec._fs import _same_host
 except ImportError:
     # Earlier shared engines compared host spellings by case alone.
@@ -140,6 +153,8 @@ class Nfs4FileSystem(_VfsiFileSystem):
         The callback receives ``(offset, bytes)``. Its return value is ignored;
         exceptions normally propagate after outstanding reads are drained. If
         that wait is interrupted, running reads retain their cleanup ownership.
+        A read error after a partial chunk exposes its undelivered bytes and start
+        through the exception's ``read_prefix`` and ``read_offset`` attributes.
         At most ``min(max_in_flight, workers) * chunk_size`` bytes are requested at a
         time, with only one request in flight per worker-owned descriptor.
         Worker handles must pin the same filesystem object. In-place
@@ -305,14 +320,26 @@ class Nfs4FileSystem(_VfsiFileSystem):
                 data = bytearray(length)
                 filled = 0
                 while filled < length:
-                    if not chunk:
-                        raise OSError(f"short pipelined read at offset {offset}")
-                    if len(chunk) > length - filled:
-                        raise OSError(f"oversized pipelined read at offset {offset}")
+                    if not chunk or len(chunk) > length - filled:
+                        problem = "oversized" if chunk else "short"
+                        error = OSError(
+                            errno.EIO,
+                            f"{problem} pipelined read at offset {offset}",
+                            internal,
+                        )
+                        error.read_eof = not chunk
+                        _prepend_read_prefix(error, memoryview(data)[:filled], offset)
+                        raise error
                     data[filled : filled + len(chunk)] = chunk
                     filled += len(chunk)
                     if filled < length:
-                        chunk = reader._pread_at(offset + filled, length - filled)
+                        try:
+                            chunk = reader._pread_at(offset + filled, length - filled)
+                        except (OSError, NotImplementedError) as error:
+                            _prepend_read_prefix(
+                                error, memoryview(data)[:filled], offset
+                            )
+                            raise
                 return bytes(data)
 
             def read_owned(reader, offset, length):

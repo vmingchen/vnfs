@@ -27,7 +27,11 @@ from fsspec.caching import MMapCache
 from fsspec.core import OpenFile, OpenFiles, get_compression
 from fsspec.exceptions import BlocksizeMismatchError
 from fsspec.implementations.cache_mapper import HashCacheMapper
-from fsspec.implementations.cached import CachingFileSystem, SimpleCacheFileSystem
+from fsspec.implementations.cached import (
+    CachingFileSystem,
+    SimpleCacheFileSystem,
+    WholeFileCacheFileSystem,
+)
 from fsspec.transaction import Transaction
 
 from ._caching import _Nfs4MMapCache
@@ -1621,10 +1625,13 @@ def _install_fsspec_blockcache_wrappers():
             return original_setattr(cache_fs, name, value)
         # fsspec sets the instance stripper after resolving its target. That
         # resolution can import the first adapter partway through __init__.
-        blockcache = type(cache_fs) is CachingFileSystem and _is_compatible_backend(
-            cache_fs
-        )
-        if blockcache:
+        compatible = _is_compatible_backend(cache_fs)
+        blockcache = type(cache_fs) is CachingFileSystem and compatible
+        if compatible and type(cache_fs) in (
+            CachingFileSystem,
+            SimpleCacheFileSystem,
+            WholeFileCacheFileSystem,
+        ):
 
             def strip_checked(path):
                 outer = type(cache_fs)._strip_protocol(path)

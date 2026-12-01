@@ -748,3 +748,31 @@ finally:
             check=True,
             timeout=10,
         )
+
+
+@pytest.mark.parametrize(
+    "layers",
+    [
+        ("filecache",),
+        ("simplecache",),
+        ("filecache", "simplecache"),
+        ("simplecache", "filecache"),
+    ],
+)
+def test_direct_whole_file_caches_reject_foreign_authority(tmp_path, dummy_fs, layers):
+    dummy_fs.pipe_file("/data", b"source")
+    cached = dummy_fs
+    for index, layer in enumerate(layers):
+        cached = fsspec.filesystem(
+            layer,
+            fs=cached,
+            cache_storage=str(tmp_path / f"layer-{index}"),
+            skip_instance_cache=True,
+        )
+    with cached.open(f"nfs4://{dummy_fs.host}/data", "rb") as file:
+        assert file.read() == b"source"
+    for mode in ("rb", "wb"):
+        with pytest.raises(ValueError, match="URL authority"):
+            with cached.open("nfs4://foreign.invalid/data", mode):
+                pytest.fail("foreign authority was admitted")
+    assert dummy_fs.cat_file("/data") == b"source"

@@ -629,3 +629,46 @@ def test_pipelined_stream_does_not_wait_for_fifo_peers(tmp_path, reopen):
         timeout=5,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("suffix", ["error", "unsupported", "eof"])
+def test_pipelined_read_reports_undelivered_prefix(fs, monkeypatch, suffix):
+    from nfs4fs._fs import _RawVfsiFile
+
+    fs.pipe_file("/data", b"abcdefgh")
+    calls = []
+    primary = (
+        NotImplementedError("unsupported suffix")
+        if suffix == "unsupported"
+        else PermissionError(errno.EACCES, "suffix rejected")
+    )
+    primary.failure_state = "unknown" if suffix == "unsupported" else "not_attempted"
+
+    def read(_reader, offset, length):
+        calls.append((offset, length))
+        if len(calls) == 1:
+            return b"ab"
+        if suffix == "eof":
+            return b""
+        if suffix == "unsupported":
+            primary.read_prefix = b"c"
+            primary.read_offset = offset
+        raise primary
+
+    monkeypatch.setattr(_RawVfsiFile, "_pread_at", read)
+    chunks = []
+    with pytest.raises((OSError, NotImplementedError)) as caught:
+        fs.read_stream_pipelined(
+            "/data", lambda *chunk: chunks.append(chunk), workers=1, chunk_size=4
+        )
+    if suffix != "eof":
+        assert caught.value is primary
+        assert caught.value.failure_state == (
+            "unknown" if suffix == "unsupported" else "failed"
+        )
+    assert caught.value.read_prefix == (b"abc" if suffix == "unsupported" else b"ab")
+    assert caught.value.read_offset == 0
+    assert caught.value.read_eof == (suffix == "eof")
+    assert calls == [(0, 4), (2, 2)]
+    assert chunks == []
+    assert not fs._client._fds
