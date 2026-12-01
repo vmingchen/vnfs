@@ -22,12 +22,12 @@ pub unsafe extern "C" fn vfsi_mkdir(
             return libc::EINVAL;
         };
         let result: Result<(), std::io::Error> = (|| {
-            let path = vpath_for(fs, &path)?;
-            let mut f = lock_or_io(&fs.fs)?;
             if create_parents != 0 {
-                f.ensure_dir_impl(&path, mode)
+                let path = vpath_for(fs, &path)?;
+                lock_or_io(&fs.fs)?.ensure_dir_impl(&path, mode)
             } else {
-                f.mkdir_raw_impl(&path, mode)
+                let path = entry_vpath_for(fs, &path)?;
+                lock_or_io(&fs.fs)?.mkdir_raw_impl(&path, mode)
             }
         })();
         match result {
@@ -37,11 +37,18 @@ pub unsafe extern "C" fn vfsi_mkdir(
     })
 }
 
-fn namespace_path(fs: &vfsi_fs, path: &Path) -> std::io::Result<PathBuf> {
-    let mut mapped = vpath_for(fs, path)?;
+fn entry_vpath_for(fs: &vfsi_fs, path: &Path) -> std::io::Result<PathBuf> {
+    let mapped = vpath_for(fs, path)?;
+    // Mapping drops final dot components. An entry mutation must not
+    // replace a request about "." with a mutation of its parent.
     if path_ends_in_dot(path) {
         return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
     }
+    Ok(mapped)
+}
+
+fn namespace_path(fs: &vfsi_fs, path: &Path) -> std::io::Result<PathBuf> {
+    let mut mapped = entry_vpath_for(fs, path)?;
     if path_requires_directory(path) {
         if !lock_or_io(&fs.fs)?.supports_directory_qualified_mutations() {
             return Err(std::io::Error::from_raw_os_error(libc::ENOTSUP));
@@ -212,7 +219,7 @@ pub unsafe extern "C" fn vfsi_mkdirv(
             let Some(path) = (unsafe { cstr_path(op.path) }) else {
                 fail_batch!(results, vfsi_result::invalid(index, "null path"), false);
             };
-            let path = match vpath_for(fs, &path) {
+            let path = match entry_vpath_for(fs, &path) {
                 Ok(path) => path,
                 Err(error) => {
                     fail_batch!(results, vfsi_result::from_cause(&error, Some(index)), false)

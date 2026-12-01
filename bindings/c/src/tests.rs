@@ -165,6 +165,75 @@ fn directory_qualified_c_paths_preserve_regular_files() {
     unsafe { vfsi_free(fs) };
 }
 
+#[test]
+fn raw_mkdir_does_not_create_the_parent_of_a_final_dot() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = make_fs(
+        Box::new(vfsi_posix::backend(root.path()).unwrap()),
+        PathBuf::from("/"),
+        PathBuf::from("/"),
+    );
+    let scalar = c"/scalar/.";
+    let vector = c"/vector/.//";
+    let op = vfsi_mkdir_op {
+        path: vector.as_ptr(),
+        mode: 0o755,
+    };
+    let mut item = vfsi_result::success(0);
+    assert_ne!(unsafe { vfsi_mkdir(fs, scalar.as_ptr(), 0o755, 0) }, 0);
+    assert_ne!(
+        unsafe { vfsi_mkdirv(fs, &op, 1, &mut item) }.category,
+        VFSI_ERROR_NONE
+    );
+    assert!(!root.path().join("scalar").exists());
+    assert!(!root.path().join("vector").exists());
+    assert_eq!(unsafe { vfsi_mkdir(fs, scalar.as_ptr(), 0o755, 1) }, 0);
+    assert_eq!(
+        unsafe { vfsi_mkdir(fs, c"/trailing/".as_ptr(), 0o755, 0) },
+        0
+    );
+    assert!(root.path().join("scalar").is_dir());
+    assert!(root.path().join("trailing").is_dir());
+    unsafe { vfsi_free(fs) };
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn directory_qualified_open_treats_symlinks_as_path_components() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("directory")).unwrap();
+    std::os::unix::fs::symlink("directory", root.path().join("link")).unwrap();
+    let fs = make_fs(
+        Box::new(vfsi_posix::backend(root.path()).unwrap()),
+        PathBuf::from("/"),
+        PathBuf::from("/"),
+    );
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW;
+    for path in [c"/link/", c"/link/."] {
+        let fd = unsafe { vfsi_open(fs, path.as_ptr(), flags, 0) };
+        assert!(fd >= 0, "qualified directory returned {fd}");
+        assert_eq!(unsafe { vfsi_close(fs, fd) }, 0);
+        let mut op = vfsi_open_op {
+            path: path.as_ptr(),
+            flags,
+            mode: 0,
+            fd: -1,
+        };
+        let mut item = vfsi_result::success(0);
+        assert_eq!(
+            unsafe { vfsi_openv(fs, &mut op, 1, &mut item) }.category,
+            VFSI_ERROR_NONE
+        );
+        assert!(op.fd >= 0);
+        assert_eq!(unsafe { vfsi_close(fs, op.fd) }, 0);
+    }
+    assert_eq!(
+        unsafe { vfsi_open(fs, c"/link".as_ptr(), flags, 0) },
+        -libc::ELOOP
+    );
+    unsafe { vfsi_free(fs) };
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn free_releases_handle_when_stats_cannot_be_written() {

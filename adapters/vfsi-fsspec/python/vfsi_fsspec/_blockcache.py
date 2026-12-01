@@ -1310,11 +1310,11 @@ def _install_fsspec_blockcache_wrappers():
     original_un_chain = fsspec_core._un_chain
     original_expand_paths = fsspec_core.expand_paths_if_needed
 
-    def retain_nfs_authority(path, kwargs):
+    def retain_url_authority(path, kwargs):
         chain = original_un_chain(path, kwargs)
         _, protocol, options = chain[-1]
         target = registry.get(protocol)
-        if protocol not in {"nfs4", "vfsi"} or target not in _TARGET_TYPES:
+        if target not in _TARGET_TYPES:
             return chain
         if any(
             layer not in {"blockcache", "filecache", "simplecache"}
@@ -1865,6 +1865,6 @@ def _install_fsspec_blockcache_wrappers():
     OpenFile.close = close_open_file_with_compat
     OpenFiles.__enter__ = enter_open_files_with_compat
     OpenFiles.__exit__ = exit_open_files_with_compat
-    fsspec_core._un_chain = retain_nfs_authority
+    fsspec_core._un_chain = retain_url_authority
     fsspec_core.expand_paths_if_needed = expand_checked_paths
     setattr(CachingFileSystem, _PATCH_MARKER, True)

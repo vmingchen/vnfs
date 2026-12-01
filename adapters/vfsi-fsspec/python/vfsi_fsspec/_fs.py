@@ -5047,7 +5047,7 @@ class VfsiFileSystem(AbstractFileSystem):
         )
         self.host = host
         self.backend = backend
-        if self.protocol in ("nfs4", "vfsi"):
+        if self.protocol in ("nfs4", "vfsi", "vsmbfs"):
             parent = type(self)._parent
             filesystem = weakref.ref(self)
 

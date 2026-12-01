@@ -57,7 +57,7 @@ mark sibling outcomes indeterminate when their completion cannot be established.
 A trailing slash or final `/.` requires a directory. Omit the trailing slash
 for removal and rename on remote backends and for attribute updates on all
 backends. Linux local removal and rename can also enforce a trailing slash
-at mutation time. Removal and rename reject final `/.` operands.
+at mutation time. Removal, rename, and raw mkdir reject final `/.` operands.
 
 ## Scoped object identity (additive ABI v3)
 

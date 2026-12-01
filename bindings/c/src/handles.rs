@@ -40,6 +40,11 @@ fn open_path(fs: &vfsi_fs, path: &Path, mut flags: c_int) -> std::io::Result<(Pa
         {
             return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
         }
+        if backend.supports_directory_qualified_mutations() {
+            // A qualifier makes the leaf an intermediate component. The
+            // Linux local backend follows it with rooted directory lookup.
+            flags &= !libc::O_NOFOLLOW;
+        }
         flags |= libc::O_DIRECTORY;
     }
     Ok((mapped, flags))
