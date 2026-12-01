@@ -3120,6 +3120,7 @@ fn dummy_backend_listdirv_maps_dirs_to_entries() {
     #[derive(Default)]
     struct Seen {
         rows: Vec<(String, String)>,
+        stop_after: Option<usize>,
     }
     unsafe extern "C" fn cb(
         dir: *const c_char,
@@ -3132,7 +3133,7 @@ fn dummy_backend_listdirv_maps_dirs_to_entries() {
             CStr::from_ptr(dir).to_string_lossy().into_owned(),
             CStr::from_ptr(name).to_string_lossy().into_owned(),
         ));
-        true
+        seen.stop_after != Some(seen.rows.len())
     }
 
     let dirs = [d1.as_ptr(), d2.as_ptr()];
@@ -3158,6 +3159,34 @@ fn dummy_backend_listdirv_maps_dirs_to_entries() {
             ("/v/d2".to_string(), "two.bin".to_string()),
         ]
     );
+
+    let equivalent = c"/v/d1/.";
+    let aliases = [d1.as_ptr(), equivalent.as_ptr(), d2.as_ptr()];
+    for (limit, stop_after, expected) in [(0, None, 3), (2, None, 2), (0, Some(1), 1)] {
+        seen.rows.clear();
+        seen.stop_after = stop_after;
+        assert_eq!(
+            unsafe {
+                vfsi_listdirv(
+                    fs,
+                    aliases.as_ptr(),
+                    aliases.len(),
+                    limit,
+                    false,
+                    Some(cb),
+                    &mut seen as *mut _ as *mut c_void,
+                )
+            },
+            0
+        );
+        let expected_rows = [
+            ("/v/d1".to_string(), "one.bin".to_string()),
+            ("/v/d1/.".to_string(), "one.bin".to_string()),
+            ("/v/d2".to_string(), "two.bin".to_string()),
+        ];
+        assert_eq!(seen.rows, expected_rows[..expected]);
+    }
+    seen.stop_after = None;
 
     let sub = CString::new("/v/d1/sub").unwrap();
     let nested = CString::new("/v/d1/sub/nested.bin").unwrap();

@@ -801,7 +801,7 @@ int vfsi_listdir_with_limits(struct vfsi_fs *fs,
                              void *userdata);
 
 /**
- * List several directories in one vectorized batch, calling `cb` for each
+ * List several directories in vectorized batches, calling `cb` for each
  * entry with the directory the entry came from.
  *
  * # Safety

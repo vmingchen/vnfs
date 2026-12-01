@@ -642,7 +642,7 @@ pub unsafe extern "C" fn vfsi_listdir_with_limits(
     })
 }
 
-/// List several directories in one vectorized batch, calling `cb` for each
+/// List several directories in vectorized batches, calling `cb` for each
 /// entry with the directory the entry came from.
 ///
 /// # Safety
@@ -684,31 +684,53 @@ pub unsafe extern "C" fn vfsi_listdirv(
                 paths.iter().map(|p| vpath_for(fs, p)).collect();
             let vpaths = vpaths?;
             let refs: Vec<&Path> = vpaths.iter().map(PathBuf::as_path).collect();
-            let vpath_index: std::collections::HashMap<&Path, usize> = vpaths
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (p.as_path(), i))
-                .collect();
-            let c_cb = cb;
             let mut rows = Vec::new();
             {
                 let mut backend = lock_or_io(&fs.fs)?;
-                backend
-                    .vlistdirs_impl(&refs, mask(), max_entries, recursive, &mut |attrs, dir| {
-                        rows.push((attrs.clone(), dir.to_path_buf()));
-                        true
-                    })
-                    .map_err(vfsi_core::IndexedError::into_cause)?;
+                let mut vpath_index = std::collections::HashMap::with_capacity(refs.len());
+                let mut start = 0;
+                while start < refs.len() && (max_entries == 0 || rows.len() < max_entries) {
+                    // The backend reports the mapped parent, not an input
+                    // index. Keep equivalent operands in separate batches.
+                    vpath_index.clear();
+                    let mut end = start;
+                    while let Some(&path) = refs.get(end) {
+                        let std::collections::hash_map::Entry::Vacant(entry) =
+                            vpath_index.entry(path)
+                        else {
+                            break;
+                        };
+                        entry.insert(end);
+                        end += 1;
+                    }
+                    backend
+                        .vlistdirs_impl(
+                            &refs[start..end],
+                            mask(),
+                            max_entries.saturating_sub(rows.len()),
+                            recursive,
+                            &mut |attrs, dir| {
+                                rows.push((
+                                    attrs.clone(),
+                                    dir.to_path_buf(),
+                                    vpath_index.get(dir).copied(),
+                                ));
+                                max_entries == 0 || rows.len() < max_entries
+                            },
+                        )
+                        .map_err(vfsi_core::IndexedError::into_cause)?;
+                    start = end;
+                }
             }
             if rows
                 .iter()
-                .any(|(attrs, _)| !attrs.returned.contains(mask()))
+                .any(|(attrs, _, _)| !attrs.returned.contains(mask()))
             {
                 return Err(std::io::Error::from_raw_os_error(libc::ENOTSUP));
             }
-            for (attrs, dir) in rows {
-                let kernel_dir = match vpath_index.get(dir.as_path()) {
-                    Some(&i) => paths[i].clone(),
+            for (attrs, dir, original) in rows {
+                let kernel_dir = match original {
+                    Some(i) => paths[i].clone(),
                     None => {
                         let rel = dir
                             .strip_prefix(&fs.backend_root)
@@ -723,7 +745,7 @@ pub unsafe extern "C" fn vfsi_listdirv(
                 let (a, name) = prepare_listing_entry(&attrs, mask())?;
                 // SAFETY: `c_cb` was provided by C and is invoked from the same
                 // thread while its arguments are alive. No filesystem mutex is held.
-                if !unsafe { c_cb(dir.as_ptr(), name.as_ptr(), &a, userdata) } {
+                if !unsafe { cb(dir.as_ptr(), name.as_ptr(), &a, userdata) } {
                     break;
                 }
             }
