@@ -5,13 +5,19 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
-Publish vfsi-fsspec 0.1.21 before nfs4fs 0.3.22 so the adapter receives
-the shared authority validation, transaction, and stream cleanup fixes.
+## 2026-12-05 — transfer identity, recovery, and bounded traversal
 
-- Validate all NFS authorities in a grouped URL write before creating parent
-  directories, including when fsspec first discovers the adapter.
-- Preserve write transaction ownership and the original error when finishing
-  grouped streams, and plan native COPY batches around failed source opens.
+Rust releases include vnfs 0.0.43, nfsv41-sys 0.1.18, the VFSI core and
+backends 0.5.4, and vfsi-c 0.3.27. Python releases include nfs4fs 0.3.22,
+vfsi-fsspec 0.1.21, vsmb 0.1.16, and vsmbfs 0.1.15. The C ABI remains v3.
+
+- Bound NFS XDR bitmap processing and preserve confirmed progress on
+  interrupted writes and server-side copies.
+- Preserve directory intent in C path operations and keep no-follow
+  traversal anchored. Verify NFS server identity during recovery.
+- Protect mounted transfers from aliases, retain cleanup ownership after
+  interruption, and batch persistent block-cache metadata updates.
+- Add a selective Parquet benchmark for grouped NFS opens and projected reads.
 
 ## 2026-11-27 — copy safety and Python I/O contracts
 
