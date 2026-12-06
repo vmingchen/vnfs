@@ -167,3 +167,53 @@ Kernel RPC counts are per-mount transmissions from /proc/self/mountstats.
 nfs4fs counts are accumulated from its reset-on-read native counters in
 each worker, excluding client setup. The report includes epoch wall-clock
 boundaries for correlating optional packet captures.
+
+
+## Selective Parquet reads
+
+Install PyArrow in the benchmark environment alongside nfs4fs and fsspec.
+With a server-local fixture root and a kernel mount of the same export, run:
+
+```sh
+python adapters/nfs4fs/benchmarks/selective_parquet.py \
+  --host 127.0.0.1:2049 --fixture-root /export --remote-root du-bench \
+  --mount-root /mnt/nfs --rounds 8 > parquet.json
+```
+
+The driver creates four Zstandard Parquet files containing IDs, nullable scores,
+and fixed-width binary embeddings. It compares a projection of ID and score
+from row groups 1 and 5 with a full scan. Both clients use PyArrow record
+batches, with Arrow prebuffering and nfs4fs caching disabled. Each case uses
+fresh paths and the run order alternates. The server page cache can still be
+warm. Fixture setup and exact Arrow table equality checks are outside the
+timed window. The driver retains batches until validation to verify values,
+types, nulls, and order.
+
+The nfs4fs cases compare scalar open/close with grouped open/close and a
+grouped variant that reuses the opened descriptor's size for Arrow's EOF
+seeks. The captured size is used only in the benchmark's immutable fixture.
+Ordinary uncached handles continue to obtain live EOF. All cases use the same
+Arrow reads, and grouped opens are included in time to first batch. Eight
+rounds rotate each client through each position twice.
+
+The JSON includes rows per second, time to the first record batch, actual
+bytes returned by file reads to PyArrow, client RPC counts, and Unix
+nanosecond bounds for every scan. The Arrow byte count includes repeat
+reads and excludes data fetched only by kernel read-ahead.
+
+For wire counts on an isolated Linux loopback fixture, capture both directions
+on TCP/2049 with tcpdump, using an immediate capture and a full snap length.
+Decode the capture as follows:
+
+```sh
+tshark -o tcp.analyze_sequence_numbers:FALSE -d tcp.port==2049,rpc -r parquet.pcap \
+  -Y 'rpc.program == 100003 && rpc.programversion == 4' -T fields \
+  -e frame.time_epoch -e tcp.stream -e rpc.xid -e rpc.msgtyp \
+  -e nfs.read.data_length > parquet-wire.tsv
+```
+
+Count RPC calls within each recorded scan window on the corresponding client
+stream. Join replies to those calls by stream and transaction ID, then sum
+the decoded NFS READ response lengths. This measures file payload fetched
+over NFS, including kernel read-ahead. Cross-check counts with the driver's
+kernel mountstats or nfs4fs RPC counters, and check tcpdump for drops.
