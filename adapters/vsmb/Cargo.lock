@@ -380,12 +380,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
-name = "lz4_flex"
-version = "0.14.0"
+name = "lz4rip"
+version = "0.12.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecbdfe44b1bd960b68170b417450a628c43f7cf56bb3c5317e61cb230ee7f226"
+checksum = "179484a837679e6f934e2ac52e2d78ae908c511f8e07478504d25fb2dd66ca64"
 dependencies = [
- "twox-hash",
+ "lz4rip-core",
+ "lz4rip-decode",
+ "lz4rip-encode",
+]
+
+[[package]]
+name = "lz4rip-core"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c906b1ea9131b65d6f8140041729fd62cd6603fdac6ee72a3f57ff605afb28fc"
+
+[[package]]
+name = "lz4rip-decode"
+version = "0.11.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0972ce28f78ff39ac9c895d5c291f0a6569bd170cc6c8e464504ecb0401215a0"
+dependencies = [
+ "lz4rip-core",
+]
+
+[[package]]
+name = "lz4rip-encode"
+version = "0.10.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e58c14ae0462c72a4c5cda9f9721873721a967775fe3eac1d84c487c0d3e941"
+dependencies = [
+ "lz4rip-core",
 ]
 
 [[package]]
@@ -652,9 +678,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smb2"
-version = "0.43.1"
+version = "0.43.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94f1447e8d76697b820684c77318e1c09f707242222e87b89183e37d41237df4"
+checksum = "8698cd17a76a836959b9f64aa3f5ae3b33433416e39c7c806741674644f81bf6"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -667,7 +693,7 @@ dependencies = [
  "getrandom",
  "hmac",
  "log",
- "lz4_flex",
+ "lz4rip",
  "md-5",
  "md4",
  "num_enum",
@@ -797,12 +823,6 @@ checksum = "1d38ac1cf9b95face32296c0a3ede1fdc270627c9d9c02a7274dd6d960dc4d56"
 dependencies = [
  "winnow",
 ]
-
-[[package]]
-name = "twox-hash"
-version = "2.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5283634e518fe9e82c7b20520bb4bc209009fd16c82077c802f8111ecbb0117a"
 
 [[package]]
 name = "typenum"
