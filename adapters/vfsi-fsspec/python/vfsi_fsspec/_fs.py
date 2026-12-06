@@ -201,6 +201,16 @@ def _check_transfer_destination(source, path, identity, index=None):
     if source is None:
         return
     original = source[1]
+    if (
+        isinstance(original, tuple)
+        and isinstance(identity, tuple)
+        and original[0] == identity[0]
+        and (original[1] is None or identity[1] is None)
+    ):
+        error = OSError(
+            errno.ENOTSUP, "cannot verify file identity for mounted transfer", path
+        )
+        raise _oserror(error, path, index=index)
     same = (
         identity in original
         if isinstance(original, frozenset)
@@ -1663,19 +1673,26 @@ class _ClientPool:
         # Caller holds the owner lock. Retain the complete native result if
         # cancellation interrupts the pool lock or registration of a handle.
         first = None
+        registered = None
         pending = ()
         try:
             with self._lock:
                 first = self._next_fd
                 try:
-                    return [self._register(owner, fd) for fd in descriptors]
+                    registered = [self._register(owner, fd) for fd in descriptors]
                 except BaseException:
                     pending = self._defer_opened(owner, descriptors, first)
                     raise
+            return registered
         except BaseException as error:
             if first is None:
                 with self._lock:
                     pending = self._defer_opened(owner, descriptors, self._next_fd)
+            elif registered is not None:
+                # Unlock can be interrupted after registration. These tokens
+                # already have owners; avoid rewinding the shared allocator.
+                pending = registered
+                self.defer_close_many(pending)
             if pending:
                 cleanup = self._close_setup_handles(pending, len(pending))
                 if cleanup is not None and cleanup is not error:
@@ -7302,12 +7319,18 @@ class VfsiFileSystem(AbstractFileSystem):
         return domain is not None and device == domain[0]
 
     def _local_transfer_identity(self, identity):
-        if identity is None or self.backend == "dummy":
+        if self.backend == "dummy":
             return identity
         domain = self._mount_identity_domain
-        if domain is None or identity[0] != domain[1]:
+        if domain is None:
             return None
-        device, fileid = domain[0], identity[1]
+        device, fs_id = domain
+        if identity is None:
+            # The file may be on the mount, but cannot be compared by inode.
+            return device, None
+        if identity[0] != fs_id:
+            return None
+        fileid = identity[1]
         if fileid <= 0xFFFFFFFF:
             return device, fileid
         # Linux can report a folded FILEID when enable_ino64 is disabled.

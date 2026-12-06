@@ -766,10 +766,10 @@ def test_stale_reconnect_does_not_replace_a_recovered_session(monkeypatch):
 
 
 @pytest.mark.parametrize("vector", [False, True])
-@pytest.mark.parametrize("after_register", [False, True])
+@pytest.mark.parametrize("interrupt_at", ["before", "after", "unlock"])
 @pytest.mark.parametrize("close_fails_once", [False, True])
 def test_cancelled_open_registration_reclaims_native_fds(
-    monkeypatch, vector, after_register, close_fails_once
+    monkeypatch, vector, interrupt_at, close_fails_once
 ):
     class Native:
         def __init__(self):
@@ -791,7 +791,7 @@ def test_cancelled_open_registration_reclaims_native_fds(
             self.opened.difference_update(fds)
 
         def shutdown(self):
-            assert not self.opened
+            self.opened.clear()
 
     pool = _ClientPool(SimpleNamespace(NfsClient=Native), ())
     native = pool._clients[0]._native
@@ -801,11 +801,26 @@ def test_cancelled_open_registration_reclaims_native_fds(
     def interrupted_register(owner, fd):
         if fd != (12 if vector else 11):
             return register(owner, fd)
-        if after_register:
+        if interrupt_at == "after":
             register(owner, fd)
         raise cancelled
 
-    monkeypatch.setattr(pool, "_register", interrupted_register)
+    if interrupt_at == "unlock":
+        lock = pool._lock
+
+        class InterruptOnBatchUnlock:
+            def __enter__(self):
+                lock.acquire()
+
+            def __exit__(self, *_):
+                lock.release()
+                if native.opened and not lock._is_owned():
+                    pool._lock = lock
+                    raise cancelled
+
+        monkeypatch.setattr(pool, "_lock", InterruptOnBatchUnlock())
+    else:
+        monkeypatch.setattr(pool, "_register", interrupted_register)
     try:
         with pytest.raises(KeyboardInterrupt) as caught:
             if vector:

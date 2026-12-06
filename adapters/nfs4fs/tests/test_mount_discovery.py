@@ -202,7 +202,10 @@ def test_replaced_mount_directory_is_rejected_before_reconnecting():
 
 
 @pytest.mark.parametrize("alias", [False, True])
-def test_mounted_transfers_reject_same_file_without_truncation(alias):
+@pytest.mark.parametrize("missing_identity", [None, "fileid", "fs_id"])
+def test_mounted_transfers_reject_same_file_without_truncation(
+    alias, missing_identity, tmp_path, monkeypatch
+):
     mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
     if not mount:
         pytest.skip("set VFSI_NFS_TEST_MOUNT to require live mount coverage")
@@ -216,6 +219,27 @@ def test_mounted_transfers_reject_same_file_without_truncation(alias):
             if alias:
                 local = directory / "alias"
                 os.link(directory / "data", local)
+
+            def rejected_transfer():
+                if missing_identity:
+                    return pytest.raises(OSError, match="cannot verify.*identity")
+                return pytest.raises(shutil.SameFileError)
+
+            if missing_identity:
+                fstat = fs._client.fstat
+
+                def fstat_without_identity(fd):
+                    attrs = fstat(fd)
+                    assert attrs.pop(missing_identity, None) is not None
+                    return attrs
+
+                # Pool descriptor methods are produced dynamically.
+                monkeypatch.setattr(fs._client, "fstat", fstat_without_identity)
+                # The omitted identity cannot alias a file on a different device.
+                external = tmp_path / "download"
+                fs.get_file("/data", external)
+                assert external.read_bytes() == payload
+
             for copy in (
                 lambda: fs.get_file("/data", local),
                 lambda: fs.get(["/data"], [local]),
@@ -224,14 +248,14 @@ def test_mounted_transfers_reject_same_file_without_truncation(alias):
                 lambda: fs.put([local], ["/data"]),
                 lambda: fs.put([local], ["/data"], block_size=4),
             ):
-                with pytest.raises(shutil.SameFileError):
+                with rejected_transfer():
                     copy()
                 assert fs.cat_file("/data") == payload
                 assert local.read_bytes() == payload
             with local.open("ab") as sink:
-                with pytest.raises(shutil.SameFileError):
+                with rejected_transfer():
                     fs.get_file("/data", outfile=sink)
-                with pytest.raises(shutil.SameFileError):
+                with rejected_transfer():
                     fs.get_file("/data", sink)
                 assert not sink.closed
             assert local.read_bytes() == payload

@@ -1076,7 +1076,8 @@ def _open_complete_generation(cache_fs, path, detail, filename):
                 # own writable lock, then reuse its mapper name. Verify the
                 # metadata still describes the open fd before serving it.
                 metadata = os.path.join(cache_fs.storage[layer], "cache")
-                versions = cache_fs.__dict__.get("_vfsi_seed_versions", {})
+                fields = object.__getattribute__(cache_fs, "__dict__")
+                versions = fields.get("_vfsi_seed_versions", {})
                 try:
                     version = _metadata_version(os.stat(metadata))
                     if versions.get(metadata) == version:

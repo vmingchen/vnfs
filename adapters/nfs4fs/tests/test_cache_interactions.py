@@ -2171,6 +2171,45 @@ def test_evicted_readonly_seed_falls_back_to_source(
         assert evicted
 
 
+def test_grouped_complete_seed_reads_reuse_loaded_metadata(tmp_path, monkeypatch):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, _ = _persistent_fs(tmp_path)
+    with target:
+        contents = {"/first": b"one", "/later": b"two", "/third": b"three"}
+        target.pipe(contents)
+        seed_storage = tmp_path / "seed"
+        seed = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=str(seed_storage),
+            skip_instance_cache=True,
+        )
+        for path, payload in contents.items():
+            assert _read(seed, path) == payload
+
+        load_metadata = _blockcache._load_json_metadata
+        redundant_loads = []
+
+        def check_load(filename, *, seed_versions=None):
+            if Path(filename) == seed_storage / "cache" and seed_versions is None:
+                redundant_loads.append(filename)
+            return load_metadata(filename, seed_versions=seed_versions)
+
+        monkeypatch.setattr(_blockcache, "_load_json_metadata", check_load)
+        layered = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=[str(seed_storage), str(tmp_path / "writable")],
+            cache_check=0,
+            skip_instance_cache=True,
+        )
+        files = [OpenFile(layered, path, "rb") for path in contents]
+        with OpenFiles(files, mode="rb", fs=layered) as opened:
+            assert [file.read() for file in opened] == list(contents.values())
+        assert redundant_loads == []
+
+
 def test_missing_readonly_seed_source_rebases_group_error(tmp_path, monkeypatch):
     from fsspec.core import OpenFile, OpenFiles
     from vfsi_fsspec import _blockcache
