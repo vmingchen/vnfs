@@ -80,6 +80,7 @@ Run these commands from the repository root:
 ./scripts/test-ci-local.sh check  # Formatting and Clippy, including adapters
 ./scripts/test-ci-local.sh rust   # Explicit check + full server-independent Rust
 ./scripts/test-ci-local.sh full   # Explicit rust + Python + live NFS/SMB tests
+./scripts/test-ci-local.sh --managed-test-nfs nfs  # Use the Rust test server with local rpcbind
 ```
 
 `full` is an alias for `all`, not a replacement for GitHub's package, security,

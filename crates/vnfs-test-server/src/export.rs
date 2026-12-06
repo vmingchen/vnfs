@@ -1,0 +1,952 @@
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+const EXCLUSIVE_VERIFIER: &std::ffi::CStr = c"user.vnfs_test_server.exclusive_create";
+const MAX_HANDLES: usize = 8192;
+pub const FD_BUDGET: libc::rlim_t = (2 * MAX_HANDLES + 512) as libc::rlim_t;
+
+pub type Handle = u64;
+pub const ROOT: Handle = 1;
+const ID_SIZE: usize = 28;
+pub const WIRE_HANDLE_SIZE: usize = 2 * ID_SIZE;
+pub type WireHandle = [u8; WIRE_HANDLE_SIZE];
+type FileIdentity = [u8; ID_SIZE];
+
+struct Node {
+    file: File,
+    parent: Handle,
+    identity: FileIdentity,
+}
+
+pub struct OpenFile {
+    client: u64,
+    owner: Box<[u8]>,
+    handle: Handle,
+    pub sequence: u32,
+    pub read: Option<Arc<File>>,
+    pub write: Option<Arc<File>>,
+}
+
+pub struct DirectoryStream(NonNull<libc::DIR>);
+
+impl DirectoryStream {
+    pub fn open(directory: &File, offset: libc::off_t) -> io::Result<Self> {
+        // SAFETY: directory remains live. The new fd has its own file position.
+        let file = owned(unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        })?;
+        // SAFETY: Both calls use a live owned descriptor. On success fdopendir
+        // takes ownership of that descriptor.
+        unsafe {
+            if offset != 0 && libc::lseek(file.as_raw_fd(), offset, libc::SEEK_SET) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            let stream = NonNull::new(libc::fdopendir(file.as_raw_fd()))
+                .ok_or_else(io::Error::last_os_error)?;
+            let _ = file.into_raw_fd();
+            Ok(Self(stream))
+        }
+    }
+
+    pub fn next(&mut self) -> io::Result<Option<(u64, &[u8])>> {
+        // SAFETY: We own the stream. readdir supplies a terminated name valid
+        // until the next call, so the returned borrow is tied to &mut self.
+        unsafe {
+            loop {
+                let errno = libc::__errno_location();
+                *errno = 0;
+                let Some(entry) = libc::readdir(self.0.as_ptr()).as_ref() else {
+                    return if *errno == 0 {
+                        Ok(None)
+                    } else {
+                        Err(io::Error::last_os_error())
+                    };
+                };
+                let name = std::ffi::CStr::from_ptr(entry.d_name.as_ptr()).to_bytes();
+                if name == b"." || name == b".." {
+                    continue;
+                }
+                let offset = u64::try_from(entry.d_off).map_err(io::Error::other)?;
+                return Ok(Some((offset, name)));
+            }
+        }
+    }
+}
+
+impl Drop for DirectoryStream {
+    fn drop(&mut self) {
+        // SAFETY: This is the unique owner of the directory stream.
+        unsafe { libc::closedir(self.0.as_ptr()) };
+    }
+}
+
+pub struct Export {
+    nodes: HashMap<Handle, Node>,
+    next_handle: Handle,
+    identities: HashMap<(u64, u64), Handle>,
+    opens: HashMap<[u8; 12], OpenFile>,
+    pub writable: bool,
+    pub write_verifier: [u8; 8],
+    open_counter: u32,
+}
+
+impl Export {
+    pub fn open(path: &Path, writable: bool) -> io::Result<Self> {
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: path is terminated. On success open returns a new owned
+        // directory descriptor. The final component cannot be a symlink.
+        let root = owned(unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        })?;
+        let metadata = root.metadata()?;
+        let mut write_verifier = [0; 8];
+        File::open("/dev/urandom")?.read_exact(&mut write_verifier)?;
+        let identity = file_identity(&metadata, write_verifier);
+        Ok(Self {
+            nodes: HashMap::from([(
+                ROOT,
+                Node {
+                    file: root,
+                    parent: ROOT,
+                    identity,
+                },
+            )]),
+            next_handle: ROOT + 1,
+            identities: HashMap::from([((metadata.dev(), metadata.ino()), ROOT)]),
+            opens: HashMap::new(),
+            writable,
+            write_verifier,
+            open_counter: 0,
+        })
+    }
+
+    fn node(&self, handle: Handle) -> io::Result<&Node> {
+        self.nodes
+            .get(&handle)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))
+    }
+
+    pub fn file(&self, handle: Handle) -> io::Result<&File> {
+        Ok(&self.node(handle)?.file)
+    }
+
+    pub fn parent(&self, handle: Handle) -> io::Result<Handle> {
+        Ok(self.node(handle)?.parent)
+    }
+
+    pub fn directory(&self, handle: Handle) -> io::Result<&File> {
+        let file = self.file(handle)?;
+        let kind = file.metadata()?.file_type();
+        if kind.is_dir() {
+            Ok(file)
+        } else if kind.is_symlink() {
+            Err(io::Error::from_raw_os_error(libc::ELOOP))
+        } else {
+            Err(io::Error::from_raw_os_error(libc::ENOTDIR))
+        }
+    }
+
+    pub fn lookup(&mut self, parent: Handle, name: &[u8]) -> io::Result<Handle> {
+        let name = component(name)?;
+        let file = open_component(self.directory(parent)?, &name)?;
+        self.register_file(parent, file)
+    }
+
+    fn register_file(&mut self, parent: Handle, file: File) -> io::Result<Handle> {
+        let metadata = file.metadata()?;
+        let identity = file_identity(&metadata, self.write_verifier);
+        if identity[..8] != self.nodes[&ROOT].identity[..8] {
+            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
+        let key = (metadata.dev(), metadata.ino());
+        if let Some(handle) = self.identities.get(&key) {
+            return Ok(*handle);
+        }
+        self.ensure_handle_capacity()?;
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.nodes.insert(
+            handle,
+            Node {
+                file,
+                parent,
+                identity,
+            },
+        );
+        self.identities.insert(key, handle);
+        Ok(handle)
+    }
+
+    pub fn wire_handle(&self, handle: Handle) -> io::Result<WireHandle> {
+        Ok(self.encode_handle(&self.node(handle)?.identity))
+    }
+
+    fn encode_handle(&self, identity: &FileIdentity) -> WireHandle {
+        let mut wire = [0; WIRE_HANDLE_SIZE];
+        wire[..ID_SIZE].copy_from_slice(&self.nodes[&ROOT].identity);
+        wire[ID_SIZE..].copy_from_slice(identity);
+        wire
+    }
+
+    pub fn directory_entry(
+        &mut self,
+        parent: Handle,
+        name: &[u8],
+        needs_handle: bool,
+    ) -> io::Result<(Metadata, WireHandle)> {
+        let file = open_component(self.directory(parent)?, &component(name)?)?;
+        let metadata = file.metadata()?;
+        let identity = file_identity(&metadata, self.write_verifier);
+        if identity[..8] != self.nodes[&ROOT].identity[..8] {
+            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
+        let wire = self.encode_handle(&identity);
+        if needs_handle {
+            self.register_file(parent, file)?;
+        }
+        Ok((metadata, wire))
+    }
+
+    pub fn resolve_handle(&mut self, wire: WireHandle) -> io::Result<Handle> {
+        let (root, object) = wire.split_at(ID_SIZE);
+        if root != self.nodes[&ROOT].identity {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+        }
+        let device = u64::from_be_bytes(object[..8].try_into().unwrap());
+        let inode = u64::from_be_bytes(object[8..16].try_into().unwrap());
+        if let Some(&handle) = self.identities.get(&(device, inode)) {
+            return if self.nodes[&handle].identity == object {
+                Ok(handle)
+            } else {
+                Err(io::Error::from_raw_os_error(libc::ESTALE))
+            };
+        }
+        if object[24..] == [0xff; 4] || root[..8] != object[..8] {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+        }
+        // A restarted daemon resolves the exact object again under its pinned
+        // export. Checking the birth time prevents aliasing a reused inode.
+        self.find_handle(device, inode, object)
+    }
+
+    fn find_handle(&mut self, device: u64, inode: u64, identity: &[u8]) -> io::Result<Handle> {
+        let root = self.directory(ROOT)?.try_clone()?;
+        let root_metadata = root.metadata()?;
+        let mut visited = HashSet::from([root_metadata.ino()]);
+        let mut path = vec![(DirectoryStream::open(&root, 0)?, root)];
+        while let Some((entries, directory)) = path.last_mut() {
+            let Some((_, name)) = entries.next()? else {
+                path.pop();
+                continue;
+            };
+            let name = component(name)?;
+            let file = match open_component(directory, &name) {
+                Ok(file) => file,
+                Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::EACCES)) => {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let metadata = file.metadata()?;
+            if metadata.dev() != device {
+                continue;
+            }
+            if metadata.ino() == inode && file_identity(&metadata, self.write_verifier) == identity
+            {
+                let mut parent = ROOT;
+                for (_, directory) in path.into_iter().skip(1) {
+                    parent = self.register_file(parent, directory)?;
+                }
+                return self.register_file(parent, file);
+            }
+            if metadata.is_dir() && visited.insert(metadata.ino()) {
+                match DirectoryStream::open(&file, 0) {
+                    Ok(entries) => path.push((entries, file)),
+                    Err(error) if error.raw_os_error() == Some(libc::EACCES) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Err(io::Error::from_raw_os_error(libc::ESTALE))
+    }
+
+    pub fn create_file(
+        &mut self,
+        parent: Handle,
+        name: &[u8],
+        mode: u32,
+        size: Option<u64>,
+    ) -> io::Result<(Handle, File)> {
+        self.ensure_handle_capacity()?;
+        let component = component(name)?;
+        let directory = self.directory(parent)?;
+        // SAFETY: The directory descriptor and terminated component remain live.
+        let file = owned(unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                component.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                mode,
+            )
+        })?;
+        let prepare = || {
+            if let Some(size) = size {
+                file.set_len(size)?;
+            }
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+        };
+        if let Err(error) = prepare() {
+            if let Ok(created) = file.metadata()
+                && let Ok(entry) =
+                    open_component(directory, &component).and_then(|file| file.metadata())
+                && (created.dev(), created.ino()) == (entry.dev(), entry.ino())
+            {
+                // SAFETY: The directory and component are live, and the entry
+                // still identifies the inode created by this request.
+                unsafe { libc::unlinkat(directory.as_raw_fd(), component.as_ptr(), 0) };
+            }
+            return Err(error);
+        }
+        Ok((self.lookup(parent, name)?, file))
+    }
+
+    pub fn create_exclusive(
+        &mut self,
+        parent: Handle,
+        name: &[u8],
+        mode: u32,
+        size: Option<u64>,
+        verifier: [u8; 8],
+        attrs: [u32; 3],
+    ) -> io::Result<(Handle, Option<File>, [u32; 3])> {
+        let existing = |export: &mut Self| -> io::Result<(Handle, Option<File>, [u32; 3])> {
+            let handle = export.lookup(parent, name)?;
+            let pinned = export.file(handle)?;
+            if !pinned.metadata()?.is_file() {
+                return Err(io::Error::from_raw_os_error(libc::EEXIST));
+            }
+            let path = proc_fd_path(pinned);
+            let mut stored = [0u8; 20];
+            // SAFETY: The proc path refers to a live file. The buffer is writable.
+            let length = unsafe {
+                libc::getxattr(
+                    path.as_ptr(),
+                    EXCLUSIVE_VERIFIER.as_ptr(),
+                    stored.as_mut_ptr().cast(),
+                    stored.len(),
+                )
+            };
+            if length < 0 {
+                let error = io::Error::last_os_error();
+                if !matches!(error.raw_os_error(), Some(libc::ENODATA | libc::ERANGE)) {
+                    return Err(error);
+                }
+            }
+            if length != stored.len() as isize || stored[..8] != verifier {
+                return Err(io::Error::from_raw_os_error(libc::EEXIST));
+            }
+            let mut applied = [0; 3];
+            for (word, bytes) in applied.iter_mut().zip(stored[8..].as_chunks::<4>().0) {
+                *word = u32::from_be_bytes(*bytes);
+            }
+            Ok((handle, None, applied))
+        };
+        match existing(self) {
+            result @ Ok(_) => return result,
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(error) => return Err(error),
+        }
+        self.ensure_handle_capacity()?;
+        let name_c = component(name)?;
+        let directory = self.directory(parent)?.as_raw_fd();
+        // Owner write permission lets us set the verifier before applying the
+        // requested mode and publishing the name.
+        // SAFETY: O_TMPFILE creates an unnamed inode in the pinned directory.
+        let file = owned(unsafe {
+            libc::openat(
+                directory,
+                c".".as_ptr(),
+                libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+                0o600,
+            )
+        })?;
+        if let Some(size) = size {
+            file.set_len(size)?;
+        }
+        let mut stored = [0; 20];
+        stored[..8].copy_from_slice(&verifier);
+        for (bytes, word) in stored[8..].as_chunks_mut::<4>().0.iter_mut().zip(attrs) {
+            bytes.copy_from_slice(&word.to_be_bytes());
+        }
+        // SAFETY: The file and xattr name are live and stored is an initialized buffer.
+        checked(unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                EXCLUSIVE_VERIFIER.as_ptr(),
+                stored.as_ptr().cast(),
+                stored.len(),
+                0,
+            )
+        })?;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        match link_file(&file, directory, &name_c) {
+            Ok(()) => {
+                // SAFETY: Open the pinned directory for fsync after publishing the inode.
+                owned(unsafe {
+                    libc::openat(
+                        directory,
+                        c".".as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                })?
+                .sync_all()?;
+                Ok((self.lookup(parent, name)?, Some(file), attrs))
+            }
+            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => existing(self),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn set_owner(&self, handle: Handle, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
+        let file = self.file(handle)?;
+        // SAFETY: The empty path selects the live descriptor, including a pinned symlink.
+        checked(unsafe {
+            libc::fchownat(
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                uid.unwrap_or(u32::MAX),
+                gid.unwrap_or(u32::MAX),
+                libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+            )
+        })
+    }
+
+    pub fn set_times(&self, handle: Handle, times: [libc::timespec; 2]) -> io::Result<()> {
+        let file = self.file(handle)?;
+        // SAFETY: The empty path selects the live descriptor itself, including
+        // a pinned symlink. Both timestamps remain initialized across the call.
+        checked(unsafe {
+            libc::utimensat(
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                times.as_ptr(),
+                libc::AT_EMPTY_PATH,
+            )
+        })
+    }
+
+    pub fn set_mode(&self, handle: Handle, mode: u32) -> io::Result<()> {
+        let file = self.file(handle)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() && !metadata.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        }
+        std::fs::set_permissions(
+            format!("/proc/self/fd/{}", file.as_raw_fd()),
+            std::fs::Permissions::from_mode(mode),
+        )
+    }
+
+    pub fn create_directory(
+        &mut self,
+        parent: Handle,
+        name: &[u8],
+        mode: u32,
+    ) -> io::Result<Handle> {
+        self.ensure_handle_capacity()?;
+        let component = component(name)?;
+        // SAFETY: The directory descriptor and terminated component remain live.
+        checked(unsafe {
+            libc::mkdirat(
+                self.directory(parent)?.as_raw_fd(),
+                component.as_ptr(),
+                mode,
+            )
+        })?;
+        let handle = self.lookup(parent, name)?;
+        self.set_mode(handle, mode)?;
+        Ok(handle)
+    }
+
+    pub fn create_symlink(
+        &mut self,
+        parent: Handle,
+        name: &[u8],
+        target: &[u8],
+    ) -> io::Result<Handle> {
+        self.ensure_handle_capacity()?;
+        let component = component(name)?;
+        let target =
+            CString::new(target).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        // SAFETY: Both strings are terminated and the parent fd stays open.
+        checked(unsafe {
+            libc::symlinkat(
+                target.as_ptr(),
+                self.directory(parent)?.as_raw_fd(),
+                component.as_ptr(),
+            )
+        })?;
+        self.lookup(parent, name)
+    }
+
+    pub fn read_link(&self, handle: Handle) -> io::Result<Vec<u8>> {
+        let file = self.file(handle)?;
+        if !file.metadata()?.is_symlink() {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let mut bytes = vec![0; 4096];
+        // SAFETY: Linux accepts an empty path for a pinned O_PATH symlink.
+        let length = unsafe {
+            libc::readlinkat(
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                bytes.as_mut_ptr().cast(),
+                bytes.len(),
+            )
+        };
+        if length < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length as usize == bytes.len() {
+            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+        }
+        bytes.truncate(length as usize);
+        Ok(bytes)
+    }
+
+    pub fn link(&self, source: Handle, parent: Handle, name: &[u8]) -> io::Result<()> {
+        let source = self.file(source)?;
+        if source.metadata()?.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        let name = component(name)?;
+        link_file(source, self.directory(parent)?.as_raw_fd(), &name)
+    }
+
+    pub fn remove(&mut self, parent: Handle, name: &[u8]) -> io::Result<()> {
+        let name = component(name)?;
+        let parent = self.directory(parent)?.as_raw_fd();
+        let cached = self.cached_child(parent, &name)?;
+        // SAFETY: The name is terminated and the descriptor remains open.
+        let result = checked(unsafe { libc::unlinkat(parent, name.as_ptr(), 0) });
+        if result
+            .as_ref()
+            .is_err_and(|err| err.raw_os_error() == Some(libc::EISDIR))
+        {
+            // SAFETY: Same inputs as above, this time removing an empty directory.
+            checked(unsafe { libc::unlinkat(parent, name.as_ptr(), libc::AT_REMOVEDIR) })?;
+        } else {
+            result?;
+        }
+        if let Some(handle) = cached {
+            self.forget_unlinked(handle);
+        }
+        Ok(())
+    }
+
+    pub fn rename(
+        &mut self,
+        source: Handle,
+        old: &[u8],
+        destination: Handle,
+        new: &[u8],
+    ) -> io::Result<()> {
+        let old_name = component(old)?;
+        let new_name = component(new)?;
+        let source = self.directory(source)?.as_raw_fd();
+        let target = self.directory(destination)?.as_raw_fd();
+        let moved = self.cached_child(source, &old_name)?;
+        let replaced = self.cached_child(target, &new_name)?;
+        // SAFETY: Both directory descriptors and terminated components are live.
+        checked(unsafe { libc::renameat(source, old_name.as_ptr(), target, new_name.as_ptr()) })?;
+        if let Some(handle) = moved
+            && let Some(node) = self.nodes.get_mut(&handle)
+            && node.file.metadata()?.is_dir()
+        {
+            node.parent = destination;
+        }
+        if let Some(handle) = replaced {
+            self.forget_unlinked(handle);
+        }
+        Ok(())
+    }
+
+    fn cached_child(
+        &self,
+        directory: libc::c_int,
+        name: &std::ffi::CStr,
+    ) -> io::Result<Option<Handle>> {
+        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: The directory is pinned, the name is terminated and fstatat initializes metadata.
+        let stat = unsafe {
+            if libc::fstatat(
+                directory,
+                name.as_ptr(),
+                metadata.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            ) == -1
+            {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ENOENT) {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+            metadata.assume_init()
+        };
+        Ok(self.identities.get(&(stat.st_dev, stat.st_ino)).copied())
+    }
+
+    fn forget_unlinked(&mut self, handle: Handle) {
+        if self.opens.values().any(|state| state.handle == handle) {
+            return;
+        }
+        if let Ok(metadata) = self.file(handle).and_then(File::metadata)
+            && metadata.nlink() == 0
+        {
+            self.nodes.remove(&handle);
+            self.identities.remove(&(metadata.dev(), metadata.ino()));
+        }
+    }
+
+    fn ensure_handle_capacity(&self) -> io::Result<()> {
+        if self.nodes.len() == MAX_HANDLES || self.next_handle == Handle::MAX {
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        Ok(())
+    }
+
+    pub fn ensure_open_capacity(&self) -> io::Result<()> {
+        if self.opens.len() >= MAX_HANDLES || self.open_counter == u32::MAX {
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        Ok(())
+    }
+
+    pub fn register_open(
+        &mut self,
+        client: u64,
+        owner: &[u8],
+        handle: Handle,
+        access: u32,
+        file: File,
+    ) -> ([u8; 12], u32) {
+        let file = Arc::new(file);
+        let read = (access & 1 != 0).then(|| Arc::clone(&file));
+        let write = (access & 2 != 0).then_some(file);
+        if let Some((key, state)) = self.opens.iter_mut().find(|(_, state)| {
+            state.client == client && state.handle == handle && state.owner.as_ref() == owner
+        }) {
+            if read.is_some() {
+                state.read = read;
+            }
+            if write.is_some() {
+                state.write = write;
+            }
+            state.sequence = state.sequence.wrapping_add(1).max(1);
+            return (*key, state.sequence);
+        }
+
+        // OPEN checks capacity while holding the export lock.
+        self.open_counter += 1;
+        let mut key = [0; 12];
+        key[..8].copy_from_slice(&client.to_be_bytes());
+        key[8..].copy_from_slice(&self.open_counter.to_be_bytes());
+        self.opens.insert(
+            key,
+            OpenFile {
+                client,
+                owner: owner.into(),
+                handle,
+                sequence: 1,
+                read,
+                write,
+            },
+        );
+        (key, 1)
+    }
+
+    pub fn state_file(&self, client: u64, handle: Handle, key: [u8; 12]) -> Option<&OpenFile> {
+        self.opens
+            .get(&key)
+            .filter(|state| state.client == client && state.handle == handle)
+    }
+
+    pub fn has_opens(&self, client: u64) -> bool {
+        self.opens.values().any(|state| state.client == client)
+    }
+
+    pub fn expire_clients(&mut self, clients: &[u64]) {
+        if clients.is_empty() {
+            return;
+        }
+        let mut handles = HashSet::new();
+        self.opens.retain(|_, state| {
+            if clients.contains(&state.client) {
+                handles.insert(state.handle);
+                return false;
+            }
+            true
+        });
+        for handle in handles {
+            self.forget_unlinked(handle);
+        }
+    }
+
+    pub fn close_state(&mut self, handle: Handle, key: [u8; 12]) {
+        self.opens.remove(&key);
+        self.forget_unlinked(handle);
+    }
+
+    pub fn open_data(&self, handle: Handle, read: bool, write: bool) -> io::Result<File> {
+        if write && !self.writable {
+            return Err(io::Error::from_raw_os_error(libc::EROFS));
+        }
+        let file = self.file(handle)?;
+        let metadata = file.metadata()?;
+        if metadata.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        if metadata.is_symlink() {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        if !metadata.is_file() {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
+        // The live O_PATH descriptor pins the inode. Opening its proc fd
+        // produces a readable descriptor without resolving the export name again.
+        OpenOptions::new()
+            .read(read)
+            .write(write)
+            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    }
+}
+
+fn open_component(directory: &File, name: &std::ffi::CStr) -> io::Result<File> {
+    // SAFETY: The name is a terminated single component and the parent is live.
+    // O_NOFOLLOW pins links themselves and does not traverse their target.
+    owned(unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    })
+}
+
+fn file_identity(metadata: &Metadata, boot: [u8; 8]) -> FileIdentity {
+    let mut identity = [0; ID_SIZE];
+    identity[..8].copy_from_slice(&metadata.dev().to_be_bytes());
+    identity[8..16].copy_from_slice(&metadata.ino().to_be_bytes());
+    if let Some(birth) = metadata
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+    {
+        identity[16..24].copy_from_slice(&birth.as_secs().to_be_bytes());
+        identity[24..].copy_from_slice(&birth.subsec_nanos().to_be_bytes());
+    } else {
+        identity[16..24].copy_from_slice(&boot);
+        identity[24..].fill(0xff);
+    }
+    identity
+}
+
+fn owned(fd: i32) -> io::Result<File> {
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: callers pass the fresh result of open or openat.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn component(name: &[u8]) -> io::Result<CString> {
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    CString::new(name).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+fn checked(result: libc::c_int) -> io::Result<()> {
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn proc_fd_path(file: &File) -> CString {
+    CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap()
+}
+
+fn link_file(source: &File, target: libc::c_int, name: &std::ffi::CStr) -> io::Result<()> {
+    let path = proc_fd_path(source);
+    // SAFETY: Both strings remain terminated and the descriptors stay open.
+    checked(unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            target,
+            name.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture(std::path::PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let mut path = *b"/tmp/vnfs-export-test.XXXXXX\0";
+            // SAFETY: mkdtemp has a mutable, terminated template with six placeholders.
+            let result = unsafe { libc::mkdtemp(path.as_mut_ptr().cast()) };
+            assert!(!result.is_null(), "{}", io::Error::last_os_error());
+            Self(Path::new(std::ffi::OsStr::from_bytes(&path[..path.len() - 1])).into())
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn failed_create_does_not_leave_a_directory_entry() {
+        let fixture = Fixture::new();
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        assert!(
+            export
+                .create_file(ROOT, b"file", 0o600, Some(u64::MAX))
+                .is_err()
+        );
+        assert!(!fixture.0.join("file").exists());
+        export.create_file(ROOT, b"file", 0o600, Some(4)).unwrap();
+    }
+
+    #[test]
+    fn metadata_listing_and_expired_open_release_descriptors() {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.0.join("file"), b"payload").unwrap();
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let (metadata, _) = export.directory_entry(ROOT, b"file", false).unwrap();
+        assert_eq!(metadata.len(), 7);
+        assert_eq!(export.nodes.len(), 1);
+
+        let (_, wire) = export.directory_entry(ROOT, b"file", true).unwrap();
+        let handle = export.resolve_handle(wire).unwrap();
+        let opened = export.open_data(handle, true, false).unwrap();
+        export.register_open(42, b"owner", handle, 1, opened);
+        std::fs::remove_file(fixture.0.join("file")).unwrap();
+        export.expire_clients(&[41]);
+        assert!(export.has_opens(42));
+        export.expire_clients(&[42]);
+        assert!(!export.has_opens(42));
+        assert_eq!(export.nodes.len(), 1);
+        assert_eq!(
+            export.resolve_handle(wire).unwrap_err().raw_os_error(),
+            Some(libc::ESTALE)
+        );
+    }
+
+    #[test]
+    fn setattr_reports_applied_attributes_after_partial_failure() {
+        use crate::operations::{Current, Words, execute};
+        use nfsv41_sys::*;
+
+        let fixture = Fixture::new();
+        std::os::unix::fs::symlink("target", fixture.0.join("link")).unwrap();
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let handle = export.lookup(ROOT, b"link").unwrap();
+        let gid = export.file(handle).unwrap().metadata().unwrap().gid();
+        let mut current = Current::default();
+        current.handle = Some(handle);
+
+        let group_bit = 1 << (FATTR4_OWNER_GROUP % 32);
+        let mode_bit = 1 << (FATTR4_MODE % 32);
+        let mut requested = Words::default();
+        requested.word(0o600);
+        requested.opaque(gid.to_string().as_bytes());
+        let op = nfs_argop4 {
+            argop: nfs_opnum4_NFS4_OP_SETATTR,
+            nfs_argop4_u: nfs_argop4__bindgen_ty_1 {
+                opsetattr: SETATTR4args {
+                    stateid: stateid4 {
+                        seqid: 0,
+                        other: [0; 12],
+                    },
+                    obj_attributes: fattr4 {
+                        attrmask: bitmap4 {
+                            bitmap4_len: 2,
+                            map: [0, mode_bit | group_bit, 0],
+                        },
+                        attr_vals: attrlist4 {
+                            attrlist4_len: requested.0.len() as u32,
+                            attrlist4_val: requested.0.as_mut_ptr().cast(),
+                        },
+                    },
+                },
+            },
+        };
+        let mut result = Words::default();
+        // SAFETY: The SETATTR argument matches its discriminant and its
+        // attribute buffer remains live until execute returns.
+        let status = unsafe { execute(&op, &mut export, &mut current, &mut result, 512, 1) };
+        assert_eq!(status, Err(nfsstat4_NFS4ERR_NOTSUPP));
+        assert_eq!(result.0, [2, 0, group_bit].map(u32::to_be_bytes).concat());
+    }
+
+    #[test]
+    fn exclusive_verifier_survives_reopening_the_export() {
+        let fixture = Fixture::new();
+        let verifier = *b"verifier";
+        let requested = [1 << 4, 1 << 1, 0];
+        let (original_inode, stored) = {
+            let mut export = Export::open(&fixture.0, true).unwrap();
+            let (handle, file, attrs) = export
+                .create_exclusive(ROOT, b"file", 0o440, Some(4), verifier, requested)
+                .unwrap();
+            assert!(file.is_some());
+            (
+                export.file(handle).unwrap().metadata().unwrap().ino(),
+                attrs,
+            )
+        };
+        assert_eq!(stored, requested);
+
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let (handle, file, attrs) = export
+            .create_exclusive(ROOT, b"file", 0o777, Some(0), verifier, [0; 3])
+            .unwrap();
+        assert!(file.is_none());
+        assert_eq!(attrs, requested);
+        let metadata = export.file(handle).unwrap().metadata().unwrap();
+        assert_eq!(metadata.ino(), original_inode);
+        assert_eq!(metadata.mode() & 0o777, 0o440);
+        assert_eq!(metadata.len(), 4);
+        let error = export
+            .create_exclusive(ROOT, b"file", 0o600, None, *b"newverif", [0; 3])
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+    }
+}

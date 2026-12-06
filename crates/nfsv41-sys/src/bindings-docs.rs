@@ -14153,6 +14153,7 @@ pub union nfs_argop4__bindgen_ty_1 {
     pub opreclaim_complete: RECLAIM_COMPLETE4args,
     pub opoffload_notify: COPY_NOTIFY4args,
     pub opcopy_revoke: OFFLOAD_REVOKE4args,
+    pub opallocate: ALLOCATE4args,
     pub opcopy: COPY4args,
     pub opoffload_abort: OFFLOAD_ABORT4args,
     pub opoffload_status: OFFLOAD_STATUS4args,
@@ -14269,6 +14270,8 @@ const _: () = {
         [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opoffload_notify) - 0usize];
     ["Offset of field: nfs_argop4__bindgen_ty_1::opcopy_revoke"]
         [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opcopy_revoke) - 0usize];
+    ["Offset of field: nfs_argop4__bindgen_ty_1::opallocate"]
+        [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opallocate) - 0usize];
     ["Offset of field: nfs_argop4__bindgen_ty_1::opcopy"]
         [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opcopy) - 0usize];
     ["Offset of field: nfs_argop4__bindgen_ty_1::opoffload_abort"]
@@ -14359,6 +14362,7 @@ pub union nfs_resop4__bindgen_ty_1 {
     pub opreclaim_complete: RECLAIM_COMPLETE4res,
     pub opoffload_notify: COPY_NOTIFY4res,
     pub opcopy_revoke: OFFLOAD_REVOKE4res,
+    pub opallocate: ALLOCATE4res,
     pub opcopy: COPY4res,
     pub opoffload_abort: OFFLOAD_ABORT4res,
     pub opoffload_status: OFFLOAD_STATUS4res,
@@ -14490,6 +14494,8 @@ const _: () = {
         [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opoffload_notify) - 0usize];
     ["Offset of field: nfs_resop4__bindgen_ty_1::opcopy_revoke"]
         [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opcopy_revoke) - 0usize];
+    ["Offset of field: nfs_resop4__bindgen_ty_1::opallocate"]
+        [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opallocate) - 0usize];
     ["Offset of field: nfs_resop4__bindgen_ty_1::opcopy"]
         [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opcopy) - 0usize];
     ["Offset of field: nfs_resop4__bindgen_ty_1::opoffload_abort"]

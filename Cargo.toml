@@ -9,6 +9,7 @@ members = [
     "crates/vfsi-posix",
     "crates/vfsi-uring",
     "crates/nfsv41-sys",
+    "crates/vnfs-test-server",
     "bindings/c",
 ]
 resolver = "2"

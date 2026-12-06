@@ -17,7 +17,8 @@ fn client() -> NfsVecFs {
         Ok("2") => Some(2),
         _ => None,
     };
-    NfsVecFs::builder("127.0.0.1")
+    let host = std::env::var("VNFS_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    NfsVecFs::builder(&host)
         .minor_version(minor)
         .client_owner(format!("vnfs-recovery-test-{}", std::process::id()))
         .connect()

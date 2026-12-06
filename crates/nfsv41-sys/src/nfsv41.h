@@ -2977,6 +2977,7 @@ extern "C" {
 			/* NFSv4.2 */
 			COPY_NOTIFY4args opoffload_notify;
 			OFFLOAD_REVOKE4args opcopy_revoke;
+			ALLOCATE4args opallocate;
 			COPY4args opcopy;
 			OFFLOAD_ABORT4args opoffload_abort;
 			OFFLOAD_STATUS4args opoffload_status;
@@ -3051,6 +3052,7 @@ extern "C" {
 			/* NFSv4.2 */
 			COPY_NOTIFY4res opoffload_notify;
 			OFFLOAD_REVOKE4res opcopy_revoke;
+			ALLOCATE4res opallocate;
 			COPY4res opcopy;
 			OFFLOAD_ABORT4res opoffload_abort;
 			OFFLOAD_STATUS4res opoffload_status;
@@ -8383,6 +8385,15 @@ extern "C" {
 				return false;
 			break;
 
+		case NFS4_OP_ALLOCATE: {
+			ALLOCATE4args *allocate = &objp->nfs_argop4_u.opallocate;
+			if (!xdr_stateid4(xdrs, &allocate->aa_stateid) ||
+			    !xdr_offset4(xdrs, &allocate->aa_offset) ||
+			    !inline_xdr_u_int64_t(xdrs, &allocate->aa_length))
+				return false;
+			break;
+		}
+
 		case NFS4_OP_COPY:
 			if (!xdr_COPY4args(xdrs, &objp->nfs_argop4_u.opcopy))
 				return false;
@@ -8694,6 +8705,11 @@ extern "C" {
 			    (xdrs, &objp->nfs_resop4_u.opio_advise))
 				return false;
 			break;
+		case NFS4_OP_ALLOCATE:
+			if (!xdr_nfsstat4(xdrs, &objp->nfs_resop4_u.opallocate.ar_status))
+				return false;
+			break;
+
 		case NFS4_OP_COPY:
 			if (!xdr_COPY4res(xdrs, &objp->nfs_resop4_u.opcopy))
 				return false;
