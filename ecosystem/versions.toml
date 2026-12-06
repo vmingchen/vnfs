@@ -8,33 +8,33 @@ mirror = "https://github.com/vfsi/vfsi"
 code_revision = "53de68c022df77977731f0914b2dbf7fb4ef362d"
 
 [rust]
-nfsv41-sys = { version = "0.1.17", revision = "e39cbbcde72749000ab03f71a78f7ed2cdcb1fdc" }
-vfsi-core = { version = "0.5.3", revision = "c58d6c7375c44fa3c744b458a14a85fb82669f81" }
-vfsi-local = { version = "0.5.3", revision = "c58d6c7375c44fa3c744b458a14a85fb82669f81" }
-vfsi-nfs = { version = "0.5.3", revision = "c58d6c7375c44fa3c744b458a14a85fb82669f81" }
-vfsi-posix = { version = "0.5.3", revision = "c58d6c7375c44fa3c744b458a14a85fb82669f81" }
-vfsi-smb = { version = "0.5.3", revision = "c58d6c7375c44fa3c744b458a14a85fb82669f81" }
-vfsi-sync = { version = "0.5.3", revision = "c58d6c7375c44fa3c744b458a14a85fb82669f81" }
-vfsi-uring = { version = "0.5.3", revision = "c58d6c7375c44fa3c744b458a14a85fb82669f81" }
-vnfs = { version = "0.0.42", revision = "c58d6c7375c44fa3c744b458a14a85fb82669f81" }
+nfsv41-sys = { version = "0.1.18", revision = "04f25ec7980830000703a5be13cc37ce1ed95915" }
+vfsi-core = { version = "0.5.4", revision = "04f25ec7980830000703a5be13cc37ce1ed95915" }
+vfsi-local = { version = "0.5.4", revision = "04f25ec7980830000703a5be13cc37ce1ed95915" }
+vfsi-nfs = { version = "0.5.4", revision = "04f25ec7980830000703a5be13cc37ce1ed95915" }
+vfsi-posix = { version = "0.5.4", revision = "04f25ec7980830000703a5be13cc37ce1ed95915" }
+vfsi-smb = { version = "0.5.4", revision = "04f25ec7980830000703a5be13cc37ce1ed95915" }
+vfsi-sync = { version = "0.5.4", revision = "04f25ec7980830000703a5be13cc37ce1ed95915" }
+vfsi-uring = { version = "0.5.4", revision = "04f25ec7980830000703a5be13cc37ce1ed95915" }
+vnfs = { version = "0.0.43", revision = "04f25ec7980830000703a5be13cc37ce1ed95915" }
 
 [c]
 package = "vfsi-c"
-version = "0.3.26"
+version = "0.3.27"
 abi = 3
-revision = "c58d6c7375c44fa3c744b458a14a85fb82669f81"
+revision = "04f25ec7980830000703a5be13cc37ce1ed95915"
 # First implementation commit; shipped in vfsi-c 0.3.11 while preserving ABI v3.
 scoped_identity_revision = "037759665d9857e216702b6a92d53e37ff8f4fb5"
 scoped_identity_published = true
 
 [python]
-nfs4fs = { version = "0.3.21", revision = "c58d6c7375c44fa3c744b458a14a85fb82669f81" }
-vfsi-fsspec = { version = "0.1.20", revision = "c58d6c7375c44fa3c744b458a14a85fb82669f81" }
-vsmb = { version = "0.1.15", revision = "c58d6c7375c44fa3c744b458a14a85fb82669f81" }
-vsmbfs = { version = "0.1.14", revision = "c58d6c7375c44fa3c744b458a14a85fb82669f81" }
+nfs4fs = { version = "0.3.22", revision = "04f25ec7980830000703a5be13cc37ce1ed95915" }
+vfsi-fsspec = { version = "0.1.21", revision = "04f25ec7980830000703a5be13cc37ce1ed95915" }
+vsmb = { version = "0.1.16", revision = "04f25ec7980830000703a5be13cc37ce1ed95915" }
+vsmbfs = { version = "0.1.15", revision = "04f25ec7980830000703a5be13cc37ce1ed95915" }
 
 [ports]
-coreutils = "cd08d18ac303240786d7b61ecdd412f78ddb677b"
-findutils = "9338fb3826f45237d949536b0e0fc37cb139f9f4"
-git = "65d44a79b1da76f12776e6126f31e6491f9c6d7e"
-rsync = "e156fd0fd8ae9a3a340ba22e3ec10981d91e9ad5"
+coreutils = "4221ae9d5fde840a62b74b3a553d66ec4e59b7eb"
+findutils = "b1599ada53c8516a017e20970b1ae6ee91737f0c"
+git = "6701431e5a8459d2304eb0a8309ab69f206c2d98"
+rsync = "dc5e0fefbb0ee6ec58d68f89785296d30852e5f3"
