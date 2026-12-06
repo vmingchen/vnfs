@@ -817,6 +817,28 @@ fn path_setattrs_resolve_symlink_policy_before_mutation() {
 #[cfg(target_os = "linux")]
 #[ignore = "requires VFSI_NFS_TEST_MOUNT pointing to a writable direct NFS mount"]
 fn live_nofollow_setattr_respects_symlink_semantics() {
+    check_nofollow_setattr_on_mount(false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires the patched Ganesha mount with symlink timestamp support"]
+fn patched_nfs_nofollow_setattr_sets_symlink_timestamps() {
+    check_nofollow_setattr_on_mount(true);
+}
+
+#[cfg(target_os = "linux")]
+struct MountedTestDir(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Drop for MountedTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_nofollow_setattr_on_mount(check_timestamps: bool) {
     use std::os::unix::fs::symlink;
 
     fn snapshot(backend: &mut NfsVecFs, path: &str, follow: bool) -> VfAttrs {
@@ -836,9 +858,12 @@ fn live_nofollow_setattr_respects_symlink_semantics() {
     }
 
     let mount = std::env::var("VFSI_NFS_TEST_MOUNT").expect("mount fixture is required");
-    let name = format!(".vfsi-nofollow-setattr-{}", std::process::id());
-    let fixture = Path::new(&mount).join(&name);
+    let fixture = Path::new(&mount).join(format!(
+        ".vfsi-nofollow-setattr-{}-{check_timestamps}",
+        std::process::id()
+    ));
     std::fs::create_dir(&fixture).unwrap();
+    let _cleanup = MountedTestDir(fixture.clone());
     std::fs::write(fixture.join("target"), b"target").unwrap();
     symlink("target", fixture.join("link")).unwrap();
     let mut backend = NfsClientBuilder::from_mount(&fixture)
@@ -867,6 +892,12 @@ fn live_nofollow_setattr_respects_symlink_semantics() {
     let after_mode_target = snapshot(&mut backend, "/target", true);
     assert_eq!(after_mode_link.mode, before_link.mode);
     assert_eq!(after_mode_target.mode, before_target.mode);
+
+    // Distro Ganesha versions can acknowledge symlink timestamps without
+    // applying them. The COPY integration image includes the server fix.
+    if !check_timestamps {
+        return;
+    }
 
     // NFS can set symlink timestamps directly, so no-follow updates apply to
     // the link and leave the target untouched.
@@ -933,10 +964,6 @@ fn live_nofollow_setattr_respects_symlink_semantics() {
         (after_mixed_target.mtime_sec, after_mixed_target.mtime_nsec),
         (before_target.mtime_sec, before_target.mtime_nsec)
     );
-    drop(backend);
-    std::fs::remove_file(fixture.join("link")).unwrap();
-    std::fs::remove_file(fixture.join("target")).unwrap();
-    std::fs::remove_dir(fixture).unwrap();
 }
 
 #[test]
@@ -948,14 +975,7 @@ fn live_guarded_setattr_handles_symlink_cohorts_on_a_bounded_stack() {
     let mount = std::env::var("VFSI_NFS_TEST_MOUNT").expect("mount fixture is required");
     let fixture = Path::new(&mount).join(format!(".vfsi-setattr-cohort-{}", std::process::id()));
     std::fs::create_dir(&fixture).unwrap();
-    // Own just this test's newly created directory, including on assertion failure.
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let cleanup = Cleanup(fixture.clone());
+    let cleanup = MountedTestDir(fixture.clone());
     for name in ["target", "tail"] {
         std::fs::write(fixture.join(name), b"keep").unwrap();
     }
@@ -999,21 +1019,16 @@ fn live_guarded_setattr_handles_symlink_cohorts_on_a_bounded_stack() {
             let missing_index = updates.len();
             updates.push(update("/missing".into(), 0o600));
             updates.push(update("/tail".into(), 0o666));
-            let error = {
-                let batch_updates = &updates;
-                vfsi_core::internal::collect_vec_result(
-                    backend.vsetattrs_raw_impl(batch_updates),
-                    batch_updates.len(),
-                )
-                .map(|_| ())
-            }
-            .unwrap_err();
-            assert_eq!(error.index(), Some(missing_index));
+            let outcomes = backend.vsetattrs_raw_impl(&updates).unwrap();
+            assert_eq!(outcomes.len(), updates.len());
+            assert!(outcomes[..missing_index].iter().all(Result::is_ok));
+            let error = outcomes[missing_index].as_ref().unwrap_err();
             assert_eq!(crate::test_native_code(error.cause()), ERR_NOENT);
+            assert!(outcomes[missing_index + 1].is_ok());
             assert_eq!(
                 backend.stat_impl(Path::new("/tail")).unwrap().mode & 0o777,
-                0o640,
-                "do not execute the suffix after a later failure"
+                0o666,
+                "a definite error must preserve the independent suffix outcome"
             );
 
             // The optimized guard path must not allocate a suffix-sized type vector

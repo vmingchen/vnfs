@@ -1,0 +1,61 @@
+diff --git a/src/FSAL/FSAL_VFS/file.c b/src/FSAL/FSAL_VFS/file.c
+index b336e6db4..6c7a54e0b 100644
+--- a/src/FSAL/FSAL_VFS/file.c
++++ b/src/FSAL/FSAL_VFS/file.c
+@@ -2098,6 +2098,7 @@ fsal_status_t vfs_setattr2(struct fsal_obj_handle *obj_hdl, bool bypass,
+
+ 	if (FSAL_IS_ERROR(status)) {
+ 		if (obj_hdl->type == SYMBOLIC_LINK &&
++		    !FSAL_TEST_MASK(attrib_set->valid_mask, ATTRS_SET_TIME) &&
+ 		    (status.major == ERR_FSAL_PERM
+ #ifdef __FreeBSD__
+ 		     || status.major == ERR_FSAL_MLINK
+@@ -2214,8 +2215,6 @@ fsal_status_t vfs_setattr2(struct fsal_obj_handle *obj_hdl, bool bypass,
+ 	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTRS_SET_TIME)) {
+ 		struct timespec timebuf[2];
+
+-		if (obj_hdl->type == SYMBOLIC_LINK)
+-			goto out; /* Setting time on symlinks is illegal */
+ 		/* Atime */
+ 		if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_ATIME_SERVER)) {
+ 			timebuf[0].tv_sec = 0;
+diff --git a/src/os/linux/subr.c b/src/os/linux/subr.c
+index ffffeb413..25bc29cc5 100644
+--- a/src/os/linux/subr.c
++++ b/src/os/linux/subr.c
+@@ -28,6 +28,7 @@
+  */
+
+ #include "fsal.h"
++#include <fcntl.h>
+ #include <stddef.h>
+ #include <string.h>
+ #include <unistd.h>
+@@ -95,7 +96,7 @@ int vfs_utimesat(int fd, const char *path, const struct timespec ts[2],
+ }
+
+ /**
+- * @brief Platform specific wrapper for futimens().
++ * @brief Set timestamps through a descriptor, including an O_PATH symlink.
+  *
+  * @param[in] fd File descriptor
+  * @param[in] ts Array of struct timespec
+@@ -104,7 +105,17 @@ int vfs_utimesat(int fd, const char *path, const struct timespec ts[2],
+  */
+ int vfs_utimes(int fd, const struct timespec *ts)
+ {
+-	return futimens(fd, ts);
++	int retval = futimens(fd, ts);
++
++	if (retval == 0 || errno != EBADF)
++		return retval;
++
++	/* futimens rejects O_PATH descriptors. AT_EMPTY_PATH addresses the
++	 * pinned object itself, so rename or replacement of its old pathname
++	 * cannot redirect the update to a symlink target. Kernels predating
++	 * this utimensat flag return an error; never report an ignored update.
++	 */
++	return utimensat(fd, "", ts, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW);
+ }
+
+ void setuser(uid_t uid)

@@ -40,6 +40,11 @@ RUN git init /usr/src/nfs-ganesha \
     && test "$(git -C /usr/src/nfs-ganesha rev-parse HEAD)" = "${GANESHA_REVISION}" \
     && git -C /usr/src/nfs-ganesha submodule update --init --recursive --depth=1 src/libntirpc
 
+# Linux FSAL fix from Ganesha commit 5660cced6. Distro servers can report
+# success for symlink SETATTR without applying the timestamp.
+COPY symlink-times.patch /tmp/symlink-times.patch
+RUN git -C /usr/src/nfs-ganesha apply /tmp/symlink-times.patch
+
 RUN cmake \
         -S /usr/src/nfs-ganesha/src \
         -B /tmp/ganesha-build \
