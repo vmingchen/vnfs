@@ -889,6 +889,7 @@ jobs:
           sudo mount -t nfs4 -o vers=4.${{ matrix.minor-version }},proto=tcp,sec=sys,port=2049 127.0.0.1:/ /mnt/vnfs-ci-python-mount
           sudo mount -t nfs4 -o ro,vers=4.${{ matrix.minor-version }},proto=tcp,sec=sys,port=2049 127.0.0.1:/ /mnt/vnfs-ci-python-mount-ro
           trap 'sudo umount /mnt/vnfs-ci-python-mount-ro; sudo umount /mnt/vnfs-ci-python-mount' EXIT
+          VFSI_NFS_TEST_LOCAL_EXPORT=/srv/vnfs-ci \
           VFSI_NFS_TEST_MOUNT=/mnt/vnfs-ci-python-mount VFSI_NFS_TEST_MOUNT_RO=/mnt/vnfs-ci-python-mount-ro \
             ../../.venv/bin/python -m pytest tests/test_mount_discovery.py
           ../../.venv/bin/python -m pytest \

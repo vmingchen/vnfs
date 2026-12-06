@@ -201,6 +201,16 @@ def test_replaced_mount_directory_is_rejected_before_reconnecting():
             saved.rmdir()
 
 
+def _remove_transfer_fixture(directory):
+    # When the suite owns the server export, clean up there. Some hosted
+    # kernel/Ganesha combinations return EREMOTEIO when shutil opens a
+    # directory through the mount without O_DIRECTORY.
+    export = os.environ.get("VFSI_NFS_TEST_LOCAL_EXPORT")
+    if export:
+        directory = Path(export) / directory.name
+    shutil.rmtree(directory)
+
+
 @pytest.mark.parametrize("alias", [False, True])
 @pytest.mark.parametrize("missing_identity", [None, "fileid", "fs_id"])
 def test_mounted_transfers_reject_same_file_without_truncation(
@@ -260,7 +270,7 @@ def test_mounted_transfers_reject_same_file_without_truncation(
                 assert not sink.closed
             assert local.read_bytes() == payload
     finally:
-        shutil.rmtree(directory)
+        _remove_transfer_fixture(directory)
 
 
 @pytest.mark.parametrize("method", ["get", "put"])
@@ -295,7 +305,7 @@ def test_mounted_pair_checks_opened_identity_after_path_replacement(
             assert protected.read_bytes() == payload
             assert candidate.read_bytes() == payload
     finally:
-        shutil.rmtree(directory)
+        _remove_transfer_fixture(directory)
 
 
 def test_mounted_bounded_get_keeps_local_data_on_read_error(tmp_path, monkeypatch):
@@ -321,7 +331,7 @@ def test_mounted_bounded_get_keeps_local_data_on_read_error(tmp_path, monkeypatc
             assert error.value.filename == "/source"
             assert destination.read_bytes() == b"original data"
     finally:
-        shutil.rmtree(directory)
+        _remove_transfer_fixture(directory)
 
 
 def test_mounted_bounded_put_keeps_remote_data_on_read_error(monkeypatch):
@@ -354,7 +364,7 @@ def test_mounted_bounded_put_keeps_remote_data_on_read_error(monkeypatch):
                 fs.put([source_path], ["/destination"])
             assert fs.cat_file("/destination") == b"original data"
     finally:
-        shutil.rmtree(directory)
+        _remove_transfer_fixture(directory)
 
 
 @pytest.mark.parametrize("batch_limit", [4, 32])
@@ -397,7 +407,7 @@ def test_mounted_bounded_get_completes_file_that_grew_at_open(
             if len(payload) <= batch_limit:
                 assert child.size == len(payload)
     finally:
-        shutil.rmtree(directory)
+        _remove_transfer_fixture(directory)
 
 
 def test_folded_linux_inode_still_matches_mounted_file(monkeypatch):
@@ -464,7 +474,7 @@ def test_mounted_put_labels_only_native_write_errors(failure, monkeypatch):
                 assert not hasattr(error.value, "index")
                 assert error.value.filename is None
     finally:
-        shutil.rmtree(directory)
+        _remove_transfer_fixture(directory)
 
 
 def test_transfer_output_does_not_require_fileno(dummy_fs):
