@@ -50,6 +50,7 @@ from ._fs import (
     _OpenFileChains,
     _oserror,
     _OwnedStream,
+    _prefer_group_error,
     _rebase_error,
     _require_size,
     _stale_handle_error,
@@ -76,6 +77,7 @@ _ACTIVE_LOCK_FDS = set()
 _HELD_STORAGE = threading.local()
 _CACHE_METADATA_OPEN = ContextVar("vfsi_cache_metadata_open", default=None)
 _CACHE_GENERATION_OPEN = ContextVar("vfsi_cache_generation_open", default=None)
+_CACHE_GROUP_CLOSE = ContextVar("vfsi_cache_group_close", default=None)
 
 
 class _VfsiHashCacheMapper(HashCacheMapper):
@@ -593,38 +595,44 @@ def _close_failed_scalar_setup(file, close, exc_type, error, traceback):
         raise
 
 
-def _update_complete_blocks(cache_fs, file):
-    """Persist a partial generation using inclusive final-block accounting."""
-    path = cache_fs._strip_protocol(file.path)
+def _block_update(cache_fs, file, cache):
+    # The regular close may release the cache before a group publishes.
+    return (
+        cache_fs._strip_protocol(file.path),
+        getattr(file, "_vfsi_cache_generation", None),
+        getattr(cache, "blocks", None),
+        (file.size + file.blocksize - 1) // file.blocksize,
+    )
+
+
+def _update_complete_blocks(cache_fs, updates):
+    """Merge completed ranges into the current writable generation."""
     cache_fs.load_cache()
-    detail = cache_fs._metadata.cached_files[-1].get(path)
-    generation = getattr(file, "_vfsi_cache_generation", None)
-    if detail is None or generation != _generation(detail):
-        # A different wrapper/process replaced this generation while the
-        # handle was open. Never commit its old block set into the new record.
-        return
-    cache = getattr(file, "cache", None)
-    persisted = detail["blocks"]
-    blocks = getattr(cache, "blocks", persisted)
-    # Other readers of this generation may have published blocks since OPEN.
+    records = cache_fs._metadata.cached_files[-1]
     changed = False
-    if persisted is not True:
+    for path, generation, blocks, block_count in updates:
+        detail = records.get(path)
+        if detail is None or generation != _generation(detail):
+            # A different wrapper/process may have replaced this generation
+            # after the reader opened. Its block set belongs to the old file.
+            continue
+        persisted = detail["blocks"]
+        if persisted is True:
+            continue
         if blocks is True:
             detail["blocks"] = True
             changed = True
-        else:
-            changed = not persisted.issuperset(blocks)
-            if changed:
-                persisted.update(blocks)
-            block_count = (file.size + file.blocksize - 1) // file.blocksize
-            if len(persisted) >= block_count and all(
-                block in persisted for block in range(block_count)
-            ):
-                detail["blocks"] = True
-                changed = True
+            continue
+        if blocks is not None and not persisted.issuperset(blocks):
+            persisted.update(blocks)
+            changed = True
+        if len(persisted) >= block_count and all(
+            block in persisted for block in range(block_count)
+        ):
+            detail["blocks"] = True
+            changed = True
     if changed:
         try:
-            # Preserve size, format, and block size across metadata updates.
             _save_writable_metadata(cache_fs)
         except (NameError, OSError):
             # Persistence is best-effort during close.
@@ -1129,6 +1137,49 @@ class _RawBlockCache:
         return getattr(self._cache_fs, name)
 
 
+class _CachedReadGroup(_OpenFileChains):
+    """Publish completed block-cache updates together after closing a group."""
+
+    def __init__(self, files, chains, cache_fs, remote_files):
+        super().__init__(files, chains)
+        self._cache_fs = cache_fs
+        self._remote_ids = {id(file) for file in remote_files}
+
+    def finish(self):
+        updates = []
+        token = _CACHE_GROUP_CLOSE.set((self._cache_fs, self._remote_ids, updates))
+        first_error = None
+        try:
+            super().finish()
+        except BaseException as error:
+            first_error = error
+        finally:
+            _CACHE_GROUP_CLOSE.reset(token)
+        if updates:
+            try:
+                with _cache_lock(self._cache_fs):
+                    _update_complete_blocks(
+                        self._cache_fs, (update for _, update in updates)
+                    )
+            except BaseException as error:
+                # The scalar path abandons readers when cache metadata fails;
+                # defer_close_many already owns any unconfirmed native closes.
+                for file, _ in updates:
+                    file.closed = True
+                # Report metadata failure as before, with any CLOSE failure
+                # chained to it. A cancellation still takes priority.
+                preferred = _prefer_group_error(error, first_error)
+                if (
+                    preferred is error
+                    and first_error is not None
+                    and first_error is not error
+                ):
+                    error.__cause__ = first_error
+                first_error = preferred
+        if first_error is not None:
+            raise first_error
+
+
 def _open_many_with_cache(cache_fs, open_files):
     if not _is_compatible_backend(cache_fs):
         return _delegate_open_many(cache_fs, open_files)
@@ -1275,6 +1326,8 @@ def _open_many_with_cache(cache_fs, open_files):
             open_file.fobjects = [file]
             if retain_chains:
                 chains.append((open_file.mode, open_file.fobjects))
+        if chains and remote_files:
+            return _CachedReadGroup(results, chains, cache_fs, remote_files)
         return _OpenFileChains(results, chains) if chains else results
     except BaseException as primary:
         for file in [*results, *(file for file in remote_files if file not in results)]:
@@ -1840,10 +1893,17 @@ def _install_fsspec_blockcache_wrappers():
             return close()
         close_attempted = False
         try:
+            group = _CACHE_GROUP_CLOSE.get()
+            if group is not None and cache_fs is group[0] and id(file) in group[1]:
+                group[2].append((file, _block_update(cache_fs, file, cache)))
+                close_attempted = True
+                return close()
             with _cache_lock(cache_fs):
                 if file.closed:
                     return close()
-                _update_complete_blocks(cache_fs, file)
+                _update_complete_blocks(
+                    cache_fs, [_block_update(cache_fs, file, cache)]
+                )
                 close_attempted = True
                 close()
                 file.closed = True

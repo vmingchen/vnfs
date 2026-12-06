@@ -812,6 +812,43 @@ def test_warm_cached_reads_write_metadata_only_when_coverage_changes(
         target.close()
 
 
+def test_group_close_publishes_current_generations_in_one_write(tmp_path, monkeypatch):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    paths = ["/complete", "/partial", "/retired"]
+    with target:
+        target.block_size = 4
+        target.pipe(dict.fromkeys(paths, b"abcdefgh"))
+        entries = [OpenFile(cached, path, "rb") for path in paths]
+        with OpenFiles(entries, mode="rb", fs=cached) as readers:
+            assert readers[0].read() == b"abcdefgh"
+            assert readers[1].read(4) == b"abcd"
+            assert readers[2].read() == b"abcdefgh"
+
+            cached.pop_from_cache("/retired")
+            with cached.open("/retired", "rb", block_size=4):
+                pass
+
+            saves = []
+            save = cached._metadata._save
+
+            def record(records, filename):
+                saves.append(filename)
+                return save(records, filename)
+
+            monkeypatch.setattr(cached._metadata, "_save", record)
+
+        metadata = tmp_path / "cache" / "cache"
+        assert saves == [str(metadata)]
+        records = json.loads(metadata.read_text(encoding="utf-8"))
+        assert records["/complete"]["blocks"] is True
+        assert records["/partial"]["blocks"] == [0]
+        assert records["/retired"]["blocks"] == []
+        assert all(reader.closed for reader in readers)
+        assert not target._client._fds
+
+
 def test_cache_metadata_streams_entries_with_large_block_lists(tmp_path, monkeypatch):
     small = {"blocks": [0, 2]}
     large = {"blocks": list(range(_blockcache._MAX_FAST_JSON_BLOCKS + 1))}
@@ -1339,6 +1376,46 @@ def test_cached_open_files_exit_preserves_primary_and_defers_close(
         assert not pool._deferred_close
     finally:
         target.close()
+
+
+@pytest.mark.parametrize("has_metadata_cause", [False, True])
+def test_cached_open_files_keeps_metadata_failure_when_native_close_fails(
+    tmp_path, monkeypatch, has_metadata_cause
+):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    metadata_error = OSError(errno.EIO, "cache metadata reload failed")
+    close_error = OSError(errno.EIO, "native close failed")
+
+    def fail_metadata():
+        if has_metadata_cause:
+            raise metadata_error from ValueError("invalid cache record")
+        raise metadata_error
+
+    def fail_close(*args, **kwargs):
+        raise close_error
+
+    with target:
+        target.pipe_file("/file", b"payload")
+        pool = target._client
+        entries = [OpenFile(cached, "/file", "rb")]
+        with monkeypatch.context() as patch:
+            with pytest.raises(OSError) as caught:
+                with OpenFiles(entries, mode="rb", fs=cached) as (reader,):
+                    assert reader.read() == b"payload"
+                    tokens = set(pool._fds)
+                    assert tokens
+                    patch.setattr(cached._metadata, "load", fail_metadata)
+                    patch.setattr(pool, "_close_live_tokens", fail_close)
+            assert caught.value is metadata_error
+            assert caught.value.__cause__ is close_error
+            assert reader.closed
+            assert pool._deferred_close == tokens
+            assert not entries[0].fobjects
+        assert target.cat_file("/file") == b"payload"
+        assert not pool._fds
+        assert not pool._deferred_close
 
 
 @pytest.mark.parametrize("manual_commit", [False, True])
@@ -2128,8 +2205,9 @@ def test_missing_readonly_seed_source_rebases_group_error(tmp_path, monkeypatch)
             _blockcache, "_open_complete_generation", remove_before_open
         )
         files = [OpenFile(layered, path, "rb") for path in ("/first", "/later")]
-        with pytest.raises(FileNotFoundError) as error, OpenFiles(
-            files, mode="rb", fs=layered
+        with (
+            pytest.raises(FileNotFoundError) as error,
+            OpenFiles(files, mode="rb", fs=layered),
         ):
             pytest.fail("missing source unexpectedly opened")
         assert error.value.index == 1
