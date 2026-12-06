@@ -683,19 +683,15 @@ jobs:
         run: |
           sudo mkdir -p /mnt/vnfs-ci-auto
           sudo mount -t nfs4 -o vers=4.${{ matrix.minor-version }},proto=tcp,sec=sys,port=2049 127.0.0.1:/ /mnt/vnfs-ci-auto
+          sudo mkdir -p /mnt/vnfs-ci-auto-alias
+          sudo mount -t nfs4 -o vers=4.${{ matrix.minor-version }},proto=tcp,sec=sys,port=2049,nosharecache 127.0.0.1:/ /mnt/vnfs-ci-auto-alias
           sudo mkdir -p /mnt/vnfs-ci-discovery-ro
           sudo mount -t nfs4 -o ro,vers=4.${{ matrix.minor-version }},proto=tcp,sec=sys,port=2049,nosharecache 127.0.0.1:/ /mnt/vnfs-ci-discovery-ro
           bind_target=/mnt/vnfs-ci-auto/.vnfs-auto-bind
           bind_source=$(mktemp)
           nested_root=/mnt/vnfs-ci-auto/.vnfs-auto-nested
           nested_source=$(mktemp -d)
-          trap 'sudo umount "$nested_root/child" 2>/dev/null || true; rm -f "$nested_root/child/hidden"; rmdir "$nested_root/child" "$nested_root" "$nested_source" 2>/dev/null || true; sudo umount "$bind_target" 2>/dev/null || true; rm -f "$bind_target" "$bind_source"; sudo umount /mnt/vnfs-ci-discovery-ro; sudo umount /mnt/vnfs-ci-auto-alias 2>/dev/null || true; sudo umount /mnt/vnfs-ci-auto' EXIT
-          # Exercise native discovery on the primary mount before installing
-          # the overlays used by the separate Auto routing fixtures.
-          VFSI_NFS_TEST_MOUNT=/mnt/vnfs-ci-auto VFSI_NFS_TEST_MOUNT_RO=/mnt/vnfs-ci-discovery-ro \
-            cargo test -p vfsi-nfs --lib nfs::tests::live_ -- --ignored --nocapture --test-threads=1
-          sudo mkdir -p /mnt/vnfs-ci-auto-alias
-          sudo mount -t nfs4 -o vers=4.${{ matrix.minor-version }},proto=tcp,sec=sys,port=2049,nosharecache 127.0.0.1:/ /mnt/vnfs-ci-auto-alias
+          trap 'sudo umount "$nested_root/child" 2>/dev/null || true; rm -f "$nested_root/child/hidden"; rmdir "$nested_root/child" "$nested_root" "$nested_source" 2>/dev/null || true; sudo umount "$bind_target" 2>/dev/null || true; rm -f "$bind_target" "$bind_source"; sudo umount /mnt/vnfs-ci-discovery-ro; sudo umount /mnt/vnfs-ci-auto-alias; sudo umount /mnt/vnfs-ci-auto' EXIT
           printf 'underlying NFS\n' > "$bind_target"
           printf 'bind source\n' > "$bind_source"
           sudo mount --bind "$bind_source" "$bind_target"
@@ -1006,7 +1002,7 @@ jobs:
       - name: Install native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
+          sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev nfs-common
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: nfs-server-copy
@@ -1050,14 +1046,32 @@ jobs:
           # Include every non-ignored live/fault regression, including COPY.
           cargo test -p vfsi-nfs --features "server-copy test-faults" --lib -- --test-threads=1
           cargo test -p vfsi-nfs --features "server-copy test-faults" --lib copy_metadata_recovery -- --ignored --test-threads=1
-      - name: Verify no-follow symlink timestamps against patched Ganesha
+      - name: Verify native mount discovery, reconnect, and SETATTR
         run: |
-          mount_dir=$(mktemp -d)
-          trap 'sudo umount "$mount_dir"; rmdir "$mount_dir"' EXIT
-          sudo mount -t nfs4 -o vers=4.2,proto=tcp,sec=sys,port=2049 127.0.0.1:/ "$mount_dir"
-          VFSI_NFS_TEST_MOUNT="$mount_dir" cargo test -p vfsi-nfs --lib \
-            nfs::tests::patched_nfs_nofollow_setattr_sets_symlink_timestamps \
-            -- --exact --ignored --nocapture
+          fixture=$(mktemp -d)
+          mkdir "$fixture/rw" "$fixture/ro"
+          cleanup() {
+            for path in "$fixture/ro" "$fixture/rw"; do
+              if mountpoint -q "$path"; then sudo umount "$path"; fi
+              rmdir "$path"
+            done
+            rmdir "$fixture"
+          }
+          trap cleanup EXIT
+          # Use the pinned server for the mount tests as well as COPY. Distro
+          # Ganesha on hosted runners has returned EREMOTEIO on writable
+          # directory getattr and can silently ignore symlink timestamps.
+          for minor in 1 2; do
+            options="vers=4.$minor,proto=tcp,sec=sys,port=2049"
+            sudo mount -t nfs4 -o "$options" 127.0.0.1:/ "$fixture/rw"
+            sudo mount -t nfs4 -o "ro,nosharecache,$options" 127.0.0.1:/ "$fixture/ro"
+            VFSI_NFS_TEST_MOUNT="$fixture/rw" VFSI_NFS_TEST_MOUNT_RO="$fixture/ro" \
+              cargo test -p vfsi-nfs --lib nfs::tests::live_ -- --ignored --nocapture --test-threads=1
+            VFSI_NFS_TEST_MOUNT="$fixture/rw" cargo test -p vfsi-nfs --lib \
+              nfs::tests::patched_nfs_nofollow_setattr_sets_symlink_timestamps \
+              -- --exact --ignored --nocapture
+            sudo umount "$fixture/ro" "$fixture/rw"
+          done
       - name: Require server-side COPY through the C ABI
         env:
           VFSI_REQUIRE_SERVER_COPY: 1
