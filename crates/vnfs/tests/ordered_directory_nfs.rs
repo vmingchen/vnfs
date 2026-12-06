@@ -124,9 +124,10 @@ fn ordered_visitors_retain_the_observed_parent_after_rename_and_replacement() {
 
 #[test]
 fn ordered_traversal_uses_fewer_rpcs_than_reopening_directory_paths() {
+    const BRANCHES: u64 = 16;
     for (version, fs, metrics) in clients() {
         let root = fixture();
-        for i in 0..16 {
+        for i in 0..BRANCHES {
             fs.create_dir_all(format!("{root}/d{i:02}/deep")).unwrap();
             fs.write(format!("{root}/d{i:02}/deep/file"), b"data")
                 .unwrap();
@@ -172,9 +173,16 @@ fn ordered_traversal_uses_fewer_rpcs_than_reopening_directory_paths() {
         eprintln!(
             "{version:?}: anchored ordered={calls} RPCs, reopened paths={baseline_calls} RPCs"
         );
+        // Each directory occupies one page in this fixture. Allow one
+        // additional call to admit the root, then require one call per page.
+        let directories = 1 + 2 * BRANCHES;
         assert!(
-            calls * 2 < baseline_calls,
-            "anchored ordered paging lost its expected RPC reduction"
+            calls <= directories + 1,
+            "ordered paging needed more than one RPC per directory plus root admission"
+        );
+        assert!(
+            calls + BRANCHES <= baseline_calls,
+            "ordered paging must save at least one RPC per branch"
         );
     }
 }
