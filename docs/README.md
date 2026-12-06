@@ -28,6 +28,7 @@ with the [Rust crate guides](../crates/vnfs/src/guides) and compiled into rustdo
 |---|---|
 | [Prunable traversal release candidate](traversal-release-candidate.md) | November 2 conformance coverage, directory-cohort tuning, release gates and raw benchmark links. |
 | [Published rsync sender-scan benchmarks](rsync-benchmark.md) | vnfs 0.0.28/vfsi-c 0.3.12; November 2 baseline and November 3 adoption rerun with parity, fallback, wall-time and wire-RPC evidence. |
+| [Published `du` port on vnfs 0.0.43](du-benchmark-0.0.43.md) | December 6 paired timings and wire RPC counts for branched, flat, and narrow NFS trees. |
 | [Frozen du traversal baseline](du-benchmark.md) | vnfs 0.0.27; kernel/VFSI output parity, paired timings, actual RPC captures, and controlled delay on one metadata-heavy NFS tree. |
 | [Rust performance notes and audits](RUST_PERFORMANCE.md) | Current implementation notes, dated allocation/scheduler audits, and follow-up candidates. |
 | [io_uring versus POSIX](uring-benchmark.md) | October 10–11, 2026 experiments; distinguish borrowed/owned reads and ring/adaptive execution. |

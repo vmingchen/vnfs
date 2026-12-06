@@ -1,5 +1,7 @@
 # Frozen `du` traversal result
 
+For the published port on vnfs 0.0.43, see the [December 6 rerun](du-benchmark-0.0.43.md).
+
 Measured November 1, 2026, on one shared 4-vCPU ARM64 Linux VM. The client
 baseline is the coordinated **vnfs 0.0.27** release, not the latest moving
 dependency graph. Both paths use the same release-built uutils `du` binary

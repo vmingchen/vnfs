@@ -6,37 +6,12 @@
 [![Python](https://img.shields.io/pypi/pyversions/nfs4fs.svg)](https://pypi.org/project/nfs4fs/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-VFSI is a Rust filesystem client built around vector operations. It grew out
-of my PhD research on
-[vNFS](https://www.usenix.org/conference/fast17/technical-sessions/presentation/chen)
-and [related work on filesystem
-interfaces](https://www.fsl.cs.sunysb.edu/docs/cosy-hotos/hotstorage17posux.pdf).
-It batches independent file operations into a small number of protocol
-requests, letting applications benefit from NFSv4 compounds and SMB2/3
-compound requests without mounting a filesystem or rewriting their data paths
-in C.
+VFSI batches filesystem operations to cut network round trips for small files
+and directory metadata. Connect directly to NFS from Rust, Python, or C without
+a kernel mount.
 
-The original vNFS research proposed porting applications to faster,
-vectorized filesystem interfaces in 2017. Making such ports widespread was
-difficult then. With today's agentic coding tools, we can make them practical.
-
-The repository provides:
-
-- portable vector operations through `Vfsi` and singular helpers through `VfsiExt`;
-- NFSv4.1, NFSv4.2, optional SMB2/3, and local backends;
-- the [`nfs4fs`](https://pypi.org/project/nfs4fs/) NFS fsspec package, the
-  low-level Python [`vsmb`](https://pypi.org/project/vsmb/) client, and the
-  [`vsmbfs`](https://pypi.org/project/vsmbfs/) fsspec adapter for SMB;
-- the [`libntirpc-sys`](https://crates.io/crates/libntirpc-sys) Rust bindings
-  for libntirpc;
-- a versioned [C ABI](bindings/c/) with a checked-in header;
-- integration tests against NFS-Ganesha, a patched NFSv4.2 COPY server, and
-  Samba dialects from SMB 2.1 through SMB 3.1.1.
-
-Development, issues, and releases live in [vmingchen/vnfs](https://github.com/vmingchen/vnfs).
-[vfsi/vfsi](https://github.com/vfsi/vfsi) is its promoted public mirror.
-The [version manifest](ecosystem/versions.toml) records published packages and
-the four pinned application ports; see the [repository policy](docs/PROJECT_ORGANIZATION.md).
+The project builds on my FAST ’17 paper,
+[vNFS: Maximizing NFS Performance with Compounds and Vectorized I/O](https://www.usenix.org/conference/fast17/technical-sessions/presentation/chen).
 
 ## Read three files in one round trip
 
@@ -64,8 +39,31 @@ packs the OPEN, READ, and CLOSE operations for all three files into one NFS
 COMPOUND. The batch takes one network round trip after connection setup.
 
 See the [nfs4fs guide](adapters/nfs4fs/) and [vsmbfs guide](adapters/vsmbfs/)
-for installation and configuration. The [frozen `du` benchmark](docs/du-benchmark.md)
-reports output parity, RPC counts, and timings for a metadata-heavy NFS tree.
+for installation and configuration.
+
+The [uutils `du` port](docs/du-benchmark-0.0.43.md) produced identical totals
+on an NFS tree with 1,555 directories and 12,440 files. With 1 ms added
+round-trip latency, it used **81 vs. 4,668 RPCs** and took **157 ms vs. 5.75 s**
+compared with the same binary over a kernel NFS mount. The kernel was faster
+on a single flat directory.
+
+## Packages and ports
+
+- portable vector operations through `Vfsi` and singular helpers through `VfsiExt`;
+- NFSv4.1, NFSv4.2, optional SMB2/3, and local backends;
+- the [`nfs4fs`](https://pypi.org/project/nfs4fs/) NFS fsspec package, the
+  low-level Python [`vsmb`](https://pypi.org/project/vsmb/) client, and the
+  [`vsmbfs`](https://pypi.org/project/vsmbfs/) fsspec adapter for SMB;
+- the [`libntirpc-sys`](https://crates.io/crates/libntirpc-sys) Rust bindings
+  for libntirpc;
+- a versioned [C ABI](bindings/c/) with a checked-in header;
+- integration tests against NFS-Ganesha, a patched NFSv4.2 COPY server, and
+  Samba dialects from SMB 2.1 through SMB 3.1.1.
+
+Development, issues, and releases live in [vmingchen/vnfs](https://github.com/vmingchen/vnfs).
+[vfsi/vfsi](https://github.com/vfsi/vfsi) is its promoted public mirror.
+The [version manifest](ecosystem/versions.toml) records published packages and
+the four pinned application ports; see the [repository policy](docs/PROJECT_ORGANIZATION.md).
 
 ## Rust operation naming
 
@@ -169,12 +167,10 @@ Issues and focused pull requests are welcome. Start with
 
 ## Background
 
-NFSv4 compounds are defined by the NFS standards, but conventional POSIX-style
-APIs rarely expose them to applications. VFSI follows the idea explored in the
-FAST '17 paper [vNFS: Maximizing NFS Performance with Compounds and Vectorized
-I/O](https://www.usenix.org/conference/fast17/technical-sessions/presentation/chen).
-The original research client was implemented in C; this repository provides a
-Rust implementation and protocol-neutral bindings.
+The original vNFS client was written in C. VFSI brings the idea to Rust and
+builds on [related research on filesystem interfaces](https://www.fsl.cs.sunysb.edu/docs/cosy-hotos/hotstorage17posux.pdf).
+Porting applications to vectorized interfaces was difficult in 2017.
+Today's coding tools make that work more practical.
 
 ## License
 
