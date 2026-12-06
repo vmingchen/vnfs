@@ -598,6 +598,32 @@ jobs:
             adapters/nfs4fs/**/nfs4fs-rust-sbom.json
           if-no-files-found: error
 
+  vnfs-test-server:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # stable
+      - name: Install NFS client and native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev iproute2 nfs-common
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: vnfs-test-server
+      - name: Run test server unit tests
+        run: cargo test -p vnfs-test-server --locked --bin vnfs-test-server
+      - name: Mount NFSv4.1 and NFSv4.2 exports
+        run: |
+          ./scripts/test-vnfs-server.sh ro
+          ./scripts/test-vnfs-server.sh rw
+      - name: Verify fault injection and lost-reply replay
+        run: |
+          ./scripts/test-vnfs-server.sh fault
+          ./scripts/test-vnfs-server.sh replay
+      - name: Verify open-file recovery across server restart
+        run: ./scripts/test-vnfs-server.sh restart
+
   nfs-integration:
     runs-on: ubuntu-26.04
     strategy:

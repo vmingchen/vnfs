@@ -1,7 +1,7 @@
 //! Coordinated server-restart coverage for NFS session and open-state recovery.
 //!
 //! The test is inert unless `VNFS_RECOVERY_CONTROL_DIR` is set. CI waits for
-//! `ready`, restarts NFS-Ganesha, then creates `continue`.
+//! `ready`, restarts the server, then creates `continue`.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

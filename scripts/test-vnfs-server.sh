@@ -6,11 +6,15 @@ cd "$(dirname "$0")/.."
 repo=$PWD
 mode=${1:-ro}
 case "$mode" in
-    ro|rw|fault|replay) ;;
-    *) echo "usage: $0 [ro|rw|fault|replay]" >&2; exit 2 ;;
+    ro|rw|fault|replay|restart) ;;
+    *) echo "usage: $0 [ro|rw|fault|replay|restart]" >&2; exit 2 ;;
 esac
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
-test_binary=$(cargo test -p vnfs-test-server --test live --no-run --message-format=json |
+package=vnfs-test-server
+target=live
+if [[ $mode == restart ]]; then package=vnfs; target=nfs_recovery; fi
+cargo build -p vnfs-test-server --locked
+test_binary=$(cargo test -p "$package" --test "$target" --locked --no-run --message-format=json |
     python3 -c 'import json,sys
 for line in sys.stdin:
     item=json.loads(line)
@@ -36,33 +40,86 @@ export PATH=$5 CARGO_TARGET_DIR=$6
 test_binary=$7 mode=$8
 options=()
 mount_mode=$mode
-if [[ $mode == rw || $mode == replay ]]; then options+=(--rw); mount_mode=rw; fi
-if [[ $mode == replay ]]; then options+=(--drop-reply-on CREATE:1 --drop-reply-on CREATE:2); fi
-if [[ $mode == fault ]]; then options+=(--fail-on READ:1:IO --fail-on READ:3:IO); fi
+if [[ $mode == rw || $mode == replay || $mode == restart ]]; then
+    options+=(--rw)
+    mount_mode=rw
+fi
+if [[ $mode == replay ]]; then
+    for operation in CREATE WRITE COMMIT RENAME; do
+        # A second execution of any replayed mutation would drop its reply again.
+        options+=(--drop-reply-on "$operation:1" --drop-reply-on "$operation:2")
+    done
+fi
+if [[ $mode == fault ]]; then options+=(--fail-on READ:1:IO); fi
 ip link set lo up
-setpriv --reuid "$uid" --regid "$gid" --init-groups \
-    "$CARGO_TARGET_DIR/debug/vnfs-test-server" "${options[@]}" "$work/export" 127.0.0.1:12049 > "$work/server.log" 2>&1 &
-server=$!
+server=''
+tester=''
+stop_server() {
+    if [[ -n $server ]]; then
+        kill "$server" 2>/dev/null || true
+        wait "$server" 2>/dev/null || true
+        server=''
+    fi
+}
 cleanup() {
     local status=$?
-    if (( status != 0 )); then cat "$work/server.log" >&2; fi
+    if (( status != 0 )); then cat "$work"/server-*.log >&2; fi
     umount -l "$work/mount" 2>/dev/null || true
-    kill "$server" 2>/dev/null || true
-    wait "$server" 2>/dev/null || true
+    if [[ -n $tester ]]; then
+        kill "$tester" 2>/dev/null || true
+        wait "$tester" 2>/dev/null || true
+    fi
+    stop_server
 }
 trap cleanup EXIT
-for _ in {1..50}; do
-    if grep -q '^LISTEN ' "$work/server.log"; then break; fi
-    if ! kill -0 "$server"; then cat "$work/server.log"; exit 1; fi
-    sleep .1
-done
-grep '^LISTEN ' "$work/server.log"
+
+as_user() {
+    setpriv --reuid "$uid" --regid "$gid" --init-groups "$@"
+}
+
+start_server() {
+    local phase=$1
+    server_log="$work/server-$minor-$phase.log"
+    setpriv --reuid "$uid" --regid "$gid" --init-groups \
+        "$CARGO_TARGET_DIR/debug/vnfs-test-server" "${options[@]}" \
+        "$work/export" 127.0.0.1:12049 > "$server_log" 2>&1 &
+    server=$!
+    for _ in {1..50}; do
+        if grep -q '^LISTEN ' "$server_log"; then break; fi
+        if ! kill -0 "$server"; then break; fi
+        sleep .1
+    done
+    grep '^LISTEN ' "$server_log"
+}
+
 cd "$repo"
 for minor in 1 2; do
-    if [[ $mode == fault ]]; then
+    start_server initial
+    if [[ $mode == restart ]]; then
+        control="$work/control-$minor"
+        as_user mkdir "$control"
         setpriv --reuid "$uid" --regid "$gid" --init-groups \
-            env VFSI_TEST_SERVER_ENDPOINT=127.0.0.1:12049 VFSI_TEST_SERVER_MINOR="$minor" \
+            env VNFS_TEST_HOST=127.0.0.1:12049 VNFS_TEST_MINOR="$minor" \
+            VNFS_RECOVERY_CONTROL_DIR="$control" timeout -k 5 120 \
+            "$test_binary" --ignored --exact read_recovers_after_server_restart_and_reopens_live_descriptor &
+        tester=$!
+        for _ in {1..200}; do
+            if [[ -f $control/ready ]] || ! kill -0 "$tester" 2>/dev/null; then break; fi
+            sleep .1
+        done
+        test -f "$control/ready"
+        stop_server
+        start_server restarted
+        touch "$control/continue"
+        wait "$tester"
+        tester=''
+        stop_server
+        continue
+    fi
+    if [[ $mode == fault ]]; then
+        as_user env VFSI_TEST_SERVER_ENDPOINT=127.0.0.1:12049 VFSI_TEST_SERVER_MINOR="$minor" \
             "$test_binary" --ignored --exact injected_read_failure
+        stop_server
         continue
     fi
     timeout -k 3 15 mount -t nfs \
@@ -73,9 +130,12 @@ for minor in 1 2; do
         timeout 10 mkdir "$work/mount/replayed"
         test -d "$work/export/replayed"
         timeout 10 rmdir "$work/mount/replayed"
-        count=$(awk '/FAULT dropped reply/{n++} END {print n+0}' "$work/server.log")
-        if [[ $count != "$minor" ]]; then echo "expected $minor dropped replies, got $count" >&2; exit 1; fi
-        umount -l "$work/mount"
+        umount "$work/mount"
+        as_user python3 crates/vnfs-test-server/tests/replay.py "$minor" "$work/export"
+        # CREATE, WRITE, COMMIT, RENAME must each drop exactly one reply.
+        diff -u <(printf '%s\n' 6 38 5 29) \
+            <(awk '/FAULT dropped reply/{print $NF}' "$server_log")
+        stop_server
         continue
     fi
     timeout 10 cmp "$work/export/data" "$work/mount/data"
@@ -125,9 +185,9 @@ PYEXCL
         fi
     fi
     umount -l "$work/mount"
-    setpriv --reuid "$uid" --regid "$gid" --init-groups \
-        env VFSI_TEST_SERVER_ENDPOINT=127.0.0.1:12049 VFSI_TEST_SERVER_MINOR="$minor" \
+    as_user env VFSI_TEST_SERVER_ENDPOINT=127.0.0.1:12049 VFSI_TEST_SERVER_MINOR="$minor" \
         VFSI_TEST_SERVER_FILE="$work/export/data" VFSI_TEST_SERVER_MODE="$mode" \
         "$test_binary" --ignored --exact exercise_export
+    stop_server
 done
 FIXTURE

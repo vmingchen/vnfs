@@ -65,12 +65,17 @@ uses private network and mount namespaces and runs the server unprivileged.
 ./scripts/test-vnfs-server.sh rw
 ./scripts/test-vnfs-server.sh fault
 ./scripts/test-vnfs-server.sh replay
+./scripts/test-vnfs-server.sh restart
 ```
 
 The first two modes exercise the Linux kernel and vNFS clients on both minor
 versions. The fault mode checks one-shot READ errors through vNFS. The replay
 mode checks that the Linux kernel retries CREATE after the server disconnects
-before replying.
+before replying. It also sends cacheable WRITE, COMMIT, and RENAME compounds,
+then reconnects and replays the same slot sequence. The checks verify the
+write verifier, file contents, and renamed inode. The restart mode reuses the
+same backing directory and verifies that the vNFS client reopens live file
+descriptors and preserves their read positions.
 
 To run the repository's local NFS job against this daemon, use
 `./scripts/test-ci-local.sh --managed-test-nfs nfs` with a running local rpcbind
