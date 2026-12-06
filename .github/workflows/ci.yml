@@ -908,24 +908,6 @@ jobs:
             tests/test_review_findings.py::test_grouped_restore_transport_failure_does_not_block_live_reader \
             tests/test_review_findings.py::test_attributed_reader_restore_failure_isolated \
             tests/test_review_findings.py::test_uncached_read_error_keeps_cursor_at_call_start
-      - name: Smoke-test nfs4fs benchmark drivers
-        run: |
-          sudo mkdir -p /mnt/vnfs-ci-bench
-          # Benchmark fixtures mix direct NFS and kernel access. Disable the
-          # kernel's attribute/lookup caches for this smoke test so a freshly
-          # created tree is visible to both clients before timing begins.
-          sudo mount -t nfs4 -o vers=4.${{ matrix.minor-version }},proto=tcp,sec=sys,port=2049,actimeo=0,lookupcache=none 127.0.0.1:/ /mnt/vnfs-ci-bench
-          trap 'sudo umount /mnt/vnfs-ci-bench' EXIT
-          .venv/bin/python adapters/nfs4fs/benchmarks/small_files.py \
-            --host 127.0.0.1:2049 --direct-root /srv/vnfs-ci --mount-root /mnt/vnfs-ci-bench \
-            --files 2 --bytes 32 --rounds 1
-          .venv/bin/python adapters/nfs4fs/benchmarks/directories.py \
-            --host 127.0.0.1:2049 --fixture-root /srv/vnfs-ci --mount-root /mnt/vnfs-ci-bench \
-            --directories 2 --files-per-dir 2 --bytes-per-file 32 --rounds 1
-          .venv/bin/python adapters/nfs4fs/benchmarks/large_file.py \
-            --host 127.0.0.1:2049 --fixture-root /srv/vnfs-ci --mount-root /mnt/vnfs-ci-bench \
-            --size-mib 2 --chunk-kib 256 --rounds 1 --warmups 0 \
-            --pipeline-workers 2 --in-flight 4
       - name: Recover a Python reader across an NFS server restart
         env:
           VFSI_NFS_REQUIRED: 1
@@ -1110,6 +1092,30 @@ jobs:
             tests/test_review_findings.py::test_grouped_restore_transport_failure_does_not_block_live_reader \
             tests/test_review_findings.py::test_attributed_reader_restore_failure_isolated \
             tests/test_review_findings.py::test_uncached_read_error_keeps_cursor_at_call_start
+      - name: Smoke-test nfs4fs benchmark drivers
+        run: |
+          sudo mkdir -p /mnt/vnfs-ci-bench
+          # Benchmark fixtures mix direct NFS and kernel access. Disable the
+          # kernel's attribute/lookup caches for this smoke test so a freshly
+          # created tree is visible to both clients before timing begins.
+          trap 'if mountpoint -q /mnt/vnfs-ci-bench; then sudo umount /mnt/vnfs-ci-bench; fi' EXIT
+          # Distro Ganesha 6.5 can return an empty kernel directory scan
+          # even when pathname lookups succeed. Exercise the real benchmark
+          # against the pinned server used for the other mount regressions.
+          for minor in 1 2; do
+            sudo mount -t nfs4 -o vers=4.$minor,proto=tcp,sec=sys,port=2049,actimeo=0,lookupcache=none 127.0.0.1:/ /mnt/vnfs-ci-bench
+            .venv/bin/python adapters/nfs4fs/benchmarks/small_files.py \
+              --host 127.0.0.1:2049 --direct-root /srv/vnfs-ci --mount-root /mnt/vnfs-ci-bench \
+              --files 2 --bytes 32 --rounds 1
+            .venv/bin/python adapters/nfs4fs/benchmarks/directories.py \
+              --host 127.0.0.1:2049 --fixture-root /srv/vnfs-ci --mount-root /mnt/vnfs-ci-bench \
+              --directories 2 --files-per-dir 2 --bytes-per-file 32 --rounds 1
+            .venv/bin/python adapters/nfs4fs/benchmarks/large_file.py \
+              --host 127.0.0.1:2049 --fixture-root /srv/vnfs-ci --mount-root /mnt/vnfs-ci-bench \
+              --size-mib 2 --chunk-kib 256 --rounds 1 --warmups 0 \
+              --pipeline-workers 2 --in-flight 4
+            sudo umount /mnt/vnfs-ci-bench
+          done
       - name: Show patched NFS-Ganesha log after failure
         if: failure()
         run: |
