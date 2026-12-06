@@ -576,7 +576,18 @@ def _mark_compatible_cache(cache_fs, path, file):
             )
 
 
-def _close_failed_scalar_setup(file, close, exc_type, error, traceback):
+def _abandon_cache_reader(file, primary):
+    # Any deferred native CLOSE is pool-owned. Release the local mapping
+    # without retrying metadata writes or waiting on a native CLOSE retry.
+    file.closed = True
+    try:
+        file._close_read_cache()
+    except BaseException as cleanup:
+        if primary is not cleanup and primary.__cause__ is None:
+            primary.__cause__ = cleanup
+
+
+def _close_failed_cache_reader(file, close, exc_type, error, traceback):
     # fsspec can attach an mmap and replace close before metadata saving fails.
     cache = getattr(file, "cache", None)
     if type(cache) is MMapCache:
@@ -584,14 +595,7 @@ def _close_failed_scalar_setup(file, close, exc_type, error, traceback):
     try:
         _close_reader_on_exit(file, exc_type, error, traceback, close=close)
     except BaseException as primary:
-        # The pool owns deferred native CLOSE. The abandoned facade still
-        # owns its mmap and must release it without retrying metadata writes.
-        file.closed = True
-        try:
-            file._close_read_cache()
-        except BaseException as cleanup:
-            if primary.__cause__ is None:
-                raise primary from cleanup
+        _abandon_cache_reader(file, primary)
         raise
 
 
@@ -1165,8 +1169,6 @@ class _CachedReadGroup(_OpenFileChains):
             except BaseException as error:
                 # The scalar path abandons readers when cache metadata fails;
                 # defer_close_many already owns any unconfirmed native closes.
-                for file, _ in updates:
-                    file.closed = True
                 # Report metadata failure as before, with any CLOSE failure
                 # chained to it. A cancellation still takes priority.
                 preferred = _prefer_group_error(error, first_error)
@@ -1176,6 +1178,8 @@ class _CachedReadGroup(_OpenFileChains):
                     and first_error is not error
                 ):
                     error.__cause__ = first_error
+                for file, _ in updates:
+                    _abandon_cache_reader(file, preferred)
                 first_error = preferred
         if first_error is not None:
             raise first_error
@@ -1345,9 +1349,7 @@ def _open_many_with_cache(cache_fs, open_files):
             [file._raw._fd for file in remote_files if file._raw._fd is not None]
         )
         for file in remote_files:
-            # No facade escapes failed setup; deferred tokens now belong to
-            # the client pool. Do not let destructors retry cache metadata.
-            file.closed = True
+            _abandon_cache_reader(file, primary)
         raise
 
 
@@ -1812,7 +1814,7 @@ def _install_fsspec_blockcache_wrappers():
                 def track_open(file):
                     nonlocal opened
                     opened = file
-                    setup.push(partial(_close_failed_scalar_setup, file, file.close))
+                    setup.push(partial(_close_failed_cache_reader, file, file.close))
 
                 partial_hit = (
                     detail
@@ -1911,8 +1913,8 @@ def _install_fsspec_blockcache_wrappers():
         except BaseException as error:
             if not close_attempted and not file.closed:
                 try:
-                    _close_reader_on_exit(
-                        file, type(error), error, error.__traceback__, close=close
+                    _close_failed_cache_reader(
+                        file, close, type(error), error, error.__traceback__
                     )
                 finally:
                     # Failed native cleanup now belongs to the descriptor pool.

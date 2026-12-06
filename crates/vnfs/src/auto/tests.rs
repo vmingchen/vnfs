@@ -2374,16 +2374,17 @@ fn live_remove_keeps_each_route_error_without_replay() {
     let local = tempfile::tempdir().unwrap();
     let client = Auto::new("/").unwrap();
     require_live_direct_route(&client, remote.path());
-    let connection = client
-        .connections
-        .lock()
-        .unwrap()
-        .values()
-        .next()
-        .unwrap()
-        .clone();
-    let mut backend = vfsi_nfs::NfsClientBuilder::from_mount(&connection.spec.mount_point)
-        .unwrap()
+    let Route::Nfs(connection) = client
+        .resolve(remote.path(), &routing::read_mounts(false))
+        .route
+    else {
+        panic!("fixture lost its direct NFS route");
+    };
+    // Reuse the admitted route's endpoint. Whole-mount discovery rejects the
+    // deliberately nested mounts elsewhere in this test fixture.
+    let mut backend = vfsi_nfs::NfsClientBuilder::new(connection.spec.server.as_ref())
+        .root(&connection.spec.export)
+        .minor_version(Some(connection.spec.minor))
         .connect()
         .unwrap();
     let script = Arc::new(FaultScript::one(

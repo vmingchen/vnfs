@@ -1743,8 +1743,8 @@ fn live_readlink_retains_other_parent_cohorts_after_lookup_reply_loss() {
     }
     assert_eq!(
         crate::compound::thread_compound_stats().0,
-        7,
-        "two parent resolve/type phases, two child lookup batches and one healthy READLINK batch; no replay"
+        5,
+        "two parent lookup/type compounds, two child lookup batches, and one healthy READLINK batch; no replay"
     );
     fs.remove_impl(Path::new(&directory), true).unwrap();
 }

@@ -16,7 +16,7 @@ def test_failed_append_constructor_closes_rolled_spool(
     dummy_fs.transaction_spool_threshold = 1
     dummy_fs.transfer_chunk_size = 2
     dummy_fs.pipe_file("/source", b"abcdefgh")
-    original_factory = _fs.tempfile.SpooledTemporaryFile
+    original_factory = _fs._WriteSpool
     original_read = dummy_fs._client.pread
     references = []
     descriptor = []
@@ -57,7 +57,7 @@ def test_failed_append_constructor_closes_rolled_spool(
         raise primary
 
     with monkeypatch.context() as patch:
-        patch.setattr(_fs.tempfile, "SpooledTemporaryFile", spool_factory)
+        patch.setattr(_fs, "_WriteSpool", spool_factory)
         patch.setattr(
             dummy_fs._client,
             "pread" if failure == "read" else "close",

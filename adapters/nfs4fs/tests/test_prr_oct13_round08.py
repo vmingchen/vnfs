@@ -117,18 +117,19 @@ def test_compressor_constructor_failure_retains_primary_and_cleanup(
 def test_failed_transaction_wrapper_discards_spool(dummy_fs, monkeypatch):
     dummy_fs.pipe_file("/target", b"original")
     references = []
-    factory = _fs.tempfile.SpooledTemporaryFile
+    factory = _fs._WriteSpool
 
     def capture(*args, **kwargs):
         spool = factory(*args, **kwargs)
         references.append(weakref.ref(spool))
         return spool
 
-    def fail_wrapper(*args, **kwargs):
-        raise LookupError("injected wrapper failure after open")
+    class FailingWrapper(_fs._TextIOWrapper):
+        def __new__(cls, *args, **kwargs):
+            raise LookupError("injected wrapper failure after open")
 
-    monkeypatch.setattr(_fs.tempfile, "SpooledTemporaryFile", capture)
-    monkeypatch.setattr(_fs, "_TextIOWrapper", fail_wrapper)
+    monkeypatch.setattr(_fs, "_WriteSpool", capture)
+    monkeypatch.setattr(_fs, "_TextIOWrapper", FailingWrapper)
     with dummy_fs.transaction as transaction:
         with pytest.raises(LookupError) as error:
             dummy_fs.open("/target", "wt", encoding="utf-8")
@@ -184,13 +185,14 @@ def test_failed_transaction_setup_preserves_error_if_discard_fails(
         discard(file)
         raise cleanup
 
-    def fail_wrapper(*args, **kwargs):
-        raise LookupError("injected wrapper failure after open")
+    class FailingWrapper(_fs._TextIOWrapper):
+        def __new__(cls, *args, **kwargs):
+            raise LookupError("injected wrapper failure after open")
 
     with dummy_fs.transaction as transaction:
         with monkeypatch.context() as patch:
             patch.setattr(_fs._DeferredWriteFile, "discard", fail_after_discard)
-            patch.setattr(_fs, "_TextIOWrapper", fail_wrapper)
+            patch.setattr(_fs, "_TextIOWrapper", FailingWrapper)
             with pytest.raises(LookupError) as error:
                 dummy_fs.open("/target", "wt", encoding="utf-8")
             assert error.value.__cause__ is cleanup

@@ -76,7 +76,7 @@ def test_direct_group_writer_close_finishes_codecs(dummy_fs, codec, text, buffer
 
 @pytest.mark.parametrize("completed", [0, 1])
 @pytest.mark.parametrize("text", [False, True])
-def test_group_codec_close_failure_defers_entire_remaining_cohort(
+def test_group_codec_close_failure_preserves_retry_for_remaining_cohort(
     dummy_fs, monkeypatch, completed, text
 ):
     for path in ["/a", "/b"]:
@@ -106,10 +106,9 @@ def test_group_codec_close_failure_defers_entire_remaining_cohort(
         assert len(calls) == 1
         assert len(dummy_fs._client._fds) == 2 - completed
         assert set(dummy_fs._client._fds) <= dummy_fs._client._deferred_close
-        for file in files:
-            file.close()
-        assert len(calls) == 1
-    dummy_fs.info("/a")
+    # Closing any wrapper can retry the remainder, including a sibling
+    # whose codec finished before the first native CLOSE.
+    files[0].close()
     assert not dummy_fs._client._fds
     dummy_fs.commit_many(files)
     assert not dummy_fs._client._fds

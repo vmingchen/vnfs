@@ -4,6 +4,7 @@ import errno
 
 import pytest
 from fsspec.core import OpenFile
+from vfsi_fsspec import _fs
 
 
 @pytest.mark.parametrize("failure", ["wrapper", "missing"])
@@ -34,14 +35,15 @@ def test_transactional_wrapper_failure_preserves_setup_error_and_cleanup(
             raise cleanup
         return original_close(fd)
 
-    def fail_wrapper(*args, **kwargs):
-        raise LookupError("injected wrapper failure")
+    class FailingWrapper(_fs._TextIOWrapper):
+        def __new__(cls, *args, **kwargs):
+            raise LookupError("injected wrapper failure")
 
     try:
         with monkeypatch.context() as patch:
             patch.setattr(dummy_fs._client, "close", close)
             if failure == "wrapper":
-                patch.setattr("fsspec.core.PickleableTextIOWrapper", fail_wrapper)
+                patch.setattr(_fs, "_TextIOWrapper", FailingWrapper)
             expected = LookupError if failure == "wrapper" else FileNotFoundError
             with pytest.raises(expected) as error:
                 dummy_fs.open_many(entries)

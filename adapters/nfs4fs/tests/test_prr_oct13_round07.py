@@ -66,6 +66,7 @@ def test_scalar_metadata_failure_releases_native_and_mapping(
     cleanup = OSError(errno.EIO, "native CLOSE failed")
     references, mappings = [], []
     mark = _blockcache._mark_compatible_cache
+    save = _blockcache._save_writable_metadata
 
     def capture_mark(cache_fs, path, file):
         references.append(weakref.ref(file))
@@ -73,7 +74,9 @@ def test_scalar_metadata_failure_releases_native_and_mapping(
         return mark(cache_fs, path, file)
 
     def fail_save(*args):
-        raise primary
+        if mappings:
+            raise primary
+        return save(*args)
 
     def fail_close(*args):
         raise cleanup
@@ -193,7 +196,7 @@ def test_scalar_upstream_cache_setup_releases_pinned_descriptor(
     with monkeypatch.context() as patch:
         patch.setattr(MMapCache, "_makefile", make_mapping)
         if phase == "save":
-            patch.setattr(cached._metadata, "save", fail_save)
+            patch.setattr(_blockcache, "_save_writable_metadata", fail_save)
         if close_fails:
             patch.setattr(dummy_fs._client, "close", fail_close)
         with pytest.raises(OSError) as error:

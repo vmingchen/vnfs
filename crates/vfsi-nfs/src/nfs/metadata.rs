@@ -1232,8 +1232,8 @@ mod tests {
         #[cfg(feature = "test-faults")]
         assert_eq!(
             crate::compound::thread_compound_stats().0,
-            7,
-            "resolve and type-check each unique parent once, lookup its children together, then fetch attributes together"
+            5,
+            "two parent lookup/type compounds, two grouped child lookups, and one attribute fetch"
         );
         assert_eq!(attrs[0].size, 3);
         assert_eq!(attrs[2].size, 1);
