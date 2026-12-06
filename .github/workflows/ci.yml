@@ -1010,6 +1010,8 @@ jobs:
         run: docker build --tag vnfs-ganesha-copy:ci ci/nfs-ganesha
       - name: Start patched NFSv4.2 server
         run: |
+          # The container owns port 111 in the host network namespace.
+          sudo systemctl stop rpcbind.socket rpcbind.service
           sudo mkdir -p /srv/vnfs-ci/git
           sudo chmod -R 0777 /srv/vnfs-ci
           docker run --detach \
@@ -1023,7 +1025,7 @@ jobs:
               docker logs vnfs-ganesha-copy
               exit 1
             fi
-            if timeout 1 bash -c '</dev/tcp/127.0.0.1/2049' 2>/dev/null; then
+            if timeout 2 rpcinfo -T tcp 127.0.0.1 100003 4 2>/dev/null; then
               exit 0
             fi
             sleep 1

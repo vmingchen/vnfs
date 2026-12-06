@@ -39,11 +39,13 @@ pub fn check<C: Vfsi>(fs: &C, other: &C, namespace: &impl Vfsi, verify: &impl Vf
     namespace.write("/a/keep", b"replacement").unwrap();
     assert_eq!(dirs[0].path(), std::path::Path::new("/a"));
     let foreign = other.open_dirs(&["/b"]).unwrap().remove(0);
+    // The retained-handle removals and subsequent writes share the same
+    // direct server view. The kernel fixture client can cache removed inodes.
     for options in [
         RemoveOptions::default(),
         RemoveOptions::new().with_continue_on_error(true),
     ] {
-        namespace.write("/moved/file", b"original").unwrap();
+        verify.write("/moved/file", b"original").unwrap();
         let outcomes = fs
             .vremove_dir_contents(&[&dirs[0], &foreign], options)
             .unwrap();
@@ -56,7 +58,7 @@ pub fn check<C: Vfsi>(fs: &C, other: &C, namespace: &impl Vfsi, verify: &impl Vf
         assert!(verify.read_dir("/moved").unwrap().is_empty());
         assert_eq!(verify.read("/a/keep").unwrap(), b"replacement");
     }
-    namespace.write("/moved/file", b"original").unwrap();
+    verify.write("/moved/file", b"original").unwrap();
     dirs[1].try_close().unwrap();
     dirs[1].try_close().unwrap();
     let outcomes = fs
@@ -69,7 +71,7 @@ pub fn check<C: Vfsi>(fs: &C, other: &C, namespace: &impl Vfsi, verify: &impl Vf
     assert!(outcomes[1].is_ok());
     assert!(verify.read_dir("/moved").unwrap().is_empty());
     // Successful borrowed owners stay live and can empty the renamed directory again.
-    namespace.write("/moved/again", b"second pass").unwrap();
+    verify.write("/moved/again", b"second pass").unwrap();
     let second = fs.open_dirs(&["/b"]).unwrap().remove(0);
     fs.remove_contents_all(
         &[&dirs[0], &second],
@@ -80,7 +82,7 @@ pub fn check<C: Vfsi>(fs: &C, other: &C, namespace: &impl Vfsi, verify: &impl Vf
     assert!(verify.read_dir("/b").unwrap().is_empty());
     assert_eq!(verify.read("/a/keep").unwrap(), b"replacement");
     assert_eq!(verify.read("/outside/keep").unwrap(), b"outside");
-    namespace.write("/b/new", b"scalar").unwrap();
+    verify.write("/b/new", b"scalar").unwrap();
     fs.remove_dir_contents("/b").unwrap();
     assert!(verify.read_dir("/b").unwrap().is_empty());
     for dir in dirs {

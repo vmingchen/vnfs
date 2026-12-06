@@ -6627,10 +6627,7 @@ fn portable_auto_directory_vectors_preflight_and_retain_identity() {
     let root = tempfile::tempdir_in(mount).unwrap();
     let fs = vnfs::mounted::Auto::new(root.path()).unwrap();
     let other = vnfs::mounted::Auto::new(root.path()).unwrap();
-    assert!(matches!(
-        fs.route_for("/"),
-        vnfs::mounted::AutoRoute::DirectNfs { .. }
-    ));
+    require_auto_nfs_route(&fs, Path::new("/"));
     // Create and rename through the kernel namespace so Auto's host-side route
     // discovery observes its own fixture changes. Check post-removal state via
     // direct NFS to avoid assuming kernel/direct-client cache coherence.
@@ -6722,23 +6719,27 @@ fn shared_pruning_contract_on_auto_nfs() {
     // kernel/server metadata view of a freshly created NFS directory to settle.
     // Retry only this read-only eligibility probe, never traversal or mutations.
     let fs = vnfs::mounted::Auto::new("/").unwrap();
-    let mut route = fs.route_for(root.path());
+    require_auto_nfs_route(&fs, root.path());
+    let fixture = vnfs::posix::Posix::new("/").unwrap();
+    let base = root.path().join("pruning");
+    vfsi_sync::test_support::run_pruning_suite(&fs, &fixture, base.to_str().unwrap(), true);
+    fs.remove_dir_all(&base).unwrap();
+}
+
+#[cfg(all(feature = "auto", target_os = "linux"))]
+fn require_auto_nfs_route(fs: &vnfs::mounted::Auto, path: &Path) {
+    let mut route = fs.route_for(path);
     for delay_ms in [5, 20, 100] {
         if matches!(route, vnfs::mounted::AutoRoute::DirectNfs { .. }) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-        route = fs.route_for(root.path());
+        route = fs.route_for(path);
     }
     assert!(
         matches!(route, vnfs::mounted::AutoRoute::DirectNfs { .. }),
-        "expected direct NFS for {:?}, got {route:?}",
-        root.path()
+        "expected direct NFS for {path:?}, got {route:?}"
     );
-    let fixture = vnfs::posix::Posix::new("/").unwrap();
-    let base = root.path().join("pruning");
-    vfsi_sync::test_support::run_pruning_suite(&fs, &fixture, base.to_str().unwrap(), true);
-    fs.remove_dir_all(&base).unwrap();
 }
 
 #[path = "support/metadata_results.rs"]

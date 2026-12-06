@@ -489,9 +489,13 @@ class RustRunnerTests(unittest.TestCase):
         )
         self.assertIn("--skip live_retained_directory_cursor_rechecks_filesystem_credentials",
                       mounted)
-        self.assertIn("-p vfsi-nfs --lib nfs::tests::live_ -- --ignored", mounted)
         self.assertIn("shared_pruning_contract_on_auto_nfs", mounted)
         self.assertIn("portable_auto_directory_vectors_preflight_and_retain_identity", mounted)
+        patched = workflow.split("- name: Verify native mount discovery, reconnect, and SETATTR", 1)[1]
+        patched = patched.split("- name:", 1)[0]
+        self.assertIn("for minor in 1 2", patched)
+        self.assertIn("-p vfsi-nfs --lib nfs::tests::live_ -- --ignored", patched)
+        self.assertIn("nfs::tests::patched_nfs_nofollow_setattr_sets_symlink_timestamps", patched)
 
     def test_full_stops_at_a_failed_backend_and_records_subsecond_timings(self):
         cargo = self.bin / "cargo"
