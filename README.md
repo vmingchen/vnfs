@@ -38,61 +38,34 @@ Development, issues, and releases live in [vmingchen/vnfs](https://github.com/vm
 The [version manifest](ecosystem/versions.toml) records published packages and
 the four pinned application ports; see the [repository policy](docs/PROJECT_ORGANIZATION.md).
 
-## Why vectorize filesystem operations?
+## Read three files in one round trip
 
-Traditional filesystem APIs issue operations one path at a time. On a remote
-filesystem, latency can dominate when an application touches many small files.
-VFSI accepts arrays of paths, ranges, or rename/copy pairs and lets the backend
-combine them into protocol-native compounds. One `fs.cat([...])` or
-`fs.pipe({...})` can issue work for many files per round trip, up to the
-backend's operation and payload limits.
-
-The [frozen `du` benchmark](docs/du-benchmark.md) compares kernel and VFSI
-traversal on one NFS tree, with output parity, measured RPC counts, and native
-plus controlled-delay results.
-
-## Python quick start
-
-`nfs4fs` is currently Linux-only and supports CPython 3.9 and newer.
-
-```sh
-python -m pip install nfs4fs
-```
-
-The installed package registers itself with `fsspec`; no side-effect import is
-required:
+The [vNFS paper’s home-directory example](https://www.usenix.org/sites/default/files/fast17_full_proceedings.pdf#page=313)
+reads three shell configuration files in one NFSv4 COMPOUND. Try it with
+`python -m pip install nfs4fs` on Linux with CPython 3.9 or newer. Set the
+server and the remote directory where all three files exist.
 
 ```python
 import fsspec
 
-fs = fsspec.filesystem(
-    "nfs4", host="nfs.example", root="exports/data", auth="auth_sys"
-)
-fs.pipe({"/a.txt": b"hello", "/b.txt": b"world"})
-print(fs.cat(["/a.txt", "/b.txt"]))
+paths = ["/.bashrc", "/.bash_profile", "/.bash_login"]
+with fsspec.filesystem(
+    "nfs4", host="nfs.example.com", root="/home/Bob", auth="auth_sys"
+) as fs:
+    contents = fs.cat_ranges(paths, 0, 4096, on_error="raise")
 
-# The server can also be supplied by the URL.
-with fsspec.open(
-    "nfs4://nfs.example/exports/data/a.txt", "rb", auth="auth_sys"
-) as file:
-    print(file.read())
+for path, data in zip(paths, contents):
+    print(f"{path}: {len(data)} bytes")
 ```
 
-For SMB, install `vsmb` for the low-level vector API or `vsmbfs` for fsspec:
-
-```sh
-python -m pip install vsmbfs
-```
-
-```python
-import fsspec
-
-fs = fsspec.filesystem("vsmbfs", host="samba.example", share="data")
-print(fs.ls("/"))
-```
+`cat_ranges` reads up to 4 KiB per file. For regular files and within the
+server’s negotiated limits, vNFS reuses the home directory’s filehandle and
+packs the OPEN, READ, and CLOSE operations for all three files into one NFS
+COMPOUND. The batch takes one network round trip after connection setup.
 
 See the [nfs4fs guide](adapters/nfs4fs/) and [vsmbfs guide](adapters/vsmbfs/)
-for protocol-specific configuration.
+for installation and configuration. The [frozen `du` benchmark](docs/du-benchmark.md)
+reports output parity, RPC counts, and timings for a metadata-heavy NFS tree.
 
 ## Rust operation naming
 
@@ -132,47 +105,6 @@ Typed attribute updates use `vsetattrs_impl`; raw attribute masks use
 `vsetattrs_raw_impl`. C/Python operation names are unchanged. See the
 [backend guide](docs/BACKENDS.md) for current execution contracts and the
 remaining compatibility aliases.
-
-## Filesystem capacity and limits
-
-`Vfsi::vstatfs` queries paths and open handles in input order. The singular
-`VfsiExt::statfs` helper delegates to that vector operation:
-
-```rust,no_run
-use vnfs::{files::Target, Result, Vfsi, VfsiExt};
-
-fn show_capacity(fs: &impl Vfsi) -> Result<()> {
-    let capacities = fs
-        .statfs_all(&["/data", "/archive"])
-        .map_err(vnfs::error::IndexedError::into_cause)?;
-    let file = fs.open("/data/example")?;
-    let capacity = fs.statfs(Target::File(&file))?;
-    println!(
-        "{} namespaces; available bytes: {:?}",
-        capacities.len(),
-        capacity.available_bytes()
-    );
-    fs.close_files(vec![file])
-        .map_err(vnfs::error::IndexedError::into_cause)?;
-    Ok(())
-}
-```
-
-`FilesystemStats` reports total, free, and caller-available byte and file
-counts, plus supported limits and flags, through getters such as `available_bytes()`.
-Unknown fields are `None`, including
-limits the backend cannot determine. These are observations, not reservations
-or the client's `ResourceLimits` policy. Paths follow final symlinks; handles
-query their retained objects even after rename.
-
-The Linux local backend uses anchored descriptors with `fstatvfs` and
-`fpathconf`. Byte counts use `f_frsize`. `file_size_bits` exposes POSIX
-`_PC_FILESIZEBITS`; it does not assert an exact maximum file size. NFS batches
-GETATTR for SPACE_*, FILES_*, MAXNAME, MAXLINK, and MAXFILESIZE and respects the
-server's returned attribute bitmap. NFS does not report block sizes or mount
-flags; an explicit read-only client mount reports `read_only = Some(true)`.
-Auto dispatches each batch through its retained route. Backends without this
-operation return an unsupported error for nonempty requests.
 
 ## Copy options
 

@@ -331,6 +331,25 @@ Every canonical vector operation now uses independent outcomes. The
 [standard-error migration design](vferror-simplification.md) describes the
 current cause ownership and attribution rules; no temporary method family is exposed.
 
+### Filesystem capacity and limits
+
+`Vfsi::vstatfs` accepts paths and open handles. Paths follow the final symlink,
+and handle queries retain object identity after a rename. `FilesystemStats`
+reports total, free, and caller-available space and file counts, along with
+limits and flags the backend can determine. Unknown fields are `None`. These
+values describe the filesystem at query time. `ResourceLimits` controls the
+client’s resource budgets separately.
+
+The Linux local backend queries anchored descriptors with `fstatvfs` and
+`fpathconf`. Byte counts use `f_frsize`. `file_size_bits` exposes POSIX
+`_PC_FILESIZEBITS`, which describes the width of a file size rather than an
+exact maximum. NFS batches GETATTR for the capacity and limit attributes and
+respects the server’s returned attribute bitmap. Block sizes and mount flags
+are generally unavailable on NFS. A client constructed from an explicit
+read-only mount reports `read_only = Some(true)`. Auto dispatches queries
+through their retained routes. Backends that lack this operation report an
+unsupported error for nonempty requests.
+
 ### Per-input outcomes and strict conveniences
 
 Canonical vector operations return `VecResult<T>`, equivalent to
