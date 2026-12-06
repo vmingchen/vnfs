@@ -5,9 +5,11 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 
 use nfsv41_sys::*;
 
+use crate::locking::{Range, StateKey};
+
 use crate::export::{
-    DirectoryHandles, DirectoryStream, Export, Handle, OpenFile, ROOT, WIRE_HANDLE_SIZE,
-    WireHandle, allows_access,
+    Conflict, DirectoryHandles, DirectoryStream, Export, Handle, OpenFile, ROOT, Share,
+    WIRE_HANDLE_SIZE, WireHandle, allows_access,
 };
 
 #[derive(Default)]
@@ -203,7 +205,7 @@ fn attribute_values(
                 values.wide(meta.dev());
                 values.wide(0);
             }
-            FATTR4_LEASE_TIME => values.word(crate::session::LEASE_SECONDS),
+            FATTR4_LEASE_TIME => values.word(crate::session::lease_seconds()),
             FATTR4_FILEHANDLE => values.opaque(handle),
             FATTR4_FILEID | FATTR4_MOUNTED_ON_FILEID => values.wide(meta.ino()),
             FATTR4_MAXFILESIZE => values.wide(i64::MAX as u64),
@@ -333,7 +335,11 @@ pub fn mutation_result_size(operation: nfs_opnum4) -> Option<usize> {
         nfs_opnum4_NFS4_OP_CREATE | nfs_opnum4_NFS4_OP_COPY => 32,
         nfs_opnum4_NFS4_OP_RENAME => 40,
         nfs_opnum4_NFS4_OP_LINK | nfs_opnum4_NFS4_OP_REMOVE => 20,
-        nfs_opnum4_NFS4_OP_CLOSE | nfs_opnum4_NFS4_OP_WRITE => 16,
+        nfs_opnum4_NFS4_OP_CLOSE
+        | nfs_opnum4_NFS4_OP_WRITE
+        | nfs_opnum4_NFS4_OP_OPEN_DOWNGRADE
+        | nfs_opnum4_NFS4_OP_LOCK
+        | nfs_opnum4_NFS4_OP_LOCKU => 16,
         nfs_opnum4_NFS4_OP_SETATTR => 12,
         nfs_opnum4_NFS4_OP_COMMIT => 8,
         nfs_opnum4_NFS4_OP_ALLOCATE => 0,
@@ -614,9 +620,124 @@ impl Current {
         }
     }
 
+    fn io_file<'a>(
+        &self,
+        export: &'a Export,
+        client: u64,
+        handle: Handle,
+        id: stateid4,
+    ) -> Result<&'a OpenFile, nfsstat4> {
+        let (key, seq) = self.state_key(id)?;
+        if export.state_file(client, handle, key).is_some() {
+            return self.open_file_at(export, client, handle, id);
+        }
+        let open = export.lock_open(client, handle, key, seq)?;
+        export
+            .state_file(client, handle, open)
+            .ok_or(nfsstat4_NFS4ERR_BAD_STATEID)
+    }
+
     fn handle(&self) -> Result<Handle, nfsstat4> {
         self.handle.ok_or(nfsstat4_NFS4ERR_NOFILEHANDLE)
     }
+}
+
+#[allow(non_upper_case_globals)]
+pub fn changes_recovery(operation: nfs_opnum4) -> bool {
+    matches!(
+        operation,
+        nfs_opnum4_NFS4_OP_OPEN
+            | nfs_opnum4_NFS4_OP_CLOSE
+            | nfs_opnum4_NFS4_OP_OPEN_DOWNGRADE
+            | nfs_opnum4_NFS4_OP_LOCK
+            | nfs_opnum4_NFS4_OP_LOCKU
+            | nfs_opnum4_NFS4_OP_RECLAIM_COMPLETE
+    )
+}
+
+#[allow(non_upper_case_globals)]
+fn needs_normal_io(operation: nfs_opnum4) -> bool {
+    matches!(
+        operation,
+        nfs_opnum4_NFS4_OP_WRITE
+            | nfs_opnum4_NFS4_OP_SETATTR
+            | nfs_opnum4_NFS4_OP_REMOVE
+            | nfs_opnum4_NFS4_OP_RENAME
+            | nfs_opnum4_NFS4_OP_LINK
+            | nfs_opnum4_NFS4_OP_COPY
+            | nfs_opnum4_NFS4_OP_CREATE
+            | nfs_opnum4_NFS4_OP_ALLOCATE
+    )
+}
+
+fn anonymous(state: stateid4) -> bool {
+    (state.seqid == 0 && state.other == [0; 12]) || read_bypass(state)
+}
+
+fn read_bypass(state: stateid4) -> bool {
+    state.seqid == u32::MAX && state.other.map(|byte| byte.to_ne_bytes()[0]) == [0xff; 12]
+}
+
+fn lockable(export: &Export, handle: Handle) -> Result<(), nfsstat4> {
+    let metadata = export
+        .file(handle)
+        .and_then(File::metadata)
+        .map_err(status)?;
+    if metadata.is_file() {
+        Ok(())
+    } else if metadata.is_dir() {
+        Err(nfsstat4_NFS4ERR_ISDIR)
+    } else if metadata.is_symlink() {
+        Err(nfsstat4_NFS4ERR_SYMLINK)
+    } else {
+        Err(nfsstat4_NFS4ERR_WRONG_TYPE)
+    }
+}
+
+fn lock_range(kind: nfs_lock_type4, first: u64, length: u64) -> Result<Range, nfsstat4> {
+    #[allow(non_upper_case_globals)]
+    let write = match kind {
+        nfs_lock_type4_READ_LT | nfs_lock_type4_READW_LT => false,
+        nfs_lock_type4_WRITE_LT | nfs_lock_type4_WRITEW_LT => true,
+        _ => return Err(nfsstat4_NFS4ERR_INVAL),
+    };
+    Range::new(first, length, write).ok_or(nfsstat4_NFS4ERR_INVAL)
+}
+
+fn encode_stateid(out: &mut Words, key: StateKey, sequence: u32) {
+    out.word(sequence);
+    out.0.extend(key);
+}
+
+fn denied(out: &mut Words, conflict: Conflict<'_>, budget: usize) -> nfsstat4 {
+    if budget < 32 + conflict.owner.len().next_multiple_of(4) {
+        return nfsstat4_NFS4ERR_RESOURCE;
+    }
+    out.wide(conflict.range.first);
+    out.wide(conflict.range.length());
+    out.word(if conflict.range.write {
+        nfs_lock_type4_WRITE_LT
+    } else {
+        nfs_lock_type4_READ_LT
+    });
+    out.wide(conflict.client);
+    out.opaque(conflict.owner);
+    nfsstat4_NFS4ERR_DENIED
+}
+
+// SAFETY: The counted owner buffer belongs to a live decoded operation.
+unsafe fn lock_owner(owner: &state_owner4) -> Result<&[u8], nfsstat4> {
+    // Minor versions 1 and 2 derive the client ID from SEQUENCE.
+    if owner.owner.owner_len > NFS4_OPAQUE_LIMIT {
+        return Err(nfsstat4_NFS4ERR_BADOWNER);
+    }
+    if owner.owner.owner_len == 0 {
+        return Ok(&[]);
+    }
+    // SAFETY: The decoder keeps the nonempty counted buffer live.
+    Ok(unsafe {
+        std::slice::from_raw_parts(owner.owner.owner_val.cast(), owner.owner.owner_len as usize)
+    })
 }
 
 // SAFETY: The caller passes a live decoded PUTFH operation.
@@ -706,15 +827,21 @@ pub unsafe fn execute_shared(
                 let read = op.nfs_argop4_u.opread;
                 let handle = current.handle()?;
                 let id = read.stateid;
-                let anonymous;
-                let file = if (id.seqid == 0 && id.other == [0; 12])
-                    || (id.seqid == u32::MAX && id.other == [0xffu8 as _; 12])
+                let anonymous_file;
+                let is_anonymous = id.seqid == 0 && id.other == [0; 12];
+                let file = if is_anonymous
+                    || (id.seqid == u32::MAX
+                        && id.other.map(|byte| byte.to_ne_bytes()[0]) == [0xff; 12])
                 {
-                    anonymous = export.open_data(handle, true, false).map_err(status)?;
-                    &anonymous
+                    if is_anonymous {
+                        export.check_grace(false)?;
+                        export.check_anonymous_io(handle, OPEN4_SHARE_ACCESS_READ)?;
+                    }
+                    anonymous_file = export.open_data(handle, true, false).map_err(status)?;
+                    &anonymous_file
                 } else {
                     current
-                        .open_file(export, client, id)?
+                        .io_file(export, client, handle, id)?
                         .read
                         .as_deref()
                         .ok_or(nfsstat4_NFS4ERR_OPENMODE)?
@@ -743,6 +870,9 @@ pub unsafe fn execute(
     read_budget: usize,
     client: u64,
 ) -> Result<(), nfsstat4> {
+    if needs_normal_io(op.argop) {
+        export.check_grace(false)?;
+    }
     // SAFETY: The discriminant and XDR argument ownership are guaranteed by the caller.
     unsafe {
         match op.argop {
@@ -855,9 +985,15 @@ pub unsafe fn execute(
                 {
                     return Err(nfsstat4_NFS4ERR_ROFS);
                 }
-                if open.share_deny != 0 || access == 0 {
-                    return Err(nfsstat4_NFS4ERR_NOTSUPP);
+                if open.share_deny > 3 || access == 0 {
+                    return Err(nfsstat4_NFS4ERR_INVAL);
                 }
+                let reclaim = open.claim.claim == open_claim_type4_CLAIM_PREVIOUS;
+                export.check_locking(client, reclaim)?;
+                let share = Share {
+                    access,
+                    deny: open.share_deny,
+                };
                 let owner = open.owner.owner;
                 if owner.owner_len > NFS4_OPAQUE_LIMIT {
                     return Err(nfsstat4_NFS4ERR_BADOWNER);
@@ -876,11 +1012,24 @@ pub unsafe fn execute(
                 let read = access & OPEN4_SHARE_ACCESS_READ != 0;
                 let write = access & OPEN4_SHARE_ACCESS_WRITE != 0;
                 let mut applied = [0; 3];
+                let mut reclaim_history = None;
                 let (target, file) = match (open.openhow.opentype, open.claim.claim) {
-                    (opentype4_OPEN4_NOCREATE, open_claim_type4_CLAIM_FH) => (
-                        handle,
-                        export.open_data(handle, read, write).map_err(status)?,
-                    ),
+                    (
+                        opentype4_OPEN4_NOCREATE,
+                        open_claim_type4_CLAIM_FH | open_claim_type4_CLAIM_PREVIOUS,
+                    ) => {
+                        let file = export.open_data(handle, read, write).map_err(status)?;
+                        if reclaim {
+                            if open.claim.open_claim4_u.delegate_type
+                                != open_delegation_type4_OPEN_DELEGATE_NONE
+                            {
+                                return Err(nfsstat4_NFS4ERR_RECLAIM_BAD);
+                            }
+                            reclaim_history =
+                                Some(export.reclaim_share(client, handle, owner, share)?);
+                        }
+                        (handle, file)
+                    }
                     (opentype4_OPEN4_NOCREATE, open_claim_type4_CLAIM_NULL) => {
                         let name = text(open.claim.open_claim4_u.file, op);
                         let target = export.lookup(handle, name).map_err(status)?;
@@ -948,6 +1097,15 @@ pub unsafe fn execute(
                                 {
                                     let target = export.lookup(handle, name).map_err(status)?;
                                     let truncate = attrs.size == Some(0);
+                                    if truncate {
+                                        export.check_share(
+                                            target,
+                                            Share {
+                                                access: access | 2,
+                                                ..share
+                                            },
+                                        )?;
+                                    }
                                     let file = export
                                         .open_data(target, read, write || truncate)
                                         .map_err(status)?;
@@ -963,13 +1121,17 @@ pub unsafe fn execute(
                     }
                     _ => return Err(nfsstat4_NFS4ERR_NOTSUPP),
                 };
-                let (key, sequence) = export.register_open(client, owner, target, access, file);
+                if !reclaim {
+                    export.check_share(target, share)?;
+                }
+                let (key, sequence) =
+                    export.register_open(client, owner, target, share, file, reclaim_history);
                 current.handle = Some(target);
                 current.open = Some(key);
                 out.word(sequence);
                 out.0.extend(key);
                 change_info(out, &metadata, export, handle)?;
-                out.word(0);
+                out.word(OPEN4_RESULT_LOCKTYPE_POSIX);
                 out.bitmap(applied);
                 out.word(open_delegation_type4_OPEN_DELEGATE_NONE);
             }
@@ -982,6 +1144,86 @@ pub unsafe fn execute(
                 out.word(u32::MAX);
                 out.0.extend([0xff; 12]);
             }
+            nfs_opnum4_NFS4_OP_OPEN_DOWNGRADE => {
+                let args = op.nfs_argop4_u.opopen_downgrade;
+                current.open_file(export, client, args.open_stateid)?;
+                let (key, _) = current.state_key(args.open_stateid)?;
+                if !(1..=3).contains(&args.share_access) || args.share_deny > 3 {
+                    return Err(nfsstat4_NFS4ERR_INVAL);
+                }
+                let sequence = export.downgrade(
+                    key,
+                    Share {
+                        access: args.share_access,
+                        deny: args.share_deny,
+                    },
+                )?;
+                current.open = Some(key);
+                encode_stateid(out, key, sequence);
+            }
+            nfs_opnum4_NFS4_OP_LOCK => {
+                let args = op.nfs_argop4_u.oplock;
+                let reclaim = args.reclaim != 0;
+                export.check_locking(client, reclaim)?;
+                let handle = current.handle()?;
+                lockable(export, handle)?;
+                let range = lock_range(args.locktype, args.offset, args.length)?;
+                let (open, owner) = if args.locker.new_lock_owner != 0 {
+                    let args = args.locker.locker4_u.open_owner;
+                    current.open_file(export, client, args.open_stateid)?;
+                    (
+                        current.state_key(args.open_stateid)?.0,
+                        lock_owner(&args.lock_owner)?.to_vec(),
+                    )
+                } else {
+                    let args = args.locker.locker4_u.lock_owner;
+                    let (key, seq) = current.state_key(args.lock_stateid)?;
+                    (
+                        export.lock_open(client, handle, key, seq)?,
+                        export.lock_owner(key).to_vec(),
+                    )
+                };
+                let state = export
+                    .state_file(client, handle, open)
+                    .ok_or(nfsstat4_NFS4ERR_BAD_STATEID)?;
+                if (range.write && state.write.is_none()) || (!range.write && state.read.is_none())
+                {
+                    return Err(nfsstat4_NFS4ERR_OPENMODE);
+                }
+                if let Some(conflict) = export.conflict(client, handle, &owner, range) {
+                    return Err(denied(out, conflict, read_budget + 8));
+                }
+                let (key, seq) =
+                    export.acquire_lock(client, handle, open, &owner, range, reclaim)?;
+                current.open = Some(key);
+                encode_stateid(out, key, seq);
+            }
+            nfs_opnum4_NFS4_OP_LOCKT => {
+                let args = op.nfs_argop4_u.oplockt;
+                export.check_grace(false)?;
+                let handle = current.handle()?;
+                lockable(export, handle)?;
+                let range = lock_range(args.locktype, args.offset, args.length)?;
+                let owner = lock_owner(&args.owner)?;
+                if let Some(conflict) = export.conflict(client, handle, owner, range) {
+                    return Err(denied(out, conflict, read_budget + 8));
+                }
+            }
+            nfs_opnum4_NFS4_OP_LOCKU => {
+                let args = op.nfs_argop4_u.oplocku;
+                let handle = current.handle()?;
+                let (key, seq) = current.state_key(args.lock_stateid)?;
+                export.lock_open(client, handle, key, seq)?;
+                let range = lock_range(args.locktype, args.offset, args.length)?;
+                let seq = export.unlock(key, range)?;
+                current.open = Some(key);
+                encode_stateid(out, key, seq);
+            }
+            nfs_opnum4_NFS4_OP_FREE_STATEID => {
+                let args = op.nfs_argop4_u.opfree_stateid;
+                let (key, seq) = current.state_key(args.fsa_stateid)?;
+                export.free_lock(client, key, seq)?;
+            }
             nfs_opnum4_NFS4_OP_WRITE => {
                 if !export.writable {
                     return Err(nfsstat4_NFS4ERR_ROFS);
@@ -990,11 +1232,19 @@ pub unsafe fn execute(
                 if write.stable > stable_how4_FILE_SYNC4 {
                     return Err(nfsstat4_NFS4ERR_INVAL);
                 }
-                let file = current
-                    .open_file(export, client, write.stateid)?
-                    .write
-                    .as_deref()
-                    .ok_or(nfsstat4_NFS4ERR_OPENMODE)?;
+                let handle = current.handle()?;
+                let anonymous_file;
+                let file = if anonymous(write.stateid) {
+                    export.check_anonymous_io(handle, OPEN4_SHARE_ACCESS_WRITE)?;
+                    anonymous_file = export.open_data(handle, false, true).map_err(status)?;
+                    &anonymous_file
+                } else {
+                    current
+                        .io_file(export, client, handle, write.stateid)?
+                        .write
+                        .as_deref()
+                        .ok_or(nfsstat4_NFS4ERR_OPENMODE)?
+                };
                 let length = write.data.data_len.min(MAX_IO) as usize;
                 if write
                     .offset
@@ -1092,7 +1342,13 @@ pub unsafe fn execute(
                 file.sync_all().map_err(status)?;
                 out.0.extend(export.write_verifier);
             }
-            nfs_opnum4_NFS4_OP_RECLAIM_COMPLETE => {}
+            nfs_opnum4_NFS4_OP_RECLAIM_COMPLETE => {
+                let one_fs = op.nfs_argop4_u.opreclaim_complete.rca_one_fs != 0;
+                if one_fs {
+                    current.handle()?;
+                }
+                export.finish_reclaim(client, one_fs)?;
+            }
             nfs_opnum4_NFS4_OP_SECINFO_NO_NAME => {
                 current.handle()?;
                 if crate::kerberos_only() {
@@ -1185,14 +1441,15 @@ pub unsafe fn execute(
                 let mut record = |attr: u32| applied[attr as usize / 32] |= 1 << (attr % 32);
                 let result = (|| {
                     if let Some(size) = attrs.size {
-                        if set.stateid.seqid == 0 && set.stateid.other == [0; 12] {
+                        if anonymous(set.stateid) {
+                            export.check_anonymous_io(handle, OPEN4_SHARE_ACCESS_WRITE)?;
                             export
                                 .open_data(handle, false, true)
                                 .and_then(|file| file.set_len(size))
                                 .map_err(status)?;
                         } else {
                             let file = current
-                                .open_file(export, client, set.stateid)?
+                                .io_file(export, client, handle, set.stateid)?
                                 .write
                                 .as_deref()
                                 .ok_or(nfsstat4_NFS4ERR_OPENMODE)?;

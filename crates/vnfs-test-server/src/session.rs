@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+use crate::locking::ClientIdentity;
 
 use nfsv41_sys::*;
 
@@ -10,6 +13,11 @@ const SESSION_CACHE_BYTES: u32 = 64 * 1024;
 pub const DEFAULT_SLOTS: u32 = 8;
 pub const MAX_SLOTS: u32 = 16;
 pub const LEASE_SECONDS: u32 = 60;
+pub static LEASE: OnceLock<u32> = OnceLock::new();
+
+pub fn lease_seconds() -> u32 {
+    LEASE.get().copied().unwrap_or(LEASE_SECONDS)
+}
 pub const RECORD_BUDGET: u32 = 4 * 1024 * 1024;
 const SERVER_NAME: &[u8] = b"vnfs-test-server";
 
@@ -43,6 +51,7 @@ pub enum Admission {
     },
     Replay(Vec<u8>),
     UncachedReplay {
+        client: u64,
         highest_slot: u32,
     },
 }
@@ -67,7 +76,8 @@ impl Sessions {
     }
 
     fn is_expired(client: &Client, now: Instant) -> bool {
-        now.saturating_duration_since(client.last_seen) >= Duration::from_secs(LEASE_SECONDS.into())
+        now.saturating_duration_since(client.last_seen)
+            >= Duration::from_secs(lease_seconds().into())
             && !client
                 .sessions
                 .values()
@@ -116,6 +126,14 @@ impl Sessions {
         Ok(id)
     }
 
+    pub fn identity(&self, id: u64) -> ClientIdentity {
+        let client = &self.clients[&id];
+        ClientIdentity {
+            owner: client.owner.clone(),
+            verifier: client.verifier.map(|byte| byte.to_ne_bytes()[0]),
+        }
+    }
+
     pub fn exchange_result(&self, id: u64) -> EXCHANGE_ID4resok {
         EXCHANGE_ID4resok {
             eir_clientid: id,
@@ -149,7 +167,33 @@ impl Sessions {
         }
     }
 
-    pub fn create(&mut self, args: CREATE_SESSION4args) -> Result<CREATE_SESSION4resok, nfsstat4> {
+    pub fn create(
+        &mut self,
+        args: CREATE_SESSION4args,
+    ) -> Result<(CREATE_SESSION4resok, Vec<u64>), nfsstat4> {
+        let incoming = self
+            .clients
+            .get(&args.csa_clientid)
+            .ok_or(nfsstat4_NFS4ERR_STALE_CLIENTID)?;
+        let mut retired = Vec::new();
+        if incoming.create_sequence == 1 && args.csa_sequence == 1 {
+            for (&id, client) in &self.clients {
+                if id == args.csa_clientid
+                    || client.owner != incoming.owner
+                    || client.create_sequence == 1
+                {
+                    continue;
+                }
+                if client
+                    .sessions
+                    .values()
+                    .any(|session| session.slots.iter().any(|slot| slot.in_flight))
+                {
+                    return Err(nfsstat4_NFS4ERR_DELAY);
+                }
+                retired.push(id);
+            }
+        }
         let client = self
             .clients
             .get_mut(&args.csa_clientid)
@@ -211,7 +255,7 @@ impl Sessions {
             ca_rdma_ird_len: 0,
             ca_rdma_ird_val: std::ptr::null_mut(),
         };
-        Ok(CREATE_SESSION4resok {
+        let result = CREATE_SESSION4resok {
             csr_sessionid: id.map(|byte| byte as _),
             csr_sequence: args.csa_sequence,
             csr_flags: 0,
@@ -233,7 +277,11 @@ impl Sessions {
                 ca_maxrequests: session.back[5],
                 ca_rdma_ird: no_rdma,
             },
-        })
+        };
+        for id in &retired {
+            self.clients.remove(id);
+        }
+        Ok((result, retired))
     }
 
     #[allow(non_upper_case_globals)]
@@ -343,7 +391,10 @@ impl Sessions {
             client.last_seen = Instant::now();
             return Ok(match &slot.reply {
                 Some(reply) => Admission::Replay(reply.clone()),
-                None => Admission::UncachedReplay { highest_slot },
+                None => Admission::UncachedReplay {
+                    client: client_id,
+                    highest_slot,
+                },
             });
         }
         if slot.in_flight || args.sa_sequenceid != slot.sequence.unwrap_or(0).wrapping_add(1) {
@@ -397,7 +448,7 @@ mod tests {
         create.csa_fore_chan_attrs.ca_maxresponsesize_cached = 512;
         create.csa_fore_chan_attrs.ca_maxoperations = 2;
         create.csa_fore_chan_attrs.ca_maxrequests = slots;
-        (client, sessions.create(create).unwrap())
+        (client, sessions.create(create).unwrap().0)
     }
 
     #[test]
@@ -439,7 +490,7 @@ mod tests {
             Ok(Admission::Replay(reply)) if reply == b"cached"
         ));
         assert_eq!(
-            sessions.expire(Instant::now() + Duration::from_secs(LEASE_SECONDS.into())),
+            sessions.expire(Instant::now() + Duration::from_secs(lease_seconds().into())),
             [client]
         );
         assert!(matches!(
@@ -494,7 +545,7 @@ mod tests {
             sessions.destroy_session(first.sa_sessionid),
             Err(nfsstat4_NFS4ERR_DELAY)
         );
-        let later = Instant::now() + Duration::from_secs(LEASE_SECONDS.into());
+        let later = Instant::now() + Duration::from_secs(lease_seconds().into());
         assert!(sessions.expire(later).is_empty());
         assert!(matches!(
             sessions.sequence(second, 512, 2, 100, (false, None)),
@@ -506,7 +557,10 @@ mod tests {
         assert!(!sessions.complete(second, b"uncached"));
         assert!(matches!(
             sessions.sequence(second, 512, 2, 100, (false, None)),
-            Ok(Admission::UncachedReplay { highest_slot: 1 })
+            Ok(Admission::UncachedReplay {
+                highest_slot: 1,
+                ..
+            })
         ));
         assert!(sessions.expire(later).is_empty());
         assert!(sessions.complete(first, b"cached"));

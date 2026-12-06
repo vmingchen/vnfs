@@ -1472,6 +1472,8 @@ dependencies = [
  "libc",
  "libntirpc-sys",
  "nfsv41-sys",
+ "serde",
+ "serde_json",
  "socket2",
  "vfsi-nfs",
 ]

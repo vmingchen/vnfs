@@ -16,6 +16,7 @@ use nfsv41_sys::*;
 
 mod export;
 mod faults;
+mod locking;
 mod operations;
 mod session;
 
@@ -37,18 +38,24 @@ unsafe extern "C" {
     fn svcauth_gss_set_status(enabled: bool);
 }
 
+fn save_recovery_or_stop(export: &mut export::Export) {
+    if let Err(error) = export.save_recovery() {
+        // The ledger may already have been published. Close the transports
+        // without returning a definitive outcome for the live state change.
+        eprintln!("could not persist NFS state: {error}");
+        std::process::exit(1);
+    }
+}
+
 fn sessions_and_reap() -> std::sync::MutexGuard<'static, session::Sessions> {
     let mut sessions = SESSIONS.get().unwrap().lock().unwrap();
     let expired = sessions.expire(std::time::Instant::now());
     if !expired.is_empty() {
-        drop(sessions);
-        EXPORT
-            .get()
-            .unwrap()
-            .write()
-            .unwrap()
-            .expire_clients(&expired);
-        sessions = SESSIONS.get().unwrap().lock().unwrap();
+        // Keep admissions paused until expired shares and locks are gone.
+        // Running compounds release their export guards before finishing slots.
+        let mut export = EXPORT.get().unwrap().write().unwrap();
+        export.expire_clients(&expired);
+        save_recovery_or_stop(&mut export);
     }
     sessions
 }
@@ -230,12 +237,16 @@ unsafe fn compound(req: *mut svc_req) -> xprt_stat {
             let first = &*args.argarray.argarray_val;
             let mut sessions = sessions_and_reap();
             let only = args.argarray.argarray_len == 1;
+            let wrong_security = kerberos_only()
+                && (*req).rq_msg.cb_cred.oa_flavor != libntirpc_sys::RPCSEC_GSS as i32;
             match first.argop {
                 nfs_opnum4_NFS4_OP_EXCHANGE_ID => {
                     let exchange = first.nfs_argop4_u.opexchange_id;
                     let owner = exchange.eia_clientowner;
                     let length = owner.co_ownerid.co_ownerid_len as usize;
-                    let status = if !only {
+                    let status = if wrong_security {
+                        Err(nfsstat4_NFS4ERR_WRONG_CRED)
+                    } else if !only {
                         Err(nfsstat4_NFS4ERR_NOT_ONLY_OP)
                     } else if exchange.eia_state_protect.spa_how != state_protect_how4_SP4_NONE {
                         Err(nfsstat4_NFS4ERR_NOTSUPP)
@@ -254,6 +265,12 @@ unsafe fn compound(req: *mut svc_req) -> xprt_stat {
                     operation.nfs_resop4_u.opexchange_id.eir_status =
                         status.as_ref().err().copied().unwrap_or(nfsstat4_NFS4_OK);
                     if let Ok(id) = status {
+                        EXPORT
+                            .get()
+                            .unwrap()
+                            .write()
+                            .unwrap()
+                            .remember_client(id, sessions.identity(id));
                         operation
                             .nfs_resop4_u
                             .opexchange_id
@@ -263,7 +280,9 @@ unsafe fn compound(req: *mut svc_req) -> xprt_stat {
                     operation.nfs_resop4_u.opexchange_id.eir_status
                 }
                 nfs_opnum4_NFS4_OP_CREATE_SESSION => {
-                    let status = if only {
+                    let status = if wrong_security {
+                        Err(nfsstat4_NFS4ERR_WRONG_CRED)
+                    } else if only {
                         sessions.create(first.nfs_argop4_u.opcreate_session)
                     } else {
                         Err(nfsstat4_NFS4ERR_NOT_ONLY_OP)
@@ -271,7 +290,14 @@ unsafe fn compound(req: *mut svc_req) -> xprt_stat {
                     operation.resop = first.argop;
                     operation.nfs_resop4_u.opcreate_session.csr_status =
                         status.as_ref().err().copied().unwrap_or(nfsstat4_NFS4_OK);
-                    if let Ok(reply) = status {
+                    if let Ok((reply, retired)) = status {
+                        let mut export = EXPORT.get().unwrap().write().unwrap();
+                        if export.confirm_client(
+                            first.nfs_argop4_u.opcreate_session.csa_clientid,
+                            &retired,
+                        ) {
+                            save_recovery_or_stop(&mut export);
+                        }
                         operation
                             .nfs_resop4_u
                             .opcreate_session
@@ -281,7 +307,9 @@ unsafe fn compound(req: *mut svc_req) -> xprt_stat {
                     operation.nfs_resop4_u.opcreate_session.csr_status
                 }
                 nfs_opnum4_NFS4_OP_BIND_CONN_TO_SESSION => {
-                    let result = if only {
+                    let result = if wrong_security {
+                        Err(nfsstat4_NFS4ERR_WRONG_CRED)
+                    } else if only {
                         sessions.bind(first.nfs_argop4_u.opbind_conn_to_session)
                     } else {
                         Err(nfsstat4_NFS4ERR_NOT_ONLY_OP)
@@ -299,7 +327,9 @@ unsafe fn compound(req: *mut svc_req) -> xprt_stat {
                     status
                 }
                 nfs_opnum4_NFS4_OP_DESTROY_SESSION => {
-                    let result = if only {
+                    let result = if wrong_security {
+                        Err(nfsstat4_NFS4ERR_WRONG_CRED)
+                    } else if only {
                         sessions.destroy_session(first.nfs_argop4_u.opdestroy_session.dsa_sessionid)
                     } else {
                         Err(nfsstat4_NFS4ERR_NOT_ONLY_OP)
@@ -310,10 +340,16 @@ unsafe fn compound(req: *mut svc_req) -> xprt_stat {
                     status
                 }
                 nfs_opnum4_NFS4_OP_DESTROY_CLIENTID => {
-                    let result = if only {
+                    let result = if wrong_security {
+                        Err(nfsstat4_NFS4ERR_WRONG_CRED)
+                    } else if only {
                         let id = first.nfs_argop4_u.opdestroy_clientid.dca_clientid;
-                        let has_opens = EXPORT.get().unwrap().read().unwrap().has_opens(id);
-                        sessions.destroy_client(id, has_opens)
+                        let mut export = EXPORT.get().unwrap().write().unwrap();
+                        let result = sessions.destroy_client(id, export.has_opens(id));
+                        if result.is_ok() {
+                            export.forget_client(id);
+                        }
+                        result
                     } else {
                         Err(nfsstat4_NFS4ERR_NOT_ONLY_OP)
                     };
@@ -356,7 +392,12 @@ fn error_result_size(operation: nfs_opnum4) -> usize {
     }
 }
 
-fn encode_sequence(response: &mut operations::Words, sequence: SEQUENCE4args, highest_slot: u32) {
+fn encode_sequence(
+    response: &mut operations::Words,
+    sequence: SEQUENCE4args,
+    highest_slot: u32,
+    flags: u32,
+) {
     response.word(0);
     response
         .0
@@ -365,7 +406,7 @@ fn encode_sequence(response: &mut operations::Words, sequence: SEQUENCE4args, hi
     response.word(sequence.sa_slotid);
     response.word(highest_slot);
     response.word(highest_slot);
-    response.word(0);
+    response.word(flags);
 }
 
 #[allow(non_upper_case_globals)]
@@ -416,8 +457,12 @@ unsafe fn sequence_compound(
                 final_status = error;
             }
             Ok(session::Admission::Replay(cached)) => response.0 = cached,
-            Ok(session::Admission::UncachedReplay { highest_slot }) => {
-                encode_sequence(&mut response, sequence, highest_slot);
+            Ok(session::Admission::UncachedReplay {
+                client,
+                highest_slot,
+            }) => {
+                let flags = EXPORT.get().unwrap().read().unwrap().sequence_flags(client);
+                encode_sequence(&mut response, sequence, highest_slot, flags);
                 if let Some(op) = ops.get(1) {
                     final_status = nfsstat4_NFS4ERR_RETRY_UNCACHED_REP;
                     response.0[count_offset..count_offset + 4].copy_from_slice(&2u32.to_be_bytes());
@@ -433,18 +478,27 @@ unsafe fn sequence_compound(
                 limits,
                 highest_slot,
             }) => {
-                encode_sequence(&mut response, sequence, highest_slot);
                 let mut current = operations::Current::default();
                 let export = EXPORT.get().unwrap();
                 let read = export.read().unwrap();
-                let (shared, mut exclusive) = if operations::can_execute_shared(&ops[1..], &read) {
-                    (Some(read), None)
-                } else {
-                    drop(read);
-                    let mut write = export.write().unwrap();
-                    write.trim_handle_cache();
-                    (None, Some(write))
-                };
+                let (shared, mut exclusive) =
+                    if !read.grace_expired() && operations::can_execute_shared(&ops[1..], &read) {
+                        (Some(read), None)
+                    } else {
+                        drop(read);
+                        let mut write = export.write().unwrap();
+                        if write.end_grace_if_due() {
+                            save_recovery_or_stop(&mut write);
+                        }
+                        write.trim_handle_cache();
+                        (None, Some(write))
+                    };
+                let flags = shared
+                    .as_deref()
+                    .or(exclusive.as_deref())
+                    .unwrap()
+                    .sequence_flags(client);
+                encode_sequence(&mut response, sequence, highest_slot, flags);
                 let faults = FAULTS.get().unwrap();
                 let limit = if sequence.sa_cachethis != 0 {
                     limits[1].min(limits[2]) as usize
@@ -488,7 +542,6 @@ unsafe fn sequence_compound(
                             nfs_opnum4_NFS4_OP_PUTROOTFH
                                 | nfs_opnum4_NFS4_OP_PUTFH
                                 | nfs_opnum4_NFS4_OP_SECINFO_NO_NAME
-                                | nfs_opnum4_NFS4_OP_RECLAIM_COMPLETE
                         )
                     {
                         Err(nfsstat4_NFS4ERR_WRONGSEC)
@@ -538,6 +591,9 @@ unsafe fn sequence_compound(
                             )
                         }
                     };
+                    if result.is_ok() && operations::changes_recovery(op.argop) {
+                        save_recovery_or_stop(exclusive.as_deref_mut().unwrap());
+                    }
                     response.word(if illegal {
                         nfs_opnum4_NFS4_OP_ILLEGAL
                     } else {
@@ -558,6 +614,13 @@ unsafe fn sequence_compound(
                             } else {
                                 response.0.extend(body.0);
                             }
+                        } else if final_status == nfsstat4_NFS4ERR_DENIED
+                            && matches!(
+                                op.argop,
+                                nfs_opnum4_NFS4_OP_LOCK | nfs_opnum4_NFS4_OP_LOCKT
+                            )
+                        {
+                            response.0.extend(body.0);
                         }
                         break;
                     }
@@ -714,13 +777,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let mut writable = false;
     let mut slots = session::DEFAULT_SLOTS;
+    let mut lease = session::LEASE_SECONDS;
+    let mut state_dir = None;
     let mut use_rpcbind = false;
     let mut kerberos_service = None;
     let mut faults = faults::Faults::default();
     let root = loop {
         let arg = args
             .next()
-            .ok_or("usage: vnfs-test-server [--rw] [--slots N] [--rpcbind] [--gss SERVICE] [--fail-on OP:N:STATUS] [--delay-on OP:N:MS] [--drop-reply-on OP:N] [--drop-uncached-reply-on OP:N] EXPORT [ADDRESS]")?;
+            .ok_or("usage: vnfs-test-server [--rw] [--slots N] [--lease-seconds N] [--state-dir DIRECTORY] [--rpcbind] [--gss SERVICE] [--fail-on OP:N:STATUS] [--delay-on OP:N:MS] [--drop-reply-on OP:N] [--drop-uncached-reply-on OP:N] EXPORT [ADDRESS]")?;
         if arg == "--rw" {
             writable = true;
         } else if arg == "--slots" {
@@ -730,6 +795,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|text| text.parse().ok())
                 .filter(|count| (1..=session::MAX_SLOTS).contains(count))
                 .ok_or("--slots must be between 1 and 16")?;
+        } else if arg == "--lease-seconds" {
+            let count = args.next().ok_or("missing --lease-seconds N")?;
+            lease = count
+                .to_str()
+                .and_then(|text| text.parse().ok())
+                .filter(|count| (1..=600).contains(count))
+                .ok_or("lease must be between 1 and 600 seconds")?;
+        } else if arg == "--state-dir" {
+            state_dir = Some(PathBuf::from(
+                args.next().ok_or("missing --state-dir DIRECTORY")?,
+            ));
         } else if arg == "--rpcbind" {
             use_rpcbind = true;
         } else if arg == "--gss" {
@@ -774,8 +850,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .set(kerberos_service.is_some())
         .map_err(|_| "authentication already initialized")?;
     reserve_descriptors()?;
+    session::LEASE
+        .set(lease)
+        .map_err(|_| "lease already initialized")?;
+    let mut export = export::Export::open(&root, writable)?;
+    if let Some(dir) = state_dir {
+        let dir = dir.canonicalize()?;
+        if dir.starts_with(root.canonicalize()?) {
+            return Err("recovery state must be outside the export".into());
+        }
+        export.enable_recovery(&dir, std::time::Duration::from_secs(lease.into()))?;
+    }
     EXPORT
-        .set(RwLock::new(export::Export::open(&root, writable)?))
+        .set(RwLock::new(export))
         .map_err(|_| "export already initialized")?;
     FAULTS
         .set(Mutex::new(faults))

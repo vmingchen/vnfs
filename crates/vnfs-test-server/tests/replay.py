@@ -37,12 +37,13 @@ def check(condition, message):
 
 
 class Client:
-    def __init__(self, minor, slots=1):
+    def __init__(self, minor, slots=1, *, owner=b"vnfs-replay", verifier=bytes(8), complete=True):
         self.minor = minor
         self.xids = count(1)
         self.sequence = 0
+        self.sequence_flags = 0
 
-        exchange = words(EXCHANGE_ID) + bytes(8) + opaque(b"vnfs-replay") + words(0, 0, 0)
+        exchange = words(EXCHANGE_ID) + verifier + opaque(owner) + words(0, 0, 0)
         result = self.send(self.compound(exchange), 1)
         expect_op(result, EXCHANGE_ID)
         self.client_id = result.read(8)
@@ -55,6 +56,8 @@ class Client:
         self.session = result.read(16)
         read_words(result, 2)  # CREATE_SESSION seqid and flags
         self.slots = read_words(result, 7)[5]
+        if complete:
+            expect_op(self.call(words(58, 0)), 58)
 
     def compound(self, *ops):
         return opaque(TAG) + words(self.minor, len(ops)) + b"".join(ops)
@@ -102,7 +105,7 @@ class Client:
         expect_op(reply, SEQUENCE)
         check(reply.read(16) == self.session, "reply returned the wrong session ID")
         check(
-            read_words(reply, 5) == (sequence, slot, self.slots - 1, self.slots - 1, 0),
+            read_words(reply, 5) == (sequence, slot, self.slots - 1, self.slots - 1, self.sequence_flags),
             "reply returned the wrong sequence or slot limits",
         )
 
@@ -295,15 +298,17 @@ def check_mutation_contention(minor, server_log, export):
     loser = export / "contended-loser"
     source.write_bytes(b"original")
     inode = source.stat().st_ino
+    first_sequence = client.sequence + 1
 
     def rename(slot, target):
         arguments = opaque(source.name.encode()) + opaque(target.name.encode())
-        return client.request(slot, 1, words(PUTROOTFH), words(SAVEFH), words(RENAME) + arguments)
+        sequence = first_sequence if slot == 0 else 1
+        return client.request(slot, sequence, words(PUTROOTFH), words(SAVEFH), words(RENAME) + arguments)
 
     first, second = rename(0, winner), rename(1, loser)
 
     def outcomes(success, failure):
-        client.expect_sequence(success, 0, 1)
+        client.expect_sequence(success, 0, first_sequence)
         client.expect_sequence(failure, 1, 1)
         for reply in (success, failure):
             expect_op(reply, PUTROOTFH)

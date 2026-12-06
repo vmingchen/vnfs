@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 repo=$PWD
 mode=${1:-ro}
 case "$mode" in
-    ro|rw|fault|replay|uncached|slots|large|restart|python-restart) ;;
-    *) echo "usage: $0 [ro|rw|fault|replay|uncached|slots|large|restart|python-restart]" >&2; exit 2 ;;
+    ro|rw|fault|replay|uncached|slots|large|locking|restart|python-restart) ;;
+    *) echo "usage: $0 [ro|rw|fault|replay|uncached|slots|large|locking|restart|python-restart]" >&2; exit 2 ;;
 esac
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
 test_args=(-p vnfs-test-server --test live)
@@ -126,6 +126,49 @@ for minor in 1 2; do
             diff -u <(printf '%s\n' 60) <(awk '/FAULT dropped uncached reply/{print $NF}' "$server_log")
             stop_server
         fi
+        continue
+    fi
+    if [[ $mode == locking ]]; then
+        locking_tests=crates/vnfs-test-server/tests/locking.py
+        start_server contention --rw
+        as_user python3 -B "$locking_tests" contention "$minor"
+        timeout -k 3 15 mount -t nfs \
+            -o "vers=4.$minor,port=12049,proto=tcp,sec=sys,rw,soft,timeo=5,retrans=2,retry=0,nosharecache" \
+            127.0.0.1:/ "$work/mount"
+        as_user timeout -k 5 45 python3 -B "$locking_tests" kernel "$minor" "$work/mount/data"
+        umount "$work/mount"
+        stop_server
+        start_server expiry --rw --lease-seconds 2
+        as_user python3 -B "$locking_tests" expiry "$minor" 2
+        stop_server
+        state_dir="$work/state-$minor"
+        as_user mkdir -m 0700 "$state_dir"
+        start_server seed --rw --state-dir "$state_dir" --lease-seconds 5
+        as_user python3 -B "$locking_tests" seed "$minor" "$work/reclaim-$minor"
+        stop_server
+        start_server reclaim --rw --state-dir "$state_dir" --lease-seconds 2
+        as_user python3 -B "$locking_tests" reclaim "$minor" "$work/reclaim-$minor" 5
+        stop_server
+        repeat_state="$work/repeat-state-$minor"
+        as_user mkdir -m 0700 "$repeat_state"
+        start_server repeat-seed --rw --state-dir "$repeat_state" --lease-seconds 2
+        as_user python3 -B "$locking_tests" seed "$minor" "$work/repeat-reclaim-$minor"
+        stop_server
+        start_server repeat-grace --rw --state-dir "$repeat_state" --lease-seconds 2
+        as_user python3 -B "$locking_tests" wait-and-write "$minor" "$work/repeat-reclaim-$minor" 2
+        stop_server
+        start_server repeat-restart --rw --state-dir "$repeat_state" --lease-seconds 2
+        as_user python3 -B "$locking_tests" reject-missed-grace "$minor" "$work/repeat-reclaim-$minor"
+        stop_server
+        failed_state="$work/failed-state-$minor"
+        as_user mkdir -m 0700 "$failed_state"
+        start_server persistence-error --rw --state-dir "$failed_state"
+        as_user python3 -B "$locking_tests" persistence-failure "$minor" "$failed_state"
+        server_status=0
+        wait "$server" || server_status=$?
+        server=''
+        test "$server_status" -eq 1
+        grep -q '^could not persist NFS state:' "$server_log"
         continue
     fi
     if [[ $mode == slots ]]; then

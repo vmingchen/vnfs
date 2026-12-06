@@ -8,7 +8,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
+
+use crate::locking::{ClientIdentity, Grant, Range, Recovery, StateKey, replace_range};
+use nfsv41_sys::*;
 
 const EXCLUSIVE_VERIFIER: &std::ffi::CStr = c"user.vnfs_test_server.exclusive_create";
 const MAX_HANDLES: usize = 8192;
@@ -41,8 +44,47 @@ pub struct OpenFile {
     owner: Box<[u8]>,
     handle: Handle,
     pub sequence: u32,
+    shares: u16,
     pub read: Option<Arc<File>>,
     pub write: Option<Arc<File>>,
+}
+
+struct LockState {
+    client: u64,
+    handle: Handle,
+    open: StateKey,
+    owner: Vec<u8>,
+    sequence: u32,
+    ranges: Vec<Range>,
+}
+
+pub struct Conflict<'a> {
+    pub client: u64,
+    pub owner: &'a [u8],
+    pub range: Range,
+}
+
+#[derive(Clone, Copy)]
+pub struct Share {
+    pub access: u32,
+    pub deny: u32,
+}
+
+impl Share {
+    fn bit(self) -> u16 {
+        1 << (self.access * 4 + self.deny)
+    }
+
+    fn combined(bits: u16) -> Self {
+        let mut share = Self { access: 0, deny: 0 };
+        for bit in 4..16 {
+            if bits & (1 << bit) != 0 {
+                share.access |= bit / 4;
+                share.deny |= bit % 4;
+            }
+        }
+        share
+    }
 }
 
 pub struct DirectoryStream(NonNull<libc::DIR>);
@@ -106,7 +148,11 @@ pub struct Export {
     nodes: HashMap<Handle, Node>,
     next_handle: Handle,
     identities: HashMap<(u64, u64), Handle>,
-    opens: HashMap<[u8; 12], OpenFile>,
+    opens: HashMap<StateKey, OpenFile>,
+    locks: HashMap<StateKey, LockState>,
+    clients: HashMap<u64, ClientIdentity>,
+    completed: HashSet<u64>,
+    recovery: Option<Recovery>,
     pub writable: bool,
     pub write_verifier: [u8; 8],
     open_counter: u32,
@@ -139,10 +185,174 @@ impl Export {
             next_handle: ROOT + 1,
             identities: HashMap::from([((metadata.dev(), metadata.ino()), ROOT)]),
             opens: HashMap::new(),
+            locks: HashMap::new(),
+            clients: HashMap::new(),
+            completed: HashSet::new(),
+            recovery: None,
             writable,
             write_verifier,
             open_counter: 0,
         })
+    }
+
+    pub fn enable_recovery(&mut self, path: &Path, grace: Duration) -> io::Result<()> {
+        let root = self.wire_handle(ROOT)?;
+        if root[root.len() - 4..] == [0xff; 4] {
+            return Err(io::Error::other(
+                "recovery requires export file birth times",
+            ));
+        }
+        self.recovery = Some(Recovery::open(path, &root, grace)?);
+        Ok(())
+    }
+
+    pub fn remember_client(&mut self, client: u64, identity: ClientIdentity) {
+        if self.recovery.is_some() {
+            self.clients.insert(client, identity);
+        }
+    }
+
+    pub fn forget_client(&mut self, client: u64) {
+        self.clients.remove(&client);
+        self.completed.remove(&client);
+    }
+
+    pub fn grace_expired(&self) -> bool {
+        self.recovery.as_ref().is_some_and(Recovery::grace_expired)
+    }
+
+    pub fn end_grace_if_due(&mut self) -> bool {
+        if let Some(recovery) = &mut self.recovery
+            && recovery.grace_expired()
+        {
+            recovery.end_grace();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn check_grace(&self, reclaim: bool) -> Result<(), nfsstat4> {
+        let grace = self.recovery.as_ref().is_some_and(Recovery::in_grace);
+        match (reclaim, grace) {
+            (true, false) => Err(nfsstat4_NFS4ERR_NO_GRACE),
+            (false, true) => Err(nfsstat4_NFS4ERR_GRACE),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn check_locking(&self, client: u64, reclaim: bool) -> Result<(), nfsstat4> {
+        self.check_grace(reclaim)?;
+        match (reclaim, self.completed.contains(&client)) {
+            (true, true) => Err(nfsstat4_NFS4ERR_NO_GRACE),
+            (false, false) => Err(nfsstat4_NFS4ERR_GRACE),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn sequence_flags(&self, client: u64) -> u32 {
+        if !self.completed.contains(&client)
+            && let Some(identity) = self.clients.get(&client)
+            && let Some(recovery) = &self.recovery
+            && recovery.awaiting_completion.contains(identity)
+        {
+            SEQ4_STATUS_RESTART_RECLAIM_NEEDED
+        } else {
+            0
+        }
+    }
+
+    pub fn confirm_client(&mut self, client: u64, retired: &[u64]) -> bool {
+        self.expire_clients(retired);
+        if let Some(recovery) = &mut self.recovery
+            && let Some(identity) = self.clients.get(&client)
+        {
+            recovery.awaiting_completion.retain(|prior| {
+                prior.owner != identity.owner || prior.verifier == identity.verifier
+            });
+            let count = recovery.previous.len();
+            recovery.previous.retain(|grant| {
+                grant.client.owner != identity.owner || grant.client.verifier == identity.verifier
+            });
+            return count != recovery.previous.len() || !retired.is_empty();
+        }
+        !retired.is_empty()
+    }
+
+    pub fn finish_reclaim(&mut self, client: u64, one_fs: bool) -> Result<(), nfsstat4> {
+        // A single-filesystem completion applies to filesystem migration.
+        if one_fs {
+            return Ok(());
+        }
+        if !self.completed.insert(client) {
+            return Err(nfsstat4_NFS4ERR_COMPLETE_ALREADY);
+        }
+        if let Some(recovery) = &mut self.recovery
+            && let Some(identity) = self.clients.get(&client)
+        {
+            recovery.awaiting_completion.remove(identity);
+            recovery.previous.retain(|grant| grant.client != *identity);
+        }
+        Ok(())
+    }
+
+    pub fn save_recovery(&mut self) -> io::Result<()> {
+        if self.recovery.is_none() {
+            return Ok(());
+        }
+        let mut grants = Vec::new();
+        for (key, open) in &self.opens {
+            let Some(client) = self.clients.get(&open.client) else {
+                continue;
+            };
+            let file = self.wire_handle(open.handle)?;
+            if file[file.len() - 4..] == [0xff; 4] {
+                continue;
+            }
+            let locks = self
+                .locks
+                .values()
+                .filter(|lock| lock.open == *key)
+                .flat_map(|lock| lock.ranges.iter().map(|range| (lock.owner.clone(), *range)))
+                .collect();
+            grants.push(Grant {
+                client: client.clone(),
+                file: file.to_vec(),
+                owner: open.owner.to_vec(),
+                share: open.shares,
+                locks,
+            });
+        }
+        self.recovery.as_mut().unwrap().save(grants)
+    }
+
+    pub fn reclaim_share(
+        &mut self,
+        client: u64,
+        handle: Handle,
+        owner: &[u8],
+        share: Share,
+    ) -> Result<u16, nfsstat4> {
+        let file = self
+            .wire_handle(handle)
+            .map_err(|_| nfsstat4_NFS4ERR_STALE)?;
+        let identity = self
+            .clients
+            .get(&client)
+            .ok_or(nfsstat4_NFS4ERR_RECLAIM_BAD)?;
+        let recovery = self.recovery.as_mut().ok_or(nfsstat4_NFS4ERR_NO_GRACE)?;
+        let grant = recovery
+            .previous
+            .iter_mut()
+            .find(|grant| {
+                let previous = Share::combined(grant.share);
+                grant.client == *identity
+                    && grant.file == file
+                    && grant.owner == owner
+                    && (previous.access, previous.deny) == (share.access, share.deny)
+            })
+            .ok_or(nfsstat4_NFS4ERR_RECLAIM_BAD)?;
+        Ok(std::mem::take(&mut grant.share))
     }
 
     fn node(&self, handle: Handle) -> io::Result<&Node> {
@@ -709,12 +919,14 @@ impl Export {
         client: u64,
         owner: &[u8],
         handle: Handle,
-        access: u32,
+        share: Share,
         file: File,
-    ) -> ([u8; 12], u32) {
+        reclaim_history: Option<u16>,
+    ) -> (StateKey, u32) {
+        let shares = reclaim_history.unwrap_or_else(|| share.bit());
         let file = Arc::new(file);
-        let read = (access & 1 != 0).then(|| Arc::clone(&file));
-        let write = (access & 2 != 0).then_some(file);
+        let read = (share.access & 1 != 0).then(|| Arc::clone(&file));
+        let write = (share.access & 2 != 0).then_some(file);
         if let Some((key, state)) = self.opens.iter_mut().find(|(_, state)| {
             state.client == client && state.handle == handle && state.owner.as_ref() == owner
         }) {
@@ -724,6 +936,7 @@ impl Export {
             if write.is_some() {
                 state.write = write;
             }
+            state.shares |= shares;
             state.sequence = state.sequence.wrapping_add(1).max(1);
             return (*key, state.sequence);
         }
@@ -740,11 +953,265 @@ impl Export {
                 owner: owner.into(),
                 handle,
                 sequence: 1,
+                shares,
                 read,
                 write,
             },
         );
         (key, 1)
+    }
+
+    pub fn check_share(&self, handle: Handle, share: Share) -> Result<(), nfsstat4> {
+        let conflict = self.opens.values().any(|open| {
+            let held = Share::combined(open.shares);
+            open.handle == handle
+                && (share.access & held.deny != 0 || share.deny & held.access != 0)
+        });
+        if conflict {
+            Err(nfsstat4_NFS4ERR_SHARE_DENIED)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn check_anonymous_io(&self, handle: Handle, access: u32) -> Result<(), nfsstat4> {
+        self.check_share(handle, Share { access, deny: 0 })
+            .map_err(|_| nfsstat4_NFS4ERR_LOCKED)
+    }
+
+    pub fn downgrade(&mut self, key: StateKey, share: Share) -> Result<u32, nfsstat4> {
+        let open = self
+            .opens
+            .get_mut(&key)
+            .ok_or(nfsstat4_NFS4ERR_BAD_STATEID)?;
+        let mut remaining = 0;
+        for bit in 4..16 {
+            if open.shares & (1 << bit) != 0
+                && (bit / 4) & !share.access == 0
+                && (bit % 4) & !share.deny == 0
+            {
+                remaining |= 1 << bit;
+            }
+        }
+        let combined = Share::combined(remaining);
+        if (combined.access, combined.deny) != (share.access, share.deny) {
+            return Err(nfsstat4_NFS4ERR_INVAL);
+        }
+        if self
+            .locks
+            .values()
+            .filter(|lock| lock.open == key)
+            .any(|lock| {
+                lock.ranges
+                    .iter()
+                    .any(|range| share.access & if range.write { 2 } else { 1 } == 0)
+            })
+        {
+            return Err(nfsstat4_NFS4ERR_LOCKS_HELD);
+        }
+        open.shares = remaining;
+        if share.access & 1 == 0 {
+            open.read = None;
+        }
+        if share.access & 2 == 0 {
+            open.write = None;
+        }
+        open.sequence = open.sequence.wrapping_add(1).max(1);
+        Ok(open.sequence)
+    }
+
+    pub fn lock_open(
+        &self,
+        client: u64,
+        handle: Handle,
+        key: StateKey,
+        seq: u32,
+    ) -> Result<StateKey, nfsstat4> {
+        let lock = self
+            .locks
+            .get(&key)
+            .filter(|state| state.client == client && state.handle == handle)
+            .ok_or(nfsstat4_NFS4ERR_BAD_STATEID)?;
+        if seq != 0 && seq != lock.sequence {
+            return Err(if seq < lock.sequence {
+                nfsstat4_NFS4ERR_OLD_STATEID
+            } else {
+                nfsstat4_NFS4ERR_BAD_STATEID
+            });
+        }
+        Ok(lock.open)
+    }
+
+    pub fn lock_owner(&self, key: StateKey) -> &[u8] {
+        &self.locks[&key].owner
+    }
+
+    pub fn conflict(
+        &self,
+        client: u64,
+        handle: Handle,
+        owner: &[u8],
+        range: Range,
+    ) -> Option<Conflict<'_>> {
+        self.locks
+            .values()
+            .filter(|lock| lock.handle == handle && (lock.client != client || lock.owner != owner))
+            .find_map(|lock| {
+                lock.ranges
+                    .iter()
+                    .find(|held| held.overlaps(range) && (held.write || range.write))
+                    .map(|&range| Conflict {
+                        client: lock.client,
+                        owner: &lock.owner,
+                        range,
+                    })
+            })
+    }
+
+    fn update_lock_ranges(
+        &self,
+        client: u64,
+        handle: Handle,
+        owner: &[u8],
+        key: StateKey,
+        range: Range,
+        acquire: bool,
+    ) -> Result<Vec<(StateKey, Vec<Range>)>, nfsstat4> {
+        let mut total: usize = self.locks.values().map(|lock| lock.ranges.len()).sum();
+        let mut updates = Vec::new();
+        for (&id, lock) in &self.locks {
+            if lock.client == client && lock.handle == handle && lock.owner == owner {
+                let mut ranges = lock.ranges.clone();
+                replace_range(&mut ranges, range, acquire && id == key);
+                total = total - lock.ranges.len() + ranges.len();
+                updates.push((id, ranges));
+            }
+        }
+        if !self.locks.contains_key(&key) && acquire {
+            total += 1;
+            updates.push((key, vec![range]));
+        }
+        if total > MAX_HANDLES {
+            return Err(nfsstat4_NFS4ERR_RESOURCE);
+        }
+        Ok(updates)
+    }
+
+    pub fn acquire_lock(
+        &mut self,
+        client: u64,
+        handle: Handle,
+        open: StateKey,
+        owner: &[u8],
+        range: Range,
+        reclaim: bool,
+    ) -> Result<(StateKey, u32), nfsstat4> {
+        let existing = self
+            .locks
+            .iter()
+            .find_map(|(&key, lock)| (lock.open == open && lock.owner == owner).then_some(key));
+        if existing.is_none() && (self.locks.len() >= MAX_HANDLES || self.open_counter == u32::MAX)
+        {
+            return Err(nfsstat4_NFS4ERR_RESOURCE);
+        }
+        let key = existing.unwrap_or_else(|| {
+            let mut key = [0; 12];
+            key[..8].copy_from_slice(&client.to_be_bytes());
+            key[8..].copy_from_slice(&(self.open_counter + 1).to_be_bytes());
+            key
+        });
+        let updates = self.update_lock_ranges(client, handle, owner, key, range, true)?;
+        if reclaim {
+            let file = self
+                .wire_handle(handle)
+                .map_err(|_| nfsstat4_NFS4ERR_STALE)?;
+            let identity = self
+                .clients
+                .get(&client)
+                .ok_or(nfsstat4_NFS4ERR_RECLAIM_BAD)?;
+            let open_owner = &self.opens[&open].owner;
+            let grant = self
+                .recovery
+                .as_mut()
+                .ok_or(nfsstat4_NFS4ERR_NO_GRACE)?
+                .previous
+                .iter_mut()
+                .find(|grant| {
+                    grant.client == *identity
+                        && grant.file == file
+                        && grant.owner == open_owner.as_ref()
+                        && grant
+                            .locks
+                            .iter()
+                            .any(|(name, old)| name == owner && old.contains(range))
+                })
+                .ok_or(nfsstat4_NFS4ERR_RECLAIM_BAD)?;
+            let mut pending = Vec::new();
+            grant.locks.retain(|(name, old)| {
+                if name == owner && old.contains(range) {
+                    old.subtract(range, &mut pending);
+                    false
+                } else {
+                    true
+                }
+            });
+            grant
+                .locks
+                .extend(pending.into_iter().map(|range| (owner.to_vec(), range)));
+        }
+
+        if existing.is_none() {
+            self.open_counter += 1;
+            self.locks.insert(
+                key,
+                LockState {
+                    client,
+                    handle,
+                    open,
+                    owner: owner.into(),
+                    sequence: 0,
+                    ranges: Vec::new(),
+                },
+            );
+        }
+        for (updated, ranges) in updates {
+            self.locks.get_mut(&updated).unwrap().ranges = ranges;
+        }
+        let lock = self.locks.get_mut(&key).unwrap();
+        lock.sequence = lock.sequence.wrapping_add(1).max(1);
+        Ok((key, lock.sequence))
+    }
+
+    pub fn unlock(&mut self, key: StateKey, range: Range) -> Result<u32, nfsstat4> {
+        let unlocking = &self.locks[&key];
+        let updates = self.update_lock_ranges(
+            unlocking.client,
+            unlocking.handle,
+            &unlocking.owner,
+            key,
+            range,
+            false,
+        )?;
+        for (updated, ranges) in updates {
+            self.locks.get_mut(&updated).unwrap().ranges = ranges;
+        }
+        let state = self.locks.get_mut(&key).unwrap();
+        state.sequence = state.sequence.wrapping_add(1).max(1);
+        Ok(state.sequence)
+    }
+
+    pub fn free_lock(&mut self, client: u64, key: StateKey, seq: u32) -> Result<(), nfsstat4> {
+        let handle = self
+            .locks
+            .get(&key)
+            .ok_or(nfsstat4_NFS4ERR_BAD_STATEID)?
+            .handle;
+        self.lock_open(client, handle, key, seq)?;
+        if !self.locks[&key].ranges.is_empty() {
+            return Err(nfsstat4_NFS4ERR_LOCKS_HELD);
+        }
+        self.locks.remove(&key);
+        Ok(())
     }
 
     pub fn state_file(&self, client: u64, handle: Handle, key: [u8; 12]) -> Option<&OpenFile> {
@@ -761,6 +1228,10 @@ impl Export {
         if clients.is_empty() {
             return;
         }
+        for &client in clients {
+            self.forget_client(client);
+        }
+        self.locks.retain(|_, lock| !clients.contains(&lock.client));
         let mut handles = HashSet::new();
         self.opens.retain(|_, state| {
             if clients.contains(&state.client) {
@@ -775,6 +1246,7 @@ impl Export {
     }
 
     pub fn close_state(&mut self, handle: Handle, key: [u8; 12]) {
+        self.locks.retain(|_, lock| lock.open != key);
         self.opens.remove(&key);
         self.forget_unlinked(handle);
     }
@@ -916,6 +1388,33 @@ mod tests {
     }
 
     #[test]
+    fn partial_unlock_respects_range_budget() {
+        let fixture = Fixture::new();
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let key = [1; 12];
+        let ranges: Vec<_> = (0..MAX_HANDLES)
+            .map(|index| Range::new(index as u64 * 4, 3, true).unwrap())
+            .collect();
+        export.locks.insert(
+            key,
+            LockState {
+                client: 0,
+                handle: ROOT,
+                open: [0; 12],
+                owner: vec![],
+                sequence: 1,
+                ranges: ranges.clone(),
+            },
+        );
+        assert_eq!(
+            export.unlock(key, Range::new(1, 1, true).unwrap()),
+            Err(nfsstat4_NFS4ERR_RESOURCE)
+        );
+        assert_eq!(export.locks[&key].ranges, ranges);
+        assert_eq!(export.locks[&key].sequence, 1);
+    }
+
+    #[test]
     fn failed_create_does_not_leave_a_directory_entry() {
         let fixture = Fixture::new();
         let mut export = Export::open(&fixture.0, true).unwrap();
@@ -944,7 +1443,14 @@ mod tests {
             .unwrap();
         let handle = export.resolve_handle(wire).unwrap();
         let opened = export.open_data(handle, true, false).unwrap();
-        export.register_open(42, b"owner", handle, 1, opened);
+        export.register_open(
+            42,
+            b"owner",
+            handle,
+            Share { access: 1, deny: 0 },
+            opened,
+            None,
+        );
         std::fs::remove_file(fixture.0.join("file")).unwrap();
         export.expire_clients(&[41]);
         assert!(export.has_opens(42));

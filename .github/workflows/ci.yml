@@ -629,6 +629,8 @@ jobs:
         run: |
           ./scripts/test-vnfs-server.sh slots
           ./scripts/test-vnfs-server.sh large
+      - name: Verify locking, lease expiry, and reclaim
+        run: ./scripts/test-vnfs-server.sh locking
       - name: Verify open-file recovery across server restart
         run: ./scripts/test-vnfs-server.sh restart
       - name: Verify nfs4fs reader recovery across server restart

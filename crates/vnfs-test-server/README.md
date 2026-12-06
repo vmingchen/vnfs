@@ -40,8 +40,21 @@ Exclusive creation stores the verifier in an extended attribute on the new inode
 before exposing the name. The export filesystem must support Linux O_TMPFILE and
 user extended attributes for this mode.
 
-Locking, delegations, and other optional v4.2 operations are outside the
-current test coverage.
+The server enforces OPEN share reservations and supports OPEN_DOWNGRADE,
+advisory byte-range LOCK, LOCKT and LOCKU, and lock-state cleanup on CLOSE
+and lease expiry. Conflicting blocking lock requests return a denial for the
+client to retry. The fixture does not send lock notifications or issue
+delegations, and its advisory locks coordinate NFS clients using this daemon.
+
+By default leases last 60 seconds and a restart discards all live lock state.
+Set `--lease-seconds N` from 1 to 600 to run shorter lease tests. To exercise
+protocol reclaim across daemon restarts, pass `--state-dir DIRECTORY` on both
+runs. The directory must already exist, have private permissions, and be
+outside the export. The backing filesystem must expose birth times for durable
+filehandles. The daemon enters grace when the ledger contains previous grants,
+allows the prior client to reclaim its opens and locks, and blocks new
+conflicting state until grace ends. A shorter configured lease cannot shorten
+the prior server's grace window.
 
 For a Kerberos-only fixture, build with `--features rpcsec-gss` and pass
 `--gss nfs@hostname`. NTIRPC obtains the service credentials from the configured
@@ -84,6 +97,7 @@ uses private network and mount namespaces and runs the server unprivileged.
 ./scripts/test-vnfs-server.sh uncached
 ./scripts/test-vnfs-server.sh slots
 ./scripts/test-vnfs-server.sh large
+./scripts/test-vnfs-server.sh locking
 ./scripts/test-vnfs-server.sh restart
 ./scripts/test-vnfs-server.sh python-restart
 ```
@@ -103,6 +117,9 @@ competing RENAME requests across slots. The Rust session unit tests also
 exercise sequence-number wraparound. The large mode
 traverses 9,000 files with filehandle attributes, resumes a READDIR
 continuation, and verifies old filehandles and live opens under cache pressure.
+The locking mode exercises share conflicts, partial unlocks, Linux fcntl
+contention, lease expiration, and OPEN and LOCK reclaim after restarting the
+same export. It also verifies that a durable state failure drops the reply.
 The Python restart mode runs the same nfs4fs reader-recovery test as the
 Ganesha job. It uses `.venv/bin/python` by default. Set
 `VFSI_NFS_TEST_PYTHON` to use another environment with nfs4fs and pytest.
