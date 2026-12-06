@@ -863,13 +863,17 @@ fn conflict_policies_preserve_hard_links_and_reject_self_copy() {
 fn layouts_permissions_and_stats() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let (t, fs) = fixture();
-    std::fs::set_permissions(
-        t.path().join("src/a"),
-        std::fs::Permissions::from_mode(0o640),
-    )
-    .unwrap();
+    let modes = [("a", 0o640), ("nested/b", 0o620), ("empty", 0o604)];
+    for (path, mode) in modes {
+        std::fs::set_permissions(
+            t.path().join("src").join(path),
+            std::fs::Permissions::from_mode(mode),
+        )
+        .unwrap();
+    }
     copy_items(&fs, &["/src"], "/container", TransferOptions::new()).unwrap();
     assert!(t.path().join("container/src/nested/b").exists());
+    assert!(fs.calls.borrow().attrs.is_empty());
     copy_items(
         &fs,
         &["/src"],
@@ -879,16 +883,20 @@ fn layouts_permissions_and_stats() {
             .with_preserve_permissions(true),
     )
     .unwrap();
-    assert!(t.path().join("contents/nested/b").exists());
-    assert_eq!(fs.calls.borrow().attrs, [1, 1, 1]);
-    assert_eq!(
-        std::fs::metadata(t.path().join("contents/a"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o640
-    );
+    // The empty file can share a batch with either sibling. Verify all
+    // file updates independently of the filesystem's enumeration order.
+    assert_eq!(fs.calls.borrow().attrs.iter().sum::<usize>(), modes.len());
+    for (path, mode) in modes {
+        assert_eq!(
+            std::fs::metadata(t.path().join("contents").join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            mode,
+            "{path}"
+        );
+    }
     symlink("a", t.path().join("src/link")).unwrap();
     let s = tree_stats(&fs, "/src", ListDirOptions::new()).unwrap();
     assert_eq!(
