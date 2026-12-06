@@ -50,10 +50,13 @@ cargo run -p vnfs-test-server -- --rw --drop-reply-on CREATE:1 /absolute/path/to
   matching compound. It counts successful matching operations within requests
   for which the client asks to cache the reply. A retry can retrieve the
   cached result.
-- Both options can be repeated. Occurrences are counted across sessions in
-  server processing order. Replays do not advance the counters.
-  Operation names are `LOOKUP`, `GETATTR`, `READDIR`, `OPEN`, `READ`,
-  `WRITE`, `COMMIT`, `CREATE`, `REMOVE`, and `RENAME`.
+- `--drop-uncached-reply-on OP:N` disconnects the client after executing the
+  Nth successful matching operation among requests that did not ask to cache
+  the reply. Use it to test how clients handle an unknown mutation outcome.
+- Rules can be repeated. Occurrences are counted across sessions in server
+  processing order. Replays do not advance the counters. Operation names are
+  `LOOKUP`, `GETATTR`, `READDIR`, `OPEN`, `CLOSE`, `READ`, `WRITE`, `COMMIT`,
+  `COPY`, `CREATE`, `REMOVE`, and `RENAME`.
 
 ## Live checks
 
@@ -65,7 +68,9 @@ uses private network and mount namespaces and runs the server unprivileged.
 ./scripts/test-vnfs-server.sh rw
 ./scripts/test-vnfs-server.sh fault
 ./scripts/test-vnfs-server.sh replay
+./scripts/test-vnfs-server.sh uncached
 ./scripts/test-vnfs-server.sh restart
+./scripts/test-vnfs-server.sh python-restart
 ```
 
 The first two modes exercise the Linux kernel and vNFS clients on both minor
@@ -75,7 +80,11 @@ before replying. It also sends cacheable WRITE, COMMIT, and RENAME compounds,
 then reconnects and replays the same slot sequence. The checks verify the
 write verifier, file contents, and renamed inode. The restart mode reuses the
 same backing directory and verifies that the vNFS client reopens live file
-descriptors and preserves their read positions.
+descriptors and preserves their read positions. The uncached mode checks
+lost CLOSE replies on both minor versions and lost COPY replies on NFSv4.2.
+The Python restart mode runs the same nfs4fs reader-recovery test as the
+Ganesha job. It uses `.venv/bin/python` by default. Set
+`VFSI_NFS_TEST_PYTHON` to use another environment with nfs4fs and pytest.
 
 To run the repository's local NFS job against this daemon, use
 `./scripts/test-ci-local.sh --managed-test-nfs nfs` with a running local rpcbind

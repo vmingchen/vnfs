@@ -1,26 +1,40 @@
 #!/usr/bin/env bash
-# Verify the standalone server through a kernel mount and the native vNFS client.
+# Verify the standalone server through kernel mounts, Rust clients, and nfs4fs.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 repo=$PWD
 mode=${1:-ro}
 case "$mode" in
-    ro|rw|fault|replay|restart) ;;
-    *) echo "usage: $0 [ro|rw|fault|replay|restart]" >&2; exit 2 ;;
+    ro|rw|fault|replay|uncached|restart|python-restart) ;;
+    *) echo "usage: $0 [ro|rw|fault|replay|uncached|restart|python-restart]" >&2; exit 2 ;;
 esac
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
-package=vnfs-test-server
-target=live
-if [[ $mode == restart ]]; then package=vnfs; target=nfs_recovery; fi
+test_args=(-p vnfs-test-server --test live)
+python_test=''
+case "$mode" in
+    restart) test_args=(-p vnfs --test nfs_recovery) ;;
+    uncached) test_args=(-p vfsi-nfs --features server-copy --lib) ;;
+    python-restart)
+        python_test=${VFSI_NFS_TEST_PYTHON:-.venv/bin/python}
+        [[ $python_test == /* ]] || python_test="$repo/$python_test"
+        if [[ ! -x $python_test ]]; then
+            echo 'Set VFSI_NFS_TEST_PYTHON to a Python environment with nfs4fs and pytest installed' >&2
+            exit 2
+        fi
+        ;;
+esac
 cargo build -p vnfs-test-server --locked
-test_binary=$(cargo test -p "$package" --test "$target" --locked --no-run --message-format=json |
-    python3 -c 'import json,sys
+test_binary=''
+if [[ -z $python_test ]]; then
+    test_binary=$(cargo test "${test_args[@]}" --locked --no-run --message-format=json |
+        python3 -c 'import json,sys
 for line in sys.stdin:
     item=json.loads(line)
-    if item["reason"]=="compiler-artifact" and item["target"]["kind"]==["test"] and item.get("executable"):
+    if item["reason"]=="compiler-artifact" and item["profile"]["test"] and item.get("executable"):
         print(item["executable"])')
-test -x "$test_binary"
+    test -x "$test_binary"
+fi
 work=$(mktemp -d /tmp/vnfs-test-server.XXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/export/nested" "$work/mount"
@@ -33,14 +47,14 @@ Path(sys.argv[1]).write_bytes((data * 8356)[: 2 * 1024 * 1024])
 PY
 
 sudo -n unshare --net --mount --propagation private \
-    bash -s -- "$repo" "$work" "$(id -u)" "$(id -g)" "$PATH" "$CARGO_TARGET_DIR" "$test_binary" "$mode" <<'FIXTURE'
+    bash -s -- "$repo" "$work" "$(id -u)" "$(id -g)" "$PATH" "$CARGO_TARGET_DIR" "$test_binary" "$mode" "$python_test" <<'FIXTURE'
 set -euo pipefail
 repo=$1 work=$2 uid=$3 gid=$4
 export PATH=$5 CARGO_TARGET_DIR=$6
-test_binary=$7 mode=$8
+test_binary=$7 mode=$8 python_test=$9
 options=()
 mount_mode=$mode
-if [[ $mode == rw || $mode == replay || $mode == restart ]]; then
+if [[ $mode == rw || $mode == replay || $mode == uncached || $mode == *restart ]]; then
     options+=(--rw)
     mount_mode=rw
 fi
@@ -79,9 +93,10 @@ as_user() {
 
 start_server() {
     local phase=$1
+    shift
     server_log="$work/server-$minor-$phase.log"
     setpriv --reuid "$uid" --regid "$gid" --init-groups \
-        "$CARGO_TARGET_DIR/debug/vnfs-test-server" "${options[@]}" \
+        "$CARGO_TARGET_DIR/debug/vnfs-test-server" "${options[@]}" "$@" \
         "$work/export" 127.0.0.1:12049 > "$server_log" 2>&1 &
     server=$!
     for _ in {1..50}; do
@@ -94,14 +109,38 @@ start_server() {
 
 cd "$repo"
 for minor in 1 2; do
+    if [[ $mode == uncached ]]; then
+        start_server close --drop-uncached-reply-on CLOSE:1
+        as_user env VFSI_TEST_SERVER_ENDPOINT=127.0.0.1:12049 VFSI_TEST_SERVER_MINOR="$minor" \
+            timeout -k 5 60 "$test_binary" --ignored --exact \
+            nfs::tests::test_server_uncached_close_reply_loss_recovers_cleanup
+        diff -u <(printf '%s\n' 4) <(awk '/FAULT dropped uncached reply/{print $NF}' "$server_log")
+        stop_server
+        if [[ $minor == 2 ]]; then
+            start_server copy --drop-uncached-reply-on COPY:1 --drop-uncached-reply-on COPY:2
+            as_user env VFSI_TEST_SERVER_ENDPOINT=127.0.0.1:12049 \
+                timeout -k 5 60 "$test_binary" --ignored --exact \
+                nfs::tests::test_server_uncached_copy_reply_loss_preserves_unknown_outcome
+            diff -u <(printf '%s\n' 60) <(awk '/FAULT dropped uncached reply/{print $NF}' "$server_log")
+            stop_server
+        fi
+        continue
+    fi
     start_server initial
-    if [[ $mode == restart ]]; then
+    if [[ $mode == *restart ]]; then
         control="$work/control-$minor"
         as_user mkdir "$control"
-        setpriv --reuid "$uid" --regid "$gid" --init-groups \
-            env VNFS_TEST_HOST=127.0.0.1:12049 VNFS_TEST_MINOR="$minor" \
-            VNFS_RECOVERY_CONTROL_DIR="$control" timeout -k 5 120 \
-            "$test_binary" --ignored --exact read_recovers_after_server_restart_and_reopens_live_descriptor &
+        if [[ $mode == python-restart ]]; then
+            restart_test=(env VFSI_NFS_SERVER=127.0.0.1:12049 VFSI_NFS_MINOR="$minor"
+                VFSI_NFS_REQUIRED=1 VFSI_NFS_TEST_ROOT=nested NFS4FS_RECOVERY_CONTROL_DIR="$control"
+                timeout -k 5 120 "$python_test" -m pytest -q -p no:cacheprovider
+                adapters/nfs4fs/tests/test_nfs_integration.py::test_python_reader_recovers_across_server_restart)
+        else
+            restart_test=(env VNFS_TEST_HOST=127.0.0.1:12049 VNFS_TEST_MINOR="$minor"
+                VNFS_RECOVERY_CONTROL_DIR="$control" timeout -k 5 120
+                "$test_binary" --ignored --exact read_recovers_after_server_restart_and_reopens_live_descriptor)
+        fi
+        setpriv --reuid "$uid" --regid "$gid" --init-groups "${restart_test[@]}" &
         tester=$!
         for _ in {1..200}; do
             if [[ -f $control/ready ]] || ! kill -0 "$tester" 2>/dev/null; then break; fi

@@ -524,7 +524,7 @@ unsafe fn sequence_compound(
                         break;
                     }
                     response.0.extend(body.0);
-                    if sequence.sa_cachethis != 0 && faults.after_operation(op.argop) {
+                    if faults.after_operation(op.argop, sequence.sa_cachethis != 0) {
                         drop_reply = Some(op.argop);
                     }
                 }
@@ -542,7 +542,11 @@ unsafe fn sequence_compound(
         }
         drop(sessions);
         if let Some(operation) = drop_reply {
-            eprintln!("FAULT dropped reply after operation {operation}");
+            if sequence.sa_cachethis == 0 {
+                eprintln!("FAULT dropped uncached reply after operation {operation}");
+            } else {
+                eprintln!("FAULT dropped reply after operation {operation}");
+            }
             // The request retains the transport. Shutdown makes the loss
             // visible immediately while NTIRPC still owns the descriptor.
             libc::shutdown((*(*req).rq_xprt).xp_fd, libc::SHUT_RDWR);
@@ -668,7 +672,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let root = loop {
         let arg = args
             .next()
-            .ok_or("usage: vnfs-test-server [--rw] [--rpcbind] [--gss SERVICE] [--fail-on OP:N:STATUS] [--drop-reply-on OP:N] EXPORT [ADDRESS]")?;
+            .ok_or("usage: vnfs-test-server [--rw] [--rpcbind] [--gss SERVICE] [--fail-on OP:N:STATUS] [--drop-reply-on OP:N] [--drop-uncached-reply-on OP:N] EXPORT [ADDRESS]")?;
         if arg == "--rw" {
             writable = true;
         } else if arg == "--rpcbind" {
@@ -676,13 +680,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else if arg == "--gss" {
             let service = args.next().ok_or("missing --gss SERVICE")?;
             kerberos_service = Some(std::ffi::CString::new(service.as_encoded_bytes())?);
-        } else if arg == "--fail-on" || arg == "--drop-reply-on" {
+        } else if arg == "--fail-on"
+            || arg == "--drop-reply-on"
+            || arg == "--drop-uncached-reply-on"
+        {
             let spec = args.next().ok_or("missing fault rule")?;
             let spec = spec.to_str().ok_or("fault rule must be UTF-8")?;
             if arg == "--fail-on" {
                 faults.add_failure(spec)?;
             } else {
-                faults.add_drop_reply(spec)?;
+                faults.add_drop_reply(spec, arg == "--drop-reply-on")?;
             }
         } else if arg == "--" {
             break PathBuf::from(args.next().ok_or("missing export directory")?);

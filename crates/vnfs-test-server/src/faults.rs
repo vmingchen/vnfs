@@ -17,6 +17,8 @@ impl Trigger {
             "GETATTR" => nfs_opnum4_NFS4_OP_GETATTR,
             "READDIR" => nfs_opnum4_NFS4_OP_READDIR,
             "OPEN" => nfs_opnum4_NFS4_OP_OPEN,
+            "CLOSE" => nfs_opnum4_NFS4_OP_CLOSE,
+            "COPY" => nfs_opnum4_NFS4_OP_COPY,
             "READ" => nfs_opnum4_NFS4_OP_READ,
             "WRITE" => nfs_opnum4_NFS4_OP_WRITE,
             "COMMIT" => nfs_opnum4_NFS4_OP_COMMIT,
@@ -47,7 +49,7 @@ impl Trigger {
 #[derive(Default)]
 pub struct Faults {
     failures: Vec<(Trigger, nfsstat4)>,
-    dropped_replies: Vec<Trigger>,
+    dropped_replies: Vec<(Trigger, bool)>,
 }
 
 impl Faults {
@@ -66,8 +68,9 @@ impl Faults {
         Ok(())
     }
 
-    pub fn add_drop_reply(&mut self, spec: &str) -> Result<(), &'static str> {
-        self.dropped_replies.push(Trigger::parse(spec)?);
+    pub fn add_drop_reply(&mut self, spec: &str, cache_reply: bool) -> Result<(), &'static str> {
+        self.dropped_replies
+            .push((Trigger::parse(spec)?, cache_reply));
         Ok(())
     }
 
@@ -81,11 +84,32 @@ impl Faults {
         failure
     }
 
-    pub fn after_operation(&mut self, operation: nfs_opnum4) -> bool {
+    pub fn after_operation(&mut self, operation: nfs_opnum4, cache_reply: bool) -> bool {
         let mut drop = false;
-        for trigger in &mut self.dropped_replies {
-            drop |= trigger.fires(operation);
+        for (trigger, cached) in &mut self.dropped_replies {
+            if *cached == cache_reply {
+                drop |= trigger.fires(operation);
+            }
         }
         drop
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_and_uncached_rules_count_only_matching_operations() {
+        let mut faults = Faults::default();
+        faults.add_drop_reply("CLOSE:1", true).unwrap();
+        faults.add_drop_reply("CLOSE:2", false).unwrap();
+        faults.add_drop_reply("COPY:1", false).unwrap();
+        assert!(!faults.after_operation(nfs_opnum4_NFS4_OP_CLOSE, false));
+        assert!(faults.after_operation(nfs_opnum4_NFS4_OP_CLOSE, true));
+        assert!(!faults.after_operation(nfs_opnum4_NFS4_OP_COPY, true));
+        assert!(faults.after_operation(nfs_opnum4_NFS4_OP_COPY, false));
+        assert!(faults.after_operation(nfs_opnum4_NFS4_OP_CLOSE, false));
+        assert!(!faults.after_operation(nfs_opnum4_NFS4_OP_CLOSE, false));
     }
 }

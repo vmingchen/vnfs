@@ -604,6 +604,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       - name: Install NFS client and native build dependencies
         run: |
           sudo apt-get update
@@ -621,8 +624,16 @@ jobs:
         run: |
           ./scripts/test-vnfs-server.sh fault
           ./scripts/test-vnfs-server.sh replay
+          ./scripts/test-vnfs-server.sh uncached
       - name: Verify open-file recovery across server restart
         run: ./scripts/test-vnfs-server.sh restart
+      - name: Verify nfs4fs reader recovery across server restart
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install maturin fsspec pytest
+          .venv/bin/pip install -e adapters/vfsi-fsspec
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --locked --manifest-path adapters/nfs4fs/Cargo.toml
+          ./scripts/test-vnfs-server.sh python-restart
 
   nfs-integration:
     runs-on: ubuntu-26.04
