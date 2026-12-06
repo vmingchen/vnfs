@@ -12,6 +12,8 @@ use std::time::UNIX_EPOCH;
 
 const EXCLUSIVE_VERIFIER: &std::ffi::CStr = c"user.vnfs_test_server.exclusive_create";
 const MAX_HANDLES: usize = 8192;
+const TRIM_AT: usize = MAX_HANDLES * 3 / 4;
+const TRIM_TO: usize = MAX_HANDLES / 2;
 pub const FD_BUDGET: libc::rlim_t = (2 * MAX_HANDLES + 512) as libc::rlim_t;
 
 pub type Handle = u64;
@@ -25,6 +27,13 @@ struct Node {
     file: File,
     parent: Handle,
     identity: FileIdentity,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryHandles {
+    Omit,
+    Recoverable,
+    Pin,
 }
 
 pub struct OpenFile {
@@ -208,7 +217,7 @@ impl Export {
         &mut self,
         parent: Handle,
         name: &[u8],
-        needs_handle: bool,
+        handles: DirectoryHandles,
     ) -> io::Result<(Metadata, WireHandle)> {
         let file = open_component(self.directory(parent)?, &component(name)?)?;
         let metadata = file.metadata()?;
@@ -217,32 +226,88 @@ impl Export {
             return Err(io::Error::from_raw_os_error(libc::EXDEV));
         }
         let wire = self.encode_handle(&identity);
-        if needs_handle {
+        // Durable wire handles can be resolved later without pinning every
+        // entry when one READDIR page reaches the cache trim threshold.
+        if handles == DirectoryHandles::Pin
+            || (handles == DirectoryHandles::Recoverable
+                && (self.nodes.len() < TRIM_AT || identity[24..] == [0xff; 4]))
+        {
             self.register_file(parent, file)?;
         }
         Ok((metadata, wire))
     }
 
-    pub fn resolve_handle(&mut self, wire: WireHandle) -> io::Result<Handle> {
+    pub fn can_scan_directory(&self, mut directory: Handle) -> bool {
+        loop {
+            let Ok(node) = self.node(directory) else {
+                return false;
+            };
+            if !allows_access(&node.file, libc::R_OK | libc::X_OK).unwrap_or(false) {
+                return false;
+            }
+            if directory == ROOT {
+                return true;
+            }
+            directory = node.parent;
+        }
+    }
+
+    pub fn cached_handle(&self, wire: &WireHandle) -> io::Result<Option<Handle>> {
         let (root, object) = wire.split_at(ID_SIZE);
-        if root != self.nodes[&ROOT].identity {
+        if root != self.nodes[&ROOT].identity || root[..8] != object[..8] {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
         let device = u64::from_be_bytes(object[..8].try_into().unwrap());
         let inode = u64::from_be_bytes(object[8..16].try_into().unwrap());
-        if let Some(&handle) = self.identities.get(&(device, inode)) {
-            return if self.nodes[&handle].identity == object {
-                Ok(handle)
-            } else {
-                Err(io::Error::from_raw_os_error(libc::ESTALE))
-            };
+        match self.identities.get(&(device, inode)).copied() {
+            Some(handle) if self.nodes[&handle].identity == object => Ok(Some(handle)),
+            Some(_) => Err(io::Error::from_raw_os_error(libc::ESTALE)),
+            None if object[24..] == [0xff; 4] => Err(io::Error::from_raw_os_error(libc::ESTALE)),
+            None => Ok(None),
         }
-        if object[24..] == [0xff; 4] || root[..8] != object[..8] {
-            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+    }
+
+    pub fn resolve_handle(&mut self, wire: WireHandle) -> io::Result<Handle> {
+        if let Some(handle) = self.cached_handle(&wire)? {
+            return Ok(handle);
         }
-        // A restarted daemon resolves the exact object again under its pinned
-        // export. Checking the birth time prevents aliasing a reused inode.
+        let object = &wire[ID_SIZE..];
+        let device = u64::from_be_bytes(object[..8].try_into().unwrap());
+        let inode = u64::from_be_bytes(object[8..16].try_into().unwrap());
+        // A cold handle resolves to the exact object under the pinned export.
+        // The birth time prevents aliasing a reused inode.
         self.find_handle(device, inode, object)
+    }
+
+    /// Run only when no compound holds handles into this export. Ancestors of
+    /// cached objects and live OPEN state retain their original handle IDs.
+    pub fn trim_handle_cache(&mut self) {
+        if self.nodes.len() < TRIM_AT {
+            return;
+        }
+        let mut pinned = HashSet::from([ROOT]);
+        pinned.extend(self.nodes.values().map(|node| node.parent));
+        pinned.extend(self.opens.values().map(|state| state.handle));
+        let mut scannable = HashMap::new();
+        let mut to_remove: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|(handle, node)| {
+                !pinned.contains(handle)
+                    && node.identity[24..] != [0xff; 4]
+                    && *scannable
+                        .entry(node.parent)
+                        .or_insert_with(|| self.can_scan_directory(node.parent))
+            })
+            .map(|(&handle, _)| handle)
+            .collect();
+        to_remove.sort_unstable();
+        for handle in to_remove.into_iter().take(self.nodes.len() - TRIM_TO) {
+            let node = self.nodes.remove(&handle).unwrap();
+            let device = u64::from_be_bytes(node.identity[..8].try_into().unwrap());
+            let inode = u64::from_be_bytes(node.identity[8..16].try_into().unwrap());
+            self.identities.remove(&(device, inode));
+        }
     }
 
     fn find_handle(&mut self, device: u64, inode: u64, identity: &[u8]) -> io::Result<Handle> {
@@ -578,7 +643,6 @@ impl Export {
         checked(unsafe { libc::renameat(source, old_name.as_ptr(), target, new_name.as_ptr()) })?;
         if let Some(handle) = moved
             && let Some(node) = self.nodes.get_mut(&handle)
-            && node.file.metadata()?.is_dir()
         {
             node.parent = destination;
         }
@@ -751,6 +815,26 @@ fn open_component(directory: &File, name: &std::ffi::CStr) -> io::Result<File> {
     })
 }
 
+pub fn allows_access(file: &File, mode: libc::c_int) -> io::Result<bool> {
+    // SAFETY: The empty path refers to the live O_PATH descriptor.
+    let result = unsafe {
+        libc::faccessat(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            mode,
+            libc::AT_EMPTY_PATH | libc::AT_EACCESS,
+        )
+    };
+    if result == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EACCES | libc::EROFS) => Ok(false),
+        _ => Err(error),
+    }
+}
+
 fn file_identity(metadata: &Metadata, boot: [u8; 8]) -> FileIdentity {
     let mut identity = [0; ID_SIZE];
     identity[..8].copy_from_slice(&metadata.dev().to_be_bytes());
@@ -849,11 +933,15 @@ mod tests {
         let fixture = Fixture::new();
         std::fs::write(fixture.0.join("file"), b"payload").unwrap();
         let mut export = Export::open(&fixture.0, true).unwrap();
-        let (metadata, _) = export.directory_entry(ROOT, b"file", false).unwrap();
+        let (metadata, _) = export
+            .directory_entry(ROOT, b"file", DirectoryHandles::Omit)
+            .unwrap();
         assert_eq!(metadata.len(), 7);
         assert_eq!(export.nodes.len(), 1);
 
-        let (_, wire) = export.directory_entry(ROOT, b"file", true).unwrap();
+        let (_, wire) = export
+            .directory_entry(ROOT, b"file", DirectoryHandles::Recoverable)
+            .unwrap();
         let handle = export.resolve_handle(wire).unwrap();
         let opened = export.open_data(handle, true, false).unwrap();
         export.register_open(42, b"owner", handle, 1, opened);

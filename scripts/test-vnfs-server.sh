@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 repo=$PWD
 mode=${1:-ro}
 case "$mode" in
-    ro|rw|fault|replay|uncached|restart|python-restart) ;;
-    *) echo "usage: $0 [ro|rw|fault|replay|uncached|restart|python-restart]" >&2; exit 2 ;;
+    ro|rw|fault|replay|uncached|slots|large|restart|python-restart) ;;
+    *) echo "usage: $0 [ro|rw|fault|replay|uncached|slots|large|restart|python-restart]" >&2; exit 2 ;;
 esac
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
 test_args=(-p vnfs-test-server --test live)
@@ -95,6 +95,8 @@ start_server() {
     local phase=$1
     shift
     server_log="$work/server-$minor-$phase.log"
+    # The unprivileged slots test waits for the server's fault marker.
+    as_user touch "$server_log"
     setpriv --reuid "$uid" --regid "$gid" --init-groups \
         "$CARGO_TARGET_DIR/debug/vnfs-test-server" "${options[@]}" "$@" \
         "$work/export" 127.0.0.1:12049 > "$server_log" 2>&1 &
@@ -124,6 +126,37 @@ for minor in 1 2; do
             diff -u <(printf '%s\n' 60) <(awk '/FAULT dropped uncached reply/{print $NF}' "$server_log")
             stop_server
         fi
+        continue
+    fi
+    if [[ $mode == slots ]]; then
+        start_server slots --slots 2 --delay-on READ:1:3000 --fail-on READ:3:IO
+        replay_tests=crates/vnfs-test-server/tests/replay.py
+        as_user python3 "$replay_tests" slots "$minor" "$server_log"
+        stop_server
+        start_server shared --slots 2 --delay-on READ:1:3000
+        as_user python3 "$replay_tests" shared "$minor" "$server_log"
+        stop_server
+        for capacity in 8 16; do
+            delays=()
+            for ((occurrence = 1; occurrence <= capacity; occurrence++)); do
+                delays+=(--delay-on "READ:$occurrence:3000")
+            done
+            start_server "slots-$capacity" --slots "$capacity" "${delays[@]}" \
+                --fail-on "READ:$((capacity + 1)):IO"
+            as_user python3 "$replay_tests" saturation "$minor" "$server_log" "$capacity"
+            stop_server
+        done
+        start_server mutation --rw --slots 2 --delay-on RENAME:1:3000
+        as_user python3 "$replay_tests" mutation "$minor" "$server_log" "$work/export"
+        stop_server
+        continue
+    fi
+    if [[ $mode == large ]]; then
+        start_server large --rw
+        as_user env VFSI_TEST_SERVER_ENDPOINT=127.0.0.1:12049 VFSI_TEST_SERVER_MINOR="$minor" \
+            VFSI_TEST_SERVER_EXPORT="$work/export" timeout -k 5 120 \
+            "$test_binary" --ignored --exact traverses_more_objects_than_the_handle_cache
+        stop_server
         continue
     fi
     start_server initial

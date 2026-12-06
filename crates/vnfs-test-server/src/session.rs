@@ -6,6 +6,9 @@ use nfsv41_sys::*;
 
 const CLIENT_LIMIT: usize = 128;
 const SESSION_LIMIT: usize = 16;
+const SESSION_CACHE_BYTES: u32 = 64 * 1024;
+pub const DEFAULT_SLOTS: u32 = 8;
+pub const MAX_SLOTS: u32 = 16;
 pub const LEASE_SECONDS: u32 = 60;
 pub const RECORD_BUDGET: u32 = 4 * 1024 * 1024;
 const SERVER_NAME: &[u8] = b"vnfs-test-server";
@@ -21,39 +24,60 @@ struct Client {
 struct Session {
     limits: [u32; 4],
     back: [u32; 6],
-    sequence: u32,
+    slots: Vec<Slot>,
+}
+
+#[derive(Default)]
+struct Slot {
+    sequence: Option<u32>,
+    in_flight: bool,
     reply: Option<Vec<u8>>,
     request: (bool, Option<u64>),
 }
 
 pub enum Admission {
-    New { client: u64, limits: [u32; 4] },
+    New {
+        client: u64,
+        limits: [u32; 4],
+        highest_slot: u32,
+    },
     Replay(Vec<u8>),
-    UncachedReplay,
+    UncachedReplay {
+        highest_slot: u32,
+    },
 }
 
 pub struct Sessions {
     boot: u32,
     next_client: u32,
+    max_slots: u32,
     clients: HashMap<u64, Client>,
 }
 
 impl Sessions {
-    pub fn new() -> std::io::Result<Self> {
+    pub fn new(max_slots: u32) -> std::io::Result<Self> {
         let mut boot = [0; 4];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut boot)?;
         Ok(Self {
             boot: u32::from_be_bytes(boot),
             next_client: 1,
+            max_slots,
             clients: HashMap::new(),
         })
     }
 
+    fn is_expired(client: &Client, now: Instant) -> bool {
+        now.saturating_duration_since(client.last_seen) >= Duration::from_secs(LEASE_SECONDS.into())
+            && !client
+                .sessions
+                .values()
+                .any(|session| session.slots.iter().any(|slot| slot.in_flight))
+    }
+
     pub fn expire(&mut self, now: Instant) -> Vec<u64> {
-        let lease = Duration::from_secs(LEASE_SECONDS.into());
         let mut expired = Vec::new();
         self.clients.retain(|id, client| {
-            if now.saturating_duration_since(client.last_seen) < lease {
+            if !Self::is_expired(client, now) {
                 return true;
             }
             expired.push(*id);
@@ -154,13 +178,14 @@ impl Sessions {
                 return Err(nfsstat4_NFS4ERR_TOOSMALL);
             }
             let back = args.csa_back_chan_attrs;
+            let slots = offer.ca_maxrequests.min(self.max_slots);
             let session = Session {
                 limits: [
                     offer.ca_maxrequestsize.min(RECORD_BUDGET),
                     offer.ca_maxresponsesize.min(RECORD_BUDGET),
                     offer
                         .ca_maxresponsesize_cached
-                        .min(64 * 1024)
+                        .min(SESSION_CACHE_BYTES / slots)
                         .min(offer.ca_maxresponsesize),
                     offer.ca_maxoperations.min(256),
                 ],
@@ -172,9 +197,7 @@ impl Sessions {
                     back.ca_maxoperations,
                     back.ca_maxrequests,
                 ],
-                sequence: 0,
-                reply: None,
-                request: (false, None),
+                slots: (0..slots).map(|_| Slot::default()).collect(),
             };
             client.create_sequence = client
                 .create_sequence
@@ -198,7 +221,7 @@ impl Sessions {
                 ca_maxresponsesize: limits[1],
                 ca_maxresponsesize_cached: limits[2],
                 ca_maxoperations: limits[3],
-                ca_maxrequests: 1,
+                ca_maxrequests: session.slots.len() as u32,
                 ca_rdma_ird: no_rdma,
             },
             csr_back_chan_attrs: channel_attrs4 {
@@ -245,10 +268,18 @@ impl Sessions {
     pub fn destroy_session(&mut self, session: sessionid4) -> Result<(), nfsstat4> {
         let session = session.map(|byte| byte.to_ne_bytes()[0]);
         let client = u64::from_be_bytes(session[..8].try_into().unwrap());
-        self.clients
+        let client = self
+            .clients
             .get_mut(&client)
-            .and_then(|client| client.sessions.remove(&session))
             .ok_or(nfsstat4_NFS4ERR_BADSESSION)?;
+        let state = client
+            .sessions
+            .get(&session)
+            .ok_or(nfsstat4_NFS4ERR_BADSESSION)?;
+        if state.slots.iter().any(|slot| slot.in_flight) {
+            return Err(nfsstat4_NFS4ERR_DELAY);
+        }
+        client.sessions.remove(&session);
         Ok(())
     }
 
@@ -282,8 +313,13 @@ impl Sessions {
             .sessions
             .get_mut(&id)
             .ok_or(nfsstat4_NFS4ERR_BADSESSION)?;
-        if args.sa_slotid != 0 {
-            return Err(nfsstat4_NFS4ERR_BADSLOT);
+        let highest_slot = session.slots.len() as u32 - 1;
+        let slot = session
+            .slots
+            .get_mut(args.sa_slotid as usize)
+            .ok_or(nfsstat4_NFS4ERR_BADSLOT)?;
+        if args.sa_highest_slotid < args.sa_slotid {
+            return Err(nfsstat4_NFS4ERR_BAD_HIGH_SLOT);
         }
         if request_bytes > session.limits[0] {
             return Err(nfsstat4_NFS4ERR_REQ_TOO_BIG);
@@ -297,43 +333,50 @@ impl Sessions {
         if args.sa_cachethis != 0 && reply_header_bytes > session.limits[2] as usize {
             return Err(nfsstat4_NFS4ERR_REP_TOO_BIG_TO_CACHE);
         }
-        if args.sa_sequenceid == session.sequence && session.sequence != 0 {
-            if request != session.request {
+        if slot.sequence == Some(args.sa_sequenceid) {
+            if request != slot.request {
                 return Err(nfsstat4_NFS4ERR_SEQ_FALSE_RETRY);
             }
+            if slot.in_flight {
+                return Err(nfsstat4_NFS4ERR_DELAY);
+            }
             client.last_seen = Instant::now();
-            return Ok(match &session.reply {
+            return Ok(match &slot.reply {
                 Some(reply) => Admission::Replay(reply.clone()),
-                None => Admission::UncachedReplay,
+                None => Admission::UncachedReplay { highest_slot },
             });
         }
-        if args.sa_sequenceid != session.sequence.wrapping_add(1) {
+        if slot.in_flight || args.sa_sequenceid != slot.sequence.unwrap_or(0).wrapping_add(1) {
             return Err(nfsstat4_NFS4ERR_SEQ_MISORDERED);
         }
         client.last_seen = Instant::now();
-        session.sequence = args.sa_sequenceid;
-        session.reply = None;
-        session.request = request;
+        slot.sequence = Some(args.sa_sequenceid);
+        slot.in_flight = true;
+        slot.reply = None;
+        slot.request = request;
         Ok(Admission::New {
             client: client_id,
             limits: session.limits,
+            highest_slot,
         })
     }
 
-    pub fn cache(&mut self, session: sessionid4, body: &[u8], limit: u32) -> bool {
-        if body.len() + 24 > limit as usize {
-            return false;
+    pub fn complete(&mut self, args: SEQUENCE4args, reply: &[u8]) -> bool {
+        let session = args.sa_sessionid.map(|byte| byte.to_ne_bytes()[0]);
+        let client_id = u64::from_be_bytes(session[..8].try_into().unwrap());
+        // An in-flight slot keeps its session and client alive until completion.
+        let client = self.clients.get_mut(&client_id).unwrap();
+        let session = client.sessions.get_mut(&session).unwrap();
+        let slot = &mut session.slots[args.sa_slotid as usize];
+        debug_assert!(slot.in_flight && slot.sequence == Some(args.sa_sequenceid));
+        slot.in_flight = false;
+        client.last_seen = Instant::now();
+        if args.sa_cachethis != 0 && reply.len() + 24 <= session.limits[2] as usize {
+            slot.reply = Some(reply.to_vec());
+            true
+        } else {
+            false
         }
-        let session = session.map(|byte| byte.to_ne_bytes()[0]);
-        let client = u64::from_be_bytes(session[..8].try_into().unwrap());
-        self.clients
-            .get_mut(&client)
-            .unwrap()
-            .sessions
-            .get_mut(&session)
-            .unwrap()
-            .reply = Some(body.to_vec());
-        true
     }
 }
 
@@ -342,9 +385,7 @@ impl Sessions {
 mod tests {
     use super::*;
 
-    #[test]
-    fn sequence_bounds_and_replay_preserve_the_accepted_slot() {
-        let mut sessions = Sessions::new().unwrap();
+    fn create_session(sessions: &mut Sessions, slots: u32) -> (u64, CREATE_SESSION4resok) {
         let client = sessions.exchange(b"owner", [0; 8]).unwrap();
         // SAFETY: The generated C arguments contain only scalars, arrays, and
         // raw pointers. Zero represents unused optional fields here.
@@ -355,8 +396,15 @@ mod tests {
         create.csa_fore_chan_attrs.ca_maxresponsesize = 1024;
         create.csa_fore_chan_attrs.ca_maxresponsesize_cached = 512;
         create.csa_fore_chan_attrs.ca_maxoperations = 2;
-        create.csa_fore_chan_attrs.ca_maxrequests = 1;
-        let id = sessions.create(create).unwrap().csr_sessionid;
+        create.csa_fore_chan_attrs.ca_maxrequests = slots;
+        (client, sessions.create(create).unwrap())
+    }
+
+    #[test]
+    fn sequence_bounds_and_replay_preserve_the_accepted_slot() {
+        let mut sessions = Sessions::new(DEFAULT_SLOTS).unwrap();
+        let (client, created) = create_session(&mut sessions, 1);
+        let id = created.csr_sessionid;
         let sequence = SEQUENCE4args {
             sa_sessionid: id,
             sa_sequenceid: 1,
@@ -381,7 +429,7 @@ mod tests {
             sessions.sequence(sequence, 512, 2, 100, request),
             Ok(Admission::New { client: accepted, .. }) if accepted == client
         ));
-        assert!(sessions.cache(id, b"cached", 512));
+        assert!(sessions.complete(sequence, b"cached"));
         assert!(matches!(
             sessions.sequence(sequence, 512, 2, 100, (false, Some(43))),
             Err(nfsstat4_NFS4ERR_SEQ_FALSE_RETRY)
@@ -397,6 +445,150 @@ mod tests {
         assert!(matches!(
             sessions.sequence(sequence, 512, 2, 100, request),
             Err(nfsstat4_NFS4ERR_BADSESSION)
+        ));
+    }
+
+    #[test]
+    fn busy_slots_preserve_their_session_and_other_slots_admit_work() {
+        let mut sessions = Sessions::new(2).unwrap();
+        let (client, created) = create_session(&mut sessions, 3);
+        assert_eq!(created.csr_fore_chan_attrs.ca_maxrequests, 2);
+        let first = SEQUENCE4args {
+            sa_sessionid: created.csr_sessionid,
+            sa_sequenceid: 1,
+            sa_slotid: 0,
+            sa_highest_slotid: 1,
+            sa_cachethis: 1,
+        };
+        let second = SEQUENCE4args {
+            sa_slotid: 1,
+            sa_cachethis: 0,
+            ..first
+        };
+        let request = (false, Some(42));
+        assert!(matches!(
+            sessions.sequence(first, 512, 2, 100, request),
+            Ok(Admission::New {
+                highest_slot: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            sessions.sequence(first, 512, 2, 100, request),
+            Err(nfsstat4_NFS4ERR_DELAY)
+        ));
+        assert!(matches!(
+            sessions.sequence(
+                SEQUENCE4args {
+                    sa_slotid: 2,
+                    ..first
+                },
+                512,
+                2,
+                100,
+                request
+            ),
+            Err(nfsstat4_NFS4ERR_BADSLOT)
+        ));
+        assert_eq!(
+            sessions.destroy_session(first.sa_sessionid),
+            Err(nfsstat4_NFS4ERR_DELAY)
+        );
+        let later = Instant::now() + Duration::from_secs(LEASE_SECONDS.into());
+        assert!(sessions.expire(later).is_empty());
+        assert!(matches!(
+            sessions.sequence(second, 512, 2, 100, (false, None)),
+            Ok(Admission::New {
+                highest_slot: 1,
+                ..
+            })
+        ));
+        assert!(!sessions.complete(second, b"uncached"));
+        assert!(matches!(
+            sessions.sequence(second, 512, 2, 100, (false, None)),
+            Ok(Admission::UncachedReplay { highest_slot: 1 })
+        ));
+        assert!(sessions.expire(later).is_empty());
+        assert!(sessions.complete(first, b"cached"));
+        assert!(matches!(
+            sessions.sequence(first, 512, 2, 100, request),
+            Ok(Admission::Replay(reply)) if reply == b"cached"
+        ));
+        assert_eq!(sessions.destroy_session(first.sa_sessionid), Ok(()));
+        assert_eq!(sessions.destroy_client(client, false), Ok(()));
+    }
+
+    #[test]
+    fn sequence_wrap_is_independent_of_a_slots_initial_zero() {
+        let mut sessions = Sessions::new(2).unwrap();
+        let (_, created) = create_session(&mut sessions, 2);
+        let id = created.csr_sessionid;
+        let key = id.map(|byte| byte.to_ne_bytes()[0]);
+        let client = u64::from_be_bytes(key[..8].try_into().unwrap());
+        // Seed the prior accepted sequence to avoid issuing billions of requests.
+        sessions
+            .clients
+            .get_mut(&client)
+            .unwrap()
+            .sessions
+            .get_mut(&key)
+            .unwrap()
+            .slots[1]
+            .sequence = Some(u32::MAX - 1);
+        let mut request = SEQUENCE4args {
+            sa_sessionid: id,
+            sa_sequenceid: u32::MAX,
+            sa_slotid: 1,
+            sa_highest_slotid: 1,
+            sa_cachethis: 1,
+        };
+        let first = (false, Some(1));
+        assert!(matches!(
+            sessions.sequence(request, 512, 2, 100, first),
+            Ok(Admission::New { .. })
+        ));
+        assert!(sessions.complete(request, b"max"));
+
+        request.sa_sequenceid = 0;
+        let second = (false, Some(2));
+        let untouched = SEQUENCE4args {
+            sa_slotid: 0,
+            ..request
+        };
+        assert!(matches!(
+            sessions.sequence(untouched, 512, 2, 100, second),
+            Err(nfsstat4_NFS4ERR_SEQ_MISORDERED)
+        ));
+        assert!(matches!(
+            sessions.sequence(request, 512, 2, 100, second),
+            Ok(Admission::New { .. })
+        ));
+        assert!(sessions.complete(request, b"wrapped"));
+        assert!(matches!(
+            sessions.sequence(request, 512, 2, 100, second),
+            Ok(Admission::Replay(reply)) if reply == b"wrapped"
+        ));
+        assert!(matches!(
+            sessions.sequence(request, 512, 2, 100, first),
+            Err(nfsstat4_NFS4ERR_SEQ_FALSE_RETRY)
+        ));
+        request.sa_sequenceid = 1;
+        assert!(matches!(
+            sessions.sequence(request, 512, 2, 100, second),
+            Ok(Admission::New { .. })
+        ));
+        assert!(matches!(
+            sessions.sequence(
+                SEQUENCE4args {
+                    sa_slotid: 0,
+                    ..request
+                },
+                512,
+                2,
+                100,
+                second
+            ),
+            Ok(Admission::New { .. })
         ));
     }
 }

@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::os::fd::IntoRawFd;
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use libntirpc_sys::{
     SVC_CREATE_FLAG_CLOSE, SVC_CREATE_FLAG_XPRT_NOREG, SVC_INIT_EPOLL, SVC_INIT_NOREG_XPRTS,
@@ -23,7 +23,7 @@ static REQUEST_HASH: OnceLock<RandomState> = OnceLock::new();
 static SESSIONS: OnceLock<Mutex<session::Sessions>> = OnceLock::new();
 static FAULTS: OnceLock<Mutex<faults::Faults>> = OnceLock::new();
 static KERBEROS_ONLY: OnceLock<bool> = OnceLock::new();
-static EXPORT: OnceLock<Mutex<export::Export>> = OnceLock::new();
+static EXPORT: OnceLock<RwLock<export::Export>> = OnceLock::new();
 
 // SAFETY: This is the native declaration in rpc/svc_rqst.h.
 unsafe extern "C" {
@@ -41,12 +41,14 @@ fn sessions_and_reap() -> std::sync::MutexGuard<'static, session::Sessions> {
     let mut sessions = SESSIONS.get().unwrap().lock().unwrap();
     let expired = sessions.expire(std::time::Instant::now());
     if !expired.is_empty() {
+        drop(sessions);
         EXPORT
             .get()
             .unwrap()
-            .lock()
+            .write()
             .unwrap()
             .expire_clients(&expired);
+        sessions = SESSIONS.get().unwrap().lock().unwrap();
     }
     sessions
 }
@@ -310,7 +312,7 @@ unsafe fn compound(req: *mut svc_req) -> xprt_stat {
                 nfs_opnum4_NFS4_OP_DESTROY_CLIENTID => {
                     let result = if only {
                         let id = first.nfs_argop4_u.opdestroy_clientid.dca_clientid;
-                        let has_opens = EXPORT.get().unwrap().lock().unwrap().has_opens(id);
+                        let has_opens = EXPORT.get().unwrap().read().unwrap().has_opens(id);
                         sessions.destroy_client(id, has_opens)
                     } else {
                         Err(nfsstat4_NFS4ERR_NOT_ONLY_OP)
@@ -354,15 +356,16 @@ fn error_result_size(operation: nfs_opnum4) -> usize {
     }
 }
 
-fn encode_sequence(response: &mut operations::Words, sequence: SEQUENCE4args) {
+fn encode_sequence(response: &mut operations::Words, sequence: SEQUENCE4args, highest_slot: u32) {
     response.word(0);
     response
         .0
         .extend(sequence.sa_sessionid.map(|byte| byte.to_ne_bytes()[0]));
     response.word(sequence.sa_sequenceid);
-    for _ in 0..4 {
-        response.word(0);
-    }
+    response.word(sequence.sa_slotid);
+    response.word(highest_slot);
+    response.word(highest_slot);
+    response.word(0);
 }
 
 #[allow(non_upper_case_globals)]
@@ -380,7 +383,6 @@ unsafe fn sequence_compound(
         let sequence = ops[0].nfs_argop4_u.opsequence;
         let wrong_security =
             kerberos_only() && (*req).rq_msg.cb_cred.oa_flavor != libntirpc_sys::RPCSEC_GSS as i32;
-        let mut sessions = sessions_and_reap();
         let mut response = operations::Words::default();
         response.word(0);
         let tag = if args.tag.utf8string_len == 0 {
@@ -401,20 +403,21 @@ unsafe fn sequence_compound(
         let position = (*(*stream).x_ops).x_getpostn.unwrap()(stream);
         let reply_header_bytes =
             response.0.len() + 40 + 24 + ops.get(1).map_or(0, |op| error_result_size(op.argop));
-        match sessions.sequence(
+        let admission = sessions_and_reap().sequence(
             sequence,
             position,
             ops.len(),
             reply_header_bytes,
             (wrong_security, fingerprint),
-        ) {
+        );
+        match admission {
             Err(error) => {
                 response.word(error);
                 final_status = error;
             }
             Ok(session::Admission::Replay(cached)) => response.0 = cached,
-            Ok(session::Admission::UncachedReplay) => {
-                encode_sequence(&mut response, sequence);
+            Ok(session::Admission::UncachedReplay { highest_slot }) => {
+                encode_sequence(&mut response, sequence, highest_slot);
                 if let Some(op) = ops.get(1) {
                     final_status = nfsstat4_NFS4ERR_RETRY_UNCACHED_REP;
                     response.0[count_offset..count_offset + 4].copy_from_slice(&2u32.to_be_bytes());
@@ -425,11 +428,24 @@ unsafe fn sequence_compound(
                     }
                 }
             }
-            Ok(session::Admission::New { client, limits }) => {
-                encode_sequence(&mut response, sequence);
+            Ok(session::Admission::New {
+                client,
+                limits,
+                highest_slot,
+            }) => {
+                encode_sequence(&mut response, sequence, highest_slot);
                 let mut current = operations::Current::default();
-                let mut export = EXPORT.get().unwrap().lock().unwrap();
-                let mut faults = FAULTS.get().unwrap().lock().unwrap();
+                let export = EXPORT.get().unwrap();
+                let read = export.read().unwrap();
+                let (shared, mut exclusive) = if operations::can_execute_shared(&ops[1..], &read) {
+                    (Some(read), None)
+                } else {
+                    drop(read);
+                    let mut write = export.write().unwrap();
+                    write.trim_handle_cache();
+                    (None, Some(write))
+                };
+                let faults = FAULTS.get().unwrap();
                 let limit = if sequence.sa_cachethis != 0 {
                     limits[1].min(limits[2]) as usize
                 } else {
@@ -488,17 +504,39 @@ unsafe fn sequence_compound(
                         })
                     {
                         Err(status)
-                    } else if let Some(status) = faults.before_operation(op.argop) {
-                        Err(status)
                     } else {
-                        operations::execute(
-                            op,
-                            &mut export,
-                            &mut current,
-                            &mut body,
-                            remaining & !3,
-                            client,
-                        )
+                        let (failure, delay) = {
+                            let mut faults = faults.lock().unwrap();
+                            (
+                                faults.before_operation(op.argop),
+                                faults.delay_before_operation(op.argop),
+                            )
+                        };
+                        if let Some(duration) = delay {
+                            eprintln!("FAULT delaying operation {}", op.argop);
+                            std::thread::sleep(duration);
+                        }
+                        if let Some(status) = failure {
+                            Err(status)
+                        } else if let Some(export) = shared.as_deref() {
+                            operations::execute_shared(
+                                op,
+                                export,
+                                &mut current,
+                                &mut body,
+                                remaining & !3,
+                                client,
+                            )
+                        } else {
+                            operations::execute(
+                                op,
+                                exclusive.as_deref_mut().unwrap(),
+                                &mut current,
+                                &mut body,
+                                remaining & !3,
+                                client,
+                            )
+                        }
                     };
                     response.word(if illegal {
                         nfs_opnum4_NFS4_OP_ILLEGAL
@@ -524,15 +562,25 @@ unsafe fn sequence_compound(
                         break;
                     }
                     response.0.extend(body.0);
-                    if faults.after_operation(op.argop, sequence.sa_cachethis != 0) {
+                    if faults
+                        .lock()
+                        .unwrap()
+                        .after_operation(op.argop, sequence.sa_cachethis != 0)
+                    {
                         drop_reply = Some(op.argop);
                     }
                 }
                 response.0[count_offset..count_offset + 4].copy_from_slice(&count.to_be_bytes());
                 response.0[..4].copy_from_slice(&final_status.to_be_bytes());
-                if sequence.sa_cachethis != 0
-                    && !sessions.cache(sequence.sa_sessionid, &response.0, limits[2])
-                {
+                drop(shared);
+                drop(exclusive);
+                let cached = SESSIONS
+                    .get()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .complete(sequence, &response.0);
+                if sequence.sa_cachethis != 0 && !cached {
                     drop_reply = None;
                 }
             }
@@ -540,7 +588,6 @@ unsafe fn sequence_compound(
         if final_status != 0 {
             response.0[..4].copy_from_slice(&final_status.to_be_bytes());
         }
-        drop(sessions);
         if let Some(operation) = drop_reply {
             if sequence.sa_cachethis == 0 {
                 eprintln!("FAULT dropped uncached reply after operation {operation}");
@@ -666,21 +713,30 @@ fn register_rpcbind(address: &socket2::SockAddr) -> Result<RpcbindRegistration, 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let mut writable = false;
+    let mut slots = session::DEFAULT_SLOTS;
     let mut use_rpcbind = false;
     let mut kerberos_service = None;
     let mut faults = faults::Faults::default();
     let root = loop {
         let arg = args
             .next()
-            .ok_or("usage: vnfs-test-server [--rw] [--rpcbind] [--gss SERVICE] [--fail-on OP:N:STATUS] [--drop-reply-on OP:N] [--drop-uncached-reply-on OP:N] EXPORT [ADDRESS]")?;
+            .ok_or("usage: vnfs-test-server [--rw] [--slots N] [--rpcbind] [--gss SERVICE] [--fail-on OP:N:STATUS] [--delay-on OP:N:MS] [--drop-reply-on OP:N] [--drop-uncached-reply-on OP:N] EXPORT [ADDRESS]")?;
         if arg == "--rw" {
             writable = true;
+        } else if arg == "--slots" {
+            let count = args.next().ok_or("missing --slots N")?;
+            slots = count
+                .to_str()
+                .and_then(|text| text.parse().ok())
+                .filter(|count| (1..=session::MAX_SLOTS).contains(count))
+                .ok_or("--slots must be between 1 and 16")?;
         } else if arg == "--rpcbind" {
             use_rpcbind = true;
         } else if arg == "--gss" {
             let service = args.next().ok_or("missing --gss SERVICE")?;
             kerberos_service = Some(std::ffi::CString::new(service.as_encoded_bytes())?);
         } else if arg == "--fail-on"
+            || arg == "--delay-on"
             || arg == "--drop-reply-on"
             || arg == "--drop-uncached-reply-on"
         {
@@ -688,6 +744,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let spec = spec.to_str().ok_or("fault rule must be UTF-8")?;
             if arg == "--fail-on" {
                 faults.add_failure(spec)?;
+            } else if arg == "--delay-on" {
+                faults.add_delay(spec)?;
             } else {
                 faults.add_drop_reply(spec, arg == "--drop-reply-on")?;
             }
@@ -717,13 +775,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "authentication already initialized")?;
     reserve_descriptors()?;
     EXPORT
-        .set(Mutex::new(export::Export::open(&root, writable)?))
+        .set(RwLock::new(export::Export::open(&root, writable)?))
         .map_err(|_| "export already initialized")?;
     FAULTS
         .set(Mutex::new(faults))
         .map_err(|_| "faults already initialized")?;
     SESSIONS
-        .set(Mutex::new(session::Sessions::new()?))
+        .set(Mutex::new(session::Sessions::new(slots)?))
         .map_err(|_| "sessions already initialized")?;
     let listener = socket2::Socket::new(
         socket2::Domain::for_address(address),
@@ -746,6 +804,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut params: svc_init_params = std::mem::zeroed();
         params.flags = (SVC_INIT_EPOLL | SVC_INIT_NOREG_XPRTS) as _;
         params.max_events = 16;
+        // Reserve workers for the negotiated slots alongside transport
+        // event processing. Otherwise a full 16-slot wave runs in batches.
+        params.ioq_thrd_max = slots + 16;
         params.alloc_cb = Some(allocate);
         params.free_cb = Some(release);
         if !svc_init(&mut params) {

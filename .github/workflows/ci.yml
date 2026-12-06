@@ -625,6 +625,10 @@ jobs:
           ./scripts/test-vnfs-server.sh fault
           ./scripts/test-vnfs-server.sh replay
           ./scripts/test-vnfs-server.sh uncached
+      - name: Verify concurrent slots and large exports
+        run: |
+          ./scripts/test-vnfs-server.sh slots
+          ./scripts/test-vnfs-server.sh large
       - name: Verify open-file recovery across server restart
         run: ./scripts/test-vnfs-server.sh restart
       - name: Verify nfs4fs reader recovery across server restart

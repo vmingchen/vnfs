@@ -14,9 +14,20 @@ cargo run -p vnfs-test-server -- --rw /absolute/path/to/export 127.0.0.1:12050
 
 Run it as a dedicated unprivileged user with trusted local clients and a fixture
 directory under your control. File access uses the daemon's effective
-permissions. The server uses one slot per session. Filehandles survive daemon
-restart on filesystems that expose a birth time, allowing clients to reopen
-objects under a new session. Live session and replay state are process-local.
+permissions. Sessions negotiate up to eight forechannel slots by default.
+Use `--slots N` to set the server limit from 1 to 16. Each slot tracks its
+own sequence and replay result, with at most 64 KiB of replay storage per
+session. READ and GETATTR compounds using cached handles can run together.
+Namespace changes and cold handle resolution take exclusive access.
+
+The server keeps a bounded descriptor cache and evicts older inactive
+handles. Live opens, cached ancestors, and cached handles below directories the
+daemon cannot enumerate stay pinned. Resolving an evicted handle, including
+after a daemon restart, requires a backing filesystem that exposes birth times
+and a path the daemon can enumerate from the export root. An already evicted
+handle can become stale if permission or namespace changes prevent that scan.
+Filesystems without birth times still need pinned handles and are subject to the
+descriptor limit. Live session and replay state are process-local.
 
 The writable mode supports existing-file writes, WRITE stability levels,
 COMMIT, and guarded, unchecked, and exclusive regular-file creation. It also
@@ -46,6 +57,8 @@ cargo run -p vnfs-test-server -- --rw --drop-reply-on CREATE:1 /absolute/path/to
 - `--fail-on OP:N:STATUS` returns the given NFS status before executing the
   Nth matching operation. Available statuses are `IO`, `ACCESS`, `NOSPC`,
   and `DELAY`.
+- `--delay-on OP:N:MS` pauses before the Nth matching operation for 1 to
+  10,000 milliseconds. Other slots can still process compatible requests.
 - `--drop-reply-on OP:N` disconnects the client after executing and caching a
   matching compound. It counts successful matching operations within requests
   for which the client asks to cache the reply. A retry can retrieve the
@@ -69,6 +82,8 @@ uses private network and mount namespaces and runs the server unprivileged.
 ./scripts/test-vnfs-server.sh fault
 ./scripts/test-vnfs-server.sh replay
 ./scripts/test-vnfs-server.sh uncached
+./scripts/test-vnfs-server.sh slots
+./scripts/test-vnfs-server.sh large
 ./scripts/test-vnfs-server.sh restart
 ./scripts/test-vnfs-server.sh python-restart
 ```
@@ -82,6 +97,12 @@ write verifier, file contents, and renamed inode. The restart mode reuses the
 same backing directory and verifies that the vNFS client reopens live file
 descriptors and preserves their read positions. The uncached mode checks
 lost CLOSE replies on both minor versions and lost COPY replies on NFSv4.2.
+The slots mode checks concurrent READs across connections and on a single
+connection, saturation and replay with eight and sixteen slots, and
+competing RENAME requests across slots. The Rust session unit tests also
+exercise sequence-number wraparound. The large mode
+traverses 9,000 files with filehandle attributes, resumes a READDIR
+continuation, and verifies old filehandles and live opens under cache pressure.
 The Python restart mode runs the same nfs4fs reader-recovery test as the
 Ganesha job. It uses `.venv/bin/python` by default. Set
 `VFSI_NFS_TEST_PYTHON` to use another environment with nfs4fs and pytest.

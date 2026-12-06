@@ -6,7 +6,8 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use nfsv41_sys::*;
 
 use crate::export::{
-    DirectoryStream, Export, Handle, OpenFile, ROOT, WIRE_HANDLE_SIZE, WireHandle,
+    DirectoryHandles, DirectoryStream, Export, Handle, OpenFile, ROOT, WIRE_HANDLE_SIZE,
+    WireHandle, allows_access,
 };
 
 #[derive(Default)]
@@ -262,7 +263,9 @@ fn readdir(
 ) -> Result<(), nfsstat4> {
     let file = export.directory(handle).map_err(status)?;
     let filesystem = filesystem_attrs(file, request.attr_request)?;
-    let verifier = (u64::from_be_bytes(export.write_verifier) ^ handle).to_be_bytes();
+    let verifier = (u64::from_be_bytes(export.write_verifier)
+        ^ file.metadata().map_err(status)?.ino())
+    .to_be_bytes();
     let offset = match request.cookie {
         0 => 0,
         1 | 2 => return Err(nfsstat4_NFS4ERR_BAD_COOKIE),
@@ -275,16 +278,19 @@ fn readdir(
     if maxcount < 16 {
         return Err(nfsstat4_NFS4ERR_TOOSMALL);
     }
+    let handles = if !requests(request.attr_request, FATTR4_FILEHANDLE) {
+        DirectoryHandles::Omit
+    } else if export.can_scan_directory(handle) {
+        DirectoryHandles::Recoverable
+    } else {
+        DirectoryHandles::Pin
+    };
     let mut entries = DirectoryStream::open(file, offset).map_err(status)?;
     out.0.extend(verifier);
     let mut eof = true;
     let mut dir_bytes = 0usize;
     while let Some((offset, name)) = entries.next().map_err(status)? {
-        let (metadata, wire) = match export.directory_entry(
-            handle,
-            name,
-            requests(request.attr_request, FATTR4_FILEHANDLE),
-        ) {
+        let (metadata, wire) = match export.directory_entry(handle, name, handles) {
             Ok(entry) => entry,
             Err(error) if error.raw_os_error() == Some(libc::ENOENT) => continue,
             Err(error) => return Err(status(error)),
@@ -333,26 +339,6 @@ pub fn mutation_result_size(operation: nfs_opnum4) -> Option<usize> {
         nfs_opnum4_NFS4_OP_ALLOCATE => 0,
         _ => return None,
     })
-}
-
-fn check_access(file: &File, mode: libc::c_int) -> Result<bool, nfsstat4> {
-    // SAFETY: The empty path refers to the live O_PATH descriptor.
-    let result = unsafe {
-        libc::faccessat(
-            file.as_raw_fd(),
-            c"".as_ptr(),
-            mode,
-            libc::AT_EMPTY_PATH | libc::AT_EACCESS,
-        )
-    };
-    if result == 0 {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::EACCES | libc::EROFS) => Ok(false),
-        _ => Err(status(error)),
-    }
 }
 
 fn require_writable(export: &Export) -> Result<(), nfsstat4> {
@@ -633,35 +619,67 @@ impl Current {
     }
 }
 
-// SAFETY: The decoded op and its pointed-to arguments belong to a live XDR
-// tree for the duration of this call. Each arm reads only its tagged union.
+// SAFETY: The caller passes a live decoded PUTFH operation.
+unsafe fn putfh(op: &nfs_argop4) -> Result<crate::export::WireHandle, nfsstat4> {
+    // SAFETY: The caller checked the opcode and retains its decoded argument.
+    let fh = unsafe { op.nfs_argop4_u.opputfh.object };
+    if fh.nfs_fh4_len as usize != WIRE_HANDLE_SIZE {
+        return Err(nfsstat4_NFS4ERR_BADHANDLE);
+    }
+    // SAFETY: The decoded counted buffer lives through the copy.
+    Ok(
+        unsafe { std::slice::from_raw_parts(fh.nfs_fh4_val.cast(), WIRE_HANDLE_SIZE) }
+            .try_into()
+            .unwrap(),
+    )
+}
+
+// SAFETY: The operations are live decoded arguments. The caller holds the
+// export guard across this check and any subsequent shared execution.
 #[allow(non_upper_case_globals)]
-pub unsafe fn execute(
+pub unsafe fn can_execute_shared(ops: &[nfs_argop4], export: &Export) -> bool {
+    ops.iter().all(|op| match op.argop {
+        nfs_opnum4_NFS4_OP_PUTFH => {
+            // An invalid handle can fail under a shared guard too. Only a
+            // valid cold handle needs to take the exclusive resolution path.
+            // SAFETY: This arm matches a live decoded PUTFH operation.
+            match unsafe { putfh(op) } {
+                Ok(wire) => !matches!(export.cached_handle(&wire), Ok(None)),
+                Err(_) => true,
+            }
+        }
+        nfs_opnum4_NFS4_OP_PUTROOTFH
+        | nfs_opnum4_NFS4_OP_PUTPUBFH
+        | nfs_opnum4_NFS4_OP_GETFH
+        | nfs_opnum4_NFS4_OP_SAVEFH
+        | nfs_opnum4_NFS4_OP_RESTOREFH
+        | nfs_opnum4_NFS4_OP_GETATTR
+        | nfs_opnum4_NFS4_OP_READ => true,
+        _ => false,
+    })
+}
+
+// SAFETY: The caller owns the live decoded arguments.
+#[allow(non_upper_case_globals)]
+pub unsafe fn execute_shared(
     op: &nfs_argop4,
-    export: &mut Export,
+    export: &Export,
     current: &mut Current,
     out: &mut Words,
     read_budget: usize,
     client: u64,
 ) -> Result<(), nfsstat4> {
-    // SAFETY: The discriminant and XDR argument ownership are guaranteed by the caller.
+    // SAFETY: Each arm reads only the union field selected by the decoded opcode.
     unsafe {
         match op.argop {
             nfs_opnum4_NFS4_OP_PUTROOTFH | nfs_opnum4_NFS4_OP_PUTPUBFH => {
                 current.handle = Some(ROOT)
             }
             nfs_opnum4_NFS4_OP_PUTFH => {
-                let fh = op.nfs_argop4_u.opputfh.object;
-                if fh.nfs_fh4_len as usize != WIRE_HANDLE_SIZE {
-                    return Err(nfsstat4_NFS4ERR_BADHANDLE);
+                current.handle = export.cached_handle(&putfh(op)?).map_err(status)?;
+                if current.handle.is_none() {
+                    return Err(nfsstat4_NFS4ERR_STALE);
                 }
-                let bytes =
-                    std::slice::from_raw_parts(fh.nfs_fh4_val.cast::<u8>(), WIRE_HANDLE_SIZE);
-                current.handle = Some(
-                    export
-                        .resolve_handle(bytes.try_into().unwrap())
-                        .map_err(status)?,
-                );
             }
             nfs_opnum4_NFS4_OP_GETFH => {
                 out.opaque(&export.wire_handle(current.handle()?).map_err(status)?)
@@ -669,17 +687,6 @@ pub unsafe fn execute(
             nfs_opnum4_NFS4_OP_SAVEFH => current.saved = Some(current.handle()?),
             nfs_opnum4_NFS4_OP_RESTOREFH => {
                 current.handle = Some(current.saved.ok_or(nfsstat4_NFS4ERR_RESTOREFH)?)
-            }
-            nfs_opnum4_NFS4_OP_LOOKUP => {
-                let name = text(op.nfs_argop4_u.oplookup.objname, op);
-                current.handle = Some(export.lookup(current.handle()?, name).map_err(status)?);
-            }
-            nfs_opnum4_NFS4_OP_LOOKUPP => {
-                let handle = current.handle()?;
-                if handle == ROOT {
-                    return Err(nfsstat4_NFS4ERR_NOENT);
-                }
-                current.handle = Some(export.parent(handle).map_err(status)?);
             }
             nfs_opnum4_NFS4_OP_GETATTR => {
                 let handle = current.handle()?;
@@ -694,6 +701,64 @@ pub unsafe fn execute(
                     requested,
                     filesystem.as_ref(),
                 );
+            }
+            nfs_opnum4_NFS4_OP_READ => {
+                let read = op.nfs_argop4_u.opread;
+                let handle = current.handle()?;
+                let id = read.stateid;
+                let anonymous;
+                let file = if (id.seqid == 0 && id.other == [0; 12])
+                    || (id.seqid == u32::MAX && id.other == [0xffu8 as _; 12])
+                {
+                    anonymous = export.open_data(handle, true, false).map_err(status)?;
+                    &anonymous
+                } else {
+                    current
+                        .open_file(export, client, id)?
+                        .read
+                        .as_deref()
+                        .ok_or(nfsstat4_NFS4ERR_OPENMODE)?
+                };
+                let size = file.metadata().map_err(status)?.len();
+                let length = (read.count.min(MAX_IO) as usize).min(read_budget);
+                let mut buffer = vec![0; length];
+                let length = file.read_at(&mut buffer, read.offset).map_err(status)?;
+                out.word(u32::from(read.offset.saturating_add(length as u64) >= size));
+                out.opaque(&buffer[..length]);
+            }
+            _ => return Err(nfsstat4_NFS4ERR_NOTSUPP),
+        }
+    }
+    Ok(())
+}
+
+// SAFETY: The decoded op and its pointed-to arguments belong to a live XDR
+// tree for the duration of this call. Each arm reads only its tagged union.
+#[allow(non_upper_case_globals)]
+pub unsafe fn execute(
+    op: &nfs_argop4,
+    export: &mut Export,
+    current: &mut Current,
+    out: &mut Words,
+    read_budget: usize,
+    client: u64,
+) -> Result<(), nfsstat4> {
+    // SAFETY: The discriminant and XDR argument ownership are guaranteed by the caller.
+    unsafe {
+        match op.argop {
+            nfs_opnum4_NFS4_OP_PUTFH => {
+                current.handle = Some(export.resolve_handle(putfh(op)?).map_err(status)?);
+            }
+            nfs_opnum4_NFS4_OP_LOOKUP => {
+                let name = text(op.nfs_argop4_u.oplookup.objname, op);
+                current.handle = Some(export.lookup(current.handle()?, name).map_err(status)?);
+            }
+            nfs_opnum4_NFS4_OP_LOOKUPP => {
+                let handle = current.handle()?;
+                if handle == ROOT {
+                    return Err(nfsstat4_NFS4ERR_NOENT);
+                }
+                current.handle = Some(export.parent(handle).map_err(status)?);
             }
             nfs_opnum4_NFS4_OP_VERIFY | nfs_opnum4_NFS4_OP_NVERIFY => {
                 let verify = if op.argop == nfs_opnum4_NFS4_OP_VERIFY {
@@ -743,27 +808,30 @@ pub unsafe fn execute(
                     supported |= 32;
                 }
                 let mut access = 0;
-                if asked & 1 != 0 && check_access(file, libc::R_OK)? {
+                if asked & 1 != 0 && allows_access(file, libc::R_OK).map_err(status)? {
                     access |= 1;
                 }
                 if metadata.is_dir() {
-                    if asked & 2 != 0 && check_access(file, libc::X_OK)? {
+                    if asked & 2 != 0 && allows_access(file, libc::X_OK).map_err(status)? {
                         access |= 2;
                     }
                     if export.writable
                         && asked & 28 != 0
-                        && check_access(file, libc::W_OK | libc::X_OK)?
+                        && allows_access(file, libc::W_OK | libc::X_OK).map_err(status)?
                     {
                         access |= 28;
                     }
                 } else {
                     if asked & 32 != 0
                         && metadata.mode() & 0o111 != 0
-                        && check_access(file, libc::X_OK)?
+                        && allows_access(file, libc::X_OK).map_err(status)?
                     {
                         access |= 32;
                     }
-                    if export.writable && asked & 12 != 0 && check_access(file, libc::W_OK)? {
+                    if export.writable
+                        && asked & 12 != 0
+                        && allows_access(file, libc::W_OK).map_err(status)?
+                    {
                         access |= 12;
                     }
                 }
@@ -913,30 +981,6 @@ pub unsafe fn execute(
                 current.open = None;
                 out.word(u32::MAX);
                 out.0.extend([0xff; 12]);
-            }
-            nfs_opnum4_NFS4_OP_READ => {
-                let read = op.nfs_argop4_u.opread;
-                let handle = current.handle()?;
-                let id = read.stateid;
-                let anonymous;
-                let file = if (id.seqid == 0 && id.other == [0; 12])
-                    || (id.seqid == u32::MAX && id.other == [0xffu8 as _; 12])
-                {
-                    anonymous = export.open_data(handle, true, false).map_err(status)?;
-                    &anonymous
-                } else {
-                    current
-                        .open_file(export, client, id)?
-                        .read
-                        .as_deref()
-                        .ok_or(nfsstat4_NFS4ERR_OPENMODE)?
-                };
-                let size = file.metadata().map_err(status)?.len();
-                let length = (read.count.min(MAX_IO) as usize).min(read_budget);
-                let mut buffer = vec![0; length];
-                let length = file.read_at(&mut buffer, read.offset).map_err(status)?;
-                out.word(u32::from(read.offset.saturating_add(length as u64) >= size));
-                out.opaque(&buffer[..length]);
             }
             nfs_opnum4_NFS4_OP_WRITE => {
                 if !export.writable {
@@ -1207,7 +1251,7 @@ pub unsafe fn execute(
                     .map_err(status)?;
                 change_info(out, &before, export, target)?;
             }
-            _ => return Err(nfsstat4_NFS4ERR_NOTSUPP),
+            _ => return execute_shared(op, export, current, out, read_budget, client),
         }
     }
     Ok(())

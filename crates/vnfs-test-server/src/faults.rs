@@ -1,4 +1,5 @@
 use std::num::NonZeroUsize;
+use std::time::Duration;
 
 use nfsv41_sys::*;
 
@@ -49,6 +50,7 @@ impl Trigger {
 #[derive(Default)]
 pub struct Faults {
     failures: Vec<(Trigger, nfsstat4)>,
+    delays: Vec<(Trigger, Duration)>,
     dropped_replies: Vec<(Trigger, bool)>,
 }
 
@@ -66,6 +68,30 @@ impl Faults {
         };
         self.failures.push((Trigger::parse(trigger)?, status));
         Ok(())
+    }
+
+    pub fn add_delay(&mut self, spec: &str) -> Result<(), &'static str> {
+        let (trigger, millis) = spec
+            .rsplit_once(':')
+            .ok_or("expected OPERATION:OCCURRENCE:MILLISECONDS")?;
+        let millis = millis
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (1..=10_000).contains(n))
+            .ok_or("delay must be 1 to 10000 milliseconds")?;
+        self.delays
+            .push((Trigger::parse(trigger)?, Duration::from_millis(millis)));
+        Ok(())
+    }
+
+    pub fn delay_before_operation(&mut self, operation: nfs_opnum4) -> Option<Duration> {
+        let mut delay = None;
+        for (trigger, duration) in &mut self.delays {
+            if trigger.fires(operation) {
+                delay = Some(delay.map_or(*duration, |prior: Duration| prior.max(*duration)));
+            }
+        }
+        delay
     }
 
     pub fn add_drop_reply(&mut self, spec: &str, cache_reply: bool) -> Result<(), &'static str> {
