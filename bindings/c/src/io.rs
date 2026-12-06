@@ -451,7 +451,7 @@ unsafe fn copy_callback_path(path: *const c_char) -> Option<CString> {
 
 fn callback_file_operand(fs: &vfsi_fs, path: &CStr) -> Result<FileOperand, std::io::Error> {
     let path = Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()));
-    vpath_for(fs, path).map(|path| FileOperand::from_os_path(&path))
+    file_vpath_for(fs, path).map(|path| FileOperand::from_os_path(&path))
 }
 
 struct CallbackStreamFiles<'a> {

@@ -220,14 +220,25 @@ def test_uncertain_copy_reply_stops_missing_parent_recovery(dummy_fs, monkeypatc
     assert not fs.exists("/new-parent")
 
 
-@pytest.mark.parametrize("failure", ["initial", "retry_result", "retry_exception"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "initial",
+        "initial_exception",
+        "retry_result",
+        "retry_exception",
+        "retry_progress",
+    ],
+)
 def test_uncertain_copy_reports_acknowledged_siblings(dummy_fs, monkeypatch, failure):
     from fsspec.callbacks import Callback
 
     fs = dummy_fs
     fs.auto_mkdir = True
     fs.pipe({"/first": b"confirmed", "/second": b"uncertain", "/third": b"retry"})
-    second_output = "/ambiguous" if failure == "initial" else "/recover/ambiguous"
+    second_output = (
+        "/ambiguous" if failure.startswith("initial") else "/recover/ambiguous"
+    )
     sources = ["/first", "/second", "/third"]
     destinations = ["/out", second_output, "/recover/another"]
     native_copy = fs._client.copy_many
@@ -243,15 +254,21 @@ def test_uncertain_copy_reports_acknowledged_siblings(dummy_fs, monkeypatch, fai
     def inject_uncertain_reply(pairs):
         batches.append(list(pairs))
         copied, failures = native_copy(pairs)
-        if failure == "initial":
+        if failure.startswith("initial"):
             index = 1
         elif len(batches) == 2:
             index = 0
         else:
             return copied, failures
         assert copied[index] == len(b"uncertain")
-        if failure == "retry_exception":
+        if failure in ("initial_exception", "retry_exception", "retry_progress"):
             error.index = index
+            if failure != "retry_exception":
+                error._completed_copies = [
+                    (slot, count)
+                    for slot, count in enumerate(copied)
+                    if slot != index and count is not None
+                ]
             raise error
         copied[index] = None
         failures[index] = error
@@ -267,16 +284,16 @@ def test_uncertain_copy_reports_acknowledged_siblings(dummy_fs, monkeypatch, fai
     assert error.filename == "/second"
     assert callback.size == 3
     expected = [("/out", len(b"confirmed"))]
-    if failure == "retry_result":
+    if failure in ("retry_result", "retry_progress"):
         expected.append(("/recover/another", len(b"retry")))
     assert [(path, child.value) for path, child in children] == expected
     assert callback.value == len(expected)
     assert fs.cat_file("/out") == b"confirmed"
     assert fs.cat_file(second_output) == b"uncertain"
     assert [len(batch) for batch in batches] == (
-        [3] if failure == "initial" else [3, 2]
+        [3] if failure.startswith("initial") else [3, 2]
     )
-    if failure == "initial":
+    if failure.startswith("initial"):
         assert not fs.exists("/recover")
     else:
         assert fs.cat_file("/recover/another") == b"retry"

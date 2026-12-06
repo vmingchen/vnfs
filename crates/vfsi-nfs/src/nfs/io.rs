@@ -1191,6 +1191,8 @@ impl NfsVecFs {
         let mut activated = vec![false; writes.len()];
         let mut stable = vec![true; writes.len()];
         let byte_limit = self.nfs.max_request_arg_bytes().saturating_sub(1024);
+        let mut uncertain =
+            std::collections::HashMap::<_, (WriteWaveAccess, Arc<std::io::Error>)>::new();
         #[cfg(feature = "test-faults")]
         let mut wave = 0;
         while done.iter().any(|done| !done) {
@@ -1203,7 +1205,17 @@ impl NfsVecFs {
                     continue;
                 }
                 let range = offsets[index]..offsets[index] + request.data().len() as u64;
-                match active_files.entry(&handles[index]) {
+                let handle = handles[index].as_ref().expect("validated WRITE handle");
+                if let Some((access, cause)) = uncertain.get(handle)
+                    && access.conflicts(&range, positional[index])
+                {
+                    failures[index] = Some(OpError::not_attempted(
+                        vfsi_core::internal::errors::from_shared(cause),
+                    ));
+                    done[index] = true;
+                    continue;
+                }
+                match active_files.entry(handle) {
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         entry.insert(WriteWaveAccess::new(range, positional[index]));
                     }
@@ -1349,6 +1361,26 @@ impl NfsVecFs {
                             stopped.get_or_insert_with(|| {
                                 vfsi_core::internal::errors::share_op_cause(&mut error)
                             });
+                        } else if error.state() == FailureState::Unknown {
+                            // A native uncached result leaves the session usable.
+                            // Later independent ranges can still complete.
+                            let handle = handles[index].as_ref().expect("validated WRITE handle");
+                            let range =
+                                offsets[index]..offsets[index] + writes[index].data().len() as u64;
+                            match uncertain.entry(handle) {
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    entry.insert((
+                                        WriteWaveAccess::new(range, positional[index]),
+                                        vfsi_core::internal::errors::share_op_cause(&mut error),
+                                    ));
+                                }
+                                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                                    // Multiple uncertain chunks may share one
+                                    // logical range. Other inputs in the wave
+                                    // were already checked for independence.
+                                    entry.get_mut().0.admit(range, positional[index]);
+                                }
+                            }
                         }
                         // Several wire chunks may belong to one logical write.
                         // Unknown effects dominate definite failures, which in
@@ -1646,17 +1678,7 @@ impl NfsVecFs {
             || (self.merged_mode == MergedIoMode::Off
                 && self.phased_write_needs_truncate_order(writes))
         {
-            let mut output = Vec::with_capacity(writes.len());
-            for group in path_write_groups(writes) {
-                match self.vwrite_path_fallback_nfs(&writes[group.clone()]) {
-                    Ok(results) => output.extend(results),
-                    Err(cause) => output.extend(
-                        vfsi_core::internal::errors::fanout(cause, group.len())
-                            .map(|cause| Err(OpError::not_attempted(cause))),
-                    ),
-                }
-            }
-            return Ok(output);
+            return Ok(self.vwrite_ordered_path_groups(writes));
         }
         if self.merged_mode == MergedIoMode::Off {
             return self.vwrite_path_fallback_nfs(writes);
@@ -1695,9 +1717,13 @@ impl NfsVecFs {
                             .fh
                             .clone(),
                     ),
-                    None => crate::client::FileRef::Path(
-                        path_bytes(&self.server_vf_path(write.file())?).to_vec(),
-                    ),
+                    None => {
+                        let path = self.server_vf_path(write.file())?;
+                        if vfsi_core::path::split_path_bytes(path_bytes(&path)).is_err() {
+                            return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+                        }
+                        crate::client::FileRef::Path(path_bytes(&path).to_vec())
+                    }
                 };
                 Ok::<_, std::io::Error>(crate::client::PathWriteOp {
                     file,
@@ -1753,6 +1779,80 @@ impl NfsVecFs {
             .collect())
     }
 
+    fn vwrite_ordered_path_groups(
+        &mut self,
+        writes: &[WriteOp<&FileOperand, &[u8]>],
+    ) -> Vec<OpResult<WriteOutput>> {
+        let mut output = Vec::with_capacity(writes.len());
+        for group in path_write_groups(writes) {
+            let end = group.end;
+            let batch = &writes[group];
+            match self.vwrite_path_fallback_nfs(batch) {
+                Ok(mut results) => {
+                    let uncertain = results
+                        .iter_mut()
+                        .filter_map(|result| result.as_mut().err())
+                        .find(|error| error.state() == FailureState::Unknown)
+                        .map(vfsi_core::internal::errors::share_op_cause);
+                    output.extend(results);
+                    if let Some(cause) = uncertain {
+                        // A later group can truncate the same file.
+                        output.extend(writes[end..].iter().map(|write| {
+                            Err(OpError::not_attempted(
+                                self.prepare_phased_write(write).err().unwrap_or_else(|| {
+                                    vfsi_core::internal::errors::from_shared(&cause)
+                                }),
+                            ))
+                        }));
+                        break;
+                    }
+                }
+                Err(cause) => output.extend(
+                    vfsi_core::internal::errors::fanout(cause, batch.len())
+                        .map(|cause| Err(OpError::not_attempted(cause))),
+                ),
+            }
+        }
+        output
+    }
+
+    /// Check local errors without resolving file handles or querying sizes.
+    fn prepare_phased_write(
+        &self,
+        write: &WriteOp<&FileOperand, &[u8]>,
+    ) -> VfResult<Option<PathBuf>> {
+        if let Some(fd) = write.file().fd() {
+            let open = self
+                .open_files
+                .get(&fd)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EBADF))?;
+            if !open.append
+                && let VfOffset::At(offset) = write.offset()
+            {
+                offset
+                    .checked_add(write.data().len() as u64)
+                    .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+            }
+            return Ok(None);
+        }
+        if let VfOffset::At(offset) = write.offset() {
+            offset
+                .checked_add(write.data().len() as u64)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+        }
+        if !matches!(write.offset(), VfOffset::At(_) | VfOffset::End) {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        }
+        if matches!(write.file(), FileOperand::Cwd) {
+            return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        let path = self.server_vf_path(write.file())?;
+        if vfsi_core::path::split_path_bytes(path_bytes(&path)).is_err() {
+            return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        Ok(Some(self.visible_path(&path)))
+    }
+
     /// OPEN healthy paths together, then submit one descriptor WRITE vector.
     /// Opening a sibling must never discard another input's completion.
     pub(super) fn vwrite_path_fallback_nfs(
@@ -1767,37 +1867,18 @@ impl NfsVecFs {
         let mut flags = Vec::new();
         let mut temporary = Vec::new();
         for (index, write) in writes.iter().enumerate() {
-            let prepared = (|| {
-                if let Some(fd) = write.file().fd() {
-                    if !self.open_files.contains_key(&fd) {
-                        return Err(std::io::Error::from_raw_os_error((ERR_EBADF) as i32));
-                    }
-                    files[index] = Some((*write.file()).clone());
-                    return Ok(());
+            match self.prepare_phased_write(write) {
+                Ok(None) => files[index] = Some((*write.file()).clone()),
+                Ok(Some(path)) => {
+                    paths.push(path);
+                    path_indices.push(index);
+                    flags.push(
+                        libc::O_WRONLY
+                            | if write.creates() { libc::O_CREAT } else { 0 }
+                            | if write.truncates() { libc::O_TRUNC } else { 0 },
+                    );
                 }
-                if let VfOffset::At(offset) = write.offset() {
-                    offset
-                        .checked_add(write.data().len() as u64)
-                        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-                }
-                if !matches!(write.offset(), VfOffset::At(_) | VfOffset::End) {
-                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-                }
-                if matches!(write.file(), FileOperand::Cwd) {
-                    return Err(std::io::Error::from_raw_os_error((ERR_ISDIR) as i32));
-                }
-                let path = self.server_vf_path(write.file())?;
-                paths.push(self.visible_path(&path));
-                path_indices.push(index);
-                flags.push(
-                    libc::O_WRONLY
-                        | if write.creates() { libc::O_CREAT } else { 0 }
-                        | if write.truncates() { libc::O_TRUNC } else { 0 },
-                );
-                Ok(())
-            })();
-            if let Err(cause) = prepared {
-                output[index] = Some(Err(OpError::not_attempted(cause)));
+                Err(cause) => output[index] = Some(Err(OpError::not_attempted(cause))),
             }
         }
         if !paths.is_empty() {
@@ -1897,17 +1978,7 @@ impl NfsVecFs {
         let mut first = 0;
         while first < writes.len() {
             if self.merged_mode == MergedIoMode::Off {
-                for group in path_write_groups(&writes[first..]) {
-                    let batch = &writes[first + group.start..first + group.end];
-                    results.extend(
-                        self.vwrite_path_fallback_nfs(batch)
-                            .unwrap_or_else(|cause| {
-                                vfsi_core::internal::errors::fanout(cause, batch.len())
-                                    .map(|cause| Err(OpError::not_attempted(cause)))
-                                    .collect()
-                            }),
-                    );
-                }
+                results.extend(self.vwrite_ordered_path_groups(&writes[first..]));
                 break;
             }
             let (outcome, repair) = match self.nfs.writev_path_run(
@@ -1974,23 +2045,31 @@ impl NfsVecFs {
                 .unwrap_or_else(|cause| vec![Err(OpError::failed(cause, None))])
                 .pop()
                 .expect("one repaired write");
-            results.push(
-                repaired
-                    .map(|mut result| {
-                        result.offset = offsets[index];
-                        result.bytes_written += confirmed;
-                        result.stable &= repair.prefix_stable;
-                        result
-                    })
-                    .map_err(|error| {
-                        vfsi_core::internal::add_write_prefix(
-                            error,
-                            confirmed,
-                            original.data().len(),
-                        )
-                    }),
-            );
+            let mut repaired = repaired
+                .map(|mut result| {
+                    result.offset = offsets[index];
+                    result.bytes_written += confirmed;
+                    result.stable &= repair.prefix_stable;
+                    result
+                })
+                .map_err(|error| {
+                    vfsi_core::internal::add_write_prefix(error, confirmed, original.data().len())
+                });
+            let uncertain = repaired
+                .as_mut()
+                .err()
+                .filter(|error| error.state() == FailureState::Unknown)
+                .map(vfsi_core::internal::errors::share_op_cause);
+            results.push(repaired);
             first = index + 1;
+            if let Some(cause) = uncertain {
+                results.extend((first..writes.len()).map(|_| {
+                    Err(OpError::not_attempted(
+                        vfsi_core::internal::errors::from_shared(&cause),
+                    ))
+                }));
+                break;
+            }
         }
         for ((write, &offset), result) in writes.iter().zip(offsets).zip(&results) {
             if write.offset() == VfOffset::Cur && write.file().is_fd() {

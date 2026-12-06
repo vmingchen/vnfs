@@ -344,12 +344,23 @@ impl LocalBackend {
         Ok(files
             .iter()
             .map(|file| {
+                let relative = self.vf_path(file).map_err(OpError::not_attempted)?;
+                if relative.as_os_str().is_empty() {
+                    return Err(OpError::not_attempted(std::io::Error::from_raw_os_error(
+                        libc::EBUSY,
+                    )));
+                }
                 let path = self
-                    .vf_path(file)
-                    .and_then(|path| self.no_follow_path(&self.root.join(path)))
+                    .no_follow_path(&self.root.join(relative))
                     .map_err(OpError::not_attempted)?;
                 let directory = match directories {
                     Some(expect_directory) => expect_directory,
+                    None if file
+                        .path()
+                        .is_some_and(|path| path_bytes(path).ends_with(b"/")) =>
+                    {
+                        true
+                    }
                     None => std::fs::symlink_metadata(&path)
                         .map_err(|error| OpError::failed(error, None))?
                         .is_dir(),
@@ -2153,6 +2164,49 @@ impl LocalBackend {
         Ok(())
     }
 
+    /// List an explicitly supplied path, including its final symlink.
+    #[doc(hidden)]
+    pub fn listdir_following_path(
+        &self,
+        dir: &Path,
+        masks: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+    ) -> VfResult<Vec<VfAttrs>> {
+        vfsi_sync::backend::helpers::collect_streamed_directory_entries_with(
+            dir,
+            budget,
+            None,
+            |limit, visit| self.visit_listing_directory(dir, masks, limit, true, visit),
+        )
+    }
+
+    fn visit_listing_directory(
+        &self,
+        dir: &Path,
+        masks: AttrMask,
+        max_entries: usize,
+        follow_final: bool,
+        cb: &mut dyn FnMut(&VfAttrs) -> bool,
+    ) -> VfRes {
+        let p = self.open_listing_directory(&self.resolve(dir), follow_final)?;
+        let entries = std::fs::read_dir(&p)?;
+        let limit = if max_entries == 0 {
+            usize::MAX
+        } else {
+            max_entries
+        };
+        for entry in entries.take(limit) {
+            let entry = entry?;
+            let name = entry.file_name();
+            let path = dir.join(&name);
+            let attrs = self.directory_entry_attrs(&p, &path, &name, masks)?;
+            if !cb(&attrs) {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     /// Copy extents and retain the actual byte count for each file.
     #[doc(hidden)]
     pub fn copy_data_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
@@ -2201,6 +2255,11 @@ impl LocalBackend {
                 // never reads the source, but still sets the destination length.
                 return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
             }
+            let available = src_metadata.len().saturating_sub(p.src_offset);
+            let copy_len = p.length.unwrap_or(available).min(available);
+            if copy_len > i64::MAX as u64 - p.dst_offset {
+                return Err(std::io::Error::from_raw_os_error(libc::EOVERFLOW));
+            }
             let dst = OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -2221,7 +2280,6 @@ impl LocalBackend {
                     // A forward to-EOF alias copy can extend its own source.
                     return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
                 };
-                let available = src_metadata.len().saturating_sub(p.src_offset);
                 let actual = requested.min(available);
                 if p.dst_offset - p.src_offset < actual {
                     // Do not overwrite bytes that a later chunk still needs.
@@ -2255,6 +2313,16 @@ impl LocalBackend {
             })?;
             if n == 0 {
                 break; // EOF
+            }
+            // The source may have grown after admission.
+            if n as u64 > i64::MAX as u64 - doff {
+                return Err(vfsi_core::internal::add_copy_write_prefix(
+                    vfsi_core::OpError::failed(
+                        std::io::Error::from_raw_os_error(libc::EOVERFLOW),
+                        None,
+                    ),
+                    copied,
+                ));
             }
             let written =
                 io::write_complete(doff, &buf[..n], |data, offset| dst.write_at(data, offset))
@@ -2974,23 +3042,7 @@ impl VectorBackend for LocalBackend {
         max_entries: usize,
         cb: &mut dyn FnMut(&VfAttrs) -> bool,
     ) -> VfRes {
-        let p = self.open_listing_directory(&self.resolve(dir), false)?;
-        let entries = std::fs::read_dir(&p)?;
-        let limit = if max_entries == 0 {
-            usize::MAX
-        } else {
-            max_entries
-        };
-        for entry in entries.take(limit) {
-            let entry = entry?;
-            let name = entry.file_name();
-            let path = dir.join(&name);
-            let attrs = self.directory_entry_attrs(&p, &path, &name, masks)?;
-            if !cb(&attrs) {
-                return Ok(());
-            }
-        }
-        Ok(())
+        self.visit_listing_directory(dir, masks, max_entries, false, cb)
     }
 
     fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::VecResult<()> {
@@ -3014,8 +3066,22 @@ impl VectorBackend for LocalBackend {
                 let paths = (|| {
                     let source_path = self.vf_path(src)?;
                     let destination_path = self.vf_path(dst)?;
-                    let source = self.no_follow_path(&self.root.join(&source_path))?;
-                    let destination = self.no_follow_path(&self.root.join(&destination_path))?;
+                    let mut source = self.no_follow_path(&self.root.join(&source_path))?;
+                    let mut destination =
+                        self.no_follow_path(&self.root.join(&destination_path))?;
+                    // Keep directory intent until the kernel executes the rename.
+                    if src
+                        .path()
+                        .is_some_and(|path| path_bytes(path).ends_with(b"/"))
+                    {
+                        source.path.as_mut_os_string().push("/");
+                    }
+                    if dst
+                        .path()
+                        .is_some_and(|path| path_bytes(path).ends_with(b"/"))
+                    {
+                        destination.path.as_mut_os_string().push("/");
+                    }
                     Ok((source_path, destination_path, source, destination))
                 })()
                 .map_err(OpError::not_attempted)?;
@@ -3247,6 +3313,14 @@ impl VectorBackend for LocalBackend {
             |error| error,
         )
     }
+    fn remove_tree_preflight(&self, path: &Path) -> VfResult<()> {
+        if self.abs_path(path).as_os_str().is_empty() {
+            Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+        } else {
+            Ok(())
+        }
+    }
+
     fn before_remove_type(&mut self, _index: usize) -> VfResult<()> {
         #[cfg(feature = "test-faults")]
         self.inject_open_fault(OpenFaultPoint::BeforeRemoveType { index: _index })?;

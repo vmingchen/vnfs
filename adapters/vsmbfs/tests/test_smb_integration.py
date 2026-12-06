@@ -57,6 +57,49 @@ def test_correctness_suite_on_smb(smb_fs):
     run_correctness_suite(smb_fs)
 
 
+@pytest.mark.parametrize("chain", ["", "blockcache", "simplecache::blockcache"])
+@pytest.mark.parametrize("expand", [False, True])
+@pytest.mark.parametrize("mode", ["rb", "wb"])
+def test_fsspec_smb_batch_checks_every_authority(smb_fs, tmp_path, chain, expand, mode):
+    smb_fs.pipe_file("/first", b"first")
+    smb_fs.pipe_file("/second", b"second")
+    target_options = {
+        "share": smb_fs.share,
+        "root": smb_fs._root,
+        "username": smb_fs.username,
+        "password": smb_fs.storage_options.get("password", ""),
+        "domain": smb_fs.domain,
+        "skip_instance_cache": True,
+    }
+    prefix = f"{chain}::" if chain else ""
+    options = (
+        {
+            "vsmbfs": target_options,
+            **{
+                layer: {"cache_storage": str(tmp_path / layer)}
+                for layer in chain.split("::")
+            },
+        }
+        if chain
+        else target_options
+    )
+    first = f"{prefix}vsmbfs://{smb_fs.host}/first"
+    second = f"{prefix}vsmbfs://{smb_fs.host}/second"
+    with fsspec.open_files([first, second], "rb", expand=expand, **options) as files:
+        assert [file.read() for file in files] == [b"first", b"second"]
+
+    foreign_path = "/foreign/second" if mode == "wb" else "/second"
+    foreign = f"{prefix}vsmbfs://foreign.invalid{foreign_path}"
+    with pytest.raises(ValueError, match="URL authority"):
+        with fsspec.open_files(
+            [first, foreign], mode, expand=expand, auto_mkdir=True, **options
+        ):
+            pytest.fail("opened a path intended for a different SMB host")
+    assert smb_fs.cat_file("/first") == b"first"
+    assert smb_fs.cat_file("/second") == b"second"
+    assert not smb_fs.exists("/foreign")
+
+
 def test_smb_identity_and_capabilities(smb_fs):
     assert 0x0202 <= smb_fs.smb_dialect() <= 0x0311
     assert smb_fs._client.minor_version() is None

@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import pickle
+import subprocess
+import sys
 from pathlib import Path
 
 import fsspec
@@ -12,7 +14,7 @@ import pytest
 from fsspec.core import OpenFile, OpenFiles
 
 
-def _cached_fs(tmp_path, check_files=True, **cache_options):
+def _cached_fs(tmp_path, check_files=True, cache_storage=None, **cache_options):
     target = fsspec.filesystem(
         "nfs4",
         backend="dummy",
@@ -23,7 +25,7 @@ def _cached_fs(tmp_path, check_files=True, **cache_options):
     cached = fsspec.filesystem(
         "blockcache",
         fs=target,
-        cache_storage=str(tmp_path / "cache"),
+        cache_storage=cache_storage or str(tmp_path / "cache"),
         cache_check=0,
         check_files=check_files,
         expiry_time=0,
@@ -126,10 +128,10 @@ def test_sparse_scalar_cache_fills_use_pinned_descriptor(
                 path.unlink()
             vector_calls = []
             path_calls = []
-            original_vector = target._client.pread_many
+            original_vector = target._client.preadv
             original_paths = target._client.read_many
 
-            def pread_many(fds, offsets, lengths):
+            def preadv(fds, offsets, lengths):
                 vector_calls.append((list(fds), list(offsets), list(lengths)))
                 return original_vector(fds, offsets, lengths)
 
@@ -137,7 +139,7 @@ def test_sparse_scalar_cache_fills_use_pinned_descriptor(
                 path_calls.append(args)
                 return original_paths(*args, **kwargs)
 
-            monkeypatch.setattr(target._client, "pread_many", pread_many)
+            monkeypatch.setattr(target._client, "preadv", preadv)
             monkeypatch.setattr(target._client, "read_many", read_many)
             file.seek(0)
             assert file.read() == original_data
@@ -176,6 +178,7 @@ def test_sparse_cache_vector_faults_preserve_scalar_read_contracts(
             for offset in (4, 12):
                 file.seek(offset)
                 assert file.read(1) == data[offset : offset + 1]
+            monkeypatch.setattr(target._client, "_native_has_vector_outcomes", False)
             original = target._client.pread_many
             if fault == "semantic":
                 failure = PermissionError(errno.EACCES, "read denied")
@@ -210,6 +213,153 @@ def test_sparse_cache_vector_faults_preserve_scalar_read_contracts(
                 assert raised.value is failure
             assert len(calls) == 1
         assert not target._client._fds
+    finally:
+        cached.clear_cache()
+        target.close()
+
+
+def test_sparse_native_read_recovers_only_unconfirmed_suffixes(tmp_path, monkeypatch):
+    target, cached = _cached_fs(tmp_path)
+    try:
+        target.pipe_file("/data", b"abcdefghijkl")
+        with cached.open("/data", "rb", block_size=4) as file:
+            calls = []
+            reconnects = []
+            client = target._client
+            original_read = client.pread
+            original_reconnect = client.reconnect_descriptor
+
+            def preadv(fds, offsets, lengths):
+                assert offsets == [0, 4, 8]
+                assert lengths == [4, 4, 4]
+                outcomes = [b"ABCD"]
+                for offset, prefix in [(4, b"EF"), (8, b"IJ")]:
+                    error = TimeoutError("reply lost after confirmed bytes")
+                    error.read_prefix = prefix
+                    error.read_offset = offset
+                    outcomes.append(error)
+                return outcomes
+
+            def pread(fd, length, offset):
+                calls.append((offset, length))
+                return original_read(fd, length, offset)
+
+            def reconnect(fd):
+                reconnects.append(fd)
+                return original_reconnect(fd)
+
+            monkeypatch.setattr(client, "preadv", preadv)
+            monkeypatch.setattr(client, "pread", pread)
+            monkeypatch.setattr(client, "reconnect_descriptor", reconnect)
+            assert list(file._fetch_ranges([(0, 4), (4, 8), (8, 12)])) == [
+                b"ABCD",
+                b"EFgh",
+                b"IJkl",
+            ]
+            assert calls == [(6, 2), (10, 2)]
+            assert len(reconnects) == 1
+            assert len(client._fds) == 1
+        assert not target._client._fds
+    finally:
+        cached.clear_cache()
+        target.close()
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("failure_type", [PermissionError, NotImplementedError])
+def test_sparse_and_scalar_short_reads_keep_prefix_on_suffix_error(
+    tmp_path, monkeypatch, sparse, failure_type
+):
+    target, cached = _cached_fs(tmp_path)
+    try:
+        target.pipe_file("/data", b"abcdef")
+        with cached.open("/data", "rb", block_size=4) as file:
+            denied = failure_type("read unavailable")
+            denied.failure_state = "not_attempted"
+
+            def pread(fd, length, offset):
+                if offset == 0:
+                    return b"ab"
+                assert offset == 2
+                raise denied
+
+            monkeypatch.setattr(target._client, "pread", pread)
+            monkeypatch.setattr(target._client, "preadv", lambda *_: [b"ab"])
+            with pytest.raises(failure_type) as error:
+                if sparse:
+                    list(file._fetch_ranges([(0, 4)]))
+                else:
+                    file._fetch_range(0, 4)
+            assert error.value is denied
+            assert denied.read_prefix == b"ab"
+            assert denied.read_offset == 0
+            assert denied.failure_state == "failed"
+    finally:
+        cached.clear_cache()
+        target.close()
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize(
+    "origin", ["matching", "foreign", "unmarked", "unknown_target"]
+)
+@pytest.mark.parametrize("check_files", [False, True])
+@pytest.mark.parametrize("layered", [False, True])
+def test_cache_keys_include_negotiated_nfs_server_identity(
+    tmp_path, monkeypatch, grouped, origin, check_files, layered
+):
+    target, cached = _cached_fs(tmp_path, check_files=check_files)
+    try:
+        if origin != "unmarked":
+            target._client._server_identity = (b"scope", b"first")
+        target.pipe_file("/data", b"old!")
+        metadata = target.info("/data")
+        checksum = target.checksum("/data")
+        with cached.open("/data", "rb", block_size=4) as file:
+            assert file.read() == b"old!"
+
+        # The replacement advertises the same numeric IDs and version.
+        (tmp_path / "remote" / "data").write_bytes(b"new!")
+        storage = (
+            [str(tmp_path / "cache"), str(tmp_path / "writable")] if layered else None
+        )
+        replacement, reopened = _cached_fs(
+            tmp_path, check_files=check_files, cache_storage=storage
+        )
+        try:
+            if origin != "unknown_target":
+                replacement._client._server_identity = (
+                    b"scope",
+                    b"second" if origin == "foreign" else b"first",
+                )
+            monkeypatch.setattr(replacement, "info", lambda _: metadata.copy())
+            monkeypatch.setattr(
+                replacement,
+                "_info_many",
+                lambda paths: [metadata.copy() for _ in paths],
+            )
+            assert (replacement.checksum("/data") != checksum) == (origin != "matching")
+            expected = b"old!" if origin == "matching" else b"new!"
+            if grouped:
+                entries = OpenFiles(
+                    [OpenFile(reopened, "/data", mode="rb")], mode="rb", fs=reopened
+                )
+                with entries as files:
+                    assert files[0].read() == expected
+            else:
+                with reopened.open("/data", "rb", block_size=4) as file:
+                    assert file.read() == expected
+            if layered and origin == "foreign":
+                reopened.pop_from_cache("/data")
+                reopened.load_cache()
+                assert "/data" not in reopened._metadata.cached_files[-1]
+                seed = json.loads((tmp_path / "cache" / "cache").read_text())
+                assert (
+                    tmp_path / "cache" / seed["/data"]["fn"]
+                ).read_bytes() == b"old!"
+        finally:
+            reopened.clear_cache()
+            replacement.close()
     finally:
         cached.clear_cache()
         target.close()
@@ -550,3 +700,79 @@ def test_scalar_cache_uses_one_mapping_for_each_cold_open(tmp_path):
         assert cache._mapper is mapper
     finally:
         target.close()
+
+
+def test_first_lazy_blockcache_validates_authority_and_registers_invalidation(tmp_path):
+    root = tmp_path / "remote"
+    root.mkdir()
+    (root / "data").write_bytes(b"old")
+    code = """
+import sys
+
+import fsspec
+
+phase, root, cache = sys.argv[1:]
+assert "nfs4fs" not in sys.modules
+if phase == "seed":
+    import nfs4fs
+cached = fsspec.filesystem(
+    "blockcache",
+    target_protocol="nfs4",
+    target_options={"host": "server-a", "backend": "dummy", "dummy_root": root},
+    cache_storage=cache,
+    check_files=False,
+)
+assert "nfs4fs" in sys.modules
+try:
+    if phase == "seed":
+        with cached.open("/data") as file:
+            assert file.read() == b"old"
+    else:
+        if phase == "invalidation":
+            cached.fs.pipe_file("/data", b"new")
+            with cached.open("/data") as file:
+                assert file.read() == b"new"
+        else:
+            try:
+                with cached.open("nfs4://server-b/data"):
+                    raise AssertionError("foreign authority was admitted")
+            except ValueError as error:
+                assert "URL authority" in str(error)
+finally:
+    cached.fs.close()
+"""
+    cache = tmp_path / "cache"
+    for phase in ("seed", "authority", "invalidation"):
+        subprocess.run(
+            [sys.executable, "-c", code, phase, str(root), str(cache)],
+            check=True,
+            timeout=10,
+        )
+
+
+@pytest.mark.parametrize(
+    "layers",
+    [
+        ("filecache",),
+        ("simplecache",),
+        ("filecache", "simplecache"),
+        ("simplecache", "filecache"),
+    ],
+)
+def test_direct_whole_file_caches_reject_foreign_authority(tmp_path, dummy_fs, layers):
+    dummy_fs.pipe_file("/data", b"source")
+    cached = dummy_fs
+    for index, layer in enumerate(layers):
+        cached = fsspec.filesystem(
+            layer,
+            fs=cached,
+            cache_storage=str(tmp_path / f"layer-{index}"),
+            skip_instance_cache=True,
+        )
+    with cached.open(f"nfs4://{dummy_fs.host}/data", "rb") as file:
+        assert file.read() == b"source"
+    for mode in ("rb", "wb"):
+        with pytest.raises(ValueError, match="URL authority"):
+            with cached.open("nfs4://foreign.invalid/data", mode):
+                pytest.fail("foreign authority was admitted")
+    assert dummy_fs.cat_file("/data") == b"source"

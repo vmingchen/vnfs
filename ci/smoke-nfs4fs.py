@@ -16,11 +16,6 @@ def main():
     protocol = parser.parse_args().protocol
 
     assert "nfs4fs" not in sys.modules, "discovery requires a fresh interpreter"
-    discovered = fsspec.get_filesystem_class(protocol)
-    import nfs4fs
-
-    assert discovered is getattr(nfs4fs, exports[protocol])
-    assert discovered.protocol == protocol
     with TemporaryDirectory() as root:
         urls = [f"{protocol}://{host}/new/{host}" for host in ("server-a", "server-b")]
         try:
@@ -37,6 +32,12 @@ def main():
         else:
             raise AssertionError("mixed authorities were accepted")
         assert not (Path(root) / "new").exists()
+        assert "nfs4fs" in sys.modules, "fsspec did not discover the adapter"
+        import nfs4fs
+
+        discovered = fsspec.get_filesystem_class(protocol)
+        assert discovered is getattr(nfs4fs, exports[protocol])
+        assert discovered.protocol == protocol
         with fsspec.filesystem(
             protocol, backend="dummy", dummy_root=root, skip_instance_cache=True
         ) as fs:

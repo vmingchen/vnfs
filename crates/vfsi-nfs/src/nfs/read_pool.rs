@@ -115,7 +115,7 @@ struct StreamFile {
 enum WorkerEvent {
     Ready {
         worker: usize,
-        result: VfResult<()>,
+        result: VfResult<crate::session::ServerIdentity>,
     },
     Started {
         stream_id: u64,
@@ -174,7 +174,7 @@ impl NfsReadPool {
     ) -> VfResult<Self> {
         let (worker_count, in_flight) = options.effective()?;
         let (event_tx, events) = mpsc::channel();
-        let mut ready_workers = reserve_worker_slots(worker_count)?;
+        let ready_workers = reserve_worker_slots(worker_count)?;
         // Install the owner before starting threads. A later spawn error drops
         // the pool, shutting down and joining workers that already started.
         let mut pool = Self {
@@ -210,21 +210,45 @@ impl NfsReadPool {
         }
         drop(event_tx);
 
+        pool.wait_for_startup(ready_workers, Path::new(builder.host.as_ref()))?;
+        Ok(pool)
+    }
+
+    fn wait_for_startup(&mut self, mut ready_workers: Vec<bool>, host: &Path) -> VfResult<()> {
         let mut first_error = None;
+        let mut server: Option<crate::session::ServerIdentity> = None;
+        let worker_count = self.effective_workers;
         ready_workers.resize(worker_count, false);
         for _ in 0..worker_count {
-            match pool.events.recv() {
+            match self.events.recv() {
                 Ok(WorkerEvent::Ready { worker, result })
                     if worker < worker_count && !ready_workers[worker] =>
                 {
                     ready_workers[worker] = true;
-                    if let Err(error) = result {
-                        pool.worker_alive[worker] = false;
-                        first_error.get_or_insert(error);
+                    match result {
+                        Ok(identity) => {
+                            if server
+                                .as_ref()
+                                .is_some_and(|first| !first.matches_server(&identity))
+                            {
+                                first_error.get_or_insert_with(|| {
+                                    vfsi_core::internal::errors::with_context(
+                                        std::io::Error::from_raw_os_error(libc::ESTALE),
+                                        "read pool server identity",
+                                        host,
+                                    )
+                                });
+                            }
+                            server.get_or_insert(identity);
+                        }
+                        Err(error) => {
+                            self.worker_alive[worker] = false;
+                            first_error.get_or_insert(error);
+                        }
                     }
                 }
                 Ok(WorkerEvent::Stopped { worker }) if worker < worker_count => {
-                    pool.worker_alive[worker] = false;
+                    self.worker_alive[worker] = false;
                     first_error.get_or_insert_with(|| {
                         vfsi_core::internal::errors::transport(
                             vfsi_core::TransportKind::Other,
@@ -251,11 +275,7 @@ impl NfsReadPool {
                 }
             }
         }
-        if let Some(error) = first_error {
-            drop(pool);
-            return Err(error);
-        }
-        Ok(pool)
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Stream a file in order while independent sessions fetch ranges ahead.
@@ -763,8 +783,8 @@ fn worker_main(
     commands: Receiver<WorkerCommand>,
     events: mpsc::Sender<WorkerEvent>,
 ) {
-    let client = match builder.connect() {
-        Ok(backend) => FsClient::new(backend),
+    let backend = match builder.connect() {
+        Ok(backend) => backend,
         Err(error) => {
             let _ = events.send(WorkerEvent::Ready {
                 worker,
@@ -776,13 +796,14 @@ fn worker_main(
     if events
         .send(WorkerEvent::Ready {
             worker,
-            result: Ok(()),
+            result: Ok(backend.nfs.server_identity().clone()),
         })
         .is_err()
     {
         return;
     }
 
+    let client = FsClient::new(backend);
     let mut active: Option<(u64, OpenFile<NfsVecFs>)> = None;
     while let Ok(command) = commands.recv() {
         match command {
@@ -930,6 +951,56 @@ fn read_range(
 mod tests {
     use super::{NfsReadPoolOptions, WorkerEvent, spawn_worker_thread};
     use std::sync::mpsc;
+
+    #[test]
+    fn worker_startup_rejects_a_mixed_server_identity() {
+        use super::{NfsReadPool, WorkerCommand};
+        use crate::session::ServerIdentity;
+
+        for (scope, owner, mismatch) in [
+            (b"scope".as_slice(), b"owner".as_slice(), false),
+            (b"other".as_slice(), b"owner".as_slice(), true),
+            (b"scope".as_slice(), b"other".as_slice(), true),
+        ] {
+            let (first, first_requests) = mpsc::channel();
+            let (second, second_requests) = mpsc::channel();
+            let (send, events) = mpsc::channel();
+            for (worker, identity) in [
+                (0, ServerIdentity::test_identity(b"scope", b"owner")),
+                (1, ServerIdentity::test_identity(scope, owner)),
+            ] {
+                send.send(WorkerEvent::Ready {
+                    worker,
+                    result: Ok(identity),
+                })
+                .unwrap();
+            }
+            let mut pool = NfsReadPool {
+                commands: vec![first, second],
+                events,
+                threads: Vec::new(),
+                options: NfsReadPoolOptions::new(),
+                effective_workers: 2,
+                effective_in_flight: 2,
+                worker_alive: vec![true; 2],
+                next_stream_id: 1,
+            };
+            let result =
+                pool.wait_for_startup(Vec::with_capacity(2), std::path::Path::new("server"));
+            if mismatch {
+                assert_eq!(
+                    vfsi_core::native_status(&result.unwrap_err()),
+                    Some(vfsi_core::StatusCode::Errno(libc::ESTALE as u32))
+                );
+            } else {
+                result.unwrap();
+            }
+            drop(pool);
+            for requests in [first_requests, second_requests] {
+                assert!(matches!(requests.try_recv(), Ok(WorkerCommand::Shutdown)));
+            }
+        }
+    }
 
     #[test]
     fn callback_outcome_survives_later_prefetch_and_close_failures() {

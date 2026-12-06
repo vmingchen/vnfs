@@ -432,20 +432,20 @@ fn check_namespace_outcomes<'a>(
         return Err(contract_error(operation, "invalid vector outcome count"));
     }
     let mut first_known = None;
+    let mut first_transport = None;
     for (index, (path, outcome)) in paths.zip(outcomes).enumerate() {
         let Err(error) = outcome else { continue };
-        let unknown = error.state() == vfsi_core::FailureState::Unknown;
-        let cause = error.into_cause();
-        if unknown || vfsi_core::transport_kind(&cause).is_some() {
-            let error = to_py_err(cause, Some(path), Some(index));
-            if unknown {
-                Python::attach(|py| error.value(py).setattr("failure_state", "unknown"))?;
-            }
-            return Err(error);
+        if error.state() == vfsi_core::FailureState::Unknown {
+            return Python::attach(|py| Err(to_py_op_err(py, Some(path), Some(index), error)?));
         }
-        first_known.get_or_insert((index, path, cause));
+        let cause = error.into_cause();
+        if vfsi_core::transport_kind(&cause).is_some() {
+            first_transport.get_or_insert((index, path, cause));
+        } else {
+            first_known.get_or_insert((index, path, cause));
+        }
     }
-    match first_known {
+    match first_transport.or(first_known) {
         Some((index, path, cause)) => Err(to_py_err(cause, Some(path), Some(index))),
         None => Ok(()),
     }
@@ -505,11 +505,28 @@ fn contract_error(operation: &str, detail: impl std::fmt::Display) -> PyErr {
     )
 }
 
-fn one_read_result(operation: &str, op: &ReadOp, results: Vec<ReadOutput>) -> PyResult<ReadOutput> {
-    let mut results = validate_read_results(operation, std::slice::from_ref(op), results)?;
-    results
-        .pop()
-        .ok_or_else(|| contract_error(operation, "result disappeared after validation"))
+fn one_read_result(
+    operation: &str,
+    op: &ReadOp,
+    outcomes: vfsi_core::VecResult<ReadOutput>,
+) -> PyResult<ReadOutput> {
+    let outcomes = outcomes.map_err(|cause| to_py_err(cause, None, None))?;
+    let [outcome] = <[_; 1]>::try_from(outcomes).map_err(|outcomes| {
+        contract_error(
+            operation,
+            format!("expected 1 result, received {}", outcomes.len()),
+        )
+    })?;
+    match outcome {
+        Ok(result) => {
+            validate_read_completion(operation, 0, op, &result)?;
+            Ok(result)
+        }
+        Err(error) if valid_read_failure(&error, op) => {
+            Python::attach(|py| Err(to_py_op_err(py, None, None, error)?))
+        }
+        Err(_) => Err(contract_error(operation, "invalid read failure progress")),
+    }
 }
 
 fn validate_read_completion(
@@ -548,21 +565,17 @@ fn validate_read_completion(
     Ok(())
 }
 
-fn validate_read_results(
-    operation: &str,
-    ops: &[ReadOp],
-    results: Vec<ReadOutput>,
-) -> PyResult<Vec<ReadOutput>> {
-    if results.len() != ops.len() {
-        return Err(contract_error(
-            operation,
-            format!("expected {} results, received {}", ops.len(), results.len()),
-        ));
+fn valid_read_failure(error: &vfsi_core::OpError, op: &ReadOp) -> bool {
+    match error.progress() {
+        None => true,
+        Some(vfsi_core::IoProgress::Read(read)) => {
+            error.state() != vfsi_core::FailureState::NotAttempted
+                && read.data().is_some()
+                && !matches!(op.offset, VfOffset::At(offset) if read.offset() != offset)
+                && read.bytes_read() <= op.length
+        }
+        _ => false,
     }
-    for (index, (op, result)) in ops.iter().zip(&results).enumerate() {
-        validate_read_completion(operation, index, op, result)?;
-    }
-    Ok(results)
 }
 
 fn one_write_result(
@@ -588,6 +601,26 @@ fn one_write_result(
         }
         Err(_) => Err(contract_error(operation, "invalid write failure progress")),
     }
+}
+
+fn preferred_failed_slot<T>(outcomes: &[vfsi_core::OpResult<T>]) -> Option<usize> {
+    outcomes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, result)| {
+            result.as_ref().err().map(|error| {
+                let priority = if error.state() == vfsi_core::FailureState::Unknown {
+                    0
+                } else if vfsi_core::transport_kind(error.cause()).is_some() {
+                    1
+                } else {
+                    2
+                };
+                (index, priority)
+            })
+        })
+        .min_by_key(|&(_, priority)| priority)
+        .map(|(index, _)| index)
 }
 
 fn valid_write_failure(error: &vfsi_core::OpError, requested: usize) -> bool {
@@ -680,6 +713,22 @@ fn fs_obj_id(attrs: &VfAttrs) -> Option<vfsi_core::FsObjId> {
         .returned
         .contains(AttrMask::identity())
         .then(|| vfsi_core::FsObjId::new(attrs.fs_id, attrs.fileid))
+}
+
+fn check_copy_destination_identity(
+    source: Option<vfsi_core::FsObjId>,
+    destination: &VfAttrs,
+) -> std::io::Result<()> {
+    match (source, fs_obj_id(destination)) {
+        (Some(source), Some(destination)) if source == destination => Err(same_file_error()),
+        (Some(_), Some(_)) => Ok(()),
+        // A successful GETATTR can omit optional identity fields. The
+        // destination exists, so a truncating write cannot safely proceed.
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cannot verify that copy source and existing destination are different files",
+        )),
+    }
 }
 
 fn checked_depth(depth: usize) -> PyResult<vfsi_core::api::DepthLimit> {
@@ -968,13 +1017,18 @@ fn copy_fast_path_budget(configured_limit: usize) -> usize {
 }
 
 fn collect_directory_results(
-    fs: &mut dyn vfsi_sync::backend::VectorBackend,
+    fs: &mut dyn BindingBackend,
     path: &Path,
     max_entries: usize,
     max_path_bytes: usize,
+    follow_final: bool,
 ) -> Result<Vec<VfAttrs>, std::io::Error> {
     let mut budget = vfsi_core::internal::TraversalBudget::new(max_entries, max_path_bytes);
-    fs.listdir_budgeted_impl(path, full_mask(), &mut budget, None)
+    if follow_final {
+        fs.listdir_following_path(path, full_mask(), &mut budget)
+    } else {
+        fs.listdir_budgeted_impl(path, full_mask(), &mut budget, None)
+    }
 }
 
 fn failure_state_name(state: vfsi_core::FailureState) -> &'static str {
@@ -1053,6 +1107,20 @@ fn record_copy_failure(
     errors.insert(index, cause);
     errors.copy_progress.insert(index, (state, confirmed));
     Ok(())
+}
+
+fn copy_error_with_completed(error: PyErr, copied: &[Option<u64>]) -> PyErr {
+    let completed: Vec<_> = copied
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, count)| count.map(|count| (slot, count)))
+        .collect();
+    if !completed.is_empty() {
+        Python::attach(|py| {
+            let _ = error.value(py).setattr("_completed_copies", completed);
+        });
+    }
+    error
 }
 
 fn copy_destination_parents_are_empty<'a>(
@@ -1163,36 +1231,48 @@ fn write_buffered_copies(
     }
     let outcomes = fs
         .vwrite_impl(&ops.iter().map(WriteOp::borrowed).collect::<Vec<_>>())
-        .map_err(|error| to_py_err(error, None, None))?;
+        .map_err(|error| copy_error_with_completed(to_py_err(error, None, None), copied))?;
     if outcomes.len() != ops.len() {
-        return Err(contract_error(
-            "copy_many",
-            format!(
-                "expected {} results, received {}",
-                ops.len(),
-                outcomes.len()
+        return Err(copy_error_with_completed(
+            contract_error(
+                "copy_many",
+                format!(
+                    "expected {} results, received {}",
+                    ops.len(),
+                    outcomes.len()
+                ),
             ),
+            copied,
         ));
     }
     // Every accepted WRITE has already run independently. Consume
     // each outcome once; an error index never makes its suffix safe
     // to resubmit with CREATE/TRUNCATE.
+    let mut terminal_error = None;
     for ((&index, op), outcome) in write_indices.iter().zip(&ops).zip(outcomes) {
         match outcome {
             Ok(result) => {
-                validate_write_result("copy_many", index, op, &result, false)?;
-                if result.bytes_written == op.data().len() {
+                if let Err(error) = validate_write_result("copy_many", index, op, &result, false) {
+                    terminal_error.get_or_insert(error);
+                } else if result.bytes_written == op.data().len() {
                     copied[index] = Some(result.bytes_written as u64);
                 } else {
                     errors.insert(index, std::io::Error::from_raw_os_error(libc::EIO));
                 }
             }
             Err(error) => {
-                record_copy_failure(errors, index, error, 0, Some(op.data().len() as u64))?;
+                if let Err(error) =
+                    record_copy_failure(errors, index, error, 0, Some(op.data().len() as u64))
+                {
+                    terminal_error.get_or_insert(error);
+                }
             }
         }
     }
-    Ok(())
+    match terminal_error {
+        Some(error) => Err(copy_error_with_completed(error, copied)),
+        None => Ok(()),
+    }
 }
 
 fn mode_to_flags(mode: &str) -> PyResult<i32> {
@@ -1250,6 +1330,10 @@ impl MountConfiguration {
     #[getter]
     fn read_only(&self) -> bool {
         self.spec.read_only()
+    }
+    #[getter]
+    fn _local_identity_domain(&self) -> Option<(u64, u128)> {
+        self.resolved.get()?.local_identity_domain()
     }
 }
 
@@ -1334,6 +1418,15 @@ impl NfsClient {
         Ok(())
     }
 
+    fn check_process(&self) -> PyResult<()> {
+        if self.owner_pid != std::process::id() {
+            return Err(PyConnectionError::new_err(
+                "native client belongs to the parent process",
+            ));
+        }
+        Ok(())
+    }
+
     fn take_backend(&self) -> PyResult<Option<Box<dyn BindingBackend + Send>>> {
         let mut fs = self.fs.lock().map_err(lock_err)?;
         self.append_fds.lock().map_err(lock_err)?.clear();
@@ -1348,6 +1441,7 @@ impl NfsClient {
         T: Send,
         F: FnOnce(&mut (dyn BindingBackend + Send)) -> PyResult<T> + Send,
     {
+        self.check_process()?;
         py.detach(|| {
             let mut fs = self.fs.lock().map_err(lock_err)?;
             let fs = fs
@@ -1359,6 +1453,29 @@ impl NfsClient {
 }
 
 impl NfsClient {
+    fn check_open_signals(&self, py: Python<'_>, descriptors: &[i64]) -> PyResult<()> {
+        // A Python signal handler can reenter the client. Run it after releasing
+        // the backend lock, while this call still owns the unpublished handles.
+        let Err(interrupted) = py.check_signals() else {
+            return Ok(());
+        };
+        let cleanup = self.with_fs(py, |fs| {
+            let files = descriptors
+                .iter()
+                .map(|&fd| file_operand_from_fd(fd))
+                .collect::<PyResult<Vec<_>>>()?;
+            let closed = fs.vclose_owned_impl(files);
+            self.forget_closed(descriptors.iter().copied())?;
+            vfsi_core::internal::collect_vec_result(closed, descriptors.len())
+                .map(|_| ())
+                .map_err(|error| to_py_err(error.into_cause(), None, None))
+        });
+        if let Err(cleanup) = cleanup {
+            interrupted.set_cause(py, Some(cleanup));
+        }
+        Err(interrupted)
+    }
+
     fn open_with_flags(
         &self,
         py: Python<'_>,
@@ -1366,7 +1483,7 @@ impl NfsClient {
         flags: i32,
         permissions: Option<u32>,
     ) -> PyResult<i64> {
-        self.with_fs(py, move |fs| {
+        let fd = self.with_fs(py, move |fs| {
             let permissions = permissions.unwrap_or_else(|| {
                 if fs.smb_dialect().is_some() {
                     0o666
@@ -1380,7 +1497,9 @@ impl NfsClient {
             let fd = descriptor("open", &f)?;
             self.remember_open_flags([(fd, flags)])?;
             Ok(fd)
-        })
+        })?;
+        self.check_open_signals(py, &[fd])?;
+        Ok(fd)
     }
 
     fn open_many_with_flags(
@@ -1389,7 +1508,7 @@ impl NfsClient {
         paths: Vec<PathBuf>,
         flags: Vec<i32>,
     ) -> PyResult<Vec<i64>> {
-        self.with_fs(py, move |fs| {
+        let descriptors = self.with_fs(py, move |fs| {
             let permissions = if fs.smb_dialect().is_some() {
                 0o666
             } else {
@@ -1411,7 +1530,9 @@ impl NfsClient {
                 .collect::<PyResult<Vec<_>>>()?;
             self.remember_open_flags(descriptors.iter().copied().zip(flags))?;
             Ok(descriptors)
-        })
+        })?;
+        self.check_open_signals(py, &descriptors)?;
+        Ok(descriptors)
     }
 
     fn remove_paths(
@@ -1464,69 +1585,69 @@ impl NfsClient {
             })
             .collect::<PyResult<_>>()?;
         self.with_fs(py, move |fs| {
-            let outcomes = fs
-                .vwrite_impl(
-                    &ops.iter()
-                        .map(vfsi_core::WriteOp::borrowed)
-                        .collect::<Vec<_>>(),
-                )
-                .map_err(|error| to_py_err(error, None, None))?;
-            if outcomes.len() != ops.len() {
-                return Ok(ops
-                    .iter()
-                    .map(|_| {
-                        Err(vfsi_core::OpError::unknown(
+            let append = self.append_fds.lock().map_err(lock_err)?;
+            let is_append = |op: &WriteOp| {
+                append.contains(&(op.file().fd().expect("validated descriptor") as i64))
+            };
+            let admitted = |op: &WriteOp| offsets.is_some() || is_append(op);
+            let requests: Vec<_> = ops
+                .iter()
+                .filter(|op| admitted(op))
+                .map(WriteOp::borrowed)
+                .collect();
+            let outcomes = if requests.is_empty() {
+                Vec::new()
+            } else {
+                fs.vwrite_impl(&requests)
+                    .map_err(|error| to_py_err(error, None, None))?
+            };
+            let invalid_count = outcomes.len() != requests.len();
+            let mut outcomes = outcomes.into_iter();
+            Ok(ops
+                .iter()
+                .enumerate()
+                .map(|(index, op)| {
+                    if !admitted(op) {
+                        return Err(vfsi_core::OpError::not_attempted(
+                            std::io::Error::from_raw_os_error(libc::EBADF),
+                        ));
+                    }
+                    if invalid_count {
+                        return Err(vfsi_core::OpError::unknown(
                             vfsi_core::internal::errors::invalid_reply(
                                 "invalid write outcome count",
                             ),
                             None,
-                        ))
-                    })
-                    .collect());
-            }
-            let append = self.append_fds.lock().map_err(lock_err)?;
-            outcomes
-                .into_iter()
-                .enumerate()
-                .map(|(index, outcome)| match outcome {
-                    Ok(write) => {
-                        let validation = validate_write_result(
-                            "pwritev",
-                            index,
-                            &ops[index],
-                            &write,
-                            append.contains(
-                                &(ops[index].file().fd().expect("validated descriptor") as i64),
-                            ),
-                        );
-                        if validation.is_err()
-                            || write
-                                .offset
-                                .checked_add(write.bytes_written as u64)
-                                .is_none()
-                        {
-                            return Ok(Err(vfsi_core::OpError::unknown(
-                                vfsi_core::internal::errors::invalid_reply(
-                                    "invalid write completion",
-                                ),
-                                None,
-                            )));
-                        }
-                        Ok(Ok(write))
+                        ));
                     }
-                    Err(error) => {
-                        if !valid_write_failure(&error, ops[index].data().len()) {
-                            return Ok(Err(vfsi_core::OpError::unknown(
-                                vfsi_core::internal::errors::invalid_reply(
-                                    "invalid write failure progress",
-                                ),
-                                None,
-                            )));
+                    match outcomes.next().expect("validated write outcome count") {
+                        Ok(write) => {
+                            if validate_write_result("pwritev", index, op, &write, is_append(op))
+                                .is_err()
+                                || write
+                                    .offset
+                                    .checked_add(write.bytes_written as u64)
+                                    .is_none()
+                            {
+                                return Err(vfsi_core::OpError::unknown(
+                                    vfsi_core::internal::errors::invalid_reply(
+                                        "invalid write completion",
+                                    ),
+                                    None,
+                                ));
+                            }
+                            Ok(write)
                         }
-                        Ok(Err(error))
+                        Err(error) if valid_write_failure(&error, op.data().len()) => Err(error),
+                        Err(_) => Err(vfsi_core::OpError::unknown(
+                            vfsi_core::internal::errors::invalid_reply(
+                                "invalid write failure progress",
+                            ),
+                            None,
+                        )),
                     }
                 })
-                .collect()
+                .collect())
         })
     }
 
@@ -1549,30 +1670,52 @@ impl NfsClient {
             .map(|((fd, offset), length)| Ok(ReadOp::at(file_operand_from_fd(fd)?, offset, length)))
             .collect::<PyResult<_>>()?;
         self.with_fs(py, move |fs| {
-            let outcomes = fs.vread_impl(&ops).map_err(|error| to_py_err(error, None, None))?;
+            let outcomes = fs
+                .vread_impl(&ops)
+                .map_err(|error| to_py_err(error, None, None))?;
             if outcomes.len() != ops.len() {
-                return Ok(ops.iter().map(|_| Err(vfsi_core::OpError::unknown(vfsi_core::internal::errors::invalid_reply("invalid read outcome count"), None))).collect());
+                return Ok(ops
+                    .iter()
+                    .map(|_| {
+                        Err(vfsi_core::OpError::unknown(
+                            vfsi_core::internal::errors::invalid_reply(
+                                "invalid read outcome count",
+                            ),
+                            None,
+                        ))
+                    })
+                    .collect());
             }
-            let outcomes = outcomes.into_iter().enumerate().map(|(index, outcome)| match outcome {
-                Ok(read) => {
-                    if validate_read_completion("preadv", index, &ops[index], &read).is_err()
-                        || (ops[index].length != 0 && read.data.is_empty() && !read.eof) {
-                        return Ok(Err(vfsi_core::OpError::unknown(vfsi_core::internal::errors::invalid_reply("invalid read completion"), None)));
+            let outcomes = outcomes
+                .into_iter()
+                .enumerate()
+                .map(|(index, outcome)| match outcome {
+                    Ok(read) => {
+                        if validate_read_completion("preadv", index, &ops[index], &read).is_err()
+                            || (ops[index].length != 0 && read.data.is_empty() && !read.eof)
+                        {
+                            return Ok(Err(vfsi_core::OpError::unknown(
+                                vfsi_core::internal::errors::invalid_reply(
+                                    "invalid read completion",
+                                ),
+                                None,
+                            )));
+                        }
+                        Ok(Ok(read))
                     }
-                    Ok(Ok(read))
-                },
-                Err(error) => {
-                    let valid = match error.progress() {
-                        None => true,
-                        Some(vfsi_core::IoProgress::Read(read)) => error.state() != vfsi_core::FailureState::NotAttempted
-                            && read.data().is_some() && matches!(ops[index].offset, VfOffset::At(offset) if read.offset() == offset)
-                            && read.bytes_read() <= ops[index].length,
-                        _ => false,
-                    };
-                    if !valid { return Ok(Err(vfsi_core::OpError::unknown(vfsi_core::internal::errors::invalid_reply("invalid read failure progress"), None))); }
-                    Ok(Err(error))
-                }
-            }).collect::<PyResult<Vec<_>>>()?;
+                    Err(error) => {
+                        if !valid_read_failure(&error, &ops[index]) {
+                            return Ok(Err(vfsi_core::OpError::unknown(
+                                vfsi_core::internal::errors::invalid_reply(
+                                    "invalid read failure progress",
+                                ),
+                                None,
+                            )));
+                        }
+                        Ok(Err(error))
+                    }
+                })
+                .collect::<PyResult<Vec<_>>>()?;
             Ok(outcomes)
         })
     }
@@ -1689,11 +1832,17 @@ impl NfsClient {
                     #[cfg(not(target_os = "linux"))]
                     let base = NfsClientBuilder::new(host);
                     let mut builder = base
-                        .minor_version(minor_version)
                         .connect_timeout(connect_timeout)
                         .request_timeout(request_timeout)
                         .auto_reconnect(auto_reconnect)
+                        .pin_server_owner()
                         .authentication(nfs_authentication);
+                    if let Some(root) = root {
+                        builder = builder.root(root);
+                    }
+                    if minor_version.is_some() {
+                        builder = builder.minor_version(minor_version);
+                    }
                     if let Some(limit) = compound_size_limit {
                         builder = builder.max_compound_bytes(limit);
                     }
@@ -1776,6 +1925,7 @@ impl NfsClient {
     /// Release all descriptors and the network session without holding the
     /// Python interpreter lock.
     fn shutdown(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_process()?;
         py.detach(|| {
             let fs = self.take_backend()?;
             drop(fs);
@@ -1795,6 +1945,21 @@ impl NfsClient {
     // extension trait; this protocol query is intentional at this seam.
     fn minor_version(&self, py: Python<'_>) -> PyResult<Option<u32>> {
         self.with_fs(py, |fs| Ok(fs.nfs_minorversion()))
+    }
+
+    /// File ID namespace for NFS session replacement in the shared adapter.
+    fn _nfs_server_identity(&self, py: Python<'_>) -> PyResult<Option<(Py<PyBytes>, Py<PyBytes>)>> {
+        let identity = self.with_fs(py, |fs| {
+            Ok(fs
+                .nfs_server_identity()
+                .map(|(scope, owner)| (scope.to_vec(), owner.to_vec())))
+        })?;
+        Ok(identity.map(|(scope, owner)| {
+            (
+                PyBytes::new(py, &scope).unbind(),
+                PyBytes::new(py, &owner).unbind(),
+            )
+        }))
     }
 
     /// Negotiated SMB dialect revision, or None for non-SMB backends.
@@ -1904,13 +2069,8 @@ impl NfsClient {
     fn read(&self, py: Python<'_>, fd: i64, length: usize) -> PyResult<Vec<u8>> {
         self.with_fs(py, move |fs| {
             let op = ReadOp::new(file_operand_from_fd(fd)?, VfOffset::Cur, length);
-            let r = vfsi_core::internal::collect_vec_result(
-                fs.vread_impl(std::slice::from_ref(&op)),
-                1,
-            )
-            .map_err(IndexedError::into_cause)
-            .map_err(|e| to_py_err(e, None, None))?;
-            Ok(one_read_result("read", &op, r)?.data)
+            let outcomes = fs.vread_impl(std::slice::from_ref(&op));
+            Ok(one_read_result("read", &op, outcomes)?.data)
         })
     }
 
@@ -1944,13 +2104,8 @@ impl NfsClient {
     fn pread(&self, py: Python<'_>, fd: i64, length: usize, offset: u64) -> PyResult<Vec<u8>> {
         self.with_fs(py, move |fs| {
             let op = ReadOp::new(file_operand_from_fd(fd)?, VfOffset::At(offset), length);
-            let r = vfsi_core::internal::collect_vec_result(
-                fs.vread_impl(std::slice::from_ref(&op)),
-                1,
-            )
-            .map_err(IndexedError::into_cause)
-            .map_err(|e| to_py_err(e, None, None))?;
-            Ok(one_read_result("pread", &op, r)?.data)
+            let outcomes = fs.vread_impl(std::slice::from_ref(&op));
+            Ok(one_read_result("pread", &op, outcomes)?.data)
         })
     }
 
@@ -2107,7 +2262,7 @@ impl NfsClient {
             .map_err(|error| to_py_indexed(error, None))
     }
 
-    /// Independent append outcomes. Successful slots contain (count, end).
+    /// Independent append outcomes for O_APPEND descriptors. Successful slots contain (count, end).
     /// Failed prefixes carry no invented append position.
     fn appendv(
         &self,
@@ -2144,21 +2299,21 @@ impl NfsClient {
         fds: Vec<i64>,
         datas: Vec<Vec<u8>>,
     ) -> PyResult<Vec<(usize, u64)>> {
-        let outcomes = self.vector_writes(py, fds, None, datas)?;
-        let count = outcomes.len();
-        vfsi_core::internal::collect_vec_result(Ok(outcomes), count)
-            .map(|writes| {
-                writes
-                    .into_iter()
-                    .map(|write| {
-                        (
-                            write.bytes_written,
-                            write.offset + write.bytes_written as u64,
-                        )
-                    })
-                    .collect()
+        let mut outcomes = self.vector_writes(py, fds, None, datas)?;
+        if let Some(index) = preferred_failed_slot(&outcomes) {
+            let error = outcomes.swap_remove(index).unwrap_err();
+            return Python::attach(|py| Err(to_py_op_err(py, None, Some(index), error)?));
+        }
+        Ok(outcomes
+            .into_iter()
+            .map(|outcome| {
+                let write = outcome.unwrap();
+                (
+                    write.bytes_written,
+                    write.offset + write.bytes_written as u64,
+                )
             })
-            .map_err(|error| to_py_indexed(error, None))
+            .collect())
     }
 
     fn truncate(&self, py: Python<'_>, path: PathBuf, size: u64) -> PyResult<()> {
@@ -2591,23 +2746,7 @@ impl NfsClient {
             if outcomes.len() != paths.len() {
                 return Err(contract_error("write_many", "invalid vector outcome count"));
             }
-            let failed = outcomes
-                .iter()
-                .enumerate()
-                .filter_map(|(index, result)| {
-                    result.as_ref().err().map(|error| {
-                        let priority = if error.state() == vfsi_core::FailureState::Unknown {
-                            0
-                        } else if vfsi_core::transport_kind(error.cause()).is_some() {
-                            1
-                        } else {
-                            2
-                        };
-                        (index, priority)
-                    })
-                })
-                .min_by_key(|&(_, priority)| priority);
-            if let Some((index, _)) = failed {
+            if let Some(index) = preferred_failed_slot(&outcomes) {
                 // An independent successful write may already be visible
                 // even though this compatibility call must raise one error.
                 let completed: Vec<_> = outcomes
@@ -2667,9 +2806,11 @@ impl NfsClient {
             })
             .collect();
         self.with_fs(py, move |fs| {
-            vfsi_core::internal::collect_vec_result(fs.vsetattrs_raw_impl(&attrs), attrs.len())
-                .map(|_| ())
-                .map_err(|e| map_err_with_path(e, &paths))
+            check_namespace_outcomes(
+                "truncate_many",
+                paths.iter().map(PathBuf::as_path),
+                fs.vsetattrs_raw_impl(&attrs),
+            )
         })
     }
 
@@ -2685,9 +2826,11 @@ impl NfsClient {
             })
             .collect();
         self.with_fs(py, move |fs| {
-            vfsi_core::internal::collect_vec_result(fs.vmkdir_impl(&attrs), attrs.len())
-                .map(|_| ())
-                .map_err(|e| map_err_with_path(e, &paths))
+            check_namespace_outcomes(
+                "mkdir_many",
+                paths.iter().map(PathBuf::as_path),
+                fs.vmkdir_impl(&attrs),
+            )
         })
     }
 
@@ -2724,7 +2867,7 @@ impl NfsClient {
         self.with_fs(py, move |fs| {
             // Only the owning pool uses this cleanup path, after a failed
             // close may already have transferred ownership into the backend.
-            let outcomes = if _deferred {
+            let mut outcomes = if _deferred {
                 Ok(files
                     .iter()
                     .map(|file| {
@@ -2749,7 +2892,21 @@ impl NfsClient {
                     .filter(|(_, outcome)| outcome.is_ok())
                     .map(|(file, _)| file.fd().expect("validated descriptor") as i64),
             )?;
-            let Some(index) = outcomes.iter().position(Result::is_err) else {
+            // Report a lost session even if an earlier deferred cleanup
+            // failure is also uncertain. The pool uses it to retire the owner.
+            let lost_session = outcomes.iter().position(|result| {
+                result.as_ref().err().is_some_and(|error| {
+                    error.state() == vfsi_core::FailureState::Unknown
+                        && vfsi_core::transport_kind(error.cause()).is_some_and(|kind| {
+                            !matches!(
+                                kind,
+                                vfsi_core::TransportKind::InvalidReply
+                                    | vfsi_core::TransportKind::Auth
+                            )
+                        })
+                })
+            });
+            let Some(index) = lost_session.or_else(|| preferred_failed_slot(&outcomes)) else {
                 return Ok(());
             };
             // Independent successes can follow the selected failure. Keep
@@ -2760,28 +2917,24 @@ impl NfsClient {
                 .enumerate()
                 .filter_map(|(index, result)| result.is_ok().then_some(index))
                 .collect();
-            let cause = outcomes
-                .into_iter()
-                .nth(index)
-                .unwrap()
-                .unwrap_err()
-                .into_cause();
-            let error = to_py_err(cause, None, Some(index));
+            let error = outcomes.swap_remove(index).unwrap_err();
             Python::attach(|py| {
-                let _ = error.value(py).setattr("_closed_indices", closed);
-            });
-            Err(error)
+                let error = to_py_op_err(py, None, Some(index), error)?;
+                error.value(py).setattr("_closed_indices", closed)?;
+                Err(error)
+            })
         })
     }
 
     /// List one directory; returns entry attribute dicts.
-    #[pyo3(signature = (path, *, max_entries=None, max_path_bytes=None))]
+    #[pyo3(signature = (path, *, max_entries=None, max_path_bytes=None, follow_final=false))]
     fn listdir(
         &self,
         py: Python<'_>,
         path: PathBuf,
         max_entries: Option<usize>,
         max_path_bytes: Option<usize>,
+        follow_final: bool,
     ) -> PyResult<Vec<Py<PyDict>>> {
         let max_entries = max_entries
             .unwrap_or(self.directory_max_entries)
@@ -2790,7 +2943,7 @@ impl NfsClient {
             .unwrap_or(self.directory_max_path_bytes)
             .min(self.directory_max_path_bytes);
         let entries = self.with_fs(py, move |fs| {
-            collect_directory_results(fs, &path, max_entries, max_path_bytes)
+            collect_directory_results(fs, &path, max_entries, max_path_bytes, follow_final)
                 .map_err(|e| to_py_err(e, Some(path.as_path()), None))
         })?;
         entries.iter().map(|e| attrs_to_dict(py, e)).collect()
@@ -2845,7 +2998,7 @@ impl NfsClient {
                         .flat_map(|entry| entry.entries)
                         .collect()
                     } else {
-                        collect_directory_results(fs, p, max_entries, max_path_bytes)
+                        collect_directory_results(fs, p, max_entries, max_path_bytes, false)
                             .map_err(|e| to_py_err(e, Some(p.as_path()), Some(index)))?
                     };
                     if aggregate {
@@ -3112,12 +3265,12 @@ impl NfsClient {
                     }
                     let source = attrs[2 * pair_index].as_ref();
                     let destination = attrs[2 * pair_index + 1].as_ref();
-                    if let (Some(source), Some(destination)) = (source, destination)
-                        && fs_obj_id(source).is_some()
-                        && fs_obj_id(source) == fs_obj_id(destination)
+                    if let Some(destination) = destination
+                        && let Err(error) =
+                            check_copy_destination_identity(source.and_then(fs_obj_id), destination)
                     {
                         data[index] = None;
-                        errors.insert(index, same_file_error());
+                        errors.insert(index, error);
                     }
                 }
             }
@@ -3154,10 +3307,9 @@ impl NfsClient {
                         continue;
                     }
                     sizes[index] = Some(attrs.size);
-                    if attrs.returned.contains(AttrMask::identity()) {
-                        identity_candidates.push(index);
-                        source_ids
-                            .insert(index, fs_obj_id(&attrs).expect("identity mask was checked"));
+                    identity_candidates.push(index);
+                    if let Some(id) = fs_obj_id(&attrs) {
+                        source_ids.insert(index, id);
                     }
                 }
             }
@@ -3181,11 +3333,12 @@ impl NfsClient {
                     }
                 }
                 for (&index, attrs) in identity_candidates.iter().zip(dest_attrs) {
-                    if attrs.is_some_and(|attrs| {
-                        fs_obj_id(&attrs).is_some_and(|id| source_ids.get(&index) == Some(&id))
-                    }) {
+                    if let Some(attrs) = attrs
+                        && let Err(error) =
+                            check_copy_destination_identity(source_ids.get(&index).copied(), &attrs)
+                    {
                         sizes[index] = None;
-                        errors.insert(index, same_file_error());
+                        errors.insert(index, error);
                     }
                 }
             }
@@ -3225,30 +3378,35 @@ impl NfsClient {
                             )
                         })
                         .collect();
-                    let outcomes = fs
-                        .copy_extents_with_counts(&ops)
-                        .map_err(|cause| to_py_err(cause, None, None))?;
+                    let outcomes = fs.copy_extents_with_counts(&ops).map_err(|cause| {
+                        copy_error_with_completed(to_py_err(cause, None, None), &copied)
+                    })?;
                     if outcomes.len() != remaining.len() {
-                        return Err(to_py_err(
+                        let error = to_py_err(
                             vfsi_core::internal::errors::invalid_reply(
                                 "copy outcome count differs from requests",
                             ),
                             None,
                             None,
-                        ));
+                        );
+                        return Err(copy_error_with_completed(error, &copied));
                     }
                     let mut next = Vec::new();
+                    let mut terminal_error = None;
                     for ((&index, &length), result) in remaining.iter().zip(&chunks).zip(outcomes) {
                         match result {
                             Ok(count) => {
                                 if count > length {
-                                    return Err(to_py_err(
-                                        vfsi_core::internal::errors::invalid_reply(
-                                            "copy returned more bytes than requested",
-                                        ),
-                                        None,
-                                        Some(index),
-                                    ));
+                                    terminal_error.get_or_insert_with(|| {
+                                        to_py_err(
+                                            vfsi_core::internal::errors::invalid_reply(
+                                                "copy returned more bytes than requested",
+                                            ),
+                                            None,
+                                            Some(index),
+                                        )
+                                    });
+                                    continue;
                                 }
                                 offsets[index] += count;
                                 if count < length || offsets[index] == sizes[index].unwrap_or(0) {
@@ -3258,15 +3416,20 @@ impl NfsClient {
                                 }
                             }
                             Err(error) => {
-                                record_copy_failure(
+                                if let Err(error) = record_copy_failure(
                                     &mut errors,
                                     index,
                                     error,
                                     offsets[index],
                                     Some(length),
-                                )?;
+                                ) {
+                                    terminal_error.get_or_insert(error);
+                                }
                             }
                         }
+                    }
+                    if let Some(error) = terminal_error {
+                        return Err(copy_error_with_completed(error, &copied));
                     }
                     remaining = next;
                 }
@@ -3296,12 +3459,11 @@ impl NfsClient {
     fn rm(&self, py: Python<'_>, paths: Vec<PathBuf>, recursive: bool) -> PyResult<()> {
         self.with_fs(py, move |fs| {
             let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-            vfsi_core::internal::collect_vec_result(
+            check_namespace_outcomes(
+                "rm",
+                paths.iter().map(PathBuf::as_path),
                 fs.remove_paths_impl(&refs, recursive),
-                refs.len(),
             )
-            .map(|_| ())
-            .map_err(|e| map_err_with_path(e, &paths))
         })
     }
 
@@ -3352,6 +3514,15 @@ pub fn register(m: &Bound<'_, PyModule>, version: &str) -> PyResult<()> {
 
 // Protocol inspection belongs to the bindings, outside the native operation contracts.
 trait BindingBackend: vfsi_sync::backend::VectorBackend {
+    fn listdir_following_path(
+        &mut self,
+        path: &Path,
+        masks: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+    ) -> vfsi_core::VfResult<Vec<VfAttrs>> {
+        self.listdir_budgeted_impl(path, masks, budget, None)
+    }
+
     fn directory_ignores_case(&mut self, _path: &Path) -> std::io::Result<bool> {
         Ok(false)
     }
@@ -3378,6 +3549,9 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
     fn nfs_minorversion(&self) -> Option<u32> {
         None
     }
+    fn nfs_server_identity(&self) -> Option<(&[u8], &[u8])> {
+        None
+    }
     fn max_reads_per_compound(&self) -> usize {
         usize::MAX
     }
@@ -3396,6 +3570,15 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
 }
 #[cfg(feature = "dummy")]
 impl BindingBackend for LocalBackend {
+    fn listdir_following_path(
+        &mut self,
+        path: &Path,
+        masks: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+    ) -> vfsi_core::VfResult<Vec<VfAttrs>> {
+        LocalBackend::listdir_following_path(self, path, masks, budget)
+    }
+
     fn remove_typed(
         &mut self,
         files: &[FileOperand],
@@ -3427,6 +3610,10 @@ impl BindingBackend for vfsi_nfs::NfsVecFs {
 
     fn nfs_minorversion(&self) -> Option<u32> {
         Some(self.minorversion())
+    }
+
+    fn nfs_server_identity(&self) -> Option<(&[u8], &[u8])> {
+        Some(self.server_identity())
     }
 
     fn max_reads_per_compound(&self) -> usize {
@@ -3519,7 +3706,8 @@ impl BindingBackend for SmbVecFs {
                             errors.insert(index, same_file_error());
                         }
                         Err(error) => {
-                            record_copy_failure(&mut errors, index, error, 0, requested)?;
+                            record_copy_failure(&mut errors, index, error, 0, requested)
+                                .map_err(|error| copy_error_with_completed(error, &copied))?;
                         }
                     }
                 }
@@ -3790,23 +3978,23 @@ mod tests {
     fn scalar_read_result_contract_is_validated() {
         Python::initialize();
         let op = ReadOp::at(FileOperand::from_fd(7), 11, 3);
-        assert!(one_read_result("pread", &op, Vec::new()).is_err());
+        assert!(one_read_result("pread", &op, Ok(Vec::new())).is_err());
         assert!(
             one_read_result(
                 "pread",
                 &op,
-                vec![ReadOutput {
+                Ok(vec![Ok(ReadOutput {
                     file: FileOperand::from_fd(8),
                     offset: 11,
                     data: vec![1],
                     eof: false,
-                }],
+                })]),
             )
             .is_err()
         );
 
         let second = ReadOp::at(FileOperand::from_fd(8), 0, 1);
-        let swapped = vec![
+        let swapped = [
             ReadOutput {
                 file: second.file.clone(),
                 offset: 0,
@@ -3820,17 +4008,17 @@ mod tests {
                 eof: false,
             },
         ];
-        assert!(validate_read_results("read_many", &[op.clone(), second], swapped).is_err());
+        assert!(validate_read_completion("read_many", 0, &op, &swapped[0]).is_err());
         assert!(
             one_read_result(
                 "pread",
                 &op,
-                vec![ReadOutput {
+                Ok(vec![Ok(ReadOutput {
                     file: FileOperand::from_fd(7),
                     offset: 12,
                     data: vec![1],
                     eof: false,
-                }],
+                })]),
             )
             .is_err()
         );
@@ -3838,15 +4026,79 @@ mod tests {
             one_read_result(
                 "pread",
                 &op,
-                vec![ReadOutput {
+                Ok(vec![Ok(ReadOutput {
                     file: FileOperand::from_fd(7),
                     offset: 11,
                     data: vec![1; 4],
                     eof: false,
-                }],
+                })]),
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn scalar_read_failure_retains_confirmed_prefix() {
+        Python::initialize();
+        use vfsi_core::{IoProgress, OpError};
+        Python::attach(|py| {
+            let fd = FileOperand::from_fd(7);
+            let failure = || {
+                OpError::failed(
+                    std::io::Error::from_raw_os_error(libc::EIO),
+                    Some(IoProgress::Read(vfsi_core::api::ReadOutput::owned(
+                        11,
+                        b"ab".to_vec(),
+                        false,
+                    ))),
+                )
+            };
+            for offset in [VfOffset::Cur, VfOffset::At(11)] {
+                let op = ReadOp::new(fd.clone(), offset, 3);
+                let error = one_read_result("read", &op, Ok(vec![Err(failure())])).unwrap_err();
+                let error = error.value(py);
+                assert_eq!(
+                    error.getattr("errno").unwrap().extract::<i32>().unwrap(),
+                    libc::EIO
+                );
+                assert_eq!(
+                    error
+                        .getattr("failure_state")
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    "failed"
+                );
+                assert_eq!(
+                    error
+                        .getattr("read_offset")
+                        .unwrap()
+                        .extract::<u64>()
+                        .unwrap(),
+                    11
+                );
+                assert!(
+                    !error
+                        .getattr("read_eof")
+                        .unwrap()
+                        .extract::<bool>()
+                        .unwrap()
+                );
+                assert_eq!(
+                    error
+                        .getattr("read_prefix")
+                        .unwrap()
+                        .cast::<PyBytes>()
+                        .unwrap()
+                        .as_bytes(),
+                    b"ab"
+                );
+            }
+
+            let op = ReadOp::at(fd, 12, 3);
+            let invalid = one_read_result("pread", &op, Ok(vec![Err(failure())])).unwrap_err();
+            assert!(!invalid.value(py).hasattr("read_prefix").unwrap());
+        });
     }
 
     #[test]
@@ -4310,6 +4562,8 @@ mod aggregate_listdir_error_tests {
         }
     }
 
+    impl BindingBackend for ListingBackend {}
+
     fn pages(names: &[&str]) -> Vec<(PathBuf, VfAttrs)> {
         names
             .iter()
@@ -4333,8 +4587,8 @@ mod aggregate_listdir_error_tests {
             ..Default::default()
         };
         let limit = "/dir/one".len();
-        let error =
-            collect_directory_results(&mut backend, Path::new("/dir"), 10, limit).unwrap_err();
+        let error = collect_directory_results(&mut backend, Path::new("/dir"), 10, limit, true)
+            .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EFBIG));
         assert_eq!(backend.scalar_entries, 2);
     }

@@ -578,7 +578,7 @@ impl NfsVecFs {
                     continue;
                 }
             }
-            slots[index] = Some(match self.renamev_phased(&pairs[index..index + 1]) {
+            let mut repaired = match self.renamev_phased(&pairs[index..index + 1]) {
                 Ok(mut results) if results.len() == 1 => results.pop().unwrap().map_err(|error| {
                     // The merged call already submitted this logical input.
                     // A rejected repair must not turn it into NotAttempted.
@@ -593,8 +593,23 @@ impl NfsVecFs {
                     None,
                 )),
                 Err(cause) => Err(OpError::failed(cause, None)),
-            });
+            };
             start += relative + 1;
+            let uncertain = repaired
+                .as_mut()
+                .err()
+                .filter(|error| error.state() == vfsi_core::FailureState::Unknown)
+                .map(vfsi_core::internal::errors::share_op_cause);
+            slots[index] = Some(repaired);
+            if let Some(cause) = uncertain {
+                // Later renames may depend on the repaired entry's name.
+                for &pending in &indices[start..] {
+                    slots[pending] = Some(Err(OpError::not_attempted(
+                        vfsi_core::internal::errors::from_shared(&cause),
+                    )));
+                }
+                break;
+            }
         }
         Ok(slots
             .into_iter()

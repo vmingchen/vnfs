@@ -51,7 +51,7 @@ def test_pipelined_worker_opens_pin_the_same_object(fs, monkeypatch, replace_ino
         with pytest.raises(OSError) as error:
             stream()
         assert error.value.errno == errno.ESTALE
-        assert chunks == [(0, b"AAAA")]
+        assert chunks == []
         assert fs.cat_file("/retired") == original
     else:
         # In-place changes still use one object; this is not a content snapshot.

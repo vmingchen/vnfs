@@ -734,7 +734,13 @@ impl Auto {
         let resolved: Vec<_> = paths
             .iter()
             .map(|path| {
-                if mode == vfsi_core::api::RemoveMode::Entry {
+                if mode != vfsi_core::api::RemoveMode::Contents
+                    && self.host_path(path).as_deref() == Some(self.root.as_path())
+                {
+                    // The Auto root may sit below the backend export root.
+                    // Preserve local namespace admission on this operand.
+                    Resolved::posix(path)
+                } else if mode == vfsi_core::api::RemoveMode::Entry {
                     self.resolve(path, &mounts)
                 } else {
                     self.resolve_tree(path, &mounts)
@@ -895,7 +901,10 @@ impl Auto {
                 return saved.route.clone();
             }
             // Fresh pages and child seeds still resolve the current route.
-            self.resolve_directory_page(path, mounts.get_or_insert_with(|| read_mounts(true)))
+            let seed = cursor
+                .and_then(|cursor| cursor.state::<RoutedChildDirectoryCursor>())
+                .map(|child| &child.0);
+            self.resolve_directory_page(path, mounts.get_or_insert_with(|| read_mounts(true)), seed)
                 .route
         };
         let first = route(path, cursor);
@@ -960,7 +969,7 @@ impl Auto {
                             ));
                         }
                         if child {
-                            let resolved = self.resolve_directory_page(path, &mounts);
+                            let resolved = self.resolve_directory_page(path, &mounts, Some(&saved));
                             if saved.route.same_backend(&resolved.route)
                                 && saved.backend_path == resolved.path
                             {
@@ -973,7 +982,7 @@ impl Auto {
                         }
                     }
                     None => {
-                        let resolved = self.resolve_directory_page(path, &mounts);
+                        let resolved = self.resolve_directory_page(path, &mounts, None);
                         (resolved.route, resolved.path, None)
                     }
                 })

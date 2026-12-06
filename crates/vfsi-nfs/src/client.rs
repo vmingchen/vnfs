@@ -28,14 +28,17 @@ use io_progress::{complete_read_suffix, complete_write_suffix};
 #[cfg(feature = "test-faults")]
 use vfsi_core::internal::faults::{FaultInjector, OpenFaultPoint};
 
-// A deferred CLOSE has no remaining target once the server rejects its
-// stateid or invalidates its filehandle. FHEXPIRED allows a volatile handle
-// to expire while the object still exists.
+// A deferred CLOSE cannot be retried with a rejected stateid or an
+// invalid filehandle. Cleanup only retains the original stateid and handle.
 pub(crate) fn is_terminal_close_status(status: u32) -> bool {
     matches!(
         status,
-        nfsstat4_NFS4ERR_BAD_STATEID | nfsstat4_NFS4ERR_OLD_STATEID | nfsstat4_NFS4ERR_STALE
-    )
+        nfsstat4_NFS4ERR_BAD_STATEID | nfsstat4_NFS4ERR_OLD_STATEID
+    ) || is_unusable_filehandle_status(status)
+}
+
+pub(crate) fn is_unusable_filehandle_status(status: u32) -> bool {
+    matches!(status, nfsstat4_NFS4ERR_STALE | nfsstat4_NFS4ERR_FHEXPIRED)
 }
 
 /// An uncached duplicate reply hides the entire original compound, even
@@ -681,29 +684,31 @@ impl WriteWaveAccess {
         }
     }
 
-    pub(crate) fn admit(&mut self, range: std::ops::Range<u64>, positional: bool) -> bool {
+    pub(crate) fn conflicts(&self, range: &std::ops::Range<u64>, positional: bool) -> bool {
         if !self.positional || !positional {
-            return false;
-        }
-        // Empty writes do not overlap, and must not replace a nonempty
-        // interval with the same start in the overlap index.
-        if range.is_empty() {
             return true;
         }
-        if !self.first.is_empty() && range.start < self.first.end && self.first.start < range.end {
+        if range.is_empty() {
             return false;
         }
         // Already admitted intervals are disjoint: only the predecessor of
         // this range's end can overlap it, even for nonmonotonic offsets.
-        if self
-            .additional
-            .range(..range.end)
-            .next_back()
-            .is_some_and(|(_, &end)| end > range.start)
-        {
+        (!self.first.is_empty() && range.start < self.first.end && self.first.start < range.end)
+            || self
+                .additional
+                .range(..range.end)
+                .next_back()
+                .is_some_and(|(_, &end)| end > range.start)
+    }
+
+    pub(crate) fn admit(&mut self, range: std::ops::Range<u64>, positional: bool) -> bool {
+        if self.conflicts(&range, positional) {
             return false;
         }
-        self.additional.insert(range.start, range.end);
+        // An empty interval must not replace a nonempty range with the same start.
+        if !range.is_empty() {
+            self.additional.insert(range.start, range.end);
+        }
         true
     }
 }
@@ -1206,8 +1211,38 @@ impl NfsClient {
 
     /// Keep newly acquired user OPEN owners distinct from the old identity's
     /// still-live state while replacement is being prepared.
-    pub(crate) fn prepare_reconnect(&mut self, previous: &Self) {
+    pub(crate) fn prepare_reconnect(
+        &mut self,
+        previous: &Self,
+        pin_server_owner: bool,
+    ) -> vfsi_core::VfRes {
+        if !self.session.shares_filehandle_scope(&previous.session)
+            || (pin_server_owner
+                && !self
+                    .server_identity()
+                    .matches_server(previous.server_identity()))
+        {
+            return Err(vfsi_core::internal::errors::with_context(
+                std::io::Error::from_raw_os_error(libc::ESTALE),
+                "reconnect server identity",
+                std::path::Path::new("/"),
+            ));
+        }
         self.next_public_open_owner_id = previous.next_public_open_owner_id;
+        Ok(())
+    }
+
+    pub(crate) fn retain_failed_reconnect(&mut self, attempted: &mut Self) {
+        if !self.session.shares_identity(&attempted.session) {
+            return;
+        }
+        // The original session still owns the shared client ID. Keep the
+        // attempted OPEN owners unique and retain cleanup after this session
+        // is dropped.
+        self.inherit_open_quarantine(attempted);
+        self.next_public_open_owner_id = attempted.next_public_open_owner_id;
+        self.deferred_path_closes
+            .append(&mut attempted.deferred_path_closes);
     }
 
     pub(crate) fn retire_replaced_connection(&mut self, previous: &Self, mut closes: Vec<CloseOp>) {
@@ -1400,6 +1435,10 @@ impl NfsClient {
             #[cfg(feature = "test-faults")]
             fail_merged_truncate_once: false,
         })
+    }
+
+    pub(crate) fn server_identity(&self) -> &crate::session::ServerIdentity {
+        self.session.server_identity()
     }
 
     /// Minor version negotiated for this session.
@@ -4810,7 +4849,10 @@ impl NfsClient {
         if let Some(injector) = &self.fault_injector
             && let Err(error) = injector.check(&OpenFaultPoint::BeforePathClose)
         {
-            return Err(RpcError::transport(error.to_string()));
+            return Err(match vfsi_core::native_status(&error) {
+                Some(vfsi_core::StatusCode::Nfs(status)) => RpcError::op(1, status),
+                _ => RpcError::transport(error.to_string()),
+            });
         }
         self.close_slot(fh, stateid, slot)?;
         #[cfg(feature = "test-faults")]

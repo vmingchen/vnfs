@@ -598,6 +598,52 @@ def test_group_read_reconnects_and_reopens_once(dummy_fs, monkeypatch):
     assert attempts == 2
 
 
+@pytest.mark.parametrize(
+    "cache_type", ["first", "blockcache", "background", "mmap", "bytes", "readahead"]
+)
+def test_group_read_after_short_speculation(dummy_fs, monkeypatch, cache_type):
+    fs = dummy_fs
+    fs.cache_type = cache_type
+    fs.block_size = 4
+    payload = b"abcdefghij"
+    fs.pipe({"/short": b"xy", "/long": payload})
+    calls = _record_calls(monkeypatch, fs._client, "preadv")
+
+    with _open_files(fs, ["/short", "/long"], "rb") as (short, long):
+        assert short.read(1) == b"x"
+        before = len(calls)
+        assert long.read(1) == b"a"
+        if cache_type in ("bytes", "readahead"):
+            assert len(calls) == before
+        assert [long.read(1) for _ in payload[1:]] == [
+            bytes((value,)) for value in payload[1:]
+        ]
+        assert long.tell() == len(payload)
+        assert long.read(1) == b""
+    assert not fs._client._fds
+
+
+def test_group_bytes_cache_keeps_offsets_when_prepending(dummy_fs):
+    fs = dummy_fs
+    fs.cache_type = "bytes"
+    fs.block_size = 4
+    paths = ["/end-primer", "/start-primer", "/long"]
+    fs.pipe(dict(zip(paths, (b"ABCDEF", b"ABC", b"abcdefghij"))))
+
+    with _open_files(fs, paths, "rb") as (end_primer, start_primer, long):
+        end_primer.seek(4)
+        long.seek(4)
+        assert end_primer.read(1) == b"E"
+        assert long.read(1) == b"e"
+
+        start_primer.seek(2)
+        long.seek(2)
+        assert start_primer.read(1) == b"C"
+        assert long.read(1) == b"c"
+        assert long.read(1) == b"d"
+        assert long.read() == b"efghij"
+
+
 def test_group_read_to_eof_after_speculative_prefix(dummy_fs):
     contents = {
         "/tail-primer": b"A" * 20,
@@ -1186,6 +1232,7 @@ def test_grouped_flush_preserves_progress_and_cancellation_across_waves(
         assert exc.value is failure
         assert all(file.closed for file in files)
         assert not fs._client._fds
+        assert getattr(exc.value, "failure_state", None) is None
         if cancel:
             assert exc.value.__cause__ is denied
             assert len(calls) == 1
@@ -1194,6 +1241,44 @@ def test_grouped_flush_preserves_progress_and_cancellation_across_waves(
             assert len(calls) == 2
             assert exc.value.bytes_written_by_index == {0: 4, 1: 4}
             assert [fs.cat_file(path) for path in paths] == [b"data", b"data"]
+
+
+@pytest.mark.parametrize("mode", ["wb", "ab"])
+def test_grouped_flush_marks_dispatched_cancellation_unknown(
+    dummy_fs, monkeypatch, mode
+):
+    fs = dummy_fs
+    fs.write_buffering = True
+    fs.batch_size = 1
+    fs.block_size = 8
+    paths = ["/first", "/second"]
+    prefix = b"old" if mode == "ab" else b""
+    fs.pipe({path: prefix for path in paths})
+    method = "appendv" if mode == "ab" else "pwritev"
+    original = getattr(fs._client, method)
+    cancellation = KeyboardInterrupt("write outcome interrupted")
+    calls = []
+
+    def interrupt_second_wave(fds, *args):
+        calls.append(args[-1])
+        result = original(fds, *args)
+        if len(calls) == 2:
+            raise cancellation
+        return result
+
+    monkeypatch.setattr(fs._client, method, interrupt_second_wave)
+    with pytest.raises(KeyboardInterrupt) as exc:
+        with _open_files(fs, paths, mode) as files:
+            for file in files:
+                file.write(b"data")
+
+    assert exc.value is cancellation
+    assert cancellation.failure_state == "unknown"
+    assert cancellation.bytes_written_by_index == {0: 4}
+    assert calls == [[b"data"], [b"data"]]
+    assert all(file.closed for file in files)
+    assert not fs._client._fds
+    assert [fs.cat_file(path) for path in paths] == [prefix + b"data"] * 2
 
 
 def test_grouped_finish_keeps_cancellation_primary_after_staging_error(
@@ -2561,13 +2646,13 @@ def test_sparse_fetch_reopens_after_retirement_before_dispatch(dummy_fs, monkeyp
         file._raw._ensure_open()
         pool = dummy_fs._client
         generation = pool.generation
-        pread_many = pool.pread_many
+        preadv = pool.preadv
 
         def retire_then_read(tokens, offsets, lengths):
             pool.reconnect_descriptor(tokens[0])
-            return pread_many(tokens, offsets, lengths)
+            return preadv(tokens, offsets, lengths)
 
-        monkeypatch.setattr(pool, "pread_many", retire_then_read)
+        monkeypatch.setattr(pool, "preadv", retire_then_read)
         assert list(file._fetch_ranges([(0, 3), (6, 9)])) == [b"abc", b"ghi"]
         assert pool.generation == generation + 1
 
@@ -2785,6 +2870,144 @@ def test_wrapped_open_files_can_retry_retained_mmap_cleanup(
     assert not fs._client._fds
     first.close()
     assert raw.cache is None
+
+
+@pytest.mark.parametrize(
+    ("mode", "compression"), [("wt", None), ("wb", "gzip"), ("wt", "gzip")]
+)
+def test_wrapped_open_files_retry_retained_write_spool(
+    dummy_fs, monkeypatch, mode, compression
+):
+    fs = dummy_fs
+    fs.write_buffering = True
+    paths = ["/first", "/second"]
+    entries = [OpenFile(fs, path, mode=mode, compression=compression) for path in paths]
+    payload = b"payload"
+    close_calls = 0
+    error = OSError(errno.EIO, "local spool close failed")
+
+    with pytest.raises(OSError) as caught:
+        with OpenFiles(entries, mode=mode, fs=fs) as (first, second):
+            raw, sibling = first._buffer_group.files
+            spool = raw._write_spool
+            spool.rollover()
+            close = spool.close
+
+            def close_after_two_failures():
+                nonlocal close_calls
+                close_calls += 1
+                if close_calls <= 2:
+                    raise error
+                close()
+
+            monkeypatch.setattr(spool, "close", close_after_two_failures)
+            for stream in (first, second):
+                stream.write(payload if "b" in mode else payload.decode())
+
+    assert caught.value is error
+    assert close_calls == 1
+    assert not spool.closed
+    assert sibling._write_spool is None
+    assert first.closed and second.closed
+    assert not fs._client._fds
+    with pytest.raises(OSError) as retry:
+        first.close()
+    assert retry.value is error
+    first.close()
+    first.close()
+    assert close_calls == 3
+    assert spool.closed
+    assert raw._write_spool is None
+    if compression:
+        import gzip
+
+    for path in paths:
+        data = fs.cat_file(path)
+        assert (gzip.decompress(data) if compression else data) == payload
+
+
+@pytest.mark.parametrize("retry_index", [0, 1])
+def test_individually_closed_gzip_writers_can_retry_sibling_spool(
+    dummy_fs, monkeypatch, retry_index
+):
+    fs = dummy_fs
+    fs.write_buffering = True
+    entries = [
+        OpenFile(fs, path, mode="wt", compression="gzip") for path in ("/a", "/b")
+    ]
+    streams = fs.open_many(entries)
+    first, last = streams
+    spool = first._buffer_group.files[0]._write_spool
+    spool.rollover()
+    close = spool.close
+    error = OSError(errno.EIO, "spool close failed")
+    attempts = 0
+
+    def fail_once():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise error
+        close()
+
+    monkeypatch.setattr(spool, "close", fail_once)
+    first.write("first")
+    last.write("last")
+    first.close()
+    with pytest.raises(OSError) as caught:
+        last.close()
+    assert caught.value is error
+    assert not fs._client._fds
+    assert first.closed and last.closed and not spool.closed
+
+    streams[retry_index].close()
+    assert spool.closed
+    assert attempts == 2
+    import gzip
+
+    assert gzip.decompress(fs.cat_file("/a")) == b"first"
+    assert gzip.decompress(fs.cat_file("/b")) == b"last"
+
+
+@pytest.mark.parametrize("retry_index", [0, 1])
+def test_individually_closed_gzip_readers_can_retry_sibling_descriptor(
+    dummy_fs, monkeypatch, retry_index
+):
+    import gzip
+
+    fs = dummy_fs
+    fs.cache_type = "none"
+    fs.batch_size = 1
+    paths = ["/a", "/b"]
+    fs.pipe({path: gzip.compress(b"data") for path in paths})
+    streams = fs.open_many(
+        [OpenFile(fs, path, mode="rb", compression="gzip") for path in paths]
+    )
+    first, last = streams
+    token = first._buffer_group.files[0]._fd
+    close = fs._client.close_many
+    error = OSError(errno.EIO, "native close failed")
+    attempts = 0
+
+    def fail_once(fds):
+        nonlocal attempts
+        if token in fds:
+            attempts += 1
+            if attempts == 1:
+                raise error
+        return close(fds)
+
+    monkeypatch.setattr(fs._client, "close_many", fail_once)
+    first.close()
+    with pytest.raises(OSError) as caught:
+        last.close()
+    assert caught.value is error
+    assert first.closed and last.closed
+    assert fs._client.descriptor_valid(token)
+
+    streams[retry_index].close()
+    assert not fs._client._fds
+    assert attempts == 2
 
 
 @pytest.mark.parametrize("close_individually", [False, True])
@@ -3020,3 +3243,154 @@ def test_group_spool_read_cancellation_reports_confirmed_prefix(dummy_fs, monkey
         assert fs.cat_file(path) == b"abcdef"
     finally:
         fs.commit_many(files)
+
+
+@pytest.mark.parametrize("mode", ["rb", "r+b"])
+def test_closed_group_member_never_reuses_its_retained_descriptor(dummy_fs, mode):
+    fs = dummy_fs
+    fs.cache_type = "none"
+    paths = ["/closed", "/sibling"]
+    fs.pipe({path: b"payload" for path in paths})
+    with _open_files(fs, paths, mode) as (closed, sibling):
+        closed.close()
+        assert closed.closed
+        assert not closed.readable()
+        assert not closed.writable()
+        assert not closed.seekable()
+        for operation in (
+            lambda: closed.read(1),
+            lambda: closed.readinto(bytearray(1)),
+            lambda: closed.truncate(1),
+        ):
+            with pytest.raises(ValueError, match="closed file"):
+                operation()
+        assert sibling.read() == b"payload"
+    assert fs.cat_file(paths[0]) == b"payload"
+
+
+@pytest.mark.parametrize("retire_first", [False, True])
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_group_close_attributes_failure_after_waves_or_filtered_tokens(
+    dummy_fs, monkeypatch, retire_first, unsupported
+):
+    paths = ["/first", "/affected", "/last"]
+    dummy_fs.pipe({path: b"data" for path in paths})
+    dummy_fs.batch_size = 3 if retire_first else 1
+    files = _open_files(dummy_fs, paths, "rb")
+    first, affected, last = files.__enter__()
+    pool = dummy_fs._client
+    first_token = first._fd
+    _, failing_fd, client = pool._resolve(affected._fd)
+    native_close = client.close_many
+    original_close = pool._close_live_tokens
+    error = (
+        NotImplementedError("injected close failure")
+        if unsupported
+        else OSError(errno.EIO, "injected close failure")
+    )
+
+    def close_with_retired_prefix(owner, tokens, **kwargs):
+        if (
+            retire_first
+            and first_token in tokens
+            and pool.descriptor_valid(first_token)
+        ):
+            pool.close(first_token)
+        return original_close(owner, tokens, **kwargs)
+
+    def fail_close(fds, **kwargs):
+        if failing_fd not in fds:
+            return native_close(fds, **kwargs)
+        if not hasattr(error, "index"):
+            index = fds.index(failing_fd)
+            completed = [i for i in range(len(fds)) if i != index]
+            if completed:
+                native_close([fds[i] for i in completed], **kwargs)
+            error.index = index
+            error._closed_indices = completed
+            raise error
+        return native_close(fds, **kwargs)
+
+    monkeypatch.setattr(pool, "_close_live_tokens", close_with_retired_prefix)
+    monkeypatch.setattr(client, "close_many", fail_close)
+    with pytest.raises(type(error), match="injected close failure") as caught:
+        files.__exit__(None, None, None)
+    assert caught.value is error
+    assert error.index == 1
+    if not unsupported:
+        assert error.filename == "/affected"
+    assert first.closed and last.closed
+    assert set(pool._fds) == {affected._fd}
+    affected.close()
+    assert not pool._fds
+
+
+def test_group_retry_after_interrupted_background_shutdown(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    fs.cache_type = "background"
+    fs.block_size = 4
+    fs.pipe({"/affected": b"0123456789", "/second": b"0123456789"})
+    files = _open_files(fs, ["/affected", "/second"], "rb")
+    first, second = files.__enter__()
+    assert first.read(1) == b"0"
+    executor = first.cache._thread_executor
+    shutdown = executor.shutdown
+
+    def interrupt(*args, **kwargs):
+        monkeypatch.setattr(executor, "shutdown", shutdown)
+        raise KeyboardInterrupt("interrupted executor shutdown")
+
+    monkeypatch.setattr(executor, "shutdown", interrupt)
+    with pytest.raises(KeyboardInterrupt, match="interrupted executor shutdown"):
+        files.__exit__(None, None, None)
+    assert len(fs._client._fds) == 2
+    first.close()
+    assert first.closed and second.closed
+    assert first.cache is None and second.cache is None
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("cache_type", ["none", "readahead"])
+@pytest.mark.parametrize("mode", ["rb", "rt"])
+def test_grouped_codec_close_retries_backing_cleanup(
+    dummy_fs, monkeypatch, cache_type, mode
+):
+    import gzip
+
+    fs = dummy_fs
+    fs.cache_type = cache_type
+    fs.batch_size = 1
+    paths = ["/first.gz", "/affected.gz"]
+    fs.pipe({path: gzip.compress(b"payload") for path in paths})
+    files = OpenFiles(
+        [OpenFile(fs, path, mode, compression="gzip") for path in paths],
+        mode=mode,
+        fs=fs,
+    )
+    first, affected = files.__enter__()
+    pool = fs._client
+    pending = list(pool._fds)[-1]
+    _, fd, client = pool._resolve(pending)
+    original_close = client.close_many
+    attempts = 0
+
+    def fail_close(fds, **kwargs):
+        nonlocal attempts
+        if fd in fds:
+            attempts += 1
+            if attempts < 3:
+                error = OSError(errno.EIO, "injected codec backing close")
+                error.index = fds.index(fd)
+                raise error
+        return original_close(fds, **kwargs)
+
+    monkeypatch.setattr(client, "close_many", fail_close)
+    with pytest.raises(OSError, match="injected codec backing close"):
+        files.__exit__(None, None, None)
+    assert set(pool._fds) == {pending}
+    with pytest.raises(OSError, match="injected codec backing close"):
+        affected.close()
+    assert set(pool._fds) == {pending}
+    affected.close()
+    assert first.closed and affected.closed
+    assert not pool._fds

@@ -16,9 +16,14 @@ fn retry_reconnect(
         };
         remaining_attempts -= 1;
         let remaining_time = policy.max_elapsed.saturating_sub(elapsed());
-        let identity_changed = vfsi_core::native_status(&error)
-            == Some(vfsi_core::StatusCode::Errno(libc::ESTALE as u32));
-        if remaining_attempts == 0 || remaining_time.is_zero() || identity_changed {
+        let cannot_reopen = match vfsi_core::native_status(&error) {
+            Some(vfsi_core::StatusCode::Errno(errno)) => errno == libc::ESTALE as u32,
+            Some(vfsi_core::StatusCode::Nfs(status)) => {
+                crate::client::is_unusable_filehandle_status(status)
+            }
+            _ => false,
+        };
+        if remaining_attempts == 0 || remaining_time.is_zero() || cannot_reopen {
             return Err(error);
         }
         let delay = backoff.min(policy.max_backoff).min(remaining_time);
@@ -163,6 +168,7 @@ impl NfsVecFs {
             request_timeout: options.request_timeout,
             authentication: options.authentication,
             client_owner: options.client_owner.map(Vec::into_boxed_slice),
+            pin_server_owner: options.flags.pin_server_owner(),
             client_verifier: make_verifier(),
         };
         let nfs = Self::connect_client(&connection)?;
@@ -304,7 +310,9 @@ impl NfsVecFs {
         }
         let nfs = Self::connect_client(&connection)?;
         let mut replacement = Self::from_client(nfs, connection);
-        replacement.nfs.prepare_reconnect(&self.nfs);
+        replacement
+            .nfs
+            .prepare_reconnect(&self.nfs, self.connection.pin_server_owner)?;
         replacement.read_only = self.read_only;
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount_source {
@@ -338,12 +346,28 @@ impl NfsVecFs {
                 .iter()
                 .map(|(_, recipe, _, fh)| (fh.clone(), Self::flags_to_access(recipe.flags)))
                 .collect();
-            let outcome = replacement.nfs.openv_handle_compound(&ops);
-            // A failed replacement may already have acquired unaddressable
-            // state under our stable client ID. Carry that quarantine back
-            // before retrying; dropping the replacement must not forget it.
-            self.nfs.inherit_open_quarantine(&replacement.nfs);
-            let outcome = outcome.map_err(vfsi_core::internal::errors::from_rpc)?;
+            let outcome = match replacement.nfs.openv_handle_compound(&ops) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    self.nfs.retain_failed_reconnect(&mut replacement.nfs);
+                    return Err(vfsi_core::internal::errors::from_rpc(error));
+                }
+            };
+            if let Some((index, status)) = outcome.failed {
+                let closes = outcome
+                    .opened
+                    .into_iter()
+                    .flatten()
+                    .map(|(fh, stateid)| crate::client::CloseOp { fh, stateid })
+                    .collect();
+                replacement.nfs.close_path_or_defer(closes);
+                self.nfs.retain_failed_reconnect(&mut replacement.nfs);
+                return Err(vfsi_core::internal::errors::with_context(
+                    vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(status)),
+                    "reconnect retained object",
+                    &snapshots[index].1.path,
+                ));
+            }
             for ((old_fd, recipe, offset, _), opened) in snapshots.iter().zip(outcome.opened) {
                 if let Some((fh, stateid)) = opened {
                     replacement.open_files.insert(
@@ -357,13 +381,6 @@ impl NfsVecFs {
                         },
                     );
                 }
-            }
-            if let Some((index, status)) = outcome.failed {
-                return Err(vfsi_core::internal::errors::with_context(
-                    vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(status)),
-                    "reconnect retained object",
-                    &snapshots[index].1.path,
-                ));
             }
         }
         replacement.next_fd = self.next_fd;
@@ -607,5 +624,23 @@ fn reconnect_retry_window_stops_before_starting_another_attempt() {
         } else {
             result.unwrap();
         }
+    }
+}
+
+#[test]
+fn reconnect_stops_on_an_unusable_retained_handle() {
+    for status in [
+        nfsv41_sys::nfsstat4_NFS4ERR_STALE,
+        nfsv41_sys::nfsstat4_NFS4ERR_FHEXPIRED,
+    ] {
+        let native = vfsi_core::StatusCode::Nfs(status);
+        let error = retry_reconnect(
+            NfsRecoveryPolicy::new(),
+            || Duration::ZERO,
+            |_| panic!("unusable handle cannot be retried"),
+            || Err(vfsi_core::internal::errors::from_status(native)),
+        )
+        .unwrap_err();
+        assert_eq!(vfsi_core::native_status(&error), Some(native));
     }
 }

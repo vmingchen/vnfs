@@ -1257,6 +1257,58 @@ def test_open_many_rejects_bad_sizes_before_truncating(tmp_path):
     fs.close()
 
 
+@pytest.mark.parametrize("stage", ["owner_lock", "native_shutdown"])
+def test_filesystem_close_retries_interrupted_shutdown(tmp_path, monkeypatch, stage):
+    fs = _dummy(tmp_path / "close-retry", connection_pool_size=2)
+    pool = fs._client
+    first, second = pool._clients
+    lock = pool._client_locks[0]
+    native = first._native
+    attempts = 0
+    cancellation = KeyboardInterrupt("session shutdown interrupted")
+
+    def interrupt_once():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise cancellation
+
+    class InterruptedLock:
+        def __enter__(self):
+            interrupt_once()
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
+    def interrupt_native_shutdown():
+        interrupt_once()
+        native.shutdown()
+
+    if stage == "owner_lock":
+        monkeypatch.setattr(
+            pool, "_client_locks", [InterruptedLock(), pool._client_locks[1]]
+        )
+    else:
+        first._session = first._session._replace(
+            native=SimpleNamespace(shutdown=interrupt_native_shutdown)
+        )
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        fs.close()
+    assert caught.value is cancellation
+    assert fs.closed
+    assert not first.closed
+    assert second.closed
+    with pytest.raises(ValueError, match="filesystem is closed"):
+        fs.info("/")
+
+    fs.close()
+    fs.close()
+    assert first.closed
+    assert attempts == 2
+
+
 @pytest.mark.parametrize("operation", ["open", "open_many", "open_many_independent"])
 def test_shutdown_rejects_inflight_open_registration(operation):
     entered = threading.Event()
@@ -1539,6 +1591,68 @@ def test_copy_skips_fifo_before_probing_nfs_case_policy(
     assert not fs.exists("/out/new")
 
 
+@pytest.mark.parametrize("source_kind", ["directory", "not-a-directory"])
+@pytest.mark.parametrize("on_error", ["ignore", "raise"])
+def test_copy_leaves_native_source_errors_in_charge_of_rejected_pairs(
+    dummy_fs, monkeypatch, source_kind, on_error
+):
+    fs = dummy_fs
+    fs.mkdir("/out")
+    fs.pipe_file("/source", b"source")
+    if source_kind == "directory":
+        fs.mkdir("/directory")
+        invalid_source = "/directory"
+        expected = IsADirectoryError
+    else:
+        invalid_source = "/source/child"
+        expected = NotADirectoryError
+
+    def unexpected_case_probe(path):
+        pytest.fail(f"rejected source probed case sensitivity for {path}")
+
+    monkeypatch.setattr(fs, "backend", "nfs")
+    monkeypatch.setattr(fs._client, "_directory_ignores_case", unexpected_case_probe)
+    callback = fsspec.callbacks.Callback()
+
+    def copy():
+        fs.copy(
+            ["/source", invalid_source],
+            ["/out/NEW", "/out/new"],
+            on_error=on_error,
+            callback=callback,
+        )
+
+    if on_error == "raise":
+        with pytest.raises(expected) as caught:
+            copy()
+        assert caught.value.index == 1
+    else:
+        copy()
+    assert callback.size == callback.value == 2
+    assert fs.cat_file("/out/NEW") == b"source"
+    assert not fs.exists("/out/new")
+
+
+@pytest.mark.parametrize("alias", ["hardlink", "symlink"])
+def test_ignored_source_does_not_split_buffered_copies_at_existing_alias(
+    dummy_fs, tmp_path, alias
+):
+    fs = dummy_fs
+    fs.pipe({"/source": b"new", "/middle": b"old"})
+    getattr(fs, alias)("/middle", "/alias")
+    os.mkfifo(tmp_path / "root" / "fifo")
+    callback = fsspec.callbacks.Callback()
+    fs.copy(
+        ["/source", "/fifo", "/middle"],
+        ["/middle", "/alias", "/observed"],
+        on_error="ignore",
+        callback=callback,
+    )
+    assert callback.size == callback.value == 3
+    assert fs.cat_file("/middle") == b"new"
+    assert fs.cat_file("/observed") == b"old"
+
+
 @pytest.mark.parametrize("initially_fifo", [False, True])
 def test_copy_rechecks_case_policy_after_source_becomes_viable_in_later_wave(
     dummy_fs, tmp_path, monkeypatch, initially_fifo
@@ -1727,3 +1841,74 @@ def test_known_copy_failure_does_not_skip_other_destination_writes(tmp_path):
         assert caught.value.index == 0
         assert fs.info("/target")["size"] == size
         assert fs.cat_file("/observed") == b"independent"
+
+
+@pytest.mark.parametrize("vector", [False, True])
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires FIFO support")
+def test_native_interrupted_open_releases_unpublished_descriptors(tmp_path, vector):
+    os.mkfifo(tmp_path / "fifo")
+    code = """
+import errno
+import os
+import signal
+import sys
+import threading
+import time
+
+from nfs4fs import Nfs4FileSystem
+
+root, vector = sys.argv[1:]
+fifo = os.path.join(root, "fifo")
+main = threading.get_ident()
+writer_opened = threading.Event()
+
+def interrupt_open():
+    time.sleep(0.1)
+    signal.pthread_kill(main, signal.SIGINT)
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as error:
+            if error.errno != errno.ENXIO or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+        else:
+            os.close(fd)
+            writer_opened.set()
+            return
+
+with Nfs4FileSystem(backend="dummy", dummy_root=root) as fs:
+    native = fs._client._clients[0]._native
+
+    def handle_interrupt(_signum, _frame):
+        assert native.stat("/")["type"] == "directory"
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, handle_interrupt)
+    writer = threading.Thread(target=interrupt_open, daemon=True)
+    writer.start()
+    try:
+        if vector == "True":
+            native.open_many(["/fifo"], ["rb"])
+        else:
+            native.open("/fifo", "rb")
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("OPEN did not surface KeyboardInterrupt")
+    writer.join(2)
+    assert writer_opened.is_set()
+    try:
+        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as error:
+        assert error.errno == errno.ENXIO
+    else:
+        os.close(fd)
+        raise AssertionError("unpublished descriptor still owns the FIFO")
+"""
+    subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path), str(vector)],
+        check=True,
+        timeout=8,
+    )

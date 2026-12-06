@@ -80,6 +80,7 @@ struct ConnectionConfig {
     request_timeout: Duration,
     authentication: NfsAuth,
     client_owner: Option<Box<[u8]>>,
+    pin_server_owner: bool,
     /// Stable for the lifetime of this client, including reconnects. A
     /// changed verifier tells an NFS server that the client rebooted.
     client_verifier: verifier4,
@@ -90,7 +91,8 @@ struct ConnectionConfig {
 struct ConnectFlags {
     #[bits(default = true)]
     auto_reconnect: bool,
-    #[bits(7)]
+    pin_server_owner: bool,
+    #[bits(6)]
     _reserved: u8,
 }
 
@@ -270,6 +272,13 @@ impl NfsClientBuilder {
         self
     }
 
+    /// Keep file IDs comparable when an adapter uses independent sessions.
+    #[doc(hidden)]
+    pub fn pin_server_owner(mut self) -> Self {
+        self.options.flags.set_pin_server_owner(true);
+        self
+    }
+
     /// Connect a reusable bounded pool for ordered pipelined large-file reads.
     pub fn connect_read_pool(self, options: NfsReadPoolOptions) -> VfResult<NfsReadPool> {
         self.validate()?;
@@ -289,13 +298,26 @@ impl NfsClientBuilder {
             ));
         }
         let pool_id = crate::session::next_client_token();
-        (0..size)
-            .map(|member| self.pool_member(pool_id, member).connect())
-            .collect()
+        let mut clients: Vec<NfsVecFs> = Vec::with_capacity(size);
+        for member in 0..size {
+            let client = self.pool_member(pool_id, member).connect()?;
+            if clients
+                .first()
+                .is_some_and(|first| first.server_identity() != client.server_identity())
+            {
+                return Err(vfsi_core::internal::errors::with_context(
+                    std::io::Error::from_raw_os_error(libc::ESTALE),
+                    "connect_pool server identity",
+                    Path::new(self.host.as_ref()),
+                ));
+            }
+            clients.push(client);
+        }
+        Ok(clients)
     }
 
     fn pool_member(&self, pool_id: u64, member: usize) -> Self {
-        let mut builder = self.clone();
+        let mut builder = self.clone().pin_server_owner();
         if let Some(owner) = &mut builder.options.client_owner {
             let suffix = format!("-pool-{}-{pool_id:x}-{member}", std::process::id());
             owner.truncate((NFS4_OPAQUE_LIMIT as usize).saturating_sub(suffix.len()));
@@ -609,6 +631,12 @@ impl NfsVecFs {
     pub fn set_max_compound_bytes(&mut self, bytes: usize) {
         self.configured_max_compound_bytes = bytes;
         self.nfs.set_max_compound_bytes(bytes);
+    }
+
+    /// Scope and major owner returned by the server in EXCHANGE_ID.
+    #[doc(hidden)]
+    pub fn server_identity(&self) -> (&[u8], &[u8]) {
+        self.nfs.server_identity().scope_and_owner()
     }
 
     /// Negotiated NFS minor version for this connection.

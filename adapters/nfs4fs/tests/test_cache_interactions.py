@@ -727,10 +727,18 @@ def test_blockcache_uses_json_on_initial_load_and_reload(
         )
         try:
             assert reopened._metadata.cached_files[-1]["/file"]["blocks"] == {0}
-            for invalid in ("invalid JSON\n", "[]", '{"/file":null}'):
-                (storage / "cache").write_text(invalid, encoding="utf-8")
-                with pytest.raises(ValueError, match="Invalid JSON metadata"):
+            metadata = storage / "cache"
+            for invalid in (
+                "invalid JSON\n",
+                "[]",
+                '{"/file":null}',
+                '{"/file":{"blocks":[[]]}}',
+                '{"/file":{"blocks":[[]]},"/other":null}',
+            ):
+                metadata.write_text(invalid, encoding="utf-8")
+                with pytest.raises(ValueError, match="Invalid JSON metadata") as error:
                     reopened.load_cache()
+                assert str(metadata) in str(error.value)
         finally:
             if target_by_protocol:
                 reopened.fs.close()
@@ -802,6 +810,43 @@ def test_warm_cached_reads_write_metadata_only_when_coverage_changes(
         assert writes == [True]
     finally:
         target.close()
+
+
+def test_group_close_publishes_current_generations_in_one_write(tmp_path, monkeypatch):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    paths = ["/complete", "/partial", "/retired"]
+    with target:
+        target.block_size = 4
+        target.pipe(dict.fromkeys(paths, b"abcdefgh"))
+        entries = [OpenFile(cached, path, "rb") for path in paths]
+        with OpenFiles(entries, mode="rb", fs=cached) as readers:
+            assert readers[0].read() == b"abcdefgh"
+            assert readers[1].read(4) == b"abcd"
+            assert readers[2].read() == b"abcdefgh"
+
+            cached.pop_from_cache("/retired")
+            with cached.open("/retired", "rb", block_size=4):
+                pass
+
+            saves = []
+            save = cached._metadata._save
+
+            def record(records, filename):
+                saves.append(filename)
+                return save(records, filename)
+
+            monkeypatch.setattr(cached._metadata, "_save", record)
+
+        metadata = tmp_path / "cache" / "cache"
+        assert saves == [str(metadata)]
+        records = json.loads(metadata.read_text(encoding="utf-8"))
+        assert records["/complete"]["blocks"] is True
+        assert records["/partial"]["blocks"] == [0]
+        assert records["/retired"]["blocks"] == []
+        assert all(reader.closed for reader in readers)
+        assert not target._client._fds
 
 
 def test_cache_metadata_streams_entries_with_large_block_lists(tmp_path, monkeypatch):
@@ -1333,6 +1378,46 @@ def test_cached_open_files_exit_preserves_primary_and_defers_close(
         target.close()
 
 
+@pytest.mark.parametrize("has_metadata_cause", [False, True])
+def test_cached_open_files_keeps_metadata_failure_when_native_close_fails(
+    tmp_path, monkeypatch, has_metadata_cause
+):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    metadata_error = OSError(errno.EIO, "cache metadata reload failed")
+    close_error = OSError(errno.EIO, "native close failed")
+
+    def fail_metadata():
+        if has_metadata_cause:
+            raise metadata_error from ValueError("invalid cache record")
+        raise metadata_error
+
+    def fail_close(*args, **kwargs):
+        raise close_error
+
+    with target:
+        target.pipe_file("/file", b"payload")
+        pool = target._client
+        entries = [OpenFile(cached, "/file", "rb")]
+        with monkeypatch.context() as patch:
+            with pytest.raises(OSError) as caught:
+                with OpenFiles(entries, mode="rb", fs=cached) as (reader,):
+                    assert reader.read() == b"payload"
+                    tokens = set(pool._fds)
+                    assert tokens
+                    patch.setattr(cached._metadata, "load", fail_metadata)
+                    patch.setattr(pool, "_close_live_tokens", fail_close)
+            assert caught.value is metadata_error
+            assert caught.value.__cause__ is close_error
+            assert reader.closed
+            assert pool._deferred_close == tokens
+            assert not entries[0].fobjects
+        assert target.cat_file("/file") == b"payload"
+        assert not pool._fds
+        assert not pool._deferred_close
+
+
 @pytest.mark.parametrize("manual_commit", [False, True])
 def test_cached_open_files_reuses_entries_after_manual_release(tmp_path, manual_commit):
     from fsspec.core import OpenFile, OpenFiles
@@ -1423,6 +1508,52 @@ def test_cached_open_files_local_close_failure_still_releases_sibling(tmp_path):
         if borrowed is not None:
             borrowed.release()
         target.close()
+
+
+@pytest.mark.parametrize(
+    ("mode", "codec"), [("rb", None), ("rt", None), ("rb", "gzip")]
+)
+def test_cached_open_files_closes_each_use_of_the_same_entry(tmp_path, mode, codec):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    with target:
+        data = b"payload"
+        target.pipe_file("/source", gzip.compress(data) if codec else data)
+        entry = OpenFile(cached, "/source", mode, compression=codec)
+        with OpenFiles([entry, entry], mode=mode, fs=cached) as (first, second):
+            expected = data if "b" in mode else data.decode()
+            assert first is not second
+            assert first.read() == second.read() == expected
+        assert first.closed and second.closed
+        assert not target._client._fds
+        assert not entry.fobjects
+
+
+@pytest.mark.parametrize("route", ["target", "cache"])
+def test_mixed_transaction_closes_each_use_of_the_same_entry(tmp_path, route):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cached = _persistent_fs(tmp_path)
+    fs = cached if route == "cache" else target
+    with target:
+        target.pipe_file("/source", b"payload")
+        reader = OpenFile(fs, "/source", "rt")
+        writer = OpenFile(fs, "/destination", "wb")
+        with fs.transaction:
+            with OpenFiles([reader, reader, writer], mode="wb", fs=fs) as (
+                first,
+                second,
+                output,
+            ):
+                assert first is not second
+                assert first.read() == second.read() == "payload"
+                output.write(b"staged")
+            assert first.closed and second.closed
+            assert not target._client._fds
+        assert not reader.fobjects
+        assert not writer.fobjects
+        assert target.cat_file("/destination") == b"staged"
 
 
 def test_cached_open_files_owns_each_overlapping_open(tmp_path):
@@ -1884,3 +2015,239 @@ def test_blockcache_infer_keeps_plain_group_vectorized(tmp_path, monkeypatch):
             assert [file.read() for file in files] == [b"plain"] * len(paths)
         assert calls == [paths]
         assert not target._client._fds
+
+
+@pytest.mark.parametrize("record_size", [False, True])
+def test_damaged_readonly_seed_does_not_shadow_writes(tmp_path, record_size):
+    target, _ = _persistent_fs(tmp_path)
+    with target:
+        payload = b"complete source contents"
+        target.pipe_file("/data", payload)
+        seed_storage = tmp_path / "seed"
+        seed = fsspec.filesystem(
+            "filecache",
+            fs=target,
+            cache_storage=str(seed_storage),
+            skip_instance_cache=True,
+        )
+        assert _read(seed, "/data") == payload
+        cache_file = seed_storage / "cache"
+        records = json.loads(cache_file.read_text())
+        detail = records["/data"]
+        if record_size:
+            detail["size"] = len(payload)
+        else:
+            detail.pop("size", None)
+        cache_file.write_text(json.dumps(records))
+        backing = seed_storage / detail["fn"]
+        backing.write_bytes(b"truncated")
+        cached = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=[str(seed_storage), str(tmp_path / "writable")],
+            check_files=True,
+            skip_instance_cache=True,
+        )
+        assert _read(cached, "/data") == payload
+        assert backing.read_bytes() == b"truncated"
+        assert json.loads(cache_file.read_text()) == records
+
+        reopened = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=cached.storage,
+            check_files=True,
+            skip_instance_cache=True,
+        )
+        # An unusable seed cannot shadow eviction of the verified copy.
+        reopened.pop_from_cache("/data")
+        reopened.load_cache()
+        assert "/data" not in reopened._metadata.cached_files[-1]
+        assert backing.read_bytes() == b"truncated"
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_explicit_cache_save_checkpoint_includes_all_live_readers(tmp_path, grouped):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, cache = _persistent_fs(tmp_path)
+    observer_target, observer = _persistent_fs(tmp_path)
+    with target, observer_target:
+        target.pipe_file("/data", b"one1two2")
+        with cache.open("/data", "rb", block_size=4) as first:
+            assert first.read(1) == b"o"
+            files = OpenFiles([OpenFile(cache, "/data", "rb")], mode="rb", fs=cache)
+            with (
+                files if grouped else cache.open("/data", "rb", block_size=4)
+            ) as opened:
+                second = opened[0] if grouped else opened
+                second.seek(4)
+                assert second.read(1) == b"t"
+                # Even a public reload must not disconnect the checkpoint from
+                # the live mmaps for the currently published generation.
+                cache.load_cache()
+                cache.save_cache()
+                observer.load_cache()
+                assert observer._metadata.cached_files[-1]["/data"]["blocks"] == {0, 1}
+
+
+def test_pop_cache_respects_readonly_seed_precedence(tmp_path):
+    target, writable = _persistent_fs(tmp_path)
+    with target:
+        payload = b"cached in two layers"
+        target.pipe_file("/data", payload)
+        seed_storage = tmp_path / "seed"
+        seed = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=str(seed_storage),
+            skip_instance_cache=True,
+        )
+        assert _read(seed, "/data") == payload
+        assert _read(writable, "/data") == payload
+        writable_storage = tmp_path / "cache"
+        backing = writable_storage / writable._metadata.cached_files[-1]["/data"]["fn"]
+        layered = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=[str(seed_storage), str(writable_storage)],
+            skip_instance_cache=True,
+        )
+        with pytest.raises(PermissionError, match="writable cache location"):
+            layered.pop_from_cache("/data")
+        assert backing.read_bytes() == payload
+        writable.load_cache()
+        assert "/data" in writable._metadata.cached_files[-1]
+        assert _read(layered, "/data") == payload
+
+
+@pytest.mark.parametrize("access", ["rb", "br", "grouped"])
+@pytest.mark.parametrize("recreate", [False, True])
+def test_evicted_readonly_seed_falls_back_to_source(
+    tmp_path, monkeypatch, access, recreate
+):
+    from fsspec.core import OpenFile, OpenFiles
+    from vfsi_fsspec import _blockcache
+
+    target, _ = _persistent_fs(tmp_path)
+    with target:
+        payload = b"seed can disappear during open"
+        target.pipe_file("/data", payload)
+        seed_storage = tmp_path / "seed"
+        seed = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=str(seed_storage),
+            skip_instance_cache=True,
+        )
+        assert _read(seed, "/data") == payload
+        layered = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=[str(seed_storage), str(tmp_path / "writable")],
+            skip_instance_cache=True,
+        )
+        open_generation = _blockcache._open_complete_generation
+        evicted = False
+
+        def evict_before_open(cache_fs, path, detail, filename):
+            nonlocal evicted
+            if not evicted:
+                evicted = True
+                seed.pop_from_cache(path)
+                if recreate:
+                    with seed.open(path, "rb"):
+                        assert (seed_storage / detail["fn"]).exists()
+            return open_generation(cache_fs, path, detail, filename)
+
+        monkeypatch.setattr(_blockcache, "_open_complete_generation", evict_before_open)
+        if access == "grouped":
+            files = [OpenFile(layered, "/data", "rb") for _ in range(2)]
+            with OpenFiles(files, mode="rb", fs=layered) as opened:
+                assert [file.read() for file in opened] == [payload, payload]
+        else:
+            with layered.open("/data", access) as file:
+                assert file.read() == payload
+        assert evicted
+
+
+def test_grouped_complete_seed_reads_reuse_loaded_metadata(tmp_path, monkeypatch):
+    from fsspec.core import OpenFile, OpenFiles
+
+    target, _ = _persistent_fs(tmp_path)
+    with target:
+        contents = {"/first": b"one", "/later": b"two", "/third": b"three"}
+        target.pipe(contents)
+        seed_storage = tmp_path / "seed"
+        seed = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=str(seed_storage),
+            skip_instance_cache=True,
+        )
+        for path, payload in contents.items():
+            assert _read(seed, path) == payload
+
+        load_metadata = _blockcache._load_json_metadata
+        redundant_loads = []
+
+        def check_load(filename, *, seed_versions=None):
+            if Path(filename) == seed_storage / "cache" and seed_versions is None:
+                redundant_loads.append(filename)
+            return load_metadata(filename, seed_versions=seed_versions)
+
+        monkeypatch.setattr(_blockcache, "_load_json_metadata", check_load)
+        layered = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=[str(seed_storage), str(tmp_path / "writable")],
+            cache_check=0,
+            skip_instance_cache=True,
+        )
+        files = [OpenFile(layered, path, "rb") for path in contents]
+        with OpenFiles(files, mode="rb", fs=layered) as opened:
+            assert [file.read() for file in opened] == list(contents.values())
+        assert redundant_loads == []
+
+
+def test_missing_readonly_seed_source_rebases_group_error(tmp_path, monkeypatch):
+    from fsspec.core import OpenFile, OpenFiles
+    from vfsi_fsspec import _blockcache
+
+    target, _ = _persistent_fs(tmp_path)
+    with target:
+        target.pipe({"/first": b"one", "/later": b"two"})
+        seed_storage = tmp_path / "seed"
+        seed = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=str(seed_storage),
+            skip_instance_cache=True,
+        )
+        for path in ("/first", "/later"):
+            _read(seed, path)
+        layered = fsspec.filesystem(
+            "blockcache",
+            fs=target,
+            cache_storage=[str(seed_storage), str(tmp_path / "writable")],
+            skip_instance_cache=True,
+        )
+        open_generation = _blockcache._open_complete_generation
+
+        def remove_before_open(cache_fs, path, detail, filename):
+            if path == "/later":
+                seed.pop_from_cache(path)
+                (tmp_path / "remote" / "later").unlink()
+            return open_generation(cache_fs, path, detail, filename)
+
+        monkeypatch.setattr(
+            _blockcache, "_open_complete_generation", remove_before_open
+        )
+        files = [OpenFile(layered, path, "rb") for path in ("/first", "/later")]
+        with (
+            pytest.raises(FileNotFoundError) as error,
+            OpenFiles(files, mode="rb", fs=layered),
+        ):
+            pytest.fail("missing source unexpectedly opened")
+        assert error.value.index == 1
+        assert error.value.filename == "/later"

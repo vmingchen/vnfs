@@ -2,6 +2,7 @@
 
 import runpy
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -62,3 +63,23 @@ def test_read_budget_covers_every_batch_in_every_epoch(batch_api, expected_mib):
     samples = [("first", b"", 17 << 20), ("second", b"", 9 << 20)]
     epochs = [[[samples[0]], [samples[1]]], [samples]]
     assert benchmark["_read_budget"](epochs, batch_api) == expected_mib << 20
+
+
+def test_open_many_benchmark_keeps_read_error_when_close_fails():
+    cls = benchmark["Reader"]
+    reader = cls.__new__(cls)
+    reader.case = "nfs4fs-open-many"
+    reader.directory = "/data"
+    file = Mock()
+    primary = OSError("read failed")
+    cleanup = OSError("close failed")
+    file.read.side_effect = primary
+    reader.fs = Mock()
+    reader.fs.open_many.return_value = [file]
+    reader.fs.commit_many.side_effect = cleanup
+
+    with pytest.raises(OSError) as caught:
+        reader.read([("sample", b"", 1)])
+    assert caught.value is primary
+    assert primary.__cause__ is cleanup
+    reader.fs.commit_many.assert_called_once_with([file])

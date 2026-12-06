@@ -45,6 +45,9 @@ fn stat_impl(fs: &vfsi_fs, path: &std::path::Path) -> Result<VfAttrs, std::io::E
     if !attrs.returned.contains(mask()) {
         return Err(std::io::Error::from_raw_os_error(libc::ENOTSUP));
     }
+    if path_requires_directory(path) && attrs.ftype != vfsi_sync::VfType::Directory {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
     Ok(attrs)
 }
 
@@ -125,6 +128,7 @@ pub unsafe extern "C" fn vfsi_statv(
             let Some(path) = (unsafe { cstr_path((*ops.add(index)).path) }) else {
                 fail_batch!(results, vfsi_result::invalid(index, "null path"), false);
             };
+            let directory_only = path_requires_directory(&path);
             let path = match vpath_for(fs, &path) {
                 Ok(path) => path,
                 Err(error) => {
@@ -132,7 +136,7 @@ pub unsafe extern "C" fn vfsi_statv(
                 }
             };
             let file = FileOperand::from_os_path(&path);
-            targets.push(file.clone());
+            targets.push((file.clone(), directory_only));
             attrs.push(VfAttrs {
                 file,
                 masks: mask(),
@@ -159,7 +163,7 @@ pub unsafe extern "C" fn vfsi_statv(
                 .iter()
                 .zip(&attrs)
                 .zip(&targets)
-                .any(|((outcome, attrs), target)| outcome.is_ok() && attrs.file != *target)
+                .any(|((outcome, attrs), (target, _))| outcome.is_ok() && attrs.file != *target)
         {
             fail_batch!(
                 results,
@@ -171,8 +175,15 @@ pub unsafe extern "C" fn vfsi_statv(
             outcomes
                 .into_iter()
                 .zip(&attrs)
-                .map(|(outcome, attrs)| {
+                .zip(&targets)
+                .map(|((outcome, attrs), (_, directory_only))| {
                     outcome.and_then(|()| {
+                        if *directory_only && attrs.ftype != vfsi_sync::VfType::Directory {
+                            return Err(vfsi_sync::OpError::failed(
+                                std::io::Error::from_raw_os_error(libc::ENOTDIR),
+                                None,
+                            ));
+                        }
                         if attrs.returned.contains(mask()) {
                             Ok(())
                         } else {
@@ -241,7 +252,12 @@ pub unsafe extern "C" fn vfsi_setattrv(
             let Some(path) = (unsafe { cstr_path((*op).path) }) else {
                 fail_batch!(results, vfsi_result::invalid(index, "null path"), false);
             };
-            let path = match vpath_for(fs, &path) {
+            let path = match vpath_for(fs, &path).and_then(|mapped| {
+                if path_requires_directory(&path) {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTSUP));
+                }
+                Ok(mapped)
+            }) {
                 Ok(path) => path,
                 Err(error) => {
                     fail_batch!(results, vfsi_result::from_cause(&error, Some(index)), false)

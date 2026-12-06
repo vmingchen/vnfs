@@ -5547,6 +5547,30 @@ mod tests {
         assert_eq!(std::fs::read(root.0.join("valid")).unwrap(), b"\0bc");
     }
     #[test]
+    fn copy_range_overflow_preserves_destinations_and_siblings() {
+        let (root, mut backend) = fs("copy-overflow-preflight");
+        std::fs::write(root.0.join("source"), b"abc").unwrap();
+        std::fs::write(root.0.join("existing"), b"keep").unwrap();
+        let end = i64::MAX as u64;
+        let pairs = [
+            ExtentPair::new("/source", 0, "/missing", end, Some(1)),
+            ExtentPair::new("/source", 1, "/existing", end - 1, None),
+            ExtentPair::new("/source", 1, "/valid", 1, Some(u64::MAX)),
+        ];
+        let outcomes = backend.copy_data_with_counts(&pairs).unwrap();
+        for outcome in &outcomes[..2] {
+            assert_eq!(
+                outcome.as_ref().unwrap_err().cause().raw_os_error(),
+                Some(libc::EOVERFLOW)
+            );
+        }
+        assert!(!root.0.join("missing").exists());
+        assert_eq!(std::fs::read(root.0.join("existing")).unwrap(), b"keep");
+        assert_eq!(outcomes[2].as_ref().unwrap(), &2);
+        assert_eq!(std::fs::read(root.0.join("valid")).unwrap(), b"\0bc");
+    }
+
+    #[test]
     fn finite_forward_alias_copy_stops_at_original_source_eof() {
         for hard_link in [false, true] {
             for destination in [4, 6, 12] {

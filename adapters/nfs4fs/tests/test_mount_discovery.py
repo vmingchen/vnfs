@@ -124,6 +124,13 @@ def test_mount_discovery_roundtrip_and_pooled_reconnect():
     directory = Path(mount) / (".nfs4fs-mount-" + uuid.uuid4().hex)
     directory.mkdir()
     try:
+        config = _native.discover_mount(directory)
+        client = _native.NfsClient(config.host, auth="auth_sys", mount_config=config)
+        try:
+            assert client.minor_version() == config.minor_version
+            assert client.stat("/")["type"] == "directory"
+        finally:
+            client.shutdown()
         with fsspec.filesystem(
             "nfs4",
             mount=str(directory),
@@ -192,3 +199,289 @@ def test_replaced_mount_directory_is_rejected_before_reconnecting():
         original.rmdir()
         if saved.exists():
             saved.rmdir()
+
+
+@pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize("missing_identity", [None, "fileid", "fs_id"])
+def test_mounted_transfers_reject_same_file_without_truncation(
+    alias, missing_identity, tmp_path, monkeypatch
+):
+    mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
+    if not mount:
+        pytest.skip("set VFSI_NFS_TEST_MOUNT to require live mount coverage")
+    directory = Path(mount) / (".nfs4fs-transfer-" + uuid.uuid4().hex)
+    directory.mkdir()
+    try:
+        with fsspec.filesystem("nfs4", mount=directory, skip_instance_cache=True) as fs:
+            payload = b"keep the original data"
+            fs.pipe_file("/data", payload)
+            local = directory / "data"
+            if alias:
+                local = directory / "alias"
+                os.link(directory / "data", local)
+
+            def rejected_transfer():
+                if missing_identity:
+                    return pytest.raises(OSError, match="cannot verify.*identity")
+                return pytest.raises(shutil.SameFileError)
+
+            if missing_identity:
+                fstat = fs._client.fstat
+
+                def fstat_without_identity(fd):
+                    attrs = fstat(fd)
+                    assert attrs.pop(missing_identity, None) is not None
+                    return attrs
+
+                # Pool descriptor methods are produced dynamically.
+                monkeypatch.setattr(fs._client, "fstat", fstat_without_identity)
+                # The omitted identity cannot alias a file on a different device.
+                external = tmp_path / "download"
+                fs.get_file("/data", external)
+                assert external.read_bytes() == payload
+
+            for copy in (
+                lambda: fs.get_file("/data", local),
+                lambda: fs.get(["/data"], [local]),
+                lambda: fs.get(["/data"], [local], block_size=4),
+                lambda: fs.put_file(local, "/data"),
+                lambda: fs.put([local], ["/data"]),
+                lambda: fs.put([local], ["/data"], block_size=4),
+            ):
+                with rejected_transfer():
+                    copy()
+                assert fs.cat_file("/data") == payload
+                assert local.read_bytes() == payload
+            with local.open("ab") as sink:
+                with rejected_transfer():
+                    fs.get_file("/data", outfile=sink)
+                with rejected_transfer():
+                    fs.get_file("/data", sink)
+                assert not sink.closed
+            assert local.read_bytes() == payload
+    finally:
+        shutil.rmtree(directory)
+
+
+@pytest.mark.parametrize("method", ["get", "put"])
+def test_mounted_pair_checks_opened_identity_after_path_replacement(
+    method, monkeypatch
+):
+    mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
+    if not mount:
+        pytest.skip("set VFSI_NFS_TEST_MOUNT to require live mount coverage")
+    directory = Path(mount) / (".nfs4fs-transfer-" + uuid.uuid4().hex)
+    directory.mkdir()
+    try:
+        with fsspec.filesystem("nfs4", mount=directory, skip_instance_cache=True) as fs:
+            payload = b"keep the original data"
+            fs.pipe({"/protected": payload, "/candidate": b"other file"})
+            protected = directory / "protected"
+            candidate = directory / "candidate"
+            open_descriptor = fs._open_descriptor
+
+            def open_replacement(path, mode, **kwargs):
+                if path == "/candidate":
+                    candidate.unlink()
+                    os.link(protected, candidate)
+                return open_descriptor(path, mode, **kwargs)
+
+            monkeypatch.setattr(fs, "_open_descriptor", open_replacement)
+            with pytest.raises(shutil.SameFileError):
+                if method == "get":
+                    fs.get(["/candidate"], [protected])
+                else:
+                    fs.put([protected], ["/candidate"])
+            assert protected.read_bytes() == payload
+            assert candidate.read_bytes() == payload
+    finally:
+        shutil.rmtree(directory)
+
+
+def test_mounted_bounded_get_keeps_local_data_on_read_error(tmp_path, monkeypatch):
+    mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
+    if not mount:
+        pytest.skip("set VFSI_NFS_TEST_MOUNT to require live mount coverage")
+    directory = Path(mount) / (".nfs4fs-transfer-" + uuid.uuid4().hex)
+    directory.mkdir()
+    try:
+        with fsspec.filesystem("nfs4", mount=directory, skip_instance_cache=True) as fs:
+            fs.pipe_file("/source", b"new data")
+            fs.mkdir("/directory")
+            destination = tmp_path / "destination"
+            destination.write_bytes(b"original data")
+
+            def broken_read(*args):
+                raise OSError(errno.EIO, "injected READ failure")
+
+            monkeypatch.setattr(fs._client, "pread", broken_read)
+            with pytest.raises(OSError, match="injected READ failure") as error:
+                fs.get(["/directory", "/source"], [tmp_path / "directory", destination])
+            assert error.value.index == 1
+            assert error.value.filename == "/source"
+            assert destination.read_bytes() == b"original data"
+    finally:
+        shutil.rmtree(directory)
+
+
+def test_mounted_bounded_put_keeps_remote_data_on_read_error(monkeypatch):
+    from contextlib import contextmanager
+
+    from vfsi_fsspec import _fs
+
+    mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
+    if not mount:
+        pytest.skip("set VFSI_NFS_TEST_MOUNT to require live mount coverage")
+    directory = Path(mount) / (".nfs4fs-transfer-" + uuid.uuid4().hex)
+    directory.mkdir()
+    try:
+        with fsspec.filesystem("nfs4", mount=directory, skip_instance_cache=True) as fs:
+            fs.pipe({"/source": b"new data", "/destination": b"original data"})
+            source_path = directory / "source"
+            open_transfer = _fs._open_local_transfer
+
+            class BrokenReader:
+                def read(self, size):
+                    raise OSError(errno.EIO, "injected local read failure")
+
+            @contextmanager
+            def open_broken(path, mode, *args, **kwargs):
+                with open_transfer(path, mode, *args, **kwargs) as (file, attrs):
+                    yield (BrokenReader() if path == source_path else file), attrs
+
+            monkeypatch.setattr(_fs, "_open_local_transfer", open_broken)
+            with pytest.raises(OSError, match="injected local read failure"):
+                fs.put([source_path], ["/destination"])
+            assert fs.cat_file("/destination") == b"original data"
+    finally:
+        shutil.rmtree(directory)
+
+
+@pytest.mark.parametrize("batch_limit", [4, 32])
+def test_mounted_bounded_get_completes_file_that_grew_at_open(
+    tmp_path, monkeypatch, batch_limit
+):
+    from .test_callbacks import RecordingCallback
+
+    mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
+    if not mount:
+        pytest.skip("set VFSI_NFS_TEST_MOUNT to require live mount coverage")
+    directory = Path(mount) / (".nfs4fs-transfer-" + uuid.uuid4().hex)
+    directory.mkdir()
+    try:
+        with fsspec.filesystem(
+            "nfs4",
+            mount=directory,
+            max_batch_bytes=batch_limit,
+            skip_instance_cache=True,
+        ) as fs:
+            fs.pipe_file("/source", b"one")
+            pread = fs._client.pread
+            payload = b"one and a grown tail"
+            grown = False
+
+            def grow_then_read(*args):
+                nonlocal grown
+                if not grown:
+                    grown = True
+                    fs.pipe_file("/source", payload)
+                return pread(*args)
+
+            monkeypatch.setattr(fs._client, "pread", grow_then_read)
+            destination = tmp_path / "destination"
+            progress = RecordingCallback()
+            fs.get(["/source"], [destination], callback=progress)
+            assert destination.read_bytes() == payload
+            (child,) = progress.children
+            assert child.value == len(payload)
+            if len(payload) <= batch_limit:
+                assert child.size == len(payload)
+    finally:
+        shutil.rmtree(directory)
+
+
+def test_folded_linux_inode_still_matches_mounted_file(monkeypatch):
+    import io
+
+    from vfsi_fsspec import _fs
+
+    fs = SimpleNamespace(backend="nfs", _mount_identity_domain=(17, 23))
+    fileid = (2 << 32) | 5
+    monkeypatch.setattr(
+        _fs, "open", lambda *args, **kwargs: io.StringIO("N\n"), raising=False
+    )
+    identity = _fs.VfsiFileSystem._local_transfer_identity(fs, (23, fileid))
+    for inode in (fileid, 7):
+        with pytest.raises(shutil.SameFileError):
+            _fs._check_transfer_destination(
+                ("source", (17, inode)), "destination", identity
+            )
+        with pytest.raises(shutil.SameFileError):
+            _fs._check_transfer_destination(
+                ("source", identity), "destination", (17, inode)
+            )
+    _fs._check_transfer_destination(("source", identity), "destination", (18, 7))
+    assert _fs.VfsiFileSystem._local_transfer_identity(fs, (24, fileid)) is None
+
+
+@pytest.mark.parametrize("failure", ["write", "callback"])
+def test_mounted_put_labels_only_native_write_errors(failure, monkeypatch):
+    from .test_callbacks import RecordingCallback
+
+    mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
+    if not mount:
+        pytest.skip("set VFSI_NFS_TEST_MOUNT to require live mount coverage")
+    directory = Path(mount) / (".nfs4fs-transfer-" + uuid.uuid4().hex)
+    directory.mkdir()
+    try:
+        with fsspec.filesystem("nfs4", mount=directory, skip_instance_cache=True) as fs:
+            fs.pipe_file("/source", b"data")
+            fs.mkdir("/local-dir")
+            injected = OSError(errno.EIO, "injected failure")
+
+            class Progress(RecordingCallback):
+                def relative_update(self, inc=1):
+                    if failure == "callback" and self.paths is not None:
+                        raise injected
+                    return super().relative_update(inc)
+
+            def broken_write(*args):
+                raise injected
+
+            if failure == "write":
+                monkeypatch.setattr(fs._client, "pwrite", broken_write)
+            with pytest.raises(OSError, match="injected failure") as error:
+                fs.put(
+                    [directory / "local-dir", directory / "source"],
+                    ["/remote-dir", "/destination"],
+                    callback=Progress(),
+                )
+            assert error.value is injected
+            if failure == "write":
+                assert error.value.index == 1
+                assert error.value.filename == "/destination"
+            else:
+                assert not hasattr(error.value, "index")
+                assert error.value.filename is None
+    finally:
+        shutil.rmtree(directory)
+
+
+def test_transfer_output_does_not_require_fileno(dummy_fs):
+    import io
+    import tempfile
+
+    class DescriptorlessSink(io.BytesIO):
+        def fileno(self):
+            raise NotImplementedError("in-memory writer")
+
+    dummy_fs.pipe_file("/data", b"preserve stream support")
+    with DescriptorlessSink() as out:
+        dummy_fs.get_file("/data", outfile=out)
+        assert not out.closed
+        assert out.getvalue() == b"preserve stream support"
+    with tempfile.SpooledTemporaryFile(max_size=1024) as out:
+        dummy_fs.get_file("/data", outfile=out)
+        assert not out._rolled
+        out.seek(0)
+        assert out.read() == b"preserve stream support"

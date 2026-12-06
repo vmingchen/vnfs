@@ -26,13 +26,37 @@ fn insert_c_file(
     Err((std::io::Error::from_raw_os_error(libc::EMFILE), file))
 }
 
+fn open_path(fs: &vfsi_fs, path: &Path, mut flags: c_int) -> std::io::Result<(PathBuf, c_int)> {
+    let mapped = vpath_for(fs, path)?;
+    if path_requires_directory(path) {
+        let mut backend = lock_or_io(&fs.fs)?;
+        let attrs = backend.stat_impl(&mapped)?;
+        if attrs.ftype != vfsi_sync::VfType::Directory {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        // NFS OPEN only supports regular files and cannot enforce O_DIRECTORY.
+        if backend.nfs_minorversion().is_some()
+            || flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) != libc::O_RDONLY
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        if backend.supports_directory_qualified_mutations() {
+            // A qualifier makes the leaf an intermediate component. The
+            // Linux local backend follows it with rooted directory lookup.
+            flags &= !libc::O_NOFOLLOW;
+        }
+        flags |= libc::O_DIRECTORY;
+    }
+    Ok((mapped, flags))
+}
+
 fn open_impl(
     fs: &vfsi_fs,
     path: &std::path::Path,
     flags: c_int,
     mode: u32,
 ) -> Result<i32, std::io::Error> {
-    let vpath = vpath_for(fs, path)?;
+    let (vpath, flags) = open_path(fs, path, flags)?;
     let file = CFile {
         file: lock_or_io(&fs.fs)?.open_raw_impl(&vpath, flags, mode)?,
         append: flags & libc::O_APPEND != 0,
@@ -153,13 +177,15 @@ pub unsafe extern "C" fn vfsi_openv(
             let Some(path) = path else {
                 fail_batch!(results, vfsi_result::invalid(index, "null path"), false);
             };
-            match vpath_for(fs, &path) {
-                Ok(path) => paths.push(path),
+            match open_path(fs, &path, open_flags) {
+                Ok((path, open_flags)) => {
+                    paths.push(path);
+                    flags.push(open_flags);
+                }
                 Err(error) => {
                     fail_batch!(results, vfsi_result::from_cause(&error, Some(index)), false)
                 }
             }
-            flags.push(open_flags);
             modes.push(mode);
         }
         let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
@@ -177,16 +203,17 @@ pub unsafe extern "C" fn vfsi_openv(
             // The shared collector validates the count and handle identities
             // and closes confirmed handles on failure before returning.
             match catch_submitted(results, move || {
-                vfsi_sync::backend::helpers::open_raw_batch(
+                let outcomes = backend.vopen_raw_impl(&refs, open_flags, &modes)?;
+                Ok(vfsi_sync::backend::helpers::collect_raw_open_results(
                     &mut **backend,
-                    &refs,
-                    open_flags,
-                    &modes,
-                )
+                    count,
+                    outcomes,
+                ))
             }) {
-                Ok(Ok(opened)) => opened,
+                Ok(Ok(Ok(opened))) => opened,
                 Err(failure) => return failure,
-                Ok(Err(error)) => {
+                Ok(Err(error)) => return vfsi_result::from_error(error),
+                Ok(Ok(Err(error))) => {
                     let failure = vfsi_result::from_indexed(error);
                     fail_results(results, failure, true);
                     return failure;

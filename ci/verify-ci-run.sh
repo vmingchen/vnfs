@@ -28,13 +28,19 @@ while true; do
     --workflow "$workflow" \
     --commit "$commit" \
     --limit 30 \
-    --json status,conclusion,event,headBranch |
+    --json status,conclusion,event,headBranch,createdAt,databaseId |
     jq -r --arg tag "$tag" '
-      if any(.[]; .status == "completed" and .conclusion == "success") then "success"
+      if $tag != "" then
+        # Check the latest visible push CI for this exact tag and commit.
+        # A passing run for a different ref cannot authorize the release.
+        map(select(.event == "push" and
+          (.headBranch == $tag or .headBranch == ("refs/tags/" + $tag))))
+        | max_by([.createdAt, .databaseId])
+        | if . == null or .status != "completed" then "pending"
+          elif .conclusion == "success" then "success"
+          else "failure" end
+      elif any(.[]; .status == "completed" and .conclusion == "success") then "success"
       elif length == 0 or any(.[]; .status != "completed") then "pending"
-      # A release workflow can start before CI for the same tag is listed.
-      elif $tag != "" and all(.[]; .event != "push" or
-           (.headBranch != $tag and .headBranch != ("refs/tags/" + $tag))) then "pending"
       else "failure" end')
   case "$conclusion" in
     success)

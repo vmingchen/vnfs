@@ -148,7 +148,7 @@ def test_reconnected_scalar_reader_does_not_switch_to_replacement_file(fs):
 
                 return fail_once
 
-        client._native = FailOnceProxy()
+        client._session = client._session._replace(native=FailOnceProxy())
         fs.info("/data")
 
         with pytest.raises(OSError) as error:
@@ -238,7 +238,7 @@ def _replace_path_after_reconnect_trigger(fs):
 
             return fail_once
 
-    client._native = FailOnceProxy()
+    client._session = client._session._replace(native=FailOnceProxy())
     fs.info("/data")
 
 
@@ -533,24 +533,18 @@ def test_pipelined_reader_tracks_identity_per_worker(tmp_path, monkeypatch):
         original_open = fs._client.open_many_independent
         opened = []
 
-        def open_across_replacement(paths, modes, **options):
-            first = original_open(paths[:1], modes[:1], **options)
-            fs.mv("/data", "/version-a")
-            fs.pipe_file("/data", b"CCCCDDDD")
-            second = original_open(paths[1:], modes[1:], **options)
-            opened.extend(first + second)
-            return first + second
+        def record_opens(paths, modes, **options):
+            opened.extend(original_open(paths, modes, **options))
+            return opened
 
-        monkeypatch.setattr(
-            fs._client, "open_many_independent", open_across_replacement
-        )
+        monkeypatch.setattr(fs._client, "open_many_independent", record_opens)
         chunks = []
 
         def receive(offset, data):
             chunks.append((offset, data))
             if offset == 0:
-                fs.mv("/data", "/version-b")
-                fs.mv("/version-a", "/data")
+                fs.mv("/data", "/version-a")
+                fs.pipe_file("/data", b"CCCCDDDD")
                 fs._client.reconnect_descriptor(opened[1])
 
         with pytest.raises(OSError) as error:

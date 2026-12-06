@@ -311,3 +311,76 @@ def test_group_read_reopens_after_retirement_before_dispatch(
         assert data == [b"abcd", b"efgh"]
         assert len(calls) == 2 and calls[0] != calls[1]
         assert pool.generation == generation + 1
+
+
+def test_native_append_rejects_non_append_descriptors(dummy_fs):
+    fs = dummy_fs
+    fs.pipe({"/regular": b"abcd", "/append": b"1234"})
+    client = fs._client
+    regular = client.open("/regular", "r+b")
+    append = client.open("/append", "ab")
+    try:
+        client.fseek(regular, 1, 0)
+        outcomes = client.appendv([regular, append], [b"!", b"?"])
+        assert isinstance(outcomes[0], OSError)
+        assert outcomes[0].errno == errno.EBADF
+        assert outcomes[0].index == 0
+        assert outcomes[0].failure_state == "not_attempted"
+        assert outcomes[1] == (1, 5)
+        with pytest.raises(OSError) as error:
+            client.append_many([regular], [b"!"])
+        assert error.value.errno == errno.EBADF
+        assert client.fseek(regular, 0, 1) == 1
+    finally:
+        client.close_many([regular, append])
+    assert fs.cat_file("/regular") == b"abcd"
+    assert fs.cat_file("/append") == b"1234?"
+
+
+@pytest.mark.parametrize(
+    "outcome", ["success", "retry_failure", "not_attempted", "reopen_failure", "eof"]
+)
+def test_scalar_recovery_preserves_confirmed_prefix(dummy_fs, monkeypatch, outcome):
+    fs = dummy_fs
+    fs.pipe_file("/data", b"abcdefgh")
+    with fs.open("/data", "rb", cache_type="none") as file:
+        calls = []
+        first = failure(b"abc", eof=outcome == "eof")
+        second = failure(b"d")
+        second.read_offset = 3
+        if outcome == "not_attempted":
+            second = ConnectionError("retry rejected")
+            second.failure_state = "not_attempted"
+        reconnect = fs._client.reconnect_descriptor
+
+        def pread(fd, length, offset):
+            calls.append((length, offset))
+            if len(calls) == 1:
+                raise first
+            if outcome in ("retry_failure", "not_attempted"):
+                raise second
+            return b"defgh"
+
+        def reconnect_descriptor(token):
+            if outcome == "reopen_failure":
+                raise ConnectionError("reconnect failed")
+            return reconnect(token)
+
+        monkeypatch.setattr(fs._client, "pread", pread)
+        monkeypatch.setattr(fs._client, "reconnect_descriptor", reconnect_descriptor)
+        if outcome == "success":
+            assert file.read(8) == b"abcdefgh"
+            assert file.tell() == 8
+        else:
+            with pytest.raises(ConnectionError) as caught:
+                file.read(8)
+            assert caught.value is (second if outcome == "retry_failure" else first)
+            assert caught.value.read_prefix == (
+                b"abcd" if outcome == "retry_failure" else b"abc"
+            )
+            assert caught.value.read_offset == 0
+            assert file.tell() == 0
+        expected = [(8, 0)]
+        if outcome in ("success", "retry_failure", "not_attempted"):
+            expected.append((5, 3))
+        assert calls == expected

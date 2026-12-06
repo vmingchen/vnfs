@@ -360,7 +360,14 @@ def test_discarding_inherited_native_client_keeps_parent_session(nfs_fs):
         pid = os.fork()
         if pid == 0:
             signal.alarm(5)
-            del client
+            for operation in (lambda: client.pread(fd, 1024, 0), client.shutdown):
+                try:
+                    operation()
+                except ConnectionError as error:
+                    assert "parent process" in str(error)
+                else:
+                    raise AssertionError("child used an inherited native client")
+            del operation, client
             gc.collect()
             os._exit(0)
         try:
@@ -401,3 +408,39 @@ def test_empty_copy_parent_probe_uses_one_compound(nfs_fs):
     fs.copy(sources, destinations)
     assert fs.cat(destinations) == dict.fromkeys(destinations, b"payload")
     assert not fs._client._directory_is_empty(native)
+
+
+def test_native_constructor_scopes_paths_to_root(nfs_fs):
+    from nfs4fs import _native
+
+    payload = b"rooted native client"
+    nfs_fs.pipe_file("/rooted", payload)
+    client = _native.NfsClient(
+        nfs_fs.host,
+        root=nfs_fs._native_path("/"),
+        auth="auth_sys",
+        minor_version=nfs_fs._client.minor_version(),
+    )
+    try:
+        fd = client.open("/rooted", "rb")
+        try:
+            assert client.read(fd, len(payload)) == payload
+        finally:
+            client.close(fd)
+    finally:
+        client.shutdown()
+
+
+def test_dummy_root_option_does_not_change_nfs_facade_root(nfs_fs):
+    payload = b"facade root remains authoritative"
+    nfs_fs.pipe_file("/rooted", payload)
+    with fsspec.filesystem(
+        "nfs4",
+        host=nfs_fs.host,
+        root=nfs_fs._root,
+        dummy_root="/this-is-only-a-local-path",
+        auth="auth_sys",
+        minor_version=nfs_fs._client.minor_version(),
+        skip_instance_cache=True,
+    ) as fs:
+        assert fs.cat_file("/rooted") == payload

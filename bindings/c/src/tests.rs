@@ -52,6 +52,190 @@ fn c_scalar_and_vector_opens_honor_directory_and_nofollow_flags() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn directory_qualified_c_paths_preserve_regular_files() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("source"), b"keep").unwrap();
+    std::fs::write(root.path().join("destination"), b"old").unwrap();
+    std::fs::create_dir(root.path().join("directory")).unwrap();
+    let fs = make_fs(
+        Box::new(vfsi_posix::backend(root.path()).unwrap()),
+        PathBuf::from("/"),
+        PathBuf::from("/"),
+    );
+    let dst = c"/destination";
+    for source in [c"/source/", c"/source/.", c"/source/.//"] {
+        assert_eq!(
+            unsafe { vfsi_open(fs, source.as_ptr(), libc::O_RDWR | libc::O_TRUNC, 0) },
+            -libc::ENOTDIR
+        );
+        let mut op = vfsi_open_op {
+            path: source.as_ptr(),
+            flags: libc::O_RDONLY,
+            mode: 0,
+            fd: -1,
+        };
+        let mut item = vfsi_result::success(0);
+        let result = unsafe { vfsi_openv(fs, &mut op, 1, &mut item) };
+        assert_eq!(result.err_no, libc::ENOTDIR as u32);
+        assert_eq!(item.err_no, libc::ENOTDIR as u32);
+        assert_eq!(op.fd, -1);
+        let mut attrs = std::mem::MaybeUninit::<vfsi_attrs>::uninit();
+        assert_eq!(
+            unsafe { vfsi_stat(fs, source.as_ptr(), attrs.as_mut_ptr()) },
+            libc::ENOTDIR
+        );
+        let mut id = vfsi_object_id {
+            struct_size: std::mem::size_of::<vfsi_object_id>() as u32,
+            version: VFSI_OBJECT_ID_VERSION,
+            namespace_id: 0,
+            fs_id: [0; 2],
+            fileid: 0,
+        };
+        assert_eq!(
+            unsafe { vfsi_get_object_id(fs, source.as_ptr(), 0, &mut id) }.err_no,
+            libc::ENOTDIR as u32
+        );
+        assert_ne!(unsafe { vfsi_remove(fs, source.as_ptr()) }, 0);
+        let result = unsafe { vfsi_removev(fs, &source.as_ptr(), 1, &mut item) };
+        assert_ne!(result.category, VFSI_ERROR_NONE);
+        assert_ne!(unsafe { vfsi_rename(fs, source.as_ptr(), dst.as_ptr()) }, 0);
+        assert_eq!(
+            unsafe { vfsi_copy(fs, source.as_ptr(), 0, dst.as_ptr(), 0, 0, true) },
+            libc::ENOTDIR
+        );
+    }
+    let renamed = c"/renamed/";
+    let pair = vfsi_rename_op {
+        oldpath: c"/source".as_ptr(),
+        newpath: renamed.as_ptr(),
+    };
+    let mut item = vfsi_result::success(0);
+    assert_eq!(
+        unsafe { vfsi_renamev(fs, &pair, 1, &mut item) }.err_no,
+        libc::ENOTDIR as u32
+    );
+    assert_eq!(std::fs::read(root.path().join("source")).unwrap(), b"keep");
+    assert_eq!(
+        std::fs::read(root.path().join("destination")).unwrap(),
+        b"old"
+    );
+    assert_ne!(unsafe { vfsi_remove(fs, c"/directory/.".as_ptr()) }, 0);
+    assert_eq!(
+        unsafe { vfsi_rename(fs, c"/directory/".as_ptr(), renamed.as_ptr()) },
+        0
+    );
+    let staged = c"/staged";
+    let staged_directory = c"/staged/";
+    let ordered_pairs = [
+        vfsi_rename_op {
+            oldpath: renamed.as_ptr(),
+            newpath: staged.as_ptr(),
+        },
+        vfsi_rename_op {
+            oldpath: staged_directory.as_ptr(),
+            newpath: renamed.as_ptr(),
+        },
+    ];
+    let mut items = [vfsi_result::success(0); 2];
+    let result = unsafe { vfsi_renamev(fs, ordered_pairs.as_ptr(), 2, items.as_mut_ptr()) };
+    assert_eq!(result.category, VFSI_ERROR_NONE);
+    let ordered_pairs = [
+        vfsi_rename_op {
+            oldpath: renamed.as_ptr(),
+            newpath: staged.as_ptr(),
+        },
+        vfsi_rename_op {
+            oldpath: c"/source".as_ptr(),
+            newpath: c"/renamed".as_ptr(),
+        },
+        vfsi_rename_op {
+            oldpath: renamed.as_ptr(),
+            newpath: c"/bad".as_ptr(),
+        },
+    ];
+    let mut items = [vfsi_result::success(0); 3];
+    let result = unsafe { vfsi_renamev(fs, ordered_pairs.as_ptr(), 3, items.as_mut_ptr()) };
+    assert_ne!(result.category, VFSI_ERROR_NONE);
+    assert_eq!(items[0].category, VFSI_ERROR_NONE);
+    assert_eq!(items[1].category, VFSI_ERROR_NONE);
+    assert_eq!(items[2].err_no, libc::ENOTDIR as u32);
+    assert_eq!(std::fs::read(root.path().join("renamed")).unwrap(), b"keep");
+    assert!(!root.path().join("bad").exists());
+    assert_eq!(unsafe { vfsi_remove(fs, staged_directory.as_ptr()) }, 0);
+    unsafe { vfsi_free(fs) };
+}
+
+#[test]
+fn raw_mkdir_does_not_create_the_parent_of_a_final_dot() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = make_fs(
+        Box::new(vfsi_posix::backend(root.path()).unwrap()),
+        PathBuf::from("/"),
+        PathBuf::from("/"),
+    );
+    let scalar = c"/scalar/.";
+    let vector = c"/vector/.//";
+    let op = vfsi_mkdir_op {
+        path: vector.as_ptr(),
+        mode: 0o755,
+    };
+    let mut item = vfsi_result::success(0);
+    assert_ne!(unsafe { vfsi_mkdir(fs, scalar.as_ptr(), 0o755, 0) }, 0);
+    assert_ne!(
+        unsafe { vfsi_mkdirv(fs, &op, 1, &mut item) }.category,
+        VFSI_ERROR_NONE
+    );
+    assert!(!root.path().join("scalar").exists());
+    assert!(!root.path().join("vector").exists());
+    assert_eq!(unsafe { vfsi_mkdir(fs, scalar.as_ptr(), 0o755, 1) }, 0);
+    assert_eq!(
+        unsafe { vfsi_mkdir(fs, c"/trailing/".as_ptr(), 0o755, 0) },
+        0
+    );
+    assert!(root.path().join("scalar").is_dir());
+    assert!(root.path().join("trailing").is_dir());
+    unsafe { vfsi_free(fs) };
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn directory_qualified_open_treats_symlinks_as_path_components() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("directory")).unwrap();
+    std::os::unix::fs::symlink("directory", root.path().join("link")).unwrap();
+    let fs = make_fs(
+        Box::new(vfsi_posix::backend(root.path()).unwrap()),
+        PathBuf::from("/"),
+        PathBuf::from("/"),
+    );
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW;
+    for path in [c"/link/", c"/link/."] {
+        let fd = unsafe { vfsi_open(fs, path.as_ptr(), flags, 0) };
+        assert!(fd >= 0, "qualified directory returned {fd}");
+        assert_eq!(unsafe { vfsi_close(fs, fd) }, 0);
+        let mut op = vfsi_open_op {
+            path: path.as_ptr(),
+            flags,
+            mode: 0,
+            fd: -1,
+        };
+        let mut item = vfsi_result::success(0);
+        assert_eq!(
+            unsafe { vfsi_openv(fs, &mut op, 1, &mut item) }.category,
+            VFSI_ERROR_NONE
+        );
+        assert!(op.fd >= 0);
+        assert_eq!(unsafe { vfsi_close(fs, op.fd) }, 0);
+    }
+    assert_eq!(
+        unsafe { vfsi_open(fs, c"/link".as_ptr(), flags, 0) },
+        -libc::ELOOP
+    );
+    unsafe { vfsi_free(fs) };
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn free_releases_handle_when_stats_cannot_be_written() {
     const CHILD: &str = "VFSI_FREE_STATS_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -545,6 +729,15 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
         result
     }
 
+    fn listdir_budgeted_nofollow_impl(
+        &mut self,
+        path: &Path,
+        fields: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+    ) -> vfsi_sync::VfResult<Vec<VfAttrs>> {
+        self.listdir_budgeted_impl(path, fields, budget, None)
+    }
+
     fn visit_dir_impl(
         &mut self,
         path: &Path,
@@ -745,7 +938,16 @@ fn close_validation_missing_descriptor_keeps_its_input_index_without_retiring_si
 
 #[test]
 fn openv_preflight_failure_preserves_not_attempted_items() {
-    let fixture = ListingFixture::with_failure(0, AttrMask::empty(), 0, None, true);
+    assert_openv_rejection_stays_not_attempted(true);
+}
+
+#[test]
+fn openv_submission_rejection_preserves_not_attempted_items() {
+    assert_openv_rejection_stays_not_attempted(false);
+}
+
+fn assert_openv_rejection_stays_not_attempted(preflight: bool) {
+    let fixture = ListingFixture::with_failure(0, AttrMask::empty(), 0, None, preflight);
     let first = CString::new("/first").unwrap();
     let second = CString::new("/second").unwrap();
     let mut ops = [
@@ -2014,6 +2216,84 @@ fn c_attribute_options_reject_unrepresentable_rdev() {
 }
 
 #[test]
+#[ignore = "requires a writable NFSv4 server; run via ci/test-c-nfs.sh"]
+fn live_nfs_c_walk_rejects_a_replaced_directory() {
+    use std::os::unix::ffi::OsStrExt;
+    use vfsi_sync::backend::VectorBackend;
+
+    struct Context {
+        fs: *mut vfsi_fs,
+        root: PathBuf,
+        changed: Option<std::io::Result<()>>,
+        entries: usize,
+    }
+    unsafe extern "C" fn replace_on_enter(
+        _path: *const c_char,
+        kind: u32,
+        depth: usize,
+        _attrs: *const vfsi_attrs,
+        data: *mut c_void,
+    ) -> u32 {
+        let ctx = unsafe { &mut *data.cast::<Context>() };
+        if depth == 0 && kind == 0 {
+            ctx.changed = Some((|| {
+                let mut backend = lock_or_io(unsafe { &(*ctx.fs).fs })?;
+                backend.rename_impl(&ctx.root, &ctx.root.with_file_name("original"))?;
+                backend.symlink_impl(Path::new("replacement"), &ctx.root)
+            })());
+        } else if depth != 0 {
+            ctx.entries += 1;
+        }
+        0
+    }
+
+    let server = std::env::var("VFSI_NFS_SERVER").expect("writable NFS server");
+    let minor = std::env::var("VFSI_NFS_MINOR")
+        .unwrap_or_else(|_| "1".into())
+        .parse()
+        .unwrap();
+    let mut backend = vfsi_nfs::NfsVecFs::connect_minor(&server, minor).unwrap();
+    let fixture = PathBuf::from(format!("/vfsi-c-walk-{}-{minor}", std::process::id()));
+    let root = fixture.join("root");
+    backend.ensure_dir_impl(&root, 0o755).unwrap();
+    backend
+        .ensure_dir_impl(&fixture.join("replacement/child"), 0o755)
+        .unwrap();
+    let fs = make_fs(Box::new(backend), PathBuf::from("/"), PathBuf::from("/"));
+    let nfs_root = CString::new(root.as_os_str().as_bytes()).unwrap();
+    let mut context = Context {
+        fs,
+        root,
+        changed: None,
+        entries: 0,
+    };
+    let options = vfsi_walk_options {
+        max_entries: 16,
+        max_path_bytes: 4096,
+        max_depth: 10,
+        attributes: VFSI_ATTR_MODE,
+        sort_by_name: 1,
+    };
+    let status = unsafe {
+        vfsi_walk(
+            fs,
+            nfs_root.as_ptr(),
+            &options,
+            Some(replace_on_enter),
+            (&mut context as *mut Context).cast(),
+        )
+    };
+    lock_or_io(unsafe { &(*fs).fs })
+        .unwrap()
+        .remove_impl(&fixture, true)
+        .unwrap();
+    unsafe { vfsi_free(fs) };
+    context.changed.expect("root Enter event").unwrap();
+    assert_ne!(status, 0);
+    assert_eq!(context.entries, 0);
+}
+
+#[test]
 fn c_walk_rejects_invalid_depth_before_backend_metadata() {
     unsafe extern "C" fn unexpected(
         _: *const c_char,
@@ -2909,6 +3189,7 @@ fn dummy_backend_listdirv_maps_dirs_to_entries() {
     #[derive(Default)]
     struct Seen {
         rows: Vec<(String, String)>,
+        stop_after: Option<usize>,
     }
     unsafe extern "C" fn cb(
         dir: *const c_char,
@@ -2921,7 +3202,7 @@ fn dummy_backend_listdirv_maps_dirs_to_entries() {
             CStr::from_ptr(dir).to_string_lossy().into_owned(),
             CStr::from_ptr(name).to_string_lossy().into_owned(),
         ));
-        true
+        seen.stop_after != Some(seen.rows.len())
     }
 
     let dirs = [d1.as_ptr(), d2.as_ptr()];
@@ -2947,6 +3228,34 @@ fn dummy_backend_listdirv_maps_dirs_to_entries() {
             ("/v/d2".to_string(), "two.bin".to_string()),
         ]
     );
+
+    let equivalent = c"/v/d1/.";
+    let aliases = [d1.as_ptr(), equivalent.as_ptr(), d2.as_ptr()];
+    for (limit, stop_after, expected) in [(0, None, 3), (2, None, 2), (0, Some(1), 1)] {
+        seen.rows.clear();
+        seen.stop_after = stop_after;
+        assert_eq!(
+            unsafe {
+                vfsi_listdirv(
+                    fs,
+                    aliases.as_ptr(),
+                    aliases.len(),
+                    limit,
+                    false,
+                    Some(cb),
+                    &mut seen as *mut _ as *mut c_void,
+                )
+            },
+            0
+        );
+        let expected_rows = [
+            ("/v/d1".to_string(), "one.bin".to_string()),
+            ("/v/d1/.".to_string(), "one.bin".to_string()),
+            ("/v/d2".to_string(), "two.bin".to_string()),
+        ];
+        assert_eq!(seen.rows, expected_rows[..expected]);
+    }
+    seen.stop_after = None;
 
     let sub = CString::new("/v/d1/sub").unwrap();
     let nested = CString::new("/v/d1/sub/nested.bin").unwrap();

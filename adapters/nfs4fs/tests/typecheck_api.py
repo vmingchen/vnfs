@@ -43,3 +43,9 @@ def use_api(root: Path) -> None:
     secure.close()
     mounted: Nfs4FileSystem = Nfs4FileSystem(mount=root)
     mounted.close()
+
+
+def count_pipelined_bytes(root: Path) -> int:
+    with VfsiFileSystem(mount=root) as fs:
+        assert fs.mount is not None
+        return fs.read_stream_pipelined("/file", lambda offset, data: None)

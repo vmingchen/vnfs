@@ -90,6 +90,16 @@ pub fn open_raw_batch<F: VectorBackend + ?Sized>(
     let results = backend
         .vopen_raw_impl(paths, flags, modes)
         .map_err(vfsi_core::IndexedError::unattributed)?;
+    collect_raw_open_results(backend, paths.len(), results)
+}
+
+/// Validate a submitted raw OPEN batch and close confirmed descriptors on error.
+#[doc(hidden)]
+pub fn collect_raw_open_results<F: VectorBackend + ?Sized>(
+    backend: &mut F,
+    count: usize,
+    results: Vec<vfsi_core::OpResult<FileOperand>>,
+) -> Result<Vec<FileOperand>, vfsi_core::IndexedError> {
     let mut previous = -1;
     let ordered = results
         .iter()
@@ -101,7 +111,7 @@ pub fn open_raw_batch<F: VectorBackend + ?Sized>(
         });
     let mut seen = std::collections::HashSet::new();
     let results = ManyResults::new(
-        paths.len(),
+        count,
         results
             .into_iter()
             .map(|result| {
@@ -119,7 +129,7 @@ pub fn open_raw_batch<F: VectorBackend + ?Sized>(
             })
             .collect(),
     );
-    results.try_collect_with_cleanup(paths.len(), |index, file| {
+    results.try_collect_with_cleanup(count, |index, file| {
         let injected = backend.before_open_cleanup(index, file);
         let closed = backend.close_impl(file);
         injected.and(closed)

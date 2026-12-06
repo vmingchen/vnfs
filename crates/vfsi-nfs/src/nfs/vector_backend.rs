@@ -43,6 +43,106 @@ fn open_adb_path(
     }
 }
 
+impl NfsVecFs {
+    fn listdir_budgeted_nfs(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+        budget_operation: Option<&'static str>,
+        follow_symlinks: bool,
+    ) -> VfResult<Vec<VfAttrs>> {
+        let mut collect = |client: &mut Self| {
+            // This collector has no public callback until it has the whole
+            // directory. A retried attempt must start with the same budget.
+            let mut attempt = vfsi_core::internal::TraversalBudget::new(
+                budget.remaining_entries(),
+                budget.remaining_path_bytes(),
+            );
+            let entries = vfsi_sync::backend::helpers::collect_streamed_directory_entries_with(
+                dir,
+                &mut attempt,
+                budget_operation,
+                |limit, visit| client.visit_dir_nfs(dir, masks, limit, follow_symlinks, visit),
+            )?;
+            *budget = attempt;
+            Ok(entries)
+        };
+        if self.recovery_in_progress {
+            collect(self)
+        } else {
+            self.read_with_recovery(collect)
+        }
+    }
+
+    fn visit_dir_nfs(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        max_entries: usize,
+        follow_symlinks: bool,
+        cb: &mut dyn FnMut(&VfAttrs) -> bool,
+    ) -> VfRes {
+        if !self.recovery_in_progress {
+            // Retry a failed read only before the first callback: replaying
+            // after an entry was delivered would duplicate application work.
+            let mut delivered = false;
+            self.recovery_in_progress = true;
+            let first =
+                self.visit_dir_nfs(dir, masks, max_entries, follow_symlinks, &mut |attrs| {
+                    delivered = true;
+                    cb(attrs)
+                });
+            self.recovery_in_progress = false;
+            return match first {
+                Err(error) if !delivered && self.auto_reconnect && Self::needs_recovery(&error) => {
+                    self.reconnect()?;
+                    self.recovery_in_progress = true;
+                    let retry = self.visit_dir_nfs(dir, masks, max_entries, follow_symlinks, cb);
+                    self.recovery_in_progress = false;
+                    retry
+                }
+                result => result,
+            };
+        }
+        // Stream each READDIR page before requesting the next one.
+        let fh = self.resolve_directory_path(dir, follow_symlinks)?;
+        let ids = request_mask_to_attr_list(&masks);
+        let mut cookie = DirCookie::default();
+        let mut seen_cookies = std::collections::HashSet::new();
+        let mut count = 0usize;
+        loop {
+            let (page, next_cookie) = self
+                .nfs
+                .readdir(&fh, cookie, &ids)
+                .map_err(vfsi_core::internal::errors::from_rpc)?;
+            for entry in &page {
+                let path = dir.join(path_from_bytes(&entry.name));
+                let mut attrs = VfAttrs {
+                    file: FileOperand::from_os_path(&path),
+                    masks,
+                    ..VfAttrs::default()
+                };
+                let values = parse_metadata_attrs(&entry.attrmask, &entry.attrs)?;
+                apply_attrs(&mut attrs, &values);
+                if !cb(&attrs) {
+                    return Ok(());
+                }
+                count += 1;
+                if max_entries != 0 && count == max_entries {
+                    return Ok(());
+                }
+            }
+            let next = next_cookie;
+            if next.value == 0 {
+                return Ok(());
+            }
+            validate_readdir_progress(cookie.value, next.value, &mut seen_cookies)?;
+            cookie = next;
+        }
+    }
+}
+
 impl VectorBackend for NfsVecFs {
     fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::VecResult<FileOperand> {
         use vfsi_sync::backend::helpers::vopen_typed_default;
@@ -320,28 +420,16 @@ impl VectorBackend for NfsVecFs {
         budget: &mut vfsi_core::internal::TraversalBudget,
         budget_operation: Option<&'static str>,
     ) -> VfResult<Vec<VfAttrs>> {
-        let mut collect = |client: &mut Self| {
-            // This collector has no public callback until it has the whole
-            // directory. A retried attempt must start with the same budget.
-            let mut attempt = vfsi_core::internal::TraversalBudget::new(
-                budget.remaining_entries(),
-                budget.remaining_path_bytes(),
-            );
-            let entries = vfsi_sync::backend::helpers::collect_streamed_directory_entries(
-                client,
-                dir,
-                masks,
-                &mut attempt,
-                budget_operation,
-            )?;
-            *budget = attempt;
-            Ok(entries)
-        };
-        if self.recovery_in_progress {
-            collect(self)
-        } else {
-            self.read_with_recovery(collect)
-        }
+        self.listdir_budgeted_nfs(dir, masks, budget, budget_operation, true)
+    }
+
+    fn listdir_budgeted_nofollow_impl(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+    ) -> VfResult<Vec<VfAttrs>> {
+        self.listdir_budgeted_nfs(dir, masks, budget, None, false)
     }
 
     fn visit_dir_impl(
@@ -351,62 +439,7 @@ impl VectorBackend for NfsVecFs {
         max_entries: usize,
         cb: &mut dyn FnMut(&VfAttrs) -> bool,
     ) -> VfRes {
-        if !self.recovery_in_progress {
-            // Retry a failed read only before the first callback: replaying
-            // after an entry was delivered would duplicate application work.
-            let mut delivered = false;
-            self.recovery_in_progress = true;
-            let first = self.visit_dir_impl(dir, masks, max_entries, &mut |attrs| {
-                delivered = true;
-                cb(attrs)
-            });
-            self.recovery_in_progress = false;
-            return match first {
-                Err(error) if !delivered && self.auto_reconnect && Self::needs_recovery(&error) => {
-                    self.reconnect()?;
-                    self.recovery_in_progress = true;
-                    let retry = self.visit_dir_impl(dir, masks, max_entries, cb);
-                    self.recovery_in_progress = false;
-                    retry
-                }
-                result => result,
-            };
-        }
-        // Stream each READDIR page before requesting the next one.
-        let fh = self.resolve_path(&self.server_path(dir), true)?;
-        let ids = request_mask_to_attr_list(&masks);
-        let mut cookie = DirCookie::default();
-        let mut seen_cookies = std::collections::HashSet::new();
-        let mut count = 0usize;
-        loop {
-            let (page, next_cookie) = self
-                .nfs
-                .readdir(&fh, cookie, &ids)
-                .map_err(vfsi_core::internal::errors::from_rpc)?;
-            for entry in &page {
-                let path = dir.join(path_from_bytes(&entry.name));
-                let mut attrs = VfAttrs {
-                    file: FileOperand::from_os_path(&path),
-                    masks,
-                    ..VfAttrs::default()
-                };
-                let values = parse_metadata_attrs(&entry.attrmask, &entry.attrs)?;
-                apply_attrs(&mut attrs, &values);
-                if !cb(&attrs) {
-                    return Ok(());
-                }
-                count += 1;
-                if max_entries != 0 && count == max_entries {
-                    return Ok(());
-                }
-            }
-            let next = next_cookie;
-            if next.value == 0 {
-                return Ok(());
-            }
-            validate_readdir_progress(cookie.value, next.value, &mut seen_cookies)?;
-            cookie = next;
-        }
+        self.visit_dir_nfs(dir, masks, max_entries, true, cb)
     }
 
     /// List many directories in a few compounds: the directories are

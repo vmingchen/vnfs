@@ -13,7 +13,9 @@ import tempfile
 import time
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
 from itertools import islice
+from multiprocessing.util import Finalize
 from pathlib import Path
 
 import fsspec
@@ -87,18 +89,23 @@ class Reader:
             self.fs = fsspec.filesystem("file", skip_instance_cache=True)
             self.directory = str(kernel_directory)
         else:
-            self.fs = fsspec.filesystem(
-                "nfs4",
-                host=host,
-                root=remote_root,
-                auth="auth_sys",
-                batch_size=batch_size,
-                read_all_max_total_bytes=read_budget,
-                skip_instance_cache=True,
-            )
             self.directory = f"/{prefix}"
-            # Session setup is reflected in first-batch wait, but excluded from read RPCs.
-            self.fs._client.rpc_stats()
+            with ExitStack() as setup:
+                self.fs = setup.enter_context(
+                    fsspec.filesystem(
+                        "nfs4",
+                        host=host,
+                        root=remote_root,
+                        auth="auth_sys",
+                        batch_size=batch_size,
+                        read_all_max_total_bytes=read_budget,
+                        skip_instance_cache=True,
+                    )
+                )
+                # Only spawned workers connect during the first-batch wait.
+                # Both execution modes exclude setup from read RPC counts.
+                self.fs._client.rpc_stats()
+                setup.pop_all()
 
     def read(self, batch):
         paths = [f"{self.directory}/{name}" for name, _, _ in batch]
@@ -111,7 +118,14 @@ class Reader:
             files = self.fs.open_many(opens, cache_type="none")
             try:
                 payloads = [file.read() for file in files]
-            finally:
+            except BaseException as primary:
+                try:
+                    self.fs.commit_many(files)
+                except BaseException as cleanup:
+                    if cleanup is not primary:
+                        raise primary from cleanup
+                raise
+            else:
                 self.fs.commit_many(files)
         else:
             payloads = []
@@ -132,6 +146,8 @@ class Reader:
 def _init_worker(*args):
     global _reader
     _reader = Reader(*args)
+    if _reader.case != "kernel":
+        Finalize(None, _reader.fs.close, exitpriority=0)
 
 
 def _read_worker(batch):
@@ -272,20 +288,19 @@ def main():
         mounted = mount_root / prefix / fixture.name
         probe = fixture / "mapping-probe"
         probe.write_bytes(fixture.name.encode())
-        fs = fsspec.filesystem(
+        with fsspec.filesystem(
             "nfs4",
             host=args.host,
             root=prefix,
             auth="auth_sys",
             skip_instance_cache=True,
-        )
-        expected_probe = probe.read_bytes()
-        if (
-            fs.cat_file(f"/{fixture.name}/{probe.name}") != expected_probe
-            or (mounted / probe.name).read_bytes() != expected_probe
-        ):
-            raise RuntimeError("the two clients do not see the same fixture export")
-        del fs
+        ) as fs:
+            expected_probe = probe.read_bytes()
+            if (
+                fs.cat_file(f"/{fixture.name}/{probe.name}") != expected_probe
+                or (mounted / probe.name).read_bytes() != expected_probe
+            ):
+                raise RuntimeError("the two clients do not see the same fixture export")
 
         for round_index in range(args.rounds):
             directory = fixture / str(round_index)
@@ -338,12 +353,15 @@ def main():
                         )
                 else:
                     reader = Reader(*reader_args)
-                    report[case].append(
-                        [
-                            _run_epoch(batches, reader, None, 0, kernel_mount)
-                            for batches in epochs
-                        ]
-                    )
+                    with ExitStack() as cleanup:
+                        if case != "kernel":
+                            cleanup.enter_context(reader.fs)
+                        report[case].append(
+                            [
+                                _run_epoch(batches, reader, None, 0, kernel_mount)
+                                for batches in epochs
+                            ]
+                        )
                 if report[case][-1][0]["read_rpcs"] <= 0:
                     raise RuntimeError(
                         f"no NFS read RPCs observed for {case} on fresh paths"

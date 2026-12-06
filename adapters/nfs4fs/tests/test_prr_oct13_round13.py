@@ -28,7 +28,7 @@ def test_ranged_transport_retains_connection_error_policy(
         def __getattr__(self, name):
             return getattr(original, name)
 
-    session._native = FaultNative()
+    session._session = session._session._replace(native=FaultNative())
     reconnect_session = session.reconnect
 
     def record_reconnect(*args, **kwargs):

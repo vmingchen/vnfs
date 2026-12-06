@@ -770,20 +770,21 @@ fn resolve_transfer_ancestor_alias(
                     // A kernel lookup can follow a component before a parent
                     // step that native NFS instead folds lexically. Only
                     // collapse it in the kernel view with proven ancestry.
-                    if !fs.normalizes_symlink_targets_lexically()
-                        && resolved
+                    if !fs.normalizes_symlink_targets_lexically() {
+                        for prefix in resolved
                             .ancestors()
                             .take_while(|path| path.as_os_str().len() > checked_bytes)
-                            .any(|prefix| {
-                                !ancestry
-                                    .read_attrs(fs, prefix, max_path_bytes)
-                                    .is_ok_and(|attrs| attrs.is_some_and(|attrs| attrs.is_dir()))
-                            })
-                    {
-                        return Err(attributed(std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            "cannot verify directory ancestry through this symlink target",
-                        )));
+                        {
+                            let attrs = ancestry
+                                .read_attrs(fs, prefix, max_path_bytes)
+                                .map_err(attributed)?;
+                            if !attrs.is_some_and(|attrs| attrs.is_dir()) {
+                                return Err(attributed(std::io::Error::new(
+                                    std::io::ErrorKind::Unsupported,
+                                    "cannot verify directory ancestry through this symlink target",
+                                )));
+                            }
+                        }
                     }
                     resolved.pop();
                     checked_bytes = resolved.as_os_str().len();

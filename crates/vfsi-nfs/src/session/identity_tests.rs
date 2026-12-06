@@ -24,6 +24,7 @@ fn established_test_session(rpc: RpcClient, slot_seqid: u32) -> Session {
             seqid: 0,
         },
         client_owner: None,
+        server: ServerIdentity::default(),
     }
 }
 
@@ -164,9 +165,17 @@ fn rejected_reused_identity_setup_does_not_destroy_original_client() {
             seqid: 0,
         },
         client_owner: Some(owner.as_bytes().into()),
+        server: ServerIdentity::default(),
     };
     failed.exchange_id(Some(verifier)).unwrap();
     assert!(failed.shares_identity(&original));
+    let old_major = std::mem::take(&mut failed.server.major_owner);
+    let mut different_major = old_major.to_vec();
+    different_major.push(0);
+    failed.server.major_owner = different_major.into_boxed_slice();
+    assert!(failed.shares_filehandle_scope(&original));
+    assert!(!failed.shares_identity(&original));
+    failed.server.major_owner = old_major;
     assert!(!failed.owns_clientid);
     failed.create_session_seqid = failed.create_session_seqid.wrapping_add(17);
     assert_eq!(

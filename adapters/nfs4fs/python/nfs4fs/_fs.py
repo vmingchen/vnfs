@@ -7,7 +7,6 @@ import os
 from collections import deque
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import ExitStack
-from functools import partial
 from threading import Lock
 
 from vfsi_fsspec import VfsiFile
@@ -21,6 +20,19 @@ from vfsi_fsspec._fs import (
 )
 
 from . import _native
+
+try:
+    from vfsi_fsspec._fs import _prepend_read_prefix
+except ImportError:
+    # Retain compatibility with the released minimum shared engine.
+    def _prepend_read_prefix(error, prefix, offset):
+        error.read_prefix = bytes(prefix) + getattr(error, "read_prefix", b"")
+        error.read_offset = offset
+        if not hasattr(error, "read_eof"):
+            error.read_eof = False
+        if getattr(error, "failure_state", None) == "not_attempted":
+            error.failure_state = "failed"
+
 
 try:
     from vfsi_fsspec._fs import _same_host
@@ -141,6 +153,8 @@ class Nfs4FileSystem(_VfsiFileSystem):
         The callback receives ``(offset, bytes)``. Its return value is ignored;
         exceptions normally propagate after outstanding reads are drained. If
         that wait is interrupted, running reads retain their cleanup ownership.
+        A read error after a partial chunk exposes its undelivered bytes and start
+        through the exception's ``read_prefix`` and ``read_offset`` attributes.
         At most ``min(max_in_flight, workers) * chunk_size`` bytes are requested at a
         time, with only one request in flight per worker-owned descriptor.
         Worker handles must pin the same filesystem object. In-place
@@ -210,34 +224,47 @@ class Nfs4FileSystem(_VfsiFileSystem):
         running = set()
         closing = set()
 
-        def close_reader(reader, *exc):
-            with lifecycle:
-                closing.add(reader)
-                if reader in running:
-                    return
-            _close_reader_on_exit(reader, *exc)
+        fds = []
+        readers = [None] * workers
 
-        with ExitStack() as stack:
-            fds = self._client.open_many_independent(
-                [native_path] * workers, ["rb"] * workers, **open_options
-            )
-            readers = []
-            try:
-                for fd in fds:
-                    reader = reader_type(self, internal, "rb", fd=fd, **reader_options)
-                    readers.append(reader)
-
-                    stack.push(partial(close_reader, reader))
-            except BaseException:
-                # Close handles not yet transferred to a reader; callbacks
-                # already registered on the ExitStack own the earlier ones.
-                for fd in fds[len(readers) :]:
-                    if self._client.descriptor_valid(fd):
+        def close_readers(_exc_type, primary, _traceback):
+            cleanup_error = None
+            for index in reversed(range(len(fds))):
+                fd = fds[index]
+                reader = readers[index] if index < len(readers) else None
+                try:
+                    if reader is not None:
+                        with lifecycle:
+                            closing.add(reader)
+                            if reader in running:
+                                continue
+                        _close_reader_on_exit(reader, None, None, None)
+                    elif self._client.descriptor_valid(fd):
                         try:
                             self._client.close(fd)
                         except BaseException:
                             self._client.defer_close_many([fd])
-                raise
+                            raise
+                except BaseException as error:
+                    if cleanup_error is None:
+                        cleanup_error = error
+            if cleanup_error is not None:
+                if primary is not None and primary is not cleanup_error:
+                    raise primary from cleanup_error
+                raise cleanup_error
+
+        with ExitStack() as stack:
+            # One callback owns the whole batch before any OPEN succeeds.
+            stack.push(close_readers)
+            fds = self._client.open_many_independent(
+                [native_path] * workers, ["rb"] * workers, **open_options
+            )
+            if len(fds) != workers:
+                raise OSError(errno.EIO, "invalid pipelined reader count", internal)
+            for index, fd in enumerate(fds):
+                readers[index] = reader_type(
+                    self, internal, "rb", fd=fd, **reader_options
+                )
             attrs_by_reader = []
             for reader in readers:
                 fd = reader._ensure_open()
@@ -265,6 +292,11 @@ class Nfs4FileSystem(_VfsiFileSystem):
                 reader._identity_required = True
                 attrs_by_reader.append(attrs)
             identity = readers[0]._identity
+            if len(readers) > 1 and (
+                identity is None
+                or any(reader._identity != identity for reader in readers[1:])
+            ):
+                raise _stale_handle_error(internal)
             attrs = attrs_by_reader[0]
             size = attrs.get("size")
             if size is None:
@@ -288,14 +320,26 @@ class Nfs4FileSystem(_VfsiFileSystem):
                 data = bytearray(length)
                 filled = 0
                 while filled < length:
-                    if not chunk:
-                        raise OSError(f"short pipelined read at offset {offset}")
-                    if len(chunk) > length - filled:
-                        raise OSError(f"oversized pipelined read at offset {offset}")
+                    if not chunk or len(chunk) > length - filled:
+                        problem = "oversized" if chunk else "short"
+                        error = OSError(
+                            errno.EIO,
+                            f"{problem} pipelined read at offset {offset}",
+                            internal,
+                        )
+                        error.read_eof = not chunk
+                        _prepend_read_prefix(error, memoryview(data)[:filled], offset)
+                        raise error
                     data[filled : filled + len(chunk)] = chunk
                     filled += len(chunk)
                     if filled < length:
-                        chunk = reader._pread_at(offset + filled, length - filled)
+                        try:
+                            chunk = reader._pread_at(offset + filled, length - filled)
+                        except (OSError, NotImplementedError) as error:
+                            _prepend_read_prefix(
+                                error, memoryview(data)[:filled], offset
+                            )
+                            raise
                 return bytes(data)
 
             def read_owned(reader, offset, length):

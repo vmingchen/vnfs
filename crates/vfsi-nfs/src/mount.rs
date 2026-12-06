@@ -107,6 +107,12 @@ impl NfsMount {
         self.info.read_only
     }
 
+    /// Identity domains for the kernel mount and its verified native root.
+    #[doc(hidden)]
+    pub fn local_identity_domain(&self) -> Option<(u64, u128)> {
+        self.resolved_root.map(|root| (self.device, root.fs_id()))
+    }
+
     #[cfg(test)]
     pub(crate) fn forget_discovery_path_for_test(&mut self) {
         self.local_path = PathBuf::from("/vnfs-nonexistent-discovery-path");

@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   verify:
+    if: github.repository == 'vmingchen/vnfs'
     name: Verify CI passed
     runs-on: ubuntu-26.04
     permissions:
@@ -24,6 +25,7 @@ jobs:
         run: ci/verify-ci-run.sh CI "${{ github.sha }}"
 
   build:
+    if: github.repository == 'vmingchen/vnfs'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,7 +78,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/vfsi-fsspec-v')
+    if: github.repository == 'vmingchen/vnfs' && startsWith(github.ref, 'refs/tags/vfsi-fsspec-v')
     needs: [verify, build]
     runs-on: ubuntu-26.04
     environment:
