@@ -5,6 +5,16 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-07 — documentation and native dependency refresh
+
+Rust releases include vnfs 0.0.44, nfsv41-sys 0.1.19, the VFSI core and
+backends 0.5.5, and vfsi-c 0.3.28. Python releases include nfs4fs 0.3.23,
+vfsi-fsspec 0.1.22, vsmb 0.1.17, and vsmbfs 0.1.16. The C ABI remains v3.
+
+- Use libntirpc-sys 0.3.7, which bounds incoming RPC record sizes.
+- Showcase batched home-directory reads and record the current NFS du benchmark.
+- Keep the Rust API and backend guides focused on the current interface.
+
 ## 2026-12-05 — transfer identity, recovery, and bounded traversal
 
 Rust releases include vnfs 0.0.43, nfsv41-sys 0.1.18, the VFSI core and
