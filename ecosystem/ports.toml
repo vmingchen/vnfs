@@ -60,7 +60,6 @@ repository = "https://github.com/vfsi/vfsi-infra-nfs-ganesha"
 upstream = "https://github.com/ffilz/nfs-ganesha"
 upstream_base = "06528886251bbaf94f6d0aaff95cea90ef0cd748"
 integration_branch = "xattr"
-planned_integration_branch = "vfsi-ci"
 revision = "ec1993746f815f32396f0de36cc7614658a33173"
 vfsi_c_abi = 0
 backends = ["nfs"]

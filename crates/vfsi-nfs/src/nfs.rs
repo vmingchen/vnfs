@@ -514,7 +514,7 @@ enum MergedIoMode {
     /// One open+I/O compound, then a separate CLOSE compound with the real
     /// stateids (portable).
     OpenWrite,
-    /// Legacy phased path: resolve + probe + open + I/O + close compounds.
+    /// Phased fallback: resolve + probe + open + I/O + close compounds.
     Off,
 }
 
@@ -616,7 +616,7 @@ impl NfsVecFs {
     }
     /// Force a particular merged-compound mode (diagnostics/tests): "full"
     /// (default, one compound incl. CLOSE), "openwrite" (open+I/O compound +
-    /// separate close), or "off" (legacy phased path).
+    /// separate close), or "off" (phased fallback).
     #[doc(hidden)]
     pub fn set_merged_mode(&mut self, mode: &str) {
         self.merged_mode = match mode {

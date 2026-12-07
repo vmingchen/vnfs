@@ -95,7 +95,7 @@ impl super::NfsClient {
         let safety = if super::batch_is_read_only(tag) {
             super::RequestSafety::ReadOnly
         } else {
-            super::RequestSafety::NonIdempotentMutation
+            super::RequestSafety::Mutation
         };
         if !ops.is_empty() && self.max_request_arg_bytes() <= crate::compound::SEQUENCE_XDR_BYTES {
             return Err(vfsi_core::internal::errors::from_status(

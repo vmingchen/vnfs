@@ -116,8 +116,6 @@ interim replies vary with server scheduling; their counts are recorded separatel
 and are not additional logical requests. Capture buffering/delivery controls
 affect only the observer, not the benchmark or host network configuration.
 
-Live NFS uncertainty/short-prefix controls, current/old/missing C ABI consumers
-and package tests are recorded in the [migration progress](../../vferror-migration-progress.md).
 Optional SMB restart/DFS controls and non-Linux execution were not performed.
 No total-process heap, cold-storage, added-latency or broad cross-machine claim
 is made.

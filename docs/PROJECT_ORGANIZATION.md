@@ -1,10 +1,9 @@
 # VFSI project organization
 
-VFSI is the umbrella project for filesystem interfaces that let applications
-express work as scalar operations, vectors of independent operations,
-asynchronous execution, and transactions. It grew from the vNFS research
-described in the FAST '17 paper, but the project is no longer limited to NFS
-or to one implementation language.
+VFSI extends the FAST '17 vNFS research across protocols and language
+bindings. The current filesystem interfaces support scalar and vectorized
+operations. The interface facets below describe where asynchronous execution
+and transactions fit.
 
 This document defines the boundaries between the platform, protocol backends,
 language adapters, application ports, and test infrastructure. New code and
@@ -154,9 +153,7 @@ vsmb + vfsi-fsspec ----------------> vsmbfs
 
 Shared crates must not depend on a backend. Backends may implement optimized
 vector operations and report optional capabilities. The `vnfs` facade is
-NFS-focused and also offers feature-gated local/mounted executors. Its public
-module paths follow the current API rather than preserving historical root
-imports. Rust SMB consumers depend on `vfsi-smb` directly. Cross-protocol
+NFS-focused and also offers feature-gated local/mounted executors. Rust SMB consumers depend on `vfsi-smb` directly. Cross-protocol
 bindings such as `vfsi-c` compose backend
 crates directly instead of routing them through `vnfs`.
 Shared backend contract assertions live behind `vfsi-sync`'s non-default
@@ -222,9 +219,8 @@ platform mirror.
 ## Registration and compatibility
 
 `ecosystem/ports.toml` records pinned components, not a complete catalog of the
-organization. An entry may temporarily include a planned repository or branch
-name during an active
-migration. Every entry pins a full revision, upstream base, integration branch,
+organization. Every entry pins a
+full revision, upstream base, integration branch,
 maturity, required ABI, and compatibility-test entry point. Platform CI must
 never build an unpinned external branch.
 
@@ -330,9 +326,7 @@ package or adapter in the canonical monorepo. Do not create repositories named
 after combinations such as `async-nfs-python`; API facets, backends, and
 bindings compose inside the platform.
 
-New public APIs require tests and an architecture decision. Before 1.0, the
-Rust source API can change without preserving historical import paths; tests
-should verify the current application surface rather than freeze old aliases.
-New backends require capability documentation, scalar/vector contract tests,
+New public APIs require tests and an architecture decision. The Rust API may
+change before 1.0. New backends require capability documentation, scalar/vector contract tests,
 and live integration coverage. New application ports require registry metadata,
 an upstream provenance document, and a reproducible compatibility test.

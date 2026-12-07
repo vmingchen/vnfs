@@ -299,7 +299,7 @@ pub trait Vfsi {
     /// For caller storage, only that prefix or a successful result's byte count
     /// identifies valid bytes. Failure state distinguishes definite failure,
     /// uncertainty and inputs that were not attempted. Outcome position supplies
-    /// identity; an inner cause has no legacy input index.
+    /// identity; input attribution comes from the result's position.
     ///
     /// All requested range/buffer lengths must fit the aggregate logical-byte
     /// budget before dispatch. Whole files share the remaining returned-data

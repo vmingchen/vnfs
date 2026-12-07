@@ -122,7 +122,7 @@ pub fn native_set_metadata_path_impl_default<F: VectorBackend + ?Sized>(
 
 // Wire/raw masks and timestamp tuples are execution details, not a second
 // public mutation type. Validate each operation independently before dispatch.
-fn setattrs_to_legacy(op: &SetAttrsOp<Target<'_, FileOperand>>) -> VfResult<VfAttrs> {
+fn native_attrs_update(op: &SetAttrsOp<Target<'_, FileOperand>>) -> VfResult<VfAttrs> {
     let [accessed, modified] = vfsi_core::internal::validate_setattrs(op)?;
     let mut attrs = VfAttrs {
         file: match op.target() {
@@ -179,7 +179,7 @@ pub fn vsetattrs_typed_default<F: VectorBackend + ?Sized>(
         let mut indices = Vec::with_capacity(count);
         for (offset, op) in updates[start..start + count].iter().enumerate() {
             let index = start + offset;
-            match setattrs_to_legacy(op) {
+            match native_attrs_update(op) {
                 Ok(attr) => {
                     attrs.push(attr);
                     indices.push(index);

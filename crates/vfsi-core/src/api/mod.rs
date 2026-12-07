@@ -4,8 +4,7 @@
 //! implemented and composes scalar conveniences and workflows from those vectors.
 //! This module has no backend, native RPC, or runtime dependencies.
 //!
-//! Application read/write operations live here rather than sharing the legacy
-//! backend operation types at the crate root.
+//! Portable I/O requests borrow application handles. Native requests use backend operands.
 //!
 //! Value-style options use `with_<property>(value)` to configure a copy and
 //! `<property>()` to inspect it. Neither performs I/O. Read-budget overrides

@@ -1475,8 +1475,7 @@ impl NfsVecFs {
             .collect())
     }
 
-    /// The legacy phased path-based readv (resolve + probe + open + read +
-    /// close compounds).
+    /// Read paths using separate resolve, probe, OPEN, READ, and CLOSE compounds.
     pub(super) fn phased_read_results(&mut self, reads: &[ReadOp]) -> VecResult<ReadOutput> {
         if let Some(_index) = reads
             .iter()

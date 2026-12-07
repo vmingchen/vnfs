@@ -340,26 +340,6 @@ records linked above are retained. The configured NFS fixture was reused without
 limitation occurred. Full CI, remaining live suites, live SMB and real io_uring
 were not run for this follow-up. Benchmarks and correctness tests ran separately.
 
-## Follow-up candidates
-
-Reviewed against the implementation on 2026-10-17. These are profiling/code
-inspection leads, not promises of a speedup or measured regressions.
-
-| Priority | Location | Evidence and next step |
-|---|---|---|
-| High | `crates/vfsi-sync/src/client/write.rs`: conflict construction in `vwrite_all_mapped_native` | Readiness scans have been replaced with successor releases. Pairwise same-path conflict construction still compares up to quadratic pairs and retains up to quadratic edges. Profile large same-path batches before adding an interval index or reducing redundant edges. Preserve whole-batch validation, short-write repair, append semantics and input-order conflicts. |
-| Medium | `crates/vfsi-sync/src/backend/helpers/removal.rs`: default recursive removal | The callback clones and retains complete `VfAttrs` records by directory, while classification uses only file type and operand. Retain those two fields instead, then consider bounded pages rather than whole breadth-first levels. Verify default-backend removal ordering and failure behavior, including SMB. |
-| Medium | `crates/vfsi-nfs/src/nfs/open.rs`, `namespace.rs`, `directory.rs` | Batched low-level requests repeatedly clone `NfsFh` payloads and names to construct owned protocol request vectors. Add private borrowed request adapters where their lifetimes end at synchronous dispatch, while keeping the existing public owned request types. Measure before considering `Arc` for every opaque filehandle: it changes allocation/refcount costs. |
-| Completed | `crates/vfsi-sync/src/backend/helpers/read.rs`: shared stream driver | Request/index vectors are now cleared and reused within a call. A deterministic allocation regression subtracts native read costs and checks that planning overhead stays constant as rounds increase. Callback cancellation, error remapping, memory limits and backend overrides retain contract coverage. |
-| Low | Sync dispatch error-context/remapping code | Several `map_or(error.clone(), ...)` calls eagerly clone messages/paths on errors. Replace selectively with ownership-preserving matches. This affects exceptional paths and should follow hot-path work. |
-
-The io_uring backend already reuses bounded scratch and scheduling vectors and
-can submit final owned-read buffers directly. Preserve its buffer/descriptor
-lifetimes and completion draining. SMB request payload vectors are owned by
-asynchronous protocol messages; shrinking their headers alone would not remove
-the ownership copy. Public `Vec`, `String` and native path APIs are not general
-replacement targets merely because their values are often read-only.
-
 ## Allocation and layout validation scope — 2026-10-11
 
 Seven new deterministic regressions cover layout, borrowed storage, ownership

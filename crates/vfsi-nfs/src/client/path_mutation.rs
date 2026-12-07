@@ -140,7 +140,7 @@ impl NfsClient {
                 submitted.clone_from(&map.ranges);
                 dispatched = true;
                 let reply = self
-                    .call_compound_with_safety(&mut compound, RequestSafety::NonIdempotentMutation)
+                    .call_compound_with_safety(&mut compound, RequestSafety::Mutation)
                     .map_err(vfsi_core::internal::errors::from_rpc)?;
                 #[cfg(feature = "test-faults")]
                 if let Some(injector) = &self.fault_injector {

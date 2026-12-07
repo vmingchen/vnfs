@@ -1509,8 +1509,7 @@ impl LocalBackend {
         Ok(())
     }
 
-    /// Lossless local read engine. The native trait retains an explicit strict
-    /// bridge until the coordinated operation-family signature migration.
+    /// Execute reads while retaining each input's outcome.
     fn read_results(&mut self, reads: &[ReadOp]) -> vfsi_core::VecResult<ReadOutput> {
         use vfsi_core::{OpError, OpResult};
         if reads.is_empty() {

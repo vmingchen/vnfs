@@ -43,7 +43,7 @@ for complete workflows.
 
 Paths are relative to the configured remote namespace: `/file-1` above names
 `/export/application/file-1`, not a host-local file. This root is not a security
-sandbox. Linux native build prerequisites and measured small-file benchmarks
+sandbox. Linux native build prerequisites and instructions for running the small-file benchmark
 are in the [package README](https://github.com/vmingchen/vnfs/tree/main/crates/vnfs#readme).
 
 ## Choose the API by task
@@ -65,8 +65,8 @@ applications using `vnfs` need no additional dependency or import path.
 convenience helpers (`read_files`, `write_files`, scalar open, and default-option
 listing/streaming) without scalarizing vectors. `VfsiExt::read_dirs_with_options`
 collects pages returned by `Vfsi::vlistdirs`; `VfsiExt::read_stream_with_options`
-is the single-path adapter for `Vfsi::vstream`. These remain valid extension
-helpers, not core execution methods. Import the traits with `vnfs::prelude::*` and operation types from `vnfs::files` or `vnfs::directory`.
+adapts `Vfsi::vstream` to one path. Import the traits with `vnfs::prelude::*`
+and operation types from `vnfs::files` or `vnfs::directory`.
 
 ## API map
 

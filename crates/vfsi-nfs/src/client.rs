@@ -3334,7 +3334,7 @@ impl NfsClient {
                     map: &map,
                     base_seq,
                     opens_in_chunk,
-                    safety: RequestSafety::NonIdempotentMutation,
+                    safety: RequestSafety::Mutation,
                     dispatched: &mut dispatched,
                     submitted: &mut submitted,
                 })? {
@@ -4483,8 +4483,7 @@ impl NfsClient {
                     global = start;
                     continue;
                 }
-                let res =
-                    self.call_compound_with_safety(&mut c, RequestSafety::NonIdempotentMutation)?;
+                let res = self.call_compound_with_safety(&mut c, RequestSafety::Mutation)?;
                 if resource_rejected_before_mutation(&res)
                     && self.can_retry_merged_resource(b"reopenfh", &res, budget, 0, 2)
                 {

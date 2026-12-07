@@ -477,12 +477,12 @@ visible when the TTL expires or when the caller requests a refresh. Use
   or partially written file. Cleanup closes the descriptor but does not unlink
   the destination, which may have been replaced by another writer.
 - `fs.open(..., compression=...)` uses the adapter's codec handling and
-  decoded read limit. The shared engine in this source tree also applies
-  those limits to stock `fsspec.open()` and `fsspec.core.OpenFile` for the
-  `nfs4` and `vfsi` protocols and direct `blockcache` wrappers over them.
-  With earlier shared-engine builds, use `fs.open(..., compression=...)`
-  to enforce the decoded read limit. These adapter paths and `fs.open_many`
-  reject compressed update modes such as `r+b` before opening any files.
+  decoded read limit. The shared engine also applies those limits to
+  `fsspec.open()` and `fsspec.core.OpenFile` for the `nfs4` and `vfsi` protocols,
+  including direct `blockcache` wrappers. Use `fs.open(..., compression=...)`
+  to enforce the decoded limit if the installed shared engine does not apply
+  it to fsspec entry points. These paths and `fs.open_many` reject compressed
+  update modes such as `r+b` before opening any files.
 - A file handle rejects further writes after a write error that reports a
   committed prefix or uncertain completion. Close the handle and check the
   file's contents before reopening it.

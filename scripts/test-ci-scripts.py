@@ -1490,19 +1490,12 @@ class EcosystemBaselineTests(unittest.TestCase):
                     raise FileNotFoundError(command[0])
             return subprocess.CompletedProcess(command, 0, stdout=b'parity\n')
 
-        migration = self.root / 'coordinated.patch'
-        for configured in [False, True]:
-            commands.clear()
-            with patch.dict(os.environ, CARGO_TARGET_DIR='cache',
-                            VFSI_PORT_MIGRATION_PATCH=str(migration) if configured else ''), patch.object(
-                sys, 'argv', ['check-rust.py', 'unused', 'a' * 40, 'findutils']
-            ), patch.object(subprocess, 'run', side_effect=run):
-                main()
-            self.assertTrue((self.root / 'cache/debug/find').is_file())
-            applied = [command for command in commands if command[:2] == ['git', 'apply']]
-            # Published adoption is complete: even a stale transition variable
-            # must not modify the committed source selected by the registry.
-            self.assertEqual(applied, [])
+        with patch.dict(os.environ, CARGO_TARGET_DIR='cache'), patch.object(
+            sys, 'argv', ['check-rust.py', 'unused', 'a' * 40, 'findutils']
+        ), patch.object(subprocess, 'run', side_effect=run):
+            main()
+        self.assertTrue((self.root / 'cache/debug/find').is_file())
+        self.assertFalse(any(command[:2] == ['git', 'apply'] for command in commands))
 
 
 class DevelopmentPortRunnerTests(unittest.TestCase):

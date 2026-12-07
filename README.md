@@ -47,130 +47,33 @@ round-trip latency, it used **81 vs. 4,668 RPCs** and took **157 ms vs. 5.75 s**
 compared with the same binary over a kernel NFS mount. The kernel was faster
 on a single flat directory.
 
-## Packages and ports
+## Libraries and ports
 
-- portable vector operations through `Vfsi` and singular helpers through `VfsiExt`;
-- NFSv4.1, NFSv4.2, optional SMB2/3, and local backends;
-- the [`nfs4fs`](https://pypi.org/project/nfs4fs/) NFS fsspec package, the
-  low-level Python [`vsmb`](https://pypi.org/project/vsmb/) client, and the
-  [`vsmbfs`](https://pypi.org/project/vsmbfs/) fsspec adapter for SMB;
-- the [`libntirpc-sys`](https://crates.io/crates/libntirpc-sys) Rust bindings
-  for libntirpc;
-- a versioned [C ABI](bindings/c/) with a checked-in header;
-- integration tests against NFS-Ganesha, a patched NFSv4.2 COPY server, and
-  Samba dialects from SMB 2.1 through SMB 3.1.1.
+- [Rust](crates/vnfs/) · NFSv4.1 and NFSv4.2, with local executors and a
+  separate [SMB backend](crates/vfsi-smb/). Start with the
+  [Rust API guide](docs/RUST_API.md) and [compiled examples](crates/vnfs/examples/).
+- [Python](docs/PROJECT_ORGANIZATION.md) · [nfs4fs](adapters/nfs4fs/) for
+  NFS, [vsmbfs](adapters/vsmbfs/) for SMB, and [vsmb](adapters/vsmb/)
+  for direct SMB access.
+- [C SDK](bindings/c/) · Versioned ABI for native applications.
 
 Development, issues, and releases live in [vmingchen/vnfs](https://github.com/vmingchen/vnfs).
 [vfsi/vfsi](https://github.com/vfsi/vfsi) is its promoted public mirror.
 The [version manifest](ecosystem/versions.toml) records published packages and
 the four pinned application ports; see the [repository policy](docs/PROJECT_ORGANIZATION.md).
 
-## Rust operation naming
-
-Frontend vector methods use `v` + operation, such as `Vfsi::vstatfs`.
-Singular helpers in `VfsiExt` omit the prefix, such as `statfs`, and delegate
-to the vector operation. Shared backend methods add `_impl`, such as
-`vstatfs_impl`. Backend-specific helpers, when needed, use `_nfs`, `_local`,
-or `_smb`, such as `vstatfs_nfs`. Scalar backend operations omit `v`, for
-example `open_impl`. Modifiers precede the suffix, as in `vread_into_impl`.
-
-Backend implementers import `vfsi_sync::backend::{HandleBackend, VectorBackend}`.
-`HandleBackend` defines handle I/O, metadata, and lifecycle hooks;
-`VectorBackend: HandleBackend` adds vector engines and workflow overrides.
-Both are object-safe execution contracts. Shared defaults live in
-`vfsi_sync::backend::helpers`. Applications use `Vfsi` for vector operations
-and `VfsiExt` for singular helpers and composed workflows. The old `FileSystem`
-and `Backend` names and `sfsi`/`vfsi` namespace aliases are removed.
-Lifecycle/configuration methods keep descriptive names, and protocol internals
-keep their wire vocabulary. `VfsiExt` also provides bulk composed workflows.
-
-Vector methods on `Vfsi` return `VecResult<T>`: an outer rejection means no
-input was dispatched; otherwise each input has its own success or `OpError`.
-Results retain input order without requiring sequential execution. An item
-error records completion certainty and any acknowledged I/O progress.
-`VfsiExt` provides strict conveniences such as `getattrs_all` and
-`listdirs_all`; these select one error after execution and discard other
-outcomes. Use vector results directly for selective recovery, without assuming
-a successful prefix or automatically replaying failed mutations.
-
-This is a breaking Rust migration. `VecFs`/`VecFsExt` are removed, backend
-typed opens use `vopen_impl` with per-input outcomes, and all writes use the
-borrowed `vwrite_impl` boundary. Owned preparation storage uses
-`WriteOp::borrowed()` without copying payloads. See the
-[vector-result migration guide](docs/vector-results-migration.md) for ownership,
-failure certainty, compatibility policies and the remaining verification gates.
-Typed attribute updates use `vsetattrs_impl`; raw attribute masks use
-`vsetattrs_raw_impl`. C/Python operation names are unchanged. See the
-[backend guide](docs/BACKENDS.md) for current execution contracts and the
-remaining compatibility aliases.
-
-## Copy options
-
-The shared extent-copy backend entry point is `vcopy_impl(pairs, CopyOptions)`.
-`CopyOptions::new()` follows final source symlinks and allows server-side copy
-with a client-copy fallback. Use `.with_follow_source_symlinks(false)` to recreate
-source links with their original text; offsets and length do not apply to links.
-Data-copy destination symlinks keep their existing following behavior. Local
-and NFS support preserving source links; SMB returns an unsupported error for
-that option. Existing whole-file frontend and binding calls retain the default
-following behavior. The former backend `copyv` and `lcopyv` methods are consolidated
-into `vcopy_impl`; `vcopy_data_impl` (formerly `dupv`) is the explicit client-copy engine.
-
-## Project organization
-
-The platform is organized as a modular monorepo: shared contracts, synchronous
-interfaces, protocol backends, bindings, and adapters are separate workspace
-packages while the published `vnfs` crate provides the NFS-facing application API.
-Modified
-third-party applications live in independent VFSI organization repositories
-and are registered at pinned revisions rather than vendored or added as
-submodules.
-
-See [VFSI project organization](docs/PROJECT_ORGANIZATION.md) for the source
-tree, repository ownership, API facets, port naming, maturity, compatibility,
-and mirror-promotion policies.
-The [documentation index](docs/README.md) separates current guides from dated
-benchmark and release records.
-
-## Rust
-
-Use `vnfs` for the NFS-focused application crate, `vfsi-core` and
-`vfsi-sync` for backend-neutral interfaces, and the protocol crates
-`vfsi-nfs`, `vfsi-smb`, `vfsi-posix`, and `vfsi-uring` when selecting backends
-directly. `vfsi-local` supplies shared local machinery, not a default executor.
-This keeps protocol dependencies out of packages that do not use them.
-
-NFS connections negotiate NFSv4.2 and fall back to NFSv4.1. Rust clients use
-AUTH_SYS by default and can opt into Kerberos RPCSEC_GSS (`krb5` or `krb5i`)
-with the `rpcsec-gss` feature. Server-side COPY is capability-aware
-and falls back to client-side I/O when unavailable. The
-separate `vfsi-smb` backend negotiates SMB 2.0.2 through SMB 3.1.1, observes
-server credit and I/O limits, reconnects transport sessions, and uses
-server-side copy when the server advertises it.
-
 ## Project status
 
-VFSI and its Python packages are beta software. The core behavior is covered
-by Rust, Python, upstream `fsspec` contract, C ABI, NFS, and Samba integration
-tests. AUTH_SYS remains the default; Rust and Python clients can opt into
-Kerberos RPCSEC_GSS (`krb5` or `krb5i`). The private-realm integration test
-covers authentication, renewable-ticket expiry, and reconnect.
-The API is synchronous, and Linux is the only native-package platform. Read-only NFS
-operations recover automatically from transport and session failures with
-bounded reconnect/reopen attempts; mutations are not replayed when a lost
-reply makes their outcome ambiguous. See the [`vnfs` production notes and
-failure semantics](crates/vnfs/README.md#before-production).
+VFSI is beta. The Rust API may change before 1.0. Native packages target
+Linux and expose synchronous APIs. Read-only NFS operations can recover
+from transport and session failures. If a mutation loses its reply and its
+outcome is unknown, the client reports the uncertainty without replaying it.
+See the [production notes](crates/vnfs/README.md#before-production) and the
+[documentation index](docs/README.md).
 
 Issues and focused pull requests are welcome. Start with
 [CONTRIBUTING.md](CONTRIBUTING.md); security reports follow
 [SECURITY.md](SECURITY.md).
-
-## Background
-
-The original vNFS client was written in C. VFSI brings the idea to Rust and
-builds on [related research on filesystem interfaces](https://www.fsl.cs.sunysb.edu/docs/cosy-hotos/hotstorage17posux.pdf).
-Porting applications to vectorized interfaces was difficult in 2017.
-Today's coding tools make that work more practical.
 
 ## License
 

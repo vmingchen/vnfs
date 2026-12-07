@@ -61,16 +61,6 @@ def main() -> None:
                 f"{REPOSITORY_PREFIXES[kind]} prefix"
             )
 
-        planned_repository = component.get("planned_repository")
-        if planned_repository is not None:
-            if not isinstance(planned_repository, str) or not planned_repository.startswith(
-                REPOSITORY_PREFIXES[kind]
-            ):
-                raise SystemExit(
-                    f"{identifier}: planned_repository must use the "
-                    f"{REPOSITORY_PREFIXES[kind]} prefix"
-                )
-
         test_path = ROOT / component.get("compatibility_test", "")
         if not test_path.is_file():
             raise SystemExit(f"{identifier}: missing compatibility test {test_path}")

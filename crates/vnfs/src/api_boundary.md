@@ -1,86 +1,5 @@
 ## Application boundary
 
-Attrs vectors use the canonical options-aware primitive; former aliases
-are not retained, even when the extension trait is imported:
-
-```compile_fail,E0599
-use vnfs::files::{Vfsi, VfsiExt};
-fn old_metadata(fs: &impl Vfsi) { let _ = fs.metadatav(&["/file"]); }
-```
-
-```compile_fail,E0599
-use vnfs::files::{Vfsi, VfsiExt};
-fn old_symlink_metadata(fs: &impl Vfsi) { let _ = fs.symlink_metadatav(&["/link"]); }
-```
-
-Consuming cleanup is named `close_files`, distinct from borrowing `vclose`:
-
-```compile_fail,E0599
-use vnfs::files::{Vfsi, VfsiExt};
-fn old_close<C: Vfsi>(fs: &C, files: Vec<C::File>) {
-    let _ = fs.closev(files);
-}
-```
-
-Collection and visiting share `ListDirOptions`; separate recursive collection
-and concrete-client helper entry points are not retained:
-
-```compile_fail,E0599
-use vnfs::files::{Vfsi, VfsiExt};
-fn old_collect(fs: &impl Vfsi) {
-    let _ = fs.walks_with_options(&["/tree"], vnfs::directory::Attributes::MODE, vnfs::directory::ListDirOptions::new().with_recursive(true));
-}
-```
-
-```compile_fail,E0599
-fn inherent_open(client: &vnfs::nfs::NfsClient) {
-    // Without VfsiExt in scope there is no separate inherent implementation.
-    let _ = client.open_with(vnfs::files::OpenOp::new("/file", vnfs::files::OpenFlags::READ));
-}
-```
-
-```compile_fail,E0599
-fn inherent_read(client: &vnfs::nfs::NfsClient) {
-    let _ = client.readv([vnfs::files::ReadOp::whole("/file")]);
-}
-```
-
-Shallow and recursive visits share one primitive, with borrowed entries:
-
-```compile_fail,E0599
-use vnfs::files::Vfsi;
-fn old_walk(fs: &impl Vfsi) {
-    let _ = fs.visit_walks_with_options(&["/tree"], vnfs::directory::ListDirOptions::new().with_recursive(true),
-        |_, _| Ok(vnfs::directory::ControlFlow::Continue(())));
-}
-```
-
-Vector reads, writes, and removal have one canonical options-aware entry point.
-The former default-options aliases are not retained, even with `VfsiExt` in scope:
-
-```compile_fail,E0599
-use vnfs::files::{Vfsi, VfsiExt};
-fn read(fs: &impl Vfsi) { let _ = fs.readv([vnfs::files::ReadOp::whole("/file")]); }
-```
-
-```compile_fail,E0599
-use vnfs::files::{Vfsi, VfsiExt};
-fn write(fs: &impl Vfsi) { let _ = fs.writev(&[]); }
-```
-
-```compile_fail,E0599
-use vnfs::files::{Vfsi, VfsiExt};
-use vnfs::directory::{RemoveMode};
-fn remove(fs: &impl Vfsi) { let _ = fs.removev(&["/tree"], RemoveMode::Tree); }
-```
-
-Removal uses one explicit-mode vector primitive, not separate trait methods:
-
-```compile_fail,E0599
-use vnfs::files::Vfsi;
-fn remove(fs: &impl Vfsi) { let _ = fs.remove_dirs_contents(&["/dir"]); }
-```
-
 Application clients and their handles are opaque. Backend construction and
 protocol conversions live under `vnfs::backend` or in the backend crates.
 There is no public backend extraction, lock access, or representation coercion.
@@ -194,49 +113,12 @@ let _ = client.into_inner();
 
 ## Core versus extension methods
 
-Write completion is selected by `WriteOptions`, not a separate public method.
-
-```compile_fail,E0599
-use vnfs::files::Vfsi;
-fn old_complete(fs: &impl Vfsi) {
-    let _ = fs.write_allv(&[]);
-}
-```
-
-```compile_fail,E0599
-fn old_concrete_complete(fs: &vnfs::nfs::NfsClient) { let _ = fs.write_allv(&[]); }
-```
-
-Namespace vectors use `vrename`, `vcopy`, and `vmkdir`; historical descriptive
-names are not retained as aliases.
-
-```compile_fail,E0599
-use vnfs::files::Vfsi;
-fn old_rename(fs: &impl Vfsi) { let _ = fs.rename_files(&[("/a", "/b")]); }
-```
-
-```compile_fail,E0599
-use vnfs::files::Vfsi;
-fn old_copy(fs: &impl Vfsi) { let _ = fs.copy_files(&[("/a", "/b")]); }
-```
-
-```compile_fail,E0599
-use vnfs::files::Vfsi;
-fn old_mkdir(fs: &impl Vfsi) { let _ = fs.create_dirs(&["/a", "/b"]); }
-```
-
 `Vfsi` contains vectorized filesystem operations and policy inspection.
 Import `VfsiExt` to use scalar operations and convenience workflows. Its blanket
 implementation applies to every `Vfsi`: generic code still needs only an `Vfsi` bound.
 
 Single-target helpers use conventional names; prefer their vector counterparts for cohorts.
 
-The previous suffixed application names are not retained as aliases:
-
-```compile_fail,E0599
-use vnfs::files::{Vfsi, VfsiExt};
-fn old_open(fs: &impl Vfsi) { let _ = fs.open_one("/file"); }
-```
 Conventional scalar names are extensions requiring only an `Vfsi` bound:
 
 ```no_run
@@ -280,17 +162,6 @@ fn borrowed(fs: &impl Vfsi) {
 use vnfs::NfsWrite;
 use vnfs::MountedWrite;
 use vnfs::AutoWrite;
-```
-
-The filesystem traits are named `Vfsi` and `VfsiExt`; no historical client-trait
-aliases are exported.
-
-```compile_fail,E0432
-use vnfs::Client;
-```
-
-```compile_fail,E0432
-use vnfs::ClientExt;
 ```
 
 Each single-target execution method belongs to `VfsiExt`, not `Vfsi`.
@@ -420,19 +291,6 @@ fn removal_backend(fs: &vnfs::nfs::NfsClient) {
 }
 ```
 
-`Auto` is the single routed client, with no public inner-client type.
-
-```compile_fail
-use vnfs::AutoClient;
-```
-
-Directory collection and traversal share one options type.
-
-```compile_fail
-use vnfs::ReadDirOptions;
-use vnfs::WalkOptions;
-```
-
 File I/O requires an explicit client adapter; handles expose lifecycle only.
 
 ```compile_fail
@@ -453,7 +311,7 @@ fn empty(fs: &vnfs::nfs::NfsClient) { let _ = fs.ensure_empty_dir("/data"); }
 ```
 
 
-Portable reads have one result type and metadata updates use vector requests.
+Portable reads keep native result types private.
 
 ```compile_fail,E0603
 use vnfs::ReadIntoResult;
@@ -461,29 +319,6 @@ use vnfs::ReadIntoResult;
 
 ```compile_fail,E0432
 use vnfs::files::ReadIntoResult;
-```
-
-```compile_fail,E0432
-use vnfs::SetMetadata;
-```
-
-```compile_fail,E0599
-use vnfs::files::{Vfsi, VfsiExt};
-fn update(fs: &impl Vfsi) { let _ = fs.set_metadata("/file"); }
-```
-
-Recursive collection uses `read_dirs_with_options`.
-
-```compile_fail,E0599
-use vnfs::files::{Vfsi, VfsiExt};
-fn collect(fs: &impl Vfsi) { let _ = fs.walk("/"); }
-```
-
-```compile_fail,E0599
-use vnfs::files::{Vfsi, VfsiExt};
-fn collect(fs: &impl Vfsi) {
-    let _ = fs.walk_with_options("/", vnfs::directory::ListDirOptions::new());
-}
 ```
 
 Portable writes do not expose native preparation storage or path creation.
@@ -578,33 +413,6 @@ fn bool_callback(fs: &impl Vfsi) { let _ = fs.read_stream("/file", |_, _| Ok(fal
 ```
 
 Standard I/O has one opaque adapter, obtained through `VfsiExt::std_io`.
-The old method, public adapter types, and native borrowed builder are absent:
-
-```compile_fail,E0599
-use vnfs::files::{Vfsi, VfsiExt};
-fn old_adapter<C: Vfsi>(fs: &C, file: &C::File) { let _ = fs.file_io(file); }
-```
-
-```compile_fail,E0432
-use vnfs::FileIo;
-```
-
-```compile_fail,E0432
-use vfsi_core::api::FileIo;
-```
-
-```compile_fail,E0432
-use vnfs::StdIo;
-```
-
-```compile_fail,E0432
-use vfsi_sync::VfOpenOptions;
-```
-
-```compile_fail,E0432
-use vfsi_sync::VfFileHandle;
-```
-
 ```compile_fail,E0599
 use vnfs::files::{Vfsi, VfsiExt};
 fn custom_cursor<C: Vfsi>(fs: &C, file: &C::File) {
@@ -646,86 +454,6 @@ fn native_builder<F: vfsi_sync::backend::VectorBackend + 'static>(client: &vfsi_
 }
 ```
 
-Metadata exposes one filesystem-ID accessor, `Attrs::fs_id`:
-
-```compile_fail,E0599
-fn old_filesystem_id(attrs: &vnfs::Attrs) {
-    let _ = attrs.filesystem_id();
-}
-```
-
-Object identity uses `FsObjId` and `Attrs::fs_obj_id`, with no legacy aliases:
-
-```compile_fail,E0432
-use vfsi_core::FileIdentity;
-```
-
-```compile_fail,E0599
-fn old_identity(attrs: &vnfs::Attrs) {
-    let _ = attrs.file_identity();
-}
-```
-
-```compile_fail,E0599
-fn old_object_filesystem_id(id: vfsi_core::FsObjId) {
-    let _ = id.filesystem_id();
-}
-```
-
-```compile_fail,E0599
-let _ = vfsi_core::AttrMask::FILESYSTEM_ID;
-```
-
-Descriptor operands and owned open instances expose only their canonical names:
-
-```compile_fail,E0432
-use vfsi_core::VfFile;
-```
-
-```compile_fail,E0599
-let _ = vfsi_core::FileOperand::Fd(7).is_descriptor();
-```
-
-```compile_fail,E0432
-use vfsi_sync::FsFile;
-```
-
-The portable `FileHandle` contract owns an open instance; the former
-`OpenFd` spelling is not retained:
-
-```compile_fail,E0432
-use vfsi_core::OpenFd;
-```
-
-```compile_fail,E0432
-use vfsi_core::api::OpenFd;
-```
-
-```compile_fail,E0432
-use vfsi_core::api::prelude::OpenFd;
-```
-
-```compile_fail,E0432
-use vnfs::files::OpenFd;
-```
-
-NFS object references use `NfsFh`, distinct from owned open handles:
-
-```compile_fail,E0432
-use vfsi_nfs::client::FileHandle;
-```
-
-Rename modes have one name, and portable positional writes use `at`:
-
-```compile_fail,E0432
-use vnfs::directory::RenameOptions;
-```
-
-```compile_fail,E0599
-let file = ();
-let _ = vnfs::files::WriteOp::new(&file, 0, b"data");
-```
-
 Path mapping helpers have one canonical namespace:
 
 ```compile_fail,E0603
@@ -747,8 +475,4 @@ error.index = Some(9);
 ```compile_fail,E0609
 let mut error = vnfs::Error::from_raw_os_error(2);
 error.index = Some(9);
-```
-
-```compile_fail,E0599
-let _ = vnfs::Error::from_raw_os_error(2).err_no();
 ```

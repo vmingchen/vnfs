@@ -373,11 +373,7 @@ pub(crate) struct ExecutionReport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RequestSafety {
     ReadOnly,
-    // Keep this policy independently tested as metadata stops pretending to
-    // mutate. The mutation migration will use it for idempotent updates.
-    #[cfg_attr(not(test), allow(dead_code))]
-    IdempotentMutation,
-    NonIdempotentMutation,
+    Mutation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -420,9 +416,7 @@ pub(crate) fn recovery_action(
             exact_replay: false,
         } => match safety {
             RequestSafety::ReadOnly => RecoveryAction::ReconnectAndRetry,
-            RequestSafety::IdempotentMutation | RequestSafety::NonIdempotentMutation => {
-                RecoveryAction::Ambiguous
-            }
+            RequestSafety::Mutation => RecoveryAction::Ambiguous,
         },
     }
 }
@@ -836,11 +830,7 @@ mod tests {
             RecoveryAction::ContinueSuffix
         );
         assert_eq!(
-            recovery_action(
-                RequestSafety::NonIdempotentMutation,
-                FailureCause::ItemStatus,
-                false
-            ),
+            recovery_action(RequestSafety::Mutation, FailureCause::ItemStatus, false),
             RecoveryAction::ReturnFailure
         );
         assert_eq!(
@@ -853,29 +843,24 @@ mod tests {
             ),
             RecoveryAction::ReconnectAndRetry
         );
-        for safety in [
-            RequestSafety::IdempotentMutation,
-            RequestSafety::NonIdempotentMutation,
-        ] {
-            assert_eq!(
-                recovery_action(
-                    safety,
-                    FailureCause::Transport {
-                        exact_replay: false
-                    },
-                    false
-                ),
-                RecoveryAction::Ambiguous
-            );
-            assert_eq!(
-                recovery_action(
-                    safety,
-                    FailureCause::Transport { exact_replay: true },
-                    false
-                ),
-                RecoveryAction::ReplaySame
-            );
-        }
+        assert_eq!(
+            recovery_action(
+                RequestSafety::Mutation,
+                FailureCause::Transport {
+                    exact_replay: false
+                },
+                false
+            ),
+            RecoveryAction::Ambiguous
+        );
+        assert_eq!(
+            recovery_action(
+                RequestSafety::Mutation,
+                FailureCause::Transport { exact_replay: true },
+                false
+            ),
+            RecoveryAction::ReplaySame
+        );
         assert_eq!(
             recovery_action(RequestSafety::ReadOnly, FailureCause::ResourceLimit, false),
             RecoveryAction::SplitAndRetry

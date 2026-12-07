@@ -90,14 +90,8 @@ bootstrap 95% intervals; they are not quotients of separately computed medians.
 The new local test exercises 60 dense/sparse/all-rejected, positional/current,
 zero/nonzero and correct/missing/extra-result combinations. The required live
 SMB test checks zero, short, EOF, exact chunk and multi-chunk boundaries. Existing
-failure-prefix, recovery and cleanup tests remain intact. Independent code reviews
-found no actionable problems. Broader final check results are recorded in the
-[migration progress](../../vferror-migration-progress.md).
+failure-prefix, recovery and cleanup tests remain intact.
 
-The migration removes the measured extra healthy allocation; remaining POSIX
-latency is an investigated representation/dispatch cost, not an unmeasured
-exception or a zero-regression claim. The design requires investigating repeatable
-timing regressions and reporting costs; it does not specify zero timing overhead.
-No publication, active port repin or mirror promotion is authorized by these
-local measurements. Optional SMB restart/DFS and non-Linux runtime coverage
-remain omitted. Earlier source archives and test coverage are unchanged.
+The optimized path removes the measured extra allocation on success.
+The remaining POSIX latency cost reflects differences in result representation
+and dispatch. The measurements omit SMB restart, DFS, and non-Linux runtimes.

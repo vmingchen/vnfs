@@ -3,7 +3,7 @@
 This guide describes native execution contracts, not the application API.
 Applications use `Vfsi` and `VfsiExt`; start with [Rust API architecture](RUST_API.md)
 for requests, object references, ownership, and failure semantics. Native Rust
-contracts are pre-1.0 and may change without compatibility aliases.
+contracts may change before 1.0.
 
 ## Trait and package boundaries
 
@@ -29,15 +29,11 @@ and COPYCHUNK, and local anchored descriptors belong to their backend crates.
 select distinct descriptor-I/O executors.
 
 Use the [trait definitions](../crates/vfsi-sync/src/backend/mod.rs) as the exact
-method inventory. There are no root `FileSystem`/`Backend` aliases or
-`sfsi`/`vfsi` native namespaces. Protocol negotiation inspection belongs on
-protocol backends or binding-specific extension contracts, not `Vfsi`.
-
-Shared types and path helpers come from `vfsi-core`, and native contracts from
-`vfsi-sync`. The NFS crate no longer forwards them through `error`, `path`,
-`vecfs`, or a wildcard export from `nfs`. C bindings compose native backends
-directly and enable protocol features explicitly rather than inheriting
-them through the `vnfs` application facade.
+method inventory. Protocol backends expose negotiation details. Shared types
+and path helpers come from `vfsi-core`, and native contracts from `vfsi-sync`.
+C bindings compose native backends directly and enable protocol features explicitly.
+The [object-reference tables](RUST_API.md#object-ids-open-instances-and-mount-routes)
+describe object IDs, owned handles, and their platform equivalents.
 
 ## Execution seams
 
@@ -149,30 +145,4 @@ native contract assertions are available through `vfsi-sync`'s non-default
 Select tests by changed behavior using [AGENTS.md](../AGENTS.md) and the
 [test runners](../scripts/README.md). Record source revision, commands, enabled
 features, executed/skipped counts, fixture requirements, and omitted suites in
-the change's validation record. Historical passing counts are not proof that
-the current checkout has been tested.
-
-## Identity and open descriptor names
-
-The [object-reference tables](RUST_API.md#object-ids-open-instances-and-mount-routes)
-define current semantics and Linux/GCS/NFS analogies. The following old names
-are removed; update imports, calls, constructors, and matches to their replacements.
-There are no forwarding aliases for these names.
-
-| Removed spelling | Replacement |
-|---|---|
-| Core/API/prelude and `vnfs::files::OpenFd` trait | `FileHandle` at the corresponding import path |
-| `vfsi_sync::FsFile<F>` | `vfsi_sync::OpenFile<F>` |
-| NFS `client::FileHandle` | `client::NfsFh` |
-| `VfFile` | `FileOperand` |
-| `VfFile::Descriptor(fd)` | `FileOperand::Fd(fd)` |
-| `is_descriptor()` | `is_fd()`; `from_fd()` and `fd()` remain |
-| `Attrs::filesystem_id()` | `Attrs::fs_id()` |
-| `FsObjId::filesystem_id()` | `FsObjId::fs_id()` |
-| `AttrMask::FILESYSTEM_ID` | `AttrMask::FS_ID` |
-| `VfAttrs.filesystem_id` | `VfAttrs.fs_id` |
-| `FileIdentity` / `file_identity()` | `FsObjId` / `fs_obj_id()` |
-
-The pre-1.0 API is not source-stable. Other removed trait families, intermediate
-metadata request types, and the exhaustive historical rename ledger are available
-in Git history rather than maintained as another API inventory.
+the change's validation record.

@@ -148,8 +148,7 @@ impl NfsClient {
                 return Ok(completion::finish_slots(slots, &[], error));
             }
             dispatched = true;
-            let reply = match self
-                .call_compound_with_safety(&mut compound, RequestSafety::NonIdempotentMutation)
+            let reply = match self.call_compound_with_safety(&mut compound, RequestSafety::Mutation)
             {
                 Ok(reply) => reply,
                 Err(error) => {

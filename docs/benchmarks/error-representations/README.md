@@ -220,7 +220,7 @@ are retained. No required ring test was ignored or fixture-skipped.
 
 This experiment does not migrate production APIs, certify a C/Python binding
 migration, measure live NFS/SMB error throughput, or establish performance on
-other architectures/allocators. The [migration plan](../../vferror-simplification.md) adopts owned std::io::Error.
+other architectures or allocators.
 The frozen source uses vfsi-core from baseline 70bea6a; reproduce the historical
 experiment by placing that source at benchmarks/error-representations in a
 disposable checkout of that baseline. Its hashes remain separate from any later

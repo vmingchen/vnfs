@@ -75,9 +75,8 @@ cargo run --release -p vnfs --example small_files_benchmark -- \
 `--api both` reports the public API and native backend separately; the default
 is `public`. Add `--reuse-paths` for warm trials. The direct root and kernel mount
 must address the same export. vNFS retains no file data between these calls.
-Earlier speedup figures are withdrawn pending a controlled rerun: the old
-driver timed payload verification only for the kernel client. Results depend on
-server limits, cache policy, network latency, and workload.
+Use the recorded timings and RPC counts to compare clients on your workload.
+Results depend on server limits, cache policy, and network latency.
 
 ## Choose your workflow
 
@@ -130,7 +129,3 @@ MIT OR Apache-2.0, at your option.
 [operations]: https://docs.rs/vnfs/latest/vnfs/nfs/#streaming-resource-limits-and-mount-routing
 [benchmark]: https://github.com/vmingchen/vnfs/blob/main/crates/vnfs/examples/small_files_benchmark.rs
 [fast]: https://www.usenix.org/conference/fast17/technical-sessions/presentation/chen
-
-The API uses independent per-operation vector results.
-Its owned std::io::Error causes and backend trait changes require the coordinated
-vfsi-* 0.4.0 series; see the workspace migration guide before upgrading an implementor.

@@ -1,9 +1,7 @@
 # Rust API architecture
 
 The Rust-native VFSI application API is intentionally separated from backend
-implementation contracts and the historical POSIX/C compatibility surface.
-This is the current architecture and contract guide, not a release-specific
-migration log. For runnable application examples, start with the
+implementation contracts and the C ABI. Start with the
 [crate README](../crates/vnfs/README.md) and [canonical examples](../crates/vnfs/examples).
 
 ## Application execution
@@ -46,7 +44,7 @@ RPC library, or async runtime. `vnfs` re-exports these same types; its concrete
 NFS and mounted clients implement the core contract. `vfsi-sync` implements
 that contract for its generic backend client and owns optimized execution
 machinery. Application read/write types are under `vfsi-core::api`, separate
-from the legacy backend operation types at the core crate root.
+from the native backend operation types at the core crate root.
 
 `Vfsi` owns options-aware native vector execution. `VfsiExt` is blanket implemented
 for every `Vfsi` and supplies composed workflows and conventional scalar conveniences (`open`, `attrs`,
@@ -101,8 +99,7 @@ Custom backend implementers use `vfsi-sync` for `FsClient`, `OpenFile`,
 protocol crate. Construction/extraction of backend owners and protocol
 conversion belong there, not on application handles, attributes, flags,
 results, or errors. See [Backend implementation](BACKENDS.md) for execution
-hooks, binding boundaries, and remaining compatibility aliases. Pre-1.0 Rust
-source APIs may change without retaining old application imports.
+hooks and binding boundaries. The Rust API may change before 1.0.
 
 ## Application and backend boundary
 
@@ -304,8 +301,6 @@ Implementation references:
 - [NFS opaque filehandle](../crates/vfsi-nfs/src/client.rs),
   [open-state record](../crates/vfsi-nfs/src/nfs.rs), and
   [object grouping](../crates/vfsi-nfs/src/nfs/handle_backend.rs).
-- The [backend compatibility appendix](BACKENDS.md#identity-and-open-descriptor-names)
-  lists old names, compatibility aliases, and source migration requirements.
 
 Implementation-specific layouts, allocation choices, and scheduling tradeoffs
 are documented in [Rust performance notes](RUST_PERFORMANCE.md). They are not
@@ -323,13 +318,9 @@ siblings. OpError retains its native cause and distinguishes NotAttempted,
 Failed and Unknown completion; vector position identifies the input.
 
 VfsiExt::statfs_all and VfsiExt::getattrs_all collect all values or return the
-first error in input order after execution finishes. It deliberately discards other outcomes and
-completion information; it does not restore stop-on-error execution or permit
-replay. The singular statfs helper uses this all-success policy for one target.
-
-Every canonical vector operation now uses independent outcomes. The
-[standard-error migration design](vferror-simplification.md) describes the
-current cause ownership and attribution rules; no temporary method family is exposed.
+first error in input order after execution finishes. Use the vector methods
+when recovery depends on the other outcomes or completion information. The
+singular `statfs` helper applies the same policy to one target.
 
 ### Filesystem capacity and limits
 
@@ -500,12 +491,11 @@ returned vector. Use `read_dirs_with_options(&[root], ListDirOptions::new().with
 for recursive collection with the default depth limit. The result contains
 one tree per input root. NFS multi-directory listing
 delivers each bounded READDIR page before requesting continuation pages, so
-early-stop callbacks no longer retain the whole remote listing. Applications
+early-stop callbacks can finish after one page. Applications
 needing to consume one directory incrementally can use `listdir`
 with `ListDirOptions`; set `with_recursive(true)` to visit a recursive root. The
 options-aware helper respects the supplied traversal scope, metadata, and budgets.
-`listdir` replaces the former shallow, recursive, options-aware, and event-walk
-entry points. Its callback receives `WalkEvent` and returns `WalkControl`.
+The callback receives `WalkEvent` and returns `WalkControl`.
 Use `WalkOptions::new(listing_options).with_enter_leave(true)` for lifecycle events
 and `WalkOptions::with_sort_by_name(true)` for sorted
 siblings; those modes retain bounded directory buffers. The default entry-only
@@ -609,52 +599,6 @@ not provide stop-on-error, rollback or retry safety.
 `is_buffered()`, and `into_data()`. Backend implementers construct owned results
 with `ReadOutput::owned`, which derives the byte count, or use
 `ReadOutput::buffered` for caller-owned storage. Results never retain buffer borrows.
-
-## Migrating requests and policies
-
-The pre-1.0 API uses `FileHandle` for owned open instances and `RenameMode` for
-rename choices. Use `WriteOp::at` for portable positional writes. Path mapping
-types live under `vnfs::helpers`; `nfs::mount` no longer reexports them.
-
-Causes are owned `std::io::Error` values: use `kind()`, the optional
-`vnfs::error::native_status(&error)` and `transport_kind(&error)` views, and
-Display/source for diagnostics. Standard constructors take no input index.
-Vector positions identify accepted inputs; lossy helpers use `IndexedError`
-for selected attribution. Use `into_cause()` to discard it explicitly.
-See [durability and failure rules](#durability-and-failure-rules) for certainty
-and progress; a category alone never grants replay permission.
-
-`OpenOp::new` borrows its path; use `into_owned()` to retain a request independently.
-Depth setters take `DepthLimit`: `new(depth)` accepts finite values from 0
-through 65533, and `unlimited()` is explicit. Read budget overrides take `NonZeroUsize`; fresh `ReadOptions` inherit
-the client's budget. Directory metadata defaults to stat fields; request richer
-fields explicitly. Page visitors reject sorting and enter/leave flags, and
-`read_dir_with_options` rejects recursive collection.
-
-Metadata policies use `with_follow_final_symlink`; directory policies use
-`with_allow_symlink_components`. Local Rust clients require an existing directory
-root and preserve lookup failures. Create directories explicitly before connecting.
-
-### API migration notes
-
-- `ListDirOptions::max_entries`, `max_path_bytes`, and `max_depth` return optional
-  overrides. `None` inherits client policy. Use `resolve(client.limits())` or the
-  explicit `*_or(default)` accessors when an effective value is needed.
-- For lifecycle or sorted entry walks, pass
-  `WalkOptions::new(listing_options).with_enter_leave(true).with_sort_by_name(true)`
-  to `listdir`. Plain `ListDirOptions` still selects paged entry visiting.
-- Positive worker, chunk, batch, and recovery-attempt settings take
-  `NonZeroUsize`. Removal batch policy uses `None` for adaptive sizing and
-  `Some(nonzero)` for a fixed size. Entry and byte budgets still permit zero.
-- Configure mapped mount sessions with
-  `NfsBuilder::from_mount(path)?.request_timeout(timeout).connect_session()` or
-  `mount.builder()?.connect_session()`. The former customization callbacks are
-  removed; discovered root, authentication, and protocol safeguards remain.
-- Pool `client` and `next_client` borrow a member; call `.clone()` explicitly when
-  an owned client must outlive that borrow.
-- Capability bits distinguish optional native rename modes, retained directory
-  handles, and handle-anchored contents removal. They describe implementation
-  support, not path authorization or universal filesystem support.
 
 ## Port adapters and fallback
 

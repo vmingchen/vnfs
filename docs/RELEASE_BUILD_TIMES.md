@@ -44,10 +44,6 @@ exact four-port/ABI gate before publication. C ABI remains v3. The
 [publication ledger](migrations/buffered-io-publication-2026-11-15.json) records
 registry digests, source commits, workflow links and step timings.
 
-The initial 0.3.1 core/backend patches, vnfs 0.0.37 and vfsi-c 0.3.21 are
-superseded. The ReadOutput/WriteOutput rename belongs in a separate 0.4.x
-Rust dependency range so it is not selected by older 0.3.x clients.
-
 Locked Cargo publication reused the existing target cache with two build jobs.
 These are complete publish-command times, including packaging, verification,
 upload and index visibility; archive checksum/source verification is separate.
