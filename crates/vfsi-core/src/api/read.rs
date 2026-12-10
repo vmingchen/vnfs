@@ -89,7 +89,8 @@ impl<'a, H: crate::api::FileHandle + 'a> ReadOp<'a, H> {
         }
     }
     /// Fill caller storage at an absolute offset, without changing the cursor.
-    /// The request length is exactly `buffer.len()`.
+    /// The request length is `buffer.len()`. The successful byte count
+    /// identifies valid bytes. On error the buffer's contents are unspecified.
     pub fn into(file: &'a H, offset: u64, buffer: &'a mut [u8]) -> Self {
         Self {
             source: OpSource::Into(file, offset, buffer),
@@ -127,7 +128,9 @@ impl<'a, H: crate::api::FileHandle + 'a> ReadOp<'a, H> {
     }
 }
 
-/// Progress for one operation, with no borrowed references to caller storage.
+/// Bytes, starting offset, and EOF status for a read.
+/// Application-facing reads return this for successful inputs. The value does
+/// not borrow caller storage.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReadOutput {
     offset: u64,
@@ -262,6 +265,18 @@ impl Default for ReadOptions {
         Self::new()
     }
 }
+/// Discard native error data after read validation and budget accounting.
+pub fn public_read_results(mut result: VecResult<ReadOutput>) -> VecResult<ReadOutput> {
+    if let Ok(outcomes) = &mut result {
+        for outcome in outcomes {
+            if let Err(error) = outcome {
+                error.discard_read_progress();
+            }
+        }
+    }
+    result
+}
+
 pub fn consume_ops<'a, H: crate::api::FileHandle + 'a, R, B>(
     ops: impl IntoIterator<Item = ReadOp<'a, H>>,
     budget: usize,

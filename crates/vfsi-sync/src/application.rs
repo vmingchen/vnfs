@@ -84,11 +84,13 @@ fn stream_error(
 
 /// Internal bounded-cohort implementation shared by native and opaque clients.
 /// Keeps callback order unchanged; only the first chunk of siblings is prefetched.
+/// Native read outcomes let callbacks consume confirmed bytes before a failure.
 #[doc(hidden)]
 pub fn stream_cohorts<F: Vfsi, P: AsRef<Path>>(
     fs: &F,
     paths: &[P],
     options: StreamOptions,
+    mut read_ranges: impl FnMut(&[F::File], u64, usize) -> vfsi_core::VecResult<ReadOutput>,
     mut callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
 ) -> vfsi_core::VecResult<StreamCompletion> {
     use vfsi_core::{IoProgress, OpError, internal::vec_result_slots};
@@ -139,13 +141,7 @@ pub fn stream_cohorts<F: Vfsi, P: AsRef<Path>>(
         let reads = if files.is_empty() {
             Vec::new()
         } else {
-            vec_result_slots(
-                fs.vread(
-                    files.iter().map(|file| ReadOp::range(file, 0, chunk)),
-                    ReadOptions::new(),
-                ),
-                files.len(),
-            )
+            vec_result_slots(read_ranges(&files, 0, chunk), files.len())
         };
         // Decode and retain all confirmed failures before callback cancellation.
         // Owned prefixes move into these slots, rather than being cloned.
@@ -238,10 +234,7 @@ pub fn stream_cohorts<F: Vfsi, P: AsRef<Path>>(
                 let offset = offsets[local];
                 drop(value); // release before allocating the continuation
                 let mut values = vec_result_slots(
-                    fs.vread(
-                        [ReadOp::range(&files[local], offset, chunk)],
-                        ReadOptions::new(),
-                    ),
+                    read_ranges(std::slice::from_ref(&files[local]), offset, chunk),
                     1,
                 );
                 let (next, failure) = stream_read(values.pop().unwrap(), offset, chunk);

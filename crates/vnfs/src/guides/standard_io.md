@@ -36,9 +36,12 @@ fn main() -> std::io::Result<()> {
 ```
 
 Collecting reads enforce the client's read budget. At the limit, `read_to_end`
-may consume an additional byte to distinguish EOF from overflow. Failure
-does not roll back the cursor or remove already appended bytes. Repeated
-reads into caller-managed buffers do not impose a total-stream allocation cap.
+may consume an additional byte to distinguish EOF from overflow. A failed read
+leaves the cursor at that read's starting offset. Collectors retain data from
+earlier successful reads, subject to UTF-8 validation for `read_to_string`.
+Collectors retry interruptions before any bytes are confirmed. An interruption
+after a confirmed prefix is returned as an error with its original native status.
+Repeated reads into caller-managed buffers do not impose a total-stream allocation cap.
 
 `Write::flush` requests backend durability (`sync_data`), not merely flushing a
 user-space buffer, and can cost a network round trip. Call `fs.sync_data(&file)`

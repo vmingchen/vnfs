@@ -100,7 +100,19 @@ macro_rules! __vfsi_client_methods {
             options: $crate::StreamOptions,
             callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
         ) -> vfsi_core::VecResult<$crate::StreamCompletion> {
-            $crate::application::stream_cohorts(self, paths, options, callback)
+            $crate::application::stream_cohorts(
+                self,
+                paths,
+                options,
+                |files, offset, chunk| {
+                    ($vread_native)(
+                        $read_receiver(self),
+                        files.iter().map(|file| vfsi_core::api::ReadOp::range(file, offset, chunk)),
+                        vfsi_core::api::ReadOptions::new(),
+                    )
+                },
+                callback,
+            )
         }
         fn capabilities(&self) -> Result<vfsi_core::Capabilities> {
             <$client>::$capabilities($receiver(self))
@@ -154,7 +166,9 @@ macro_rules! __vfsi_client_methods {
             ops: impl IntoIterator<Item = vfsi_core::api::ReadOp<'a, Self::File>>,
             options: vfsi_core::api::ReadOptions,
         ) -> vfsi_core::VecResult<vfsi_core::api::ReadOutput> {
-            ($vread_native)($read_receiver(self), ops, options)
+            vfsi_core::api::internal::public_read_results(
+                ($vread_native)($read_receiver(self), ops, options),
+            )
         }
         fn vwrite<'a>(
             &self,

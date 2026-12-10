@@ -3,7 +3,9 @@
 mod allocation;
 
 use std::path::Path;
-use vfsi_core::api::internal::{OwnedReadResult, ReadRequest, consume_ops, read_batch};
+use vfsi_core::api::internal::{
+    OwnedReadResult, ReadRequest, consume_ops, public_read_results, read_batch,
+};
 use vfsi_core::api::*;
 
 fn measured<T>(run: impl FnOnce() -> T) -> (T, usize) {
@@ -532,6 +534,61 @@ fn multi_reads_validate_each_request_and_keep_valid_siblings() {
             }
         }
     }
+}
+
+#[test]
+fn mixed_read_discards_failed_prefix_after_charging_the_budget() {
+    use vfsi_core::{FailureState, IoProgress, OpError};
+
+    let mut buffer = [0; 3];
+    let results = public_read_results(consume_ops(
+        [
+            ReadOp::whole("/config"),
+            ReadOp::into(&File, 7, &mut buffer),
+            ReadOp::range(&File, 11, 3),
+        ],
+        8,
+        |_, offset, length| (offset, length),
+        |_, offset, buffer| (offset, buffer),
+        |requests, remaining| {
+            assert_eq!(remaining, 6, "the failed read used two bytes of the budget");
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].range_ref().is_none());
+            assert_eq!(requests[1].range_ref(), Some(&(11, 3)));
+            Ok(vec![
+                Ok(OwnedReadResult {
+                    offset: 0,
+                    data: b"ab".to_vec(),
+                    eof: true,
+                }),
+                Ok(OwnedReadResult {
+                    offset: 11,
+                    data: b"c".to_vec(),
+                    eof: false,
+                }),
+            ])
+        },
+        |requests, _| {
+            let [(offset, buffer)] = requests else {
+                panic!("expected a single buffered read");
+            };
+            buffer[..2].copy_from_slice(b"xy");
+            Ok(vec![Err(OpError::unknown(
+                std::io::Error::from_raw_os_error(libc::ETIMEDOUT),
+                Some(IoProgress::Read(ReadOutput::buffered(*offset, 2, false))),
+            ))])
+        },
+    ))
+    .unwrap();
+
+    assert_eq!(results[0].as_ref().unwrap().data(), Some(b"ab".as_slice()));
+    let error = results[1].as_ref().unwrap_err();
+    assert_eq!(error.state(), FailureState::Unknown);
+    assert_eq!(error.cause().raw_os_error(), Some(libc::ETIMEDOUT));
+    assert!(error.progress().is_none());
+    let short = results[2].as_ref().unwrap();
+    assert_eq!(short.data(), Some(b"c".as_slice()));
+    assert!(!short.eof());
 }
 
 #[test]

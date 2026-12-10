@@ -294,12 +294,11 @@ pub trait Vfsi {
     /// not suppress independent siblings; result order does not promise execution
     /// order. Implementations may group read forms into batched phases.
     ///
-    /// Successful whole-file reads reach EOF; ranges may return short progress.
-    /// Read failures can retain a confirmed prefix in [`crate::IoProgress::Read`].
-    /// For caller storage, only that prefix or a successful result's byte count
-    /// identifies valid bytes. Failure state distinguishes definite failure,
-    /// uncertainty and inputs that were not attempted. Outcome position supplies
-    /// identity; input attribution comes from the result's position.
+    /// Successful whole-file reads reach EOF. Range reads, including reads
+    /// into caller storage, may succeed with fewer bytes than requested.
+    /// On success, the result's byte count identifies the valid prefix of a
+    /// caller buffer. On error, that buffer's contents are unspecified.
+    /// A failed read reports its cause and failure state without I/O progress.
     ///
     /// All requested range/buffer lengths must fit the aggregate logical-byte
     /// budget before dispatch. Whole files share the remaining returned-data

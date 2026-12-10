@@ -91,7 +91,7 @@ pub mod internal {
         NativeDirectoryCursor, NativeDirectoryPage, native_directory_pages,
         native_directory_pages_with_cursors,
     };
-    pub use super::read::{ReadRequest, consume_ops, read_batch};
+    pub use super::read::{ReadRequest, consume_ops, public_read_results, read_batch};
     pub use super::support::FsReadResult as OwnedReadResult;
 }
 

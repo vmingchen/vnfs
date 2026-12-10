@@ -5397,9 +5397,10 @@ struct ReadOutcomes {
     lengths: Vec<usize>,
     malformed: bool,
     fail_first: bool,
-    fail_once: bool,
+    failures_before_success: Option<usize>,
     prefix_eof: bool,
     prefix_errno: Option<i32>,
+    omit_read_prefix: bool,
     prefix_failed: bool,
 }
 handle_contract!(ReadOutcomes);
@@ -5423,7 +5424,10 @@ impl VectorBackend for ReadOutcomes {
             .iter()
             .enumerate()
             .map(|(index, read)| {
-                if self.fail_once && self.calls > 1 {
+                if self
+                    .failures_before_success
+                    .is_some_and(|limit| self.calls > limit)
+                {
                     let VfOffset::At(offset) = read.offset else {
                         unreachable!()
                     };
@@ -5452,9 +5456,13 @@ impl VectorBackend for ReadOutcomes {
                         },
                         std::io::Error::from_raw_os_error,
                     );
-                    let prefix = Some(vfsi_sync::IoProgress::Read(
-                        vfsi_core::api::ReadOutput::owned(0, b"p".to_vec(), self.prefix_eof),
-                    ));
+                    let prefix = (!self.omit_read_prefix).then(|| {
+                        vfsi_sync::IoProgress::Read(vfsi_core::api::ReadOutput::owned(
+                            0,
+                            b"p".to_vec(),
+                            self.prefix_eof,
+                        ))
+                    });
                     return Err(if self.prefix_failed {
                         vfsi_sync::OpError::failed(cause, prefix)
                     } else {
@@ -5972,7 +5980,7 @@ fn native_whole_file_client_retains_siblings_and_error_progress() {
 }
 
 #[test]
-fn public_read_vector_retains_native_outcomes_in_one_batch() {
+fn public_read_vector_discards_partial_data_and_keeps_one_batch() {
     let client = FsClient::new(ReadOutcomes::default());
     let files = client
         .open_batch(&[
@@ -5994,10 +6002,11 @@ fn public_read_vector_retains_native_outcomes_in_one_batch() {
     let error = outcomes[1].as_ref().unwrap_err();
     let _: &std::io::Error = error.cause();
     assert_eq!(error.state(), vfsi_sync::FailureState::Unknown);
-    assert!(
-        matches!(error.progress(), Some(vfsi_sync::IoProgress::Read(prefix))
-        if prefix.data() == Some(b"p"))
+    assert_eq!(
+        vfsi_core::transport_kind(error.cause()),
+        Some(vfsi_core::TransportKind::Other)
     );
+    assert!(error.progress().is_none());
     client.close_files(files).unwrap();
     let backend = client.into_inner().unwrap();
     assert_eq!(backend.calls, 1);
@@ -6005,7 +6014,7 @@ fn public_read_vector_retains_native_outcomes_in_one_batch() {
 }
 
 #[test]
-fn std_io_advances_only_confirmed_prefix_when_a_read_also_fails() {
+fn std_io_reports_the_transport_failure_on_the_first_read() {
     let client = FsClient::new(ReadOutcomes {
         fail_first: true,
         ..Default::default()
@@ -6013,10 +6022,12 @@ fn std_io_advances_only_confirmed_prefix_when_a_read_also_fails() {
     let file = client.open("/file").unwrap();
     let mut buffer = [99; 3];
     let mut io = client.std_io(&file);
-    assert_eq!(io.read(&mut buffer).unwrap(), 1);
-    assert_eq!(buffer, [b'p', 99, 99]);
-    assert!(io.read(&mut [0; 1]).is_err());
-    assert_eq!(io.stream_position().unwrap(), 1);
+    let error = io.read(&mut buffer).unwrap_err();
+    assert_eq!(
+        vfsi_core::transport_kind(&error),
+        Some(vfsi_core::TransportKind::Other)
+    );
+    assert_eq!(io.stream_position().unwrap(), 0);
     drop(io);
     file.close().unwrap();
     let backend = client.into_inner().unwrap();
@@ -8300,22 +8311,23 @@ fn standard_write_all_reports_failure_after_full_acknowledgement_without_retry()
 }
 
 #[test]
-fn std_io_read_prefix_errors_are_reported_before_further_io() {
+fn std_io_failed_read_returns_the_cause_without_advancing() {
     for errno in [libc::EIO, libc::EINTR] {
         let client = FsClient::new(ReadOutcomes {
             fail_first: true,
-            fail_once: true,
+            failures_before_success: Some(1),
             prefix_errno: Some(errno),
             ..Default::default()
         });
         let file = client.open("/file").unwrap();
         let mut io = client.std_io(&file);
-        let mut buffer = [99; 3];
-        assert_eq!(io.read(&mut buffer).unwrap(), 1);
-        assert_eq!(buffer, [b'p', 99, 99]);
-        let error = io.read(&mut [0; 1]).unwrap_err();
+        let error = io.read(&mut [0; 3]).unwrap_err();
         assert_ne!(error.kind(), std::io::ErrorKind::Interrupted);
-        assert_eq!(io.stream_position().unwrap(), 1);
+        assert_eq!(
+            vfsi_core::native_status(&error),
+            Some(vfsi_core::StatusCode::Errno(errno as u32))
+        );
+        assert_eq!(io.stream_position().unwrap(), 0);
         assert_eq!(io.read(&mut [0; 1]).unwrap(), 0);
         drop(io);
         file.close().unwrap();
@@ -8324,14 +8336,15 @@ fn std_io_read_prefix_errors_are_reported_before_further_io() {
 }
 
 #[test]
-fn std_io_read_collectors_retain_prefix_and_report_its_failure_even_at_eof() {
+fn std_io_read_collectors_report_partial_interruptions_without_retry() {
     for eof in [false, true] {
         for failed in [false, true] {
             for errno in [libc::EIO, libc::EINTR] {
                 for string in [false, true] {
                     let client = FsClient::new(ReadOutcomes {
                         fail_first: true,
-                        fail_once: true,
+                        // Recover on a third call so an accidental retry cannot hang the test.
+                        failures_before_success: Some(2),
                         prefix_eof: eof,
                         prefix_errno: Some(errno),
                         prefix_failed: failed,
@@ -8339,26 +8352,53 @@ fn std_io_read_collectors_retain_prefix_and_report_its_failure_even_at_eof() {
                     });
                     let file = client.open("/file").unwrap();
                     let mut io = client.std_io(&file);
-                    let error = if string {
+                    let result = if string {
                         let mut output = String::from("existing");
-                        let error = io.read_to_string(&mut output).unwrap_err();
-                        assert_eq!(output, "existingp");
-                        error
+                        let result = io.read_to_string(&mut output);
+                        assert_eq!(output, "existing");
+                        result
                     } else {
                         let mut output = b"existing".to_vec();
-                        let error = io.read_to_end(&mut output).unwrap_err();
-                        assert_eq!(output, b"existingp");
-                        error
+                        let result = io.read_to_end(&mut output);
+                        assert_eq!(output, b"existing");
+                        result
                     };
-                    assert_ne!(error.kind(), std::io::ErrorKind::Interrupted);
-                    assert_eq!(io.stream_position().unwrap(), 1);
+                    assert_eq!(io.stream_position().unwrap(), 0);
                     drop(io);
                     file.close().unwrap();
-                    assert_eq!(client.into_inner().unwrap().calls, 1);
+                    assert_eq!(
+                        client.into_inner().unwrap().calls,
+                        1,
+                        "collector replayed the failed read for errno {errno}"
+                    );
+                    assert_eq!(
+                        vfsi_core::native_status(&result.unwrap_err()),
+                        Some(vfsi_core::StatusCode::Errno(errno as u32))
+                    );
                 }
             }
         }
     }
+}
+
+#[test]
+fn std_io_read_collectors_retry_interruptions_without_a_prefix() {
+    let client = FsClient::new(ReadOutcomes {
+        fail_first: true,
+        failures_before_success: Some(1),
+        prefix_errno: Some(libc::EINTR),
+        omit_read_prefix: true,
+        ..Default::default()
+    });
+    let file = client.open("/file").unwrap();
+    let mut io = client.std_io(&file);
+    let mut output = b"existing".to_vec();
+    assert_eq!(io.read_to_end(&mut output).unwrap(), 0);
+    assert_eq!(output, b"existing");
+    assert_eq!(io.stream_position().unwrap(), 0);
+    drop(io);
+    file.close().unwrap();
+    assert_eq!(client.into_inner().unwrap().calls, 2);
 }
 
 #[test]

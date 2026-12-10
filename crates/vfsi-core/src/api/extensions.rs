@@ -272,8 +272,8 @@ pub trait VfsiExt: Vfsi {
     /// Collect a read vector only if every input succeeds.
     ///
     /// Short reads remain short. The vector executes once; this helper then
-    /// selects the first error in input order and discards sibling outcomes and
-    /// confirmed error progress. It promises neither stop-on-error nor retry safety.
+    /// selects the first error in input order and discards sibling outcomes.
+    /// It promises neither stop-on-error nor retry safety.
     fn read_batch<'a>(
         &self,
         ops: impl IntoIterator<Item = crate::api::ReadOp<'a, Self::File>>,

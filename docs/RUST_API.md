@@ -369,7 +369,6 @@ selects the lowest request-position failure among reported outcomes, not the
 first completion in wall-clock time. The original error remains primary when
 cleanup fails; failed cleanup retains ownership for later draining. Cleanup
 does not undo creation/truncation, and a lost reply can leave unconfirmed effects.
-Borrowed read buffers can likewise contain partial progress when the call fails.
 
 ### Attribution and retry safety
 
@@ -436,9 +435,9 @@ Consuming `close` and `close_files` perform best-effort cleanup on error.
 `Drop` queues cleanup while a client remains alive. Use `drain_cleanup` to
 observe queued failures; final-owner teardown remains synchronous.
 
-Scalar client/file methods already return standard I/O errors. Standard-library
-`Read`, `Write`, and `Seek` adapters process certainty/progress before moving the
-cause into pending-error state; they do not rebox an already-correct error.
+Scalar client/file methods return standard I/O errors. The standard-I/O adapter
+reports a failed read immediately. After a write acknowledges bytes and then
+fails, the adapter saves the cause to report before further I/O.
 
 The asynchronous facet is deliberately deferred to a separate future crate;
 the synchronous core does not depend on Tokio.
@@ -474,8 +473,8 @@ Each adapter has an independent cursor. Its `read_to_end` and `read_to_string`
 limit newly collected bytes to the client's read budget. On overflow,
 `read_to_end` retains the appended bytes. `read_to_string` appends the collected
 prefix if it is valid UTF-8, and returns the overflow error in either case.
-Both methods leave the cursor at its advanced position, including after a
-one-byte EOF probe. These limits bound logical payloads,
+A failed read leaves the cursor at that read's starting position. Earlier
+successful reads, including a one-byte overflow probe, advance the cursor. These limits bound logical payloads,
 not process RSS or collection performed by arbitrary standard-I/O wrappers.
 
 Directory operations share the same default metadata selection, with or without
@@ -586,13 +585,14 @@ reenter the client. Keep callbacks short and avoid strong observer/client cycles
 
 `Vfsi::vread` returns `VecResult<ReadOutput>`: an outer rejection before
 input dispatch, or one independent outcome per input. Successful siblings remain
-available when another read fails. The result slot identifies the input;
-`OpError` preserves completion state and any confirmed owned or buffered
-prefix through `IoProgress::Read`. The vector does not imply execution order.
+available when another read fails. A read's slot identifies its input.
+The error carries its cause and failure state. A caller buffer is valid through
+`bytes_read()` on success, and its contents are unspecified on failure.
+The vector does not imply execution order.
 
 `VfsiExt::read_batch` is the explicit all-success convenience. It submits the
 vector once, then selects the first failed input in input order and discards
-other outcomes and error progress. Short reads remain short; the helper does
+other outcomes. Short reads remain short; the helper does
 not provide stop-on-error, rollback or retry safety.
 
 `ReadOutput` has private fields. Use `offset()`, `bytes_read()`, `eof()`, `data()`,

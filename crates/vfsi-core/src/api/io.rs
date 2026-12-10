@@ -17,9 +17,9 @@ pub enum SyncMode {
 /// Borrowed standard-I/O adapter with its own cursor, initially zero.
 /// Every I/O request uses the supplied client's vector engine. The file stays
 /// owned by the caller. `read_to_end` and `read_to_string` bound newly collected
-/// bytes by the client's read budget; on failure the cursor may have advanced.
-/// A failed read with a confirmed prefix acknowledges those bytes, then reports
-/// its saved failure before further I/O; collectors retain the prefix on error.
+/// bytes by the client's read budget. A failed read returns its error at
+/// the current position. Collecting reads retain bytes from earlier successful
+/// reads and advance the cursor only for those successes.
 /// Explicitly allocated caller buffers remain caller-managed. `write_all` uses
 /// the standard `Write` loop over single-wave vector writes: acknowledged short
 /// writes advance the cursor, and interruption retries only the remaining bytes.
@@ -36,42 +36,31 @@ pub(super) struct StdIo<'a, C: Vfsi + ?Sized> {
     cursor: Cursor,
 }
 
-// Read prefixes have a known position; write prefixes lack an actual append
-// offset. Keep each pending diagnostic with its corresponding cursor state.
 enum Cursor {
-    At {
-        position: u64,
-        pending: Option<io::Error>,
-    },
+    At(u64),
+    // A failed write may have changed the file without reporting its offset.
     Unresolved(Option<io::Error>),
-}
-impl Cursor {
-    fn at(position: u64) -> Self {
-        Self::At {
-            position,
-            pending: None,
-        }
-    }
 }
 impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
     pub(super) fn new(client: &'a C, file: &'a C::File) -> Self {
         Self {
             client,
             file,
-            cursor: Cursor::at(0),
+            cursor: Cursor::At(0),
         }
     }
 
     fn report_pending_error(&mut self) -> io::Result<()> {
         let error = match &mut self.cursor {
-            Cursor::At { pending, .. } | Cursor::Unresolved(pending) => pending,
+            Cursor::At(_) => return Ok(()),
+            Cursor::Unresolved(pending) => pending,
         };
         error.take().map_or(Ok(()), Err)
     }
 
     fn known_position(&self) -> io::Result<u64> {
         match self.cursor {
-            Cursor::At { position, .. } => Ok(position),
+            Cursor::At(position) => Ok(position),
             Cursor::Unresolved(_) => Err(io::Error::other(
                 "failed write left the cursor unresolved; inspect the error and seek explicitly",
             )),
@@ -98,29 +87,16 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
         if values.len() != 1 {
             return Err(invalid("invalid read count"));
         }
-        let mut pending = None;
-        let value = match values.into_iter().next().expect("validated read count") {
-            Ok(value) => value,
-            Err(error) => {
-                let (cause, state, progress) = error.into_parts();
-                match progress {
-                    None => return Err(cause),
-                    Some(crate::IoProgress::Read(prefix))
-                        if state != crate::FailureState::NotAttempted
-                            && prefix.is_buffered()
-                            && prefix.offset() == position
-                            && prefix.bytes_read() <= length =>
-                    {
-                        if prefix.bytes_read() == 0 {
-                            return Err(cause);
-                        }
-                        pending = Some(crate::internal::errors::suppress_interrupted(cause));
-                        prefix
-                    }
-                    Some(_) => return Err(invalid("invalid read failure progress")),
+        let value = values
+            .into_iter()
+            .next()
+            .expect("validated read count")
+            .map_err(|error| {
+                if error.progress().is_some() {
+                    return invalid("unexpected progress on failed read");
                 }
-            }
-        };
+                error.into_std_read_cause()
+            })?;
         if value.offset() != position
             || value.data().is_some()
             || value.bytes_read() > length
@@ -128,12 +104,8 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
         {
             return Err(invalid("invalid read progress"));
         }
-        let eof = pending.is_none() && value.eof();
-        self.cursor = Cursor::At {
-            position: position + value.bytes_read() as u64,
-            pending,
-        };
-        Ok((value.bytes_read(), eof))
+        self.cursor = Cursor::At(position + value.bytes_read() as u64);
+        Ok((value.bytes_read(), value.eof()))
     }
     fn read_uninterrupted(
         &mut self,
@@ -214,7 +186,7 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
             .offset
             .checked_add(value.bytes_written as u64)
             .ok_or_else(|| self.invalid_write_reply("write offset overflow"))?;
-        self.cursor = Cursor::at(end);
+        self.cursor = Cursor::At(end);
         Ok(value.bytes_written)
     }
 }
@@ -238,7 +210,7 @@ impl<C: Vfsi + ?Sized> Read for StdIo<'_, C> {
             let length = remaining.min(super::DEFAULT_READ_STREAM_CHUNK_BYTES);
             if length == 0 {
                 // Distinguish exact-budget EOF from oversized content without
-                // allocating beyond the budget. A failed probe advances cursor.
+                // allocating beyond the budget. A one-byte success advances the cursor.
                 let (count, _) = self.read_uninterrupted(&mut [0; 1], 1)?;
                 return if count == 0 {
                     Ok(added)
@@ -305,7 +277,7 @@ impl<C: Vfsi + ?Sized> Seek for StdIo<'_, C> {
         self.report_pending_error()?;
         let (base, offset) = match position {
             SeekFrom::Start(position) => {
-                self.cursor = Cursor::at(position);
+                self.cursor = Cursor::At(position);
                 return Ok(position);
             }
             SeekFrom::Current(offset) => (self.known_position()?, offset),
@@ -331,7 +303,7 @@ impl<C: Vfsi + ?Sized> Seek for StdIo<'_, C> {
         let position = i128::from(base) + i128::from(offset);
         let position =
             u64::try_from(position).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        self.cursor = Cursor::at(position);
+        self.cursor = Cursor::At(position);
         Ok(position)
     }
 }

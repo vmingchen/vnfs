@@ -11,10 +11,10 @@ preserve input order, while execution order is backend-defined. Completed work
 is not rolled back, and an ordinary item error does not cancel independent inputs.
 
 An `OpError` retains an index-free standard error, `FailureState`
-(`NotAttempted`, `Failed`, or `Unknown`), and optional `IoProgress` describing
-acknowledged read or write progress. Neither a result position nor an error
-category proves that retrying a mutation is safe. A failed request can follow
-successful chunks of that same request.
+(`NotAttempted`, `Failed`, or `Unknown`). Write failures can also report
+acknowledged bytes, and stream failures can report the offset reached by
+successful callbacks. A result position or error category alone cannot establish
+that retrying a mutation is safe.
 
 Use the cause's `kind()` for portable classification,
 `vnfs::error::native_status(cause)` for optional typed errno/NFS/SMB details, and
@@ -30,15 +30,16 @@ and standard-I/O adapters return `std::io::Error`.
 
 ## Short I/O and ownership
 
-Range reads and default writes can return short progress. A short read without
-EOF does not imply completion. Whole-file reads complete or fail rather than
-truncate. `WriteOptions::new().with_write_all(true)` completes successful short
-writes; it does not replay failed or ambiguous writes or guarantee durability.
+Range reads and default writes can succeed with fewer bytes than requested.
+Whole-file reads reach EOF on success. `WriteOptions::new().with_write_all(true)`
+completes successful short writes; it does not replay failed or ambiguous
+writes or guarantee durability.
 Positional I/O preserves the handle cursor.
 
-`ReadOp::into` borrows caller buffers only during `vread`. Results contain
-offset, byte count, and EOF, but no borrowed buffers; `data()` is `None` for
-these operations. Buffers can contain partial progress even on error.
+`ReadOp::into` borrows caller buffers only during `vread`. A success reports
+offset, byte count, and EOF; `data()` is `None` because the bytes are in the
+caller buffer. On error that buffer's contents are unspecified. Failed reads
+return their cause and failure state without a partial result.
 
 `vclose(&mut files)` returns one outcome per input and disarms every
 confirmed success, even when a sibling fails. Failed or uncertain inputs

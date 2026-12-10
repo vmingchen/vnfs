@@ -21,18 +21,16 @@ pub enum FailureState {
 /// whether the logical operation completed. Counts never describe sibling inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IoProgress {
+    /// Confirmed read prefix for recovery and native I/O consumers.
+    /// [`Vfsi::vread`](crate::api::Vfsi::vread) discards it on failure.
     Read(crate::api::ReadOutput),
     /// Contiguous acknowledged prefix of this input's write payload.
     /// Unknown completion can still mean additional bytes were written.
-    Write {
-        bytes_written: usize,
-    },
+    Write { bytes_written: usize },
     /// End of the contiguous prefix accepted by successful stream callbacks.
     /// The failing callback may have consumed additional bytes; this offset
     /// does not authorize replay or describe un-emitted prefetched data.
-    Stream {
-        next_offset: u64,
-    },
+    Stream { next_offset: u64 },
 }
 
 /// One input's failure, with native cause and completion knowledge.
@@ -43,6 +41,7 @@ pub struct OpError {
     cause: std::io::Error,
     state: FailureState,
     progress: Option<Box<IoProgress>>,
+    interrupted_read_after_progress: bool,
 }
 impl OpError {
     pub fn not_attempted(cause: std::io::Error) -> Self {
@@ -59,6 +58,7 @@ impl OpError {
             cause,
             state,
             progress: progress.map(Box::new),
+            interrupted_read_after_progress: false,
         }
     }
     /// Attach diagnostics without changing completion knowledge or progress.
@@ -76,8 +76,27 @@ impl OpError {
     pub const fn state(&self) -> FailureState {
         self.state
     }
+    /// Confirmed progress, when the operation reports it.
+    /// Application-facing [`Vfsi::vread`](crate::api::Vfsi::vread) errors return `None`.
     pub fn progress(&self) -> Option<&IoProgress> {
         self.progress.as_deref()
+    }
+    pub(crate) fn discard_read_progress(&mut self) {
+        if matches!(self.progress(), Some(IoProgress::Read(read)) if read.bytes_read() != 0)
+            && self.cause.kind() == std::io::ErrorKind::Interrupted
+        {
+            self.interrupted_read_after_progress = true;
+        }
+        self.progress = None;
+    }
+    /// Standard I/O retries plain interruptions. Preserve the cause while
+    /// making an interruption after a confirmed prefix terminal.
+    pub(crate) fn into_std_read_cause(self) -> std::io::Error {
+        if self.interrupted_read_after_progress {
+            crate::internal::errors::suppress_interrupted(self.cause)
+        } else {
+            self.cause
+        }
     }
     /// Move the cause, completion state and confirmed progress into an adapter
     /// without cloning an owned read prefix.
