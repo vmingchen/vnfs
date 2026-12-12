@@ -97,3 +97,63 @@ def test_grouped_fixed_eof_uses_open_size_without_changing_reads(tmp_path, monke
             assert all(stream.closed for stream in groups[-1])
             results.append((sample["arrow_read_calls"], sample["arrow_read_bytes"]))
         assert results[0] == results[1]
+
+
+def test_pipelined_prefetch_replays_arrow_reads(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+
+    import fsspec
+
+    pipeline = runpy.run_path(str(BENCHMARK.with_name("parquet_pipeline.py")))
+    pipeline["_prepare"].__globals__["MAX_COMPOUND_BYTES"] = 32 * 1024
+    tables = benchmark["_make_fixture"](tmp_path, 2, 4, 1024, 1729)
+    paths = {name: f"/{name}" for name in tables}
+    columns = ["row_id", "score", "embedding"]
+    expected = benchmark["_expected"](tables, [1, 3], columns)
+
+    with ExitStack() as stack:
+        sessions = [
+            stack.enter_context(
+                fsspec.filesystem(
+                    "nfs4",
+                    backend="dummy",
+                    dummy_root=str(tmp_path),
+                    skip_instance_cache=True,
+                )
+            )
+            for _ in paths
+        ]
+        executor = stack.enter_context(ThreadPoolExecutor(max_workers=len(sessions)))
+        batches, sample = pipeline["scan_pipelined"](
+            sessions, executor, paths, [1, 3], columns, 512, benchmark["CountingReader"]
+        )
+        assert benchmark["_verify"](batches, expected) == 4096
+        assert sample["nfs_read_bytes"] == sample["arrow_read_bytes"]
+        assert all(not fs._client._fds for fs in sessions)
+
+    sparse = pipeline["PrefetchedFile"](9, [(0, b"ab"), (2, b"cd"), (7, b"hi")])
+    assert sparse.read(4) == b"abcd"
+    with pytest.raises(ValueError, match="unplanned Parquet read"):
+        sparse.read(1)
+
+
+def test_pipeline_submission_failure_releases_waiters_and_pending_work():
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    # No real waiting threads, so this also fails promptly on a regression.
+    pending = Future()
+    pool = Mock()
+    pool.submit.side_effect = [pending, RuntimeError("thread start failed")]
+    with pytest.raises(RuntimeError, match="thread start failed"):
+        benchmark["_warm_workers"](pool, 2)
+    assert pool.submit.call_args_list[0].args[0].__self__.broken
+
+    pipeline = runpy.run_path(str(BENCHMARK.with_name("parquet_pipeline.py")))
+    pool.submit.side_effect = [pending, RuntimeError("thread start failed")]
+    with pytest.raises(RuntimeError, match="thread start failed"):
+        pipeline["scan_pipelined"](
+            [object(), object()], pool, {"a": "/a", "b": "/b"}, [0], ["x"], 1, None
+        )
+    assert pending.cancelled()

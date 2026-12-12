@@ -7,6 +7,23 @@ impl NfsClient {
     /// transfers one OPEN owner to the caller; failures retain no caller handle.
     /// Transport loss affects only the submitted chunk, never earlier handles.
     pub fn openv_path_compound(&mut self, ops: &[PathOpenOp]) -> VecResult<(NfsFh, stateid4)> {
+        self.openv_path_with_attrs(ops, &[], |_, _, _| {})
+    }
+
+    pub(crate) fn openv_path_with_attrs(
+        &mut self,
+        ops: &[PathOpenOp],
+        attr_ids: &[u32],
+        mut capture: impl FnMut(usize, &CompoundRes, usize),
+    ) -> VecResult<(NfsFh, stateid4)> {
+        debug_assert!(
+            attr_ids.is_empty()
+                || ops.iter().all(|op| {
+                    op.access == OPEN4_SHARE_ACCESS_READ
+                        && op.create == OpenCreate::NoCreate
+                        && !op.truncate
+                })
+        );
         if ops.is_empty() {
             return Ok(Vec::new());
         }
@@ -28,7 +45,7 @@ impl NfsClient {
                 )));
             }
         }
-        let per_file = 6;
+        let mut omit_attrs_at = None;
         let reserve = 16;
         let mut global = 0;
         let mut max_items = usize::MAX;
@@ -50,13 +67,28 @@ impl NfsClient {
                 ));
             }
             let chunk_start = global;
+            // A single reader never restores its parent. Spend that operation
+            // on GETATTR instead, including after repacking an oversized batch.
+            let single_reader =
+                !attr_ids.is_empty() && (max_items == 1 || chunk_start + 1 == ops.len());
+            let attr_ids = if omit_attrs_at == Some(chunk_start) {
+                &[][..]
+            } else {
+                attr_ids
+            };
+            let tag: &[u8] = if attr_ids.is_empty() {
+                b"openv1"
+            } else {
+                b"openv_attr"
+            };
+            let per_file = (if single_reader { 4 } else { 6 }) + usize::from(!attr_ids.is_empty());
             let budget = self
-                .op_budget_for(b"openv1", 1 + per_file)
+                .op_budget_for(tag, 1 + per_file)
                 .merged_limit(reserve, per_file);
             let mut cursor = CfhCursor::default();
             let mut map = ExecutionMap::new();
             let mut compound = Compound::new();
-            compound.tag(b"openv1");
+            compound.tag(tag);
             let mut payload = 0;
             while global < ops.len()
                 && map.ranges.len() < max_items
@@ -74,9 +106,12 @@ impl NfsClient {
                 }
                 let op = &ops[global];
                 // Paths were validated before building this compound.
-                let (leaf, count) = cursor
-                    .set_parent(&mut compound, &op.path)
-                    .expect("validated path");
+                let (leaf, count) = if single_reader {
+                    cursor.set_current_parent(&mut compound, &op.path)
+                } else {
+                    cursor.set_parent(&mut compound, &op.path)
+                }
+                .expect("validated path");
                 map.begin(global);
                 map.note_ops(count);
                 match op.create {
@@ -103,15 +138,50 @@ impl NfsClient {
                 map.note_ops(1);
                 compound.getfh();
                 map.note_ops(1);
+                if !attr_ids.is_empty() {
+                    compound.getattr(attr_ids);
+                    map.note_ops(1);
+                }
                 map.end();
                 cursor.descend();
                 payload += 256;
                 global += 1;
             }
+            // Retry only before dispatch. First pack a single reader without
+            // SAVEFH, then omit GETATTR if even that is over the hard cap.
+            // Later inputs still use fused OPEN and metadata.
+            if !attr_ids.is_empty()
+                && map.ranges.len() <= 1
+                && (map.ranges.is_empty()
+                    || CompoundBudget::new(self.max_ops).ensure(&compound).is_err()
+                    || matches!(self.compound_request_fits(&compound), Ok(false)))
+            {
+                if single_reader {
+                    omit_attrs_at = Some(chunk_start);
+                }
+                max_items = 1;
+                global = chunk_start;
+                continue;
+            }
+            // A long parent and a long leaf may each fit separately even
+            // when the plain merged request exceeds the byte limit.
+            if omit_attrs_at == Some(chunk_start)
+                && !map.ranges.is_empty()
+                && matches!(self.compound_request_fits(&compound), Ok(false))
+            {
+                slots[chunk_start] = Some(Err(OpError::not_attempted(
+                    vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
+                        nfsstat4_NFS4ERR_REQ_TOO_BIG,
+                    )),
+                )));
+                max_items = usize::MAX;
+                global = chunk_start + 1;
+                continue;
+            }
             let planning = if map.ranges.is_empty() {
                 Err(RpcError::op(0, nfsstat4_NFS4ERR_TOO_MANY_OPS))
             } else {
-                self.merged_paths_need_repack(b"openv1", 1 + per_file, &compound, map.ranges.len())
+                self.merged_paths_need_repack(tag, 1 + per_file, &compound, map.ranges.len())
                     .and_then(|repack| {
                         if repack {
                             Ok(true)
@@ -160,7 +230,7 @@ impl NfsClient {
                 }
             };
             if resource_rejected_before_mutation(&reply)
-                && self.can_retry_merged_resource(b"openv1", &reply, budget, reserve, per_file)
+                && self.can_retry_merged_resource(tag, &reply, budget, reserve, per_file)
             {
                 global = chunk_start;
                 continue;
@@ -222,6 +292,9 @@ impl NfsClient {
                     .find(|&index| reply.op(index).resop == nfs_opnum4_NFS4_OP_OPEN)
                     .expect("OPEN range");
                 let open = reply.open(open_index);
+                if !attr_ids.is_empty() {
+                    capture(index, &reply, open_index + 2);
+                }
                 if ops[index].create == OpenCreate::Exclusive {
                     verifier_attrs.push((index, verifier_storage_attrs(&open.attrset)));
                 } else if ops[index].truncate && ops[index].create == OpenCreate::NoCreate {
@@ -234,12 +307,22 @@ impl NfsClient {
             }
             self.finalize_path_opens(ops, &mut slots, &verifier_attrs);
             if let Some(failure) = report.failure {
-                slots[failure.caller] = Some(Err(OpError::failed(
-                    vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
-                        failure.status,
-                    )),
-                    None,
-                )));
+                let index = failure.op_index;
+                if !attr_ids.is_empty() && reply.op(index).resop == nfs_opnum4_NFS4_OP_GETATTR {
+                    // OPEN and GETFH succeeded. Keep the exact owner so the
+                    // caller can retry metadata or close it without reopening.
+                    slots[failure.caller] = Some(Ok((
+                        NfsFh::from_nfs_fh(reply.getfh(index - 1)),
+                        reply.open(index - 2).stateid,
+                    )));
+                } else {
+                    slots[failure.caller] = Some(Err(OpError::failed(
+                        vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
+                            failure.status,
+                        )),
+                        None,
+                    )));
+                }
                 // RFC COMPOUND stops at that actual protocol operation.
                 // Repack only later logical inputs, never a successful OPEN.
                 global = failure.caller + 1;

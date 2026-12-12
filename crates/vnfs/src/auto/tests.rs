@@ -1006,7 +1006,7 @@ fn live_dangling_symlink_keeps_kernel_routing() {
     assert!(matches!(&source.route, Route::Nfs(_)));
     let off_mount = fixture.path().join("off-mount");
     std::os::unix::fs::symlink(local.path().join("missing"), &off_mount).unwrap();
-    assert!(!host_client.mounted_copy_path_on(&off_mount, true, &mount_table, &source.route));
+    assert!(!host_client.mounted_path_on_route(&off_mount, true, &mount_table, &source.route));
     let source_link = fixture.path().join("preserved-link");
     let existing = host_client
         .vcopy(&[(&source_link, &off_mount)], preserve_link)
@@ -2170,6 +2170,47 @@ fn live_entry_mutations_keep_final_symlinks_on_their_parent_route() {
 
 #[test]
 #[ignore = "requires VFSI_AUTO_TEST_MOUNT pointing to a direct NFS mount"]
+fn live_entry_mutations_share_kernel_route_for_a_symlinked_parent() {
+    let mount = std::env::var("VFSI_AUTO_TEST_MOUNT").expect("mount fixture");
+    let fixture = tempfile::tempdir_in(mount).unwrap();
+    let root = fixture.path();
+    let client = Auto::new(root).unwrap();
+
+    fs::create_dir(root.join("real")).unwrap();
+    fs::write(root.join("real/source"), b"through parent alias").unwrap();
+    std::os::unix::fs::symlink("real", root.join("alias")).unwrap();
+    assert_eq!(client.route_for("alias/source"), AutoRoute::Posix);
+    require_live_direct_route(&client, Path::new("real/source"));
+
+    let outcomes = client
+        .vhardlink(&[
+            ("alias/source", "real/link-a"),
+            ("real/source", "alias/link-b"),
+        ])
+        .unwrap();
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+
+    let outcomes = client
+        .vrename(
+            &[
+                ("alias/link-a", "real/moved-a"),
+                ("real/link-b", "alias/moved-b"),
+            ],
+            crate::RenameMode::Replace,
+        )
+        .unwrap();
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    let source = fs::metadata(root.join("real/source")).unwrap();
+    for name in ["real/moved-a", "real/moved-b"] {
+        assert_eq!(fs::metadata(root.join(name)).unwrap().ino(), source.ino());
+        assert_eq!(fs::read(root.join(name)).unwrap(), b"through parent alias");
+    }
+    assert!(!root.join("real/link-a").exists());
+    assert!(!root.join("real/link-b").exists());
+}
+
+#[test]
+#[ignore = "requires VFSI_AUTO_TEST_MOUNT pointing to a direct NFS mount"]
 fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_copy() {
     let mount =
         PathBuf::from(std::env::var("VFSI_AUTO_TEST_MOUNT").expect("mount fixture is required"));
@@ -2423,6 +2464,62 @@ fn live_remove_keeps_each_route_error_without_replay() {
     assert!(script.is_consumed());
     assert_eq!(client.read(&remote_file).unwrap(), b"keep");
     assert_eq!(fs::read(&local_file).unwrap(), b"keep");
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
+#[ignore = "requires VFSI_AUTO_TEST_MOUNT pointing to a direct NFS mount"]
+fn live_scalar_close_reports_the_application_operand() {
+    use vfsi_core::internal::{
+        errors,
+        faults::{FaultScript, OpenFaultPoint},
+    };
+
+    let mount = std::env::var("VFSI_AUTO_TEST_MOUNT").expect("mount fixture");
+    let fixture = tempfile::tempdir_in(mount).unwrap();
+    let path = fixture.path().join("file");
+    let client = Auto::new("/").unwrap();
+    // Keep setup on the direct route. A kernel write delegation can cause
+    // NFS4ERR_DELAY on the test OPEN before the CLOSE fault is reached.
+    client.write(&path, b"contents").unwrap();
+    let resolved = client.resolve(&path, &read_mounts(false));
+    let Route::Nfs(connection) = resolved.route else {
+        panic!("fixture must use direct NFS");
+    };
+    assert_ne!(
+        resolved.path, path,
+        "the public path must differ from the export path"
+    );
+
+    let mut backend = vfsi_nfs::NfsClientBuilder::new(connection.spec.server.as_ref())
+        .root(&connection.spec.export)
+        .minor_version(Some(connection.spec.minor))
+        .connect()
+        .unwrap();
+    let script = Arc::new(FaultScript::one(
+        OpenFaultPoint::BeforeCloseDispatch { index: 0 },
+        std::io::Error::from_raw_os_error(libc::EIO),
+    ));
+    backend.set_fault_injector(script.clone());
+    client.connections.lock().unwrap().insert(
+        connection.spec.id,
+        Arc::new(routing::NfsConnectionState {
+            client: FsClient::new(backend),
+            ..(*connection).clone()
+        }),
+    );
+    let mut file = client.open(&path).unwrap();
+    let error = file.try_close().unwrap_err();
+    assert!(script.is_consumed());
+    assert_eq!(errors::operation(&error), Some("close"));
+    assert_eq!(errors::path(&error), Some(path.as_path()));
+    assert_eq!(
+        vfsi_core::native_status(&error),
+        Some(vfsi_core::StatusCode::Errno(libc::EIO as u32))
+    );
+    assert!(!file.is_closed());
+    file.try_close().unwrap();
+    assert!(file.is_closed());
 }
 
 #[cfg(feature = "test-faults")]

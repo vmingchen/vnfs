@@ -33,6 +33,15 @@ def test_grouped_wrappers_preserve_formats_and_batch_opens(
         return original(paths, modes)
 
     monkeypatch.setattr(fs._client, "open_many", record)
+    if fs._use_compound_open_attrs():
+        open_read = fs._client._open_read_many_with_attrs
+
+        def record_read(paths):
+            batches.append((paths, ["rb"] * len(paths)))
+            return open_read(paths)
+
+        monkeypatch.setattr(fs._client, "_open_read_many_with_attrs", record_read)
+
     write_mode = "wt" if text else "wb"
     entries = [
         OpenFile(
@@ -70,6 +79,8 @@ def test_grouped_wrappers_preserve_formats_and_batch_opens(
     with OpenFiles(entries, mode=read_mode, fs=fs) as readers:
         assert [reader.read() for reader in readers] == [value, value]
     assert len(batches) == 2
+    assert batches[1][0] == batches[0][0]
+    assert batches[1][1] == ["rb", "rb"]
     assert all(reader.closed for reader in readers)
     assert not fs._client._fds
 
@@ -534,3 +545,89 @@ def test_buffered_whole_read_handles_shrink(fs):
             writer.truncate(2)
         assert file.read() == b"ab"
         assert file.tell() == 2
+
+
+@pytest.mark.parametrize("separate_groups", [False, True])
+@pytest.mark.parametrize("later_cancelled", [False, True])
+def test_grouped_encoder_close_preserves_later_uncertain_write(
+    dummy_fs, monkeypatch, separate_groups, later_cancelled
+):
+    from vfsi_fsspec._fs import compr
+
+    fs = dummy_fs
+    fs.write_buffering = False
+    known = PermissionError(errno.EACCES, "first write rejected")
+    if later_cancelled:
+        later = KeyboardInterrupt("second write cancelled")
+    else:
+        later = OSError(errno.EIO, "second write completion unknown")
+        later.failure_state = "unknown"
+    errors = iter((known, later))
+    writes = []
+
+    class ClosingEncoder:
+        def __init__(self, sink, mode):
+            self.sink = sink
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+            self.sink.write(b"trailer")
+
+    def fail_write(token, data, offset):
+        writes.append((token, data, offset))
+        raise next(errors)
+
+    monkeypatch.setitem(compr, "trailer-codec", ClosingEncoder)
+    entries = [
+        OpenFile(fs, path, mode="wb", compression="trailer-codec")
+        for path in ("/first", "/second")
+    ]
+    if separate_groups:
+        first, second = (fs.open_many([entry]) for entry in entries)
+        # Bare group members route to the owning group even across cohorts.
+        files = [*first.raw_files, *second.raw_files]
+    else:
+        files = fs.open_many(entries)
+    monkeypatch.setattr(fs._client, "pwrite", fail_write)
+
+    with pytest.raises(type(later)) as caught:
+        fs.commit_many(files)
+    assert caught.value is later
+    if later_cancelled:
+        assert later.__cause__ is known
+    assert [(data, offset) for _, data, offset in writes] == [(b"trailer", 0)] * 2
+    assert not fs._client._fds
+    assert all(file.closed for file in files)
+
+
+def test_commit_many_keeps_real_write_failure_ahead_of_poisoned_writer(
+    dummy_fs, monkeypatch
+):
+    fs = dummy_fs
+    fs.write_buffering = True
+    first, second = (
+        fs.open_many([OpenFile(fs, path, "wb")])[0] for path in ("/first", "/second")
+    )
+    first.write(b"first payload")
+    second.write(b"second payload")
+    local_failure = MemoryError("could not allocate spool")
+    rejected = PermissionError(errno.EACCES, "server rejected first write")
+
+    def fail_stage(data):
+        raise local_failure
+
+    def fail_write(*args):
+        raise rejected
+
+    monkeypatch.setattr(second._write_spool, "write", fail_stage)
+    with pytest.raises(MemoryError) as caught:
+        second.flush()
+    assert caught.value is local_failure
+    monkeypatch.setattr(fs._client, "pwritev", fail_write)
+
+    with pytest.raises(PermissionError) as caught:
+        fs.commit_many([first, second])
+    assert caught.value is rejected
+    assert first.closed and second.closed
+    assert not fs._client._fds

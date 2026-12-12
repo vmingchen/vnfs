@@ -42,6 +42,18 @@ except ImportError:
         return first.casefold() == second.casefold()
 
 
+def _positive_index(value, name):
+    if not isinstance(value, bool):
+        try:
+            index = operator.index(value)
+        except TypeError:
+            pass
+        else:
+            if index > 0:
+                return index
+    raise ValueError(f"{name} must be a positive integer")
+
+
 class _LegacyLocalPipelineReader(_RawVfsiFile):
     """Preflight reopens for shared engines without nonblocking OPEN."""
 
@@ -126,7 +138,7 @@ class Nfs4FileSystem(_VfsiFileSystem):
                     "mount= cannot be combined with explicit connection options"
                     + (": " + ", ".join(supplied) if supplied else "")
                 )
-            config = self._native_module.discover_mount(os.fspath(mount))
+            config = self._native_module.discover_mount(mount)
             self.mount = os.fspath(config.local_path)
             self.read_only = config.read_only
             kwargs.update(
@@ -168,32 +180,14 @@ class Nfs4FileSystem(_VfsiFileSystem):
             raise TypeError("on_chunk must be callable")
         if workers is None:
             workers = min(3, self.connection_pool_size)
-        limits = {}
-        for name, value in (
-            ("workers", workers),
-            ("chunk_size", chunk_size),
-            ("max_in_flight", max_in_flight),
-            ("max_buffered_bytes", max_buffered_bytes),
-        ):
-            try:
-                if isinstance(value, bool):
-                    raise TypeError
-                value = operator.index(value)
-            except TypeError:
-                raise ValueError(f"{name} must be a positive integer") from None
-            if value <= 0:
-                raise ValueError(f"{name} must be a positive integer")
-            limits[name] = value
-        workers = limits["workers"]
-        chunk_size = limits["chunk_size"]
-        max_in_flight = limits["max_in_flight"]
-        max_buffered_bytes = limits["max_buffered_bytes"]
-        if workers < 1 or workers > self.connection_pool_size:
+        workers = _positive_index(workers, "workers")
+        chunk_size = _positive_index(chunk_size, "chunk_size")
+        max_in_flight = _positive_index(max_in_flight, "max_in_flight")
+        max_buffered_bytes = _positive_index(max_buffered_bytes, "max_buffered_bytes")
+        if workers > self.connection_pool_size:
             raise ValueError("workers must be between 1 and connection_pool_size")
-        if not 0 < chunk_size <= min(1 << 20, self.read_all_max_total_bytes):
+        if chunk_size > min(1 << 20, self.read_all_max_total_bytes):
             raise ValueError("chunk_size must be positive and at most 1 MiB")
-        if max_in_flight < 1:
-            raise ValueError("max_in_flight must be positive")
         in_flight_limit = min(max_in_flight, workers)
         if in_flight_limit * chunk_size > max_buffered_bytes:
             raise ValueError("read-ahead exceeds max_buffered_bytes")
@@ -265,7 +259,6 @@ class Nfs4FileSystem(_VfsiFileSystem):
                 readers[index] = reader_type(
                     self, internal, "rb", fd=fd, **reader_options
                 )
-            attrs_by_reader = []
             for reader in readers:
                 fd = reader._ensure_open()
                 try:
@@ -290,19 +283,19 @@ class Nfs4FileSystem(_VfsiFileSystem):
                 reader._last_attrs = attrs
                 reader._identity = _handle_identity(attrs)
                 reader._identity_required = True
-                attrs_by_reader.append(attrs)
             identity = readers[0]._identity
             if len(readers) > 1 and (
                 identity is None
                 or any(reader._identity != identity for reader in readers[1:])
             ):
                 raise _stale_handle_error(internal)
-            attrs = attrs_by_reader[0]
-            size = attrs.get("size")
+            size = readers[0]._last_attrs.get("size")
             if size is None:
                 raise OSError(
                     errno.EIO, "pipelined read requires file size metadata", internal
                 )
+            if size == 0:
+                return 0
 
             def read_exact(reader, offset, length):
                 # Restore this worker's own pinned handle first. Then ensure

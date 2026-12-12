@@ -13,6 +13,8 @@ import pytest
 from fsspec.core import OpenFile, OpenFiles
 from fsspec.spec import AbstractBufferedFile
 
+from ._servers import read_waves_for
+
 
 def _open_files(fs, paths, mode):
     entries = [OpenFile(fs, path, mode=mode) for path in paths]
@@ -312,6 +314,49 @@ def test_background_reader_close_keeps_descriptor_until_prefetch_stops(
         reader.close()
     assert reader.closed
     assert not fs._client._fds and not fs._client._deferred_close
+
+
+@pytest.mark.parametrize("error_type", [OSError, NotImplementedError])
+def test_background_aligned_read_does_not_require_the_next_block(
+    dummy_fs, monkeypatch, error_type
+):
+    fs = dummy_fs
+    fs.pipe_file("/data", b"abcdefghijkl")
+    original = fs._client.pread
+
+    def fail_next_block(token, length, offset):
+        if offset == 4:
+            raise error_type("unreadable next block")
+        return original(token, length, offset)
+
+    monkeypatch.setattr(fs._client, "pread", fail_next_block)
+    with fs.open("/data", "rb", block_size=4, cache_type="background") as reader:
+        assert reader.read(4) == b"abcd"
+        assert reader.cache._fetch_future.exception(timeout=5) is not None
+        reader.seek(8)
+        assert reader.read(4) == b"ijkl"
+        reader.seek(4)
+        with pytest.raises(error_type, match="unreadable next block"):
+            reader.read(4)
+        assert reader.tell() == 4
+
+
+def test_background_demand_reads_each_block_once_when_lru_is_smaller(
+    dummy_fs, monkeypatch
+):
+    fs = dummy_fs
+    fs.pipe_file("/data", b"abcdefgh")
+    reads = _record_calls(monkeypatch, fs._client, "pread")
+    with fs.open(
+        "/data",
+        "rb",
+        block_size=4,
+        cache_type="background",
+        cache_options={"maxblocks": 1},
+    ) as reader:
+        assert reader.read(8) == b"abcdefgh"
+        assert [(args[2], args[1]) for args, _ in reads] == [(0, 4), (4, 4)]
+        assert reader.cache._fetch_future is None
 
 
 def test_background_cache_keeps_grouped_foreground_reads(dummy_fs, monkeypatch):
@@ -2275,20 +2320,24 @@ def test_persistent_blockcache_refreshes_network_generation(
 
 
 @pytest.mark.parametrize("fs_fixture", ["nfs_fs"])
-def test_file_buffering_smoke_on_network_backends(request, fs_fixture, tmp_path):
+def test_file_buffering_smoke_on_network_backends(
+    request, fs_fixture, tmp_path, monkeypatch
+):
     fs = request.getfixturevalue(fs_fixture)
     fs.mkdir("/buffer-smoke", create_parents=True)
     read_paths = [f"/buffer-smoke/read-{index}" for index in range(4)]
     fs.pipe({path: bytes([65 + index]) * 16 for index, path in enumerate(read_paths)})
 
+    expected = read_waves_for(fs, len(read_paths))
+    reads = _record_calls(monkeypatch, fs._client, "preadv")
     with _open_files(fs, read_paths, "rb") as files:
         fs._client.compound_stats()
         assert [file.read(4) for file in files] == [
             bytes([65 + index]) * 4 for index in range(4)
         ]
         read_compounds = fs._client.compound_stats()[0]
-        if fs.backend == "nfs":
-            assert read_compounds == 1, read_compounds
+        assert read_compounds == expected
+        assert [len(args[0]) for args, _ in reads] == [len(read_paths)]
 
     persistent = fsspec.filesystem(
         "blockcache",
@@ -2305,8 +2354,7 @@ def test_file_buffering_smoke_on_network_backends(request, fs_fixture, tmp_path)
                 bytes([65 + index]) * 4 for index in range(4)
             ]
             persistent_read_compounds = fs._client.compound_stats()[0]
-            if fs.backend == "nfs":
-                assert persistent_read_compounds == 1, persistent_read_compounds
+            assert persistent_read_compounds == expected
 
         fs.pipe_file(read_paths[0], b"same-client-replacement")
         with persistent.open(read_paths[0], "rb") as file:
@@ -3394,3 +3442,31 @@ def test_grouped_codec_close_retries_backing_cleanup(
     affected.close()
     assert first.closed and affected.closed
     assert not pool._fds
+
+
+def test_grouped_read_preserves_sibling_outcomes_during_session_transition(
+    dummy_fs, monkeypatch
+):
+    fs = dummy_fs
+    paths = ["/unavailable", "/healthy"]
+    fs.pipe(dict.fromkeys(paths, b"data"))
+    timeout = TimeoutError("native read timed out during session transition")
+    files = fs.open_many([OpenFile(fs, path, "rb") for path in paths])
+    reads = []
+
+    def read(fds, offsets, lengths):
+        reads.append((fds, offsets, lengths))
+        return [timeout, b"data"]
+
+    monkeypatch.setattr(fs._client, "preadv", read)
+    try:
+        with fs._client._session_transition():
+            data, errors = files[0]._buffer_group._pread_many_once(
+                files, [0, 0], [4, 4]
+            )
+        assert data == [None, b"data"]
+        assert errors == {0: timeout}
+        assert len(reads) == 1
+    finally:
+        fs.commit_many(files)
+    assert not fs._client._fds

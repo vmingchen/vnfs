@@ -133,9 +133,10 @@ per-operation mount lookups to the resulting direct NFS client.
 credential mount aliases. Each opened `AutoFile` retains its selected client
 and route. Cross-client link and rename return `EXDEV`; cross-client native
 COPY returns unsupported so helpers can stream through the resolved clients.
-Operations do not switch to kernel I/O after resolution. Unsupported mounts,
+Operations keep their selected route through execution. Unsupported mounts,
 symlinks, and nested-mount tree roots can select the POSIX route during
-initial discovery.
+initial discovery. A link or rename may use POSIX for both operands when
+one requires kernel path resolution on their shared mount.
 
 ### Application contracts and backend types
 

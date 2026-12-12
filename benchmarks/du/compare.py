@@ -108,6 +108,8 @@ def main(args):
                         result['samples'].append(row)
                         (args.output/'results.json').write_text(json.dumps(result,indent=2)+'\n')
                         print(stem.name,round(row['elapsed_ns']/1e6,3),row.get('wire',{}).get('rpc_calls'),flush=True)
+    if run.sha(frozen) != provenance['binary_sha256']:
+        raise ValueError('frozen binary changed during measurement')
     assert run.sha(candidate)==candidate_hash
     assert source == source_patch(args.candidate)
     assert library == source_patch(args.library)

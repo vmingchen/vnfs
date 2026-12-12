@@ -348,6 +348,16 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
             break;
         };
         let owner = front.0;
+        if policy.recursive()
+            && front.2 == 0
+            && front.1.as_os_str().len() > budget.remaining_path_bytes()
+        {
+            completed[owner] = Err(OpError::not_attempted(std::io::Error::from_raw_os_error(
+                libc::EFBIG,
+            ))
+            .with_context("vector traversal", front.1.as_ref()));
+            continue;
+        }
         let validate_final = policy.recursive()
             || (policy.allow_symlink_components() && !policy.allow_final_symlink());
         if validate_final && front.2 == 0 {
@@ -871,6 +881,56 @@ mod traversal_tests {
                 visit_roots.len(),
             )
         }
+    }
+
+    #[test]
+    fn recursive_visit_rejects_over_budget_root_before_io() {
+        let roots = ["/a", "/too-long", "/b"];
+        let mut validated = Vec::new();
+        let mut fetched = Vec::new();
+        let results = visit_directory_pages(
+            &roots,
+            ListDirOptions::new()
+                .with_recursive(true)
+                .with_max_path_bytes(4),
+            ResourceLimits::default(),
+            |_| Ok(1),
+            |path| {
+                validated.push(path.to_path_buf());
+                Ok(())
+            },
+            |paths, _, _, _, _| {
+                fetched.extend(paths.iter().map(|path| path.to_path_buf()));
+                Ok(paths
+                    .iter()
+                    .map(|path| {
+                        Ok((
+                            crate::DirectoryListing {
+                                path: path.to_path_buf(),
+                                entries: Vec::new(),
+                            },
+                            None,
+                            Vec::new(),
+                        ))
+                    })
+                    .collect())
+            },
+            |_, _| Ok(std::ops::ControlFlow::Continue(())),
+        )
+        .unwrap();
+        assert_eq!(validated, [Path::new("/a"), Path::new("/b")]);
+        assert_eq!(fetched, validated);
+        assert_eq!(
+            *results[0].as_ref().unwrap(),
+            crate::TraversalCompletion::Complete
+        );
+        assert_eq!(
+            *results[2].as_ref().unwrap(),
+            crate::TraversalCompletion::Complete
+        );
+        let error = results[1].as_ref().unwrap_err();
+        assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+        assert_eq!(error.cause().kind(), std::io::ErrorKind::FileTooLarge);
     }
 
     #[test]

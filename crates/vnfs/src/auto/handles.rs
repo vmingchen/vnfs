@@ -39,6 +39,7 @@ impl AutoDir {
             AutoDirInner::Posix(dir) => dir.try_close(),
             AutoDirInner::Nfs(dir) => dir.try_close(),
         }
+        .map_err(|error| vfsi_core::internal::errors::with_context(error, "close_dir", &self.path))
     }
     pub fn close(mut self) -> VfResult<()> {
         self.try_close()
@@ -109,12 +110,10 @@ impl AutoFile {
             AutoFileInner::Posix(file) => file.try_close(),
             AutoFileInner::Nfs(file) => file.try_close(),
         }
+        .map_err(|error| vfsi_core::internal::errors::with_context(error, "close", &self.path))
     }
-    pub fn close(self) -> VfResult<()> {
-        match self.inner {
-            AutoFileInner::Posix(file) => file.close(),
-            AutoFileInner::Nfs(file) => file.close(),
-        }
+    pub fn close(mut self) -> VfResult<()> {
+        self.try_close()
     }
 }
 

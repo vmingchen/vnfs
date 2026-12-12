@@ -5402,6 +5402,7 @@ struct ReadOutcomes {
     prefix_errno: Option<i32>,
     omit_read_prefix: bool,
     prefix_failed: bool,
+    prefix_call: Option<usize>,
 }
 handle_contract!(ReadOutcomes);
 impl VectorBackend for ReadOutcomes {
@@ -5419,6 +5420,10 @@ impl VectorBackend for ReadOutcomes {
         self.lengths.push(reads.len());
         if let Some(error) = self.rejection.take() {
             return Err(error);
+        }
+        let fail_this_call = self.prefix_call == Some(self.calls);
+        if self.prefix_call.is_some() && !fail_this_call {
+            return self.scalar.vread_impl(reads);
         }
         Ok(reads
             .iter()
@@ -5438,7 +5443,7 @@ impl VectorBackend for ReadOutcomes {
                         eof: true,
                     });
                 }
-                if index == 1 || self.fail_first {
+                if index == 1 || self.fail_first || fail_this_call {
                     if self.malformed {
                         return Ok(ReadOutput {
                             file: read.file.clone(),
@@ -5456,9 +5461,13 @@ impl VectorBackend for ReadOutcomes {
                         },
                         std::io::Error::from_raw_os_error,
                     );
+                    let offset = match read.offset {
+                        VfOffset::At(offset) => offset,
+                        _ => 0,
+                    };
                     let prefix = (!self.omit_read_prefix).then(|| {
                         vfsi_sync::IoProgress::Read(vfsi_core::api::ReadOutput::owned(
-                            0,
+                            offset,
                             b"p".to_vec(),
                             self.prefix_eof,
                         ))
@@ -8377,6 +8386,46 @@ fn std_io_read_collectors_report_partial_interruptions_without_retry() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn std_io_read_collectors_report_errors_from_the_overflow_probe() {
+    for errno in [libc::EIO, libc::EINTR] {
+        for string in [false, true] {
+            let client = FsClient::new(ReadOutcomes {
+                scalar: ScalarOnly {
+                    data: b"abp".to_vec(),
+                    ..Default::default()
+                },
+                prefix_call: Some(2),
+                prefix_errno: Some(errno),
+                ..Default::default()
+            })
+            .with_limits(vfsi_sync::ResourceLimits::new().with_max_read_bytes(2));
+            let file = client.open("/file").unwrap();
+            let mut io = client.std_io(&file);
+            let error = if string {
+                let mut output = String::new();
+                let error = io.read_to_string(&mut output).unwrap_err();
+                assert_eq!(output, "ab");
+                error
+            } else {
+                let mut output = Vec::new();
+                let error = io.read_to_end(&mut output).unwrap_err();
+                assert_eq!(output, b"ab");
+                error
+            };
+            assert_ne!(error.kind(), std::io::ErrorKind::Interrupted);
+            assert_eq!(
+                vfsi_core::native_status(&error),
+                Some(vfsi_core::StatusCode::Errno(errno as u32))
+            );
+            assert_eq!(io.stream_position().unwrap(), 2);
+            drop(io);
+            file.close().unwrap();
+            assert_eq!(client.into_inner().unwrap().calls, 2);
         }
     }
 }

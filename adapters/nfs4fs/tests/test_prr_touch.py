@@ -1,5 +1,6 @@
 """Production-review regressions for nontruncating touch."""
 
+import errno
 import time
 
 import pytest
@@ -134,4 +135,26 @@ def test_transactional_touch_preserves_pending_write(fs, pending):
         assert not fs.exists("/target")
     assert fs.cat_file("/target") == expected
     assert [fs._strip_protocol(entry["name"]) for entry in fs.ls("/")] == ["/target"]
+    assert not fs._client._fds
+
+
+def test_transactional_touch_does_not_stage_after_cache_failure(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    failure = OSError(errno.EIO, "cache postflight failed")
+    invalidate = fs._invalidate_namespace
+
+    def fail_touch_cleanup(paths, evict_listings=True, *, follow_final=True):
+        if not evict_listings and paths == ["/failed"]:
+            raise failure
+        return invalidate(paths, evict_listings, follow_final=follow_final)
+
+    monkeypatch.setattr(fs, "_invalidate_namespace", fail_touch_cleanup)
+    with fs.transaction:
+        fs.pipe_file("/healthy", b"prior successful write")
+        with pytest.raises(OSError) as caught:
+            fs.touch("/failed", truncate=False)
+        assert caught.value is failure
+
+    assert fs.cat_file("/healthy") == b"prior successful write"
+    assert not fs.exists("/failed")
     assert not fs._client._fds

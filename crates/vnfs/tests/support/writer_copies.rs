@@ -140,35 +140,28 @@ fn round_robin_bounds_payload_and_open_handles_and_shrinks_chunks() {
 }
 
 #[test]
-fn round_robin_validates_shape_and_zero_client_budget_before_io() {
+fn writer_copies_validate_shape_and_zero_client_budget_before_io() {
     let root = tempfile::tempdir().unwrap();
     let mut fs = Harness::new(root.path());
     fs.fs = fs
         .fs
         .with_limits(ResourceLimits::new().with_max_read_bytes(0));
-    let mut empty: [Vec<u8>; 0] = [];
-    assert!(
-        copy_to_writers(&fs, &[] as &[&str], &mut empty, options(1, 1))
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        test_native_code(
-            copy_to_writers(&fs, &["/missing"], &mut empty, options(1, 1))
-                .unwrap_err()
-                .cause()
-        ),
-        libc::EINVAL as u32
-    );
-    let mut writer = [Vec::new()];
-    assert_eq!(
-        test_native_code(
-            copy_to_writers(&fs, &["/missing"], &mut writer, options(1, 1))
-                .unwrap_err()
-                .cause()
-        ),
-        libc::EINVAL as u32
-    );
+    for schedule in [WriterCopyOptions::new(), options(1, 1)] {
+        let mut empty: [Vec<u8>; 0] = [];
+        assert!(
+            copy_to_writers(&fs, &[] as &[&str], &mut empty, schedule)
+                .unwrap()
+                .is_empty()
+        );
+        let mismatch = copy_to_writers(&fs, &["/missing"], &mut empty, schedule).unwrap_err();
+        assert_eq!(test_native_code(mismatch.cause()), libc::EINVAL as u32);
+
+        let mut writer = [Vec::new()];
+        let limit = copy_to_writers(&fs, &["/missing"], &mut writer, schedule).unwrap_err();
+        assert_eq!(limit.index(), None);
+        assert_eq!(test_native_code(limit.cause()), libc::EFBIG as u32);
+        assert!(writer[0].is_empty());
+    }
     assert_eq!(fs.calls.borrow().opens, 0);
 }
 

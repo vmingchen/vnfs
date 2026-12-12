@@ -127,8 +127,10 @@ credentials, and read-only policy. Reconnect and new sessions made from a
 resolved configuration do not consult the original kernel mount or discovery
 path. `Auto` shares clients across equivalent endpoint/export/version/credential
 mount aliases. Cross-client links and renames return `EXDEV`; native COPY returns
-unsupported so helpers can stream through the resolved clients. These
-operations never switch to kernel I/O after resolution.
+unsupported so helpers can stream through the resolved clients. Initial
+link and rename routing can select the kernel for both operands when either
+requires kernel path resolution on their shared mount. These operations keep
+the selected route through execution.
 
 `Nfs::discover_mount` inspects without connecting. `nfs::mount::NfsMountSession`
 combines a connection with mapping host-local operands to remote paths.

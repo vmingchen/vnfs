@@ -223,7 +223,7 @@ impl Auto {
             _ => None,
         };
         if let Some(path) = mounted
-            && let Some(id) = self.rooted_copy_mount_id(path, true)
+            && let Some(id) = self.rooted_mount_id(path, true)
             && !mounts.nfs_mount_ids.contains(&id)
         {
             return Ok(false);
@@ -322,10 +322,10 @@ impl Auto {
     ) -> bool {
         match (source, destination) {
             (other @ Route::Nfs(_), Route::Posix) => {
-                self.mounted_copy_path_on(to, true, mounts, other)
+                self.mounted_path_on_route(to, true, mounts, other)
             }
             (Route::Posix, other @ Route::Nfs(_)) => {
-                self.mounted_copy_path_on(from, true, mounts, other)
+                self.mounted_path_on_route(from, true, mounts, other)
             }
             _ => false,
         }
@@ -507,20 +507,46 @@ impl Auto {
         }
     }
 
-    pub(super) fn mounted_copy_path_on(
+    pub(super) fn resolve_entry_pair(
+        &self,
+        from: &Path,
+        to: &Path,
+        mounts: &MountTable,
+    ) -> (Resolved, Resolved) {
+        let source = self.resolve_entry(from, mounts);
+        let target = self.resolve_entry(to, mounts);
+        // Both operands must use one backend. If a same-mount operand needs
+        // kernel path resolution, let the kernel resolve both original paths.
+        let use_mounted = match (&source.route, &target.route) {
+            (Route::Posix, direct @ Route::Nfs(_)) => {
+                self.mounted_path_on_route(from, false, mounts, direct)
+            }
+            (direct @ Route::Nfs(_), Route::Posix) => {
+                self.mounted_path_on_route(to, false, mounts, direct)
+            }
+            _ => false,
+        };
+        if use_mounted {
+            (Resolved::posix(from), Resolved::posix(to))
+        } else {
+            (source, target)
+        }
+    }
+
+    pub(super) fn mounted_path_on_route(
         &self,
         path: &Path,
         follow_leaf: bool,
         mounts: &MountTable,
         other: &Route,
     ) -> bool {
-        self.rooted_copy_mount_id(path, follow_leaf)
+        self.rooted_mount_id(path, follow_leaf)
             .and_then(|id| mounts.eligible.iter().find(|mount| mount.id == id))
             .and_then(|mount| self.connection(mount))
             .is_some_and(|connection| Route::Nfs(connection).same_backend(other))
     }
 
-    fn rooted_copy_mount_id(&self, path: &Path, follow_leaf: bool) -> Option<u64> {
+    fn rooted_mount_id(&self, path: &Path, follow_leaf: bool) -> Option<u64> {
         use vfsi_core::path::{normalize_bytes, path_bytes, path_from_bytes};
         use vfsi_local::open_rooted_path;
 
@@ -914,7 +940,7 @@ fn rooted_copy_probe_works_from_a_search_only_root() {
     let mount = path_mount_id(root.path()).unwrap();
     let permissions = fs::metadata(root.path()).unwrap().permissions();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o111)).unwrap();
-    let observed = client.rooted_copy_mount_id(Path::new("alias/missing"), true);
+    let observed = client.rooted_mount_id(Path::new("alias/missing"), true);
     fs::set_permissions(root.path(), permissions).unwrap();
     assert_eq!(observed, Some(mount));
 }

@@ -1,5 +1,8 @@
 """Progress callback coverage for vectorized fsspec transfers."""
 
+import errno
+from contextlib import nullcontext
+
 import pytest
 from fsspec.callbacks import Callback
 
@@ -316,3 +319,68 @@ def test_put_counts_directories_only_after_creation(dummy_fs, tmp_path, occupied
         dummy_fs.put([source], ["/target"], callback=callback)
         _assert_complete(callback, 1)
         assert dummy_fs.isdir("/target")
+
+
+@pytest.mark.parametrize("operation", ["pipe", "batched_put", "streamed_put"])
+@pytest.mark.parametrize(
+    "failure_at", ["child_exit", "parent_update", "suppressed_chunk"]
+)
+def test_caught_callback_failure_discards_only_its_transaction_writer(
+    dummy_fs, tmp_path, operation, failure_at
+):
+    fs = dummy_fs
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.write_bytes(b"ok")
+    second.write_bytes(b"unpublished payload")
+    if operation == "streamed_put":
+        fs.max_batch_bytes = 4
+    failure = OSError(errno.EIO, "callback could not finish")
+
+    class Child(Callback):
+        def __init__(self, destination):
+            super().__init__()
+            self.destination = destination
+
+        def relative_update(self, inc=1):
+            if self.destination == "/second" and failure_at == "suppressed_chunk":
+                raise failure
+            return super().relative_update(inc)
+
+        def __exit__(self, *args):
+            if self.destination == "/second":
+                if failure_at == "child_exit":
+                    raise failure
+                if failure_at == "suppressed_chunk" and args[1] is failure:
+                    return True
+            return super().__exit__(*args)
+
+    class Progress(Callback):
+        def branched(self, path_1, path_2, **kwargs):
+            return Child(path_2)
+
+        def relative_update(self, inc=1):
+            if self.value == 1 and failure_at == "parent_update":
+                raise failure
+            return super().relative_update(inc)
+
+    with fs.transaction:
+        outcome = (
+            nullcontext()
+            if failure_at == "suppressed_chunk"
+            else pytest.raises(OSError)
+        )
+        with outcome as caught:
+            if operation == "pipe":
+                fs.pipe(
+                    {"/first": b"ok", "/second": b"unpublished payload"},
+                    callback=Progress(),
+                )
+            else:
+                fs.put([first, second], ["/first", "/second"], callback=Progress())
+        if caught is not None:
+            assert caught.value is failure
+        assert not hasattr(failure, "index")
+
+    assert fs.cat_file("/first") == b"ok"
+    assert not fs.exists("/second")
+    assert not fs._client._fds

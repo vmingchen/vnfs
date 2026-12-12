@@ -1,5 +1,5 @@
 from os import PathLike
-from typing import Any, Callable, Optional, TypeVar, Union
+from typing import Any, Callable, Optional, SupportsIndex, TypeVar, Union
 
 from vfsi_fsspec import VfsiFile
 from vfsi_fsspec import VfsiFileSystem as _VfsiFileSystem
@@ -55,10 +55,10 @@ class Nfs4FileSystem(_VfsiFileSystem):
         path: Union[str, PathLike[str]],
         on_chunk: Callable[[int, bytes], object],
         *,
-        workers: Optional[int] = None,
-        chunk_size: int = 1_048_576,
-        max_in_flight: int = 8,
-        max_buffered_bytes: int = 16_777_216,
+        workers: Optional[SupportsIndex] = None,
+        chunk_size: SupportsIndex = 1_048_576,
+        max_in_flight: SupportsIndex = 8,
+        max_buffered_bytes: SupportsIndex = 16_777_216,
     ) -> int: ...
 
 class VfsiFileSystem(Nfs4FileSystem):

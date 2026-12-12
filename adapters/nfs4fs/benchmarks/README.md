@@ -201,6 +201,27 @@ bytes returned by file reads to PyArrow, client RPC counts, and Unix
 nanosecond bounds for every scan. The Arrow byte count includes repeat
 reads and excludes data fetched only by kernel read-ahead.
 
+To compare grouped reads and the standard NFSv4 multi-READ pipeline, select
+the three cases explicitly:
+
+```
+python adapters/nfs4fs/benchmarks/selective_parquet.py \
+  --host 127.0.0.1:2049 --fixture-root /export --remote-root du-bench \
+  --mount-root /mnt/nfs --rounds 9 --pipeline-workers 4 \
+  --cases kernel nfs4fs-grouped-fixed-eof nfs4fs-pipelined
+```
+
+The pipeline opens each file on its own preconnected nfs4fs session,
+reads and parses the footer inside the timed scan, then fetches its
+selected column chunks with positioned vector reads. Each request is
+bounded to eight ranges and 512 KiB of requested data before backend
+limits. At most one file per worker is prepared in a cohort. Arrow decodes
+the prepared file ranges in input order, and unexpected range reads fail
+the benchmark. File opens, reads, closes, and batch delivery are timed.
+Use a server verified to support multiple READ operations per compound.
+The existing Linux nfsd compatibility guard still limits a compound to
+one READ on affected servers.
+
 For wire counts on an isolated Linux loopback fixture, capture both directions
 on TCP/2049 with tcpdump, using an immediate capture and a full snap length.
 Decode the capture as follows:

@@ -11,6 +11,7 @@ import time
 import fsspec
 import pytest
 
+from ._servers import read_waves_for
 from .common import run_correctness_suite
 
 
@@ -39,6 +40,49 @@ def test_bulk_cat_preserves_shuffled_unaligned_file_contents(nfs_fs):
     assert nfs_fs.cat_ranges(paths, 3, 15_006, on_error="raise") == [
         payloads[path][3:15_006] for path in paths
     ]
+
+
+def test_compound_reader_open_reuses_metadata_and_preserves_live_eof(nfs_fs):
+    from fsspec.core import OpenFile
+
+    fs = nfs_fs
+    assert (
+        fs._use_compound_open_attrs()
+    ), "live regression requires the new native adapter"
+    for path, data in (("/open-attrs-a", b"abc"), ("/open-attrs-b", b"12345")):
+        with fs.open(path, "wb") as stream:
+            stream.write(data)
+
+    fs._client.rpc_stats()
+    with fs.open("/open-attrs-a", "rb", cache_type="none") as stream:
+        assert fs._client.rpc_stats()[0] == 1
+        assert stream.read(3) == b"abc"
+        with fs.open("/open-attrs-a", "ab") as writer:
+            writer.write(b"de")
+        assert stream.seek(0, os.SEEK_END) == 5
+
+    entries = [
+        OpenFile(fs, path, mode="rb") for path in ("/open-attrs-b", "/open-attrs-a")
+    ]
+    fs._client.rpc_stats()
+    files = fs.open_many(entries, cache_type="none")
+    try:
+        assert fs._client.rpc_stats()[0] == 1
+        assert [stream._buffer_size for stream in files] == [5, 5]
+        assert [stream.read(5) for stream in files] == [b"12345", b"abcde"]
+    finally:
+        fs.commit_many(files)
+
+    fs.symlink("/open-attrs-b", "/open-attrs-link")
+    with fs.open("/open-attrs-link", "rb") as stream:
+        assert stream.read() == b"12345"
+
+    before = set(fs._client._fds)
+    entries.insert(1, OpenFile(fs, "/missing-open-attrs", mode="rb"))
+    with pytest.raises(FileNotFoundError) as error:
+        fs.open_many(entries, cache_type="none")
+    assert error.value.index == 1
+    assert set(fs._client._fds) == before
 
 
 def test_nfs_identity_and_required_server_copy(nfs_fs):
@@ -119,18 +163,12 @@ def test_native_walk_does_not_visit_directories_beyond_depth(
     assert len(tree[-1][1]) == 1
 
 
-def _read_waves(fs, files):
-    """Number of READ compounds needed for `files` independent inputs."""
-    per_compound = fs._client.max_reads_per_compound()
-    return max(1, (files + per_compound - 1) // per_compound)
-
-
 def test_round_trip_bounds(nfs_fs):
     """Bulk operations must use a bounded number of compounds regardless of
     how many files they touch (one-dir batches are constant)."""
     fs = nfs_fs
     n = 20
-    read_waves = _read_waves(fs, n)
+    read_waves = read_waves_for(fs, n)
     for d in ("rt", "mv", "mv2", "cp", "tree"):
         fs.mkdir(f"nfs4:///{d}", create_parents=True)
     for i in range(5):
@@ -251,8 +289,8 @@ def test_round_trips_do_not_scale_with_file_count(nfs_fs):
     assert large[0] <= small[0] + 2, (small, large)
     # READ waves follow the server's safe reads-per-compound limit. The other
     # batched phases must still stay independent of the number of files.
-    assert small[1] <= _read_waves(fs, 5) + 3, small
-    assert large[1] <= _read_waves(fs, 20) + 3, large
+    assert small[1] <= read_waves_for(fs, 5) + 3, small
+    assert large[1] <= read_waves_for(fs, 20) + 3, large
     for small_c, large_c in zip(small[2:], large[2:]):
         assert large_c <= small_c + 1, (small, large)
 

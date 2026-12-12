@@ -100,6 +100,20 @@ def test_cached_generation_rejects_replacement_during_open(
         assert cached._metadata.cached_files[-1]["/data"]["identity"] == old_identity
         assert not target._client._fds
         assert not target._client._deferred_close
+
+        monkeypatch.setattr(target._client, method, original)
+        if grouped:
+            entries = OpenFiles(
+                [OpenFile(cached, "/data", mode="rb")], mode="rb", fs=cached
+            )
+            with entries as files:
+                assert files[0].read() == b"xxxxYYYY"
+        else:
+            with cached.open("/data", "rb", block_size=4) as file:
+                assert file.read() == b"xxxxYYYY"
+        cached.load_cache()
+        assert cached._metadata.cached_files[-1]["/data"]["identity"] != old_identity
+        assert not target._client._fds
     finally:
         cached.clear_cache()
         target.close()

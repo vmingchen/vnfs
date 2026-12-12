@@ -2251,3 +2251,141 @@ def test_missing_readonly_seed_source_rebases_group_error(tmp_path, monkeypatch)
             pytest.fail("missing source unexpectedly opened")
         assert error.value.index == 1
         assert error.value.filename == "/later"
+
+
+@pytest.mark.parametrize("late_cache", [False, True])
+@pytest.mark.parametrize("alias_type", ["symlink", "casefold"])
+@pytest.mark.parametrize("operation", ["replace", "replace_after_race", "remove"])
+def test_namespace_mutation_invalidates_cache_refilled_through_alias(
+    dummy_fs, tmp_path, monkeypatch, late_cache, alias_type, operation
+):
+    fs = dummy_fs
+    fs.pipe({"/target": b"old!", "/unrelated": b"keep"})
+    if operation == "replace_after_race":
+        fs.pipe_file("/intermediate", b"mid!")
+    alias = "/alias" if alias_type == "symlink" else "/TARGET"
+    if alias_type == "symlink":
+        fs.symlink("target", alias)
+    else:
+        # Emulate a case-insensitive export at the native lookup boundary.
+        def folded(method, many=False):
+            def call(paths, *args, **kwargs):
+                if many:
+                    paths = ["/target" if path == alias else path for path in paths]
+                elif paths == alias:
+                    paths = "/target"
+                return method(paths, *args, **kwargs)
+
+            return call
+
+        for name in ("stat", "lstat", "open"):
+            monkeypatch.setattr(fs._client, name, folded(getattr(fs._client, name)))
+        for name in ("exists_many", "stat_many", "lstat_many", "read_all_many"):
+            monkeypatch.setattr(
+                fs._client, name, folded(getattr(fs._client, name), many=True)
+            )
+
+    def make_cache():
+        return fsspec.filesystem(
+            "blockcache",
+            fs=fs,
+            cache_storage=str(tmp_path / "cache"),
+            cache_check=0,
+            expiry_time=0,
+            check_files=False,
+            skip_instance_cache=True,
+        )
+
+    cache = None if late_cache else make_cache()
+    if operation != "remove":
+        method = "rename_many"
+    else:
+        method = "_remove_many_typed" if fs._native_has_typed_remove else "remove_many"
+    mutate = getattr(fs._client, method)
+    unrelated_backings = []
+
+    def refill_before_mutation(*args, **kwargs):
+        nonlocal cache
+        if operation == "replace_after_race":
+            # A concurrent rename makes the refill belong to neither the
+            # preflight inode nor the final publication.
+            mutate([(fs._native_path("/intermediate"), fs._native_path("/target"))])
+        if cache is None:
+            cache = make_cache()
+        with cache.open(alias, "rb") as reader:
+            assert reader.read() == (
+                b"mid!" if operation == "replace_after_race" else b"old!"
+            )
+        with cache.open("/unrelated", "rb") as reader:
+            assert reader.read() == b"keep"
+        unrelated_backings.append(cache._metadata.cached_files[-1]["/unrelated"]["fn"])
+        return mutate(*args, **kwargs)
+
+    if cache is not None:
+        with cache.open(alias, "rb") as reader:
+            assert reader.read() == b"old!"
+    monkeypatch.setattr(fs._client, method, refill_before_mutation)
+    try:
+        if operation != "remove":
+            with fs.transaction:
+                fs.pipe_file("/target", b"new!")
+            assert fs.cat_file(alias) == b"new!"
+            with cache.open(alias, "rb") as reader:
+                assert reader.read() == b"new!"
+        else:
+            fs.rm_file("/target")
+            with pytest.raises(FileNotFoundError):
+                fs.cat_file(alias)
+            with pytest.raises(FileNotFoundError):
+                with cache.open(alias, "rb"):
+                    pytest.fail("removed path reopened from cache")
+        assert len(unrelated_backings) == 1
+        with cache.open("/unrelated", "rb") as reader:
+            assert reader.read() == b"keep"
+        assert (
+            cache._metadata.cached_files[-1]["/unrelated"]["fn"]
+            == unrelated_backings[0]
+        )
+        assert not fs._client._fds
+    finally:
+        if cache is not None:
+            cache.clear_cache()
+
+
+@pytest.mark.parametrize("replace_before_publication", [False, True])
+def test_publication_retires_stable_alias_staled_by_an_external_change(
+    dummy_fs, tmp_path, replace_before_publication
+):
+    fs = dummy_fs
+    fs.pipe({"/target": b"old!", "/other": b"middle"})
+    fs.symlink("target", "/alias")
+    cache = fsspec.filesystem(
+        "blockcache",
+        fs=fs,
+        cache_storage=str(tmp_path / "cache"),
+        cache_check=0,
+        expiry_time=0,
+        check_files=False,
+        skip_instance_cache=True,
+    )
+
+    try:
+        with cache.open("/alias", "rb") as reader:
+            assert reader.read() == b"old!"
+        root = tmp_path / "root"
+        if replace_before_publication:
+            (root / "other").replace(root / "target")
+            # Even a current cache entry under the destination spelling
+            # cannot certify other cached aliases of the destination.
+            with cache.open("/target", "rb") as reader:
+                assert reader.read() == b"middle"
+        else:
+            (root / "target").unlink()
+
+        with fs.transaction:
+            fs.pipe_file("/target", b"new!")
+        assert fs.cat_file("/alias") == b"new!"
+        with cache.open("/alias", "rb") as reader:
+            assert reader.read() == b"new!"
+    finally:
+        cache.clear_cache()

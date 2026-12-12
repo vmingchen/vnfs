@@ -212,6 +212,7 @@ impl<C: Vfsi + ?Sized> Read for StdIo<'_, C> {
                 // Distinguish exact-budget EOF from oversized content without
                 // allocating beyond the budget. A one-byte success advances the cursor.
                 let (count, _) = self.read_uninterrupted(&mut [0; 1], 1)?;
+                self.report_pending_error()?;
                 return if count == 0 {
                     Ok(added)
                 } else {
@@ -229,6 +230,7 @@ impl<C: Vfsi + ?Sized> Read for StdIo<'_, C> {
             output.truncate(start + result.as_ref().map_or(0, |(count, _)| *count));
             let (count, eof) = result?;
             added += count;
+            self.report_pending_error()?;
             if eof {
                 return Ok(added);
             }

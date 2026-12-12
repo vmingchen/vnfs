@@ -19,7 +19,7 @@ import weakref
 from collections import OrderedDict, deque, namedtuple
 from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import copy
 from functools import partial
@@ -225,6 +225,24 @@ def _check_transfer_destination(source, path, identity, index=None):
         raise _oserror(error, path, index=index)
 
 
+def _local_transfer_size(path, index):
+    try:
+        attrs = os.stat(path)
+    except OSError as error:
+        _oserror(error, path, index=index)
+        raise
+    return _require_regular_local_file(attrs, path, index).st_size
+
+
+def _make_local_transfer_directory(local, path, index):
+    try:
+        local.makedirs(path, exist_ok=True)
+    except OSError as error:
+        if index is not None:
+            _oserror(error, path, index=index)
+        raise
+
+
 @contextmanager
 def _open_local_transfer(path, mode, index=None, *, transfer_source=None):
     # Validate twice: a FIFO can replace the path after the first stat. Do
@@ -233,8 +251,10 @@ def _open_local_transfer(path, mode, index=None, *, transfer_source=None):
         _require_regular_local_file(
             os.stat(path), path, index, allow_character=mode == "wb"
         )
-    except FileNotFoundError:
-        if mode == "rb":
+    except OSError as error:
+        if mode == "rb" or not isinstance(error, FileNotFoundError):
+            if index is not None:
+                _oserror(error, path, index=index)
             raise
 
     attrs = None
@@ -257,9 +277,19 @@ def _open_local_transfer(path, mode, index=None, *, transfer_source=None):
         return fd
 
     with ExitStack() as stack:
-        file = _open_with_cleanup(
-            stack, open, path, mode, buffering=0 if mode == "wb" else -1, opener=opener
-        )
+        try:
+            file = _open_with_cleanup(
+                stack,
+                open,
+                path,
+                mode,
+                buffering=0 if mode == "wb" else -1,
+                opener=opener,
+            )
+        except OSError as error:
+            if index is not None:
+                _oserror(error, path, index=index)
+            raise
         yield file, attrs
 
 
@@ -680,12 +710,21 @@ def _prefer_group_error(primary, error):
     return primary
 
 
+def _write_refusal(error):
+    # A previously disabled writer rejects this call before dispatch.
+    error.failure_state = "not_attempted"
+    return error
+
+
 def _prefer_group_write_error(primary, error):
     """Retain confirmed uncertainty before an ordinary write rejection."""
 
     def uncertainty(failure):
-        if getattr(failure, "failure_state", None) == "unknown":
+        state = getattr(failure, "failure_state", None)
+        if state == "unknown":
             return 2
+        if state == "not_attempted":
+            return 0
         return int(_is_uncertain_mutation(failure))
 
     if (
@@ -887,7 +926,7 @@ def _write_fully(
     while offset < len(data):
         try:
             written = file.write(data[offset:])
-        except OSError as error:
+        except (OSError, NotImplementedError) as error:
             if index is not None:
                 _oserror(error, path, index=index)
             _report_write_error_progress(
@@ -900,13 +939,19 @@ def _write_fully(
             raise
         if written is None:
             if isinstance(file, io.RawIOBase):
-                raise BlockingIOError(
-                    errno.EAGAIN, "streamed write would block", offset
+                raise _oserror(
+                    BlockingIOError(errno.EAGAIN, "streamed write would block", offset),
+                    path if index is not None else None,
+                    index=index,
                 )
             if none_is_full:
                 written = len(data) - offset
         if written is None or written <= 0 or written > len(data) - offset:
-            raise OSError(errno.EIO, "invalid progress during streamed write")
+            raise _oserror(
+                OSError(errno.EIO, "invalid progress during streamed write"),
+                path if index is not None else None,
+                index=index,
+            )
         offset += written
         if on_progress is not None:
             on_progress(written)
@@ -980,8 +1025,8 @@ class _CompleteWriter:
             if self.owner._write_failed:
                 self.owner._raise_write_failure()
             if self.owner._raw._broken:
-                raise ConnectionError(
-                    "write handle is unusable after a failed operation"
+                raise _write_refusal(
+                    ConnectionError("write handle is unusable after a failed operation")
                 )
 
     def flush(self):
@@ -1555,6 +1600,9 @@ class _ClientPool:
         # Allocate the pool before opening any native resources.
         self._clients = [None] * size
         self._auto_reconnect = auto_reconnect
+        self._native_has_open_attrs = hasattr(
+            native_module.NfsClient, "_open_read_many_with_attrs"
+        )
         self._native_has_vector_outcomes = all(
             hasattr(native_module.NfsClient, name)
             for name in ("preadv", "pwritev", "appendv")
@@ -1569,6 +1617,7 @@ class _ClientPool:
         self._lock = threading.RLock()
         # Serialize post-fork recovery across the child's threads.
         self._reconnect_lock = threading.RLock()
+        self._session_transitions = set()
         self._client_locks = [threading.RLock() for _ in self._clients]
         self._closing_clients = {}
         self._next_client = 0
@@ -1612,6 +1661,7 @@ class _ClientPool:
         """Discard locks that may be owned by threads absent in the child."""
         self._lock = threading.RLock()
         self._reconnect_lock = threading.RLock()
+        self._session_transitions.clear()
         self._client_locks = [threading.RLock() for _ in self._client_locks]
         for group in self._buffer_groups:
             group._reset_after_fork()
@@ -1648,28 +1698,29 @@ class _ClientPool:
             raise ValueError("filesystem is closed")
         return clients[owner]
 
-    def _register(self, owner, native_fd):
+    def _register(self, owner, native_fd, session):
         with self._lock:
             if owner >= len(self._clients):
                 raise ValueError("filesystem is closed")
+            if self._clients[owner]._session is not session:
+                raise OSError(errno.ESTALE, "session changed while opening files")
             token = self._next_fd
             self._next_fd -= 1
-            self._fds[token] = (owner, native_fd, self._clients[owner].generation)
+            self._fds[token] = (owner, native_fd, session.generation)
             return token
 
-    def _defer_opened(self, owner, descriptors, first):
-        if owner >= len(self._clients):
-            # After shutdown clears the pool, it owns native cleanup.
+    def _defer_opened(self, owner, descriptors, first, session):
+        if owner >= len(self._clients) or self._clients[owner]._session is not session:
+            # Shutdown or reconnect owns cleanup of the original session.
             return ()
         self._next_fd = first - len(descriptors)
         tokens = range(first, self._next_fd, -1)
-        generation = self._clients[owner].generation
         for token, fd in zip(tokens, descriptors):
-            self._fds[token] = (owner, fd, generation)
+            self._fds[token] = (owner, fd, session.generation)
         self._deferred_close.update(tokens)
         return tokens
 
-    def _register_opened(self, owner, descriptors):
+    def _register_opened(self, owner, descriptors, session):
         # Caller holds the owner lock. Retain the complete native result if
         # cancellation interrupts the pool lock or registration of a handle.
         first = None
@@ -1679,15 +1730,19 @@ class _ClientPool:
             with self._lock:
                 first = self._next_fd
                 try:
-                    registered = [self._register(owner, fd) for fd in descriptors]
+                    registered = [
+                        self._register(owner, fd, session) for fd in descriptors
+                    ]
                 except BaseException:
-                    pending = self._defer_opened(owner, descriptors, first)
+                    pending = self._defer_opened(owner, descriptors, first, session)
                     raise
             return registered
         except BaseException as error:
             if first is None:
                 with self._lock:
-                    pending = self._defer_opened(owner, descriptors, self._next_fd)
+                    pending = self._defer_opened(
+                        owner, descriptors, self._next_fd, session
+                    )
             elif registered is not None:
                 # Unlock can be interrupted after registration. These tokens
                 # already have owners; avoid rewinding the shared allocator.
@@ -1848,20 +1903,37 @@ class _ClientPool:
                     self._discard_confirmed_closes(error, [token for token, _ in live])
                     if not isinstance(error, Exception):
                         raise
-                    if _is_transport_error(error):
-                        if self._auto_reconnect and _can_reconnect(error):
-                            try:
-                                self._reconnect_client(owner)
-                            except Exception:
-                                pass
+                    if self._auto_reconnect and _can_reconnect(error):
+                        with suppress(Exception):
+                            self._reconnect_client(owner)
                 else:
                     self._discard_tokens([token for token, _ in live])
+
+    def _session_transition_active(self):
+        return threading.get_ident() in self._session_transitions
+
+    def _check_session_transition(self):
+        if self._session_transition_active():
+            raise RuntimeError("reentrant NFS session transition")
+
+    @contextmanager
+    def _session_transition(self):
+        # Lifecycle calls can reenter from a signal handler despite the
+        # reentrant owner locks. One transition must own publication/retirement.
+        self._check_session_transition()
+        thread = threading.get_ident()
+        try:
+            self._session_transitions.add(thread)
+            yield
+        finally:
+            self._session_transitions.discard(thread)
 
     def ensure_ready(self):
         if self.closed:
             raise ValueError("filesystem is closed")
         current_pid = os.getpid()
         if self._pid != current_pid:
+            self._check_session_transition()
             with self._reconnect_lock:
                 # Another child thread may have completed recovery while this
                 # thread waited. Only one thread may rebuild inherited sessions.
@@ -1870,7 +1942,7 @@ class _ClientPool:
 
     def _reconnect_client(self, owner):
         """Replace one failed session without disrupting healthy pool members."""
-        with self._client_locks[owner]:
+        with self._session_transition(), self._client_locks[owner]:
             with self._lock:
                 if owner >= len(self._clients):
                     raise ValueError("filesystem is closed")
@@ -1889,8 +1961,8 @@ class _ClientPool:
                     with self._lock:
                         stale = [
                             token
-                            for token, (token_owner, _, _) in self._fds.items()
-                            if token_owner == owner
+                            for token, (token_owner, _, generation) in self._fds.items()
+                            if token_owner == owner and generation != client.generation
                         ]
                         self._discard_tokens(stale)
 
@@ -1917,38 +1989,40 @@ class _ClientPool:
         self._pid = os.getpid()
 
     def reconnect(self):
+        self._check_session_transition()
         with self._reconnect_lock:
             self._reconnect_all()
 
     def shutdown(self):
-        with self._lock:
-            if self._clients:
-                # Reject new I/O while keeping sessions reachable for a later
-                # close if interrupted before their owner lock is acquired.
-                self._closing_clients.update(enumerate(self._clients))
-                self._closed_generation = self.generation + 1
-                self._clients = []
-            self._fds.clear()
-            self._deferred_close.clear()
-            owners = tuple(self._closing_clients)
-        error = None
-        for owner in owners:
-            try:
-                with self._client_locks[owner]:
-                    with self._lock:
-                        client = self._closing_clients.get(owner)
-                    if client is not None:
-                        try:
-                            if not client.closed:
-                                client.shutdown()
-                        finally:
-                            if client.closed:
-                                with self._lock:
-                                    del self._closing_clients[owner]
-            except BaseException as exc:
-                error = error or exc
-        if error is not None:
-            raise error
+        with self._session_transition():
+            with self._lock:
+                if self._clients:
+                    # Reject new I/O while keeping sessions reachable for a later
+                    # close if interrupted before their owner lock is acquired.
+                    self._closing_clients.update(enumerate(self._clients))
+                    self._closed_generation = self.generation + 1
+                    self._clients = []
+                self._fds.clear()
+                self._deferred_close.clear()
+                owners = tuple(self._closing_clients)
+            error = None
+            for owner in owners:
+                try:
+                    with self._client_locks[owner]:
+                        with self._lock:
+                            client = self._closing_clients.get(owner)
+                        if client is not None:
+                            try:
+                                if not client.closed:
+                                    client.shutdown()
+                            finally:
+                                if client.closed:
+                                    with self._lock:
+                                        del self._closing_clients[owner]
+                except BaseException as exc:
+                    error = error or exc
+            if error is not None:
+                raise error
 
     def open(self, path, mode, *, _nonblocking=False, **kwargs):
         self.ensure_ready()
@@ -1956,13 +2030,14 @@ class _ClientPool:
         owner = self._choose_owner()
         with self._client_locks[owner]:
             client = self._active_client(owner)
+            session = client._session
             if _nonblocking and mode == "wb":
                 fd = client._open_nonblocking_write(path)
             elif _nonblocking:
                 fd = client._open_nonblocking(path)
             else:
                 fd = client.open(path, mode, **kwargs)
-            return self._register_opened(owner, (fd,))[0]
+            return self._register_opened(owner, (fd,), session)[0]
 
     def open_many(self, paths, modes, *, _nonblocking=False):
         if _nonblocking and (
@@ -1974,12 +2049,23 @@ class _ClientPool:
         owner = self._choose_owner()
         with self._client_locks[owner]:
             client = self._active_client(owner)
+            session = client._session
             fds = (
                 client._open_many_nonblocking(paths)
                 if _nonblocking
                 else client.open_many(paths, modes)
             )
-            return self._register_opened(owner, fds)
+            return self._register_opened(owner, fds, session)
+
+    def _open_read_many_with_attrs(self, paths):
+        self.ensure_ready()
+        self._retry_deferred_closes()
+        owner = self._choose_owner()
+        with self._client_locks[owner]:
+            client = self._active_client(owner)
+            session = client._session
+            fds, attrs = client._open_read_many_with_attrs(paths)
+            return self._register_opened(owner, fds, session), attrs
 
     _supports_nonblocking_open_many = True
 
@@ -2011,12 +2097,13 @@ class _ClientPool:
             owner = owners[index]
             with self._client_locks[owner]:
                 client = self._active_client(owner)
+                session = client._session
                 native_fd = (
                     client._open_nonblocking(paths[index])
                     if nonblocking
                     else client.open(paths[index], modes[index])
                 )
-                token = self._register_opened(owner, (native_fd,))[0]
+                token = self._register_opened(owner, (native_fd,), session)[0]
                 with self._lock:
                     if abandoned:
                         # Shutdown may itself have been interrupted. Late
@@ -2027,11 +2114,11 @@ class _ClientPool:
                         opened[index] = token
 
         failures = []
-        futures = []
         try:
             with ThreadPoolExecutor(max_workers=min(len(paths), pool_size)) as executor:
-                for index in range(len(paths)):
-                    futures.append(executor.submit(open_one, index))
+                futures = (
+                    executor.submit(open_one, index) for index in range(len(paths))
+                )
                 for future in as_completed(futures):
                     try:
                         future.result()
@@ -2151,6 +2238,7 @@ class _ClientPool:
                         not _can_reconnect(error)
                         or not self._auto_reconnect
                         or name not in _ResilientClient._IDEMPOTENT
+                        or self._session_transition_active()
                     ):
                         raise
                     self._reconnect_client(owner)
@@ -2233,15 +2321,19 @@ class _RawVfsiFile(io.RawIOBase):
         if self.closed or self._read_shutting_down:
             raise ValueError("I/O operation on closed file")
         if self._broken:
-            raise ConnectionError("write handle is unusable after a failed operation")
+            raise _write_refusal(
+                ConnectionError("write handle is unusable after a failed operation")
+            )
         self.fs._client.ensure_ready()
         if self._fd is not None and not self.fs._client.descriptor_valid(self._fd):
             self._fd = None
             self._fd_generation = None
             if self._writable:
                 self._broken = True
-                raise ConnectionError(
-                    "write handle is unusable after its native session reconnects"
+                raise _write_refusal(
+                    ConnectionError(
+                        "write handle is unusable after its native session reconnects"
+                    )
                 )
         if self._fd is None:
             if self._identity_required and self._identity is None:
@@ -2335,8 +2427,10 @@ class _RawVfsiFile(io.RawIOBase):
             # switch its identity. Retain the descriptor only for cleanup.
             self._broken = True
             raise error
-        if not self.fs.auto_reconnect or (
-            _is_transport_error(error) and not _can_reconnect(error)
+        if (
+            not self.fs.auto_reconnect
+            or (_is_transport_error(error) and not _can_reconnect(error))
+            or (not stale and self.fs._client._session_transition_active())
         ):
             raise error
         prefix = getattr(error, "read_prefix", b"")
@@ -2567,10 +2661,7 @@ class _RawVfsiFile(io.RawIOBase):
             raise ValueError("I/O operation on closed file")
         if not self._writable:
             raise io.UnsupportedOperation("not writable")
-        if size is None:
-            size = self._pos
-        else:
-            size = operator.index(size)
+        size = self._pos if size is None else operator.index(size)
         if size < 0:
             raise OSError(errno.EINVAL, "Invalid argument")
         fd = self._ensure_open()
@@ -2931,8 +3022,8 @@ class VfsiFile(AbstractBufferedFile):
     def _raise_write_failure(self):
         message = "buffered writer is unusable after a failed flush"
         if self._write_failure_errno is not None:
-            raise OSError(self._write_failure_errno, message, self.path)
-        raise ConnectionError(message)
+            raise _write_refusal(OSError(self._write_failure_errno, message, self.path))
+        raise _write_refusal(ConnectionError(message))
 
     def _reconcile_append_position(self, previous, written, position):
         # loc also counts bytes still buffered/spooled. Adjust only the gap
@@ -2990,7 +3081,9 @@ class VfsiFile(AbstractBufferedFile):
 
     def _check_write_process(self):
         if self._write_pid != os.getpid():
-            raise ConnectionError("buffered writer is unusable after fork")
+            raise _write_refusal(
+                ConnectionError("buffered writer is unusable after fork")
+            )
 
     def _stage_buffer(self):
         self._check_write_process()
@@ -3886,7 +3979,11 @@ class _BufferGroup:
             # retired, reopen readers without replacing the healthy session.
             retired = isinstance(error, _RetiredDescriptorError)
             if not self.fs.auto_reconnect or (
-                not retired and not _can_reconnect(error)
+                not retired
+                and (
+                    not _can_reconnect(error)
+                    or self.fs._client._session_transition_active()
+                )
             ):
                 raise
             return self._read_vector(
@@ -3911,7 +4008,7 @@ class _BufferGroup:
                 and not getattr(result, "read_eof", False)
                 and len(getattr(result, "read_prefix", b"")) < lengths[index]
             ]
-            if retry:
+            if retry and not self.fs._client._session_transition_active():
                 prefixes = {
                     index: getattr(outcomes[index], "read_prefix", b"")
                     for index in retry
@@ -3928,7 +4025,7 @@ class _BufferGroup:
                     # Reconnect cannot erase successful siblings or replace the
                     # original failure when recovery itself is unavailable.
                     resumed = [outcomes[index] for index in retry]
-                    prefixes = {index: b"" for index in retry}
+                    prefixes = dict.fromkeys(retry, b"")
                 if len(resumed) != len(retry):
                     raise OSError(errno.EIO, "invalid resumed-read outcome count")
                 for index, result in zip(retry, resumed):
@@ -4367,7 +4464,7 @@ class _BufferGroup:
                             if not stream.closed:
                                 stream.close()
                         except BaseException as error:
-                            self._finalization_error = _prefer_group_error(
+                            self._finalization_error = _prefer_group_write_error(
                                 self._finalization_error, error
                             )
                             file._write_failed = True
@@ -4538,7 +4635,9 @@ class _DeferredWriteFile:
 
     def _check_process(self):
         if self._pid != os.getpid():
-            raise ConnectionError("transactional writer is unusable after fork")
+            raise _write_refusal(
+                ConnectionError("transactional writer is unusable after fork")
+            )
 
     def _check_staging_state(self):
         self._check_process()
@@ -4639,11 +4738,14 @@ class _DeferredWriteFile:
         if "x" in self.mode and self._run_scalar(self.fs.exists, self.path):
             raise FileExistsError(errno.EEXIST, "File exists", self.path)
         try:
-            permissions = (
-                self.fs._client.stat(self.fs._native_path(self.path))["mode"] & 0o777
-            )
+            attrs = self.fs._client.stat(self.fs._native_path(self.path))
         except FileNotFoundError:
             permissions = None  # New transactional files stay private.
+        else:
+            mode = attrs.get("mode")
+            if mode is None:
+                raise OSError(errno.EIO, "file mode metadata is unavailable", self.path)
+            permissions = mode & 0o777
         if self._create_parents or self.fs.auto_mkdir:
             self._run_scalar(
                 self.fs._ensure_dirs, [posixpath.dirname(self.temp_path) or "/"]
@@ -4820,6 +4922,19 @@ class _VfsiTransaction(Transaction):
     _started = False
     _pid = None
 
+    def __init__(self, fs):
+        super().__init__(fs)
+        self._managed_writes = set()
+
+    @contextmanager
+    def _hold_managed_write(self):
+        hold = object()
+        try:
+            self._managed_writes.add(hold)
+            yield
+        finally:
+            self._managed_writes.discard(hold)
+
     def start(self):
         if self.fs is None:
             raise RuntimeError("transaction has already completed")
@@ -4840,6 +4955,8 @@ class _VfsiTransaction(Transaction):
             raise
 
     def complete(self, commit=True):
+        if self._managed_writes and self._pid == os.getpid():
+            raise RuntimeError("cannot complete a transaction during a managed write")
         files = list(self.files)
         self.files.clear()
         fs = self.fs
@@ -5222,6 +5339,7 @@ class VfsiFileSystem(AbstractFileSystem):
 
     def close(self):
         """Release the native connection and evict this cached instance."""
+        self._client._check_session_transition()
         with self._dircache_lock:
             self._dircache_epoch += 1
             self.dircache.clear()
@@ -5520,6 +5638,7 @@ class VfsiFileSystem(AbstractFileSystem):
         follow_final=False,
         directory_ids=None,
         dependencies=None,
+        leaf_identities=None,
     ):
         """Resolve namespace paths in bounded waves, optionally recording dependencies."""
         root = "/" + self._root
@@ -5654,6 +5773,12 @@ class VfsiFileSystem(AbstractFileSystem):
                         # names cannot be represented safely as internal paths.
                         return {}, True
                     mapped[path] = self._internalize(canonical)
+                    if leaf_identities is not None and canonical in known:
+                        attrs = known[canonical]
+                        if attrs is None:
+                            leaf_identities[path] = None
+                        elif (identity := _handle_identity(attrs)) is not None:
+                            leaf_identities[path] = identity
                 pending = unresolved
                 if not pending:
                     if directory_ids is not None:
@@ -5818,6 +5943,7 @@ class VfsiFileSystem(AbstractFileSystem):
         evict_listings=True,
         *,
         follow_final=True,
+        resolve_final_links=False,
     ):
         """Invalidate affected paths and every cached alias of their objects."""
         internals = {self._checked_strip_protocol(path) for path in paths}
@@ -5838,7 +5964,6 @@ class VfsiFileSystem(AbstractFileSystem):
         if not registered and not has_listings:
             return set(), False
         uncertain = False
-        resolve_final_links = False
         try:
             if descriptors is not None:
                 attrs = self._client.fstat_many(descriptors)
@@ -5848,10 +5973,9 @@ class VfsiFileSystem(AbstractFileSystem):
                     self._client.stat_many if follow_final else self._client.lstat_many
                 )
                 attrs, errors = stat([self._native_path(path) for path in internals])
-                # Resolving every cached leaf adds a full metadata scan to
-                # ordinary writes. Only entry mutations to links or their
-                # containing directories can change a final link chain.
-                resolve_final_links = (
+                # Before a namespace mutation, only links and directories
+                # need a full leaf resolution in addition to inode matching.
+                resolve_final_links = resolve_final_links or (
                     subtrees
                     and not follow_final
                     and any(
@@ -5871,7 +5995,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 _errno(code) not in (errno.ENOENT, errno.ENOTDIR)
                 for code in errors.values()
             )
-        except (OSError, ConnectionError):
+        except OSError:
             # Metadata permissions/availability must not prevent a permitted
             # write. Conservatively discard cached generations in this case.
             identities = set()
@@ -5991,6 +6115,9 @@ class VfsiFileSystem(AbstractFileSystem):
             subtrees=True,
             evict_listings=False,
             follow_final=follow_final,
+            # Recheck the final aliases of a replaced entry. A cache refill
+            # or an earlier external change can leave an alias on the old inode.
+            resolve_final_links=not evict_listings and not follow_final,
         )
         parents = {
             posixpath.dirname(internal.rstrip("/")) or "/" for internal in internals
@@ -6136,7 +6263,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 infos = self.ls(
                     directory, detail=True, refresh=True, _walk_budget=budget
                 )
-            except (FileNotFoundError, OSError) as error:
+            except OSError as error:
                 if getattr(error, "errno", None) == errno.EFBIG:
                     raise
                 if on_error == "raise":
@@ -6944,50 +7071,57 @@ class VfsiFileSystem(AbstractFileSystem):
         set_callback_size=True,
     ):
         _validate_write_mode(mode)
-        with self._cache_mutation(paths, namespace=True, follow_final=mode != "create"):
-            native = [self._native_path(p) for p in paths]
-            datas = [
-                v if isinstance(v, bytes) else bytes(memoryview(v)) for v in values
-            ]
-            is_bulk = callback_pairs is not None
-            if callback is not None and set_callback_size:
-                callback.set_size(len(paths) if is_bulk else len(datas[0]))
+        native = [self._native_path(p) for p in paths]
+        datas = [v if isinstance(v, bytes) else bytes(memoryview(v)) for v in values]
+        is_bulk = callback_pairs is not None
+        if callback is not None and set_callback_size:
+            callback.set_size(len(paths) if is_bulk else len(datas[0]))
 
-            def report(index, action=None, *, complete=True):
-                size = len(datas[index])
-                if callback is None:
-                    if action is not None:
-                        action(None)
-                    return
-                if is_bulk:
-                    with callback.branched(*callback_pairs[index]) as child:
-                        child.set_size(size)
-                        if action is None:
-                            child.relative_update(size)
-                        else:
-                            action(child)
-                    if complete:
-                        callback.relative_update()
-                elif action is None:
-                    callback.relative_update(size)
-                else:
-                    action(callback)
+        def report(index, action=None, *, complete=True):
+            size = len(datas[index])
+            if callback is None:
+                if action is not None:
+                    action(None)
+                return
+            if is_bulk:
+                with callback.branched(*callback_pairs[index]) as child:
+                    child.set_size(size)
+                    if action is None:
+                        child.relative_update(size)
+                    else:
+                        action(child)
+                if complete:
+                    callback.relative_update()
+            elif action is None:
+                callback.relative_update(size)
+            else:
+                action(callback)
 
-            if self._intrans:
-                for index, path in enumerate(paths):
-                    report(
-                        index,
-                        lambda child, i=index, p=path: self._write_one_streamed(
-                            p,
-                            datas[i],
-                            callback=child,
-                            mode="xb" if mode == "create" else "wb",
-                            input_index=(
-                                i if input_indices is None else input_indices[i]
-                            ),
+        # Callback setup can complete a transaction. Select staging afterward,
+        # and keep cache invalidation around actual remote writes only.
+        if self._intrans:
+            transaction = self._transaction
+            for index, path in enumerate(paths):
+                opened = []
+
+                def stage(child):
+                    if not self._intrans or self._transaction is not transaction:
+                        raise RuntimeError("transaction changed during write setup")
+                    self._write_one_streamed(
+                        path,
+                        datas[index],
+                        callback=child,
+                        transaction_writers=opened,
+                        mode="xb" if mode == "create" else "wb",
+                        input_index=(
+                            index if input_indices is None else input_indices[index]
                         ),
                     )
-                return
+
+                with self._rollback_transaction_writers(opened=opened):
+                    report(index, stage)
+            return
+        with self._cache_mutation(paths, namespace=True, follow_final=mode != "create"):
             if mode == "create":
                 for index, path in enumerate(paths):
                     report(
@@ -7078,13 +7212,14 @@ class VfsiFileSystem(AbstractFileSystem):
                     report(index)
 
     @contextmanager
-    def _rollback_transaction_writers(self, *, transaction=None):
+    def _rollback_transaction_writers(self, *, transaction=None, opened=None):
         active = self._transaction if self._intrans else None
         transactions = [active] if active is not None else []
         if transaction is not None and transaction is not active:
             # Group entries may open through either the cache or its target.
             transactions.append(transaction)
-        opened = []
+        if opened is None:
+            opened = []
 
         def open_tracked(opener, *args, **kwargs):
             if not transactions:
@@ -7095,21 +7230,38 @@ class VfsiFileSystem(AbstractFileSystem):
             finally:
                 _OPERATION_WRITERS.reset(token)
 
-        try:
+        if not transactions:
             yield open_tracked
-        except BaseException as primary:
+            return
+
+        with ExitStack() as write_scope:
             for owner in transactions:
-                for file in opened:
-                    if file in owner.files:
-                        owner.files.remove(file)
+                if isinstance(owner, _VfsiTransaction):
+                    write_scope.enter_context(owner._hold_managed_write())
             try:
-                _DeferredWriteFile.discard_many(opened)
-            except BaseException as cleanup:
-                raise primary from cleanup
-            raise
+                yield open_tracked
+            except BaseException as primary:
+                for owner in transactions:
+                    for file in opened:
+                        if file in owner.files:
+                            owner.files.remove(file)
+                try:
+                    _DeferredWriteFile.discard_many(opened)
+                    # A surrounding callback scope may share this ownership list.
+                    opened.clear()
+                except BaseException as cleanup:
+                    raise primary from cleanup
+                raise
 
     def _write_one_streamed(
-        self, path, value, callback=None, mode="wb", *, input_index=None
+        self,
+        path,
+        value,
+        callback=None,
+        mode="wb",
+        *,
+        input_index=None,
+        transaction_writers=None,
     ):
         """Write one in-memory value through the existing scalar/deferred path."""
         view = memoryview(value)
@@ -7117,7 +7269,12 @@ class VfsiFileSystem(AbstractFileSystem):
         open_kwargs = {}
         if self.backend == "dummy" and mode == "wb":
             open_kwargs["_regular_file"] = True
-        with self._rollback_transaction_writers() as open_tracked, ExitStack() as stack:
+        with (
+            self._rollback_transaction_writers(
+                opened=transaction_writers
+            ) as open_tracked,
+            ExitStack() as stack,
+        ):
             if input_index is None:
                 remote = _open_with_cleanup(
                     stack, open_tracked, self.open, path, mode, **open_kwargs
@@ -7137,6 +7294,8 @@ class VfsiFileSystem(AbstractFileSystem):
                     remote,
                     bytes(view[offset : offset + self.transfer_chunk_size]),
                     on_progress=on_progress,
+                    path=path,
+                    index=input_index,
                 )
 
     def _write_one_exclusive(self, path, value, callback=None, *, input_index=None):
@@ -7214,6 +7373,8 @@ class VfsiFileSystem(AbstractFileSystem):
         *,
         source=None,
         input_index=None,
+        output_path=None,
+        output_index=None,
     ):
         """Stream one remote file into a writable local file object."""
         streamed = 0
@@ -7250,7 +7411,14 @@ class VfsiFileSystem(AbstractFileSystem):
                     raise _allocation_error(
                         path, allocation_base + streamed + len(chunk), limit
                     )
-                _write_fully(output, chunk, on_progress=on_progress, none_is_full=True)
+                _write_fully(
+                    output,
+                    chunk,
+                    on_progress=on_progress,
+                    none_is_full=True,
+                    path=output_path,
+                    index=output_index,
+                )
                 streamed += len(chunk)
 
     def pipe(self, path, value=None, callback=DEFAULT_CALLBACK, **kwargs):
@@ -7409,7 +7577,13 @@ class VfsiFileSystem(AbstractFileSystem):
                     )
             if source_size is None:
                 source_size = getattr(remote, "size", None)
-            index = input_index if buffer_limit is not None else None
+            # A user-supplied cache or codec may raise its own read errors.
+            index = (
+                input_index
+                if isinstance(remote, VfsiFile)
+                and (buffer_limit is not None or not remote._has_read_cache())
+                else None
+            )
             if buffer_limit is None:
                 callback.set_size(source_size)
             empty_budget = self.read_all_max_total_bytes == 0
@@ -7436,20 +7610,34 @@ class VfsiFileSystem(AbstractFileSystem):
                 callback.set_size(
                     len(buffered) if buffered is not None and not tail else source_size
                 )
+            output_index = input_index if outfile is None else None
+            output_path = lpath if output_index is not None else None
             if outfile is None:
                 local = LocalFileSystem(auto_mkdir=True)
-                local.makedirs(local._parent(lpath), exist_ok=True)
+                _make_local_transfer_directory(local, local._parent(lpath), input_index)
                 outfile, _ = stack.enter_context(
                     _open_local_transfer(
                         lpath, "wb", input_index, transfer_source=transfer_source
                     )
                 )
             if buffered is not None:
-                _write_fully(outfile, buffered, on_progress=callback.relative_update)
+                _write_fully(
+                    outfile,
+                    buffered,
+                    on_progress=callback.relative_update,
+                    path=output_path,
+                    index=output_index,
+                )
                 if not tail:
                     return
                 del buffered
-                _write_fully(outfile, tail, on_progress=callback.relative_update)
+                _write_fully(
+                    outfile,
+                    tail,
+                    on_progress=callback.relative_update,
+                    path=output_path,
+                    index=output_index,
+                )
             if not empty_budget:
                 self._copy_remote_to_fileobj(
                     internal,
@@ -7457,6 +7645,8 @@ class VfsiFileSystem(AbstractFileSystem):
                     on_progress=callback.relative_update,
                     source=remote,
                     input_index=index,
+                    output_path=output_path,
+                    output_index=output_index,
                 )
 
     def get_file(
@@ -7577,7 +7767,7 @@ class VfsiFileSystem(AbstractFileSystem):
         pairs = []
         for i, (remote_path, local_path) in enumerate(zip(rpaths, lpaths)):
             if stats[i] is not None and stats[i]["type"] == "directory":
-                local.makedirs(local_path, exist_ok=True)
+                _make_local_transfer_directory(local, local_path, i)
                 callback.relative_update()
             else:
                 if stats[i] is not None and stats[i]["type"] != "file":
@@ -7661,7 +7851,9 @@ class VfsiFileSystem(AbstractFileSystem):
                         )
                     else:
                         child.set_size(len(buf))
-                        local.makedirs(local._parent(local_path), exist_ok=True)
+                        _make_local_transfer_directory(
+                            local, local._parent(local_path), public_index
+                        )
                         transfer_source = None
                         attrs = stats[public_index]
                         if attrs is not None:
@@ -7676,7 +7868,13 @@ class VfsiFileSystem(AbstractFileSystem):
                             public_index,
                             transfer_source=transfer_source,
                         ) as (out, _):
-                            _write_fully(out, buf, on_progress=child.relative_update)
+                            _write_fully(
+                                out,
+                                buf,
+                                on_progress=child.relative_update,
+                                path=local_path,
+                                index=public_index,
+                            )
                 del buf
                 callback.relative_update()
             # The next batch should not coexist with this batch's payloads.
@@ -7693,20 +7891,25 @@ class VfsiFileSystem(AbstractFileSystem):
         buffer_limit=None,
         create_parents=False,
         input_index=None,
+        transaction_writers=None,
         **open_kwargs,
     ):
         """Own upload endpoints and finish each chunk without unsafe replay."""
         _validate_write_mode(mode)
         on_progress = callback.relative_update if callback is not None else None
         internal = self._checked_strip_protocol(remote_path)
-        with self._rollback_transaction_writers() as open_tracked, ExitStack() as stack:
+        with (
+            self._rollback_transaction_writers(
+                opened=transaction_writers
+            ) as open_tracked,
+            ExitStack() as stack,
+        ):
             source, attrs = stack.enter_context(
                 _open_local_transfer(local_path, "rb", input_index)
             )
             size = attrs.st_size if source_size is None else source_size
-            index = input_index if buffer_limit is not None else None
             buffered = (
-                _read_transfer_chunk(source, buffer_limit + 1, local_path, index)
+                _read_transfer_chunk(source, buffer_limit + 1, local_path, input_index)
                 if buffer_limit is not None and attrs.st_size <= buffer_limit
                 else None
             )
@@ -7738,6 +7941,11 @@ class VfsiFileSystem(AbstractFileSystem):
                     input_index,
                     **open_kwargs,
                 )
+            index = (
+                input_index
+                if isinstance(remote, (VfsiFile, _DeferredWriteFile))
+                else None
+            )
             if buffered is not None:
                 _write_fully(
                     remote,
@@ -7752,7 +7960,7 @@ class VfsiFileSystem(AbstractFileSystem):
 
             while True:
                 length = min(self.transfer_chunk_size, self.max_batch_bytes)
-                chunk = _read_transfer_chunk(source, length, local_path, index)
+                chunk = _read_transfer_chunk(source, length, local_path, input_index)
                 if not chunk:
                     break
                 _write_fully(
@@ -7927,26 +8135,31 @@ class VfsiFileSystem(AbstractFileSystem):
                     callback.relative_update()
         if not pairs:
             return
-        sizes = [
-            _require_regular_local_file(os.stat(path), path, index).st_size
-            for path, _, index in pairs
-        ]
+        sizes = [_local_transfer_size(path, index) for path, _, index in pairs]
 
         def upload_streamed(
             local_path, remote_path, size, public_index, *, buffer_limit=None
         ):
-            with callback.branched(local_path, remote_path) as child:
-                self._upload_file_streamed(
-                    local_path,
-                    remote_path,
-                    mode,
-                    child,
-                    source_size=size,
-                    buffer_limit=buffer_limit,
-                    input_index=public_index,
-                    **kwargs,
-                )
-            callback.relative_update()
+            opened = [] if self._intrans else None
+            rollback = (
+                self._rollback_transaction_writers(opened=opened)
+                if opened is not None
+                else nullcontext()
+            )
+            with rollback:
+                with callback.branched(local_path, remote_path) as child:
+                    self._upload_file_streamed(
+                        local_path,
+                        remote_path,
+                        mode,
+                        child,
+                        source_size=size,
+                        buffer_limit=buffer_limit,
+                        input_index=public_index,
+                        transaction_writers=opened,
+                        **kwargs,
+                    )
+                callback.relative_update()
 
         def upload_batched(items):
             if not items:
@@ -8040,7 +8253,9 @@ class VfsiFileSystem(AbstractFileSystem):
                         and self._on_mounted_device(attrs.st_dev)
                     )
                     if not same_mount:
-                        data = fh.read(remaining + 1)
+                        data = _read_transfer_chunk(
+                            fh, remaining + 1, local_path, public_index
+                        )
                 if same_mount:
                     # Check the actual remote descriptor before truncating.
                     # A path-based write can reach a replacement hard link.
@@ -8077,7 +8292,9 @@ class VfsiFileSystem(AbstractFileSystem):
                                     buffer_limit=self.max_batch_bytes,
                                 )
                                 continue
-                            data = fh.read(self.max_batch_bytes + 1)
+                            data = _read_transfer_chunk(
+                                fh, self.max_batch_bytes + 1, local_path, public_index
+                            )
                     if len(data) > self.max_batch_bytes:
                         upload_streamed(local_path, remote_path, sizes[i], public_index)
                         continue
@@ -8144,6 +8361,11 @@ class VfsiFileSystem(AbstractFileSystem):
             else:
                 signature.bind(block_size, None, 0, **options)
         return block_size, cache_type, options
+
+    def _use_compound_open_attrs(self):
+        return self.backend == "nfs" and getattr(
+            self._client, "_native_has_open_attrs", False
+        )
 
     def _open_descriptor(self, path, mode, *, regular=False, transfer_source=None):
         native = self._native_path(path)
@@ -8222,12 +8444,23 @@ class VfsiFileSystem(AbstractFileSystem):
                 # A scalar open is the point at which Python promises a file
                 # handle. Pin its native identity here; open_many() retains its
                 # batched OPEN path for multi-file workloads.
-                fd = self._open_descriptor(
-                    internal,
-                    "rb+" if base_mode == "r+" else "rb",
-                    regular=_regular_file,
-                )
-                attrs = self._client.fstat(fd)
+                if (
+                    base_mode == "r"
+                    and internal != "/"
+                    and self._use_compound_open_attrs()
+                ):
+                    fds, metadata = self._client._open_read_many_with_attrs(
+                        [self._native_path(internal)]
+                    )
+                    fd = fds[0]
+                    attrs = metadata[0]
+                else:
+                    fd = self._open_descriptor(
+                        internal,
+                        "rb+" if base_mode == "r+" else "rb",
+                        regular=_regular_file,
+                    )
+                    attrs = self._client.fstat(fd)
                 if attrs["type"] == "directory":
                     raise IsADirectoryError(errno.EISDIR, "Is a directory", internal)
                 if _regular_file and attrs["type"] != "file":
@@ -8460,16 +8693,27 @@ class VfsiFileSystem(AbstractFileSystem):
             selected_paths = [paths[index] for index in indices]
             overwrite = [paths[index] for index in indices if modes[index][0] in "wa"]
             exclusive = [paths[index] for index in indices if modes[index][0] == "x"]
+            attrs = None
+            native = [self._native_path(path) for path in selected_paths]
             try:
-                with (
-                    self._cache_mutation(overwrite, namespace=True),
-                    self._cache_mutation(exclusive, namespace=True, follow_final=False),
+                if (
+                    indices
+                    and self._use_compound_open_attrs()
+                    and all(modes[index] == "rb" for index in indices)
                 ):
-                    opened = self._client.open_many(
-                        [self._native_path(path) for path in selected_paths],
-                        [modes[index] for index in indices],
-                    )
+                    opened, attrs = self._client._open_read_many_with_attrs(native)
                     fds.extend(opened)
+                else:
+                    with (
+                        self._cache_mutation(overwrite, namespace=True),
+                        self._cache_mutation(
+                            exclusive, namespace=True, follow_final=False
+                        ),
+                    ):
+                        opened = self._client.open_many(
+                            native, [modes[index] for index in indices]
+                        )
+                        fds.extend(opened)
             except Exception as error:
                 _rebase_error(error, indices, selected_paths)
                 raise
@@ -8484,9 +8728,15 @@ class VfsiFileSystem(AbstractFileSystem):
             ]
             identities = {}
             if metadata_indices:
-                attrs = group_fstat(
-                    metadata_indices, [descriptors[index] for index in metadata_indices]
-                )
+                if attrs is None:
+                    attrs = group_fstat(
+                        metadata_indices,
+                        [descriptors[index] for index in metadata_indices],
+                    )
+                if len(attrs) != len(metadata_indices):
+                    raise OSError(
+                        errno.EIO, "native open returned the wrong attribute count"
+                    )
                 for index, attr in zip(metadata_indices, attrs):
                     if attr["type"] == "directory":
                         raise IsADirectoryError(
@@ -8659,7 +8909,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     # every sibling and keep other groups on their own owner.
                     group.finish()
             except BaseException as exc:
-                error = error or exc
+                error = _prefer_group_write_error(error, exc)
         if error is not None:
             raise error
 
@@ -10051,18 +10301,14 @@ class VfsiFileSystem(AbstractFileSystem):
         if truncate:
             self._write_batch([internal], [b""])
             return
+        stage_create = False
         with self._cache_mutation([internal], namespace=True):
             native = self._native_path(internal)
             try:
                 self._client.touch(native)
             except FileNotFoundError:
                 if self._intrans:
-                    # Existing staged content already creates/touches this name.
-                    # Otherwise publish exclusively to preserve concurrent creators.
-                    if not any(
-                        file.path == internal for file in self.transaction.files
-                    ):
-                        self._write_batch([internal], [b""], mode="create")
+                    stage_create = True
                 else:
                     if self.auto_mkdir:
                         self._ensure_dirs([posixpath.dirname(internal)])
@@ -10070,6 +10316,13 @@ class VfsiFileSystem(AbstractFileSystem):
                     # preserve the target of a symlink installed by another writer.
                     self._client.write_many([native], [b""], truncate=False)
                     self._client.touch(native)
+
+        # Existing staged content already creates this name. Enroll an
+        # exclusive create only after the native touch and its cache guard.
+        if stage_create and not any(
+            file.path == internal for file in self.transaction.files
+        ):
+            self._write_batch([internal], [b""], mode="create")
 
     def symlink(self, target, path, **kwargs):
         target = _path_string(target)
@@ -10104,6 +10357,16 @@ class VfsiFileSystem(AbstractFileSystem):
             )
 
     # -- traversal ---------------------------------------------------------
+
+    def _walk_entries(self, infos):
+        dirs = {}
+        files = {}
+        for info in infos:
+            path = self._checked_strip_protocol(info["name"])
+            name = posixpath.basename(path.rstrip("/"))
+            entries = dirs if info["type"] == "directory" else files
+            entries[name] = dict(info)
+        return dirs, files
 
     def walk(self, path, maxdepth=None, topdown=True, on_error="omit", **kwargs):
         if maxdepth is not None and maxdepth < 1:
@@ -10150,11 +10413,7 @@ class VfsiFileSystem(AbstractFileSystem):
                                     self._dircache_epoch_snapshot(),
                                     maxdepth=1,
                                 )
-                            except NotADirectoryError:
-                                infos = self.ls(
-                                    directory, detail=True, _walk_budget=budget
-                                )
-                            except (FileNotFoundError, OSError) as error:
+                            except OSError as error:
                                 if getattr(error, "errno", None) == errno.EFBIG:
                                     raise
                                 infos = self.ls(
@@ -10170,7 +10429,7 @@ class VfsiFileSystem(AbstractFileSystem):
                                 )
                         else:
                             infos = self.ls(directory, detail=True, _walk_budget=budget)
-                    except (FileNotFoundError, OSError) as error:
+                    except OSError as error:
                         if getattr(error, "errno", None) == errno.EFBIG:
                             raise
                         if on_error == "raise":
@@ -10190,24 +10449,16 @@ class VfsiFileSystem(AbstractFileSystem):
                         files = {"": file_info} if detail else [""]
                         yield internal, [], files
                         return
-                    dirs = {}
-                    files = {}
-                    for info in infos:
-                        entry_internal = self._checked_strip_protocol(info["name"])
-                        name = posixpath.basename(entry_internal.rstrip("/"))
-                        (dirs if info["type"] == "directory" else files)[name] = dict(
-                            info
-                        )
+                    dirs, files = self._walk_entries(infos)
                     children_by_name = {
                         name: posixpath.join(directory, name) for name in dirs
                     }
                     yielded_dirs = dirs if detail else list(dirs)
                     yielded_files = files if detail else list(files)
                     yield directory, yielded_dirs, yielded_files
-                    names = yielded_dirs.keys() if detail else yielded_dirs
                     children = [
                         children_by_name[name]
-                        for name in names
+                        for name in yielded_dirs
                         if name in children_by_name
                     ]
                     if _depth(directory) - root_depth >= descend_limit:
@@ -10223,16 +10474,16 @@ class VfsiFileSystem(AbstractFileSystem):
             fill_epoch = self._dircache_epoch_snapshot()
             try:
                 tree = self._native_walk_tree(internal, fill_epoch, maxdepth=maxdepth)
-            except (FileNotFoundError, OSError) as error:
+            except OSError as error:
                 if getattr(error, "errno", None) == errno.EFBIG:
                     raise
                 try:
                     root_is_file = self.isfile(internal)
-                except (FileNotFoundError, OSError) as probe_error:
+                except OSError as probe_error:
                     if getattr(probe_error, "errno", None) == errno.EFBIG:
                         raise
                     if on_error == "raise":
-                        raise probe_error
+                        raise
                     if callable(on_error):
                         on_error(probe_error)
                     tree = []
@@ -10240,11 +10491,11 @@ class VfsiFileSystem(AbstractFileSystem):
                     if root_is_file:
                         try:
                             info = self.info(internal)
-                        except (FileNotFoundError, OSError) as probe_error:
+                        except OSError as probe_error:
                             if getattr(probe_error, "errno", None) == errno.EFBIG:
                                 raise
                             if on_error == "raise":
-                                raise probe_error
+                                raise
                             if callable(on_error):
                                 on_error(probe_error)
                             tree = []
@@ -10259,13 +10510,7 @@ class VfsiFileSystem(AbstractFileSystem):
                         tree = self._best_effort_walk_tree(internal, maxdepth, on_error)
         by_dir = {}
         for directory, infos in tree:
-            dirs = {}
-            files = {}
-            for info in infos:
-                entry_internal = self._checked_strip_protocol(info["name"])
-                name = posixpath.basename(entry_internal.rstrip("/"))
-                (dirs if info["type"] == "directory" else files)[name] = dict(info)
-            by_dir[directory] = (dirs, files)
+            by_dir[directory] = self._walk_entries(infos)
         root_depth = _depth(internal)
         depth_limit = None if maxdepth is None else root_depth + maxdepth - 1
         visible = {

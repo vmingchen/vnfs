@@ -16,6 +16,11 @@ For local test selection and port checks, use [scripts/README.md](../scripts/REA
 NFS authentication, failure recovery, and standard-I/O examples are maintained
 with the [Rust crate guides](../crates/vnfs/src/guides) and compiled into rustdoc.
 
+## NFS read planning
+
+- [Verified read plans for NFSv4](nfs-verified-storage.md) measures standard read batching,
+  considers optional parallel groups, and defines a separate verified footer plan.
+
 ## Performance records
 
 | Record | Scope |

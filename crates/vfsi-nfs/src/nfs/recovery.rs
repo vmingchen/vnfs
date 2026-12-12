@@ -314,6 +314,9 @@ impl NfsVecFs {
             .nfs
             .prepare_reconnect(&self.nfs, self.connection.pin_server_owner)?;
         replacement.read_only = self.read_only;
+        if self.configured_max_compound_bytes != 0 {
+            replacement.set_max_compound_bytes(self.configured_max_compound_bytes);
+        }
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount_source {
             replacement.recovery_in_progress = true;
@@ -333,12 +336,6 @@ impl NfsVecFs {
             if let Some(injector) = &replacement.fault_injector {
                 replacement.nfs.set_fault_injector(injector.clone());
             }
-        }
-        replacement.configured_max_compound_bytes = self.configured_max_compound_bytes;
-        if self.configured_max_compound_bytes != 0 {
-            replacement
-                .nfs
-                .set_max_compound_bytes(self.configured_max_compound_bytes);
         }
 
         if !snapshots.is_empty() {
@@ -513,10 +510,43 @@ impl NfsVecFs {
                 Ok(outcomes)
             }
         });
-        match result {
-            Ok(outcomes) => Ok(outcomes),
-            Err(error) => retained.map(Ok).unwrap_or(Err(error)),
+        let recovery_error = match result {
+            Ok(outcomes) => return Ok(outcomes),
+            Err(error) => error,
+        };
+        let Some(outcomes) = retained else {
+            return Err(recovery_error);
+        };
+        if !self.auto_reconnect {
+            return Ok(outcomes);
         }
+
+        // A failed reconnect or a retry rejected before dispatch does not
+        // change the certainty or confirmed bytes of the original operation.
+        // Surface the recovery failure on the slots selected for that attempt.
+        use vfsi_core::{FailureState, OpError, internal::errors};
+        let cause = errors::shared_source(recovery_error);
+        Ok(outcomes
+            .into_iter()
+            .enumerate()
+            .map(|(index, result)| {
+                result.map_err(|error| {
+                    if !Self::needs_recovery(error.cause()) || !should_retry(index, &error) {
+                        return error;
+                    }
+                    let (original, state, progress) = error.into_parts();
+                    let cause = errors::append_message(
+                        errors::from_shared(&cause),
+                        format!("NFS read recovery after {original}"),
+                    );
+                    match state {
+                        FailureState::NotAttempted => OpError::not_attempted(cause),
+                        FailureState::Failed => OpError::failed(cause, progress),
+                        FailureState::Unknown => OpError::unknown(cause, progress),
+                    }
+                })
+            })
+            .collect())
     }
 
     pub(super) fn read_with_recovery<T>(
@@ -543,6 +573,98 @@ impl NfsVecFs {
 #[cfg(test)]
 mod vector_recovery_tests {
     use super::*;
+
+    #[test]
+    fn selective_read_reports_reconnect_failure_without_discarding_results() {
+        let Some(server) = crate::live_test_server() else {
+            return;
+        };
+        let mut fs = NfsVecFs::connect(&server).unwrap();
+        fs.connection.host = "127.0.0.1:0".into();
+        fs.set_recovery_policy(NfsRecoveryPolicy::new().with_max_elapsed(Duration::ZERO));
+        let reconnect_error = fs.reconnect_once().unwrap_err();
+        let outcomes = fs
+            .vector_read_with_recovery(
+                |index, _| index != 3,
+                |_, indices| {
+                    assert!(
+                        indices.is_none(),
+                        "failed reconnect cannot dispatch a retry"
+                    );
+                    let cause = || {
+                        vfsi_core::internal::errors::transport(
+                            vfsi_core::TransportKind::Other,
+                            "initial lost read reply",
+                        )
+                    };
+                    use vfsi_core::{IoProgress, OpError};
+                    Ok(vec![
+                        Err(OpError::unknown(
+                            cause(),
+                            Some(IoProgress::Read(vfsi_core::api::ReadOutput::owned(
+                                0,
+                                b"prefix".to_vec(),
+                                false,
+                            ))),
+                        )),
+                        Ok(7),
+                        Err(OpError::not_attempted(cause())),
+                        Err(OpError::not_attempted(cause())),
+                    ])
+                },
+            )
+            .unwrap();
+        use vfsi_core::{FailureState, IoProgress, transport_kind};
+        assert_eq!(*outcomes[1].as_ref().unwrap(), 7);
+        for (index, state) in [(0, FailureState::Unknown), (2, FailureState::NotAttempted)] {
+            let error = outcomes[index].as_ref().unwrap_err();
+            assert_eq!(error.state(), state);
+            assert_eq!(error.cause().kind(), reconnect_error.kind());
+            assert_eq!(
+                transport_kind(error.cause()),
+                transport_kind(&reconnect_error)
+            );
+            assert!(
+                error
+                    .cause()
+                    .to_string()
+                    .contains("initial lost read reply")
+            );
+            assert!(error.cause().to_string().contains("read recovery"));
+        }
+        let Some(IoProgress::Read(prefix)) = outcomes[0].as_ref().unwrap_err().progress() else {
+            panic!("recovery dropped the confirmed read prefix");
+        };
+        assert_eq!(prefix.data(), Some(b"prefix".as_slice()));
+        let unselected = outcomes[3].as_ref().unwrap_err();
+        assert_eq!(
+            transport_kind(unselected.cause()),
+            Some(vfsi_core::TransportKind::Other)
+        );
+        assert!(!unselected.cause().to_string().contains("read recovery"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires VFSI_NFS_TEST_MOUNT pointing to a direct NFS mount"]
+    fn live_mount_reconnect_keeps_compound_limit_during_verification() {
+        let path = std::env::var_os("VFSI_NFS_TEST_MOUNT").expect("mount fixture");
+        let mut fs = NfsClientBuilder::from_mount(path)
+            .unwrap()
+            .connect()
+            .unwrap();
+        let mount = fs.mount_source.clone().unwrap();
+        fs.set_max_compound_bytes(1);
+        fs.recovery_in_progress = true;
+        let expected = mount.verify(&mut fs).unwrap_err();
+        fs.recovery_in_progress = false;
+        let error = fs.reconnect_once().unwrap_err();
+        assert_eq!(error.kind(), expected.kind());
+        assert_eq!(
+            vfsi_core::native_status(&error),
+            vfsi_core::native_status(&expected)
+        );
+    }
 
     #[test]
     fn selective_metadata_recovery_retains_non_prefix_successes() {

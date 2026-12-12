@@ -222,7 +222,7 @@ fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
     let budget = budget.get().min(source.limits().max_read_bytes());
     let Some(budget) = NonZeroUsize::new(budget) else {
         return Err(IndexedError::unattributed(
-            std::io::Error::from_raw_os_error(libc::EINVAL),
+            std::io::Error::from_raw_os_error(libc::EFBIG),
         ));
     };
     let chunk = options.chunk_size().min(budget.get());

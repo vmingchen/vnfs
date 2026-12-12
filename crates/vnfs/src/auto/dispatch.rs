@@ -256,14 +256,10 @@ impl Auto {
             return Ok(Vec::new());
         }
         let mounts = read_mounts(false);
-        let sources: Vec<_> = pairs
+        let (sources, links): (Vec<_>, Vec<_>) = pairs
             .iter()
-            .map(|(source, _)| self.resolve_entry(source.as_ref(), &mounts))
-            .collect();
-        let links: Vec<_> = pairs
-            .iter()
-            .map(|(_, link)| self.resolve_entry(link.as_ref(), &mounts))
-            .collect();
+            .map(|(source, link)| self.resolve_entry_pair(source.as_ref(), link.as_ref(), &mounts))
+            .unzip();
         let mut output = Vec::with_capacity(pairs.len());
         let mut start = 0;
         while start < pairs.len() {
@@ -821,7 +817,7 @@ impl Auto {
                                 .symlink_attrs(to)
                                 .is_ok_and(|attrs| attrs.is_symlink())
                         {
-                            if self.mounted_copy_path_on(to, false, &mounts, other) {
+                            if self.mounted_path_on_route(to, false, &mounts, other) {
                                 slots[index] = Some(Err(vfsi_core::OpError::not_attempted(
                                     std::io::Error::from_raw_os_error(libc::EEXIST),
                                 )
@@ -830,11 +826,11 @@ impl Auto {
                             }
                             false
                         } else {
-                            self.mounted_copy_path_on(to, true, &mounts, other)
+                            self.mounted_path_on_route(to, true, &mounts, other)
                         }
                     }
                     (Route::Posix, other @ Route::Nfs(_)) => {
-                        self.mounted_copy_path_on(from, false, &mounts, other)
+                        self.mounted_path_on_route(from, false, &mounts, other)
                     }
                     _ => false,
                 }
@@ -1632,14 +1628,10 @@ impl Auto {
             return Ok(Vec::new());
         }
         let mounts = read_mounts(false);
-        let sources: Vec<_> = pairs
+        let (sources, targets): (Vec<_>, Vec<_>) = pairs
             .iter()
-            .map(|(from, _)| self.resolve_entry(from.as_ref(), &mounts))
-            .collect();
-        let targets: Vec<_> = pairs
-            .iter()
-            .map(|(_, to)| self.resolve_entry(to.as_ref(), &mounts))
-            .collect();
+            .map(|(from, to)| self.resolve_entry_pair(from.as_ref(), to.as_ref(), &mounts))
+            .unzip();
         let mut slots = (0..pairs.len()).map(|_| None).collect::<Vec<_>>();
         for (index, (source, target)) in sources.iter().zip(&targets).enumerate() {
             let cause = if !source.route.same_backend(&target.route) {

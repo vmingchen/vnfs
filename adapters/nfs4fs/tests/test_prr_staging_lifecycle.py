@@ -556,3 +556,144 @@ def test_transaction_append_keeps_distinct_hardlink_names(dummy_fs):
     assert fs.cat_file("/first") == b"original-first"
     assert fs.cat_file("/second") == b"original-second"
     assert not fs._client._fds
+
+
+def test_staged_replacement_requires_existing_mode(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    fs.pipe_file("/target", b"retained")
+    file = fs.open("/target", "wb", autocommit=False)
+    file.write(b"replacement")
+    stat = fs._client.stat
+
+    def stat_without_mode(path):
+        attrs = stat(path)
+        return {name: value for name, value in attrs.items() if name != "mode"}
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(fs._client, "stat", stat_without_mode)
+            with pytest.raises(OSError) as caught:
+                file.prepare()
+            assert caught.value.errno == errno.EIO
+            assert caught.value.filename == "/target"
+        assert not file._stage_owned
+        assert not fs.exists(file.temp_path)
+        assert fs.cat_file("/target") == b"retained"
+    finally:
+        file.discard()
+
+
+@pytest.mark.parametrize("operation", ["pipe", "put"])
+def test_transactional_bulk_write_invalidates_cache_only_on_publication(
+    dummy_fs, tmp_path, monkeypatch, operation
+):
+    fs = dummy_fs
+    fs.pipe_file("/target", b"old")
+    original_listing = fs.ls("/")
+    source = tmp_path / "input"
+    source.write_bytes(b"replacement payload")
+    invalidations = []
+    invalidate = fs._invalidate_namespace
+
+    def invalidate_on_publish(paths, evict_listings=True, *, follow_final=True):
+        if fs._intrans and not evict_listings:
+            raise OSError(errno.EIO, "persistent cache could not be invalidated")
+        invalidations.append(fs._intrans)
+        return invalidate(paths, evict_listings, follow_final=follow_final)
+
+    monkeypatch.setattr(fs, "_invalidate_namespace", invalidate_on_publish)
+    with fs.transaction:
+        if operation == "pipe":
+            fs.pipe({"/target": b"replacement payload"})
+        else:
+            fs.put([source], ["/target"])
+
+        assert invalidations == []
+        assert fs.ls("/") == original_listing
+        assert fs.cat_file("/target") == b"old"
+
+    assert invalidations and not any(invalidations)
+    assert fs.ls("/")[0]["size"] == len(b"replacement payload")
+    assert fs.cat_file("/target") == b"replacement payload"
+
+
+def test_pipe_rechecks_transaction_after_callback_setup(dummy_fs, tmp_path):
+    import fsspec
+    from fsspec.callbacks import Callback
+
+    fs = dummy_fs
+    fs.pipe_file("/target", b"old")
+    cached = fsspec.filesystem(
+        "blockcache",
+        fs=fs,
+        cache_storage=str(tmp_path / "cache"),
+        cache_check=0,
+        expiry_time=0,
+        check_files=False,
+        skip_instance_cache=True,
+    )
+
+    class CommitDuringSetup(Callback):
+        def set_size(self, size):
+            fs.end_transaction()
+            return super().set_size(size)
+
+    try:
+        with cached.open("/target", "rb") as file:
+            assert file.read() == b"old"
+        fs.start_transaction()
+        fs.pipe_file("/target", b"new", callback=CommitDuringSetup())
+        with cached.open("/target", "rb") as file:
+            assert file.read() == b"new"
+        assert fs.cat_file("/target") == b"new"
+    finally:
+        cached.clear_cache()
+
+
+@pytest.mark.parametrize("operation", ["pipe", "batched_put", "streamed_put"])
+@pytest.mark.parametrize("phase", ["setup", "first_chunk", "completion"])
+def test_staged_write_rejects_commit_during_progress(
+    dummy_fs, tmp_path, operation, phase
+):
+    from fsspec.callbacks import Callback
+
+    fs = dummy_fs
+    fs.transfer_chunk_size = 4
+    source = tmp_path / "source"
+    source.write_bytes(b"unpublished")
+    if operation == "streamed_put":
+        fs.max_batch_bytes = 4
+
+    class Child(Callback):
+        def set_size(self, size):
+            if phase == "setup":
+                fs.end_transaction()
+            return super().set_size(size)
+
+        def relative_update(self, inc=1):
+            if phase == "first_chunk":
+                fs.end_transaction()
+            return super().relative_update(inc)
+
+    class Parent(Callback):
+        def branched(self, path_1, path_2, **kwargs):
+            return Child()
+
+        def relative_update(self, inc=1):
+            if phase == "completion":
+                fs.end_transaction()
+            return super().relative_update(inc)
+
+    with fs.transaction:
+        fs.pipe_file("/prior", b"keep")
+        with pytest.raises(
+            RuntimeError, match="cannot complete a transaction during a managed write"
+        ):
+            if operation == "pipe":
+                fs.pipe({"/target": b"unpublished"}, callback=Parent())
+            else:
+                fs.put([source], ["/target"], callback=Parent())
+        assert not fs.exists("/target")
+    assert fs.cat_file("/prior") == b"keep"
+    assert not fs.exists("/target")
+    assert not fs._client._fds

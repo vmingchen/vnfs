@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+use super::path::has_directory_qualifier;
 use crate::{OpenFlags, OpenOp, WriteOp};
 use vfsi_core::IndexedError;
 
@@ -27,8 +28,9 @@ struct Entry {
 
 /// Lazily create a fresh directory tree with vectorized directory and file I/O.
 ///
-/// Relative entry paths must not contain `..`, a root/prefix, or NUL. Missing
-/// parents are inferred; sibling directories are created together, level by
+/// Relative entry paths must not contain `..`, a root/prefix, or NUL. File
+/// paths cannot end in `/` or `/.`. Missing parents are inferred, and sibling
+/// directories are created together, level by
 /// level. Files use vector OPEN (exclusive creation), WRITE-all, and CLOSE.
 /// Defaults are 64 entries per batch, 10,000 planned entries including inferred
 /// parents, and 16 MiB for contents plus planned path storage. Depth is capped
@@ -148,6 +150,9 @@ impl TreeBuilder {
                     index,
                     std::io::Error::from_raw_os_error(libc::EFBIG),
                 ));
+            }
+            if data.is_some() && has_directory_qualifier(path) {
+                return Err(error(index, libc::EINVAL, path));
             }
             let normalized = relative_path(path).map_err(|()| error(index, libc::EINVAL, path))?;
             // Repeated directory spellings are one planned object. Suppress

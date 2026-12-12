@@ -145,13 +145,15 @@ pinned published crate using bindings/c/build-sdk.py --registry-only; the same
 [fixture](benchmarks/rsync-adoption-2026-11-12/fixture.json), and
 [build log](benchmarks/rsync-adoption-2026-11-12/build.log.gz).
 
-Complete compressed captures, output, manifests, and the exact measured runner
-remain in /tmp/vfsi-rsync-adoption-20261112-results5 on the VM; the associated
-isolated build is /tmp/vfsi-rsync-adoption-20261112-build.
+To replay the independent audit of the retained run, extract the complete
+evidence package and pass its `vfsi-weekly-evidence-20261112/results` directory
+to `--results`. Use the original fixture with `--fixture` because the audit
+checks its filesystem identity. Choose a new path for `--output`. The package
+contains the raw captures, output, manifests, and exact measured runner. The
+checked-in records linked above include the audit result.
 
 The complete local evidence package is vfsi-weekly-evidence-20261112.tar.gz
-(341 individually checksummed files). It is delivered locally and is not
-uploaded or published. Its SHA-256 is
+(341 individually checksummed files). It was delivered locally. Its SHA-256 is
 efa2e3a4558226cac5c6e9b44cd7bc625c58d8348f6df3e5e1f8ef8220a3f624.
 See [bundle identity](benchmarks/rsync-adoption-2026-11-12/bundle.json) and
 [legacy graph provenance](benchmarks/rsync-adoption-2026-11-12/legacy-provenance.json).

@@ -60,7 +60,7 @@ use super::{DirHandle, FileHandle};
 /// lock and propagate callback errors, but do not provide a filesystem snapshot.
 /// Writes are not automatically durable: use [`Vfsi::vfsync`] on open handles
 /// when required. Drop queues handle cleanup
-/// best-effort; explicit close methods let applications observe cleanup errors.
+/// best-effort. Explicit close reports cleanup errors exposed by the backend.
 pub trait Vfsi {
     /// Reject transfer overlap visible in a client's mounted namespace.
     #[doc(hidden)]

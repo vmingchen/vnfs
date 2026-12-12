@@ -224,34 +224,7 @@ impl VectorBackend for NfsVecFs {
         } else {
             self.openv_merged(paths, flags, modes)?
         };
-        for (index, result) in results.iter_mut().enumerate() {
-            if !result.as_ref().err().is_some_and(|error| {
-                error.state() == vfsi_core::FailureState::Failed
-                    && vfsi_core::native_status(error.cause())
-                        == Some(vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_SYMLINK))
-            }) {
-                continue;
-            }
-            // The failure may come from a parent lookup or from OPEN on the
-            // leaf. Scalar OPEN resolves the parent and keeps exclusive
-            // creation atomic at the leaf. Retry only this rejected input.
-            *result = self
-                .nfs
-                .ensure_usable()
-                .map_err(|error| {
-                    vfsi_core::OpError::not_attempted(vfsi_core::internal::errors::from_rpc(error))
-                })
-                .and_then(|()| {
-                    self.open_raw_impl(paths[index], flags[index], modes[index])
-                        .map_err(|error| {
-                            if crate::client::uncertain_completion(&error) {
-                                vfsi_core::OpError::unknown(error, None)
-                            } else {
-                                vfsi_core::OpError::failed(error, None)
-                            }
-                        })
-                });
-        }
+        self.recover_path_opens(paths, flags, modes, &mut results);
         Ok(results)
     }
 

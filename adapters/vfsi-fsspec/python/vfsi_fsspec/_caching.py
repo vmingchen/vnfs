@@ -21,7 +21,7 @@ class _Nfs4BackgroundCache(BackgroundBlockCache):
         token = _BACKGROUND_PREFETCH.set(True)
         try:
             return super()._fetch_block(block_number, log_info)
-        except OSError as error:
+        except (OSError, NotImplementedError) as error:
             # Speculation does not own recovery. Let a later demand read
             # restore its descriptor rather than caching a failed future.
             raise _DiscardedPrefetch from error
@@ -29,20 +29,54 @@ class _Nfs4BackgroundCache(BackgroundBlockCache):
             _BACKGROUND_PREFETCH.reset(token)
 
     def _fetch(self, start, end):
-        try:
-            return super()._fetch(start, end)
-        except _DiscardedPrefetch as error:
-            with self._fetch_future_lock:
-                future = self._fetch_future
-                if (
-                    future is not None
-                    and future.done()
-                    and not future.cancelled()
-                    and future.exception() is error
-                ):
-                    self._fetch_future = None
-                    self._fetch_future_block_number = None
-            return super()._fetch(start, end)
+        if start is None:
+            start = 0
+        if end is None or end > self.size:
+            end = self.size
+        if start >= self.size or start >= end:
+            return b""
+
+        first = start // self.blocksize
+        last = (end - 1) // self.blocksize
+        future = None
+        with self._fetch_future_lock:
+            pending = self._fetch_future
+            ahead = self._fetch_future_block_number
+            if pending is not None and (pending.done() or first <= ahead <= last):
+                future = pending
+                self._fetch_future = None
+                self._fetch_future_block_number = None
+        if future is not None and not future.cancelled():
+            try:
+                data = future.result()
+            except _DiscardedPrefetch:
+                # A demand read will retry this block if it actually needs it.
+                pass
+            else:
+                self._fetch_block_cached.add_key(data, ahead)
+
+        # Assemble the demand read in one pass even when its block count
+        # exceeds the LRU capacity. The next block belongs only to prefetch.
+        pieces = []
+        for block in range(first, last + 1):
+            offset = block * self.blocksize
+            data = self._fetch_block_cached(block)
+            pieces.append(data[max(0, start - offset) : end - offset])
+        self.hit_count += 1
+
+        ahead = last + 1
+        with self._fetch_future_lock:
+            if (
+                self._fetch_future is None
+                and ahead < self.nblocks
+                and not self._fetch_block_cached.is_key_cached(ahead)
+            ):
+                self._fetch_future = self._thread_executor.submit(
+                    self._fetch_block, ahead, "async"
+                )
+                self._fetch_future_block_number = ahead
+
+        return b"".join(pieces)
 
 
 class _Nfs4MMapCache(MMapCache):

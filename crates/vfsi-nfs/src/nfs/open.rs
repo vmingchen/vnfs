@@ -183,6 +183,17 @@ impl NfsVecFs {
         flags: &[i32],
         modes: &[u32],
     ) -> vfsi_core::VecResult<FileOperand> {
+        self.openv_merged_with_attrs(paths, flags, modes, AttrMask::empty(), &mut [])
+    }
+
+    fn openv_merged_with_attrs(
+        &mut self,
+        paths: &[&Path],
+        flags: &[i32],
+        modes: &[u32],
+        mask: AttrMask,
+        attrs: &mut [Option<VfAttrs>],
+    ) -> vfsi_core::VecResult<FileOperand> {
         use libc::{O_APPEND, O_CREAT, O_EXCL, O_TRUNC};
         let mut ops = Vec::with_capacity(paths.len());
         for (i, p) in paths.iter().enumerate() {
@@ -205,7 +216,23 @@ impl NfsVecFs {
         }
         #[cfg(feature = "test-faults")]
         self.inject_open_fault(OpenFaultPoint::BeforeDispatch { chunk: 0 })?;
-        let outcomes = self.nfs.openv_path_compound(&ops)?;
+        let outcomes = if attrs.is_empty() {
+            self.nfs.openv_path_compound(&ops)?
+        } else {
+            let ids = super::metadata::request_mask_to_attr_list(&mask);
+            self.nfs
+                .openv_path_with_attrs(&ops, &ids, |index, reply, op| {
+                    let (bitmap, bytes) = reply.getattr_view(op);
+                    if let Ok(values) = super::metadata::parse_metadata_attrs(&bitmap, bytes) {
+                        let mut metadata = VfAttrs {
+                            masks: mask,
+                            ..VfAttrs::default()
+                        };
+                        super::metadata::apply_attrs(&mut metadata, &values);
+                        attrs[index] = Some(metadata);
+                    }
+                })?
+        };
         #[cfg(feature = "test-faults")]
         if let Err(error) = self.inject_open_fault(OpenFaultPoint::AfterReply { chunk: 0 }) {
             let affected = outcomes.iter().filter(|outcome| {
@@ -281,6 +308,97 @@ impl NfsVecFs {
         Ok(results)
     }
 
+    pub(super) fn recover_path_opens(
+        &mut self,
+        paths: &[&Path],
+        flags: &[i32],
+        modes: &[u32],
+        results: &mut [vfsi_core::OpResult<FileOperand>],
+    ) {
+        for (index, result) in results.iter_mut().enumerate() {
+            if !result.as_ref().err().is_some_and(|error| {
+                use vfsi_core::{FailureState, StatusCode::Nfs};
+                match (error.state(), vfsi_core::native_status(error.cause())) {
+                    (FailureState::Failed, Some(Nfs(nfsstat4_NFS4ERR_SYMLINK))) => true,
+                    (FailureState::NotAttempted, Some(Nfs(nfsstat4_NFS4ERR_REQ_TOO_BIG))) => {
+                        flags[index] == libc::O_RDONLY
+                    }
+                    _ => false,
+                }
+            }) {
+                continue;
+            }
+            // The failure may come from a parent lookup or from OPEN on the
+            // leaf. Scalar OPEN resolves the parent and keeps exclusive
+            // creation atomic at the leaf. Retry only this rejected input.
+            *result = self
+                .nfs
+                .ensure_usable()
+                .map_err(|error| {
+                    vfsi_core::OpError::not_attempted(vfsi_core::internal::errors::from_rpc(error))
+                })
+                .and_then(|()| {
+                    self.open_raw_impl(paths[index], flags[index], modes[index])
+                        .map_err(|error| {
+                            if crate::client::uncertain_completion(&error) {
+                                vfsi_core::OpError::unknown(error, None)
+                            } else {
+                                vfsi_core::OpError::failed(error, None)
+                            }
+                        })
+                });
+        }
+    }
+
+    /// Read-only descriptor admission for language bindings. Returned metadata
+    /// applies to the opened object and is independent of later fstat calls.
+    #[doc(hidden)]
+    pub fn open_readers_with_attrs(
+        &mut self,
+        paths: &[&Path],
+        mask: AttrMask,
+    ) -> Result<(Vec<FileOperand>, Vec<VfAttrs>), vfsi_core::IndexedError> {
+        use vfsi_core::internal::collect_vec_result;
+        use vfsi_sync::backend::helpers::collect_raw_open_results;
+        self.drain_deferred_descriptor_closes()
+            .map_err(vfsi_core::IndexedError::unattributed)?;
+        let flags = vec![libc::O_RDONLY; paths.len()];
+        let modes = vec![0; paths.len()];
+        let mut attrs = vec![None; paths.len()];
+        let mut results = self
+            .openv_merged_with_attrs(paths, &flags, &modes, mask, &mut attrs)
+            .map_err(vfsi_core::IndexedError::unattributed)?;
+        self.recover_path_opens(paths, &flags, &modes, &mut results);
+        let files = collect_raw_open_results(self, paths.len(), results)?;
+
+        let mut indices = Vec::new();
+        let mut pending = Vec::new();
+        for (index, (metadata, file)) in attrs.iter_mut().zip(&files).enumerate() {
+            if let Some(metadata) = metadata {
+                metadata.file = file.clone();
+            } else {
+                indices.push(index);
+                pending.push(VfAttrs {
+                    file: file.clone(),
+                    masks: mask,
+                    ..VfAttrs::default()
+                });
+            }
+        }
+        if !pending.is_empty() {
+            if let Err(error) =
+                collect_vec_result(self.getattrsv_impl(&mut pending, false), indices.len())
+            {
+                let _ = self.close_temporary_descriptors(files);
+                return Err(error.map_index(|index| indices.get(index).copied().unwrap_or(index)));
+            }
+            for (index, metadata) in indices.into_iter().zip(pending) {
+                attrs[index] = Some(metadata);
+            }
+        }
+        Ok((files, attrs.into_iter().map(Option::unwrap).collect()))
+    }
+
     /// Retire temporary public descriptors; retain every unconfirmed owner.
     pub(super) fn close_temporary_descriptors(
         &mut self,
@@ -316,6 +434,115 @@ mod tests {
     use crate::client::{CloseOp, NfsFh, SetattrOp};
     use nfsv41_sys::{nfsstat4_NFS4ERR_ACCESS, stateid4};
     use std::cell::Cell;
+
+    #[test]
+    fn live_reader_open_preserves_fusion_within_operation_and_byte_limits() {
+        let Some(server) = crate::live_test_server() else {
+            return;
+        };
+        let minor = std::env::var("VFSI_NFS_MINOR").map_or(2, |v| v.parse().unwrap());
+        let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
+        let parent = std::env::var("VFSI_NFS_TEST_ROOT").unwrap_or_default();
+        let root = Path::new("/")
+            .join(parent.trim_matches('/'))
+            .join(format!("vfsi-open-budget-{}", std::process::id()));
+        // A long parent makes the split test independent of server handle size.
+        let dir = root.join("d".repeat(192));
+        let path = dir.join("file");
+        fs.mkdir_raw_impl(&root, 0o755).unwrap();
+        fs.mkdir_raw_impl(&dir, 0o755).unwrap();
+        let file = fs
+            .open_raw_impl(&path, libc::O_CREAT | libc::O_RDWR, 0o644)
+            .unwrap();
+        fs.write_raw_impl(&file, 0, b"abc").unwrap();
+        fs.close_impl(&file).unwrap();
+
+        // SEQUENCE, PUTROOTFH, one LOOKUP per parent, OPEN, GETFH.
+        // A lone reader needs no SAVEFH. One more op admits GETATTR.
+        let original = fs.nfs.max_ops;
+        let plain = 4 + dir.components().skip(1).count();
+        for (limit, expected_calls) in [(plain + 1, 1), (plain, 2)] {
+            fs.nfs.max_ops = limit;
+            crate::compound::thread_compound_stats();
+            let opened = fs.open_readers_with_attrs(&[&path], AttrMask::SIZE);
+            let (calls, _, _, max_ops) = crate::compound::thread_compound_stats();
+            fs.nfs.max_ops = original;
+            let (files, attrs) = opened.unwrap();
+            fs.close_impl(&files[0]).unwrap();
+            assert_eq!(calls, expected_calls);
+            assert_eq!(max_ops, limit as u64);
+            assert!(attrs[0].returned.contains(AttrMask::SIZE));
+            assert_eq!(attrs[0].size, 3);
+        }
+        // Under a tight AUTH_SYS byte cap, parent lookup and leaf OPEN
+        // fit separately but their combined encoding does not.
+        let lookups: usize = dir
+            .components()
+            .skip(1)
+            .map(|name| 8 + name.as_os_str().len().next_multiple_of(4))
+            .sum();
+        fs.set_max_compound_bytes(1024 + lookups + 116);
+        crate::compound::thread_compound_stats();
+        let split = fs.open_readers_with_attrs(&[&path], AttrMask::SIZE);
+        let calls = crate::compound::thread_compound_stats().0;
+        fs.set_max_compound_bytes(0);
+        if let Ok((files, _)) = &split {
+            fs.close_impl(&files[0]).unwrap();
+        }
+        fs.remove_impl(&root, true).unwrap();
+        assert_eq!(split.unwrap().1[0].size, 3);
+        assert!(calls > 2);
+        fs.shutdown().unwrap();
+    }
+
+    #[test]
+    fn live_open_keeps_handles_after_trailing_getattr_failure() {
+        use crate::client::PathOpenOp;
+        let Some(server) = crate::live_test_server() else {
+            return;
+        };
+        let minor = std::env::var("VFSI_NFS_MINOR").map_or(2, |v| v.parse().unwrap());
+        let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
+        let parent = std::env::var("VFSI_NFS_TEST_ROOT").unwrap_or_default();
+        let root = Path::new("/")
+            .join(parent.trim_matches('/'))
+            .join(format!("vfsi-open-attrs-failure-{}", std::process::id()));
+        fs.mkdir_raw_impl(&root, 0o755).unwrap();
+        let mut ops = Vec::new();
+        for name in ["first", "second"] {
+            let path = root.join(name);
+            let file = fs
+                .open_raw_impl(&path, libc::O_CREAT | libc::O_RDWR, 0o644)
+                .unwrap();
+            fs.write_raw_impl(&file, 0, name.as_bytes()).unwrap();
+            fs.close_impl(&file).unwrap();
+            ops.push(PathOpenOp {
+                path: path_bytes(&path).to_vec(),
+                access: OPEN4_SHARE_ACCESS_READ,
+                create: OpenCreate::NoCreate,
+                mode: None,
+                truncate: false,
+            });
+        }
+        // GETATTR cannot return write-only attributes. Each rejected attribute
+        // operation follows a live, addressable OPEN.
+        let mut captured = 0;
+        let results = fs
+            .nfs
+            .openv_path_with_attrs(&ops, &[FATTR4_TIME_ACCESS_SET], |_, _, _| captured += 1)
+            .unwrap();
+        let closes: Vec<_> = results
+            .into_iter()
+            .map(|result| {
+                let (fh, stateid) = result.unwrap();
+                CloseOp { fh, stateid }
+            })
+            .collect();
+        fs.nfs.close_many_path(&closes).unwrap();
+        fs.remove_impl(&root, true).unwrap();
+        assert_eq!(captured, 0, "fixture must reject the trailing GETATTR");
+        fs.shutdown().unwrap();
+    }
 
     struct FailingTruncateClient {
         setattr_calls: Cell<usize>,

@@ -441,3 +441,194 @@ def test_recursive_remove_reports_owning_input_for_missing_descendant(
         fs.rm(["/first", "/second"], recursive=True, maxdepth=maxdepth)
     assert caught.value.filename == "/second/z"
     assert caught.value.index == 1
+
+
+@pytest.mark.parametrize("operation", ["get", "get_grown", "put", "pipe"])
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_large_transfer_preserves_streamed_io_error_index(
+    dummy_fs, tmp_path, monkeypatch, operation, unsupported
+):
+    fs = dummy_fs
+    fs.max_batch_bytes = 4
+    fs.write_buffering = False
+    payload = b"large payload"
+    failure = (
+        NotImplementedError("injected unsupported stream operation")
+        if unsupported
+        else OSError(errno.EIO, "injected streamed failure")
+    )
+    failure.status_domain = "nfs"
+    failure.status_code = 5
+    paths = ["/small", "/large"]
+    local_paths = [tmp_path / "small", tmp_path / "large"]
+
+    def fail_stream(*args):
+        raise failure
+
+    if operation.startswith("get"):
+        fs.pipe(dict(zip(paths, (b"ok", payload))))
+        if operation == "get_grown":
+            stat_many = fs._client.stat_many
+
+            def stale_size(*args, **kwargs):
+                attrs, errors = stat_many(*args, **kwargs)
+                attrs[1] = {**attrs[1], "size": 2}
+                return attrs, errors
+
+            monkeypatch.setattr(fs._client, "stat_many", stale_size)
+        monkeypatch.setattr(fs._client, "pread", fail_stream)
+    else:
+        failure.failure_state = "known"
+        failure.bytes_written = 1
+        local_paths[0].write_bytes(b"ok")
+        local_paths[1].write_bytes(payload)
+        monkeypatch.setattr(fs._client, "pwrite", fail_stream)
+
+    with pytest.raises(type(failure)) as caught:
+        if operation.startswith("get"):
+            fs.get(paths, [str(path) for path in local_paths])
+        elif operation == "put":
+            fs.put([str(path) for path in local_paths], paths)
+        else:
+            fs.pipe(dict(zip(paths, (b"ok", payload))))
+
+    assert caught.value is failure
+    assert failure.index == 1
+    if not unsupported:
+        assert failure.filename == paths[1]
+    assert (failure.status_domain, failure.status_code) == ("nfs", 5)
+    if operation.startswith("get"):
+        assert local_paths[0].read_bytes() == b"ok"
+    else:
+        assert failure.bytes_written == 1
+        assert fs.cat_file("/small") == b"ok"
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("operation", ["put", "pipe"])
+def test_zero_progress_streamed_write_reports_input_index(
+    dummy_fs, tmp_path, monkeypatch, operation
+):
+    fs = dummy_fs
+    fs.max_batch_bytes = 4
+    fs.write_buffering = False
+    payload = b"large payload"
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.write_bytes(b"ok")
+    second.write_bytes(payload)
+    monkeypatch.setattr(fs._client, "pwrite", lambda *args: 0)
+
+    with pytest.raises(OSError) as caught:
+        if operation == "put":
+            fs.put([first, second], ["/first", "/second"])
+        else:
+            fs.pipe({"/first": b"ok", "/second": payload})
+    assert caught.value.errno == errno.EIO
+    assert caught.value.index == 1
+    assert caught.value.filename == "/second"
+    assert fs.cat_file("/first") == b"ok"
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_download_reports_the_index_of_a_failed_local_write(
+    dummy_fs, tmp_path, monkeypatch, streamed
+):
+    from contextlib import contextmanager
+
+    from vfsi_fsspec import _fs
+
+    fs = dummy_fs
+    fs.pipe({"/first": b"ok", "/second": b"large payload"})
+    if streamed:
+        fs.max_batch_bytes = 4
+    first, second = tmp_path / "first", tmp_path / "second"
+    failure = OSError(errno.ENOSPC, "local disk full")
+    open_local_transfer = _fs._open_local_transfer
+
+    class FullDisk:
+        def write(self, data):
+            raise failure
+
+    @contextmanager
+    def open_output(path, *args, **kwargs):
+        with open_local_transfer(path, *args, **kwargs) as (file, stat):
+            yield (FullDisk() if os.fspath(path) == str(second) else file), stat
+
+    monkeypatch.setattr(_fs, "_open_local_transfer", open_output)
+    with pytest.raises(OSError) as caught:
+        fs.get(["/first", "/second"], [str(first), str(second)])
+    assert caught.value is failure
+    assert failure.index == 1
+    assert failure.filename == str(second)
+    assert first.read_bytes() == b"ok"
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("failure_at", ["preflight", "open", "read"])
+def test_put_attributes_local_source_setup_errors(
+    dummy_fs, tmp_path, monkeypatch, failure_at
+):
+    import builtins
+    from contextlib import contextmanager
+
+    from vfsi_fsspec import _fs
+
+    fs = dummy_fs
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.write_bytes(b"keep")
+    if failure_at != "preflight":
+        second.write_bytes(b"unavailable")
+    failure = PermissionError(errno.EACCES, "source access failed", str(second))
+
+    if failure_at == "open":
+        native_open = builtins.open
+
+        def open_source(path, *args, **kwargs):
+            if os.fspath(path) == str(second):
+                raise failure
+            return native_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(_fs, "open", open_source, raising=False)
+    elif failure_at == "read":
+        real_transfer = _fs._open_local_transfer
+
+        class FailingSource:
+            def read(self, length):
+                raise failure
+
+        @contextmanager
+        def open_source(path, *args, **kwargs):
+            with real_transfer(path, *args, **kwargs) as (file, attrs):
+                yield (
+                    FailingSource() if os.fspath(path) == str(second) else file
+                ), attrs
+
+        monkeypatch.setattr(_fs, "_open_local_transfer", open_source)
+
+    with pytest.raises(OSError) as caught:
+        fs.put([first, second], ["/first", "/second"])
+    if failure_at == "preflight":
+        assert caught.value.errno == errno.ENOENT
+    else:
+        assert caught.value is failure
+    assert caught.value.index == 1
+    assert caught.value.filename == str(second)
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_get_attributes_local_parent_failure(dummy_fs, tmp_path, streamed):
+    fs = dummy_fs
+    fs.pipe({"/first": b"ok", "/second": b"large payload"})
+    if streamed:
+        fs.max_batch_bytes = 4
+    parent = tmp_path / "blocked"
+    parent.write_bytes(b"parent is a file")
+    with pytest.raises(OSError) as caught:
+        fs.get(["/first", "/second"], [tmp_path / "first", parent / "second"])
+    assert caught.value.errno in (errno.EEXIST, errno.ENOTDIR)
+    assert caught.value.index == 1
+    assert caught.value.filename == str(parent)
+    assert (tmp_path / "first").read_bytes() == b"ok"
+    assert not fs._client._fds

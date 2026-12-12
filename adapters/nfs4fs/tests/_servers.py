@@ -21,3 +21,9 @@ def nfs_reachable(host, minor_version):
         return True
     except Exception:
         return False
+
+
+def read_waves_for(fs, files):
+    """Number of READ compounds needed for `files` independent inputs."""
+    per_compound = fs._client.max_reads_per_compound()
+    return max(1, (files + per_compound - 1) // per_compound)

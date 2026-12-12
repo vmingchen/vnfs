@@ -1,3 +1,4 @@
+use super::path::has_directory_qualifier;
 use crate::{
     Attributes, Attrs, AttrsOptions, ControlFlow, CopyOptions, DepthLimit, Error, ListDirOptions,
     OpenFlags, OpenOp, ReadOp, ReadOptions, SetAttrsOp, Vfsi, VfsiExt, WriteOp, WriteOptions,
@@ -164,6 +165,7 @@ type Progress<'a> =
 
 /// Copy mixed files/directories into a destination directory. Parents must exist.
 /// Relative paths are interpreted from the client's root; `..` is rejected.
+/// A source ending in `/` or `/.` must name a directory under no-follow lookup.
 /// Rejects lexical overlap among sources and destinations. Ancestor aliases,
 /// concurrent renames and symlink swaps are not sandboxed: use trusted, stable
 /// namespaces. Replace unlinks existing regular destinations before exclusive
@@ -408,13 +410,14 @@ fn roots<P: AsRef<Path>>(
             return Err(contract("transfer: invalid metadata cardinality"));
         }
         for (task, metadata) in batch.iter_mut().zip(metadata) {
-            if exact && !metadata.is_dir() {
+            let requested = sources[task.root].as_ref();
+            if !metadata.is_dir() && (exact || has_directory_qualifier(requested)) {
                 return Err(IndexedError::at(
                     task.root,
                     vfsi_core::internal::errors::with_context(
                         std::io::Error::from_raw_os_error(libc::ENOTDIR),
                         "transfer",
-                        &task.source,
+                        requested,
                     ),
                 ));
             }

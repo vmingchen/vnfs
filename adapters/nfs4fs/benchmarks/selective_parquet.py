@@ -11,9 +11,11 @@ import shutil
 import statistics
 import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
+from threading import Barrier
 
 import fsspec
 import pyarrow as pa
@@ -139,7 +141,7 @@ def _scan(
                 open_file(path) if streams is None else nullcontext(streams[index])
             )
             with stream_context as stream:
-                # Grouped open captures size with fstat_many on the pinned token.
+                # Use the size captured at open on the pinned descriptor.
                 # The generated benchmark files are immutable for the scan.
                 fixed_size = stream._buffer_size if fixed_eof else None
                 if fixed_eof and fixed_size is None:
@@ -185,7 +187,22 @@ def _summarize(samples):
     return {field: statistics.median(row[field] for row in samples) for field in fields}
 
 
+def _warm_workers(pool, workers):
+    ready = Barrier(workers + 1)
+    try:
+        started = [pool.submit(ready.wait) for _ in range(workers)]
+        ready.wait()
+        for worker in started:
+            worker.result()
+    except BaseException:
+        # A failed thread start must release previously submitted waiters
+        # before ThreadPoolExecutor.__exit__ joins them.
+        ready.abort()
+        raise
+
+
 def main():
+    from parquet_pipeline import scan_pipelined
     from training_batches import _mount_transmissions
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -201,9 +218,17 @@ def main():
     parser.add_argument("--batch-size", type=int, default=2048)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--seed", type=int, default=1729)
+    defaults = ("kernel", "nfs4fs", "nfs4fs-grouped", "nfs4fs-grouped-fixed-eof")
+    parser.add_argument(
+        "--cases", nargs="+", choices=(*defaults, "nfs4fs-pipelined"), default=defaults
+    )
+    parser.add_argument("--pipeline-workers", type=int, default=4)
+
     args = parser.parse_args()
     if min(args.files, args.rows_per_group, args.batch_size, args.rounds) < 1:
         parser.error("files, rows per group, batch size, and rounds must be positive")
+    if args.pipeline_workers < 1 or len(set(args.cases)) != len(args.cases):
+        parser.error("pipeline workers must be positive and cases must be distinct")
     if args.row_groups < 2:
         parser.error("at least two row groups are required for projection")
 
@@ -220,11 +245,12 @@ def main():
         "selective": (list(range(1, args.row_groups, 4)), list(PROJECTED_COLUMNS)),
         "full": (list(range(args.row_groups)), [*PROJECTED_COLUMNS, "embedding"]),
     }
-    fs_cases = ("kernel", "nfs4fs", "nfs4fs-grouped", "nfs4fs-grouped-fixed-eof")
+    fs_cases = tuple(args.cases)
     rows = {mode: {case: [] for case in fs_cases} for mode in modes}
 
     with (
         tempfile.TemporaryDirectory(prefix="nfs4fs-parquet-", dir=root / prefix) as tmp,
+        ExitStack() as stack,
         fsspec.filesystem(
             "nfs4",
             host=args.host,
@@ -244,6 +270,23 @@ def main():
             or (mounted / "probe").read_bytes() != probe
         ):
             raise RuntimeError("the two clients do not see the same fixture export")
+
+        if "nfs4fs-pipelined" in fs_cases:
+            workers = min(args.files, args.pipeline_workers)
+            sessions = [
+                stack.enter_context(
+                    fsspec.filesystem(
+                        "nfs4",
+                        host=args.host,
+                        root=prefix,
+                        auth="auth_sys",
+                        skip_instance_cache=True,
+                    )
+                )
+                for _ in range(workers)
+            ]
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
+            _warm_workers(pool, workers)
 
         source = fixture / "source"
         source.mkdir()
@@ -277,18 +320,29 @@ def main():
                     else:
                         base = f"{remote}/{run_name}"
                         open_file = partial(direct.open, mode="rb", cache_type="none")
-                        if case != "nfs4fs":
+                        if case in ("nfs4fs-grouped", "nfs4fs-grouped-fixed-eof"):
                             open_group = partial(_open_group, direct)
                         direct._client.rpc_stats()
 
-                    batches, sample = _scan(
-                        open_file,
-                        {name: f"{base}/{name}" for name in tables},
-                        *modes[mode],
-                        args.batch_size,
-                        open_group=open_group,
-                        fixed_eof=case == "nfs4fs-grouped-fixed-eof",
-                    )
+                    paths = {name: f"{base}/{name}" for name in tables}
+                    if case == "nfs4fs-pipelined":
+                        batches, sample = scan_pipelined(
+                            sessions,
+                            pool,
+                            paths,
+                            *modes[mode],
+                            args.batch_size,
+                            CountingReader,
+                        )
+                    else:
+                        batches, sample = _scan(
+                            open_file,
+                            paths,
+                            *modes[mode],
+                            args.batch_size,
+                            open_group=open_group,
+                            fixed_eof=case == "nfs4fs-grouped-fixed-eof",
+                        )
                     if case == "kernel":
                         client_rpcs = _mount_transmissions(mount) - before
                     else:
@@ -313,7 +367,7 @@ def main():
                 "parameters": vars(args)
                 | {"fixture_root": str(root), "mount_root": str(mount)},
                 "pyarrow": pa.__version__,
-                "nfs4fs_cache": "none",
+                "nfs4fs_cache": "none (pipelined uses scan-local planned ranges)",
                 "row_parity": True,
                 "dataset_file_bytes": file_bytes,
                 "selections": {

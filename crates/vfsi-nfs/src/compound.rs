@@ -1555,11 +1555,16 @@ impl CompoundRes {
 
     /// Preserve the server's returned bitmap alongside the attribute payload.
     pub fn getattr_with_bitmap(&self, i: usize) -> (bitmap4, Vec<u8>) {
+        let (bitmap, data) = self.getattr_view(i);
+        (bitmap, data.to_vec())
+    }
+
+    pub(crate) fn getattr_view(&self, i: usize) -> (bitmap4, &[u8]) {
         let ro = self.expect_op(i, nfs_opnum4_NFS4_OP_GETATTR, "GETATTR");
         // SAFETY: expect_op checks the operation tag and success status, so the selected
         // result union is initialized; its storage is owned by this reply.
         let ok = unsafe { ro.nfs_resop4_u.opgetattr.GETATTR4res_u.resok4 };
-        (ok.obj_attributes.attrmask, self.getattr_bytes(i))
+        (ok.obj_attributes.attrmask, self.getattr(i))
     }
     /// Return an owned copy of the raw attrlist bytes for `i` (`getattr`).
     pub fn getattr_bytes(&self, i: usize) -> Vec<u8> {

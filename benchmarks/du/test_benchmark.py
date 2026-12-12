@@ -105,6 +105,73 @@ class BenchmarkTests(unittest.TestCase):
                     mock.call.wait(),
                 ])
 
+    def test_final_trial_changes_prevent_a_publishable_result(self):
+        import compare
+
+        for entry, field in [('frozen', 'fixture'), ('frozen', 'binary'), ('compare', 'binary')]:
+            with self.subTest(entry=entry, changed=field), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                fixture = root / 'fixture'
+                generate(fixture, 1, 0, 1, 1)
+                checkout = root / 'candidate'
+                checkout.mkdir()
+                (checkout / 'Cargo.lock').write_text('candidate lock')
+                frozen = root / 'frozen-du'
+                frozen.write_bytes(b'frozen executable')
+                candidate = checkout / 'du'
+                candidate.write_bytes(b'candidate executable')
+                frozen_hash = runner.sha(frozen)
+                published = root / 'published.json'
+                published.write_text(json.dumps({'provenance': {'binary_sha256': frozen_hash}}))
+                args = SimpleNamespace(
+                    pairs=3, captures=1, timeout=10, output=root / 'results',
+                    checkout=root, export='/fixture', fixture=fixture,
+                    frozen=root, candidate=checkout, library=root, baseline_results=published,
+                )
+                payload = b'4096\ttree/f000-metadata-small-file\n8192\ttree\n'
+                trial_count = 0
+
+                def trial(*command):
+                    nonlocal trial_count
+                    stem = Path(command[command.index('--output') + 1])
+                    with gzip.open(str(stem) + '.stdout.gz', 'wb') as stream:
+                        stream.write(payload)
+                    row = dict(stdout_sorted_sha256='same', stdout_lines=2, elapsed_ns=1000000)
+                    if '--capture' in command:
+                        row['wire'] = {'rpc_calls': 1}
+                    Path(str(stem) + '.json').write_text(json.dumps(row))
+                    trial_count += 1
+                    if trial_count == (30 if entry == 'compare' else 20):
+                        if field == 'fixture':
+                            (fixture / 'tree' / 'f000-metadata-small-file').write_bytes(b'changed')
+                        else:
+                            frozen.write_bytes(b'changed executable')
+
+                engine = compare.run if entry == 'compare' else runner
+                real_sha = runner.sha
+
+                def digest(path):
+                    return real_sha(path) if Path(path).is_relative_to(root) else 'host digest'
+
+                link = mock.Mock()
+                link.delay.return_value = {}
+                link.client.side_effect = trial
+                command = compare.main if entry == 'compare' else runner.main
+                with mock.patch.object(engine, 'build', return_value=(
+                    frozen, {'binary_sha256': frozen_hash},
+                )), mock.patch.object(engine, 'sha', side_effect=digest), \
+                     mock.patch.object(compare, 'build_candidate', return_value=(
+                         candidate, {'binary_sha256': real_sha(candidate)},
+                     )), mock.patch.object(engine, 'checked', return_value='fixture'), \
+                     mock.patch.object(compare, 'source_patch', return_value=b'source'), \
+                     mock.patch.object(engine, 'Link') as network, mock.patch('builtins.print'):
+                    network.return_value.__enter__.return_value = link
+                    with self.assertRaisesRegex(ValueError, f'{field}.*changed during measurement'):
+                        command(args)
+                report = json.loads((args.output / 'results.json').read_text())
+                self.assertNotIn('output_parity', report)
+                self.assertNotIn('summary', report)
+
     def test_comparison_reaches_every_trial_after_building_and_checks_parity(self):
         import compare
         with tempfile.TemporaryDirectory() as temp:
@@ -116,8 +183,11 @@ class BenchmarkTests(unittest.TestCase):
             (checkout/'Cargo.lock').write_text('candidate lock')
             binary = checkout/'du'
             binary.write_bytes(b'candidate executable')
+            frozen = root/'frozen-du'
+            frozen.write_bytes(b'frozen executable')
+            frozen_hash = runner.sha(frozen)
             published = root/'published.json'
-            published.write_text(json.dumps({'provenance': {'binary_sha256': 'frozen'}}))
+            published.write_text(json.dumps({'provenance': {'binary_sha256': frozen_hash}}))
             args = SimpleNamespace(pairs=3, captures=1, output=root/'results', export='/fixture',
                 frozen=root/'frozen', candidate=checkout, library=root/'library',
                 fixture=fixture, baseline_results=published)
@@ -136,8 +206,8 @@ class BenchmarkTests(unittest.TestCase):
             link = mock.Mock()
             link.delay.return_value = {'ping_rtt_median_ms': 1.0}
             link.client.side_effect = trial
-            with mock.patch.object(compare.run, 'build', return_value=(root/'frozen-du',
-                    {'binary_sha256': 'frozen'})), \
+            with mock.patch.object(compare.run, 'build', return_value=(frozen,
+                    {'binary_sha256': frozen_hash})), \
                  mock.patch.object(compare, 'build_candidate', return_value=(binary,
                     {'binary_sha256': runner.sha(binary)})), \
                  mock.patch.object(compare.run, 'checked', return_value='source'), \

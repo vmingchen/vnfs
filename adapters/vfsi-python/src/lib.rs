@@ -1459,6 +1459,10 @@ impl NfsClient {
         let Err(interrupted) = py.check_signals() else {
             return Ok(());
         };
+        Err(self.abort_open_setup(py, descriptors, interrupted))
+    }
+
+    fn abort_open_setup(&self, py: Python<'_>, descriptors: &[i64], error: PyErr) -> PyErr {
         let cleanup = self.with_fs(py, |fs| {
             let files = descriptors
                 .iter()
@@ -1471,9 +1475,9 @@ impl NfsClient {
                 .map_err(|error| to_py_err(error.into_cause(), None, None))
         });
         if let Err(cleanup) = cleanup {
-            interrupted.set_cause(py, Some(cleanup));
+            error.set_cause(py, Some(cleanup));
         }
-        Err(interrupted)
+        error
     }
 
     fn open_with_flags(
@@ -2851,6 +2855,33 @@ impl NfsClient {
         self.open_many_with_flags(py, paths, flags)
     }
 
+    /// Open readers and return metadata from the opened objects.
+    #[cfg(feature = "nfs")]
+    fn _open_read_many_with_attrs(
+        &self,
+        py: Python<'_>,
+        paths: Vec<PathBuf>,
+    ) -> PyResult<(Vec<i64>, Vec<Py<PyDict>>)> {
+        let (descriptors, attrs) = self.with_fs(py, move |fs| {
+            let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
+            let (files, attrs) = fs
+                .open_readers_with_attrs(&refs, AttrMask::SIZE | AttrMask::identity())
+                .map_err(|error| map_err_with_path(error, &paths))?;
+            let fds = files
+                .iter()
+                .map(|file| descriptor("_open_read_many_with_attrs", file))
+                .collect::<PyResult<Vec<_>>>()?;
+            Ok((fds, attrs))
+        })?;
+        let attrs = attrs
+            .iter()
+            .map(|attrs| attrs_to_dict(py, attrs))
+            .collect::<PyResult<Vec<_>>>()
+            .map_err(|error| self.abort_open_setup(py, &descriptors, error))?;
+        self.check_open_signals(py, &descriptors)?;
+        Ok((descriptors, attrs))
+    }
+
     /// Open a cohort of read descriptors without waiting on a local FIFO.
     fn _open_many_nonblocking(&self, py: Python<'_>, paths: Vec<PathBuf>) -> PyResult<Vec<i64>> {
         let flags = vec![libc::O_RDONLY | libc::O_NONBLOCK; paths.len()];
@@ -3546,6 +3577,16 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
     fn copy_extents_with_counts(&mut self, _pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
+    #[cfg(feature = "nfs")]
+    fn open_readers_with_attrs(
+        &mut self,
+        _paths: &[&Path],
+        _mask: AttrMask,
+    ) -> Result<(Vec<FileOperand>, Vec<VfAttrs>), IndexedError> {
+        Err(IndexedError::unattributed(std::io::Error::from(
+            std::io::ErrorKind::Unsupported,
+        )))
+    }
     fn nfs_minorversion(&self) -> Option<u32> {
         None
     }
@@ -3606,6 +3647,14 @@ impl BindingBackend for vfsi_nfs::NfsVecFs {
 
     fn copy_extents_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
         self.copy_data_with_counts(pairs)
+    }
+
+    fn open_readers_with_attrs(
+        &mut self,
+        paths: &[&Path],
+        mask: AttrMask,
+    ) -> Result<(Vec<FileOperand>, Vec<VfAttrs>), IndexedError> {
+        vfsi_nfs::NfsVecFs::open_readers_with_attrs(self, paths, mask)
     }
 
     fn nfs_minorversion(&self) -> Option<u32> {

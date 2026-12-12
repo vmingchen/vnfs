@@ -398,6 +398,10 @@ def main(args):
                         result['samples'].append(row)
                         (args.output / 'results.json').write_text(json.dumps(result, indent=2) + '\n')
                         print(name, f'{row["elapsed_ns"]/1e6:.3f} ms', row.get('wire', {}).get('rpc_calls'), flush=True)
+    if fingerprint(args.fixture / 'tree') != expected:
+        raise ValueError('fixture changed during measurement')
+    if sha(binary) != provenance['binary_sha256']:
+        raise ValueError('frozen binary changed during measurement')
     result['output_parity'] = True
     result['stdout_sorted_sha256'] = parity
     result['summary'] = []

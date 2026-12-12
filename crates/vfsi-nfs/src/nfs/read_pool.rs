@@ -283,7 +283,8 @@ impl NfsReadPool {
     /// Return `Ok(std::ops::ControlFlow::Break(()))` to cancel successfully. Callback errors propagate.
     /// Cancellation waits for already-scheduled reads to finish before
     /// returning, so outstanding memory remains bounded by the configured
-    /// in-flight and byte limits. The callback must not reenter this pool.
+    /// in-flight and byte limits. Range errors are encountered in file order.
+    /// The callback must not reenter this pool.
     pub fn read_stream(
         &mut self,
         path: impl AsRef<Path>,
@@ -426,12 +427,14 @@ impl NfsReadPool {
         let mut next_delivery = 0u64;
         let mut jobs = BTreeMap::<u64, usize>::new();
         let mut pending = BTreeMap::new();
+        let mut prefetch_failed = false;
         let mut cancelled = false;
         let mut callback_error = None;
         let mut callback_panic = None;
 
         while primary_error.is_none() && !cancelled && next_delivery < total_ranges {
-            while next_job < total_ranges
+            while !prefetch_failed
+                && next_job < total_ranges
                 && next_job.saturating_sub(next_delivery) < in_flight as u64
             {
                 let offset = next_job
@@ -479,64 +482,66 @@ impl NfsReadPool {
                         });
                         continue;
                     }
-                    match result {
-                        Ok(data) => {
-                            let expected_offset = index.saturating_mul(chunk_size as u64);
-                            if expected_offset >= size {
-                                primary_error = Some(vfsi_core::internal::errors::transport(
-                                    vfsi_core::TransportKind::Other,
-                                    format!("worker returned out-of-range index {index}"),
-                                ));
-                                continue;
-                            }
-                            let expected_len =
-                                (size - expected_offset).min(chunk_size as u64) as usize;
-                            if offset != expected_offset || data.len() != expected_len {
-                                primary_error = Some(vfsi_core::internal::errors::transport(
-                                    vfsi_core::TransportKind::Other,
-                                    format!("worker returned malformed range {index}"),
-                                ));
-                                continue;
-                            }
-                            if pending.insert(index, data).is_some() {
-                                primary_error = Some(vfsi_core::internal::errors::transport(
-                                    vfsi_core::TransportKind::Other,
-                                    format!("worker returned range {index} more than once"),
-                                ));
-                                continue;
-                            }
-                            while let Some(data) = pending.remove(&next_delivery) {
-                                let start = next_delivery * chunk_size as u64;
-                                match catch_unwind(AssertUnwindSafe(|| callback(start, &data))) {
-                                    Ok(Ok(std::ops::ControlFlow::Continue(()))) => {
-                                        next_delivery += 1
-                                    }
-                                    Ok(Ok(std::ops::ControlFlow::Break(()))) => {
-                                        next_delivery += 1;
-                                        cancelled = true;
-                                        break;
-                                    }
-                                    Ok(Err(error)) => {
-                                        callback_error = Some(error);
-                                        next_delivery += 1;
-                                        cancelled = true;
-                                        break;
-                                    }
-                                    Err(payload) => {
-                                        callback_panic = Some(payload);
-                                        next_delivery += 1;
-                                        cancelled = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            primary_error = Some(vfsi_core::internal::errors::with_context(
-                                error,
-                                "read_stream_pipelined",
-                                &path,
+                    let result = result.and_then(|data| {
+                        let expected_offset = index.saturating_mul(chunk_size as u64);
+                        if expected_offset >= size {
+                            return Err(vfsi_core::internal::errors::transport(
+                                vfsi_core::TransportKind::Other,
+                                format!("worker returned out-of-range index {index}"),
                             ));
+                        }
+                        let expected_len = (size - expected_offset).min(chunk_size as u64) as usize;
+                        if offset != expected_offset || data.len() != expected_len {
+                            return Err(vfsi_core::internal::errors::transport(
+                                vfsi_core::TransportKind::Other,
+                                format!("worker returned malformed range {index}"),
+                            ));
+                        }
+                        Ok(data)
+                    });
+                    // All earlier ranges have already been dispatched. Stop
+                    // scheduling at the first known failure and let the
+                    // ordered consumer reach that slot before reporting it.
+                    prefetch_failed |= result.is_err();
+                    if pending.insert(index, result).is_some() {
+                        primary_error = Some(vfsi_core::internal::errors::transport(
+                            vfsi_core::TransportKind::Other,
+                            format!("worker returned range {index} more than once"),
+                        ));
+                        continue;
+                    }
+                    while let Some(result) = pending.remove(&next_delivery) {
+                        let data = match result {
+                            Ok(data) => data,
+                            Err(error) => {
+                                primary_error = Some(vfsi_core::internal::errors::with_context(
+                                    error,
+                                    "read_stream_pipelined",
+                                    &path,
+                                ));
+                                break;
+                            }
+                        };
+                        let start = next_delivery * chunk_size as u64;
+                        match catch_unwind(AssertUnwindSafe(|| callback(start, &data))) {
+                            Ok(Ok(std::ops::ControlFlow::Continue(()))) => next_delivery += 1,
+                            Ok(Ok(std::ops::ControlFlow::Break(()))) => {
+                                next_delivery += 1;
+                                cancelled = true;
+                                break;
+                            }
+                            Ok(Err(error)) => {
+                                callback_error = Some(error);
+                                next_delivery += 1;
+                                cancelled = true;
+                                break;
+                            }
+                            Err(payload) => {
+                                callback_panic = Some(payload);
+                                next_delivery += 1;
+                                cancelled = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -999,6 +1004,99 @@ mod tests {
             for requests in [first_requests, second_requests] {
                 assert!(matches!(requests.try_recv(), Ok(WorkerCommand::Shutdown)));
             }
+        }
+    }
+
+    #[test]
+    fn a_prefetched_error_cannot_overtake_an_earlier_range() {
+        use super::{FsObjId, NfsReadPool, StreamCompletion, StreamFile, WorkerCommand};
+        use std::num::NonZeroUsize;
+        use std::ops::ControlFlow;
+
+        for stopped in [false, true] {
+            let (first, first_requests) = mpsc::channel();
+            let (second, second_requests) = mpsc::channel();
+            let (send, events) = mpsc::channel();
+            for worker in 0..2 {
+                send.send(WorkerEvent::Started {
+                    stream_id: 1,
+                    worker,
+                    result: Ok(StreamFile {
+                        identity: Some(FsObjId::new(1, 2)),
+                        size: (worker == 0).then_some(4),
+                    }),
+                })
+                .unwrap();
+            }
+            send.send(WorkerEvent::Chunk {
+                stream_id: 1,
+                worker: 1,
+                index: 1,
+                offset: 1,
+                result: Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            })
+            .unwrap();
+            send.send(WorkerEvent::Chunk {
+                stream_id: 1,
+                worker: 0,
+                index: 0,
+                offset: 0,
+                result: Ok(vec![b'a']),
+            })
+            .unwrap();
+            for worker in 0..2 {
+                send.send(WorkerEvent::Finished {
+                    stream_id: 1,
+                    worker,
+                    result: Ok(()),
+                })
+                .unwrap();
+            }
+            drop(send);
+            let mut pool = NfsReadPool {
+                commands: vec![first, second],
+                events,
+                threads: Vec::new(),
+                options: NfsReadPoolOptions::new().with_chunk_size(NonZeroUsize::new(1).unwrap()),
+                effective_workers: 2,
+                effective_in_flight: 2,
+                worker_alive: vec![true; 2],
+                next_stream_id: 1,
+            };
+            let mut delivered = Vec::new();
+            let result = pool.read_stream("/file", |offset, data| {
+                assert_eq!(offset, 0);
+                delivered.extend_from_slice(data);
+                Ok(if stopped {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            });
+            assert_eq!(delivered, b"a");
+            if stopped {
+                assert_eq!(
+                    result.unwrap(),
+                    StreamCompletion::Stopped { next_offset: 1 }
+                );
+            } else {
+                assert_eq!(
+                    vfsi_core::native_status(&result.unwrap_err()),
+                    Some(vfsi_core::StatusCode::Errno(libc::EIO as u32))
+                );
+            }
+            for (index, requests) in [first_requests, second_requests].into_iter().enumerate() {
+                let calls: Vec<_> = requests.try_iter().collect();
+                assert!(matches!(
+                    calls.as_slice(),
+                    [
+                        WorkerCommand::Start { .. },
+                        WorkerCommand::Read { index: range, .. },
+                        WorkerCommand::Finish { .. },
+                    ] if *range == index as u64
+                ));
+            }
+            assert!(pool.events.try_recv().is_err());
         }
     }
 

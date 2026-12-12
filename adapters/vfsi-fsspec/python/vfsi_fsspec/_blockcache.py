@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 import weakref
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from functools import partial
 from glob import has_magic
@@ -495,11 +495,20 @@ def _reset_stale_generation(cache_fs, path):
     return replacement, filename
 
 
-def _check_cache_identity(detail, file, path, *, index=None):
+def _check_cache_identity(cache_fs, detail, file, path, *, index=None):
     raw = getattr(file, "_raw", None)
     expected = detail.get("identity")
     if raw is not None and expected is not None and tuple(expected) != raw._identity:
-        raise _oserror(_stale_handle_error(path), path, index=index)
+        error = _oserror(_stale_handle_error(path), path, index=index)
+        if cache_fs._metadata.cached_files[-1].get(path) is detail:
+            # Keep the backing for open readers. The next lookup will
+            # rotate this exact generation even with check_files disabled.
+            detail[_CACHE_FORMAT_KEY] = _INVALID_CACHE_FORMAT
+            try:
+                _save_writable_metadata(cache_fs)
+            except OSError as cleanup:
+                raise error from cleanup
+        raise error
 
 
 def _mmap_blocks(cache_fs, path, detail, blocks=None):
@@ -536,7 +545,7 @@ def _mark_compatible_cache(cache_fs, path, file):
             cache.multi_fetcher = file._fetch_ranges
     detail = cache_fs._metadata.cached_files[-1].get(path)
     if detail is not None:
-        _check_cache_identity(detail, file, path)
+        _check_cache_identity(cache_fs, detail, file, path)
     if isinstance(cache, MMapCache) and not isinstance(cache, _Nfs4MMapCache):
         cache.__class__ = _Nfs4MMapCache
         block_count = (cache.size + cache.blocksize - 1) // cache.blocksize
@@ -616,7 +625,11 @@ def _update_complete_blocks(cache_fs, updates):
     changed = False
     for path, generation, blocks, block_count in updates:
         detail = records.get(path)
-        if detail is None or generation != _generation(detail):
+        if (
+            detail is None
+            or generation != _generation(detail)
+            or detail.get(_CACHE_FORMAT_KEY) == _INVALID_CACHE_FORMAT
+        ):
             # A different wrapper/process may have replaced this generation
             # after the reader opened. Its block set belongs to the old file.
             continue
@@ -739,12 +752,14 @@ def _invalidate_registered_paths(
         locations = cache_fs._metadata.cached_files
         canonical = {}
         dependencies = {}
+        leaf_identities = {}
         candidates = {path for records in locations for path in records}
         if subtrees and candidates and "/" not in paths and not uncertain:
             canonical, unknown = cache_fs.fs._canonical_namespace_paths(
                 candidates,
                 follow_final=resolve_final_links,
                 dependencies=dependencies,
+                leaf_identities=leaf_identities if resolve_final_links else None,
             )
             uncertain = uncertain or unknown
 
@@ -754,6 +769,13 @@ def _invalidate_registered_paths(
                 identities and (identity is None or tuple(identity) in identities)
             ):
                 return True
+            if candidate in leaf_identities:
+                current = leaf_identities[candidate]
+                if current is None or (
+                    identity is not None and tuple(identity) != current
+                ):
+                    # An alternate spelling can resolve to a replacement inode.
+                    return True
             entries = dependencies.get(candidate, {})
             if any(identity in identities for identity in entries.values()):
                 return True
@@ -820,10 +842,8 @@ def _pop_writable_cache_file(cache_fs, path):
         # CacheMetadata.save() merges entries from the previous on-disk file,
         # which resurrects a deletion. Replace the writable generation first.
         _save_writable_metadata(cache_fs)
-        try:
+        with suppress(FileNotFoundError):
             os.remove(filename)
-        except FileNotFoundError:
-            pass
         cache_fs._cache_size = None
 
 
@@ -868,10 +888,8 @@ def _clear_expired_writable_cache(cache_fs, expiry_time):
         _save_writable_metadata(cache_fs)
         for filename in set(expired.values()):
             if os.path.realpath(filename) not in retained:
-                try:
+                with suppress(FileNotFoundError):
                     os.remove(filename)
-                except FileNotFoundError:
-                    pass
 
 
 def _register_cache(cache_fs):
@@ -1053,10 +1071,8 @@ def _discard_unpublished_scalar_backing(cache_fs, path, filename, exc_type, erro
         persisted = _persisted_backing_paths(cache_fs)
         if persisted is None or os.path.realpath(filename) in persisted:
             return
-        try:
+        with suppress(FileNotFoundError):
             os.remove(filename)
-        except FileNotFoundError:
-            pass
         writable.pop(path)
     except BaseException as cleanup:
         if error.__cause__ is None:
@@ -1291,7 +1307,7 @@ def _open_many_with_cache(cache_fs, open_files):
             for index in remote_indices:
                 file = indexed_files[index]
                 detail = records[index]["detail"]
-                _check_cache_identity(detail, file, paths[index], index=index)
+                _check_cache_identity(cache_fs, detail, file, paths[index], index=index)
                 old_blocksize = detail.get("blocksize")
                 if old_blocksize is not None and old_blocksize != file.blocksize:
                     raise BlocksizeMismatchError(

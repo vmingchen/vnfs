@@ -149,7 +149,16 @@ fn builds_nested_binary_empty_and_directory_entries_without_implicit_cleanup() {
 fn rejects_invalid_paths_and_collisions_before_creating_root() {
     let temp = tempfile::tempdir().unwrap();
     let client = Posix::new(temp.path()).unwrap();
-    for path in ["../outside", "a/../../outside", "/outside", "", ".", "a\0b"] {
+    for path in [
+        "../outside",
+        "a/../../outside",
+        "/outside",
+        "",
+        ".",
+        "a\0b",
+        "file/",
+        "file/.",
+    ] {
         let error = TreeBuilder::new()
             .add_file("valid", "ok")
             .add_file(path, "bad")

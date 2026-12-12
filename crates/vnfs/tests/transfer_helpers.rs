@@ -1255,6 +1255,35 @@ fn ancestry_preflight_batches_distinct_prefixes() {
 }
 
 #[test]
+fn transfer_preserves_source_directory_qualifiers_before_mutation() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = Harness::new(root.path());
+    fs.create_dir("/src").unwrap();
+    fs.write("/src/first", b"first").unwrap();
+    fs.write("/src/file", b"second").unwrap();
+
+    for source in ["/src/file/", "/src/file/."] {
+        let sources = ["/src/first", source];
+        for result in [
+            copy_items(&fs, &sources, "/copied", TransferOptions::new()),
+            move_items(&fs, &sources, "/moved", TransferOptions::new()),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(error.index(), Some(1));
+            assert_eq!(error.cause().kind(), std::io::ErrorKind::NotADirectory);
+        }
+        assert!(!root.path().join("copied").exists());
+        assert!(!root.path().join("moved").exists());
+        assert_eq!(fs.read("/src/first").unwrap(), b"first");
+        assert_eq!(fs.read("/src/file").unwrap(), b"second");
+    }
+
+    let summary = copy_items(&fs, &["/src/."], "/copied", TransferOptions::new()).unwrap();
+    assert_eq!(summary.files_copied, 2);
+    assert_eq!(fs.read("/copied/src/file").unwrap(), b"second");
+}
+
+#[test]
 fn directory_aliases_are_rejected_before_copy_or_move() {
     let root = tempfile::tempdir().unwrap();
     let fs = Harness::new(root.path());

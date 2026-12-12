@@ -43,6 +43,52 @@ def test_shutdown_retries_session_retirement_interrupted_by_reconnect():
     assert all(native.released for native in natives)
 
 
+@pytest.mark.parametrize("method", ["open", "open_many", "open_many_independent"])
+def test_open_result_cannot_be_registered_on_a_reentrant_replacement(method):
+    natives = []
+    replacement_tokens = []
+
+    class Native:
+        def __init__(self):
+            self.closes = []
+            self.retired = False
+            natives.append(self)
+
+        def open(self, path, mode):
+            if self is natives[0]:
+                pool._reconnect_client(0)
+            return 17
+
+        def open_many(self, paths, modes):
+            return [self.open(paths[0], modes[0])]
+
+        def close_many(self, fds):
+            self.closes.extend(fds)
+
+        def shutdown(self):
+            self.retired = True
+            if self is natives[0]:
+                replacement_tokens.append(pool.open("/replacement", "rb"))
+
+    pool = _ClientPool(SimpleNamespace(NfsClient=Native), ())
+    try:
+        with pytest.raises(OSError) as caught:
+            if method == "open":
+                pool.open("/old", "rb")
+            else:
+                getattr(pool, method)(["/old"], ["rb"])
+        assert caught.value.errno == errno.ESTALE
+        assert natives[0].retired
+        assert len(replacement_tokens) == len(pool._fds) == 1
+        assert pool.descriptor_valid(replacement_tokens[0])
+        assert not pool._deferred_close
+        assert not natives[1].closes
+        pool.close_many(replacement_tokens)
+        assert natives[1].closes == [17]
+    finally:
+        pool.shutdown()
+
+
 def test_interrupted_reconnect_prune_cannot_reuse_old_descriptor(monkeypatch):
     natives = []
     cancellation = KeyboardInterrupt("interrupted pruning retired tokens")
@@ -170,7 +216,7 @@ def test_deferred_cleanup_revalidates_tokens_after_waiting_for_owner(action):
 
     pool = _ClientPool(SimpleNamespace(NfsClient=Native), (), size=1)
     native = pool._clients[0]._native
-    tokens = [pool._register(0, fd) for fd in [11, 12]]
+    tokens = [pool._register(0, fd, pool._clients[0]._session) for fd in [11, 12]]
     pool.defer_close_many(tokens)
     lock = pool._client_locks[0]
     waiting = threading.Event()
@@ -520,7 +566,7 @@ def test_deferred_cleanup_cancellation_prevents_new_opens(
 
     pool = _ClientPool(SimpleNamespace(NfsClient=Native), (), size=1)
     native = pool._clients[0]._native
-    token = pool._register(0, 11)
+    token = pool._register(0, 11, pool._clients[0]._session)
     pool.defer_close_many([token])
     if boundary == "reconnect":
 
@@ -562,7 +608,7 @@ def test_ordinary_deferred_close_failure_still_allows_new_opens():
 
     pool = _ClientPool(SimpleNamespace(NfsClient=Native), (), size=1)
     native = pool._clients[0]._native
-    token = pool._register(0, 11)
+    token = pool._register(0, 11, pool._clients[0]._session)
     pool.defer_close_many([token])
     try:
         opened = pool.open("/allowed", "wb")
@@ -650,7 +696,10 @@ def test_setup_close_skips_retired_owner_and_closes_healthy_sibling(monkeypatch)
     pool = _ClientPool(SimpleNamespace(NfsClient=Native), (), size=2)
     try:
         natives = [client._native for client in pool._clients]
-        tokens = [pool._register(owner, 11) for owner in range(2)]
+        tokens = [
+            pool._register(owner, 11, pool._clients[owner]._session)
+            for owner in range(2)
+        ]
         snapshot = pool._tokens_by_owner
 
         def retire_first_after_snapshot(requested):
@@ -681,7 +730,7 @@ def test_vector_close_retires_tokens_before_releasing_owner_lock():
 
     pool = _ClientPool(SimpleNamespace(NfsClient=Native), (), size=1)
     native = pool._clients[0]._native
-    token = pool._register(0, 11)
+    token = pool._register(0, 11, pool._clients[0]._session)
     lock = pool._client_locks[0]
 
     class CheckRetirement:
@@ -713,7 +762,7 @@ def test_vector_revalidation_reports_index_without_dispatch():
             pass
 
     pool = _ClientPool(SimpleNamespace(NfsClient=Native), (), size=1)
-    tokens = [pool._register(0, fd) for fd in (11, 12)]
+    tokens = [pool._register(0, fd, pool._clients[0]._session) for fd in (11, 12)]
     lock = pool._client_locks[0]
 
     class RetireBeforeAcquiring:
@@ -798,11 +847,11 @@ def test_cancelled_open_registration_reclaims_native_fds(
     cancelled = KeyboardInterrupt("registration interrupted")
     register = pool._register
 
-    def interrupted_register(owner, fd):
+    def interrupted_register(owner, fd, session):
         if fd != (12 if vector else 11):
-            return register(owner, fd)
+            return register(owner, fd, session)
         if interrupt_at == "after":
-            register(owner, fd)
+            register(owner, fd, session)
         raise cancelled
 
     if interrupt_at == "unlock":
@@ -866,7 +915,7 @@ def test_reconnect_rejects_changed_nfs_identity_without_retiring_tokens(
             self.abandons += 1
 
     pool = _ClientPool(SimpleNamespace(NfsClient=Native), ())
-    token = pool._register(0, 11)
+    token = pool._register(0, 11, pool._clients[0]._session)
     if inherited:
         monkeypatch.setattr("vfsi_fsspec._fs.os.getpid", lambda: pool._pid + 1)
 
@@ -910,3 +959,70 @@ def test_pool_rejects_concurrent_sessions_with_different_nfs_identities():
         _ClientPool(SimpleNamespace(NfsClient=Native), (), size=2)
     assert caught.value.errno == errno.ESTALE
     assert [session.shutdowns for session in sessions] == [1, 1]
+
+
+@pytest.mark.parametrize("operation", ["reconnect", "shutdown"])
+@pytest.mark.parametrize("phase", ["candidate", "retirement"])
+def test_reentrant_pool_transition_keeps_sole_session_owner(operation, phase):
+    natives = []
+    callbacks = []
+    replacement_tokens = []
+    timeout = TimeoutError("native metadata timed out during the transition")
+
+    class Native:
+        def stat(self, path):
+            raise timeout
+
+        def __init__(self):
+            self.shutdowns = 0
+            self.closes = []
+            natives.append(self)
+
+        def _reenter(self):
+            if callbacks:
+                return
+            callbacks.append(self)
+            try:
+                getattr(pool, operation)()
+            except RuntimeError as error:
+                assert str(error) == "reentrant NFS session transition"
+            with pytest.raises(TimeoutError) as failure:
+                pool.stat("/unavailable")
+            assert failure.value is timeout
+            # Ordinary I/O remains allowed while a live session is published.
+            replacement_tokens.append(pool.open("/during-transition", "rb"))
+
+        def _nfs_server_identity(self):
+            if self is not natives[0] and phase == "candidate":
+                self._reenter()
+            return "server"
+
+        def open(self, path, mode):
+            assert self.shutdowns == 0
+            return 17
+
+        def close_many(self, descriptors):
+            self.closes.extend(descriptors)
+
+        def shutdown(self):
+            self.shutdowns += 1
+            if self is natives[0] and phase == "retirement":
+                self._reenter()
+
+    pool = _ClientPool(SimpleNamespace(NfsClient=Native), (), size=1)
+    try:
+        pool.reconnect()
+        assert not pool.closed
+        assert pool.generation == 1
+        assert len(natives) == 2
+        assert [native.shutdowns for native in natives] == [1, 0]
+        assert len(replacement_tokens) == 1
+        if phase == "candidate":
+            assert not pool.descriptor_valid(replacement_tokens[0])
+        else:
+            assert pool.descriptor_valid(replacement_tokens[0])
+            pool.close_many(replacement_tokens)
+            assert natives[1].closes == [17]
+    finally:
+        pool.shutdown()
+    assert [native.shutdowns for native in natives] == [1, 1]
