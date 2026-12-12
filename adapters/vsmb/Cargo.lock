@@ -860,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-core"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "bitfields",
  "bitflags",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-smb"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "bitfields",
  "futures-util",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-sync"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "libc",
  "vfsi-core",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "vsmb-python"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "pyo3",
  "vfsi-python-native",

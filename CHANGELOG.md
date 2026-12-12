@@ -5,6 +5,20 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-12 — read failures, transfer safety, and NFS test coverage
+
+Rust releases include vnfs 0.0.45, nfsv41-sys 0.1.20, the VFSI core and
+backends 0.5.6, and vfsi-c 0.3.29. Python releases include nfs4fs 0.3.24,
+vfsi-fsspec 0.1.23, vsmb 0.1.18, and vsmbfs 0.1.17. The C ABI remains v3.
+
+- Keep short reads successful and return errors without partial data for
+  failed vector reads.
+- Preserve file identity across pooled NFS reads and split large reader
+  batches to respect negotiated limits.
+- Protect move sources after incomplete transfers and coordinate Python
+  reader shutdown with prefetch and reconnects.
+- Test NFS replay and recovery with a standalone fault-injection server.
+
 ## 2026-12-07 — documentation and native dependency refresh
 
 Rust releases include vnfs 0.0.44, nfsv41-sys 0.1.19, the VFSI core and

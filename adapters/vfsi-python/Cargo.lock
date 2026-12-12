@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "nfsv41-sys"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "bindgen",
  "cc",
@@ -1021,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-core"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "bitfields",
  "bitflags",
@@ -1030,7 +1030,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-local"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "libc",
  "vfsi-core",
@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-nfs"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "bitfields",
  "libc",
@@ -1051,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-posix"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "vfsi-core",
  "vfsi-local",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-smb"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "bitfields",
  "futures-util",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-sync"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "libc",
  "vfsi-core",

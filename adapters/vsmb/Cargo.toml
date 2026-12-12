@@ -1,6 +1,6 @@
 [package]
 name = "vsmb-python"
-version = "0.1.17"
+version = "0.1.18"
 publish = false
 edition = "2024"
 license = "MIT OR Apache-2.0"
