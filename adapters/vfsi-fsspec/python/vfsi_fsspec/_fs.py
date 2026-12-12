@@ -2289,6 +2289,7 @@ class _RawVfsiFile(io.RawIOBase):
         self._fd_generation = fs._client.generation if fd is not None else None
         self._identity = identity
         self._require_regular = regular
+        self._opening = False
         self._identity_required = fd is not None
         self._last_attrs = None
         self._broken = False
@@ -2332,6 +2333,15 @@ class _RawVfsiFile(io.RawIOBase):
     _read_shutting_down = False
 
     def _ensure_open(self, *, transfer_source=None):
+        if self._opening:
+            raise RuntimeError("reentrant descriptor open")
+        try:
+            self._opening = True
+            return self._ensure_descriptor(transfer_source)
+        finally:
+            self._opening = False
+
+    def _ensure_descriptor(self, transfer_source):
         if self.closed or self._read_shutting_down:
             raise ValueError("I/O operation on closed file")
         if self._broken:
@@ -2404,24 +2414,28 @@ class _RawVfsiFile(io.RawIOBase):
                             self.fs._local_transfer_identity(_handle_identity(attrs)),
                         )
                         self.fs._client.ftruncate(fd, 0)
+                # Retain cleanup ownership through publication, including
+                # cancellation or a close from a reentrant callback.
+                self._fd = fd
+                self._fd_generation = self.fs._client.generation
+                if attrs is not None:
+                    self._last_attrs = attrs
+                    if self._readable and not self._identity_required:
+                        self._identity = identity
+                        # An open reader is pinned even if the backend cannot
+                        # supply enough identity to reopen it after retirement.
+                        self._identity_required = True
+                if self.closed or self._read_shutting_down:
+                    raise ValueError("I/O operation on closed file")
             except BaseException:
-                # Do not publish a reopened descriptor until its identity has
-                # been checked. A later call must retry this check, not trust a
-                # descriptor whose metadata probe failed.
+                if self._fd == fd:
+                    self._fd = None
+                    self._fd_generation = None
                 try:
                     self.fs._client._close_live_token(fd)
                 except BaseException:
                     self.fs._client.defer_close_many([fd])
                 raise
-            self._fd = fd
-            self._fd_generation = self.fs._client.generation
-            if attrs is not None:
-                self._last_attrs = attrs
-                if self._readable and not self._identity_required:
-                    self._identity = identity
-                    # An open reader is pinned even if the backend cannot
-                    # supply enough identity to reopen it after retirement.
-                    self._identity_required = True
         return self._fd
 
     def _pread_at(self, offset, length):
@@ -3649,7 +3663,7 @@ class _BufferGroup:
         self.fs = fs
         self.files = list(files)
         self._lock = threading.RLock()
-        self._reopening = False
+        self._reading_vector = False
         self._ranges = {}
         self._whole_files = {}
         self._speculative_order = OrderedDict()
@@ -3667,7 +3681,7 @@ class _BufferGroup:
 
     def _reset_after_fork(self):
         self._lock = threading.RLock()
-        self._reopening = False
+        self._reading_vector = False
         self._finalizing_wrappers = False
         self._ranges.clear()
         self._whole_files.clear()
@@ -3818,9 +3832,20 @@ class _BufferGroup:
         return outcomes
 
     def _read_vector(self, method, files, offsets, lengths, *, reconnect=False):
+        # Signal handlers can reenter under the group RLock. Keep one
+        # owner through both vector setup and independent scalar retries.
+        if self._reading_vector:
+            raise RuntimeError("reentrant grouped read")
+        try:
+            self._reading_vector = True
+            return self._dispatch_read_vector(
+                method, files, offsets, lengths, reconnect
+            )
+        finally:
+            self._reading_vector = False
+
+    def _dispatch_read_vector(self, method, files, offsets, lengths, reconnect):
         client = self.fs._client
-        if self._reopening:
-            raise RuntimeError("reentrant grouped read during reopen")
         # Fork recovery can invalidate the whole pool. It must succeed before
         # any descriptor can be treated as healthy.
         client.ensure_ready()
@@ -3830,13 +3855,7 @@ class _BufferGroup:
                 self.fs.auto_reconnect
                 and any(not client.descriptor_valid(file._raw._fd) for file in files)
             ):
-                # A signal handler can reenter under the group RLock. Only
-                # one restore may publish descriptors for these readers.
-                try:
-                    self._reopening = True
-                    setup_errors = self._reopen_readers(files, reconnect=reconnect)
-                finally:
-                    self._reopening = False
+                setup_errors = self._reopen_readers(files, reconnect=reconnect)
             if setup_errors is None:
                 fds = [file._raw._ensure_open() for file in files]
                 one_session = (
@@ -4173,6 +4192,8 @@ class _BufferGroup:
                 total += length
 
             data, errors = self._pread_many(files, offsets, lengths, required=current)
+            if current.closed:
+                raise ValueError("I/O operation on closed file")
             current_data = None
             for index, (file, length, value) in enumerate(zip(files, lengths, data)):
                 if index in errors:
@@ -4234,6 +4255,8 @@ class _BufferGroup:
             data, errors = self._pread_many(
                 files, [0] * len(files), lengths, required=current
             )
+            if current.closed:
+                raise ValueError("I/O operation on closed file")
             current_data = None
             for index, (file, length, value) in enumerate(zip(files, lengths, data)):
                 if index in errors:

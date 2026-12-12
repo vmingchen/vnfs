@@ -531,6 +531,89 @@ def test_interrupted_group_reopen_releases_every_new_descriptor(
     assert not client._fds
 
 
+@pytest.mark.parametrize("invalidate", [False, True])
+def test_scalar_reopen_rejects_nested_read(dummy_fs, monkeypatch, invalidate):
+    fs = dummy_fs
+    fs.pipe_file("/first", b"abc")
+    client = fs._client
+    with fs.open("/first", "rb", block_size=2, cache_type="blockcache") as reader:
+        client.reconnect()
+        first = reader._raw
+        assign = type(first).__setattr__
+        called = False
+
+        def publish(raw, name, value):
+            nonlocal called
+            if (
+                not called
+                and raw is first
+                and name == "_fd"
+                and (value is None) == invalidate
+            ):
+                called = True
+                with pytest.raises(RuntimeError, match="reentrant descriptor open"):
+                    reader.read(1)
+            assign(raw, name, value)
+
+        monkeypatch.setattr(type(first), "__setattr__", publish)
+        assert reader.read(2) == b"ab"
+        assert called
+        assert reader.tell() == 2
+        assert reader.read() == b"c"
+    assert not client._fds
+    assert not client._deferred_close
+
+
+@pytest.mark.parametrize("action", ["read", "close", "interrupt", "wrapper", "whole"])
+def test_group_reopen_scalar_fallback_owns_descriptor(dummy_fs, monkeypatch, action):
+    fs = dummy_fs
+    fs.pipe({"/first": b"abc", "/second": b"xyz"})
+    entries = [OpenFile(fs, path, mode="rb") for path in ("/first", "/second")]
+    files = fs.open_many(
+        entries, block_size=2, cache_type="bytes" if action == "whole" else "blockcache"
+    )
+    client = fs._client
+    first = files[0]._raw
+    assign = type(first).__setattr__
+    called = False
+
+    def publish(raw, name, value):
+        nonlocal called
+        if not called and raw is first and name == "_fd" and value is not None:
+            called = True
+            if action == "close":
+                fs.commit_many(files)
+            elif action in ("wrapper", "whole"):
+                files[0].close()
+            elif action == "interrupt":
+                raise KeyboardInterrupt("interrupted scalar reopen")
+            else:
+                with pytest.raises(RuntimeError, match="reentrant grouped read"):
+                    files[1].read(3)
+        assign(raw, name, value)
+
+    try:
+        client.reconnect()
+        fs.rm("/second")
+        with monkeypatch.context() as patch:
+            patch.setattr(type(first), "__setattr__", publish)
+            if action in ("close", "wrapper", "whole"):
+                with pytest.raises(ValueError, match="closed file"):
+                    files[0].read(-1 if action == "whole" else 2)
+            elif action == "interrupt":
+                with pytest.raises(KeyboardInterrupt, match="interrupted scalar"):
+                    files[0].read(2)
+            else:
+                assert files[0].read(2) == b"ab"
+            assert called
+        if action == "interrupt":
+            assert files[0].read(2) == b"ab"
+    finally:
+        fs.commit_many(files)
+    assert not client._fds
+    assert not client._deferred_close
+
+
 @pytest.mark.parametrize("action", ["read", "close_all", "close_sibling"])
 @pytest.mark.parametrize("stage", ["generation", "before_fd", "after_first"])
 def test_reentrant_group_reopen_preserves_descriptor_ownership(
