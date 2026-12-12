@@ -64,7 +64,8 @@ impl Words {
         // padding, including when EOF shortened the requested payload.
         unsafe { self.0.set_len(start + read) };
         self.0.resize(start + read.next_multiple_of(4), 0);
-        let eof = offset.saturating_add(read as u64) >= size;
+        // A truncate can make the size observed before pread stale.
+        let eof = (length != 0 && read == 0) || offset.saturating_add(read as u64) >= size;
         self.0[header..header + 4].copy_from_slice(&u32::from(eof).to_be_bytes());
         self.0[header + 4..start].copy_from_slice(&(read as u32).to_be_bytes());
         Ok(())
@@ -3683,4 +3684,23 @@ pub unsafe fn execute(
         }
     }
     Ok(())
+}
+
+#[test]
+fn read_after_truncate_marks_an_empty_reply_as_eof() {
+    let path = std::env::temp_dir().join(format!("vnfs-read-{}", std::process::id()));
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    file.set_len(32).unwrap();
+    let size = file.metadata().unwrap().len();
+    file.set_len(0).unwrap();
+
+    let mut reply = Words::default();
+    reply.read_data(&file, 0, size, 16).unwrap();
+    assert_eq!(reply.0, [0, 0, 0, 1, 0, 0, 0, 0]);
 }

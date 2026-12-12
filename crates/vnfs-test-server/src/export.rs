@@ -810,7 +810,11 @@ impl Export {
         if handle == ROOT {
             return Err(io::Error::from_raw_os_error(libc::ENOENT));
         }
-        Ok(self.node(handle)?.parent)
+        // An external rename can change ".." without invalidating the handle.
+        // Only return parents already known to this export.
+        self.child_info(handle, c"..")?
+            .0
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))
     }
 
     pub fn mounted_on_fileid(&self, handle: Handle) -> Option<u64> {
@@ -888,7 +892,11 @@ impl Export {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
         if let Some(handle) = self.identities.get(&key).copied() {
-            let mut last = self.nodes[&handle].cache.last_attrs.lock().unwrap();
+            let node = self.nodes.get_mut(&handle).unwrap();
+            if node.kind.is_dir() && handle != ROOT {
+                node.parent = parent;
+            }
+            let mut last = node.cache.last_attrs.lock().unwrap();
             if last.as_ref().is_none_or(|(time, _)| *time <= observed) {
                 *last = Some((observed, metadata));
             }
@@ -1026,7 +1034,9 @@ impl Export {
     }
 
     pub fn can_scan_directory(&self, mut directory: Handle) -> bool {
-        loop {
+        // Out-of-band moves can leave a cycle in the cached ancestry. Pin
+        // handles until we observe the new parent instead of looping forever.
+        for _ in 0..self.nodes.len() {
             let Ok(node) = self.node(directory) else {
                 return false;
             };
@@ -1038,6 +1048,7 @@ impl Export {
             }
             directory = node.parent;
         }
+        false
     }
 
     pub fn cached_handle(&self, wire: &WireHandle) -> io::Result<Option<Handle>> {
@@ -3222,6 +3233,25 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn moved_directory_keeps_its_handle_and_tracks_the_new_parent() {
+        let fixture = Fixture::new();
+        std::fs::create_dir_all(fixture.0.join("a/b")).unwrap();
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let a = export.lookup(ROOT, b"a").unwrap();
+        let b = export.lookup(a, b"b").unwrap();
+
+        // Move b behind the server's back, then use its retained handle.
+        std::fs::rename(fixture.0.join("a/b"), fixture.0.join("b")).unwrap();
+        assert_eq!(export.directory_parent(b).unwrap(), ROOT);
+        export.rename(ROOT, b"a", b, b"a").unwrap();
+        assert_eq!(export.directory_parent(a).unwrap(), b);
+        // Until b is looked up again the cached ancestry can contain a cycle.
+        assert!(!export.can_scan_directory(a));
+        assert_eq!(export.lookup(ROOT, b"b").unwrap(), b);
+        assert!(export.can_scan_directory(a));
     }
 
     #[test]
