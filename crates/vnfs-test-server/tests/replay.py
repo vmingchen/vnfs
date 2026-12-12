@@ -300,6 +300,27 @@ def check_slots(minor, server_log):
     print(f"NFSv4.{minor}: concurrent slots and independent replay")
 
 
+def check_large_reply_replay(minor):
+    client = Client(minor, owner=b"large-replay", reply_limits=(65536, 65536))
+    file = cached_data_handle(client)
+    sequence = client.sequence + 1
+    # End three bytes short of an XDR boundary and follow the data with
+    # another operation. Replay with a new RPC xid after the first send.
+    offset = 2 * 1024 * 1024 - 24573
+    expected = bytes(i % 251 for i in range(offset, 2 * 1024 * 1024))
+    read = words(READ) + bytes(16) + words(0, offset, 32768)
+    request = client.request(0, sequence, file, read, words(PUTROOTFH))
+    for _ in range(2):
+        reply = client.send(request, 4)
+        client.expect_sequence(reply, 0, sequence)
+        expect_op(reply, PUTFH)
+        expect_op(reply, READ)
+        check(read_words(reply, 2) == (1, len(expected)), "expected short READ at EOF")
+        check(reply.read(len(expected) + 3) == expected + bytes(3), "wrong READ data or padding")
+        expect_op(reply, PUTROOTFH)
+        check(reply.read() == b"", "trailing bytes after large reply")
+
+
 def check_shared_connection(minor, server_log):
     client = Client(minor, slots=2)
     check(client.slots == 2, "expected two slots for same-connection test")
@@ -442,6 +463,7 @@ if __name__ == "__main__":
         check_slots(int(sys.argv[2]), Path(sys.argv[3]))
     elif mode == "shared":
         check_shared_connection(int(sys.argv[2]), Path(sys.argv[3]))
+        check_large_reply_replay(int(sys.argv[2]))
     elif mode == "large-table":
         check_large_slot_table(int(sys.argv[2]), int(sys.argv[3]), inject_fault=True)
     elif mode == "saturation":

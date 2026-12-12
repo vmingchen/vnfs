@@ -39,6 +39,37 @@ impl Words {
         self.0.resize(self.0.len().next_multiple_of(4), 0);
     }
 
+    fn read_data(&mut self, file: &File, offset: u64, size: u64, length: usize) -> io::Result<()> {
+        let header = self.0.len();
+        self.0.reserve(8 + length.next_multiple_of(4));
+        self.0.extend([0; 8]); // eof and opaque length
+        let start = self.0.len();
+        // SAFETY: reserve leaves at least length writable bytes after the
+        // header. pread only writes to this region and never retains it.
+        let read = unsafe {
+            libc::pread(
+                file.as_raw_fd(),
+                self.0.spare_capacity_mut()[..length].as_mut_ptr().cast(),
+                length,
+                offset as libc::off_t,
+            )
+        };
+        if read < 0 {
+            let error = io::Error::last_os_error();
+            self.0.truncate(header);
+            return Err(error);
+        }
+        let read = read as usize;
+        // SAFETY: pread initialized exactly this prefix. Zero only the XDR
+        // padding, including when EOF shortened the requested payload.
+        unsafe { self.0.set_len(start + read) };
+        self.0.resize(start + read.next_multiple_of(4), 0);
+        let eof = offset.saturating_add(read as u64) >= size;
+        self.0[header..header + 4].copy_from_slice(&u32::from(eof).to_be_bytes());
+        self.0[header + 4..start].copy_from_slice(&(read as u32).to_be_bytes());
+        Ok(())
+    }
+
     fn bitmap(&mut self, attrs: [u32; 3]) {
         let size = attrs
             .iter()
@@ -2028,18 +2059,7 @@ pub unsafe fn execute_shared(
                     }
                     _ => {
                         let length = (count as usize).min(read_budget);
-                        // Leave room for eof and the opaque length. The zeroed
-                        // tail also supplies XDR padding after short reads.
-                        let header = out.0.len();
-                        let start = header + 8;
-                        out.0.resize(start + length.next_multiple_of(4), 0);
-                        let read = file
-                            .read_at(&mut out.0[start..start + length], offset)
-                            .map_err(status)?;
-                        out.0.truncate(start + read.next_multiple_of(4));
-                        let eof = offset.saturating_add(read as u64) >= size;
-                        out.0[header..header + 4].copy_from_slice(&u32::from(eof).to_be_bytes());
-                        out.0[header + 4..start].copy_from_slice(&(read as u32).to_be_bytes());
+                        out.read_data(file, offset, size, length).map_err(status)?;
                     }
                 }
                 if anonymous(id) && count != 0 {

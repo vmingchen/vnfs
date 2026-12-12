@@ -28,6 +28,7 @@ mod posix_acl;
 mod recall;
 mod referral;
 mod session;
+mod wire;
 
 static REQUEST_HASH: OnceLock<RandomState> = OnceLock::new();
 static SESSIONS: OnceLock<Mutex<session::Sessions>> = OnceLock::new();
@@ -1311,7 +1312,19 @@ unsafe fn sequence_compound(
         if let Some((op, cached)) = drop_reply {
             drop_operation_reply(req, op, cached);
         } else {
-            (*req).rq_msg.ru.RM_rmb.ru.RP_ar.ru.AR_results.proc_ = Some(encode_wire);
+            // Keep short responses in the existing RPC header buffer.
+            (*req).rq_msg.ru.RM_rmb.ru.RP_ar.ru.AR_results.proc_ = Some(
+                if response.0.len() >= 16 * 1024
+                    && matches!(
+                        flavor as u32,
+                        libntirpc_sys::AUTH_SYS | libntirpc_sys::AUTH_NONE
+                    )
+                {
+                    wire::encode_tcp
+                } else {
+                    encode_wire
+                },
+            );
             (*req).rq_msg.ru.RM_rmb.ru.RP_ar.ru.AR_results.where_ = (&raw mut response).cast();
             svc_sendreply(req);
         }
