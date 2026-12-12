@@ -93,8 +93,53 @@ impl NfsVecFs {
         }
     }
 
-    pub(super) fn server_vf_entry_path(&self, file: &FileOperand) -> VfResult<PathBuf> {
+    fn server_vf_entry_path(&self, file: &FileOperand) -> VfResult<PathBuf> {
+        if file.path().is_some_and(vfsi_core::path::terminal_dot) {
+            return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+        }
         self.server_entry_path(self.server_vf_path(file)?)
+    }
+
+    // NFS REMOVE and RENAME take bare names. A trailing separator on
+    // either rename operand requires a directory source, including when
+    // the destination does not yet exist. Never follow a final symlink.
+    fn require_directory_entry(&mut self, file: &FileOperand) -> VfResult<()> {
+        let (_, kind) = self
+            .resolve_files_nfs(&[file], false)?
+            .pop()
+            .expect("one directory lookup")
+            .map_err(vfsi_core::OpError::into_cause)?;
+        if kind != nfs_ftype4_NF4DIR {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        Ok(())
+    }
+
+    pub(super) fn removal_entry_path(&mut self, file: &FileOperand) -> VfResult<PathBuf> {
+        let path = self.server_vf_entry_path(file)?;
+        if file
+            .path()
+            .is_some_and(|path| path_bytes(path).ends_with(b"/"))
+        {
+            self.require_directory_entry(file)?;
+        }
+        Ok(path)
+    }
+
+    fn rename_entry_paths(
+        &mut self,
+        src: &FileOperand,
+        dst: &FileOperand,
+    ) -> VfResult<(PathBuf, PathBuf)> {
+        let source = self.server_vf_entry_path(src)?;
+        let destination = self.server_vf_entry_path(dst)?;
+        if [src, dst].iter().any(|file| {
+            file.path()
+                .is_some_and(|path| path_bytes(path).ends_with(b"/"))
+        }) {
+            self.require_directory_entry(src)?;
+        }
+        Ok((source, destination))
     }
 
     /// Resolve `files` to file handles in as few compounds as possible: each
@@ -231,6 +276,14 @@ impl NfsVecFs {
                     continue;
                 }
             };
+            // Preserve the namespace-root rejection above. MKDIR supplies
+            // normalized names, while link destinations keep their spelling.
+            if vfsi_core::path::requires_directory(path) {
+                slots[index] = Some(Err(OpError::not_attempted(
+                    std::io::Error::from_raw_os_error(libc::ENOTDIR),
+                )));
+                continue;
+            }
             match split_path_bytes(path_bytes(&full)) {
                 Ok((parent, name)) => {
                     files.push(FileOperand::from_os_path(
@@ -518,12 +571,11 @@ impl NfsVecFs {
         let mut prepared = Vec::with_capacity(pairs.len());
         let mut indices = Vec::with_capacity(pairs.len());
         for (index, (src, dst)) in pairs.iter().enumerate() {
-            match self.server_vf_entry_path(src).and_then(|src| {
-                self.server_vf_entry_path(dst)
-                    .map(|dst| crate::client::PathRenamePair {
-                        src: path_bytes(&src).to_vec(),
-                        dst: path_bytes(&dst).to_vec(),
-                    })
+            match self.rename_entry_paths(src, dst).map(|(src, dst)| {
+                crate::client::PathRenamePair {
+                    src: path_bytes(&src).to_vec(),
+                    dst: path_bytes(&dst).to_vec(),
+                }
             }) {
                 Ok(pair) => {
                     indices.push(index);
@@ -672,8 +724,7 @@ impl NfsVecFs {
         let mut indices = Vec::with_capacity(pairs.len());
         for (index, (src, dst)) in pairs.iter().enumerate() {
             let prepared = (|| {
-                let source = self.server_vf_entry_path(src)?;
-                let destination = self.server_vf_entry_path(dst)?;
+                let (source, destination) = self.rename_entry_paths(src, dst)?;
                 let (sdir, oldname) = split_path_bytes(path_bytes(&source))
                     .map_err(|_| std::io::Error::from_raw_os_error((ERR_NOENT) as i32))?;
                 let (ddir, newname) = split_path_bytes(path_bytes(&destination))
@@ -722,7 +773,7 @@ impl NfsVecFs {
         let mut paths = Vec::new();
         let mut indices = Vec::new();
         for (index, file) in files.iter().enumerate() {
-            match self.server_vf_entry_path(file) {
+            match self.removal_entry_path(file) {
                 Ok(path) => {
                     paths.push(path_bytes(&path).to_vec());
                     indices.push(index);
@@ -773,7 +824,19 @@ impl NfsVecFs {
             // The merged driver stopped at this proven parent-type rejection.
             // Every later prepared input is untouched. Resolve those parents
             // together so a symlink ancestor does not degrade into singleton RPCs.
-            let remaining = &files[index..];
+            // Do not reconsider inputs rejected before dispatch, even if a
+            // concurrent replacement would now pass directory admission.
+            let pending = &indices[start + point.input..];
+            let admitted;
+            let remaining = if pending.len() == files.len() - index {
+                &files[index..]
+            } else {
+                admitted = pending
+                    .iter()
+                    .map(|&i| files[i].clone())
+                    .collect::<Vec<_>>();
+                &admitted[..]
+            };
             let outcomes = self.removev_phased(remaining).unwrap_or_else(|cause| {
                 vfsi_core::internal::errors::fanout(cause, remaining.len())
                     .map(|cause| Err(OpError::not_attempted(cause)))
@@ -783,14 +846,14 @@ impl NfsVecFs {
                 let cause =
                     vfsi_core::internal::errors::invalid_reply("invalid REMOVE repair count");
                 {
-                    let causes = vfsi_core::internal::errors::fanout(cause, slots[index..].len());
-                    for (slot, cause) in slots[index..].iter_mut().zip(causes) {
-                        *slot = Some(Err(OpError::unknown(cause, None)));
+                    let causes = vfsi_core::internal::errors::fanout(cause, pending.len());
+                    for (&i, cause) in pending.iter().zip(causes) {
+                        slots[i] = Some(Err(OpError::unknown(cause, None)));
                     }
                 }
             } else {
                 for (offset, result) in outcomes.into_iter().enumerate() {
-                    slots[index + offset] = Some(if offset == 0 {
+                    slots[pending[offset]] = Some(if offset == 0 {
                         result.map_err(|error| {
                             if error.state() == vfsi_core::FailureState::NotAttempted {
                                 OpError::failed(error.into_cause(), None)
@@ -817,7 +880,7 @@ impl NfsVecFs {
         let mut groups = std::collections::BTreeMap::<Box<[u8]>, Vec<(usize, Vec<u8>)>>::new();
         let mut slots = (0..files.len()).map(|_| None).collect::<Vec<_>>();
         for (index, file) in files.iter().enumerate() {
-            let request = self.server_vf_entry_path(file).and_then(|path| {
+            let request = self.removal_entry_path(file).and_then(|path| {
                 let (parent, name) = split_path_bytes(path_bytes(&path))
                     .map_err(|_| std::io::Error::from_raw_os_error((ERR_NOENT) as i32))?;
                 Ok((Box::<[u8]>::from(parent), name.to_vec()))

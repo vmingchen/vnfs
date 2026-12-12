@@ -181,6 +181,9 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
         if value.bytes_written > buffer.len() {
             return Err(self.invalid_write_reply("invalid write progress"));
         }
+        if value.bytes_written == 0 {
+            return Ok(0);
+        }
         // Append descriptors report the actual position selected by the backend.
         let end = value
             .offset
@@ -250,6 +253,9 @@ impl<C: Vfsi + ?Sized> Read for StdIo<'_, C> {
 }
 impl<C: Vfsi + ?Sized> Write for StdIo<'_, C> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
         self.write_at(buffer)
     }
     fn write_all(&mut self, mut buffer: &[u8]) -> io::Result<()> {

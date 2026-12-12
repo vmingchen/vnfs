@@ -4261,3 +4261,77 @@ fn configured_namespace_root_is_not_a_mutation_entry() {
         assert!(outcomes[1].is_ok(), "{operation}: {:?}", outcomes[1]);
     }
 }
+
+#[test]
+fn raw_io_preserves_directory_intent() {
+    let Some(mut fs) = connect() else { return };
+    for mode in ["full", "openwrite", "off"] {
+        fs.set_merged_mode(mode);
+        let root = PathBuf::from(format!("/vfsi-path-intent-{}-{mode}", std::process::id()));
+        fs.ensure_dir_impl(&root, 0o755).unwrap();
+        test_support::raw_file_path_intent(&mut fs, &root);
+        let file = root.join("file");
+        let fd = fs
+            .open_raw_impl(&file, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600)
+            .unwrap();
+        fs.write_raw_impl(&fd, 0, b"keep").unwrap();
+        fs.close_impl(&fd).unwrap();
+        let mut opened = fs
+            .vopen_raw_impl(
+                &[Path::new("/"), &file, Path::new("/child/.."), Path::new("")],
+                &[libc::O_RDONLY; 4],
+                &[0; 4],
+            )
+            .unwrap();
+        for index in [0, 2, 3] {
+            let error = opened[index].as_ref().unwrap_err();
+            assert_eq!(error.cause().raw_os_error(), Some(libc::EISDIR));
+        }
+        fs.close_impl(&opened.remove(1).unwrap()).unwrap();
+        for root_alias in ["/", "/child/..", ""] {
+            assert_eq!(
+                fs.open_raw_impl(Path::new(root_alias), libc::O_RDONLY, 0)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EISDIR)
+            );
+        }
+        let paths =
+            ["file/", "file/.", "other"].map(|name| FileOperand::from_os_path(&root.join(name)));
+        let writes = paths.each_ref().map(|file| {
+            vfsi_sync::WriteOp::new(file, VfOffset::At(0), b"data".as_slice()).with_creation()
+        });
+        let results = fs.vwrite_impl(&writes).unwrap();
+        assert_eq!(
+            fs.read_raw_impl(&FileOperand::from_os_path(&file), 0, 4)
+                .unwrap(),
+            b"keep",
+            "{mode}"
+        );
+        assert!(
+            results[0].is_err() && results[1].is_err() && results[2].is_ok(),
+            "{mode}: {results:?}"
+        );
+        let reads = paths.map(|file| vfsi_sync::ReadOp::at(file, 0, 4));
+        let results = fs.vread_impl(&reads).unwrap();
+        assert!(
+            results[0].is_err() && results[1].is_err(),
+            "{mode}: {results:?}"
+        );
+        assert_eq!(results[2].as_ref().unwrap().data, b"data");
+        let mut buffers = [[0u8; 4]; 3];
+        let results = fs
+            .vread_into_impl(&reads, &mut buffers.each_mut().map(|b| b.as_mut_slice()))
+            .unwrap();
+        assert!(
+            results[0].is_err() && results[1].is_err() && results[2].is_ok(),
+            "{mode}: {results:?}"
+        );
+        assert_eq!(buffers, [[0; 4], [0; 4], *b"data"]);
+        fs.remove_paths_impl(&[&root], true)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+    }
+}

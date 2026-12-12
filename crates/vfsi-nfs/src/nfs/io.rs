@@ -376,6 +376,18 @@ impl NfsVecFs {
                         (ERR_EBADF) as i32,
                     )));
                 }
+                let file = if let Some(fd) = read.file.fd() {
+                    crate::client::FileRef::Handle(self.open_files[&fd].fh.clone())
+                } else {
+                    crate::client::FileRef::Path(
+                        path_bytes(
+                            &self
+                                .regular_io_path(&read.file)
+                                .map_err(OpError::not_attempted)?,
+                        )
+                        .to_vec(),
+                    )
+                };
                 let offset = match read.offset {
                     VfOffset::At(offset) => offset,
                     VfOffset::Cur => read
@@ -417,18 +429,6 @@ impl NfsVecFs {
                         OpError::not_attempted(cause)
                     }
                 })?;
-                let file = if let Some(fd) = read.file.fd() {
-                    crate::client::FileRef::Handle(self.open_files[&fd].fh.clone())
-                } else {
-                    crate::client::FileRef::Path(
-                        path_bytes(
-                            &self
-                                .server_vf_path(&read.file)
-                                .map_err(OpError::not_attempted)?,
-                        )
-                        .to_vec(),
-                    )
-                };
                 Ok(crate::client::PathReadOp {
                     file,
                     offset,
@@ -1507,7 +1507,7 @@ impl NfsVecFs {
                 ))));
                 continue;
             }
-            match self.server_vf_path(&read.file) {
+            match self.regular_io_path(&read.file) {
                 Ok(path) => {
                     paths.push(self.visible_path(&path));
                     path_indices.push(index);
@@ -1717,7 +1717,7 @@ impl NfsVecFs {
                             .clone(),
                     ),
                     None => {
-                        let path = self.server_vf_path(write.file())?;
+                        let path = self.regular_io_path(write.file())?;
                         if vfsi_core::path::split_path_bytes(path_bytes(&path)).is_err() {
                             return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
                         }
@@ -1815,6 +1815,19 @@ impl NfsVecFs {
         output
     }
 
+    // The namespace root is always a directory. For other paths, check
+    // the original spelling because the server path has lost its suffix.
+    fn regular_io_path(&self, file: &FileOperand) -> VfResult<PathBuf> {
+        let path = self.server_vf_path(file)?;
+        if path == self.connection.root {
+            return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        if file.path().is_some_and(vfsi_core::path::requires_directory) {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        Ok(path)
+    }
+
     /// Check local errors without resolving file handles or querying sizes.
     fn prepare_phased_write(
         &self,
@@ -1845,7 +1858,7 @@ impl NfsVecFs {
         if matches!(write.file(), FileOperand::Cwd) {
             return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
         }
-        let path = self.server_vf_path(write.file())?;
+        let path = self.regular_io_path(write.file())?;
         if vfsi_core::path::split_path_bytes(path_bytes(&path)).is_err() {
             return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
         }

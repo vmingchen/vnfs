@@ -380,7 +380,23 @@ impl<F: VectorBackend> FsClient<F> {
             }
         }
         for ((index, attr), status) in indices.into_iter().zip(attrs).zip(statuses) {
-            output[index] = Some(status.map(|()| vfsi_core::metadata_from_attrs(attr)));
+            output[index] = Some(status.and_then(|()| {
+                // The lookup already returned the resolved type, including after
+                // following a symlink. No separate metadata probe is needed.
+                if attr.ftype != vfsi_core::VfType::Directory
+                    && let Some(path) = attr
+                        .file
+                        .path()
+                        .filter(|path| vfsi_core::path::requires_directory(path))
+                {
+                    return Err(OpError::failed(
+                        std::io::Error::from_raw_os_error(libc::ENOTDIR),
+                        None,
+                    )
+                    .with_context("vgetattrs", path));
+                }
+                Ok(vfsi_core::metadata_from_attrs(attr))
+            }));
         }
         Ok(output
             .into_iter()

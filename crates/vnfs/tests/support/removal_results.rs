@@ -2,6 +2,7 @@ use vnfs::directory::{RemoveMode, RemoveOptions};
 use vnfs::files::{Vfsi, VfsiExt};
 
 pub fn check(fs: &impl Vfsi, base: &str) {
+    terminal_components(fs, base);
     assert!(
         fs.vremove::<&str>(&[], RemoveMode::Tree, RemoveOptions::default())
             .unwrap()
@@ -74,4 +75,163 @@ pub fn check(fs: &impl Vfsi, base: &str) {
     fs.remove_file(&link).unwrap();
     fs.remove_dir_all(&outside).unwrap();
     fs.remove_dir(&healthy).unwrap();
+}
+
+fn terminal_components(fs: &impl Vfsi, base: &str) {
+    use vnfs::files::{OpenFlags, OpenOp};
+
+    let p = |name: &str| format!("{base}/{name}");
+    fs.write(p("file"), b"keep").unwrap();
+    let file = p("file");
+    let reads = fs
+        .vread(
+            ["/", file.as_str(), "/child/..", &p("file/.")].map(vnfs::files::ReadOp::whole),
+            Default::default(),
+        )
+        .unwrap();
+    for index in [0, 2, 3] {
+        let error = reads[index].as_ref().unwrap_err();
+        assert_eq!(
+            error.state(),
+            vfsi_core::FailureState::NotAttempted,
+            "{index}: {error:?}"
+        );
+        assert_eq!(
+            vfsi_core::internal::errors::to_errno(error.cause()),
+            if index == 3 {
+                libc::ENOTDIR
+            } else {
+                libc::EISDIR
+            }
+        );
+    }
+    assert_eq!(reads[1].as_ref().unwrap().data(), Some(&b"keep"[..]));
+    for alias in ["/", "/child/..", ""] {
+        let error = fs.write(alias, b"invalid").unwrap_err();
+        assert_eq!(
+            vfsi_core::internal::errors::to_errno(&error),
+            libc::EISDIR,
+            "{alias:?}: {error:?}"
+        );
+    }
+    let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
+    let opens = fs
+        .vopen(&[
+            OpenOp::new(&p("file/"), flags),
+            OpenOp::new(&p("missing/."), flags),
+            OpenOp::new(&p("sibling"), flags),
+        ])
+        .unwrap();
+    assert!(opens[0].is_err() && opens[1].is_err() && opens[2].is_ok());
+    drop(opens);
+    assert!(fs.write(p("file/./"), b"bad").is_err());
+    assert!(fs.attrs(p("missing")).is_err());
+    assert_eq!(fs.read(p("file")).unwrap(), b"keep");
+
+    assert!(fs.create_dir(p("missing/.")).is_err());
+    assert!(fs.attrs(p("missing")).is_err());
+    assert!(fs.hard_link(p("file"), p("bad/")).is_err());
+    assert!(fs.symlink("target", p("bad/.")).is_err());
+    for file in ["file/", "file/."] {
+        assert!(fs.attrs(p(file)).is_err());
+        assert!(fs.symlink_attrs(p(file)).is_err());
+        assert!(fs.read(p(file)).is_err(), "read {file}");
+        assert!(fs.truncate(p(file), 1).is_err(), "truncate {file}");
+        assert!(fs.hard_link(p(file), p("bad")).is_err());
+        assert!(fs.copy(p(file), p("bad")).is_err());
+        assert!(fs.copy(p("sibling"), p(file)).is_err());
+        assert_eq!(fs.read(p("file")).unwrap(), b"keep");
+    }
+    let copies = fs
+        .vcopy(
+            &[
+                (p("file/"), p("bad")),
+                (p("file"), p("copied")),
+                (p("sibling"), p("file/.")),
+            ],
+            Default::default(),
+        )
+        .unwrap();
+    assert!(
+        copies[0].is_err() && copies[1].is_ok() && copies[2].is_err(),
+        "{copies:?}"
+    );
+    assert_eq!(fs.read(p("copied")).unwrap(), b"keep");
+    fs.remove_file(p("copied")).unwrap();
+    fs.symlink("target/", p("literal")).unwrap();
+    assert_eq!(fs.read_link(p("literal")).unwrap().as_os_str(), "target/");
+    assert!(fs.read_link(p("literal/")).is_err());
+    fs.remove_file(p("literal")).unwrap();
+    fs.create_dir(p("dir/")).unwrap();
+    let stats = fs
+        .vstatfs(&[p("file/"), p("file"), p("file/."), p("dir/")])
+        .unwrap();
+    assert_eq!(stats.len(), 4);
+    for index in [0, 2] {
+        let error = stats[index].as_ref().unwrap_err();
+        assert_eq!(
+            vfsi_core::internal::errors::to_errno(error.cause()),
+            libc::ENOTDIR
+        );
+    }
+    assert!(stats[1].is_ok() && stats[3].is_ok());
+    assert!(fs.attrs(p("dir/.")).unwrap().is_dir());
+    assert!(fs.symlink_attrs(p("dir/")).unwrap().is_dir());
+    fs.create_dir(p("protected")).unwrap();
+    fs.write(p("protected/child"), b"preserved").unwrap();
+    fs.symlink("protected", p("link")).unwrap();
+    for (from, to) in [
+        ("file/", "bad"),
+        ("file", "bad/"),
+        ("file/.", "bad"),
+        ("file", "bad/."),
+        ("link/", "bad"),
+        ("protected/.", "bad"),
+    ] {
+        assert!(fs.rename(p(from), p(to)).is_err(), "{from} -> {to}");
+    }
+    let renames = fs
+        .vrename(
+            &[
+                (p("file/"), p("bad")),
+                (p("sibling"), p("renamed")),
+                (p("dir/"), p("moved/")),
+            ],
+            Default::default(),
+        )
+        .unwrap();
+    assert!(
+        renames[0].is_err() && renames[1].is_ok() && renames[2].is_ok(),
+        "{renames:?}"
+    );
+    assert!(fs.attrs(p("moved")).unwrap().is_dir());
+    assert!(fs.attrs(p("bad")).is_err());
+
+    for (mode, sibling) in [(RemoveMode::Entry, "moved/"), (RemoveMode::Tree, "renamed")] {
+        let removals = fs
+            .vremove(
+                &[
+                    p("file/"),
+                    p("file/."),
+                    p("protected/./"),
+                    p("link/"),
+                    p(sibling),
+                ],
+                mode,
+                RemoveOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            removals[..4].iter().all(Result::is_err) && removals[4].is_ok(),
+            "{mode:?} {removals:?}"
+        );
+        assert_eq!(fs.read(p("protected/child")).unwrap(), b"preserved");
+        assert_eq!(fs.read(p("file")).unwrap(), b"keep");
+        assert!(fs.symlink_attrs(p("link")).is_ok());
+    }
+    assert!(fs.remove_dir_all(p("protected/child/..")).is_err());
+    assert_eq!(fs.read(p("protected/child")).unwrap(), b"preserved");
+    fs.remove_file(p("link")).unwrap();
+    fs.remove_file(p("file")).unwrap();
+    fs.remove_dir_all(p("protected/")).unwrap();
 }

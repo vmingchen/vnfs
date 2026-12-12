@@ -8,6 +8,9 @@ type Block = (u64, Option<u64>, Option<u64>);
 pub fn adb_layout(
     pattern: &Adb,
 ) -> VfResult<impl ExactSizeIterator<Item = Block> + DoubleEndedIterator> {
+    if crate::path::requires_directory(&pattern.path) {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
     let overflow = || std::io::Error::from_raw_os_error(libc::EOVERFLOW);
     let pattern_len = u64::try_from(pattern.adb_pattern_data.len()).map_err(|_| overflow())?;
     if let Some(last) = pattern.adb_block_count.checked_sub(1) {

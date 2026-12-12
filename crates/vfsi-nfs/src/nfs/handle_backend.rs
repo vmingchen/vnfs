@@ -138,6 +138,17 @@ impl HandleBackend for NfsVecFs {
         let mut ops = Vec::with_capacity(files.len());
         for (index, result) in resolved.into_iter().enumerate() {
             match result {
+                Ok((_, kind))
+                    if kind != nfs_ftype4_NF4DIR
+                        && files[index]
+                            .path()
+                            .is_some_and(vfsi_core::path::requires_directory) =>
+                {
+                    output[index] = Some(Err(OpError::failed(
+                        std::io::Error::from_raw_os_error(libc::ENOTDIR),
+                        None,
+                    )));
+                }
                 Ok((fh, _)) => {
                     indices.push(index);
                     ops.push(crate::client::GetattrOp {
@@ -314,6 +325,12 @@ impl HandleBackend for NfsVecFs {
             VfPathBase::Abs => self.server_path(&Path::new("/").join(pathname)),
             VfPathBase::Cwd => self.server_path(pathname),
         };
+        if pathname.as_os_str().is_empty() || full == self.connection.root {
+            return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        if vfsi_core::path::requires_directory(pathname) {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
         let full = PathBuf::from(OsString::from_vec(normalize_bytes(path_bytes(&full))));
         let create = flags & O_CREAT != 0;
         let excl = flags & O_EXCL != 0;

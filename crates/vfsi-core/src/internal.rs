@@ -741,3 +741,15 @@ pub mod errors {
     };
     pub use crate::outcome::share_op_cause;
 }
+
+/// Check both names before a copy backend normalizes paths or opens a destination.
+pub fn validate_copy_paths(pair: &crate::ExtentPair) -> crate::OpResult<()> {
+    if crate::path::requires_directory(&pair.src_path)
+        || crate::path::requires_directory(&pair.dst_path)
+    {
+        return Err(crate::OpError::not_attempted(
+            std::io::Error::from_raw_os_error(libc::ENOTDIR),
+        ));
+    }
+    Ok(())
+}

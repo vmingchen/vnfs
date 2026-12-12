@@ -4367,12 +4367,14 @@ fn std_io_write_all_reports_write_zero_without_retrying() {
     let client = FsClient::new(backend);
     let file = client.open_options().append(true).open("/file").unwrap();
     let mut io = client.std_io(&file);
-    io.seek(SeekFrom::Start(3)).unwrap();
+    io.seek(SeekFrom::Start(1)).unwrap();
+    assert_eq!(io.write(b"").unwrap(), 0);
+    assert_eq!(io.stream_position().unwrap(), 1);
     assert_eq!(
         io.write_all(b"data").unwrap_err().kind(),
         std::io::ErrorKind::WriteZero
     );
-    assert_eq!(io.stream_position().unwrap(), 3);
+    assert_eq!(io.stream_position().unwrap(), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     drop(io);
     file.close().unwrap();
@@ -7725,12 +7727,17 @@ fn copy_projects_each_path_once_before_backend_locking() {
     let pairs = [
         (path("/first"), path("/one")),
         (path("/bad"), path("/two")),
+        (path("/dir/"), path("/rejected")),
         (path("/last"), path("/three")),
     ];
     let results = fs.vcopy(&pairs, CopyOptions::new()).unwrap();
-    assert!(results[0].is_ok() && results[2].is_ok());
+    assert!(results[0].is_ok() && results[3].is_ok());
     assert!(results[1].is_err());
-    assert_eq!(calls.get(), 6);
+    assert_eq!(
+        results[2].as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::NotAttempted
+    );
+    assert_eq!(calls.get(), 8);
     assert_eq!(batches.load(Ordering::SeqCst), 1);
 }
 

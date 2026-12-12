@@ -183,12 +183,15 @@ modes, ownership, timestamps, ACLs, sparse layout or hard-link topology.
 fallible callback returning `ControlFlow`. Byte progress counts accepted writes,
 not durability; directory events have zero file sizes/bytes. Stop takes effect
 after the current vector wave, so sibling writes may already have completed.
-Descriptor copies stop at the initially observed file size; growth is ignored.
+Descriptor copies ignore growth past the initially observed size and fail on premature EOF.
 
 `move_items` and its progress variant delete a root only after copying and
 explicit CLOSE succeed, without skips or cancellation. `Container + Replace`
 without progress or depth overrides attempts an atomic rename to an absent
-destination. Cross-device, existing-destination and unsupported-rename errors
+destination. Renaming a directory moves all its children intact, including
+links and special files. The unsupported-entry policy applies to inspected
+roots and to entries visited during copying. Cross-device, existing-destination
+and unsupported-rename errors
 permit copy/delete fallback for the explicitly failed inputs. Confirmed renames
 are counted directly; unknown outcomes never trigger copy/delete fallback.
 Other modes copy first, preserving exclusive conflict checks. Failure,

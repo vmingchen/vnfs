@@ -350,6 +350,21 @@ impl NfsVecFs {
         }
     }
 
+    pub(super) fn open_path_rejection(&self, path: &Path) -> Option<i32> {
+        if path.as_os_str().is_empty() {
+            // An empty operand designates the current directory.
+            Some(libc::EISDIR)
+        } else if vfsi_core::path::requires_directory(path) {
+            Some(if self.server_path(path) == self.connection.root {
+                libc::EISDIR
+            } else {
+                libc::ENOTDIR
+            })
+        } else {
+            None
+        }
+    }
+
     /// Read-only descriptor admission for language bindings. Returned metadata
     /// applies to the opened object and is independent of later fstat calls.
     #[doc(hidden)]
@@ -362,6 +377,14 @@ impl NfsVecFs {
         use vfsi_sync::backend::helpers::collect_raw_open_results;
         self.drain_deferred_descriptor_closes()
             .map_err(vfsi_core::IndexedError::unattributed)?;
+        for (index, path) in paths.iter().enumerate() {
+            if let Some(errno) = self.open_path_rejection(path) {
+                return Err(vfsi_core::IndexedError::at(
+                    index,
+                    std::io::Error::from_raw_os_error(errno),
+                ));
+            }
+        }
         let flags = vec![libc::O_RDONLY; paths.len()];
         let modes = vec![0; paths.len()];
         let mut attrs = vec![None; paths.len()];
@@ -456,6 +479,20 @@ mod tests {
             .unwrap();
         fs.write_raw_impl(&file, 0, b"abc").unwrap();
         fs.close_impl(&file).unwrap();
+
+        for (bad, errno) in [
+            (path.join("."), libc::ENOTDIR),
+            (path.join(""), libc::ENOTDIR),
+            (PathBuf::from("/"), libc::EISDIR),
+        ] {
+            crate::compound::thread_compound_stats();
+            let error = fs
+                .open_readers_with_attrs(&[&path, &bad], AttrMask::SIZE)
+                .unwrap_err();
+            assert_eq!(error.index(), Some(1));
+            assert_eq!(error.cause().raw_os_error(), Some(errno));
+            assert_eq!(crate::compound::thread_compound_stats().0, 0);
+        }
 
         // SEQUENCE, PUTROOTFH, one LOOKUP per parent, OPEN, GETFH.
         // A lone reader needs no SAVEFH. One more op admits GETATTR.

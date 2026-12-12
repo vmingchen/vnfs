@@ -19,14 +19,8 @@ pub enum ResolvePath {
     NoFollow,
 }
 
-pub(super) fn has_directory_qualifier(path: &Path) -> bool {
-    let spelling = path.as_os_str().as_encoded_bytes();
-    spelling.ends_with(b"/") || spelling.ends_with(b"/.")
-}
-
 fn validate_terminal(path: &Path) -> Result<()> {
-    if has_directory_qualifier(path)
-        || path.as_os_str().as_encoded_bytes().ends_with(b"/..")
+    if vfsi_core::path::requires_directory(path)
         || !matches!(
             path.components().next_back(),
             Some(std::path::Component::Normal(_))

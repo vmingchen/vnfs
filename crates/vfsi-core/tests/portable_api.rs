@@ -1454,3 +1454,11 @@ fn native_operand_preserves_vfsi_slash_base_and_path_spelling() {
         }
     }
 }
+
+#[test]
+fn collected_directory_requires_a_root_page_even_when_empty() {
+    let fs = PortableFs::default();
+    fs.shape.set(15);
+    let error = fs.read_dirs(&["/missing-page", "/empty"]).unwrap_err();
+    assert_eq!(error.index(), Some(0));
+}

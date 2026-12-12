@@ -1,4 +1,3 @@
-use super::path::has_directory_qualifier;
 use crate::{
     Attributes, Attrs, AttrsOptions, ControlFlow, CopyOptions, DepthLimit, Error, ListDirOptions,
     OpenFlags, OpenOp, ReadOp, ReadOptions, SetAttrsOp, Vfsi, VfsiExt, WriteOp, WriteOptions,
@@ -7,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use vfsi_core::IndexedError;
 use vfsi_core::internal::{ObservedObject, TraversalBudget};
+use vfsi_core::path::requires_directory;
 type Result<T> = std::result::Result<T, IndexedError>;
 
 /// Destination-file policy. Existing directories are merged, never replaced.
@@ -25,7 +25,9 @@ pub enum CopyLayout {
     Container,
     Contents,
 }
-/// Symlinks and special objects are not copied or followed in this initial helper.
+/// Policy for symlinks and special objects encountered while inspecting roots
+/// or copying children. An atomic directory rename moves the entire subtree
+/// without inspecting its children.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UnsupportedEntry {
     #[default]
@@ -172,7 +174,8 @@ type Progress<'a> =
 /// creation, avoiding writes through their hard links. Failure may leave missing
 /// or partial output. No mode promises snapshotting, rollback or durability.
 /// Descriptor copies read at most the size observed during discovery; concurrent
-/// growth is ignored. Native COPY uses backend semantics instead.
+/// growth is ignored and premature EOF fails the transfer. Native COPY
+/// uses backend semantics instead.
 pub fn copy_items<P: AsRef<Path>>(
     fs: &impl Vfsi,
     sources: &[P],
@@ -336,12 +339,19 @@ fn overlaps_path(paths: &BTreeSet<PathBuf>, path: &Path) -> bool {
             .is_some_and(|next| next.starts_with(path))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferKind {
+    CopyItems,
+    CopyTree,
+    MoveItems,
+}
+
 fn roots<P: AsRef<Path>>(
     fs: &impl Vfsi,
     sources: &[P],
     destination: &Path,
     options: TransferOptions,
-    exact: bool,
+    kind: TransferKind,
     budget: &mut TraversalBudget,
     max_path_bytes: usize,
 ) -> Result<Vec<Task>> {
@@ -350,14 +360,15 @@ fn roots<P: AsRef<Path>>(
             libc::EFBIG,
         )));
     }
+    let exact = kind == TransferKind::CopyTree;
     let destination = normalize(destination, max_path_bytes).map_err(IndexedError::unattributed)?;
     let mut tasks = Vec::with_capacity(sources.len());
     let separate_destinations = options.layout != CopyLayout::Contents;
     let mut seen_sources = BTreeSet::new();
     let mut seen_destinations = BTreeSet::new();
     for (root, source) in sources.iter().enumerate() {
-        let source =
-            normalize(source.as_ref(), max_path_bytes).map_err(|e| IndexedError::at(root, e))?;
+        let original = source.as_ref();
+        let source = normalize(original, max_path_bytes).map_err(|e| IndexedError::at(root, e))?;
         let dest = if exact || !separate_destinations {
             destination.clone()
         } else {
@@ -411,7 +422,7 @@ fn roots<P: AsRef<Path>>(
         }
         for (task, metadata) in batch.iter_mut().zip(metadata) {
             let requested = sources[task.root].as_ref();
-            if !metadata.is_dir() && (exact || has_directory_qualifier(requested)) {
+            if !metadata.is_dir() && (exact || requires_directory(requested)) {
                 return Err(IndexedError::at(
                     task.root,
                     vfsi_core::internal::errors::with_context(
@@ -420,6 +431,10 @@ fn roots<P: AsRef<Path>>(
                         requested,
                     ),
                 ));
+            }
+            // Normalizing a final dot would move its containing directory.
+            if kind == TransferKind::MoveItems && vfsi_core::path::terminal_dot(requested) {
+                return Err(invalid(task.root, requested));
             }
             if !metadata.is_dir()
                 && !metadata.is_file()
@@ -1040,7 +1055,11 @@ fn run<P: AsRef<Path>>(
         sources,
         destination,
         options,
-        exact,
+        if exact {
+            TransferKind::CopyTree
+        } else {
+            TransferKind::CopyItems
+        },
         &mut budget,
         max_path_bytes,
     )?;
@@ -1271,6 +1290,9 @@ fn copy_independent_roots(
                 Some((input, callback)) if e.index() == Some(input) => callback,
                 _ => mapped(e, &wave),
             })?;
+        if let Some((_, error)) = callback_error {
+            return Err(error);
+        }
         if completed.len() > wave.len()
             || (!summary.stopped
                 && (completed.len() != wave.len()
@@ -1611,7 +1633,17 @@ fn copy_batch(
                 {
                     return Err(contract("transfer: misassociated READ result"));
                 }
-                if result.bytes_read() == 0 && !result.eof() && remaining != 0 {
+                // A shrinking source or premature EOF must never authorize
+                // source removal in a copy-and-remove move.
+                if result.eof() && (result.bytes_read() as u64) < remaining {
+                    let task = &tasks[selected[*i]];
+                    return Err(IndexedError::at(
+                        task.root,
+                        std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+                    )
+                    .with_context("transfer read", &task.source));
+                }
+                if result.bytes_read() == 0 && remaining != 0 {
                     return Err(contract("transfer: READ made no progress"));
                 }
             }
@@ -1644,7 +1676,7 @@ fn copy_batch(
                         limit(tasks[selected[*i]].root, &tasks[selected[*i]].source)
                     })?;
                 }
-                done[*i] = read.eof() || offsets[*i] == tasks[selected[*i]].size;
+                done[*i] = offsets[*i] == tasks[selected[*i]].size;
                 if done[*i] {
                     summary.files_copied += 1;
                 }
@@ -1885,7 +1917,9 @@ fn prepare_replace(
 
 /// Move roots within the client's namespace. Rename is attempted only for
 /// Container+Replace without progress or a depth override, using an atomic
-/// absent-destination check. Cross-device, existing-destination and unsupported
+/// absent-destination check. A renamed directory retains every descendant,
+/// including links and special files, without applying child filters.
+/// Cross-device, existing-destination and unsupported
 /// rename errors permit copy/delete fallback after reconciling partial progress.
 /// Other modes copy first; source deletion occurs only after complete copying
 /// and successful explicit CLOSE, with no skipped entries. Cancellation/errors
@@ -1936,7 +1970,7 @@ fn move_run<P: AsRef<Path>>(
         sources,
         destination,
         options,
-        false,
+        TransferKind::MoveItems,
         &mut budget,
         max_path_bytes,
     )?;

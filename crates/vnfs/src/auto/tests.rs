@@ -2041,6 +2041,20 @@ fn live_tree_remove_rejects_auto_root_below_nfs_export() {
     let client = Auto::new(fixture.path()).unwrap();
     require_live_direct_route(&client, Path::new("/"));
 
+    let reads = client
+        .vread(
+            ["/", "/keep", "/child/.."].map(crate::ReadOp::whole),
+            Default::default(),
+        )
+        .unwrap();
+    for index in [0, 2] {
+        assert_eq!(
+            vfsi_core::internal::errors::to_errno(reads[index].as_ref().unwrap_err().cause()),
+            libc::EISDIR
+        );
+    }
+    assert_eq!(reads[1].as_ref().unwrap().data(), Some(&b"keep"[..]));
+
     let results = client
         .vremove(
             &["/", "/remove"],

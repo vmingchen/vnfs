@@ -906,11 +906,7 @@ pub trait VfsiExt: Vfsi {
         })?;
         if let Some(index) = completions
             .iter()
-            .enumerate()
-            .position(|(index, completion)| {
-                *completion != crate::api::TraversalCompletion::Complete
-                    || !positions[index].contains_key(paths[index].as_ref())
-            })
+            .position(|completion| *completion != crate::api::TraversalCompletion::Complete)
         {
             return Err(crate::IndexedError::at(
                 index,
@@ -929,13 +925,23 @@ pub trait VfsiExt: Vfsi {
         options: crate::api::ListDirOptions,
         mut callback: impl FnMut(usize, DirectoryListing) -> Result<C>,
     ) -> std::result::Result<Vec<crate::api::TraversalCompletion>, crate::IndexedError> {
+        // Track input slots independently for duplicate or interleaved roots.
+        #[derive(Default, Clone, Copy)]
+        struct Visit {
+            root: bool,
+            rejected: bool,
+        }
+        let mut visits = vec![Visit::default(); paths.len()];
+        let mut invalid_index = false;
         let result = self.vlistdirs(paths, options, |index, page| {
-            let root = paths
-                .get(index)
-                .ok_or_else(|| {
-                    crate::internal::errors::invalid_reply("invalid visitor root index")
-                })?
-                .as_ref();
+            let Some(visit) = visits.get_mut(index) else {
+                invalid_index = true;
+                return Err(crate::internal::errors::invalid_reply(
+                    "invalid visitor root index",
+                ));
+            };
+            let root = paths[index].as_ref();
+
             let valid_path = if options.recursive() {
                 page.path.strip_prefix(root).is_ok_and(|suffix| {
                     suffix
@@ -951,13 +957,33 @@ pub trait VfsiExt: Vfsi {
                         || entry.path().parent() != Some(page.path.as_path())
                 })
             {
+                visit.rejected = true;
                 return Err(crate::internal::errors::invalid_reply(
                     "invalid directory visitor page",
                 ));
             }
-            callback(index, page)
+            visit.root |= page.path == root;
+            let control = callback(index, page);
+            visit.rejected |= control.is_err();
+            control
         });
-        crate::internal::collect_vec_result(result, paths.len())
+        let completions = crate::internal::collect_vec_result(result, paths.len())?;
+        if invalid_index {
+            return Err(crate::IndexedError::unattributed(
+                crate::internal::errors::invalid_reply("invalid visitor root index"),
+            ));
+        }
+        for (index, (visit, completion)) in visits.iter().zip(&completions).enumerate() {
+            if visit.rejected
+                || (!visit.root && *completion == crate::api::TraversalCompletion::Complete)
+            {
+                return Err(crate::IndexedError::at(
+                    index,
+                    crate::internal::errors::invalid_reply("missing or rejected directory page"),
+                ));
+            }
+        }
+        Ok(completions)
     }
 
     /// Fetch one page vector and require every input to succeed. Successful

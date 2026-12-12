@@ -174,6 +174,16 @@ fn read_all_path_cohort<F: VectorBackend + ?Sized>(
     let mut slots: Vec<_> = (0..files.len()).map(|_| None).collect();
     for (index, file) in files.iter().enumerate() {
         match backend.vf_path(file) {
+            Ok(path) if file.path().is_some_and(vfsi_core::path::requires_directory) => {
+                let errno = if path.as_os_str().is_empty() || path == Path::new("/") {
+                    libc::EISDIR
+                } else {
+                    libc::ENOTDIR
+                };
+                slots[index] = Some(Err(OpError::not_attempted(
+                    std::io::Error::from_raw_os_error(errno),
+                )));
+            }
             Ok(path) => {
                 paths.push(Path::new("/").join(path));
                 indices.push(index);

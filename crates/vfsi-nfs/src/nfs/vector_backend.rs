@@ -190,12 +190,18 @@ impl VectorBackend for NfsVecFs {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let rejected = self.read_only && flags.iter().any(|flags| open_flags_mutate(*flags));
-        let mut results = if rejected {
-            let indices: Vec<_> = flags
-                .iter()
-                .enumerate()
-                .filter_map(|(index, flags)| (!open_flags_mutate(*flags)).then_some(index))
+        let read_only = self.read_only;
+        let rejection = |index: usize| {
+            if read_only && open_flags_mutate(flags[index]) {
+                Some(libc::EROFS)
+            } else {
+                self.open_path_rejection(paths[index])
+            }
+        };
+        let mut results = if (0..paths.len()).any(|index| rejection(index).is_some()) {
+            let rejections: Vec<_> = (0..paths.len()).map(rejection).collect();
+            let indices: Vec<_> = (0..paths.len())
+                .filter(|&index| rejections[index].is_none())
                 .collect();
             let pending: Vec<_> = indices.iter().map(|&index| paths[index]).collect();
             let valid_flags: Vec<_> = indices.iter().map(|&index| flags[index]).collect();
@@ -210,17 +216,16 @@ impl VectorBackend for NfsVecFs {
                     .map(|cause| Err(vfsi_core::OpError::not_attempted(cause)))
                     .collect()
             });
-            let mut output: Vec<_> = (0..paths.len())
-                .map(|_| {
-                    Err(vfsi_core::OpError::not_attempted(
-                        std::io::Error::from_raw_os_error(libc::EROFS),
-                    ))
+            let mut outcomes = outcomes.into_iter();
+            rejections
+                .into_iter()
+                .map(|rejection| match rejection {
+                    Some(errno) => Err(vfsi_core::OpError::not_attempted(
+                        std::io::Error::from_raw_os_error(errno),
+                    )),
+                    None => outcomes.next().expect("one outcome per admitted OPEN"),
                 })
-                .collect();
-            for (index, outcome) in indices.into_iter().zip(outcomes) {
-                output[index] = outcome;
-            }
-            output
+                .collect()
         } else {
             self.openv_merged(paths, flags, modes)?
         };
@@ -896,6 +901,12 @@ impl VectorBackend for NfsVecFs {
         let mut ops = Vec::with_capacity(paths.len());
         let mut indices = Vec::with_capacity(paths.len());
         for (index, result) in resolved.into_iter().enumerate() {
+            if vfsi_core::path::requires_directory(paths[index]) {
+                slots[index] = Some(Err(OpError::not_attempted(
+                    std::io::Error::from_raw_os_error(libc::ENOTDIR),
+                )));
+                continue;
+            }
             match result {
                 Ok((fh, _)) => {
                     indices.push(index);
@@ -945,6 +956,12 @@ impl VectorBackend for NfsVecFs {
         let mut slots = (0..newpaths.len()).map(|_| None).collect::<Vec<_>>();
         let mut candidates = Vec::with_capacity(newpaths.len());
         for (index, source) in sources.into_iter().enumerate() {
+            if vfsi_core::path::requires_directory(oldpaths[index]) {
+                slots[index] = Some(Err(OpError::not_attempted(
+                    std::io::Error::from_raw_os_error(libc::ENOTDIR),
+                )));
+                continue;
+            }
             match source {
                 Ok((fh, _)) => candidates.push((index, fh)),
                 Err(error) => slots[index] = Some(Err(OpError::not_attempted(error.into_cause()))),

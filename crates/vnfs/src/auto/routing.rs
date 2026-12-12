@@ -460,7 +460,11 @@ impl Auto {
         let suffix = host_path
             .strip_prefix(&spec.mount_point)
             .expect("covering mount");
-        let backend_path = Path::new("/").join(suffix);
+        let mut backend_path = Path::new("/").join(suffix);
+        // strip_prefix uses components and drops directory-only suffixes.
+        if vfsi_core::path::requires_directory(path) {
+            backend_path.push("");
+        }
         if missing > 1
             && !native_parents_are_directories(&connection.client, &backend_path, missing)
         {
@@ -477,7 +481,10 @@ impl Auto {
     /// for symlink ancestors, mountpoints, and special terminal operands.
     pub(super) fn resolve_entry(&self, path: &Path, mounts: &MountTable) -> Resolved {
         let resolved = self.resolve(path, mounts);
-        if mounts.eligible.is_empty() || matches!(&resolved.route, Route::Nfs(_)) {
+        if vfsi_core::path::requires_directory(path)
+            || mounts.eligible.is_empty()
+            || matches!(&resolved.route, Route::Nfs(_))
+        {
             return resolved;
         }
         let Some(host) = self.host_path(path) else {
@@ -513,6 +520,10 @@ impl Auto {
         to: &Path,
         mounts: &MountTable,
     ) -> (Resolved, Resolved) {
+        // Projection must preserve the original spelling of both operands.
+        if vfsi_core::path::requires_directory(from) || vfsi_core::path::requires_directory(to) {
+            return (Resolved::posix(from), Resolved::posix(to));
+        }
         let source = self.resolve_entry(from, mounts);
         let target = self.resolve_entry(to, mounts);
         // Both operands must use one backend. If a same-mount operand needs
@@ -701,6 +712,9 @@ impl Auto {
             .iter()
             .map(|request| {
                 let fallback = || Resolved::posix(request.path());
+                if vfsi_core::path::requires_directory(request.path()) {
+                    return fallback();
+                }
                 let Some(host) = self.host_path(request.path()) else {
                     return fallback();
                 };

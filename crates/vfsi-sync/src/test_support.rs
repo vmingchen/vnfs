@@ -1815,3 +1815,68 @@ fn check_entry_removal_results(fs: &mut impl VectorBackend, directory: &str, mod
     let error = crate::internal::collect_vec_result(Ok(results), files.len()).unwrap_err();
     assert_eq!(error.index(), Some(1));
 }
+
+/// Raw positional reads and copies must not erase directory-only syntax.
+pub fn raw_file_path_intent(fs: &mut impl VectorBackend, root: &Path) {
+    let source = root.join("raw-source");
+    let victim = root.join("raw-victim");
+    let valid = root.join("raw-copy");
+    for (path, bytes) in [(&source, b"data"), (&victim, b"keep")] {
+        let fd = fs
+            .open_raw_impl(path, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600)
+            .unwrap();
+        fs.write_raw_impl(&fd, 0, bytes).unwrap();
+        fs.close_impl(&fd).unwrap();
+    }
+    let mut reads = [victim.join("."), victim.join(""), source.clone()]
+        .map(|path| ReadOp::from_os_path(&path, VfOffset::At(0), 4));
+    reads[1] = ReadOp::from_os_path(&root.join("missing/."), VfOffset::End, 4);
+    let results = fs.vread_impl(&reads).unwrap();
+    for slot in &results[..2] {
+        assert_eq!(
+            slot.as_ref().unwrap_err().state(),
+            FailureState::NotAttempted
+        );
+    }
+    assert_eq!(results[2].as_ref().unwrap().data, b"data");
+    let mut buffers = [[0u8; 4]; 3];
+    let results = fs
+        .vread_into_impl(
+            &reads,
+            &mut buffers.each_mut().map(|buf| buf.as_mut_slice()),
+        )
+        .unwrap();
+    for slot in &results[..2] {
+        assert_eq!(
+            slot.as_ref().unwrap_err().state(),
+            FailureState::NotAttempted
+        );
+    }
+    assert!(results[2].is_ok());
+    assert_eq!(buffers, [[0; 4], [0; 4], *b"data"]);
+
+    let pairs = [
+        ExtentPair::from_os_paths(&source, 0, &victim.join("."), 0, None),
+        ExtentPair::from_os_paths(&source.join(""), 0, &victim, 0, None),
+        ExtentPair::from_os_paths(&source, 0, &valid, 0, None),
+    ];
+    let outcomes = fs.vcopy_data_impl(&pairs).unwrap();
+    assert!(
+        outcomes[0].is_err() && outcomes[1].is_err() && outcomes[2].is_ok(),
+        "{outcomes:?}"
+    );
+    let outcomes = fs.vcopy_impl(&pairs[..2], Default::default()).unwrap();
+    assert!(outcomes.iter().all(Result::is_err));
+    let pattern = Adb::blocknum_only(victim.join(".").to_str().unwrap(), 0, 8, 1, 0, 17);
+    assert!(fs.vwrite_adb_impl(&[pattern]).is_err());
+    assert_eq!(
+        fs.read_raw_impl(&FileOperand::from_os_path(&victim), 0, 8)
+            .unwrap(),
+        b"keep"
+    );
+    assert_eq!(
+        fs.read_raw_impl(&FileOperand::from_os_path(&valid), 0, 8)
+            .unwrap(),
+        b"data"
+    );
+}
