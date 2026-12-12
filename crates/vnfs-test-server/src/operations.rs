@@ -360,7 +360,7 @@ fn attribute_values(
                     .delegated
                     .map_or_else(|| change_time(ctime), |a| a.change),
             ),
-            FATTR4_SIZE => values.wide(features.delegated.map_or_else(|| meta.len(), |a| a.size)),
+            FATTR4_SIZE => values.wide(features.delegated.map_or(meta.len(), |a| a.size)),
             FATTR4_LINK_SUPPORT => values.word(u32::from(features.link_support)),
             FATTR4_SYMLINK_SUPPORT => values.word(u32::from(features.symlink_support)),
             FATTR4_UNIQUE_HANDLES
@@ -2529,20 +2529,17 @@ pub unsafe fn execute(
                         opentype4_OPEN4_NOCREATE,
                         open_claim_type4_CLAIM_NULL | open_claim_type4_CLAIM_DELEGATE_CUR,
                     ) => {
-                        let claimed = if open.claim.claim == open_claim_type4_CLAIM_DELEGATE_CUR {
-                            Some(open.claim.open_claim4_u.delegate_cur_info)
-                        } else {
-                            None
-                        };
-                        let name = filename(
-                            claimed
-                                .map_or_else(|| open.claim.open_claim4_u.file, |claim| claim.file),
-                            op,
-                            export.enforce_utf8_validation,
-                        )?;
+                        let (file, delegation) =
+                            if open.claim.claim == open_claim_type4_CLAIM_DELEGATE_CUR {
+                                let claim = open.claim.open_claim4_u.delegate_cur_info;
+                                (claim.file, Some(claim.delegate_stateid))
+                            } else {
+                                (open.claim.open_claim4_u.file, None)
+                            };
+                        let name = filename(file, op, export.enforce_utf8_validation)?;
                         let target = export.lookup(handle, name).map_err(status)?;
-                        if let Some(claim) = claimed {
-                            let (key, seq) = current.state_key(claim.delegate_stateid)?;
+                        if let Some(stateid) = delegation {
+                            let (key, seq) = current.state_key(stateid)?;
                             if export
                                 .delegation_file(target, client, key, seq, write)?
                                 .is_none()
