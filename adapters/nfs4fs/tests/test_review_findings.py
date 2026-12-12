@@ -533,6 +533,22 @@ def test_interrupted_group_reopen_releases_every_new_descriptor(
     assert not client._fds
 
 
+class _ObservedLock:
+    """Signal once a second worker actually contends for the reader lock."""
+
+    def __init__(self, lock, blocked):
+        self.lock = lock
+        self.blocked = blocked
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            self.blocked.set()
+            self.lock.acquire()
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
 @pytest.mark.parametrize("recover", [False, True])
 def test_parallel_cache_workers_share_descriptor_setup(dummy_fs, monkeypatch, recover):
     fs = dummy_fs
@@ -543,17 +559,8 @@ def test_parallel_cache_workers_share_descriptor_setup(dummy_fs, monkeypatch, re
         fs._client.reconnect()
         entered = threading.Event()
         release = threading.Event()
-        attempted = threading.Event()
+        blocked = threading.Event()
         lock = raw._open_lock
-
-        class ObservedLock:
-            def __enter__(self):
-                if entered.is_set():
-                    attempted.set()
-                lock.acquire()
-
-            def __exit__(self, *exc):
-                lock.release()
 
         assign = type(raw).__setattr__
 
@@ -564,7 +571,7 @@ def test_parallel_cache_workers_share_descriptor_setup(dummy_fs, monkeypatch, re
                 assert release.wait(5)
             assign(file, name, value)
 
-        monkeypatch.setattr(raw, "_open_lock", ObservedLock())
+        monkeypatch.setattr(raw, "_open_lock", _ObservedLock(lock, blocked))
         monkeypatch.setattr(type(raw), "__setattr__", pause_invalidation)
         with ThreadPoolExecutor(max_workers=2) as workers:
             if recover:
@@ -576,7 +583,7 @@ def test_parallel_cache_workers_share_descriptor_setup(dummy_fs, monkeypatch, re
             assert entered.wait(5)
             try:
                 second = workers.submit(raw._pread_at, 3, 3)
-                assert attempted.wait(5)
+                assert blocked.wait(5)
                 assert not second.done()
             finally:
                 release.set()
@@ -584,6 +591,70 @@ def test_parallel_cache_workers_share_descriptor_setup(dummy_fs, monkeypatch, re
             assert second.result() == b"def"
         assert len(fs._client._fds) == 1
     assert not fs._client._fds
+
+
+def test_nested_close_preserves_retry_after_native_failure(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    fs.pipe_file("/first", b"abc")
+    reader = fs.open("/first", "rb")
+    client = fs._client
+    token = reader._raw._ensure_open()
+
+    def fail_after_nested_close(fd):
+        assert fd == token
+        reader.close()
+        raise OSError(errno.EIO, "failed native close")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "_close_live_token", fail_after_nested_close)
+            with pytest.raises(OSError, match="failed native close"):
+                reader.close()
+        assert not reader.closed
+        assert not reader._raw.closed
+        assert client.descriptor_valid(token)
+    finally:
+        reader.close()
+    assert reader.closed and reader._raw.closed
+    assert not client._fds
+
+
+def test_cache_worker_cannot_reopen_during_close(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    fs.pipe_file("/first", b"abcdef")
+    reader = fs.open("/first", "rb", block_size=2)
+    raw = reader._raw
+    client = fs._client
+    raw._ensure_open()
+    client.reconnect()
+    retired = threading.Event()
+    release = threading.Event()
+    blocked = threading.Event()
+    lock = raw._open_lock
+    close = client._close_live_token
+
+    def paused(fd):
+        close(fd)
+        retired.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(raw, "_open_lock", _ObservedLock(lock, blocked))
+    monkeypatch.setattr(client, "_close_live_token", paused)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        closing = workers.submit(reader.close)
+        assert retired.wait(5)
+        try:
+            prefetch = workers.submit(raw._pread_at, 3, 3)
+            prefetch.add_done_callback(lambda _: blocked.set())
+            assert blocked.wait(5)
+            assert not prefetch.done()
+        finally:
+            release.set()
+        closing.result()
+        with pytest.raises(ValueError, match="closed file"):
+            prefetch.result()
+    assert not client._fds
+    assert not client._deferred_close
 
 
 def test_child_reset_discards_inherited_reader_setup(dummy_fs):

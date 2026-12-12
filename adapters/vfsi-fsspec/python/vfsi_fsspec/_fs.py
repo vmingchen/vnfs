@@ -2339,6 +2339,7 @@ class _RawVfsiFile(io.RawIOBase):
     def _reset_open_lock(self):
         self._open_lock = threading.RLock()
         self._opening = False
+        self._closing = False
 
     def _ensure_open(self, *, transfer_source=None):
         # Adaptive cache workers share this raw file. Serialize setup only,
@@ -2353,7 +2354,7 @@ class _RawVfsiFile(io.RawIOBase):
                 self._opening = False
 
     def _ensure_descriptor(self, transfer_source):
-        if self.closed or self._read_shutting_down:
+        if self.closed or self._closing or self._read_shutting_down:
             raise ValueError("I/O operation on closed file")
         if self._broken:
             raise _write_refusal(
@@ -2731,15 +2732,21 @@ class _RawVfsiFile(io.RawIOBase):
     def close(self):
         if self._closed:
             return
-        fd = self._fd
-        if fd is not None:
-            # A retired session has already released its descriptors. A live
-            # session's CLOSE failure retains ownership for retry.
-            self.fs._client._close_live_token(fd)
-        self._fd = None
-        self._fd_generation = None
-        self._closed = True
-        super().close()
+        # A cache worker must never replace a retired token between CLOSE
+        # and clearing ownership. Keep failed CLOSE retryable.
+        with self._open_lock:
+            if self._closed or self._closing:
+                return
+            try:
+                self._closing = True
+                if self._fd is not None:
+                    self.fs._client._close_live_token(self._fd)
+                self._fd = None
+                self._fd_generation = None
+                self._closed = True
+                super().close()
+            finally:
+                self._closing = False
 
     @property
     def size(self):
@@ -3520,6 +3527,8 @@ class VfsiFile(AbstractBufferedFile):
             # descriptor without flushing or replaying its buffered bytes.
             # If CLOSE fails, retain ownership so cleanup is still retryable.
             self._raw.close()
+            if not self._raw.closed:
+                return
             self._closed = True
             self._raise_write_failure()
         group = self._buffer_group
@@ -3554,6 +3563,10 @@ class VfsiFile(AbstractBufferedFile):
                 self._closed = True
                 raise
         self._raw.close()
+        # A nested close must leave the wrapper retryable until native
+        # cleanup succeeds in the outer call.
+        if not self._raw.closed:
+            return
         self._closed = True
         if self._has_read_cache():
             self._close_read_cache()
