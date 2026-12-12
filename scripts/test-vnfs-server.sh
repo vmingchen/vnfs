@@ -164,7 +164,8 @@ start_server() {
     shift
     server_log="$work/server-$minor-$phase.log"
     # The unprivileged slots test waits for the server's fault marker.
-    as_user touch "$server_log"
+    # Clear a repeated phase's LISTEN marker before the background launch.
+    as_user truncate -s 0 "$server_log"
     setpriv --reuid "$uid" --regid "$gid" --init-groups \
         "$CARGO_TARGET_DIR/debug/vnfs-test-server" "${options[@]}" "$@" \
         "$work/export" 127.0.0.1:12049 > "$server_log" 2>&1 &
