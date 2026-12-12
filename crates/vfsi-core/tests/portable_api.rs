@@ -1462,3 +1462,26 @@ fn collected_directory_requires_a_root_page_even_when_empty() {
     let error = fs.read_dirs(&["/missing-page", "/empty"]).unwrap_err();
     assert_eq!(error.index(), Some(0));
 }
+
+#[test]
+fn visitor_projects_each_root_once_for_dispatch_and_validation() {
+    struct Root(Cell<usize>);
+    impl AsRef<Path> for Root {
+        fn as_ref(&self) -> &Path {
+            let calls = self.0.get();
+            self.0.set(calls + 1);
+            Path::new(if calls == 0 { "/empty" } else { "/other" })
+        }
+    }
+    let roots = [Root(Cell::new(0))];
+    let fs = PortableFs::default();
+    let result = fs
+        .listdirs_all(&roots, ListDirOptions::new(), |index, page| {
+            assert_eq!(index, 0);
+            assert_eq!(page.path, Path::new("/empty"));
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+        .unwrap();
+    assert_eq!(result, [TraversalCompletion::Complete]);
+    assert_eq!(roots[0].0.get(), 1);
+}

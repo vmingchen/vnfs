@@ -925,6 +925,8 @@ pub trait VfsiExt: Vfsi {
         options: crate::api::ListDirOptions,
         mut callback: impl FnMut(usize, DirectoryListing) -> Result<C>,
     ) -> std::result::Result<Vec<crate::api::TraversalCompletion>, crate::IndexedError> {
+        // Keep the roots stable across backend dispatch and every callback.
+        let roots: Vec<&Path> = paths.iter().map(AsRef::as_ref).collect();
         // Track input slots independently for duplicate or interleaved roots.
         #[derive(Default, Clone, Copy)]
         struct Visit {
@@ -933,14 +935,14 @@ pub trait VfsiExt: Vfsi {
         }
         let mut visits = vec![Visit::default(); paths.len()];
         let mut invalid_index = false;
-        let result = self.vlistdirs(paths, options, |index, page| {
+        let result = self.vlistdirs(&roots, options, |index, page| {
             let Some(visit) = visits.get_mut(index) else {
                 invalid_index = true;
                 return Err(crate::internal::errors::invalid_reply(
                     "invalid visitor root index",
                 ));
             };
-            let root = paths[index].as_ref();
+            let root = roots[index];
 
             let valid_path = if options.recursive() {
                 page.path.strip_prefix(root).is_ok_and(|suffix| {
