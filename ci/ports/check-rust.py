@@ -39,7 +39,7 @@ def main():
         # Updating the disposable lockfile is necessary: pre-1.0 patch pins do
         # not admit the next platform version. Verify resolution, not just flags.
         metadata = json.loads(run('cargo', 'metadata', '--format-version=1',
-                                  '--features', 'vnfs', capture_output=True).stdout)
+                                  '--features', 'vnfs', stdout=subprocess.PIPE).stdout)
         packages = [p for p in metadata['packages'] if p['name'] == 'vnfs']
         if len(packages) != 1 or Path(packages[0]['manifest_path']).resolve() != root / 'crates/vnfs/Cargo.toml':
             raise RuntimeError('port did not resolve the development vnfs')
