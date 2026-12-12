@@ -386,7 +386,21 @@ def test_pipelined_stream_respects_disabled_reconnect(fs, monkeypatch):
 def test_pipelined_stream_tiny_reads_do_not_accumulate_objects(fs, monkeypatch):
     size = 64 << 10
     fs.pipe_file("/tiny", b"x" * size)
-    monkeypatch.setattr(fs._client, "pread", lambda _fd, _length, _offset: b"x")
+
+    # Measure growth during the short-read loop, excluding pool startup and
+    # unrelated allocations during shutdown on free-threaded Python.
+    baseline = peak = None
+
+    def tiny_read(_fd, _length, offset):
+        nonlocal baseline, peak
+        if offset == 0:
+            baseline = tracemalloc.get_traced_memory()[0]
+            tracemalloc.reset_peak()
+        elif offset == size - 1:
+            peak = tracemalloc.get_traced_memory()[1]
+        return b"x"
+
+    monkeypatch.setattr(fs._client, "pread", tiny_read)
     received = []
     tracemalloc.start()
     try:
@@ -401,11 +415,11 @@ def test_pipelined_stream_tiny_reads_do_not_accumulate_objects(fs, monkeypatch):
             )
             == size
         )
-        _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
     assert received == [b"x" * size]
-    assert peak < size * 6, peak
+    assert baseline is not None and peak is not None
+    assert peak - baseline < size * 6, peak - baseline
 
 
 def test_pipelined_stream_closes_all_descriptors_on_callback_error(fs, monkeypatch):

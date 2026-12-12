@@ -238,13 +238,24 @@ def test_mounted_transfers_reject_same_file_without_truncation(
             if missing_identity:
                 fstat = fs._client.fstat
 
-                def fstat_without_identity(fd):
-                    attrs = fstat(fd)
+                def omit_identity(attrs):
                     assert attrs.pop(missing_identity, None) is not None
                     return attrs
 
-                # Pool descriptor methods are produced dynamically.
-                monkeypatch.setattr(fs._client, "fstat", fstat_without_identity)
+                # Writers use FSTAT. Readers can obtain attributes in OPEN.
+                monkeypatch.setattr(
+                    fs._client, "fstat", lambda fd: omit_identity(fstat(fd))
+                )
+                if fs._use_compound_open_attrs():
+                    open_read = fs._client._open_read_many_with_attrs
+
+                    def open_without_identity(paths):
+                        fds, attrs = open_read(paths)
+                        return fds, [omit_identity(attr) for attr in attrs]
+
+                    monkeypatch.setattr(
+                        fs._client, "_open_read_many_with_attrs", open_without_identity
+                    )
                 # The omitted identity cannot alias a file on a different device.
                 external = tmp_path / "download"
                 fs.get_file("/data", external)
@@ -288,15 +299,30 @@ def test_mounted_pair_checks_opened_identity_after_path_replacement(
             fs.pipe({"/protected": payload, "/candidate": b"other file"})
             protected = directory / "protected"
             candidate = directory / "candidate"
-            open_descriptor = fs._open_descriptor
+            # Replace the path after classification and before the actual OPEN,
+            # including the reader's combined OPEN and GETATTR.
+            if method == "get" and fs._use_compound_open_attrs():
+                open_read = fs._client._open_read_many_with_attrs
 
-            def open_replacement(path, mode, **kwargs):
-                if path == "/candidate":
+                def open_replacement_read(paths):
+                    assert paths == [fs._native_path("/candidate")]
                     candidate.unlink()
                     os.link(protected, candidate)
-                return open_descriptor(path, mode, **kwargs)
+                    return open_read(paths)
 
-            monkeypatch.setattr(fs, "_open_descriptor", open_replacement)
+                monkeypatch.setattr(
+                    fs._client, "_open_read_many_with_attrs", open_replacement_read
+                )
+            else:
+                open_descriptor = fs._open_descriptor
+
+                def open_replacement(path, mode, **kwargs):
+                    if path == "/candidate":
+                        candidate.unlink()
+                        os.link(protected, candidate)
+                    return open_descriptor(path, mode, **kwargs)
+
+                monkeypatch.setattr(fs, "_open_descriptor", open_replacement)
             with pytest.raises(shutil.SameFileError):
                 if method == "get":
                     fs.get(["/candidate"], [protected])
