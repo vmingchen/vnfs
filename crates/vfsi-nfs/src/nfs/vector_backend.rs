@@ -772,6 +772,15 @@ impl VectorBackend for NfsVecFs {
         let mut indices = Vec::with_capacity(dirs.len());
         for (index, dir) in dirs.iter().enumerate() {
             match self.server_vf_path(&dir.file) {
+                // Namespace roots retain EBUSY from resolve_link_parents.
+                Ok(path)
+                    if path != self.connection.root
+                        && dir.file.path().is_some_and(vfsi_core::path::terminal_dot) =>
+                {
+                    slots[index] = Some(Err(OpError::not_attempted(
+                        std::io::ErrorKind::InvalidInput.into(),
+                    )));
+                }
                 Ok(path) => {
                     paths.push(self.visible_path(&path));
                     indices.push(index);

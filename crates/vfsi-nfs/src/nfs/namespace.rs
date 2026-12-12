@@ -1,6 +1,11 @@
 //! Namespace resolution, symlink policy, and path mutations.
 
 use super::*;
+use std::os::unix::ffi::OsStrExt;
+
+fn directory_target(target: &[u8]) -> bool {
+    vfsi_core::path::requires_directory(Path::new(std::ffi::OsStr::from_bytes(target)))
+}
 
 fn decode_case_insensitive(bitmap: &bitmap4, attrs: &[u8]) -> VfResult<bool> {
     const CASE_INSENSITIVE: u32 = 1 << FATTR4_CASE_INSENSITIVE;
@@ -442,6 +447,14 @@ impl NfsVecFs {
         follow_final: bool,
     ) -> VfResult<(NfsFh, u32)> {
         let mut path = normalize_bytes(path_bytes(root_rel));
+        let mut directory_only = false;
+        let checked = |handle, kind, required: bool| {
+            if required && kind != nfs_ftype4_NF4DIR {
+                Err(std::io::Error::from_raw_os_error(libc::ENOTDIR))
+            } else {
+                Ok((handle, kind))
+            }
+        };
         let mut hops = 0usize;
         loop {
             if hops > 40 {
@@ -455,12 +468,13 @@ impl NfsVecFs {
             match resolved {
                 Ok((fh, ftype)) => {
                     if ftype != nfs_ftype4_NF4LNK {
-                        return Ok((fh, ftype));
+                        return checked(fh, ftype, directory_only);
                     }
                     let target = self
                         .nfs
                         .readlink(&fh)
                         .map_err(vfsi_core::internal::errors::from_rpc)?;
+                    directory_only |= directory_target(&target);
                     path = self.resolve_target(&path, &target);
                     hops += 1;
                 }
@@ -495,6 +509,7 @@ impl NfsVecFs {
                             }
                             let base = self.resolve_target(&full_comp, &target);
                             path = if rest.is_empty() {
+                                directory_only |= directory_target(&target);
                                 base
                             } else {
                                 join_path_bytes(&base, &rest)
@@ -504,7 +519,7 @@ impl NfsVecFs {
                         }
                         cur_fh = child;
                         if is_last {
-                            return Ok((cur_fh, ftype));
+                            return checked(cur_fh, ftype, directory_only);
                         }
                         consumed = full_comp;
                     }
@@ -590,6 +605,10 @@ impl NfsVecFs {
                 return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
             }
             let target = self.readlink_raw_impl(&abs_path)?;
+            // OPEN and file COPY cannot use or create a directory-only target.
+            if directory_target(&target) {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
             current = self.resolve_target(&current, &target);
             hops += 1;
         }

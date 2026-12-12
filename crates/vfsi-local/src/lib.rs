@@ -491,7 +491,7 @@ impl LocalBackend {
             let md = std::fs::symlink_metadata(&p)?;
             self.fill_attrs(a, Some(&p), &md)?;
         }
-        Ok(())
+        vfsi_core::internal::validate_attr_path(a)
     }
 
     // Shared native outcome iterators. New vector dispatch must collect all
@@ -921,6 +921,7 @@ impl LocalBackend {
             && md.file_type().is_symlink()
         {
             let target = std::fs::read_link(&no_follow)?;
+            let directory_only = vfsi_core::path::requires_directory(&target);
             let target_path = if target.is_absolute() {
                 // Chroot semantics, matching the NFS backend: an absolute
                 // target resolves inside the root (leading "/" is the root,
@@ -931,7 +932,13 @@ impl LocalBackend {
             } else {
                 p.parent().unwrap_or(Path::new("")).join(target)
             };
-            return self.real_path_depth(&target_path, depth + 1);
+            let resolved = self.real_path_depth(&target_path, depth + 1)?;
+            // The recursive walk can return a missing leaf for O_CREAT.
+            // A directory-only link target must already be a directory.
+            if directory_only && !std::fs::metadata(&resolved)?.is_dir() {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+            return Ok(resolved);
         }
 
         #[cfg(target_os = "linux")]
@@ -3295,6 +3302,11 @@ impl VectorBackend for LocalBackend {
             .iter()
             .enumerate()
             .map(|(index, attrs)| {
+                if attrs.file.path().is_some_and(vfsi_core::path::terminal_dot) {
+                    return Err(OpError::not_attempted(
+                        std::io::ErrorKind::InvalidInput.into(),
+                    ));
+                }
                 let path = self
                     .vf_path(&attrs.file)
                     .and_then(|path| self.no_follow_path(&self.root.join(path)))

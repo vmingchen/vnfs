@@ -1828,6 +1828,59 @@ pub fn raw_file_path_intent(fs: &mut impl VectorBackend, root: &Path) {
         fs.write_raw_impl(&fd, 0, bytes).unwrap();
         fs.close_impl(&fd).unwrap();
     }
+    let mut attrs = [victim.join("."), root.join(""), source.clone()].map(|path| VfAttrs {
+        file: FileOperand::from_os_path(&path),
+        masks: AttrMask::SIZE,
+        ..Default::default()
+    });
+    for follow in [false, true] {
+        let results = if follow {
+            fs.vgetattrs_impl(&mut attrs)
+        } else {
+            fs.vgetattrs_nofollow_impl(&mut attrs)
+        }
+        .unwrap();
+        assert_eq!(
+            results[0].as_ref().unwrap_err().cause().raw_os_error(),
+            Some(libc::ENOTDIR)
+        );
+        assert!(results[1].is_ok() && results[2].is_ok(), "{results:?}");
+    }
+    let absent = root.join("not-created");
+    let directory = root.join("created");
+    let dirs = [absent.join("."), directory.join("")].map(|path| VfAttrs {
+        file: FileOperand::from_os_path(&path),
+        ..Default::default()
+    });
+    let results = fs.vmkdir_impl(&dirs).unwrap();
+    assert_eq!(
+        results[0].as_ref().unwrap_err().state(),
+        FailureState::NotAttempted
+    );
+    assert!(results[1].is_ok());
+    assert!(!fs.exists_impl(&absent).unwrap());
+    assert!(fs.stat_impl(&directory).unwrap().ftype == VfType::Directory);
+
+    for (name, target) in [
+        ("existing-link", victim.join("")),
+        ("absent-link", absent.join(".")),
+    ] {
+        let link = root.join(name);
+        fs.symlink_raw_impl(&target, &link).unwrap();
+        let outer = root.join(format!("{name}-outer"));
+        fs.symlink_raw_impl(&link, &outer).unwrap();
+        assert!(fs.stat_impl(&outer).is_err());
+        assert!(
+            fs.open_raw_impl(
+                &outer,
+                libc::O_WRONLY | libc::O_TRUNC | libc::O_CREAT,
+                0o600
+            )
+            .is_err()
+        );
+    }
+    assert!(!fs.exists_impl(&absent).unwrap());
+
     let mut reads = [victim.join("."), victim.join(""), source.clone()]
         .map(|path| ReadOp::from_os_path(&path, VfOffset::At(0), 4));
     reads[1] = ReadOp::from_os_path(&root.join("missing/."), VfOffset::End, 4);

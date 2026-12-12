@@ -753,3 +753,16 @@ pub fn validate_copy_paths(pair: &crate::ExtentPair) -> crate::OpResult<()> {
     }
     Ok(())
 }
+
+/// Validate directory-only syntax against the type returned by GETATTR.
+pub fn validate_attr_path(attr: &crate::VfAttrs) -> std::io::Result<()> {
+    if attr.ftype != crate::VfType::Directory
+        && attr
+            .file
+            .path()
+            .is_some_and(crate::path::requires_directory)
+    {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    Ok(())
+}

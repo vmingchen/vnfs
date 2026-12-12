@@ -383,18 +383,10 @@ impl<F: VectorBackend> FsClient<F> {
             output[index] = Some(status.and_then(|()| {
                 // The lookup already returned the resolved type, including after
                 // following a symlink. No separate metadata probe is needed.
-                if attr.ftype != vfsi_core::VfType::Directory
-                    && let Some(path) = attr
-                        .file
-                        .path()
-                        .filter(|path| vfsi_core::path::requires_directory(path))
-                {
-                    return Err(OpError::failed(
-                        std::io::Error::from_raw_os_error(libc::ENOTDIR),
-                        None,
-                    )
-                    .with_context("vgetattrs", path));
-                }
+                vfsi_core::internal::validate_attr_path(&attr).map_err(|cause| {
+                    OpError::failed(cause, None)
+                        .with_context("vgetattrs", attr.file.path().expect("rejected path"))
+                })?;
                 Ok(vfsi_core::metadata_from_attrs(attr))
             }));
         }

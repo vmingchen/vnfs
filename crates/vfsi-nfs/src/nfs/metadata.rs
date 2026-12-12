@@ -835,7 +835,8 @@ impl NfsVecFs {
         }
         Ok(slots
             .into_iter()
-            .map(|slot| {
+            .zip(attrs)
+            .map(|(slot, attr)| {
                 slot.unwrap_or_else(|| {
                     Err(OpError::unknown(
                         vfsi_core::internal::errors::invalid_reply(
@@ -843,6 +844,10 @@ impl NfsVecFs {
                         ),
                         None,
                     ))
+                })
+                .and_then(|()| {
+                    vfsi_core::internal::validate_attr_path(attr)
+                        .map_err(|cause| OpError::failed(cause, None))
                 })
             })
             .collect())
