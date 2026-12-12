@@ -13,7 +13,9 @@ Jobs: fast (default; smoke/quick aliases), check, rust, python, nfs, smb, uring,
 uring: Linux real-ring tests (requires io_uring permitted by kernel/seccomp).
 fast: quick native-free Rust unit/fault tests only (not full CI).
 check: formatting and Clippy; rust: check + the full server-independent Rust suite.
-all/full: rust + python + nfs + smb. Full checks are opt-in locally.
+all/full: rust + python + nfs + isolated Rust NFS fixture + smb.
+The isolated client, mount and COPY checks require noninteractive sudo,
+unshare, iproute2 and nfs-common. They leave the host NFS service running.
 
 The managed server flags are opt-in. Without them, nfs needs a server at
 VFSI_NFS_SERVER (default 127.0.0.1), and smb needs VFSI_SMB_SERVER and
@@ -60,7 +62,7 @@ while (($#)); do
     -h|--help) usage; exit 0 ;;
     fast|smoke|quick) jobs+=(fast) ;;
     check|rust|python|nfs|smb|uring) jobs+=("$1") ;;
-    all|full) jobs+=(rust python nfs smb) ;;
+    all|full) jobs+=(rust python nfs rust_nfs smb) ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
   shift
@@ -369,6 +371,14 @@ run_nfs() {
   done
 }
 
+run_rust_nfs() {
+  # The full job has already built the Python adapter. Use the same interpreter
+  # even when prepare_python bootstrapped a temporary virtual environment.
+  ./scripts/test-vnfs-server.sh client-suites
+  ./scripts/test-vnfs-server.sh native-mount
+  VFSI_NFS_TEST_PYTHON="$python_bin" ./scripts/test-vnfs-server.sh copy-clients
+}
+
 run_smb() {
   ((managed_smb == 0)) || start_smb
   : "${VFSI_SMB_SERVER:?Set VFSI_SMB_SERVER or use --managed-smb}"
@@ -381,7 +391,7 @@ run_smb() {
   "$python_bin" -m pytest adapters/vsmb/tests adapters/vsmbfs/tests
 }
 
-for job in check fast rust python nfs smb uring; do
+for job in check fast rust python nfs rust_nfs smb uring; do
   if [[ -v selected[$job] ]]; then
     echo "==> Running local CI job: $job"
     started=${EPOCHREALTIME:-${SECONDS}.000000}

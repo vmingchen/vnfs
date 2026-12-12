@@ -558,10 +558,11 @@ own isolated export and runs the same subdirectory-mount parity checks for
 NFSv4.1 and NFSv4.2. Set `VFSI_LIBRARY` to use an existing C adapter.
 Append fault rules to the command, for example `ports --delay-on READ:1:5`.
 
-To run GitHub Actions with this fixture, dispatch the CI workflow with
-`nfs_backend` set to `vnfs-test-server`. The NFS integration, server-side
-COPY, and Kerberos jobs use the Rust server. The integration and COPY
-jobs exercise the same Rust, C, Python, and Linux mount checks.
+Pushes, pull requests and default manual CI runs test both Ganesha and
+`vnfs-test-server`. Each server runs NFSv4.1 and NFSv4.2 integration checks,
+a server-side COPY job and a Kerberos job. Each combination runs independently.
+For a focused manual run, set `nfs_backend` to `ganesha` or `vnfs-test-server`.
+The standalone server regression job always runs.
 
 Run `ci/run-nfs-gss-integration.sh --test-server` to exercise the server
 with the repository's Kerberos realm, Rust client tests, and Python smoke checks.

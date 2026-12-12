@@ -8,8 +8,9 @@ on:
       nfs_backend:
         description: NFS server for the integration jobs
         type: choice
-        default: ganesha
+        default: both
         options:
+          - both
           - ganesha
           - vnfs-test-server
 
@@ -19,7 +20,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
-  NFS_CI_BACKEND: ${{ inputs.nfs_backend || 'ganesha' }}
 
 jobs:
   c-headers-macos:
@@ -680,7 +680,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        backend: >-
+          ${{ fromJSON(inputs.nfs_backend == 'ganesha' && '["ganesha"]' ||
+                      inputs.nfs_backend == 'vnfs-test-server' && '["vnfs-test-server"]' ||
+                      '["ganesha","vnfs-test-server"]') }}
         minor-version: [1, 2]
+    env:
+      NFS_CI_BACKEND: ${{ matrix.backend }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # stable
@@ -695,7 +701,7 @@ jobs:
           sudo apt-get install -y "${packages[@]}"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: nfs-${{ matrix.minor-version }}
+          key: nfs-${{ matrix.minor-version }}-${{ matrix.backend }}
       - name: Start Rust NFSv4 server
         if: env.NFS_CI_BACKEND == 'vnfs-test-server'
         run: |
@@ -1056,6 +1062,15 @@ jobs:
   nfs-gss-integration:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: >-
+          ${{ fromJSON(inputs.nfs_backend == 'ganesha' && '["ganesha"]' ||
+                      inputs.nfs_backend == 'vnfs-test-server' && '["vnfs-test-server"]' ||
+                      '["ganesha","vnfs-test-server"]') }}
+    env:
+      NFS_CI_BACKEND: ${{ matrix.backend }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # stable
@@ -1069,22 +1084,35 @@ jobs:
           sudo apt-get install -y "${packages[@]}"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: nfs-gss
+          key: nfs-gss-${{ matrix.backend }}
       - name: Exercise supported RPCSEC_GSS levels against Ganesha
         if: env.NFS_CI_BACKEND == 'ganesha'
         run: ci/run-nfs-gss-integration.sh
       - name: Exercise RPCSEC_GSS against vnfs-test-server
+        if: env.NFS_CI_BACKEND == 'vnfs-test-server'
         run: ci/run-nfs-gss-integration.sh --test-server
       - name: Verify injected NFS errors over RPCSEC_GSS
+        if: env.NFS_CI_BACKEND == 'vnfs-test-server'
         run: ci/run-nfs-gss-integration.sh --test-server-faults
       - name: Verify mixed AUTH_SYS and RPCSEC_GSS access
+        if: env.NFS_CI_BACKEND == 'vnfs-test-server'
         run: ci/run-nfs-gss-integration.sh --test-server-mixed
       - name: Verify encrypted Linux NFS access and reply replay
+        if: env.NFS_CI_BACKEND == 'vnfs-test-server'
         run: ci/run-nfs-gss-integration.sh --test-server-privacy
 
   nfs-server-copy-integration:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: >-
+          ${{ fromJSON(inputs.nfs_backend == 'ganesha' && '["ganesha"]' ||
+                      inputs.nfs_backend == 'vnfs-test-server' && '["vnfs-test-server"]' ||
+                      '["ganesha","vnfs-test-server"]') }}
+    env:
+      NFS_CI_BACKEND: ${{ matrix.backend }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # stable
@@ -1097,7 +1125,7 @@ jobs:
           sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev nfs-common rpcbind
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: nfs-server-copy
+          key: nfs-server-copy-${{ matrix.backend }}
       - name: Start Rust NFSv4 server
         if: env.NFS_CI_BACKEND == 'vnfs-test-server'
         run: |
