@@ -2997,7 +2997,13 @@ class VfsiFile(AbstractBufferedFile):
 
     def _read_cache_range(self, start, end):
         self._raw._check_file_read(max(0, end - start))
-        if self._buffer_group is not None and self.fs.vectorized_buffering:
+        # Adaptive prefetch runs on fsspec workers. Group shutdown joins
+        # those workers under the group lock, so they must use scalar I/O.
+        if (
+            self.cache_type != "adaptive"
+            and self._buffer_group is not None
+            and self.fs.vectorized_buffering
+        ):
             return self._buffer_group.fetch(self, start, end)
         data = self._raw._pread_at(start, max(0, end - start))
         if not data or len(data) >= end - start:
@@ -3190,7 +3196,11 @@ class VfsiFile(AbstractBufferedFile):
             and self.loc == 0
             and self._cache_is_pristine()
         ):
-            if self._buffer_group is not None and self.fs.vectorized_buffering:
+            if (
+                self.cache_type != "adaptive"
+                and self._buffer_group is not None
+                and self.fs.vectorized_buffering
+            ):
                 data = self._buffer_group.read_all(self)
             elif self._raw._uses_descriptor:
                 # A scalar open pins a native descriptor. A path-based
@@ -4640,6 +4650,13 @@ class _BufferGroup:
                     quiesce_error = _prefer_group_error(quiesce_error, error)
             if quiesce_error is not None:
                 raise quiesce_error
+            # Scalar prefetch can run outside the group lock. Drain descriptor
+            # setup and bar further reopens before snapshotting close tokens.
+            for member in self.files:
+                raw = member._raw
+                if raw.readable() and not raw.writable():
+                    with raw._open_lock:
+                        raw._read_shutting_down = True
             members = {
                 member._raw._fd: member
                 for member in self.files

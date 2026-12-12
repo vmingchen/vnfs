@@ -5,6 +5,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from fsspec.caching import caches
 from fsspec.core import OpenFile
 from nfs4fs import Nfs4FileSystem
 
@@ -617,6 +618,54 @@ def test_nested_close_preserves_retry_after_native_failure(dummy_fs, monkeypatch
         reader.close()
     assert reader.closed and reader._raw.closed
     assert not client._fds
+
+
+@pytest.mark.skipif("adaptive" not in caches, reason="no adaptive cache")
+def test_adaptive_fetch_does_not_wait_for_group_close_lock(dummy_fs):
+    fs = dummy_fs
+    fs.pipe_file("/first", b"abcdef")
+    files = fs.open_many(
+        [OpenFile(fs, "/first", mode="rb")], block_size=2, cache_type="adaptive"
+    )
+    reader = files[0]
+    try:
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            with reader._buffer_group._lock:
+                fetch = workers.submit(reader._fetch_range, 0, 2)
+                assert fetch.result(timeout=2) == b"ab"
+    finally:
+        fs.commit_many(files)
+    assert not fs._client._fds
+
+
+def test_group_close_prevents_scalar_prefetch_after_snapshot(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    fs.pipe_file("/first", b"abcdef")
+    monkeypatch.setattr(fs, "vectorized_buffering", False)
+    files = fs.open_many([OpenFile(fs, "/first", mode="rb")], block_size=2)
+    raw = files[0]._raw
+    client = fs._client
+    client.reconnect()
+    snapshot = client._tokens_by_owner
+    attempted = False
+
+    def resume_prefetch(tokens):
+        nonlocal attempted
+        owners = snapshot(tokens)
+        if not attempted:
+            attempted = True
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                prefetch = workers.submit(raw._pread_at, 3, 3)
+                with pytest.raises(ValueError, match="closed file"):
+                    prefetch.result(timeout=5)
+        return owners
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "_tokens_by_owner", resume_prefetch)
+        fs.commit_many(files)
+    assert attempted
+    assert not client._fds
+    assert not client._deferred_close
 
 
 def test_cache_worker_cannot_reopen_during_close(dummy_fs, monkeypatch):
