@@ -64,6 +64,8 @@ def _summary(samples: list[float], size_bytes: int) -> dict[str, float]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--minor-version", type=int, choices=(1, 2),
+                        help="NFSv4 minor version for the direct client (default: negotiate)")
     parser.add_argument("--remote-root", default="")
     parser.add_argument("--mount-root", type=Path, default=Path("/mnt/nfs"))
     parser.add_argument(
@@ -117,6 +119,7 @@ def main() -> None:
         nfs = fsspec.filesystem(
             "nfs4",
             host=args.host,
+            minor_version=args.minor_version,
             root=args.remote_root,
             auth="auth_sys",
             skip_instance_cache=True,
@@ -126,6 +129,7 @@ def main() -> None:
             nfs_pool = fsspec.filesystem(
                 "nfs4",
                 host=args.host,
+                minor_version=args.minor_version,
                 root=args.remote_root,
                 auth="auth_sys",
                 connection_pool_size=args.pipeline_workers,
@@ -140,6 +144,9 @@ def main() -> None:
         (fixture_run / "probe").write_bytes(probe)
         if nfs.cat_file(f"/{run_name}/probe") != probe:
             raise RuntimeError("nfs4fs does not see the fixture export")
+        negotiated_minor = nfs._client.minor_version()
+        if args.minor_version is not None and negotiated_minor != args.minor_version:
+            raise RuntimeError(f"expected NFSv4.{args.minor_version}, negotiated NFSv4.{negotiated_minor}")
         if local.cat_file(str(mounted_run / "probe")) != probe:
             raise RuntimeError("kernel mount does not see the fixture export")
         (fixture_run / "probe").unlink()
@@ -233,6 +240,7 @@ def main() -> None:
                 action()
 
     report = {
+        "nfs_minor_version": negotiated_minor,
         "benchmark": "single_large_file_sequential_read",
         "size_bytes": size_bytes,
         "chunk_bytes": chunk_bytes,

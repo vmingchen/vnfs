@@ -25,7 +25,7 @@ fn options(protection: RpcsecGssProtection) -> NfsConnectOptions {
 }
 
 #[test]
-#[ignore = "requires the Kerberos/GSS-only export fixture"]
+#[ignore = "requires a Kerberos export fixture"]
 fn supported_rpcsec_gss_protection_levels_access_the_export() {
     assert_eq!(
         std::env::var("VNFS_GSS_INTEGRATION").as_deref(),
@@ -39,9 +39,20 @@ fn supported_rpcsec_gss_protection_levels_access_the_export() {
         ("krb5i", RpcsecGssProtection::Integrity),
     ];
 
+    let required = std::env::var("VNFS_GSS_PROTECTION").unwrap_or_default();
     for (name, protection) in protection_levels {
-        let mut fs = NfsVecFs::connect_with_options(&host, options(protection))
-            .unwrap_or_else(|error| panic!("connect using {name}: {error}"));
+        let result = NfsVecFs::connect_with_options(&host, options(protection));
+        if !required.is_empty() && required != name {
+            let error = result
+                .err()
+                .expect("export accepted an unlisted GSS protection level");
+            assert!(
+                vfsi_core::transport_kind(&error).is_none(),
+                "server should reject {name} as a security policy error: {error}"
+            );
+            continue;
+        }
+        let mut fs = result.unwrap_or_else(|error| panic!("connect using {name}: {error}"));
         let path = format!("/vnfs-gss-{name}-{}", std::process::id());
         let payload = format!("authenticated with {name}").into_bytes();
         fs.vwrite_impl(&borrow_writes(&[WriteOp::from_path(

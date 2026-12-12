@@ -1789,6 +1789,10 @@ pub const FATTR4_LEASE_TIME: u32 = 10;
 pub const FATTR4_RDATTR_ERROR: u32 = 11;
 pub const FATTR4_FILEHANDLE: u32 = 19;
 pub const FATTR4_SUPPATTR_EXCLCREAT: u32 = 75;
+pub const FATTR4_XATTR_SUPPORT: u32 = 82;
+pub const FATTR4_TIME_DELEG_ACCESS: u32 = 84;
+pub const FATTR4_TIME_DELEG_MODIFY: u32 = 85;
+pub const FATTR4_OPEN_ARGUMENTS: u32 = 86;
 pub const FATTR4_ACL: u32 = 12;
 pub const FATTR4_ACLSUPPORT: u32 = 13;
 pub const FATTR4_ARCHIVE: u32 = 14;
@@ -1888,6 +1892,9 @@ pub const ACCESS4_MODIFY: u32 = 4;
 pub const ACCESS4_EXTEND: u32 = 8;
 pub const ACCESS4_DELETE: u32 = 16;
 pub const ACCESS4_EXECUTE: u32 = 32;
+pub const ACCESS4_XAREAD: u32 = 64;
+pub const ACCESS4_XAWRITE: u32 = 128;
+pub const ACCESS4_XALIST: u32 = 256;
 pub const OPEN4_SHARE_ACCESS_READ: u32 = 1;
 pub const OPEN4_SHARE_ACCESS_WRITE: u32 = 2;
 pub const OPEN4_SHARE_ACCESS_BOTH: u32 = 3;
@@ -1904,6 +1911,7 @@ pub const OPEN4_SHARE_ACCESS_WANT_NO_DELEG: u32 = 1024;
 pub const OPEN4_SHARE_ACCESS_WANT_CANCEL: u32 = 1280;
 pub const OPEN4_SHARE_ACCESS_WANT_SIGNAL_DELEG_WHEN_RESRC_AVAIL: u32 = 65536;
 pub const OPEN4_SHARE_ACCESS_WANT_PUSH_DELEG_WHEN_UNCONTENDED: u32 = 131072;
+pub const OPEN4_SHARE_ACCESS_WANT_DELEG_TIMESTAMPS: u32 = 1048576;
 pub const OPEN4_RESULT_CONFIRM: u32 = 2;
 pub const OPEN4_RESULT_LOCKTYPE_POSIX: u32 = 4;
 pub const OPEN4_RESULT_PRESERVE_UNLINKED: u32 = 8;
@@ -7576,10 +7584,10 @@ pub type rpc_gss_svc = ::std::os::raw::c_uint;
 pub use self::rpc_gss_svc as rpc_gss_svc_t;
 #[repr(C)]
 #[derive(Debug)]
-pub struct __rpc_svcxprt {
+pub struct svc_xprt {
     _unused: [u8; 0],
 }
-pub type SVCXPRT = __rpc_svcxprt;
+pub type SVCXPRT = svc_xprt;
 #[repr(C)]
 #[derive(Debug)]
 pub struct rpc_client {
@@ -7726,6 +7734,8 @@ pub const nfsstat4_NFS4ERR_OFFLOAD_DENIED: nfsstat4 = 10091;
 pub const nfsstat4_NFS4ERR_WRONG_LFS: nfsstat4 = 10092;
 pub const nfsstat4_NFS4ERR_BADLABEL: nfsstat4 = 10093;
 pub const nfsstat4_NFS4ERR_OFFLOAD_NO_REQS: nfsstat4 = 10094;
+pub const nfsstat4_NFS4ERR_NOXATTR: nfsstat4 = 10095;
+pub const nfsstat4_NFS4ERR_XATTR2BIG: nfsstat4 = 10096;
 pub const nfsstat4_NFS4ERR_PROT_NOTSUPP: nfsstat4 = 10200;
 pub const nfsstat4_NFS4ERR_PROT_INVAL: nfsstat4 = 10201;
 pub const nfsstat4_NFS4ERR_PROT_FAIL: nfsstat4 = 10202;
@@ -10111,6 +10121,8 @@ pub const open_delegation_type4_OPEN_DELEGATE_NONE: open_delegation_type4 = 0;
 pub const open_delegation_type4_OPEN_DELEGATE_READ: open_delegation_type4 = 1;
 pub const open_delegation_type4_OPEN_DELEGATE_WRITE: open_delegation_type4 = 2;
 pub const open_delegation_type4_OPEN_DELEGATE_NONE_EXT: open_delegation_type4 = 3;
+pub const open_delegation_type4_OPEN_DELEGATE_READ_ATTRS_DELEG: open_delegation_type4 = 4;
+pub const open_delegation_type4_OPEN_DELEGATE_WRITE_ATTRS_DELEG: open_delegation_type4 = 5;
 pub type open_delegation_type4 = ::std::os::raw::c_uint;
 pub const open_claim_type4_CLAIM_NULL: open_claim_type4 = 0;
 pub const open_claim_type4_CLAIM_PREVIOUS: open_claim_type4 = 1;
@@ -13167,8 +13179,8 @@ const _: () = {
         [::std::mem::offset_of!(copy_requirements4, cr_synchronous) - 4usize];
 };
 pub const data_content4_NFS4_CONTENT_DATA: data_content4 = 0;
-pub const data_content4_NFS4_CONTENT_APP_DATA_HOLE: data_content4 = 1;
-pub const data_content4_NFS4_CONTENT_HOLE: data_content4 = 2;
+pub const data_content4_NFS4_CONTENT_HOLE: data_content4 = 1;
+pub const data_content4_NFS4_CONTENT_APP_DATA_HOLE: data_content4 = 2;
 pub const data_content4_NFS4_CONTENT_PROTECTED_DATA: data_content4 = 3;
 pub const data_content4_NFS4_CONTENT_PROTECT_INFO: data_content4 = 5;
 pub type data_content4 = ::std::os::raw::c_uint;
@@ -13425,6 +13437,95 @@ const _: () = {
     ["Offset of field: contents::what"][::std::mem::offset_of!(contents, what) - 0usize];
 };
 #[repr(C)]
+#[derive(Copy, Clone)]
+pub struct read_plus_content {
+    pub what: data_content4,
+    pub __bindgen_anon_1: read_plus_content__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union read_plus_content__bindgen_ty_1 {
+    pub data: read_plus_content__bindgen_ty_1__bindgen_ty_1,
+    pub hole: read_plus_content__bindgen_ty_1__bindgen_ty_2,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct read_plus_content__bindgen_ty_1__bindgen_ty_1 {
+    pub offset: offset4,
+    pub data: read_plus_content__bindgen_ty_1__bindgen_ty_1__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct read_plus_content__bindgen_ty_1__bindgen_ty_1__bindgen_ty_1 {
+    pub data_len: u_int,
+    pub data_val: *mut ::std::os::raw::c_char,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of read_plus_content__bindgen_ty_1__bindgen_ty_1__bindgen_ty_1"][::std::mem::size_of::<
+        read_plus_content__bindgen_ty_1__bindgen_ty_1__bindgen_ty_1,
+    >() - 16usize];
+    ["Alignment of read_plus_content__bindgen_ty_1__bindgen_ty_1__bindgen_ty_1"]
+        [::std::mem::align_of::<read_plus_content__bindgen_ty_1__bindgen_ty_1__bindgen_ty_1>()
+            - 8usize];
+    ["Offset of field: read_plus_content__bindgen_ty_1__bindgen_ty_1__bindgen_ty_1::data_len"][::std::mem::offset_of!(
+        read_plus_content__bindgen_ty_1__bindgen_ty_1__bindgen_ty_1,
+        data_len
+    )
+        - 0usize];
+    ["Offset of field: read_plus_content__bindgen_ty_1__bindgen_ty_1__bindgen_ty_1::data_val"][::std::mem::offset_of!(
+        read_plus_content__bindgen_ty_1__bindgen_ty_1__bindgen_ty_1,
+        data_val
+    )
+        - 8usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of read_plus_content__bindgen_ty_1__bindgen_ty_1"]
+        [::std::mem::size_of::<read_plus_content__bindgen_ty_1__bindgen_ty_1>() - 24usize];
+    ["Alignment of read_plus_content__bindgen_ty_1__bindgen_ty_1"]
+        [::std::mem::align_of::<read_plus_content__bindgen_ty_1__bindgen_ty_1>() - 8usize];
+    ["Offset of field: read_plus_content__bindgen_ty_1__bindgen_ty_1::offset"]
+        [::std::mem::offset_of!(read_plus_content__bindgen_ty_1__bindgen_ty_1, offset) - 0usize];
+    ["Offset of field: read_plus_content__bindgen_ty_1__bindgen_ty_1::data"]
+        [::std::mem::offset_of!(read_plus_content__bindgen_ty_1__bindgen_ty_1, data) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct read_plus_content__bindgen_ty_1__bindgen_ty_2 {
+    pub offset: offset4,
+    pub length: length4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of read_plus_content__bindgen_ty_1__bindgen_ty_2"]
+        [::std::mem::size_of::<read_plus_content__bindgen_ty_1__bindgen_ty_2>() - 16usize];
+    ["Alignment of read_plus_content__bindgen_ty_1__bindgen_ty_2"]
+        [::std::mem::align_of::<read_plus_content__bindgen_ty_1__bindgen_ty_2>() - 8usize];
+    ["Offset of field: read_plus_content__bindgen_ty_1__bindgen_ty_2::offset"]
+        [::std::mem::offset_of!(read_plus_content__bindgen_ty_1__bindgen_ty_2, offset) - 0usize];
+    ["Offset of field: read_plus_content__bindgen_ty_1__bindgen_ty_2::length"]
+        [::std::mem::offset_of!(read_plus_content__bindgen_ty_1__bindgen_ty_2, length) - 8usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of read_plus_content__bindgen_ty_1"]
+        [::std::mem::size_of::<read_plus_content__bindgen_ty_1>() - 24usize];
+    ["Alignment of read_plus_content__bindgen_ty_1"]
+        [::std::mem::align_of::<read_plus_content__bindgen_ty_1>() - 8usize];
+    ["Offset of field: read_plus_content__bindgen_ty_1::data"]
+        [::std::mem::offset_of!(read_plus_content__bindgen_ty_1, data) - 0usize];
+    ["Offset of field: read_plus_content__bindgen_ty_1::hole"]
+        [::std::mem::offset_of!(read_plus_content__bindgen_ty_1, hole) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of read_plus_content"][::std::mem::size_of::<read_plus_content>() - 32usize];
+    ["Alignment of read_plus_content"][::std::mem::align_of::<read_plus_content>() - 8usize];
+    ["Offset of field: read_plus_content::what"]
+        [::std::mem::offset_of!(read_plus_content, what) - 0usize];
+};
+#[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct read_plus_res4 {
     pub rpr_eof: bool_t,
@@ -13434,7 +13535,7 @@ pub struct read_plus_res4 {
 #[derive(Debug, Copy, Clone)]
 pub struct read_plus_res4__bindgen_ty_1 {
     pub rpr_contents_len: u_int,
-    pub rpr_contents_val: *mut contents,
+    pub rpr_contents_val: *mut read_plus_content,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -13455,18 +13556,18 @@ const _: () = {
         [::std::mem::offset_of!(read_plus_res4, rpr_eof) - 0usize];
 };
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Debug, Copy, Clone)]
 pub struct seek_res4 {
     pub sr_eof: bool_t,
-    pub sr_contents: contents,
+    pub sr_offset: offset4,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of seek_res4"][::std::mem::size_of::<seek_res4>() - 80usize];
+    ["Size of seek_res4"][::std::mem::size_of::<seek_res4>() - 16usize];
     ["Alignment of seek_res4"][::std::mem::align_of::<seek_res4>() - 8usize];
     ["Offset of field: seek_res4::sr_eof"][::std::mem::offset_of!(seek_res4, sr_eof) - 0usize];
-    ["Offset of field: seek_res4::sr_contents"]
-        [::std::mem::offset_of!(seek_res4, sr_contents) - 8usize];
+    ["Offset of field: seek_res4::sr_offset"]
+        [::std::mem::offset_of!(seek_res4, sr_offset) - 8usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -13605,6 +13706,48 @@ const _: () = {
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct CLONE4args {
+    pub cl_src_stateid: stateid4,
+    pub cl_dst_stateid: stateid4,
+    pub cl_src_offset: offset4,
+    pub cl_dst_offset: offset4,
+    pub cl_count: length4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of CLONE4args"][::std::mem::size_of::<CLONE4args>() - 56usize];
+    ["Alignment of CLONE4args"][::std::mem::align_of::<CLONE4args>() - 8usize];
+    ["Offset of field: CLONE4args::cl_src_stateid"]
+        [::std::mem::offset_of!(CLONE4args, cl_src_stateid) - 0usize];
+    ["Offset of field: CLONE4args::cl_dst_stateid"]
+        [::std::mem::offset_of!(CLONE4args, cl_dst_stateid) - 16usize];
+    ["Offset of field: CLONE4args::cl_src_offset"]
+        [::std::mem::offset_of!(CLONE4args, cl_src_offset) - 32usize];
+    ["Offset of field: CLONE4args::cl_dst_offset"]
+        [::std::mem::offset_of!(CLONE4args, cl_dst_offset) - 40usize];
+    ["Offset of field: CLONE4args::cl_count"]
+        [::std::mem::offset_of!(CLONE4args, cl_count) - 48usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct WRITE_SAME4args {
+    pub wp_stateid: stateid4,
+    pub wp_stable: stable_how4,
+    pub wp_adb: app_data_hole4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of WRITE_SAME4args"][::std::mem::size_of::<WRITE_SAME4args>() - 88usize];
+    ["Alignment of WRITE_SAME4args"][::std::mem::align_of::<WRITE_SAME4args>() - 8usize];
+    ["Offset of field: WRITE_SAME4args::wp_stateid"]
+        [::std::mem::offset_of!(WRITE_SAME4args, wp_stateid) - 0usize];
+    ["Offset of field: WRITE_SAME4args::wp_stable"]
+        [::std::mem::offset_of!(WRITE_SAME4args, wp_stable) - 16usize];
+    ["Offset of field: WRITE_SAME4args::wp_adb"]
+        [::std::mem::offset_of!(WRITE_SAME4args, wp_adb) - 24usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct COPY4args {
     pub ca_src_stateid: stateid4,
     pub ca_dst_stateid: stateid4,
@@ -13688,27 +13831,27 @@ const _: () = {
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct OFFLOAD_ABORT4args {
-    pub oaa_stateid: stateid4,
+pub struct OFFLOAD_CANCEL4args {
+    pub oca_stateid: stateid4,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of OFFLOAD_ABORT4args"][::std::mem::size_of::<OFFLOAD_ABORT4args>() - 16usize];
-    ["Alignment of OFFLOAD_ABORT4args"][::std::mem::align_of::<OFFLOAD_ABORT4args>() - 4usize];
-    ["Offset of field: OFFLOAD_ABORT4args::oaa_stateid"]
-        [::std::mem::offset_of!(OFFLOAD_ABORT4args, oaa_stateid) - 0usize];
+    ["Size of OFFLOAD_CANCEL4args"][::std::mem::size_of::<OFFLOAD_CANCEL4args>() - 16usize];
+    ["Alignment of OFFLOAD_CANCEL4args"][::std::mem::align_of::<OFFLOAD_CANCEL4args>() - 4usize];
+    ["Offset of field: OFFLOAD_CANCEL4args::oca_stateid"]
+        [::std::mem::offset_of!(OFFLOAD_CANCEL4args, oca_stateid) - 0usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct OFFLOAD_ABORT4res {
-    pub oar_stateid: stateid4,
+pub struct OFFLOAD_CANCEL4res {
+    pub ocr_status: nfsstat4,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of OFFLOAD_ABORT4res"][::std::mem::size_of::<OFFLOAD_ABORT4res>() - 16usize];
-    ["Alignment of OFFLOAD_ABORT4res"][::std::mem::align_of::<OFFLOAD_ABORT4res>() - 4usize];
-    ["Offset of field: OFFLOAD_ABORT4res::oar_stateid"]
-        [::std::mem::offset_of!(OFFLOAD_ABORT4res, oar_stateid) - 0usize];
+    ["Size of OFFLOAD_CANCEL4res"][::std::mem::size_of::<OFFLOAD_CANCEL4res>() - 4usize];
+    ["Alignment of OFFLOAD_CANCEL4res"][::std::mem::align_of::<OFFLOAD_CANCEL4res>() - 4usize];
+    ["Offset of field: OFFLOAD_CANCEL4res::ocr_status"]
+        [::std::mem::offset_of!(OFFLOAD_CANCEL4res, ocr_status) - 0usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -13821,7 +13964,6 @@ pub struct READ_PLUS4args {
     pub rpa_stateid: stateid4,
     pub rpa_offset: offset4,
     pub rpa_count: count4,
-    pub rpa_content: data_content4,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -13833,8 +13975,6 @@ const _: () = {
         [::std::mem::offset_of!(READ_PLUS4args, rpa_offset) - 16usize];
     ["Offset of field: READ_PLUS4args::rpa_count"]
         [::std::mem::offset_of!(READ_PLUS4args, rpa_count) - 24usize];
-    ["Offset of field: READ_PLUS4args::rpa_content"]
-        [::std::mem::offset_of!(READ_PLUS4args, rpa_content) - 28usize];
 };
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -13953,7 +14093,7 @@ pub union SEEK4res__bindgen_ty_1 {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of SEEK4res__bindgen_ty_1"][::std::mem::size_of::<SEEK4res__bindgen_ty_1>() - 80usize];
+    ["Size of SEEK4res__bindgen_ty_1"][::std::mem::size_of::<SEEK4res__bindgen_ty_1>() - 16usize];
     ["Alignment of SEEK4res__bindgen_ty_1"]
         [::std::mem::align_of::<SEEK4res__bindgen_ty_1>() - 8usize];
     ["Offset of field: SEEK4res__bindgen_ty_1::sr_resok4"]
@@ -13961,7 +14101,7 @@ const _: () = {
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of SEEK4res"][::std::mem::size_of::<SEEK4res>() - 88usize];
+    ["Size of SEEK4res"][::std::mem::size_of::<SEEK4res>() - 24usize];
     ["Alignment of SEEK4res"][::std::mem::align_of::<SEEK4res>() - 8usize];
     ["Offset of field: SEEK4res::sr_status"][::std::mem::offset_of!(SEEK4res, sr_status) - 0usize];
 };
@@ -14025,6 +14165,377 @@ const _: () = {
     ["Offset of field: IO_ADVISE4res::iar_status"]
         [::std::mem::offset_of!(IO_ADVISE4res, iar_status) - 0usize];
 };
+pub type xattrkey4 = component4;
+pub type xattrvalue4 = utf8string;
+pub const setxattr_option4_SETXATTR4_EITHER: setxattr_option4 = 0;
+pub const setxattr_option4_SETXATTR4_CREATE: setxattr_option4 = 1;
+pub const setxattr_option4_SETXATTR4_REPLACE: setxattr_option4 = 2;
+pub type setxattr_option4 = ::std::os::raw::c_uint;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct xattrlist4 {
+    pub xl4_count: count4,
+    pub xl4_entries: *mut xattrkey4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of xattrlist4"][::std::mem::size_of::<xattrlist4>() - 16usize];
+    ["Alignment of xattrlist4"][::std::mem::align_of::<xattrlist4>() - 8usize];
+    ["Offset of field: xattrlist4::xl4_count"]
+        [::std::mem::offset_of!(xattrlist4, xl4_count) - 0usize];
+    ["Offset of field: xattrlist4::xl4_entries"]
+        [::std::mem::offset_of!(xattrlist4, xl4_entries) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct GETXATTR4args {
+    pub gxa_name: xattrkey4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of GETXATTR4args"][::std::mem::size_of::<GETXATTR4args>() - 16usize];
+    ["Alignment of GETXATTR4args"][::std::mem::align_of::<GETXATTR4args>() - 8usize];
+    ["Offset of field: GETXATTR4args::gxa_name"]
+        [::std::mem::offset_of!(GETXATTR4args, gxa_name) - 0usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct GETXATTR4resok {
+    pub gxr_value: xattrvalue4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of GETXATTR4resok"][::std::mem::size_of::<GETXATTR4resok>() - 16usize];
+    ["Alignment of GETXATTR4resok"][::std::mem::align_of::<GETXATTR4resok>() - 8usize];
+    ["Offset of field: GETXATTR4resok::gxr_value"]
+        [::std::mem::offset_of!(GETXATTR4resok, gxr_value) - 0usize];
+};
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct GETXATTR4res {
+    pub status: nfsstat4,
+    pub GETXATTR4res_u: GETXATTR4res__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union GETXATTR4res__bindgen_ty_1 {
+    pub resok4: GETXATTR4resok,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of GETXATTR4res__bindgen_ty_1"]
+        [::std::mem::size_of::<GETXATTR4res__bindgen_ty_1>() - 16usize];
+    ["Alignment of GETXATTR4res__bindgen_ty_1"]
+        [::std::mem::align_of::<GETXATTR4res__bindgen_ty_1>() - 8usize];
+    ["Offset of field: GETXATTR4res__bindgen_ty_1::resok4"]
+        [::std::mem::offset_of!(GETXATTR4res__bindgen_ty_1, resok4) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of GETXATTR4res"][::std::mem::size_of::<GETXATTR4res>() - 24usize];
+    ["Alignment of GETXATTR4res"][::std::mem::align_of::<GETXATTR4res>() - 8usize];
+    ["Offset of field: GETXATTR4res::status"]
+        [::std::mem::offset_of!(GETXATTR4res, status) - 0usize];
+    ["Offset of field: GETXATTR4res::GETXATTR4res_u"]
+        [::std::mem::offset_of!(GETXATTR4res, GETXATTR4res_u) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SETXATTR4args {
+    pub sxa_option: setxattr_option4,
+    pub sxa_key: xattrkey4,
+    pub sxa_value: xattrvalue4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SETXATTR4args"][::std::mem::size_of::<SETXATTR4args>() - 40usize];
+    ["Alignment of SETXATTR4args"][::std::mem::align_of::<SETXATTR4args>() - 8usize];
+    ["Offset of field: SETXATTR4args::sxa_option"]
+        [::std::mem::offset_of!(SETXATTR4args, sxa_option) - 0usize];
+    ["Offset of field: SETXATTR4args::sxa_key"]
+        [::std::mem::offset_of!(SETXATTR4args, sxa_key) - 8usize];
+    ["Offset of field: SETXATTR4args::sxa_value"]
+        [::std::mem::offset_of!(SETXATTR4args, sxa_value) - 24usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SETXATTR4resok {
+    pub sxr_info: change_info4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SETXATTR4resok"][::std::mem::size_of::<SETXATTR4resok>() - 24usize];
+    ["Alignment of SETXATTR4resok"][::std::mem::align_of::<SETXATTR4resok>() - 8usize];
+    ["Offset of field: SETXATTR4resok::sxr_info"]
+        [::std::mem::offset_of!(SETXATTR4resok, sxr_info) - 0usize];
+};
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct SETXATTR4res {
+    pub status: nfsstat4,
+    pub SETXATTR4res_u: SETXATTR4res__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union SETXATTR4res__bindgen_ty_1 {
+    pub resok4: SETXATTR4resok,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SETXATTR4res__bindgen_ty_1"]
+        [::std::mem::size_of::<SETXATTR4res__bindgen_ty_1>() - 24usize];
+    ["Alignment of SETXATTR4res__bindgen_ty_1"]
+        [::std::mem::align_of::<SETXATTR4res__bindgen_ty_1>() - 8usize];
+    ["Offset of field: SETXATTR4res__bindgen_ty_1::resok4"]
+        [::std::mem::offset_of!(SETXATTR4res__bindgen_ty_1, resok4) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of SETXATTR4res"][::std::mem::size_of::<SETXATTR4res>() - 32usize];
+    ["Alignment of SETXATTR4res"][::std::mem::align_of::<SETXATTR4res>() - 8usize];
+    ["Offset of field: SETXATTR4res::status"]
+        [::std::mem::offset_of!(SETXATTR4res, status) - 0usize];
+    ["Offset of field: SETXATTR4res::SETXATTR4res_u"]
+        [::std::mem::offset_of!(SETXATTR4res, SETXATTR4res_u) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct LISTXATTR4args {
+    pub lxa_cookie: nfs_cookie4,
+    pub lxa_maxcount: count4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of LISTXATTR4args"][::std::mem::size_of::<LISTXATTR4args>() - 16usize];
+    ["Alignment of LISTXATTR4args"][::std::mem::align_of::<LISTXATTR4args>() - 8usize];
+    ["Offset of field: LISTXATTR4args::lxa_cookie"]
+        [::std::mem::offset_of!(LISTXATTR4args, lxa_cookie) - 0usize];
+    ["Offset of field: LISTXATTR4args::lxa_maxcount"]
+        [::std::mem::offset_of!(LISTXATTR4args, lxa_maxcount) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct LISTXATTR4resok {
+    pub lxr_cookie: nfs_cookie4,
+    pub lxr_names: xattrlist4,
+    pub lxr_eof: bool_t,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of LISTXATTR4resok"][::std::mem::size_of::<LISTXATTR4resok>() - 32usize];
+    ["Alignment of LISTXATTR4resok"][::std::mem::align_of::<LISTXATTR4resok>() - 8usize];
+    ["Offset of field: LISTXATTR4resok::lxr_cookie"]
+        [::std::mem::offset_of!(LISTXATTR4resok, lxr_cookie) - 0usize];
+    ["Offset of field: LISTXATTR4resok::lxr_names"]
+        [::std::mem::offset_of!(LISTXATTR4resok, lxr_names) - 8usize];
+    ["Offset of field: LISTXATTR4resok::lxr_eof"]
+        [::std::mem::offset_of!(LISTXATTR4resok, lxr_eof) - 24usize];
+};
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct LISTXATTR4res {
+    pub status: nfsstat4,
+    pub LISTXATTR4res_u: LISTXATTR4res__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union LISTXATTR4res__bindgen_ty_1 {
+    pub resok4: LISTXATTR4resok,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of LISTXATTR4res__bindgen_ty_1"]
+        [::std::mem::size_of::<LISTXATTR4res__bindgen_ty_1>() - 32usize];
+    ["Alignment of LISTXATTR4res__bindgen_ty_1"]
+        [::std::mem::align_of::<LISTXATTR4res__bindgen_ty_1>() - 8usize];
+    ["Offset of field: LISTXATTR4res__bindgen_ty_1::resok4"]
+        [::std::mem::offset_of!(LISTXATTR4res__bindgen_ty_1, resok4) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of LISTXATTR4res"][::std::mem::size_of::<LISTXATTR4res>() - 40usize];
+    ["Alignment of LISTXATTR4res"][::std::mem::align_of::<LISTXATTR4res>() - 8usize];
+    ["Offset of field: LISTXATTR4res::status"]
+        [::std::mem::offset_of!(LISTXATTR4res, status) - 0usize];
+    ["Offset of field: LISTXATTR4res::LISTXATTR4res_u"]
+        [::std::mem::offset_of!(LISTXATTR4res, LISTXATTR4res_u) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct REMOVEXATTR4args {
+    pub rxa_name: xattrkey4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of REMOVEXATTR4args"][::std::mem::size_of::<REMOVEXATTR4args>() - 16usize];
+    ["Alignment of REMOVEXATTR4args"][::std::mem::align_of::<REMOVEXATTR4args>() - 8usize];
+    ["Offset of field: REMOVEXATTR4args::rxa_name"]
+        [::std::mem::offset_of!(REMOVEXATTR4args, rxa_name) - 0usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct REMOVEXATTR4resok {
+    pub rxr_info: change_info4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of REMOVEXATTR4resok"][::std::mem::size_of::<REMOVEXATTR4resok>() - 24usize];
+    ["Alignment of REMOVEXATTR4resok"][::std::mem::align_of::<REMOVEXATTR4resok>() - 8usize];
+    ["Offset of field: REMOVEXATTR4resok::rxr_info"]
+        [::std::mem::offset_of!(REMOVEXATTR4resok, rxr_info) - 0usize];
+};
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct REMOVEXATTR4res {
+    pub status: nfsstat4,
+    pub REMOVEXATTR4res_u: REMOVEXATTR4res__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union REMOVEXATTR4res__bindgen_ty_1 {
+    pub resok4: REMOVEXATTR4resok,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of REMOVEXATTR4res__bindgen_ty_1"]
+        [::std::mem::size_of::<REMOVEXATTR4res__bindgen_ty_1>() - 24usize];
+    ["Alignment of REMOVEXATTR4res__bindgen_ty_1"]
+        [::std::mem::align_of::<REMOVEXATTR4res__bindgen_ty_1>() - 8usize];
+    ["Offset of field: REMOVEXATTR4res__bindgen_ty_1::resok4"]
+        [::std::mem::offset_of!(REMOVEXATTR4res__bindgen_ty_1, resok4) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of REMOVEXATTR4res"][::std::mem::size_of::<REMOVEXATTR4res>() - 32usize];
+    ["Alignment of REMOVEXATTR4res"][::std::mem::align_of::<REMOVEXATTR4res>() - 8usize];
+    ["Offset of field: REMOVEXATTR4res::status"]
+        [::std::mem::offset_of!(REMOVEXATTR4res, status) - 0usize];
+    ["Offset of field: REMOVEXATTR4res::REMOVEXATTR4res_u"]
+        [::std::mem::offset_of!(REMOVEXATTR4res, REMOVEXATTR4res_u) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct device_error4 {
+    pub de_deviceid: deviceid4,
+    pub de_status: nfsstat4,
+    pub de_opnum: u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of device_error4"][::std::mem::size_of::<device_error4>() - 24usize];
+    ["Alignment of device_error4"][::std::mem::align_of::<device_error4>() - 4usize];
+    ["Offset of field: device_error4::de_deviceid"]
+        [::std::mem::offset_of!(device_error4, de_deviceid) - 0usize];
+    ["Offset of field: device_error4::de_status"]
+        [::std::mem::offset_of!(device_error4, de_status) - 16usize];
+    ["Offset of field: device_error4::de_opnum"]
+        [::std::mem::offset_of!(device_error4, de_opnum) - 20usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct LAYOUTERROR4args {
+    pub lea_offset: offset4,
+    pub lea_length: length4,
+    pub lea_stateid: stateid4,
+    pub lea_errors: LAYOUTERROR4args__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct LAYOUTERROR4args__bindgen_ty_1 {
+    pub lea_errors_len: u_int,
+    pub lea_errors_val: *mut device_error4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of LAYOUTERROR4args__bindgen_ty_1"]
+        [::std::mem::size_of::<LAYOUTERROR4args__bindgen_ty_1>() - 16usize];
+    ["Alignment of LAYOUTERROR4args__bindgen_ty_1"]
+        [::std::mem::align_of::<LAYOUTERROR4args__bindgen_ty_1>() - 8usize];
+    ["Offset of field: LAYOUTERROR4args__bindgen_ty_1::lea_errors_len"]
+        [::std::mem::offset_of!(LAYOUTERROR4args__bindgen_ty_1, lea_errors_len) - 0usize];
+    ["Offset of field: LAYOUTERROR4args__bindgen_ty_1::lea_errors_val"]
+        [::std::mem::offset_of!(LAYOUTERROR4args__bindgen_ty_1, lea_errors_val) - 8usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of LAYOUTERROR4args"][::std::mem::size_of::<LAYOUTERROR4args>() - 48usize];
+    ["Alignment of LAYOUTERROR4args"][::std::mem::align_of::<LAYOUTERROR4args>() - 8usize];
+    ["Offset of field: LAYOUTERROR4args::lea_offset"]
+        [::std::mem::offset_of!(LAYOUTERROR4args, lea_offset) - 0usize];
+    ["Offset of field: LAYOUTERROR4args::lea_length"]
+        [::std::mem::offset_of!(LAYOUTERROR4args, lea_length) - 8usize];
+    ["Offset of field: LAYOUTERROR4args::lea_stateid"]
+        [::std::mem::offset_of!(LAYOUTERROR4args, lea_stateid) - 16usize];
+    ["Offset of field: LAYOUTERROR4args::lea_errors"]
+        [::std::mem::offset_of!(LAYOUTERROR4args, lea_errors) - 32usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct LAYOUTERROR4res {
+    pub ler_status: nfsstat4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of LAYOUTERROR4res"][::std::mem::size_of::<LAYOUTERROR4res>() - 4usize];
+    ["Alignment of LAYOUTERROR4res"][::std::mem::align_of::<LAYOUTERROR4res>() - 4usize];
+    ["Offset of field: LAYOUTERROR4res::ler_status"]
+        [::std::mem::offset_of!(LAYOUTERROR4res, ler_status) - 0usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct io_info4 {
+    pub ii_count: u64,
+    pub ii_bytes: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of io_info4"][::std::mem::size_of::<io_info4>() - 16usize];
+    ["Alignment of io_info4"][::std::mem::align_of::<io_info4>() - 8usize];
+    ["Offset of field: io_info4::ii_count"][::std::mem::offset_of!(io_info4, ii_count) - 0usize];
+    ["Offset of field: io_info4::ii_bytes"][::std::mem::offset_of!(io_info4, ii_bytes) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct LAYOUTSTATS4args {
+    pub lsa_offset: offset4,
+    pub lsa_length: length4,
+    pub lsa_stateid: stateid4,
+    pub lsa_read: io_info4,
+    pub lsa_write: io_info4,
+    pub lsa_deviceid: deviceid4,
+    pub lsa_layoutupdate: layoutupdate4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of LAYOUTSTATS4args"][::std::mem::size_of::<LAYOUTSTATS4args>() - 104usize];
+    ["Alignment of LAYOUTSTATS4args"][::std::mem::align_of::<LAYOUTSTATS4args>() - 8usize];
+    ["Offset of field: LAYOUTSTATS4args::lsa_offset"]
+        [::std::mem::offset_of!(LAYOUTSTATS4args, lsa_offset) - 0usize];
+    ["Offset of field: LAYOUTSTATS4args::lsa_length"]
+        [::std::mem::offset_of!(LAYOUTSTATS4args, lsa_length) - 8usize];
+    ["Offset of field: LAYOUTSTATS4args::lsa_stateid"]
+        [::std::mem::offset_of!(LAYOUTSTATS4args, lsa_stateid) - 16usize];
+    ["Offset of field: LAYOUTSTATS4args::lsa_read"]
+        [::std::mem::offset_of!(LAYOUTSTATS4args, lsa_read) - 32usize];
+    ["Offset of field: LAYOUTSTATS4args::lsa_write"]
+        [::std::mem::offset_of!(LAYOUTSTATS4args, lsa_write) - 48usize];
+    ["Offset of field: LAYOUTSTATS4args::lsa_deviceid"]
+        [::std::mem::offset_of!(LAYOUTSTATS4args, lsa_deviceid) - 64usize];
+    ["Offset of field: LAYOUTSTATS4args::lsa_layoutupdate"]
+        [::std::mem::offset_of!(LAYOUTSTATS4args, lsa_layoutupdate) - 80usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct LAYOUTSTATS4res {
+    pub lsr_status: nfsstat4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of LAYOUTSTATS4res"][::std::mem::size_of::<LAYOUTSTATS4res>() - 4usize];
+    ["Alignment of LAYOUTSTATS4res"][::std::mem::align_of::<LAYOUTSTATS4res>() - 4usize];
+    ["Offset of field: LAYOUTSTATS4res::lsr_status"]
+        [::std::mem::offset_of!(LAYOUTSTATS4res, lsr_status) - 0usize];
+};
 pub const nfs_opnum4_NFS4_OP_ACCESS: nfs_opnum4 = 3;
 pub const nfs_opnum4_NFS4_OP_CLOSE: nfs_opnum4 = 4;
 pub const nfs_opnum4_NFS4_OP_COMMIT: nfs_opnum4 = 5;
@@ -14083,14 +14594,21 @@ pub const nfs_opnum4_NFS4_OP_DESTROY_CLIENTID: nfs_opnum4 = 57;
 pub const nfs_opnum4_NFS4_OP_RECLAIM_COMPLETE: nfs_opnum4 = 58;
 pub const nfs_opnum4_NFS4_OP_ALLOCATE: nfs_opnum4 = 59;
 pub const nfs_opnum4_NFS4_OP_COPY: nfs_opnum4 = 60;
-pub const nfs_opnum4_NFS4_OP_OFFLOAD_ABORT: nfs_opnum4 = 61;
-pub const nfs_opnum4_NFS4_OP_COPY_NOTIFY: nfs_opnum4 = 62;
-pub const nfs_opnum4_NFS4_OP_OFFLOAD_REVOKE: nfs_opnum4 = 63;
-pub const nfs_opnum4_NFS4_OP_OFFLOAD_STATUS: nfs_opnum4 = 64;
-pub const nfs_opnum4_NFS4_OP_WRITE_PLUS: nfs_opnum4 = 65;
-pub const nfs_opnum4_NFS4_OP_READ_PLUS: nfs_opnum4 = 66;
-pub const nfs_opnum4_NFS4_OP_SEEK: nfs_opnum4 = 67;
-pub const nfs_opnum4_NFS4_OP_IO_ADVISE: nfs_opnum4 = 68;
+pub const nfs_opnum4_NFS4_OP_COPY_NOTIFY: nfs_opnum4 = 61;
+pub const nfs_opnum4_NFS4_OP_DEALLOCATE: nfs_opnum4 = 62;
+pub const nfs_opnum4_NFS4_OP_IO_ADVISE: nfs_opnum4 = 63;
+pub const nfs_opnum4_NFS4_OP_LAYOUTERROR: nfs_opnum4 = 64;
+pub const nfs_opnum4_NFS4_OP_LAYOUTSTATS: nfs_opnum4 = 65;
+pub const nfs_opnum4_NFS4_OP_OFFLOAD_CANCEL: nfs_opnum4 = 66;
+pub const nfs_opnum4_NFS4_OP_OFFLOAD_STATUS: nfs_opnum4 = 67;
+pub const nfs_opnum4_NFS4_OP_READ_PLUS: nfs_opnum4 = 68;
+pub const nfs_opnum4_NFS4_OP_SEEK: nfs_opnum4 = 69;
+pub const nfs_opnum4_NFS4_OP_WRITE_SAME: nfs_opnum4 = 70;
+pub const nfs_opnum4_NFS4_OP_CLONE: nfs_opnum4 = 71;
+pub const nfs_opnum4_NFS4_OP_GETXATTR: nfs_opnum4 = 72;
+pub const nfs_opnum4_NFS4_OP_SETXATTR: nfs_opnum4 = 73;
+pub const nfs_opnum4_NFS4_OP_LISTXATTR: nfs_opnum4 = 74;
+pub const nfs_opnum4_NFS4_OP_REMOVEXATTR: nfs_opnum4 = 75;
 pub const nfs_opnum4_NFS4_OP_ILLEGAL: nfs_opnum4 = 10044;
 pub type nfs_opnum4 = ::std::os::raw::c_uint;
 #[repr(C)]
@@ -14154,13 +14672,22 @@ pub union nfs_argop4__bindgen_ty_1 {
     pub opoffload_notify: COPY_NOTIFY4args,
     pub opcopy_revoke: OFFLOAD_REVOKE4args,
     pub opallocate: ALLOCATE4args,
+    pub opdeallocate: DEALLOCATE4args,
     pub opcopy: COPY4args,
-    pub opoffload_abort: OFFLOAD_ABORT4args,
+    pub opclone: CLONE4args,
+    pub opwrite_same: WRITE_SAME4args,
+    pub opoffload_cancel: OFFLOAD_CANCEL4args,
     pub opoffload_status: OFFLOAD_STATUS4args,
+    pub oplayouterror: LAYOUTERROR4args,
+    pub oplayoutstats: LAYOUTSTATS4args,
     pub opwrite_plus: WRITE_PLUS4args,
     pub opread_plus: READ_PLUS4args,
     pub opseek: SEEK4args,
     pub opio_advise: IO_ADVISE4args,
+    pub opgetxattr: GETXATTR4args,
+    pub opsetxattr: SETXATTR4args,
+    pub oplistxattr: LISTXATTR4args,
+    pub opremovexattr: REMOVEXATTR4args,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -14272,12 +14799,18 @@ const _: () = {
         [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opcopy_revoke) - 0usize];
     ["Offset of field: nfs_argop4__bindgen_ty_1::opallocate"]
         [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opallocate) - 0usize];
+    ["Offset of field: nfs_argop4__bindgen_ty_1::opdeallocate"]
+        [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opdeallocate) - 0usize];
     ["Offset of field: nfs_argop4__bindgen_ty_1::opcopy"]
         [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opcopy) - 0usize];
-    ["Offset of field: nfs_argop4__bindgen_ty_1::opoffload_abort"]
-        [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opoffload_abort) - 0usize];
+    ["Offset of field: nfs_argop4__bindgen_ty_1::opoffload_cancel"]
+        [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opoffload_cancel) - 0usize];
     ["Offset of field: nfs_argop4__bindgen_ty_1::opoffload_status"]
         [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opoffload_status) - 0usize];
+    ["Offset of field: nfs_argop4__bindgen_ty_1::oplayouterror"]
+        [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, oplayouterror) - 0usize];
+    ["Offset of field: nfs_argop4__bindgen_ty_1::oplayoutstats"]
+        [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, oplayoutstats) - 0usize];
     ["Offset of field: nfs_argop4__bindgen_ty_1::opwrite_plus"]
         [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opwrite_plus) - 0usize];
     ["Offset of field: nfs_argop4__bindgen_ty_1::opread_plus"]
@@ -14286,6 +14819,14 @@ const _: () = {
         [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opseek) - 0usize];
     ["Offset of field: nfs_argop4__bindgen_ty_1::opio_advise"]
         [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opio_advise) - 0usize];
+    ["Offset of field: nfs_argop4__bindgen_ty_1::opgetxattr"]
+        [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opgetxattr) - 0usize];
+    ["Offset of field: nfs_argop4__bindgen_ty_1::opsetxattr"]
+        [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opsetxattr) - 0usize];
+    ["Offset of field: nfs_argop4__bindgen_ty_1::oplistxattr"]
+        [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, oplistxattr) - 0usize];
+    ["Offset of field: nfs_argop4__bindgen_ty_1::opremovexattr"]
+        [::std::mem::offset_of!(nfs_argop4__bindgen_ty_1, opremovexattr) - 0usize];
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -14363,13 +14904,21 @@ pub union nfs_resop4__bindgen_ty_1 {
     pub opoffload_notify: COPY_NOTIFY4res,
     pub opcopy_revoke: OFFLOAD_REVOKE4res,
     pub opallocate: ALLOCATE4res,
+    pub opdeallocate: DEALLOCATE4res,
     pub opcopy: COPY4res,
-    pub opoffload_abort: OFFLOAD_ABORT4res,
+    pub opoffload_cancel: OFFLOAD_CANCEL4res,
     pub opoffload_status: OFFLOAD_STATUS4res,
+    pub oplayouterror: LAYOUTERROR4res,
+    pub oplayoutstats: LAYOUTSTATS4res,
     pub opwrite_plus: WRITE_PLUS4res,
+    pub opwrite_same: WRITE_PLUS4res,
     pub opread_plus: READ_PLUS4res,
     pub opseek: SEEK4res,
     pub opio_advise: IO_ADVISE4res,
+    pub opgetxattr: GETXATTR4res,
+    pub opsetxattr: SETXATTR4res,
+    pub oplistxattr: LISTXATTR4res,
+    pub opremovexattr: REMOVEXATTR4res,
     pub opillegal: ILLEGAL4res,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
@@ -14496,12 +15045,18 @@ const _: () = {
         [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opcopy_revoke) - 0usize];
     ["Offset of field: nfs_resop4__bindgen_ty_1::opallocate"]
         [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opallocate) - 0usize];
+    ["Offset of field: nfs_resop4__bindgen_ty_1::opdeallocate"]
+        [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opdeallocate) - 0usize];
     ["Offset of field: nfs_resop4__bindgen_ty_1::opcopy"]
         [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opcopy) - 0usize];
-    ["Offset of field: nfs_resop4__bindgen_ty_1::opoffload_abort"]
-        [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opoffload_abort) - 0usize];
+    ["Offset of field: nfs_resop4__bindgen_ty_1::opoffload_cancel"]
+        [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opoffload_cancel) - 0usize];
     ["Offset of field: nfs_resop4__bindgen_ty_1::opoffload_status"]
         [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opoffload_status) - 0usize];
+    ["Offset of field: nfs_resop4__bindgen_ty_1::oplayouterror"]
+        [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, oplayouterror) - 0usize];
+    ["Offset of field: nfs_resop4__bindgen_ty_1::oplayoutstats"]
+        [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, oplayoutstats) - 0usize];
     ["Offset of field: nfs_resop4__bindgen_ty_1::opwrite_plus"]
         [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opwrite_plus) - 0usize];
     ["Offset of field: nfs_resop4__bindgen_ty_1::opread_plus"]
@@ -14510,6 +15065,14 @@ const _: () = {
         [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opseek) - 0usize];
     ["Offset of field: nfs_resop4__bindgen_ty_1::opio_advise"]
         [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opio_advise) - 0usize];
+    ["Offset of field: nfs_resop4__bindgen_ty_1::opgetxattr"]
+        [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opgetxattr) - 0usize];
+    ["Offset of field: nfs_resop4__bindgen_ty_1::opsetxattr"]
+        [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opsetxattr) - 0usize];
+    ["Offset of field: nfs_resop4__bindgen_ty_1::oplistxattr"]
+        [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, oplistxattr) - 0usize];
+    ["Offset of field: nfs_resop4__bindgen_ty_1::opremovexattr"]
+        [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opremovexattr) - 0usize];
     ["Offset of field: nfs_resop4__bindgen_ty_1::opillegal"]
         [::std::mem::offset_of!(nfs_resop4__bindgen_ty_1, opillegal) - 0usize];
 };
@@ -15403,6 +15966,56 @@ const _: () = {
     ["Offset of field: CB_NOTIFY_DEVICEID4res::cndr_status"]
         [::std::mem::offset_of!(CB_NOTIFY_DEVICEID4res, cndr_status) - 0usize];
 };
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct CB_OFFLOAD4args {
+    pub coa_fh: nfs_fh4,
+    pub coa_stateid: stateid4,
+    pub coa_status: nfsstat4,
+    pub coa_payload: CB_OFFLOAD4args__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union CB_OFFLOAD4args__bindgen_ty_1 {
+    pub coa_resok4: write_response4,
+    pub coa_bytes_copied: length4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of CB_OFFLOAD4args__bindgen_ty_1"]
+        [::std::mem::size_of::<CB_OFFLOAD4args__bindgen_ty_1>() - 48usize];
+    ["Alignment of CB_OFFLOAD4args__bindgen_ty_1"]
+        [::std::mem::align_of::<CB_OFFLOAD4args__bindgen_ty_1>() - 8usize];
+    ["Offset of field: CB_OFFLOAD4args__bindgen_ty_1::coa_resok4"]
+        [::std::mem::offset_of!(CB_OFFLOAD4args__bindgen_ty_1, coa_resok4) - 0usize];
+    ["Offset of field: CB_OFFLOAD4args__bindgen_ty_1::coa_bytes_copied"]
+        [::std::mem::offset_of!(CB_OFFLOAD4args__bindgen_ty_1, coa_bytes_copied) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of CB_OFFLOAD4args"][::std::mem::size_of::<CB_OFFLOAD4args>() - 88usize];
+    ["Alignment of CB_OFFLOAD4args"][::std::mem::align_of::<CB_OFFLOAD4args>() - 8usize];
+    ["Offset of field: CB_OFFLOAD4args::coa_fh"]
+        [::std::mem::offset_of!(CB_OFFLOAD4args, coa_fh) - 0usize];
+    ["Offset of field: CB_OFFLOAD4args::coa_stateid"]
+        [::std::mem::offset_of!(CB_OFFLOAD4args, coa_stateid) - 16usize];
+    ["Offset of field: CB_OFFLOAD4args::coa_status"]
+        [::std::mem::offset_of!(CB_OFFLOAD4args, coa_status) - 32usize];
+    ["Offset of field: CB_OFFLOAD4args::coa_payload"]
+        [::std::mem::offset_of!(CB_OFFLOAD4args, coa_payload) - 40usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct CB_OFFLOAD4res {
+    pub cor_status: nfsstat4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of CB_OFFLOAD4res"][::std::mem::size_of::<CB_OFFLOAD4res>() - 4usize];
+    ["Alignment of CB_OFFLOAD4res"][::std::mem::align_of::<CB_OFFLOAD4res>() - 4usize];
+    ["Offset of field: CB_OFFLOAD4res::cor_status"]
+        [::std::mem::offset_of!(CB_OFFLOAD4res, cor_status) - 0usize];
+};
 pub const nfs_cb_opnum4_NFS4_OP_CB_GETATTR: nfs_cb_opnum4 = 3;
 pub const nfs_cb_opnum4_NFS4_OP_CB_RECALL: nfs_cb_opnum4 = 4;
 pub const nfs_cb_opnum4_NFS4_OP_CB_LAYOUTRECALL: nfs_cb_opnum4 = 5;
@@ -15415,6 +16028,7 @@ pub const nfs_cb_opnum4_NFS4_OP_CB_SEQUENCE: nfs_cb_opnum4 = 11;
 pub const nfs_cb_opnum4_NFS4_OP_CB_WANTS_CANCELLED: nfs_cb_opnum4 = 12;
 pub const nfs_cb_opnum4_NFS4_OP_CB_NOTIFY_LOCK: nfs_cb_opnum4 = 13;
 pub const nfs_cb_opnum4_NFS4_OP_CB_NOTIFY_DEVICEID: nfs_cb_opnum4 = 14;
+pub const nfs_cb_opnum4_NFS4_OP_CB_OFFLOAD: nfs_cb_opnum4 = 15;
 pub const nfs_cb_opnum4_NFS4_OP_CB_ILLEGAL: nfs_cb_opnum4 = 10044;
 pub type nfs_cb_opnum4 = ::std::os::raw::c_uint;
 #[repr(C)]
@@ -15438,6 +16052,7 @@ pub union nfs_cb_argop4__bindgen_ty_1 {
     pub opcbwants_cancelled: CB_WANTS_CANCELLED4args,
     pub opcbnotify_lock: CB_NOTIFY_LOCK4args,
     pub opcbnotify_deviceid: CB_NOTIFY_DEVICEID4args,
+    pub opcboffload: CB_OFFLOAD4args,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -15469,6 +16084,8 @@ const _: () = {
         [::std::mem::offset_of!(nfs_cb_argop4__bindgen_ty_1, opcbnotify_lock) - 0usize];
     ["Offset of field: nfs_cb_argop4__bindgen_ty_1::opcbnotify_deviceid"]
         [::std::mem::offset_of!(nfs_cb_argop4__bindgen_ty_1, opcbnotify_deviceid) - 0usize];
+    ["Offset of field: nfs_cb_argop4__bindgen_ty_1::opcboffload"]
+        [::std::mem::offset_of!(nfs_cb_argop4__bindgen_ty_1, opcboffload) - 0usize];
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -15500,6 +16117,7 @@ pub union nfs_cb_resop4__bindgen_ty_1 {
     pub opcbwants_cancelled: CB_WANTS_CANCELLED4res,
     pub opcbnotify_lock: CB_NOTIFY_LOCK4res,
     pub opcbnotify_deviceid: CB_NOTIFY_DEVICEID4res,
+    pub opcboffload: CB_OFFLOAD4res,
     pub opcbillegal: CB_ILLEGAL4res,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
@@ -15532,6 +16150,8 @@ const _: () = {
         [::std::mem::offset_of!(nfs_cb_resop4__bindgen_ty_1, opcbnotify_lock) - 0usize];
     ["Offset of field: nfs_cb_resop4__bindgen_ty_1::opcbnotify_deviceid"]
         [::std::mem::offset_of!(nfs_cb_resop4__bindgen_ty_1, opcbnotify_deviceid) - 0usize];
+    ["Offset of field: nfs_cb_resop4__bindgen_ty_1::opcboffload"]
+        [::std::mem::offset_of!(nfs_cb_resop4__bindgen_ty_1, opcboffload) - 0usize];
     ["Offset of field: nfs_cb_resop4__bindgen_ty_1::opcbillegal"]
         [::std::mem::offset_of!(nfs_cb_resop4__bindgen_ty_1, opcbillegal) - 0usize];
 };
@@ -15687,6 +16307,39 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn xdr_wrap_nfs_fh4(arg1: *mut XDR, arg2: *mut nfs_fh4) -> bool;
+}
+#[repr(C)]
+#[derive(Debug)]
+pub struct vnfs_callback_channel {
+    _unused: [u8; 0],
+}
+unsafe extern "C" {
+    pub fn vnfs_callback_create(
+        arg1: *mut ::std::os::raw::c_void,
+        arg2: u32,
+        arg3: *const callback_sec_parms4,
+        arg4: usize,
+    ) -> *mut vnfs_callback_channel;
+}
+unsafe extern "C" {
+    pub fn vnfs_callback_destroy(arg1: *mut vnfs_callback_channel);
+}
+unsafe extern "C" {
+    pub fn vnfs_callback_connected(arg1: *const vnfs_callback_channel) -> bool;
+}
+unsafe extern "C" {
+    pub fn vnfs_callback_rebind(
+        arg1: *mut vnfs_callback_channel,
+        arg2: *mut ::std::os::raw::c_void,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn vnfs_callback_call(
+        arg1: *mut vnfs_callback_channel,
+        arg2: *mut CB_COMPOUND4args,
+        attributes: *mut u8,
+        attribute_size: usize,
+    ) -> ::std::os::raw::c_int;
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

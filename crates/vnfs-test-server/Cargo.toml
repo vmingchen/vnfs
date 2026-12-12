@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [features]
-rpcsec-gss = ["libntirpc-sys/rpcsec-gss"]
+rpcsec-gss = ["libntirpc-sys/rpcsec-gss", "vfsi-nfs/rpcsec-gss"]
 
 [dependencies]
 libc.workspace = true

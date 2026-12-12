@@ -15,4 +15,15 @@ bool xdr_wrap_nfs_argop4(XDR *, nfs_argop4 *);
 bool xdr_wrap_nfs_resop4(XDR *, nfs_resop4 *);
 bool xdr_wrap_nfs_fh4(XDR *, nfs_fh4 *);
 
+struct vnfs_callback_channel;
+/* With a null transport, retain credentials for a later bind. */
+struct vnfs_callback_channel *vnfs_callback_create(
+    void *, uint32_t, const callback_sec_parms4 *, size_t);
+void vnfs_callback_destroy(struct vnfs_callback_channel *);
+bool vnfs_callback_connected(const struct vnfs_callback_channel *);
+bool vnfs_callback_rebind(struct vnfs_callback_channel *, void *);
+/* 0: unacknowledged, 1: CB_SEQUENCE acknowledged, 2: callback accepted, 3: no matching layout, 4: retry callback. */
+/* For CB_GETATTR, the optional output holds change followed by size. */
+int vnfs_callback_call(struct vnfs_callback_channel *, CB_COMPOUND4args *, uint8_t *attributes, size_t attribute_size);
+
 #endif /* !NFSV41_WRAPPER_H */

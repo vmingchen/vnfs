@@ -11,10 +11,10 @@ import struct
 import sys
 import time
 
-COMMIT, LOOKUP, OPEN, PUTROOTFH = 5, 15, 18, 24
-GETFH, PUTFH, READ, RENAME, SAVEFH, WRITE = 10, 22, 25, 29, 32, 38
+COMMIT, CREATE, LOOKUP, OPEN, PUTROOTFH = 5, 6, 15, 18, 24
+GETFH, LINK, PUTFH, READ, RENAME, SAVEFH, WRITE = 10, 11, 22, 25, 29, 32, 38
 EXCHANGE_ID, CREATE_SESSION, SEQUENCE = 42, 43, 53
-NOENT, IO, DELAY, BADSLOT = 2, 5, 10008, 10053
+NOENT, IO, DELAY, BADSESSION, BADSLOT = 2, 5, 10008, 10052, 10053
 TAG = b"replay"
 CHANGE_INFO = struct.Struct("!IQQ")
 
@@ -36,8 +36,15 @@ def check(condition, message):
         raise AssertionError(message)
 
 
+CB_PATH_DOWN = 1
+
+
 class Client:
-    def __init__(self, minor, slots=1, *, owner=b"vnfs-replay", verifier=bytes(8), complete=True):
+    backchannel_down = True
+    port = 12049
+
+    def __init__(self, minor, slots=1, *, owner=b"vnfs-replay", verifier=bytes(8),
+                 complete=True, reply_limits=(65536, 4096)):
         self.minor = minor
         self.xids = count(1)
         self.sequence = 0
@@ -48,7 +55,7 @@ class Client:
         expect_op(result, EXCHANGE_ID)
         self.client_id = result.read(8)
         (create_sequence,) = read_words(result, 1)
-        channel = words(0, 65536, 65536, 4096, 8, slots, 0)
+        channel = words(0, 65536, *reply_limits, 8, slots, 0)
         create = words(CREATE_SESSION) + self.client_id + words(create_sequence, 0)
         create += channel + channel + words(0, 0)
         result = self.send(self.compound(create), 1)
@@ -70,7 +77,7 @@ class Client:
         return xid
 
     def send(self, request, expected_ops, *, drop=False, expected_status=0):
-        with socket.create_connection(("127.0.0.1", 12049), timeout=5) as conn:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as conn:
             xid = self.queue(conn, request)
             with conn.makefile("rb") as stream:
                 if drop:
@@ -91,7 +98,8 @@ class Client:
         reply = BytesIO(payload)
         check(read_words(reply, 6) == (xid, 1, 0, 0, 0, 0), "RPC call failed")
         (status,) = read_words(reply, 1)
-        check(status == expected_status, f"expected COMPOUND status {expected_status}, got {status}")
+        statuses = expected_status if isinstance(expected_status, tuple) else (expected_status,)
+        check(status in statuses, f"expected COMPOUND status {expected_status}, got {status}")
         tag = opaque(TAG)
         check(reply.read(len(tag)) == tag, "NFS compound reply returned the wrong tag")
         check(read_words(reply, 1) == (expected_ops,), "unexpected NFS operation count")
@@ -104,10 +112,9 @@ class Client:
     def expect_sequence(self, reply, slot, sequence):
         expect_op(reply, SEQUENCE)
         check(reply.read(16) == self.session, "reply returned the wrong session ID")
-        check(
-            read_words(reply, 5) == (sequence, slot, self.slots - 1, self.slots - 1, self.sequence_flags),
-            "reply returned the wrong sequence or slot limits",
-        )
+        flags = self.sequence_flags | (CB_PATH_DOWN if self.backchannel_down else 0)
+        check(read_words(reply, 5) == (sequence, slot, self.slots - 1, self.slots - 1, flags),
+              "reply returned the wrong sequence, slot limits, or status flags")
 
     def call(self, *ops, before_replay=None):
         self.sequence += 1
@@ -182,8 +189,21 @@ def check_replay(minor, export):
         expect_op(result, op)
     expect_rename_changes(result)
     check_rename()
+    linked = export / "replay-link"
+
+    def check_link():
+        check(linked.stat().st_ino == inode and dest.stat().st_nlink == 2,
+              "LINK did not create one hard link to the renamed inode")
+
+    result = client.call(root, words(LOOKUP) + opaque(b"replay-destination"), words(SAVEFH),
+                         root, words(LINK) + opaque(b"replay-link"), before_replay=check_link)
+    for op in (PUTROOTFH, LOOKUP, SAVEFH, PUTROOTFH, LINK):
+        expect_op(result, op)
+    check(len(result.read()) == CHANGE_INFO.size, "LINK did not replay its change information")
+    check_link()
+    linked.unlink()
     dest.unlink()
-    print(f"NFSv4.{minor}: replayed WRITE, COMMIT, and RENAME")
+    print(f"NFSv4.{minor}: replayed WRITE, COMMIT, RENAME, and LINK")
 
 
 def cached_data_handle(client):
@@ -219,6 +239,39 @@ def wait_for_delays(log, operation, count=1):
     while log.read_text().splitlines().count(f"FAULT delaying operation {operation}") < count:
         check(time.monotonic() < deadline, f"only some of {count} requests reached their delay")
         time.sleep(0.01)
+
+
+def check_sequence_faults(minor, log, export):
+    client = Client(minor, slots=2, complete=False)
+    directory = export / "sequence-fault"
+    create = words(CREATE, 2) + opaque(directory.name.encode()) + words(0, 0)
+    request = client.request(0, 1, words(PUTROOTFH), create)
+    reply = client.send(request, 1, expected_status=BADSESSION)
+    check(read_words(reply, 2) == (SEQUENCE, BADSESSION), "fault did not reject SEQUENCE")
+    check(not directory.exists(), "request executed despite the rejected sequence")
+
+    client.send(request, 3, drop=True)
+    check(directory.is_dir(), "SEQUENCE reply loss prevented the accepted mutation")
+    reply = client.send(request, 3)
+    client.expect_sequence(reply, 0, 1)
+    expect_op(reply, PUTROOTFH)
+    expect_op(reply, CREATE)
+    directory.rmdir()
+
+    slow = client.request(0, 2, words(PUTROOTFH))
+    fast = client.request(1, 1, words(PUTROOTFH))
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(client.send, slow, 2)
+        wait_for_delays(log, SEQUENCE)
+        duplicate = client.send(slow, 1, expected_status=DELAY)
+        check(read_words(duplicate, 2) == (SEQUENCE, DELAY), "delayed request did not hold its slot")
+        reply = client.send(fast, 2)
+        client.expect_sequence(reply, 1, 1)
+        expect_op(reply, PUTROOTFH)
+        check(not pending.done(), "delayed SEQUENCE blocked progress on another slot")
+        reply = pending.result(timeout=5)
+        client.expect_sequence(reply, 0, 2)
+        expect_op(reply, PUTROOTFH)
 
 
 def check_slots(minor, server_log):
@@ -290,6 +343,50 @@ def check_saturation(minor, server_log, capacity):
     print(f"NFSv4.{minor}: saturated all {capacity} slots and replayed their replies")
 
 
+def check_large_slot_table(minor, capacity, *, inject_fault):
+    client = Client(minor, slots=capacity + 1, complete=False)
+    check(client.slots == capacity, "CREATE_SESSION negotiated the wrong capacity")
+    file = cached_data_handle(client)
+    read = words(READ) + bytes(16) + words(0, 0, 2048)
+    expected = (bytes(range(251)) * 9)[:2048]
+
+    with socket.create_connection(("127.0.0.1", 12049), timeout=5) as conn, conn.makefile("rb") as stream:
+        for slot in range(capacity):
+            sequence = client.sequence + 1 if slot == 0 else 1
+            request = client.request(slot, sequence, words(PUTROOTFH))
+            reply = client.receive(stream, client.queue(conn, request), 2)
+            client.expect_sequence(reply, slot, sequence)
+            expect_op(reply, PUTROOTFH)
+
+    last = capacity - 1
+    request = client.request(last, 2, file, read)
+    if inject_fault:
+        client.send(request, 3, drop=True)
+
+    def check_read(reply, slot, sequence):
+        client.expect_sequence(reply, slot, sequence)
+        expect_op(reply, PUTFH)
+        expect_op(reply, READ)
+        check(read_words(reply, 2) == (0, len(expected)) and reply.read() == expected,
+              "large slot table did not retain a cacheable READ")
+
+    check_read(client.send(request, 3), last, 2)
+    neighbor = client.request(last - 1, 2, file, read)
+    if inject_fault:
+        reply = client.send(neighbor, 3, expected_status=IO)
+        client.expect_sequence(reply, last - 1, 2)
+        expect_op(reply, PUTFH)
+        check(read_words(reply, 2) == (READ, IO) and reply.read() == b"",
+              "expected an independent READ fault on the adjacent slot")
+    else:
+        check_read(client.send(neighbor, 3), last - 1, 2)
+    check_read(client.send(request, 3), last, 2)
+    outside = client.request(capacity, 1, words(PUTROOTFH))
+    reply = client.send(outside, 1, expected_status=BADSLOT)
+    check(read_words(reply, 2) == (SEQUENCE, BADSLOT), "accepted a slot outside the negotiated table")
+    print(f"NFSv4.{minor} negotiated and exercised {capacity} slots")
+
+
 def check_mutation_contention(minor, server_log, export):
     client = Client(minor, slots=2)
     check(client.slots == 2, "expected two slots for mutation contention")
@@ -339,10 +436,14 @@ def check_mutation_contention(minor, server_log, export):
 
 if __name__ == "__main__":
     mode = sys.argv[1]
-    if mode == "slots":
+    if mode == "sequence-faults":
+        check_sequence_faults(int(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]))
+    elif mode == "slots":
         check_slots(int(sys.argv[2]), Path(sys.argv[3]))
     elif mode == "shared":
         check_shared_connection(int(sys.argv[2]), Path(sys.argv[3]))
+    elif mode == "large-table":
+        check_large_slot_table(int(sys.argv[2]), int(sys.argv[3]), inject_fault=True)
     elif mode == "saturation":
         check_saturation(int(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]))
     elif mode == "mutation":

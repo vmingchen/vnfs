@@ -113,7 +113,30 @@ fn injected_read_failure() {
         .unwrap()
         .parse()
         .unwrap();
+    #[cfg(not(feature = "rpcsec-gss"))]
     let mut client = NfsClient::connect_minor(&endpoint, minor).unwrap();
+    #[cfg(feature = "rpcsec-gss")]
+    let mut client = {
+        use std::time::Duration;
+        use vfsi_nfs::{NfsAuth, RpcsecGssProtection};
+
+        let auth = match std::env::var("VFSI_TEST_SERVER_GSS_SERVICE") {
+            Ok(service) => NfsAuth::RpcsecGss {
+                service_principal: Some(service),
+                protection: RpcsecGssProtection::Integrity,
+            },
+            Err(std::env::VarError::NotPresent) => NfsAuth::AuthSys,
+            Err(error) => panic!("invalid VFSI_TEST_SERVER_GSS_SERVICE: {error}"),
+        };
+        NfsClient::connect_minor_with_authentication(
+            &endpoint,
+            minor,
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            &auth,
+        )
+        .unwrap()
+    };
     let root = client.root().clone();
     let (file, state) = client
         .open(

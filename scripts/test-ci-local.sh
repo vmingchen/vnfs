@@ -19,6 +19,8 @@ The managed server flags are opt-in. Without them, nfs needs a server at
 VFSI_NFS_SERVER (default 127.0.0.1), and smb needs VFSI_SMB_SERVER and
 VFSI_SMB_SHARE plus VFSI_SMB_LOCAL_ROOT (the share's local backing directory).
 Use --managed-nfs for Ganesha or --managed-test-nfs for vnfs-test-server.
+With --managed-test-nfs, pass --fail-on OP:N:STATUS, --delay-on OP:N:MS,
+--drop-reply-on OP:N, or --drop-uncached-reply-on OP:N to inject NFS faults.
 Both modes refuse to take over an occupied TCP/2049;
 managed Samba uses an unprivileged high port (default 14445). Both use
 temporary configuration and stop only their own processes on exit.
@@ -36,6 +38,7 @@ HELP
 
 managed_nfs=''
 managed_smb=0
+fault_args=()
 jobs=()
 while (($#)); do
   case "$1" in
@@ -46,6 +49,13 @@ while (($#)); do
       fi
       managed_nfs=$1 ;;
 
+    --fail-on|--delay-on|--drop-reply-on|--drop-uncached-reply-on)
+      if [[ $# -lt 2 || -z $2 || $2 == -* ]]; then
+        echo "$1 requires a fault rule" >&2
+        exit 2
+      fi
+      fault_args+=("$1" "$2")
+      shift ;;
     --managed-smb) managed_smb=1 ;;
     -h|--help) usage; exit 0 ;;
     fast|smoke|quick) jobs+=(fast) ;;
@@ -66,6 +76,10 @@ if [[ -v selected[rust] ]]; then
   unset 'selected[fast]'
 fi
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$repo_root/target}
+if ((${#fault_args[@]})) && [[ $managed_nfs != --managed-test-nfs ]]; then
+  echo 'NFS fault options require --managed-test-nfs' >&2
+  exit 2
+fi
 if [[ -n "$managed_nfs" && ! -v selected[nfs] ]]; then
   echo "$managed_nfs requires the nfs job" >&2
   exit 2
@@ -151,7 +165,7 @@ start_nfs() {
   mkdir -p "$state_dir/nfs-export/git"
   if [[ "$managed_nfs" == --managed-test-nfs ]]; then
     cargo build -p vnfs-test-server --locked
-    "$CARGO_TARGET_DIR/debug/vnfs-test-server" --rw --rpcbind \
+    "$CARGO_TARGET_DIR/debug/vnfs-test-server" --rw --rpcbind "${fault_args[@]}" \
       "$state_dir/nfs-export" 127.0.0.1:2049 >"$state_dir/nfs.log" 2>&1 &
     nfs_launcher_pid=$!
     for _ in {1..60}; do
