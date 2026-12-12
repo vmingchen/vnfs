@@ -531,6 +531,78 @@ def test_interrupted_group_reopen_releases_every_new_descriptor(
     assert not client._fds
 
 
+@pytest.mark.parametrize("action", ["read", "close_all", "close_sibling"])
+@pytest.mark.parametrize("stage", ["generation", "before_fd", "after_first"])
+def test_reentrant_group_reopen_preserves_descriptor_ownership(
+    dummy_fs, monkeypatch, action, stage
+):
+    fs = dummy_fs
+    fs.pipe({"/first": b"abc", "/second": b"xyz"})
+    entries = [OpenFile(fs, path, mode="rb") for path in ("/first", "/second")]
+    files = fs.open_many(entries, block_size=2, cache_type="blockcache")
+    client = fs._client
+    called = False
+
+    def reenter():
+        nonlocal called
+        if called:
+            return
+        called = True
+        if action == "close_all":
+            fs.commit_many(files)
+        elif action == "close_sibling":
+            files[1].close()
+        else:
+            with pytest.raises(RuntimeError, match="reentrant grouped read"):
+                files[1].read(3)
+
+    try:
+        client.reconnect()
+        generation = type(client).generation
+        first = files[0]._raw
+        assign = type(first).__setattr__
+
+        def before_publish(pool):
+            if pool is client and len(pool._fds) == 2:
+                reenter()
+            return generation.fget(pool)
+
+        def publish(raw, name, value):
+            if (
+                stage == "before_fd"
+                and raw is first
+                and name == "_fd"
+                and value is not None
+            ):
+                reenter()
+            assign(raw, name, value)
+            if (
+                stage == "after_first"
+                and raw is first
+                and name == "_fd_generation"
+                and value is not None
+            ):
+                reenter()
+
+        with monkeypatch.context() as patch:
+            if stage != "generation":
+                patch.setattr(type(first), "__setattr__", publish)
+            else:
+                patch.setattr(type(client), "generation", property(before_publish))
+            if action == "close_all":
+                with pytest.raises(ValueError, match="closed file"):
+                    files[0].read(2)
+            else:
+                assert files[0].read(2) == b"ab"
+            assert called
+        if action == "read":
+            assert files[1].read(3) == b"xyz"
+    finally:
+        fs.commit_many(files)
+    assert not client._fds
+    assert not client._deferred_close
+
+
 def test_reconnected_group_reader_rejects_replacement_file(fs):
     fs.pipe_file("/data", b"abcdef")
     entries = [OpenFile(fs, "/data", mode="rb")]

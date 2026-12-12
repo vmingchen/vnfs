@@ -3638,6 +3638,10 @@ class _WrappedFiles(list):
         return self
 
 
+class _ClosedDuringReopen(ValueError):
+    """A reader was closed while restoring a group of descriptors."""
+
+
 class _BufferGroup:
     """Coordinate cache misses and buffered flushes across OpenFiles."""
 
@@ -3645,6 +3649,7 @@ class _BufferGroup:
         self.fs = fs
         self.files = list(files)
         self._lock = threading.RLock()
+        self._reopening = False
         self._ranges = {}
         self._whole_files = {}
         self._speculative_order = OrderedDict()
@@ -3662,6 +3667,7 @@ class _BufferGroup:
 
     def _reset_after_fork(self):
         self._lock = threading.RLock()
+        self._reopening = False
         self._finalizing_wrappers = False
         self._ranges.clear()
         self._whole_files.clear()
@@ -3813,6 +3819,8 @@ class _BufferGroup:
 
     def _read_vector(self, method, files, offsets, lengths, *, reconnect=False):
         client = self.fs._client
+        if self._reopening:
+            raise RuntimeError("reentrant grouped read during reopen")
         # Fork recovery can invalidate the whole pool. It must succeed before
         # any descriptor can be treated as healthy.
         client.ensure_ready()
@@ -3822,7 +3830,13 @@ class _BufferGroup:
                 self.fs.auto_reconnect
                 and any(not client.descriptor_valid(file._raw._fd) for file in files)
             ):
-                setup_errors = self._reopen_readers(files, reconnect=reconnect)
+                # A signal handler can reenter under the group RLock. Only
+                # one restore may publish descriptors for these readers.
+                try:
+                    self._reopening = True
+                    setup_errors = self._reopen_readers(files, reconnect=reconnect)
+                finally:
+                    self._reopening = False
             if setup_errors is None:
                 fds = [file._raw._ensure_open() for file in files]
                 one_session = (
@@ -3922,8 +3936,15 @@ class _BufferGroup:
             # An interrupted batch must release even its unpublished handles.
             generation = client.generation
             for file, fd in zip(active, fds):
+                if file.closed or file._raw.closed:
+                    raise _ClosedDuringReopen("I/O operation on closed file")
                 file._raw._fd = fd
                 file._raw._fd_generation = generation
+            for file, fd in zip(active, fds):
+                if file.closed or file._raw.closed:
+                    raise _ClosedDuringReopen("I/O operation on closed file")
+                if file._raw._fd != fd:
+                    raise OSError(errno.EAGAIN, "reader changed during reopen")
             return errors or None
         except BaseException as error:
             index = getattr(error, "index", None)
@@ -3934,9 +3955,16 @@ class _BufferGroup:
                         file._raw._fd = None
                         file._raw._fd_generation = None
                 try:
-                    client.close_many(fds)
+                    client.close_many([fd for fd in fds if client.descriptor_valid(fd)])
                 except BaseException:
                     client.defer_close_many(fds)
+            if isinstance(error, _ClosedDuringReopen):
+                # A speculative sibling may have closed during publication.
+                # Keep its setup error local and retry surviving readers.
+                closed = [file for file in files if file.closed or file._raw.closed]
+                if closed and len(closed) < len(files):
+                    errors.update((id(file), error) for file in closed)
+                    return errors
             if not isinstance(error, (OSError, NotImplementedError)):
                 raise
             if isinstance(error, NotImplementedError) or _is_transport_error(error):
