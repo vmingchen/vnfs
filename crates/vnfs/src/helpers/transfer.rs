@@ -172,7 +172,8 @@ type Progress<'a> =
 /// creation, avoiding writes through their hard links. Failure may leave missing
 /// or partial output. No mode promises snapshotting, rollback or durability.
 /// Descriptor copies read at most the size observed during discovery; concurrent
-/// growth is ignored. Native COPY uses backend semantics instead.
+/// growth is ignored. EOF before that size returns UnexpectedEof. Native COPY
+/// uses backend semantics instead.
 pub fn copy_items<P: AsRef<Path>>(
     fs: &impl Vfsi,
     sources: &[P],
@@ -1611,7 +1612,17 @@ fn copy_batch(
                 {
                     return Err(contract("transfer: misassociated READ result"));
                 }
-                if result.bytes_read() == 0 && !result.eof() && remaining != 0 {
+                // A move may delete the entire source after a successful copy.
+                // Check the whole wave before writing any incomplete result.
+                if result.eof() && (result.bytes_read() as u64) < remaining {
+                    let task = &tasks[selected[*i]];
+                    return Err(IndexedError::at(
+                        task.root,
+                        std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+                    )
+                    .with_context("transfer", &task.source));
+                }
+                if result.bytes_read() == 0 && remaining != 0 {
                     return Err(contract("transfer: READ made no progress"));
                 }
             }
@@ -1644,7 +1655,7 @@ fn copy_batch(
                         limit(tasks[selected[*i]].root, &tasks[selected[*i]].source)
                     })?;
                 }
-                done[*i] = read.eof() || offsets[*i] == tasks[selected[*i]].size;
+                done[*i] = offsets[*i] == tasks[selected[*i]].size;
                 if done[*i] {
                     summary.files_copied += 1;
                 }

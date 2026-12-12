@@ -1,11 +1,12 @@
 """Reproductions for production-readiness review findings."""
 
 import errno
-import threading
 
 import pytest
 from fsspec.core import OpenFile
 from nfs4fs import Nfs4FileSystem
+
+from ._servers import nfs_fixture_root
 
 
 @pytest.fixture(params=["dummy_fs", "nfs_fs"])
@@ -24,7 +25,7 @@ def _pooled_filesystem(backend, tmp_path, nfs_parameters=None, size=2):
     host, minor_version = nfs_parameters
     return Nfs4FileSystem(
         host=host,
-        root=f"git/nfs4fs_pool_{threading.get_ident()}_{tmp_path.name}",
+        root=nfs_fixture_root("pool"),
         minor_version=minor_version,
         auth="auth_sys",
         connection_pool_size=size,

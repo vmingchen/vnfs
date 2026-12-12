@@ -386,9 +386,10 @@ impl NfsVecFs {
             }
         }
         if !pending.is_empty() {
-            if let Err(error) =
-                collect_vec_result(self.getattrsv_impl(&mut pending, false), indices.len())
-            {
+            if let Err(error) = collect_vec_result(
+                self.getattr_with_recovery(&mut pending, false),
+                indices.len(),
+            ) {
                 let _ = self.close_temporary_descriptors(files);
                 return Err(error.map_index(|index| indices.get(index).copied().unwrap_or(index)));
             }
@@ -493,6 +494,70 @@ mod tests {
         assert_eq!(split.unwrap().1[0].size, 3);
         assert!(calls > 2);
         fs.shutdown().unwrap();
+    }
+
+    #[cfg(feature = "test-faults")]
+    #[test]
+    fn live_reader_open_recovers_split_metadata_by_handle() {
+        use vfsi_core::internal::faults::FaultScript;
+
+        let Some(server) = crate::live_test_server() else {
+            return;
+        };
+        let minor = std::env::var("VFSI_NFS_MINOR").map_or(2, |v| v.parse().unwrap());
+        let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
+        let parent = std::env::var("VFSI_NFS_TEST_ROOT").unwrap_or_default();
+        let root = Path::new("/")
+            .join(parent.trim_matches('/'))
+            .join(format!("vfsi-open-recovery-{}", std::process::id()));
+        let dir = root.join("nested");
+        fs.mkdir_raw_impl(&root, 0o755).unwrap();
+        fs.mkdir_raw_impl(&dir, 0o755).unwrap();
+        let paths = [root.join("first"), dir.join("second")];
+        for path in &paths {
+            let file = fs
+                .open_raw_impl(path, libc::O_CREAT | libc::O_RDWR, 0o644)
+                .unwrap();
+            fs.write_raw_impl(&file, 0, path.file_name().unwrap().as_encoded_bytes())
+                .unwrap();
+            fs.close_impl(&file).unwrap();
+        }
+
+        // Only the shallower OPEN has room for GETATTR. Lose the first
+        // separate metadata request after both descriptors are registered.
+        let fault = Arc::new(FaultScript::one(
+            OpenFaultPoint::BeforeGetattrDispatch,
+            vfsi_core::internal::errors::transport(
+                vfsi_core::TransportKind::Connection,
+                "lost metadata connection",
+            ),
+        ));
+        fs.set_fault_injector(fault.clone());
+        let original = fs.nfs.max_ops;
+        fs.nfs.max_ops = 4 + dir.components().skip(1).count();
+        let opened = fs.open_readers_with_attrs(&[&paths[0], &paths[1]], AttrMask::SIZE);
+        fs.nfs.max_ops = original;
+        let contents = opened.as_ref().map(|(files, _)| {
+            files
+                .iter()
+                .map(|file| {
+                    let data = fs.read_raw_impl(file, 0, 16).unwrap();
+                    fs.close_impl(file).unwrap();
+                    data
+                })
+                .collect::<Vec<_>>()
+        });
+        fs.remove_impl(&root, true).unwrap();
+        assert!(fault.is_consumed());
+        assert!(fs.open_files.is_empty());
+        assert!(fs.deferred_descriptor_closes.is_empty());
+        fs.shutdown().unwrap();
+        assert_eq!(contents.unwrap(), [b"first".to_vec(), b"second".to_vec()]);
+        let (files, attrs) = opened.unwrap();
+        assert_eq!([attrs[0].size, attrs[1].size], [5, 6]);
+        for (file, metadata) in files.iter().zip(&attrs) {
+            assert_eq!(file.fd(), metadata.file.fd());
+        }
     }
 
     #[test]

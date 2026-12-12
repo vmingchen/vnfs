@@ -12,6 +12,7 @@ enum Fault {
     None,
     StreamOffset(u64),
     ShortRead,
+    EarlyEof(usize),
     BadRead,
     BadWrite,
     WrongOffset,
@@ -319,6 +320,13 @@ impl Vfsi for Harness {
                 .map(ReadOutput::bytes_read)
                 .sum(),
         );
+        if let Fault::EarlyEof(bytes) = self.fault.get()
+            && let Some(Ok(read)) = out.first_mut()
+            && read.offset() != 0
+        {
+            assert!(bytes < read.bytes_read());
+            *read = ReadOutput::buffered(read.offset(), bytes, true);
+        }
         if self.fault.get() == Fault::ShortRead {
             for result in out.iter_mut().filter_map(|result| result.as_mut().ok()) {
                 if result.bytes_read() > 3 {
@@ -1038,6 +1046,33 @@ fn cancellation_reports_completed_wave_and_retains_sources() {
     .unwrap();
     assert_eq!(s.bytes_copied, Some(32));
     assert_eq!(std::fs::read(t.path().join("wave/c")).unwrap().len(), 16);
+}
+
+#[test]
+fn early_eof_on_continuation_retains_all_move_sources() {
+    for bytes in [3, 0] {
+        let (t, fs) = fixture();
+        fs.fault.set(Fault::EarlyEof(bytes));
+        let error = move_items(
+            &fs,
+            &["/src/nested/b", "/src/a"],
+            "/dst",
+            TransferOptions::new().with_chunk_size(std::num::NonZeroUsize::new(16).unwrap()),
+        )
+        .unwrap_err();
+        assert_eq!(error.index(), Some(1));
+        assert_eq!(error.cause().kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(std::fs::read(t.path().join("src/a")).unwrap(), payload());
+        assert_eq!(
+            std::fs::read(t.path().join("src/nested/b")).unwrap(),
+            b"second"
+        );
+        let calls = fs.calls.borrow();
+        assert_eq!(calls.reads, 2);
+        assert_eq!(calls.writes, 1);
+        assert_eq!(calls.closes, 4);
+        assert_eq!(calls.removes, 0);
+    }
 }
 
 #[test]

@@ -1,7 +1,15 @@
 """Shared server configuration helpers for integration tests."""
 
 import os
+import uuid
 from functools import lru_cache
+
+
+def nfs_fixture_root(label):
+    """Give each live test an isolated directory under the configured export."""
+    parent = os.environ.get("VFSI_NFS_TEST_ROOT", "git").strip("/")
+    name = f"nfs4fs_{label}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    return f"{parent}/{name}" if parent else name
 
 
 def nfs_config():

@@ -258,6 +258,99 @@ def test_registered_read_cache_types(dummy_fs, cache_type):
         assert file.read() == b"ef"
 
 
+@pytest.mark.parametrize("cache_type", ["blockcache", "background", "bytes"])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_shrink_cannot_shift_cached_tail_into_missing_range(
+    dummy_fs, cache_type, grouped
+):
+    fs = dummy_fs
+    fs.block_size = 4
+    fs.cache_type = cache_type
+    fs.pipe({"/data": b"abcdefghijkl", "/sibling": b"unchanged"})
+    context = (
+        _open_files(fs, ["/data", "/sibling"], "rb")
+        if grouped
+        else fs.open("/data", "rb")
+    )
+    with context as opened:
+        reader = opened[0] if grouped else opened
+        reader.seek(8)
+        assert reader.read(4) == b"ijkl"
+        with fs.open("/data", "r+b") as writer:
+            writer.truncate(2)
+        reader.seek(0)
+        with pytest.raises(OSError) as caught:
+            reader.read(12)
+        assert caught.value.errno == errno.EIO
+        assert caught.value.filename == "/data"
+        assert reader.tell() == 0
+        if grouped:
+            assert opened[1].read() == b"unchanged"
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_first_chunk_retries_short_header_after_regrowth(dummy_fs, grouped):
+    fs = dummy_fs
+    fs.block_size = 4
+    fs.cache_type = "first"
+    payload = b"abcdefghijkl"
+    fs.pipe({"/data": payload, "/sibling": b"unchanged"})
+    context = (
+        _open_files(fs, ["/data", "/sibling"], "rb")
+        if grouped
+        else fs.open("/data", "rb")
+    )
+    with context as opened:
+        reader = opened[0] if grouped else opened
+        with fs.open("/data", "r+b") as writer:
+            writer.truncate(2)
+            with pytest.raises(OSError) as caught:
+                reader.read(2)
+            assert caught.value.errno == errno.EIO
+            assert caught.value.filename == "/data"
+            assert reader.tell() == 0
+            assert reader.cache.cache is None
+            writer.seek(2)
+            writer.write(payload[2:])
+        assert reader.read(len(payload)) == payload
+    assert not fs._client._fds
+
+
+@pytest.mark.skipif("adaptive" not in fsspec.caching.caches, reason="no adaptive cache")
+def test_adaptive_short_fill_does_not_stall_prefetch(tmp_path):
+    import subprocess
+    import sys
+    import textwrap
+
+    # A short task can strand the consumer waiting for bytes the producer
+    # has already counted. Bound the wait even if the regression returns.
+    script = textwrap.dedent("""
+        import errno
+        import fsspec
+        import nfs4fs
+        import sys
+
+        with fsspec.filesystem(
+            "nfs4", backend="dummy", dummy_root=sys.argv[1], skip_instance_cache=True
+        ) as fs:
+            fs.pipe_file("/data", b"abcdefghijkl")
+            with fs.open("/data", "rb", block_size=4, cache_type="adaptive") as reader:
+                with fs.open("/data", "r+b") as writer:
+                    writer.truncate(2)
+                try:
+                    reader.read(4)
+                except OSError as error:
+                    assert error.errno == errno.EIO
+                    assert reader.tell() == 0
+                else:
+                    raise AssertionError("accepted a short adaptive fill")
+        """)
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)], check=True, timeout=10
+    )
+
+
 @pytest.mark.parametrize("cancel_close", [False, True])
 def test_background_reader_close_keeps_descriptor_until_prefetch_stops(
     dummy_fs, monkeypatch, cancel_close

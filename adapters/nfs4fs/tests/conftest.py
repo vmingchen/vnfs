@@ -1,13 +1,12 @@
 """Shared pytest fixtures for the nfs4fs test suite."""
 
 import os
-import uuid
 
 import fsspec
 import nfs4fs  # noqa: F401  (registers the "nfs4" protocol)
 import pytest
 
-from ._servers import nfs_config, nfs_reachable
+from ._servers import nfs_config, nfs_fixture_root, nfs_reachable
 
 
 @pytest.fixture
@@ -35,11 +34,9 @@ def dummy_fs(tmp_path):
 
 @pytest.fixture
 def nfs_fs(nfs_parameters):
-    """An NFS-backed filesystem under the ubuntu-writable /export/git area."""
+    """An NFS-backed filesystem under the configured test root."""
     host, minor_version = nfs_parameters
-    parent = os.environ.get("VFSI_NFS_TEST_ROOT", "git").strip("/")
-    name = f"nfs4fs_it_{os.getpid()}_{uuid.uuid4().hex[:8]}"
-    root = f"{parent}/{name}" if parent else name
+    root = nfs_fixture_root("it")
     with fsspec.filesystem(
         "nfs4",
         host=host,

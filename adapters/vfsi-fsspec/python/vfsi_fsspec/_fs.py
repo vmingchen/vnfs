@@ -2929,6 +2929,28 @@ class VfsiFile(AbstractBufferedFile):
             if len(data) != length:
                 raise OSError(errno.EIO, "short background read", self.path)
             return data
+        data = self._read_cache_range(start, end)
+        # A short fill after truncation would shift subsequent blocks into
+        # the gap. Adaptive prefetch also advances by the requested length.
+        cache = getattr(self, "cache", None)
+        required_end = start
+        if type(cache) is caches["first"] and start == 0:
+            # Only the header is reused at a fixed boundary.
+            required_end = min(end, cache.blocksize)
+        elif (
+            isinstance(cache, (BlockCache, _Nfs4BackgroundCache))
+            or self.cache_type == "adaptive"
+            or (
+                type(cache) is BytesCache
+                and not _allows_partial_fetch(cache, start, end)
+            )
+        ):
+            required_end = min(end, self.size)
+        if len(data) < required_end - start:
+            raise OSError(errno.EIO, "short read while filling cache", self.path)
+        return data
+
+    def _read_cache_range(self, start, end):
         self._raw._check_file_read(max(0, end - start))
         if self._buffer_group is not None and self.fs.vectorized_buffering:
             return self._buffer_group.fetch(self, start, end)

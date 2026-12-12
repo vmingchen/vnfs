@@ -5,10 +5,8 @@ implementations (open/pipe/copy/get/put), run against both the local-directory
 (dummy) backend and, when configured, live NFS.
 """
 
-import os
 import posixpath
 import tempfile
-import uuid
 
 import fsspec
 import pytest
@@ -18,6 +16,8 @@ from fsspec.tests.abstract.get import AbstractGetTests
 from fsspec.tests.abstract.open import AbstractOpenTests
 from fsspec.tests.abstract.pipe import AbstractPipeTests
 from fsspec.tests.abstract.put import AbstractPutTests
+
+from ._servers import nfs_fixture_root
 
 
 class Nfs4AbstractFixtures(AbstractFixtures):
@@ -35,7 +35,7 @@ class Nfs4AbstractFixtures(AbstractFixtures):
                     yield fs
             return
         host, minor_version = request.getfixturevalue("nfs_parameters")
-        nfs_root = f"git/nfs4fs_abstract_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        nfs_root = nfs_fixture_root("abstract")
         with fsspec.filesystem(
             "nfs4",
             host=host,
