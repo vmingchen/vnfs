@@ -1145,6 +1145,31 @@ fn move_rename_and_cross_device_fallback_are_not_general_retry() {
 }
 
 #[test]
+fn transfer_validates_the_same_operand_it_normalized() {
+    struct Source(std::cell::Cell<usize>);
+    impl AsRef<std::path::Path> for Source {
+        fn as_ref(&self) -> &std::path::Path {
+            let calls = self.0.get();
+            self.0.set(calls + 1);
+            std::path::Path::new(if calls == 0 { "/src/a/" } else { "/src/a" })
+        }
+    }
+    let (root, fs) = fixture();
+    for moving in [false, true] {
+        let sources = [Source(std::cell::Cell::new(0))];
+        let result = if moving {
+            move_items(&fs, &sources, "/dst", TransferOptions::new())
+        } else {
+            copy_items(&fs, &sources, "/dst", TransferOptions::new())
+        };
+        assert_eq!(result.unwrap_err().index(), Some(0));
+        assert_eq!(sources[0].0.get(), 1);
+        assert!(!root.path().join("dst").exists());
+        assert_eq!(std::fs::read(root.path().join("src/a")).unwrap(), payload());
+    }
+}
+
+#[test]
 fn move_checks_directory_syntax_before_mutating_the_namespace() {
     let (_root, fs) = fixture();
     let error = move_items(

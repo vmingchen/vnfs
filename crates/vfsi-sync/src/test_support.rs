@@ -1881,32 +1881,35 @@ pub fn raw_file_path_intent(fs: &mut impl VectorBackend, root: &Path) {
     }
     assert!(!fs.exists_impl(&absent).unwrap());
 
-    let mut reads = [victim.join("."), victim.join(""), source.clone()]
-        .map(|path| ReadOp::from_os_path(&path, VfOffset::At(0), 4));
-    reads[1] = ReadOp::from_os_path(&root.join("missing/."), VfOffset::End, 4);
+    let reads = [
+        ReadOp::from_os_path(&victim.join("."), VfOffset::At(0), 4),
+        ReadOp::from_os_path(&victim.join(""), VfOffset::At(0), 4),
+        ReadOp::from_os_path(&root.join("missing/."), VfOffset::End, 4),
+        ReadOp::from_os_path(&source, VfOffset::At(0), 4),
+    ];
     let results = fs.vread_impl(&reads).unwrap();
-    for slot in &results[..2] {
+    for slot in &results[..3] {
         assert_eq!(
             slot.as_ref().unwrap_err().state(),
             FailureState::NotAttempted
         );
     }
-    assert_eq!(results[2].as_ref().unwrap().data, b"data");
-    let mut buffers = [[0u8; 4]; 3];
+    assert_eq!(results[3].as_ref().unwrap().data, b"data");
+    let mut buffers = [[0u8; 4]; 4];
     let results = fs
         .vread_into_impl(
             &reads,
             &mut buffers.each_mut().map(|buf| buf.as_mut_slice()),
         )
         .unwrap();
-    for slot in &results[..2] {
+    for slot in &results[..3] {
         assert_eq!(
             slot.as_ref().unwrap_err().state(),
             FailureState::NotAttempted
         );
     }
-    assert!(results[2].is_ok());
-    assert_eq!(buffers, [[0; 4], [0; 4], *b"data"]);
+    assert!(results[3].is_ok());
+    assert_eq!(buffers, [[0; 4], [0; 4], [0; 4], *b"data"]);
 
     let pairs = [
         ExtentPair::from_os_paths(&source, 0, &victim.join("."), 0, None),

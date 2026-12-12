@@ -362,12 +362,16 @@ fn roots<P: AsRef<Path>>(
     }
     let exact = kind == TransferKind::CopyTree;
     let destination = normalize(destination, max_path_bytes).map_err(IndexedError::unattributed)?;
+    // Validate exactly the spelling that was normalized. AsRef may execute
+    // caller code and is not guaranteed to return the same path twice.
+    let mut originals = Vec::with_capacity(sources.len());
     let mut tasks = Vec::with_capacity(sources.len());
     let separate_destinations = options.layout != CopyLayout::Contents;
     let mut seen_sources = BTreeSet::new();
     let mut seen_destinations = BTreeSet::new();
     for (root, source) in sources.iter().enumerate() {
         let original = source.as_ref();
+        originals.push(original);
         let source = normalize(original, max_path_bytes).map_err(|e| IndexedError::at(root, e))?;
         let dest = if exact || !separate_destinations {
             destination.clone()
@@ -421,7 +425,7 @@ fn roots<P: AsRef<Path>>(
             return Err(contract("transfer: invalid metadata cardinality"));
         }
         for (task, metadata) in batch.iter_mut().zip(metadata) {
-            let requested = sources[task.root].as_ref();
+            let requested = originals[task.root];
             if !metadata.is_dir() && (exact || requires_directory(requested)) {
                 return Err(IndexedError::at(
                     task.root,
