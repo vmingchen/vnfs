@@ -18,7 +18,7 @@ vfsi-local = { workspace = true }
 vfsi-sync = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

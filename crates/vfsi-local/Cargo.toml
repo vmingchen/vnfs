@@ -18,7 +18,7 @@ vfsi-core = { workspace = true }
 vfsi-sync = { workspace = true }
 
 [dev-dependencies]
-proptest = "1"
+proptest = "1.12.0"
 vfsi-sync = { workspace = true, features = ["test-support"] }
 
 [lints]

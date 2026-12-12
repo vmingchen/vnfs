@@ -14,7 +14,7 @@ crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 vfsi-core = { workspace = true }
-libc = "0.2"
+libc = "0.2.191"
 libntirpc-sys = { workspace = true }
 vfsi-sync = { workspace = true }
 vfsi-nfs = { workspace = true, features = ["server-copy"] }
@@ -23,10 +23,10 @@ vfsi-posix = { workspace = true }
 vfsi-smb = { workspace = true, features = ["server-copy"] }
 
 [build-dependencies]
-cbindgen = "0.29"
+cbindgen = "0.29.4"
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = "3.27.0"
 vfsi-sync = { workspace = true, features = ["test-support"] }
 
 [package.metadata.docs.rs]
