@@ -7,6 +7,37 @@ use vfsi_nfs::mount::decode_mount_field;
 use vfsi_sync::DEFAULT_READ_ALLV_MAX_TOTAL_BYTES;
 
 #[test]
+fn auto_projects_mutation_paths_once_even_on_failure() {
+    struct Once(&'static str, std::cell::Cell<bool>);
+    impl AsRef<Path> for Once {
+        fn as_ref(&self) -> &Path {
+            assert!(!self.1.replace(true), "repeated projection of {}", self.0);
+            Path::new(self.0)
+        }
+    }
+    let once = |path| Once(path, std::cell::Cell::new(false));
+    let root = tempfile::tempdir().unwrap();
+    let client = Auto::new(root.path()).unwrap();
+    let dirs = [
+        crate::MkDirOp::new(once("/requested"), 0o700),
+        crate::MkDirOp::new(once("/invalid/."), 0o700),
+    ];
+    let outcomes = client.vmkdir_impl(&dirs).unwrap();
+    assert!(outcomes[0].is_ok() && outcomes[1].is_err());
+    assert!(root.path().join("requested").is_dir());
+    assert!(!root.path().join("invalid").exists());
+    let pairs = || [(once("/missing"), once("/dest"))];
+    assert!(client.vcopy_impl(&pairs(), Default::default()).unwrap()[0].is_err());
+    assert!(client.vhardlink_impl(&pairs()).unwrap()[0].is_err());
+    assert!(
+        client
+            .vrename_impl(&pairs(), crate::RenameMode::Replace)
+            .unwrap()[0]
+            .is_err()
+    );
+}
+
+#[test]
 fn auto_empty_batches_do_not_read_mounts() {
     let root = tempfile::tempdir().unwrap();
     let client = Auto::new(root.path()).unwrap();

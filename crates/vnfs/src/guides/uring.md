@@ -67,7 +67,7 @@ let (fs, telemetry) = Uring::with_telemetry("/data", options)?;
 # }
 ```
 
-`cached_reads(true)` probes the kernel page cache with `RWF_NOWAIT` twice per
+`with_cached_reads(true)` probes the kernel page cache with `RWF_NOWAIT` twice per
 cohort of 16 small reads (each at most 64 KiB). Two full hits select ordinary
 positional reads for that cohort; a miss switches the remainder of the batch
 to bounded ring waves. A mixed or evicted cohort can block on up to 14 unprobed
@@ -77,7 +77,7 @@ unsupported filesystems disable probing for that client and restore direct
 owned reads for subsequent bounded cohorts. This is an execution
 policy over the existing kernel page cache, not a new client-side data cache.
 
-`syscall_writes(true)` selects the shared ordered positional-write executor,
+`with_syscall_writes(true)` selects the shared ordered positional-write executor,
 avoiding worker wakeups and the owned scratch copy for buffered writes. It
 retains independent per-input outcomes; a failed write is not replayed. It
 does not add atomicity or durability. Neither

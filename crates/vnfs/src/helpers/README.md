@@ -127,7 +127,7 @@ YAML loading, automatic temporary-root selection, file permissions, and cleanup
 guards are intentionally not included in this initial helper.
 
 Tests cover local semantics and injected partial failures. The live NFS test
-compares compound counts against the same tree created with `batch_size(1)`:
+compares compound counts against the same tree created with a batch size of one.
 
 ```sh
 VFSI_NFS_SERVER=127.0.0.1:2049 VFSI_NFS_REQUIRED=1 \
@@ -175,7 +175,7 @@ copy route and neither progress nor permission preservation is requested.
 Transfers across incompatible routes use bounded reads and writes on open
 handles. Native COPY sets `bytes_copied` to `None`. Links and special objects
 are rejected unless explicitly skipped. New files initially use mode 0600;
-`preserve_permissions(true)` applies source file permission bits after completion
+`with_preserve_permissions(true)` applies source file permission bits after completion
 and fails if the backend cannot supply/apply them. It does not preserve directory
 modes, ownership, timestamps, ACLs, sparse layout or hard-link topology.
 

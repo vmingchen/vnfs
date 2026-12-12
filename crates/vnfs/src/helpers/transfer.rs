@@ -314,11 +314,24 @@ fn fields() -> Attributes {
     Attributes::MODE | Attributes::SIZE | Attributes::identity()
 }
 fn mapped(error: IndexedError, tasks: &[impl std::borrow::Borrow<Task>]) -> IndexedError {
+    mapped_path(error, tasks, |task| &task.source)
+}
+fn destination_error(
+    error: IndexedError,
+    tasks: &[impl std::borrow::Borrow<Task>],
+) -> IndexedError {
+    mapped_path(error, tasks, |task| &task.destination)
+}
+fn mapped_path(
+    error: IndexedError,
+    tasks: &[impl std::borrow::Borrow<Task>],
+    path: impl Fn(&Task) -> &Path,
+) -> IndexedError {
     match error.index() {
         Some(index) => match tasks.get(index).map(std::borrow::Borrow::borrow) {
             Some(task) => error
                 .map_index(|_| task.root)
-                .with_context("transfer", &task.source),
+                .with_context("transfer", path(task)),
             None => contract("transfer: invalid batch error index"),
         },
         None => error,
@@ -1007,7 +1020,7 @@ fn ensure_dirs(
             {
                 let task = &mut tasks[index];
                 let attrs = fs.symlink_attrs(&task.destination).map_err(|error| {
-                    mapped(IndexedError::at(0, error), std::slice::from_ref(task))
+                    destination_error(IndexedError::at(0, error), std::slice::from_ref(task))
                 })?;
                 if !attrs.is_dir() {
                     return Err(invalid(task.root, &task.destination));
@@ -1032,7 +1045,12 @@ fn ensure_dirs(
                     )?;
                 }
             }
-            Err(error) => return Err(mapped(IndexedError::at(index, error.into_cause()), tasks)),
+            Err(error) => {
+                return Err(destination_error(
+                    IndexedError::at(index, error.into_cause()),
+                    tasks,
+                ));
+            }
         }
     }
     Ok(())
@@ -1506,9 +1524,13 @@ fn copy_batch(
                 OpenOp::new(&t.destination, OpenFlags::WRITE | OpenFlags::CREATE_NEW).mode(0o600)
             })
             .collect();
-        let handles = fs.open_batch(&requests).map_err(|e| mapped(e, tasks))?;
+        let handles = fs
+            .open_batch(&requests)
+            .map_err(|e| destination_error(e, tasks))?;
         let valid = handles.len() == tasks.len();
-        let close = fs.close_files(handles).map_err(|e| mapped(e, tasks));
+        let close = fs
+            .close_files(handles)
+            .map_err(|e| destination_error(e, tasks));
         if !valid {
             return Err(contract(
                 "transfer: invalid native COPY reservation cardinality",
@@ -1517,7 +1539,7 @@ fn copy_batch(
         close?;
         let pairs: Vec<_> = tasks.iter().map(|t| (&t.source, &t.destination)).collect();
         fs.copies_all(&pairs, CopyOptions::default())
-            .map_err(|e| mapped(e, tasks))?;
+            .map_err(|e| destination_error(e, tasks))?;
         summary.files_copied += tasks.len() as u64;
         summary.bytes_copied = None;
         return Ok(());
@@ -1577,7 +1599,7 @@ fn copy_batch(
                         state.skipped.insert(task.root);
                     }
                     Err(error) => {
-                        return Err(mapped(
+                        return Err(destination_error(
                             IndexedError::at(0, error.into_cause()),
                             std::slice::from_ref(task),
                         ));
@@ -1593,7 +1615,9 @@ fn copy_batch(
                 .iter()
                 .map(|t| OpenOp::new(&t.destination, flags).mode(0o600))
                 .collect();
-            destinations = fs.open_batch(&requests).map_err(|e| mapped(e, tasks))?;
+            destinations = fs
+                .open_batch(&requests)
+                .map_err(|e| destination_error(e, tasks))?;
             if destinations.len() != tasks.len() {
                 return Err(contract("transfer: invalid destination OPEN cardinality"));
             }
@@ -1622,7 +1646,7 @@ fn copy_batch(
                 });
             let read = fs
                 .read_batch(reads, ReadOptions::new())
-                .map_err(|e| active_error(e, &active, &selected, tasks))?;
+                .map_err(|e| active_error(e, &active, &selected, tasks, |t| &t.source))?;
             if read.len() != active.len() {
                 return Err(contract("transfer: invalid READ cardinality"));
             }
@@ -1664,7 +1688,7 @@ fn copy_batch(
                 .collect();
             let written = fs
                 .write_batch(&writes, WriteOptions::new().with_write_all(true))
-                .map_err(|e| active_error(e, &active, &selected, tasks))?;
+                .map_err(|e| active_error(e, &active, &selected, tasks, |t| &t.destination))?;
             if written.len() != read.len() {
                 return Err(contract("transfer: invalid WRITE cardinality"));
             }
@@ -1729,7 +1753,7 @@ fn copy_batch(
                 })
                 .unzip();
             fs.setattrs_all(&updates)
-                .map_err(|e| mapped(e, &completed))?;
+                .map_err(|e| destination_error(e, &completed))?;
         }
         Ok(())
     })();
@@ -1770,6 +1794,7 @@ fn active_error(
     active: &[usize],
     selected: &[usize],
     tasks: &[Task],
+    path: impl Fn(&Task) -> &Path,
 ) -> IndexedError {
     if let Some(task) = error
         .index()
@@ -1779,7 +1804,7 @@ fn active_error(
     {
         error
             .map_index(|_| task.root)
-            .with_context("transfer", &task.source)
+            .with_context("transfer", path(task))
     } else {
         error
     }
@@ -1902,7 +1927,7 @@ fn prepare_replace(
     }
     if let Some(index) = failure {
         let (task, outcome) = observed.into_iter().nth(index).unwrap();
-        return Err(mapped(
+        return Err(destination_error(
             IndexedError::at(0, outcome.unwrap_err().into_cause()),
             std::slice::from_ref(task),
         ));
@@ -1914,7 +1939,7 @@ fn prepare_replace(
             crate::RemoveMode::Entry,
             crate::RemoveOptions::new(),
         )
-        .map_err(|e| mapped(e, &existing))?;
+        .map_err(|e| destination_error(e, &existing))?;
     }
     Ok(())
 }
@@ -2138,7 +2163,7 @@ fn prepare_rename_fallback(
     }
     match fs.symlink_attrs(&task.destination) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(mapped(IndexedError::at(0, error), tasks)),
+        Err(error) => return Err(destination_error(IndexedError::at(0, error), tasks)),
         Ok(target) => {
             if same_file(
                 fs,

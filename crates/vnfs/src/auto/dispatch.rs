@@ -2,6 +2,15 @@
 
 use super::*;
 
+// Project caller-owned operands once before routing. Fallback and error
+// reporting must use the same names as the initial resolution.
+fn pair_paths<P: AsRef<Path>, Q: AsRef<Path>>(pairs: &[(P, Q)]) -> Vec<(&Path, &Path)> {
+    pairs
+        .iter()
+        .map(|(from, to)| (from.as_ref(), to.as_ref()))
+        .collect()
+}
+
 impl Auto {
     pub(crate) fn limits_impl(&self) -> ResourceLimits {
         self.limits
@@ -255,10 +264,11 @@ impl Auto {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
+        let pairs = pair_paths(pairs);
         let mounts = read_mounts(false);
         let (sources, links): (Vec<_>, Vec<_>) = pairs
             .iter()
-            .map(|(source, link)| self.resolve_entry_pair(source.as_ref(), link.as_ref(), &mounts))
+            .map(|(source, link)| self.resolve_entry_pair(source, link, &mounts))
             .unzip();
         let mut output = Vec::with_capacity(pairs.len());
         let mut start = 0;
@@ -286,7 +296,7 @@ impl Auto {
                         libc::EXDEV,
                     )))
                 };
-                output.push(result.map_err(|error| error.with_context("vhardlink", link.as_ref())));
+                output.push(result.map_err(|error| error.with_context("vhardlink", *link)));
             }
             start = end;
         }
@@ -596,20 +606,21 @@ impl Auto {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
+        let operands: Vec<_> = paths.iter().map(crate::MkDirOp::path).collect();
         let mut seen = std::collections::HashSet::with_capacity(paths.len());
         let mut slots = (0..paths.len()).map(|_| None).collect::<Vec<_>>();
-        for (index, op) in paths.iter().enumerate() {
-            if vfsi_core::path::terminal_dot(op.path()) || !seen.insert(op.path()) {
+        for (index, &path) in operands.iter().enumerate() {
+            if vfsi_core::path::terminal_dot(path) || !seen.insert(path) {
                 slots[index] = Some(Err(OpError::not_attempted(std::io::Error::from(
                     std::io::ErrorKind::InvalidInput,
                 ))
-                .with_context("vmkdir", op.path())));
+                .with_context("vmkdir", path)));
             }
         }
         let mounts = read_mounts(true);
-        let resolved: Vec<_> = paths
+        let resolved: Vec<_> = operands
             .iter()
-            .map(|op| self.resolve(op.path(), &mounts))
+            .map(|path| self.resolve(path, &mounts))
             .collect();
         let mut start = 0;
         while start < paths.len() {
@@ -636,7 +647,7 @@ impl Auto {
                             .next()
                             .expect("validated directory route count")
                             .map_err(|error| {
-                                error.with_context("vmkdir", paths[start + offset].path())
+                                error.with_context("vmkdir", operands[start + offset])
                             }),
                     );
                 }
@@ -710,28 +721,28 @@ impl Auto {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
+        let pairs = pair_paths(pairs);
         let mounts = read_mounts(false);
         let mut sources: Vec<_> = pairs
             .iter()
             .map(|(from, _)| {
                 if options.follow_source_symlinks() {
-                    self.resolve(from.as_ref(), &mounts)
+                    self.resolve(from, &mounts)
                 } else {
-                    self.resolve_entry(from.as_ref(), &mounts)
+                    self.resolve_entry(from, &mounts)
                 }
             })
             .collect();
         let mut targets: Vec<_> = pairs
             .iter()
-            .map(|(_, to)| self.resolve(to.as_ref(), &mounts))
+            .map(|(_, to)| self.resolve(to, &mounts))
             .collect();
         let mut slots = (0..pairs.len()).map(|_| None).collect::<Vec<_>>();
         for (index, (source, target)) in sources.iter_mut().zip(&mut targets).enumerate() {
             if source.route.same_backend(&target.route) {
                 continue;
             }
-            let from = pairs[index].0.as_ref();
-            let to = pairs[index].1.as_ref();
+            let (from, to) = pairs[index];
             // Keep both operands under kernel resolution when the mounted
             // spelling still addresses the same eligible backend.
             let mounted_pair = if options.follow_source_symlinks() {
@@ -802,9 +813,8 @@ impl Auto {
                 .copied()
                 .zip(route_results(result, indices.len()))
             {
-                slots[index] = Some(
-                    result.map_err(|error| error.with_context("vcopy", pairs[index].1.as_ref())),
-                );
+                slots[index] =
+                    Some(result.map_err(|error| error.with_context("vcopy", pairs[index].1)));
             }
             start = end;
         }
@@ -1048,11 +1058,11 @@ impl Auto {
         paths: &[P],
         options: crate::ReadAllOptions,
     ) -> vfsi_core::VecResult<Vec<u8>> {
+        let paths: Vec<_> = paths.iter().map(AsRef::as_ref).collect();
         let mounts = read_mounts(false);
         let resolved: Vec<_> = paths
             .iter()
-            .map(|path| {
-                let path = path.as_ref();
+            .map(|&path| {
                 // Preserve the application root even when it maps to an
                 // ordinary subdirectory of a larger direct NFS export.
                 if vfsi_core::path::requires_directory(path) {
@@ -1096,9 +1106,9 @@ impl Auto {
                     )));
                 } else {
                     remaining -= bytes;
-                    output.push(outcome.map_err(|error| {
-                        error.with_context("vread", paths[start + index].as_ref())
-                    }));
+                    output.push(
+                        outcome.map_err(|error| error.with_context("vread", paths[start + index])),
+                    );
                 }
             }
             start = end;
@@ -1570,10 +1580,11 @@ impl Auto {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
+        let pairs = pair_paths(pairs);
         let mounts = read_mounts(false);
         let (sources, targets): (Vec<_>, Vec<_>) = pairs
             .iter()
-            .map(|(from, to)| self.resolve_entry_pair(from.as_ref(), to.as_ref(), &mounts))
+            .map(|(from, to)| self.resolve_entry_pair(from, to, &mounts))
             .unzip();
         let mut slots = (0..pairs.len()).map(|_| None).collect::<Vec<_>>();
         for (index, (source, target)) in sources.iter().zip(&targets).enumerate() {
@@ -1586,9 +1597,9 @@ impl Auto {
                 None
             };
             if let Some(cause) = cause {
-                slots[index] =
-                    Some(Err(OpError::not_attempted(cause)
-                        .with_context("vrename", pairs[index].0.as_ref())));
+                slots[index] = Some(Err(
+                    OpError::not_attempted(cause).with_context("vrename", pairs[index].0)
+                ));
             }
         }
         let mut start = 0;
@@ -1614,9 +1625,8 @@ impl Auto {
                 .copied()
                 .zip(route_results(result, indices.len()))
             {
-                slots[index] = Some(
-                    result.map_err(|error| error.with_context("vrename", pairs[index].0.as_ref())),
-                );
+                slots[index] =
+                    Some(result.map_err(|error| error.with_context("vrename", pairs[index].0)));
             }
             start = end;
         }

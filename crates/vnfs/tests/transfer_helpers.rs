@@ -2155,15 +2155,20 @@ fn batch_copy_error_or_close_error_retains_every_source() {
     for fault in [Fault::LostWrite, Fault::Close] {
         let (t, fs) = fixture();
         fs.fault.set(fault);
-        assert!(
-            move_items(
-                &fs,
-                &["/src/a", "/src/empty"],
-                "/out",
-                TransferOptions::new()
-            )
-            .is_err()
-        );
+        let error = move_items(
+            &fs,
+            &["/src/a", "/src/empty"],
+            "/out",
+            TransferOptions::new(),
+        )
+        .unwrap_err();
+        if fault == Fault::LostWrite {
+            assert_eq!(error.index(), Some(0));
+            assert_eq!(
+                vfsi_core::internal::errors::path(error.cause()),
+                Some(std::path::Path::new("/out/a"))
+            );
+        }
         assert!(t.path().join("src/a").exists());
         assert!(t.path().join("src/empty").exists());
         let calls = fs.calls.borrow();
@@ -2601,7 +2606,7 @@ fn replacement_preflight_errors_preserve_every_destination_and_original_root_ind
                 assert_eq!(error.cause().kind(), std::io::ErrorKind::PermissionDenied);
                 assert_eq!(
                     vfsi_core::internal::errors::path(error.cause()),
-                    Some(Path::new("/c"))
+                    Some(Path::new("/dst/c"))
                 );
             } else {
                 assert_eq!(error.index(), None);
