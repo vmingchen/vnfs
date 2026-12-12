@@ -913,8 +913,69 @@ def test_stale_reconnect_does_not_replace_a_recovered_session(monkeypatch):
         pool.shutdown()
 
 
+@pytest.mark.parametrize("interrupt_after", [False, True])
 @pytest.mark.parametrize("vector", [False, True])
-@pytest.mark.parametrize("interrupt_at", ["before", "after", "unlock"])
+def test_cancelled_registration_preserves_nested_open(
+    monkeypatch, interrupt_after, vector
+):
+    class Native:
+        def __init__(self):
+            self.opened = {}
+            self.serial = 0
+
+        def open(self, path, mode):
+            self.serial += 1
+            self.opened[self.serial] = path
+            return self.serial
+
+        def open_many(self, paths, modes):
+            return [self.open(path, mode) for path, mode in zip(paths, modes)]
+
+        def close_many(self, fds):
+            for fd in fds:
+                del self.opened[fd]
+
+        def pread(self, fd, length, offset):
+            return self.opened[fd].encode()[offset : offset + length]
+
+        def shutdown(self):
+            self.opened.clear()
+
+    pool = _ClientPool(SimpleNamespace(NfsClient=Native), ())
+    native = pool._clients[0]._native
+    nested = []
+    register = pool._register
+
+    def interrupted_register(owner, fd, session, *args):
+        if native.opened[fd] != "outer":
+            return register(owner, fd, session, *args)
+        if interrupt_after:
+            register(owner, fd, session, *args)
+        # A signal handler can use the same pool under both reentrant locks.
+        nested.append(pool.open("nested", "rb"))
+        raise KeyboardInterrupt("outer cancelled")
+
+    monkeypatch.setattr(pool, "_register", interrupted_register)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="outer cancelled"):
+            if vector:
+                pool.open_many(["first", "outer"], ["rb", "rb"])
+            else:
+                pool.open("outer", "rb")
+        assert list(native.opened.values()) == ["nested"]
+        assert list(pool._fds) == nested
+        assert not pool._deferred_close
+        later = pool.open("later", "rb")
+        assert later != nested[0]
+        assert pool.pread(nested[0], 10, 0) == b"nested"
+        pool.close_many([nested[0], later])
+        assert not native.opened
+    finally:
+        pool.shutdown()
+
+
+@pytest.mark.parametrize("vector", [False, True])
+@pytest.mark.parametrize("interrupt_at", ["allocate", "before", "after", "unlock"])
 @pytest.mark.parametrize("close_fails_once", [False, True])
 def test_cancelled_open_registration_reclaims_native_fds(
     monkeypatch, vector, interrupt_at, close_fails_once
@@ -946,14 +1007,27 @@ def test_cancelled_open_registration_reclaims_native_fds(
     cancelled = KeyboardInterrupt("registration interrupted")
     register = pool._register
 
-    def interrupted_register(owner, fd, session):
+    def interrupted_register(owner, fd, session, *args):
         if fd != (12 if vector else 11):
-            return register(owner, fd, session)
+            return register(owner, fd, session, *args)
         if interrupt_at == "after":
-            register(owner, fd, session)
+            register(owner, fd, session, *args)
         raise cancelled
 
-    if interrupt_at == "unlock":
+    if interrupt_at == "allocate":
+        tokens = pool._fd_tokens
+
+        class InterruptedTokens:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                pool._fd_tokens = tokens
+                next(tokens)
+                raise cancelled
+
+        monkeypatch.setattr(pool, "_fd_tokens", InterruptedTokens())
+    elif interrupt_at == "unlock":
         lock = pool._lock
 
         class InterruptOnBatchUnlock:

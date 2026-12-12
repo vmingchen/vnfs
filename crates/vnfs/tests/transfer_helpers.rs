@@ -13,6 +13,7 @@ enum Fault {
     StreamOffset(u64),
     ShortRead,
     EarlyEof(usize),
+    ShortNativeCopy,
     BadRead,
     BadWrite,
     WrongOffset,
@@ -413,7 +414,16 @@ impl Vfsi for Harness {
         options: vnfs::files::CopyOptions,
     ) -> vfsi_core::VecResult<()> {
         self.calls.borrow_mut().copies += 1;
-        self.fs.vcopy(p, options)
+        let results = self.fs.vcopy(p, options)?;
+        if self.fault.get() == Fault::ShortNativeCopy {
+            for ((source, destination), result) in p.iter().zip(&results) {
+                if result.is_ok() && source.as_ref() == Path::new("/src/nested/b") {
+                    // A native whole-file copy can return success at premature EOF.
+                    self.fs.truncate(destination.as_ref(), 2)?;
+                }
+            }
+        }
+        Ok(results)
     }
     fn vremove<P: AsRef<Path>>(
         &self,
@@ -492,7 +502,9 @@ impl Vfsi for Harness {
                     ))
                 })
                 .collect()),
-            Fault::RejectedRename => Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+            Fault::RejectedRename | Fault::ShortNativeCopy => {
+                Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+            }
             Fault::LostRename => {
                 self.fs
                     .renames_all(p, options)
@@ -2384,6 +2396,57 @@ fn move_never_falls_back_on_unknown_or_malformed_rename_outcomes() {
         assert_eq!(std::fs::read(root.path().join("src/a")).unwrap(), payload());
         assert!(root.path().join("src/empty").exists());
         assert!(!root.path().join("out/a").exists());
+    }
+}
+
+#[test]
+fn ordinary_native_copy_keeps_backend_eof_semantics_without_destination_probes() {
+    let (root, fs) = fixture();
+    fs.fault.set(Fault::ShortNativeCopy);
+    let result = copy_items(
+        &fs,
+        &["/src/nested/b"],
+        "/dst",
+        TransferOptions::new().with_existing(Existing::Replace),
+    )
+    .unwrap();
+    assert_eq!(result.bytes_copied, None);
+    assert_eq!(std::fs::read(root.path().join("dst/b")).unwrap(), b"se");
+    assert!(fs.calls.borrow().destination_probes.is_empty());
+}
+
+#[test]
+fn short_native_copy_retains_move_sources_including_nested_files() {
+    for nested in [false, true] {
+        let (root, fs) = fixture();
+        fs.fault.set(Fault::ShortNativeCopy);
+        let (source, destination) = if nested {
+            ("/src/nested", "out/nested/b")
+        } else {
+            ("/src/nested/b", "out/b")
+        };
+        let error = move_items(
+            &fs,
+            &["/src/a", source],
+            "/out",
+            TransferOptions::new().with_existing(Existing::Replace),
+        )
+        .unwrap_err();
+        assert_eq!(error.index(), Some(1));
+        assert_eq!(error.cause().kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(std::fs::read(root.path().join(destination)).unwrap(), b"se");
+        assert_eq!(std::fs::read(root.path().join("src/a")).unwrap(), payload());
+        assert_eq!(
+            std::fs::read(root.path().join("src/nested/b")).unwrap(),
+            b"second"
+        );
+        let calls = fs.calls.borrow();
+        assert_eq!(calls.copies, if nested { 2 } else { 1 });
+        assert_eq!(
+            calls.metadata.last().copied(),
+            Some(if nested { 1 } else { 2 })
+        );
+        assert_eq!(calls.removes, 0);
     }
 }
 

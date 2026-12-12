@@ -25,7 +25,7 @@ from copy import copy
 from functools import partial
 from glob import has_magic
 from ipaddress import IPv6Address
-from itertools import groupby
+from itertools import count, groupby, islice
 from stat import S_ISCHR, S_ISDIR, S_ISREG
 from stringprep import in_table_b1, map_table_b2
 from unicodedata import normalize, unidata_version
@@ -1637,7 +1637,7 @@ class _ClientPool:
         self._next_client = 0
         # Keep ordinary invalid descriptors such as -1 invalid at the public
         # seam. Virtual handles occupy a remote, monotonically decreasing range.
-        self._next_fd = -(1 << 62)
+        self._fd_tokens = count(-(1 << 62), -1)
         self._fds = {}
         self._deferred_close = set()
         self._closed_generation = 0
@@ -1712,56 +1712,43 @@ class _ClientPool:
             raise ValueError("filesystem is closed")
         return clients[owner]
 
-    def _register(self, owner, native_fd, session):
+    def _register(self, owner, native_fd, session, token=None):
         with self._lock:
             if owner >= len(self._clients):
                 raise ValueError("filesystem is closed")
             if self._clients[owner]._session is not session:
                 raise OSError(errno.ESTALE, "session changed while opening files")
-            token = self._next_fd
-            self._next_fd -= 1
+            if token is None:
+                token = next(self._fd_tokens)
             self._fds[token] = (owner, native_fd, session.generation)
             return token
 
-    def _defer_opened(self, owner, descriptors, first, session):
+    def _defer_opened(self, owner, descriptors, tokens, session):
         if owner >= len(self._clients) or self._clients[owner]._session is not session:
             # Shutdown or reconnect owns cleanup of the original session.
             return ()
-        self._next_fd = first - len(descriptors)
-        tokens = range(first, self._next_fd, -1)
+        if tokens is None:
+            # Interrupted before registration. Any partially allocated tokens
+            # were never published and need not be reused.
+            tokens = list(islice(self._fd_tokens, len(descriptors)))
         for token, fd in zip(tokens, descriptors):
             self._fds[token] = (owner, fd, session.generation)
         self._deferred_close.update(tokens)
         return tokens
 
     def _register_opened(self, owner, descriptors, session):
-        # Caller holds the owner lock. Retain the complete native result if
-        # cancellation interrupts the pool lock or registration of a handle.
-        first = None
-        registered = None
-        pending = ()
+        # Reserve this call's exact tokens before publishing any descriptor.
+        # A signal handler can open another file under both reentrant locks.
+        tokens = None
         try:
             with self._lock:
-                first = self._next_fd
-                try:
-                    registered = [
-                        self._register(owner, fd, session) for fd in descriptors
-                    ]
-                except BaseException:
-                    pending = self._defer_opened(owner, descriptors, first, session)
-                    raise
-            return registered
+                tokens = list(islice(self._fd_tokens, len(descriptors)))
+                for token, fd in zip(tokens, descriptors):
+                    self._register(owner, fd, session, token)
+            return tokens
         except BaseException as error:
-            if first is None:
-                with self._lock:
-                    pending = self._defer_opened(
-                        owner, descriptors, self._next_fd, session
-                    )
-            elif registered is not None:
-                # Unlock can be interrupted after registration. These tokens
-                # already have owners; avoid rewinding the shared allocator.
-                pending = registered
-                self.defer_close_many(pending)
+            with self._lock:
+                pending = self._defer_opened(owner, descriptors, tokens, session)
             if pending:
                 cleanup = self._close_setup_handles(pending, len(pending))
                 if cleanup is not None and cleanup is not error:

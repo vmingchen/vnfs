@@ -21,7 +21,9 @@ fn required() -> bool {
 }
 
 fn scalar_descriptor_lifetime(exclusive: bool) {
-    let Some(mut fs) = connect() else { return };
+    let Some(mut fs) = connect_open_fixture() else {
+        return;
+    };
     let root = format!("/vfsi-scalar-owner-{}-{exclusive}", std::process::id());
     let path = std::path::PathBuf::from(format!("{root}/file"));
     fs.ensure_dir_impl(Path::new(&root), 0o755).unwrap();
@@ -115,11 +117,11 @@ fn exclusive_open_cleanup_preserves_times_across_mixed_compound_chunks() {
         .parse::<u32>()
         .unwrap();
     let mut client = NfsClient::connect_minor(&server, minor).unwrap();
-    let root = client.root().clone();
+    let root = raw_open_root(&mut client);
     client.test_limit_compound_operations(8); // SEQUENCE + two three-op OPENs.
     for mixed in [false, true] {
         let name = format!("vfsi-exclusive-times-{}-{mixed}", std::process::id());
-        let dir = client.mkdir(&root, &name).unwrap();
+        let dir = raw_open_directory(&mut client, &root, &name);
         let names: Vec<Vec<u8>> = (0..if mixed { 4 } else { 1 })
             .map(|index| format!("file-{index}").into_bytes())
             .collect();
@@ -137,7 +139,7 @@ fn exclusive_open_cleanup_preserves_times_across_mixed_compound_chunks() {
                 // A known old timestamp also proves cleanup does not modify
                 // earlier nonexclusive requests when interpreting later replies.
                 client
-                    .setattr_values(&fh, None, None, Some((123, 456)), Some((123, 456)))
+                    .setattr_values(&fh, Some(0o600), None, Some((123, 456)), Some((123, 456)))
                     .unwrap();
                 existing_times.push(
                     client
@@ -1444,7 +1446,54 @@ fn short_reads_handle_eof_and_requests_beyond_the_file() {
     }
 }
 
+fn test_root() -> String {
+    std::env::var("VFSI_NFS_TEST_ROOT")
+        .unwrap_or_default()
+        .trim_matches('/')
+        .to_owned()
+}
+
+// Raw OPEN compounds walk from PUTROOTFH. Use the same root for their
+// namespace paths and the parent handle used to create/remove test fixtures.
+#[cfg(feature = "test-faults")]
+fn raw_open_root(client: &mut NfsClient) -> vfsi_nfs::client::NfsFh {
+    client
+        .resolve(test_root().as_bytes())
+        .expect("resolve NFS test root")
+}
+
+#[cfg(feature = "test-faults")]
+fn raw_open_directory(
+    client: &mut NfsClient,
+    parent: &vfsi_nfs::client::NfsFh,
+    name: &str,
+) -> vfsi_nfs::client::NfsFh {
+    let dir = client.mkdir(parent, name).unwrap();
+    // Raw CREATE omits MODE. Some servers default to 000, which prevents
+    // an unprivileged test owner from creating files inside the fixture.
+    client.setattr(&dir, Some(0o700), None).unwrap();
+    dir
+}
+
+#[cfg(feature = "test-faults")]
+fn raw_open_path(path: String) -> Vec<u8> {
+    let root = test_root();
+    if root.is_empty() {
+        path.into_bytes()
+    } else {
+        format!("{root}/{path}").into_bytes()
+    }
+}
+
+fn connect_open_fixture() -> Option<NfsVecFs> {
+    connect_at(&Path::new("/").join(test_root()))
+}
+
 fn connect() -> Option<NfsVecFs> {
+    connect_at(Path::new("/"))
+}
+
+fn connect_at(root: &Path) -> Option<NfsVecFs> {
     let server = match std::env::var("VFSI_NFS_SERVER") {
         Ok(server) => server,
         Err(_) => {
@@ -1455,12 +1504,16 @@ fn connect() -> Option<NfsVecFs> {
             return None;
         }
     };
-    let client = match std::env::var("VFSI_NFS_MINOR").as_deref() {
-        Ok("1") => NfsVecFs::connect_minor(&server, 1),
-        Ok("2") => NfsVecFs::connect_minor(&server, 2),
+    let minor = match std::env::var("VFSI_NFS_MINOR").as_deref() {
+        Ok("1") => Some(1),
+        Ok("2") => Some(2),
         Ok(value) => panic!("unsupported VFSI_NFS_MINOR={value}"),
-        Err(_) => NfsVecFs::connect(&server),
+        Err(_) => None,
     };
+    let client = vfsi_nfs::NfsClientBuilder::new(server)
+        .root(root)
+        .minor_version(minor)
+        .connect();
     Some(client.expect("connect to configured NFS server"))
 }
 
@@ -2141,18 +2194,16 @@ fn openv_repacks_variable_length_names_for_encoded_byte_limit() {
         .map(|value| value.parse::<u32>().expect("NFS minor version"))
         .unwrap_or(2);
     let mut client = NfsClient::connect_minor(&server, minor).expect("connect NFS client");
-    let root = client.root().clone();
+    let root = raw_open_root(&mut client);
     let dirname = format!("vfsi-nfs-byte-path-{}", std::process::id());
-    let dir = client
-        .mkdir(&root, &dirname)
-        .expect("create test directory");
+    let dir = raw_open_directory(&mut client, &root, &dirname);
     let names: Vec<String> = (0..4)
         .map(|index| format!("{index}-{}", "x".repeat(236)))
         .collect();
     let opens: Vec<PathOpenOp> = names
         .iter()
         .map(|name| PathOpenOp {
-            path: format!("{dirname}/{name}").into_bytes(),
+            path: raw_open_path(format!("{dirname}/{name}")),
             access: nfsv41_sys::OPEN4_SHARE_ACCESS_BOTH,
             create: OpenCreate::Unchecked,
             mode: None,
@@ -2178,7 +2229,7 @@ fn openv_repacks_variable_length_names_for_encoded_byte_limit() {
 #[cfg(feature = "test-faults")]
 #[test]
 fn failed_strict_open_quarantines_an_unconfirmed_cleanup_handle() {
-    let Some(mut fs) = connect() else {
+    let Some(mut fs) = connect_open_fixture() else {
         eprintln!("skipping NFS integration test: VFSI_NFS_SERVER not set");
         return;
     };
@@ -2255,7 +2306,9 @@ fn failed_strict_open_quarantines_an_unconfirmed_cleanup_handle() {
 
 #[test]
 fn reconnect_restores_independent_opens_after_rename() {
-    let Some(mut fs) = connect() else { return };
+    let Some(mut fs) = connect_open_fixture() else {
+        return;
+    };
     let path = format!("/vfsi-reconnect-opens-{}", std::process::id());
     let renamed = format!("{path}-renamed");
     fs.vwrite_impl(&borrow_writes(&[vfsi_sync::WriteOp::from_path(
@@ -3163,9 +3216,9 @@ fn raw_open_outcome_fixture(label: &str) -> Option<(NfsClient, vfsi_nfs::client:
         .parse()
         .unwrap();
     let mut client = NfsClient::connect_minor(&server, minor).unwrap();
-    let root = client.root().clone();
+    let root = raw_open_root(&mut client);
     let name = format!("vfsi-open-outcomes-{label}-{}", std::process::id());
-    let directory = client.mkdir(&root, &name).unwrap();
+    let directory = raw_open_directory(&mut client, &root, &name);
     Some((client, directory, name))
 }
 
@@ -3183,7 +3236,7 @@ fn raw_open_outcomes_keep_successful_owners_around_a_failed_input_without_replay
             path: if *leaf == "/" {
                 b"/".to_vec()
             } else {
-                format!("{name}/{leaf}").into_bytes()
+                raw_open_path(format!("{name}/{leaf}"))
             },
             access: nfsv41_sys::OPEN4_SHARE_ACCESS_BOTH,
             create: if index == 2 {
@@ -3226,7 +3279,7 @@ fn raw_open_outcomes_keep_successful_owners_around_a_failed_input_without_replay
     for leaf in ["first", "last"] {
         client.remove(&directory, leaf).unwrap();
     }
-    let root = client.root().clone();
+    let root = raw_open_root(&mut client);
     client.remove(&root, &name).unwrap();
 }
 
@@ -3243,7 +3296,7 @@ fn raw_open_outcomes_preserve_earlier_handles_and_exact_unsent_or_uncertain_chun
         client.max_ops = 24;
         let requests: Vec<_> = (0..16)
             .map(|index| PathOpenOp {
-                path: format!("{name}/file-{index}").into_bytes(),
+                path: raw_open_path(format!("{name}/file-{index}")),
                 access: nfsv41_sys::OPEN4_SHARE_ACCESS_BOTH,
                 create: OpenCreate::Exclusive,
                 mode: Some(0o600),
@@ -3308,7 +3361,7 @@ fn raw_open_outcomes_preserve_earlier_handles_and_exact_unsent_or_uncertain_chun
         for index in 0..successes + unknown {
             client.remove(&directory, &format!("file-{index}")).unwrap();
         }
-        let root = client.root().clone();
+        let root = raw_open_root(&mut client);
         client.remove(&root, &name).unwrap();
     }
 }
@@ -3322,7 +3375,7 @@ fn raw_open_finalization_failure_retains_siblings_and_defers_only_its_own_cleanu
     };
     let requests: Vec<_> = (0..3)
         .map(|index| PathOpenOp {
-            path: format!("{name}/file-{index}").into_bytes(),
+            path: raw_open_path(format!("{name}/file-{index}")),
             access: nfsv41_sys::OPEN4_SHARE_ACCESS_BOTH,
             create: OpenCreate::Exclusive,
             mode: Some(0o600),
@@ -3355,10 +3408,12 @@ fn raw_open_finalization_failure_retains_siblings_and_defers_only_its_own_cleanu
         1,
         "only failed input transfers its cleanup owner"
     );
-    assert!(
-        client.lookup(&directory, b"file-1").is_ok(),
-        "no rollback of confirmed creation"
-    );
+    let created = client
+        .lookup(&directory, b"file-1")
+        .expect("no rollback of confirmed creation");
+    // The injected failure precedes mode finalization. Permit the owner to
+    // reopen this fixture even on servers that initially create mode 000.
+    client.setattr(&created, Some(0o600), None).unwrap();
 
     // Empty vectors do no I/O, including deferred cleanup.
     let _ = vfsi_nfs::compound::thread_compound_stats();
@@ -3390,14 +3445,16 @@ fn raw_open_finalization_failure_retains_siblings_and_defers_only_its_own_cleanu
     for index in 0..3 {
         client.remove(&directory, &format!("file-{index}")).unwrap();
     }
-    let root = client.root().clone();
+    let root = raw_open_root(&mut client);
     client.remove(&root, &name).unwrap();
 }
 
 #[cfg(feature = "test-faults")]
 #[test]
 fn native_open_outcomes_keep_registered_siblings_and_deferred_failed_cleanup() {
-    let Some(mut fs) = connect() else { return };
+    let Some(mut fs) = connect_open_fixture() else {
+        return;
+    };
     let root = PathBuf::from(format!("/vfsi-native-open-owners-{}", std::process::id()));
     fs.mkdir_raw_impl(&root, 0o755).unwrap();
     let paths: Vec<_> = (0..3).map(|index| root.join(format!("f{index}"))).collect();
@@ -3465,7 +3522,9 @@ fn native_open_outcomes_keep_registered_siblings_and_deferred_failed_cleanup() {
 
 #[test]
 fn native_open_without_create_truncates_only_requested_targets() {
-    let Some(mut fs) = connect() else { return };
+    let Some(mut fs) = connect_open_fixture() else {
+        return;
+    };
     let root = PathBuf::from(format!("/vfsi-native-open-truncate-{}", std::process::id()));
     fs.mkdir_raw_impl(&root, 0o755).unwrap();
     let first = root.join("first");
@@ -3520,7 +3579,9 @@ fn native_open_without_create_truncates_only_requested_targets() {
 
 #[test]
 fn native_open_symlink_repairs_preserve_healthy_exclusive_siblings() {
-    let Some(mut fs) = connect() else { return };
+    let Some(mut fs) = connect_open_fixture() else {
+        return;
+    };
     let root = PathBuf::from(format!("/vfsi-native-open-symlink-{}", std::process::id()));
     fs.mkdir_raw_impl(&root, 0o755).unwrap();
     let target = root.join("target");

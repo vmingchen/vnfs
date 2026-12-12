@@ -528,13 +528,40 @@ mod tests {
         // The first reader fits with GETATTR, the next two cannot fit even
         // without it. A later sibling should still be opened in this batch.
         let original = fs.nfs.max_ops;
-        let limit = 5 + root.components().skip(1).count();
+        let limit = (5 + root.components().skip(1).count()).max(7);
         fs.nfs.max_ops = limit;
         crate::compound::thread_compound_stats();
         let opened =
             fs.open_readers_with_attrs(&[&shallow, &deep, &link, &shallow], AttrMask::SIZE);
         let missing =
             fs.open_readers_with_attrs(&[&shallow, &dir.join("missing"), &deep], AttrMask::SIZE);
+        // Plain readers use the same planner without a fused GETATTR.
+        // An oversized first path must not reject the batch before recovery.
+        let plain = [[&deep, &shallow], [&shallow, &deep]].map(|paths| {
+            fs.vopen_raw_impl(&paths.map(PathBuf::as_path), &[libc::O_RDONLY; 2], &[0; 2])
+                .map(|results| {
+                    results
+                        .into_iter()
+                        .map(|result| {
+                            let file = result.unwrap();
+                            let data = fs.read_raw_impl(&file, 0, 16).unwrap();
+                            fs.close_impl(&file).unwrap();
+                            data
+                        })
+                        .collect::<Vec<_>>()
+                })
+        });
+        // A rejected truncating OPEN must never enter reader recovery.
+        let mixed = fs
+            .vopen_raw_impl(
+                &[&shallow, &deep],
+                &[libc::O_RDONLY, libc::O_WRONLY | libc::O_TRUNC],
+                &[0; 2],
+            )
+            .unwrap();
+        for file in mixed.iter().flatten() {
+            fs.close_impl(file).unwrap();
+        }
         let max_ops = crate::compound::thread_compound_stats().3;
         fs.nfs.max_ops = original;
         if let Ok((files, _)) = &opened {
@@ -545,6 +572,22 @@ mod tests {
         fs.remove_impl(&root, true).unwrap();
         assert!(fs.open_files.is_empty());
         fs.shutdown().unwrap();
+        let [deep_first, shallow_first] = plain;
+        assert_eq!(
+            deep_first.unwrap(),
+            [b"data via link".as_slice(), b"shallow"]
+        );
+        assert_eq!(
+            shallow_first.unwrap(),
+            [b"shallow".as_slice(), b"data via link"]
+        );
+        assert!(mixed[0].is_ok());
+        let rejected = mixed[1].as_ref().unwrap_err();
+        assert_eq!(rejected.state(), vfsi_core::FailureState::NotAttempted);
+        assert_eq!(
+            vfsi_core::native_status(rejected.cause()),
+            Some(vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_TOO_MANY_OPS))
+        );
         let (_, attrs) = opened.unwrap();
         assert_eq!(
             attrs.iter().map(|a| a.size).collect::<Vec<_>>(),

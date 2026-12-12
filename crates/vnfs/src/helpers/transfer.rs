@@ -240,6 +240,7 @@ struct Task {
 
 #[derive(Default)]
 struct CopyState<'a> {
+    verify_native_copies: bool,
     source_dirs: BTreeMap<usize, ObservedObject<'a>>,
     source_files: BTreeMap<usize, ObservedObject<'a>>,
     skipped: HashSet<usize>,
@@ -1493,6 +1494,9 @@ fn copy_batch(
         let pairs: Vec<_> = tasks.iter().map(|t| (&t.source, &t.destination)).collect();
         fs.copies_all(&pairs, CopyOptions::default())
             .map_err(|e| mapped(e, tasks))?;
+        if state.verify_native_copies {
+            verify_move_destinations(fs, tasks)?;
+        }
         summary.files_copied += tasks.len() as u64;
         summary.bytes_copied = None;
         return Ok(());
@@ -1725,6 +1729,33 @@ fn copy_batch(
     close_sources?;
     close_destinations
 }
+// Native COPY reports no byte count through Vfsi. Check each batch while
+// its discovery sizes and root indices are still available, including children.
+fn verify_move_destinations(fs: &impl Vfsi, tasks: &[Task]) -> Result<()> {
+    use std::io::ErrorKind;
+    let paths: Vec<_> = tasks.iter().map(|task| &task.destination).collect();
+    let destinations = fs
+        .getattrs_all(
+            &paths,
+            AttrsOptions::new()
+                .with_fields(Attributes::MODE | Attributes::SIZE)
+                .with_follow_final_symlink(false),
+        )
+        .map_err(|error| mapped(error, tasks))?;
+    for (task, attrs) in tasks.iter().zip(destinations) {
+        let kind = match attrs.len() {
+            _ if !attrs.is_file() => ErrorKind::InvalidData,
+            None => ErrorKind::Unsupported,
+            Some(size) if size < task.size => ErrorKind::UnexpectedEof,
+            Some(size) if size > task.size => ErrorKind::InvalidData,
+            Some(_) => continue,
+        };
+        return Err(IndexedError::at(task.root, kind.into())
+            .with_context("verify move destination", &task.destination));
+    }
+    Ok(())
+}
+
 fn allocate_transfer_buffers<'a>(
     tasks: impl Iterator<Item = &'a Task>,
     chunk: usize,
@@ -1899,8 +1930,9 @@ fn prepare_replace(
 /// absent-destination check. Cross-device, existing-destination and unsupported
 /// rename errors permit copy/delete fallback after reconciling partial progress.
 /// Other modes copy first; source deletion occurs only after complete copying
-/// and successful explicit CLOSE, with no skipped entries. Cancellation/errors
-/// retain sources that have not already been renamed or removed.
+/// and successful explicit CLOSE, with no skipped entries. Native COPY fallback
+/// requires each destination file to match the source size observed at discovery.
+/// Cancellation/errors retain sources that have not already been renamed or removed.
 /// Stable/quiescent source trees are required: this is not a snapshot or a
 /// transactional move. An error deleting a source can leave both copies.
 pub fn move_items<P: AsRef<Path>>(
@@ -1985,7 +2017,10 @@ fn move_run<P: AsRef<Path>>(
         && options.layout == CopyLayout::Container
         && options.existing == Existing::Replace
         && options.depth.is_none();
-    let mut state = CopyState::new(tasks.iter());
+    let mut state = CopyState {
+        verify_native_copies: true,
+        ..CopyState::new(tasks.iter())
+    };
     for batch in tasks.chunks(cohort) {
         let mut copies = Vec::new();
         let mut renames = Vec::new();

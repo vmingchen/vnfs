@@ -16,14 +16,12 @@ impl NfsClient {
         attr_ids: &[u32],
         mut capture: impl FnMut(usize, &CompoundRes, usize),
     ) -> VecResult<(NfsFh, stateid4)> {
-        debug_assert!(
-            attr_ids.is_empty()
-                || ops.iter().all(|op| {
-                    op.access == OPEN4_SHARE_ACCESS_READ
-                        && op.create == OpenCreate::NoCreate
-                        && !op.truncate
-                })
-        );
+        let is_reader = |op: &PathOpenOp| {
+            op.access == OPEN4_SHARE_ACCESS_READ
+                && op.create == OpenCreate::NoCreate
+                && !op.truncate
+        };
+        debug_assert!(attr_ids.is_empty() || ops.iter().all(is_reader));
         if ops.is_empty() {
             return Ok(Vec::new());
         }
@@ -69,8 +67,8 @@ impl NfsClient {
             let chunk_start = global;
             // A single reader never restores its parent. Spend that operation
             // on GETATTR instead, including after repacking an oversized batch.
-            let single_reader =
-                !attr_ids.is_empty() && (max_items == 1 || chunk_start + 1 == ops.len());
+            let reader = is_reader(&ops[chunk_start]);
+            let single_reader = reader && (max_items == 1 || chunk_start + 1 == ops.len());
             let attr_ids = if omit_attrs_at == Some(chunk_start) {
                 &[][..]
             } else {
@@ -147,26 +145,13 @@ impl NfsClient {
                 payload += 256;
                 global += 1;
             }
-            // Retry only before dispatch. First pack a single reader without
-            // SAVEFH, then omit GETATTR if even that is over the hard cap.
-            // Later inputs still use fused OPEN and metadata.
-            if !attr_ids.is_empty()
-                && map.ranges.len() <= 1
-                && (map.ranges.is_empty()
+            // Before dispatch, try one reader without SAVEFH, then omit
+            // GETATTR if necessary. If the parent still needs a separate
+            // lookup, isolate this input for scalar recovery in either API.
+            if reader && map.ranges.len() <= 1 {
+                let status = if map.ranges.is_empty()
                     || CompoundBudget::new(self.max_ops).ensure(&compound).is_err()
-                    || matches!(self.compound_request_fits(&compound), Ok(false)))
-            {
-                if single_reader {
-                    omit_attrs_at = Some(chunk_start);
-                }
-                max_items = 1;
-                global = chunk_start;
-                continue;
-            }
-            // Resolve an oversized parent separately. This reader has not
-            // dispatched OPEN, and later readers can still use fused metadata.
-            if omit_attrs_at == Some(chunk_start) && !map.ranges.is_empty() {
-                let status = if CompoundBudget::new(self.max_ops).ensure(&compound).is_err() {
+                {
                     Some(nfsstat4_NFS4ERR_TOO_MANY_OPS)
                 } else if matches!(self.compound_request_fits(&compound), Ok(false)) {
                     Some(nfsstat4_NFS4ERR_REQ_TOO_BIG)
@@ -174,6 +159,14 @@ impl NfsClient {
                     None
                 };
                 if let Some(status) = status {
+                    if !single_reader || !attr_ids.is_empty() {
+                        if single_reader {
+                            omit_attrs_at = Some(chunk_start);
+                        }
+                        max_items = 1;
+                        global = chunk_start;
+                        continue;
+                    }
                     slots[chunk_start] = Some(Err(OpError::not_attempted(
                         vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
                             status,
