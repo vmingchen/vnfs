@@ -758,11 +758,15 @@ impl NfsVecFs {
         let results = match self.nfs.getattr_path_with_bitmap(&ops) {
             Ok(results) => results,
             // Scalar OPEN checks the final symlink before resolving its
-            // parent. Split this lookup too if the path exceeds the op cap.
+            // parent. Split this lookup too if it exceeds either request limit.
             Err(error)
                 if attrs.len() == 1
-                    && vfsi_core::native_status(&error)
-                        == Some(vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_TOO_MANY_OPS)) =>
+                    && matches!(
+                        vfsi_core::native_status(&error),
+                        Some(vfsi_core::StatusCode::Nfs(
+                            nfsstat4_NFS4ERR_TOO_MANY_OPS | nfsstat4_NFS4ERR_REQ_TOO_BIG
+                        ))
+                    ) =>
             {
                 return self.getattr_phased_results(attrs, follow);
             }

@@ -490,6 +490,47 @@ def test_uncached_read_error_keeps_cursor_at_call_start(fs, monkeypatch):
         assert reader.tell() == 5
 
 
+@pytest.mark.parametrize("partial", [False, True])
+def test_interrupted_group_reopen_releases_every_new_descriptor(
+    dummy_fs, monkeypatch, partial
+):
+    fs = dummy_fs
+    fs.pipe({"/first": b"abc", "/second": b"xyz"})
+    entries = [OpenFile(fs, path, mode="rb") for path in ("/first", "/second")]
+    files = fs.open_many(entries, block_size=2, cache_type="blockcache")
+    client = fs._client
+    try:
+        client.reconnect()
+        generation = type(client).generation
+
+        def interrupt(pool):
+            if pool is client and len(pool._fds) == 2:
+                raise KeyboardInterrupt("interrupted group reopen")
+            return generation.fget(pool)
+
+        first = files[0]._raw
+        assign = type(first).__setattr__
+
+        def interrupt_after_first(raw, name, value):
+            assign(raw, name, value)
+            if raw is first and name == "_fd_generation" and value is not None:
+                raise KeyboardInterrupt("interrupted group reopen")
+
+        with monkeypatch.context() as patch:
+            if partial:
+                patch.setattr(type(first), "__setattr__", interrupt_after_first)
+            else:
+                patch.setattr(type(client), "generation", property(interrupt))
+            with pytest.raises(KeyboardInterrupt, match="interrupted group reopen"):
+                files[0].read(2)
+        assert not client._fds
+        assert not client._deferred_close
+        assert [file.read(2) for file in files] == [b"ab", b"xy"]
+    finally:
+        fs.commit_many(files)
+    assert not client._fds
+
+
 def test_reconnected_group_reader_rejects_replacement_file(fs):
     fs.pipe_file("/data", b"abcdef")
     entries = [OpenFile(fs, "/data", mode="rb")]

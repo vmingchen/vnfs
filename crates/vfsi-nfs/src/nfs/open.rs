@@ -508,10 +508,11 @@ mod tests {
         let root = Path::new("/")
             .join(parent.trim_matches('/'))
             .join(format!("vfsi-open-depth-{}", std::process::id()));
-        let dir = root.join("a/b/c/d");
+        let mut dir = root.clone();
         fs.mkdir_raw_impl(&root, 0o755).unwrap();
-        for subdir in ["a", "a/b", "a/b/c", "a/b/c/d"] {
-            fs.mkdir_raw_impl(&root.join(subdir), 0o755).unwrap();
+        for _ in 0..4 {
+            dir.push("d".repeat(192));
+            fs.mkdir_raw_impl(&dir, 0o755).unwrap();
         }
         let shallow = root.join("shallow");
         let deep = dir.join("deep");
@@ -569,9 +570,24 @@ mod tests {
                 fs.close_impl(file).unwrap();
             }
         }
+        // The four LOOKUP names alone exceed the AUTH_SYS request budget.
+        // Even the scalar symlink check must resolve this parent in chunks.
+        fs.set_max_compound_bytes(1024 + 512);
+        let split = fs.open_readers_with_attrs(&[&deep, &shallow, &link], AttrMask::SIZE);
+        fs.set_max_compound_bytes(0);
+        if let Ok((files, _)) = &split {
+            for file in files {
+                fs.close_impl(file).unwrap();
+            }
+        }
         fs.remove_impl(&root, true).unwrap();
         assert!(fs.open_files.is_empty());
         fs.shutdown().unwrap();
+        let (_, attrs) = split.unwrap();
+        assert_eq!(
+            attrs.iter().map(|a| a.size).collect::<Vec<_>>(),
+            [13, 7, 13]
+        );
         let [deep_first, shallow_first] = plain;
         assert_eq!(
             deep_first.unwrap(),

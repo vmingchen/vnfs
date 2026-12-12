@@ -3918,10 +3918,21 @@ class _BufferGroup:
                     or identity != file._raw._identity
                 ):
                     raise _stale_handle_error(file.path)
+            # Publish under the same cleanup guard as OPEN and validation.
+            # An interrupted batch must release even its unpublished handles.
+            generation = client.generation
+            for file, fd in zip(active, fds):
+                file._raw._fd = fd
+                file._raw._fd_generation = generation
+            return errors or None
         except BaseException as error:
             index = getattr(error, "index", None)
             self._rebase_file_error(error, active)
             if fds:
+                for file, fd in zip(active, fds):
+                    if file._raw._fd == fd:
+                        file._raw._fd = None
+                        file._raw._fd_generation = None
                 try:
                     client.close_many(fds)
                 except BaseException:
@@ -3940,10 +3951,6 @@ class _BufferGroup:
             # A dict (including empty) requests independent fallback. None
             # below denotes a successful restore with no per-file failures.
             return errors
-        for file, fd in zip(active, fds):
-            file._raw._fd = fd
-            file._raw._fd_generation = client.generation
-        return errors or None
 
     def _read_error_matches_file(self, error, file):
         index = getattr(error, "index", None)

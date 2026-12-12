@@ -1733,6 +1733,10 @@ fn copy_batch(
 // its discovery sizes and root indices are still available, including children.
 fn verify_move_destinations(fs: &impl Vfsi, tasks: &[Task]) -> Result<()> {
     use std::io::ErrorKind;
+    let verification_error = |task: &Task, cause| {
+        IndexedError::at(task.root, cause)
+            .with_context("verify move destination", &task.destination)
+    };
     let paths: Vec<_> = tasks.iter().map(|task| &task.destination).collect();
     let destinations = fs
         .getattrs_all(
@@ -1741,7 +1745,10 @@ fn verify_move_destinations(fs: &impl Vfsi, tasks: &[Task]) -> Result<()> {
                 .with_fields(Attributes::MODE | Attributes::SIZE)
                 .with_follow_final_symlink(false),
         )
-        .map_err(|error| mapped(error, tasks))?;
+        .map_err(|error| match error.index() {
+            Some(index) => verification_error(&tasks[index], error.into_cause()),
+            None => error,
+        })?;
     for (task, attrs) in tasks.iter().zip(destinations) {
         let kind = match attrs.len() {
             _ if !attrs.is_file() => ErrorKind::InvalidData,
@@ -1750,8 +1757,7 @@ fn verify_move_destinations(fs: &impl Vfsi, tasks: &[Task]) -> Result<()> {
             Some(size) if size > task.size => ErrorKind::InvalidData,
             Some(_) => continue,
         };
-        return Err(IndexedError::at(task.root, kind.into())
-            .with_context("verify move destination", &task.destination));
+        return Err(verification_error(task, kind.into()));
     }
     Ok(())
 }

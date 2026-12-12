@@ -2416,6 +2416,35 @@ fn ordinary_native_copy_keeps_backend_eof_semantics_without_destination_probes()
 }
 
 #[test]
+fn move_verification_error_identifies_destination_and_retains_sources() {
+    let (root, fs) = fixture();
+    std::fs::write(root.path().join("src/c"), b"other").unwrap();
+    fs.fault.set(Fault::DestinationDenied);
+    // The depth override disables rename. A fresh destination avoids
+    // replacement probes, so the failure occurs after native COPY.
+    let error = move_items(
+        &fs,
+        &["/src/a", "/src/c"],
+        "/dst",
+        TransferOptions::new()
+            .with_existing(Existing::Replace)
+            .with_max_depth(DepthLimit::new(0).unwrap()),
+    )
+    .unwrap_err();
+    assert_eq!(error.index(), Some(1));
+    assert_eq!(error.cause().kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        vfsi_core::internal::errors::path(error.cause()),
+        Some(Path::new("/dst/c"))
+    );
+    assert_eq!(std::fs::read(root.path().join("src/a")).unwrap(), payload());
+    assert_eq!(std::fs::read(root.path().join("src/c")).unwrap(), b"other");
+    let calls = fs.calls.borrow();
+    assert_eq!(calls.copies, 1);
+    assert_eq!(calls.removes, 0);
+}
+
+#[test]
 fn short_native_copy_retains_move_sources_including_nested_files() {
     for nested in [false, true] {
         let (root, fs) = fixture();
