@@ -1645,6 +1645,7 @@ class _ClientPool:
         self._cwd = "/"
         self._filesystem_ref = None
         self._buffer_groups = weakref.WeakSet()
+        self._raw_files = weakref.WeakSet()
         try:
             for index in range(size):
                 self._clients[index] = _ResilientClient(
@@ -1677,6 +1678,8 @@ class _ClientPool:
         self._reconnect_lock = threading.RLock()
         self._session_transitions.clear()
         self._client_locks = [threading.RLock() for _ in self._client_locks]
+        for raw in self._raw_files:
+            raw._reset_open_lock()
         for group in self._buffer_groups:
             group._reset_after_fork()
         fs = self._filesystem_ref() if self._filesystem_ref is not None else None
@@ -2289,7 +2292,8 @@ class _RawVfsiFile(io.RawIOBase):
         self._fd_generation = fs._client.generation if fd is not None else None
         self._identity = identity
         self._require_regular = regular
-        self._opening = False
+        self._reset_open_lock()
+        fs._client._raw_files.add(self)
         self._identity_required = fd is not None
         self._last_attrs = None
         self._broken = False
@@ -2332,14 +2336,21 @@ class _RawVfsiFile(io.RawIOBase):
 
     _read_shutting_down = False
 
+    def _reset_open_lock(self):
+        self._open_lock = threading.RLock()
+        self._opening = False
+
     def _ensure_open(self, *, transfer_source=None):
-        if self._opening:
-            raise RuntimeError("reentrant descriptor open")
-        try:
-            self._opening = True
-            return self._ensure_descriptor(transfer_source)
-        finally:
-            self._opening = False
+        # Adaptive cache workers share this raw file. Serialize setup only,
+        # allowing positioned reads to overlap after descriptor selection.
+        with self._open_lock:
+            if self._opening:
+                raise RuntimeError("reentrant descriptor open")
+            try:
+                self._opening = True
+                return self._ensure_descriptor(transfer_source)
+            finally:
+                self._opening = False
 
     def _ensure_descriptor(self, transfer_source):
         if self.closed or self._read_shutting_down:
@@ -2473,9 +2484,8 @@ class _RawVfsiFile(io.RawIOBase):
         try:
             if not stale:
                 self.fs._client.reconnect_descriptor(fd)
-            if self._fd == fd:
-                self._fd = None
-                self._fd_generation = None
+            # Invalidate only under the setup lock. A concurrent worker
+            # may already have installed a replacement for this token.
             fd = self._ensure_open()
         except (OSError, NotImplementedError) as recovery:
             if prefix and recovery is not error:

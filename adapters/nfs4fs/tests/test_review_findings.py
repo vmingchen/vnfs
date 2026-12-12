@@ -1,6 +1,8 @@
 """Reproductions for production-readiness review findings."""
 
 import errno
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fsspec.core import OpenFile
@@ -529,6 +531,72 @@ def test_interrupted_group_reopen_releases_every_new_descriptor(
     finally:
         fs.commit_many(files)
     assert not client._fds
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_parallel_cache_workers_share_descriptor_setup(dummy_fs, monkeypatch, recover):
+    fs = dummy_fs
+    fs.pipe_file("/first", b"abcdef")
+    with fs.open("/first", "rb", block_size=2) as reader:
+        raw = reader._raw
+        retired = raw._ensure_open()
+        fs._client.reconnect()
+        entered = threading.Event()
+        release = threading.Event()
+        attempted = threading.Event()
+        lock = raw._open_lock
+
+        class ObservedLock:
+            def __enter__(self):
+                if entered.is_set():
+                    attempted.set()
+                lock.acquire()
+
+            def __exit__(self, *exc):
+                lock.release()
+
+        assign = type(raw).__setattr__
+
+        def pause_invalidation(file, name, value):
+            if file is raw and name == "_fd" and value is None and not entered.is_set():
+                assert raw._opening
+                entered.set()
+                assert release.wait(5)
+            assign(file, name, value)
+
+        monkeypatch.setattr(raw, "_open_lock", ObservedLock())
+        monkeypatch.setattr(type(raw), "__setattr__", pause_invalidation)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            if recover:
+                first = workers.submit(
+                    raw._recover_pread, retired, 0, 3, OSError(errno.EBADF, "retired")
+                )
+            else:
+                first = workers.submit(raw._pread_at, 0, 3)
+            assert entered.wait(5)
+            try:
+                second = workers.submit(raw._pread_at, 3, 3)
+                assert attempted.wait(5)
+                assert not second.done()
+            finally:
+                release.set()
+            assert first.result() == b"abc"
+            assert second.result() == b"def"
+        assert len(fs._client._fds) == 1
+    assert not fs._client._fds
+
+
+def test_child_reset_discards_inherited_reader_setup(dummy_fs):
+    fs = dummy_fs
+    fs.pipe_file("/first", b"abc")
+    with fs.open("/first", "rb") as reader:
+        raw = reader._raw
+        inherited = raw._open_lock
+        with inherited:
+            raw._opening = True
+            fs._client._reset_locks_after_fork()
+            assert raw._open_lock is not inherited
+            assert raw._pread_at(0, 3) == b"abc"
 
 
 @pytest.mark.parametrize("invalidate", [False, True])
