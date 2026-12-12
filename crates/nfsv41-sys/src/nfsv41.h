@@ -162,6 +162,8 @@ extern "C" {
 		NFS4ERR_WRONG_LFS = 10092,
 		NFS4ERR_BADLABEL = 10093,
 		NFS4ERR_OFFLOAD_NO_REQS = 10094,
+		NFS4ERR_NOXATTR = 10095,
+		NFS4ERR_XATTR2BIG = 10096,
 
 		/* NFS End-to-end Data Integrity */
 		NFS4ERR_PROT_NOTSUPP = 10200,
@@ -757,6 +759,10 @@ extern "C" {
 #define FATTR4_FILEHANDLE 19
 /* new to NFSV4.1 */
 #define FATTR4_SUPPATTR_EXCLCREAT 75
+#define FATTR4_XATTR_SUPPORT 82
+#define FATTR4_TIME_DELEG_ACCESS 84
+#define FATTR4_TIME_DELEG_MODIFY 85
+#define FATTR4_OPEN_ARGUMENTS 86
 /*
  * RECOMMENDED Attributes
  */
@@ -1109,6 +1115,9 @@ extern "C" {
 #define ACCESS4_EXTEND 0x00000008
 #define ACCESS4_DELETE 0x00000010
 #define ACCESS4_EXECUTE 0x00000020
+#define ACCESS4_XAREAD 0x00000040
+#define ACCESS4_XAWRITE 0x00000080
+#define ACCESS4_XALIST 0x00000100
 
 	struct ACCESS4args {
 		uint32_t access;
@@ -1447,12 +1456,15 @@ extern "C" {
 #define OPEN4_SHARE_ACCESS_WANT_CANCEL 0x0500
 #define OPEN4_SHARE_ACCESS_WANT_SIGNAL_DELEG_WHEN_RESRC_AVAIL 0x10000
 #define OPEN4_SHARE_ACCESS_WANT_PUSH_DELEG_WHEN_UNCONTENDED 0x20000
+#define OPEN4_SHARE_ACCESS_WANT_DELEG_TIMESTAMPS 0x100000
 
 	enum open_delegation_type4 {
 		OPEN_DELEGATE_NONE = 0,
 		OPEN_DELEGATE_READ = 1,
 		OPEN_DELEGATE_WRITE = 2,
 		OPEN_DELEGATE_NONE_EXT = 3,
+		OPEN_DELEGATE_READ_ATTRS_DELEG = 4,
+		OPEN_DELEGATE_WRITE_ATTRS_DELEG = 5,
 	};
 	typedef enum open_delegation_type4 open_delegation_type4;
 
@@ -2555,8 +2567,8 @@ extern "C" {
 
 	enum data_content4 {
 		NFS4_CONTENT_DATA = 0,
-		NFS4_CONTENT_APP_DATA_HOLE = 1,
-		NFS4_CONTENT_HOLE = 2,
+		NFS4_CONTENT_HOLE = 1,
+		NFS4_CONTENT_APP_DATA_HOLE = 2,
 		NFS4_CONTENT_PROTECTED_DATA = 3,
 		NFS4_CONTENT_PROTECT_INFO = 5,
 	};
@@ -2636,16 +2648,33 @@ extern "C" {
 	} contents;
 
 	typedef struct {
+		data_content4 what;
+		union {
+			struct {
+				offset4 offset;
+				struct {
+					u_int data_len;
+					char *data_val;
+				} data;
+			} data;
+			struct {
+				offset4 offset;
+				length4 length;
+			} hole;
+		};
+	} read_plus_content;
+
+	typedef struct {
 		bool_t            rpr_eof;
 		struct {
 			u_int rpr_contents_len;
-			contents *rpr_contents_val;
+			read_plus_content *rpr_contents_val;
 		};
 	} read_plus_res4;
 
 	typedef struct {
 		bool_t          sr_eof;
-		contents        sr_contents;
+		offset4         sr_offset;
 	} seek_res4;
 
 	typedef struct OFFLOAD_STATUS4resok {
@@ -2691,6 +2720,22 @@ extern "C" {
 	};
 	typedef struct OFFLOAD_REVOKE4res OFFLOAD_REVOKE4res;
 
+	struct CLONE4args {
+		stateid4 cl_src_stateid;
+		stateid4 cl_dst_stateid;
+		offset4 cl_src_offset;
+		offset4 cl_dst_offset;
+		length4 cl_count;
+	};
+	typedef struct CLONE4args CLONE4args;
+
+	struct WRITE_SAME4args {
+		stateid4 wp_stateid;
+		stable_how4 wp_stable;
+		app_data_hole4 wp_adb; /* Same XDR layout as app_data_block4. */
+	};
+	typedef struct WRITE_SAME4args WRITE_SAME4args;
+
 	struct COPY4args {
 		stateid4        ca_src_stateid;
 		stateid4        ca_dst_stateid;
@@ -2719,15 +2764,15 @@ extern "C" {
 	};
 	typedef struct COPY4res COPY4res;
 
-	struct OFFLOAD_ABORT4args {
-		stateid4        oaa_stateid;
+	struct OFFLOAD_CANCEL4args {
+		stateid4 oca_stateid; /* copy stateid to cancel */
 	};
-	typedef struct OFFLOAD_ABORT4args OFFLOAD_ABORT4args;
+	typedef struct OFFLOAD_CANCEL4args OFFLOAD_CANCEL4args;
 
-	struct OFFLOAD_ABORT4res {
-		stateid4        oar_stateid;
+	struct OFFLOAD_CANCEL4res {
+		nfsstat4 ocr_status; /* RFC: bare nfsstat4 */
 	};
-	typedef struct OFFLOAD_ABORT4res OFFLOAD_ABORT4res;
+	typedef struct OFFLOAD_CANCEL4res OFFLOAD_CANCEL4res;
 
 	struct OFFLOAD_STATUS4args {
 		stateid4        osa_stateid;
@@ -2764,7 +2809,6 @@ extern "C" {
 		stateid4        rpa_stateid;
 		offset4         rpa_offset;
 		count4          rpa_count;
-		data_content4	rpa_content;
 	};
 	typedef struct READ_PLUS4args READ_PLUS4args;
 
@@ -2847,6 +2891,143 @@ extern "C" {
 
 /* new operations for NFSv4.1 */
 
+	typedef component4 xattrkey4;
+	/*
+	 * This is not universally a utf8string, but rather a variable-length
+	 * opaque sequence of bytes. We still call it a utf8string under the
+	 * hood however, as those routines work just as well for this.
+	 */
+	typedef utf8string xattrvalue4;
+
+	enum setxattr_option4 {
+		SETXATTR4_EITHER = 0,
+		SETXATTR4_CREATE = 1,
+		SETXATTR4_REPLACE = 2,
+	};
+	typedef enum setxattr_option4 setxattr_option4;
+
+	struct xattrlist4 {
+		count4 xl4_count;
+		xattrkey4 *xl4_entries;
+	};
+	typedef struct xattrlist4 xattrlist4;
+
+	struct GETXATTR4args {
+		xattrkey4 gxa_name;
+	};
+	typedef struct GETXATTR4args GETXATTR4args;
+
+	struct GETXATTR4resok {
+		xattrvalue4 gxr_value;
+	};
+	typedef struct GETXATTR4resok GETXATTR4resok;
+
+	struct GETXATTR4res {
+		nfsstat4 status;
+		union {
+			GETXATTR4resok resok4;
+		} GETXATTR4res_u;
+	};
+	typedef struct GETXATTR4res GETXATTR4res;
+
+	struct SETXATTR4args {
+		setxattr_option4 sxa_option;
+		xattrkey4 sxa_key;
+		xattrvalue4 sxa_value;
+	};
+	typedef struct SETXATTR4args SETXATTR4args;
+
+	struct SETXATTR4resok {
+		change_info4 sxr_info;
+	};
+	typedef struct SETXATTR4resok SETXATTR4resok;
+
+	struct SETXATTR4res {
+		nfsstat4 status;
+		union {
+			SETXATTR4resok resok4;
+		} SETXATTR4res_u;
+	};
+	typedef struct SETXATTR4res SETXATTR4res;
+
+	struct LISTXATTR4args {
+		nfs_cookie4 lxa_cookie;
+		count4 lxa_maxcount;
+	};
+	typedef struct LISTXATTR4args LISTXATTR4args;
+
+	struct LISTXATTR4resok {
+		nfs_cookie4 lxr_cookie;
+		xattrlist4 lxr_names;
+		bool_t lxr_eof;
+	};
+	typedef struct LISTXATTR4resok LISTXATTR4resok;
+
+	struct LISTXATTR4res {
+		nfsstat4 status;
+		union {
+			LISTXATTR4resok resok4;
+		} LISTXATTR4res_u;
+	};
+	typedef struct LISTXATTR4res LISTXATTR4res;
+
+	struct REMOVEXATTR4args {
+		xattrkey4 rxa_name;
+	};
+	typedef struct REMOVEXATTR4args REMOVEXATTR4args;
+
+	struct REMOVEXATTR4resok {
+		change_info4 rxr_info;
+	};
+	typedef struct REMOVEXATTR4resok REMOVEXATTR4resok;
+
+	struct REMOVEXATTR4res {
+		nfsstat4 status;
+		union {
+			REMOVEXATTR4resok resok4;
+		} REMOVEXATTR4res_u;
+	};
+	typedef struct REMOVEXATTR4res REMOVEXATTR4res;
+
+	typedef struct {
+		deviceid4 de_deviceid;
+		nfsstat4 de_status;
+		uint32_t de_opnum;
+	} device_error4;
+
+	typedef struct {
+		offset4 lea_offset;
+		length4 lea_length;
+		stateid4 lea_stateid;
+		struct {
+			u_int lea_errors_len;
+			device_error4 *lea_errors_val;
+		} lea_errors;
+	} LAYOUTERROR4args;
+
+	typedef struct {
+		nfsstat4 ler_status;
+	} LAYOUTERROR4res;
+
+	typedef struct {
+		uint64_t ii_count;
+		uint64_t ii_bytes;
+	} io_info4;
+
+	typedef struct {
+		offset4 lsa_offset;
+		length4 lsa_length;
+		stateid4 lsa_stateid;
+		io_info4 lsa_read;
+		io_info4 lsa_write;
+		deviceid4 lsa_deviceid;
+		layoutupdate4 lsa_layoutupdate;
+	} LAYOUTSTATS4args;
+
+	typedef struct {
+		nfsstat4 lsr_status;
+	} LAYOUTSTATS4res;
+
 	enum nfs_opnum4 {
 		NFS4_OP_ACCESS = 3,
 		NFS4_OP_CLOSE = 4,
@@ -2908,14 +3089,21 @@ extern "C" {
 		/* NFSv4.2 */
 		NFS4_OP_ALLOCATE = 59,
 		NFS4_OP_COPY = 60,
-		NFS4_OP_OFFLOAD_ABORT = 61,
-		NFS4_OP_COPY_NOTIFY = 62,
-		NFS4_OP_OFFLOAD_REVOKE = 63,
-		NFS4_OP_OFFLOAD_STATUS = 64,
-		NFS4_OP_WRITE_PLUS = 65,
-		NFS4_OP_READ_PLUS = 66,
-		NFS4_OP_SEEK = 67,
-		NFS4_OP_IO_ADVISE = 68,
+		NFS4_OP_COPY_NOTIFY = 61,
+		NFS4_OP_DEALLOCATE = 62,
+		NFS4_OP_IO_ADVISE = 63,
+		NFS4_OP_LAYOUTERROR = 64,
+		NFS4_OP_LAYOUTSTATS = 65,
+		NFS4_OP_OFFLOAD_CANCEL = 66,
+		NFS4_OP_OFFLOAD_STATUS = 67,
+		NFS4_OP_READ_PLUS = 68,
+		NFS4_OP_SEEK = 69,
+		NFS4_OP_WRITE_SAME = 70,
+		NFS4_OP_CLONE = 71,
+		NFS4_OP_GETXATTR = 72,
+		NFS4_OP_SETXATTR = 73,
+		NFS4_OP_LISTXATTR = 74,
+		NFS4_OP_REMOVEXATTR = 75,
 
 		NFS4_OP_ILLEGAL = 10044,
 	};
@@ -2977,13 +3165,23 @@ extern "C" {
 			/* NFSv4.2 */
 			COPY_NOTIFY4args opoffload_notify;
 			OFFLOAD_REVOKE4args opcopy_revoke;
+			ALLOCATE4args opallocate;
+			DEALLOCATE4args opdeallocate;
 			COPY4args opcopy;
-			OFFLOAD_ABORT4args opoffload_abort;
+			CLONE4args opclone;
+			WRITE_SAME4args opwrite_same;
+			OFFLOAD_CANCEL4args opoffload_cancel;
 			OFFLOAD_STATUS4args opoffload_status;
+			LAYOUTERROR4args oplayouterror;
+			LAYOUTSTATS4args oplayoutstats;
 			WRITE_PLUS4args opwrite_plus;
 			READ_PLUS4args opread_plus;
 			SEEK4args opseek;
 			IO_ADVISE4args opio_advise;
+			GETXATTR4args opgetxattr;
+			SETXATTR4args opsetxattr;
+			LISTXATTR4args oplistxattr;
+			REMOVEXATTR4args opremovexattr;
 		} nfs_argop4_u;
 	};
 	typedef struct nfs_argop4 nfs_argop4;
@@ -3051,13 +3249,22 @@ extern "C" {
 			/* NFSv4.2 */
 			COPY_NOTIFY4res opoffload_notify;
 			OFFLOAD_REVOKE4res opcopy_revoke;
+			ALLOCATE4res opallocate;
+			DEALLOCATE4res opdeallocate;
 			COPY4res opcopy;
-			OFFLOAD_ABORT4res opoffload_abort;
+			OFFLOAD_CANCEL4res opoffload_cancel;
 			OFFLOAD_STATUS4res opoffload_status;
+			LAYOUTERROR4res oplayouterror;
+			LAYOUTSTATS4res oplayoutstats;
 			WRITE_PLUS4res opwrite_plus;
+			WRITE_PLUS4res opwrite_same;
 			READ_PLUS4res opread_plus;
 			SEEK4res opseek;
 			IO_ADVISE4res opio_advise;
+			GETXATTR4res opgetxattr;
+			SETXATTR4res opsetxattr;
+			LISTXATTR4res oplistxattr;
+			REMOVEXATTR4res opremovexattr;
 
 			ILLEGAL4res opillegal;
 		} nfs_resop4_u;
@@ -3398,6 +3605,20 @@ extern "C" {
 
 /* Callback operations new to NFSv4.1 */
 
+	typedef struct {
+		nfs_fh4 coa_fh; /* destination file handle */
+		stateid4 coa_stateid;
+		nfsstat4 coa_status; /* offload_info4 discriminant */
+		union {
+			write_response4 coa_resok4; /* on NFS4_OK */
+			length4 coa_bytes_copied; /* on error */
+		} coa_payload;
+	} CB_OFFLOAD4args;
+
+	typedef struct {
+		nfsstat4 cor_status;
+	} CB_OFFLOAD4res;
+
 	enum nfs_cb_opnum4 {
 		NFS4_OP_CB_GETATTR = 3,
 		NFS4_OP_CB_RECALL = 4,
@@ -3411,6 +3632,7 @@ extern "C" {
 		NFS4_OP_CB_WANTS_CANCELLED = 12,
 		NFS4_OP_CB_NOTIFY_LOCK = 13,
 		NFS4_OP_CB_NOTIFY_DEVICEID = 14,
+		NFS4_OP_CB_OFFLOAD = 15,
 		NFS4_OP_CB_ILLEGAL = 10044,
 	};
 	typedef enum nfs_cb_opnum4 nfs_cb_opnum4;
@@ -3430,6 +3652,7 @@ extern "C" {
 			CB_WANTS_CANCELLED4args opcbwants_cancelled;
 			CB_NOTIFY_LOCK4args opcbnotify_lock;
 			CB_NOTIFY_DEVICEID4args opcbnotify_deviceid;
+			CB_OFFLOAD4args opcboffload;
 		} nfs_cb_argop4_u;
 	};
 	typedef struct nfs_cb_argop4 nfs_cb_argop4;
@@ -3449,6 +3672,7 @@ extern "C" {
 			CB_WANTS_CANCELLED4res opcbwants_cancelled;
 			CB_NOTIFY_LOCK4res opcbnotify_lock;
 			CB_NOTIFY_DEVICEID4res opcbnotify_deviceid;
+			CB_OFFLOAD4res opcboffload;
 			CB_ILLEGAL4res opcbillegal;
 		} nfs_cb_resop4_u;
 	};
@@ -3557,8 +3781,28 @@ extern "C" {
 		/* This bitmap uses inline storage rather than an allocated array. */
 		if (xdrs->x_op == XDR_FREE)
 			return true;
-		return xdr_array(xdrs, &map, &objp->bitmap4_len, capacity,
-				 sizeof(objp->map[0]), (xdrproc_t)xdr_uint32_t);
+		if (xdrs->x_op == XDR_ENCODE)
+			return xdr_array(xdrs, &map, &objp->bitmap4_len, capacity,
+					 sizeof(objp->map[0]), (xdrproc_t)xdr_uint32_t);
+
+		u_int count;
+		if (!inline_xdr_u_int(xdrs, &count))
+			return false;
+		u_int stored = count < capacity ? count : capacity;
+		for (u_int i = 0; i < stored; ++i)
+			if (!inline_xdr_u_int32_t(xdrs, &objp->map[i]))
+				return false;
+		for (u_int i = stored; i < capacity; ++i)
+			objp->map[i] = 0;
+
+		/* Consume extension words so the next XDR field stays aligned. */
+		for (u_int i = stored; i < count; ++i) {
+			uint32_t unused;
+			if (!inline_xdr_u_int32_t(xdrs, &unused))
+				return false;
+		}
+		objp->bitmap4_len = stored;
+		return true;
 	}
 
 	static inline bool xdr_changeid4(XDR * xdrs, changeid4 *objp)
@@ -5846,11 +6090,13 @@ extern "C" {
 		case OPEN_DELEGATE_NONE:
 			break;
 		case OPEN_DELEGATE_READ:
+		case OPEN_DELEGATE_READ_ATTRS_DELEG:
 			if (!xdr_open_read_delegation4
 			    (xdrs, &objp->open_delegation4_u.read))
 				return false;
 			break;
 		case OPEN_DELEGATE_WRITE:
+		case OPEN_DELEGATE_WRITE_ATTRS_DELEG:
 			if (!xdr_open_write_delegation4
 			    (xdrs, &objp->open_delegation4_u.write))
 				return false;
@@ -7814,9 +8060,24 @@ extern "C" {
 			return false;
 		if (!xdr_count4(xdrs, &objp->rpa_count))
 			return false;
-		if (!xdr_data_content4(xdrs, &objp->rpa_content))
-			return false;
 		return true;
+	}
+
+	static inline bool xdr_read_plus_content(XDR *xdrs, read_plus_content *objp)
+	{
+		if (!xdr_data_content4(xdrs, &objp->what))
+			return false;
+		switch (objp->what) {
+		case NFS4_CONTENT_DATA:
+			return xdr_offset4(xdrs, &objp->data.offset) &&
+			       xdr_bytes(xdrs, &objp->data.data.data_val,
+			                 &objp->data.data.data_len, XDR_BYTES_MAXLEN);
+		case NFS4_CONTENT_HOLE:
+			return xdr_offset4(xdrs, &objp->hole.offset) &&
+			       xdr_length4(xdrs, &objp->hole.length);
+		default:
+			return false;
+		}
 	}
 
 	static inline bool xdr_READ_PLUS4resok(XDR *xdrs, read_plus_res4 *objp)
@@ -7826,7 +8087,8 @@ extern "C" {
 		if (!xdr_array(xdrs,
 			       (char **)&objp->rpr_contents_val,
 			       (u_int *)&objp->rpr_contents_len,
-			       XDR_ARRAY_MAXLEN, sizeof(contents), (xdrproc_t)xdr_contents))
+			       XDR_ARRAY_MAXLEN, sizeof(read_plus_content),
+			       (xdrproc_t)xdr_read_plus_content))
 			return false;
 		return true;
 	}
@@ -7873,79 +8135,11 @@ extern "C" {
 		return true;
 	}
 
-	static inline bool xdr_data_contents(XDR * xdrs, contents *objp)
-	{
-		if (!inline_xdr_enum(xdrs, (enum_t *)&objp->what))
-			return false;
-		if (objp->what == NFS4_CONTENT_DATA) {
-			if (!xdr_offset4(xdrs,
-					&objp->hole.di_offset))
-				return false;
-			if (!xdr_length4(xdrs,
-					&objp->hole.di_length))
-				return false;
-			if (!inline_xdr_bool(xdrs,
-					&objp->hole.di_allocated))
-				return false;
-			return true;
-		}
-		if (objp->what == NFS4_CONTENT_APP_DATA_HOLE) {
-			if (!xdr_offset4(xdrs,
-					&objp->adh.adh_offset))
-				return false;
-			if (!xdr_length4(xdrs,
-				  &objp->adh.adh_block_size))
-				return false;
-			if (!xdr_length4(xdrs,
-				  &objp->adh.adh_block_count))
-				return false;
-			if (!xdr_length4(xdrs,
-				  &objp->adh.adh_reloff_blocknum))
-				return false;
-			if (!xdr_count4(xdrs,
-				  &objp->adh.adh_block_num))
-				return false;
-			if (!xdr_length4(xdrs,
-				&objp->adh.adh_reloff_pattern))
-				return false;
-			if (!inline_xdr_bytes
-			    (xdrs,
-			     (char **)&objp->adh.adh_data.data_val,
-			     (u_int *)&objp->adh.adh_data.data_len,
-			      XDR_BYTES_MAXLEN))
-				return false;
-			return true;
-		}
-		if (objp->what == NFS4_CONTENT_HOLE) {
-			if (!xdr_offset4(xdrs,
-					&objp->hole.di_offset))
-				return false;
-			if (!xdr_length4(xdrs,
-				  &objp->hole.di_length))
-				return false;
-			if (!inline_xdr_bool(xdrs,
-				  &objp->hole.di_allocated))
-				return false;
-			return true;
-		}
-		if (objp->what == NFS4_CONTENT_PROTECTED_DATA) {
-			 if (!xdr_data_protected4(xdrs, &objp->pdata))
-				 return false;
-			return true;
-		}
-		if (objp->what == NFS4_CONTENT_PROTECT_INFO) {
-			 if (!xdr_data_protect_info4(xdrs, &objp->pinfo))
-				 return false;
-			return true;
-		} else
-			return false;
-	}
-
 	static inline bool xdr_SEEK4resok(XDR * xdrs, seek_res4 *objp)
 	{
 		if (!inline_xdr_bool(xdrs, &objp->sr_eof))
 			return false;
-		if (!xdr_data_contents(xdrs, &objp->sr_contents))
+		if (!xdr_offset4(xdrs, &objp->sr_offset))
 			return false;
 		return true;
 	}
@@ -8003,6 +8197,51 @@ extern "C" {
 		if (!inline_xdr_bool(xdrs, &objp->cr_synchronous))
 			return false;
 		return true;
+	}
+
+	static inline bool xdr_COPY_NOTIFY4args(XDR *xdrs, COPY_NOTIFY4args *objp)
+	{
+		if (!xdr_stateid4(xdrs, &objp->cna_stateid))
+			return false;
+		/* COPY_NOTIFY uses the final RFC 7863 discriminants (1–3).
+		 * Keep the legacy enum in the public C structure.
+		 */
+		if (xdrs->x_op != XDR_FREE) {
+			if (xdrs->x_op == XDR_ENCODE &&
+			    (objp->cna_type < NL4_NAME || objp->cna_type > NL4_NETADDR))
+				return false;
+			enum_t wire_type = xdrs->x_op == XDR_ENCODE ? (enum_t)objp->cna_type + 1 : 0;
+			if (!inline_xdr_enum(xdrs, &wire_type) || wire_type < 1 || wire_type > 3)
+				return false;
+			if (xdrs->x_op == XDR_DECODE)
+				objp->cna_type = (netloc_type4)(wire_type - 1);
+		}
+		switch (objp->cna_type) {
+		case NL4_NAME:
+			return xdr_utf8str_cis(xdrs, &objp->cna_name);
+		case NL4_URL:
+			return xdr_utf8str_cis(xdrs, &objp->cna_url);
+		case NL4_NETADDR:
+			return xdr_netaddr4(xdrs, &objp->cna_addr);
+		default:
+			return false;
+		}
+	}
+
+	static inline bool xdr_CLONE4args(XDR *xdrs, CLONE4args *objp)
+	{
+		return xdr_stateid4(xdrs, &objp->cl_src_stateid) &&
+		       xdr_stateid4(xdrs, &objp->cl_dst_stateid) &&
+		       xdr_offset4(xdrs, &objp->cl_src_offset) &&
+		       xdr_offset4(xdrs, &objp->cl_dst_offset) &&
+		       xdr_length4(xdrs, &objp->cl_count);
+	}
+
+	static inline bool xdr_WRITE_SAME4args(XDR *xdrs, WRITE_SAME4args *objp)
+	{
+		return xdr_stateid4(xdrs, &objp->wp_stateid) &&
+		       xdr_stable_how4(xdrs, &objp->wp_stable) &&
+		       xdr_app_data_hole4(xdrs, &objp->wp_adb);
 	}
 
 	static inline bool xdr_COPY4resok(XDR *xdrs, COPY4resok *objp)
@@ -8066,6 +8305,229 @@ extern "C" {
 		if (!inline_xdr_enum(xdrs, (enum_t *) objp))
 			return false;
 		return true;
+	}
+
+	static inline bool xdr_GETXATTR4args(XDR *xdrs, GETXATTR4args *objp)
+	{
+		if (!xdr_component4(xdrs, &objp->gxa_name))
+			return false;
+		return true;
+	}
+	static inline bool xdr_GETXATTR4res(XDR *xdrs, GETXATTR4res *objp)
+	{
+		if (!xdr_nfsstat4(xdrs, &objp->status))
+			return false;
+		switch (objp->status) {
+		case NFS4_OK:
+			if (!xdr_utf8string(xdrs,
+					    &objp->GETXATTR4res_u.resok4.gxr_value))
+				return false;
+			break;
+		default:
+			break;
+		}
+		return true;
+	}
+
+	static inline bool xdr_SETXATTR4args(XDR *xdrs, SETXATTR4args *objp)
+	{
+		if (!inline_xdr_enum(xdrs, (enum_t *)&objp->sxa_option))
+			return false;
+		if (!xdr_component4(xdrs, &objp->sxa_key))
+			return false;
+		if (!xdr_utf8string(xdrs, &objp->sxa_value))
+			return false;
+		return true;
+	}
+	static inline bool xdr_SETXATTR4res(XDR *xdrs, SETXATTR4res *objp)
+	{
+		if (!xdr_nfsstat4(xdrs, &objp->status))
+			return false;
+		switch (objp->status) {
+		case NFS4_OK:
+			if (!xdr_change_info4(xdrs,
+					      &objp->SETXATTR4res_u.resok4.sxr_info))
+				return false;
+			break;
+		default:
+			break;
+		}
+		return true;
+	}
+	static inline bool xdr_LISTXATTR4args(XDR *xdrs, LISTXATTR4args *objp)
+	{
+		if (!xdr_nfs_cookie4(xdrs, &objp->lxa_cookie))
+			return false;
+		if (!xdr_count4(xdrs, &objp->lxa_maxcount))
+			return false;
+		return true;
+	}
+
+	static inline bool xdr_xattrlist4(XDR *xdrs, xattrlist4 *objp)
+	{
+		if (!xdr_array(xdrs, (char **)&objp->xl4_entries, &objp->xl4_count,
+			       XDR_ARRAY_MAXLEN, sizeof(xattrkey4),
+			       (xdrproc_t)xdr_component4))
+			return false;
+		return true;
+	}
+
+	static inline bool xdr_LISTXATTR4resok(XDR *xdrs, LISTXATTR4resok *objp)
+	{
+		if (!xdr_nfs_cookie4(xdrs, &objp->lxr_cookie))
+			return false;
+		if (!xdr_xattrlist4(xdrs, &objp->lxr_names))
+			return false;
+		if (!inline_xdr_bool(xdrs, &objp->lxr_eof))
+			return false;
+		return true;
+	}
+	static inline bool xdr_LISTXATTR4res(XDR *xdrs, LISTXATTR4res *objp)
+	{
+		if (!xdr_nfsstat4(xdrs, &objp->status))
+			return false;
+		switch (objp->status) {
+		case NFS4_OK:
+			if (!xdr_LISTXATTR4resok(xdrs, &objp->LISTXATTR4res_u.resok4))
+				return false;
+			break;
+		default:
+			break;
+		}
+		return true;
+	}
+	static inline bool xdr_REMOVEXATTR4args(XDR *xdrs, REMOVEXATTR4args *objp)
+	{
+		if (!xdr_component4(xdrs, &objp->rxa_name))
+			return false;
+		return true;
+	}
+	static inline bool xdr_REMOVEXATTR4res(XDR *xdrs, REMOVEXATTR4res *objp)
+	{
+		if (!xdr_nfsstat4(xdrs, &objp->status))
+			return false;
+		switch (objp->status) {
+		case NFS4_OK:
+			if (!xdr_change_info4(xdrs,
+					      &objp->REMOVEXATTR4res_u.resok4.rxr_info))
+				return false;
+			break;
+		default:
+			break;
+		}
+		return true;
+	}
+
+	static inline bool xdr_OFFLOAD_CANCEL4args(XDR *xdrs, OFFLOAD_CANCEL4args *objp)
+	{
+		if (!xdr_stateid4(xdrs, &objp->oca_stateid))
+			return false;
+		return true;
+	}
+
+	static inline bool xdr_OFFLOAD_CANCEL4res(XDR *xdrs, OFFLOAD_CANCEL4res *objp)
+	{
+		if (!xdr_nfsstat4(xdrs, &objp->ocr_status))
+			return false;
+		return true;
+	}
+
+	static inline bool xdr_OFFLOAD_STATUS4args(XDR *xdrs, OFFLOAD_STATUS4args *objp)
+	{
+		if (!xdr_stateid4(xdrs, &objp->osa_stateid))
+			return false;
+		return true;
+	}
+
+	static inline bool xdr_OFFLOAD_STATUS4resok(XDR *xdrs,
+						    OFFLOAD_STATUS4resok *objp)
+	{
+		if (!xdr_length4(xdrs, &objp->osr_bytes_copied))
+			return false;
+		if (!xdr_count4(xdrs, &objp->osr_count_complete))
+			return false;
+		if (objp->osr_count_complete > 1)
+			return false;
+		if (objp->osr_count_complete == 1)
+			if (!xdr_nfsstat4(xdrs, &objp->osr_complete))
+				return false;
+		return true;
+	}
+
+	static inline bool xdr_OFFLOAD_STATUS4res(XDR *xdrs, OFFLOAD_STATUS4res *objp)
+	{
+		if (!xdr_nfsstat4(xdrs, &objp->osr_status))
+			return false;
+		switch (objp->osr_status) {
+		case NFS4_OK:
+			if (!xdr_OFFLOAD_STATUS4resok(
+				    xdrs, &objp->OFFLOAD_STATUS4res_u.osr_resok4))
+				return false;
+			break;
+		default:
+			break;
+		}
+		return true;
+	}
+	static inline bool xdr_CB_OFFLOAD4args(XDR *xdrs, CB_OFFLOAD4args *objp)
+	{
+		/* RFC 7862 Sec.16.1.1: coa_fh MUST be encoded first */
+		if (!xdr_nfs_fh4(xdrs, &objp->coa_fh))
+			return false;
+		if (!xdr_stateid4(xdrs, &objp->coa_stateid))
+			return false;
+		/* offload_info4 discriminant then payload */
+		if (!xdr_nfsstat4(xdrs, &objp->coa_status))
+			return false;
+		if (objp->coa_status == NFS4_OK) {
+			if (!xdr_write_response4(xdrs, &objp->coa_payload.coa_resok4))
+				return false;
+		} else {
+			if (!xdr_length4(xdrs, &objp->coa_payload.coa_bytes_copied))
+				return false;
+		}
+		return true;
+	}
+
+	static inline bool xdr_CB_OFFLOAD4res(XDR *xdrs, CB_OFFLOAD4res *objp)
+	{
+		if (!xdr_nfsstat4(xdrs, &objp->cor_status))
+			return false;
+		return true;
+	}
+
+	static inline bool xdr_device_error4(XDR *xdrs, device_error4 *objp)
+	{
+		return xdr_deviceid4(xdrs, objp->de_deviceid) &&
+		       xdr_nfsstat4(xdrs, &objp->de_status) &&
+		       inline_xdr_u_int32_t(xdrs, &objp->de_opnum);
+	}
+
+	static inline bool xdr_LAYOUTERROR4args(XDR *xdrs, LAYOUTERROR4args *objp)
+	{
+		return xdr_offset4(xdrs, &objp->lea_offset) &&
+		       xdr_length4(xdrs, &objp->lea_length) &&
+		       xdr_stateid4(xdrs, &objp->lea_stateid) &&
+		       xdr_array(xdrs, (char **)&objp->lea_errors.lea_errors_val,
+		                 &objp->lea_errors.lea_errors_len, XDR_ARRAY_MAXLEN,
+		                 sizeof(device_error4), (xdrproc_t)xdr_device_error4);
+	}
+
+	static inline bool xdr_io_info4(XDR *xdrs, io_info4 *objp)
+	{
+		return inline_xdr_u_int64_t(xdrs, &objp->ii_count) &&
+		       inline_xdr_u_int64_t(xdrs, &objp->ii_bytes);
+	}
+
+	static inline bool xdr_LAYOUTSTATS4args(XDR *xdrs, LAYOUTSTATS4args *objp)
+	{
+		return xdr_offset4(xdrs, &objp->lsa_offset) &&
+		       xdr_length4(xdrs, &objp->lsa_length) &&
+		       xdr_stateid4(xdrs, &objp->lsa_stateid) &&
+		       xdr_io_info4(xdrs, &objp->lsa_read) &&
+		       xdr_io_info4(xdrs, &objp->lsa_write) &&
+		       xdr_deviceid4(xdrs, objp->lsa_deviceid) &&
+		       xdr_layoutupdate4(xdrs, &objp->lsa_layoutupdate);
 	}
 
 	static inline bool xdr_nfs_argop4(XDR * xdrs, nfs_argop4 *objp)
@@ -8358,13 +8820,6 @@ extern "C" {
 			break;
 
 		/* NFSv4.2 */
-		case NFS4_OP_WRITE_PLUS:
-			if (!xdr_WRITE_PLUS4args(xdrs,
-					&objp->nfs_argop4_u.opwrite_plus))
-				return false;
-			lkhd->flags |= NFS_LOOKAHEAD_WRITE;
-			(lkhd->write)++;
-			break;
 		case NFS4_OP_READ_PLUS:
 			if (!xdr_READ_PLUS4args(xdrs,
 					&objp->nfs_argop4_u.opread_plus))
@@ -8383,15 +8838,71 @@ extern "C" {
 				return false;
 			break;
 
+		case NFS4_OP_GETXATTR:
+			if (!xdr_GETXATTR4args(xdrs, &objp->nfs_argop4_u.opgetxattr))
+				return false;
+			break;
+		case NFS4_OP_SETXATTR:
+			if (!xdr_SETXATTR4args(xdrs, &objp->nfs_argop4_u.opsetxattr))
+				return false;
+			break;
+		case NFS4_OP_LISTXATTR:
+			if (!xdr_LISTXATTR4args(xdrs, &objp->nfs_argop4_u.oplistxattr))
+				return false;
+			break;
+		case NFS4_OP_REMOVEXATTR:
+			if (!xdr_REMOVEXATTR4args(xdrs, &objp->nfs_argop4_u.opremovexattr))
+				return false;
+			break;
+		case NFS4_OP_LAYOUTERROR:
+			if (!xdr_LAYOUTERROR4args(xdrs, &objp->nfs_argop4_u.oplayouterror))
+				return false;
+			break;
+		case NFS4_OP_LAYOUTSTATS:
+			if (!xdr_LAYOUTSTATS4args(xdrs, &objp->nfs_argop4_u.oplayoutstats))
+				return false;
+			break;
+		case NFS4_OP_OFFLOAD_CANCEL:
+			if (!xdr_OFFLOAD_CANCEL4args(xdrs, &objp->nfs_argop4_u.opoffload_cancel))
+				return false;
+			break;
+		case NFS4_OP_OFFLOAD_STATUS:
+			if (!xdr_OFFLOAD_STATUS4args(xdrs, &objp->nfs_argop4_u.opoffload_status))
+				return false;
+			break;
+		case NFS4_OP_DEALLOCATE: {
+			DEALLOCATE4args *deallocate = &objp->nfs_argop4_u.opdeallocate;
+			if (!xdr_stateid4(xdrs, &deallocate->da_stateid) ||
+			    !xdr_offset4(xdrs, &deallocate->da_offset) ||
+			    !xdr_length4(xdrs, &deallocate->da_length))
+				return false;
+			break;
+		}
+		case NFS4_OP_ALLOCATE: {
+			ALLOCATE4args *allocate = &objp->nfs_argop4_u.opallocate;
+			if (!xdr_stateid4(xdrs, &allocate->aa_stateid) ||
+			    !xdr_offset4(xdrs, &allocate->aa_offset) ||
+			    !inline_xdr_u_int64_t(xdrs, &allocate->aa_length))
+				return false;
+			break;
+		}
+
 		case NFS4_OP_COPY:
 			if (!xdr_COPY4args(xdrs, &objp->nfs_argop4_u.opcopy))
 				return false;
 			break;
 
-		case NFS4_OP_OFFLOAD_ABORT:
 		case NFS4_OP_COPY_NOTIFY:
-		case NFS4_OP_OFFLOAD_REVOKE:
-		case NFS4_OP_OFFLOAD_STATUS:
+			if (!xdr_COPY_NOTIFY4args(xdrs, &objp->nfs_argop4_u.opoffload_notify))
+				return false;
+			break;
+		case NFS4_OP_CLONE:
+			if (!xdr_CLONE4args(xdrs, &objp->nfs_argop4_u.opclone))
+				return false;
+			break;
+		case NFS4_OP_WRITE_SAME:
+			if (!xdr_WRITE_SAME4args(xdrs, &objp->nfs_argop4_u.opwrite_same))
+				return false;
 			break;
 
 		case NFS4_OP_ILLEGAL:
@@ -8674,11 +9185,6 @@ extern "C" {
 			break;
 
 		/* NFSv4.2 */
-		case NFS4_OP_WRITE_PLUS:
-			if (!xdr_WRITE_PLUS4res
-			    (xdrs, &objp->nfs_resop4_u.opwrite_plus))
-				return false;
-			break;
 		case NFS4_OP_READ_PLUS:
 			if (!xdr_READ_PLUS4res
 			    (xdrs, &objp->nfs_resop4_u.opread_plus))
@@ -8694,15 +9200,66 @@ extern "C" {
 			    (xdrs, &objp->nfs_resop4_u.opio_advise))
 				return false;
 			break;
+		case NFS4_OP_GETXATTR:
+			if (!xdr_GETXATTR4res(xdrs, &objp->nfs_resop4_u.opgetxattr))
+				return false;
+			break;
+		case NFS4_OP_SETXATTR:
+			if (!xdr_SETXATTR4res(xdrs, &objp->nfs_resop4_u.opsetxattr))
+				return false;
+			break;
+		case NFS4_OP_LISTXATTR:
+			if (!xdr_LISTXATTR4res(xdrs, &objp->nfs_resop4_u.oplistxattr))
+				return false;
+			break;
+		case NFS4_OP_REMOVEXATTR:
+			if (!xdr_REMOVEXATTR4res(xdrs, &objp->nfs_resop4_u.opremovexattr))
+				return false;
+			break;
+		case NFS4_OP_LAYOUTERROR:
+			if (!xdr_nfsstat4(xdrs, &objp->nfs_resop4_u.oplayouterror.ler_status))
+				return false;
+			break;
+		case NFS4_OP_LAYOUTSTATS:
+			if (!xdr_nfsstat4(xdrs, &objp->nfs_resop4_u.oplayoutstats.lsr_status))
+				return false;
+			break;
+		case NFS4_OP_OFFLOAD_CANCEL:
+			if (!xdr_OFFLOAD_CANCEL4res(xdrs, &objp->nfs_resop4_u.opoffload_cancel))
+				return false;
+			break;
+		case NFS4_OP_OFFLOAD_STATUS:
+			if (!xdr_OFFLOAD_STATUS4res(xdrs, &objp->nfs_resop4_u.opoffload_status))
+				return false;
+			break;
+		case NFS4_OP_DEALLOCATE:
+			if (!xdr_nfsstat4(xdrs, &objp->nfs_resop4_u.opdeallocate.dr_status))
+				return false;
+			break;
+		case NFS4_OP_ALLOCATE:
+			if (!xdr_nfsstat4(xdrs, &objp->nfs_resop4_u.opallocate.ar_status))
+				return false;
+			break;
+
 		case NFS4_OP_COPY:
 			if (!xdr_COPY4res(xdrs, &objp->nfs_resop4_u.opcopy))
 				return false;
 			break;
 
-		case NFS4_OP_OFFLOAD_ABORT:
 		case NFS4_OP_COPY_NOTIFY:
-		case NFS4_OP_OFFLOAD_REVOKE:
-		case NFS4_OP_OFFLOAD_STATUS:
+			/* Only the status-only error arm is supported. */
+			if (!xdr_ILLEGAL4res(xdrs, &objp->nfs_resop4_u.opillegal) ||
+			    objp->nfs_resop4_u.opillegal.status == NFS4_OK)
+				return false;
+			break;
+		case NFS4_OP_CLONE:
+			if (!xdr_ILLEGAL4res(xdrs, &objp->nfs_resop4_u.opillegal))
+				return false;
+			break;
+		case NFS4_OP_WRITE_SAME:
+			if (!xdr_WRITE_PLUS4res(xdrs, &objp->nfs_resop4_u.opwrite_same))
+				return false;
+			break;
 
 		case NFS4_OP_ILLEGAL:
 			if (!xdr_ILLEGAL4res
@@ -9331,6 +9888,10 @@ extern "C" {
 			    (xdrs, &objp->nfs_cb_argop4_u.opcbrecall_slot))
 				return false;
 			break;
+		case NFS4_OP_CB_OFFLOAD:
+			if (!xdr_CB_OFFLOAD4args(xdrs, &objp->nfs_cb_argop4_u.opcboffload))
+				return false;
+			break;
 		case NFS4_OP_CB_SEQUENCE:
 			if (!xdr_CB_SEQUENCE4args
 			    (xdrs, &objp->nfs_cb_argop4_u.opcbsequence))
@@ -9403,6 +9964,10 @@ extern "C" {
 		case NFS4_OP_CB_RECALL_SLOT:
 			if (!xdr_CB_RECALL_SLOT4res
 			    (xdrs, &objp->nfs_cb_resop4_u.opcbrecall_slot))
+				return false;
+			break;
+		case NFS4_OP_CB_OFFLOAD:
+			if (!xdr_CB_OFFLOAD4res(xdrs, &objp->nfs_cb_resop4_u.opcboffload))
 				return false;
 			break;
 		case NFS4_OP_CB_SEQUENCE:

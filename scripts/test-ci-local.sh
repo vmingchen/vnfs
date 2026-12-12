@@ -7,18 +7,23 @@ cd "$repo_root"
 
 usage() {
   cat <<'HELP'
-Usage: scripts/test-ci-local.sh [--managed-nfs] [--managed-smb] JOB [JOB ...]
+Usage: scripts/test-ci-local.sh [--managed-nfs | --managed-test-nfs] [--managed-smb] JOB [JOB ...]
 
 Jobs: fast (default; smoke/quick aliases), check, rust, python, nfs, smb, uring, all/full
 uring: Linux real-ring tests (requires io_uring permitted by kernel/seccomp).
 fast: quick native-free Rust unit/fault tests only (not full CI).
 check: formatting and Clippy; rust: check + the full server-independent Rust suite.
-all/full: rust + python + nfs + smb. Full checks are opt-in locally.
+all/full: rust + python + nfs + isolated Rust NFS fixture + smb.
+The isolated client, mount and COPY checks require noninteractive sudo,
+unshare, iproute2 and nfs-common. They leave the host NFS service running.
 
 The managed server flags are opt-in. Without them, nfs needs a server at
 VFSI_NFS_SERVER (default 127.0.0.1), and smb needs VFSI_SMB_SERVER and
 VFSI_SMB_SHARE plus VFSI_SMB_LOCAL_ROOT (the share's local backing directory).
-Managed NFS refuses to take over an occupied TCP/2049;
+Use --managed-nfs for Ganesha or --managed-test-nfs for vnfs-test-server.
+With --managed-test-nfs, pass --fail-on OP:N:STATUS, --delay-on OP:N:MS,
+--drop-reply-on OP:N, or --drop-uncached-reply-on OP:N to inject NFS faults.
+Both modes refuse to take over an occupied TCP/2049;
 managed Samba uses an unprivileged high port (default 14445). Both use
 temporary configuration and stop only their own processes on exit.
 The full NFS Rust suite also needs the local server registered with rpcbind
@@ -33,17 +38,31 @@ See .github/workflows/ci.yml for those independent CI jobs.
 HELP
 }
 
-managed_nfs=0
+managed_nfs=''
 managed_smb=0
+fault_args=()
 jobs=()
 while (($#)); do
   case "$1" in
-    --managed-nfs) managed_nfs=1 ;;
+    --managed-nfs|--managed-test-nfs)
+      if [[ -n "$managed_nfs" && "$managed_nfs" != "$1" ]]; then
+        echo 'Select one managed NFS server' >&2
+        exit 2
+      fi
+      managed_nfs=$1 ;;
+
+    --fail-on|--delay-on|--drop-reply-on|--drop-uncached-reply-on)
+      if [[ $# -lt 2 || -z $2 || $2 == -* ]]; then
+        echo "$1 requires a fault rule" >&2
+        exit 2
+      fi
+      fault_args+=("$1" "$2")
+      shift ;;
     --managed-smb) managed_smb=1 ;;
     -h|--help) usage; exit 0 ;;
     fast|smoke|quick) jobs+=(fast) ;;
     check|rust|python|nfs|smb|uring) jobs+=("$1") ;;
-    all|full) jobs+=(rust python nfs smb) ;;
+    all|full) jobs+=(rust python nfs rust_nfs smb) ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
   shift
@@ -59,8 +78,12 @@ if [[ -v selected[rust] ]]; then
   unset 'selected[fast]'
 fi
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$repo_root/target}
-if ((managed_nfs)) && [[ ! -v selected[nfs] ]]; then
-  echo '--managed-nfs requires the nfs job' >&2
+if ((${#fault_args[@]})) && [[ $managed_nfs != --managed-test-nfs ]]; then
+  echo 'NFS fault options require --managed-test-nfs' >&2
+  exit 2
+fi
+if [[ -n "$managed_nfs" && ! -v selected[nfs] ]]; then
+  echo "$managed_nfs requires the nfs job" >&2
   exit 2
 fi
 if ((managed_smb)) && [[ ! -v selected[smb] ]]; then
@@ -92,7 +115,11 @@ cleanup() {
   trap - EXIT INT TERM
   stop_owned "$smb_server_pid" "$state_dir/smb.conf" 0
   stop_owned "$nfs_server_pid" "$state_dir/nfs.conf" 1
-  stop_owned "$nfs_launcher_pid" "$state_dir/nfs.conf" 0
+  if [[ "$managed_nfs" == --managed-test-nfs ]]; then
+    stop_owned "$nfs_launcher_pid" "$state_dir/nfs-export" 0
+  else
+    stop_owned "$nfs_launcher_pid" "$state_dir/nfs.conf" 0
+  fi
   [[ -z "$smb_server_pid" ]] || wait "$smb_server_pid" 2>/dev/null || true
   [[ -z "$nfs_launcher_pid" ]] || wait "$nfs_launcher_pid" 2>/dev/null || true
   # The server exports only this mktemp directory. Leave it on failure for
@@ -137,9 +164,25 @@ start_nfs() {
     echo 'TCP/2049 is occupied; refusing to replace an existing NFS server' >&2
     return 1
   fi
+  mkdir -p "$state_dir/nfs-export/git"
+  if [[ "$managed_nfs" == --managed-test-nfs ]]; then
+    cargo build -p vnfs-test-server --locked
+    "$CARGO_TARGET_DIR/debug/vnfs-test-server" --rw --rpcbind "${fault_args[@]}" \
+      "$state_dir/nfs-export" 127.0.0.1:2049 >"$state_dir/nfs.log" 2>&1 &
+    nfs_launcher_pid=$!
+    for _ in {1..60}; do
+      if grep -q '^LISTEN ' "$state_dir/nfs.log" 2>/dev/null; then
+        export VFSI_NFS_SERVER=127.0.0.1 VFSI_NFS_REQUIRED=1
+        return 0
+      fi
+      if ! kill -0 "$nfs_launcher_pid" 2>/dev/null; then break; fi
+      sleep 0.5
+    done
+    tail -n 80 "$state_dir/nfs.log" >&2
+    return 1
+  fi
   command -v ganesha.nfsd >/dev/null || { echo 'Install nfs-ganesha and nfs-ganesha-vfs' >&2; return 1; }
   sudo -n true || { echo 'Managed NFS requires noninteractive sudo' >&2; return 1; }
-  mkdir -p "$state_dir/nfs-export/git"
   chmod 0777 "$state_dir/nfs-export" "$state_dir/nfs-export/git"
   cat >"$state_dir/nfs.conf" <<EOF
 NFS_Core_Param {
@@ -291,13 +334,13 @@ run_python() {
 }
 
 run_nfs() {
-  ((managed_nfs == 0)) || start_nfs
+  [[ -z "$managed_nfs" ]] || start_nfs
   export VFSI_NFS_SERVER=${VFSI_NFS_SERVER:-127.0.0.1} VFSI_NFS_REQUIRED=1
   if ! command -v rpcinfo >/dev/null ||
      ! rpcinfo -p 127.0.0.1 2>/dev/null |
        awk '$1 == 100003 && $2 == 4 && $3 == "tcp" && $4 == 2049 { found = 1 } END { exit !found }'; then
     echo 'NFSv4 TCP/2049 is not registered with local rpcbind; the full Rust NFS suite would fail.' >&2
-    echo 'Start a Ganesha server with rpcbind available, or use --managed-nfs on a host with free TCP/2049.' >&2
+    echo 'Start an NFSv4 server registered with rpcbind, or use a managed NFS mode on a host with free TCP/2049.' >&2
     return 1
   fi
   # Most vnfs tests can use a direct endpoint, but a few hard-code a
@@ -328,6 +371,14 @@ run_nfs() {
   done
 }
 
+run_rust_nfs() {
+  # The full job has already built the Python adapter. Use the same interpreter
+  # even when prepare_python bootstrapped a temporary virtual environment.
+  ./scripts/test-vnfs-server.sh client-suites
+  ./scripts/test-vnfs-server.sh native-mount
+  VFSI_NFS_TEST_PYTHON="$python_bin" ./scripts/test-vnfs-server.sh copy-clients
+}
+
 run_smb() {
   ((managed_smb == 0)) || start_smb
   : "${VFSI_SMB_SERVER:?Set VFSI_SMB_SERVER or use --managed-smb}"
@@ -340,7 +391,7 @@ run_smb() {
   "$python_bin" -m pytest adapters/vsmb/tests adapters/vsmbfs/tests
 }
 
-for job in check fast rust python nfs smb uring; do
+for job in check fast rust python nfs rust_nfs smb uring; do
   if [[ -v selected[$job] ]]; then
     echo "==> Running local CI job: $job"
     started=${EPOCHREALTIME:-${SECONDS}.000000}

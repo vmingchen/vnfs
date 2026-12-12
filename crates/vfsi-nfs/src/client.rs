@@ -1137,6 +1137,11 @@ impl NfsClient {
         self.session.ensure_usable()
     }
 
+    #[cfg(test)]
+    pub(crate) fn owned_client_id(&self) -> Option<clientid4> {
+        self.session.owned_client_id()
+    }
+
     pub(crate) fn needs_fresh_identity(&self) -> bool {
         self.quarantined_opens
     }

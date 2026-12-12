@@ -2862,6 +2862,53 @@ fn live_server_copy_lost_reply_never_replays_or_forgets_temporary_owners() {
     fs.remove_impl(&root, true).unwrap();
 }
 
+#[cfg(feature = "server-copy")]
+#[test]
+#[ignore = "requires vnfs-test-server with an uncached COPY reply drop"]
+fn test_server_uncached_copy_reply_loss_preserves_unknown_outcome() {
+    let server = std::env::var("VFSI_TEST_SERVER_ENDPOINT").expect("set the test-server endpoint");
+    let mut fs = NfsVecFs::builder(&server)
+        .minor_version(Some(2))
+        .client_owner(format!("test-server-copy-{}", std::process::id()).into_bytes())
+        .request_timeout(std::time::Duration::from_secs(1))
+        .connect()
+        .unwrap();
+    let client_id = fs.nfs.owned_client_id().expect("own the initial client ID");
+    assert!(fs.server_copy_enabled());
+    let src = Path::new("/data");
+    let dst = Path::new("/copy-reply-loss");
+    assert!(
+        !fs.exists_impl(dst).unwrap(),
+        "COPY fixture destination must be absent"
+    );
+    let pair = ExtentPair::from_os_paths(src, 7, dst, 0, Some(12));
+
+    let before = fs.server_copy_stats();
+    let error = fs
+        .vcopy_impl(&[pair], CopyOptions::new())
+        .unwrap()
+        .remove(0)
+        .unwrap_err();
+    assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
+    assert!(vfsi_core::transport_kind(error.cause()).is_some());
+    let after = fs.server_copy_stats();
+    assert_eq!(after.requests - before.requests, 1);
+    assert_eq!(after.fallbacks, before.fallbacks);
+    assert!(fs.open_files.is_empty());
+    fs.reconnect().unwrap();
+    assert_eq!(fs.nfs.owned_client_id(), Some(client_id));
+    assert!(fs.deferred_descriptor_closes.is_empty());
+    assert_eq!(
+        fs.read_raw_impl(&FileOperand::from_os_path(dst), 0, 64)
+            .unwrap(),
+        (7..19).collect::<Vec<u8>>()
+    );
+    fs.unlink_impl(dst).unwrap();
+    // Shutdown must also destroy the original client ID, which requires
+    // the server to have released its old session and opens.
+    fs.shutdown().unwrap();
+}
+
 #[test]
 fn live_object_reference_preparation_rejects_failed_identity_slots_without_caching_them() {
     let Some(server) = crate::live_test_server() else {
@@ -3172,6 +3219,47 @@ fn live_cleanup_lost_close_reply_does_not_block_later_vector_open() {
     assert!(fs.deferred_descriptor_closes.is_empty());
     fs.close_impl(&file).unwrap();
     fs.unlink_impl(&next).unwrap();
+    fs.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires vnfs-test-server with an uncached CLOSE reply drop"]
+fn test_server_uncached_close_reply_loss_recovers_cleanup() {
+    let server = std::env::var("VFSI_TEST_SERVER_ENDPOINT").expect("set the test-server endpoint");
+    let minor = std::env::var("VFSI_TEST_SERVER_MINOR")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut fs = NfsVecFs::builder(&server)
+        .minor_version(Some(minor))
+        .client_owner(format!("test-server-close-{}", std::process::id()).into_bytes())
+        .request_timeout(std::time::Duration::from_secs(1))
+        .connect()
+        .unwrap();
+    let client_id = fs.nfs.owned_client_id().expect("own the initial client ID");
+    let file = fs
+        .open_raw_impl(Path::new("/data"), libc::O_RDONLY, 0)
+        .unwrap();
+    let mut outcomes = fs.close_temporary_descriptors(vec![file]).unwrap();
+    let error = outcomes.remove(0).unwrap_err();
+    assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
+    assert!(vfsi_core::transport_kind(error.cause()).is_some());
+    assert!(fs.open_files.is_empty());
+    assert_eq!(fs.deferred_descriptor_closes.len(), 1);
+
+    fs.reconnect().unwrap();
+    assert_eq!(fs.nfs.owned_client_id(), Some(client_id));
+    let paths = [Path::new("/data")];
+    let file = fs
+        .vopen_raw_impl(&paths, &[libc::O_RDONLY], &[0])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert!(fs.deferred_descriptor_closes.is_empty());
+    assert_eq!(fs.read_raw_impl(&file, 0, 4).unwrap(), [0, 1, 2, 3]);
+    fs.close_impl(&file).unwrap();
+    // Shutdown must also destroy the original client ID, which requires
+    // the server to have released its old session and opens.
     fs.shutdown().unwrap();
 }
 

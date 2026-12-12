@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-# Run against an existing loopback Ganesha export. No server configuration is
-# changed. The export must permit mounting subdirectories on v4.1 and v4.2.
+# Run against a loopback NFS export that permits mounting subdirectories
+# on NFSv4.1 and NFSv4.2, such as vnfs-test-server or Ganesha.
 ports_root=${VFSI_PORTS_ROOT:?set VFSI_PORTS_ROOT to the directory containing the port repos}
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 library=${VFSI_LIBRARY:-$repo_root/target/debug/libvfsi_c.so}

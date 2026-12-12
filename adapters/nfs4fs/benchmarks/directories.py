@@ -81,6 +81,8 @@ def _wait_for_kernel_fixture(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--minor-version", type=int, choices=(1, 2),
+                        help="NFSv4 minor version for the direct client (default: negotiate)")
     parser.add_argument("--remote-root", default="")
     parser.add_argument("--mount-root", type=Path, default=Path("/mnt/nfs"))
     parser.add_argument(
@@ -127,6 +129,7 @@ def main() -> None:
         nfs = fsspec.filesystem(
             "nfs4",
             host=args.host,
+            minor_version=args.minor_version,
             root=args.remote_root,
             auth="auth_sys",
             use_listings_cache=False,
@@ -141,6 +144,9 @@ def main() -> None:
         (fixture_run / "probe").write_bytes(probe)
         if nfs.cat_file(f"/{run_name}/probe") != probe:
             raise RuntimeError("nfs4fs does not see the fixture export")
+        negotiated_minor = nfs._client.minor_version()
+        if args.minor_version is not None and negotiated_minor != args.minor_version:
+            raise RuntimeError(f"expected NFSv4.{args.minor_version}, negotiated NFSv4.{negotiated_minor}")
         if local.cat_file(str(mounted_run / "probe")) != probe:
             raise RuntimeError("kernel mount does not see the fixture export")
         (fixture_run / "probe").unlink()
@@ -223,6 +229,7 @@ def main() -> None:
                     measure(operation, False)
 
     report = {
+        "nfs_minor_version": negotiated_minor,
         "benchmark": "directory_tree",
         "directories": args.directories,
         "files_per_directory": args.files_per_dir,

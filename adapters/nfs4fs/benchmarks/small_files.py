@@ -40,6 +40,8 @@ def _remote_path(relative: str) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--minor-version", type=int, choices=(1, 2),
+                        help="NFSv4 minor version for the direct client (default: negotiate)")
     parser.add_argument("--remote-root", default="")
     parser.add_argument("--direct-root", type=Path, default=Path("/export"))
     parser.add_argument("--mount-root", type=Path, default=Path("/mnt/nfs"))
@@ -77,6 +79,7 @@ def main() -> None:
         nfs = fsspec.filesystem(
             "nfs4",
             host=args.host,
+            minor_version=args.minor_version,
             root=args.remote_root,
             auth="auth_sys",
             batch_size=args.batch_size,
@@ -91,6 +94,9 @@ def main() -> None:
         (direct_run / "mapping-probe").write_bytes(probe)
         if nfs.cat_file(f"/{run_name}/mapping-probe") != probe:
             raise RuntimeError("nfs4fs does not see the fixture export")
+        negotiated_minor = nfs._client.minor_version()
+        if args.minor_version is not None and negotiated_minor != args.minor_version:
+            raise RuntimeError(f"expected NFSv4.{args.minor_version}, negotiated NFSv4.{negotiated_minor}")
         if local.cat_file(str(mount_run / "mapping-probe")) != probe:
             raise RuntimeError("kernel mount does not see the fixture export")
         (direct_run / "mapping-probe").unlink()
@@ -204,6 +210,7 @@ def main() -> None:
                 measure_local_read()
 
     result = {
+        "nfs_minor_version": negotiated_minor,
         "files": args.files,
         "bytes_per_file": args.bytes,
         "rounds": args.rounds,

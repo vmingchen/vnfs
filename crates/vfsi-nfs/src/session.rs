@@ -376,6 +376,11 @@ impl Session {
         self.clientid != 0
     }
 
+    #[cfg(test)]
+    pub(crate) fn owned_client_id(&self) -> Option<clientid4> {
+        (self.has_active_clientid() && self.owns_clientid).then_some(self.clientid)
+    }
+
     /// Tear down the session and clientid, reporting the first failure.
     pub(crate) fn shutdown(&mut self) -> RpcResult<()> {
         if !self.has_active_clientid() {

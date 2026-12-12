@@ -1466,6 +1466,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vnfs-test-server"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libntirpc-sys",
+ "nfsv41-sys",
+ "serde",
+ "serde_json",
+ "socket2",
+ "vfsi-nfs",
+]
+
+[[package]]
 name = "wait-timeout"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

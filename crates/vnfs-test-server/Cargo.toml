@@ -1,0 +1,24 @@
+[package]
+name = "vnfs-test-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+rpcsec-gss = ["libntirpc-sys/rpcsec-gss", "vfsi-nfs/rpcsec-gss"]
+
+[dependencies]
+libc.workspace = true
+libntirpc-sys.workspace = true
+nfsv41-sys.workspace = true
+socket2 = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+vfsi-nfs.workspace = true

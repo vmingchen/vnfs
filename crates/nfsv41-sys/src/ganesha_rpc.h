@@ -50,7 +50,7 @@ typedef enum rpc_gss_svc {
  * the struct layout is never referenced, so an opaque forward-declared
  * typedef is sufficient.
  */
-typedef struct __rpc_svcxprt SVCXPRT;
+typedef struct svc_xprt SVCXPRT;
 
 /*
  * Only used in the rpcgen-generated cb_* prototypes in nfsv41.h; the

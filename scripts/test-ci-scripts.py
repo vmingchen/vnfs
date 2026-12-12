@@ -38,7 +38,7 @@ class BackendLibraryCoverageTests(unittest.TestCase):
         for job, step, package, features, required in [
             ("nfs-integration", "Run vfsi-nfs directly against NFS",
              "vfsi-nfs", "test-faults", "VFSI_NFS_REQUIRED: 1"),
-            ("nfs-server-copy-integration", "Run vfsi-nfs directly against patched NFSv4.2",
+            ("nfs-server-copy-integration", "Run vfsi-nfs directly against NFSv4.2",
              "vfsi-nfs", "server-copy test-faults", "VFSI_NFS_REQUIRED: 1"),
             ("smb-integration", "Run SMB conformance and integration tests",
              "vfsi-smb", "$rust_features", "VFSI_SMB_REQUIRED: 1"),
@@ -54,6 +54,54 @@ class BackendLibraryCoverageTests(unittest.TestCase):
                 self.assertIsNotNone(body, step)
                 self.assertIn(required, body[1])
                 self.assert_library_suite(body[1], package, features)
+
+    def test_hosted_nfs_jobs_default_to_both_servers(self):
+        workflow = (self.root / ".github/workflows/ci.yml").read_text()
+        self.assertIn("default: both\n        options:\n          - both", workflow)
+        for job in ("nfs-integration", "nfs-server-copy-integration", "nfs-gss-integration"):
+            with self.subTest(job=job):
+                body = re.search(r"^  " + job + r":\n(.*?)(?=^  [\w-]+:|\Z)",
+                                 workflow, re.M | re.S)[1]
+                self.assertIn("fail-fast: false", body)
+                self.assertIn("NFS_CI_BACKEND: ${{ matrix.backend }}", body)
+                self.assertIn("backend: >-", body)
+                self.assertIn("""'["ganesha","vnfs-test-server"]') }}""", body)
+                for server in ("ganesha", "vnfs-test-server"):
+                    self.assertIn(f"""inputs.nfs_backend == '{server}' && '["{server}"]'""", body)
+                if job == "nfs-gss-integration":
+                    for option in ("", " --test-server", " --test-server-faults",
+                                   " --test-server-mixed", " --test-server-privacy"):
+                        server = "vnfs-test-server" if option else "ganesha"
+                        self.assertIn(f"if: env.NFS_CI_BACKEND == '{server}'\n"
+                                      f"        run: ci/run-nfs-gss-integration.sh{option}\n", body)
+                    continue
+                self.assertIn("Start Rust NFSv4 server\n        if: env.NFS_CI_BACKEND == 'vnfs-test-server'", body)
+                for action in ("start", "stop"):
+                    self.assertIn(f"ci/manage-vnfs-test-server.sh {action} ", body)
+                if job == "nfs-integration":
+                    self.assertIn("minor-version: [1, 2]", body)
+                    self.assertEqual(body.count("ci/manage-vnfs-test-server.sh restart "), 2)
+
+    def test_nfs_fault_options_are_validated_before_starting_a_fixture(self):
+        local = self.root / "scripts/test-ci-local.sh"
+        fixture = self.root / "ci/manage-vnfs-test-server.sh"
+        standalone = self.root / "scripts/test-vnfs-server.sh"
+        cases = [
+            ([standalone, "ports", "--delay-on"], "--delay-on requires a fault rule"),
+            ([standalone, "ports", "--rw"], "Unknown ports fault option"),
+            ([local, "--fail-on", "READ:1:IO", "nfs"], "require --managed-test-nfs"),
+            ([local, "--managed-test-nfs", "--delay-on", "--managed-smb"],
+             "--delay-on requires a fault rule"),
+            ([fixture, "start", "state", "export", "--drop-uncached-reply-on"],
+             "--drop-uncached-reply-on requires a fault rule"),
+            ([fixture, "stop", "state", "export", "--drop-reply-on", "WRITE:1"],
+             "Fault options require start or restart"),
+        ]
+        for args, error in cases:
+            with self.subTest(args=args):
+                completed = subprocess.run(args, cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(completed.returncode, 2)
+                self.assertIn(error, completed.stderr)
 
     def test_local_live_jobs_run_unfiltered_backend_libraries(self):
         runner = (self.root / "scripts/test-ci-local.sh").read_text()
@@ -427,6 +475,9 @@ class RustRunnerTests(unittest.TestCase):
         self.assert_full_coverage(self.log.read_text().splitlines())
 
     def test_local_full_retains_python_and_both_live_backend_jobs(self):
+        fixture = self.root / "scripts/test-vnfs-server.sh"
+        fixture.write_text('#!/bin/sh\necho "fixture $1 $VFSI_NFS_TEST_PYTHON" >> "$CALL_LOG"\n')
+        fixture.chmod(0o755)
         rpcinfo = self.bin / "rpcinfo"
         rpcinfo.write_text('#!/bin/sh\nprintf "100003 4 tcp 2049 nfs\\n"\n')
         rpcinfo.chmod(0o755)
@@ -444,7 +495,11 @@ class RustRunnerTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         jobs = re.findall(r"Running local CI job: (\w+)", result.stdout)
-        self.assertEqual(jobs, ["check", "rust", "python", "nfs", "smb"])
+        self.assertEqual(jobs, ["check", "rust", "python", "nfs", "rust_nfs", "smb"])
+        fixtures = [line.split() for line in self.log.read_text().splitlines()
+                    if line.startswith("fixture ")]
+        self.assertEqual([call[1] for call in fixtures], ["client-suites", "native-mount", "copy-clients"])
+        self.assertEqual(fixtures[-1][2], str(venv / "python"))
         calls = self.log.read_text().splitlines()
         self.assertEqual(calls.count("native-tests"), 1)
         for package in ("vfsi-fsspec", "vsmbfs"):
@@ -473,14 +528,17 @@ class RustRunnerTests(unittest.TestCase):
 
     def test_hosted_live_nfs_exercises_direct_and_auto_regressions(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
-        live = workflow.split("- name: Run vfsi-nfs directly against NFS", 1)[1]
+        job_body = r"^  {}:\n(.*?)(?=^  [\w-]+:|\Z)"
+        integration = re.search(job_body.format("nfs-integration"), workflow, re.M | re.S)
+        self.assertIsNotNone(integration)
+        live = integration[1].split("- name: Run vfsi-nfs directly against NFS\n", 1)[1]
         live = live.split("- name:", 1)[0]
         self.assertIn("VFSI_NFS_REQUIRED: 1", live)
         self.assertIn("VFSI_NFS_SERVER: 127.0.0.1", live)
         for target in ("prr_exclusive_symlinks", "prr_rust20_round11", "prr_session_identity"):
             self.assertIn("--test " + target, live)
         self.assertIn("-p vnfs --features test-faults --lib auto::tests::live_", live)
-        mounted = workflow.split("- name: Verify Auto routes an AUTH_SYS mount to direct NFS", 1)[1]
+        mounted = integration[1].split("- name: Verify Auto routes an AUTH_SYS mount to direct NFS\n", 1)[1]
         mounted = mounted.split("- name:", 1)[0]
         self.assertIn("VFSI_AUTO_TEST_MOUNT=/mnt/vnfs-ci-auto", mounted)
         self.assertIn(
@@ -491,7 +549,9 @@ class RustRunnerTests(unittest.TestCase):
                       mounted)
         self.assertIn("shared_pruning_contract_on_auto_nfs", mounted)
         self.assertIn("portable_auto_directory_vectors_preflight_and_retain_identity", mounted)
-        patched = workflow.split("- name: Verify native mount discovery, reconnect, and SETATTR", 1)[1]
+        copy_job = re.search(job_body.format("nfs-server-copy-integration"), workflow, re.M | re.S)
+        self.assertIsNotNone(copy_job)
+        patched = copy_job[1].split("- name: Verify native mount discovery, reconnect, and SETATTR\n", 1)[1]
         patched = patched.split("- name:", 1)[0]
         self.assertIn("for minor in 1 2", patched)
         self.assertIn("-p vfsi-nfs --lib nfs::tests::live_ -- --ignored", patched)

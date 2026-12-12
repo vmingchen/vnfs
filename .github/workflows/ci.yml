@@ -3,6 +3,16 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      nfs_backend:
+        description: NFS server for the integration jobs
+        type: choice
+        default: both
+        options:
+          - both
+          - ganesha
+          - vnfs-test-server
 
 permissions:
   contents: read
@@ -598,26 +608,109 @@ jobs:
             adapters/nfs4fs/**/nfs4fs-rust-sbom.json
           if-no-files-found: error
 
-  nfs-integration:
+  vnfs-test-server:
     runs-on: ubuntu-26.04
-    strategy:
-      fail-fast: false
-      matrix:
-        minor-version: [1, 2]
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # stable
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Install NFS-Ganesha and build dependencies
+      - name: Install NFS client and native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libclang-dev cmake pkg-config iproute2 libkrb5-dev liburcu-dev nfs-ganesha nfs-ganesha-vfs
+          sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev iproute2 nfs-common e2fsprogs
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: nfs-${{ matrix.minor-version }}
-      - name: Start local NFSv4 server
+          key: vnfs-test-server
+      - name: Run test server unit tests
+        run: cargo test -p vnfs-test-server --locked --bin vnfs-test-server
+      - name: Mount NFSv4.1 and NFSv4.2 exports
+        run: |
+          ./scripts/test-vnfs-server.sh ro
+          ./scripts/test-vnfs-server.sh rw
+      - name: Verify native mount discovery, reconnect, and SETATTR
+        run: ./scripts/test-vnfs-server.sh native-mount
+      - name: Run the existing Rust NFS client integration targets
+        run: ./scripts/test-vnfs-server.sh client-suites
+      - name: Verify traversal and filehandle recovery across nested mounts
+        run: ./scripts/test-vnfs-server.sh cross-mounts
+      - name: Verify fault injection and lost-reply replay
+        run: |
+          ./scripts/test-vnfs-server.sh fault
+          ./scripts/test-vnfs-server.sh replay
+          ./scripts/test-vnfs-server.sh uncached
+      - name: Verify concurrent slots and large exports
+        run: |
+          ./scripts/test-vnfs-server.sh slots
+          ./scripts/test-vnfs-server.sh large
+      - name: Verify NFSv4.2 sparse files and extended attributes
+        run: |
+          ./scripts/test-vnfs-server.sh sparse
+          ./scripts/test-vnfs-server.sh xattr
+      - name: Verify ACL attribute reads and writes
+        run: ./scripts/test-vnfs-server.sh posix-acl
+      - name: Verify NFSv4.2 asynchronous copy and callbacks
+        run: ./scripts/test-vnfs-server.sh offload
+      - name: Verify NFSv4.0 client state and recovery
+        run: ./scripts/test-vnfs-server.sh legacy
+      - name: Verify special files, referrals, and optional NFS operations
+        run: ./scripts/test-vnfs-server.sh protocol
+      - name: Verify pNFS file layouts and recovery
+        run: ./scripts/test-vnfs-server.sh pnfs
+      - name: Verify delegation recall, revocation, and reclaim
+        run: ./scripts/test-vnfs-server.sh delegation
+      - name: Verify locking, lease expiry, and reclaim
+        run: ./scripts/test-vnfs-server.sh locking
+      - name: Verify open-file recovery across server restart
+        run: ./scripts/test-vnfs-server.sh restart
+      - name: Verify nfs4fs reader recovery across server restart
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install maturin fsspec pytest
+          .venv/bin/pip install -e adapters/vfsi-fsspec
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --locked --manifest-path adapters/nfs4fs/Cargo.toml
+          ./scripts/test-vnfs-server.sh python-restart
+      - name: Require server-side COPY through the C and Python clients
+        run: ./scripts/test-vnfs-server.sh copy-clients
+
+  nfs-integration:
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: >-
+          ${{ fromJSON(inputs.nfs_backend == 'ganesha' && '["ganesha"]' ||
+                      inputs.nfs_backend == 'vnfs-test-server' && '["vnfs-test-server"]' ||
+                      '["ganesha","vnfs-test-server"]') }}
+        minor-version: [1, 2]
+    env:
+      NFS_CI_BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install NFS and build dependencies
+        run: |
+          sudo apt-get update
+          packages=(clang libclang-dev cmake pkg-config iproute2 libkrb5-dev liburcu-dev nfs-common rpcbind)
+          if [[ $NFS_CI_BACKEND == ganesha ]]; then packages+=(nfs-ganesha nfs-ganesha-vfs); fi
+          sudo apt-get install -y "${packages[@]}"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: nfs-${{ matrix.minor-version }}-${{ matrix.backend }}
+      - name: Start Rust NFSv4 server
+        if: env.NFS_CI_BACKEND == 'vnfs-test-server'
+        run: |
+          sudo systemctl start rpcbind.service
+          sudo install -d -m 0777 -o "$(id -u)" -g "$(id -g)" /srv/vnfs-ci /srv/vnfs-ci/git
+          cargo build -p vnfs-test-server --locked
+          ci/manage-vnfs-test-server.sh start "$RUNNER_TEMP/vnfs-ci-nfs" /srv/vnfs-ci
+      - name: Start local Ganesha NFSv4 server
+        if: env.NFS_CI_BACKEND == 'ganesha'
         run: |
           sudo systemctl stop nfs-ganesha.service || true
           sudo pkill -TERM -x ganesha.nfsd || true
@@ -830,28 +923,32 @@ jobs:
           done
           test -e "$control_dir/ready"
 
-          sudo pkill -TERM -x ganesha.nfsd
-          for attempt in $(seq 1 30); do
-            if ! pgrep -x ganesha.nfsd >/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          ! pgrep -x ganesha.nfsd >/dev/null
+          if [[ $NFS_CI_BACKEND == vnfs-test-server ]]; then
+            ci/manage-vnfs-test-server.sh restart "$RUNNER_TEMP/vnfs-ci-nfs" /srv/vnfs-ci
+          else
+            sudo pkill -TERM -x ganesha.nfsd
+            for attempt in $(seq 1 30); do
+              if ! pgrep -x ganesha.nfsd >/dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            ! pgrep -x ganesha.nfsd >/dev/null
 
-          sudo ganesha.nfsd -F -L /tmp/ganesha-restart.log -f /tmp/ganesha.conf &
-          ganesha_pid=$!
-          for attempt in $(seq 1 30); do
-            if ! sudo kill -0 "$ganesha_pid" 2>/dev/null; then
-              cat /tmp/ganesha-restart.log
-              exit 1
-            fi
-            if timeout 1 bash -c '</dev/tcp/127.0.0.1/2049' 2>/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          timeout 1 bash -c '</dev/tcp/127.0.0.1/2049'
+            sudo ganesha.nfsd -F -L /tmp/ganesha-restart.log -f /tmp/ganesha.conf &
+            ganesha_pid=$!
+            for attempt in $(seq 1 30); do
+              if ! sudo kill -0 "$ganesha_pid" 2>/dev/null; then
+                cat /tmp/ganesha-restart.log
+                exit 1
+              fi
+              if timeout 1 bash -c '</dev/tcp/127.0.0.1/2049' 2>/dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            timeout 1 bash -c '</dev/tcp/127.0.0.1/2049'
+          fi
           touch "$control_dir/continue"
           wait "$test_pid"
           trap - EXIT
@@ -926,56 +1023,96 @@ jobs:
             sleep 0.25
           done
           test -e "$control_dir/ready"
-          sudo pkill -TERM -x ganesha.nfsd
-          for attempt in $(seq 1 30); do
-            pgrep -x ganesha.nfsd >/dev/null || break
-            sleep 1
-          done
-          ! pgrep -x ganesha.nfsd >/dev/null
-          sudo ganesha.nfsd -F -L /tmp/ganesha-python-restart.log -f /tmp/ganesha.conf &
-          ganesha_pid=$!
-          for attempt in $(seq 1 30); do
-            if ! sudo kill -0 "$ganesha_pid" 2>/dev/null; then
-              cat /tmp/ganesha-python-restart.log
-              exit 1
-            fi
-            timeout 1 bash -c '</dev/tcp/127.0.0.1/2049' 2>/dev/null && break
-            sleep 1
-          done
-          timeout 1 bash -c '</dev/tcp/127.0.0.1/2049'
+          if [[ $NFS_CI_BACKEND == vnfs-test-server ]]; then
+            ci/manage-vnfs-test-server.sh restart "$RUNNER_TEMP/vnfs-ci-nfs" /srv/vnfs-ci
+          else
+            sudo pkill -TERM -x ganesha.nfsd
+            for attempt in $(seq 1 30); do
+              pgrep -x ganesha.nfsd >/dev/null || break
+              sleep 1
+            done
+            ! pgrep -x ganesha.nfsd >/dev/null
+            sudo ganesha.nfsd -F -L /tmp/ganesha-python-restart.log -f /tmp/ganesha.conf &
+            ganesha_pid=$!
+            for attempt in $(seq 1 30); do
+              if ! sudo kill -0 "$ganesha_pid" 2>/dev/null; then
+                cat /tmp/ganesha-python-restart.log
+                exit 1
+              fi
+              timeout 1 bash -c '</dev/tcp/127.0.0.1/2049' 2>/dev/null && break
+              sleep 1
+            done
+            timeout 1 bash -c '</dev/tcp/127.0.0.1/2049'
+          fi
           touch "$control_dir/continue"
           wait "$test_pid"
           trap - EXIT
-      - name: Show server log after failure
-        if: failure()
+      - name: Show Ganesha NFS server log after failure
+        if: failure() && env.NFS_CI_BACKEND == 'ganesha'
         run: |
           cat /tmp/ganesha.log
           test ! -e /tmp/ganesha-restart.log || cat /tmp/ganesha-restart.log
+      - name: Show Rust NFS server log after failure
+        if: failure() && env.NFS_CI_BACKEND == 'vnfs-test-server'
+        run: ci/manage-vnfs-test-server.sh logs "$RUNNER_TEMP/vnfs-ci-nfs" /srv/vnfs-ci
+      - name: Stop Rust NFS server
+        if: always() && env.NFS_CI_BACKEND == 'vnfs-test-server'
+        run: ci/manage-vnfs-test-server.sh stop "$RUNNER_TEMP/vnfs-ci-nfs" /srv/vnfs-ci
 
   nfs-gss-integration:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: >-
+          ${{ fromJSON(inputs.nfs_backend == 'ganesha' && '["ganesha"]' ||
+                      inputs.nfs_backend == 'vnfs-test-server' && '["vnfs-test-server"]' ||
+                      '["ganesha","vnfs-test-server"]') }}
+    env:
+      NFS_CI_BACKEND: ${{ matrix.backend }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # stable
-      - name: Install Kerberos, NFS-Ganesha, and build dependencies
+      - name: Install Kerberos and build dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libclang-dev cmake pkg-config \
-            libkrb5-dev liburcu-dev \
-            krb5-admin-server krb5-kdc krb5-user \
-            nfs-ganesha nfs-ganesha-vfs rpcbind
+          packages=(clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev krb5-admin-server krb5-kdc krb5-user iproute2 nfs-common rpcbind)
+          if [[ $NFS_CI_BACKEND == ganesha ]]; then packages+=(nfs-ganesha nfs-ganesha-vfs); fi
+          sudo apt-get install -y "${packages[@]}"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: nfs-gss
-      - name: Exercise supported RPCSEC_GSS levels against a private test realm
+          key: nfs-gss-${{ matrix.backend }}
+      - name: Exercise supported RPCSEC_GSS levels against Ganesha
+        if: env.NFS_CI_BACKEND == 'ganesha'
         run: ci/run-nfs-gss-integration.sh
+      - name: Exercise RPCSEC_GSS against vnfs-test-server
+        if: env.NFS_CI_BACKEND == 'vnfs-test-server'
+        run: ci/run-nfs-gss-integration.sh --test-server
+      - name: Verify injected NFS errors over RPCSEC_GSS
+        if: env.NFS_CI_BACKEND == 'vnfs-test-server'
+        run: ci/run-nfs-gss-integration.sh --test-server-faults
+      - name: Verify mixed AUTH_SYS and RPCSEC_GSS access
+        if: env.NFS_CI_BACKEND == 'vnfs-test-server'
+        run: ci/run-nfs-gss-integration.sh --test-server-mixed
+      - name: Verify encrypted Linux NFS access and reply replay
+        if: env.NFS_CI_BACKEND == 'vnfs-test-server'
+        run: ci/run-nfs-gss-integration.sh --test-server-privacy
 
   nfs-server-copy-integration:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: >-
+          ${{ fromJSON(inputs.nfs_backend == 'ganesha' && '["ganesha"]' ||
+                      inputs.nfs_backend == 'vnfs-test-server' && '["vnfs-test-server"]' ||
+                      '["ganesha","vnfs-test-server"]') }}
+    env:
+      NFS_CI_BACKEND: ${{ matrix.backend }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # stable
@@ -985,13 +1122,22 @@ jobs:
       - name: Install native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev nfs-common
+          sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev nfs-common rpcbind
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: nfs-server-copy
+          key: nfs-server-copy-${{ matrix.backend }}
+      - name: Start Rust NFSv4 server
+        if: env.NFS_CI_BACKEND == 'vnfs-test-server'
+        run: |
+          sudo systemctl start rpcbind.service
+          sudo install -d -m 0777 -o "$(id -u)" -g "$(id -g)" /srv/vnfs-ci /srv/vnfs-ci/git
+          cargo build -p vnfs-test-server --locked
+          ci/manage-vnfs-test-server.sh start "$RUNNER_TEMP/vnfs-ci-nfs" /srv/vnfs-ci
       - name: Build patched NFS-Ganesha image
+        if: env.NFS_CI_BACKEND == 'ganesha'
         run: docker build --tag vnfs-ganesha-copy:ci ci/nfs-ganesha
-      - name: Start patched NFSv4.2 server
+      - name: Start patched Ganesha NFSv4.2 server
+        if: env.NFS_CI_BACKEND == 'ganesha'
         run: |
           # The container owns port 111 in the host network namespace.
           sudo systemctl stop rpcbind.socket rpcbind.service
@@ -1020,7 +1166,7 @@ jobs:
           VNFS_TEST_MINOR: 2
           VNFS_TEST_REQUIRE_SERVER_COPY: 1
         run: cargo test -p vnfs --features "test-faults rpcsec-gss" --test nfs
-      - name: Run vfsi-nfs directly against patched NFSv4.2
+      - name: Run vfsi-nfs directly against NFSv4.2
         env:
           VFSI_NFS_REQUIRED: 1
           VFSI_NFS_SERVER: 127.0.0.1
@@ -1043,9 +1189,7 @@ jobs:
             rmdir "$fixture"
           }
           trap cleanup EXIT
-          # Use the pinned server for the mount tests as well as COPY. Distro
-          # Ganesha on hosted runners has returned EREMOTEIO on writable
-          # directory getattr and can silently ignore symlink timestamps.
+          # Exercise mounts against the same server used for the COPY assertions.
           for minor in 1 2; do
             options="vers=4.$minor,proto=tcp,sec=sys,port=2049"
             sudo mount -t nfs4 -o "$options" 127.0.0.1:/ "$fixture/rw"
@@ -1064,7 +1208,7 @@ jobs:
           cargo build -p vfsi-c
           cc -Wall -Wextra -Werror -I bindings/c/include bindings/c/tests/smoke.c -L target/debug -lvfsi_c -ldl -o /tmp/vfsi-smoke
           LD_LIBRARY_PATH=target/debug /tmp/vfsi-smoke --nfs 127.0.0.1 2
-      - name: Run required Python/fsspec coverage against patched NFSv4.2
+      - name: Run required Python/fsspec coverage against NFSv4.2
         env:
           VFSI_NFS_REQUIRED: 1
           VFSI_NFS_REQUIRE_SERVER_COPY: 1
@@ -1099,32 +1243,36 @@ jobs:
           # kernel's attribute/lookup caches for this smoke test so a freshly
           # created tree is visible to both clients before timing begins.
           trap 'if mountpoint -q /mnt/vnfs-ci-bench; then sudo umount /mnt/vnfs-ci-bench; fi' EXIT
-          # Distro Ganesha 6.5 can return an empty kernel directory scan
-          # even when pathname lookups succeed. Exercise the real benchmark
-          # against the pinned server used for the other mount regressions.
+          # Use the same server as the mounted metadata and COPY tests.
           for minor in 1 2; do
             sudo mount -t nfs4 -o vers=4.$minor,proto=tcp,sec=sys,port=2049,actimeo=0,lookupcache=none 127.0.0.1:/ /mnt/vnfs-ci-bench
             .venv/bin/python adapters/nfs4fs/benchmarks/small_files.py \
-              --host 127.0.0.1:2049 --direct-root /srv/vnfs-ci --mount-root /mnt/vnfs-ci-bench \
+              --host 127.0.0.1:2049 --minor-version "$minor" --direct-root /srv/vnfs-ci --mount-root /mnt/vnfs-ci-bench \
               --files 2 --bytes 32 --rounds 1
             .venv/bin/python adapters/nfs4fs/benchmarks/directories.py \
-              --host 127.0.0.1:2049 --fixture-root /srv/vnfs-ci --mount-root /mnt/vnfs-ci-bench \
+              --host 127.0.0.1:2049 --minor-version "$minor" --fixture-root /srv/vnfs-ci --mount-root /mnt/vnfs-ci-bench \
               --directories 2 --files-per-dir 2 --bytes-per-file 32 --rounds 1
             .venv/bin/python adapters/nfs4fs/benchmarks/large_file.py \
-              --host 127.0.0.1:2049 --fixture-root /srv/vnfs-ci --mount-root /mnt/vnfs-ci-bench \
+              --host 127.0.0.1:2049 --minor-version "$minor" --fixture-root /srv/vnfs-ci --mount-root /mnt/vnfs-ci-bench \
               --size-mib 2 --chunk-kib 256 --rounds 1 --warmups 0 \
               --pipeline-workers 2 --in-flight 4
             sudo umount /mnt/vnfs-ci-bench
           done
       - name: Show patched NFS-Ganesha log after failure
-        if: failure()
+        if: failure() && env.NFS_CI_BACKEND == 'ganesha'
         run: |
           if docker inspect vnfs-ganesha-copy >/dev/null 2>&1; then
             docker logs vnfs-ganesha-copy
           fi
       - name: Stop patched NFS-Ganesha
-        if: always()
+        if: always() && env.NFS_CI_BACKEND == 'ganesha'
         run: docker rm --force vnfs-ganesha-copy 2>/dev/null || true
+      - name: Show Rust NFS server log after failure
+        if: failure() && env.NFS_CI_BACKEND == 'vnfs-test-server'
+        run: ci/manage-vnfs-test-server.sh logs "$RUNNER_TEMP/vnfs-ci-nfs" /srv/vnfs-ci
+      - name: Stop Rust NFS server
+        if: always() && env.NFS_CI_BACKEND == 'vnfs-test-server'
+        run: ci/manage-vnfs-test-server.sh stop "$RUNNER_TEMP/vnfs-ci-nfs" /srv/vnfs-ci
 
   smb-integration:
     runs-on: ubuntu-26.04

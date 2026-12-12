@@ -80,11 +80,19 @@ Run these commands from the repository root:
 ./scripts/test-ci-local.sh check  # Formatting and Clippy, including adapters
 ./scripts/test-ci-local.sh rust   # Explicit check + full server-independent Rust
 ./scripts/test-ci-local.sh full   # Explicit rust + Python + live NFS/SMB tests
+./scripts/test-ci-local.sh --managed-test-nfs nfs  # Use the Rust test server with local rpcbind
 ```
 
-`full` is an alias for `all`, not a replacement for GitHub's package, security,
-sanitizer, Kerberos, restart, or patched-server COPY jobs. See `--help` for server
-setup. Tests that change server state remain serialized in their existing jobs.
+Local `full` and `all` run the configured NFS job, then exercise
+`vnfs-test-server` in isolated namespaces with the Rust client suites,
+Linux kernel mounts and C and Python COPY tests. The isolated checks require
+noninteractive sudo, unshare, iproute2 and nfs-common. Use a running Ganesha
+export or `--managed-nfs full` for both servers. The focused `nfs` job still
+uses only the selected server. See `--help` for NFS and SMB fixture setup.
+
+Hosted CI runs NFSv4.1 and NFSv4.2 integration, Kerberos and server-side COPY
+against both servers by default. Package, security, sanitizer, Kerberos,
+restart and patched-Ganesha COPY checks remain separate hosted jobs.
 
 Root and detached Rust workspaces share `target/` by default while retaining
 independent lockfiles. Set `CARGO_TARGET_DIR` to select another artifact directory.
