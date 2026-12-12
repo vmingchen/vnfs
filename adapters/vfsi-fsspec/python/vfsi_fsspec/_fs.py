@@ -1520,6 +1520,20 @@ class _ResilientClient:
             )
             self._release_retiring()
 
+    def _call_session(self, session, name, /, *args, **kwargs):
+        # A signal handler can reconnect even under a reentrant owner lock.
+        # Keep explicit client overrides, but bypass the dynamic path proxy
+        # for operations whose native descriptors belong to one session.
+        self.ensure_ready()
+        target = vars(self).get(name)
+        if target is None:
+            target = getattr(session.native, name)
+        if self._session is not session:
+            raise _RetiredDescriptorError(
+                errno.EBADF, "session changed before dispatch"
+            )
+        return target(*args, **kwargs)
+
     def __getattr__(self, name):
         self.ensure_ready()
         target = getattr(self._native, name)
@@ -1867,12 +1881,12 @@ class _ClientPool:
         ):
             self._discard_tokens([tokens[index] for index in indices])
 
-    def _close_deferred_many(self, client, fds):
+    def _close_deferred_many(self, client, session, fds):
         # Older native modules lack ownership reconciliation; keep their
         # ordinary cleanup signature usable when the shared Python layer updates.
         if self._native_has_deferred_close:
-            return client.close_many(fds, _deferred=True)
-        return client.close_many(fds)
+            return client._call_session(session, "close_many", fds, _deferred=True)
+        return client._call_session(session, "close_many", fds)
 
     def _retry_deferred_closes(self):
         """Best-effort retry descriptors orphaned by a failed setup cleanup."""
@@ -1887,6 +1901,10 @@ class _ClientPool:
         for owner, tokens in by_owner.items():
             with self._client_locks[owner]:
                 with self._lock:
+                    if not self._clients:
+                        continue
+                    client = self._clients[owner]
+                    session = client._session
                     live = []
                     for token in tokens:
                         mapping = self._live_descriptor(token)
@@ -1894,10 +1912,9 @@ class _ClientPool:
                             live.append((token, mapping[1]))
                     if not live:
                         continue
-                    client = self._clients[owner]
                 try:
                     self._close_deferred_many(
-                        client, [native_fd for _, native_fd in live]
+                        client, session, [native_fd for _, native_fd in live]
                     )
                 except BaseException as error:
                     self._discard_confirmed_closes(error, [token for token, _ in live])
@@ -2032,11 +2049,11 @@ class _ClientPool:
             client = self._active_client(owner)
             session = client._session
             if _nonblocking and mode == "wb":
-                fd = client._open_nonblocking_write(path)
+                fd = client._call_session(session, "_open_nonblocking_write", path)
             elif _nonblocking:
-                fd = client._open_nonblocking(path)
+                fd = client._call_session(session, "_open_nonblocking", path)
             else:
-                fd = client.open(path, mode, **kwargs)
+                fd = client._call_session(session, "open", path, mode, **kwargs)
             return self._register_opened(owner, (fd,), session)[0]
 
     def open_many(self, paths, modes, *, _nonblocking=False):
@@ -2051,9 +2068,9 @@ class _ClientPool:
             client = self._active_client(owner)
             session = client._session
             fds = (
-                client._open_many_nonblocking(paths)
+                client._call_session(session, "_open_many_nonblocking", paths)
                 if _nonblocking
-                else client.open_many(paths, modes)
+                else client._call_session(session, "open_many", paths, modes)
             )
             return self._register_opened(owner, fds, session)
 
@@ -2064,7 +2081,9 @@ class _ClientPool:
         with self._client_locks[owner]:
             client = self._active_client(owner)
             session = client._session
-            fds, attrs = client._open_read_many_with_attrs(paths)
+            fds, attrs = client._call_session(
+                session, "_open_read_many_with_attrs", paths
+            )
             return self._register_opened(owner, fds, session), attrs
 
     _supports_nonblocking_open_many = True
@@ -2099,9 +2118,11 @@ class _ClientPool:
                 client = self._active_client(owner)
                 session = client._session
                 native_fd = (
-                    client._open_nonblocking(paths[index])
+                    client._call_session(session, "_open_nonblocking", paths[index])
                     if nonblocking
-                    else client.open(paths[index], modes[index])
+                    else client._call_session(
+                        session, "open", paths[index], modes[index]
+                    )
                 )
                 token = self._register_opened(owner, (native_fd,), session)[0]
                 with self._lock:
@@ -2167,14 +2188,19 @@ class _ClientPool:
 
             def fd_call(token, *args, **kwargs):
                 self.ensure_ready()
-                owner, _, _ = self._resolve(token)
+                owner, _, client = self._resolve(token)
                 with self._client_locks[owner]:
-                    _, native_fd, client = self._resolve(token)
+                    session = client._session
+                    _, native_fd, _ = self._resolve(token)
                     try:
                         if name == "close" and token in self._deferred_close:
-                            result = self._close_deferred_many(client, [native_fd])
+                            result = self._close_deferred_many(
+                                client, session, [native_fd]
+                            )
                         else:
-                            result = getattr(client, name)(native_fd, *args, **kwargs)
+                            result = client._call_session(
+                                session, name, native_fd, *args, **kwargs
+                            )
                     except BaseException:
                         if name == "close":
                             self.defer_close_many([token])
@@ -2200,12 +2226,11 @@ class _ClientPool:
                 else:
                     owner = resolved[0][0]
                 with self._client_locks[owner]:
+                    client = resolved[0][2] if resolved else self._active_client(owner)
+                    session = client._session
                     if resolved:
                         resolved = self._resolve_many(tokens)
-                        client = resolved[0][2]
                         native_fds = [native_fd for _, native_fd, _ in resolved]
-                    else:
-                        client = self._active_client(owner)
                     try:
                         if (
                             name == "close_many"
@@ -2213,7 +2238,9 @@ class _ClientPool:
                             and any(token in self._deferred_close for token in tokens)
                         ):
                             kwargs = {**kwargs, "_deferred": True}
-                        result = getattr(client, name)(native_fds, *args, **kwargs)
+                        result = client._call_session(
+                            session, name, native_fds, *args, **kwargs
+                        )
                     except BaseException as error:
                         if name == "close_many":
                             self._discard_confirmed_closes(error, tokens)

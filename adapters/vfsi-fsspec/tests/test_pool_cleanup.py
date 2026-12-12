@@ -89,6 +89,105 @@ def test_open_result_cannot_be_registered_on_a_reentrant_replacement(method):
         pool.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("open", ("/old", "wb")),
+        ("open_many", (["/old"], ["wb"])),
+        ("open_many_independent", (["/old"], ["rb"])),
+        ("_open_read_many_with_attrs", (["/old"],)),
+        ("pread", (1, 0)),
+        ("pwrite", (b"x", 0)),
+        ("close", ()),
+        ("preadv", ([0], [1])),
+        ("pwritev", ([0], [b"x"])),
+        ("close_many", ()),
+        ("deferred", ()),
+    ],
+)
+def test_reentrant_reconnect_during_method_lookup_cannot_redirect_dispatch(
+    method, args
+):
+    natives = []
+    replacements = []
+    dispatch = {"deferred": "close_many", "open_many_independent": "open"}.get(
+        method, method
+    )
+
+    class Native:
+        def __init__(self):
+            natives.append(self)
+            self.calls = []
+
+        def __getattr__(self, name):
+            if name != dispatch:
+                raise AttributeError(name)
+            if self is natives[0] and not replacements:
+                # Simulate a signal handler between resolution and dispatch.
+                pool.reconnect()
+                replacements.append(pool._register(0, 17, pool._clients[0]._session))
+
+            def operation(*args, **kwargs):
+                self.calls.append(name)
+                if name == "_open_read_many_with_attrs":
+                    return [17], [{}]
+                return [17] if name == "open_many" else 17
+
+            return operation
+
+        def shutdown(self):
+            pass
+
+    pool = _ClientPool(SimpleNamespace(NfsClient=Native), ())
+    try:
+        if "open" not in method:
+            token = pool._register(0, 17, pool._clients[0]._session)
+            args = ([token] if method.endswith(("v", "many")) else token, *args)
+        if method == "deferred":
+            pool.defer_close_many([token])
+            pool._retry_deferred_closes()
+        else:
+            with pytest.raises(_fs._RetiredDescriptorError):
+                getattr(pool, method)(*args)
+        assert len(natives) == 2
+        assert not any(native.calls for native in natives)
+        assert list(pool._fds) == replacements
+        assert pool.descriptor_valid(replacements[0])
+        assert not pool._deferred_close
+    finally:
+        pool.shutdown()
+
+
+def test_reentrant_reconnect_during_path_lookup_uses_current_session():
+    natives = []
+
+    class Native:
+        def __init__(self):
+            natives.append(self)
+            self.retired = False
+
+        @property
+        def stat(self):
+            if self is natives[0]:
+                pool.reconnect()
+
+            def lookup(path):
+                assert not self.retired
+                return self
+
+            return lookup
+
+        def shutdown(self):
+            self.retired = True
+
+    pool = _ClientPool(SimpleNamespace(NfsClient=Native), ())
+    try:
+        assert pool.stat("/file") is natives[1]
+        assert natives[0].retired
+    finally:
+        pool.shutdown()
+
+
 def test_interrupted_reconnect_prune_cannot_reuse_old_descriptor(monkeypatch):
     natives = []
     cancellation = KeyboardInterrupt("interrupted pruning retired tokens")

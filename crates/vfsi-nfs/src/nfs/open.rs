@@ -320,9 +320,10 @@ impl NfsVecFs {
                 use vfsi_core::{FailureState, StatusCode::Nfs};
                 match (error.state(), vfsi_core::native_status(error.cause())) {
                     (FailureState::Failed, Some(Nfs(nfsstat4_NFS4ERR_SYMLINK))) => true,
-                    (FailureState::NotAttempted, Some(Nfs(nfsstat4_NFS4ERR_REQ_TOO_BIG))) => {
-                        flags[index] == libc::O_RDONLY
-                    }
+                    (
+                        FailureState::NotAttempted,
+                        Some(Nfs(nfsstat4_NFS4ERR_REQ_TOO_BIG | nfsstat4_NFS4ERR_TOO_MANY_OPS)),
+                    ) => flags[index] == libc::O_RDONLY,
                     _ => false,
                 }
             }) {
@@ -494,6 +495,65 @@ mod tests {
         assert_eq!(split.unwrap().1[0].size, 3);
         assert!(calls > 2);
         fs.shutdown().unwrap();
+    }
+
+    #[test]
+    fn live_reader_open_splits_deep_paths_without_losing_siblings() {
+        let Some(server) = crate::live_test_server() else {
+            return;
+        };
+        let minor = std::env::var("VFSI_NFS_MINOR").map_or(2, |v| v.parse().unwrap());
+        let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
+        let parent = std::env::var("VFSI_NFS_TEST_ROOT").unwrap_or_default();
+        let root = Path::new("/")
+            .join(parent.trim_matches('/'))
+            .join(format!("vfsi-open-depth-{}", std::process::id()));
+        let dir = root.join("a/b/c/d");
+        fs.mkdir_raw_impl(&root, 0o755).unwrap();
+        for subdir in ["a", "a/b", "a/b/c", "a/b/c/d"] {
+            fs.mkdir_raw_impl(&root.join(subdir), 0o755).unwrap();
+        }
+        let shallow = root.join("shallow");
+        let deep = dir.join("deep");
+        let link = dir.join("link");
+        for (path, bytes) in [(&shallow, b"shallow".as_slice()), (&deep, b"data via link")] {
+            let file = fs
+                .open_raw_impl(path, libc::O_CREAT | libc::O_RDWR, 0o644)
+                .unwrap();
+            fs.write_raw_impl(&file, 0, bytes).unwrap();
+            fs.close_impl(&file).unwrap();
+        }
+        fs.symlink_raw_impl(Path::new("deep"), &link).unwrap();
+
+        // The first reader fits with GETATTR, the next two cannot fit even
+        // without it. A later sibling should still be opened in this batch.
+        let original = fs.nfs.max_ops;
+        let limit = 5 + root.components().skip(1).count();
+        fs.nfs.max_ops = limit;
+        crate::compound::thread_compound_stats();
+        let opened =
+            fs.open_readers_with_attrs(&[&shallow, &deep, &link, &shallow], AttrMask::SIZE);
+        let missing =
+            fs.open_readers_with_attrs(&[&shallow, &dir.join("missing"), &deep], AttrMask::SIZE);
+        let max_ops = crate::compound::thread_compound_stats().3;
+        fs.nfs.max_ops = original;
+        if let Ok((files, _)) = &opened {
+            for file in files {
+                fs.close_impl(file).unwrap();
+            }
+        }
+        fs.remove_impl(&root, true).unwrap();
+        assert!(fs.open_files.is_empty());
+        fs.shutdown().unwrap();
+        let (_, attrs) = opened.unwrap();
+        assert_eq!(
+            attrs.iter().map(|a| a.size).collect::<Vec<_>>(),
+            [7, 13, 13, 7]
+        );
+        let error = missing.unwrap_err();
+        assert_eq!(error.index(), Some(1));
+        assert_eq!(error.cause().kind(), std::io::ErrorKind::NotFound);
+        assert!(max_ops <= limit as u64);
     }
 
     #[cfg(feature = "test-faults")]

@@ -163,20 +163,26 @@ impl NfsClient {
                 global = chunk_start;
                 continue;
             }
-            // A long parent and a long leaf may each fit separately even
-            // when the plain merged request exceeds the byte limit.
-            if omit_attrs_at == Some(chunk_start)
-                && !map.ranges.is_empty()
-                && matches!(self.compound_request_fits(&compound), Ok(false))
-            {
-                slots[chunk_start] = Some(Err(OpError::not_attempted(
-                    vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
-                        nfsstat4_NFS4ERR_REQ_TOO_BIG,
-                    )),
-                )));
-                max_items = usize::MAX;
-                global = chunk_start + 1;
-                continue;
+            // Resolve an oversized parent separately. This reader has not
+            // dispatched OPEN, and later readers can still use fused metadata.
+            if omit_attrs_at == Some(chunk_start) && !map.ranges.is_empty() {
+                let status = if CompoundBudget::new(self.max_ops).ensure(&compound).is_err() {
+                    Some(nfsstat4_NFS4ERR_TOO_MANY_OPS)
+                } else if matches!(self.compound_request_fits(&compound), Ok(false)) {
+                    Some(nfsstat4_NFS4ERR_REQ_TOO_BIG)
+                } else {
+                    None
+                };
+                if let Some(status) = status {
+                    slots[chunk_start] = Some(Err(OpError::not_attempted(
+                        vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
+                            status,
+                        )),
+                    )));
+                    max_items = usize::MAX;
+                    global = chunk_start + 1;
+                    continue;
+                }
             }
             let planning = if map.ranges.is_empty() {
                 Err(RpcError::op(0, nfsstat4_NFS4ERR_TOO_MANY_OPS))
