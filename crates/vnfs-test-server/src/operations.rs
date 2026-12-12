@@ -250,7 +250,22 @@ fn attribute_values(
     let ctime = features
         .ctime
         .unwrap_or_else(|| (meta.ctime(), meta.ctime_nsec()));
-    for attr in (0..(3 * 32)).filter(|&attr| requests(supported, attr)) {
+    // Encode selected attributes in wire order without scanning 96 bits per entry.
+    let selected = supported
+        .map
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, mut bits)| {
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let bit = bits.trailing_zeros();
+                bits &= bits - 1;
+                Some(index as u32 * 32 + bit)
+            })
+        });
+    for attr in selected {
         match attr {
             FATTR4_SUPPORTED_ATTRS => values.bitmap(mask(
                 readable_attributes(features)
@@ -570,6 +585,7 @@ fn readdir(
     let mut entries = DirectoryStream::open(file, offset).map_err(status)?;
     out.0.extend(verifier);
     let mut eof = true;
+    let mut entry = Words::default();
     let mut dir_bytes = 0usize;
     let mut count = 0;
     while let Some(Dirent {
@@ -584,7 +600,7 @@ fn readdir(
             break;
         }
         let requested = request.attr_request;
-        let mut entry = Words::default();
+        entry.0.clear();
         entry.word(1);
         entry.wide(offset + 3);
         entry.opaque(name);
@@ -670,7 +686,7 @@ fn readdir(
             eof = false;
             break;
         }
-        out.0.extend(entry.0);
+        out.0.extend_from_slice(&entry.0);
         dir_bytes += directory_bytes;
         count += 1;
     }
@@ -2012,10 +2028,18 @@ pub unsafe fn execute_shared(
                     }
                     _ => {
                         let length = (count as usize).min(read_budget);
-                        let mut buffer = vec![0; length];
-                        let length = file.read_at(&mut buffer, offset).map_err(status)?;
-                        out.word(u32::from(offset.saturating_add(length as u64) >= size));
-                        out.opaque(&buffer[..length]);
+                        // Leave room for eof and the opaque length. The zeroed
+                        // tail also supplies XDR padding after short reads.
+                        let header = out.0.len();
+                        let start = header + 8;
+                        out.0.resize(start + length.next_multiple_of(4), 0);
+                        let read = file
+                            .read_at(&mut out.0[start..start + length], offset)
+                            .map_err(status)?;
+                        out.0.truncate(start + read.next_multiple_of(4));
+                        let eof = offset.saturating_add(read as u64) >= size;
+                        out.0[header..header + 4].copy_from_slice(&u32::from(eof).to_be_bytes());
+                        out.0[header + 4..start].copy_from_slice(&(read as u32).to_be_bytes());
                     }
                 }
                 if anonymous(id) && count != 0 {

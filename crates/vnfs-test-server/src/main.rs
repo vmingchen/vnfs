@@ -972,10 +972,11 @@ unsafe fn sequence_compound(
                 let mut count = 1u32;
                 let mut uncached_error = None;
                 let mut destroyed_session = false;
+                let mut body = operations::Words::default();
                 for (position, op) in ops.iter().enumerate().skip(1) {
                     let at_operation_limit = position == operation_limit;
                     let next_executes = position < prefix.len();
-                    let mut body = operations::Words::default();
+                    body.0.clear();
                     // Reserve the RPC reply header and this operation's opcode and status.
                     let fixed = response.0.len() + 32;
                     let reserve = ops
@@ -1086,6 +1087,21 @@ unsafe fn sequence_compound(
                             Some((count as usize).saturating_mul(4).saturating_add(4))
                         }
                         _ => operations::mutation_result_size(op.argop),
+                    };
+                    let opcode = if illegal {
+                        nfs_opnum4_NFS4_OP_ILLEGAL
+                    } else {
+                        op.argop
+                    };
+                    response.word(opcode);
+                    response.word(nfsstat4_NFS4_OK);
+                    let body_start = response.0.len();
+                    // READ can fill the final reply in place. Other encoders may
+                    // need a separate body for relative offsets or error results.
+                    let output = if op.argop == nfs_opnum4_NFS4_OP_READ {
+                        &mut response
+                    } else {
+                        &mut body
                     };
                     let result = if illegal {
                         Err(nfsstat4_NFS4ERR_OP_ILLEGAL)
@@ -1210,7 +1226,7 @@ unsafe fn sequence_compound(
                                 op,
                                 export,
                                 &mut current,
-                                &mut body,
+                                output,
                                 remaining & !3,
                                 client,
                             )
@@ -1219,7 +1235,7 @@ unsafe fn sequence_compound(
                                 op,
                                 exclusive.as_deref_mut().unwrap(),
                                 &mut current,
-                                &mut body,
+                                output,
                                 remaining & !3,
                                 client,
                             )
@@ -1228,26 +1244,22 @@ unsafe fn sequence_compound(
                     if result.is_ok() && operations::changes_recovery(op.argop) {
                         save_recovery_or_stop(exclusive.as_deref_mut().unwrap());
                     }
-                    let opcode = if illegal {
-                        nfs_opnum4_NFS4_OP_ILLEGAL
-                    } else {
-                        op.argop
-                    };
-                    response.word(opcode);
                     count += 1;
                     if final_status == 0 {
                         final_status = result.err().unwrap_or(0);
                     }
                     if final_status == 0 {
-                        final_status = oversized(body.0.len(), reserve).unwrap_or(nfsstat4_NFS4_OK);
+                        let size = response.0.len() - body_start + body.0.len();
+                        final_status = oversized(size, reserve).unwrap_or(nfsstat4_NFS4_OK);
                     }
                     if structured_error(op.argop, final_status)
                         && let Some(status) = oversized(body.0.len(), 0)
                     {
                         final_status = status;
                     }
-                    response.word(final_status);
                     if final_status != 0 {
+                        response.0.truncate(body_start);
+                        response.0[body_start - 4..].copy_from_slice(&final_status.to_be_bytes());
                         // Preserve dispatch rejections on uncached retries.
                         // RFC 8881 requires this for illegal and obsolete operations.
                         if count == 2
@@ -1269,7 +1281,7 @@ unsafe fn sequence_compound(
                         }
                         break;
                     }
-                    response.0.extend(body.0);
+                    response.0.extend_from_slice(&body.0);
                     let cacheable = sequence.sa_cachethis != 0 && !destroyed_session;
                     if faults.lock().unwrap().after_operation(op.argop, cacheable) {
                         drop_reply = Some((op.argop, cacheable));

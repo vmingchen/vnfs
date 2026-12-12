@@ -872,6 +872,17 @@ impl Export {
         let device = u64::from_be_bytes(self.node(parent)?.identity[..8].try_into().unwrap());
         self.check_filesystem(device, &file, &metadata)?;
         let identity = file_identity(&metadata, self.write_verifier);
+        self.register_observed(parent, file, observed, metadata, identity)
+    }
+
+    fn register_observed(
+        &mut self,
+        parent: Handle,
+        file: File,
+        observed: Instant,
+        metadata: Metadata,
+        identity: FileIdentity,
+    ) -> io::Result<Handle> {
         let key = (metadata.dev(), metadata.ino());
         if metadata.nlink() == 0 {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
@@ -977,6 +988,7 @@ impl Export {
         filesystem_attrs: bool,
     ) -> io::Result<DirectoryEntry> {
         let file = open_component(self.directory(parent)?, &component(name)?)?;
+        let observed = Instant::now();
         let metadata = file.metadata()?;
         let device = u64::from_be_bytes(self.node(parent)?.identity[..8].try_into().unwrap());
         self.check_filesystem(device, &file, &metadata)?;
@@ -1000,7 +1012,7 @@ impl Export {
             || (handles == DirectoryHandles::Recoverable
                 && (self.nodes.len() < TRIM_AT || identity[24..] == [0xff; 4]))
         {
-            self.register_file(parent, file)?;
+            self.register_observed(parent, file, observed, metadata.clone(), identity)?;
         }
         Ok(DirectoryEntry {
             crossed_mount: metadata.dev() != device,

@@ -1931,6 +1931,15 @@ def check_read_boundaries(client, export, *, unlimited):
                 read(op, offset, 0)
             read(op, 8, 1, eof=1)
             read(op, 9, 1, eof=1)
+            if op == READ:
+                # A short read and a following unaligned read share the reply buffer.
+                first = words(READ) + bytes(16) + struct.pack("!QI", 5, 64)
+                second = words(READ) + bytes(16) + struct.pack("!QI", 0, 1)
+                reply = compound(client, *prefix, first, second, words(PUTROOTFH))
+                for code in (PUTROOTFH, LOOKUP, READ):
+                    expect_op(reply, code)
+                expected = words(1) + opaque(b"nal") + words(READ, 0, 0) + opaque(b"o")
+                check(reply.read() == expected + words(PUTROOTFH, 0), "wrong short READ padding or framing")
             if unlimited:
                 read(op, signed_limit - 1, 4, status=INVAL)
                 read(op, signed_limit + 1, 4, status=INVAL)
