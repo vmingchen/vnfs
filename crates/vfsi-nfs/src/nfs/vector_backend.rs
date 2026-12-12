@@ -891,22 +891,11 @@ impl VectorBackend for NfsVecFs {
                 },
             );
         }
-        let files: Vec<_> = paths
-            .iter()
-            .map(|path| FileOperand::from_os_path(path))
-            .collect();
-        let refs: Vec<_> = files.iter().collect();
-        let resolved = self.resolve_files_nfs(&refs, false)?;
+        let resolved = self.resolve_link_sources(paths, None)?;
         let mut slots = (0..paths.len()).map(|_| None).collect::<Vec<_>>();
         let mut ops = Vec::with_capacity(paths.len());
         let mut indices = Vec::with_capacity(paths.len());
         for (index, result) in resolved.into_iter().enumerate() {
-            if vfsi_core::path::requires_directory(paths[index]) {
-                slots[index] = Some(Err(OpError::not_attempted(
-                    std::io::Error::from_raw_os_error(libc::ENOTDIR),
-                )));
-                continue;
-            }
             match result {
                 Ok((fh, _)) => {
                     indices.push(index);
@@ -947,21 +936,10 @@ impl VectorBackend for NfsVecFs {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
         self.ensure_writable(newpaths.len())?;
-        let files: Vec<_> = oldpaths
-            .iter()
-            .map(|path| FileOperand::from_os_path(path))
-            .collect();
-        let refs: Vec<_> = files.iter().collect();
-        let sources = self.resolve_files_nfs(&refs, false)?;
+        let sources = self.resolve_link_sources(oldpaths, Some(newpaths))?;
         let mut slots = (0..newpaths.len()).map(|_| None).collect::<Vec<_>>();
         let mut candidates = Vec::with_capacity(newpaths.len());
         for (index, source) in sources.into_iter().enumerate() {
-            if vfsi_core::path::requires_directory(oldpaths[index]) {
-                slots[index] = Some(Err(OpError::not_attempted(
-                    std::io::Error::from_raw_os_error(libc::ENOTDIR),
-                )));
-                continue;
-            }
             match source {
                 Ok((fh, _)) => candidates.push((index, fh)),
                 Err(error) => slots[index] = Some(Err(OpError::not_attempted(error.into_cause()))),

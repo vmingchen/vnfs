@@ -154,11 +154,51 @@ impl NfsVecFs {
         files: &[&FileOperand],
         follow: bool,
     ) -> vfsi_core::VecResult<(NfsFh, u32)> {
+        self.resolve_checked_files(files, follow, |_, _| Ok(()))
+    }
+
+    /// Validate both operands before issuing any source LOOKUP. Keep original
+    /// indices so that a rejected path never shifts a sibling's result.
+    pub(super) fn resolve_link_sources(
+        &mut self,
+        paths: &[&Path],
+        destinations: Option<&[&Path]>,
+    ) -> vfsi_core::VecResult<(NfsFh, u32)> {
+        let files: Vec<_> = paths
+            .iter()
+            .map(|path| FileOperand::from_os_path(path))
+            .collect();
+        let refs: Vec<_> = files.iter().collect();
+        self.resolve_checked_files(&refs, false, |fs, index| {
+            if vfsi_core::path::requires_directory(paths[index]) {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+            if let Some(destinations) = destinations {
+                let dest = destinations[index];
+                if vfsi_core::path::requires_directory(dest) || dest.as_os_str().is_empty() {
+                    fs.server_entry_path(fs.server_path(dest))?;
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn resolve_checked_files(
+        &mut self,
+        files: &[&FileOperand],
+        follow: bool,
+        preflight: impl Fn(&Self, usize) -> VfResult<()>,
+    ) -> vfsi_core::VecResult<(NfsFh, u32)> {
         use std::collections::BTreeMap;
         use vfsi_core::OpError;
         let mut groups: BTreeMap<Box<[u8]>, Vec<_>> = BTreeMap::new();
         let mut out = (0..files.len()).map(|_| None).collect::<Vec<_>>();
         for (index, file) in files.iter().enumerate() {
+            if let Err(error) = preflight(self, index) {
+                out[index] = Some(Err(OpError::not_attempted(error)));
+                continue;
+            }
             if let Some(fd) = file.fd() {
                 out[index] = Some(
                     self.open_files

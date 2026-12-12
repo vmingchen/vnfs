@@ -57,9 +57,11 @@ ownership on failure. Consuming `file.close()` surfaces the error but leaves
 cleanup to Drop on failure; `close_files` similarly consumes a group. Drop
 is best-effort, may perform or defer cleanup, and cannot report errors. An
 armed handle after a failed close is not proof that it remains open remotely.
-POSIX and io_uring release local descriptors through Rust's `File` drop,
-which discards OS close errors. Use `fs.sync_data(&file)` or
-`fs.sync_all(&file)` before close to observe writeback errors.
+On POSIX and io_uring, explicit close reports operating system errors.
+If the OS close fails, retrying `try_close()` acknowledges cleanup without
+closing the numeric descriptor again. Use `fs.sync_data(&file)` or
+`fs.sync_all(&file)` before close to check for writeback errors and request
+durability.
 
 Standard-I/O adapters report the operation's `std::io::Error` cause. Use
 `Vfsi` vector results to inspect individual completion states and confirmed
