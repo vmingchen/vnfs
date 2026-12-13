@@ -193,6 +193,33 @@ fn one_shot_file_vectors_roundtrip_and_bound_returned_bytes() {
 }
 
 #[test]
+fn write_files_opens_the_destinations_it_validated() {
+    struct Destination(&'static str, std::cell::Cell<bool>);
+    impl AsRef<Path> for Destination {
+        fn as_ref(&self) -> &Path {
+            Path::new(if self.1.replace(true) {
+                "/other"
+            } else {
+                self.0
+            })
+        }
+    }
+
+    let (_root, backend) = dummy();
+    let client = FsClient::new(backend);
+    client.write("/other", b"keep").unwrap();
+    client
+        .write_files(&[
+            (Destination("/a", false.into()), b"A"),
+            (Destination("/b", false.into()), b"B"),
+        ])
+        .unwrap();
+    assert_eq!(client.read("/other").unwrap(), b"keep");
+    assert_eq!(client.read("/a").unwrap(), b"A");
+    assert_eq!(client.read("/b").unwrap(), b"B");
+}
+
+#[test]
 fn one_shot_file_vectors_handle_empty_batches_and_replace_files() {
     use vfsi_sync::FsClient;
 

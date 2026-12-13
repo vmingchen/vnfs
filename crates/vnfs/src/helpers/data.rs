@@ -162,7 +162,8 @@ fn copy_to_writers_ordered<P: AsRef<Path>, W: Write>(
 ) -> std::result::Result<Vec<u64>, IndexedError> {
     let mut written = vec![0u64; paths.len()];
     let mut write_error = None;
-    let completion = source.stream_batch(paths, options, |index, offset, data| {
+    let paths: Vec<&Path> = paths.iter().map(AsRef::as_ref).collect();
+    let completion = source.stream_batch(&paths, options, |index, offset, data| {
         let Some(position) = written.get_mut(index) else {
             return Err(vfsi_core::internal::errors::invalid_reply(
                 "invalid writer stream index",
@@ -176,7 +177,7 @@ fn copy_to_writers_ordered<P: AsRef<Path>, W: Write>(
         let next = position
             .checked_add(data.len() as u64)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-        if let Err(error) = write_chunk(&mut writers[index], data, index, paths[index].as_ref()) {
+        if let Err(error) = write_chunk(&mut writers[index], data, index, paths[index]) {
             write_error = Some(error);
             return Ok(std::ops::ControlFlow::Break(()));
         }
@@ -202,7 +203,7 @@ fn copy_to_writers_ordered<P: AsRef<Path>, W: Write>(
                         "incomplete source stream",
                     ),
                     "copy_to_writers",
-                    paths[index].as_ref(),
+                    paths[index],
                 ),
             ));
         }
@@ -232,11 +233,11 @@ fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
 
     for (cohort, paths) in paths.chunks(capacity).enumerate() {
         let base = cohort * capacity;
-        let requests: Vec<_> = paths
+        let opens: Vec<_> = paths
             .iter()
             .map(|path| OpenOp::for_positioned_io(path.as_ref(), OpenFlags::READ))
             .collect();
-        let mut files = source.open_batch(&requests).map_err(|error| {
+        let mut files = source.open_batch(&opens).map_err(|error| {
             writer_stream_error(error, base, |i| (i < paths.len()).then_some(i))
         })?;
         let operation = (|| {
@@ -285,7 +286,7 @@ fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
                             )
                         })?;
                     if !data.is_empty() {
-                        write_chunk(&mut writers[index], data, index, paths[local].as_ref())?;
+                        write_chunk(&mut writers[index], data, index, opens[local].path())?;
                     }
                     written[index] = next;
                     if !result.eof() {

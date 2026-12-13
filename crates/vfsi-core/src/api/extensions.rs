@@ -593,29 +593,26 @@ pub trait VfsiExt: Vfsi {
         entries: &[(P, B)],
     ) -> std::result::Result<(), crate::IndexedError> {
         let mut seen = std::collections::HashSet::with_capacity(entries.len());
+        let mut requests = Vec::with_capacity(entries.len());
         for (index, (path, _)) in entries.iter().enumerate() {
-            if !seen.insert(path.as_ref()) {
+            let path = path.as_ref();
+            if !seen.insert(path) {
                 return Err(crate::IndexedError::at(
                     index,
                     crate::internal::errors::with_context(
                         std::io::Error::from(std::io::ErrorKind::InvalidInput),
                         "write_files",
-                        path.as_ref(),
+                        path,
                     ),
                 ));
             }
+            requests.push(OpenOp::for_positioned_io(
+                path,
+                crate::api::OpenFlags::WRITE
+                    | crate::api::OpenFlags::CREATE
+                    | crate::api::OpenFlags::TRUNCATE,
+            ));
         }
-        let requests: Vec<_> = entries
-            .iter()
-            .map(|(path, _)| {
-                OpenOp::for_positioned_io(
-                    path.as_ref(),
-                    crate::api::OpenFlags::WRITE
-                        | crate::api::OpenFlags::CREATE
-                        | crate::api::OpenFlags::TRUNCATE,
-                )
-            })
-            .collect();
         let files = self.open_batch(&requests)?;
         let writes: Vec<_> = files
             .iter()

@@ -575,6 +575,42 @@ fn multiple_writers_stream_heterogeneous_files_through_one_vector() {
 }
 
 #[test]
+fn writer_errors_name_the_opened_source_for_both_schedules() {
+    struct Source(std::cell::Cell<bool>);
+    impl AsRef<Path> for Source {
+        fn as_ref(&self) -> &Path {
+            Path::new(if self.0.replace(true) {
+                "/wrong"
+            } else {
+                "/source"
+            })
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let fs = Posix::new(root.path()).unwrap();
+    fs.write("/source", b"data").unwrap();
+    let ordered = WriterCopyOptions::new();
+    for options in [
+        ordered,
+        ordered.with_round_robin(std::num::NonZeroUsize::new(4).unwrap()),
+    ] {
+        let error = copy_to_writers(
+            &fs,
+            &[Source(false.into())],
+            &mut [&mut [0u8; 1][..]],
+            options,
+        )
+        .unwrap_err();
+        assert_eq!(error.index(), Some(0));
+        assert_eq!(
+            vfsi_core::internal::errors::path(error.cause()),
+            Some(Path::new("/source"))
+        );
+        assert_eq!(error.cause().kind(), io::ErrorKind::WriteZero);
+    }
+}
+
+#[test]
 fn multiple_writers_preserve_write_error_and_never_replay_partial_output() {
     struct Limited {
         bytes: Vec<u8>,
