@@ -1754,7 +1754,15 @@ fn live_changed_auto_limits_apply_to_cached_connections_and_open_handles() {
             crate::ErrorKind::FileTooLarge
         );
         assert_eq!(buffer, [0xff; 6]);
+        // Keep live routes available for cleanup, but do not let repeated
+        // policy changes accumulate allocations for expired route versions.
+        drop(cached);
+        drop(updated);
+        let client = client.with_limits(ResourceLimits::new());
+        assert_eq!(client.retired_connections.lock().unwrap().len(), 1);
         file.close().unwrap();
+        let client = client.with_limits(ResourceLimits::new());
+        assert!(client.retired_connections.lock().unwrap().is_empty());
     }
     fs::remove_file(path).unwrap();
     assert!(

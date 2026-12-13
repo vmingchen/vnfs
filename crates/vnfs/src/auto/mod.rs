@@ -59,6 +59,7 @@ impl Auto {
             .retired_connections
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
+        retired.retain(|route| route.strong_count() > 0);
         for connection in self
             .connections
             .get_mut()
