@@ -571,7 +571,18 @@ impl NfsVecFs {
                         }
                     }
                     for (index, result) in indices.into_iter().zip(results) {
-                        output[index] = Some(result);
+                        // End-relative reads already submitted a size query,
+                        // even if the subsequent READ was rejected locally.
+                        output[index] = Some(result.map_err(|error| {
+                            if reads[index].offset == VfOffset::End
+                                && error.state() == FailureState::NotAttempted
+                            {
+                                let (cause, _, progress) = error.into_parts();
+                                OpError::failed(cause, progress)
+                            } else {
+                                error
+                            }
+                        }));
                     }
                 }
                 Err(cause) => {
@@ -2564,6 +2575,38 @@ mod descriptor_outcome_tests {
             Some(libc::EOVERFLOW)
         );
         assert_eq!(out.results[3].as_ref().unwrap().0, b"ab");
+        let root = path.with_extension("dir");
+        let nested = root.join("a/b");
+        fs.ensure_dir_impl(&nested, 0o755).unwrap();
+        let deep = nested.join("file");
+        let file = fs
+            .open_raw_impl(&deep, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600)
+            .unwrap();
+        fs.close_impl(&file).unwrap();
+        fs.nfs.test_limit_compound_operations(8);
+        fs.set_merged_mode("full");
+        let results = fs
+            .read_unrecovered(&[
+                ReadOp::new(FileOperand::from_os_path(&deep), VfOffset::End, 1),
+                ReadOp::new(FileOperand::from_os_path(&deep), VfOffset::At(0), 1),
+                ReadOp::new(FileOperand::from_os_path(&path), VfOffset::At(0), 2),
+            ])
+            .unwrap();
+        for (result, state) in results
+            .iter()
+            .zip([FailureState::Failed, FailureState::NotAttempted])
+        {
+            let error = result.as_ref().unwrap_err();
+            assert_eq!(
+                vfsi_core::native_status(error.cause()),
+                Some(vfsi_core::StatusCode::Nfs(
+                    nfsv41_sys::nfsstat4_NFS4ERR_TOO_MANY_OPS
+                ))
+            );
+            assert_eq!(error.state(), state);
+        }
+        assert_eq!(results[2].as_ref().unwrap().data, b"ab");
+        fs.remove_impl(&root, true).unwrap();
         fs.unlink_impl(&path).unwrap();
     }
 
