@@ -253,6 +253,13 @@ impl Vfsi for PortableFs {
         _: StreamOptions,
         mut callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
     ) -> vfsi_core::VecResult<StreamCompletion> {
+        if self.shape.get() == 30 {
+            // Ignore a callback failure and incorrectly claim success.
+            for _ in 0..2 {
+                assert!(callback(0, 0, b"payload").is_err());
+            }
+            return Ok(vec![Ok(StreamCompletion::Complete)]);
+        }
         assert!(self.shape.get() == 13, "unexpected stream");
         self.streams.set(self.streams.get() + 1);
         Ok(paths
@@ -1577,6 +1584,57 @@ fn fallback_pages_keep_known_roots_when_completion_slots_are_missing() {
     assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
     let _: &std::io::Error = error.cause();
     assert_eq!(fs.listings.get(), 1, "missing completion is not replayed");
+}
+
+#[test]
+fn scalar_stream_rejects_ignored_callback_errors_without_replay() {
+    let fs = PortableFs::default();
+    fs.shape.set(30);
+    let mut calls = 0;
+    let error = fs
+        .read_stream("/file", |_, _| {
+            calls += 1;
+            Err(std::io::Error::other("consumer failed"))
+        })
+        .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(
+        vfsi_core::transport_kind(&error),
+        Some(vfsi_core::TransportKind::InvalidReply)
+    );
+}
+
+#[test]
+fn stream_batch_checks_indices_and_stops_delivery_without_masking_sibling_errors() {
+    let fs = PortableFs::default();
+    fs.shape.set(13);
+    fs.stream_index_shift.set(99);
+    let error = fs
+        .stream_batch(&["/a"], StreamOptions::new(), |_, _, _| {
+            panic!("foreign stream input")
+        })
+        .unwrap_err();
+    assert_eq!(error.index(), None);
+    assert_eq!(
+        vfsi_core::transport_kind(error.cause()),
+        Some(vfsi_core::TransportKind::InvalidReply)
+    );
+
+    fs.stream_index_shift.set(0);
+    let mut seen = Vec::new();
+    let error = fs
+        .stream_batch(
+            &["/a", "/missing", "/b"],
+            StreamOptions::new(),
+            |index, _, _| {
+                seen.push(index);
+                Ok(std::ops::ControlFlow::Break(()))
+            },
+        )
+        .unwrap_err();
+    assert_eq!(seen, [0]);
+    assert_eq!(error.index(), Some(1));
+    assert_eq!(error.cause().kind(), std::io::ErrorKind::NotFound);
 }
 
 #[test]

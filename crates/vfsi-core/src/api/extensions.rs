@@ -493,17 +493,8 @@ pub trait VfsiExt: Vfsi {
         callback: impl FnMut(u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
     ) -> Result<crate::api::StreamCompletion> {
         let mut callback = callback;
-        let result = self.vstream(&[path], options, |index, offset, data| {
-            if index == 0 {
-                callback(offset, data)
-            } else {
-                Err(crate::internal::errors::invalid_reply(
-                    "invalid scalar stream input index",
-                ))
-            }
-        });
         single_completion(
-            crate::internal::collect_vec_result(result, 1)
+            self.stream_batch(&[path], options, |_, offset, data| callback(offset, data))
                 .map_err(crate::IndexedError::into_cause)?,
             "read_streams",
         )
@@ -517,9 +508,49 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[P],
         options: crate::api::StreamOptions,
-        callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
+        mut callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
     ) -> std::result::Result<Vec<crate::api::StreamCompletion>, crate::IndexedError> {
-        crate::internal::collect_vec_result(self.vstream(paths, options, callback), paths.len())
+        let mut stopped = false;
+        let mut invalid_index = false;
+        let mut failed = std::collections::HashSet::new();
+        let mut result = self.vstream(paths, options, |index, offset, data| {
+            if invalid_index || index >= paths.len() {
+                invalid_index = true;
+                return Err(crate::internal::errors::invalid_reply(
+                    "invalid stream input index",
+                ));
+            }
+            if stopped || failed.contains(&index) {
+                failed.insert(index);
+                return Err(crate::internal::errors::invalid_reply(
+                    "unexpected stream delivery",
+                ));
+            }
+            let decision = callback(index, offset, data);
+            match &decision {
+                Ok(control) => stopped = control.is_break(),
+                Err(_) => {
+                    failed.insert(index);
+                }
+            }
+            decision
+        });
+        if invalid_index {
+            return Err(crate::IndexedError::unattributed(
+                crate::internal::errors::invalid_reply("invalid stream input index"),
+            ));
+        }
+        if let Ok(slots) = &mut result {
+            for index in failed {
+                if let Some(slot @ Ok(_)) = slots.get_mut(index) {
+                    *slot = Err(crate::OpError::unknown(
+                        crate::internal::errors::invalid_reply("ignored stream callback error"),
+                        None,
+                    ));
+                }
+            }
+        }
+        crate::internal::collect_vec_result(result, paths.len())
     }
 
     /// Invoke one WRITE vector and require every input to succeed.

@@ -1639,30 +1639,32 @@ impl NfsClient {
         file: &FileRef,
         open: PathIoOpen,
     ) -> Option<bool> {
+        if let FileRef::Path(path) = file
+            && target.opened_path.as_deref() == Some(path.as_slice())
+            && *target.fh_at_opened
+        {
+            return Some(false);
+        }
+        if target.close_in_compound && target.opened_path.is_some() && *target.fh_at_opened {
+            #[cfg(feature = "test-faults")]
+            let invalid_stateid = stateid4 {
+                seqid: 0,
+                other: [!0; 12],
+            };
+            #[cfg(feature = "test-faults")]
+            let stateid = if std::mem::take(&mut self.fail_inline_path_close_once) {
+                &invalid_stateid
+            } else {
+                &SPECIAL_STATEID
+            };
+            #[cfg(not(feature = "test-faults"))]
+            let stateid = &SPECIAL_STATEID;
+            target.compound.close(stateid.seqid, stateid);
+            target.map.note_ops(1);
+            *target.opened_path = None;
+        }
         match file {
             FileRef::Path(path) => {
-                if target.opened_path.as_deref() == Some(path.as_slice()) && *target.fh_at_opened {
-                    return Some(false);
-                }
-                if target.close_in_compound && target.opened_path.is_some() && *target.fh_at_opened
-                {
-                    #[cfg(feature = "test-faults")]
-                    let invalid_stateid = stateid4 {
-                        seqid: 0,
-                        other: [!0; 12],
-                    };
-                    #[cfg(feature = "test-faults")]
-                    let stateid = if std::mem::take(&mut self.fail_inline_path_close_once) {
-                        &invalid_stateid
-                    } else {
-                        &SPECIAL_STATEID
-                    };
-                    #[cfg(not(feature = "test-faults"))]
-                    let stateid = &SPECIAL_STATEID;
-                    target.compound.close(stateid.seqid, stateid);
-                    target.map.note_ops(1);
-                    *target.opened_path = None;
-                }
                 let seqid = target.base_seq.wrapping_add(*target.opens_in_chunk as u32);
                 if let Some(handle) = target.continuation {
                     // The final input of the previous compound is the first
@@ -1742,25 +1744,6 @@ impl NfsClient {
                 Some(true)
             }
             FileRef::Handle(handle) => {
-                if target.close_in_compound && target.opened_path.is_some() && *target.fh_at_opened
-                {
-                    #[cfg(feature = "test-faults")]
-                    let invalid_stateid = stateid4 {
-                        seqid: 0,
-                        other: [!0; 12],
-                    };
-                    #[cfg(feature = "test-faults")]
-                    let stateid = if std::mem::take(&mut self.fail_inline_path_close_once) {
-                        &invalid_stateid
-                    } else {
-                        &SPECIAL_STATEID
-                    };
-                    #[cfg(not(feature = "test-faults"))]
-                    let stateid = &SPECIAL_STATEID;
-                    target.compound.close(stateid.seqid, stateid);
-                    target.map.note_ops(1);
-                    *target.opened_path = None;
-                }
                 target.cursor.set_handle(&mut *target.compound, handle);
                 target.map.note_ops(1);
                 *target.fh_at_opened = false;
