@@ -841,9 +841,9 @@ def check_copy_disabled(export):
     dest_state, dest_fh = opened(client, destination.name.encode())
     source = words(PUTFH) + opaque(source_fh)
     target = words(PUTFH) + opaque(dest_fh)
-    for synchronous, count in ((1, 3), (0, 3), (1, 0)):
+    for synchronous, byte_count in ((1, 3), (0, 3), (1, 0)):
         request = words(COPY) + source_state + dest_state
-        request += struct.pack("!QQQIII", 0, 0, count, 1, synchronous, 0)
+        request += struct.pack("!QQQIII", 0, 0, byte_count, 1, synchronous, 0)
         reply = transact(client, source, words(SAVEFH), target, request, status=NOTSUPP)
         check(reply.read() == words(COPY, NOTSUPP), "disabled COPY returned an offload result")
         check(destination.read_bytes() == b"preserve", "disabled COPY wrote to its destination")

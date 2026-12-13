@@ -724,6 +724,40 @@ fn distinct_nfs_filehandles_can_group_as_the_same_filesystem_object() {
     assert_eq!(object_ref_for_group(&[1], None, false), None);
 }
 
+#[test]
+fn live_scalar_truncate_only_sets_size_for_existing_files() {
+    let Some(server) = crate::live_test_server() else {
+        return;
+    };
+    let minor = std::env::var("VFSI_NFS_MINOR")
+        .unwrap_or_else(|_| "1".into())
+        .parse()
+        .unwrap();
+    let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
+    let stats = crate::compound::thread_compound_stats;
+    for exclusive in [0, libc::O_EXCL] {
+        let path = PathBuf::from(format!("/vfsi-truncate-{}-{exclusive}", std::process::id()));
+        let create = libc::O_CREAT | libc::O_RDWR;
+        let mut counts = Vec::new();
+        for truncate in [0, libc::O_TRUNC] {
+            let _ = stats();
+            let file = fs
+                .open_path_impl(VfPathBase::Abs, &path, create | exclusive | truncate, 0o600)
+                .unwrap();
+            counts.push(stats().0);
+            fs.write_raw_impl(&file, 0, b"data").unwrap();
+            fs.close_impl(&file).unwrap();
+            let existing = fs
+                .open_path_impl(VfPathBase::Abs, &path, create | libc::O_TRUNC, 0o600)
+                .unwrap();
+            assert!(fs.read_raw_impl(&existing, 0, 4).unwrap().is_empty());
+            fs.close_impl(&existing).unwrap();
+            fs.unlink_impl(&path).unwrap();
+        }
+        assert_eq!(counts[0], counts[1], "extra SETATTR for new file");
+    }
+}
+
 #[cfg(feature = "test-faults")]
 #[test]
 fn live_followed_directory_resolution_combines_lookup_and_type_within_budget() {

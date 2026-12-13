@@ -1291,7 +1291,7 @@ def check_directory_pages(client, export):
 
         for name in "abcd":
             (directory / name).touch()
-        # One one-byte filename costs 8 cookie bytes and 8 padded XDR name bytes.
+        # A single-byte filename costs 8 cookie bytes and 8 padded XDR name bytes.
         page(prefix, dircount=15, status=TOOSMALL)
         page(prefix, maxcount=43, status=TOOSMALL)
         verifier, entries, eof = page(prefix, maxcount=44)

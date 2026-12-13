@@ -5697,31 +5697,15 @@ fn make_open_how(create: OpenCreate) -> openflag4 {
                 },
             },
         },
-        OpenCreate::Guarded => openflag4 {
+        OpenCreate::Guarded | OpenCreate::Unchecked => openflag4 {
             opentype: opentype4_OPEN4_CREATE,
             openflag4_u: openflag4__bindgen_ty_1 {
                 how: createhow4 {
-                    mode: createmode4_GUARDED4,
-                    createhow4_u: createhow4__bindgen_ty_1 {
-                        createattrs: fattr4 {
-                            attrmask: bitmap4 {
-                                bitmap4_len: 0,
-                                map: [0; 3],
-                            },
-                            attr_vals: attrlist4 {
-                                attrlist4_len: 0,
-                                attrlist4_val: std::ptr::null_mut(),
-                            },
-                        },
+                    mode: if create == OpenCreate::Guarded {
+                        createmode4_GUARDED4
+                    } else {
+                        createmode4_UNCHECKED4
                     },
-                },
-            },
-        },
-        OpenCreate::Unchecked => openflag4 {
-            opentype: opentype4_OPEN4_CREATE,
-            openflag4_u: openflag4__bindgen_ty_1 {
-                how: createhow4 {
-                    mode: createmode4_UNCHECKED4,
                     createhow4_u: createhow4__bindgen_ty_1 {
                         createattrs: fattr4 {
                             attrmask: bitmap4 {

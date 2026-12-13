@@ -3899,17 +3899,18 @@ class _BufferGroup:
         self._speculative_bytes += len(value)
 
     def _active_readers(self, current):
+        yield current
         current_cache = getattr(current, "cache", None)
-        compatible = [
-            file
-            for file in self.files
-            if not file.closed
-            and not file._raw._read_shutting_down
-            and file._has_read_cache()
-            and type(getattr(file, "cache", None)) is type(current_cache)
-            and file.blocksize == current.blocksize
-        ]
-        return [current] + [file for file in compatible if file is not current]
+        for file in self.files:
+            if (
+                file is not current
+                and not file.closed
+                and not file._raw._read_shutting_down
+                and file._has_read_cache()
+                and type(getattr(file, "cache", None)) is type(current_cache)
+                and file.blocksize == current.blocksize
+            ):
+                yield file
 
     def _has_speculative_data(self, file):
         identity = id(file)
@@ -4350,59 +4351,7 @@ class _BufferGroup:
                     offset = start - cached_start
                     return value[offset : offset + end - start]
 
-            files = []
-            offsets = []
-            lengths = []
-            total = 0
-            for file in self._active_readers(current):
-                if file is not current and end - start > 2 * current.blocksize:
-                    continue
-                if file is not current and self._has_speculative_data(file):
-                    continue
-                if file is not current and file.loc > start:
-                    continue
-                if len(files) >= self.fs.batch_size or start >= file.size:
-                    continue
-                request_end = min(end, file.size)
-                if file is not current:
-                    request_end = min(request_end, start + file.blocksize)
-                length = request_end - start
-                if length <= 0:
-                    continue
-                allocation_budget = min(
-                    self.fs.max_batch_bytes, self.fs.read_all_max_total_bytes
-                )
-                if files and total + length > allocation_budget:
-                    continue
-                files.append(file)
-                offsets.append(start)
-                lengths.append(length)
-                total += length
-
-            data, errors = self._pread_many(files, offsets, lengths, required=current)
-            if current.closed:
-                raise ValueError("I/O operation on closed file")
-            current_data = None
-            for index, (file, length, value) in enumerate(zip(files, lengths, data)):
-                if index in errors:
-                    if file is current:
-                        raise _oserror(
-                            errors[index],
-                            current.path,
-                            index=self._file_index(current),
-                        )
-                    continue
-                value = value or b""
-                if file is current:
-                    current_data = value
-                elif len(value) == length:
-                    # Never mark a short speculative prefix as a full block.
-                    self._store_speculative(
-                        False, (id(file), start, start + length), value
-                    )
-            if current_data is None:
-                raise OSError(errno.EIO, "buffered read returned no data", current.path)
-            return current_data
+            return self._read_batch(current, start, end)
 
     def read_all(self, current):
         with self._lock:
@@ -4419,52 +4368,63 @@ class _BufferGroup:
             identity = id(current)
             for key in [key for key in self._ranges if key[0] == identity]:
                 self._take_speculative(False, key)
-            files = []
-            lengths = []
-            total = 0
-            for file in self._active_readers(current):
-                if file is not current and self._has_speculative_data(file):
+            return self._read_batch(current, 0, None)
+
+    def _read_batch(self, current, start, end):
+        """Read the required file first, then at most one block per sibling."""
+        whole = end is None
+        budget = min(self.fs.max_batch_bytes, self.fs.read_all_max_total_bytes)
+        files = []
+        lengths = []
+        total = 0
+        for file in self._active_readers(current):
+            stop = file.size if whole else min(end, file.size)
+            if file is not current:
+                if not whole and file.loc > start:
                     continue
-                length = (
-                    file.size if file is current else min(file.size, file.blocksize)
-                )
-                if length == 0:
+                if self._has_speculative_data(file):
                     continue
-                if len(files) >= self.fs.batch_size:
-                    continue
-                allocation_budget = min(
-                    self.fs.max_batch_bytes, self.fs.read_all_max_total_bytes
-                )
-                if files and total + length > allocation_budget:
-                    continue
-                files.append(file)
-                lengths.append(length)
-                total += length
-            data, errors = self._pread_many(
-                files, [0] * len(files), lengths, required=current
-            )
-            if current.closed:
-                raise ValueError("I/O operation on closed file")
-            current_data = None
-            for index, (file, length, value) in enumerate(zip(files, lengths, data)):
-                if index in errors:
-                    if file is current:
-                        raise _oserror(
-                            errors[index],
-                            current.path,
-                            index=self._file_index(current),
-                        )
-                    continue
-                value = value or b""
+                stop = min(stop, start + file.blocksize)
+            length = stop - start
+            if length <= 0 or (files and total + length > budget):
+                continue
+            files.append(file)
+            lengths.append(length)
+            total += length
+            if (
+                len(files) >= self.fs.batch_size
+                or total >= budget
+                or (not whole and end - start > 2 * current.blocksize)
+            ):
+                break
+
+        data, errors = self._pread_many(
+            files, [start] * len(files), lengths, required=current
+        )
+        if current.closed:
+            raise ValueError("I/O operation on closed file")
+        current_data = None
+        for index, (file, length, value) in enumerate(zip(files, lengths, data)):
+            if index in errors:
                 if file is current:
-                    current_data = value
-                elif len(value) == length == file.size:
+                    raise _oserror(
+                        errors[index], current.path, index=self._file_index(current)
+                    )
+                continue
+            value = value or b""
+            if file is current:
+                current_data = value
+            elif len(value) == length:
+                # Never mark a short speculative prefix as a full block.
+                if whole and length == file.size:
                     self._store_speculative(True, id(file), value)
-                elif len(value) == length:
-                    self._store_speculative(False, (id(file), 0, len(value)), value)
-            if current_data is None:
-                raise OSError(errno.EIO, "buffered read returned no data", current.path)
-            return current_data
+                else:
+                    self._store_speculative(
+                        False, (id(file), start, start + length), value
+                    )
+        if current_data is None:
+            raise OSError(errno.EIO, "buffered read returned no data", current.path)
+        return current_data
 
     def flush_files(self, files):
         pending = []
