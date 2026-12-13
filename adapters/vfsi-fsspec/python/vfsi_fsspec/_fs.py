@@ -45,6 +45,7 @@ from fsspec.compression import compr
 from fsspec.core import OpenFile, OpenFiles, PickleableTextIOWrapper, get_compression
 from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
 from fsspec.transaction import Transaction
+from fsspec.utils import seek_delimiter
 
 from ._caching import _BACKGROUND_PREFETCH, _Nfs4BackgroundCache, _Nfs4MMapCache
 
@@ -80,6 +81,21 @@ def _path_string(path):
     if type(path) is str:
         return path
     return os.fsdecode(path) if isinstance(path, os.PathLike) else path
+
+
+def _split_protocol_url(url):
+    # urlsplit silently drops these characters, aliasing distinct Unix paths.
+    if "\t" in url or "\r" in url or "\n" in url:
+        tail = url.partition(":")[2]
+        if tail.startswith("//"):
+            authority = tail[2:].partition("/")[0]
+            if any(char in authority for char in "\t\r\n"):
+                raise ValueError("invalid whitespace in URL authority")
+        url = url.replace("\t", "%09").replace("\r", "%0D").replace("\n", "%0A")
+    parsed = urlsplit(url)
+    if parsed.netloc and ("?" in url or "#" in url):
+        raise ValueError("query strings and fragments are not supported")
+    return parsed
 
 
 def _ipv6_endpoint(host):
@@ -5802,13 +5818,11 @@ class VfsiFileSystem(AbstractFileSystem):
         scheme, separator, _ = urlpath.partition(":")
         if not separator or scheme.lower() not in protos:
             return None
-        parsed = urlsplit(urlpath)
+        parsed = _split_protocol_url(urlpath)
         if not parsed.netloc:
             return None
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("credentials in VFSI URLs are not supported")
-        if parsed.query or parsed.fragment:
-            raise ValueError("query strings and fragments are not supported")
         host = parsed.hostname
         if host is None:
             raise ValueError("explicit URL authority must include a hostname")
@@ -5843,15 +5857,14 @@ class VfsiFileSystem(AbstractFileSystem):
         if separator:
             protos = (cls.protocol,) if isinstance(cls.protocol, str) else cls.protocol
             if scheme.lower() in protos:
-                parsed = urlsplit(path)
-                if parsed.netloc and (parsed.query or parsed.fragment):
-                    raise ValueError("query strings and fragments are not supported")
-                if not parsed.netloc and "://" in path:
-                    # Protocol paths produced by _fullpath have an empty authority.
-                    # Preserve literal query/fragment characters in their filename.
-                    path = path.split("://", 1)[1]
-                else:
+                parsed = _split_protocol_url(path)
+                if parsed.netloc:
                     path = parsed.path
+                else:
+                    # Preserve literal ? and # in filenames without a server.
+                    # Only the slashes immediately after the scheme introduce
+                    # an authority. Later :// sequences belong to the path.
+                    path = path.partition(":")[2].removeprefix("//")
                 # Unix filenames may contain bytes that are not valid UTF-8.
                 path = unquote(path, errors="surrogateescape")
             for protocol in protos:
@@ -7214,6 +7227,28 @@ class VfsiFileSystem(AbstractFileSystem):
             start=kwargs.get("start"),
             end=kwargs.get("end"),
         )
+
+    def read_block(self, fn, offset, length, delimiter=None):
+        """Align blocks as in fsspec, keeping delimiter probes within the read limit."""
+        limit = self.read_all_max_total_bytes
+        if not delimiter or limit >= 1 << 16:
+            return super().read_block(fn, offset, length, delimiter)
+        with self.open(fn, "rb") as stream:
+            end = stream.size if length is None else min(stream.size, offset + length)
+            if offset >= stream.size or end == offset:
+                return b""
+            # A zero budget must still reject a nonempty read, not silently
+            # interpret read(0) as EOF.
+            probe = max(1, limit)
+            stream.seek(offset)
+            seek_delimiter(stream, delimiter, probe)
+            start = stream.tell()
+            stream.seek(end)
+            seek_delimiter(stream, delimiter, probe)
+            size = stream.tell() - start
+            self._check_read_allocation(size, fn)
+            stream.seek(start)
+            return stream.read(size)
 
     def cat_file(self, path, start=None, end=None, callback=DEFAULT_CALLBACK, **kwargs):
         callback = Callback.as_callback(callback)

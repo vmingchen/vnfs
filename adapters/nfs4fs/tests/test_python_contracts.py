@@ -631,3 +631,19 @@ def test_commit_many_keeps_real_write_failure_ahead_of_poisoned_writer(
     assert caught.value is rejected
     assert first.closed and second.closed
     assert not fs._client._fds
+
+
+def test_read_block_bounds_delimiter_probes_and_result(fs):
+    fs.pipe_file("/lines", b"abc\r\ndef\r\n" + b"x" * 50)
+    fs.read_all_max_total_bytes = 5
+    assert fs.read_block("/lines", 0, 2, b"\r\n") == b"abc\r\n"
+    assert fs.read_block("/lines", 1, 6, b"\r\n") == b"def\r\n"
+    assert fs.read_block("/lines", 1, 1, b"\r\n") == b""
+    with pytest.raises(OSError) as error:
+        fs.read_block("/lines", 0, 6, b"\r\n")
+    assert error.value.errno == errno.EFBIG
+    fs.read_all_max_total_bytes = 0
+    assert fs.read_block("/lines", 60, None, b"\n") == b""
+    with pytest.raises(OSError) as error:
+        fs.read_block("/lines", 0, 1, b"\n")
+    assert error.value.errno == errno.EFBIG

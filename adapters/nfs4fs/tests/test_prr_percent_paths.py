@@ -43,6 +43,22 @@ def test_percent_paths_roundtrip_through_metadata_and_traversal(fs, name):
     assert fs.cat_file("nfs4://" + path.replace("%", "%25")) == b"literal percent data"
 
 
+@pytest.mark.parametrize(
+    ("char", "escape"), [("\t", "%09"), ("\n", "%0A"), ("\r", "%0D")]
+)
+def test_url_whitespace_does_not_alias_another_file(fs, char, escape):
+    fs.pipe_file("/ab", b"keep")
+    path = f"/a{char}b"
+    fs.pipe_file(f"nfs4://{fs.host}{path}", b"distinct")
+    assert fs.cat_file("/ab") == b"keep"
+    assert fs.cat_file(f"nfs4:/a{escape}b") == b"distinct"
+    assert fs.cat_file(f"nfs4:{path}") == b"distinct"
+    assert fs.cat_file(fs.info(path)["name"]) == b"distinct"
+    with pytest.raises(ValueError, match="authority"):
+        fs.rm_file(f"nfs4://{char}{fs.host}/ab")
+    assert fs.cat_file("/ab") == b"keep"
+
+
 def test_percent_encoded_non_utf8_name_does_not_select_replacement_character(dummy_fs):
     raw = os.fsdecode(b"/raw\xff")
     replacement = "/raw\ufffd"
@@ -345,3 +361,18 @@ def test_ambiguous_absolute_link_cannot_retarget_file(dummy_fs):
         dummy_fs.symlink("/missing/../file", "/link")
     assert not dummy_fs.exists("/link")
     assert dummy_fs.cat_file("/file") == b"keep"
+
+
+@pytest.mark.parametrize("marker", ["?", "#"])
+def test_url_delimiters_do_not_truncate_mutation_paths(dummy_fs, marker):
+    fs = dummy_fs
+    fs.pipe_file("/ab", b"keep")
+    with pytest.raises(ValueError, match="query strings and fragments"):
+        fs.rm_file(f"nfs4://{fs.host}/ab{marker}")
+    fs.pipe_file(f"nfs4:/ab{marker}", b"literal")
+    assert fs.cat_file(f"/ab{marker}") == b"literal"
+    assert fs.cat_file("/ab") == b"keep"
+
+
+def test_embedded_scheme_separator_stays_in_the_path(dummy_fs):
+    assert dummy_fs._strip_protocol("nfs4:/ab://z") == "/ab:/z"
