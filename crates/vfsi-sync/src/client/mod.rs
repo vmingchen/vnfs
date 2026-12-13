@@ -18,6 +18,16 @@ use crate::{
     ReadOp, ReadOutput, RemoveOptions, VfDir, VfOffset, VfResult, WriteOp, WriteOutput,
 };
 
+fn validate_close_result(result: vfsi_core::OpResult<()>) -> vfsi_core::OpResult<()> {
+    match result {
+        Err(error) if error.progress().is_some() => Err(vfsi_core::OpError::unknown(
+            vfsi_core::internal::errors::invalid_reply("close cannot report I/O byte progress"),
+            None,
+        )),
+        result => result,
+    }
+}
+
 fn read_result(result: ReadOutput) -> FsReadResult {
     FsReadResult {
         offset: result.offset,
@@ -318,15 +328,7 @@ impl<F: VectorBackend> FsClient<F> {
                 result => vfsi_core::internal::vec_result_slots(result, descriptors.len()),
             };
             for (index, result) in positions.into_iter().zip(results) {
-                let result = match result {
-                    Err(error) if error.progress().is_some() => Err(OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply(
-                            "close cannot report I/O byte progress",
-                        ),
-                        None,
-                    )),
-                    result => result,
-                };
+                let result = validate_close_result(result);
                 if result.is_ok() {
                     files[index].file = None;
                 }

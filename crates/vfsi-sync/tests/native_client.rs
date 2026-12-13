@@ -6293,6 +6293,30 @@ fn close_isolates_foreign_and_closed_handles_and_still_batches_valid_siblings() 
 }
 
 #[test]
+fn scalar_close_rejects_impossible_progress_without_losing_ownership() {
+    let client = FsClient::new(CloseProbe {
+        response: Some(Ok(vec![Err(vfsi_core::OpError::unknown(
+            std::io::Error::from(std::io::ErrorKind::Interrupted),
+            Some(vfsi_core::IoProgress::Write { bytes_written: 1 }),
+        ))])),
+        ..Default::default()
+    });
+    let mut file = client.open("/file").unwrap();
+    let error = file.try_close().unwrap_err();
+    assert_eq!(
+        vfsi_core::transport_kind(&error),
+        Some(vfsi_core::TransportKind::InvalidReply)
+    );
+    assert_eq!(
+        vfsi_core::internal::errors::path(&error),
+        Some(std::path::Path::new("/file"))
+    );
+    assert!(!file.is_closed());
+    file.try_close().unwrap();
+    assert!(file.is_closed());
+}
+
+#[test]
 fn close_validates_missing_extra_and_impossible_progress_without_losing_owners() {
     use vfsi_core::{FailureState, IoProgress, OpError};
     for response in [

@@ -144,15 +144,19 @@ impl<F: HandleBackend> OpenFile<F> {
         let Some(file) = self.file.as_ref() else {
             return Ok(());
         };
-        vfsi_core::internal::collect_vec_result(
-            self.inner
-                .lock()
-                .map_err(|_| poisoned())?
-                .vclose_impl(std::slice::from_ref(file)),
-            1,
-        )
-        .map_err(vfsi_core::IndexedError::into_cause)
-        .map_err(|error| vfsi_core::internal::errors::with_context(error, "close", &self.path))?;
+        let result = self
+            .inner
+            .lock()
+            .map_err(|_| poisoned())?
+            .vclose_impl(std::slice::from_ref(file));
+        let slot = vfsi_core::internal::vec_result_slots(result, 1)
+            .pop()
+            .expect("one close slot");
+        validate_close_result(slot)
+            .map_err(vfsi_core::OpError::into_cause)
+            .map_err(|error| {
+                vfsi_core::internal::errors::with_context(error, "close", &self.path)
+            })?;
         self.file = None;
         Ok(())
     }

@@ -2535,6 +2535,9 @@ mod descriptor_outcome_tests {
             fs.set_merged_mode("full");
             fs.nfs.set_max_compound_bytes(64 * 1024);
             let payload = vec![b'X'; 160 * 1024];
+            if matches!(case, Case::Read) {
+                fs.nfs.test_limit_compound_operations(8);
+            }
             let original = if matches!(case, Case::Read) {
                 vec![b'O'; fs.nfs.read_compound_bytes().min(4 * 1024 * 1024) + 4096]
             } else {

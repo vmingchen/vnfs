@@ -543,6 +543,17 @@ impl CompoundBudget {
         }
     }
 
+    // The initial payload estimate does not know the actual parent walk.
+    // After OPEN and GETFH, leave room for CLOSE and split the remaining
+    // data. Keep one I/O op so the final guard rejects an impossible input.
+    fn fit_io(self, used: usize, close: bool, start: usize, end: usize, per_op: usize) -> usize {
+        let slots = self
+            .max_ops
+            .saturating_sub(used + usize::from(close))
+            .max(1);
+        end.min(start.saturating_add(slots.saturating_mul(per_op)))
+    }
+
     fn ensure(self, compound: &Compound) -> RpcResult<()> {
         if compound.op_count().saturating_add(1) > self.max_ops {
             Err(RpcError::op(0, nfsstat4_NFS4ERR_TOO_MANY_OPS))
@@ -3322,6 +3333,13 @@ impl NfsClient {
                             break;
                         }
                     };
+                    let end = CompoundBudget::new(self.max_ops).fit_io(
+                        map.next,
+                        close_in_compound && opened_path.is_some(),
+                        start,
+                        end,
+                        per_op,
+                    );
                     let stateid = match &op.file {
                         FileRef::Path(_) => &SPECIAL_STATEID,
                         FileRef::Handle(_) => op.stateid.as_ref().unwrap_or(&SPECIAL_STATEID),
@@ -4001,6 +4019,13 @@ impl NfsClient {
                             break;
                         }
                     };
+                    let end = CompoundBudget::new(self.max_ops).fit_io(
+                        map.next,
+                        close_in_compound && opened_path.is_some(),
+                        start,
+                        end,
+                        per_op,
+                    );
                     let stateid = match &op.file {
                         FileRef::Path(_) => &SPECIAL_STATEID,
                         FileRef::Handle(_) => op.stateid.as_ref().unwrap_or(&SPECIAL_STATEID),
