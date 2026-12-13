@@ -1296,7 +1296,16 @@ class _OwnedStream(io.IOBase):
             return self._stream.seek(offset, whence)
         start = self.tell()
         try:
-            if self._gzip_resume is not None and whence == io.SEEK_SET and offset == 0:
+            if self._gzip_resume is not None:
+                # An explicit seek can recover even if the old checkpoint is
+                # past the new EOF. Resolve relative seeks before rebuilding.
+                offset = operator.index(offset)
+                whence = operator.index(whence)
+                if whence == io.SEEK_CUR:
+                    if offset == 0:
+                        return start
+                    offset += start
+                    whence = io.SEEK_SET
                 self._gzip_resume = 0
             return self._read_stream().seek(offset, whence)
         except BaseException:
@@ -1327,9 +1336,22 @@ class _OwnedStream(io.IOBase):
         self._check_open()
         return self._stream.fileno()
 
-    def _read_bounded(self, method, size, *, single=False, line=False, advances=True):
+    def _read_bounded(self, operation, size):
         self._check_open()
         size = -1 if size is None else operator.index(size)
+        # Validate and handle zero-byte probes before replaying gzip input.
+        # peek(0) is a hint and may still return data.
+        if self._gzip_resume is not None and size == 0 and operation != "peek":
+            return b""
+        stream = self._read_stream()
+        method = (
+            getattr(stream, "read1", stream.read)
+            if operation == "read1"
+            else getattr(stream, operation)
+        )
+        single = operation in ("read1", "peek")
+        line = operation == "readline"
+        advances = operation != "peek"
         fs = self._policy_fs
         if fs is None:
             return method(size)
@@ -1374,12 +1396,10 @@ class _OwnedStream(io.IOBase):
             raise
 
     def read(self, size=-1):
-        return self._read_bounded(self._read_stream().read, size)
+        return self._read_bounded("read", size)
 
     def read1(self, size=-1):
-        stream = self._read_stream()
-        method = getattr(stream, "read1", stream.read)
-        return self._read_bounded(method, size, single=True)
+        return self._read_bounded("read1", size)
 
     def _readinto(self, b, read):
         view = _writable_byte_view(b)
@@ -1395,12 +1415,10 @@ class _OwnedStream(io.IOBase):
 
     def peek(self, size=0):
         # Codecs treat size as a hint and may return more; check actual bytes.
-        return self._read_bounded(
-            self._read_stream().peek, size, single=True, advances=False
-        )
+        return self._read_bounded("peek", size)
 
     def readline(self, size=-1):
-        return self._read_bounded(self._read_stream().readline, size, line=True)
+        return self._read_bounded("readline", size)
 
     def readlines(self, hint=-1):
         self._check_open()
