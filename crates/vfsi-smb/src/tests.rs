@@ -1737,6 +1737,14 @@ fn live_unsent_append_keeps_the_previous_cursor() {
         .open_raw_impl(&path, libc::O_RDWR | libc::O_APPEND, 0)
         .unwrap();
     fs.seek_impl(&file, std::io::SeekFrom::Start(1)).unwrap();
+    let empty = fs
+        .vwrite_impl(&[WriteOp::new(&file, VfOffset::Cur, b"".as_slice())])
+        .unwrap();
+    assert_eq!(empty[0].as_ref().unwrap().bytes_written, 0);
+    assert_eq!(
+        fs.seek_impl(&file, std::io::SeekFrom::Current(0)).unwrap(),
+        1
+    );
     let fault = Arc::new(FaultScript::one(
         OpenFaultPoint::BeforeWriteChunk { chunk: 0 },
         vfsi_core::internal::errors::transport(

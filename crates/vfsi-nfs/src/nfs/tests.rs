@@ -465,9 +465,9 @@ fn invalid_client_owner_fails_before_network_io() {
             .expect("invalid client owner must be rejected");
         assert_eq!(vfsi_core::native_status(&error), None);
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(vfsi_core::transport_kind(&error), None);
         assert_eq!(
-            vfsi_core::internal::errors::operation(&(error)),
+            vfsi_core::internal::errors::operation(&error),
             Some("connect")
         );
     }
@@ -482,9 +482,9 @@ fn client_pool_validates_size_and_gives_explicit_owners_distinct_ids() {
             .expect("invalid pool size must be rejected before network I/O");
         assert_eq!(vfsi_core::native_status(&error), None);
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(vfsi_core::transport_kind(&error), None);
         assert_eq!(
-            vfsi_core::internal::errors::operation(&(error)),
+            vfsi_core::internal::errors::operation(&error),
             Some("connect_pool")
         );
     }
