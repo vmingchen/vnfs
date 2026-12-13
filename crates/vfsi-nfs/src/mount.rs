@@ -86,6 +86,29 @@ impl NfsMount {
         config
     }
 
+    /// Compare mount and credential snapshots for grouping operands.
+    /// Different subdirectories can match. This does not revalidate the
+    /// mount or establish that a connected session can be reused.
+    pub fn same_mount(&self, other: &Self) -> bool {
+        self.info == other.info
+            && self.device == other.device
+            && self.credentials == other.credentials
+    }
+
+    /// Expand a discovered directory to its mount root. Discovery at the
+    /// wider scope also rejects nested mounts outside the original subtree.
+    /// A snapshot already rooted there needs no additional lookup.
+    pub fn into_mount_root(self) -> VfResult<Self> {
+        if self.local_path == self.info.mount_point {
+            return Ok(self);
+        }
+        let root = Self::discover(&self.info.mount_point)?;
+        if root.local_path != self.info.mount_point || !self.same_mount(&root) {
+            return Err(self.stale());
+        }
+        Ok(root)
+    }
+
     pub fn host(&self) -> &str {
         &self.info.server
     }
@@ -579,6 +602,30 @@ mod tests {
                 gid: 0,
                 groups: vec![],
             },
+        }
+    }
+
+    #[test]
+    fn mount_grouping_ignores_subdirectories_but_preserves_discovery_identity() {
+        let mut root = test_mount();
+        root.local_path = root.info.mount_point.clone();
+        assert_eq!(root.clone().into_mount_root().unwrap(), root);
+        let mut child = root.clone();
+        child.local_path.push("child");
+        child.root.push("child");
+        child.inode += 1;
+        assert!(root.same_mount(&child));
+        assert_ne!(root, child);
+        for change in [
+            |m: &mut NfsMount| m.info.id += 1,
+            |m: &mut NfsMount| m.info.minor += 1,
+            |m: &mut NfsMount| m.info.read_only = !m.info.read_only,
+            |m: &mut NfsMount| m.device += 1,
+            |m: &mut NfsMount| m.credentials.uid += 1,
+        ] {
+            let mut changed = child.clone();
+            change(&mut changed);
+            assert!(!root.same_mount(&changed));
         }
     }
 

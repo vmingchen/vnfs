@@ -120,6 +120,21 @@ impl NfsMount {
         self.inner.local_path()
     }
 
+    /// Group operands from the same mount, device and credentials, even
+    /// across subdirectories. Use full snapshot equality for session reuse.
+    pub fn same_mount(&self, other: &Self) -> bool {
+        self.inner.same_mount(&other.inner)
+    }
+
+    /// Select the mount root for a group of operands. Expanding the scope
+    /// repeats discovery there and rejects nested mounts and changed mounts.
+    /// An existing root snapshot is returned unchanged.
+    pub fn into_mount_root(self) -> VfResult<Self> {
+        Ok(Self {
+            inner: self.inner.into_mount_root()?,
+        })
+    }
+
     /// Build a client from this already-discovered mount configuration.
     ///
     /// This avoids rediscovering the mount when an application first inspects
