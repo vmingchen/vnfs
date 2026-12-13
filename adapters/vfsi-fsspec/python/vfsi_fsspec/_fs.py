@@ -1051,7 +1051,11 @@ def _write_fully(
                 )
             if none_is_full:
                 written = len(data) - offset
-        if written is None or written <= 0 or written > len(data) - offset:
+        if (
+            not isinstance(written, int)
+            or isinstance(written, bool)
+            or not 0 < written <= len(data) - offset
+        ):
             raise _oserror(
                 OSError(errno.EIO, "invalid progress during streamed write"),
                 path if index is not None else None,

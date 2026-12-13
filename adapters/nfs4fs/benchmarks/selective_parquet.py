@@ -112,7 +112,14 @@ def _open_group(fs, paths):
     files = fs.open_many(entries, cache_type="none")
     try:
         yield files
-    finally:
+    except BaseException as primary:
+        try:
+            fs.commit_many(files)
+        except BaseException as cleanup:
+            if cleanup is not primary:
+                raise primary from cleanup
+        raise
+    else:
         fs.commit_many(files)
 
 
