@@ -25,6 +25,16 @@ fn collect_with_cursors_resumes_and_charges_all_pages() {
     let options = ListDirOptions::new().with_allow_symlink_components(false);
     let (entries, mut children) = fs.read_dir_with_cursors("/tree", None, options).unwrap();
     assert_eq!(entries.len(), 131);
+    let bytes: usize = entries.iter().map(|e| e.path().as_os_str().len()).sum();
+    let exact = options
+        .with_max_entries(entries.len())
+        .with_max_path_bytes(bytes);
+    let (all, _) = fs.read_dir_with_cursors("/tree", None, exact).unwrap();
+    assert_eq!(all.len(), entries.len());
+    let error = fs
+        .read_dir_with_cursors("/tree", None, exact.with_max_path_bytes(bytes - 1))
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
     let first = fs
         .dir_pages_batch(&["/tree"], vec![None], options, std::num::NonZeroUsize::MIN)
         .unwrap()

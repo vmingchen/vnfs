@@ -121,7 +121,8 @@ impl NfsMount {
     }
 
     /// Group operands from the same mount, device and credentials, even
-    /// across subdirectories. Use full snapshot equality for session reuse.
+    /// across subdirectories. This comparison does not revalidate the mount
+    /// or determine whether a connected session can be reused.
     pub fn same_mount(&self, other: &Self) -> bool {
         self.inner.same_mount(&other.inner)
     }
@@ -316,6 +317,25 @@ impl NfsBuilder {
 mod mount_tests {
     use super::*;
     use crate::Vfsi;
+
+    #[test]
+    #[ignore = "requires configured NFS mount fixtures"]
+    fn live_mount_grouping_expands_children_and_distinguishes_read_only_mounts() {
+        let mount = std::env::var("VFSI_NFS_TEST_MOUNT").unwrap();
+        let read_only = std::env::var("VFSI_NFS_TEST_MOUNT_RO").unwrap();
+        let child = tempfile::tempdir_in(&mount).unwrap();
+        // The writable fixture can have nested bind mounts. Expand on the
+        // read-only view of the same export, which has no nested mounts.
+        let writable = Nfs::discover_mount(child.path()).unwrap();
+        let root = Nfs::discover_mount(&read_only).unwrap();
+        let nested =
+            Nfs::discover_mount(Path::new(&read_only).join(child.path().file_name().unwrap()))
+                .unwrap();
+        assert_ne!(nested, root);
+        assert!(nested.same_mount(&root));
+        assert!(!nested.same_mount(&writable));
+        assert_eq!(nested.into_mount_root().unwrap(), root);
+    }
 
     #[test]
     fn direct_builders_cannot_create_mapped_mount_sessions() {
