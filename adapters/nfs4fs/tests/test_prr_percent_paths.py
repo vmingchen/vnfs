@@ -386,3 +386,40 @@ def test_decoded_protocol_like_name_does_not_redirect_removal(fs):
     fs.rm_file(url)
     assert fs.cat_file("/keep") == b"untouched"
     assert not fs.exists("/nfs4::keep")
+
+
+def test_copy_to_url_directory_preserves_source_basename(fs):
+    fs.mkdir("/dst")
+    fs.pipe_file("/dst/a", b"untouched")
+    fs.pipe_file("/%61", b"literal")
+    fs.copy("/%61", "nfs4:///dst")
+    assert fs.cat_file("/dst/a") == b"untouched"
+    assert fs.cat_file("/dst/%61") == b"literal"
+
+
+def test_transfer_globs_exclude_ipv6_authority(tmp_path):
+    import nfs4fs
+
+    with nfs4fs.Nfs4FileSystem(
+        host="::1",
+        backend="dummy",
+        dummy_root=str(tmp_path / "root"),
+        skip_instance_cache=True,
+    ) as fs:
+        fs.pipe_file("/source", b"data")
+        url = "nfs4://[::1]/source"
+        fs.copy(url, "/copy")
+        assert fs.cat_file("/copy") == b"data"
+        fs.get(url, tmp_path / "result")
+        assert (tmp_path / "result").read_bytes() == b"data"
+
+
+def test_literal_transfer_preserves_single_destination(fs, tmp_path):
+    local = tmp_path / "a[1]"
+    local.write_bytes(b"data")
+    (tmp_path / "a1").write_bytes(b"wrong match")
+    fs.put(local, "/a[1]", assume_literal=True)
+    fs.copy("/a[1]", "/copy", assume_literal=True)
+    assert fs.cat_file("/copy") == b"data"
+    fs.get("/a[1]", tmp_path / "out", assume_literal=True)
+    assert (tmp_path / "out").read_bytes() == b"data"

@@ -251,6 +251,45 @@ def _check_transfer_destination(source, path, identity, index=None):
         raise _oserror(error, path, index=index)
 
 
+def _expand_paths(fs, strip, path, recursive, maxdepth, assume_literal=False, **kwargs):
+    """Expand local or remote sources exactly once, including on older fsspec."""
+    # Older supported fsspec versions lack assume_literal and re-expand
+    # matched names containing glob characters, potentially forever.
+    if maxdepth is not None and maxdepth < 1:
+        raise ValueError("maxdepth must be at least 1")
+    paths = [path] if isinstance(path, (str, os.PathLike)) else path
+    paths = [strip(item) for item in paths]
+    expanded = set()
+    for item in paths:
+        if not assume_literal and has_magic(item):
+            matches = set(fs.glob(item, maxdepth=maxdepth, **kwargs))
+            expanded.update(matches)
+            if not recursive or (maxdepth is not None and maxdepth <= 1):
+                continue
+            remaining_depth = None if maxdepth is None else maxdepth - 1
+        else:
+            matches = [item]
+            remaining_depth = maxdepth
+        # Glob results are literal paths, even if their names contain
+        # brackets, question marks or stars. Reuse bounded find/walk.
+        for match in matches:
+            if recursive:
+                expanded.update(
+                    fs.find(
+                        match,
+                        maxdepth=remaining_depth,
+                        withdirs=True,
+                        detail=False,
+                        **kwargs,
+                    )
+                )
+            if match not in expanded and (not recursive or fs.exists(match)):
+                expanded.add(match)
+    if not expanded:
+        raise FileNotFoundError(paths)
+    return sorted(expanded)
+
+
 def _local_transfer_size(path, index):
     try:
         attrs = os.stat(path)
@@ -5754,41 +5793,15 @@ class VfsiFileSystem(AbstractFileSystem):
     def expand_path(
         self, path, recursive=False, maxdepth=None, assume_literal=False, **kwargs
     ):
-        # Older supported fsspec versions lack assume_literal and re-expand
-        # matched names containing glob characters, potentially forever.
-        if maxdepth is not None and maxdepth < 1:
-            raise ValueError("maxdepth must be at least 1")
-        paths = [path] if isinstance(path, (str, os.PathLike)) else path
-        paths = [self._checked_strip_protocol(item) for item in paths]
-        expanded = set()
-        for item in paths:
-            if not assume_literal and has_magic(item):
-                matches = set(self.glob(item, maxdepth=maxdepth, **kwargs))
-                expanded.update(matches)
-                if not recursive or (maxdepth is not None and maxdepth <= 1):
-                    continue
-                remaining_depth = None if maxdepth is None else maxdepth - 1
-            else:
-                matches = [item]
-                remaining_depth = maxdepth
-            # Glob results are literal paths, even if their names contain
-            # brackets, question marks or stars. Reuse bounded find/walk.
-            for match in matches:
-                if recursive:
-                    expanded.update(
-                        self.find(
-                            match,
-                            maxdepth=remaining_depth,
-                            withdirs=True,
-                            detail=False,
-                            **kwargs,
-                        )
-                    )
-                if match not in expanded and (not recursive or self.exists(match)):
-                    expanded.add(match)
-        if not expanded:
-            raise FileNotFoundError(paths)
-        return sorted(expanded)
+        return _expand_paths(
+            self,
+            self._checked_strip_protocol,
+            path,
+            recursive,
+            maxdepth,
+            assume_literal,
+            **kwargs,
+        )
 
     def smb_dialect(self):
         """Return the negotiated SMB dialect revision, or ``None``."""
@@ -8113,9 +8126,15 @@ class VfsiFileSystem(AbstractFileSystem):
             dest_is_dir = isinstance(lpath, str) and (
                 trailing_sep(lpath) or LocalFileSystem().isdir(lpath)
             )
+            source_is_glob = (
+                source_is_str
+                and not kwargs.get("assume_literal")
+                and has_magic(self._checked_strip_protocol(rpath))
+            )
             exists = source_is_str and (
-                (has_magic(rpath) and source_is_file)
-                or (not has_magic(rpath) and dest_is_dir and not trailing_sep(rpath))
+                source_is_file
+                if source_is_glob
+                else dest_is_dir and not trailing_sep(rpath)
             )
             lpaths = other_paths(
                 rpaths,
@@ -8414,13 +8433,8 @@ class VfsiFileSystem(AbstractFileSystem):
             if source_is_str:
                 lpath = make_path_posix(lpath)
             local = LocalFileSystem()
-            # Older fsspec drops kwargs when scalar expansion delegates to
-            # the list form. Enter that form directly to retain walk controls.
-            lpaths = local.expand_path(
-                [lpath] if source_is_str else lpath,
-                recursive=recursive,
-                maxdepth=maxdepth,
-                **kwargs,
+            lpaths = _expand_paths(
+                local, local._strip_protocol, lpath, recursive, maxdepth, **kwargs
             )
             if source_is_str and (not recursive or maxdepth is not None):
                 lpaths = [p for p in lpaths if not (trailing_sep(p) or local.isdir(p))]
@@ -8435,9 +8449,13 @@ class VfsiFileSystem(AbstractFileSystem):
                 if isinstance(rpath, str)
                 else [self._checked_strip_protocol(p) for p in rpath]
             )
+            source_is_glob = (
+                source_is_str and not kwargs.get("assume_literal") and has_magic(lpath)
+            )
             exists = source_is_str and (
-                (has_magic(lpath) and source_is_file)
-                or (not has_magic(lpath) and dest_is_dir and not trailing_sep(lpath))
+                source_is_file
+                if source_is_glob
+                else dest_is_dir and not trailing_sep(lpath)
             )
             rpaths = other_paths(
                 lpaths,
@@ -9745,11 +9763,17 @@ class VfsiFileSystem(AbstractFileSystem):
                 classify=preserve_links,
             )
             return
+        source_is_str = isinstance(path1, str)
+        source_is_glob = (
+            source_is_str
+            and not kwargs.get("assume_literal")
+            and has_magic(self._checked_strip_protocol(path1))
+        )
         # Batched tree copy for the plain "directory -> new name" case.
         if (
-            isinstance(path1, str)
+            source_is_str
             and isinstance(path2, str)
-            and not has_magic(path1)
+            and not source_is_glob
             and recursive
             and maxdepth is None
             and not path1.endswith("/")
@@ -9798,7 +9822,6 @@ class VfsiFileSystem(AbstractFileSystem):
         from fsspec.implementations.local import trailing_sep
         from fsspec.utils import other_paths
 
-        source_is_str = isinstance(path1, str)
         paths1 = self.expand_path(
             path1, recursive=recursive, maxdepth=maxdepth, **kwargs
         )
@@ -9826,9 +9849,14 @@ class VfsiFileSystem(AbstractFileSystem):
             trailing_sep(path2) or self.isdir(path2)
         )
         exists = source_is_str and (
-            (has_magic(path1) and source_is_file)
-            or (not has_magic(path1) and dest_is_dir and not trailing_sep(path1))
+            source_is_file
+            if source_is_glob
+            else dest_is_dir and not trailing_sep(path1)
         )
+        # Decode the destination before appending literal source names.
+        # Otherwise a basename such as %61 would turn into a different file.
+        if isinstance(path2, str):
+            path2 = self._checked_strip_protocol(path2)
         paths2 = other_paths(paths1, path2, exists=exists, flatten=not source_is_str)
         pairs = [
             (self._checked_strip_protocol(a), self._checked_strip_protocol(b))
