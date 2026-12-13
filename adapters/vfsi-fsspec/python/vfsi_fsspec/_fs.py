@@ -10464,13 +10464,23 @@ class VfsiFileSystem(AbstractFileSystem):
         # Existing staged content already creates this name. Enroll an
         # exclusive create only after the native touch and its cache guard.
         if stage_create:
-            pending = {
-                file.path
-                for file in self.transaction.files
-                if file._pending_publication
-            }
-            if internal in pending:
-                return
+            # Parent aliases cannot change the leaf name. Avoid probing
+            # every staged parent on each distinct touch in a transaction.
+            def leaf_key(path):
+                name = posixpath.basename(path)
+                if self._native_has_casefold_probe:
+                    return _casefold_copy_name(name, linux=self.backend == "dummy")
+                return name
+
+            leaf = leaf_key(internal)
+            pending = set()
+            for file in self.transaction.files:
+                if not file._pending_publication:
+                    continue
+                if file.path == internal:
+                    return
+                if leaf_key(file.path) == leaf:
+                    pending.add(file.path)
             if pending:
                 keys = self._transaction_entry_keys([internal, *pending])
                 if any(keys[path] == keys[internal] for path in pending):
