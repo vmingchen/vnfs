@@ -290,6 +290,41 @@ class BenchmarkTests(unittest.TestCase):
                 snapshot.assert_not_called()
                 link.assert_not_called()
 
+    def test_verify_checks_raw_output_against_report_and_sample(self):
+        from report import verify
+
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / 'results.json'
+            raw = path.parent / 'raw'
+            raw.mkdir()
+            data = b'one\ntwo\n'
+            digest = hashlib.sha256(data).hexdigest()
+            (raw / 'run.stdout.gz').write_bytes(gzip.compress(data))
+            (raw / 'run.stderr.gz').write_bytes(gzip.compress(b''))
+            sample = dict(method='kernel', regime='local', phase='timing', pair=0, raw='run')
+            report = dict(output_parity=True, samples=[sample], stdout_sorted_sha256=digest,
+                          fixture=dict(directories=1, regular_files=1))
+
+            def check():
+                path.write_text(json.dumps(report))
+                return verify(path)
+
+            self.assertEqual(check(), report)
+            sample['stdout_sorted_sha256'] = report.pop('stdout_sorted_sha256')
+            self.assertEqual(check(), report)
+            report['stdout_sorted_sha256'] = digest
+            for field, value in [('stdout_lines', 3), ('stdout_sorted_sha256', 'wrong')]:
+                sample[field] = value
+                with self.assertRaisesRegex(ValueError, 'raw output parity'):
+                    check()
+                del sample[field]
+            report['samples'].append(dict(sample, pair=1))
+            with self.assertRaisesRegex(ValueError, 'duplicate raw sample'):
+                check()
+            report['samples'] = []
+            with self.assertRaisesRegex(ValueError, 'no benchmark samples'):
+                check()
+
     def test_comparison_tables_require_three_timings_and_a_capture_per_variant(self):
         from report import table
         variants = ['kernel', 'frozen-vfsi', 'candidate-vfsi']
@@ -303,6 +338,10 @@ class BenchmarkTests(unittest.TestCase):
                     pair=0, wire={'rpc_calls': 1}))
             return dict(candidate={}, regimes={'native': {}}, samples=samples)
         self.assertIn('1.000', table(report()))
+        data = report()
+        data['samples'][-1]['pair'] = 1
+        with self.assertRaisesRegex(ValueError, 'mismatched sample pairs'):
+            table(data)
         for variant in variants:
             for count in [0, 1, 2]:
                 with self.subTest(variant=variant, timings=count):

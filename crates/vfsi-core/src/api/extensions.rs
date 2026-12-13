@@ -1932,6 +1932,9 @@ fn checked_pages<F: Vfsi + ?Sized, P: AsRef<Path>, C: Into<crate::api::ListDirCo
     options: crate::api::ListDirOptions,
     mut callback: impl FnMut(usize, DirectoryListing) -> Result<C>,
 ) -> (bool, crate::VecResult<crate::api::TraversalCompletion>) {
+    if paths.is_empty() {
+        return (false, Ok(Vec::new()));
+    }
     let mut delivered = false;
     let mut rejected = Vec::new();
     let mut validate = |index: usize, page: DirectoryListing| {

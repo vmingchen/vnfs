@@ -2884,6 +2884,28 @@ fn close_failure_releases_only_confirmed_successes_including_later_siblings() {
 }
 
 #[test]
+fn nfs_mount_rejects_ambiguous_roots_before_connecting() {
+    for (export, mount) in [
+        (c"/", c"/mnt/../other"),
+        (c"/a/..", c"/mnt"),
+        (c"relative", c"/mnt"),
+        (c"/", c"relative"),
+    ] {
+        let mut fs = std::ptr::null_mut();
+        let status = unsafe {
+            vfsi_nfs_open_mount_export(
+                c"127.0.0.1:0".as_ptr(),
+                export.as_ptr(),
+                mount.as_ptr(),
+                &mut fs,
+            )
+        };
+        assert_eq!(status, libc::EINVAL);
+        assert!(fs.is_null());
+    }
+}
+
+#[test]
 fn smb_constructor_rejects_invalid_arguments_before_connecting() {
     let mut fs: *mut vfsi_fs = std::ptr::null_mut();
     assert_eq!(

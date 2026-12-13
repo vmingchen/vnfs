@@ -1029,6 +1029,30 @@ fn file_replacement_rejects_a_success_at_the_wrong_offset() {
 }
 
 #[test]
+fn empty_directory_batches_do_not_dispatch_or_skip_option_validation() {
+    let fs = tree_fs();
+    let paths: &[&str] = &[];
+    assert!(fs.read_dirs(paths).unwrap().is_empty());
+    assert!(
+        fs.read_dirs_each(paths, ListDirOptions::new())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fs.read_trees(paths, ListDirOptions::tree())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fs.read_dirs_each(paths, ListDirOptions::tree())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(fs.listings.get(), 0);
+}
+
+#[test]
 fn flat_collection_does_not_allocate_a_map_or_tree_per_root() {
     let fs = PortableFs::default();
     let paths = ["/empty"; 256];
