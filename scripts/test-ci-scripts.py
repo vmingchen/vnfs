@@ -82,6 +82,23 @@ class BackendLibraryCoverageTests(unittest.TestCase):
                     self.assertIn("minor-version: [1, 2]", body)
                     self.assertEqual(body.count("ci/manage-vnfs-test-server.sh restart "), 2)
 
+    def test_client_suites_run_copy_only_on_minor_two(self):
+        script = (self.root / "scripts/test-vnfs-server.sh").read_text()
+        fixture = script.split("<<'FIXTURE'", 1)[1]
+        body = fixture.split("if [[ $mode == client-suites ]]; then", 1)[1].split("    exit", 1)[0]
+        stubs = """
+start_server() { :; }
+stop_server() { :; }
+as_user() { echo "$minor ${binary##*/}"; }
+"""
+        result = subprocess.run(
+            ["bash", "-euc", stubs + body, "fixture", *([""] * 13),
+             "/bin/nfs-abc", "/bin/prr_rust20_round12-def"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(result.stdout.splitlines(),
+                         ["1 nfs-abc", "2 nfs-abc", "2 prr_rust20_round12-def"])
+
     def test_nfs_fault_options_are_validated_before_starting_a_fixture(self):
         local = self.root / "scripts/test-ci-local.sh"
         fixture = self.root / "ci/manage-vnfs-test-server.sh"
@@ -555,7 +572,14 @@ class RustRunnerTests(unittest.TestCase):
         patched = patched.split("- name:", 1)[0]
         self.assertIn("for minor in 1 2", patched)
         self.assertIn("-p vfsi-nfs --lib nfs::tests::live_ -- --ignored", patched)
-        self.assertIn("nfs::tests::patched_nfs_nofollow_setattr_sets_symlink_timestamps", patched)
+        setattr_test = "nfs::tests::patched_nfs_nofollow_setattr_sets_symlink_timestamps"
+        reconnect = "nfs::recovery::vector_recovery_tests::live_mount_reconnect_keeps_compound_limit_during_verification"
+        # Cargo accepts only one positional filter. Both names must go to libtest.
+        exact = patched.split("-- --exact --ignored", 1)[1].split("sudo umount", 1)[0]
+        self.assertIn(reconnect, exact)
+        self.assertIn(setattr_test, exact)
+        standalone = Path(__file__).resolve().parents[1] / "scripts/test-vnfs-server.sh"
+        self.assertIn(reconnect, standalone.read_text())
 
     def test_full_stops_at_a_failed_backend_and_records_subsecond_timings(self):
         cargo = self.bin / "cargo"
@@ -660,6 +684,22 @@ class RustRunnerTests(unittest.TestCase):
                         "directory::tests::retained_cohort_children_survive_parent_rename_with_bounded_compounds",
                     ):
                         self.assertEqual(calls.count(f"{minor} test -p vfsi-c --lib {test} -- --ignored --exact"), 1)
+
+        # Stub fixture setup in the temporary runner so managed modes stay local.
+        runner = self.root / "scripts/test-ci-local.sh"
+        runner.write_text(runner.read_text().replace(
+            "start_nfs() {", "start_nfs() { export VFSI_NFS_SERVER=127.0.0.1; return 0;"))
+        for mode in ("--managed-nfs", "--managed-test-nfs"):
+            with self.subTest(mode=mode):
+                self.log.unlink(missing_ok=True)
+                result = self.run_script(
+                    "test-ci-local.sh", mode, "nfs", VFSI_LOCAL_CI_VENV=str(venv.parent),
+                    VNFS_TEST_HOST="stale.invalid:12345",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                endpoints = {line for line in self.log.read_text().splitlines()
+                             if line.startswith("facade-endpoint ")}
+                self.assertEqual(endpoints, {"facade-endpoint 127.0.0.1:2049"})
 
     def test_live_c_gate_rejects_empty_test_selection(self):
         result = subprocess.run(["bash", str(self.root / "ci/test-c-nfs.sh")],
@@ -854,6 +894,18 @@ class BenchmarkBuildTests(unittest.TestCase):
         self.environment = {"HOME": str(self.root), "CARGO_HOME": str(self.root / "cargo-home")}
         self.command = ["cargo", "build", "--release"]
 
+    def test_scheduler_validates_every_case_before_creating_output(self):
+        from unittest.mock import patch
+        for selectors in (["--case", "sink/typo/1"], ["--filter", "posix"]):
+            output = self.root / "unused"
+            with self.subTest(selectors=selectors), patch.object(sys, "argv", [
+                "benchmark", "--baseline", "HEAD", "--output", str(output),
+                "--case", "sink/overlap/1", *selectors,
+            ]), self.assertRaises(SystemExit) as caught:
+                self.benchmark.main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertFalse(output.exists())
+
     def configuration(self, environment=None):
         return self.benchmark.build_configuration(
             self.workspace, self.environment if environment is None else environment,
@@ -1013,7 +1065,7 @@ class BenchmarkPreflightTests(unittest.TestCase):
         import importlib.util
         from unittest.mock import patch
         for relative, option, required in [
-            ("scripts/benchmark-write-scheduler.py", "--target-ms", []),
+            ("scripts/benchmark-write-scheduler.py", "--target-ms", ["--baseline", "HEAD"]),
             ("benchmarks/error-representations/run.py", "--seconds",
              ["--timing", "unused", "--allocations", "unused"]),
         ]:

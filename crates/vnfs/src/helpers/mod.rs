@@ -20,4 +20,4 @@ mod data;
 pub use data::{WriterCopyOptions, copy_to_writer, copy_to_writers};
 
 mod path;
-pub use path::{PathMapper, ResolvePath};
+pub use path::{MappedPaths, OperandPaths, PathMapper, ResolvePath};

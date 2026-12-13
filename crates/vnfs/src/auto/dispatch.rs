@@ -110,7 +110,7 @@ impl Auto {
             return Ok(Vec::new());
         }
         let paths: Vec<_> = paths.iter().map(AsRef::as_ref).collect();
-        let mounts = read_mounts(true);
+        let mounts = self.routing_mounts(true);
         let resolved: Vec<_> = paths
             .iter()
             .map(|path| self.resolve_tree(path, &mounts))
@@ -174,15 +174,8 @@ impl Auto {
                     "vremove_dir_contents",
                     &dir.path,
                 ))
-            } else if matches!(&dir.route,Route::Nfs(connection) if AuthSysIdentity::current().as_ref()!=Some(&connection.credentials))
-            {
-                Some(vfsi_core::internal::errors::with_context(
-                    std::io::Error::from_raw_os_error(libc::EACCES),
-                    "auto_auth",
-                    &dir.path,
-                ))
             } else {
-                None
+                dir.route.check_credentials(&dir.path).err()
             };
             if let Some(cause) = cause {
                 slots[index] = Some(Err(OpError::not_attempted(cause)));
@@ -265,7 +258,7 @@ impl Auto {
             return Ok(Vec::new());
         }
         let pairs = pair_paths(pairs);
-        let mounts = read_mounts(false);
+        let mounts = self.routing_mounts(false);
         let (sources, links): (Vec<_>, Vec<_>) = pairs
             .iter()
             .map(|(source, link)| self.resolve_entry_pair(source, link, &mounts))
@@ -350,9 +343,10 @@ impl Auto {
                 continue;
             }
             let route = match target {
-                Target::Path(path) => {
-                    self.resolve(path, mounts.get_or_insert_with(|| read_mounts(false)))
-                }
+                Target::Path(path) => self.resolve(
+                    path,
+                    mounts.get_or_insert_with(|| self.routing_mounts(false)),
+                ),
                 Target::File(file) => Resolved {
                     route: file.route.clone(),
                     path: file.path.clone(),
@@ -438,9 +432,10 @@ impl Auto {
         for (index, input) in inputs.iter().enumerate() {
             let target = input.as_target();
             let route = match target {
-                Target::Path(path) => {
-                    self.resolve(path, mounts.get_or_insert_with(|| read_mounts(false)))
-                }
+                Target::Path(path) => self.resolve(
+                    path,
+                    mounts.get_or_insert_with(|| self.routing_mounts(false)),
+                ),
                 Target::File(file) => {
                     let valid = self.check_owner(file, index).and_then(|()| {
                         if file.is_closed() {
@@ -617,7 +612,7 @@ impl Auto {
                 .with_context("vmkdir", path)));
             }
         }
-        let mounts = read_mounts(true);
+        let mounts = self.routing_mounts(true);
         let resolved: Vec<_> = operands
             .iter()
             .map(|path| self.resolve(path, &mounts))
@@ -670,7 +665,7 @@ impl Auto {
             return Ok(Vec::new());
         }
         let paths: Vec<_> = paths.iter().map(AsRef::as_ref).collect();
-        let mounts = read_mounts(true);
+        let mounts = self.routing_mounts(true);
         let resolved: Vec<_> = paths
             .iter()
             .map(|path| {
@@ -722,7 +717,7 @@ impl Auto {
             return Ok(Vec::new());
         }
         let pairs = pair_paths(pairs);
-        let mounts = read_mounts(false);
+        let mounts = self.routing_mounts(false);
         let mut sources: Vec<_> = pairs
             .iter()
             .map(|(from, _)| {
@@ -844,8 +839,12 @@ impl Auto {
             let seed = cursor
                 .and_then(|cursor| cursor.state::<RoutedChildDirectoryCursor>())
                 .map(|child| &child.0);
-            self.resolve_directory_page(path, mounts.get_or_insert_with(|| read_mounts(true)), seed)
-                .route
+            self.resolve_directory_page(
+                path,
+                mounts.get_or_insert_with(|| self.routing_mounts(true)),
+                seed,
+            )
+            .route
         };
         let first = route(path, cursor);
         let Route::Nfs(connection) = &first else {
@@ -880,7 +879,7 @@ impl Auto {
                 .as_ref()
                 .is_none_or(|cursor| cursor.is::<RoutedChildDirectoryCursor>())
         }) {
-            read_mounts(true)
+            self.routing_mounts(true)
         } else {
             MountTable::default()
         };
@@ -899,36 +898,43 @@ impl Auto {
                         if !Arc::ptr_eq(&saved.owner, &self.owner) || saved.public_path != *path {
                             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
                         }
-                        if let Route::Nfs(connection) = &saved.route
-                            && AuthSysIdentity::current().as_ref() != Some(&connection.credentials)
-                        {
-                            return Err(vfsi_core::internal::errors::with_context(
-                                std::io::Error::from_raw_os_error(libc::EACCES),
-                                "auto_auth",
-                                path,
-                            ));
-                        }
+                        saved.route.check_credentials(path)?;
                         if child {
                             let resolved = self.resolve_directory_page(path, &mounts, Some(&saved));
-                            if saved.route.same_backend(&resolved.route)
-                                && saved.backend_path == resolved.path
+                            if !saved.route.same_backend(&resolved.route)
+                                || saved.backend_path != resolved.path
                             {
-                                (saved.route, saved.backend_path, Some(saved.cursor))
-                            } else {
-                                (resolved.route, resolved.path, None)
+                                // Reopening by name could select a replacement parent.
+                                return Err(io::Error::from_raw_os_error(libc::ESTALE));
                             }
-                        } else {
-                            (saved.route, saved.backend_path, Some(saved.cursor))
                         }
+                        let excluded = if child && matches!(saved.route, Route::Nfs(_)) {
+                            self.mounted_children(path, &mounts)
+                        } else {
+                            saved.mounted_children
+                        };
+                        (
+                            saved.route,
+                            saved.backend_path,
+                            Some(saved.cursor),
+                            excluded,
+                        )
                     }
                     None => {
                         let resolved = self.resolve_directory_page(path, &mounts, None);
-                        (resolved.route, resolved.path, None)
+                        let excluded = if matches!(resolved.route, Route::Nfs(_)) {
+                            self.mounted_children(path, &mounts)
+                        } else {
+                            None
+                        };
+                        (resolved.route, resolved.path, None, excluded)
                     }
                 })
             })();
             match state {
-                Ok((route, path, cursor)) => states.push((index, route, path, cursor)),
+                Ok((route, path, cursor, excluded)) => {
+                    states.push((index, route, path, cursor, excluded))
+                }
                 Err(cause) => {
                     output[index] = Some(Err(
                         OpError::not_attempted(cause).with_context("vlistdir_pages", path)
@@ -1015,11 +1021,17 @@ impl Auto {
                                     backend_path: state.2.clone(),
                                     public_path: paths[index].to_path_buf(),
                                     owner: self.owner.clone(),
+                                    mounted_children: state.4.clone(),
                                     cursor,
                                 })
                             });
                             let children = children
                                 .into_iter()
+                                .filter(|(path, _)| {
+                                    !state.4.as_ref().is_some_and(|excluded| {
+                                        path.file_name().is_some_and(|name| excluded.contains(name))
+                                    })
+                                })
                                 .map(|(backend_path, cursor)| {
                                     let public_path = match &state.1 {
                                         Route::Posix => backend_path.clone(),
@@ -1034,6 +1046,7 @@ impl Auto {
                                             backend_path,
                                             public_path: public_path.clone(),
                                             owner: self.owner.clone(),
+                                            mounted_children: None,
                                             cursor,
                                         }),
                                     );
@@ -1059,7 +1072,7 @@ impl Auto {
         options: crate::ReadAllOptions,
     ) -> vfsi_core::VecResult<Vec<u8>> {
         let paths: Vec<_> = paths.iter().map(AsRef::as_ref).collect();
-        let mounts = read_mounts(false);
+        let mounts = self.routing_mounts(false);
         let resolved: Vec<_> = paths
             .iter()
             .map(|&path| {
@@ -1121,7 +1134,7 @@ impl Auto {
             return Ok(Vec::new());
         }
         vfsi_core::internal::validate_open_requests(requests)?;
-        let mounts = read_mounts(true);
+        let mounts = self.routing_mounts(true);
         let resolved = self.resolve_open_batch(requests, &mounts);
         self.vopen_resolved(requests, &resolved)
     }
@@ -1176,7 +1189,7 @@ impl Auto {
         if !Arc::ptr_eq(&self.owner, &file.owner) {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
-        file.check_credentials()
+        file.route.check_credentials(&file.path)
     }
 
     /// Consume a batch with an explicit aggregate read budget.
@@ -1436,60 +1449,68 @@ impl Auto {
                 })
             })
             .collect();
-        let mut start = 0;
-        while start < requests.len() {
-            let route = &requests[start].file().route;
-            let mut end = start + 1;
-            while end < requests.len() && route.same_backend(&requests[end].file().route) {
-                end += 1;
-            }
-            let batch: Vec<_> = requests[start..end]
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| output[start + index].is_none())
-                .map(|(_, request)| request)
-                .collect();
-            let count = batch.len();
+        let indices: Vec<_> = (0..requests.len())
+            .filter(|&i| output[i].is_none())
+            .collect();
+        let mut dispatch_batch = |batch: &[usize]| {
+            let route = &requests[batch[0]].file().route;
             macro_rules! dispatch {
                 ($client:expr, $variant:ident) => {{
-                    let project = |request: &&crate::WriteOp<'a, AutoFile>| {
+                    let project = |&index: &usize| {
+                        let request = &requests[index];
                         let AutoFileInner::$variant(file) = &request.file().inner else {
                             unreachable!("validated route")
                         };
                         file.write_request_at(request.offset(), request.data())
                     };
                     if complete {
-                        $client.vwrite_all_mapped_native(&batch, project)
+                        $client.vwrite_all_mapped_native(batch, project)
                     } else {
-                        $client.vwrite_mapped_native(&batch, project)
+                        $client.vwrite_mapped_native(batch, project)
                     }
                 }};
             }
-            let results = if batch.is_empty() {
-                Ok(Vec::new())
-            } else {
-                match route {
-                    Route::Posix => dispatch!(self.mounted, Posix),
-                    Route::Nfs(connection) => dispatch!(connection.client, Nfs),
-                }
+            let results = match route {
+                Route::Posix => dispatch!(self.mounted, Posix),
+                Route::Nfs(connection) => dispatch!(connection.client, Nfs),
             };
-            let mut results = route_results(results, count).into_iter();
-            for (index, slot) in output[start..end].iter_mut().enumerate() {
-                if slot.is_none() {
-                    *slot = Some(
-                        results
-                            .next()
-                            .expect("one outcome per routed input")
-                            .map_err(|error| {
-                                error.with_context(
-                                    "vwrite_native",
-                                    &requests[start + index].file().path,
-                                )
-                            }),
-                    );
+            for (&index, result) in batch.iter().zip(route_results(results, batch.len())) {
+                output[index] = Some(result.map_err(|error| {
+                    error.with_context("vwrite_native", &requests[index].file().path)
+                }));
+            }
+        };
+        let mut runs = indices.chunk_by(|&a, &b| {
+            requests[a]
+                .file()
+                .route
+                .same_backend(&requests[b].file().route)
+        });
+        if let Some(first) = runs.next() {
+            if !complete || first.len() == indices.len() {
+                dispatch_batch(first);
+                runs.for_each(dispatch_batch);
+            } else {
+                // Complete writes need one dependency graph per backend, even
+                // when another route separates overlapping writes. Preserve
+                // first-seen route order and input order within each graph.
+                let mut batches: Vec<Vec<usize>> = Vec::new();
+                let mut groups = HashMap::new();
+                for run in std::iter::once(first).chain(runs) {
+                    let key = match &requests[run[0]].file().route {
+                        Route::Posix => None,
+                        Route::Nfs(connection) => Some(Arc::as_ptr(&connection.identity)),
+                    };
+                    let group = *groups.entry(key).or_insert_with(|| {
+                        batches.push(Vec::new());
+                        batches.len() - 1
+                    });
+                    batches[group].extend_from_slice(run);
+                }
+                for batch in &batches {
+                    dispatch_batch(batch);
                 }
             }
-            start = end;
         }
         Ok(output
             .into_iter()
@@ -1511,7 +1532,7 @@ impl Auto {
                 } else if file.is_closed() {
                     Some(Ok(()))
                 } else {
-                    file.check_credentials().err().map(|error| {
+                    file.route.check_credentials(&file.path).err().map(|error| {
                         Err(OpError::not_attempted(error).with_context("vclose", &file.path))
                     })
                 }
@@ -1581,7 +1602,7 @@ impl Auto {
             return Ok(Vec::new());
         }
         let pairs = pair_paths(pairs);
-        let mounts = read_mounts(false);
+        let mounts = self.routing_mounts(false);
         let (sources, targets): (Vec<_>, Vec<_>) = pairs
             .iter()
             .map(|(from, to)| self.resolve_entry_pair(from, to, &mounts))

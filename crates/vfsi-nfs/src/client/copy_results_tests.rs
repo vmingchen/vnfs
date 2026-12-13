@@ -223,7 +223,7 @@ fn copy_rpc_error_keeps_commit_failure_distinct_from_definite_rejection() {
     assert_eq!(rejected.status, nfsstat4_NFS4ERR_NOTSUPP);
 }
 
-// This test sends real COPYs; ordinary distro-Ganesha jobs need not support COPY.
+// This test sends real COPY operations; ordinary distro-Ganesha jobs need not support COPY.
 #[cfg(feature = "server-copy")]
 #[test]
 fn live_copy_results_preserve_status_sparse_validation_and_submission_boundaries() {
@@ -299,7 +299,7 @@ fn live_copy_results_preserve_status_sparse_validation_and_submission_boundaries
         };
         if point.is_some() {
             client.max_ops = 9;
-        } // Two COPYs plus SEQUENCE.
+        } // Two COPY operations plus SEQUENCE.
         let fault = Arc::new(if let Some(point) = &point {
             FaultScript::one(
                 point.clone(),

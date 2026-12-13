@@ -193,6 +193,10 @@ if [[ $mode == client-suites ]]; then
     for minor in 1 2; do
         start_server client-suites --rw --sec-type sys
         for binary in "${@:14}"; do
+            # This COPY suite always negotiates v4.2, regardless of VFSI_NFS_MINOR.
+            if [[ $minor == 1 && ${binary##*/} == prr_rust20_round12-* ]]; then
+                continue
+            fi
             as_user env VFSI_NFS_SERVER=127.0.0.1:12049 VFSI_NFS_EXPORT=/ \
                 VFSI_NFS_REQUIRED=1 VFSI_NFS_MINOR="$minor" \
                 timeout -k 5 120 "$binary" --test-threads=1
@@ -888,6 +892,7 @@ PYLOCK
             nfs::tests::live_reconnect_uses_resolved_mount_after_discovery_path_disappears \
             nfs::tests::live_nofollow_setattr_respects_symlink_semantics \
             nfs::tests::live_guarded_setattr_handles_symlink_cohorts_on_a_bounded_stack \
+            nfs::recovery::vector_recovery_tests::live_mount_reconnect_keeps_compound_limit_during_verification \
             nfs::tests::patched_nfs_nofollow_setattr_sets_symlink_timestamps
 
         fixture="$work/transfers"

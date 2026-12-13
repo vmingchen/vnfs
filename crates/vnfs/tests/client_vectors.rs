@@ -133,11 +133,11 @@ fn attrs_query<C: Vfsi>(fs: &C) {
     assert!(scalar.file_id().is_some());
     assert_eq!(scalar.len(), None);
     let follow = fs
-        .getattrs_all(&["/link", "/a"], vnfs::directory::AttrsOptions::new())
+        .attrs_batch(&["/link", "/a"], vnfs::directory::AttrsOptions::new())
         .unwrap();
     assert!(follow.iter().all(|m| m.is_file() && m.len() == Some(3)));
     let links = fs
-        .getattrs_all(
+        .attrs_batch(
             &["/a", "/link", "/dangling"],
             AttrsOptions::new().with_follow_final_symlink(false),
         )
@@ -149,7 +149,7 @@ fn attrs_query<C: Vfsi>(fs: &C) {
     assert!(fs.symlink_attrs("/link").unwrap().is_symlink());
     assert!(fs.attrs("/dangling").is_err());
     let partial = fs
-        .getattrs_all(&["/a"], AttrsOptions::new().with_fields(Attributes::FILEID))
+        .attrs_batch(&["/a"], AttrsOptions::new().with_fields(Attributes::FILEID))
         .unwrap();
     assert!(partial[0].file_id().is_some());
     assert_eq!(
@@ -158,19 +158,19 @@ fn attrs_query<C: Vfsi>(fs: &C) {
         "unrequested size must remain absent/default"
     );
     assert_eq!(
-        fs.getattrs_all(&["/a", "/missing"], vnfs::directory::AttrsOptions::new())
+        fs.attrs_batch(&["/a", "/missing"], vnfs::directory::AttrsOptions::new())
             .unwrap_err()
             .index(),
         Some(1)
     );
     assert_eq!(
-        fs.getattrs_all(&["/a", "/dangling"], vnfs::directory::AttrsOptions::new())
+        fs.attrs_batch(&["/a", "/dangling"], vnfs::directory::AttrsOptions::new())
             .unwrap_err()
             .index(),
         Some(1)
     );
     assert!(
-        fs.getattrs_all::<&str>(&[], AttrsOptions::default())
+        fs.attrs_batch::<&str>(&[], AttrsOptions::default())
             .unwrap()
             .is_empty()
     );
@@ -234,19 +234,19 @@ fn stable_targets<C: Vfsi>(fs: &C, other: &C) {
         Target::File(&foreign),
     )];
     assert_eq!(
-        fs.getattrs_all(&targets, AttrsOptions::new()).unwrap()[0].len(),
+        fs.attrs_batch(&targets, AttrsOptions::new()).unwrap()[0].len(),
         Some(8)
     );
     assert_eq!(targets[0].calls.get(), 1);
     targets[0].calls.set(0);
-    assert_eq!(fs.statfs_all(&targets).unwrap().len(), 1);
+    assert_eq!(fs.statfs_batch(&targets).unwrap().len(), 1);
     assert_eq!(targets[0].calls.get(), 1);
     let updates = [SetAttrsOp::new(ChangingTarget::new(
         Target::File(&file),
         Target::File(&foreign),
     ))
     .len(2)];
-    fs.setattrs_all(&updates).unwrap();
+    fs.set_attrs_batch(&updates).unwrap();
     assert_eq!(updates[0].target().calls.get(), 1);
     assert_eq!(fs.attrs("/original").unwrap().len(), Some(2));
     assert_eq!(other.attrs("/foreign").unwrap().len(), Some(0));
@@ -257,14 +257,14 @@ fn stable_targets<C: Vfsi>(fs: &C, other: &C) {
         Target::Path(missing),
         Target::File(&file),
     )];
-    let error = fs.getattrs_all(&targets, AttrsOptions::new()).unwrap_err();
+    let error = fs.attrs_batch(&targets, AttrsOptions::new()).unwrap_err();
     assert_eq!(
         vfsi_core::internal::errors::path(error.cause()),
         Some(missing)
     );
     assert_eq!(targets[0].calls.get(), 1);
     targets[0].calls.set(0);
-    let error = fs.statfs_all(&targets).unwrap_err();
+    let error = fs.statfs_batch(&targets).unwrap_err();
     assert_eq!(
         vfsi_core::internal::errors::path(error.cause()),
         Some(missing)
@@ -275,7 +275,7 @@ fn stable_targets<C: Vfsi>(fs: &C, other: &C) {
         Target::File(&file),
     ))
     .len(0)];
-    let error = fs.setattrs_all(&updates).unwrap_err();
+    let error = fs.set_attrs_batch(&updates).unwrap_err();
     assert_eq!(
         vfsi_core::internal::errors::path(error.cause()),
         Some(missing)
@@ -315,7 +315,7 @@ fn path_contents_removal_works_without_retained_directory_handles() {
             fs.open_dirs(&["/dir"]).err().unwrap().cause().kind(),
             vnfs::error::ErrorKind::Unsupported
         );
-        fs.remove_contents_all(&[], Default::default()).unwrap();
+        fs.remove_contents_batch(&[], Default::default()).unwrap();
         assert_eq!(fs.read("/dir/keep").unwrap(), b"keep");
 
         fs.create_dir_all("/dir/sub").unwrap();

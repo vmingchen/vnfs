@@ -58,12 +58,19 @@ def test_bulk_cat_respects_explicit_literal_paths(dummy_fs, as_list):
 @pytest.mark.parametrize(
     "selection",
     [
+        ["/none/*", "/present"],
         ["/none*", "/present"],
         ["/present", "/none*"],
         ["/p*", "/present"],
         ["/present", "/p*", "/present"],
     ],
-    ids=["unmatched-first", "unmatched-last", "overlap", "repeated-overlap"],
+    ids=[
+        "missing-root",
+        "unmatched-first",
+        "unmatched-last",
+        "overlap",
+        "repeated-overlap",
+    ],
 )
 @pytest.mark.parametrize("on_error", ["raise", "return", "omit"])
 @pytest.mark.parametrize("ranged", [False, True], ids=["whole", "range"])

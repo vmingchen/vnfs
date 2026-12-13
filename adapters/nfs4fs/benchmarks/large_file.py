@@ -33,16 +33,32 @@ def _read_stream(fs, path: str, chunk_bytes: int, *, direct: bool) -> tuple[int,
     return total, digest.hexdigest()
 
 
+def _fixture_block(index: int) -> bytes:
+    """Generate a reproducible MiB whose contents depend on its position."""
+    return hashlib.shake_128(index.to_bytes(8, "little")).digest(1 << 20)
+
+
 def _read_pipelined(fs, path: str, chunk_bytes: int, workers: int, in_flight: int):
     """Hash ordered chunks delivered by nfs4fs's bounded read-ahead API."""
     digest = hashlib.blake2b()
+    received = 0
+
+    def consume(offset, data):
+        nonlocal received
+        if offset != received or not data:
+            raise RuntimeError(f"invalid pipeline chunk at offset {offset}, expected {received}")
+        digest.update(data)
+        received += len(data)
+
     total = fs.read_stream_pipelined(
         path,
-        lambda _offset, data: digest.update(data),
+        consume,
         workers=workers,
         chunk_size=chunk_bytes,
         max_in_flight=in_flight,
     )
+    if total != received:
+        raise RuntimeError(f"pipeline reported {total} bytes but delivered {received}")
     return total, digest.hexdigest()
 
 
@@ -151,10 +167,10 @@ def main() -> None:
             raise RuntimeError("kernel mount does not see the fixture export")
         (fixture_run / "probe").unlink()
 
-        pattern = bytes(range(256)) * 4096  # exactly 1 MiB, kept bounded
         expected = hashlib.blake2b()
         with (fixture_run / "large.bin").open("wb") as output:
-            for _ in range(args.size_mib):
+            for index in range(args.size_mib):
+                pattern = _fixture_block(index)
                 output.write(pattern)
                 expected.update(pattern)
             output.flush()

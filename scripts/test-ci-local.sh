@@ -345,7 +345,7 @@ run_nfs() {
   fi
   # Most vnfs tests can use a direct endpoint, but a few hard-code a
   # localhost/rpcbind connection; the preflight above covers those.
-  if [[ -z "${VNFS_TEST_HOST:-}" ]]; then
+  if [[ -n "$managed_nfs" || -z "${VNFS_TEST_HOST:-}" ]]; then
     case "$VFSI_NFS_SERVER" in
       \[*\]:*) VNFS_TEST_HOST=$VFSI_NFS_SERVER ;;
       \[*\]) VNFS_TEST_HOST="$VFSI_NFS_SERVER:2049" ;;

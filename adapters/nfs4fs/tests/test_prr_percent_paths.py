@@ -2,6 +2,7 @@
 
 import os
 
+import fsspec
 import pytest
 
 
@@ -41,6 +42,22 @@ def test_percent_paths_roundtrip_through_metadata_and_traversal(fs, name):
         ("/", ["dir%2Fdata"], []),
     ]
     assert fs.cat_file("nfs4://" + path.replace("%", "%25")) == b"literal percent data"
+
+
+@pytest.mark.parametrize(
+    ("char", "escape"), [("\t", "%09"), ("\n", "%0A"), ("\r", "%0D")]
+)
+def test_url_whitespace_does_not_alias_another_file(fs, char, escape):
+    fs.pipe_file("/ab", b"keep")
+    path = f"/a{char}b"
+    fs.pipe_file(f"nfs4://{fs.host}{path}", b"distinct")
+    assert fs.cat_file("/ab") == b"keep"
+    assert fs.cat_file(f"nfs4:/a{escape}b") == b"distinct"
+    assert fs.cat_file(f"nfs4:{path}") == b"distinct"
+    assert fs.cat_file(fs.info(path)["name"]) == b"distinct"
+    with pytest.raises(ValueError, match="authority"):
+        fs.rm_file(f"nfs4://{char}{fs.host}/ab")
+    assert fs.cat_file("/ab") == b"keep"
 
 
 def test_percent_encoded_non_utf8_name_does_not_select_replacement_character(dummy_fs):
@@ -345,3 +362,108 @@ def test_ambiguous_absolute_link_cannot_retarget_file(dummy_fs):
         dummy_fs.symlink("/missing/../file", "/link")
     assert not dummy_fs.exists("/link")
     assert dummy_fs.cat_file("/file") == b"keep"
+
+
+@pytest.mark.parametrize("marker", ["?", "#"])
+def test_url_delimiters_do_not_truncate_mutation_paths(dummy_fs, marker):
+    fs = dummy_fs
+    fs.pipe_file("/ab", b"keep")
+    with pytest.raises(ValueError, match="query strings and fragments"):
+        fs.rm_file(f"nfs4://{fs.host}/ab{marker}")
+    fs.pipe_file(f"nfs4:/ab{marker}", b"literal")
+    assert fs.cat_file(f"/ab{marker}") == b"literal"
+    assert fs.cat_file("/ab") == b"keep"
+
+
+def test_embedded_scheme_separator_stays_in_the_path(dummy_fs):
+    assert dummy_fs._strip_protocol("nfs4:/ab://z") == "/ab:/z"
+
+
+def test_decoded_protocol_like_name_does_not_redirect_removal(fs):
+    fs.pipe_file("/keep", b"untouched")
+    fs.pipe_file("/nfs4::keep", b"remove")
+    url = "nfs4:nfs4%3A%3Akeep"
+    assert fs.cat_file(url) == b"remove"
+    fs.rm_file(url)
+    assert fs.cat_file("/keep") == b"untouched"
+    assert not fs.exists("/nfs4::keep")
+
+
+def test_copy_to_url_directory_preserves_source_basename(fs):
+    fs.mkdir("/dst")
+    fs.pipe_file("/dst/a", b"untouched")
+    fs.pipe_file("/%61", b"literal")
+    fs.copy("/%61", "nfs4:///dst")
+    assert fs.cat_file("/dst/a") == b"untouched"
+    assert fs.cat_file("/dst/%61") == b"literal"
+
+
+def test_transfer_globs_exclude_ipv6_authority(tmp_path):
+    import nfs4fs
+
+    with nfs4fs.Nfs4FileSystem(
+        host="::1",
+        backend="dummy",
+        dummy_root=str(tmp_path / "root"),
+        skip_instance_cache=True,
+    ) as fs:
+        fs.pipe_file("/source", b"data")
+        url = "nfs4://[::1]/source"
+        fs.copy(url, "/copy")
+        assert fs.cat_file("/copy") == b"data"
+        fs.get(url, tmp_path / "result")
+        assert (tmp_path / "result").read_bytes() == b"data"
+
+
+def test_literal_transfer_preserves_single_destination(fs, tmp_path):
+    local = tmp_path / "a[1]"
+    local.write_bytes(b"data")
+    (tmp_path / "a1").write_bytes(b"wrong match")
+    fs.put(local, "/a[1]", assume_literal=True)
+    fs.copy("/a[1]", "/copy", assume_literal=True)
+    assert fs.cat_file("/copy") == b"data"
+    fs.get("/a[1]", tmp_path / "out", assume_literal=True)
+    assert (tmp_path / "out").read_bytes() == b"data"
+
+
+def test_encoded_trailing_slash_selects_directory_contents(fs, tmp_path):
+    fs.mkdir("/src")
+    fs.mkdir("/dst")
+    fs.pipe_file("/src/item", b"contents")
+    fs.pipe_file("/file", b"regular")
+    assert fs.glob("nfs4:///*%2F") == fs.glob("nfs4:///*/")
+    assert fs.expand_path("nfs4:///*%2F") == ["/dst", "/src"]
+    assert fs.cat(["nfs4:///*%2F"], recursive=True) == {"/src/item": b"contents"}
+    fs.copy("nfs4:///src%2f", "/dst", recursive=True)
+    assert fs.find("/dst") == ["/dst/item"]
+    fs.get("nfs4:///src%2F", tmp_path, recursive=True)
+    assert (tmp_path / "item").read_bytes() == b"contents"
+
+
+def test_encoded_destination_slash_is_url_only(fs, tmp_path):
+    fs.auto_mkdir = True
+    fs.pipe_file("/file", b"data")
+    fs.copy("/file", "nfs4:///new%2F")
+    assert fs.cat_file("/new/file") == b"data"
+    local = tmp_path / "item"
+    local.write_bytes(b"upload")
+    fs.put(local, "nfs4:///upload%2f")
+    assert fs.cat_file("/upload/item") == b"upload"
+    fs.copy("/file", "/literal%2F")
+    assert fs.cat_file("/literal%2F") == b"data"
+    fs.copy("/file", "nfs4:///quoted%252F")
+    assert fs.cat_file("/quoted%2F") == b"data"
+
+
+@pytest.mark.parametrize("suffix", ["::b", ":::b", "::%3A"])
+def test_generated_urls_preserve_literal_chain_separators(tmp_path, suffix):
+    options = dict(backend="dummy", dummy_root=str(tmp_path), skip_instance_cache=True)
+    with fsspec.filesystem("nfs4", **options) as fs:
+        path = "/prefix" + suffix
+        fs.pipe_file("/prefix", b"other")
+        fs.pipe_file(path, b"target")
+        url = fs.unstrip_protocol(path)
+        assert fs.info(path)["name"] == url
+        assert fs._strip_protocol(url) == path
+        with fsspec.open(url, "rb", **options) as stream:
+            assert stream.read() == b"target"

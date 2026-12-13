@@ -45,6 +45,7 @@ from fsspec.compression import compr
 from fsspec.core import OpenFile, OpenFiles, PickleableTextIOWrapper, get_compression
 from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
 from fsspec.transaction import Transaction
+from fsspec.utils import seek_delimiter
 
 from ._caching import _BACKGROUND_PREFETCH, _Nfs4BackgroundCache, _Nfs4MMapCache
 
@@ -80,6 +81,21 @@ def _path_string(path):
     if type(path) is str:
         return path
     return os.fsdecode(path) if isinstance(path, os.PathLike) else path
+
+
+def _split_protocol_url(url):
+    # urlsplit silently drops these characters, aliasing distinct Unix paths.
+    if "\t" in url or "\r" in url or "\n" in url:
+        tail = url.partition(":")[2]
+        if tail.startswith("//"):
+            authority = tail[2:].partition("/")[0]
+            if any(char in authority for char in "\t\r\n"):
+                raise ValueError("invalid whitespace in URL authority")
+        url = url.replace("\t", "%09").replace("\r", "%0D").replace("\n", "%0A")
+    parsed = urlsplit(url)
+    if parsed.netloc and ("?" in url or "#" in url):
+        raise ValueError("query strings and fragments are not supported")
+    return parsed
 
 
 def _ipv6_endpoint(host):
@@ -233,6 +249,54 @@ def _check_transfer_destination(source, path, identity, index=None):
             errno.EINVAL, f"{source[0]!r} and {path!r} are the same file", path
         )
         raise _oserror(error, path, index=index)
+
+
+def _raise_glob_error(error):
+    # A missing glob root contributes no matches to a mixed selection.
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
+def _expand_paths(fs, strip, path, recursive, maxdepth, assume_literal=False, **kwargs):
+    """Expand local or remote sources exactly once, including on older fsspec."""
+    # Older supported fsspec versions lack assume_literal and re-expand
+    # matched names containing glob characters, potentially forever.
+    if maxdepth is not None and maxdepth < 1:
+        raise ValueError("maxdepth must be at least 1")
+    paths = [path] if isinstance(path, (str, os.PathLike)) else path
+    paths = [strip(item) for item in paths]
+    expanded = set()
+    for item in paths:
+        if not assume_literal and has_magic(item):
+            glob_options = kwargs
+            if kwargs.get("on_error") == "raise":
+                glob_options = dict(kwargs, on_error=_raise_glob_error)
+            matches = set(fs.glob(item, maxdepth=maxdepth, **glob_options))
+            expanded.update(matches)
+            if not recursive or (maxdepth is not None and maxdepth <= 1):
+                continue
+            remaining_depth = None if maxdepth is None else maxdepth - 1
+        else:
+            matches = [item]
+            remaining_depth = maxdepth
+        # Glob results are literal paths, even if their names contain
+        # brackets, question marks or stars. Reuse bounded find/walk.
+        for match in matches:
+            if recursive:
+                expanded.update(
+                    fs.find(
+                        match,
+                        maxdepth=remaining_depth,
+                        withdirs=True,
+                        detail=False,
+                        **kwargs,
+                    )
+                )
+            if match not in expanded and (not recursive or fs.exists(match)):
+                expanded.add(match)
+    if not expanded:
+        raise FileNotFoundError(paths)
+    return sorted(expanded)
 
 
 def _local_transfer_size(path, index):
@@ -513,9 +577,24 @@ def _complete_callback(callback, size):
     callback.relative_update(size)
 
 
+@contextmanager
+def _child_callback(callback, path1, path2):
+    """Let progress hooks observe failures without turning them into success."""
+    with callback.branched(path1, path2) as child:
+        try:
+            yield child
+        except BaseException as error:
+            failure = error
+            raise
+        else:
+            return
+    # The callback's __exit__ suppressed an interrupted operation.
+    raise failure
+
+
 def _complete_child(callback, path1, path2, size):
     """Report one completed item and its byte count to a bulk callback."""
-    with callback.branched(path1, path2) as child:
+    with _child_callback(callback, path1, path2) as child:
         _complete_callback(child, size)
     callback.relative_update()
 
@@ -972,7 +1051,11 @@ def _write_fully(
                 )
             if none_is_full:
                 written = len(data) - offset
-        if written is None or written <= 0 or written > len(data) - offset:
+        if (
+            not isinstance(written, int)
+            or isinstance(written, bool)
+            or not 0 < written <= len(data) - offset
+        ):
             raise _oserror(
                 OSError(errno.EIO, "invalid progress during streamed write"),
                 path if index is not None else None,
@@ -3899,17 +3982,18 @@ class _BufferGroup:
         self._speculative_bytes += len(value)
 
     def _active_readers(self, current):
+        yield current
         current_cache = getattr(current, "cache", None)
-        compatible = [
-            file
-            for file in self.files
-            if not file.closed
-            and not file._raw._read_shutting_down
-            and file._has_read_cache()
-            and type(getattr(file, "cache", None)) is type(current_cache)
-            and file.blocksize == current.blocksize
-        ]
-        return [current] + [file for file in compatible if file is not current]
+        for file in self.files:
+            if (
+                file is not current
+                and not file.closed
+                and not file._raw._read_shutting_down
+                and file._has_read_cache()
+                and type(getattr(file, "cache", None)) is type(current_cache)
+                and file.blocksize == current.blocksize
+            ):
+                yield file
 
     def _has_speculative_data(self, file):
         identity = id(file)
@@ -4350,59 +4434,7 @@ class _BufferGroup:
                     offset = start - cached_start
                     return value[offset : offset + end - start]
 
-            files = []
-            offsets = []
-            lengths = []
-            total = 0
-            for file in self._active_readers(current):
-                if file is not current and end - start > 2 * current.blocksize:
-                    continue
-                if file is not current and self._has_speculative_data(file):
-                    continue
-                if file is not current and file.loc > start:
-                    continue
-                if len(files) >= self.fs.batch_size or start >= file.size:
-                    continue
-                request_end = min(end, file.size)
-                if file is not current:
-                    request_end = min(request_end, start + file.blocksize)
-                length = request_end - start
-                if length <= 0:
-                    continue
-                allocation_budget = min(
-                    self.fs.max_batch_bytes, self.fs.read_all_max_total_bytes
-                )
-                if files and total + length > allocation_budget:
-                    continue
-                files.append(file)
-                offsets.append(start)
-                lengths.append(length)
-                total += length
-
-            data, errors = self._pread_many(files, offsets, lengths, required=current)
-            if current.closed:
-                raise ValueError("I/O operation on closed file")
-            current_data = None
-            for index, (file, length, value) in enumerate(zip(files, lengths, data)):
-                if index in errors:
-                    if file is current:
-                        raise _oserror(
-                            errors[index],
-                            current.path,
-                            index=self._file_index(current),
-                        )
-                    continue
-                value = value or b""
-                if file is current:
-                    current_data = value
-                elif len(value) == length:
-                    # Never mark a short speculative prefix as a full block.
-                    self._store_speculative(
-                        False, (id(file), start, start + length), value
-                    )
-            if current_data is None:
-                raise OSError(errno.EIO, "buffered read returned no data", current.path)
-            return current_data
+            return self._read_batch(current, start, end)
 
     def read_all(self, current):
         with self._lock:
@@ -4419,52 +4451,63 @@ class _BufferGroup:
             identity = id(current)
             for key in [key for key in self._ranges if key[0] == identity]:
                 self._take_speculative(False, key)
-            files = []
-            lengths = []
-            total = 0
-            for file in self._active_readers(current):
-                if file is not current and self._has_speculative_data(file):
+            return self._read_batch(current, 0, None)
+
+    def _read_batch(self, current, start, end):
+        """Read the required file first, then at most one block per sibling."""
+        whole = end is None
+        budget = min(self.fs.max_batch_bytes, self.fs.read_all_max_total_bytes)
+        files = []
+        lengths = []
+        total = 0
+        for file in self._active_readers(current):
+            stop = file.size if whole else min(end, file.size)
+            if file is not current:
+                if not whole and file.loc > start:
                     continue
-                length = (
-                    file.size if file is current else min(file.size, file.blocksize)
-                )
-                if length == 0:
+                if self._has_speculative_data(file):
                     continue
-                if len(files) >= self.fs.batch_size:
-                    continue
-                allocation_budget = min(
-                    self.fs.max_batch_bytes, self.fs.read_all_max_total_bytes
-                )
-                if files and total + length > allocation_budget:
-                    continue
-                files.append(file)
-                lengths.append(length)
-                total += length
-            data, errors = self._pread_many(
-                files, [0] * len(files), lengths, required=current
-            )
-            if current.closed:
-                raise ValueError("I/O operation on closed file")
-            current_data = None
-            for index, (file, length, value) in enumerate(zip(files, lengths, data)):
-                if index in errors:
-                    if file is current:
-                        raise _oserror(
-                            errors[index],
-                            current.path,
-                            index=self._file_index(current),
-                        )
-                    continue
-                value = value or b""
+                stop = min(stop, start + file.blocksize)
+            length = stop - start
+            if length <= 0 or (files and total + length > budget):
+                continue
+            files.append(file)
+            lengths.append(length)
+            total += length
+            if (
+                len(files) >= self.fs.batch_size
+                or total >= budget
+                or (not whole and end - start > 2 * current.blocksize)
+            ):
+                break
+
+        data, errors = self._pread_many(
+            files, [start] * len(files), lengths, required=current
+        )
+        if current.closed:
+            raise ValueError("I/O operation on closed file")
+        current_data = None
+        for index, (file, length, value) in enumerate(zip(files, lengths, data)):
+            if index in errors:
                 if file is current:
-                    current_data = value
-                elif len(value) == length == file.size:
+                    raise _oserror(
+                        errors[index], current.path, index=self._file_index(current)
+                    )
+                continue
+            value = value or b""
+            if file is current:
+                current_data = value
+            elif len(value) == length:
+                # Never mark a short speculative prefix as a full block.
+                if whole and length == file.size:
                     self._store_speculative(True, id(file), value)
-                elif len(value) == length:
-                    self._store_speculative(False, (id(file), 0, len(value)), value)
-            if current_data is None:
-                raise OSError(errno.EIO, "buffered read returned no data", current.path)
-            return current_data
+                else:
+                    self._store_speculative(
+                        False, (id(file), start, start + length), value
+                    )
+        if current_data is None:
+            raise OSError(errno.EIO, "buffered read returned no data", current.path)
+        return current_data
 
     def flush_files(self, files):
         pending = []
@@ -5765,54 +5808,46 @@ class VfsiFileSystem(AbstractFileSystem):
             **kwargs,
         )
 
-    def glob(self, path, *args, **kwargs):
-        # fsspec checks the trailing separator before stripping the protocol:
-        # it means directories only, and must survive path normalization.
+    @classmethod
+    def _directory_operand(cls, path):
+        """Check for a trailing slash before normalization removes it."""
+        # Plain filenames containing %2F stay literal. Only registered URLs
+        # decode percent escapes, and only the final escape can yield a slash.
+        return path.endswith("/") or (
+            path.endswith(("%2F", "%2f")) and cls._decode_path(path).endswith("/")
+        )
+
+    def _strip_pattern(self, path, *, explicit_glob=False):
+        # fsspec uses the trailing separator to select directories only.
+        # Preserve that distinction until glob sees the normalized pattern.
         path = _path_string(path)
-        directories_only = isinstance(path, str) and path.endswith("/")
-        path = self._checked_strip_protocol(path)
-        if directories_only and path != "/":
-            path += "/"
-        return super().glob(path, *args, **kwargs)
+        internal = self._checked_strip_protocol(path)
+        if (
+            isinstance(path, str)
+            and internal != "/"
+            and self._directory_operand(path)
+            and (explicit_glob or has_magic(internal))
+        ):
+            return internal + "/"
+        return internal
+
+    def glob(self, path, *args, **kwargs):
+        return super().glob(
+            self._strip_pattern(path, explicit_glob=True), *args, **kwargs
+        )
 
     def expand_path(
         self, path, recursive=False, maxdepth=None, assume_literal=False, **kwargs
     ):
-        # Older supported fsspec versions lack assume_literal and re-expand
-        # matched names containing glob characters, potentially forever.
-        if maxdepth is not None and maxdepth < 1:
-            raise ValueError("maxdepth must be at least 1")
-        paths = [path] if isinstance(path, (str, os.PathLike)) else path
-        paths = [self._checked_strip_protocol(item) for item in paths]
-        expanded = set()
-        for item in paths:
-            if not assume_literal and has_magic(item):
-                matches = set(self.glob(item, maxdepth=maxdepth, **kwargs))
-                expanded.update(matches)
-                if not recursive or (maxdepth is not None and maxdepth <= 1):
-                    continue
-                remaining_depth = None if maxdepth is None else maxdepth - 1
-            else:
-                matches = [item]
-                remaining_depth = maxdepth
-            # Glob results are literal paths, even if their names contain
-            # brackets, question marks or stars. Reuse bounded find/walk.
-            for match in matches:
-                if recursive:
-                    expanded.update(
-                        self.find(
-                            match,
-                            maxdepth=remaining_depth,
-                            withdirs=True,
-                            detail=False,
-                            **kwargs,
-                        )
-                    )
-                if match not in expanded and (not recursive or self.exists(match)):
-                    expanded.add(match)
-        if not expanded:
-            raise FileNotFoundError(paths)
-        return sorted(expanded)
+        return _expand_paths(
+            self,
+            self._checked_strip_protocol if assume_literal else self._strip_pattern,
+            path,
+            recursive,
+            maxdepth,
+            assume_literal,
+            **kwargs,
+        )
 
     def smb_dialect(self):
         """Return the negotiated SMB dialect revision, or ``None``."""
@@ -5842,13 +5877,11 @@ class VfsiFileSystem(AbstractFileSystem):
         scheme, separator, _ = urlpath.partition(":")
         if not separator or scheme.lower() not in protos:
             return None
-        parsed = urlsplit(urlpath)
+        parsed = _split_protocol_url(urlpath)
         if not parsed.netloc:
             return None
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("credentials in VFSI URLs are not supported")
-        if parsed.query or parsed.fragment:
-            raise ValueError("query strings and fragments are not supported")
         host = parsed.hostname
         if host is None:
             raise ValueError("explicit URL authority must include a hostname")
@@ -5879,26 +5912,20 @@ class VfsiFileSystem(AbstractFileSystem):
     @classmethod
     def _decode_path(cls, path):
         """Decode a protocol path without collapsing symlink target components."""
-        scheme, separator, _ = path.partition(":")
+        scheme, separator, tail = path.partition(":")
         if separator:
             protos = (cls.protocol,) if isinstance(cls.protocol, str) else cls.protocol
             if scheme.lower() in protos:
-                parsed = urlsplit(path)
-                if parsed.netloc and (parsed.query or parsed.fragment):
-                    raise ValueError("query strings and fragments are not supported")
-                if not parsed.netloc and "://" in path:
-                    # Protocol paths produced by _fullpath have an empty authority.
-                    # Preserve literal query/fragment characters in their filename.
-                    path = path.split("://", 1)[1]
-                else:
+                parsed = _split_protocol_url(path)
+                if parsed.netloc:
                     path = parsed.path
+                else:
+                    # Preserve literal ? and # in filenames without a server.
+                    # Only the slashes immediately after the scheme introduce
+                    # an authority. Later :// sequences belong to the path.
+                    path = tail.removeprefix("//")
                 # Unix filenames may contain bytes that are not valid UTF-8.
                 path = unquote(path, errors="surrogateescape")
-            for protocol in protos:
-                if path.startswith(protocol + "://"):
-                    path = path[len(protocol) + 3 :]
-                elif path.startswith(protocol + "::"):
-                    path = path[len(protocol) + 2 :]
         # Export paths have one root separator, even for a double slash.
         return "/" + path.lstrip("/")
 
@@ -5964,9 +5991,9 @@ class VfsiFileSystem(AbstractFileSystem):
     def _fullpath(self, internal):
         """Internal ('/a/b') -> a full path for this registered protocol."""
         protocol = self.protocol if isinstance(self.protocol, str) else self.protocol[0]
-        # Protocol stripping decodes URL escapes. Quote literal percent
-        # signs so metadata names still identify the original backend path.
-        return protocol + "://" + internal.replace("%", "%25")
+        # Escape percent first, then protect literal fsspec chain separators
+        # so opening a metadata URL cannot silently truncate the filename.
+        return protocol + "://" + internal.replace("%", "%25").replace("::", "%3A%3A")
 
     # -- directory listing cache -----------------------------------------
 
@@ -7053,7 +7080,7 @@ class VfsiFileSystem(AbstractFileSystem):
         def read_streamed(index, size, budget, *, growth_fallback=False):
             nonlocal retained
             # Callback setup/exit are application code, not per-file I/O errors.
-            with callback.branched(paths[index], _MEMORY_PATH) as child:
+            with _child_callback(callback, paths[index], _MEMORY_PATH) as child:
                 if size is not None:
                     child.set_size(size)
                 callback_error = None
@@ -7206,25 +7233,25 @@ class VfsiFileSystem(AbstractFileSystem):
     ):
         path = _path_string(path)
         callback = Callback.as_callback(callback)
-        if isinstance(path, str):
-            paths = self.expand_path(path, recursive=recursive, **kwargs)
-            if len(paths) == 1 and paths[0] == self._checked_strip_protocol(path):
-                # Single literal path: cat_file semantics (raise on error).
-                return self.cat_file(paths[0], callback=callback, **kwargs)
-            return self._cat_batch(
-                paths,
-                on_error,
-                callback=callback,
-                start=kwargs.get("start"),
-                end=kwargs.get("end"),
-            )
-        internals = [self._checked_strip_protocol(entry) for entry in path]
+        scalar = isinstance(path, str)
+        maxdepth = kwargs.get("maxdepth")
+        if maxdepth is not None and maxdepth < 1:
+            raise ValueError("maxdepth must be at least 1")
+        strip = (
+            self._checked_strip_protocol
+            if kwargs.get("assume_literal")
+            else self._strip_pattern
+        )
+        internals = [strip(path)] if scalar else [strip(entry) for entry in path]
         # Expand the whole selection together: an unmatched glob is not a
         # missing literal, and overlapping selections must consume the read
         # budget and report progress only once per canonical path.
         literal = kwargs.get("assume_literal", False) or not any(
             has_magic(entry) for entry in internals
         )
+        # walk defaults to omitting inaccessible subtrees. A strict read
+        # must propagate listing failures before returning incomplete data.
+        traversal_error = "raise" if on_error == "raise" else "omit"
         if recursive and literal:
             # find already selects files from directory-entry metadata; do not
             # add a scalar stat per descendant just to exclude directories.
@@ -7232,21 +7259,30 @@ class VfsiFileSystem(AbstractFileSystem):
                 {
                     p
                     for entry in internals
-                    for p in self.find(entry, withdirs=False, **kwargs)
+                    for p in self.find(
+                        entry, withdirs=False, on_error=traversal_error, **kwargs
+                    )
                 }
             )
+            if scalar and not paths and not self.exists(internals[0]):
+                raise FileNotFoundError(internals)
         elif literal:
             # Preserve caller order and the no-expansion fast path for literal
             # vectors while deduplicating canonical aliases.
-            paths = list(dict.fromkeys(internals))
+            paths = internals if scalar else list(dict.fromkeys(internals))
         else:
             paths = (
-                self.expand_path(internals, recursive=recursive, **kwargs)
+                self.expand_path(
+                    internals, recursive=recursive, on_error=traversal_error, **kwargs
+                )
                 if internals
                 else []
             )
             if recursive:
                 paths = [p for p in paths if not self.isdir(p)]
+        if scalar and len(paths) == 1 and paths[0] == internals[0]:
+            # Single literal path: cat_file semantics (raise on error).
+            return self.cat_file(paths[0], callback=callback, **kwargs)
         return self._cat_batch(
             paths,
             on_error,
@@ -7254,6 +7290,28 @@ class VfsiFileSystem(AbstractFileSystem):
             start=kwargs.get("start"),
             end=kwargs.get("end"),
         )
+
+    def read_block(self, fn, offset, length, delimiter=None):
+        """Align blocks as in fsspec, keeping delimiter probes within the read limit."""
+        limit = self.read_all_max_total_bytes
+        if not delimiter or limit >= 1 << 16:
+            return super().read_block(fn, offset, length, delimiter)
+        with self.open(fn, "rb") as stream:
+            end = stream.size if length is None else min(stream.size, offset + length)
+            if offset >= stream.size or end == offset:
+                return b""
+            # A zero budget must still reject a nonempty read, not silently
+            # interpret read(0) as EOF.
+            probe = max(1, limit)
+            stream.seek(offset)
+            seek_delimiter(stream, delimiter, probe)
+            start = stream.tell()
+            stream.seek(end)
+            seek_delimiter(stream, delimiter, probe)
+            size = stream.tell() - start
+            self._check_read_allocation(size, fn)
+            stream.seek(start)
+            return stream.read(size)
 
     def cat_file(self, path, start=None, end=None, callback=DEFAULT_CALLBACK, **kwargs):
         callback = Callback.as_callback(callback)
@@ -7467,7 +7525,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     action(None)
                 return
             if is_bulk:
-                with callback.branched(*callback_pairs[index]) as child:
+                with _child_callback(callback, *callback_pairs[index]) as child:
                     child.set_size(size)
                     if action is None:
                         child.relative_update(size)
@@ -8123,9 +8181,15 @@ class VfsiFileSystem(AbstractFileSystem):
             dest_is_dir = isinstance(lpath, str) and (
                 trailing_sep(lpath) or LocalFileSystem().isdir(lpath)
             )
+            source_is_glob = (
+                source_is_str
+                and not kwargs.get("assume_literal")
+                and has_magic(self._checked_strip_protocol(rpath))
+            )
             exists = source_is_str and (
-                (has_magic(rpath) and source_is_file)
-                or (not has_magic(rpath) and dest_is_dir and not trailing_sep(rpath))
+                source_is_file
+                if source_is_glob
+                else dest_is_dir and not self._directory_operand(rpath)
             )
             lpaths = other_paths(
                 rpaths,
@@ -8175,7 +8239,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 else min(self.max_batch_bytes, self.read_all_max_total_bytes)
             )
             for remote_path, local_path, _, public_index in pairs:
-                with callback.branched(remote_path, local_path) as child:
+                with _child_callback(callback, remote_path, local_path) as child:
                     self._download_file_streamed(
                         self._checked_strip_protocol(remote_path),
                         local_path,
@@ -8192,7 +8256,7 @@ class VfsiFileSystem(AbstractFileSystem):
         ):
             if len(batch) == 1 and pairs[batch[0]][2] > read_batch_bytes:
                 remote_path, local_path, size, public_index = pairs[batch[0]]
-                with callback.branched(remote_path, local_path) as child:
+                with _child_callback(callback, remote_path, local_path) as child:
                     self._download_file_streamed(
                         self._checked_strip_protocol(remote_path),
                         local_path,
@@ -8219,7 +8283,7 @@ class VfsiFileSystem(AbstractFileSystem):
             for i, ((remote_path, local_path, _, public_index), buf) in enumerate(
                 zip(selected, data)
             ):
-                with callback.branched(remote_path, local_path) as child:
+                with _child_callback(callback, remote_path, local_path) as child:
                     if buf is None:
                         error = _oserror(errors[i], remote_path, index=public_index)
                         if _errno(error) != errno.EFBIG or read_batch_bytes == 0:
@@ -8424,13 +8488,8 @@ class VfsiFileSystem(AbstractFileSystem):
             if source_is_str:
                 lpath = make_path_posix(lpath)
             local = LocalFileSystem()
-            # Older fsspec drops kwargs when scalar expansion delegates to
-            # the list form. Enter that form directly to retain walk controls.
-            lpaths = local.expand_path(
-                [lpath] if source_is_str else lpath,
-                recursive=recursive,
-                maxdepth=maxdepth,
-                **kwargs,
+            lpaths = _expand_paths(
+                local, local._strip_protocol, lpath, recursive, maxdepth, **kwargs
             )
             if source_is_str and (not recursive or maxdepth is not None):
                 lpaths = [p for p in lpaths if not (trailing_sep(p) or local.isdir(p))]
@@ -8438,16 +8497,20 @@ class VfsiFileSystem(AbstractFileSystem):
                     return
             source_is_file = len(lpaths) == 1
             dest_is_dir = isinstance(rpath, str) and (
-                trailing_sep(rpath) or self.isdir(rpath)
+                self._directory_operand(rpath) or self.isdir(rpath)
             )
             rpath = (
                 self._checked_strip_protocol(rpath)
                 if isinstance(rpath, str)
                 else [self._checked_strip_protocol(p) for p in rpath]
             )
+            source_is_glob = (
+                source_is_str and not kwargs.get("assume_literal") and has_magic(lpath)
+            )
             exists = source_is_str and (
-                (has_magic(lpath) and source_is_file)
-                or (not has_magic(lpath) and dest_is_dir and not trailing_sep(lpath))
+                source_is_file
+                if source_is_glob
+                else dest_is_dir and not trailing_sep(lpath)
             )
             rpaths = other_paths(
                 lpaths,
@@ -8530,7 +8593,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 else nullcontext()
             )
             with rollback:
-                with callback.branched(local_path, remote_path) as child:
+                with _child_callback(callback, local_path, remote_path) as child:
                     self._upload_file_streamed(
                         local_path,
                         remote_path,
@@ -9755,15 +9818,21 @@ class VfsiFileSystem(AbstractFileSystem):
                 classify=preserve_links,
             )
             return
+        source_is_str = isinstance(path1, str)
+        source_is_glob = (
+            source_is_str
+            and not kwargs.get("assume_literal")
+            and has_magic(self._checked_strip_protocol(path1))
+        )
         # Batched tree copy for the plain "directory -> new name" case.
         if (
-            isinstance(path1, str)
+            source_is_str
             and isinstance(path2, str)
-            and not has_magic(path1)
+            and not source_is_glob
             and recursive
             and maxdepth is None
-            and not path1.endswith("/")
-            and not (isinstance(path2, str) and path2.endswith("/"))
+            and not self._directory_operand(path1)
+            and not self._directory_operand(path2)
         ):
             src = self._checked_strip_protocol(path1)
             dst = self._checked_strip_protocol(path2)
@@ -9808,7 +9877,6 @@ class VfsiFileSystem(AbstractFileSystem):
         from fsspec.implementations.local import trailing_sep
         from fsspec.utils import other_paths
 
-        source_is_str = isinstance(path1, str)
         paths1 = self.expand_path(
             path1, recursive=recursive, maxdepth=maxdepth, **kwargs
         )
@@ -9833,12 +9901,17 @@ class VfsiFileSystem(AbstractFileSystem):
                 return
         source_is_file = len(paths1) == 1
         dest_is_dir = isinstance(path2, str) and (
-            trailing_sep(path2) or self.isdir(path2)
+            self._directory_operand(path2) or self.isdir(path2)
         )
         exists = source_is_str and (
-            (has_magic(path1) and source_is_file)
-            or (not has_magic(path1) and dest_is_dir and not trailing_sep(path1))
+            source_is_file
+            if source_is_glob
+            else dest_is_dir and not self._directory_operand(path1)
         )
+        # Decode the destination before appending literal source names.
+        # Otherwise a basename such as %61 would turn into a different file.
+        if isinstance(path2, str):
+            path2 = self._checked_strip_protocol(path2)
         paths2 = other_paths(paths1, path2, exists=exists, flatten=not source_is_str)
         pairs = [
             (self._checked_strip_protocol(a), self._checked_strip_protocol(b))

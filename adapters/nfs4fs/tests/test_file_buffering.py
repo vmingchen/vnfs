@@ -660,6 +660,28 @@ def test_group_retains_at_most_one_speculative_block_per_sibling(tmp_path, monke
         assert all(len(call[0][0]) == 1 for call in calls[1:])
 
 
+@pytest.mark.parametrize("size", [-1, 2])
+@pytest.mark.parametrize(
+    "limit", ["batch_size", "max_batch_bytes", "read_all_max_total_bytes"]
+)
+def test_group_stops_scanning_siblings_when_batch_is_full(
+    dummy_fs, monkeypatch, size, limit
+):
+    paths = [f"/bounded-{i}" for i in range(4)]
+    dummy_fs.pipe({path: b"data" for path in paths})
+    with _open_files(dummy_fs, paths, "rb") as files:
+        monkeypatch.setattr(dummy_fs, limit, 2 if limit == "batch_size" else 8)
+        checked = []
+        for file in files:
+            monkeypatch.setattr(
+                file, "_has_read_cache", lambda f=file: checked.append(f.path) or True
+            )
+        assert files[0].read(size) == (b"data" if size < 0 else b"da")
+        assert files[1].path in checked
+        assert files[2].path not in checked
+        assert files[3].path not in checked
+
+
 def test_group_whole_read_only_prefetches_one_sibling_block(tmp_path, monkeypatch):
     with fsspec.filesystem(
         "nfs4",

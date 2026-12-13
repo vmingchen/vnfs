@@ -157,3 +157,15 @@ def test_pipeline_submission_failure_releases_waiters_and_pending_work():
             [object(), object()], pool, {"a": "/a", "b": "/b"}, [0], ["x"], 1, None
         )
     assert pending.cancelled()
+
+
+def test_open_group_preserves_scan_error_if_cleanup_fails():
+    from unittest.mock import Mock
+
+    fs = Mock()
+    fs.commit_many.side_effect = OSError("cleanup failed")
+    with pytest.raises(ValueError, match="scan failed") as error:
+        with benchmark["_open_group"](fs, ["data.parquet"]):
+            raise ValueError("scan failed")
+    assert error.value.__cause__ is fs.commit_many.side_effect
+    fs.commit_many.assert_called_once_with(fs.open_many.return_value)

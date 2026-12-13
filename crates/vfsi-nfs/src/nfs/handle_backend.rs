@@ -386,7 +386,9 @@ impl HandleBackend for NfsVecFs {
                     .setattr(&fh, Some(mode & 0o7777), None)
                     .map_err(vfsi_core::internal::errors::from_rpc)?;
             }
-            if flags & O_TRUNC != 0 {
+            // A successful guarded or exclusive create starts empty. A later
+            // size change could discard a concurrent writer's first bytes.
+            if !created && flags & O_TRUNC != 0 {
                 self.nfs
                     .setattr(&fh, None, Some(0))
                     .map_err(vfsi_core::internal::errors::from_rpc)?;

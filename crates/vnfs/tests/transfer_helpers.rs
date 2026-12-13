@@ -11,6 +11,8 @@ use vnfs::{directory::*, error::*, files::*, helpers::*, posix::*};
 enum Fault {
     None,
     StreamOffset(u64),
+    IgnoreStreamStop,
+    InvalidStreamIndex,
     ShortRead,
     EarlyEof(usize),
     ShortNativeCopy,
@@ -20,6 +22,7 @@ enum Fault {
     PrematureEof(usize),
     BadRead,
     BadWrite,
+    WrongWriteOffset,
     WrongOffset,
     LostWrite,
     Close,
@@ -395,6 +398,9 @@ impl Vfsi for Harness {
                 })
                 .collect());
         }
+        if self.fault.get() == Fault::WrongWriteOffset {
+            out[0].as_mut().unwrap().offset = 1;
+        }
         if self.fault.get() == Fault::BadWrite {
             out[0].as_mut().unwrap().bytes_written += 1;
         }
@@ -453,7 +459,7 @@ impl Vfsi for Harness {
         match self.fault.get() {
             Fault::PartialCrossDevice => {
                 self.fs
-                    .renames_all(&[(p[0].0.as_ref(), p[0].1.as_ref())], options)
+                    .rename_batch(&[(p[0].0.as_ref(), p[0].1.as_ref())], options)
                     .map_err(vfsi_core::IndexedError::into_cause)?;
                 Ok((0..p.len())
                     .map(|index| {
@@ -469,7 +475,7 @@ impl Vfsi for Harness {
             }
             Fault::NonprefixCrossDevice => {
                 self.fs
-                    .renames_all(
+                    .rename_batch(
                         &[
                             (p[0].0.as_ref(), p[0].1.as_ref()),
                             (p[2].0.as_ref(), p[2].1.as_ref()),
@@ -516,7 +522,7 @@ impl Vfsi for Harness {
             }
             Fault::LostRename => {
                 self.fs
-                    .renames_all(p, options)
+                    .rename_batch(p, options)
                     .map_err(vfsi_core::IndexedError::into_cause)?;
                 Ok(p.iter()
                     .map(|_| {
@@ -630,6 +636,18 @@ impl Vfsi for Harness {
         c: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
     ) -> vfsi_core::VecResult<StreamCompletion> {
         self.calls.borrow_mut().stream_calls += 1;
+        if self.fault.get() == Fault::InvalidStreamIndex {
+            let mut callback = c;
+            let _ = callback(1, 0, b"abc");
+            let _ = callback(0, 0, b"abc");
+            return Ok(vec![Ok(StreamCompletion::Complete)]);
+        }
+        if self.fault.get() == Fault::IgnoreStreamStop {
+            let mut callback = c;
+            let _ = callback(0, 0, b"abc");
+            let _ = callback(0, 0, b"abc");
+            return Ok(vec![Ok(StreamCompletion::Complete)]);
+        }
         if let Fault::StreamOffset(offset) = self.fault.get() {
             let mut callback = c;
             for (offset, data) in [(0, b"abc".as_slice()), (offset, b"def".as_slice())] {
@@ -2065,12 +2083,12 @@ fn no_replace_is_atomic_and_reports_existing_destination() {
     std::fs::write(t.path().join("source"), b"source").unwrap();
     std::fs::write(t.path().join("exists"), b"existing").unwrap();
     let error = fs
-        .renames_all(&[("/source", "/exists")], RenameMode::NoReplace)
+        .rename_batch(&[("/source", "/exists")], RenameMode::NoReplace)
         .unwrap_err();
     assert_eq!(error.cause().kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read(t.path().join("source")).unwrap(), b"source");
     assert_eq!(std::fs::read(t.path().join("exists")).unwrap(), b"existing");
-    fs.renames_all(&[("/source", "/new")], RenameMode::NoReplace)
+    fs.rename_batch(&[("/source", "/new")], RenameMode::NoReplace)
         .unwrap();
     assert_eq!(std::fs::read(t.path().join("new")).unwrap(), b"source");
 }
@@ -2082,7 +2100,7 @@ fn exchange_swaps_names_atomically() {
     std::fs::write(root.path().join("left"), b"left data").unwrap();
     std::fs::write(root.path().join("right"), b"right data").unwrap();
 
-    fs.renames_all(&[("/left", "/right")], RenameMode::Exchange)
+    fs.rename_batch(&[("/left", "/right")], RenameMode::Exchange)
         .unwrap();
 
     assert_eq!(
@@ -2102,7 +2120,7 @@ fn exchange_requires_both_names_to_exist() {
     std::fs::write(root.path().join("source"), b"source data").unwrap();
 
     let error = fs
-        .renames_all(&[("/source", "/missing")], RenameMode::Exchange)
+        .rename_batch(&[("/source", "/missing")], RenameMode::Exchange)
         .unwrap_err();
 
     assert_eq!(error.cause().kind(), std::io::ErrorKind::NotFound);
@@ -2122,7 +2140,7 @@ fn strict_no_replace_selects_the_error_without_suppressing_later_success() {
     std::fs::write(t.path().join("c"), b"c").unwrap();
     std::fs::write(t.path().join("exists"), b"old").unwrap();
     let error = fs
-        .renames_all(
+        .rename_batch(
             &[("/a", "/x"), ("/b", "/exists"), ("/c", "/y")],
             RenameMode::NoReplace,
         )
@@ -3037,4 +3055,93 @@ fn atomic_directory_move_keeps_uninspected_links_intact() {
     assert_eq!(summary.roots_renamed, 1);
     assert_eq!(summary.entries_skipped, 0);
     assert_eq!(fs.read_link("/dst/src/link").unwrap(), Path::new("target"));
+}
+
+#[test]
+fn tree_rejects_misplaced_writes_and_closes_the_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Harness::new(temp.path());
+    fs.fault.set(Fault::WrongWriteOffset);
+    let error = TreeBuilder::new()
+        .add_file("z", b"last")
+        .add_file("a", b"first")
+        .create(&fs, "/tree")
+        .unwrap_err();
+    assert_eq!(error.index(), Some(1));
+    assert_eq!(
+        vfsi_core::transport_kind(error.cause()),
+        Some(TransportKind::InvalidReply)
+    );
+    let calls = fs.calls.borrow();
+    assert_eq!(calls.writes, 1);
+    assert_eq!(calls.closes, 2);
+}
+
+#[test]
+fn writers_reject_oversized_chunks_before_writing() {
+    for fault in [Fault::StreamOffset(3), Fault::IgnoreStreamStop] {
+        let root = tempfile::tempdir().unwrap();
+        let fs = Harness::new(root.path());
+        fs.fault.set(fault);
+        let options = StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(2).unwrap());
+        let mut output = Vec::new();
+        let error = copy_to_writer(&fs, "/source", &mut output, options).unwrap_err();
+        assert_eq!(
+            vfsi_core::transport_kind(&error),
+            Some(TransportKind::InvalidReply)
+        );
+        assert!(output.is_empty());
+
+        let mut outputs = [Vec::new()];
+        let error = copy_to_writers(&fs, &["/source"], &mut outputs, options).unwrap_err();
+        assert_eq!(error.index(), Some(0));
+        assert_eq!(
+            vfsi_core::transport_kind(error.cause()),
+            Some(TransportKind::InvalidReply)
+        );
+        assert!(outputs[0].is_empty());
+        assert_eq!(fs.calls.borrow().stream_calls, 2);
+    }
+}
+
+#[test]
+fn interrupted_writers_are_never_called_again_after_a_stop() {
+    struct Interrupted(usize);
+    impl std::io::Write for Interrupted {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            self.0 += 1;
+            if self.0 == 1 {
+                Ok(1)
+            } else {
+                Err(std::io::Error::other("writer stopped"))
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            unreachable!()
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let fs = Harness::new(root.path());
+    fs.fault.set(Fault::IgnoreStreamStop);
+    let mut output = Interrupted(0);
+    assert!(copy_to_writer(&fs, "/source", &mut output, StreamOptions::new()).is_err());
+    assert_eq!(output.0, 2);
+    let mut outputs = [Interrupted(0)];
+    let error = copy_to_writers(&fs, &["/source"], &mut outputs, StreamOptions::new()).unwrap_err();
+    assert_eq!(error.index(), Some(0));
+    assert_eq!(outputs[0].0, 2);
+}
+
+#[test]
+fn invalid_stream_index_stops_delivery_even_if_the_producer_continues() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = Harness::new(root.path());
+    fs.fault.set(Fault::InvalidStreamIndex);
+    let mut output = Vec::new();
+    let error = copy_to_writer(&fs, "/source", &mut output, StreamOptions::new()).unwrap_err();
+    assert_eq!(
+        vfsi_core::transport_kind(&error),
+        Some(TransportKind::InvalidReply)
+    );
+    assert!(output.is_empty());
 }

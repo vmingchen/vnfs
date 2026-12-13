@@ -12,10 +12,16 @@ import tempfile
 
 LIBRARY_NAME = "libvfsi_c.dylib" if sys.platform == "darwin" else "libvfsi_c.so"
 
-def dependencies(metadata):
+
+def root_package_id(metadata):
     root = metadata["resolve"]["root"]
     if root is None:
         raise ValueError("SDK manifest must identify one root package")
+    return root
+
+
+def dependencies(metadata):
+    root = root_package_id(metadata)
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     pending, reachable = [root], set()
     while pending:
@@ -28,9 +34,7 @@ def dependencies(metadata):
 
 
 def verify_sources(metadata):
-    root = metadata["resolve"]["root"]
-    if root is None:
-        raise ValueError("SDK manifest must identify one root package")
+    root = root_package_id(metadata)
     for package in dependencies(metadata):
         source = package["source"]
         if package["id"] != root and (source is None or not source.startswith("registry+")):
@@ -77,9 +81,7 @@ def install(source, output, prefix, metadata, runtime_dir=None):
 
 
 def build_output(manifest, target, profile, metadata):
-    root = metadata["resolve"]["root"]
-    if root is None:
-        raise ValueError("SDK manifest must identify one root package")
+    root = root_package_id(metadata)
     messages = subprocess.check_output([
         "cargo", "build", "--locked", "--manifest-path", str(manifest),
         "--target-dir", str(target), "--profile", profile,

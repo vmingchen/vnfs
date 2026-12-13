@@ -411,7 +411,7 @@ mod tests {
         std::fs::write(root.0.join("left"), b"left").unwrap();
         std::fs::write(root.0.join("right"), b"right").unwrap();
         let error = client
-            .renames_all(
+            .rename_batch(
                 &[
                     ("/existing", "/existing"),
                     ("/missing", "/missing"),
@@ -447,7 +447,7 @@ mod tests {
         let client = FsClient::new(backend);
         for follow in [true, false] {
             let error = client
-                .setattrs_all(&[
+                .set_attrs_batch(&[
                     vfsi_core::SetAttrsOp::new("/fifo")
                         .len(0)
                         .with_follow_final_symlink(follow),
@@ -530,7 +530,7 @@ mod tests {
         std::fs::write(root.0.join("file"), b"replacement").unwrap();
         let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_001);
         client
-            .setattrs_all(&[vfsi_core::SetAttrsOp::new(vfsi_core::Target::File(&file))
+            .set_attrs_batch(&[vfsi_core::SetAttrsOp::new(vfsi_core::Target::File(&file))
                 .len(3)
                 .permissions(Permissions::from_mode(0o640))
                 .modified(modified)
@@ -2843,24 +2843,24 @@ mod tests {
             AttrMask::MODE | AttrMask::SIZE | AttrMask::BLOCKS,
         ] {
             a.masks = masks;
-            assert_eq!(
-                {
-                    let batch_updates = std::slice::from_ref(&a);
-                    vfsi_core::internal::collect_vec_result(
-                        fs.vsetattrs_raw_impl(batch_updates),
-                        batch_updates.len(),
-                    )
-                    .map(|_| ())
+            let updates = std::slice::from_ref(&a);
+            for follow in [false, true] {
+                let results = if follow {
+                    fs.vsetattrs_raw_impl(updates)
+                } else {
+                    fs.vsetattrs_raw_nofollow_impl(updates)
                 }
-                .unwrap_err()
-                .cause()
-                .kind(),
-                std::io::ErrorKind::Unsupported
-            );
-            let metadata = std::fs::metadata(&path).unwrap();
-            assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);
-            assert_eq!(metadata.len(), 1);
-            assert_eq!(std::fs::read(&path).unwrap(), b"x");
+                .unwrap();
+                let [Err(error)] = results.as_slice() else {
+                    panic!("expected a single rejected update");
+                };
+                assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+                assert_eq!(error.cause().kind(), std::io::ErrorKind::Unsupported);
+                let metadata = std::fs::metadata(&path).unwrap();
+                assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);
+                assert_eq!(metadata.len(), 1);
+                assert_eq!(std::fs::read(&path).unwrap(), b"x");
+            }
         }
 
         // MODE-only still works.

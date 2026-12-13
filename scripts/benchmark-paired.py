@@ -93,7 +93,7 @@ def fixture_objects(root):
         raise NotADirectoryError(root)
     objects = [('.', metadata.st_dev, metadata.st_ino)]
     for parent, directories, files in os.walk(root, onerror=raise_walk_error, followlinks=False):
-        for name in sorted([*directories, *files]):
+        for name in (*directories, *files):
             path = Path(parent) / name
             metadata = path.lstat()
             objects.append((str(path.relative_to(root)), metadata.st_dev, metadata.st_ino))
@@ -168,8 +168,8 @@ def main(argv=None):
     parser.add_argument('--max-regression-percent', type=float, help='fail only if the speedup interval is entirely beyond this slowdown')
     args = parser.parse_args(argv)
     if (args.pairs < 3 or args.pairs > 1000 or not math.isfinite(args.timeout) or args.timeout <= 0
-            or args.rtt_ms is not None and not 0 <= args.rtt_ms < float('inf')
-            or args.max_regression_percent is not None and not 0 < args.max_regression_percent < float('inf')):
+            or (args.rtt_ms is not None and not 0 <= args.rtt_ms < float('inf'))
+            or (args.max_regression_percent is not None and not 0 < args.max_regression_percent < float('inf'))):
         parser.error('invalid pairs, timeout, RTT, or regression threshold')
     if args.cpu is not None and args.cpu not in os.sched_getaffinity(0):
         parser.error('CPU is outside process affinity')

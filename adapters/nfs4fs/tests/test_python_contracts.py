@@ -631,3 +631,54 @@ def test_commit_many_keeps_real_write_failure_ahead_of_poisoned_writer(
     assert caught.value is rejected
     assert first.closed and second.closed
     assert not fs._client._fds
+
+
+def test_read_block_bounds_delimiter_probes_and_result(fs):
+    fs.pipe_file("/lines", b"abc\r\ndef\r\n" + b"x" * 50)
+    fs.read_all_max_total_bytes = 5
+    assert fs.read_block("/lines", 0, 2, b"\r\n") == b"abc\r\n"
+    assert fs.read_block("/lines", 1, 6, b"\r\n") == b"def\r\n"
+    assert fs.read_block("/lines", 1, 1, b"\r\n") == b""
+    with pytest.raises(OSError) as error:
+        fs.read_block("/lines", 0, 6, b"\r\n")
+    assert error.value.errno == errno.EFBIG
+    fs.read_all_max_total_bytes = 0
+    assert fs.read_block("/lines", 60, None, b"\n") == b""
+    with pytest.raises(OSError) as error:
+        fs.read_block("/lines", 0, 1, b"\n")
+    assert error.value.errno == errno.EFBIG
+
+
+def test_recursive_cat_selects_only_files(fs):
+    fs.makedirs("/src/sub")
+    fs.mkdir("/empty")
+    fs.pipe_file("/src/sub/data", b"data")
+    fs.pipe_file("/sibling", b"other")
+    for path in ("/src", "nfs4:///s*/"):
+        expected = {"/src/sub/data": b"data"}
+        assert fs.cat(path, recursive=True) == expected
+        assert fs.cat([path], recursive=True) == expected
+    for path in ("/empty", "/e*/"):
+        assert fs.cat(path, recursive=True) == {}
+    assert fs.cat("/src", recursive=True, maxdepth=1) == {}
+    assert fs.cat("/sibling", recursive=True) == b"other"
+    with pytest.raises(FileNotFoundError):
+        fs.cat("/missing", recursive=True)
+    with pytest.raises(ValueError, match="maxdepth"):
+        fs.cat("/sibling", maxdepth=0)
+
+
+@pytest.mark.parametrize("path", ["/src", ["/src"], "/src/*"])
+def test_strict_recursive_cat_propagates_listing_errors(fs, monkeypatch, path):
+    fs.mkdir("/src")
+    fs.pipe_file("/src/data", b"data")
+    fs.invalidate_cache()
+
+    def denied(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "denied listing")
+
+    monkeypatch.setattr(fs._client, "walk", denied)
+    monkeypatch.setattr(fs._client, "listdir", denied)
+    with pytest.raises(PermissionError) as error:
+        fs.cat(path, recursive=True, on_error="raise")
+    assert error.value.errno == errno.EACCES

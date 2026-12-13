@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::{
-    DirEntry, Nfs, OpenFlags, OpenOp, OwnedReadResult as ReadOutput, Posix, ReadIntoResult,
+    DirEntry, Nfs, OpenFlags, OpenOp, OwnedReadResult as ReadOutput, ReadIntoResult,
     ResourceLimits, Result as VfResult, WriteOutput,
 };
 use vfsi_local::LocalBackend;
@@ -36,8 +36,12 @@ impl Auto {
         let requested = root.as_ref();
         let root = fs::canonicalize(requested)
             .map_err(|e| vfsi_core::internal::errors::with_context(e, "connect", requested))?;
+        let backend = vfsi_posix::backend(&root)?;
+        let root_anchor = backend.root_anchor();
         Ok(Self {
-            mounted: Posix::new(&root)?.inner,
+            root_identity: vfsi_nfs::mount::MountAnchor::from_file(&root_anchor),
+            root_anchor,
+            mounted: FsClient::new(backend),
             root,
             connections: Mutex::new(HashMap::new()),
             retired_connections: Mutex::new(Vec::new()),
@@ -55,6 +59,7 @@ impl Auto {
             .retired_connections
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
+        retired.retain(|route| route.strong_count() > 0);
         for connection in self
             .connections
             .get_mut()
@@ -88,6 +93,8 @@ struct RoutedDirectoryCursor {
     public_path: PathBuf,
     owner: Arc<()>,
     cursor: vfsi_sync::DirPageCursor,
+    // The continuation retains the original page's mount exclusions.
+    mounted_children: Option<Arc<HashSet<std::ffi::OsString>>>,
 }
 
 struct RoutedChildDirectoryCursor(RoutedDirectoryCursor);
@@ -97,7 +104,7 @@ struct Resolved {
     path: PathBuf,
 }
 
-/// Opt into mount-aware direct NFS acceleration. Unlike [`Posix`], eligible
+/// Opt into mount-aware direct NFS acceleration. Unlike [`crate::posix::Posix`], eligible
 /// NFSv4 AUTH_SYS mounts use a separate client and vectorized COMPOUNDs.
 ///
 /// # Consistency
@@ -107,6 +114,8 @@ struct Resolved {
 /// acceleration. Use `Posix` when kernel coherency semantics are required.
 pub struct Auto {
     root: PathBuf,
+    root_anchor: Arc<fs::File>,
+    root_identity: Option<vfsi_nfs::mount::MountAnchor>,
     mounted: FsClient<LocalBackend>,
     connections: Mutex<HashMap<u64, NfsConnection>>,
     retired_connections: Mutex<Vec<Weak<routing::NfsConnectionState>>>,
@@ -124,7 +133,9 @@ impl std::fmt::Debug for Auto {
 }
 
 mod routing;
-use routing::{MountTable, NfsConnection, Route, read_mounts};
+#[cfg(test)]
+use routing::read_mounts;
+use routing::{MountTable, NfsConnection, Route};
 use vfsi_nfs::mount::AuthSysIdentity;
 mod handles;
 pub use handles::{AutoDir, AutoFile};

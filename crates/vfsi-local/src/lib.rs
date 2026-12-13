@@ -233,7 +233,7 @@ pub struct LocalBackend {
     /// without Linux's dirfd-relative `openat2` resolution.
     #[cfg(any(not(target_os = "linux"), test))]
     root_canon: PathBuf,
-    root_dir: File,
+    root_dir: Arc<File>,
     cwd: PathBuf,
     next_fd: i32,
     open_files: HashMap<i32, LocalOpen>,
@@ -548,6 +548,13 @@ impl LocalBackend {
         local_filesystem_stats(fd, index)
     }
 
+    /// Share the pinned resolution anchor with the Linux mount router.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn root_anchor(&self) -> Arc<File> {
+        Arc::clone(&self.root_dir)
+    }
+
     /// Open an existing directory with an explicit synchronous executor.
     pub fn new(root: PathBuf, engine: impl io::DescriptorIo + 'static) -> VfResult<Self> {
         let root_error = |error: std::io::Error| {
@@ -570,7 +577,7 @@ impl LocalBackend {
             root: root_canon.clone(),
             #[cfg(any(not(target_os = "linux"), test))]
             root_canon,
-            root_dir,
+            root_dir: Arc::new(root_dir),
             cwd: PathBuf::new(),
             next_fd: 0,
             open_files: HashMap::new(),
@@ -1340,6 +1347,26 @@ impl LocalBackend {
                 times = times.set_modified(Self::system_time(a.mtime_sec, a.mtime_nsec, i)?);
             }
             file.set_times(times)?;
+        }
+        Ok(())
+    }
+
+    fn check_setattr_admission(&self, masks: AttrMask) -> vfsi_core::OpResult<()> {
+        const SETTABLE: AttrMask = AttrMask::MODE
+            .union(AttrMask::SIZE)
+            .union(AttrMask::ATIME)
+            .union(AttrMask::MTIME)
+            .union(AttrMask::UID)
+            .union(AttrMask::GID);
+        if !SETTABLE.contains(masks) {
+            return Err(vfsi_core::OpError::not_attempted(std::io::Error::from(
+                std::io::ErrorKind::Unsupported,
+            )));
+        }
+        if masks.contains(AttrMask::SIZE) {
+            self.io
+                .check_write_admission()
+                .map_err(vfsi_core::OpError::not_attempted)?;
         }
         Ok(())
     }
@@ -2999,56 +3026,23 @@ impl VectorBackend for LocalBackend {
     }
 
     fn vsetattrs_raw_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
-        const SETTABLE: AttrMask = AttrMask::MODE
-            .union(AttrMask::SIZE)
-            .union(AttrMask::ATIME)
-            .union(AttrMask::MTIME)
-            .union(AttrMask::UID)
-            .union(AttrMask::GID);
         Ok(attrs
             .iter()
             .enumerate()
             .map(|(i, a)| {
-                if !a.masks.difference(SETTABLE).is_empty() {
-                    return Err(vfsi_core::OpError::not_attempted(std::io::Error::from(
-                        std::io::ErrorKind::Unsupported,
-                    )));
-                }
-                if a.masks.contains(AttrMask::SIZE) {
-                    self.io
-                        .check_write_admission()
-                        .map_err(vfsi_core::OpError::not_attempted)?;
-                }
-                (|| {
-                    self.setattr_one(a, i)?;
-                    Ok(())
-                })()
-                .map_err(|cause: std::io::Error| vfsi_core::OpError::failed(cause, None))
+                self.check_setattr_admission(a.masks)?;
+                self.setattr_one(a, i)
+                    .map_err(|cause| vfsi_core::OpError::failed(cause, None))
             })
             .collect())
     }
 
     fn vsetattrs_raw_nofollow_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
-        const SETTABLE: AttrMask = AttrMask::MODE
-            .union(AttrMask::SIZE)
-            .union(AttrMask::ATIME)
-            .union(AttrMask::MTIME)
-            .union(AttrMask::UID)
-            .union(AttrMask::GID);
         Ok(attrs
             .iter()
             .enumerate()
             .map(|(i, a)| {
-                if !a.masks.difference(SETTABLE).is_empty() {
-                    return Err(vfsi_core::OpError::not_attempted(std::io::Error::from(
-                        std::io::ErrorKind::Unsupported,
-                    )));
-                }
-                if a.masks.contains(AttrMask::SIZE) {
-                    self.io
-                        .check_write_admission()
-                        .map_err(vfsi_core::OpError::not_attempted)?;
-                }
+                self.check_setattr_admission(a.masks)?;
                 let mut applying = false;
                 (|| {
                     if a.file.is_fd() {

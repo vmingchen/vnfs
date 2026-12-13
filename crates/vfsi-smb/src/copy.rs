@@ -325,8 +325,7 @@ fn decode_copy_source_close(
         });
     let close = match close {
         Ok(frame) => {
-            let result = require_status(&frame, Command::Close, 0)
-                .map_err(|cause| wire_failure(cause, None));
+            let result = compound_close_status(&frame);
             if close_can_fallback(&result)
                 || frame.header.command == Command::Close
                     && query_rejection == Some(frame.header.status)

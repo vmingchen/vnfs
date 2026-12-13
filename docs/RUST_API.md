@@ -61,16 +61,25 @@ client's traversal limits unless you override them.
 
 | Result | Helper |
 | --- | --- |
-| One shallow listing per root, all required | `read_dirs(paths)` |
+| One shallow listing per root, all required | `read_dirs(paths)` or `read_dirs_batch(paths, options)` |
 | Independent shallow outcomes with selected fields | `read_dirs_each(paths, options)` |
 | Recursive listings grouped by root | `read_trees(paths, options)` |
 | Bounded owned pages or borrowed entries | `visit_dir_pages`, `visit_entries` |
 | Events for one root, with optional sorting or pruning | `walk`, `walk_with_errors` |
 
 `read_dirs_each` rejects recursive options. Duplicate inputs get separate slots.
-A failed root discards its partial pages. Check sparse metadata with
-`Attrs::require`. The older `read_dirs_with_options` keeps its grouped return
-shape for both shallow and recursive calls.
+A failed root discards its partial pages. On `VfsiExt`, use
+`with_fields(requested).with_required_fields(required)` to request both
+sets and reject missing required metadata before delivering the affected page.
+Raw `Vfsi` operations request the union and leave checks to `Attrs::require`.
+Use `options.remaining_after(fs.limits(), pending_entries, pending_bytes)`
+to reserve space for a traversal stack. Pass the original options each time.
+
+The hidden strict batch aliases have been removed. Use the documented
+`*_batch` methods, e.g. `attrs_batch` for `getattrs_all` and `copy_batch` for
+`copies_all`. Use `walk`, `walk_with_errors`, `visit_dir_pages` and
+`visit_entries` for the former `listdir`, `listdir_with_errors`,
+`listdirs_all` and `visit_entries_with_options` respectively.
 
 `Vfsi::vlistdirs` handles both shallow and recursive visits through
 `ListDirOptions`. Shallow is the default; `.with_recursive(true)` enables descent.
@@ -495,7 +504,7 @@ with ListDirOptions::with_fields to request their backend and decoding work.
 Allocating directory APIs are bounded for the same reason. `VfsiExt::read_dir`
 uses finite entry and combined-path-byte defaults; `read_dir_with_options` and
 `ListDirOptions` select tighter limits or explicitly opt into unlimited
-collection. `read_dirs_with_options` applies these limits across the entire
+collection. `read_dirs_batch` applies these limits across the entire
 returned vector. Use `read_trees(&[root], ListDirOptions::new())`
 for recursive collection with the default depth limit. The result contains
 one tree per input root. NFS multi-directory listing

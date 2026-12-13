@@ -293,7 +293,20 @@ impl TreeBuilder {
                 .collect();
             let write = fs
                 .write_batch(&writes, crate::WriteOptions::new().with_write_all(true))
-                .map(|_| ())
+                .and_then(|outputs| {
+                    // These handles are exclusively created, never append-mode.
+                    // A complete byte count at another offset is still a bad write.
+                    if let Some(index) = outputs
+                        .iter()
+                        .position(|output| output.bytes_written != 0 && output.offset != 0)
+                    {
+                        return Err(IndexedError::at(
+                            index,
+                            vfsi_core::internal::errors::invalid_reply("misplaced tree write"),
+                        ));
+                    }
+                    Ok(())
+                })
                 .map_err(|e| entry_error(e, batch, &self.entries));
             drop(writes);
             let close = fs

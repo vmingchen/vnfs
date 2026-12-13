@@ -24,6 +24,9 @@ with SmbClient(
     results, errors = client.stat_many(["/a", "/b", "/c"])
 ```
 
+Use `client.close_many([fd])` to release a descriptor returned by `client.open()`.
+Exiting the context manager closes the client.
+
 This package deliberately has no fsspec dependency. Install `vsmbfs` for the
 fsspec-compatible filesystem API. Rust applications should use the separate
 `vfsi-smb` crate.

@@ -225,6 +225,20 @@ class BenchmarkTests(unittest.TestCase):
                 {'kernel', 'frozen-vfsi', 'candidate-vfsi'})
             self.assertEqual(sum(command[command.index('--binary')+1] == str(binary) for command in commands), 10)
 
+    def test_shared_cargo_target_rejected_before_trials(self):
+        import compare
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            published = root/'published.json'
+            published.write_text(json.dumps({'provenance': {'binary_sha256': 'frozen'}}))
+            args = SimpleNamespace(pairs=3, captures=1, output=root/'results',
+                frozen=root/'frozen', candidate=root/'candidate', baseline_results=published)
+            binary = root/'target/release/du'
+            with mock.patch.object(compare.run, 'build', return_value=(binary, {'binary_sha256': 'frozen'})), \
+                 mock.patch.object(compare, 'build_candidate', return_value=(binary, {'binary_sha256': 'candidate'})), \
+                 self.assertRaisesRegex(ValueError, 'separate Cargo target directories'):
+                compare.main(args)
+
     def test_candidate_is_rebuilt_before_source_provenance_is_recorded(self):
         import compare
         class SnapshotReached(Exception):
@@ -519,11 +533,19 @@ class BenchmarkTests(unittest.TestCase):
     def test_count_rpc_pdus_not_tcp_packets(self):
         lines = [row(runner.CLIENT, '4000', '2049', '0,0', '0x1,0x2', '100003,100003', '1,1', '53,22,26,53,22,9'),
                  row(runner.SERVER, '2049', '4000', '1,1', '0x1,0x2')]
-        summary, records = runner.rpc_summary(lines)
+        summary = runner.rpc_summary(lines)
         self.assertEqual(summary['rpc_calls'], 2)
         self.assertEqual(summary['procedures'], {'1': 2})
         self.assertEqual(summary['request_opcodes']['53'], 2)
-        self.assertEqual(len(records), 2)
+        self.assertEqual(summary['unique_rpc_calls'], 2)
+
+    def test_matching_empty_fields_do_not_establish_rpc_identity(self):
+        for port, xid, procedure in [('', '1', '1'), ('4', '', '1'), ('4', '1', '')]:
+            with self.subTest(port=port, xid=xid, procedure=procedure):
+                call = row(runner.CLIENT, port, '2049', '0', xid, '100003', procedure)
+                reply = row(runner.SERVER, '2049', port, '1', xid)
+                with self.assertRaisesRegex(ValueError, 'missing RPC'):
+                    runner.rpc_summary([call, reply])
 
     def test_unmatched_or_ambiguous_capture_rejected(self):
         for lines in [[], [row(runner.CLIENT, '4', '2049', '0', '1', '100003', '1')],
@@ -535,7 +557,7 @@ class BenchmarkTests(unittest.TestCase):
     def test_retries_count_as_actual_calls(self):
         call = row(runner.CLIENT, '4', '2049', '0', '1', '100003', '1')
         reply = row(runner.SERVER, '2049', '4', '1', '1')
-        summary, _ = runner.rpc_summary([call, reply, call, reply])
+        summary = runner.rpc_summary([call, reply, call, reply])
         self.assertEqual(summary['rpc_calls'], 2)
         self.assertEqual(summary['unique_rpc_calls'], 1)
         self.assertEqual(summary['repeated_xids'], 1)

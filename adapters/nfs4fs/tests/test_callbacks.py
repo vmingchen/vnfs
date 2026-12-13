@@ -1,7 +1,6 @@
 """Progress callback coverage for vectorized fsspec transfers."""
 
 import errno
-from contextlib import nullcontext
 
 import pytest
 from fsspec.callbacks import Callback
@@ -364,12 +363,7 @@ def test_caught_callback_failure_discards_only_its_transaction_writer(
             return super().relative_update(inc)
 
     with fs.transaction:
-        outcome = (
-            nullcontext()
-            if failure_at == "suppressed_chunk"
-            else pytest.raises(OSError)
-        )
-        with outcome as caught:
+        with pytest.raises(OSError) as caught:
             if operation == "pipe":
                 fs.pipe(
                     {"/first": b"ok", "/second": b"unpublished payload"},
@@ -377,10 +371,48 @@ def test_caught_callback_failure_discards_only_its_transaction_writer(
                 )
             else:
                 fs.put([first, second], ["/first", "/second"], callback=Progress())
-        if caught is not None:
-            assert caught.value is failure
+        assert caught.value is failure
         assert not hasattr(failure, "index")
 
     assert fs.cat_file("/first") == b"ok"
     assert not fs.exists("/second")
+    assert not fs._client._fds
+
+
+@pytest.mark.parametrize("operation", ["cat", "recursive", "get", "put"])
+def test_child_callback_cannot_hide_an_interrupted_transfer(
+    dummy_fs, tmp_path, operation
+):
+    fs = dummy_fs
+    fs.mkdir("/src")
+    fs.pipe_file("/src/file", b"payload")
+    fs.max_batch_bytes = 4
+    fs.transfer_chunk_size = 2
+    local = tmp_path / "local-file"
+    cause = RuntimeError("interrupted")
+
+    class Child(Callback):
+        def relative_update(self, increment=1):
+            raise cause
+
+        def __exit__(self, *args):
+            return True
+
+    class Parent(Callback):
+        def branched(self, *args, **kwargs):
+            return Child()
+
+    callback = Parent()
+    with pytest.raises(RuntimeError) as caught:
+        if operation == "cat":
+            fs.cat(["/src/file"], callback=callback)
+        elif operation == "recursive":
+            fs.cat("/src", recursive=True, callback=callback)
+        elif operation == "get":
+            fs.get("/src/file", local, callback=callback)
+        else:
+            local.write_bytes(b"payload")
+            fs.put(local, "/uploaded", callback=callback)
+    assert caught.value is cause
+    assert callback.value == 0
     assert not fs._client._fds

@@ -1076,7 +1076,7 @@ pub fn run_pruning_suite(
     let mut counts = [0; 2];
     let mut pages = 0;
     let done = fs
-        .listdirs_all(&roots, options, |index, page| {
+        .visit_dir_pages(&roots, options, |index, page| {
             assert_eq!(page.path, Path::new(&roots[index]));
             counts[index] += page.entries.len();
             pages += 1;
@@ -1095,7 +1095,7 @@ pub fn run_pruning_suite(
         let mut delivered_entries = 0;
         let mut delivered_bytes = 0;
         let error = fs
-            .listdirs_all(&roots, policy, |_, page| {
+            .visit_dir_pages(&roots, policy, |_, page| {
                 delivered_entries += page.entries.len();
                 delivered_bytes += page
                     .entries
@@ -1125,7 +1125,7 @@ pub fn run_pruning_suite(
     }
     for fail in [false, true] {
         let mut calls = 0;
-        let result = fs.listdirs_all(
+        let result = fs.visit_dir_pages(
             &roots,
             options.with_recursive(recursive_supported),
             |_, _| {
@@ -1155,7 +1155,7 @@ pub fn run_pruning_suite(
     }
     if !recursive_supported {
         let error = fs
-            .listdirs_all(
+            .visit_dir_pages(
                 &roots,
                 options.with_recursive(true),
                 |_, _| -> VfResult<ListDirControl> {
@@ -1168,7 +1168,7 @@ pub fn run_pruning_suite(
     }
     // Pruning on *every* page precedes the depth check and all child I/O,
     // even on backends which cannot safely reopen a child directory.
-    fs.listdirs_all(
+    fs.visit_dir_pages(
         &roots[..1],
         options
             .with_recursive(true)
@@ -1187,7 +1187,7 @@ pub fn run_pruning_suite(
     let mut admitted = HashSet::new();
     let mut pruned = HashSet::new();
     let mut visited = HashSet::new();
-    let result = fs.listdirs_all(&roots[..1], options.with_recursive(true), |_, page| {
+    let result = fs.visit_dir_pages(&roots[..1], options.with_recursive(true), |_, page| {
         visited.insert(page.path.clone());
         let mut excluded = Vec::new();
         for entry in page.entries {

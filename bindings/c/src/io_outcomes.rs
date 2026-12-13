@@ -45,6 +45,35 @@ unsafe fn initialize_io_results<'a>(
     }
 }
 
+/// Return exactly one outcome per submitted input. A malformed reply cannot
+/// be matched to any input, even when it contains some successful results.
+fn dispatch_io<T>(
+    fs: &vfsi_fs,
+    count: usize,
+    submit: impl FnOnce(&mut dyn BindingBackend) -> vfsi_sync::VecResult<T>,
+) -> std::io::Result<impl Iterator<Item = Result<T, OpError>>> {
+    let mut backend = lock_or_io(&fs.fs)?;
+    // Move the guard inside the unwind boundary so a panic poisons the mutex.
+    let dispatched =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || submit(&mut **backend)));
+    let mut outcomes = match dispatched {
+        Ok(result) => Some(result?.into_iter()),
+        Err(_) => None,
+    };
+    let malformed = outcomes.as_ref().is_some_and(|items| items.len() != count);
+    Ok((0..count).map(move |_| {
+        let cause = match &mut outcomes {
+            None => vfsi_core::internal::errors::transport(
+                vfsi_core::TransportKind::Other,
+                "backend panicked after dispatch",
+            ),
+            Some(_) if malformed => invalid_backend_reply("invalid vector outcome count"),
+            Some(items) => return items.next().expect("validated count"),
+        };
+        Err(OpError::unknown(cause, None))
+    }))
+}
+
 /// Independent positioned reads. A successful return means the batch was accepted:
 /// inspect every item, including siblings after failures. A return error rejects
 /// the batch before dispatch. got includes confirmed failed prefixes;
@@ -109,49 +138,20 @@ pub unsafe extern "C" fn vfsi_preadv_ex(
         if requests.is_empty() {
             return vfsi_result::success(count);
         }
-        let mut backend = match lock_or_io(&fs.fs) {
-            Ok(b) => b,
-            Err(e) => return vfsi_result::from_error(e),
-        };
-        let requests_ref = &requests;
-        // Move the guard into the unwind boundary so a backend panic poisons
-        // its mutex before we translate the submitted inputs to Unknown.
-        let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            backend.vread_impl(requests_ref)
-        }));
-        let outcomes = match dispatched {
-            Ok(Ok(results)) => results,
-            Ok(Err(error)) => return vfsi_result::from_error(error),
-            Err(_) => (0..requests.len())
-                .map(|_| {
-                    Err(OpError::unknown(
-                        vfsi_core::internal::errors::transport(
-                            vfsi_core::TransportKind::Other,
-                            "backend panicked after dispatch",
-                        ),
-                        None,
-                    ))
-                })
-                .collect(),
-        };
-        let malformed = outcomes.len() != requests.len();
-        let mut outcomes = outcomes.into_iter();
-        for (local, index) in indices.iter().copied().enumerate() {
-            let outcome = if malformed {
-                Err(OpError::unknown(
-                    invalid_backend_reply("invalid vector outcome count"),
-                    None,
-                ))
-            } else {
-                outcomes.next().expect("validated count").and_then(|value| {
-                    super::io::validate_c_read_results(
-                        &requests[local..local + 1],
-                        std::slice::from_ref(&value),
-                    )
-                    .map_err(|cause| OpError::unknown(cause, None))?;
-                    Ok(value)
-                })
+        let outcomes =
+            match dispatch_io(fs, requests.len(), |backend| backend.vread_impl(&requests)) {
+                Ok(outcomes) => outcomes,
+                Err(error) => return vfsi_result::from_error(error),
             };
+        for (local, (index, outcome)) in indices.into_iter().zip(outcomes).enumerate() {
+            let outcome = outcome.and_then(|value| {
+                super::io::validate_c_read_results(
+                    &requests[local..local + 1],
+                    std::slice::from_ref(&value),
+                )
+                .map_err(|cause| OpError::unknown(cause, None))?;
+                Ok(value)
+            });
             match outcome {
                 Ok(value) => {
                     if !value.data.is_empty() {
@@ -303,59 +303,30 @@ pub unsafe extern "C" fn vfsi_pwritev_ex(
                 )
             })
             .collect();
-        let mut backend = match lock_or_io(&fs.fs) {
-            Ok(b) => b,
-            Err(e) => return vfsi_result::from_error(e),
-        };
-        let requests_ref = &requests;
-        // Move the guard into the unwind boundary so a backend panic poisons
-        // its mutex before we translate the submitted inputs to Unknown.
-        let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            backend.vwrite_impl(requests_ref)
-        }));
-        let outcomes = match dispatched {
-            Ok(Ok(results)) => results,
-            Ok(Err(error)) => return vfsi_result::from_error(error),
-            Err(_) => (0..requests.len())
-                .map(|_| {
-                    Err(OpError::unknown(
-                        vfsi_core::internal::errors::transport(
-                            vfsi_core::TransportKind::Other,
-                            "backend panicked after dispatch",
-                        ),
-                        None,
-                    ))
-                })
-                .collect(),
-        };
-        let malformed = outcomes.len() != requests.len();
-        let mut outcomes = outcomes.into_iter();
-        for (local, index) in indices.iter().copied().enumerate() {
-            let outcome = if malformed {
-                Err(OpError::unknown(
-                    invalid_backend_reply("invalid vector outcome count"),
-                    None,
-                ))
-            } else {
-                outcomes.next().expect("validated count").and_then(|value| {
-                    super::io::validate_c_write_results(
-                        &requests[local..local + 1],
-                        std::slice::from_ref(&value),
-                    )
-                    .map_err(|cause| OpError::unknown(cause, None))?;
-                    if value
-                        .offset
-                        .checked_add(value.bytes_written as u64)
-                        .is_none()
-                    {
-                        return Err(OpError::unknown(
-                            invalid_backend_reply("write offset overflow"),
-                            None,
-                        ));
-                    }
-                    Ok(value)
-                })
+        let outcomes =
+            match dispatch_io(fs, requests.len(), |backend| backend.vwrite_impl(&requests)) {
+                Ok(outcomes) => outcomes,
+                Err(error) => return vfsi_result::from_error(error),
             };
+        for (local, (index, outcome)) in indices.into_iter().zip(outcomes).enumerate() {
+            let outcome = outcome.and_then(|value| {
+                super::io::validate_c_write_results(
+                    &requests[local..local + 1],
+                    std::slice::from_ref(&value),
+                )
+                .map_err(|cause| OpError::unknown(cause, None))?;
+                if value
+                    .offset
+                    .checked_add(value.bytes_written as u64)
+                    .is_none()
+                {
+                    return Err(OpError::unknown(
+                        invalid_backend_reply("write offset overflow"),
+                        None,
+                    ));
+                }
+                Ok(value)
+            });
             match outcome {
                 Ok(value) => {
                     ops[index].wrote = value.bytes_written;

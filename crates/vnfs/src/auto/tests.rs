@@ -212,29 +212,25 @@ fn child_seeds_recheck_routing_and_keep_owner_validation() {
             saved.backend_path = "/obsolete".into();
         }
         let seed = vfsi_sync::DirPageCursor::new(RoutedChildDirectoryCursor(saved));
-        let (page, _, _) = {
-            let page_inputs: &[&Path] = &[Path::new("/dir")];
-            vfsi_core::internal::collect_vec_result(
-                client.read_dir_pages_with_fields(
-                    page_inputs,
-                    Attributes::MODE,
-                    vec![Some(seed)],
-                    1,
-                    10,
-                    true,
-                ),
-                page_inputs.len(),
+        let result = client
+            .read_dir_pages_with_fields(
+                &[Path::new("/dir")],
+                Attributes::MODE,
+                vec![Some(seed)],
+                1,
+                10,
+                true,
             )
-        }
-        .unwrap()
-        .remove(0);
-        assert_eq!(page.entries.len(), 1);
+            .unwrap()
+            .remove(0);
         if reroute {
-            assert_eq!(
-                page.entries, first.entries,
-                "changed routing must start a fresh page"
-            );
+            let error = result
+                .err()
+                .expect("changed routing invalidates an anchored child");
+            assert_eq!(crate::test_native_code(error.cause()), libc::ESTALE as u32);
         } else {
+            let (page, _, _) = result.unwrap();
+            assert_eq!(page.entries.len(), 1);
             assert_ne!(
                 page.entries, first.entries,
                 "unchanged routing must preserve the cursor"
@@ -344,6 +340,41 @@ fn live_retained_directory_cursor_rechecks_filesystem_credentials() {
         identity: Arc::new(()),
         credentials: credentials.clone(),
     });
+    let resolved = |path: PathBuf| Resolved {
+        route: Route::Nfs(connection.clone()),
+        path,
+    };
+    let first = path.join("first");
+    let mut file = client
+        .vopen_resolved(
+            &[OpenOp::new(&first, OpenFlags::READ)],
+            &[resolved(first.clone())],
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    let mut dir = client
+        .vopen_dirs_resolved(&[&path], &[resolved(path.clone())])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    let change_identity = || {
+        // SAFETY: only this isolated test thread changes fsuid. Restore it on unwind.
+        RestoreFsuid(unsafe { libc::setfsuid(65534) } as libc::uid_t)
+    };
+    let before_close = telemetry.snapshot().calls;
+    let previous = change_identity();
+    let file_close = file.try_close();
+    let dir_close = dir.try_close();
+    drop(previous);
+    let after_close = telemetry.snapshot().calls;
+    let retained = !file.is_closed() && !dir.is_closed();
+    file.try_close().unwrap();
+    dir.try_close().unwrap();
+    let previous = change_identity();
+    file.try_close().unwrap();
+    dir.try_close().unwrap();
+    drop(previous);
     let mut outcomes = Vec::new();
     for (changed, index, child) in [
         (false, 0, false),
@@ -368,6 +399,7 @@ fn live_retained_directory_cursor_rechecks_filesystem_credentials() {
         .unwrap()
         .remove(0);
         let saved = RoutedDirectoryCursor {
+            mounted_children: None,
             route: Route::Nfs(connection.clone()),
             backend_path: path.clone(),
             public_path: path.clone(),
@@ -380,12 +412,7 @@ fn live_retained_directory_cursor_rechecks_filesystem_credentials() {
             vfsi_sync::DirPageCursor::new(saved)
         };
         let before = telemetry.snapshot().calls;
-        let previous = changed.then(|| {
-            // SAFETY: setfsuid affects only this isolated calling thread; the
-            // guard restores the exact prior identity, including on unwind.
-            let previous = unsafe { libc::setfsuid(65534) };
-            RestoreFsuid(previous as libc::uid_t)
-        });
+        let previous = changed.then(change_identity);
         let mismatched = AuthSysIdentity::current().as_ref() != Some(&credentials);
         let mut paths = Vec::new();
         let mut cursors = Vec::new();
@@ -410,6 +437,17 @@ fn live_retained_directory_cursor_rechecks_filesystem_credentials() {
     // Remove only the successfully created remote fixture before assertions.
     remote.remove_dir_all(&path).unwrap();
     assert_eq!(AuthSysIdentity::current().as_ref(), Some(&credentials));
+    for result in [file_close, dir_close] {
+        assert_eq!(
+            crate::test_native_code(&result.unwrap_err()),
+            libc::EACCES as u32
+        );
+    }
+    assert!(retained);
+    assert_eq!(
+        before_close, after_close,
+        "explicit close must not dispatch"
+    );
     for (changed, index, mismatched, before, after, result) in outcomes {
         assert_eq!(mismatched, changed);
         if changed {
@@ -743,7 +781,7 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
     std::os::unix::fs::symlink("one", root.join("link")).unwrap();
     let metadata = client
         .mounted
-        .getattrs_all(
+        .attrs_batch(
             &[Path::new("/one"), Path::new("/link")],
             crate::AttrsOptions::new().with_follow_final_symlink(false),
         )
@@ -752,7 +790,7 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
     assert_eq!(metadata[1].file_type(), crate::FileType::Symlink);
     let error = client
         .mounted
-        .getattrs_all(
+        .attrs_batch(
             &[Path::new("/one"), Path::new("/missing")],
             crate::AttrsOptions::new().with_follow_final_symlink(false),
         )
@@ -1308,7 +1346,7 @@ fn live_transfer_identity_queries_batch_existing_direct_paths() {
         require_live_direct_route(&client, path);
     }
     let attrs = client
-        .getattrs_all(
+        .attrs_batch(
             &paths,
             crate::AttrsOptions::new().with_fields(crate::Attributes::identity()),
         )
@@ -1754,7 +1792,15 @@ fn live_changed_auto_limits_apply_to_cached_connections_and_open_handles() {
             crate::ErrorKind::FileTooLarge
         );
         assert_eq!(buffer, [0xff; 6]);
+        // Keep live routes available for cleanup, but do not let repeated
+        // policy changes accumulate allocations for expired route versions.
+        drop(cached);
+        drop(updated);
+        let client = client.with_limits(ResourceLimits::new());
+        assert_eq!(client.retired_connections.lock().unwrap().len(), 1);
         file.close().unwrap();
+        let client = client.with_limits(ResourceLimits::new());
+        assert!(client.retired_connections.lock().unwrap().is_empty());
     }
     fs::remove_file(path).unwrap();
     assert!(
@@ -1928,7 +1974,7 @@ fn live_auto_traversal_charges_public_path_bytes() {
         )
         .map(|mut trees| trees.remove(0));
     let mut dir_bytes = 0;
-    let dir = client.listdir(
+    let dir = client.walk(
         &root,
         ListDirOptions::new().with_max_path_bytes(backend_entries),
         |entry| {
@@ -1937,7 +1983,7 @@ fn live_auto_traversal_charges_public_path_bytes() {
         },
     );
     let mut tree_bytes = root.as_os_str().len();
-    let tree = client.listdir(
+    let tree = client.walk(
         &root,
         crate::ListDirOptions::new()
             .with_recursive(true)
@@ -1962,7 +2008,7 @@ fn live_auto_traversal_charges_public_path_bytes() {
     );
     assert!(
         client
-            .listdir(
+            .walk(
                 &root,
                 ListDirOptions::new().with_max_path_bytes(public_entries),
                 |_| Ok(vfsi_core::api::WalkControl::Continue)
@@ -1971,7 +2017,7 @@ fn live_auto_traversal_charges_public_path_bytes() {
     );
     assert_eq!(
         client
-            .listdir(
+            .walk(
                 &root,
                 crate::ListDirOptions::new()
                     .with_recursive(true)
@@ -2045,6 +2091,41 @@ fn live_remove_contents_respects_nested_mounts() {
         .expect("VFSI_AUTO_TEST_NESTED_ROOT is required for this ignored integration test");
     let client = Auto::new("/").unwrap();
     require_live_direct_route(&client, Path::new(&root));
+    // Two covered siblings force at least one exclusion onto a continuation.
+    // The plain sibling proves the parent was enumerated directly.
+    let parent = Path::new(&root).parent().unwrap();
+    let mut expected = HashSet::from([
+        PathBuf::from(&root),
+        parent.join("second"),
+        parent.join("plain"),
+    ]);
+    let mut cursor = None;
+    loop {
+        let page = client
+            .vlistdir_pages(
+                &[parent],
+                vec![cursor],
+                ListDirOptions::new(),
+                std::num::NonZeroUsize::MIN,
+            )
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        for entry in &page.listing.entries {
+            assert!(expected.remove(entry.path()));
+            if entry.path() == parent.join("plain") {
+                assert_eq!(page.children.len(), 1);
+                assert_eq!(page.children[0].path(), entry.path());
+            } else {
+                assert!(page.children.is_empty());
+            }
+        }
+        cursor = page.continuation;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(expected.is_empty());
     let route = client.resolve(Path::new(&root), &read_mounts(false));
     let Route::Nfs(connection) = route.route else {
         panic!("expected parent direct route");
@@ -2284,7 +2365,7 @@ fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_cop
     client.write(&source, b"original").unwrap();
     assert!(
         client
-            .copies_all(&[(&source, &destination)], crate::CopyOptions::default())
+            .copy_batch(&[(&source, &destination)], crate::CopyOptions::default())
             .unwrap_err()
             .cause()
             .kind()
@@ -2294,7 +2375,7 @@ fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_cop
     assert_eq!(
         crate::test_native_code(
             client
-                .hardlinks_all(&[(&source, &destination)])
+                .hard_link_batch(&[(&source, &destination)])
                 .unwrap_err()
                 .cause()
         ),
@@ -2303,7 +2384,7 @@ fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_cop
     assert_eq!(
         crate::test_native_code(
             client
-                .renames_all(&[(&source, &destination)], Default::default())
+                .rename_batch(&[(&source, &destination)], Default::default())
                 .unwrap_err()
                 .cause()
         ),
@@ -2798,4 +2879,152 @@ fn live_directory_open_results_keep_siblings_across_route_cohorts() {
         dir.close().unwrap();
     }
     remote.remove_dir_all(&base).unwrap();
+}
+
+#[test]
+#[ignore = "requires VFSI_AUTO_TEST_MOUNT pointing to a direct NFS mount"]
+fn live_auto_root_replacement_keeps_original_directory() {
+    let mount = std::env::var("VFSI_AUTO_TEST_MOUNT").expect("mount fixture");
+    let temp = tempfile::tempdir_in(mount).unwrap();
+    let root = temp.path().join("root");
+    let old = temp.path().join("old");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"original").unwrap();
+    let client = Auto::new(&root).unwrap();
+    assert!(matches!(
+        client.route_for("/file"),
+        AutoRoute::DirectNfs { .. }
+    ));
+    fs::rename(&root, &old).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"replacement").unwrap();
+
+    assert_eq!(client.route_for("/file"), AutoRoute::Posix);
+    assert_eq!(client.read("/file").unwrap(), b"original");
+    let mut files = client
+        .open_batch(&[OpenOp::new("/file", OpenFlags::READ)])
+        .unwrap();
+    assert!(matches!(files[0].route, Route::Posix));
+    client.close_batch(&mut files).unwrap();
+    client.write("/file", b"changed").unwrap();
+    assert_eq!(fs::read(old.join("file")).unwrap(), b"changed");
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"replacement");
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
+#[ignore = "requires VFSI_AUTO_TEST_MOUNT pointing to a direct NFS mount"]
+fn live_write_all_keeps_dependencies_across_route_boundaries() {
+    use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
+    let mount = std::env::var("VFSI_AUTO_TEST_MOUNT").unwrap();
+    let remote = tempfile::tempdir_in(mount).unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let path = remote.path().join("target");
+    let other = local.path().join("other");
+    fs::write(&path, b"").unwrap();
+    fs::write(&other, b"").unwrap();
+    let client = Auto::new("/").unwrap();
+    let Route::Nfs(connection) = client.resolve(&path, &read_mounts(false)).route else {
+        panic!("expected a direct route");
+    };
+    let mut backend = vfsi_nfs::NfsClientBuilder::new(connection.spec.server.as_ref())
+        .root(&connection.spec.export)
+        .minor_version(Some(connection.spec.minor))
+        .connect()
+        .unwrap();
+    let fault = Arc::new(FaultScript::one(
+        OpenFaultPoint::AfterWriteCompoundReply { first: 0 },
+        vfsi_core::internal::errors::transport(crate::TransportKind::Other, "lost WRITE reply"),
+    ));
+    backend.set_fault_injector(fault.clone());
+    client.connections.lock().unwrap().insert(
+        connection.spec.id,
+        Arc::new(routing::NfsConnectionState {
+            client: FsClient::new(backend),
+            ..(*connection).clone()
+        }),
+    );
+    let mut files = client
+        .open_batch(&[&path, &other].map(|p| OpenOp::new(p, OpenFlags::WRITE)))
+        .unwrap();
+    assert!(matches!(files[0].route(), AutoRoute::DirectNfs { .. }));
+    assert_eq!(files[1].route(), AutoRoute::Posix);
+    let result = client
+        .vwrite(
+            &[
+                crate::WriteOp::at(&files[0], 0, b"first"),
+                crate::WriteOp::at(&files[1], 0, b"other"),
+                crate::WriteOp::at(&files[0], 0, b"later"),
+            ],
+            crate::WriteOptions::new().with_write_all(true),
+        )
+        .unwrap();
+    client.close_batch(&mut files).unwrap();
+    assert!(fault.is_consumed());
+    assert_eq!(
+        result[0].as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::Unknown
+    );
+    assert_eq!(result[1].as_ref().unwrap().bytes_written, 5);
+    assert_eq!(
+        result[2].as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::NotAttempted
+    );
+    assert_eq!(client.read(&path).unwrap(), b"first");
+    assert_eq!(fs::read(&other).unwrap(), b"other");
+}
+
+#[test]
+#[ignore = "requires VFSI_AUTO_TEST_MOUNT pointing to a direct NFS mount"]
+fn live_child_seed_never_reopens_a_replacement_after_root_rename() {
+    let mount = std::env::var("VFSI_AUTO_TEST_MOUNT").unwrap();
+    let fixture = tempfile::tempdir_in(mount).unwrap();
+    let root = fixture.path().join("root");
+    let moved = fixture.path().join("moved");
+    fs::create_dir_all(root.join("parent/child")).unwrap();
+    let client = Auto::new(&root).unwrap();
+    let options = ListDirOptions::new();
+    let size = std::num::NonZeroUsize::MIN;
+    let mut page = client
+        .vlistdir_pages(&["/parent"], vec![None], options, size)
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    let seed = page.children.pop().expect("direct child seed");
+    fs::rename(&root, &moved).unwrap();
+    fs::rename(moved.join("parent"), moved.join("original")).unwrap();
+    fs::create_dir_all(moved.join("parent/child")).unwrap();
+    fs::write(moved.join("parent/child/wrong"), b"wrong").unwrap();
+    let result = client
+        .vlistdir_pages(&["/parent/child"], vec![Some(seed)], options, size)
+        .unwrap()
+        .remove(0);
+    let error = result.expect_err("must not reopen a replacement parent");
+    assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+    assert_eq!(crate::test_native_code(error.cause()), libc::ESTALE as u32);
+}
+
+#[test]
+fn direct_seeds_exclude_only_children_with_immediate_mounts() {
+    let root = tempfile::tempdir().unwrap();
+    let client = Auto::new(root.path()).unwrap();
+    let mut mounts = MountTable::default();
+    for point in [
+        "parent/covered/mount",
+        "parent/covered/second",
+        "parent/deeper/child/mount",
+        "other/unrelated/mount",
+    ] {
+        mounts.mount_points.insert(client.root.join(point));
+    }
+    let excluded = client
+        .mounted_children(Path::new("/parent"), &mounts)
+        .unwrap();
+    assert_eq!(excluded.len(), 1);
+    assert!(excluded.contains(std::ffi::OsStr::new("covered")));
+    assert!(
+        client
+            .mounted_children(Path::new("/empty"), &mounts)
+            .is_none()
+    );
 }

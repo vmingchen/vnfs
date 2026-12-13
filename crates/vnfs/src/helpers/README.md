@@ -13,6 +13,17 @@ rejects operands outside the mapping root. It is not race-free confinement or a
 kernel/direct-client cache-coherence mechanism. Keep mount configuration stable
 for the session's lifetime.
 
+Use `map_many` to stop on the first invalid path. For independent fallback,
+`mapper.map_each(paths, policy).dispatch(|valid| fs.read_dirs_each(valid, options))`
+submits only mapped paths and restores input order, including duplicates and
+local failures. `OperandPaths::new(typed, backend_root).render(entry.path())`
+restores the operand spelling for display without a filesystem lookup.
+
+On Linux, `NfsMount::discover_operand(path, policy)` selects the directory itself
+or a file's parent and returns the corresponding backend path. Use
+`mount.connect_session()` to open that snapshot. Expanding to the whole mount
+changes the root, so map operands again after expansion.
+
 For direct NFS clients, `nfs::mount::NfsMountSession::from_mount` combines mount
 discovery, connection, mount details, and local-to-remote path mapping. Use it
 when a tool needs to group paths by mount or report the discovered server while

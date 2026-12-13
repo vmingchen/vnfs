@@ -189,16 +189,8 @@ async fn set_info_on_connection(
         } = decode_open_compound_responses(
             responses,
             operations.len(),
-            |response| {
-                require_status(response, Command::Create, 0)?;
-                CreateResponse::unpack(&mut ReadCursor::new(&response.body))
-                    .map(|opened| opened.file_id)
-                    .map_err(|error| smb_error(error, 0))
-            },
-            |response| {
-                require_status(response, Command::Close, 0)
-                    .map_err(|cause| wire_failure(cause, None))
-            },
+            compound_file_id,
+            compound_close_status,
             |error| smb_error(error, 0),
             || tree.retire(),
         )
@@ -277,16 +269,11 @@ pub(super) async fn open_close_on_connection(
             responses,
             operations.len(),
             |response| {
-                require_status(response, Command::Create, 0)?;
-                let opened = CreateResponse::unpack(&mut ReadCursor::new(&response.body))
-                    .map_err(|error| smb_error(error, 0))?;
+                let opened = compound_create(response)?;
                 is_reparse_point = opened.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
                 Ok(opened.file_id)
             },
-            |response| {
-                require_status(response, Command::Close, 0)
-                    .map_err(|cause| wire_failure(cause, None))
-            },
+            compound_close_status,
             |error| smb_error(error, 0),
             || tree.retire(),
         )
@@ -378,15 +365,8 @@ async fn concurrent_file_identity_inner(
     } = decode_open_compound_responses(
         responses,
         operations.len(),
-        |response| {
-            require_status(response, Command::Create, 0)?;
-            CreateResponse::unpack(&mut ReadCursor::new(&response.body))
-                .map(|opened| opened.file_id)
-                .map_err(|error| smb_error(error, 0))
-        },
-        |response| {
-            require_status(response, Command::Close, 0).map_err(|cause| wire_failure(cause, None))
-        },
+        compound_file_id,
+        compound_close_status,
         |error| smb_error(error, 0),
         || tree.retire(),
     )
@@ -715,15 +695,8 @@ pub(super) async fn concurrent_compound_read_inner(
     } = decode_open_compound_responses(
         responses,
         operations.len(),
-        |response| {
-            require_status(response, Command::Create, 0)?;
-            CreateResponse::unpack(&mut ReadCursor::new(&response.body))
-                .map(|opened| opened.file_id)
-                .map_err(|error| smb_error(error, 0))
-        },
-        |response| {
-            require_status(response, Command::Close, 0).map_err(|cause| wire_failure(cause, None))
-        },
+        compound_file_id,
+        compound_close_status,
         |error| smb_error(error, 0),
         || tree.retire(),
     )
@@ -882,14 +855,9 @@ pub(super) async fn concurrent_compound_write_inner(
                 *collision = response.header.command == Command::Create
                     && response.header.status == NtStatus::OBJECT_NAME_COLLISION;
             }
-            require_status(response, Command::Create, 0)?;
-            CreateResponse::unpack(&mut ReadCursor::new(&response.body))
-                .map(|opened| opened.file_id)
-                .map_err(|error| smb_error(error, 0))
+            compound_file_id(response)
         },
-        |response| {
-            require_status(response, Command::Close, 0).map_err(|cause| wire_failure(cause, None))
-        },
+        compound_close_status,
         |error| smb_error(error, 0),
         || tree.retire(),
     )
@@ -997,6 +965,20 @@ pub(super) fn require_status(
             index,
         ))
     }
+}
+
+// The compound decoder validates the returned FileId before using it.
+fn compound_create(frame: &smb2::client::Frame) -> VfResult<CreateResponse> {
+    require_status(frame, Command::Create, 0)?;
+    CreateResponse::unpack(&mut ReadCursor::new(&frame.body)).map_err(|error| smb_error(error, 0))
+}
+
+fn compound_file_id(frame: &smb2::client::Frame) -> VfResult<FileId> {
+    compound_create(frame).map(|opened| opened.file_id)
+}
+
+pub(super) fn compound_close_status(frame: &smb2::client::Frame) -> OpResult<()> {
+    require_status(frame, Command::Close, 0).map_err(|cause| wire_failure(cause, None))
 }
 
 /// Validate and decode a standalone CREATE reply. An InvalidReply leaves

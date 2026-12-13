@@ -26,7 +26,7 @@ use super::{DirHandle, FileHandle};
 ///
 /// Generic application code needs a `Vfsi` bound. Import [`VfsiExt`](super::VfsiExt) for
 /// convenience operations such as `read_files`, `write_files`, and scalar open.
-/// [`VfsiExt::read_dirs_with_options`](super::VfsiExt::read_dirs_with_options) collects directory pages into vectors;
+/// [`VfsiExt::read_dirs_batch`](super::VfsiExt::read_dirs_batch) collects directory pages into vectors;
 /// [`VfsiExt::read_stream_with_options`](super::VfsiExt::read_stream_with_options) adapts streaming to a single path.
 /// Use the core vector operations above to submit multiple targets together.
 /// Extension helpers compose vectors; backend-specific execution stays

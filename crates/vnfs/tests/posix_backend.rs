@@ -26,7 +26,7 @@ fn application_walk_prunes_before_io_selects_metadata_and_allows_reentry() {
     client.write("/a", b"hello").unwrap();
     let mut visited = Vec::new();
     client
-        .listdir(
+        .walk(
             "/",
             vfsi_core::api::WalkOptions::new(
                 vfsi_core::api::ListDirOptions::default()
@@ -111,7 +111,7 @@ fn native_paged_tree_honors_budget_overrides_and_allows_reentry() {
     let mut seen = Vec::new();
     let clone = client.clone();
     let error = client
-        .listdir(
+        .walk(
             "/tree",
             vfsi_core::api::ListDirOptions::new().with_recursive(true),
             |entry| {
@@ -129,7 +129,7 @@ fn native_paged_tree_honors_budget_overrides_and_allows_reentry() {
         .with_max_entries(10);
     assert_eq!(
         client
-            .listdir("/tree", options, |entry| {
+            .walk("/tree", options, |entry| {
                 seen.push(entry.entry.path().to_path_buf());
                 Ok(vfsi_core::api::WalkControl::Continue)
             })
@@ -348,7 +348,7 @@ fn application_metadata_and_batch_mutations() {
     assert_eq!(metadata.device_id(), None);
 
     client
-        .copies_all(
+        .copy_batch(
             &[("/source-1", "/copy-1"), ("/source-2", "/copy-2")],
             vnfs::files::CopyOptions::default(),
         )
@@ -368,7 +368,7 @@ fn application_metadata_and_batch_mutations() {
     );
     assert!(client.symlink_attrs("/link-copy").unwrap().is_symlink());
     client
-        .removes_all(
+        .remove_batch(
             &["/copy-1", "/copy-2"],
             vnfs::directory::RemoveMode::Entry,
             Default::default(),
@@ -1149,7 +1149,7 @@ fn native_client_covers_idiomatic_file_and_namespace_workflows() {
     assert_eq!(metadata.permissions().unwrap().mode(), 0o600);
     file.close().unwrap();
     client
-        .setattrs_all(&[vnfs::directory::SetAttrsOp::new("/tree/nested/file")
+        .set_attrs_batch(&[vnfs::directory::SetAttrsOp::new("/tree/nested/file")
             .permissions(vnfs::directory::Permissions::from_mode(0o400))
             .len(4)])
         .unwrap();
@@ -1590,7 +1590,7 @@ fn directory_visitor_callback_can_reenter_client_and_drop_a_file() {
     let worker = std::thread::spawn(move || {
         let mut held_file = Some(held_file);
         let mut seen = 0;
-        let result = client.listdir("/tree", vfsi_core::api::ListDirOptions::new(), |entry| {
+        let result = client.walk("/tree", vfsi_core::api::ListDirOptions::new(), |entry| {
             // Both operations acquire the same backend mutex. In particular,
             // dropping an owned file must not block directory enumeration.
             assert_eq!(client.attrs(entry.entry.path())?.len(), Some(1));

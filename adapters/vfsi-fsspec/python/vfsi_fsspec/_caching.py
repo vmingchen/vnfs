@@ -139,16 +139,16 @@ class _Nfs4MMapCache(MMapCache):
         for (range_start, range_end), data in zip(ranges, fetched):
             if len(data) != range_end - range_start:
                 raise OSError(errno.EIO, "short read while filling block cache")
+            first = range_start // self.blocksize
+            stop = (range_end - 1) // self.blocksize + 1
+            self.miss_count += stop - first
+            self.total_requested_bytes += range_end - range_start
             if not fill_blocks:
                 pieces.extend((self.cache[cursor:range_start], data))
                 cursor = range_end
                 continue
             self.cache[range_start:range_end] = data
-            first = range_start // self.blocksize
-            stop = (range_end - 1) // self.blocksize + 1
             self.blocks.update(range(first, stop))
-            self.miss_count += stop - first
-            self.total_requested_bytes += range_end - range_start
         if fill_blocks:
             return self.cache[start:end]
         pieces.append(self.cache[cursor:end])

@@ -52,7 +52,7 @@ def verify(path):
                 raise ValueError('invalid capture drop count')
             with gzip.open(str(stem) + '.rpc-fields.tsv.gz', 'rt') as stream:
                 next(stream)
-                counters, _ = rpc_summary(stream)
+                counters = rpc_summary(stream)
             if any(counters[k] != sample['wire'][k] for k in counters):
                 raise ValueError('raw RPC counts differ from summary')
             with gzip.open(str(stem) + '.pcap.gz', 'rb') as stream:

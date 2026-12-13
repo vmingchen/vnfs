@@ -54,6 +54,35 @@ typedef struct vfsi_dynamic_api {
                                        size_t, struct vfsi_result *);
 } vfsi_dynamic_api;
 
+/* Check both halves of the cursor ownership contract before dispatch.
+ * Choose a callback signature once, before any entries are delivered. */
+#define VFSI_DYNAMIC_DIRECTORY_HELPERS 1
+static inline bool vfsi_has_directory_cursors(const vfsi_dynamic_api *api) {
+  return api && api->listdirs_from_cursors && api->dir_cursor_free;
+}
+
+static inline bool vfsi_has_directory_cursors_with_ids(const vfsi_dynamic_api *api) {
+  return api && api->listdirs_from_cursors_with_ids && api->dir_cursor_free;
+}
+
+static inline bool vfsi_has_directory_identities(const vfsi_dynamic_api *api) {
+  return api && api->listdirs_with_ids;
+}
+
+/* Release uniquely owned seeds from this library, including any left after
+ * a rejected request. Missing destructors leave ownership with the caller. */
+static inline void vfsi_free_cursors(const vfsi_dynamic_api *api,
+                                     struct vfsi_dir_cursor **seeds, size_t count) {
+  if (!api || !api->dir_cursor_free || !seeds)
+    return;
+  for (size_t i = 0; i < count; ++i) {
+    if (seeds[i]) {
+      api->dir_cursor_free(seeds[i]);
+      seeds[i] = NULL;
+    }
+  }
+}
+
 /* Resolve an optional symbol into a function pointer without an ISO C cast.
  * Returns 0 when found, ENOSYS when absent, or EOVERFLOW when pointer sizes
  * differ on an unsupported platform ABI.

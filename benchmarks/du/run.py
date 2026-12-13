@@ -98,13 +98,15 @@ def sha(path):
 def rpc_summary(lines):
     """Count decoded RPC PDUs, NOT packets; reject ambiguous field cardinality."""
     calls, replies, operations = Counter(), Counter(), Counter()
-    procedures, rows, retransmissions = Counter(), [], 0
+    procedures, retransmissions = Counter(), 0
     for line in lines:
         columns = line.rstrip('\n').split('\t')
         if len(columns) != 10:
             raise ValueError('unexpected tshark field count')
-        frame, src, sport, dport, kinds, xids, programs, procs, ops, retrans = columns
+        _, src, sport, dport, kinds, xids, programs, procs, ops, retrans = columns
         types, ids = kinds.split(','), xids.split(',')
+        if not sport or not dport or not all(ids):
+            raise ValueError('missing RPC port or transaction ID')
         if len(types) != len(ids) or len(set(types)) != 1:
             raise ValueError('ambiguous RPC PDU fields')
         retransmissions += bool(retrans)
@@ -112,12 +114,13 @@ def rpc_summary(lines):
             ps, procedures_here = programs.split(','), procs.split(',')
             if src != CLIENT or dport != '2049' or len(ps) != len(ids) or len(procedures_here) != len(ids):
                 raise ValueError('unexpected call direction/cardinality')
+            if not all(procedures_here):
+                raise ValueError('missing RPC procedure')
             if any(p != '100003' for p in ps):
                 raise ValueError('unexpected RPC program')
             for xid, procedure in zip(ids, procedures_here):
                 calls[(sport, xid)] += 1
                 procedures[procedure] += 1
-                rows.append([frame, sport, xid, procedure])
             if ops:
                 operations.update(ops.split(','))
         elif types[0] == '1':
@@ -129,10 +132,11 @@ def rpc_summary(lines):
             raise ValueError('unknown RPC message type')
     if not calls or calls != replies:
         raise ValueError('capture has missing or unmatched RPC requests/replies')
-    return {'rpc_calls': sum(calls.values()), 'unique_rpc_calls': len(calls),
-            'repeated_xids': sum(calls.values()) - len(calls),
+    total = sum(calls.values())
+    return {'rpc_calls': total, 'unique_rpc_calls': len(calls),
+            'repeated_xids': total - len(calls),
             'retransmitted_rpc_frames': retransmissions,
-            'procedures': dict(procedures), 'request_opcodes': dict(operations)}, rows
+            'procedures': dict(procedures), 'request_opcodes': dict(operations)}
 
 
 def capture_summary(pcap, stem):
@@ -151,7 +155,7 @@ def capture_summary(pcap, stem):
             decoded = checked(command, stdin=stream, stderr=subprocess.PIPE)
         except subprocess.CalledProcessError as error:
             raise RuntimeError('tshark failed: ' + error.stderr) from error
-    summary, rows = rpc_summary(decoded.splitlines(keepends=True))
+    summary = rpc_summary(decoded.splitlines(keepends=True))
     with gzip.open(str(stem) + '.rpc-fields.tsv.gz', 'wt') as out:
         out.write('\t'.join(fields) + '\n' + decoded)
     summary['pcap_sha256'] = sha(pcap)

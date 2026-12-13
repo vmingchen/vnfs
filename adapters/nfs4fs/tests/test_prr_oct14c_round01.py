@@ -33,17 +33,21 @@ def test_get_file_completes_short_output_writes(dummy_fs, accepted, explicit):
     assert not dummy_fs._client._fds
 
 
-@pytest.mark.parametrize("progress", [0, -1, 100])
+@pytest.mark.parametrize("progress", [0, -1, 100, True, False, 1.5, "1"])
 def test_get_file_rejects_invalid_write_progress(dummy_fs, progress):
     dummy_fs.pipe_file("/source", b"abcdefgh")
 
     class InvalidOutput(io.BytesIO):
         def write(self, data):
+            super().write(data)
             return progress
 
     output = InvalidOutput()
+    callback = Callback()
     with pytest.raises(OSError) as error:
-        dummy_fs.get_file("/source", output)
+        dummy_fs.get_file("/source", output, callback=callback)
+    assert output.getvalue() == b"abcdefgh"
+    assert callback.value == 0
     assert error.value.errno == errno.EIO
     assert not output.closed
     assert not dummy_fs._client._fds

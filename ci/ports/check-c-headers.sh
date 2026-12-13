@@ -1,7 +1,7 @@
 #!/bin/sh
 # Native C/C++ header, optional-loader, and stat-projection checks; no Rust SDK build.
 set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/vfsi-c-headers.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 cat >"$work/headers.c" <<'C'
