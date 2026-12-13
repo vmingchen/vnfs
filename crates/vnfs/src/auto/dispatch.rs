@@ -1427,60 +1427,68 @@ impl Auto {
                 })
             })
             .collect();
-        let mut start = 0;
-        while start < requests.len() {
-            let route = &requests[start].file().route;
-            let mut end = start + 1;
-            while end < requests.len() && route.same_backend(&requests[end].file().route) {
-                end += 1;
-            }
-            let batch: Vec<_> = requests[start..end]
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| output[start + index].is_none())
-                .map(|(_, request)| request)
-                .collect();
-            let count = batch.len();
+        let indices: Vec<_> = (0..requests.len())
+            .filter(|&i| output[i].is_none())
+            .collect();
+        let mut dispatch_batch = |batch: &[usize]| {
+            let route = &requests[batch[0]].file().route;
             macro_rules! dispatch {
                 ($client:expr, $variant:ident) => {{
-                    let project = |request: &&crate::WriteOp<'a, AutoFile>| {
+                    let project = |&index: &usize| {
+                        let request = &requests[index];
                         let AutoFileInner::$variant(file) = &request.file().inner else {
                             unreachable!("validated route")
                         };
                         file.write_request_at(request.offset(), request.data())
                     };
                     if complete {
-                        $client.vwrite_all_mapped_native(&batch, project)
+                        $client.vwrite_all_mapped_native(batch, project)
                     } else {
-                        $client.vwrite_mapped_native(&batch, project)
+                        $client.vwrite_mapped_native(batch, project)
                     }
                 }};
             }
-            let results = if batch.is_empty() {
-                Ok(Vec::new())
-            } else {
-                match route {
-                    Route::Posix => dispatch!(self.mounted, Posix),
-                    Route::Nfs(connection) => dispatch!(connection.client, Nfs),
-                }
+            let results = match route {
+                Route::Posix => dispatch!(self.mounted, Posix),
+                Route::Nfs(connection) => dispatch!(connection.client, Nfs),
             };
-            let mut results = route_results(results, count).into_iter();
-            for (index, slot) in output[start..end].iter_mut().enumerate() {
-                if slot.is_none() {
-                    *slot = Some(
-                        results
-                            .next()
-                            .expect("one outcome per routed input")
-                            .map_err(|error| {
-                                error.with_context(
-                                    "vwrite_native",
-                                    &requests[start + index].file().path,
-                                )
-                            }),
-                    );
+            for (&index, result) in batch.iter().zip(route_results(results, batch.len())) {
+                output[index] = Some(result.map_err(|error| {
+                    error.with_context("vwrite_native", &requests[index].file().path)
+                }));
+            }
+        };
+        let mut runs = indices.chunk_by(|&a, &b| {
+            requests[a]
+                .file()
+                .route
+                .same_backend(&requests[b].file().route)
+        });
+        if let Some(first) = runs.next() {
+            if !complete || first.len() == indices.len() {
+                dispatch_batch(first);
+                runs.for_each(dispatch_batch);
+            } else {
+                // Complete writes need one dependency graph per backend, even
+                // when another route separates overlapping writes. Preserve
+                // first-seen route order and input order within each graph.
+                let mut batches: Vec<Vec<usize>> = Vec::new();
+                let mut groups = HashMap::new();
+                for run in std::iter::once(first).chain(runs) {
+                    let key = match &requests[run[0]].file().route {
+                        Route::Posix => None,
+                        Route::Nfs(connection) => Some(Arc::as_ptr(&connection.identity)),
+                    };
+                    let group = *groups.entry(key).or_insert_with(|| {
+                        batches.push(Vec::new());
+                        batches.len() - 1
+                    });
+                    batches[group].extend_from_slice(run);
+                }
+                for batch in &batches {
+                    dispatch_batch(batch);
                 }
             }
-            start = end;
         }
         Ok(output
             .into_iter()

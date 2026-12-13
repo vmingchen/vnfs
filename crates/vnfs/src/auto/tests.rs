@@ -2878,3 +2878,66 @@ fn live_auto_root_replacement_keeps_original_directory() {
     assert_eq!(fs::read(old.join("file")).unwrap(), b"changed");
     assert_eq!(fs::read(root.join("file")).unwrap(), b"replacement");
 }
+
+#[cfg(feature = "test-faults")]
+#[test]
+#[ignore = "requires VFSI_AUTO_TEST_MOUNT pointing to a direct NFS mount"]
+fn live_write_all_keeps_dependencies_across_route_boundaries() {
+    use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
+    let mount = std::env::var("VFSI_AUTO_TEST_MOUNT").unwrap();
+    let remote = tempfile::tempdir_in(mount).unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let path = remote.path().join("target");
+    let other = local.path().join("other");
+    fs::write(&path, b"").unwrap();
+    fs::write(&other, b"").unwrap();
+    let client = Auto::new("/").unwrap();
+    let Route::Nfs(connection) = client.resolve(&path, &read_mounts(false)).route else {
+        panic!("expected a direct route");
+    };
+    let mut backend = vfsi_nfs::NfsClientBuilder::new(connection.spec.server.as_ref())
+        .root(&connection.spec.export)
+        .minor_version(Some(connection.spec.minor))
+        .connect()
+        .unwrap();
+    let fault = Arc::new(FaultScript::one(
+        OpenFaultPoint::AfterWriteCompoundReply { first: 0 },
+        vfsi_core::internal::errors::transport(crate::TransportKind::Other, "lost WRITE reply"),
+    ));
+    backend.set_fault_injector(fault.clone());
+    client.connections.lock().unwrap().insert(
+        connection.spec.id,
+        Arc::new(routing::NfsConnectionState {
+            client: FsClient::new(backend),
+            ..(*connection).clone()
+        }),
+    );
+    let mut files = client
+        .open_batch(&[&path, &other].map(|p| OpenOp::new(p, OpenFlags::WRITE)))
+        .unwrap();
+    assert!(matches!(files[0].route(), AutoRoute::DirectNfs { .. }));
+    assert_eq!(files[1].route(), AutoRoute::Posix);
+    let result = client
+        .vwrite(
+            &[
+                crate::WriteOp::at(&files[0], 0, b"first"),
+                crate::WriteOp::at(&files[1], 0, b"other"),
+                crate::WriteOp::at(&files[0], 0, b"later"),
+            ],
+            crate::WriteOptions::new().with_write_all(true),
+        )
+        .unwrap();
+    client.close_batch(&mut files).unwrap();
+    assert!(fault.is_consumed());
+    assert_eq!(
+        result[0].as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::Unknown
+    );
+    assert_eq!(result[1].as_ref().unwrap().bytes_written, 5);
+    assert_eq!(
+        result[2].as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::NotAttempted
+    );
+    assert_eq!(client.read(&path).unwrap(), b"first");
+    assert_eq!(fs::read(&other).unwrap(), b"other");
+}
