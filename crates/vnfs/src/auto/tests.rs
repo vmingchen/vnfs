@@ -344,6 +344,41 @@ fn live_retained_directory_cursor_rechecks_filesystem_credentials() {
         identity: Arc::new(()),
         credentials: credentials.clone(),
     });
+    let resolved = |path: PathBuf| Resolved {
+        route: Route::Nfs(connection.clone()),
+        path,
+    };
+    let first = path.join("first");
+    let mut file = client
+        .vopen_resolved(
+            &[OpenOp::new(&first, OpenFlags::READ)],
+            &[resolved(first.clone())],
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    let mut dir = client
+        .vopen_dirs_resolved(&[&path], &[resolved(path.clone())])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    let change_identity = || {
+        // SAFETY: only this isolated test thread changes fsuid. Restore it on unwind.
+        RestoreFsuid(unsafe { libc::setfsuid(65534) } as libc::uid_t)
+    };
+    let before_close = telemetry.snapshot().calls;
+    let previous = change_identity();
+    let file_close = file.try_close();
+    let dir_close = dir.try_close();
+    drop(previous);
+    let after_close = telemetry.snapshot().calls;
+    let retained = !file.is_closed() && !dir.is_closed();
+    file.try_close().unwrap();
+    dir.try_close().unwrap();
+    let previous = change_identity();
+    file.try_close().unwrap();
+    dir.try_close().unwrap();
+    drop(previous);
     let mut outcomes = Vec::new();
     for (changed, index, child) in [
         (false, 0, false),
@@ -380,12 +415,7 @@ fn live_retained_directory_cursor_rechecks_filesystem_credentials() {
             vfsi_sync::DirPageCursor::new(saved)
         };
         let before = telemetry.snapshot().calls;
-        let previous = changed.then(|| {
-            // SAFETY: setfsuid affects only this isolated calling thread; the
-            // guard restores the exact prior identity, including on unwind.
-            let previous = unsafe { libc::setfsuid(65534) };
-            RestoreFsuid(previous as libc::uid_t)
-        });
+        let previous = changed.then(change_identity);
         let mismatched = AuthSysIdentity::current().as_ref() != Some(&credentials);
         let mut paths = Vec::new();
         let mut cursors = Vec::new();
@@ -410,6 +440,17 @@ fn live_retained_directory_cursor_rechecks_filesystem_credentials() {
     // Remove only the successfully created remote fixture before assertions.
     remote.remove_dir_all(&path).unwrap();
     assert_eq!(AuthSysIdentity::current().as_ref(), Some(&credentials));
+    for result in [file_close, dir_close] {
+        assert_eq!(
+            crate::test_native_code(&result.unwrap_err()),
+            libc::EACCES as u32
+        );
+    }
+    assert!(retained);
+    assert_eq!(
+        before_close, after_close,
+        "explicit close must not dispatch"
+    );
     for (changed, index, mismatched, before, after, result) in outcomes {
         assert_eq!(mismatched, changed);
         if changed {

@@ -174,15 +174,8 @@ impl Auto {
                     "vremove_dir_contents",
                     &dir.path,
                 ))
-            } else if matches!(&dir.route,Route::Nfs(connection) if AuthSysIdentity::current().as_ref()!=Some(&connection.credentials))
-            {
-                Some(vfsi_core::internal::errors::with_context(
-                    std::io::Error::from_raw_os_error(libc::EACCES),
-                    "auto_auth",
-                    &dir.path,
-                ))
             } else {
-                None
+                dir.route.check_credentials(&dir.path).err()
             };
             if let Some(cause) = cause {
                 slots[index] = Some(Err(OpError::not_attempted(cause)));
@@ -905,15 +898,7 @@ impl Auto {
                         if !Arc::ptr_eq(&saved.owner, &self.owner) || saved.public_path != *path {
                             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
                         }
-                        if let Route::Nfs(connection) = &saved.route
-                            && AuthSysIdentity::current().as_ref() != Some(&connection.credentials)
-                        {
-                            return Err(vfsi_core::internal::errors::with_context(
-                                std::io::Error::from_raw_os_error(libc::EACCES),
-                                "auto_auth",
-                                path,
-                            ));
-                        }
+                        saved.route.check_credentials(path)?;
                         if child {
                             let resolved = self.resolve_directory_page(path, &mounts, Some(&saved));
                             if saved.route.same_backend(&resolved.route)
@@ -1182,7 +1167,7 @@ impl Auto {
         if !Arc::ptr_eq(&self.owner, &file.owner) {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
-        file.check_credentials()
+        file.route.check_credentials(&file.path)
     }
 
     /// Consume a batch with an explicit aggregate read budget.
@@ -1517,7 +1502,7 @@ impl Auto {
                 } else if file.is_closed() {
                     Some(Ok(()))
                 } else {
-                    file.check_credentials().err().map(|error| {
+                    file.route.check_credentials(&file.path).err().map(|error| {
                         Err(OpError::not_attempted(error).with_context("vclose", &file.path))
                     })
                 }

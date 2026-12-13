@@ -2,6 +2,21 @@
 
 use super::*;
 
+impl Route {
+    pub(super) fn check_credentials(&self, path: &Path) -> VfResult<()> {
+        if let Route::Nfs(connection) = self
+            && AuthSysIdentity::current().as_ref() != Some(&connection.credentials)
+        {
+            return Err(vfsi_core::internal::errors::with_context(
+                std::io::Error::from_raw_os_error(libc::EACCES),
+                "auto_auth",
+                path,
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(super) enum AutoDirInner {
     Posix(vfsi_sync::FsDir<LocalBackend>),
     Nfs(vfsi_sync::FsDir<vfsi_nfs::NfsVecFs>),
@@ -35,6 +50,9 @@ impl AutoDir {
         }
     }
     pub fn try_close(&mut self) -> VfResult<()> {
+        if !self.is_closed() {
+            self.route.check_credentials(&self.path)?;
+        }
         match &mut self.inner {
             AutoDirInner::Posix(dir) => dir.try_close(),
             AutoDirInner::Nfs(dir) => dir.try_close(),
@@ -89,23 +107,14 @@ impl AutoFile {
         &self.path
     }
 
-    pub(super) fn check_credentials(&self) -> VfResult<()> {
-        if let Route::Nfs(connection) = &self.route
-            && AuthSysIdentity::current().as_ref() != Some(&connection.credentials)
-        {
-            return Err(vfsi_core::internal::errors::with_context(
-                std::io::Error::from_raw_os_error(libc::EACCES),
-                "auto_auth",
-                &self.path,
-            ));
-        }
-        Ok(())
-    }
     pub fn route(&self) -> AutoRoute {
         self.route.public()
     }
 
     pub fn try_close(&mut self) -> VfResult<()> {
+        if !self.is_closed() {
+            self.route.check_credentials(&self.path)?;
+        }
         match &mut self.inner {
             AutoFileInner::Posix(file) => file.try_close(),
             AutoFileInner::Nfs(file) => file.try_close(),
