@@ -2843,24 +2843,24 @@ mod tests {
             AttrMask::MODE | AttrMask::SIZE | AttrMask::BLOCKS,
         ] {
             a.masks = masks;
-            assert_eq!(
-                {
-                    let batch_updates = std::slice::from_ref(&a);
-                    vfsi_core::internal::collect_vec_result(
-                        fs.vsetattrs_raw_impl(batch_updates),
-                        batch_updates.len(),
-                    )
-                    .map(|_| ())
+            let updates = std::slice::from_ref(&a);
+            for follow in [false, true] {
+                let results = if follow {
+                    fs.vsetattrs_raw_impl(updates)
+                } else {
+                    fs.vsetattrs_raw_nofollow_impl(updates)
                 }
-                .unwrap_err()
-                .cause()
-                .kind(),
-                std::io::ErrorKind::Unsupported
-            );
-            let metadata = std::fs::metadata(&path).unwrap();
-            assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);
-            assert_eq!(metadata.len(), 1);
-            assert_eq!(std::fs::read(&path).unwrap(), b"x");
+                .unwrap();
+                let [Err(error)] = results.as_slice() else {
+                    panic!("expected a single rejected update");
+                };
+                assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+                assert_eq!(error.cause().kind(), std::io::ErrorKind::Unsupported);
+                let metadata = std::fs::metadata(&path).unwrap();
+                assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);
+                assert_eq!(metadata.len(), 1);
+                assert_eq!(std::fs::read(&path).unwrap(), b"x");
+            }
         }
 
         // MODE-only still works.

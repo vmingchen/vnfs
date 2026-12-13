@@ -1344,6 +1344,26 @@ impl LocalBackend {
         Ok(())
     }
 
+    fn check_setattr_admission(&self, masks: AttrMask) -> vfsi_core::OpResult<()> {
+        const SETTABLE: AttrMask = AttrMask::MODE
+            .union(AttrMask::SIZE)
+            .union(AttrMask::ATIME)
+            .union(AttrMask::MTIME)
+            .union(AttrMask::UID)
+            .union(AttrMask::GID);
+        if !SETTABLE.contains(masks) {
+            return Err(vfsi_core::OpError::not_attempted(std::io::Error::from(
+                std::io::ErrorKind::Unsupported,
+            )));
+        }
+        if masks.contains(AttrMask::SIZE) {
+            self.io
+                .check_write_admission()
+                .map_err(vfsi_core::OpError::not_attempted)?;
+        }
+        Ok(())
+    }
+
     fn setattr_one(&mut self, a: &VfAttrs, i: usize) -> VfResult<()> {
         if let FileOperand::Fd(fd) = &a.file {
             let open = self
@@ -2999,56 +3019,23 @@ impl VectorBackend for LocalBackend {
     }
 
     fn vsetattrs_raw_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
-        const SETTABLE: AttrMask = AttrMask::MODE
-            .union(AttrMask::SIZE)
-            .union(AttrMask::ATIME)
-            .union(AttrMask::MTIME)
-            .union(AttrMask::UID)
-            .union(AttrMask::GID);
         Ok(attrs
             .iter()
             .enumerate()
             .map(|(i, a)| {
-                if !a.masks.difference(SETTABLE).is_empty() {
-                    return Err(vfsi_core::OpError::not_attempted(std::io::Error::from(
-                        std::io::ErrorKind::Unsupported,
-                    )));
-                }
-                if a.masks.contains(AttrMask::SIZE) {
-                    self.io
-                        .check_write_admission()
-                        .map_err(vfsi_core::OpError::not_attempted)?;
-                }
-                (|| {
-                    self.setattr_one(a, i)?;
-                    Ok(())
-                })()
-                .map_err(|cause: std::io::Error| vfsi_core::OpError::failed(cause, None))
+                self.check_setattr_admission(a.masks)?;
+                self.setattr_one(a, i)
+                    .map_err(|cause| vfsi_core::OpError::failed(cause, None))
             })
             .collect())
     }
 
     fn vsetattrs_raw_nofollow_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
-        const SETTABLE: AttrMask = AttrMask::MODE
-            .union(AttrMask::SIZE)
-            .union(AttrMask::ATIME)
-            .union(AttrMask::MTIME)
-            .union(AttrMask::UID)
-            .union(AttrMask::GID);
         Ok(attrs
             .iter()
             .enumerate()
             .map(|(i, a)| {
-                if !a.masks.difference(SETTABLE).is_empty() {
-                    return Err(vfsi_core::OpError::not_attempted(std::io::Error::from(
-                        std::io::ErrorKind::Unsupported,
-                    )));
-                }
-                if a.masks.contains(AttrMask::SIZE) {
-                    self.io
-                        .check_write_admission()
-                        .map_err(vfsi_core::OpError::not_attempted)?;
-                }
+                self.check_setattr_admission(a.masks)?;
                 let mut applying = false;
                 (|| {
                     if a.file.is_fd() {
