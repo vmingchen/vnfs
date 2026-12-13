@@ -555,7 +555,14 @@ class RustRunnerTests(unittest.TestCase):
         patched = patched.split("- name:", 1)[0]
         self.assertIn("for minor in 1 2", patched)
         self.assertIn("-p vfsi-nfs --lib nfs::tests::live_ -- --ignored", patched)
-        self.assertIn("nfs::tests::patched_nfs_nofollow_setattr_sets_symlink_timestamps", patched)
+        setattr_test = "nfs::tests::patched_nfs_nofollow_setattr_sets_symlink_timestamps"
+        reconnect = "nfs::recovery::vector_recovery_tests::live_mount_reconnect_keeps_compound_limit_during_verification"
+        # Cargo accepts only one positional filter. Both names must go to libtest.
+        exact = patched.split("-- --exact --ignored", 1)[1].split("sudo umount", 1)[0]
+        self.assertIn(reconnect, exact)
+        self.assertIn(setattr_test, exact)
+        standalone = Path(__file__).resolve().parents[1] / "scripts/test-vnfs-server.sh"
+        self.assertIn(reconnect, standalone.read_text())
 
     def test_full_stops_at_a_failed_backend_and_records_subsecond_timings(self):
         cargo = self.bin / "cargo"

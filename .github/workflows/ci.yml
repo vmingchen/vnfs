@@ -1207,8 +1207,9 @@ jobs:
             VFSI_NFS_TEST_MOUNT="$fixture/rw" VFSI_NFS_TEST_MOUNT_RO="$fixture/ro" \
               cargo test -p vfsi-nfs --lib nfs::tests::live_ -- --ignored --nocapture --test-threads=1
             VFSI_NFS_TEST_MOUNT="$fixture/rw" cargo test -p vfsi-nfs --lib \
-              nfs::tests::patched_nfs_nofollow_setattr_sets_symlink_timestamps \
-              -- --exact --ignored --nocapture
+              -- --exact --ignored --nocapture --test-threads=1 \
+              nfs::recovery::vector_recovery_tests::live_mount_reconnect_keeps_compound_limit_during_verification \
+              nfs::tests::patched_nfs_nofollow_setattr_sets_symlink_timestamps
             sudo umount "$fixture/ro" "$fixture/rw"
           done
       - name: Require server-side COPY through the C ABI

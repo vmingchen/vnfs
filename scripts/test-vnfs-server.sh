@@ -888,6 +888,7 @@ PYLOCK
             nfs::tests::live_reconnect_uses_resolved_mount_after_discovery_path_disappears \
             nfs::tests::live_nofollow_setattr_respects_symlink_semantics \
             nfs::tests::live_guarded_setattr_handles_symlink_cohorts_on_a_bounded_stack \
+            nfs::recovery::vector_recovery_tests::live_mount_reconnect_keeps_compound_limit_during_verification \
             nfs::tests::patched_nfs_nofollow_setattr_sets_symlink_timestamps
 
         fixture="$work/transfers"
