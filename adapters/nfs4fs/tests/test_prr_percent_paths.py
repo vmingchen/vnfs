@@ -376,3 +376,13 @@ def test_url_delimiters_do_not_truncate_mutation_paths(dummy_fs, marker):
 
 def test_embedded_scheme_separator_stays_in_the_path(dummy_fs):
     assert dummy_fs._strip_protocol("nfs4:/ab://z") == "/ab:/z"
+
+
+def test_decoded_protocol_like_name_does_not_redirect_removal(fs):
+    fs.pipe_file("/keep", b"untouched")
+    fs.pipe_file("/nfs4::keep", b"remove")
+    url = "nfs4:nfs4%3A%3Akeep"
+    assert fs.cat_file(url) == b"remove"
+    fs.rm_file(url)
+    assert fs.cat_file("/keep") == b"untouched"
+    assert not fs.exists("/nfs4::keep")

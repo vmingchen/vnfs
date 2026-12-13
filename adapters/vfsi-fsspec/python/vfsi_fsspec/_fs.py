@@ -5853,7 +5853,7 @@ class VfsiFileSystem(AbstractFileSystem):
     @classmethod
     def _decode_path(cls, path):
         """Decode a protocol path without collapsing symlink target components."""
-        scheme, separator, _ = path.partition(":")
+        scheme, separator, tail = path.partition(":")
         if separator:
             protos = (cls.protocol,) if isinstance(cls.protocol, str) else cls.protocol
             if scheme.lower() in protos:
@@ -5864,14 +5864,9 @@ class VfsiFileSystem(AbstractFileSystem):
                     # Preserve literal ? and # in filenames without a server.
                     # Only the slashes immediately after the scheme introduce
                     # an authority. Later :// sequences belong to the path.
-                    path = path.partition(":")[2].removeprefix("//")
+                    path = tail.removeprefix("//")
                 # Unix filenames may contain bytes that are not valid UTF-8.
                 path = unquote(path, errors="surrogateescape")
-            for protocol in protos:
-                if path.startswith(protocol + "://"):
-                    path = path[len(protocol) + 3 :]
-                elif path.startswith(protocol + "::"):
-                    path = path[len(protocol) + 2 :]
         # Export paths have one root separator, even for a double slash.
         return "/" + path.lstrip("/")
 
