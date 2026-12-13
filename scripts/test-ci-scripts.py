@@ -661,6 +661,22 @@ class RustRunnerTests(unittest.TestCase):
                     ):
                         self.assertEqual(calls.count(f"{minor} test -p vfsi-c --lib {test} -- --ignored --exact"), 1)
 
+        # Stub fixture setup in the temporary runner so managed modes stay local.
+        runner = self.root / "scripts/test-ci-local.sh"
+        runner.write_text(runner.read_text().replace(
+            "start_nfs() {", "start_nfs() { export VFSI_NFS_SERVER=127.0.0.1; return 0;"))
+        for mode in ("--managed-nfs", "--managed-test-nfs"):
+            with self.subTest(mode=mode):
+                self.log.unlink(missing_ok=True)
+                result = self.run_script(
+                    "test-ci-local.sh", mode, "nfs", VFSI_LOCAL_CI_VENV=str(venv.parent),
+                    VNFS_TEST_HOST="stale.invalid:12345",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                endpoints = {line for line in self.log.read_text().splitlines()
+                             if line.startswith("facade-endpoint ")}
+                self.assertEqual(endpoints, {"facade-endpoint 127.0.0.1:2049"})
+
     def test_live_c_gate_rejects_empty_test_selection(self):
         result = subprocess.run(["bash", str(self.root / "ci/test-c-nfs.sh")],
                                 env=dict(self.env, TEST_OUTPUT="test result: ok. 0 passed; 0 failed; 0 ignored; 1 filtered out"),

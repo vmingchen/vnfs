@@ -225,6 +225,20 @@ class BenchmarkTests(unittest.TestCase):
                 {'kernel', 'frozen-vfsi', 'candidate-vfsi'})
             self.assertEqual(sum(command[command.index('--binary')+1] == str(binary) for command in commands), 10)
 
+    def test_shared_cargo_target_rejected_before_trials(self):
+        import compare
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            published = root/'published.json'
+            published.write_text(json.dumps({'provenance': {'binary_sha256': 'frozen'}}))
+            args = SimpleNamespace(pairs=3, captures=1, output=root/'results',
+                frozen=root/'frozen', candidate=root/'candidate', baseline_results=published)
+            binary = root/'target/release/du'
+            with mock.patch.object(compare.run, 'build', return_value=(binary, {'binary_sha256': 'frozen'})), \
+                 mock.patch.object(compare, 'build_candidate', return_value=(binary, {'binary_sha256': 'candidate'})), \
+                 self.assertRaisesRegex(ValueError, 'separate Cargo target directories'):
+                compare.main(args)
+
     def test_candidate_is_rebuilt_before_source_provenance_is_recorded(self):
         import compare
         class SnapshotReached(Exception):

@@ -61,6 +61,8 @@ def main(args):
     if provenance['binary_sha256'] != published['provenance']['binary_sha256']:
         raise ValueError('frozen binary differs from published baseline')
     candidate, candidate_build = build_candidate(args.candidate, args.output)
+    if frozen.resolve() == candidate.resolve():
+        raise ValueError('frozen and candidate builds share an executable; use separate Cargo target directories')
     candidate_hash = candidate_build['binary_sha256']
     source = source_patch(args.candidate)
     library = source_patch(args.library)

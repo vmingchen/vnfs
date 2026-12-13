@@ -6,6 +6,8 @@ export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 repository=${1:?repository URL is required}
 revision=${2:?revision is required}
 root=$(pwd)
+library=${CARGO_TARGET_DIR:-"$root/target"}/debug/libvfsi_c.so
+[[ $library = /* ]] || library="$root/$library"
 work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/vfsi-port-git.XXXXXX")
 checkout=$work/source
 trap 'rm -rf "$work"' EXIT
@@ -34,11 +36,11 @@ git -C "$fixture" add input
 git -C "$fixture" commit --quiet -m smoke
 
 VFSI_IMPL=dummy \
-VFSI_LIBRARY="$root/target/debug/libvfsi_c.so" \
+VFSI_LIBRARY="$library" \
 VFSI_ROOT="$fixture" \
 VFSI_MOUNT="$fixture" \
 "$checkout/git" -C "$fixture" count-objects -v >/dev/null
 
-VFSI_LIBRARY="$root/target/debug/libvfsi_c.so" \
+VFSI_LIBRARY="$library" \
 VFSI_INCLUDE="$root/bindings/c/include" \
     sh "$checkout/contrib/vfsi/test-port.sh"
