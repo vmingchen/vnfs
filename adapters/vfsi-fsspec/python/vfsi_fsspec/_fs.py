@@ -251,6 +251,12 @@ def _check_transfer_destination(source, path, identity, index=None):
         raise _oserror(error, path, index=index)
 
 
+def _raise_glob_error(error):
+    # A missing glob root contributes no matches to a mixed selection.
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
 def _expand_paths(fs, strip, path, recursive, maxdepth, assume_literal=False, **kwargs):
     """Expand local or remote sources exactly once, including on older fsspec."""
     # Older supported fsspec versions lack assume_literal and re-expand
@@ -262,7 +268,10 @@ def _expand_paths(fs, strip, path, recursive, maxdepth, assume_literal=False, **
     expanded = set()
     for item in paths:
         if not assume_literal and has_magic(item):
-            matches = set(fs.glob(item, maxdepth=maxdepth, **kwargs))
+            glob_options = kwargs
+            if kwargs.get("on_error") == "raise":
+                glob_options = dict(kwargs, on_error=_raise_glob_error)
+            matches = set(fs.glob(item, maxdepth=maxdepth, **glob_options))
             expanded.update(matches)
             if not recursive or (maxdepth is not None and maxdepth <= 1):
                 continue
@@ -7221,6 +7230,9 @@ class VfsiFileSystem(AbstractFileSystem):
         literal = kwargs.get("assume_literal", False) or not any(
             has_magic(entry) for entry in internals
         )
+        # walk defaults to omitting inaccessible subtrees. A strict read
+        # must propagate listing failures before returning incomplete data.
+        traversal_error = "raise" if on_error == "raise" else "omit"
         if recursive and literal:
             # find already selects files from directory-entry metadata; do not
             # add a scalar stat per descendant just to exclude directories.
@@ -7228,7 +7240,9 @@ class VfsiFileSystem(AbstractFileSystem):
                 {
                     p
                     for entry in internals
-                    for p in self.find(entry, withdirs=False, **kwargs)
+                    for p in self.find(
+                        entry, withdirs=False, on_error=traversal_error, **kwargs
+                    )
                 }
             )
             if scalar and not paths and not self.exists(internals[0]):
@@ -7239,7 +7253,9 @@ class VfsiFileSystem(AbstractFileSystem):
             paths = internals if scalar else list(dict.fromkeys(internals))
         else:
             paths = (
-                self.expand_path(internals, recursive=recursive, **kwargs)
+                self.expand_path(
+                    internals, recursive=recursive, on_error=traversal_error, **kwargs
+                )
                 if internals
                 else []
             )

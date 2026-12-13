@@ -666,3 +666,19 @@ def test_recursive_cat_selects_only_files(fs):
         fs.cat("/missing", recursive=True)
     with pytest.raises(ValueError, match="maxdepth"):
         fs.cat("/sibling", maxdepth=0)
+
+
+@pytest.mark.parametrize("path", ["/src", ["/src"], "/src/*"])
+def test_strict_recursive_cat_propagates_listing_errors(fs, monkeypatch, path):
+    fs.mkdir("/src")
+    fs.pipe_file("/src/data", b"data")
+    fs.invalidate_cache()
+
+    def denied(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "denied listing")
+
+    monkeypatch.setattr(fs._client, "walk", denied)
+    monkeypatch.setattr(fs._client, "listdir", denied)
+    with pytest.raises(PermissionError) as error:
+        fs.cat(path, recursive=True, on_error="raise")
+    assert error.value.errno == errno.EACCES
