@@ -1309,7 +1309,9 @@ class _OwnedStream(io.IOBase):
                 if whence == io.SEEK_CUR:
                     if offset == 0:
                         return start
-                    offset += start
+                    # A valid relative seek can exceed the signed absolute
+                    # range. Gzip stops at EOF when seeking past the end.
+                    offset = min(start + offset, (1 << 63) - 1)
                     whence = io.SEEK_SET
                 self._gzip_resume = 0
             return self._read_stream().seek(offset, whence)

@@ -1678,3 +1678,14 @@ def test_invalid_gzip_seek_does_not_replay_buffered_input(
             reader.seek(offset, whence)
         assert reader.tell() == 7
         assert reader.read(1) == b"7"
+
+
+def test_gzip_recovery_large_relative_seek_stops_at_eof(dummy_fs):
+    dummy_fs.pipe_file("/data.gz", gzip.compress(b"abcde"))
+    dummy_fs.read_all_max_total_bytes = 2
+    with dummy_fs.open("/data.gz", "rb", compression="gzip") as reader:
+        assert reader.read(2) == b"ab"
+        with pytest.raises(OSError) as caught:
+            reader.read()
+        assert caught.value.errno == errno.EFBIG
+        assert reader.seek((1 << 63) - 1, os.SEEK_CUR) == 5
