@@ -139,6 +139,11 @@ symlink inside it can resolve elsewhere in the same NFS export. Configure a
 server export rooted at the intended directory when callers must be confined
 to that directory.
 
+When creating a symlink, absolute paths and registered URL targets preserve
+a trailing slash or final `/.` so the target must resolve to a directory.
+The shared adapter rejects `..` components in absolute targets because
+normalizing them can change the referent. Relative targets stay literal.
+
 `compound_size_limit` caps the request-byte budget for each compound, including
 reserved RPC/authentication overhead, rather than just file data. It defaults to
 1 MiB and cannot exceed the server's negotiated request maximum. Response bytes

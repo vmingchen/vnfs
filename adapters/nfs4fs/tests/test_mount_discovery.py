@@ -211,10 +211,11 @@ def _remove_transfer_fixture(directory):
     shutil.rmtree(directory)
 
 
+@pytest.mark.parametrize("compound", [False, True])
 @pytest.mark.parametrize("alias", [False, True])
 @pytest.mark.parametrize("missing_identity", [None, "fileid", "fs_id"])
 def test_mounted_transfers_reject_same_file_without_truncation(
-    alias, missing_identity, tmp_path, monkeypatch
+    compound, alias, missing_identity, tmp_path, monkeypatch
 ):
     mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
     if not mount:
@@ -233,18 +234,27 @@ def test_mounted_transfers_reject_same_file_without_truncation(
             def rejected_transfer():
                 if missing_identity:
                     return pytest.raises(OSError, match="cannot verify.*identity")
-                return pytest.raises(shutil.SameFileError)
+                return pytest.raises(shutil.SameFileError, match="are the same file")
 
+            monkeypatch.setattr(fs, "_use_compound_open_attrs", lambda: compound)
             if missing_identity:
                 fstat = fs._client.fstat
+                open_many = fs._client._open_read_many_with_attrs
 
-                def fstat_without_identity(fd):
-                    attrs = fstat(fd)
+                def omit_identity(attrs):
                     assert attrs.pop(missing_identity, None) is not None
                     return attrs
 
-                # Pool descriptor methods are produced dynamically.
-                monkeypatch.setattr(fs._client, "fstat", fstat_without_identity)
+                def open_without_identity(paths):
+                    fds, metadata = open_many(paths)
+                    return fds, [omit_identity(attrs) for attrs in metadata]
+
+                monkeypatch.setattr(
+                    fs._client, "fstat", lambda fd: omit_identity(fstat(fd))
+                )
+                monkeypatch.setattr(
+                    fs._client, "_open_read_many_with_attrs", open_without_identity
+                )
                 # The omitted identity cannot alias a file on a different device.
                 external = tmp_path / "download"
                 fs.get_file("/data", external)
@@ -288,15 +298,15 @@ def test_mounted_pair_checks_opened_identity_after_path_replacement(
             fs.pipe({"/protected": payload, "/candidate": b"other file"})
             protected = directory / "protected"
             candidate = directory / "candidate"
-            open_descriptor = fs._open_descriptor
+            open_transfer = fs._open_transfer_file
 
-            def open_replacement(path, mode, **kwargs):
+            def open_replacement(path, mode, index, **kwargs):
                 if path == "/candidate":
                     candidate.unlink()
                     os.link(protected, candidate)
-                return open_descriptor(path, mode, **kwargs)
+                return open_transfer(path, mode, index, **kwargs)
 
-            monkeypatch.setattr(fs, "_open_descriptor", open_replacement)
+            monkeypatch.setattr(fs, "_open_transfer_file", open_replacement)
             with pytest.raises(shutil.SameFileError):
                 if method == "get":
                     fs.get(["/candidate"], [protected])

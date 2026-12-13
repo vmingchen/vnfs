@@ -672,3 +672,34 @@ def test_pipelined_read_reports_undelivered_prefix(fs, monkeypatch, suffix):
     assert calls == [(0, 4), (2, 2)]
     assert chunks == []
     assert not fs._client._fds
+
+
+@pytest.mark.parametrize("size", [-1, True, 1 << 64, 1.5])
+def test_bad_pipeline_size_never_starts_reads(fs, monkeypatch, size):
+    fs.pipe_file("/data", b"abcdefgh")
+    original = fs._client.fstat
+    monkeypatch.setattr(fs._client, "fstat", lambda fd: dict(original(fd), size=size))
+    monkeypatch.setattr(fs._client, "pread", lambda *_: pytest.fail("unexpected read"))
+    with pytest.raises(OSError) as caught:
+        fs.read_stream_pipelined("/data", lambda *_: pytest.fail("unexpected chunk"))
+    assert caught.value.errno == errno.EIO
+    assert not fs._client._fds
+
+
+def test_pipeline_close_during_short_read_preserves_prefix(fs, monkeypatch):
+    fs.pipe_file("/data", b"abcdefgh")
+    original = fs._client.pread
+
+    def close_during_read(fd, length, offset):
+        data = original(fd, 2, offset)
+        fs.close()
+        return data
+
+    monkeypatch.setattr(fs._client, "pread", close_during_read)
+    with pytest.raises(ValueError, match="closed") as caught:
+        fs.read_stream_pipelined(
+            "/data", lambda *_: pytest.fail("unexpected chunk"), workers=1, chunk_size=4
+        )
+    assert caught.value.read_prefix == b"ab"
+    assert caught.value.read_offset == 0
+    assert not fs._client._fds

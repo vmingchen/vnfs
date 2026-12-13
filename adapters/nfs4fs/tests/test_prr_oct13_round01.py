@@ -84,3 +84,23 @@ def test_cache_wrapper_validates_original_mode_before_normalization(
             file.close()
     assert dummy_fs.cat_file("/target") == b"target data"
     assert not dummy_fs._client._fds
+
+
+@pytest.mark.parametrize("mode", ["wbt", "wbb", "wtt", "w+bb"])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_native_modes_are_validated_before_any_truncation(tmp_path, mode, grouped):
+    from nfs4fs import _native
+
+    for name in ("sibling", "target"):
+        (tmp_path / name).write_bytes(b"preserved")
+    client = _native.NfsClient("local", backend="dummy", root=str(tmp_path))
+    try:
+        with pytest.raises(ValueError):
+            if grouped:
+                client.open_many(["/sibling", "/target"], ["wb", mode])
+            else:
+                client.open("/target", mode)
+    finally:
+        client.shutdown()
+    for name in ("sibling", "target"):
+        assert (tmp_path / name).read_bytes() == b"preserved"

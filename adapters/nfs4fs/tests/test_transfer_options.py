@@ -1487,3 +1487,39 @@ def test_dummy_upload_checks_the_opened_destination(
             dummy_fs.put_file(str(source), "/target")
     assert source.read_bytes() == target.read_bytes() == payload
     assert not dummy_fs._client._fds
+
+
+@pytest.mark.parametrize("method", ["read", "readline", "readlines"])
+def test_codec_suffix_failure_rewinds_undelivered_data(dummy_fs, monkeypatch, method):
+    data = (b"first\n" if method == "readlines" else b"") + b"x" * (100 << 10)
+    dummy_fs.pipe_file("/data.gz", gzip.compress(data))
+    with dummy_fs.open("/data.gz", "rb", compression="gzip") as file:
+        codec = file._stream
+        operation = "read" if method == "read" else "readline"
+        original = getattr(codec, operation)
+        failure = OSError(errno.EIO, "injected read error")
+
+        def fail_suffix(size):
+            if codec.tell():
+                raise failure
+            return original(size)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(codec, operation, fail_suffix)
+            with pytest.raises(OSError) as caught:
+                getattr(file, method)()
+        assert caught.value is failure
+        assert file.tell() == 0
+        assert file.read(4) == data[:4]
+
+
+@pytest.mark.parametrize("method", ["read", "readline", "readlines"])
+@pytest.mark.parametrize("length", [100, 200000])
+def test_truncated_gzip_restores_original_offset(dummy_fs, method, length):
+    dummy_fs.pipe_file("/truncated.gz", gzip.compress(b"x" * length)[:-5])
+    with dummy_fs.open("/truncated.gz", "rb", compression="gzip") as file:
+        file.seek(7)
+        with pytest.raises(EOFError):
+            getattr(file, method)()
+        assert file.tell() == 7
+        assert file.read(3) == b"xxx"

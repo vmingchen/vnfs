@@ -221,7 +221,9 @@ def _check_transfer_destination(source, path, identity, index=None):
         )
     )
     if same:
-        error = shutil.SameFileError(f"{source[0]!r} and {path!r} are the same file")
+        error = shutil.SameFileError(
+            errno.EINVAL, f"{source[0]!r} and {path!r} are the same file", path
+        )
         raise _oserror(error, path, index=index)
 
 
@@ -519,12 +521,23 @@ def _allocation_error(path, requested, limit):
     )
 
 
-def _rewind_rejected_read(stream, consumed, error):
+def _read_checkpoint(stream):
+    # A decoder may consume bytes before raising, including on its first
+    # call. The number of bytes returned cannot recover the initial offset.
     try:
         if stream.seekable():
-            stream.seek(stream.tell() - consumed)
-    except Exception as rewind_error:
-        raise error from rewind_error
+            return stream.tell()
+    except (AttributeError, OSError, NotImplementedError):
+        pass
+    return None
+
+
+def _rewind_rejected_read(stream, start, error):
+    if start is not None:
+        try:
+            stream.seek(start)
+        except Exception as rewind_error:
+            raise error from rewind_error
 
 
 def _bounded_readlines(stream, hint, fs, path):
@@ -532,6 +545,7 @@ def _bounded_readlines(stream, hint, fs, path):
     limit = fs.read_all_max_total_bytes
     lines = []
     consumed = 0
+    start = _read_checkpoint(stream)
     try:
         while True:
             # The extra byte distinguishes EOF from a list over budget.
@@ -543,9 +557,8 @@ def _bounded_readlines(stream, hint, fs, path):
             lines.append(line)
             if hint > 0 and consumed > hint:
                 return lines
-    except OSError as error:
-        if error.errno == errno.EFBIG and consumed:
-            _rewind_rejected_read(stream, consumed, error)
+    except BaseException as error:
+        _rewind_rejected_read(stream, start, error)
         raise
 
 
@@ -1273,32 +1286,34 @@ class _OwnedStream(io.IOBase):
         remaining = limit + 1 if size < 0 else min(size, limit + 1)
         chunks = []
         consumed = 0
-        step = sys.maxsize if single and size >= 0 else _CODEC_READ_CHUNK
-        while True:
-            requested = min(remaining, step)
-            data = method(requested)
-            consumed += len(data)
-            if consumed > limit:
-                error = _allocation_error(self._read_path, consumed, limit)
-                if advances:
-                    _rewind_rejected_read(self._stream, consumed, error)
-                raise error
-            if not chunks and (
-                single
-                or len(data) < requested
-                or len(data) == remaining
-                or (line and data.endswith(b"\n"))
-            ):
-                return data
-            if data:
-                chunks.append(data)
-            if len(data) < requested or (line and data.endswith(b"\n")):
-                break
-            remaining -= len(data)
-            if remaining == 0:
-                break
-            step = min(step * 2, _CODEC_INPUT_FLOOR)
-        return b"".join(chunks)
+        start = _read_checkpoint(self._stream) if advances else None
+        try:
+            step = sys.maxsize if single and size >= 0 else _CODEC_READ_CHUNK
+            while True:
+                requested = min(remaining, step)
+                data = method(requested)
+                consumed += len(data)
+                if consumed > limit:
+                    raise _allocation_error(self._read_path, consumed, limit)
+                if not chunks and (
+                    single
+                    or len(data) < requested
+                    or len(data) == remaining
+                    or (line and data.endswith(b"\n"))
+                ):
+                    return data
+                if data:
+                    chunks.append(data)
+                if len(data) < requested or (line and data.endswith(b"\n")):
+                    break
+                remaining -= len(data)
+                if remaining == 0:
+                    break
+                step = min(step * 2, _CODEC_INPUT_FLOOR)
+            return b"".join(chunks)
+        except BaseException as error:
+            _rewind_rejected_read(self._stream, start, error)
+            raise
 
     def read(self, size=-1):
         return self._read_bounded(self._stream.read, size)
@@ -3230,8 +3245,10 @@ class VfsiFile(AbstractBufferedFile):
                 self.fs._check_read_allocation(len(data), self.path)
                 if size >= 0 and len(data) == size:
                     return bytes(data)
-        except OSError as error:
-            if error.errno == errno.EFBIG:
+        except BaseException:
+            # No bytes have been delivered to the caller, even if earlier
+            # blocks were consumed before the failing read.
+            if not self.closed and self.tell() != start:
                 self.seek(start)
             raise
 
@@ -3241,17 +3258,17 @@ class VfsiFile(AbstractBufferedFile):
 
     def readlines(self, hint=-1):
         hint = -1 if hint is None else operator.index(hint)
-        if hint <= 0:
-            return _binary_lines(self.read())
-
-        limit = self.fs.read_all_max_total_bytes
-        if limit == 0:
-            self.readline(1)  # Check for data even when no bytes may be returned.
-            return []
         start = self.tell()
-        data = bytearray()
-        chunk_size = min(self.blocksize, hint + 1)
         try:
+            if hint <= 0:
+                return _binary_lines(self.read())
+
+            limit = self.fs.read_all_max_total_bytes
+            if limit == 0:
+                self.readline(1)  # Check for data even when no bytes may be returned.
+                return []
+            data = bytearray()
+            chunk_size = min(self.blocksize, hint + 1)
             while True:
                 previous = len(data)
                 # Read one extra byte at the budget boundary to recognize EOF.
@@ -3270,11 +3287,13 @@ class VfsiFile(AbstractBufferedFile):
                     break
                 self.fs._check_read_allocation(len(data), self.path)
                 chunk_size = min(self.blocksize, chunk_size * 2)
-        except OSError as error:
-            if error.errno == errno.EFBIG:
+            return _binary_lines(bytes(data))
+        except BaseException:
+            # No bytes have been delivered to the caller, even if earlier
+            # blocks were consumed before the failing read.
+            if not self.closed and self.tell() != start:
                 self.seek(start)
             raise
-        return _binary_lines(bytes(data))
 
     def readinto(self, b):
         if self.closed:
@@ -5500,6 +5519,11 @@ class VfsiFileSystem(AbstractFileSystem):
         path = _path_string(path)
         if not isinstance(path, str):
             path = str(path)
+        return posixpath.normpath(cls._decode_path(path)).rstrip("/") or cls.root_marker
+
+    @classmethod
+    def _decode_path(cls, path):
+        """Decode a protocol path without collapsing symlink target components."""
         scheme, separator, _ = path.partition(":")
         if separator:
             protos = (cls.protocol,) if isinstance(cls.protocol, str) else cls.protocol
@@ -5520,11 +5544,8 @@ class VfsiFileSystem(AbstractFileSystem):
                     path = path[len(protocol) + 3 :]
                 elif path.startswith(protocol + "::"):
                     path = path[len(protocol) + 2 :]
-        # The server/share is configured separately; export paths have one
-        # root separator. normpath alone preserves exactly two leading slashes.
-        path = "/" + path.lstrip("/")
-        path = posixpath.normpath(path).rstrip("/")
-        return path or cls.root_marker
+        # Export paths have one root separator, even for a double slash.
+        return "/" + path.lstrip("/")
 
     @classmethod
     def _parent(cls, path):
@@ -5538,6 +5559,10 @@ class VfsiFileSystem(AbstractFileSystem):
         if isinstance(path, list):
             return [self._checked_strip_protocol(item) for item in path]
         path = _path_string(path)
+        self._check_authority(path)
+        return type(self)._strip_protocol(path)
+
+    def _check_authority(self, path):
         if isinstance(path, str):
             requested_host = (
                 path.authority
@@ -5549,7 +5574,6 @@ class VfsiFileSystem(AbstractFileSystem):
                     f"URL authority {requested_host!r} does not match "
                     f"filesystem host {self.host!r}"
                 )
-        return type(self)._strip_protocol(path)
 
     def unstrip_protocol(self, name):
         """Format an internal path as a URL that resolves to the same file."""
@@ -10337,7 +10361,14 @@ class VfsiFileSystem(AbstractFileSystem):
         ):
             # Registered URL targets and absolute names use the configured
             # root. Relative names (including ordinary colon names) stay literal.
-            target = self._native_path(self._checked_strip_protocol(target))
+            self._check_authority(target)
+            target = self._decode_path(target)
+            # A parent can traverse a symlink before climbing. Folding it
+            # lexically would change the referent, and prefixing a configured
+            # root could let the stored target climb above that root.
+            if ".." in target.split("/"):
+                raise ValueError("absolute symlink target contains '..'")
+            target = self._native_path(target)
         internal = self._checked_strip_protocol(path)
         with self._cache_mutation([internal], namespace=True, follow_final=False):
             self._client.symlink(target, self._native_path(internal))

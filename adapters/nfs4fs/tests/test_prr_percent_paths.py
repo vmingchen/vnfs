@@ -306,3 +306,42 @@ def test_paired_upload_checks_all_authorities_before_mutation(
             **options,
         )
     assert not dummy_fs.exists("/first")
+
+
+@pytest.mark.parametrize(
+    "target,stored",
+    [
+        ("/file/", "/file/"),
+        ("/file/.", "/file/."),
+        ("nfs4:///file%2F", "/file/"),
+    ],
+)
+def test_absolute_link_keeps_lookup_requirements(dummy_fs, target, stored):
+    dummy_fs.pipe_file("/file", b"keep")
+    dummy_fs.symlink(target, "/link")
+    assert dummy_fs.readlink("/link") == stored
+    with pytest.raises((NotADirectoryError, FileNotFoundError)):
+        dummy_fs.cat_file("/link")
+    assert dummy_fs.cat_file("/file") == b"keep"
+
+
+def test_rooted_symlink_preserves_directory_suffix_and_rejects_parents(tmp_path):
+    from nfs4fs import Nfs4FileSystem
+
+    (tmp_path / "root").mkdir()
+    with Nfs4FileSystem(
+        backend="dummy", dummy_root=str(tmp_path), root="root", skip_instance_cache=True
+    ) as fs:
+        fs.symlink("nfs4:///file%2F", "/link")
+        assert fs.readlink("/link") == "/root/file/"
+        with pytest.raises(ValueError, match="absolute symlink target"):
+            fs.symlink("nfs4:///%2E%2E/file", "/bad")
+        assert not (tmp_path / "root" / "bad").is_symlink()
+
+
+def test_ambiguous_absolute_link_cannot_retarget_file(dummy_fs):
+    dummy_fs.pipe_file("/file", b"keep")
+    with pytest.raises(ValueError, match="absolute symlink target"):
+        dummy_fs.symlink("/missing/../file", "/link")
+    assert not dummy_fs.exists("/link")
+    assert dummy_fs.cat_file("/file") == b"keep"

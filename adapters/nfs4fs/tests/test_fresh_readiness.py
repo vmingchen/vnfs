@@ -905,3 +905,51 @@ def test_transaction_skips_manually_finalized_files(
     assert not dummy_fs._client._fds
     assert not dummy_fs._intrans
     assert dummy_fs._transaction is None
+
+
+@pytest.mark.parametrize("cache", ["none", "readahead"])
+@pytest.mark.parametrize(
+    "method,args", [("readline", ()), ("readuntil", (b"!",)), ("readlines", (3,))]
+)
+def test_failed_line_read_retains_cursor(dummy_fs, monkeypatch, cache, method, args):
+    dummy_fs.pipe_file("/line", b"?abcdefghijk!\n")
+    with dummy_fs.open("/line", "rb", block_size=2, cache_type=cache) as file:
+        file.seek(1)
+        read = file.read
+        failure = PermissionError(errno.EACCES, "read failed")
+
+        def fail_after_first_block(size):
+            if file.tell() > 1:
+                raise failure
+            return read(size)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(file, "read", fail_after_first_block)
+            with pytest.raises(PermissionError) as caught:
+                getattr(file, method)(*args)
+        assert caught.value is failure
+        assert file.tell() == 1
+        assert file.read(2) == b"ab"
+
+
+@pytest.mark.parametrize("cache", ["none", "readahead"])
+@pytest.mark.parametrize(
+    "method,args", [("readline", ()), ("readlines", ()), ("readlines", (2,))]
+)
+def test_first_line_block_interruption_rewinds(
+    dummy_fs, monkeypatch, cache, method, args
+):
+    dummy_fs.pipe_file("/line", b"abcdefgh\n")
+    with dummy_fs.open("/line", "rb", block_size=2, cache_type=cache) as file:
+        read = file.read
+
+        def interrupt(*args):
+            read(*args)
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(file, "read", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                getattr(file, method)(*args)
+        assert file.tell() == 0
+        assert file.read(2) == b"ab"
