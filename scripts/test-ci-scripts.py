@@ -82,6 +82,23 @@ class BackendLibraryCoverageTests(unittest.TestCase):
                     self.assertIn("minor-version: [1, 2]", body)
                     self.assertEqual(body.count("ci/manage-vnfs-test-server.sh restart "), 2)
 
+    def test_client_suites_run_copy_only_on_minor_two(self):
+        script = (self.root / "scripts/test-vnfs-server.sh").read_text()
+        fixture = script.split("<<'FIXTURE'", 1)[1]
+        body = fixture.split("if [[ $mode == client-suites ]]; then", 1)[1].split("    exit", 1)[0]
+        stubs = """
+start_server() { :; }
+stop_server() { :; }
+as_user() { echo "$minor ${binary##*/}"; }
+"""
+        result = subprocess.run(
+            ["bash", "-euc", stubs + body, "fixture", *([""] * 13),
+             "/bin/nfs-abc", "/bin/prr_rust20_round12-def"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(result.stdout.splitlines(),
+                         ["1 nfs-abc", "2 nfs-abc", "2 prr_rust20_round12-def"])
+
     def test_nfs_fault_options_are_validated_before_starting_a_fixture(self):
         local = self.root / "scripts/test-ci-local.sh"
         fixture = self.root / "ci/manage-vnfs-test-server.sh"

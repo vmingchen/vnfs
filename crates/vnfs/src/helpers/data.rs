@@ -147,30 +147,28 @@ fn copy_to_writers_ordered<W: Write>(
     operation: &'static str,
 ) -> std::result::Result<(), IndexedError> {
     let mut write_error = None;
+    // stream_batch checks indices and cardinality and stops delivery on Break.
+    // Keep a writer failure ahead of any later source or cleanup error.
+    let mut deliver = |index: usize, offset: u64, data: &[u8]| {
+        let next = writer_chunk_end(written[index], offset, data.len(), options)
+            .map_err(|error| IndexedError::at(index, error))?;
+        write_chunk(&mut writers[index], data, index, paths[index], operation)?;
+        written[index] = next;
+        Ok(())
+    };
     let completion = source.stream_batch(paths, options, |index, offset, data| {
-        Ok(deliver_until_error(&mut write_error, || {
-            let position = written.get_mut(index).ok_or_else(|| {
-                IndexedError::unattributed(vfsi_core::internal::errors::invalid_reply(
-                    "invalid writer stream index",
-                ))
-            })?;
-            let next = writer_chunk_end(*position, offset, data.len(), options)
-                .map_err(|error| IndexedError::at(index, error))?;
-            write_chunk(&mut writers[index], data, index, paths[index], operation)?;
-            *position = next;
-            Ok(())
-        }))
+        match deliver(index, offset, data) {
+            Ok(()) => Ok(std::ops::ControlFlow::Continue(())),
+            Err(error) => {
+                write_error = Some(error);
+                Ok(std::ops::ControlFlow::Break(()))
+            }
+        }
     });
     if let Some(error) = write_error {
         return Err(error);
     }
-    let completion = completion?;
-    if completion.len() != paths.len() {
-        return Err(IndexedError::unattributed(
-            vfsi_core::internal::errors::invalid_reply("invalid writer stream completion count"),
-        ));
-    }
-    for (index, completion) in completion.into_iter().enumerate() {
+    for (index, completion) in completion?.into_iter().enumerate() {
         if completion != StreamCompletion::Complete {
             return Err(IndexedError::at(
                 index,
@@ -290,22 +288,6 @@ fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
         close?;
     }
     Ok(written)
-}
-
-// A producer that ignores Break must never replay a partially written
-// chunk or hide a validation failure behind a successful completion.
-fn deliver_until_error<E>(
-    failure: &mut Option<E>,
-    deliver: impl FnOnce() -> std::result::Result<(), E>,
-) -> std::ops::ControlFlow<()> {
-    if failure.is_none() {
-        *failure = deliver().err();
-    }
-    if failure.is_some() {
-        std::ops::ControlFlow::Break(())
-    } else {
-        std::ops::ControlFlow::Continue(())
-    }
 }
 
 fn writer_chunk_end(

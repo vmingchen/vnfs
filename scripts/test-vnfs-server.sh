@@ -193,6 +193,10 @@ if [[ $mode == client-suites ]]; then
     for minor in 1 2; do
         start_server client-suites --rw --sec-type sys
         for binary in "${@:14}"; do
+            # This COPY suite always negotiates v4.2, regardless of VFSI_NFS_MINOR.
+            if [[ $minor == 1 && ${binary##*/} == prr_rust20_round12-* ]]; then
+                continue
+            fi
             as_user env VFSI_NFS_SERVER=127.0.0.1:12049 VFSI_NFS_EXPORT=/ \
                 VFSI_NFS_REQUIRED=1 VFSI_NFS_MINOR="$minor" \
                 timeout -k 5 120 "$binary" --test-threads=1
