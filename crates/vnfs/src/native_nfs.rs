@@ -351,7 +351,20 @@ mod mount_tests {
         // The writable fixture can have nested bind mounts. Expand on the
         // read-only view of the same export, which has no nested mounts.
         let writable = Nfs::discover_mount(child.path()).unwrap();
-        let root = Nfs::discover_mount(&read_only).unwrap();
+        // The separate kernel mount can briefly report EREMOTEIO on its
+        // first root lookup with Ganesha. Only retry that read-only probe.
+        let mut root = Nfs::discover_mount(&read_only);
+        for delay_ms in [5, 20, 100] {
+            if !root.as_ref().is_err_and(|error| {
+                vfsi_core::native_status(error)
+                    == Some(vfsi_core::StatusCode::Errno(libc::EREMOTEIO as u32))
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            root = Nfs::discover_mount(&read_only);
+        }
+        let root = root.unwrap();
         let nested =
             Nfs::discover_mount(Path::new(&read_only).join(child.path().file_name().unwrap()))
                 .unwrap();
