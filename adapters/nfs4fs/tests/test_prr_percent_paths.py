@@ -2,6 +2,7 @@
 
 import os
 
+import fsspec
 import pytest
 
 
@@ -452,3 +453,17 @@ def test_encoded_destination_slash_is_url_only(fs, tmp_path):
     assert fs.cat_file("/literal%2F") == b"data"
     fs.copy("/file", "nfs4:///quoted%252F")
     assert fs.cat_file("/quoted%2F") == b"data"
+
+
+@pytest.mark.parametrize("suffix", ["::b", ":::b", "::%3A"])
+def test_generated_urls_preserve_literal_chain_separators(tmp_path, suffix):
+    options = dict(backend="dummy", dummy_root=str(tmp_path), skip_instance_cache=True)
+    with fsspec.filesystem("nfs4", **options) as fs:
+        path = "/prefix" + suffix
+        fs.pipe_file("/prefix", b"other")
+        fs.pipe_file(path, b"target")
+        url = fs.unstrip_protocol(path)
+        assert fs.info(path)["name"] == url
+        assert fs._strip_protocol(url) == path
+        with fsspec.open(url, "rb", **options) as stream:
+            assert stream.read() == b"target"

@@ -5972,9 +5972,9 @@ class VfsiFileSystem(AbstractFileSystem):
     def _fullpath(self, internal):
         """Internal ('/a/b') -> a full path for this registered protocol."""
         protocol = self.protocol if isinstance(self.protocol, str) else self.protocol[0]
-        # Protocol stripping decodes URL escapes. Quote literal percent
-        # signs so metadata names still identify the original backend path.
-        return protocol + "://" + internal.replace("%", "%25")
+        # Escape percent first, then protect literal fsspec chain separators
+        # so opening a metadata URL cannot silently truncate the filename.
+        return protocol + "://" + internal.replace("%", "%25").replace("::", "%3A%3A")
 
     # -- directory listing cache -----------------------------------------
 
