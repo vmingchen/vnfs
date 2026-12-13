@@ -152,7 +152,20 @@ impl PathMapper {
         {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
-        Ok(self.local_root.join(path.strip_prefix("/").unwrap_or(path)))
+        // Path::strip_prefix normalizes away a final slash or dot. Remove
+        // only the leading separators so the host still enforces ENOTDIR.
+        #[cfg(unix)]
+        let relative = {
+            use std::os::unix::ffi::OsStrExt;
+            let mut bytes = path.as_os_str().as_bytes();
+            while let Some(rest) = bytes.strip_prefix(b"/") {
+                bytes = rest;
+            }
+            Path::new(OsStr::from_bytes(bytes))
+        };
+        #[cfg(not(unix))]
+        let relative = path.strip_prefix("/").unwrap_or(path);
+        Ok(self.local_root.join(relative))
     }
 }
 

@@ -48,6 +48,27 @@ fn mapping_preserves_final_links_and_rejects_escapes_and_destructive_dot_paths()
 }
 
 #[test]
+fn reverse_mapping_preserves_directory_only_spellings() {
+    let root = tempfile::tempdir().unwrap();
+    let mapper = PathMapper::new(root.path()).unwrap();
+    std::fs::write(root.path().join("file"), b"data").unwrap();
+    for prefix in ["", "/", "///"] {
+        for suffix in ["/", "/."] {
+            let spelling = format!("file{suffix}");
+            let mapped = mapper.local_path(format!("{prefix}{spelling}")).unwrap();
+            assert_eq!(
+                mapped.as_os_str(),
+                mapper.local_root().join(spelling).as_os_str()
+            );
+            assert_eq!(
+                std::fs::metadata(mapped).unwrap_err().raw_os_error(),
+                Some(libc::ENOTDIR)
+            );
+        }
+    }
+}
+
+#[test]
 fn mapping_rejects_nul_without_requiring_utf8() {
     use std::os::unix::ffi::OsStrExt;
 
