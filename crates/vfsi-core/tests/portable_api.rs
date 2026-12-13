@@ -253,10 +253,15 @@ impl Vfsi for PortableFs {
         _: StreamOptions,
         mut callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
     ) -> vfsi_core::VecResult<StreamCompletion> {
-        if self.shape.get() == 30 {
+        if matches!(self.shape.get(), 30 | 31) {
             // Ignore a callback failure and incorrectly claim success.
             for _ in 0..2 {
                 assert!(callback(0, 0, b"payload").is_err());
+            }
+            if self.shape.get() == 31 {
+                return Ok(vec![Err(vfsi_core::OpError::not_attempted(
+                    std::io::Error::from_raw_os_error(libc::ENOENT),
+                ))]);
             }
             return Ok(vec![Ok(StreamCompletion::Complete)]);
         }
@@ -1499,6 +1504,24 @@ fn fallback_pages_quarantine_inconsistent_outcomes_without_losing_healthy_roots(
 }
 
 #[test]
+fn visitor_rejects_not_attempted_after_successful_delivery() {
+    let fs = PortableFs::default();
+    fs.shape.set(27);
+    for count in [1, 32, 33] {
+        let error = fs
+            .visit_dir_pages(&vec!["/root"; count], ListDirOptions::new(), |_, _| {
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+            .unwrap_err();
+        assert_eq!(error.index(), Some(0));
+        assert_eq!(
+            vfsi_core::transport_kind(error.cause()),
+            Some(vfsi_core::TransportKind::InvalidReply)
+        );
+    }
+}
+
+#[test]
 fn visitor_suppresses_repeated_failed_root_but_keeps_healthy_pages() {
     let fs = PortableFs::default();
     fs.shape.set(29);
@@ -1589,19 +1612,21 @@ fn fallback_pages_keep_known_roots_when_completion_slots_are_missing() {
 #[test]
 fn scalar_stream_rejects_ignored_callback_errors_without_replay() {
     let fs = PortableFs::default();
-    fs.shape.set(30);
-    let mut calls = 0;
-    let error = fs
-        .read_stream("/file", |_, _| {
-            calls += 1;
-            Err(std::io::Error::other("consumer failed"))
-        })
-        .unwrap_err();
-    assert_eq!(calls, 1);
-    assert_eq!(
-        vfsi_core::transport_kind(&error),
-        Some(vfsi_core::TransportKind::InvalidReply)
-    );
+    for shape in [30, 31] {
+        fs.shape.set(shape);
+        let mut calls = 0;
+        let error = fs
+            .read_stream("/file", |_, _| {
+                calls += 1;
+                Err(std::io::Error::other("consumer failed"))
+            })
+            .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            vfsi_core::transport_kind(&error),
+            Some(vfsi_core::TransportKind::InvalidReply)
+        );
+    }
 }
 
 #[test]

@@ -512,7 +512,7 @@ pub trait VfsiExt: Vfsi {
     ) -> std::result::Result<Vec<crate::api::StreamCompletion>, crate::IndexedError> {
         let mut stopped = false;
         let mut invalid_index = false;
-        let mut failed = std::collections::HashSet::new();
+        let mut history = DeliveryHistory::new(paths.len());
         let mut result = self.vstream(paths, options, |index, offset, data| {
             if invalid_index || index >= paths.len() {
                 invalid_index = true;
@@ -520,19 +520,20 @@ pub trait VfsiExt: Vfsi {
                     "invalid stream input index",
                 ));
             }
-            if stopped || failed.contains(&index) {
-                failed.insert(index);
+            let state = &mut history.states()[index];
+            if stopped || *state == Delivery::Rejected {
+                *state = Delivery::Rejected;
                 return Err(crate::internal::errors::invalid_reply(
                     "unexpected stream delivery",
                 ));
             }
             let decision = callback(index, offset, data);
-            match &decision {
-                Ok(control) => stopped = control.is_break(),
-                Err(_) => {
-                    failed.insert(index);
-                }
-            }
+            *state = if let Ok(control) = &decision {
+                stopped = control.is_break();
+                Delivery::Accepted
+            } else {
+                Delivery::Rejected
+            };
             decision
         });
         if invalid_index {
@@ -540,16 +541,7 @@ pub trait VfsiExt: Vfsi {
                 crate::internal::errors::invalid_reply("invalid stream input index"),
             ));
         }
-        if let Ok(slots) = &mut result {
-            for index in failed {
-                if let Some(slot @ Ok(_)) = slots.get_mut(index) {
-                    *slot = Err(crate::OpError::unknown(
-                        crate::internal::errors::invalid_reply("ignored stream callback error"),
-                        None,
-                    ));
-                }
-            }
-        }
+        history.check(&mut result);
         crate::internal::collect_vec_result(result, paths.len())
     }
 
@@ -952,10 +944,10 @@ pub trait VfsiExt: Vfsi {
             .into_iter()
             .zip(pages)
             .map(|(outcome, page)| {
-                if outcome.as_ref().is_err_and(|error| {
-                    error.progress().is_some()
-                        || (page.is_some() && error.state() == crate::FailureState::NotAttempted)
-                }) {
+                if outcome
+                    .as_ref()
+                    .is_err_and(|error| error.progress().is_some())
+                {
                     return Err(crate::OpError::unknown(
                         crate::internal::errors::invalid_reply("inconsistent directory outcome"),
                         None,
@@ -1841,6 +1833,56 @@ fn attrs_query<C: Vfsi + ?Sized>(
         .map_err(|error| crate::internal::errors::with_context(error, operation, path))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Delivery {
+    Unseen,
+    Accepted,
+    Rejected,
+}
+
+// Track callback side effects by input, including interleaved streams. Keep
+// the common case (one native stream cohort or less) allocation-free.
+enum DeliveryHistory {
+    Inline([Delivery; 32]),
+    Large(Vec<Delivery>),
+}
+
+impl DeliveryHistory {
+    fn new(count: usize) -> Self {
+        if count <= 32 {
+            Self::Inline([Delivery::Unseen; 32])
+        } else {
+            Self::Large(vec![Delivery::Unseen; count])
+        }
+    }
+
+    fn states(&mut self) -> &mut [Delivery] {
+        match self {
+            Self::Inline(states) => states,
+            Self::Large(states) => states,
+        }
+    }
+
+    fn check<T>(&mut self, result: &mut crate::VecResult<T>) {
+        let Ok(slots) = result else { return };
+        // Missing or excess slots follow the caller's collection policy.
+        for (state, slot) in self.states().iter().zip(slots) {
+            let inconsistent = match slot {
+                Ok(_) => *state == Delivery::Rejected,
+                Err(error) => {
+                    *state != Delivery::Unseen && error.state() == crate::FailureState::NotAttempted
+                }
+            };
+            if inconsistent {
+                *slot = Err(crate::OpError::unknown(
+                    crate::internal::errors::invalid_reply("outcome contradicts callback delivery"),
+                    None,
+                ));
+            }
+        }
+    }
+}
+
 fn checked_pages<F: Vfsi + ?Sized, P: AsRef<Path>, C: Into<crate::api::ListDirControl>>(
     fs: &F,
     paths: &[P],
@@ -1851,12 +1893,10 @@ fn checked_pages<F: Vfsi + ?Sized, P: AsRef<Path>, C: Into<crate::api::ListDirCo
         return (false, Ok(Vec::new()));
     }
     let mut delivered = false;
-    let mut rejected = std::collections::HashSet::new();
+    let mut history = DeliveryHistory::new(paths.len());
+    let mut invalid_index = false;
     let mut validate = |index: usize, page: DirectoryListing| {
-        let root = paths
-            .get(index)
-            .ok_or_else(|| crate::internal::errors::invalid_reply("invalid visitor root index"))?
-            .as_ref();
+        let root = paths[index].as_ref();
         let valid_path = if options.recursive() {
             page.path.strip_prefix(root).is_ok_and(|suffix| {
                 suffix
@@ -1884,53 +1924,37 @@ fn checked_pages<F: Vfsi + ?Sized, P: AsRef<Path>, C: Into<crate::api::ListDirCo
         delivered = true;
         // A callback can stop the whole traversal or fail just its own root.
         // Never reenter caller code after either decision for that input.
+        if invalid_index || index >= paths.len() {
+            invalid_index = true;
+            return Err(crate::internal::errors::invalid_reply(
+                "invalid visitor root index",
+            ));
+        }
+        let state = &mut history.states()[index];
         if stopped {
-            rejected.insert(index);
+            *state = Delivery::Rejected;
             return Ok(crate::api::ListDirControl::Stop);
         }
-        if rejected.contains(&index) {
+        if *state == Delivery::Rejected {
             return Err(crate::internal::errors::invalid_reply(
                 "directory callback repeated after error",
             ));
         }
         let result = validate(index, page).map(Into::into);
-        match &result {
-            Ok(crate::api::ListDirControl::Stop) => stopped = true,
-            Err(_) => {
-                rejected.insert(index);
-            }
-            _ => {}
-        }
+        *state = if let Ok(control) = &result {
+            stopped = matches!(control, crate::api::ListDirControl::Stop);
+            Delivery::Accepted
+        } else {
+            Delivery::Rejected
+        };
         result
     });
-    // A backend cannot turn a rejected page into a successful traversal.
-    if let Ok(slots) = &mut outcomes {
-        for index in rejected {
-            if index >= paths.len() {
-                return (
-                    delivered,
-                    Err(crate::internal::errors::invalid_reply(
-                        "invalid visitor root index",
-                    )),
-                );
-            }
-            // A valid input index can lack an outcome in a short reply.
-            // The caller handles missing slots according to its collection policy.
-            let Some(slot) = slots.get_mut(index) else {
-                continue;
-            };
-            if slot.is_ok()
-                || slot
-                    .as_ref()
-                    .is_err_and(|e| e.state() == crate::FailureState::NotAttempted)
-            {
-                *slot = Err(crate::OpError::unknown(
-                    crate::internal::errors::invalid_reply("ignored directory callback error"),
-                    None,
-                ));
-            }
-        }
+    if invalid_index && outcomes.is_ok() {
+        outcomes = Err(crate::internal::errors::invalid_reply(
+            "invalid visitor root index",
+        ));
     }
+    history.check(&mut outcomes);
     (delivered, outcomes)
 }
 
