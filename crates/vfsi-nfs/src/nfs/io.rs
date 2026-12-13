@@ -3,6 +3,17 @@
 use super::*;
 use vfsi_core::{FailureState, IoProgress, OpError, OpResult, VecResult};
 
+// A descriptor request can be rejected before dispatch even though the
+// logical path operation has already completed its temporary OPEN.
+fn phased_io_error(file: &FileOperand, error: OpError) -> OpError {
+    if !file.is_fd() && error.state() == FailureState::NotAttempted {
+        let (cause, _, progress) = error.into_parts();
+        OpError::failed(cause, progress)
+    } else {
+        error
+    }
+}
+
 /// Keep a path truncate after all preceding writes have completed. Separate
 /// opens may otherwise truncate an alias while an earlier suffix is pending.
 pub(super) fn path_write_groups<'a>(
@@ -1507,6 +1518,16 @@ impl NfsVecFs {
                 ))));
                 continue;
             }
+            // Reject impossible ranges before a temporary OPEN can mask
+            // the range error or change the submission state.
+            if let VfOffset::At(offset) = read.offset
+                && offset.checked_add(read.length as u64).is_none()
+            {
+                output[index] = Some(Err(OpError::not_attempted(
+                    std::io::Error::from_raw_os_error(libc::EOVERFLOW),
+                )));
+                continue;
+            }
             match self.regular_io_path(&read.file) {
                 Ok(path) => {
                     paths.push(self.visible_path(&path));
@@ -1556,10 +1577,15 @@ impl NfsVecFs {
         match results {
             Ok(results) if results.len() == requests.len() => {
                 for (index, result) in indices.into_iter().zip(results) {
-                    output[index] = Some(result.map(|mut result| {
-                        result.file = reads[index].file.clone();
+                    let file = &reads[index].file;
+                    output[index] = Some(
                         result
-                    }));
+                            .map(|mut result| {
+                                result.file = file.clone();
+                                result
+                            })
+                            .map_err(|error| phased_io_error(file, error)),
+                    );
                 }
             }
             result => {
@@ -1937,16 +1963,7 @@ impl NfsVecFs {
                                     result.file = (*writes[index].file()).clone();
                                     result
                                 })
-                                .map_err(|error| {
-                                    if !writes[index].file().is_fd()
-                                        && error.state() == FailureState::NotAttempted
-                                    {
-                                        let (cause, _, progress) = error.into_parts();
-                                        OpError::failed(cause, progress)
-                                    } else {
-                                        error
-                                    }
-                                }),
+                                .map_err(|error| phased_io_error(writes[index].file(), error)),
                         );
                     }
                 }
@@ -2160,6 +2177,26 @@ mod path_write_tests {
 #[cfg(test)]
 mod descriptor_outcome_tests {
     use super::*;
+
+    #[test]
+    fn phased_io_counts_temporary_open_as_submission() {
+        let rejected = || OpError::not_attempted(std::io::Error::from_raw_os_error(libc::EIO));
+        let path = FileOperand::from_path("/file");
+        let error = phased_io_error(&path, rejected());
+        assert_eq!(error.state(), FailureState::Failed);
+        assert_eq!(error.cause().raw_os_error(), Some(libc::EIO));
+        assert!(error.progress().is_none());
+        assert_eq!(
+            phased_io_error(&FileOperand::from_fd(1), rejected()).state(),
+            FailureState::NotAttempted
+        );
+        let uncertain = OpError::unknown(std::io::Error::from_raw_os_error(libc::EIO), None);
+        assert_eq!(
+            phased_io_error(&path, uncertain).state(),
+            FailureState::Unknown
+        );
+    }
+
     #[test]
     fn live_descriptor_plans_allocate_failure_slots_only_after_rejection() {
         let Some(server) = crate::live_test_server() else {
@@ -2713,6 +2750,25 @@ mod descriptor_outcome_tests {
                 .is_err()
         );
         assert_eq!(crate::compound::thread_compound_stats().0, 0);
+        let overflow = [
+            ReadOp::from_path(&a, VfOffset::At(u64::MAX), 1),
+            ReadOp::from_path(&format!("{directory}/missing"), VfOffset::At(u64::MAX), 1),
+        ];
+        for result in fs.phased_read_results(&overflow).unwrap() {
+            let error = result.unwrap_err();
+            assert_eq!(error.state(), FailureState::NotAttempted);
+            assert_eq!(error.cause().raw_os_error(), Some(libc::EOVERFLOW));
+        }
+        assert_eq!(crate::compound::thread_compound_stats().0, 0);
+        let mixed = fs
+            .phased_read_results(&[overflow[0].clone(), reads[0].clone()])
+            .unwrap();
+        assert_eq!(
+            mixed[0].as_ref().unwrap_err().state(),
+            FailureState::NotAttempted
+        );
+        assert_eq!(mixed[1].as_ref().unwrap().data, b"abcd");
+        assert_eq!(fs.open_files.len(), baseline);
         let close = Arc::new(FaultScript::one(
             OpenFaultPoint::BeforeCloseDispatch { index: 0 },
             vfsi_core::internal::errors::transport(

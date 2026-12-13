@@ -23,7 +23,7 @@ fn validate_terminal(path: &Path) -> Result<()> {
     if vfsi_core::path::requires_directory(path)
         || !matches!(
             path.components().next_back(),
-            Some(std::path::Component::Normal(_))
+            Some(std::path::Component::Normal(name)) if !name.as_encoded_bytes().contains(&0)
         )
     {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
@@ -145,9 +145,10 @@ impl PathMapper {
     /// Restore the absolute local spelling of a backend path. Does not stat it.
     pub fn local_path(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
         let path = path.as_ref();
-        if path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+        if path.as_os_str().as_encoded_bytes().contains(&0)
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
         {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }

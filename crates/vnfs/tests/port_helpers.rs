@@ -48,6 +48,60 @@ fn mapping_preserves_final_links_and_rejects_escapes_and_destructive_dot_paths()
 }
 
 #[test]
+fn mapping_rejects_nul_without_requiring_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let mapper = PathMapper::new(root.path()).unwrap();
+    let valid = mapper
+        .local_root()
+        .join(std::ffi::OsStr::from_bytes(b"name-\xff"));
+    let invalid = root.path().join("bad\0name");
+    let mapped = mapper.map(&valid, ResolvePath::NoFollow).unwrap();
+    assert_eq!(mapper.local_path(mapped).unwrap(), valid);
+    assert_eq!(
+        mapper
+            .map(&invalid, ResolvePath::NoFollow)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        mapper
+            .map_many(&[valid, invalid], ResolvePath::NoFollow)
+            .unwrap_err()
+            .index(),
+        Some(1)
+    );
+    assert_eq!(
+        mapper.local_path("/bad\0name").unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn auto_reports_the_root_it_tried_to_resolve() {
+    struct Root(PathBuf, std::cell::Cell<bool>);
+    impl AsRef<Path> for Root {
+        fn as_ref(&self) -> &Path {
+            if self.1.replace(true) {
+                Path::new("/")
+            } else {
+                &self.0
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root(dir.path().join("missing"), false.into());
+    let error = vnfs::mounted::Auto::new(&root).unwrap_err();
+    assert_eq!(
+        vfsi_core::internal::errors::path(&error),
+        Some(root.0.as_path())
+    );
+}
+
+#[test]
 fn local_path_setup_errors_retain_the_original_io_source() {
     let root = tempfile::tempdir().unwrap();
     let missing = root.path().join("missing");

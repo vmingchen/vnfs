@@ -633,9 +633,10 @@ pub trait VfsiExt: Vfsi {
     /// Borrow a standard-I/O adapter with an independent cursor, initially zero.
     /// Reads/writes use this client's vectors; collecting reads enforce its
     /// payload budget. The adapter does not own or close the file.
-    /// A failed read with confirmed bytes is exposed as a short successful
-    /// standard-I/O read; only those bytes advance the adapter's cursor.
-    /// Use Vfsi::vread to retain the accompanying error and completion state.
+    /// A failed read returns an error without advancing the cursor for that
+    /// request. `read_to_end` keeps bytes from earlier successful reads.
+    /// At the payload limit, a one-byte EOF probe can advance the cursor
+    /// without appending that byte before returning `EFBIG`.
     /// A write's acknowledged prefix is returned as a short success. Its
     /// accompanying failure is saved and reported before further I/O, on flush,
     /// or on seek. It returns the underlying std::io::Error cause, discarding
