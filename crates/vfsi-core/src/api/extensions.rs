@@ -1820,7 +1820,7 @@ fn checked_pages<F: Vfsi + ?Sized, P: AsRef<Path>, C: Into<crate::api::ListDirCo
         return (false, Ok(Vec::new()));
     }
     let mut delivered = false;
-    let mut rejected = Vec::new();
+    let mut rejected = std::collections::HashSet::new();
     let mut validate = |index: usize, page: DirectoryListing| {
         let root = paths
             .get(index)
@@ -1848,11 +1848,27 @@ fn checked_pages<F: Vfsi + ?Sized, P: AsRef<Path>, C: Into<crate::api::ListDirCo
         options.check_entries(&page)?;
         callback(index, page)
     };
+    let mut stopped = false;
     let mut outcomes = fs.vlistdirs(paths, options, |index, page| {
         delivered = true;
-        let result = validate(index, page);
-        if result.is_err() {
-            rejected.push(index);
+        // A callback can stop the whole traversal or fail just its own root.
+        // Never reenter caller code after either decision for that input.
+        if stopped {
+            rejected.insert(index);
+            return Ok(crate::api::ListDirControl::Stop);
+        }
+        if rejected.contains(&index) {
+            return Err(crate::internal::errors::invalid_reply(
+                "directory callback repeated after error",
+            ));
+        }
+        let result = validate(index, page).map(Into::into);
+        match &result {
+            Ok(crate::api::ListDirControl::Stop) => stopped = true,
+            Err(_) => {
+                rejected.insert(index);
+            }
+            _ => {}
         }
         result
     });

@@ -1,5 +1,13 @@
 use super::*;
 
+/// Transfer the backend-owned name before converting the remaining metadata.
+pub(crate) fn take_entry_path(attributes: &mut VfAttrs) -> Option<PathBuf> {
+    match &mut attributes.file {
+        FileOperand::Path { path, .. } | FileOperand::CwdPath(path) => Some(std::mem::take(path)),
+        _ => None,
+    }
+}
+
 pub fn listdir_page_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     dir: &Path,
@@ -342,18 +350,14 @@ pub fn native_read_dir_impl_default<F: VectorBackend + ?Sized>(
     let mut path_bytes = 0usize;
     entries
         .into_iter()
-        .map(|attributes| {
-            let entry_path = attributes
-                .file
-                .path()
-                .map(std::path::Path::to_path_buf)
-                .ok_or_else(|| {
-                    vfsi_core::internal::errors::with_context(
-                        std::io::Error::from_raw_os_error((ERR_IO) as i32),
-                        "read_dir",
-                        path,
-                    )
-                })?;
+        .map(|mut attributes| {
+            let entry_path = take_entry_path(&mut attributes).ok_or_else(|| {
+                vfsi_core::internal::errors::with_context(
+                    std::io::Error::from_raw_os_error((ERR_IO) as i32),
+                    "read_dir",
+                    path,
+                )
+            })?;
             path_bytes = path_bytes
                 .checked_add(entry_path.as_os_str().len())
                 .ok_or_else(|| {
@@ -415,18 +419,14 @@ pub fn native_read_dir_page_with_fields_impl_default<F: VectorBackend + ?Sized>(
     }
     let entries = attributes
         .into_iter()
-        .map(|attributes| {
-            let entry_path = attributes
-                .file
-                .path()
-                .map(std::path::Path::to_path_buf)
-                .ok_or_else(|| {
-                    vfsi_core::internal::errors::with_context(
-                        std::io::Error::from_raw_os_error((ERR_IO) as i32),
-                        "visit_dir",
-                        path,
-                    )
-                })?;
+        .map(|mut attributes| {
+            let entry_path = take_entry_path(&mut attributes).ok_or_else(|| {
+                vfsi_core::internal::errors::with_context(
+                    std::io::Error::from_raw_os_error((ERR_IO) as i32),
+                    "visit_dir",
+                    path,
+                )
+            })?;
             Ok(DirEntry::new(
                 entry_path,
                 vfsi_core::metadata_from_attrs(attributes),

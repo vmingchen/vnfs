@@ -389,14 +389,12 @@ pub(super) fn fallback_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
                 crate::internal::errors::invalid_reply("invalid directory page index"),
                 None,
             ))
-        } else if result
-            .as_ref()
-            .is_err_and(|error| error.progress().is_some())
-        {
+        } else if result.as_ref().is_err_and(|error| {
+            error.progress().is_some()
+                || (page.is_some() && error.state() == crate::FailureState::NotAttempted)
+        }) {
             Err(OpError::unknown(
-                crate::internal::errors::invalid_reply(
-                    "directory completion contains byte progress",
-                ),
+                crate::internal::errors::invalid_reply("inconsistent directory outcome"),
                 None,
             ))
         } else if let Some(error) = own_error {

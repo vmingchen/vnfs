@@ -60,12 +60,10 @@ impl<F: VectorBackend> FsClient<F> {
                     let entries = attrs
                         .into_iter()
                         .zip(children)
-                        .map(|(attrs, child)| {
-                            let entry_path = attrs
-                                .file
-                                .path()
-                                .ok_or_else(|| malformed("directory entry has no path"))?
-                                .to_path_buf();
+                        .map(|(mut attrs, child)| {
+                            let entry_path =
+                                crate::backend::helpers::take_entry_path(&mut attrs)
+                                    .ok_or_else(|| malformed("directory entry has no path"))?;
                             if entry_path.file_name().is_none()
                                 || entry_path.parent() != Some(*path)
                             {

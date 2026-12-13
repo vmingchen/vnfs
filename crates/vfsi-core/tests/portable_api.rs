@@ -291,17 +291,23 @@ impl Vfsi for PortableFs {
                 .borrow_mut()
                 .push(paths.iter().map(|p| p.as_ref().to_owned()).collect());
         }
-        if self.shape.get() == 25 {
+        if matches!(self.shape.get(), 25 | 29) {
             assert_eq!(paths.len(), 2);
             for (index, name) in [(1, "x"), (0, "a"), (1, "y"), (0, "b")] {
                 let path = paths[index].as_ref();
-                callback(
+                let result = callback(
                     index,
                     DirectoryListing {
                         path: path.to_owned(),
                         entries: vec![tree_entry(&path.join(name), false)],
                     },
-                )?;
+                );
+                if self.shape.get() == 29 && index == 1 {
+                    // A broken backend keeps emitting pages after a root error.
+                    assert!(result.is_err());
+                } else {
+                    result?;
+                }
             }
             return Ok(vec![
                 Ok(TraversalCompletion::Complete),
@@ -1460,24 +1466,68 @@ fn read_batch_treats_the_first_none_as_iterator_exhaustion() {
 }
 
 #[test]
-fn fallback_pages_quarantine_byte_progress_without_losing_healthy_roots() {
+fn fallback_pages_quarantine_inconsistent_outcomes_without_losing_healthy_roots() {
+    for shape in [12, 27] {
+        let fs = PortableFs::default();
+        fs.shape.set(shape);
+        let mut outcomes = fs
+            .vlistdir_pages(
+                &["/bad", "/healthy"],
+                vec![None, None],
+                ListDirOptions::new(),
+                std::num::NonZeroUsize::new(1).unwrap(),
+            )
+            .unwrap()
+            .into_iter();
+        let error = outcomes.next().unwrap().unwrap_err();
+        assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
+        assert_eq!(
+            vfsi_core::transport_kind(error.cause()),
+            Some(vfsi_core::TransportKind::InvalidReply)
+        );
+        assert!(error.progress().is_none());
+        assert!(outcomes.next().unwrap().is_ok());
+        assert_eq!(fs.listings.get(), 1, "one vector, without replay");
+    }
+}
+
+#[test]
+fn visitor_suppresses_repeated_failed_root_but_keeps_healthy_pages() {
     let fs = PortableFs::default();
-    fs.shape.set(12);
-    let mut outcomes = fs
-        .vlistdir_pages(
-            &["/bad", "/healthy"],
-            vec![None, None],
-            ListDirOptions::new(),
-            std::num::NonZeroUsize::new(1).unwrap(),
-        )
-        .unwrap()
-        .into_iter();
-    let error = outcomes.next().unwrap().unwrap_err();
-    assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
-    let _: &std::io::Error = error.cause();
-    assert!(error.progress().is_none());
-    assert!(outcomes.next().unwrap().is_ok());
-    assert_eq!(fs.listings.get(), 1, "one vector, without replay");
+    fs.shape.set(29);
+    let mut seen = Vec::new();
+    let error = fs
+        .visit_dir_pages(&["/healthy", "/bad"], ListDirOptions::new(), |index, _| {
+            seen.push(index);
+            if index == 1 {
+                return Err(std::io::Error::other("callback failed"));
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+        .unwrap_err();
+    assert_eq!(seen, [1, 0, 0]);
+    assert_eq!(
+        vfsi_core::transport_kind(error.cause()),
+        Some(vfsi_core::TransportKind::InvalidReply)
+    );
+}
+
+#[test]
+fn visitor_does_not_redeliver_after_stop() {
+    let fs = PortableFs::default();
+    fs.shape.set(25);
+    let mut calls = 0;
+    let error = fs
+        .visit_entries(&["/first", "/second"], ListDirOptions::new(), |_, _| {
+            calls += 1;
+            Ok(std::ops::ControlFlow::Break(()))
+        })
+        .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(
+        vfsi_core::transport_kind(error.cause()),
+        Some(vfsi_core::TransportKind::InvalidReply)
+    );
 }
 
 #[test]
