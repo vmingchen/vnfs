@@ -59,13 +59,18 @@ _ERR_UNSUPPORTED = 0xFFFF_FFFE
 _NFS_RETRY_UNCACHED_REP = 10068
 
 
-def _allows_partial_fetch(cache, start, end):
+def _allows_partial_fetch(cache, start, end, requested_end):
     if type(cache) is ReadAheadCache:
         return True
     # BytesCache can extend a prefix, but prepending must bridge the
     # entire gap before the existing range to preserve its offsets.
     return type(cache) is BytesCache and not (
-        cache.start is not None and start < cache.start and end == cache.start
+        cache.start is not None
+        and start < cache.start
+        and end == cache.start
+        # More distant reads replace the window even if read-ahead ends
+        # exactly where the old window starts.
+        and cache.end - requested_end <= cache.blocksize
     )
 
 
@@ -2926,7 +2931,7 @@ class VfsiFile(AbstractBufferedFile):
 
     def _fetch_range(self, start, end):
         if self._requested_read_end is not None and _allows_partial_fetch(
-            self.cache, start, end
+            self.cache, start, end, self._requested_read_end
         ):
             # These caches retain only the bytes they actually receive, so
             # they can skip speculation beyond the active allocation cap.
@@ -2945,6 +2950,30 @@ class VfsiFile(AbstractBufferedFile):
                 raise OSError(errno.EIO, "short background read", self.path)
             return data
         self._raw._check_file_read(max(0, end - start))
+        data = self._read_cache_range(start, end)
+        if (
+            len(data) < end - start
+            and self._requested_read_end is not None
+            and start + len(data) < self.size
+            and (
+                self.cache_type in ("first", "blockcache", "background")
+                or (
+                    type(self.cache) is BytesCache
+                    and not _allows_partial_fetch(
+                        self.cache, start, end, self._requested_read_end
+                    )
+                )
+            )
+        ):
+            # A short block or incomplete prepend would shift all following
+            # bytes across the hole. Reject it before the cache stores it.
+            error = OSError(errno.EIO, "short read while filling file cache", self.path)
+            error.read_eof = True
+            _prepend_read_prefix(error, data, start)
+            raise error
+        return data
+
+    def _read_cache_range(self, start, end):
         if self._buffer_group is not None and self.fs.vectorized_buffering:
             return self._buffer_group.fetch(self, start, end)
         data = self._raw._pread_at(start, max(0, end - start))
@@ -4077,7 +4106,7 @@ class _BufferGroup:
             coverage_end = (
                 required_end
                 if required_end is not None
-                and _allows_partial_fetch(current.cache, start, end)
+                and _allows_partial_fetch(current.cache, start, end, required_end)
                 else end
             )
             for cached_key, value in list(self._ranges.items()):

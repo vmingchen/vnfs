@@ -3470,3 +3470,42 @@ def test_grouped_read_preserves_sibling_outcomes_during_session_transition(
     finally:
         fs.commit_many(files)
     assert not fs._client._fds
+
+
+@pytest.mark.parametrize("cache_type", ["bytes", "first", "blockcache", "background"])
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("prefix", [b"", b"ab"])
+def test_truncated_cache_fill_cannot_shift_later_bytes(
+    dummy_fs, cache_type, grouped, prefix
+):
+    fs = dummy_fs
+    payload = b"abcdefghijklmno"
+    fs.pipe_file("/data", payload)
+    fs.cache_type = cache_type
+    fs.block_size = 8
+    opener = _open_files(fs, ["/data"], "rb") if grouped else fs.open("/data", "rb")
+    with opener as opened:
+        reader = opened[0] if grouped else opened
+        if cache_type == "bytes":
+            reader.seek(8)
+            assert reader.read(1) == b"i"
+            reader.seek(0)
+        fs.pipe_file("/data", prefix)
+        with pytest.raises(OSError) as caught:
+            reader.read(8 if cache_type == "bytes" else 1)
+        assert caught.value.errno == errno.EIO
+        assert reader.tell() == 0
+        fs.pipe_file("/data", payload)
+        assert reader.read(14) == payload[:14]
+
+
+def test_bytes_cache_replacement_allows_missing_speculative_tail(dummy_fs):
+    dummy_fs.pipe_file("/data", b"x" * 32)
+    with dummy_fs.open("/data", "rb", cache_type="bytes", block_size=8) as reader:
+        reader.seek(16)
+        assert reader.read(1) == b"x"
+        reader.seek(0)
+        dummy_fs.pipe_file("/data", b"abcdefgh")
+        # The end of the new read-ahead window coincides with the old start.
+        assert reader.read(8) == b"abcdefgh"
+        assert reader.tell() == 8

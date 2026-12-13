@@ -291,7 +291,9 @@ for unbuffered reads, especially when another client can modify an already
 open file. Buffered data belongs to one open handle and is discarded on close.
 Blocks already fetched by that handle remain cached, but fsspec does not
 revalidate the source while the handle is open, so uncached blocks may reflect
-a concurrent writer. This is a per-open cache, not a persistent client cache.
+a concurrent writer. If truncation leaves a gap in a fixed block or between
+cached ranges, the read can raise `EIO` without advancing the cursor. Reopen
+the file to refresh its size and cached contents.
 
 fsspec also provides a persistent sparse-file wrapper under the same
 `blockcache` name:
