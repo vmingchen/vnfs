@@ -2464,7 +2464,7 @@ class _RawVfsiFile(io.RawIOBase):
                 self._fd = None
                 self._fd_generation = None
             fd = self._ensure_open()
-        except (OSError, NotImplementedError) as recovery:
+        except (OSError, NotImplementedError, ValueError) as recovery:
             if prefix and recovery is not error:
                 raise error from recovery
             raise
@@ -2472,7 +2472,7 @@ class _RawVfsiFile(io.RawIOBase):
             suffix = self.fs._client.pread(
                 fd, length - len(prefix), offset + len(prefix)
             )
-        except (OSError, NotImplementedError) as retry:
+        except (OSError, NotImplementedError, ValueError) as retry:
             if prefix and retry is not error:
                 if getattr(retry, "failure_state", None) == "not_attempted":
                     raise error from retry
@@ -2577,7 +2577,7 @@ class _RawVfsiFile(io.RawIOBase):
                 chunks.append(chunk)
                 position += len(chunk)
                 remaining -= len(chunk)
-        except (OSError, NotImplementedError) as error:
+        except (OSError, NotImplementedError, ValueError) as error:
             if chunks:
                 _prepend_read_prefix(error, b"".join(chunks), self._pos)
             raise
@@ -2958,7 +2958,7 @@ class VfsiFile(AbstractBufferedFile):
                 chunk = self._raw._pread_at(
                     start + len(result), end - start - len(result)
                 )
-            except (OSError, NotImplementedError) as error:
+            except (OSError, NotImplementedError, ValueError) as error:
                 _prepend_read_prefix(error, result, start)
                 raise
             if not chunk:
@@ -3024,7 +3024,7 @@ class VfsiFile(AbstractBufferedFile):
                 if value and len(value) < lengths[index]:
                     try:
                         value += self._fetch_range(start + len(value), end)
-                    except (OSError, NotImplementedError) as error:
+                    except (OSError, NotImplementedError, ValueError) as error:
                         _prepend_read_prefix(error, value, start)
                         raise
                 yield value
@@ -3934,7 +3934,7 @@ class _BufferGroup:
             type(index) is not int or index != self._file_index(file)
         ):
             return False
-        filename = error.filename
+        filename = getattr(error, "filename", None)
         if filename is None:
             return True
         if filename not in (file.path, self.fs._native_path(file.path)):
@@ -3965,7 +3965,7 @@ class _BufferGroup:
                     [offsets[index] + len(partial[index]) for index in pending],
                     [lengths[index] - len(partial[index]) for index in pending],
                 )
-            except OSError as error:
+            except (OSError, NotImplementedError, ValueError) as error:
                 # A grouped reopen can fail on a different file. Only attach
                 # progress when the exception can describe this continuation.
                 if len(pending) == 1:
@@ -4040,7 +4040,7 @@ class _BufferGroup:
                         [lengths[index] - len(prefixes[index]) for index in retry],
                         reconnect=True,
                     )
-                except OSError:
+                except (OSError, NotImplementedError, ValueError):
                     # Reconnect cannot erase successful siblings or replace the
                     # original failure when recovery itself is unavailable.
                     resumed = [outcomes[index] for index in retry]
@@ -4821,6 +4821,8 @@ class _DeferredWriteFile:
             else:
                 self._stage_owned = False
             raise
+        # The stage is a snapshot. Further spool writes would never be published.
+        self._closed = True
         self._prepared = True
 
     def finalize(self):
@@ -4840,6 +4842,8 @@ class _DeferredWriteFile:
             return
         for _, file in pending:
             file._check_process()
+            if not file._published and not file._prepared:
+                raise ValueError("staged file is not prepared")
         fs = pending[0][1].fs
         with fs._cache_mutation(
             (file.path for _, file in pending if not file._published),

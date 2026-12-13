@@ -953,3 +953,21 @@ def test_first_line_block_interruption_rewinds(
                 getattr(file, method)(*args)
         assert file.tell() == 0
         assert file.read(2) == b"ab"
+
+
+def test_raw_read_close_after_partial_progress(dummy_fs, monkeypatch):
+    dummy_fs.pipe_file("/data", b"abcd")
+    with dummy_fs.open("/data", "rb", cache_type="none") as reader:
+        pread = dummy_fs._client.pread
+
+        def close_after_partial(fd, length, offset):
+            data = pread(fd, 2, offset)
+            dummy_fs.close()
+            return data
+
+        monkeypatch.setattr(dummy_fs._client, "pread", close_after_partial)
+        with pytest.raises(ValueError) as caught:
+            reader.read(4)
+        assert caught.value.read_prefix == b"ab"
+        assert caught.value.read_offset == 0
+        assert reader.tell() == 0

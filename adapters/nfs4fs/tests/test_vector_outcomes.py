@@ -23,7 +23,9 @@ def failure(prefix=b"", *, eof=False):
     return error
 
 
-@pytest.mark.parametrize("recovery_fails", [False, True])
+@pytest.mark.parametrize(
+    "recovery_fails", [None, ConnectionError, NotImplementedError, ValueError]
+)
 def test_group_reads_retry_only_failed_suffixes(dummy_fs, monkeypatch, recovery_fails):
     fs = dummy_fs
     fs.pipe({"/a": b"abcd", "/b": b"efgh"})
@@ -40,7 +42,7 @@ def test_group_reads_retry_only_failed_suffixes(dummy_fs, monkeypatch, recovery_
 
         def recover(*args, **kwargs):
             if recovery_fails:
-                raise ConnectionError("reconnect failed")
+                raise recovery_fails("reconnect failed")
 
         monkeypatch.setattr(fs._client, "preadv", read)
         monkeypatch.setattr(group, "_reopen_readers", recover)
@@ -151,8 +153,9 @@ def test_group_read_keeps_confirmed_prefix_on_suffix_error(
     ("attributed", "sibling_path"),
     [(None, "/b"), (0, "/b"), (1, "/b"), (None, "/a"), (0, "/a"), (None, "/scope/a")],
 )
+@pytest.mark.parametrize("failure_type", [OSError, NotImplementedError, ValueError])
 def test_group_read_keeps_prefix_on_attributable_call_failure(
-    dummy_fs, monkeypatch, attributed, sibling_path
+    dummy_fs, monkeypatch, attributed, sibling_path, failure_type
 ):
     fs = dummy_fs
     paths = ["/a", sibling_path]
@@ -162,7 +165,7 @@ def test_group_read_keeps_prefix_on_attributable_call_failure(
     fs.pipe(dict.fromkeys(paths, b"abcd"))
     with opened(fs, paths, "rb") as files:
         group = files[0]._buffer_group
-        error = OSError(errno.EIO, "continuation rejected")
+        error = failure_type("continuation rejected")
         error.failure_state = "not_attempted"
         if attributed is not None:
             error.index = attributed
@@ -178,7 +181,7 @@ def test_group_read_keeps_prefix_on_attributable_call_failure(
             raise error
 
         monkeypatch.setattr(group, "_pread_many_once", pread_many_once)
-        with pytest.raises(OSError) as caught:
+        with pytest.raises(failure_type) as caught:
             files[0].read()
         assert caught.value is error
         assert getattr(error, "index", None) == attributed

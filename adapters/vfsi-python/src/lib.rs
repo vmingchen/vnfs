@@ -616,7 +616,7 @@ fn one_write_result(
             validate_write_result(operation, 0, op, &result, append)?;
             Ok(result)
         }
-        Err(error) if valid_write_failure(&error, op.data().len()) => {
+        Err(error) if valid_write_failure(&error, op, append) => {
             Python::attach(|py| Err(to_py_op_err(py, None, None, error)?))
         }
         Err(_) => Err(contract_error(operation, "invalid write failure progress")),
@@ -643,11 +643,15 @@ fn preferred_failed_slot<T>(outcomes: &[vfsi_core::OpResult<T>]) -> Option<usize
         .map(|(index, _)| index)
 }
 
-fn valid_write_failure(error: &vfsi_core::OpError, requested: usize) -> bool {
+fn valid_write_failure(error: &vfsi_core::OpError, op: &WriteOp, append: bool) -> bool {
     match error.progress() {
         None => true,
         Some(vfsi_core::IoProgress::Write { bytes_written }) => {
-            error.state() != vfsi_core::FailureState::NotAttempted && *bytes_written <= requested
+            error.state() != vfsi_core::FailureState::NotAttempted && *bytes_written <= op.data().len()
+                // Append ignores the requested position. Failure progress
+                // carries only the count, so its actual offset is unknown.
+                && !matches!(op.offset(), VfOffset::At(offset)
+                    if !append && offset.checked_add(*bytes_written as u64).is_none())
         }
         _ => false,
     }
@@ -1675,7 +1679,7 @@ impl NfsClient {
                             }
                             Ok(write)
                         }
-                        Err(error) if valid_write_failure(&error, op.data().len()) => Err(error),
+                        Err(error) if valid_write_failure(&error, op, is_append(op)) => Err(error),
                         Err(_) => Err(vfsi_core::OpError::unknown(
                             vfsi_core::internal::errors::invalid_reply(
                                 "invalid write failure progress",
@@ -2800,7 +2804,7 @@ impl NfsClient {
                 let Err(error) = outcomes.swap_remove(index) else {
                     unreachable!("selected a failed write")
                 };
-                let error = if valid_write_failure(&error, ops[index].data().len()) {
+                let error = if valid_write_failure(&error, &ops[index], false) {
                     error
                 } else {
                     vfsi_core::OpError::unknown(
@@ -2902,6 +2906,7 @@ impl NfsClient {
                 .iter()
                 .map(|file| descriptor("_open_read_many_with_attrs", file))
                 .collect::<PyResult<Vec<_>>>()?;
+            self.remember_open_flags(fds.iter().copied().map(|fd| (fd, libc::O_RDONLY)))?;
             Ok((fds, attrs))
         })?;
         let attrs = attrs
@@ -4202,6 +4207,27 @@ mod tests {
             let op = ReadOp::at(fd, 12, 3);
             let invalid = one_read_result("pread", &op, Ok(vec![Err(failure(11))])).unwrap_err();
             assert!(!invalid.value(py).hasattr("read_prefix").unwrap());
+        });
+    }
+
+    #[test]
+    fn positional_write_failure_must_fit_the_requested_offset() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (offset, append, valid) in [
+                (u64::MAX, false, false),
+                (u64::MAX - 1, false, true),
+                (u64::MAX, true, true),
+            ] {
+                let op = WriteOp::at(FileOperand::from_fd(7), offset, vec![1, 2]);
+                let failure = vfsi_core::OpError::failed(
+                    std::io::Error::from_raw_os_error(libc::EIO),
+                    Some(vfsi_core::IoProgress::Write { bytes_written: 1 }),
+                );
+                let err =
+                    one_write_result("pwrite", &op, Ok(vec![Err(failure)]), append).unwrap_err();
+                assert_eq!(err.value(py).hasattr("bytes_written").unwrap(), valid);
+            }
         });
     }
 

@@ -280,7 +280,9 @@ def test_sparse_native_read_recovers_only_unconfirmed_suffixes(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("sparse", [False, True])
-@pytest.mark.parametrize("failure_type", [PermissionError, NotImplementedError])
+@pytest.mark.parametrize(
+    "failure_type", [PermissionError, NotImplementedError, ValueError]
+)
 def test_sparse_and_scalar_short_reads_keep_prefix_on_suffix_error(
     tmp_path, monkeypatch, sparse, failure_type
 ):
