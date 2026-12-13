@@ -236,14 +236,10 @@ impl MappedPaths {
         let results = if self.valid.is_empty() {
             Vec::new()
         } else {
-            submit(&self.valid)?
+            // Preserve rejection before dispatch. Once submitted, malformed
+            // replies must retain per-input certainty, including local errors.
+            vfsi_core::internal::vec_result_slots(Ok(submit(&self.valid)?), self.valid.len())
         };
-        if results.len() != self.valid.len() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "unexpected mapped result count",
-            ));
-        }
         if self.errors.is_empty() {
             return Ok(results);
         }

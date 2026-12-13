@@ -736,14 +736,30 @@ fn partial_mapping_keeps_slots_and_skips_empty_dispatch() {
             .unwrap()[0]
             .is_err()
     );
-    assert_eq!(
-        mapper
-            .map_each(&[&valid], ResolvePath::NoFollow)
-            .dispatch::<()>(|_| Ok(vec![]))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::InvalidData
-    );
+    for count in [0, 1, 3] {
+        let slots = mapper
+            .map_each(&[&bad, &valid, &bad, &valid], ResolvePath::NoFollow)
+            .dispatch(|_| Ok((0..count).map(|_| Ok(7)).collect()))
+            .unwrap();
+        assert_eq!(slots.len(), 4);
+        for (i, slot) in slots.into_iter().enumerate() {
+            if i % 2 == 0 {
+                assert_eq!(
+                    slot.unwrap_err().state(),
+                    vfsi_core::FailureState::NotAttempted
+                );
+            } else if count == 1 && i == 1 {
+                assert_eq!(slot.unwrap(), 7);
+            } else {
+                let error = slot.unwrap_err();
+                assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
+                assert_eq!(
+                    vfsi_core::transport_kind(error.cause()),
+                    Some(vfsi_core::TransportKind::InvalidReply)
+                );
+            }
+        }
+    }
     assert!(
         mapper
             .map_each(&[&valid, &bad], ResolvePath::NoFollow)
