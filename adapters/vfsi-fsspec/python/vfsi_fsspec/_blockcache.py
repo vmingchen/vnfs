@@ -128,11 +128,28 @@ def _metadata_version(attrs):
     return attrs.st_dev, attrs.st_ino, attrs.st_size, attrs.st_mtime_ns
 
 
-def _load_json_metadata(filename, *, seed_versions=None):
+def _copy_cache_records(records):
+    # fsspec mutates records and block sets, including on reader close.
+    result = {}
+    for path, record in records.items():
+        detail = record.copy()
+        if isinstance(detail.get("blocks"), set):
+            detail["blocks"] = detail["blocks"].copy()
+        if isinstance(detail.get("identity"), list):
+            detail["identity"] = detail["identity"].copy()
+        result[path] = detail
+    return result
+
+
+def _load_json_metadata(filename, *, seed_versions=None, snapshot=None):
     # fsspec versions that still support Python 3.9 can fall back to pickle.
     try:
         with open(filename, encoding="utf-8") as file:
-            records = json.load(file)
+            text = file.read()
+            cached = snapshot.get(text) if snapshot is not None else None
+            if cached is not None:
+                return _copy_cache_records(cached)
+            records = json.loads(text)
             if seed_versions is not None and filename in seed_versions:
                 seed_versions[filename] = _metadata_version(os.fstat(file.fileno()))
         if not isinstance(records, dict):
@@ -168,6 +185,26 @@ def _load_json_metadata(filename, *, seed_versions=None):
             if not isinstance(detail.get("fn"), str)
             or os.path.normpath(detail["fn"]) not in collisions
         }
+    # Keep one small snapshot per single-layer wrapper. Compare actual
+    # contents, since another writer may reuse timestamps and filenames.
+    if snapshot is not None and len(text) <= 256 * 1024 and len(records) <= 1024:
+        # Defer building a template until a second load sees the same data.
+        # Cold fills and active writers typically replace the index each time.
+        if text not in snapshot:
+            snapshot.clear()
+            snapshot[text] = None
+        elif all(
+            not isinstance(value, (list, dict))
+            or (
+                key == "identity"
+                and isinstance(value, list)
+                and all(type(v) is int for v in value)
+            )
+            for detail in records.values()
+            for key, value in detail.items()
+        ):
+            snapshot[text] = records
+            return _copy_cache_records(records)
     return records
 
 
@@ -234,7 +271,18 @@ def _save_writable_metadata(cache_fs):
 
 def _backing_path(cache_fs, detail, storage=None):
     storage = os.path.realpath(cache_fs.storage[-1] if storage is None else storage)
-    candidate = os.path.join(storage, detail["fn"])
+    name = detail["fn"]
+    candidate = os.path.join(storage, name)
+    # A single ordinary leaf under the resolved directory needs only the
+    # final symlink check. Keep full resolution for custom mapper paths.
+    if (
+        name
+        and "/" not in name
+        and "\x00" not in name
+        and name not in (".", "..", "cache", _CACHE_LOCK_NAME, _SEED_INVALIDATIONS_NAME)
+        and not os.path.islink(candidate)
+    ):
+        return candidate
     resolved = os.path.realpath(candidate)
     if (
         os.path.islink(candidate)
@@ -426,6 +474,16 @@ def _seed_size_matches(detail, filename):
 
 
 def _reset_stale_generation(cache_fs, path):
+    # Scalar setup just reloaded the index under the storage lock. Reuse
+    # the grouped validator for ordinary hits without a source UID probe.
+    if (
+        type(cache_fs) is CachingFileSystem
+        and len(cache_fs.storage) == 1
+        and not cache_fs.check_files
+    ):
+        detail, filename = _cached_generation(cache_fs, path, time.time())
+        if detail is not None:
+            return detail, filename
     server = cache_fs.fs._cache_server_identity()
     selected_writable = None
     raw = cache_fs._metadata.check_file(path, None)
@@ -1587,31 +1645,32 @@ def _install_fsspec_blockcache_wrappers():
         ):
             return original_load_cache(cache_fs)
         with _cache_lock(cache_fs):
-            metadata = cache_fs._metadata
-            versions = fields.get("_vfsi_seed_versions")
-            if versions is not None:
-                for filename in versions:
-                    versions[filename] = None
-            elif metadata._load is not _load_json_metadata:
-                if len(cache_fs.storage) > 1:
-                    versions = fields["_vfsi_seed_versions"] = dict.fromkeys(
-                        os.path.join(storage, "cache")
-                        for storage in cache_fs.storage[:-1]
-                    )
-                    metadata._load = partial(
-                        _load_json_metadata, seed_versions=versions
-                    )
-                else:
-                    metadata._load = _load_json_metadata
-                metadata._save = _save_json_metadata
-            result = original_load_cache(cache_fs)
+            return load_cache_locked(cache_fs, fields)
+
+    def load_cache_locked(cache_fs, fields):
+        metadata = cache_fs._metadata
+        versions = fields.get("_vfsi_seed_versions")
+        if metadata._load is not fields.get("_vfsi_json_loader"):
             if len(cache_fs.storage) > 1:
-                fields["_vfsi_seed_invalidations"] = _load_seed_invalidations(cache_fs)
+                versions = fields["_vfsi_seed_versions"] = dict.fromkeys(
+                    os.path.join(storage, "cache") for storage in cache_fs.storage[:-1]
+                )
+                metadata._load = partial(_load_json_metadata, seed_versions=versions)
+            else:
+                metadata._load = partial(_load_json_metadata, snapshot={})
+            fields["_vfsi_json_loader"] = metadata._load
+            metadata._save = _save_json_metadata
+        elif versions is not None:
+            for filename in versions:
+                versions[filename] = None
+        result = original_load_cache(cache_fs)
+        if len(cache_fs.storage) > 1:
+            fields["_vfsi_seed_invalidations"] = _load_seed_invalidations(cache_fs)
             _filter_readonly_generations(
                 cache_fs,
                 include_partial_seeds=fields.get("_vfsi_include_partial_seeds", False),
             )
-            return result
+        return result
 
     def check_file_with_compat(cache_fs, path):
         active = _CACHE_GENERATION_OPEN.get()
@@ -1790,7 +1849,17 @@ def _install_fsspec_blockcache_wrappers():
         if base_mode != "r":
             return original_open(cache_fs, path, *args, **kwargs)
         with _cache_lock(cache_fs):
-            cache_fs.load_cache()
+            # Reload while holding the same storage lock; preserve custom
+            # load_cache implementations on subclasses.
+            if (
+                type(cache_fs) is CachingFileSystem
+                and type(cache_fs).load_cache is load_cache_with_compat
+            ):
+                load_cache_locked(
+                    cache_fs, object.__getattribute__(cache_fs, "__dict__")
+                )
+            else:
+                cache_fs.load_cache()
             normalized = _cache_path(cache_fs, path)
             detail, filename = _reset_stale_generation(cache_fs, normalized)
             while (

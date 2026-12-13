@@ -106,6 +106,8 @@ def _same_host(first, second):
 
 def _normalize_mode(mode, *, compression=None):
     """Collapse 'b'/'t' characters: 'rt'/'r'/'rb' -> 'r', 'wb+' -> 'w+', ..."""
+    if type(mode) is str and mode in ("rb", "wb", "ab", "xb"):
+        return mode[0]
     if not isinstance(mode, str):
         raise TypeError("mode must be a string")
     base = mode.replace("b", "").replace("t", "")
@@ -1621,6 +1623,25 @@ class _ResilientClient:
             )
             self._release_retiring()
 
+    # Scalar descriptor calls must never be replayed on a new session.
+    # Resolve the current native handle at call time without constructing
+    # a dynamic dispatch closure or performing two readiness checks.
+    def pread(self, *args, **kwargs):
+        self.ensure_ready()
+        return self._native.pread(*args, **kwargs)
+
+    def fstat(self, *args, **kwargs):
+        self.ensure_ready()
+        return self._native.fstat(*args, **kwargs)
+
+    def open(self, *args, **kwargs):
+        self.ensure_ready()
+        return self._native.open(*args, **kwargs)
+
+    def close(self, *args, **kwargs):
+        self.ensure_ready()
+        return self._native.close(*args, **kwargs)
+
     def __getattr__(self, name):
         self.ensure_ready()
         target = getattr(self._native, name)
@@ -1913,8 +1934,10 @@ class _ClientPool:
             return by_owner
 
     def _close_live_token(self, token):
-        for owner, tokens in self._tokens_by_owner([token]).items():
-            self._close_live_tokens(owner, tokens, scalar=True)
+        with self._lock:
+            mapping = self._live_descriptor(token)
+        if mapping is not None:
+            self._close_live_tokens(mapping[0], [token], scalar=True)
 
     def _close_live_tokens(self, owner, tokens, *, scalar=False):
         if not self.closed and self._pid != os.getpid():
@@ -1922,7 +1945,14 @@ class _ClientPool:
         # Revalidate after taking the same lock used for session retirement.
         # Keep it through CLOSE so the vector cannot acquire stale tokens.
         with self._client_locks[owner]:
-            live = self._tokens_by_owner(tokens).get(owner)
+            if scalar:
+                with self._lock:
+                    mapping = self._live_descriptor(tokens[0])
+                if mapping is None or mapping[0] != owner:
+                    return
+                live = tokens
+            else:
+                live = self._tokens_by_owner(tokens).get(owner)
             if live:
                 try:
                     if scalar:
@@ -2268,7 +2298,9 @@ class _ClientPool:
 
             def fd_call(token, *args, **kwargs):
                 self.ensure_ready()
-                owner, _, _ = self._resolve(token)
+                # A single-session pool already knows which lock to take.
+                # Resolve the token under that lock, including after reconnect.
+                owner = 0 if len(self._client_locks) == 1 else self._resolve(token)[0]
                 with self._client_locks[owner]:
                     _, native_fd, client = self._resolve(token)
                     try:
@@ -2291,17 +2323,20 @@ class _ClientPool:
             def fd_many_call(tokens, *args, **kwargs):
                 self.ensure_ready()
                 tokens = tuple(tokens)
-                resolved = self._resolve_many(tokens)
-                owners = {owner for owner, _, _ in resolved}
-                if len(owners) > 1:
-                    raise ValueError("descriptor vector spans multiple native sessions")
-                if not resolved:
+                if not tokens:
                     owner = self._choose_owner()
                     native_fds = []
+                elif len(self._client_locks) == 1:
+                    owner = 0
                 else:
+                    resolved = self._resolve_many(tokens)
                     owner = resolved[0][0]
+                    if any(item[0] != owner for item in resolved):
+                        raise ValueError(
+                            "descriptor vector spans multiple native sessions"
+                        )
                 with self._client_locks[owner]:
-                    if resolved:
+                    if tokens:
                         resolved = self._resolve_many(tokens)
                         client = resolved[0][2]
                         native_fds = [native_fd for _, native_fd, _ in resolved]
@@ -5757,6 +5792,10 @@ class VfsiFileSystem(AbstractFileSystem):
 
     def _checked_strip_protocol(self, path):
         """Normalize an instance path without silently changing its server."""
+        # Plain paths have no authority. Keep str subclasses on the full
+        # path because they may carry an authority separately.
+        if type(path) is str and ":" not in path:
+            return type(self)._strip_protocol(path)
         if isinstance(path, list):
             return [self._checked_strip_protocol(item) for item in path]
         path = _path_string(path)

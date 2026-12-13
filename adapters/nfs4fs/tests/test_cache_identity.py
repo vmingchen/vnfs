@@ -792,3 +792,57 @@ def test_direct_whole_file_caches_reject_foreign_authority(tmp_path, dummy_fs, l
             with cached.open("nfs4://foreign.invalid/data", mode):
                 pytest.fail("foreign authority was admitted")
     assert dummy_fs.cat_file("/data") == b"source"
+
+
+def test_metadata_snapshot_is_private_and_checks_contents(tmp_path, monkeypatch):
+    target, cached = _cached_fs(tmp_path, check_files=False)
+    with target:
+        target.pipe_file("/data", b"abcdefghijkl")
+        with cached.open("/data", "rb", block_size=4) as reader:
+            assert reader.read(4) == b"abcd"
+        filename = tmp_path / "cache" / "cache"
+        original = filename.read_text()
+        stamp = filename.stat()
+        loads = json.loads
+        calls = []
+
+        def record(text, **kwargs):
+            calls.append(text)
+            return loads(text, **kwargs)
+
+        monkeypatch.setattr(json, "loads", record)
+        cached.load_cache()
+        cached.load_cache()
+        record_a = cached._metadata.cached_files[-1]["/data"]
+        record_a["blocks"].add(2)
+        record_a["identity"].clear()
+        record_a["size"] = 99
+        calls.clear()
+        cached.load_cache()
+        record_b = cached._metadata.cached_files[-1]["/data"]
+        assert not calls
+        assert record_b["blocks"] == {0}
+        assert record_b["identity"]
+        assert record_b["size"] == 12
+
+        # Same inode, length and timestamps, different block coverage.
+        updated = original.replace('"blocks":[0]', '"blocks":[1]')
+        assert updated != original
+        filename.write_text(updated)
+        os.utime(filename, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        cached.load_cache()
+        assert calls == [updated]
+        assert cached._metadata.cached_files[-1]["/data"]["blocks"] == {1}
+
+
+def test_cache_reload_does_not_share_nested_metadata_extensions(tmp_path):
+    target, cache = _cached_fs(tmp_path, check_files=False)
+    with target:
+        filename = tmp_path / "cache" / "cache"
+        entry = {"fn": "data", "blocks": True, "extra": {"labels": ["a"]}}
+        filename.write_text(json.dumps({"/data": entry}))
+        for _ in range(4):
+            cache.load_cache()
+            detail = cache._metadata.cached_files[-1]["/data"]
+            assert detail == entry
+            detail["extra"]["labels"].append("b")
