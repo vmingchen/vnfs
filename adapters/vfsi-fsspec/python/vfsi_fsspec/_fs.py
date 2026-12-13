@@ -564,7 +564,12 @@ def _bounded_readlines(stream, hint, fs, path):
             if hint > 0 and consumed > hint:
                 return lines
     except BaseException as error:
-        _rewind_rejected_read(stream, start, error)
+        # Earlier lines also belong to this failed call. Restoring a gzip
+        # checkpoint must not require the backing file to be available yet.
+        if stream._gzip_reader and start is not None:
+            stream._gzip_resume = start
+        else:
+            _rewind_rejected_read(stream, start, error)
         raise
 
 
@@ -1162,6 +1167,7 @@ class _OwnedStream(io.IOBase):
         self._closed = False
         self._owner_close_pending = True
         self._gzip_reader = isinstance(stream, gzip.GzipFile) and writer is None
+        self._gzip_resume = None
 
     def _check_open(self):
         if self._closed:
@@ -1172,6 +1178,12 @@ class _OwnedStream(io.IOBase):
             self._writer._check_write_state()
 
     def __getattr__(self, name):
+        if name == "rewind" and self._gzip_reader:
+
+            def rewind():
+                self.seek(0)
+
+            return rewind
         attribute = getattr(self._stream, name)
         if not callable(attribute):
             return attribute
@@ -1255,33 +1267,46 @@ class _OwnedStream(io.IOBase):
         self._check_open()
         return self._stream.seekable()
 
-    def _restore_gzip(self, start, error):
-        # An interrupted header (even during peek or seek) can consume input
-        # without moving the decoded cursor. Seeking to that same position
-        # is a no-op. Rebuild the decoder on the pinned backing file.
-        try:
+    def _read_stream(self):
+        # An interrupted gzip header can consume input without moving the
+        # decoded cursor. Rebuild on the pinned file when the caller retries.
+        # Keep the checkpoint until the entire seek succeeds, even if the
+        # backing file remains unavailable across several attempts.
+        start = self._gzip_resume
+        if start is not None:
+            self._check_open()
             self._owner.seek(0)
             decoder = gzip.GzipFile(fileobj=self._owner, mode="rb")
+            try:
+                if start and decoder.seek(start) != start:
+                    raise OSError(
+                        errno.EIO, "short gzip seek during recovery", self._read_path
+                    )
+            except BaseException:
+                decoder.close()
+                raise
             previous, self._stream = self._stream, decoder
+            self._gzip_resume = None
             previous.close()
-            if start:
-                decoder.seek(start)
-        except Exception as rewind_error:
-            raise error from rewind_error
+        return self._stream
 
     def seek(self, offset, whence=0):
         self._check_open()
         if not self._gzip_reader:
             return self._stream.seek(offset, whence)
-        start = self._stream.tell()
+        start = self.tell()
         try:
-            return self._stream.seek(offset, whence)
-        except BaseException as error:
-            self._restore_gzip(start, error)
+            if self._gzip_resume is not None and whence == io.SEEK_SET and offset == 0:
+                self._gzip_resume = 0
+            return self._read_stream().seek(offset, whence)
+        except BaseException:
+            self._gzip_resume = start
             raise
 
     def tell(self):
         self._check_open()
+        if self._gzip_resume is not None:
+            return self._gzip_resume
         return self._stream.tell()
 
     def truncate(self, size=None):
@@ -1342,17 +1367,18 @@ class _OwnedStream(io.IOBase):
                 step = min(step * 2, _CODEC_INPUT_FLOOR)
             return b"".join(chunks)
         except BaseException as error:
-            if self._gzip_reader and start is not None and consumed <= limit:
-                self._restore_gzip(start, error)
+            if self._gzip_reader and start is not None:
+                self._gzip_resume = start
             else:
                 _rewind_rejected_read(self._stream, start, error)
             raise
 
     def read(self, size=-1):
-        return self._read_bounded(self._stream.read, size)
+        return self._read_bounded(self._read_stream().read, size)
 
     def read1(self, size=-1):
-        method = getattr(self._stream, "read1", self._stream.read)
+        stream = self._read_stream()
+        method = getattr(stream, "read1", stream.read)
         return self._read_bounded(method, size, single=True)
 
     def _readinto(self, b, read):
@@ -1369,10 +1395,12 @@ class _OwnedStream(io.IOBase):
 
     def peek(self, size=0):
         # Codecs treat size as a hint and may return more; check actual bytes.
-        return self._read_bounded(self._stream.peek, size, single=True, advances=False)
+        return self._read_bounded(
+            self._read_stream().peek, size, single=True, advances=False
+        )
 
     def readline(self, size=-1):
-        return self._read_bounded(self._stream.readline, size, line=True)
+        return self._read_bounded(self._read_stream().readline, size, line=True)
 
     def readlines(self, hint=-1):
         self._check_open()
