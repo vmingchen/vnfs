@@ -54,8 +54,12 @@ The direct NFS client can reconnect and retry side-effect-free reads and
 metadata queries once after supported transport or session failures. Reconnect
 attempts use bounded exponential backoff through `NfsRecoveryPolicy`.
 Configure `Nfs::builder(host).auto_reconnect(false)` before connecting to disable
-automatic recovery. A pathname read that has already confirmed bytes returns
-its prefix and error if it would need to reconnect for the remaining range.
+automatic recovery. Once a native pathname read has confirmed bytes, the
+client stops if completing that range would require reconnecting. Looking up
+the pathname again could select a different file. The native layer tracks
+the confirmed prefix internally. Public `vread` reports the error and failure
+state without exposing that prefix. Use `vstream` to track progress through
+successful callbacks.
 
 Recovery reopens retained NFS objects with batched `OPEN(CLAIM_FH)`, preserving
 descriptor numbers, offsets, and independent open owners. Saved paths are

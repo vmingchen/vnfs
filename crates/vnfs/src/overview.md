@@ -87,7 +87,9 @@ and operation types from `vnfs::files` or `vnfs::directory`.
 
 - Vector calls return one independent outcome per accepted input and are
   **non-atomic**. Results retain input order; execution order is backend-defined.
-  `OpError` preserves certainty and confirmed progress without a separate index.
+  `OpError` records the failure state without a separate index. Write and
+  stream failures can include confirmed progress. Failed `vread` requests
+  expose no partial result.
   Strict helpers select one `IndexedError` after execution and discard other
   outcomes. Neither a result position nor a helper index is a committed-prefix
   count; do not blindly replay writes after an ambiguous transport failure.
