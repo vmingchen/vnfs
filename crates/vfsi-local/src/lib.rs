@@ -2093,9 +2093,10 @@ impl LocalBackend {
             }
         };
         let confirmed = io::confirmed_write_bytes(&result);
+        // Like reads, End selects a position independently of the cursor.
         if let Some(off) = off
             && descriptor
-            && !matches!(op.offset(), VfOffset::At(_))
+            && op.offset() == VfOffset::Cur
             && confirmed != 0
         {
             self.advance_offset(op.file(), off + confirmed as u64);

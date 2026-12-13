@@ -1452,6 +1452,12 @@ mod tests {
             })
             .unwrap();
         assert_eq!(w[0].offset, 11);
+        assert_eq!(fs.seek_raw_impl(&fd, 0, SeekFrom::Cur).unwrap(), 0);
+        let next = fs
+            .writev_one(WriteOp::new(&fd, VfOffset::Cur, b"H".as_slice()))
+            .unwrap();
+        assert_eq!(next.offset, 0);
+        assert_eq!(fs.seek_raw_impl(&fd, 0, SeekFrom::Cur).unwrap(), 1);
         fs.close_impl(&fd).unwrap();
 
         // A read positioned at End starts at the file size, so it is at EOF.
@@ -5512,7 +5518,7 @@ mod tests {
             assert_eq!(std::fs::read(root.0.join("last")).unwrap(), b"z");
             assert_eq!(
                 backend.seek_raw_impl(&first, 0, SeekFrom::Cur).unwrap(),
-                if [1, 2, 3].contains(&mode) { 3 } else { 0 }
+                if [1, 3].contains(&mode) { 3 } else { 0 }
             );
             assert_eq!(
                 backend.seek_raw_impl(&last, 0, SeekFrom::Cur).unwrap(),
