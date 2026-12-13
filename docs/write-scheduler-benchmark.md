@@ -127,10 +127,10 @@ does not account for every source of VM or deployment variation.
 
 ## Reproduction and records
 
-Run from the repository on Linux with the recorded baseline commit available.
-The runner compares that baseline with the current working tree; use the landed
-commit above in a separate checkout to study the historical implementation.
-Offline dependencies must already be cached:
+For current comparisons, pass `--baseline REF` with a revision that supports
+the current benchmark API and dependencies. The original baseline predates
+that API. To reproduce the historical comparison, run the following command
+from a checkout of `2acffaa0` on Linux with offline dependencies cached.
 
 ```sh
 python3 scripts/benchmark-write-scheduler.py --samples 9 --target-ms 200

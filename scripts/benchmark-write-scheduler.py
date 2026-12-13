@@ -147,17 +147,22 @@ def main():
     if not __debug__:
         raise RuntimeError("benchmark validation assertions must be enabled")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--baseline', default='4b9ff87', help='baseline Git commit/ref')
+    parser.add_argument('--baseline', required=True, help='Git commit/ref compatible with the current harness')
     parser.add_argument('--samples', type=int, default=9, help='paired samples per case')
     parser.add_argument('--target-ms', type=float, default=200, help='target time for the slower sample')
     parser.add_argument('--cpu', type=int, help='allowed CPU used by both benchmark processes')
     parser.add_argument('--output', type=Path, help='directory for snapshots, binaries, logs and JSON')
     parser.add_argument('--filter', default='', help='substring matching backend/scenario/count')
-    parser.add_argument('--case', action='append', dest='selected_cases', help='exact backend/scenario/count selection; repeatable')
+    available = {'/'.join(map(str, case)): case for case in cases()}
+    parser.add_argument('--case', choices=available, metavar='BACKEND/SCENARIO/COUNT', action='append', dest='selected_cases', help='exact backend/scenario/count selection; repeatable')
     parser.add_argument('--reuse-baseline', type=Path, help='reuse a previous baseline executable')
     args = parser.parse_args()
     if args.samples < 5 or not math.isfinite(args.target_ms) or args.target_ms <= 0:
         parser.error('use at least five paired samples and a positive finite target time')
+    selections = [case for key, case in available.items()
+                  if args.filter in key and (not args.selected_cases or key in args.selected_cases)]
+    if not selections:
+        parser.error('selection matches no benchmark cases')
     repo = Path(__file__).resolve().parents[1]
     stamp = datetime.datetime.now(datetime.UTC).strftime('%Y%m%dT%H%M%S%fZ')
     output = (args.output or repo / 'target' / 'write-scheduler-benchmark' / stamp).resolve()
@@ -259,7 +264,7 @@ def main():
     if sha256(baseline_binary) == sha256(optimized_binary):
         raise RuntimeError('comparison binaries are identical')
     fixture_root = repo / 'target' / 'write-scheduler-fixtures'
-    fixture_root.mkdir(exist_ok=True)
+    fixture_root.mkdir(parents=True, exist_ok=True)
     metadata = {
         'started_utc': stamp,
         'baseline_commit': baseline_ref,
@@ -298,10 +303,8 @@ def main():
         assert (data['backend'], data['scenario'], data['count']) == selection
         return data
 
-    for selection in cases():
+    for selection in selections:
         key = '/'.join(map(str, selection))
-        if args.filter not in key or (args.selected_cases and key not in args.selected_cases):
-            continue
         probes = [sample(binary, selection, 1) for binary in [baseline_binary, optimized_binary]]
         slow_ns = max(probe['ns_per_batch'] for probe in probes)
         iterations = max(1, min(5000000, int(args.target_ms * 1_000_000 / slow_ns)))

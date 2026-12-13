@@ -870,6 +870,18 @@ class BenchmarkBuildTests(unittest.TestCase):
         self.environment = {"HOME": str(self.root), "CARGO_HOME": str(self.root / "cargo-home")}
         self.command = ["cargo", "build", "--release"]
 
+    def test_scheduler_validates_every_case_before_creating_output(self):
+        from unittest.mock import patch
+        for selectors in (["--case", "sink/typo/1"], ["--filter", "posix"]):
+            output = self.root / "unused"
+            with self.subTest(selectors=selectors), patch.object(sys, "argv", [
+                "benchmark", "--baseline", "HEAD", "--output", str(output),
+                "--case", "sink/overlap/1", *selectors,
+            ]), self.assertRaises(SystemExit) as caught:
+                self.benchmark.main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertFalse(output.exists())
+
     def configuration(self, environment=None):
         return self.benchmark.build_configuration(
             self.workspace, self.environment if environment is None else environment,
@@ -1029,7 +1041,7 @@ class BenchmarkPreflightTests(unittest.TestCase):
         import importlib.util
         from unittest.mock import patch
         for relative, option, required in [
-            ("scripts/benchmark-write-scheduler.py", "--target-ms", []),
+            ("scripts/benchmark-write-scheduler.py", "--target-ms", ["--baseline", "HEAD"]),
             ("benchmarks/error-representations/run.py", "--seconds",
              ["--timing", "unused", "--allocations", "unused"]),
         ]:

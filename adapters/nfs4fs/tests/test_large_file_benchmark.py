@@ -1,5 +1,6 @@
-"""Exercise benchmark argument preflight without creating files or sessions."""
+"""Exercise benchmark input and stream validation without creating files or sessions."""
 
+import hashlib
 import runpy
 import sys
 from pathlib import Path
@@ -42,3 +43,28 @@ def test_pipeline_budget_uses_effective_worker_count(
         with pytest.raises(SystemExit) as error:
             runpy.run_path(str(benchmark), run_name="__main__")
         assert error.value.code == 2
+
+
+def test_pipeline_rejects_duplicate_reordered_and_misreported_chunks():
+    benchmark = Path(__file__).resolve().parents[1] / "benchmarks" / "large_file.py"
+    module = runpy.run_path(str(benchmark))
+    block = module["_fixture_block"]
+    first, second = block(0), block(1)
+    assert first == block(0) and first != second
+
+    class Reader:
+        def read_stream_pipelined(self, path, callback, **kwargs):
+            for offset, data in chunks:
+                callback(offset, data)
+            return 2 * len(first)
+
+    def read():
+        return module["_read_pipelined"](Reader(), "/file", len(first), 2, 2)
+
+    chunks = [(0, first), (len(first), second)]
+    assert read() == (2 * len(first), hashlib.blake2b(first + second).hexdigest())
+    chunks = [(0, first), (len(first), first)]
+    assert read()[1] != hashlib.blake2b(first + second).hexdigest()
+    for chunks in ([(0, first)] * 2, [(len(first), second), (0, first)], [(0, first)]):
+        with pytest.raises(RuntimeError, match="pipeline"):
+            read()

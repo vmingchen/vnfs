@@ -182,8 +182,8 @@ latency comparisons, not NFS-throughput claims.
 An initial universal 16-request cutoff regressed sparse chains and mixed
 workloads. Retaining linear comparison longer for sparse groups removed those
 regressions in the full rerun. Raw reports/build provenance are retained under
-`target/write-scheduler-frontier-tuned`; reproduce with
-`scripts/benchmark-write-scheduler.py --baseline 9ae4df0 --samples 9 --target-ms 100`.
+`target/write-scheduler-frontier-tuned`. To reproduce at `0bf5f498`, run
+`python3 scripts/benchmark-write-scheduler.py --baseline 9ae4df0 --samples 9 --target-ms 100`.
 
 The [allocation and layout audit below](#allocation-and-layout-audit--2026-10-11) records measured
 layouts, implementation evidence, tradeoffs, and remaining optimization candidates.
