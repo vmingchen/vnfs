@@ -81,3 +81,24 @@ def test_mmap_missing_run_preserves_partial_final_block_and_counters(tmp_path):
         assert cache.total_requested_bytes == 5
     finally:
         cache.close()
+
+
+def test_bounded_fetch_counts_clipped_misses_without_filling_blocks(tmp_path):
+    payload = b"abcdefghijkl"
+    backing = tmp_path / "bounded"
+    backing.write_bytes(payload)
+    requests = []
+
+    def fetch(start, end):
+        requests.append((start, end))
+        return payload[start:end]
+
+    cache = _Nfs4MMapCache(4, fetch, len(payload), str(backing), {1})
+    try:
+        assert cache._fetch(3, 9, max_bytes=6) == payload[3:9]
+        assert requests == [(3, 4), (8, 9)]
+        assert cache.blocks == {1}
+        assert cache.hit_count == 1 and cache.miss_count == 2
+        assert cache.total_requested_bytes == 2
+    finally:
+        cache.close()
