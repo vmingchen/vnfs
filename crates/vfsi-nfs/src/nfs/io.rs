@@ -1103,45 +1103,6 @@ impl NfsVecFs {
         }
     }
 
-    /// Resolve a [`VfOffset`] to a concrete file offset.
-    fn resolve_offset(&mut self, file: &FileOperand, off: VfOffset) -> VfResult<u64> {
-        match off {
-            VfOffset::At(offset) => Ok(offset),
-            VfOffset::Cur => match file.fd() {
-                Some(fd) => Ok(self.open_files.get(&fd).map(|o| o.cur_offset).unwrap_or(0)),
-                None => Err(std::io::Error::from_raw_os_error(
-                    (nfsstat4_NFS4ERR_INVAL) as i32,
-                )),
-            },
-            VfOffset::End => {
-                let fh = self.resolve_tcfile(file, true)?;
-                self.file_size(&fh)
-            }
-            _ => Err(std::io::Error::from_raw_os_error(
-                (nfsstat4_NFS4ERR_INVAL) as i32,
-            )),
-        }
-    }
-
-    /// The offset a write should use: like [`resolve_offset`](Self::resolve_offset),
-    /// but descriptors opened with `O_APPEND` always write at the end of the
-    /// file (one extra size query per write).
-    fn write_offset(&mut self, file: &FileOperand, off: VfOffset) -> VfResult<u64> {
-        let offset = self.resolve_offset(file, off)?;
-        let append_fh = match file.fd() {
-            Some(fd) => self
-                .open_files
-                .get(&fd)
-                .filter(|o| o.append)
-                .map(|o| o.fh.clone()),
-            None => None,
-        };
-        match append_fh {
-            Some(fh) => self.file_size(&fh),
-            None => Ok(offset),
-        }
-    }
-
     /// Record the new read/write offset of an open (descriptor) file.
     pub(super) fn advance_offset(&mut self, file: &FileOperand, new_offset: u64) {
         if let Some(fd) = file.fd()
@@ -1161,24 +1122,29 @@ impl NfsVecFs {
         let mut offsets = vec![0; writes.len()];
         let mut ranges = vec![0..0; writes.len()];
         let mut handles = (0..writes.len()).map(|_| None).collect::<Vec<_>>();
-        let mut predecessors = vec![false; writes.len()];
+        let mut needs_size = vec![false; writes.len()];
         let mut positional = vec![false; writes.len()];
         let mut failures: Vec<Option<OpError>> =
             (0..writes.len()).map(|_| None).collect::<Vec<_>>();
         let mut done = vec![false; writes.len()];
-        let mut seen_handles = std::collections::HashSet::new();
         // Reject invalid operands individually before any WRITE is dispatched.
         for (index, request) in writes.iter().enumerate() {
             let prepared = (|| {
-                let offset = self.write_offset(request.file(), request.offset())?;
-                offset
-                    .checked_add(request.data().len() as u64)
-                    .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
                 let open = request
                     .file()
                     .fd()
                     .and_then(|fd| self.open_files.get(&fd))
                     .ok_or_else(|| std::io::Error::from_raw_os_error((ERR_EBADF) as i32))?;
+                // Non-positional requests conflict with every other access
+                // to the same handle. Their actual offset is resolved later.
+                let offset = match request.offset() {
+                    VfOffset::At(offset) if !open.append => offset,
+                    VfOffset::At(_) | VfOffset::Cur | VfOffset::End => 0,
+                    _ => return Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+                };
+                offset
+                    .checked_add(request.data().len() as u64)
+                    .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
                 Ok::<_, std::io::Error>((offset, open.fh.clone(), open.stateid, open.append))
             })();
             let (offset, fh, stateid, append) = match prepared {
@@ -1189,7 +1155,7 @@ impl NfsVecFs {
                     continue;
                 }
             };
-            predecessors[index] = !seen_handles.insert(fh.clone());
+            needs_size[index] = append || request.offset() == VfOffset::End;
             positional[index] = matches!(request.offset(), VfOffset::At(_)) && !append;
             let start = ops.len();
             for part in (0..request.data().len().max(1)).step_by(per) {
@@ -1253,8 +1219,21 @@ impl NfsVecFs {
                 // later request can overwrite it. This also gives Cur and
                 // append requests the cursor/size after the earlier write.
                 if !activated[index] {
-                    let offset = if predecessors[index] && !positional[index] {
-                        self.write_offset(request.file(), request.offset())
+                    // Avoid querying EOF or moving a cursor for a request
+                    // whose first chunk cannot enter this wave.
+                    let first = &ops[next_chunks[index]];
+                    if !selected.is_empty()
+                        && bytes.saturating_add(first.data.len().saturating_add(256)) > byte_limit
+                    {
+                        break;
+                    }
+                    let offset = if needs_size[index] {
+                        self.file_size(handle)
+                    } else if request.offset() == VfOffset::Cur {
+                        Ok(
+                            self.open_files[&request.file().fd().expect("validated descriptor")]
+                                .cur_offset,
+                        )
                     } else {
                         Ok(offsets[index])
                     }
@@ -1267,7 +1246,11 @@ impl NfsVecFs {
                     let offset = match offset {
                         Ok(offset) => offset,
                         Err(cause) => {
-                            failures[index] = Some(OpError::not_attempted(cause));
+                            failures[index] = Some(if needs_size[index] {
+                                OpError::failed(cause, None)
+                            } else {
+                                OpError::not_attempted(cause)
+                            });
                             done[index] = true;
                             continue;
                         }
@@ -1439,7 +1422,8 @@ impl NfsVecFs {
                         progress[next_chunks[index]]
                     };
                 done[index] = finished || failures[index].is_some();
-                if request.offset() == VfOffset::Cur {
+                // A size probe on an append descriptor does not move its cursor.
+                if request.offset() == VfOffset::Cur && contiguous != 0 {
                     self.advance_offset(request.file(), offsets[index] + contiguous as u64);
                 }
             }
@@ -1483,7 +1467,11 @@ impl NfsVecFs {
                     return Err(match state {
                         FailureState::Unknown => OpError::unknown(cause, prefix),
                         FailureState::Failed => OpError::failed(cause, prefix),
-                        FailureState::NotAttempted if count != 0 => OpError::failed(cause, prefix),
+                        FailureState::NotAttempted
+                            if count != 0 || (activated[index] && needs_size[index]) =>
+                        {
+                            OpError::failed(cause, prefix)
+                        }
                         FailureState::NotAttempted => OpError::not_attempted(cause),
                     });
                 }
@@ -2487,6 +2475,73 @@ mod descriptor_outcome_tests {
         let error = failure.unwrap();
         assert_eq!(crate::test_native_code(error.cause()), libc::EACCES as u32);
         assert_eq!(error.state(), FailureState::Unknown);
+    }
+
+    #[cfg(feature = "test-faults")]
+    #[test]
+    fn live_descriptor_append_queries_size_once_and_preserves_submission() {
+        let Some(server) = crate::live_test_server() else {
+            return;
+        };
+        let minor = std::env::var("VFSI_NFS_MINOR")
+            .unwrap_or_else(|_| "1".into())
+            .parse()
+            .unwrap();
+        let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
+        let path = PathBuf::from(format!("/vfsi-append-query-{}", std::process::id()));
+        let file = fs
+            .open_raw_impl(
+                &path,
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_APPEND,
+                0o600,
+            )
+            .unwrap();
+        let fd = file.fd().unwrap();
+        let fh = std::mem::replace(
+            &mut fs.open_files.get_mut(&fd).unwrap().fh,
+            crate::client::NfsFh::test_from_bytes([1]),
+        );
+        let bad = FileOperand::from_fd(i32::MAX);
+        let results = fs
+            .vwrite_batch_nfs(&[
+                WriteOp::new(&file, VfOffset::End, b"x".as_slice()),
+                WriteOp::new(&bad, VfOffset::End, b"x".as_slice()),
+            ])
+            .unwrap();
+        fs.open_files.get_mut(&fd).unwrap().fh = fh;
+        let error = results[0].as_ref().unwrap_err();
+        assert_eq!(error.state(), FailureState::Failed);
+        assert!(error.progress().is_none());
+        assert_eq!(
+            results[1].as_ref().unwrap_err().state(),
+            FailureState::NotAttempted
+        );
+        let _ = crate::compound::thread_compound_stats();
+        let results = fs
+            .vwrite_batch_nfs(&[
+                WriteOp::new(&file, VfOffset::End, b"ab".as_slice()),
+                WriteOp::at(&file, 0, b"c".as_slice()),
+            ])
+            .unwrap();
+        assert_eq!(results[0].as_ref().unwrap().offset, 0);
+        assert_eq!(results[1].as_ref().unwrap().offset, 2);
+        assert_eq!(crate::compound::thread_compound_stats().0, 4);
+        assert_eq!(fs.read_raw_impl(&file, 0, 3).unwrap(), b"abc");
+        let before = fs.open_files[&fd].cur_offset;
+        assert_eq!(before, 0);
+        let empty = fs
+            .vwrite_batch_nfs(&[WriteOp::new(&file, VfOffset::Cur, b"".as_slice())])
+            .unwrap();
+        assert_eq!(empty[0].as_ref().unwrap().bytes_written, 0);
+        assert_eq!(fs.open_files[&fd].cur_offset, before);
+        fs.short_write_once = Some(0);
+        let failed = fs
+            .vwrite_batch_nfs(&[WriteOp::new(&file, VfOffset::Cur, b"d".as_slice())])
+            .unwrap();
+        assert!(failed[0].is_err());
+        assert_eq!(fs.open_files[&fd].cur_offset, before);
+        fs.close_impl(&file).unwrap();
+        fs.unlink_impl(&path).unwrap();
     }
 
     #[cfg(feature = "test-faults")]
