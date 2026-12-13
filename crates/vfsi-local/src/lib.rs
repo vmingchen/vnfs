@@ -2096,7 +2096,7 @@ impl LocalBackend {
         if let Some(off) = off
             && descriptor
             && !matches!(op.offset(), VfOffset::At(_))
-            && (result.is_ok() || confirmed != 0)
+            && confirmed != 0
         {
             self.advance_offset(op.file(), off + confirmed as u64);
         }

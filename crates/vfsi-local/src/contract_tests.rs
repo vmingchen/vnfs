@@ -5402,6 +5402,11 @@ mod tests {
         let append = backend
             .open_raw_impl(Path::new("/log"), libc::O_WRONLY | libc::O_APPEND, 0)
             .unwrap();
+        let empty = backend
+            .writev_one(WriteOp::new(&append, VfOffset::Cur, b"".as_slice()))
+            .unwrap();
+        assert_eq!(empty.bytes_written, 0);
+        assert_eq!(backend.seek_raw_impl(&append, 0, SeekFrom::Cur).unwrap(), 0);
         let first = backend
             .writev_one(WriteOp::new(&append, VfOffset::Cur, b"1".as_slice()))
             .unwrap();
