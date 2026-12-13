@@ -19,12 +19,14 @@ struct AttrsFlags {
 #[must_use = "configuration and requests have no effect until used"]
 pub struct AttrsOptions {
     fields: crate::api::Attributes,
+    required: crate::api::Attributes,
     flags: AttrsFlags,
 }
 impl Default for AttrsOptions {
     fn default() -> Self {
         Self {
             fields: crate::api::Attributes::stat(),
+            required: crate::api::Attributes::empty(),
             flags: AttrsFlags::new(),
         }
     }
@@ -49,6 +51,15 @@ impl AttrsOptions {
         self.fields = fields;
         self
     }
+    /// Require these fields on each successful VfsiExt query. Raw vgetattrs
+    /// requests the combined mask and leaves validation to its caller.
+    pub fn with_required_fields(mut self, fields: crate::api::Attributes) -> Self {
+        self.required = fields;
+        self
+    }
+    pub fn required_fields(self) -> crate::api::Attributes {
+        self.required
+    }
     /// Follow the final symlink when true; otherwise describe the link itself.
     pub fn with_follow_final_symlink(mut self, follow: bool) -> Self {
         self.flags.set_follow(follow);
@@ -56,7 +67,7 @@ impl AttrsOptions {
     }
     /// Requested attributes; unavailable optional attributes remain absent.
     pub fn fields(self) -> crate::api::Attributes {
-        self.fields
+        self.fields | self.required
     }
     /// Whether to follow the final component if it is a symlink.
     pub fn follow_final_symlink(self) -> bool {

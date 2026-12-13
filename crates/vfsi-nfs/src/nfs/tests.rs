@@ -3534,7 +3534,7 @@ fn live_directory_visit_continuation_reuses_resolved_nfs_handle() {
     let _ = crate::compound::thread_compound_stats();
     let mut native_count = 0;
     visitor
-        .listdir(&dir, ListDirOptions::new().with_fields(mask), |_| {
+        .walk(&dir, ListDirOptions::new().with_fields(mask), |_| {
             native_count += 1;
             Ok(vfsi_core::api::WalkControl::Continue)
         })

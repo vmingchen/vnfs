@@ -45,7 +45,7 @@ fn concrete_and_extension_directory_visitors_borrow_entries_consistently() {
         Ok(vnfs::directory::WalkControl::Continue)
     }
     fn direct(fs: &vnfs::nfs::NfsClient) -> vnfs::Result<vnfs::directory::TraversalCompletion> {
-        fs.listdir("/dir", vnfs::directory::ListDirOptions::new(), callback)
+        fs.walk("/dir", vnfs::directory::ListDirOptions::new(), callback)
     }
     let _ = direct; // Compile-check direct NFS without requiring a connection.
     let root = tempfile_root();
@@ -65,12 +65,12 @@ fn concrete_and_extension_directory_visitors_borrow_entries_consistently() {
     );
     assert_eq!(
         mounted
-            .listdir("/", vnfs::directory::ListDirOptions::new(), callback)
+            .walk("/", vnfs::directory::ListDirOptions::new(), callback)
             .unwrap(),
         vnfs::directory::TraversalCompletion::Complete
     );
     assert_eq!(
-        VfsiExt::listdir(
+        VfsiExt::walk(
             &mounted,
             "/",
             vnfs::directory::ListDirOptions::new(),
@@ -80,7 +80,7 @@ fn concrete_and_extension_directory_visitors_borrow_entries_consistently() {
         vnfs::directory::TraversalCompletion::Complete
     );
     assert_eq!(
-        auto.listdir("/", vnfs::directory::ListDirOptions::new(), callback)
+        auto.walk("/", vnfs::directory::ListDirOptions::new(), callback)
             .unwrap(),
         vnfs::directory::TraversalCompletion::Complete
     );
@@ -160,13 +160,13 @@ fn application_traversal_and_mutation_do_not_require_backend_imports() {
             .map(|mut trees| trees.remove(0))
             .map_err(vfsi_core::IndexedError::into_cause)?;
         client
-            .copies_all(
+            .copy_batch(
                 &[("/a/source", "/a/copy")],
                 vnfs::files::CopyOptions::default(),
             )
             .map_err(vfsi_core::IndexedError::into_cause)?;
         client
-            .removes_all(
+            .remove_batch(
                 &["/a/copy"],
                 vnfs::directory::RemoveMode::Entry,
                 Default::default(),
@@ -287,7 +287,7 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
     );
     assert_eq!(
         client
-            .listdir(
+            .walk(
                 "/sub",
                 vfsi_core::api::ListDirOptions::new().with_recursive(true),
                 |_| Ok(vfsi_core::api::WalkControl::Continue)
@@ -325,14 +325,14 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
     );
     file.close().unwrap();
     client
-        .setattrs_all(&[vnfs::directory::SetAttrsOp::new("/sub/a")
+        .set_attrs_batch(&[vnfs::directory::SetAttrsOp::new("/sub/a")
             .len(2)
             .permissions(vnfs::directory::Permissions::from_mode(0o600))])
         .unwrap();
     assert_eq!(client.attrs("/sub/a").unwrap().len().unwrap(), 2);
     client.create_dir_with_mode("/copies", 0o700).unwrap();
     client
-        .copies_all(
+        .copy_batch(
             &[("/sub/a", "/copies/a"), ("/sub/b", "/copies/b")],
             vnfs::files::CopyOptions::default(),
         )
@@ -345,7 +345,7 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
     );
     assert!(client.symlink_attrs("/sub/link").unwrap().is_symlink());
     let metadata = client
-        .getattrs_all(
+        .attrs_batch(
             &[
                 std::path::Path::new("/sub/a"),
                 std::path::Path::new("/sub/link"),
@@ -378,7 +378,7 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
         vnfs::error::ErrorKind::Unsupported
     );
     client
-        .removes_all(
+        .remove_batch(
             &["/copies/a", "/copies/b", "/copies/hard"],
             vnfs::directory::RemoveMode::Entry,
             Default::default(),
@@ -516,7 +516,7 @@ fn one_generic_application_uses_mounted_auto_or_direct_nfs_without_backend_types
         );
         let mut visited = 0;
         assert_eq!(
-            client.listdir(prefix, vnfs::directory::ListDirOptions::default(), |_| {
+            client.walk(prefix, vnfs::directory::ListDirOptions::default(), |_| {
                 visited += 1;
                 Ok(vfsi_core::api::WalkControl::Continue)
             })?,
@@ -700,7 +700,7 @@ fn vsetattrs_many_local_and_routed_files() {
     let updates = [vnfs::directory::SetAttrsOp::new("/link").len(11)];
     assert!(
         mounted
-            .setattrs_all(&[updates[0].with_follow_final_symlink(false)])
+            .set_attrs_batch(&[updates[0].with_follow_final_symlink(false)])
             .is_err()
     );
     assert_eq!(
@@ -709,7 +709,7 @@ fn vsetattrs_many_local_and_routed_files() {
             .len(),
         7
     );
-    mounted.setattrs_all(&updates).unwrap();
+    mounted.set_attrs_batch(&updates).unwrap();
     assert_eq!(
         std::fs::metadata(root.path().join("mounted/file-0"))
             .unwrap()
@@ -802,7 +802,7 @@ fn explicit_io_adapter_bounds_collecting_reads_and_preserves_retained_identity()
         fs.rename("/original", "/moved").unwrap();
         fs.write("/original", b"replacement").unwrap();
         let metadata = fs
-            .getattrs_all(
+            .attrs_batch(
                 &[
                     vnfs::files::Target::file(&file),
                     vnfs::files::Target::Path(std::path::Path::new("/original")),
@@ -867,7 +867,7 @@ fn explicit_io_adapter_bounds_collecting_reads_and_preserves_retained_identity()
             Some(1)
         );
         assert_eq!(
-            fs.getattrs_all(
+            fs.attrs_batch(
                 &[
                     vnfs::files::Target::file(&file),
                     vnfs::files::Target::file(&closed)

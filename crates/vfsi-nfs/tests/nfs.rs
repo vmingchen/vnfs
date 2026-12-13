@@ -2422,7 +2422,7 @@ fn paged_traversal_callbacks_are_not_replayed_during_initial_reconnect() {
     let paths = [format!("{root}/target"), format!("{root}/link")];
     let mut calls = [0; 2];
     let done = fs
-        .listdirs_all(&paths, ListDirOptions::new(), |index, page| {
+        .visit_dir_pages(&paths, ListDirOptions::new(), |index, page| {
             calls[index] += 1;
             assert_eq!(page.entries.len(), 1);
             Ok(ListDirControl::Continue)
@@ -2470,7 +2470,7 @@ fn pruning_pages_retry_only_before_delivery_and_fail_closed_after_delivery() {
         backend.set_fault_injector(fault.clone());
         let fs = FsClient::new(backend);
         let mut calls = 0;
-        let result = fs.listdirs_all(
+        let result = fs.visit_dir_pages(
             &[&root],
             ListDirOptions::new().with_recursive(true),
             |_, page| {

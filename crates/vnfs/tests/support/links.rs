@@ -11,8 +11,8 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
         )
     );
     fs.vmkdir::<&str>(&[]).unwrap();
-    fs.symlinks_all::<&str, &str>(&[]).unwrap();
-    fs.hardlinks_all::<&str, &str>(&[]).unwrap();
+    fs.symlink_batch::<&str, &str>(&[]).unwrap();
+    fs.hard_link_batch::<&str, &str>(&[]).unwrap();
     assert!(fs.vreadlink::<&str>(&[]).unwrap().is_empty());
 
     let directories: Vec<_> = (0..64)
@@ -27,7 +27,7 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
         .unwrap();
     let paths: Vec<_> = directories.iter().map(|op| op.path()).collect();
     let attrs = fs
-        .getattrs_all(&paths, AttrsOptions::new().with_fields(Attributes::MODE))
+        .attrs_batch(&paths, AttrsOptions::new().with_fields(Attributes::MODE))
         .unwrap();
     assert_eq!(attrs.len(), directories.len());
     for (attrs, op) in attrs.iter().zip(&directories) {
@@ -57,11 +57,11 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
         .collect();
     let targets: Vec<_> = (0..64).map(|i| format!("file-{i}")).collect();
     let requests: Vec<_> = targets.iter().zip(&links).collect();
-    fs.symlinks_all(&requests).unwrap();
-    let read = fs.readlinks_all(&links).unwrap();
+    fs.symlink_batch(&requests).unwrap();
+    let read = fs.read_link_batch(&links).unwrap();
     assert_eq!(read, targets.iter().map(PathBuf::from).collect::<Vec<_>>());
     for attrs in fs
-        .getattrs_all(&links, AttrsOptions::new().with_follow_final_symlink(false))
+        .attrs_batch(&links, AttrsOptions::new().with_follow_final_symlink(false))
         .unwrap()
     {
         assert!(attrs.is_symlink());
@@ -69,15 +69,15 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
 
     let hardlinks: Vec<_> = (0..64).map(|i| format!("{directory}/hard-{i}")).collect();
     let requests: Vec<_> = files.iter().zip(&hardlinks).collect();
-    fs.hardlinks_all(&requests).unwrap();
+    fs.hard_link_batch(&requests).unwrap();
     let attrs = fs
-        .getattrs_all(
+        .attrs_batch(
             &files,
             AttrsOptions::new().with_fields(Attributes::FILEID | Attributes::NLINK),
         )
         .unwrap();
     let linked = fs
-        .getattrs_all(
+        .attrs_batch(
             &hardlinks,
             AttrsOptions::new().with_fields(Attributes::FILEID | Attributes::NLINK),
         )
@@ -103,30 +103,30 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
     let raw = PathBuf::from(std::ffi::OsString::from_vec(b"../dangling-\xff".to_vec()));
     let raw_link = format!("{directory}/raw-link");
     let absolute_link = format!("{directory}/absolute-link");
-    fs.symlinks_all(&[
+    fs.symlink_batch(&[
         (&raw, &raw_link),
         (&PathBuf::from("/missing/../target"), &absolute_link),
     ])
     .unwrap();
     assert_eq!(
-        fs.readlinks_all(&[&raw_link, &absolute_link]).unwrap(),
+        fs.read_link_batch(&[&raw_link, &absolute_link]).unwrap(),
         [raw.clone(), PathBuf::from("/missing/../target")]
     );
 
     // Native errors identify the original vector item, without replaying.
     let fresh = format!("{directory}/fresh-symbolic");
     let error = fs
-        .symlinks_all(&[("file-0", &fresh), ("file-1", &links[1])])
+        .symlink_batch(&[("file-0", &fresh), ("file-1", &links[1])])
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(error.cause().kind(), std::io::ErrorKind::AlreadyExists);
     let fresh_hard = format!("{directory}/fresh-hard");
     let error = fs
-        .hardlinks_all(&[(&files[0], &fresh_hard), (&files[1], &hardlinks[1])])
+        .hard_link_batch(&[(&files[0], &fresh_hard), (&files[1], &hardlinks[1])])
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(error.cause().kind(), std::io::ErrorKind::AlreadyExists);
-    let error = fs.readlinks_all(&[&links[0], &files[0]]).unwrap_err();
+    let error = fs.read_link_batch(&[&links[0], &files[0]]).unwrap_err();
     assert_eq!(error.index(), Some(1));
     // Rich results retain both sides of failures, including unchanged raw bytes.
     let missing = format!("{directory}/missing-link");
@@ -336,7 +336,7 @@ fn check_rename_results(fs: &impl Vfsi, directory: &str) {
     );
     fs.write_files(&[(&first, b"again".as_slice()), (&last, b"later".as_slice())])
         .unwrap();
-    let error = fs.renames_all(&pairs, RenameMode::Replace).unwrap_err();
+    let error = fs.rename_batch(&pairs, RenameMode::Replace).unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(fs.read(&one).unwrap(), b"again");
     assert_eq!(fs.read(&three).unwrap(), b"later");
@@ -382,7 +382,7 @@ fn check_copy_results(fs: &impl Vfsi, directory: &str) {
     assert_eq!(fs.read(&three).unwrap(), b"three");
     assert_eq!(fs.read(&first).unwrap(), b"one");
     assert_eq!(fs.read(&last).unwrap(), b"three");
-    let error = fs.copies_all(&pairs, options).unwrap_err();
+    let error = fs.copy_batch(&pairs, options).unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(fs.read(&three).unwrap(), b"three");
     fs.copy(&first, &one).unwrap();

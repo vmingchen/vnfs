@@ -292,7 +292,7 @@ impl<C: Vfsi + ?Sized> Seek for StdIo<'_, C> {
             SeekFrom::End(offset) => {
                 let values = self
                     .client
-                    .getattrs_all(
+                    .attrs_batch(
                         &[Target::file(self.file)],
                         AttrsOptions::new().with_fields(Attributes::SIZE),
                     )

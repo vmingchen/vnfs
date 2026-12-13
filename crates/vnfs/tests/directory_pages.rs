@@ -94,7 +94,7 @@ fn page_delivery_is_bounded_reentrant_and_reports_empty_directory_cancellation()
     let fs = Posix::new(root.path()).unwrap();
     fs.create_dir("/empty").unwrap();
     assert_eq!(
-        fs.listdirs_all(
+        fs.visit_dir_pages(
             &["/empty", "/missing"],
             ListDirOptions::new(),
             |index, page| {
@@ -111,7 +111,7 @@ fn page_delivery_is_bounded_reentrant_and_reports_empty_directory_cancellation()
         fs.write(format!("/empty/f{i}"), b"x").unwrap();
     }
     let mut sizes = Vec::new();
-    fs.listdirs_all(&["/empty"], ListDirOptions::new(), |_, page| {
+    fs.visit_dir_pages(&["/empty"], ListDirOptions::new(), |_, page| {
         sizes.push(page.entries.len());
         assert_eq!(page.path, Path::new("/empty"));
         assert!(fs.attrs(&page.path).unwrap().is_dir());
@@ -176,7 +176,7 @@ fn shallow_pages_honor_input_symlink_policy_and_pin_the_followed_directory() {
     let mut next = None;
     loop {
         let page = fs
-            .dir_pages_all(&["/final"], vec![next], follow, size)
+            .dir_pages_batch(&["/final"], vec![next], follow, size)
             .unwrap()
             .remove(0);
         if entries.is_empty() {
@@ -299,7 +299,7 @@ fn listdir_modes_preserve_scope_limits_depth_and_callback_contracts() {
         let collect =
             |options: vnfs::directory::WalkOptions| -> vnfs::Result<Vec<std::path::PathBuf>> {
                 let mut paths = Vec::new();
-                let completion = fs.listdir("/tree", options, |event| {
+                let completion = fs.walk("/tree", options, |event| {
                     assert_eq!(
                         event.depth,
                         event
@@ -375,7 +375,7 @@ fn listdir_modes_preserve_scope_limits_depth_and_callback_contracts() {
             assert_eq!(error.kind(), vnfs::error::ErrorKind::FileTooLarge, "{name}");
         }
         assert_eq!(
-            fs.listdir(
+            fs.walk(
                 "/tree",
                 options.with_listing_options(options.listing_options().with_max_entries(0)),
                 |_| panic!("zero budget")
@@ -387,7 +387,7 @@ fn listdir_modes_preserve_scope_limits_depth_and_callback_contracts() {
         );
         assert_eq!(
             limited
-                .listdir("/tree", options, |_| Ok(WalkControl::Continue))
+                .walk("/tree", options, |_| Ok(WalkControl::Continue))
                 .unwrap_err()
                 .kind(),
             vnfs::error::ErrorKind::FileTooLarge,
@@ -395,7 +395,7 @@ fn listdir_modes_preserve_scope_limits_depth_and_callback_contracts() {
         );
         let mut calls = 0;
         assert_eq!(
-            fs.listdir("/tree", options, |event| {
+            fs.walk("/tree", options, |event| {
                 calls += 1;
                 fs.symlink_attrs(event.entry.path())?;
                 Ok(WalkControl::Stop)
@@ -420,7 +420,7 @@ fn listdir_modes_preserve_scope_limits_depth_and_callback_contracts() {
             );
             let mut fault = Some(fault);
             let error = fs
-                .listdir("/tree", options, |_| {
+                .walk("/tree", options, |_| {
                     calls += 1;
                     Err(fault.take().expect("a failed callback must never replay"))
                 })
@@ -466,7 +466,7 @@ fn listdir_modes_preserve_scope_limits_depth_and_callback_contracts() {
                 .collect();
             assert_eq!(truncated, shallow, "{name}");
             if lifecycle {
-                fs.listdir(
+                fs.walk(
                     "/tree",
                     options.with_listing_options(
                         options.listing_options().with_max_depth(
@@ -510,12 +510,12 @@ fn buffered_local_walk_never_follows_replaced_children_or_ancestors() {
                 .unwrap();
             let mut changed = false;
             let mut escaped = false;
-            let result = fs.listdir(
+            let result = fs.walk(
                 "/tree",
                 options.with_listing_options(options.listing_options().with_recursive(true)),
                 |event| {
                     if event.entry.path() == Path::new("/tree/child") && !changed {
-                        fs.renames_all(&[(victim, "/saved")], Default::default())
+                        fs.rename_batch(&[(victim, "/saved")], Default::default())
                             .map_err(vfsi_core::IndexedError::into_cause)?;
                         fs.symlink(target, victim)?;
                         changed = true;
@@ -628,13 +628,13 @@ fn recursive_paged_walk_rejects_swapped_ancestors() {
         };
         let options = ListDirOptions::new().with_recursive(true);
         let result = if entry_visitor {
-            fs.listdir("/tree", options, |event| {
+            fs.walk("/tree", options, |event| {
                 entry(&event.entry)?;
                 Ok(WalkControl::Continue)
             })
             .map(|_| ())
         } else {
-            fs.listdirs_all(&["/tree"], options, |_, page| {
+            fs.visit_dir_pages(&["/tree"], options, |_, page| {
                 for item in &page.entries {
                     entry(item)?;
                 }
@@ -707,7 +707,7 @@ fn recovering_lifecycle_walk_skips_a_vanished_directory_without_replay() {
         let mut errors = Vec::new();
         if recover {
             assert_eq!(
-                fs.listdir_with_errors("/", options, &mut visitor, |path, depth, error| {
+                fs.walk_with_errors("/", options, &mut visitor, |path, depth, error| {
                     errors.push((path.to_path_buf(), depth, error.kind()));
                     Ok(ControlFlow::Continue(()))
                 })
@@ -734,7 +734,7 @@ fn recovering_lifecycle_walk_skips_a_vanished_directory_without_replay() {
             assert!(observed.contains(&(WalkEventKind::Leave, "/a-vanished".into())));
         } else {
             assert_eq!(
-                fs.listdir("/", options, visitor).unwrap_err().kind(),
+                fs.walk("/", options, visitor).unwrap_err().kind(),
                 std::io::ErrorKind::NotFound
             );
             assert!(
@@ -757,7 +757,7 @@ fn portable_page_continuations_pin_identity_and_isolate_invalid_cursors() {
     let options = ListDirOptions::new().with_allow_symlink_components(false);
     let size = std::num::NonZeroUsize::new(1).unwrap();
     let mut page = fs
-        .dir_pages_all(&["/original"], vec![None], options, size)
+        .dir_pages_batch(&["/original"], vec![None], options, size)
         .unwrap()
         .pop()
         .unwrap();
@@ -789,7 +789,7 @@ fn portable_page_continuations_pin_identity_and_isolate_invalid_cursors() {
     assert_eq!(test_native_code(foreign.cause()), libc::EBADF as u32);
 
     let page = fs
-        .dir_pages_all(&["/original"], vec![None], options, size)
+        .dir_pages_batch(&["/original"], vec![None], options, size)
         .unwrap()
         .pop()
         .unwrap();
@@ -806,7 +806,7 @@ fn portable_page_continuations_pin_identity_and_isolate_invalid_cursors() {
     fs.write("/original/secret", b"replacement").unwrap();
     while next.is_some() {
         let page = fs
-            .dir_pages_all(&["/original"], vec![next], options, size)
+            .dir_pages_batch(&["/original"], vec![next], options, size)
             .unwrap()
             .pop()
             .unwrap();
@@ -842,7 +842,7 @@ fn portable_page_quota_and_preflight_errors_do_not_start_a_path_lookup() {
             vec![]
         };
         let error = fs
-            .dir_pages_all(&["/does-not-exist"], cursors, options, size)
+            .dir_pages_batch(&["/does-not-exist"], cursors, options, size)
             .unwrap_err();
         assert_eq!(test_native_code(error.cause()), libc::EINVAL as u32);
     }
@@ -851,7 +851,7 @@ fn portable_page_quota_and_preflight_errors_do_not_start_a_path_lookup() {
         .with_max_entries(0)
         .with_max_path_bytes(0);
     assert!(
-        fs.dir_pages_all(&["/empty"], vec![None], options, size)
+        fs.dir_pages_batch(&["/empty"], vec![None], options, size)
             .unwrap()[0]
             .listing
             .entries
@@ -860,7 +860,7 @@ fn portable_page_quota_and_preflight_errors_do_not_start_a_path_lookup() {
     fs.write("/empty/file", b"").unwrap();
     assert_eq!(
         test_native_code(
-            fs.dir_pages_all(&["/empty"], vec![None], options, size)
+            fs.dir_pages_batch(&["/empty"], vec![None], options, size)
                 .unwrap_err()
                 .cause()
         ),

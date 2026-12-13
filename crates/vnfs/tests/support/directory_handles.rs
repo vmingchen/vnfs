@@ -3,7 +3,7 @@ use vnfs::files::{Vfsi, VfsiExt};
 pub fn check<C: Vfsi>(fs: &C, other: &C, namespace: &impl Vfsi, verify: &impl Vfsi) {
     use vnfs::directory::{DirHandle, RemoveOptions};
     assert!(fs.open_dirs::<&str>(&[]).unwrap().is_empty());
-    fs.remove_contents_all(&[], RemoveOptions::default())
+    fs.remove_contents_batch(&[], RemoveOptions::default())
         .unwrap();
     namespace
         .vmkdir(&[
@@ -73,7 +73,7 @@ pub fn check<C: Vfsi>(fs: &C, other: &C, namespace: &impl Vfsi, verify: &impl Vf
     // Successful borrowed owners stay live and can empty the renamed directory again.
     verify.write("/moved/again", b"second pass").unwrap();
     let second = fs.open_dirs(&["/b"]).unwrap().remove(0);
-    fs.remove_contents_all(
+    fs.remove_contents_batch(
         &[&dirs[0], &second],
         RemoveOptions::new().with_batch_size(std::num::NonZeroUsize::new(1)),
     )

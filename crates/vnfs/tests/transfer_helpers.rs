@@ -453,7 +453,7 @@ impl Vfsi for Harness {
         match self.fault.get() {
             Fault::PartialCrossDevice => {
                 self.fs
-                    .renames_all(&[(p[0].0.as_ref(), p[0].1.as_ref())], options)
+                    .rename_batch(&[(p[0].0.as_ref(), p[0].1.as_ref())], options)
                     .map_err(vfsi_core::IndexedError::into_cause)?;
                 Ok((0..p.len())
                     .map(|index| {
@@ -469,7 +469,7 @@ impl Vfsi for Harness {
             }
             Fault::NonprefixCrossDevice => {
                 self.fs
-                    .renames_all(
+                    .rename_batch(
                         &[
                             (p[0].0.as_ref(), p[0].1.as_ref()),
                             (p[2].0.as_ref(), p[2].1.as_ref()),
@@ -516,7 +516,7 @@ impl Vfsi for Harness {
             }
             Fault::LostRename => {
                 self.fs
-                    .renames_all(p, options)
+                    .rename_batch(p, options)
                     .map_err(vfsi_core::IndexedError::into_cause)?;
                 Ok(p.iter()
                     .map(|_| {
@@ -2065,12 +2065,12 @@ fn no_replace_is_atomic_and_reports_existing_destination() {
     std::fs::write(t.path().join("source"), b"source").unwrap();
     std::fs::write(t.path().join("exists"), b"existing").unwrap();
     let error = fs
-        .renames_all(&[("/source", "/exists")], RenameMode::NoReplace)
+        .rename_batch(&[("/source", "/exists")], RenameMode::NoReplace)
         .unwrap_err();
     assert_eq!(error.cause().kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read(t.path().join("source")).unwrap(), b"source");
     assert_eq!(std::fs::read(t.path().join("exists")).unwrap(), b"existing");
-    fs.renames_all(&[("/source", "/new")], RenameMode::NoReplace)
+    fs.rename_batch(&[("/source", "/new")], RenameMode::NoReplace)
         .unwrap();
     assert_eq!(std::fs::read(t.path().join("new")).unwrap(), b"source");
 }
@@ -2082,7 +2082,7 @@ fn exchange_swaps_names_atomically() {
     std::fs::write(root.path().join("left"), b"left data").unwrap();
     std::fs::write(root.path().join("right"), b"right data").unwrap();
 
-    fs.renames_all(&[("/left", "/right")], RenameMode::Exchange)
+    fs.rename_batch(&[("/left", "/right")], RenameMode::Exchange)
         .unwrap();
 
     assert_eq!(
@@ -2102,7 +2102,7 @@ fn exchange_requires_both_names_to_exist() {
     std::fs::write(root.path().join("source"), b"source data").unwrap();
 
     let error = fs
-        .renames_all(&[("/source", "/missing")], RenameMode::Exchange)
+        .rename_batch(&[("/source", "/missing")], RenameMode::Exchange)
         .unwrap_err();
 
     assert_eq!(error.cause().kind(), std::io::ErrorKind::NotFound);
@@ -2122,7 +2122,7 @@ fn strict_no_replace_selects_the_error_without_suppressing_later_success() {
     std::fs::write(t.path().join("c"), b"c").unwrap();
     std::fs::write(t.path().join("exists"), b"old").unwrap();
     let error = fs
-        .renames_all(
+        .rename_batch(
             &[("/a", "/x"), ("/b", "/exists"), ("/c", "/y")],
             RenameMode::NoReplace,
         )

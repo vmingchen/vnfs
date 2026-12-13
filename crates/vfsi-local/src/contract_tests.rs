@@ -411,7 +411,7 @@ mod tests {
         std::fs::write(root.0.join("left"), b"left").unwrap();
         std::fs::write(root.0.join("right"), b"right").unwrap();
         let error = client
-            .renames_all(
+            .rename_batch(
                 &[
                     ("/existing", "/existing"),
                     ("/missing", "/missing"),
@@ -447,7 +447,7 @@ mod tests {
         let client = FsClient::new(backend);
         for follow in [true, false] {
             let error = client
-                .setattrs_all(&[
+                .set_attrs_batch(&[
                     vfsi_core::SetAttrsOp::new("/fifo")
                         .len(0)
                         .with_follow_final_symlink(follow),
@@ -530,7 +530,7 @@ mod tests {
         std::fs::write(root.0.join("file"), b"replacement").unwrap();
         let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_001);
         client
-            .setattrs_all(&[vfsi_core::SetAttrsOp::new(vfsi_core::Target::File(&file))
+            .set_attrs_batch(&[vfsi_core::SetAttrsOp::new(vfsi_core::Target::File(&file))
                 .len(3)
                 .permissions(Permissions::from_mode(0o640))
                 .modified(modified)

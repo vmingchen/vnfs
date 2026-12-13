@@ -52,10 +52,10 @@ pub fn check_many(fs: &impl Vfsi, directory: &str) {
                 .modified(modified)
         })
         .collect();
-    fs.setattrs_all(&updates).unwrap();
+    fs.set_attrs_batch(&updates).unwrap();
     let options =
         AttrsOptions::new().with_fields(Attributes::MODE | Attributes::SIZE | Attributes::MTIME);
-    let metadata = fs.getattrs_all(&paths, options).unwrap();
+    let metadata = fs.attrs_batch(&paths, options).unwrap();
     assert_eq!(metadata.len(), paths.len());
     for (i, item) in metadata.iter().enumerate() {
         assert_eq!(
@@ -78,8 +78,8 @@ pub fn check_many(fs: &impl Vfsi, directory: &str) {
                 .with_follow_final_symlink(false)
         })
         .collect();
-    fs.setattrs_all(&sizes).unwrap();
-    let metadata = fs.getattrs_all(&paths, options).unwrap();
+    fs.set_attrs_batch(&sizes).unwrap();
+    let metadata = fs.attrs_batch(&paths, options).unwrap();
     for (i, item) in metadata.iter().enumerate() {
         assert_eq!(item.len(), Some(i as u64));
         assert_eq!(
@@ -89,7 +89,7 @@ pub fn check_many(fs: &impl Vfsi, directory: &str) {
     }
     let missing = format!("{directory}/missing");
     let error = fs
-        .setattrs_all(&[
+        .set_attrs_batch(&[
             vnfs::directory::SetAttrsOp::new(&paths[0]).len(7),
             vnfs::directory::SetAttrsOp::new(&missing).len(7),
             vnfs::directory::SetAttrsOp::new(&paths[1]).len(7),
@@ -110,7 +110,7 @@ fn check_mixed_policies(fs: &impl Vfsi, directory: &str) {
     fs.symlink("mixed-first", &link).unwrap();
     // A failing no-follow input does not suppress a following policy run.
     let error = fs
-        .setattrs_all(&[
+        .set_attrs_batch(&[
             SetAttrsOp::new(&first).len(2),
             SetAttrsOp::new(&link)
                 .len(4)
@@ -122,7 +122,7 @@ fn check_mixed_policies(fs: &impl Vfsi, directory: &str) {
     assert_eq!(fs.attrs(&first).unwrap().len().unwrap(), 2);
     assert_eq!(fs.attrs(&last).unwrap().len().unwrap(), 1);
     // Do not regroup nonadjacent equal policies: these updates alias one object.
-    fs.setattrs_all(&[
+    fs.set_attrs_batch(&[
         SetAttrsOp::new(&link).len(5),
         SetAttrsOp::new(&first)
             .len(6)
@@ -134,7 +134,7 @@ fn check_mixed_policies(fs: &impl Vfsi, directory: &str) {
     assert!(fs.symlink_attrs(&link).unwrap().is_symlink());
     // Invalid input is isolated across policy boundaries.
     let error = fs
-        .setattrs_all(&[
+        .set_attrs_batch(&[
             SetAttrsOp::new(&first)
                 .len(1)
                 .with_follow_final_symlink(false),
@@ -163,7 +163,7 @@ pub fn check_handles(fs: &impl Vfsi, directory: &str) {
         .collect();
     let mut files = fs.open_batch(&requests).unwrap();
     let renamed: Vec<_> = paths.iter().map(|path| format!("{path}-moved")).collect();
-    fs.renames_all(
+    fs.rename_batch(
         &paths.iter().zip(&renamed).collect::<Vec<_>>(),
         vnfs::directory::RenameMode::Replace,
     )
@@ -186,14 +186,14 @@ pub fn check_handles(fs: &impl Vfsi, directory: &str) {
         })
         .collect();
     // no-follow must still address the opened objects.
-    fs.setattrs_all(&updates).unwrap();
+    fs.set_attrs_batch(&updates).unwrap();
     for (i, file) in files.iter().enumerate() {
         let attrs = fs.attrs(Target::file(file)).unwrap();
         assert_eq!(attrs.len(), Some(i as u64));
         assert_eq!(attrs.permissions().unwrap().mode() & 0o7777, 0o640);
         assert_eq!(fs.attrs(&paths[i]).unwrap().len().unwrap(), 11);
     }
-    fs.setattrs_all(&[
+    fs.set_attrs_batch(&[
         vnfs::directory::SetAttrsOp::new(Target::File(&files[0])).len(13),
         vnfs::directory::SetAttrsOp::new(Target::Path(std::path::Path::new(&paths[0]))).len(17),
     ])
@@ -203,7 +203,7 @@ pub fn check_handles(fs: &impl Vfsi, directory: &str) {
         13
     );
     assert_eq!(fs.attrs(&paths[0]).unwrap().len().unwrap(), 17);
-    fs.setattrs_all(&[vnfs::directory::SetAttrsOp::new(Target::File(&files[0])).len(19)])
+    fs.set_attrs_batch(&[vnfs::directory::SetAttrsOp::new(Target::File(&files[0])).len(19)])
         .unwrap();
     fs.chmod(Target::File(&files[0]), Permissions::from_mode(0o600))
         .unwrap();
@@ -222,7 +222,7 @@ pub fn check_handles(fs: &impl Vfsi, directory: &str) {
     );
     files[1].try_close().unwrap();
     let error = fs
-        .setattrs_all(&[
+        .set_attrs_batch(&[
             vnfs::directory::SetAttrsOp::new(Target::File(&files[0])).len(5),
             vnfs::directory::SetAttrsOp::new(Target::File(&files[1])).len(5),
         ])
@@ -249,7 +249,7 @@ pub fn check_foreign<F: Vfsi>(fs: &F, other: &F, path: &str) {
         .unwrap()
         .remove(0);
     let error = fs
-        .setattrs_all(&[
+        .set_attrs_batch(&[
             vnfs::directory::SetAttrsOp::new(Target::File(&own)).len(3),
             vnfs::directory::SetAttrsOp::new(Target::File(&foreign)).len(3),
         ])
@@ -286,20 +286,20 @@ pub fn check_ownership(fs: &impl Vfsi, directory: &str) {
         .iter()
         .map(|p| vnfs::directory::SetAttrsOp::new(p).uid(new_uid))
         .collect();
-    fs.setattrs_all(&updates).unwrap();
-    for attrs in fs.getattrs_all(&paths, options).unwrap() {
+    fs.set_attrs_batch(&updates).unwrap();
+    for attrs in fs.attrs_batch(&paths, options).unwrap() {
         assert_eq!(attrs.uid(), Some(new_uid));
         assert_eq!(attrs.gid(), Some(gid));
         assert_eq!(attrs.len(), Some(9));
     }
-    fs.setattrs_all(
+    fs.set_attrs_batch(
         &paths
             .iter()
             .map(|p| vnfs::directory::SetAttrsOp::new(p).gid(new_gid))
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    for attrs in fs.getattrs_all(&paths, options).unwrap() {
+    for attrs in fs.attrs_batch(&paths, options).unwrap() {
         assert_eq!(attrs.uid(), Some(new_uid));
         assert_eq!(attrs.gid(), Some(new_gid));
     }
@@ -312,7 +312,7 @@ pub fn check_ownership(fs: &impl Vfsi, directory: &str) {
         )
         .unwrap();
     let moved = format!("{directory}/owner-moved");
-    fs.renames_all(&[(&paths[0], &moved)], vnfs::directory::RenameMode::Replace)
+    fs.rename_batch(&[(&paths[0], &moved)], vnfs::directory::RenameMode::Replace)
         .unwrap();
     fs.write_files(&[(&paths[0], b"replacement".as_slice())])
         .unwrap();
@@ -326,9 +326,9 @@ pub fn check_ownership(fs: &impl Vfsi, directory: &str) {
                 .with_follow_final_symlink(false)
         })
         .collect();
-    fs.setattrs_all(&updates).unwrap();
+    fs.set_attrs_batch(&updates).unwrap();
     let targets: Vec<_> = files.iter().map(Target::file).collect();
-    for attrs in fs.getattrs_all(&targets, options).unwrap() {
+    for attrs in fs.attrs_batch(&targets, options).unwrap() {
         assert_eq!(attrs.uid(), Some(uid));
         assert_eq!(attrs.gid(), Some(gid));
         assert_eq!(attrs.permissions().unwrap().mode() & 0o7777, 0o640);
@@ -352,7 +352,7 @@ pub fn check_ownership(fs: &impl Vfsi, directory: &str) {
     assert_eq!(attrs(&paths[0], true).gid(), Some(new_gid));
     let link = format!("{directory}/owner-link");
     fs.symlink("owner-1", &link).unwrap();
-    fs.setattrs_all(&[vnfs::directory::SetAttrsOp::new(&link)
+    fs.set_attrs_batch(&[vnfs::directory::SetAttrsOp::new(&link)
         .uid(new_uid)
         .gid(new_gid)
         .with_follow_final_symlink(false)])
@@ -363,7 +363,7 @@ pub fn check_ownership(fs: &impl Vfsi, directory: &str) {
     fs.chown(&link, Some(uid), Some(gid)).unwrap();
     assert_eq!(attrs(&link, false).uid(), Some(new_uid));
     let error = fs
-        .setattrs_all(&[
+        .set_attrs_batch(&[
             vnfs::directory::SetAttrsOp::new(Target::File(&files[0])).len(2),
             vnfs::directory::SetAttrsOp::new(Target::Path(std::path::Path::new(&paths[0])))
                 .uid(u32::MAX),
@@ -374,7 +374,7 @@ pub fn check_ownership(fs: &impl Vfsi, directory: &str) {
     assert_eq!(fs.attrs(Target::file(&files[0])).unwrap().len().unwrap(), 2);
     let missing = format!("{directory}/owner-missing");
     let error = fs
-        .setattrs_all(&[
+        .set_attrs_batch(&[
             vnfs::directory::SetAttrsOp::new(&paths[0]).uid(uid),
             vnfs::directory::SetAttrsOp::new(&missing).gid(gid),
         ])

@@ -52,6 +52,7 @@ pub struct ListDirOptions {
     bytes: Option<NonZeroUsize>,
     depth: Option<DepthLimit>,
     fields: Option<Attributes>,
+    required: Attributes,
 }
 
 impl ListDirOptions {
@@ -67,6 +68,7 @@ impl ListDirOptions {
             bytes: None,
             depth: Some(DepthLimit::unlimited()),
             fields: None,
+            required: Attributes::empty(),
         }
     }
     pub const fn new() -> Self {
@@ -76,6 +78,7 @@ impl ListDirOptions {
             bytes: None,
             depth: None,
             fields: None,
+            required: Attributes::empty(),
         }
     }
     /// Recursive listing with inherited client budgets.
@@ -137,6 +140,46 @@ impl ListDirOptions {
         self.fields = Some(value);
         self
     }
+    /// Require these fields on every entry returned by VfsiExt, before
+    /// delivering the page. Raw Vfsi calls only request the combined mask.
+    pub const fn with_required_fields(mut self, fields: Attributes) -> Self {
+        self.required = fields;
+        self
+    }
+    pub const fn required_fields(self) -> Attributes {
+        self.required
+    }
+    pub(super) fn check_entries(self, listing: &super::DirectoryListing) -> crate::VfResult<()> {
+        if !self.required.is_empty() {
+            for entry in &listing.entries {
+                entry.attrs().require(self.required)?;
+            }
+        }
+        Ok(())
+    }
+    /// Reserve already retained entries and path bytes against this client's
+    /// limits. Exhaustion gives zero, unbounded dimensions remain unbounded.
+    pub fn remaining_after(
+        self,
+        limits: ResourceLimits,
+        entries: usize,
+        path_bytes: usize,
+    ) -> Self {
+        let options = self.resolve(limits);
+        let remaining = |limit: usize, used| {
+            if limit == usize::MAX {
+                limit
+            } else {
+                limit.saturating_sub(used)
+            }
+        };
+        options
+            .with_max_entries(remaining(options.max_entries().expect("resolved"), entries))
+            .with_max_path_bytes(remaining(
+                options.max_path_bytes().expect("resolved"),
+                path_bytes,
+            ))
+    }
     pub const fn recursive(self) -> bool {
         self.flags.recursive()
     }
@@ -153,7 +196,7 @@ impl ListDirOptions {
         self.allow_symlink_components() && !self.flags.no_follow_final()
     }
     pub fn fields(self) -> Attributes {
-        self.fields.unwrap_or_else(Attributes::stat) | Attributes::MODE
+        self.fields.unwrap_or_else(Attributes::stat) | Attributes::MODE | self.required
     }
     /// Configured override; `None` inherits the client's entry budget.
     pub fn max_entries(self) -> Option<usize> {

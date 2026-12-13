@@ -80,6 +80,14 @@ static void *fixture_dlsym(void *handle, const char *name)
 #include "vfsi_dynamic.h"
 #undef dlsym
 
+static int freed;
+
+static void release_seed(struct vfsi_dir_cursor *seed)
+{
+    assert(seed);
+    freed++;
+}
+
 int main(void)
 {
     vfsi_dynamic_api api;
@@ -95,6 +103,18 @@ int main(void)
     assert(api.listdirs_from_cursors_with_ids == NULL && api.dir_cursor_free == NULL);
     assert(api.read_paths == NULL && api.read_paths_with_limit == NULL);
     assert(api.get_object_id == NULL && api.fget_object_id == NULL && api.get_object_idv == NULL);
+
+    assert(!vfsi_has_directory_cursors(&api));
+    assert(!vfsi_has_directory_cursors_with_ids(&api));
+    assert(!vfsi_has_directory_identities(&api));
+    struct vfsi_dir_cursor *seeds[] = {NULL, (struct vfsi_dir_cursor *)&api};
+    vfsi_free_cursors(&api, seeds, 2);
+    assert(seeds[1] && !freed);
+    api.dir_cursor_free = release_seed;
+    assert(!vfsi_has_directory_cursors(&api));
+    vfsi_free_cursors(&api, seeds, 2);
+    vfsi_free_cursors(&api, seeds, 2);
+    assert(!seeds[1] && freed == 1);
 
     fixture = OPTIONAL_PRESENT;
     assert(vfsi_dynamic_load(&api, &fixture) == 0);

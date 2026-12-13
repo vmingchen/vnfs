@@ -235,7 +235,7 @@ fn unified_collection_keeps_grouping_limits_and_generic_metadata_paths() {
     std::os::unix::fs::symlink(root.path().join("a"), root.path().join("link")).unwrap();
     let paths = vec![String::from("/link"), String::from("/b")];
     let metadata = fs
-        .getattrs_all(
+        .attrs_batch(
             &paths,
             crate::AttrsOptions::new().with_follow_final_symlink(false),
         )
@@ -243,7 +243,7 @@ fn unified_collection_keeps_grouping_limits_and_generic_metadata_paths() {
     assert!(metadata[0].is_symlink());
     assert!(metadata[1].is_dir());
     assert!(
-        fs.getattrs_all(
+        fs.attrs_batch(
             &[std::path::PathBuf::from("/link")],
             crate::AttrsOptions::new().with_follow_final_symlink(false)
         )
@@ -251,7 +251,7 @@ fn unified_collection_keeps_grouping_limits_and_generic_metadata_paths() {
             .is_symlink()
     );
     assert!(
-        fs.getattrs_all(
+        fs.attrs_batch(
             &["/link"],
             crate::AttrsOptions::new().with_follow_final_symlink(false)
         )
@@ -259,7 +259,7 @@ fn unified_collection_keeps_grouping_limits_and_generic_metadata_paths() {
             .is_symlink()
     );
     assert!(
-        fs.getattrs_all::<String>(
+        fs.attrs_batch::<String>(
             &[],
             crate::AttrsOptions::new().with_follow_final_symlink(false)
         )
@@ -285,7 +285,7 @@ fn unified_visiting_preserves_depth_defaults_fields_and_failures() {
     std::os::unix::fs::symlink(root.path().join("tree/sub"), root.path().join("other/link"))
         .unwrap();
     let mut seen = Vec::new();
-    fs.visit_entries_with_options(&["/tree"], ListDirOptions::new(), |_, entry| {
+    fs.visit_entries(&["/tree"], ListDirOptions::new(), |_, entry| {
         seen.push(entry.path().to_path_buf());
         // Callback may reenter the same filesystem.
         assert!(fs.attrs(entry.path()).is_ok());
@@ -294,7 +294,7 @@ fn unified_visiting_preserves_depth_defaults_fields_and_failures() {
     .unwrap();
     assert_eq!(seen, [std::path::PathBuf::from("/tree/sub")]);
     assert!(
-        fs.visit_entries_with_options(
+        fs.visit_entries(
             &["/tree"],
             ListDirOptions::new().with_recursive(true),
             |_, _| Ok(ControlFlow::Continue(()))
@@ -305,7 +305,7 @@ fn unified_visiting_preserves_depth_defaults_fields_and_failures() {
         .with_recursive(true)
         .with_max_entries(10);
     assert!(
-        fs.visit_entries_with_options(
+        fs.visit_entries(
             &["/tree"],
             recursive.with_max_depth(vfsi_core::api::DepthLimit::new(0).expect("finite depth")),
             |_, _| Ok(ControlFlow::Continue(()))
@@ -314,7 +314,7 @@ fn unified_visiting_preserves_depth_defaults_fields_and_failures() {
     );
     for (depth, count) in [(0, 1), (1, 3), (2, 3)] {
         let mut seen = Vec::new();
-        fs.visit_entries_with_options(
+        fs.visit_entries(
             &["/tree"],
             recursive
                 .with_max_depth(if depth == usize::MAX {
@@ -337,21 +337,21 @@ fn unified_visiting_preserves_depth_defaults_fields_and_failures() {
     }
     // Symlink entries are delivered but never traversed.
     let mut seen = Vec::new();
-    fs.visit_entries_with_options(&["/other"], recursive, |_, entry| {
+    fs.visit_entries(&["/other"], recursive, |_, entry| {
         seen.push(entry.path().to_path_buf());
         Ok(ControlFlow::Continue(()))
     })
     .unwrap();
     assert_eq!(seen, [std::path::PathBuf::from("/other/link")]);
     assert_eq!(
-        fs.visit_entries_with_options(&["/tree", "/missing"], recursive, |_, _| Ok(
+        fs.visit_entries(&["/tree", "/missing"], recursive, |_, _| Ok(
             ControlFlow::Break(())
         ))
         .unwrap(),
         [TraversalCompletion::Stopped; 2]
     );
     let error = fs
-        .visit_entries_with_options(&["/other", "/tree"], recursive, |index, _| {
+        .visit_entries(&["/other", "/tree"], recursive, |index, _| {
             if index == 1 {
                 Err(std::io::Error::from_raw_os_error(libc::EIO))
             } else {
@@ -361,7 +361,7 @@ fn unified_visiting_preserves_depth_defaults_fields_and_failures() {
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert!(
-        fs.visit_entries_with_options::<&str>(&[], recursive, |_, _| panic!("empty vector"))
+        fs.visit_entries::<&str>(&[], recursive, |_, _| panic!("empty vector"))
             .unwrap()
             .is_empty()
     );
@@ -381,11 +381,11 @@ fn removal_modes_preserve_roots_symlinks_and_vector_indices() {
     std::fs::create_dir_all(root.path().join("tree/nested")).unwrap();
     std::fs::write(root.path().join("tree/nested/file"), b"keep").unwrap();
     assert!(
-        fs.removes_all(&["/tree"], RemoveMode::Entry, Default::default())
+        fs.remove_batch(&["/tree"], RemoveMode::Entry, Default::default())
             .is_err()
     );
     assert!(root.path().join("tree/nested/file").exists());
-    fs.removes_all(&["/tree"], RemoveMode::Contents, Default::default())
+    fs.remove_batch(&["/tree"], RemoveMode::Contents, Default::default())
         .unwrap();
     assert!(root.path().join("tree").is_dir());
     assert!(
@@ -399,7 +399,7 @@ fn removal_modes_preserve_roots_symlinks_and_vector_indices() {
     std::fs::write(root.path().join("outside/file"), b"safe").unwrap();
     symlink(root.path().join("outside"), root.path().join("link")).unwrap();
     let error = fs
-        .removes_all(
+        .remove_batch(
             &["/tree", "/link"],
             RemoveMode::Contents,
             Default::default(),
@@ -408,13 +408,13 @@ fn removal_modes_preserve_roots_symlinks_and_vector_indices() {
     assert_eq!(error.index(), Some(1));
     assert!(root.path().join("tree").is_dir());
     assert!(root.path().join("outside/file").exists());
-    fs.removes_all(&["/link"], RemoveMode::Tree, Default::default())
+    fs.remove_batch(&["/link"], RemoveMode::Tree, Default::default())
         .unwrap();
     assert!(root.path().join("outside/file").exists());
-    fs.removes_all(&["/outside"], RemoveMode::Tree, Default::default())
+    fs.remove_batch(&["/outside"], RemoveMode::Tree, Default::default())
         .unwrap();
     assert!(!root.path().join("outside").exists());
-    fs.removes_all(&["/tree"], RemoveMode::Entry, Default::default())
+    fs.remove_batch(&["/tree"], RemoveMode::Entry, Default::default())
         .unwrap();
 
     for mode in [RemoveMode::Entry, RemoveMode::Tree, RemoveMode::Contents] {
@@ -425,7 +425,7 @@ fn removal_modes_preserve_roots_symlinks_and_vector_indices() {
     // The mounted generic remover rejects unsupported custom policy. Contents
     // must forward it rather than silently falling back to default options.
     assert!(
-        fs.removes_all(
+        fs.remove_batch(
             &["/policy"],
             RemoveMode::Contents,
             RemoveOptions::new().with_retries(0)
@@ -746,7 +746,7 @@ fn default_listing_and_stream_helpers_respect_client_limits_and_reentry() {
     })
     .unwrap();
     assert_eq!(payload, b"abc");
-    fs.listdir("/dir", vfsi_core::api::ListDirOptions::new(), |_| {
+    fs.walk("/dir", vfsi_core::api::ListDirOptions::new(), |_| {
         Ok(vfsi_core::api::WalkControl::Stop)
     })
     .unwrap();
@@ -845,12 +845,12 @@ fn vector_walk_visitors_charge_root_paths_once_and_honor_cancellation() {
         .with_max_entries(0)
         .with_max_path_bytes(4);
     assert_eq!(
-        fs.visit_entries_with_options(&["/a", "/b"], options, |_, _| panic!("empty roots"))
+        fs.visit_entries(&["/a", "/b"], options, |_, _| panic!("empty roots"))
             .unwrap(),
         [crate::TraversalCompletion::Complete; 2]
     );
     assert_eq!(
-        fs.visit_entries_with_options(
+        fs.visit_entries(
             &["/a", "/b"],
             options.with_max_path_bytes(2),
             |_, _| panic!("empty roots")
@@ -862,7 +862,7 @@ fn vector_walk_visitors_charge_root_paths_once_and_honor_cancellation() {
     fs.write_files(&[("/a/f", b"x"), ("/b/f", b"y")]).unwrap();
     let options = options.with_max_entries(2).with_max_path_bytes(12);
     let mut seen = Vec::new();
-    fs.visit_entries_with_options(&["/a", "/b"], options, |index, entry| {
+    fs.visit_entries(&["/a", "/b"], options, |index, entry| {
         seen.push((index, entry.path().to_path_buf()));
         Ok(std::ops::ControlFlow::Continue(()))
     })
@@ -875,7 +875,7 @@ fn vector_walk_visitors_charge_root_paths_once_and_honor_cancellation() {
         ]
     );
     assert_eq!(
-        fs.visit_entries_with_options(&["/a", "/b"], options.with_max_path_bytes(11), |_, _| Ok(
+        fs.visit_entries(&["/a", "/b"], options.with_max_path_bytes(11), |_, _| Ok(
             std::ops::ControlFlow::Continue(())
         ))
         .unwrap_err()
@@ -883,7 +883,7 @@ fn vector_walk_visitors_charge_root_paths_once_and_honor_cancellation() {
         Some(1)
     );
     assert_eq!(
-        fs.visit_entries_with_options(
+        fs.visit_entries(
             &["/a", "/missing"],
             options.with_max_path_bytes(6),
             |_, _| Ok(std::ops::ControlFlow::Break(()))
@@ -946,13 +946,13 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
         fs.rename("/one/a", "/one/renamed").unwrap();
     }
     scalar(&fs);
-    fs.renames_all(
+    fs.rename_batch(
         &[("/one/renamed", "/one/a"), ("/two/b", "/two/c")],
         crate::RenameMode::Replace,
     )
     .unwrap();
     let error = fs
-        .renames_all(
+        .rename_batch(
             &[("/one/a", "/one/moved"), ("/absent", "/two/moved")],
             crate::RenameMode::Replace,
         )
@@ -997,7 +997,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
     }
     let mut seen = Vec::new();
     let completion = fs
-        .visit_entries_with_options(&roots, crate::ListDirOptions::new(), |index, entry| {
+        .visit_entries(&roots, crate::ListDirOptions::new(), |index, entry| {
             seen.push(index);
             assert!(fs.attrs(entry.path()).is_ok()); // callbacks can reenter
             Ok(std::ops::ControlFlow::Break(()))
@@ -1008,7 +1008,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
 
     let mut seen = Vec::new();
     let completion = fs
-        .visit_entries_with_options(
+        .visit_entries(
             &roots,
             crate::ListDirOptions::new().with_recursive(true),
             |index, _| {
@@ -1021,7 +1021,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
     assert_eq!(seen, [0]);
 
     let error = fs
-        .visit_entries_with_options(
+        .visit_entries(
             &["/two", "/two"],
             crate::ListDirOptions::new().with_max_entries(1),
             |_, _| Ok(std::ops::ControlFlow::Continue(())),
@@ -1029,7 +1029,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     let error = fs
-        .visit_entries_with_options(
+        .visit_entries(
             &["/two", "/two"],
             crate::ListDirOptions::new().with_max_path_bytes("/two/c".len()),
             |_, _| Ok(std::ops::ControlFlow::Continue(())),
@@ -1070,7 +1070,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
     assert_eq!(error.cause().kind(), std::io::ErrorKind::NotFound);
     assert_eq!(seen, [0]);
     let error = fs
-        .streams_all(
+        .stream_batch(
             &["/one/moved", "/absent"],
             crate::StreamOptions::new(),
             |_, _, _| Ok(std::ops::ControlFlow::Continue(())),
@@ -1079,7 +1079,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
     assert_eq!(error.index(), Some(1));
     assert!(fs.remove_file("/one").is_err());
     assert!(fs.remove_dir("/one/moved").is_err());
-    fs.removes_all(
+    fs.remove_batch(
         &roots,
         crate::RemoveMode::Contents,
         crate::RemoveOptions::new(),

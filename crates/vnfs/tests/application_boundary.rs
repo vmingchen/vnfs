@@ -362,7 +362,7 @@ fn opaque_adapters_preserve_batch_allocations_and_borrowed_storage() {
     mounted.close_files(reopened).unwrap();
     raw.vclose_owned(raw_reopened).unwrap();
     mounted
-        .removes_all(
+        .remove_batch(
             &paths,
             vnfs::directory::RemoveMode::Entry,
             Default::default(),

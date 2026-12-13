@@ -19,6 +19,37 @@ pub enum ResolvePath {
     NoFollow,
 }
 
+impl ResolvePath {
+    /// Choose a canonical client root and backend operand for an existing
+    /// path. Directories start at their own mount, files at their parent.
+    /// NoFollow keeps a final symlink on its parent's mount.
+    pub fn split_operand(self, path: impl AsRef<Path>) -> Result<(PathBuf, PathBuf)> {
+        let path = path.as_ref();
+        let canonical = |p: &Path| std::fs::canonicalize(p).map_err(|error| io_error(p, error));
+        if self == Self::NoFollow {
+            let meta = std::fs::symlink_metadata(path).map_err(|error| io_error(path, error))?;
+            if meta.is_dir() {
+                return Ok((canonical(path)?, PathBuf::from("/")));
+            }
+            let (parent, name) = terminal(path)?;
+            return Ok((canonical(parent)?, Path::new("/").join(name)));
+        }
+        let mut base = canonical(path)?;
+        let mut operand = PathBuf::from("/");
+        if !std::fs::metadata(&base)
+            .map_err(|error| io_error(path, error))?
+            .is_dir()
+        {
+            operand.push(
+                base.file_name()
+                    .ok_or_else(|| Error::from_raw_os_error(libc::EINVAL))?,
+            );
+            base.pop();
+        }
+        Ok((base, operand))
+    }
+}
+
 fn validate_terminal(path: &Path) -> Result<()> {
     if vfsi_core::path::requires_directory(path)
         || !matches!(
@@ -113,33 +144,51 @@ impl PathMapper {
         paths: &[P],
         policy: ResolvePath,
     ) -> std::result::Result<Vec<PathBuf>, IndexedError> {
+        self.mapped(paths, policy)
+            .enumerate()
+            .map(|(i, item)| item.map_err(|error| IndexedError::at(i, error)))
+            .collect()
+    }
+
+    /// Map independently, retaining local errors in their original positions.
+    /// Use map_many when a single mapping error must prevent all work.
+    pub fn map_each<P: AsRef<Path>>(&self, paths: &[P], policy: ResolvePath) -> MappedPaths {
+        let mut valid = Vec::with_capacity(paths.len());
+        let mut errors = Vec::new();
+        for (i, item) in self.mapped(paths, policy).enumerate() {
+            match item {
+                Ok(path) => valid.push(path),
+                Err(error) => errors.push((i, error)),
+            }
+        }
+        MappedPaths { valid, errors }
+    }
+
+    fn mapped<'a, P: AsRef<Path>>(
+        &'a self,
+        paths: &'a [P],
+        policy: ResolvePath,
+    ) -> impl Iterator<Item = Result<PathBuf>> + 'a {
         // A cohort of siblings needs one canonical parent and no hash table.
         let mut first_parent = None;
         let mut other_parents = std::collections::HashMap::new();
-        paths
-            .iter()
-            .enumerate()
-            .map(|(index, path)| {
-                let path = path.as_ref();
-                let result = (|| {
-                    if policy == ResolvePath::Follow {
-                        return self.map(path, policy);
-                    }
-                    let (parent, name) = terminal(path)?;
-                    let resolve = || std::fs::canonicalize(parent).map_err(|e| io_error(parent, e));
-                    let resolved = match &first_parent {
-                        None => &first_parent.insert((parent, resolve()?)).1,
-                        Some((first, resolved)) if *first == parent => resolved,
-                        Some(_) => match other_parents.entry(parent) {
-                            Entry::Occupied(entry) => entry.into_mut(),
-                            Entry::Vacant(entry) => entry.insert(resolve()?),
-                        },
-                    };
-                    self.map_terminal(resolved, name)
-                })();
-                result.map_err(|error: Error| IndexedError::at(index, error))
-            })
-            .collect()
+        paths.iter().map(move |path| {
+            let path = path.as_ref();
+            if policy == ResolvePath::Follow {
+                return self.map(path, policy);
+            }
+            let (parent, name) = terminal(path)?;
+            let resolve = || std::fs::canonicalize(parent).map_err(|e| io_error(parent, e));
+            let resolved = match &first_parent {
+                None => &first_parent.insert((parent, resolve()?)).1,
+                Some((first, resolved)) if *first == parent => resolved,
+                Some(_) => match other_parents.entry(parent) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(resolve()?),
+                },
+            };
+            self.map_terminal(resolved, name)
+        })
     }
 
     /// Restore the absolute local spelling of a backend path. Does not stat it.
@@ -166,6 +215,82 @@ impl PathMapper {
         #[cfg(not(unix))]
         let relative = path.strip_prefix("/").unwrap_or(path);
         Ok(self.local_root.join(relative))
+    }
+}
+
+/// A mapped cohort ready for one vector call.
+#[derive(Debug)]
+#[must_use]
+pub struct MappedPaths {
+    valid: Vec<PathBuf>,
+    errors: Vec<(usize, Error)>,
+}
+
+impl MappedPaths {
+    /// Submit valid paths once in input order. A global dispatch error remains
+    /// global. Local errors are NotAttempted. Empty cohorts skip dispatch.
+    pub fn dispatch<T>(
+        self,
+        submit: impl FnOnce(&[PathBuf]) -> crate::VecResult<T>,
+    ) -> crate::VecResult<T> {
+        let results = if self.valid.is_empty() {
+            Vec::new()
+        } else {
+            submit(&self.valid)?
+        };
+        if results.len() != self.valid.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unexpected mapped result count",
+            ));
+        }
+        if self.errors.is_empty() {
+            return Ok(results);
+        }
+        let mut slots = Vec::with_capacity(results.len() + self.errors.len());
+        let mut results = results.into_iter();
+        for (index, error) in self.errors {
+            slots.extend(results.by_ref().take(index - slots.len()));
+            slots.push(Err(vfsi_core::OpError::not_attempted(error)));
+        }
+        slots.extend(results);
+        Ok(slots)
+    }
+}
+
+/// Translate backend descendants to the spelling supplied on the command line.
+/// This is lexical presentation only and performs no filesystem lookups.
+#[derive(Clone, Copy, Debug)]
+pub struct OperandPaths<'a> {
+    typed: &'a Path,
+    root: &'a Path,
+}
+
+impl<'a> OperandPaths<'a> {
+    pub fn new(typed: &'a Path, root: &'a Path) -> Self {
+        Self { typed, root }
+    }
+
+    /// Preserve the exact operand for the root, including redundant separators.
+    pub fn render(&self, path: &Path) -> Result<PathBuf> {
+        let suffix = path
+            .strip_prefix(self.root)
+            .map_err(|_| Error::from_raw_os_error(libc::EINVAL))?;
+        if suffix
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            || suffix.as_os_str().as_encoded_bytes().contains(&0)
+        {
+            return Err(Error::from_raw_os_error(libc::EINVAL));
+        }
+        if suffix.as_os_str().is_empty() {
+            return Ok(self.typed.to_owned());
+        }
+        let mut result =
+            PathBuf::with_capacity(self.typed.as_os_str().len() + 1 + suffix.as_os_str().len());
+        result.push(self.typed);
+        result.push(suffix);
+        Ok(result)
     }
 }
 

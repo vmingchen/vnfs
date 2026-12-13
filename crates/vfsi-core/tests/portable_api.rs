@@ -420,6 +420,7 @@ fn tree_entry(path: &Path, directory: bool) -> DirEntry {
         vfsi_core::metadata_from_attrs(vfsi_core::VfAttrs {
             file: vfsi_core::FileOperand::from_path(path.to_str().unwrap()),
             masks: vfsi_core::AttrMask::MODE,
+            returned: vfsi_core::AttrMask::MODE,
             ftype: if directory {
                 vfsi_core::VfType::Directory
             } else {
@@ -435,6 +436,7 @@ fn tree_symlink() -> DirEntry {
         vfsi_core::metadata_from_attrs(vfsi_core::VfAttrs {
             file: vfsi_core::FileOperand::from_path("/tree/link"),
             masks: vfsi_core::AttrMask::MODE,
+            returned: vfsi_core::AttrMask::MODE,
             ftype: vfsi_core::VfType::Symlink,
             ..Default::default()
         }),
@@ -541,7 +543,7 @@ fn listdir_default_stops_before_next_page_without_metadata_or_root_events() {
     let fs = tree_fs();
     let mut seen = Vec::new();
     assert_eq!(
-        fs.listdir(
+        fs.walk(
             "/tree",
             ListDirOptions::new().with_fields(Attributes::MODE),
             |event| {
@@ -567,11 +569,11 @@ fn listdir_requires_a_root_page_even_for_an_empty_directory() {
         let visitor = |_: &WalkEvent| panic!("empty directory must not emit an entry");
         fs.shape.set(0);
         assert_eq!(
-            fs.listdir("/empty", options, visitor).unwrap(),
+            fs.walk("/empty", options, visitor).unwrap(),
             TraversalCompletion::Complete
         );
         fs.shape.set(15);
-        let error = fs.listdir("/empty", options, visitor).unwrap_err();
+        let error = fs.walk("/empty", options, visitor).unwrap_err();
         assert_eq!(
             vfsi_core::transport_kind(&error),
             Some(vfsi_core::TransportKind::InvalidReply)
@@ -615,7 +617,7 @@ fn listdir_preserves_callback_error_provenance_in_every_presentation_mode() {
                 let mut expected = Some(expected);
                 let mut calls = 0;
                 let actual = fs
-                    .listdir(
+                    .walk(
                         "/tree",
                         WalkOptions::new(ListDirOptions::new())
                             .with_sort_by_name(sort)
@@ -658,7 +660,7 @@ fn listdir_rejects_malformed_pages_and_preserves_unindexed_rejections_without_re
         fs.shape.set(shape);
         let mut calls = 0;
         let error = fs
-            .listdir("/tree", ListDirOptions::new(), |_| {
+            .walk("/tree", ListDirOptions::new(), |_| {
                 calls += 1;
                 Ok(WalkControl::Continue)
             })
@@ -685,7 +687,7 @@ fn listdir_recursive_entry_pruning_requires_lifecycle_configuration() {
     for sort in [false, true] {
         let fs = tree_fs();
         let error = fs
-            .listdir(
+            .walk(
                 "/tree",
                 vfsi_core::api::WalkOptions::new(ListDirOptions::new().with_recursive(true))
                     .with_sort_by_name(sort),
@@ -709,7 +711,7 @@ fn listdir_recursive_entry_pruning_requires_lifecycle_configuration() {
 fn listdir_lifecycle_sorts_prunes_and_balances_directory_events() {
     let fs = tree_fs();
     let mut seen = Vec::new();
-    fs.listdir(
+    fs.walk(
         "/tree",
         vfsi_core::api::WalkOptions::new(ListDirOptions::new().with_recursive(true))
             .with_enter_leave(true)
@@ -763,7 +765,7 @@ fn listdir_lifecycle_root_pruning_stop_and_empty_directory_need_no_child_reads()
         let fs = tree_fs();
         let mut kinds = Vec::new();
         let completion = fs
-            .listdir(
+            .walk(
                 "/tree",
                 vfsi_core::api::WalkOptions::new(ListDirOptions::new().with_recursive(true))
                     .with_enter_leave(true),
@@ -788,7 +790,7 @@ fn listdir_lifecycle_root_pruning_stop_and_empty_directory_need_no_child_reads()
     }
     let fs = tree_fs();
     let mut kinds = Vec::new();
-    fs.listdir(
+    fs.walk(
         "/empty",
         vfsi_core::api::WalkOptions::new(ListDirOptions::new()).with_enter_leave(true),
         |event| {
@@ -811,7 +813,7 @@ fn buffered_listdir_forwards_remaining_budgets_fields_and_resolution_policy() {
         (true, true, false),
     ] {
         let fs = tree_fs();
-        fs.listdir(
+        fs.walk(
             "/tree",
             vfsi_core::api::WalkOptions::new(
                 ListDirOptions::new()
@@ -867,7 +869,7 @@ fn directory_visitors_do_not_publish_malformed_entries() {
     let fs = PortableFs::default();
     fs.shape.set(16);
     let error = fs
-        .listdirs_all(
+        .visit_dir_pages(
             &["/tree"],
             ListDirOptions::new(),
             |_, _| -> Result<ControlFlow<()>> {
@@ -1298,11 +1300,11 @@ fn directory_defaults_match_with_or_without_explicit_options() {
     fs.read_dirs(&["/c"]).unwrap();
     fs.read_dirs_with_options(&["/d"], ListDirOptions::new())
         .unwrap();
-    fs.listdirs_all(&["/e"], ListDirOptions::new(), |_, _| {
+    fs.visit_dir_pages(&["/e"], ListDirOptions::new(), |_, _| {
         Ok(ControlFlow::Continue(()))
     })
     .unwrap();
-    fs.listdir("/f", ListDirOptions::new(), |_| Ok(WalkControl::Continue))
+    fs.walk("/f", ListDirOptions::new(), |_| Ok(WalkControl::Continue))
         .unwrap();
     let options = fs.directory_options.take();
     assert_eq!(options.len(), 6);
@@ -1388,7 +1390,7 @@ fn directory_budget_overrides_remain_distinct_from_client_defaults() {
 fn default_portable_paging_collects_complete_roots_without_backend_types() {
     let fs = tree_fs();
     let pages = fs
-        .dir_pages_all(
+        .dir_pages_batch(
             &["/tree", "/empty"],
             vec![None, None],
             ListDirOptions::new(),
@@ -1406,7 +1408,7 @@ fn default_portable_paging_collects_complete_roots_without_backend_types() {
     let fs = tree_fs();
     assert_eq!(
         vfsi_core::native_status(
-            fs.dir_pages_all(
+            fs.dir_pages_batch(
                 &["/tree"],
                 vec![None],
                 ListDirOptions::new().with_max_entries(1),
@@ -1533,7 +1535,7 @@ fn strict_stream_collection_dispatches_once_and_does_not_invent_a_prefix() {
     fs.shape.set(13);
     let mut seen = Vec::new();
     let error = fs
-        .streams_all(
+        .stream_batch(
             &["/a", "/missing", "/b"],
             StreamOptions::new(),
             |index, _, bytes| {
@@ -1677,4 +1679,66 @@ fn collected_directory_requires_a_root_page_even_when_empty() {
     fs.shape.set(15);
     let error = fs.read_dirs(&["/missing-page", "/empty"]).unwrap_err();
     assert_eq!(error.index(), Some(0));
+}
+
+#[test]
+fn required_fields_reject_only_incomplete_results_without_retrying() {
+    let fs = tree_fs();
+    let options = ListDirOptions::new()
+        .with_required_fields(Attributes::SIZE)
+        .with_fields(Attributes::MODE);
+    assert!(options.fields().contains(Attributes::SIZE));
+    let results = fs
+        .read_dirs_each(&["/empty", "/tree", "/empty"], options)
+        .unwrap();
+    assert!(results[0].is_ok() && results[2].is_ok());
+    assert_eq!(
+        results[1].as_ref().unwrap_err().cause().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    assert_eq!(fs.listings.get(), 1);
+    assert_eq!(
+        fs.read_dirs_batch(&["/empty", "/tree"], options)
+            .unwrap_err()
+            .index(),
+        Some(1)
+    );
+    assert!(
+        fs.read_dirs_batch(&["/empty"], ListDirOptions::tree())
+            .is_err()
+    );
+    assert_eq!(fs.listings.get(), 2);
+    assert_eq!(
+        fs.read_dirs_batch(&["/tree"], options.with_required_fields(Attributes::MODE))
+            .unwrap()[0]
+            .entries
+            .len(),
+        6
+    );
+    assert_eq!(fs.metadata.get(), 0);
+    let query = AttrsOptions::nofollow(Attributes::MODE).with_required_fields(Attributes::SIZE);
+    assert!(query.fields().contains(Attributes::SIZE));
+    assert_eq!(
+        fs.attrs_batch(&["/tree"], query).unwrap_err().index(),
+        Some(0)
+    );
+    assert_eq!(fs.metadata.get(), 1);
+    assert!(fs.read_dir_with_cursors("/tree", None, options).is_err());
+}
+
+#[test]
+fn retained_paths_respect_limits_and_preserve_policy() {
+    let limits = ResourceLimits::default();
+    let options = ListDirOptions::tree()
+        .with_max_entries(10)
+        .with_allow_symlink_components(false)
+        .with_required_fields(Attributes::SIZE)
+        .remaining_after(limits, 3, usize::MAX);
+    assert_eq!(options.max_entries(), Some(7));
+    assert_eq!(options.max_path_bytes(), Some(0));
+    assert!(options.recursive() && !options.allow_symlink_components());
+    assert_eq!(options.required_fields(), Attributes::SIZE);
+    let unlimited = ListDirOptions::unlimited().remaining_after(limits, 1, 1);
+    assert_eq!(unlimited.max_entries(), Some(usize::MAX));
+    assert_eq!(unlimited.max_path_bytes(), Some(usize::MAX));
 }

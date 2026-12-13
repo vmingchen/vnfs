@@ -405,7 +405,7 @@ fn native_directory_visitor_reenters_client_across_snapshot_pages() {
     for sort in [false, true] {
         let mut seen = Vec::new();
         client
-            .listdir(
+            .walk(
                 &remote_dir,
                 vfsi_core::api::WalkOptions::new(vfsi_core::api::ListDirOptions::new())
                     .with_sort_by_name(sort),

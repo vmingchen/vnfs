@@ -474,6 +474,14 @@ pub fn collect_vec_result<T>(
     results: crate::VecResult<T>,
     expected: usize,
 ) -> Result<Vec<T>, crate::IndexedError> {
+    collect_checked(results, expected, |_| Ok(()))
+}
+
+pub(crate) fn collect_checked<T>(
+    results: crate::VecResult<T>,
+    expected: usize,
+    validate: impl Fn(&T) -> crate::VfResult<()>,
+) -> Result<Vec<T>, crate::IndexedError> {
     let results = results.map_err(crate::IndexedError::unattributed)?;
     if results.len() != expected {
         return Err(crate::IndexedError::unattributed(
@@ -484,7 +492,10 @@ pub fn collect_vec_result<T>(
         .into_iter()
         .enumerate()
         .map(|(index, result)| {
-            result.map_err(|error| crate::IndexedError::at(index, error.into_cause()))
+            let value =
+                result.map_err(|error| crate::IndexedError::at(index, error.into_cause()))?;
+            validate(&value).map_err(|error| crate::IndexedError::at(index, error))?;
+            Ok(value)
         })
         .collect()
 }

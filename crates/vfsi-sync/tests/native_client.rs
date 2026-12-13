@@ -1331,7 +1331,7 @@ fn minimal_backend_directory_defaults_return_unsupported() {
     let client = FsClient::new(concrete);
     assert_eq!(
         client
-            .listdir(dir, vfsi_core::api::ListDirOptions::new(), |_| panic!(
+            .walk(dir, vfsi_core::api::ListDirOptions::new(), |_| panic!(
                 "unsupported listing must not invoke the visitor"
             ))
             .unwrap_err()
@@ -1408,7 +1408,7 @@ fn default_directory_visitor_uses_native_pages_without_materializing_a_listing()
     let client = FsClient::new(concrete);
     let mut paths = Vec::new();
     let completion = client
-        .listdir(
+        .walk(
             "/tree",
             vfsi_sync::ListDirOptions::new()
                 .with_fields(vfsi_sync::AttrMask::SIZE)
@@ -2243,7 +2243,7 @@ fn setattrs_ops_batch_policy_runs_and_isolate_invalid_siblings() {
     let fs = FsClient::new(backend);
     fs.vsetattrs::<&str>(&[]).unwrap();
     assert!(calls.lock().unwrap().is_empty());
-    fs.setattrs_all(&[
+    fs.set_attrs_batch(&[
         SetAttrsOp::new("/a").len(1),
         SetAttrsOp::new("/b").len(2),
         SetAttrsOp::new("/c")
@@ -2265,7 +2265,7 @@ fn setattrs_ops_batch_policy_runs_and_isolate_invalid_siblings() {
     );
     calls.lock().unwrap().clear();
     let error = fs
-        .setattrs_all(&[
+        .set_attrs_batch(&[
             SetAttrsOp::new("/a").len(6),
             SetAttrsOp::new("/b")
                 .uid(u32::MAX)
@@ -2299,7 +2299,7 @@ fn setattrs_ops_remap_later_run_failures_without_replaying_successes() {
         let calls = Arc::clone(&backend.attrs_calls);
         let fs = FsClient::new(backend);
         let error = fs
-            .setattrs_all(&[
+            .set_attrs_batch(&[
                 SetAttrsOp::new("/a").len(1),
                 SetAttrsOp::new("/b")
                     .len(2)
@@ -3471,7 +3471,7 @@ fn stream_cohorts_batch_small_files_with_bounded_memory_and_ordered_callbacks() 
     .with_limits(vfsi_sync::ResourceLimits::new().with_max_read_bytes(16));
     let mut seen = Vec::new();
     let result = client
-        .streams_all(
+        .stream_batch(
             &["/a", "/b", "/c", "/d", "/e"],
             vfsi_sync::StreamOptions::new()
                 .with_chunk_size(std::num::NonZeroUsize::new(8).unwrap()),
@@ -3618,7 +3618,7 @@ fn stream_cohorts_never_replay_transport_failures_and_close_all_opened_files() {
             ..Default::default()
         });
         let error = client
-            .streams_all(&["/a", "/b"], vfsi_sync::StreamOptions::new(), |_, _, _| {
+            .stream_batch(&["/a", "/b"], vfsi_sync::StreamOptions::new(), |_, _, _| {
                 panic!("no data confirmed")
             })
             .unwrap_err();
@@ -3775,7 +3775,7 @@ fn directory_visit_starts_with_one_entry_and_respects_tight_limits() {
     });
     assert_eq!(
         client
-            .listdir("/tree", vfsi_core::api::ListDirOptions::new(), |_| Ok(
+            .walk("/tree", vfsi_core::api::ListDirOptions::new(), |_| Ok(
                 vfsi_core::api::WalkControl::Stop
             ))
             .unwrap(),
@@ -3786,7 +3786,7 @@ fn directory_visit_starts_with_one_entry_and_respects_tight_limits() {
     page_sizes.lock().unwrap().clear();
     let mut seen = 0;
     let error = client
-        .listdir(
+        .walk(
             "/tree",
             vfsi_sync::ListDirOptions::new().with_max_entries(3),
             |_| {
@@ -3805,7 +3805,7 @@ fn directory_visit_starts_with_one_entry_and_respects_tight_limits() {
     page_sizes.lock().unwrap().clear();
     let mut seen = 0;
     let completion = client
-        .listdir("/tree", vfsi_core::api::ListDirOptions::new(), |_| {
+        .walk("/tree", vfsi_core::api::ListDirOptions::new(), |_| {
             seen += 1;
             Ok(vfsi_core::api::WalkControl::Continue)
         })
@@ -3819,7 +3819,7 @@ fn directory_visit_starts_with_one_entry_and_respects_tight_limits() {
     let empty = FsClient::new(ScalarOnly::default());
     assert_eq!(
         empty
-            .listdir("/empty", vfsi_core::api::ListDirOptions::new(), |_| panic!(
+            .walk("/empty", vfsi_core::api::ListDirOptions::new(), |_| panic!(
                 "empty directory has no entry"
             ))
             .unwrap(),
@@ -3831,7 +3831,7 @@ fn directory_visit_starts_with_one_entry_and_respects_tight_limits() {
     });
     assert_eq!(
         single
-            .listdir("/single", vfsi_core::api::ListDirOptions::new(), |_| Ok(
+            .walk("/single", vfsi_core::api::ListDirOptions::new(), |_| Ok(
                 vfsi_core::api::WalkControl::Stop
             ))
             .unwrap(),
@@ -3851,7 +3851,7 @@ fn visitor_field_selection_is_forwarded_to_each_page() {
     });
     let mut seen = 0;
     client
-        .listdir(
+        .walk(
             "/tree",
             vfsi_sync::ListDirOptions::new().with_fields(vfsi_sync::AttrMask::SIZE),
             |_| {
@@ -4149,7 +4149,7 @@ fn filesystem_statistics_validate_backend_shape_and_isolate_invalid_handles() {
             ..Default::default()
         });
         assert!(
-            vfsi_core::transport_kind(client.statfs_all(&["/a", "/b"]).unwrap_err().cause())
+            vfsi_core::transport_kind(client.statfs_batch(&["/a", "/b"]).unwrap_err().cause())
                 .is_some()
         );
     }
@@ -4158,12 +4158,13 @@ fn filesystem_statistics_validate_backend_shape_and_isolate_invalid_handles() {
         ..Default::default()
     });
     assert!(
-        vfsi_core::transport_kind(client.statfs_all(&["/a", "/b"]).unwrap_err().cause()).is_some()
+        vfsi_core::transport_kind(client.statfs_batch(&["/a", "/b"]).unwrap_err().cause())
+            .is_some()
     );
     let backend = ScalarOnly::default();
     let calls = backend.stats_calls.clone();
     let client = FsClient::new(backend);
-    client.statfs_all::<&str>(&[]).unwrap();
+    client.statfs_batch::<&str>(&[]).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let mut file = client.open("/file").unwrap();
     file.try_close().unwrap();
@@ -4171,7 +4172,7 @@ fn filesystem_statistics_validate_backend_shape_and_isolate_invalid_handles() {
         vfsi_sync::Target::Path(std::path::Path::new("/a")),
         vfsi_sync::Target::File(&file),
     ];
-    assert_eq!(client.statfs_all(&targets).unwrap_err().index(), Some(1));
+    assert_eq!(client.statfs_batch(&targets).unwrap_err().index(), Some(1));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let other = FsClient::new(ScalarOnly::default());
     let foreign = other.open("/foreign").unwrap();
@@ -4179,7 +4180,7 @@ fn filesystem_statistics_validate_backend_shape_and_isolate_invalid_handles() {
         vfsi_sync::Target::Path(std::path::Path::new("/a")),
         vfsi_sync::Target::File(&foreign),
     ];
-    assert_eq!(client.statfs_all(&targets).unwrap_err().index(), Some(1));
+    assert_eq!(client.statfs_batch(&targets).unwrap_err().index(), Some(1));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
@@ -4192,7 +4193,7 @@ fn portable_handle_queries_and_sync_preserve_valid_siblings() {
     let fs = FsClient::new(backend);
     let a = fs.open("/a").unwrap();
     let mut b = fs.open("/b").unwrap();
-    fs.getattrs_all(
+    fs.attrs_batch(
         &[
             Target::file(&a),
             Target::Path(std::path::Path::new("/path")),
@@ -4204,7 +4205,7 @@ fn portable_handle_queries_and_sync_preserve_valid_siblings() {
     assert_eq!(queries.lock().unwrap()[0].1.len(), 3);
     assert!(queries.lock().unwrap()[0].1[0].is_fd());
     // No-follow applies to path operands, not retained objects.
-    fs.getattrs_all(
+    fs.attrs_batch(
         &[
             Target::file(&a),
             Target::Path(std::path::Path::new("/link")),
@@ -4229,7 +4230,7 @@ fn portable_handle_queries_and_sync_preserve_valid_siblings() {
     let foreign = foreign_fs.open("/foreign").unwrap();
     let before = queries.lock().unwrap().len();
     assert_eq!(
-        fs.getattrs_all(
+        fs.attrs_batch(
             &[Target::file(&a), Target::file(&foreign)],
             AttrsOptions::new()
         )
@@ -4245,7 +4246,7 @@ fn portable_handle_queries_and_sync_preserve_valid_siblings() {
     );
     b.try_close().unwrap();
     assert_eq!(
-        fs.getattrs_all(&[Target::file(&a), Target::file(&b)], AttrsOptions::new())
+        fs.attrs_batch(&[Target::file(&a), Target::file(&b)], AttrsOptions::new())
             .unwrap_err()
             .index(),
         Some(1)
@@ -4258,7 +4259,7 @@ fn portable_handle_queries_and_sync_preserve_valid_siblings() {
     assert_eq!(syncs.lock().unwrap().len(), 3);
     assert_eq!(syncs.lock().unwrap()[1].1.len(), 1);
     assert_eq!(syncs.lock().unwrap()[2].1.len(), 1);
-    fs.getattrs_all::<&str>(&[], AttrsOptions::new()).unwrap();
+    fs.attrs_batch::<&str>(&[], AttrsOptions::new()).unwrap();
     fs.sync_batch(&[], SyncMode::All).unwrap();
     assert_eq!(queries.lock().unwrap().len(), before + 2);
     assert_eq!(syncs.lock().unwrap().len(), 3);
@@ -5326,7 +5327,7 @@ fn directory_projection_does_not_add_or_fabricate_unrequested_size() {
     });
     let options = vfsi_sync::ListDirOptions::new().with_fields(vfsi_sync::AttrMask::MODE);
     let page = client
-        .dir_pages_all(
+        .dir_pages_batch(
             &["/tree"],
             vec![None],
             options,
@@ -5345,7 +5346,7 @@ fn directory_projection_does_not_add_or_fabricate_unrequested_size() {
     drop(page);
     fields.lock().unwrap().clear();
     client
-        .listdirs_all(&["/tree"], options, |_, page| {
+        .visit_dir_pages(&["/tree"], options, |_, page| {
             assert!(
                 page.entries
                     .iter()
@@ -7276,7 +7277,9 @@ fn readlink_results_preserve_siblings_validate_shape_and_never_replay() {
     let backend = NamespaceProbe::default();
     let calls = backend.calls.clone();
     let fs = FsClient::new(backend);
-    let error = fs.readlinks_all(&["/first", "/bad", "/last"]).unwrap_err();
+    let error = fs
+        .read_link_batch(&["/first", "/bad", "/last"])
+        .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(
         vfsi_core::internal::errors::to_errno(error.cause()) as u32,
@@ -7355,8 +7358,8 @@ fn link_results_keep_siblings_and_strict_helpers_dispatch_once() {
     let calls = backend.calls.clone();
     let fs = FsClient::new(backend);
     for error in [
-        fs.symlinks_all(&pairs).unwrap_err(),
-        fs.hardlinks_all(&pairs).unwrap_err(),
+        fs.symlink_batch(&pairs).unwrap_err(),
+        fs.hard_link_batch(&pairs).unwrap_err(),
     ] {
         assert_eq!(error.index(), Some(1));
         assert_eq!(
@@ -7467,7 +7470,7 @@ fn directory_results_isolate_duplicates_and_preserve_shape_and_context() {
     let backend = NamespaceProbe::default();
     let calls = backend.calls.clone();
     let fs = FsClient::new(backend);
-    assert_eq!(fs.mkdirs_all(&inputs).unwrap_err().index(), Some(1));
+    assert_eq!(fs.create_dir_batch(&inputs).unwrap_err().index(), Some(1));
     fs.create_dir("/single").unwrap();
     fs.create_dir_with_mode("/mode", 0o700).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -7548,7 +7551,7 @@ fn setattrs_results_validate_shapes_project_once_and_preserve_nonprefix_successe
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let error = fs
-        .setattrs_all(&[
+        .set_attrs_batch(&[
             SetAttrsOp::new("/first").len(1),
             SetAttrsOp::new("/bad").len(2),
             SetAttrsOp::new("/last").len(3),
@@ -7619,7 +7622,7 @@ fn rename_results_preserve_siblings_validate_shape_and_dispatch_once() {
     let calls = backend.calls.clone();
     let fs = FsClient::new(backend);
     let error = fs
-        .renames_all(
+        .rename_batch(
             &[("/first", "/one"), ("/bad", "/two"), ("/last", "/three")],
             RenameMode::Replace,
         )
@@ -7726,7 +7729,7 @@ fn copy_results_preserve_siblings_validate_shape_and_dispatch_once() {
     let calls = backend.calls.clone();
     let fs = FsClient::new(backend);
     let error = fs
-        .copies_all(
+        .copy_batch(
             &[("/first", "/one"), ("/bad", "/two"), ("/last", "/three")],
             CopyOptions::new(),
         )
@@ -7863,7 +7866,7 @@ fn removal_results_validate_shapes_and_preserve_siblings_in_one_dispatch() {
         let calls = backend.calls.clone();
         let fs = FsClient::new(backend);
         let error = fs
-            .removes_all(&["/first", "/bad", "/last"], mode, RemoveOptions::default())
+            .remove_batch(&["/first", "/bad", "/last"], mode, RemoveOptions::default())
             .unwrap_err();
         assert_eq!(error.index(), Some(1));
         assert_eq!(
@@ -8211,7 +8214,7 @@ fn stream_budget_rejection_is_before_io_and_oversized_hints_stay_bounded() {
     .with_limits(vfsi_sync::ResourceLimits::new().with_max_read_bytes(2));
     let mut received = Vec::new();
     let result = client
-        .streams_all(
+        .stream_batch(
             &["/a"],
             vfsi_sync::StreamOptions::new(),
             |_, offset, bytes| {

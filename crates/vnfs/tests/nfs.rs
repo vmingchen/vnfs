@@ -593,7 +593,7 @@ fn rust_native_client_workflow_on_nfs() {
     let mut visited = Vec::new();
     let mut held_during_visit = Some(client.open(&paths[0]).unwrap());
     client
-        .listdir(&nested, vfsi_core::api::ListDirOptions::new(), |entry| {
+        .walk(&nested, vfsi_core::api::ListDirOptions::new(), |entry| {
             // The application callback must run outside the NFS session lock.
             assert_eq!(client.attrs(entry.entry.path())?.len(), Some(3));
             drop(held_during_visit.take());
@@ -604,7 +604,7 @@ fn rust_native_client_workflow_on_nfs() {
     assert_eq!(visited.len(), 2);
     let mut early_count = 0;
     client
-        .listdir(&nested, vfsi_core::api::ListDirOptions::new(), |_| {
+        .walk(&nested, vfsi_core::api::ListDirOptions::new(), |_| {
             early_count += 1;
             Ok(vfsi_core::api::WalkControl::Stop)
         })
@@ -639,7 +639,7 @@ fn rust_native_client_workflow_on_nfs() {
     for follow in [true, false] {
         let _ = vfsi_nfs::compound::thread_compound_stats();
         let attrs = client
-            .getattrs_all(
+            .attrs_batch(
                 &paths,
                 vnfs::directory::AttrsOptions::new()
                     .with_fields(
@@ -672,7 +672,7 @@ fn rust_native_client_workflow_on_nfs() {
     assert!(client.symlink_attrs(&dangling).unwrap().is_symlink());
     assert_eq!(
         client
-            .getattrs_all(
+            .attrs_batch(
                 &[paths[0].as_str(), dangling.as_str()],
                 vnfs::directory::AttrsOptions::new()
             )
@@ -737,7 +737,7 @@ fn native_removal_modes_forward_policy_across_roots() {
         assert!(client.attrs(&keep).unwrap().is_dir());
     }
     client
-        .removes_all(&[&dir], RemoveMode::Tree, Default::default())
+        .remove_batch(&[&dir], RemoveMode::Tree, Default::default())
         .unwrap();
 }
 
@@ -763,7 +763,7 @@ fn unified_directory_visits_on_nfs() {
     for (recursive, count) in [(false, 1), (true, 2)] {
         let mut seen = 0;
         client
-            .visit_entries_with_options(
+            .visit_entries(
                 &[&dir],
                 options.with_recursive(recursive),
                 |index, entry| {
@@ -781,7 +781,7 @@ fn unified_directory_visits_on_nfs() {
     }
     assert_eq!(
         client
-            .visit_entries_with_options(
+            .visit_entries(
                 &[dir.as_str(), "/absent-visitor-root"],
                 options.with_recursive(true),
                 |_, _| Ok(ControlFlow::Break(()))
@@ -1071,7 +1071,7 @@ fn public_stream_cohorts_reduce_compounds_without_regressing_single_file_streams
                 let mut lengths = vec![0; count];
                 if vector {
                     let completions = fs
-                        .streams_all(&paths, options, |index, offset, data| {
+                        .stream_batch(&paths, options, |index, offset, data| {
                             assert_eq!(offset, lengths[index] as u64);
                             assert!(data.iter().all(|&value| value == 42));
                             lengths[index] += data.len();
@@ -1239,7 +1239,7 @@ fn public_stream_cohorts_follow_file_and_parent_symlinks() {
             let mut actual = vec![Vec::new(); paths.len()];
             let mut last = 0;
             let completions = fs
-                .streams_all(&paths, options, |index, offset, data| {
+                .stream_batch(&paths, options, |index, offset, data| {
                     assert!(index >= last, "callbacks must retain input order");
                     last = index;
                     assert_eq!(offset, actual[index].len() as u64);
@@ -3533,7 +3533,7 @@ fn directory_visit_recovers_if_reply_is_lost_before_first_entry() {
     proxy.arm();
     let mut seen = Vec::new();
     visitor
-        .listdir(&dir, vfsi_core::api::ListDirOptions::new(), |entry| {
+        .walk(&dir, vfsi_core::api::ListDirOptions::new(), |entry| {
             seen.push(entry.entry.path().to_path_buf());
             Ok(vfsi_core::api::WalkControl::Continue)
         })
@@ -3588,7 +3588,7 @@ fn directory_visit_does_not_replay_after_delivering_an_entry() {
     let mut delivered = 0;
     let mut unique = std::collections::HashSet::new();
     let error = visitor
-        .listdir(&dir, vfsi_core::api::ListDirOptions::new(), |entry| {
+        .walk(&dir, vfsi_core::api::ListDirOptions::new(), |entry| {
             delivered += 1;
             assert!(
                 unique.insert(entry.entry.path().to_path_buf()),
@@ -4368,7 +4368,7 @@ fn retained_directory_vector_survives_rename_and_exposes_options() {
 
     let handle = c.open_dirs(&[&original]).unwrap().remove(0);
     c.rename(&original, &moved).unwrap();
-    c.remove_contents_all(
+    c.remove_contents_batch(
         &[&handle],
         RemoveOptions::new().with_batch_size(std::num::NonZeroUsize::new(2)),
     )
@@ -5596,7 +5596,7 @@ fn directory_page_collection_preserves_batching_empty_roots_and_ordered_cancella
     let names: Vec<_> = (0..300).map(|i| (format!("{large}/f{i}"), b"x")).collect();
     fs.write_files(&names).unwrap();
     let mut counts = Vec::new();
-    fs.listdirs_all(&[large], ListDirOptions::new(), |_, page| {
+    fs.visit_dir_pages(&[large], ListDirOptions::new(), |_, page| {
         counts.push(page.entries.len());
         Ok(ControlFlow::Continue(()))
     })
@@ -5719,7 +5719,7 @@ fn directory_replacement_is_not_followed(mode: DirectoryVisit, replacement: Repl
     };
     let mut on_entry = |entry: &vnfs::directory::DirEntry| -> vnfs::Result<()> {
         if entry.path() == Path::new(&child) && !changed {
-            fs.renames_all(&[(victim, &saved)], vnfs::directory::RenameMode::Replace)
+            fs.rename_batch(&[(victim, &saved)], vnfs::directory::RenameMode::Replace)
                 .map_err(vfsi_core::IndexedError::into_cause)?;
             fs.symlink(link_target, victim)?;
             changed = true;
@@ -5744,13 +5744,13 @@ fn directory_replacement_is_not_followed(mode: DirectoryVisit, replacement: Repl
             )
             .map(|_| ()),
         DirectoryVisit::Events(options) => fs
-            .listdir(&tree, options, |event| {
+            .walk(&tree, options, |event| {
                 on_entry(&event.entry)?;
                 Ok(vnfs::directory::WalkControl::Continue)
             })
             .map(|_| ()),
         DirectoryVisit::Pages => fs
-            .listdirs_all(
+            .visit_dir_pages(
                 &[&tree],
                 ListDirOptions::new().with_recursive(true),
                 |_, page| {
@@ -5866,7 +5866,7 @@ fn recursive_directory_pages_keep_linear_deep_tree_compound_counts() {
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
     let mut entries = 0;
     let mut maximum_depth = 0;
-    fs.listdir(&dir, ListDirOptions::new().with_recursive(true), |event| {
+    fs.walk(&dir, ListDirOptions::new().with_recursive(true), |event| {
         assert_eq!(event.kind, vnfs::directory::WalkEventKind::Entry);
         entries += 1;
         maximum_depth = maximum_depth.max(event.depth);
@@ -5933,12 +5933,12 @@ fn recursive_directory_pages_retain_the_parent_handle_after_rename() {
     .unwrap();
     let mut renamed = false;
     let mut data = 0;
-    let result = fs.listdirs_all(
+    let result = fs.visit_dir_pages(
         &[&tree],
         ListDirOptions::new().with_recursive(true),
         |_, page| {
             if page.path == Path::new(&tree) && !renamed {
-                fs.renames_all(&[(&tree, &moved)], vnfs::directory::RenameMode::Replace)
+                fs.rename_batch(&[(&tree, &moved)], vnfs::directory::RenameMode::Replace)
                     .map_err(vfsi_core::IndexedError::into_cause)?;
                 renamed = true;
             }
@@ -5982,7 +5982,7 @@ fn recursive_directory_pages_do_not_retry_an_ambiguous_child_reply() {
         .connect()
         .unwrap();
     let mut delivered = 0;
-    let result = visitor.listdirs_all(
+    let result = visitor.visit_dir_pages(
         &[&dir],
         ListDirOptions::new().with_recursive(true),
         |_, page| {
@@ -6047,7 +6047,7 @@ fn vsetattrs_many_nfs_files() {
         })
         .collect();
     let _ = vfsi_nfs::compound::thread_compound_stats();
-    fs.setattrs_all(&updates).unwrap();
+    fs.set_attrs_batch(&updates).unwrap();
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
     assert!(
         compounds < 16,
@@ -6454,7 +6454,7 @@ fn filesystem_stats_nfs_vectors() {
         .unwrap();
     let targets: Vec<_> = files.iter().map(vnfs::files::Target::File).collect();
     let _ = vfsi_nfs::compound::thread_compound_stats();
-    let stats = fs.statfs_all(&targets).unwrap();
+    let stats = fs.statfs_batch(&targets).unwrap();
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
     assert!(
         compounds < 16,
@@ -6667,7 +6667,7 @@ fn recursive_admission_batches_anchored_children_without_repeated_path_resolutio
     fs.create_dir(&excluded).unwrap();
     let before = telemetry.snapshot();
     let mut visited = std::collections::HashSet::new();
-    let result = fs.listdirs_all(
+    let result = fs.visit_dir_pages(
         &[&root],
         ListDirOptions::new().with_recursive(true),
         |index, page| {

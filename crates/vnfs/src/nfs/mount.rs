@@ -32,7 +32,7 @@ impl NfsMountSession {
     /// Connect from pinned discovery information with default tuning.
     /// To customize, use `mount.builder()?.request_timeout(timeout).connect_session()`.
     pub fn from_discovered(mount: NfsMount) -> Result<Self> {
-        mount.builder()?.connect_session()
+        super::NfsBuilder::from_mount_config(mount)?.connect_session()
     }
 
     pub(crate) fn from_connected(mount: NfsMount, fs: super::Nfs) -> Self {

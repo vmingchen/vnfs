@@ -743,7 +743,7 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
     std::os::unix::fs::symlink("one", root.join("link")).unwrap();
     let metadata = client
         .mounted
-        .getattrs_all(
+        .attrs_batch(
             &[Path::new("/one"), Path::new("/link")],
             crate::AttrsOptions::new().with_follow_final_symlink(false),
         )
@@ -752,7 +752,7 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
     assert_eq!(metadata[1].file_type(), crate::FileType::Symlink);
     let error = client
         .mounted
-        .getattrs_all(
+        .attrs_batch(
             &[Path::new("/one"), Path::new("/missing")],
             crate::AttrsOptions::new().with_follow_final_symlink(false),
         )
@@ -1308,7 +1308,7 @@ fn live_transfer_identity_queries_batch_existing_direct_paths() {
         require_live_direct_route(&client, path);
     }
     let attrs = client
-        .getattrs_all(
+        .attrs_batch(
             &paths,
             crate::AttrsOptions::new().with_fields(crate::Attributes::identity()),
         )
@@ -1928,7 +1928,7 @@ fn live_auto_traversal_charges_public_path_bytes() {
         )
         .map(|mut trees| trees.remove(0));
     let mut dir_bytes = 0;
-    let dir = client.listdir(
+    let dir = client.walk(
         &root,
         ListDirOptions::new().with_max_path_bytes(backend_entries),
         |entry| {
@@ -1937,7 +1937,7 @@ fn live_auto_traversal_charges_public_path_bytes() {
         },
     );
     let mut tree_bytes = root.as_os_str().len();
-    let tree = client.listdir(
+    let tree = client.walk(
         &root,
         crate::ListDirOptions::new()
             .with_recursive(true)
@@ -1962,7 +1962,7 @@ fn live_auto_traversal_charges_public_path_bytes() {
     );
     assert!(
         client
-            .listdir(
+            .walk(
                 &root,
                 ListDirOptions::new().with_max_path_bytes(public_entries),
                 |_| Ok(vfsi_core::api::WalkControl::Continue)
@@ -1971,7 +1971,7 @@ fn live_auto_traversal_charges_public_path_bytes() {
     );
     assert_eq!(
         client
-            .listdir(
+            .walk(
                 &root,
                 crate::ListDirOptions::new()
                     .with_recursive(true)
@@ -2284,7 +2284,7 @@ fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_cop
     client.write(&source, b"original").unwrap();
     assert!(
         client
-            .copies_all(&[(&source, &destination)], crate::CopyOptions::default())
+            .copy_batch(&[(&source, &destination)], crate::CopyOptions::default())
             .unwrap_err()
             .cause()
             .kind()
@@ -2294,7 +2294,7 @@ fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_cop
     assert_eq!(
         crate::test_native_code(
             client
-                .hardlinks_all(&[(&source, &destination)])
+                .hard_link_batch(&[(&source, &destination)])
                 .unwrap_err()
                 .cause()
         ),
@@ -2303,7 +2303,7 @@ fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_cop
     assert_eq!(
         crate::test_native_code(
             client
-                .renames_all(&[(&source, &destination)], Default::default())
+                .rename_batch(&[(&source, &destination)], Default::default())
                 .unwrap_err()
                 .cause()
         ),

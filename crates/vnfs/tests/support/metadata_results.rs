@@ -25,7 +25,7 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     );
 
     assert_eq!(
-        fs.getattrs_all(&paths, options).unwrap_err().index(),
+        fs.attrs_batch(&paths, options).unwrap_err().index(),
         Some(1)
     );
 

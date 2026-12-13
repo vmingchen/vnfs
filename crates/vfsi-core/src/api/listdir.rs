@@ -101,9 +101,7 @@ fn buffered<F: Vfsi + ?Sized>(
     let attrs = if lifecycle || options.recursive() {
         fs.attrs_with_options(
             root,
-            AttrsOptions::new()
-                .with_fields(fields)
-                .with_follow_final_symlink(false),
+            AttrsOptions::nofollow(fields).with_required_fields(options.required_fields()),
         )?
     } else {
         // The entry-only root is never exposed. READDIR validates its type;
@@ -173,6 +171,7 @@ fn buffered<F: Vfsi + ?Sized>(
                     .with_recursive(false)
                     .with_max_path_bytes(bytes)
                     .with_fields(fields)
+                    .with_required_fields(options.required_fields())
                     // Native seeds preserve observed parent identity. Path-only
                     // fallback must reject swapped symlinks, including ancestors.
                     .with_allow_symlink_components(

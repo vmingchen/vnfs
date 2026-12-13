@@ -63,7 +63,7 @@ fn ordered_visitors_retain_the_observed_parent_after_rename_and_replacement() {
                 Ok(())
             };
             let result = if lifecycle {
-                fs.listdir(
+                fs.walk(
                     &root,
                     WalkOptions::new(ListDirOptions::new().with_recursive(true))
                         .with_enter_leave(true)

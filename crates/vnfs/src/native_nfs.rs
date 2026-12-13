@@ -71,9 +71,7 @@ impl Nfs {
     /// can group operands and translate paths without parsing /proc themselves.
     #[cfg(target_os = "linux")]
     pub fn discover_mount(path: impl AsRef<Path>) -> VfResult<NfsMount> {
-        Ok(NfsMount {
-            inner: vfsi_nfs::mount::NfsMount::discover(path)?,
-        })
+        NfsMount::discover(path)
     }
     /// Connect directly using the configuration of a Linux NFS-mounted directory.
     /// Operations use the remote directory as their root, without sharing the
@@ -107,6 +105,32 @@ pub struct NfsMount {
 }
 #[cfg(target_os = "linux")]
 impl NfsMount {
+    /// Inspect a supported absolute Linux NFS directory without connecting.
+    pub fn discover(directory: impl AsRef<Path>) -> VfResult<Self> {
+        Ok(Self {
+            inner: vfsi_nfs::mount::NfsMount::discover(directory)?,
+        })
+    }
+
+    /// Discover an existing operand and return its path relative to the
+    /// discovered session. Directory operands select the directory itself.
+    pub fn discover_operand(
+        path: impl AsRef<Path>,
+        policy: crate::helpers::ResolvePath,
+    ) -> VfResult<(Self, PathBuf)> {
+        let (base, operand) = policy.split_operand(path)?;
+        let mount = Self::discover(&base)?;
+        if mount.local_path() != base {
+            return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
+        }
+        Ok((mount, operand))
+    }
+
+    /// Open this snapshot with default tuning and normal connect-time revalidation.
+    pub fn connect_session(&self) -> VfResult<crate::nfs::mount::NfsMountSession> {
+        self.builder()?.connect_session()
+    }
+
     pub fn host(&self) -> &str {
         self.inner.host()
     }
@@ -141,7 +165,7 @@ impl NfsMount {
     /// This avoids rediscovering the mount when an application first inspects
     /// it (for example, to group operands) and then opens a direct connection.
     pub fn builder(&self) -> VfResult<NfsBuilder> {
-        NfsBuilder::from_mount_config(self)
+        NfsBuilder::from_mount_config(self.clone())
     }
 }
 
@@ -162,7 +186,7 @@ impl NfsBuilder {
     pub fn from_mount(path: impl AsRef<Path>) -> VfResult<Self> {
         #[cfg(target_os = "linux")]
         {
-            Self::from_mount_config(&Nfs::discover_mount(path)?)
+            Self::from_mount_config(NfsMount::discover(path)?)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -179,11 +203,11 @@ impl NfsBuilder {
     /// The mount is revalidated when the client connects, so stale mount
     /// configuration fails rather than silently targeting a different export.
     #[cfg(target_os = "linux")]
-    fn from_mount_config(mount: &NfsMount) -> VfResult<Self> {
+    pub(crate) fn from_mount_config(mount: NfsMount) -> VfResult<Self> {
         Ok(Self {
             inner: NfsClientBuilder::from_mount_config(mount.inner.clone())?,
             limits: ResourceLimits::default(),
-            mount: Some(Arc::new(mount.clone())),
+            mount: Some(Arc::new(mount)),
         })
     }
 

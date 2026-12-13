@@ -706,3 +706,81 @@ fn test_native_code(error: &std::io::Error) -> u32 {
         _ => panic!("expected a native error, got {error:?}"),
     }
 }
+
+#[test]
+fn partial_mapping_keeps_slots_and_skips_empty_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let mapper = PathMapper::new(root.path()).unwrap();
+    let valid = root.path().join("item");
+    let bad = root.path().join("..");
+    let result = mapper
+        .map_each(&[&bad, &valid, &bad, &valid, &bad], ResolvePath::NoFollow)
+        .dispatch(|paths| {
+            assert_eq!(paths, [Path::new("/item"), Path::new("/item")]);
+            Ok(vec![Ok(7), Ok(9)])
+        })
+        .unwrap();
+    assert_eq!(result.len(), 5);
+    for i in [0, 2, 4] {
+        assert_eq!(
+            result[i].as_ref().unwrap_err().state(),
+            vfsi_core::FailureState::NotAttempted
+        );
+    }
+    assert_eq!(result[1].as_ref().unwrap(), &7);
+    assert_eq!(result[3].as_ref().unwrap(), &9);
+    assert!(
+        mapper
+            .map_each(&[&bad], ResolvePath::NoFollow)
+            .dispatch::<()>(|_| panic!())
+            .unwrap()[0]
+            .is_err()
+    );
+    assert_eq!(
+        mapper
+            .map_each(&[&valid], ResolvePath::NoFollow)
+            .dispatch::<()>(|_| Ok(vec![]))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(
+        mapper
+            .map_each(&[&valid, &bad], ResolvePath::NoFollow)
+            .dispatch::<()>(|_| Err(io::Error::other("global")))
+            .is_err()
+    );
+}
+
+#[test]
+fn operand_paths_keep_raw_spelling_and_final_symlink_policy() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(root.path(), &link).unwrap();
+    assert_eq!(
+        ResolvePath::NoFollow.split_operand(&link).unwrap().1,
+        Path::new("/link")
+    );
+    assert_eq!(
+        ResolvePath::Follow.split_operand(&link).unwrap().1,
+        Path::new("/")
+    );
+    let typed = Path::new("./a//");
+    let paths = OperandPaths::new(typed, Path::new("/a"));
+    assert_eq!(
+        paths.render(Path::new("/a")).unwrap().as_os_str(),
+        typed.as_os_str()
+    );
+    let raw = std::ffi::OsStr::from_bytes(b"\xff");
+    assert_eq!(
+        paths
+            .render(&Path::new("/a").join(raw))
+            .unwrap()
+            .as_os_str(),
+        typed.join(raw).as_os_str()
+    );
+    for path in ["/b", "/aa", "/a/../a", "/a/b\0"] {
+        assert!(paths.render(Path::new(path)).is_err());
+    }
+}
