@@ -37,6 +37,18 @@ def _remote_path(relative: str) -> str:
     return f"/{relative}"
 
 
+def _write_payload(payload: bytes, round_number: int) -> bytes:
+    # Change the first byte after warmup and between adjacent overwrites.
+    return bytes([(round_number + 1) % 256]) + payload[1:]
+
+
+def _check_writes(directory: Path, files: int, payload: bytes) -> None:
+    for index in range(files):
+        path = directory / f"file-{index:04}"
+        if path.read_bytes() != payload:
+            raise RuntimeError(f"unexpected write contents at {path}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
@@ -60,7 +72,7 @@ def main() -> None:
     run_name = f"nfs4fs-benchmark-{uuid.uuid4().hex}"
     direct_run = args.direct_root / args.remote_root.strip("/") / run_name
     mount_run = args.mount_root / args.remote_root.strip("/") / run_name
-    payload = bytes((index % 251 for index in range(args.bytes)))
+    payload = bytes(index % 251 for index in range(args.bytes))
 
     nfs_write_ms: list[float] = []
     local_write_ms: list[float] = []
@@ -131,11 +143,15 @@ def main() -> None:
                 nfs.pipe(dict.fromkeys(nfs_write_paths, payload))
                 local.pipe(dict.fromkeys(local_write_paths, payload))
 
+            write_payload = (
+                _write_payload(payload, round_number) if args.reuse_paths else payload
+            )
+
             def measure_nfs_write() -> None:
                 nfs._client.compound_stats()
                 nfs._client.rpc_stats()
                 elapsed, _ = _timed(
-                    lambda: nfs.pipe(dict.fromkeys(nfs_write_paths, payload))
+                    lambda: nfs.pipe(dict.fromkeys(nfs_write_paths, write_payload))
                 )
                 nfs_write_ms.append(elapsed)
                 write_compounds.append(nfs._client.compound_stats()[0])
@@ -143,7 +159,7 @@ def main() -> None:
 
             def measure_local_write() -> None:
                 elapsed, _ = _timed(
-                    lambda: local.pipe(dict.fromkeys(local_write_paths, payload))
+                    lambda: local.pipe(dict.fromkeys(local_write_paths, write_payload))
                 )
                 local_write_ms.append(elapsed)
 
@@ -202,6 +218,10 @@ def main() -> None:
             else:
                 measure_nfs_read()
                 measure_local_read()
+
+            # Check both clients through the backing export after all timings.
+            for relative in (nfs_write_rel, local_write_rel):
+                _check_writes(direct_run / relative, args.files, write_payload)
 
     result = {
         "files": args.files,
