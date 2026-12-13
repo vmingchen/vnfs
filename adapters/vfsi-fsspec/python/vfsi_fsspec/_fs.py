@@ -577,9 +577,24 @@ def _complete_callback(callback, size):
     callback.relative_update(size)
 
 
+@contextmanager
+def _child_callback(callback, path1, path2):
+    """Let progress hooks observe failures without turning them into success."""
+    with callback.branched(path1, path2) as child:
+        try:
+            yield child
+        except BaseException as error:
+            failure = error
+            raise
+        else:
+            return
+    # The callback's __exit__ suppressed an interrupted operation.
+    raise failure
+
+
 def _complete_child(callback, path1, path2, size):
     """Report one completed item and its byte count to a bulk callback."""
-    with callback.branched(path1, path2) as child:
+    with _child_callback(callback, path1, path2) as child:
         _complete_callback(child, size)
     callback.relative_update()
 
@@ -7061,7 +7076,7 @@ class VfsiFileSystem(AbstractFileSystem):
         def read_streamed(index, size, budget, *, growth_fallback=False):
             nonlocal retained
             # Callback setup/exit are application code, not per-file I/O errors.
-            with callback.branched(paths[index], _MEMORY_PATH) as child:
+            with _child_callback(callback, paths[index], _MEMORY_PATH) as child:
                 if size is not None:
                     child.set_size(size)
                 callback_error = None
@@ -7506,7 +7521,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     action(None)
                 return
             if is_bulk:
-                with callback.branched(*callback_pairs[index]) as child:
+                with _child_callback(callback, *callback_pairs[index]) as child:
                     child.set_size(size)
                     if action is None:
                         child.relative_update(size)
@@ -8220,7 +8235,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 else min(self.max_batch_bytes, self.read_all_max_total_bytes)
             )
             for remote_path, local_path, _, public_index in pairs:
-                with callback.branched(remote_path, local_path) as child:
+                with _child_callback(callback, remote_path, local_path) as child:
                     self._download_file_streamed(
                         self._checked_strip_protocol(remote_path),
                         local_path,
@@ -8237,7 +8252,7 @@ class VfsiFileSystem(AbstractFileSystem):
         ):
             if len(batch) == 1 and pairs[batch[0]][2] > read_batch_bytes:
                 remote_path, local_path, size, public_index = pairs[batch[0]]
-                with callback.branched(remote_path, local_path) as child:
+                with _child_callback(callback, remote_path, local_path) as child:
                     self._download_file_streamed(
                         self._checked_strip_protocol(remote_path),
                         local_path,
@@ -8264,7 +8279,7 @@ class VfsiFileSystem(AbstractFileSystem):
             for i, ((remote_path, local_path, _, public_index), buf) in enumerate(
                 zip(selected, data)
             ):
-                with callback.branched(remote_path, local_path) as child:
+                with _child_callback(callback, remote_path, local_path) as child:
                     if buf is None:
                         error = _oserror(errors[i], remote_path, index=public_index)
                         if _errno(error) != errno.EFBIG or read_batch_bytes == 0:
@@ -8574,7 +8589,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 else nullcontext()
             )
             with rollback:
-                with callback.branched(local_path, remote_path) as child:
+                with _child_callback(callback, local_path, remote_path) as child:
                     self._upload_file_streamed(
                         local_path,
                         remote_path,
