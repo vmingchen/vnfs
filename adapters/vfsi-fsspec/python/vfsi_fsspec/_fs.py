@@ -2930,6 +2930,12 @@ class VfsiFile(AbstractBufferedFile):
         )
 
     def _fetch_range(self, start, end):
+        # fsspec requests full final blocks. Do not probe past the size
+        # pinned by this handle once the final partial block is complete.
+        if self._requested_read_end is not None:
+            end = min(end, self.size)
+            if start >= end:
+                return b""
         if self._requested_read_end is not None and _allows_partial_fetch(
             self.cache, start, end, self._requested_read_end
         ):
@@ -4662,6 +4668,7 @@ class _DeferredWriteFile:
             self._staging_error = None
             self._published = False
             self._publication_attempt = 0
+            self._stale_append = False
             self._snapshot_at = next(self._events) if "a" in mode else None
             parent = posixpath.dirname(path) or "/"
             # Keep the staging component independent of the destination length;
@@ -4874,6 +4881,11 @@ class _DeferredWriteFile:
             return
         # A manually committed writer can finish after another writer seeded
         # its append spool. Publishing that snapshot would undo the commit.
+        for file in appends:
+            if file._stale_append:
+                raise ValueError(
+                    f"transactional append requires a single writer for {file.path!r}"
+                )
         oldest = min(file._snapshot_at for file in appends)
         # A failed batch may have published any sibling, even after the
         # reported failure. A writer's own retry is not a competing writer.
@@ -4921,6 +4933,33 @@ class _DeferredWriteFile:
         _DeferredWriteFile._publish_prepared(files)
 
     @staticmethod
+    def _record_publication(files):
+        # A failed batch can publish any member. Keep cleanup ownership
+        # separate from this conservative record of attempted publication.
+        fs = files[0].fs
+        if fs._intrans:
+            # A parent alias may disappear before transaction completion.
+            # Remember conflicts while both paths still resolve.
+            publishing = set(files)
+            appends = [
+                file
+                for file in fs.transaction.files
+                if file._snapshot_at
+                and file._pending_publication
+                and file not in publishing
+            ]
+            if appends:
+                paths = list(dict.fromkeys(file.path for file in files + appends))
+                keys = fs._transaction_entry_keys(paths) if len(paths) > 1 else {}
+                targets = {keys.get(file.path, file.path) for file in files}
+                for file in appends:
+                    if keys.get(file.path, file.path) in targets:
+                        file._stale_append = True
+        attempt = next(_DeferredWriteFile._events)
+        for file in files:
+            file._publication_attempt = attempt
+
+    @staticmethod
     def _publish_prepared(files):
         pending = [
             (index, file) for index, file in enumerate(files) if not file._committed
@@ -4949,7 +4988,7 @@ class _DeferredWriteFile:
                     _DeferredWriteFile.discard_many(file for _, file in run)
                 elif exclusive:
                     for index, file in run:
-                        file._publication_attempt = next(file._events)
+                        _DeferredWriteFile._record_publication([file])
                         try:
                             fs._client.hardlink(
                                 fs._native_path(file.temp_path),
@@ -4963,11 +5002,7 @@ class _DeferredWriteFile:
                         file.discard()  # unlink only our staging name and close spool
                 else:
                     batch = list(run)
-                    # Record dispatch independently of cleanup ownership. A
-                    # timeout or interruption can hide successful renames.
-                    attempt = next(_DeferredWriteFile._events)
-                    for _, file in batch:
-                        file._publication_attempt = attempt
+                    _DeferredWriteFile._record_publication([file for _, file in batch])
                     try:
                         fs._client.rename_many(
                             [

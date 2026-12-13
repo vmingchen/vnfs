@@ -3509,3 +3509,25 @@ def test_bytes_cache_replacement_allows_missing_speculative_tail(dummy_fs):
         # The end of the new read-ahead window coincides with the old start.
         assert reader.read(8) == b"abcdefgh"
         assert reader.tell() == 8
+
+
+@pytest.mark.parametrize("cache_type", ["blockcache", "background"])
+def test_partial_final_block_does_not_probe_past_snapshot(
+    dummy_fs, cache_type, monkeypatch
+):
+    dummy_fs.pipe_file("/data", b"abcdefghij")
+    pread = dummy_fs._client.pread
+    calls = []
+
+    def read(fd, length, offset):
+        calls.append((offset, length))
+        if offset >= 10:
+            raise OSError(errno.EIO, "unnecessary read past EOF")
+        return pread(fd, length, offset)
+
+    monkeypatch.setattr(dummy_fs._client, "pread", read)
+    with dummy_fs.open("/data", "rb", block_size=8, cache_type=cache_type) as reader:
+        reader.seek(8)
+        assert reader.read(1) == b"i"
+        assert reader.read(1) == b"j"
+    assert calls == [(8, 2)]

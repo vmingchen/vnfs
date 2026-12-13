@@ -785,3 +785,18 @@ def test_partial_rename_invalidates_older_append(dummy_fs):
             second.discard()
             assert fs.cat_file("/file") == b"published"
     assert fs.cat_file("/file") == b"published"
+
+
+def test_removing_publication_alias_cannot_revive_stale_append(fs):
+    fs.mkdir("/dir")
+    fs.symlink("/dir", "/alias")
+    fs.pipe_file("/dir/file", b"original")
+    with pytest.raises(ValueError, match="single writer"):
+        with fs.transaction:
+            append = fs.open("/dir/file", "ab")
+            append.write(b"tail")
+            writer = fs.open("/alias/file", "wb")
+            writer.write(b"published")
+            writer.commit()
+            fs.rm("/alias")
+    assert fs.cat_file("/dir/file") == b"published"
