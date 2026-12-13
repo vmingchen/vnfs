@@ -5,6 +5,17 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-13 — vnfs 0.0.47
+
+This release includes VFSI core and backends 0.5.8 and vfsi-c 0.3.31.
+The C ABI remains v3.
+
+- Simplify batch, traversal and mount APIs. Remove hidden forwarding aliases
+  and share path mapping, operand display and directory cursor helpers across ports.
+- Preserve independent results and stop callback delivery after a consumer
+  requests it. Reject contradictory stream and directory outcomes.
+- Reduce directory path copies and share NFS, SMB and C response handling.
+
 ## 2026-12-13 — Rust batch APIs and transfer reliability
 
 This patch release includes vnfs 0.0.46, nfsv41-sys 0.1.21, VFSI core and

@@ -860,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-core"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bitfields",
  "bitflags",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-smb"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bitfields",
  "futures-util",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-sync"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "libc",
  "vfsi-core",
