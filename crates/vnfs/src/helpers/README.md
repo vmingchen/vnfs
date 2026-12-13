@@ -30,7 +30,7 @@ For an application-owned frontier, `Vfsi::vlistdir_pages` returns owned pages
 and optional unique cursors in cohorts of at most 32 operands, split by backend
 capacity. Continuations pin the opened directory; a child seed resolves its
 name relative to the observed parent and does not pin that child's identity. It lets tools such as `ls` retain their sort and display policy without owning a
-second traversal engine. Use `listdir` with `WalkOptions::new(listing_options).with_enter_leave(true)` for pre/post-order entry
+second traversal engine. Use `walk` with `WalkOptions::new(listing_options).with_enter_leave(true)` for pre/post-order entry
 events and `vlistdirs` to batch independent, already-approved directories.
 
 `helpers::copy_to_writer` streams a source to a caller-owned `std::io::Write`
@@ -75,7 +75,7 @@ use vnfs::nfs::mount::NfsMountSession;
 
 let session = NfsMountSession::from_mount("/mnt/nfs/project")?;
 let path = session.map("/mnt/nfs/project/README", ResolvePath::Follow)?;
-let attrs = session.fs().getattrs_all(&[path], AttrsOptions::new()
+let attrs = session.fs().attrs_batch(&[path], AttrsOptions::new()
     .with_fields(Attributes::MODE | Attributes::SIZE))?;
 assert!(attrs[0].contains(Attributes::MODE | Attributes::SIZE));
 println!("NFS server: {}", session.mount().host());

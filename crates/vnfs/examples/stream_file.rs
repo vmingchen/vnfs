@@ -3,7 +3,7 @@ use vnfs::nfs::Nfs;
 
 pub fn run(fs: &impl Vfsi, path: &str) -> vnfs::Result<u64> {
     let mut bytes = 0_u64;
-    fs.streams_all(
+    fs.stream_batch(
         &[path],
         StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(1024 * 1024).unwrap()),
         |index, offset, chunk| {

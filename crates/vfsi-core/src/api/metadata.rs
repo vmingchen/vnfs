@@ -34,6 +34,16 @@ impl AttrsOptions {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Request these fields on the target of the final symlink.
+    pub fn follow(fields: crate::api::Attributes) -> Self {
+        Self::new().with_fields(fields)
+    }
+
+    /// Request these fields on the final entry itself, including a symlink.
+    pub fn nofollow(fields: crate::api::Attributes) -> Self {
+        Self::follow(fields).with_follow_final_symlink(false)
+    }
+
     /// Select requested attributes. Object type may additionally be fetched.
     pub fn with_fields(mut self, fields: crate::api::Attributes) -> Self {
         self.fields = fields;
@@ -209,7 +219,7 @@ impl<'a, F> SetAttrsOp<super::Target<'a, F>> {
     /// ```no_run
     /// use vfsi_core::api::{SetAttrsOp, Vfsi, VfsiExt};
     /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// fs.setattrs_all(&[SetAttrsOp::file(file).len(1024)])?;
+    /// fs.set_attrs_batch(&[SetAttrsOp::file(file).len(1024)])?;
     /// # Ok(())
     /// # }
     /// ```

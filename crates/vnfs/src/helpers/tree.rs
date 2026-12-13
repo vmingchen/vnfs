@@ -272,7 +272,7 @@ impl TreeBuilder {
                     .iter()
                     .map(|(path, _)| crate::MkDirOp::new(path, 0o777))
                     .collect();
-                fs.mkdirs_all(&paths)
+                fs.create_dir_batch(&paths)
                     .map_err(|e| entry_error(e, batch, &self.entries))?;
             }
         }

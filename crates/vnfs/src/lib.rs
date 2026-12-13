@@ -13,8 +13,8 @@
 #[doc = include_str!("guides/authentication.md")]
 #[doc = include_str!("guides/operations.md")]
 pub mod nfs {
-    pub use crate::facade::{NfsClient, NfsDir, NfsFile};
-    pub use crate::native_nfs::{Nfs, NfsBuilder, NfsClientPool, NfsVersion};
+    pub use crate::facade::{Nfs, NfsClient, NfsDir, NfsFile};
+    pub use crate::native_nfs::{NfsBuilder, NfsClientPool, NfsVersion};
     #[cfg(feature = "rpcsec-gss")]
     pub use vfsi_nfs::RpcsecGssProtection;
     pub use vfsi_nfs::telemetry::{Snapshot as TelemetrySnapshot, Telemetry};
@@ -281,7 +281,9 @@ pub(crate) use vfsi_sync::ReadAllOptions;
 #[cfg(feature = "nfs")]
 mod native_nfs;
 #[cfg(all(feature = "auto", target_os = "linux"))]
-pub(crate) use native_nfs::{Nfs, NfsVersion};
+pub(crate) use facade::Nfs;
+#[cfg(all(feature = "auto", target_os = "linux"))]
+pub(crate) use native_nfs::NfsVersion;
 
 #[cfg(all(feature = "auto", target_os = "linux"))]
 pub(crate) use vfsi_core::api::ReadIntoResult;

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::{NfsClient, ResourceLimits, Result as VfResult};
+use crate::{ResourceLimits, Result as VfResult, facade::Nfs};
 use vfsi_nfs::{
     NfsAuth, NfsClientBuilder, NfsObserver, NfsReadPool, NfsReadPoolOptions, NfsRecoveryPolicy,
 };
@@ -33,7 +33,7 @@ impl TryFrom<Option<u32>> for NfsVersion {
 }
 
 /// Independent NFS sessions for caller-distributed parallel workloads.
-/// Cloning a single [`NfsClient`] shares one lock; pool members do not.
+/// Cloning a single [`Nfs`] shares one lock; pool members do not.
 #[derive(Clone, Debug)]
 pub struct NfsClientPool {
     inner: Arc<NfsClientPoolInner>,
@@ -41,7 +41,7 @@ pub struct NfsClientPool {
 
 #[derive(Debug)]
 struct NfsClientPoolInner {
-    clients: Vec<NfsClient>,
+    clients: Vec<Nfs>,
     next: AtomicUsize,
 }
 
@@ -55,24 +55,16 @@ impl NfsClientPool {
     }
 
     /// Borrow a specific member. Clone explicitly to retain an owned client view.
-    pub fn client(&self, index: usize) -> Option<&NfsClient> {
+    pub fn client(&self, index: usize) -> Option<&Nfs> {
         self.inner.clients.get(index)
     }
 
     /// Choose the next independent session in round-robin order.
-    pub fn next_client(&self) -> &NfsClient {
+    pub fn next_client(&self) -> &Nfs {
         let index = self.inner.next.fetch_add(1, Ordering::Relaxed) % self.len();
         &self.inner.clients[index]
     }
 }
-
-/// Entry point for the Rust-native NFS API.
-///
-/// Use [`Nfs::builder`] to configure a direct connection, or
-/// [`Nfs::from_mount`] to discover an existing Linux NFS-mounted directory.
-/// See [`crate::files`] for complete application workflows.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Nfs;
 
 impl Nfs {
     /// Inspect a supported Linux NFS mount without connecting. Applications
@@ -89,7 +81,7 @@ impl Nfs {
     /// For mount path `/mnt/nfs/project`, application `/a` names `project/a`
     /// remotely, not host `/a`. Do not mix direct and kernel access assuming
     /// cache coherence. This namespace root is not a security sandbox.
-    pub fn from_mount(path: impl AsRef<Path>) -> VfResult<NfsClient> {
+    pub fn from_mount(path: impl AsRef<Path>) -> VfResult<Nfs> {
         NfsBuilder::from_mount(path)?.connect()
     }
 
@@ -102,7 +94,7 @@ impl Nfs {
         }
     }
 
-    pub fn connect(host: impl Into<String>) -> VfResult<NfsClient> {
+    pub fn connect(host: impl Into<String>) -> VfResult<Nfs> {
         Self::builder(host).connect()
     }
 }
@@ -248,8 +240,8 @@ impl NfsBuilder {
         self
     }
 
-    pub fn connect(self) -> VfResult<NfsClient> {
-        self.inner.connect().map(|backend| NfsClient {
+    pub fn connect(self) -> VfResult<Nfs> {
+        self.inner.connect().map(|backend| Nfs {
             inner: FsClient::new(backend).with_limits(self.limits),
         })
     }
@@ -287,7 +279,7 @@ impl NfsBuilder {
             .inner
             .connect_pool(size)?
             .into_iter()
-            .map(|backend| NfsClient {
+            .map(|backend| Nfs {
                 inner: FsClient::new(backend).with_limits(self.limits),
             })
             .collect();
@@ -335,6 +327,7 @@ mod mount_tests {
             .limits(limits);
         let session = tuned.connect_session().unwrap();
         assert_eq!(session.fs().limits(), limits);
+        assert_eq!(session.paths().local_root(), session.local_root());
         assert_eq!(
             session.local_root(),
             directory.path().canonicalize().unwrap()

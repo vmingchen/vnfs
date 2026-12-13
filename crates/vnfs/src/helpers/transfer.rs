@@ -427,7 +427,7 @@ fn roots<P: AsRef<Path>>(
     for batch in tasks.chunks_mut(options.batch_size) {
         let paths: Vec<_> = batch.iter().map(|t| &t.source).collect();
         let metadata = fs
-            .getattrs_all(
+            .attrs_batch(
                 &paths,
                 AttrsOptions::new()
                     .with_fields(fields())
@@ -1206,7 +1206,7 @@ fn copy_independent_roots(
         let options_visit = budget.remaining_options(ListDirOptions::new().with_fields(fields()));
         let mut callback_error = None;
         let completed = fs
-            .listdirs_all(&paths, options_visit, |index, page| {
+            .visit_dir_pages(&paths, options_visit, |index, page| {
                 let result = (|| {
                     let parent = wave
                         .get(index)
@@ -1538,7 +1538,7 @@ fn copy_batch(
         }
         close?;
         let pairs: Vec<_> = tasks.iter().map(|t| (&t.source, &t.destination)).collect();
-        fs.copies_all(&pairs, CopyOptions::default())
+        fs.copy_batch(&pairs, CopyOptions::default())
             .map_err(|e| destination_error(e, tasks))?;
         summary.files_copied += tasks.len() as u64;
         summary.bytes_copied = None;
@@ -1752,7 +1752,7 @@ fn copy_batch(
                     )
                 })
                 .unzip();
-            fs.setattrs_all(&updates)
+            fs.set_attrs_batch(&updates)
                 .map_err(|e| destination_error(e, &completed))?;
         }
         Ok(())
@@ -1934,7 +1934,7 @@ fn prepare_replace(
     }
     if !existing.is_empty() {
         let paths: Vec<_> = existing.iter().map(|t| &t.destination).collect();
-        fs.removes_all(
+        fs.remove_batch(
             &paths,
             crate::RemoveMode::Entry,
             crate::RemoveOptions::new(),
@@ -2124,7 +2124,7 @@ fn move_run<P: AsRef<Path>>(
             .collect();
         if !complete.is_empty() {
             let paths: Vec<_> = complete.iter().map(|task| &task.source).collect();
-            fs.removes_all(&paths, crate::RemoveMode::Tree, crate::RemoveOptions::new())
+            fs.remove_batch(&paths, crate::RemoveMode::Tree, crate::RemoveOptions::new())
                 .map_err(|error| mapped(error, &complete))?;
             for task in &complete {
                 state.retire(task);

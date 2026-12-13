@@ -78,6 +78,11 @@ impl ListDirOptions {
             fields: None,
         }
     }
+    /// Recursive listing with inherited client budgets.
+    pub const fn tree() -> Self {
+        Self::new().with_recursive(true)
+    }
+
     /// Descend into directories, without following entry symlinks.
     pub const fn with_recursive(mut self, value: bool) -> Self {
         self.flags.set_recursive(value);
@@ -87,7 +92,7 @@ impl ListDirOptions {
     /// true). False requires no-follow resolution, including parent components.
     /// Backends unable to guarantee it return Unsupported. Local and NFS allow
     /// symlinks only in the ancestors of a recursive root. Recursive entry
-    /// symlinks are never traversed. Buffered recursive and lifecycle `listdir`
+    /// symlinks are never traversed. Buffered recursive and lifecycle `walk`
     /// enforce false when reopening directories.
     pub const fn with_allow_symlink_components(mut self, value: bool) -> Self {
         self.flags.set_no_follow(!value);
@@ -222,6 +227,31 @@ pub struct WalkOptions {
     sort_by_name: bool,
 }
 impl WalkOptions {
+    /// Walk descendants using client budgets. The default presentation
+    /// emits entries in backend order without buffering for sorting.
+    pub const fn recursive() -> Self {
+        Self::new(ListDirOptions::tree())
+    }
+
+    /// Select the metadata requested for each entry.
+    pub const fn with_fields(mut self, fields: Attributes) -> Self {
+        self.listing = self.listing.with_fields(fields);
+        self
+    }
+
+    /// Apply a depth limit without changing the handling of deeper paths.
+    pub const fn with_max_depth(mut self, depth: DepthLimit) -> Self {
+        self.listing = self.listing.with_max_depth(depth);
+        self
+    }
+
+    /// Stop descent at the depth limit instead of failing on deeper paths.
+    pub const fn with_truncate_at_max_depth(mut self, truncate: bool) -> Self {
+        self.listing = self.listing.with_truncate_at_max_depth(truncate);
+        self
+    }
+
+    /// Configure presentation for a shallow or recursive listing.
     pub const fn new(listing: ListDirOptions) -> Self {
         Self {
             listing,

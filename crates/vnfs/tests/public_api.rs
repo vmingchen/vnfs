@@ -22,7 +22,7 @@ fn application_surface_is_small_and_typed() {
         let _: NfsBuilder = Nfs::builder("server.example.com")
             .root("/export")
             .auth(NfsAuth::AuthSys);
-        let _: Option<vnfs::nfs::NfsClient> = None;
+        let _: Option<vnfs::nfs::NfsClient> = None::<Nfs>;
         let _: Option<vnfs::nfs::NfsFile> = None;
         let _: Option<vfsi_nfs::client::NfsFh> = None;
     }
@@ -1361,4 +1361,68 @@ fn test_native_code(error: &std::io::Error) -> u32 {
         ) => code,
         _ => panic!("expected a native error, got {error:?}"),
     }
+}
+
+#[cfg(all(feature = "posix", unix))]
+#[test]
+fn directory_helpers_preserve_scope_and_symlink_policy() {
+    use vnfs::directory::{
+        Attributes, AttrsOptions, ControlFlow, ListDirOptions, WalkControl, WalkOptions,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let fs = vnfs::posix::Posix::new(root.path()).unwrap();
+    fs.create_dir_batch(&["/one", "/two"].map(|path| vnfs::directory::MkDirOp::new(path, 0o755)))
+        .unwrap();
+    fs.create_dir("/one/child").unwrap();
+    fs.write("/one/child/file", b"data").unwrap();
+    fs.symlink("child/file", "/one/link").unwrap();
+    let fields = Attributes::SIZE | Attributes::MODE;
+    let links = ["/one/link"];
+    assert!(
+        fs.symlink_attrs_with(links[0], fields)
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(
+        fs.attrs_batch(&links, AttrsOptions::nofollow(fields))
+            .unwrap()[0]
+            .is_symlink()
+    );
+    assert_eq!(
+        fs.attrs_batch(&links, AttrsOptions::follow(fields))
+            .unwrap()[0]
+            .len(),
+        Some(4)
+    );
+    let options = ListDirOptions::new().with_fields(fields);
+    let listings = fs
+        .read_dirs_each(&["/one", "/missing", "/two"], options)
+        .unwrap();
+    assert_eq!(listings[0].as_ref().unwrap().entries.len(), 2);
+    assert!(listings[1].is_err());
+    assert!(listings[2].as_ref().unwrap().entries.is_empty());
+    let trees = fs.read_trees(&["/one", "/two"], options).unwrap();
+    assert_eq!((trees[0].len(), trees[1].len()), (2, 1));
+    let mut entries = Vec::new();
+    fs.visit_entries(&["/one"], ListDirOptions::tree(), |index, entry| {
+        assert_eq!(index, 0);
+        entries.push(entry.path().to_owned());
+        Ok(ControlFlow::Continue(()))
+    })
+    .unwrap();
+    let mut walked = Vec::new();
+    fs.walk_with_errors(
+        "/one",
+        WalkOptions::recursive().with_fields(fields),
+        |event| {
+            walked.push(event.entry.path().to_owned());
+            Ok(WalkControl::Continue)
+        },
+        |_, _, error| Err(error),
+    )
+    .unwrap();
+    entries.sort();
+    walked.sort();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries, walked);
 }

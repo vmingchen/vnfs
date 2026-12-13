@@ -22,7 +22,7 @@ Use the cause's `kind()` for portable classification,
 authentication provenance. `raw_os_error()` is not a protocol status accessor.
 Unknown foreign causes remain valid standard errors without invented native facts.
 
-Strict `VfsiExt` helpers such as `read_batch` and `listdirs_all` select the first
+Strict `VfsiExt` helpers such as `read_batch` and `visit_dir_pages` select the first
 failed input after execution and return `IndexedError`. Its `index()` is helper
 attribution, not a completed-prefix count; it does not retain certainty, progress,
 or sibling outcomes. Keep `VecResult` when those details matter. Singular helpers
@@ -87,7 +87,7 @@ own, with trusted ancestors:
 ```rust,no_run
 use vnfs::files::VfsiExt;
 use vnfs::directory::RemoveOptions;
-# fn example(fs: &vnfs::nfs::NfsClient) -> vnfs::Result<()> {
+# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::Result<()> {
 fs.remove_dir_contents_with_options(
     "/owned-scratch-directory",
     RemoveOptions::new().with_batch_size(std::num::NonZeroUsize::new(32)),

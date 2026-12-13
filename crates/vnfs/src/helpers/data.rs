@@ -162,7 +162,7 @@ fn copy_to_writers_ordered<P: AsRef<Path>, W: Write>(
 ) -> std::result::Result<Vec<u64>, IndexedError> {
     let mut written = vec![0u64; paths.len()];
     let mut write_error = None;
-    let completion = source.streams_all(paths, options, |index, offset, data| {
+    let completion = source.stream_batch(paths, options, |index, offset, data| {
         let Some(position) = written.get_mut(index) else {
             return Err(vfsi_core::internal::errors::invalid_reply(
                 "invalid writer stream index",

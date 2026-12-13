@@ -56,11 +56,21 @@ open and streaming execution hooks are private; directory collection uses the pu
 and explicit `VfsiExt` calls therefore share helper semantics, including error
 indices, rather than selecting different implementations based on receiver type.
 
-`VfsiExt::read_dirs_with_options` collects shallow directories or recursive trees
-with the same `ListDirOptions` used for visiting. Results are grouped by input:
-`results[i]` holds the listings for `paths[i]`. Shallow mode has exactly one
-listing per root; recursive mode includes descendants. The allocating helper consumes directory pages from the native vector visitor, retaining batching without copying every entry.
-`VfsiExt::read_dirs` supplies the ordinary flat shallow result for convenience.
+Choose the directory helper by the result you need. All of these share the
+client's traversal limits unless you override them.
+
+| Result | Helper |
+| --- | --- |
+| One shallow listing per root, all required | `read_dirs(paths)` |
+| Independent shallow outcomes with selected fields | `read_dirs_each(paths, options)` |
+| Recursive listings grouped by root | `read_trees(paths, options)` |
+| Bounded owned pages or borrowed entries | `visit_dir_pages`, `visit_entries` |
+| Events for one root, with optional sorting or pruning | `walk`, `walk_with_errors` |
+
+`read_dirs_each` rejects recursive options. Duplicate inputs get separate slots.
+A failed root discards its partial pages. Check sparse metadata with
+`Attrs::require`. The older `read_dirs_with_options` keeps its grouped return
+shape for both shallow and recursive calls.
 
 `Vfsi::vlistdirs` handles both shallow and recursive visits through
 `ListDirOptions`. Shallow is the default; `.with_recursive(true)` enables descent.
@@ -75,7 +85,7 @@ produce several pages, each with the same parent path. The visitor uses
 bounded cohorts (up to 32 directories for NFS) and at most 128 delivered entries
 per page, starting with one entry to preserve early cancellation. Fallback
 backends consume one directory snapshot before starting another.
-`VfsiExt::visit_entries_with_options` adapts pages to borrowed per-entry callbacks. Budgets are shared across roots; unspecified limits inherit the
+`VfsiExt::visit_entries` adapts pages to borrowed per-entry callbacks. Budgets are shared across roots; unspecified limits inherit the
 client policy. Metadata selection is pushed into paged enumeration, without
 per-entry stat requests. Recursive traversal does not follow entry symlinks.
 
@@ -87,7 +97,7 @@ again during removal. When directory identity must remain stable, use
 Vector result positions identify failed inputs. The strict helper returns an indexed error and partial mutations
 may remain.
 
-`NfsClient`, `NfsFile`, `NfsDir`, and their borrowed vector requests are opaque
+`Nfs`, `NfsFile`, `NfsDir`, and their borrowed vector requests are opaque
 application handles. `Posix` provides the corresponding local/kernel-backed
 handles. Clients do not dereference to backend owners, expose locks, accept raw
 backends, or provide backend extraction. Builder operations return application
@@ -117,7 +127,7 @@ they neither share nor invalidate the kernel NFS client's caches. Mixing
 direct and kernel accesses, including through aliases, can expose stale reads
 or delayed writes. Use `Posix` when kernel cache coordination is required.
 
-On Linux, `Nfs::from_mount(path)` constructs the same concrete `NfsClient`
+On Linux, `Nfs::from_mount(path)` constructs the same concrete `Nfs`
 from an existing NFS-mounted directory. `NfsBuilder::from_mount(path)` supports
 additional tuning. Shared discovery in `vfsi-nfs::mount` also serves nfs4fs's
 `mount=` constructor and the existing `Auto` router. It selects the actual
@@ -152,11 +162,11 @@ use vnfs::prelude::*;
 ```
 
 Application-owned file handles never expose their backend descriptors. Vector
-requests made through `NfsClient` verify that every file belongs to that same
+requests made through `Nfs` verify that every file belongs to that same
 client, preventing accidental cross-session descriptor use.
 
 `Nfs::builder(host)` returns an application `NfsBuilder`; `connect()` creates the
-concrete `NfsClient`. `NfsVecFs` and `NfsClientBuilder` remain in `vfsi-nfs`
+concrete `Nfs`. `NfsVecFs` and `NfsClientBuilder` remain in `vfsi-nfs`
 for backend embedding. `VfsiExt::open_options` is the shared file-open builder
 and mirrors `std::fs::OpenOptions`. File handles expose lifecycle operations;
 I/O runs through `Vfsi` vectors. Use `fs.std_io(&file)` for an explicit
@@ -176,11 +186,10 @@ operations without constructing `VfAttrs` or calling backend traits directly.
 `Attributes` selects only needed attributes; `Attrs` reports optional
 fields such as size, permissions, allocated blocks, device ID, full mode,
 and named-attribute presence as `Option`, so missing values are not confused
-with zero. Use `attrs_with_options` with
-`AttrsOptions::with_follow_final_symlink(false)` for a no-follow query, and `vlistdirs`
+with zero. Use `symlink_attrs_with(path, fields)` for a no-follow query, and `vlistdirs`
 to visit pages for several directory operands, with
 `ListDirOptions::with_recursive(true)` for bounded recursive trees. Use the
-`VfsiExt::read_dirs_with_options` collector only when retained listings are
+`VfsiExt::read_trees` collector only when retained listings are
 needed. `DirectoryListing` carries paths and already-fetched entry metadata.
 `vcopy` and `vremove` retain input-positioned outcomes without imposing execution
 order or promising transactionality.
@@ -318,7 +327,7 @@ backend-defined. A missing path or invalid handle does not suppress independent
 siblings. OpError retains its native cause and distinguishes NotAttempted,
 Failed and Unknown completion; vector position identifies the input.
 
-VfsiExt::statfs_all and VfsiExt::getattrs_all collect all values or return the
+VfsiExt::statfs_batch and VfsiExt::attrs_batch collect all values or return the
 first error in input order after execution finishes. Use the vector methods
 when recovery depends on the other outcomes or completion information. The
 singular `statfs` helper applies the same policy to one target.
@@ -455,7 +464,7 @@ Callers may select another bound with `ReadOptions` on `vread`,
 New options inherit the client default. Native backend whole-file collection uses
 the separate `ReadAllOptions` type on `VectorBackend::vread_all_with_options_impl`.
 `ResourceLimits` sets client defaults through `NfsBuilder::limits`,
-`NfsClient::with_limits`, or `Auto::with_limits`. Existing clones retain their
+`Nfs::with_limits`, or `Auto::with_limits`. Existing clones retain their
 configured policy. Scalar and vector whole-file reads share the optimized
 backend path. `vread` with `ReadOp::into` reports byte counts, offsets and EOF,
 with no owned data in those results, and also enforces the aggregate policy
@@ -487,12 +496,12 @@ Allocating directory APIs are bounded for the same reason. `VfsiExt::read_dir`
 uses finite entry and combined-path-byte defaults; `read_dir_with_options` and
 `ListDirOptions` select tighter limits or explicitly opt into unlimited
 collection. `read_dirs_with_options` applies these limits across the entire
-returned vector. Use `read_dirs_with_options(&[root], ListDirOptions::new().with_recursive(true))`
+returned vector. Use `read_trees(&[root], ListDirOptions::new())`
 for recursive collection with the default depth limit. The result contains
 one tree per input root. NFS multi-directory listing
 delivers each bounded READDIR page before requesting continuation pages, so
 early-stop callbacks can finish after one page. Applications
-needing to consume one directory incrementally can use `listdir`
+needing to consume one directory incrementally can use `walk`
 with `ListDirOptions`; set `with_recursive(true)` to visit a recursive root. The
 options-aware helper respects the supplied traversal scope, metadata, and budgets.
 The callback receives `WalkEvent` and returns `WalkControl`.
@@ -507,10 +516,10 @@ directory entry in the current page; admission happens before descendant I/O.
 This separates admission from presentation, so applications can reduce totals
 in post-order without speculative reads of excluded directories. Ordinary
 `ControlFlow<()>` page callbacks continue to work.
-`visit_dirs_ordered` still supplies custom ordering and complete listings. Sorting and enter/leave controls belong to `WalkOptions`, accepted by `listdir`;
+`visit_dirs_ordered` still supplies custom ordering and complete listings. Sorting and enter/leave controls belong to `WalkOptions`, accepted by `walk`;
 page primitives and collecting helpers accept only `ListDirOptions`.
 The shallow read_dir_with_options helper also rejects recursive options; use
-read_dirs_with_options for recursive collection.
+`read_trees` for recursive collection.
 `vgetattrs` accepts paths and retained handles through `AsTarget`, including
 mixed vectors of `Target::path(...)` and `Target::file(...)`. Handle queries
 retain object identity; unsupported backends return an error instead of
@@ -554,7 +563,7 @@ path-only tokens return `Unsupported` rather than imply handle safety. Both retu
 `VecResult`, preserving successful siblings and per-input failure knowledge.
 `VfsiExt::open_dirs` deliberately collects all-success results and drops acquired
 siblings on failure; their cleanup owners release or queue the resources.
-`remove_contents_all` provides strict removal collection without rollback.
+`remove_contents_batch` provides strict removal collection without rollback.
 The NFS path remover holds resolved directory filehandles for the call;
 the scalar extension does not collect directory contents itself.
 The NFS remover processes
@@ -620,3 +629,37 @@ Required sparse attributes can be checked with Attrs::require before projecting
 them into concrete application values. Preserve optional fields as absent rather
 than inventing ownership, sizes or timestamps. Direct NFS and kernel accesses
 retain separate caches; session reuse and staging do not establish coherence.
+
+## Migrating existing applications
+
+`Nfs::builder(...).connect()` now returns `Nfs`. The name `NfsClient` remains
+an alias. Replace any use of the old empty `Nfs` value or `Nfs::default()`
+with a connected client. Clone the client to share its session. On Linux,
+`session.paths()` borrows the same mapper used by `session.map` and
+`session.map_many`.
+
+Use `attrs_batch(paths, AttrsOptions::follow(fields))` or
+`AttrsOptions::nofollow(fields)` to choose final symlink handling.
+Strict batch helpers select the first error by input index. Keep the vector
+methods when you need sibling outcomes or progress. The former names below
+still forward to the same implementations.
+
+| Former name | Current name |
+| --- | --- |
+| `listdirs_all` | `visit_dir_pages` |
+| `listdir` | `walk` |
+| `listdir_with_errors` | `walk_with_errors` |
+| `visit_entries_with_options` | `visit_entries` |
+| `getattrs_all` | `attrs_batch` |
+| `setattrs_all` | `set_attrs_batch` |
+| `statfs_all` | `statfs_batch` |
+| `mkdirs_all` | `create_dir_batch` |
+| `copies_all` | `copy_batch` |
+| `renames_all` | `rename_batch` |
+| `removes_all` | `remove_batch` |
+| `hardlinks_all` | `hard_link_batch` |
+| `symlinks_all` | `symlink_batch` |
+| `readlinks_all` | `read_link_batch` |
+| `streams_all` | `stream_batch` |
+| `dir_pages_all` | `dir_pages_batch` |
+| `remove_contents_all` | `remove_contents_batch` |

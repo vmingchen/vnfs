@@ -4,7 +4,7 @@ Import `vnfs::prelude::*` for vector primitives (`Vfsi`) and conveniences
 (`VfsiExt`). Prefer vectors for independent work on multiple files; scalar
 helpers support interoperability and one-file workflows.
 
-`NfsClient` is cheaply cloneable; clones share a synchronized connection, not
+`Nfs` is cheaply cloneable; clones share a synchronized connection, not
 independent RPC parallelism. Owned handles can coexist and move to worker
 threads. Handles expose lifecycle operations; I/O and metadata go through the
 filesystem traits.

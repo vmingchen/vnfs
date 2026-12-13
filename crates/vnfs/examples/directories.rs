@@ -6,7 +6,7 @@ pub fn run(fs: &impl Vfsi, paths: &[String], tree: &str) -> vnfs::Result<usize> 
     // Attributes arrive with the listings, avoiding a scalar stat per entry.
     // Bound each cohort; walk the tree once, not once per listing batch.
     for cohort in paths.chunks(64) {
-        fs.listdirs_all(
+        fs.visit_dir_pages(
             cohort,
             ListDirOptions::new().with_fields(Attributes::MODE | Attributes::SIZE),
             |_, listing| {
@@ -21,14 +21,10 @@ pub fn run(fs: &impl Vfsi, paths: &[String], tree: &str) -> vnfs::Result<usize> 
     // Visit bounded pages instead of collecting a large tree.
     // Symlinks are not followed; iteration order is backend-defined.
     let mut entries = 0;
-    fs.listdirs_all(
-        &[tree],
-        ListDirOptions::new().with_recursive(true),
-        |_, page| {
-            entries += page.entries.len();
-            Ok(ControlFlow::Continue(()))
-        },
-    )
+    fs.visit_dir_pages(&[tree], ListDirOptions::tree(), |_, page| {
+        entries += page.entries.len();
+        Ok(ControlFlow::Continue(()))
+    })
     .map_err(vnfs::error::IndexedError::into_cause)?;
     Ok(entries)
 }

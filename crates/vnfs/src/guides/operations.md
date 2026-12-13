@@ -13,7 +13,7 @@ use vnfs::prelude::*;
 use vnfs::files::{ReadOp, ReadOptions, StreamOptions};
 use vnfs::directory::{Attributes, ControlFlow, ListDirOptions};
 use std::num::NonZeroUsize;
-# fn example(fs: &vnfs::nfs::NfsClient) -> vnfs::Result<()> {
+# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::Result<()> {
 let results = fs.vread(
     [ReadOp::whole("/file-1"), ReadOp::whole("/file-2")],
     ReadOptions::new().with_max_total_bytes(NonZeroUsize::new(32 * 1024 * 1024).unwrap()),
@@ -37,7 +37,7 @@ retain chunks to keep memory bounded; reads do not promise snapshot consistency.
 The result contains one outcome per file, including successful siblings around a
 failure. Callback errors affect their file; explicit Stop ends delivery for the
 whole call. Errors retain the offset accepted by successful callbacks, while a
-failing callback may have consumed additional bytes. `streams_all` deliberately
+failing callback may have consumed additional bytes. `stream_batch` deliberately
 selects the first error by input position and discards those richer outcomes.
 
 ```rust,no_run
@@ -45,9 +45,9 @@ use vnfs::prelude::*;
 use vnfs::files::{ReadOp, ReadOptions, StreamOptions};
 use vnfs::directory::{Attributes, ControlFlow, ListDirOptions};
 use std::num::NonZeroUsize;
-# fn example(fs: &vnfs::nfs::NfsClient) -> std::result::Result<(), vnfs::error::IndexedError> {
+# fn example(fs: &vnfs::nfs::Nfs) -> std::result::Result<(), vnfs::error::IndexedError> {
 let mut bytes_seen = 0u64;
-fs.streams_all(
+fs.stream_batch(
     &["/dataset/large.bin"],
     StreamOptions::new().with_chunk_size(NonZeroUsize::new(4 * 1024 * 1024).unwrap()),
     |index, offset, chunk| {
@@ -81,11 +81,13 @@ compares single-session and pooled reads and reports setup separately.
 A root's filesystem or callback error does not cancel independent roots.
 `Stop` ends delivery, marks unfinished roots `Stopped`, and retains failures
 already known from submitted sibling work. Callbacks are never replayed.
-Use `listdirs_all` or `dir_pages_all` to require every root to succeed; these
+Use `visit_dir_pages` or `dir_pages_batch` to require every root to succeed; these
 helpers discard sibling outcomes on error and imply no retry safety.
-`read_dirs_with_options` collects bounded pages.
-`listdir` visits entries. Pass
-`WalkOptions::new(ListDirOptions::new().with_recursive(true)).with_enter_leave(true)` for
+Use `read_dirs` for flat listings, `read_dirs_each` for independent outcomes
+with selected fields, or `read_trees` for recursive groups. Use `visit_entries`
+for borrowed entries without retaining a listing.
+`walk` visits entries. Pass
+`WalkOptions::recursive().with_enter_leave(true)` for
 depth-first Enter/Entry/Leave events and prune with `SkipSubtree` on Enter.
 `Stop` ends the entire traversal. Sorting and lifecycle ordering require
 bounded directory buffers; plain entry traversal retains native paging and
