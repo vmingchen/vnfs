@@ -5,6 +5,18 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-13 — Rust batch APIs and transfer reliability
+
+This patch release includes vnfs 0.0.46, nfsv41-sys 0.1.21, VFSI core and
+backends 0.5.7, and vfsi-c 0.3.30. The C ABI remains v3.
+
+- Simplify the unstable Rust batch, traversal and NFS client APIs. See
+  [the Rust API guide](docs/RUST_API.md) for updated call patterns.
+- Preserve move sources on incomplete transfers and improve error context.
+- Check NFS request budgets before dispatch and preserve the SMB cursor
+  on empty writes.
+- Reuse Auto connections across matching routes and credentials.
+
 ## 2026-12-12 — read failures, transfer safety, and NFS test coverage
 
 Rust releases include vnfs 0.0.45, nfsv41-sys 0.1.20, the VFSI core and
