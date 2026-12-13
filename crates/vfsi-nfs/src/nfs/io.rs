@@ -2480,6 +2480,95 @@ mod descriptor_outcome_tests {
 
     #[cfg(feature = "test-faults")]
     #[test]
+    fn live_oversized_path_does_not_cancel_independent_io() {
+        use crate::client::{FileRef, PathReadOp, PathWriteOp};
+        let Some(server) = crate::live_test_server() else {
+            return;
+        };
+        let minor = std::env::var("VFSI_NFS_MINOR")
+            .unwrap_or_else(|_| "1".into())
+            .parse()
+            .unwrap();
+        let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
+        let name = format!("vfsi-oversize-{}", std::process::id());
+        let path = PathBuf::from(format!("/{name}"));
+        let file = fs
+            .open_raw_impl(&path, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600)
+            .unwrap();
+        fs.write_raw_impl(&file, 0, b"ab").unwrap();
+        fs.close_impl(&file).unwrap();
+        fs.nfs.test_limit_compound_operations(32);
+        fs.nfs.set_max_compound_bytes(4096);
+        for (bad, status) in [
+            (
+                format!("{}bad", "deep/".repeat(34)),
+                nfsv41_sys::nfsstat4_NFS4ERR_TOO_MANY_OPS,
+            ),
+            ("x".repeat(5000), nfsv41_sys::nfsstat4_NFS4ERR_REQ_TOO_BIG),
+        ] {
+            let check = |error: &vfsi_core::OpError| {
+                assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+                assert_eq!(
+                    vfsi_core::native_status(error.cause()),
+                    Some(vfsi_core::StatusCode::Nfs(status))
+                );
+            };
+            let refs = [&name, &bad, &name];
+            let reads = refs.map(|target| PathReadOp {
+                file: FileRef::Path(target.as_bytes().to_vec()),
+                offset: 0,
+                count: 2,
+                stateid: None,
+            });
+            let out = fs.nfs.readv_path_compound(&reads, true).unwrap();
+            fs.close_path_opens(&out.opened);
+            check(out.results[1].as_ref().unwrap_err());
+            assert_eq!(out.results[0].as_ref().unwrap().0, b"ab");
+            assert_eq!(out.results[2].as_ref().unwrap().0, b"ab");
+            let writes = [&bad, &name].map(|target| PathWriteOp {
+                file: FileRef::Path(target.as_bytes().to_vec()),
+                offset: 0,
+                data: b"ab",
+                create: false,
+                truncate: false,
+                stateid: None,
+            });
+            let out = fs.nfs.writev_path_compound(&writes, true).unwrap();
+            fs.close_path_opens(&out.opened);
+            check(out.results[0].as_ref().unwrap_err());
+            assert_eq!(out.results[1].as_ref().unwrap().0, 2);
+        }
+        let mut reads = [
+            vec![b'x'; 5000],
+            b"/".to_vec(),
+            name.as_bytes().to_vec(),
+            name.into_bytes(),
+        ]
+        .map(|path| PathReadOp {
+            file: FileRef::Path(path),
+            offset: 0,
+            count: 2,
+            stateid: None,
+        });
+        reads[2].offset = u64::MAX;
+        let out = fs.nfs.readv_path_compound(&reads, true).unwrap();
+        fs.close_path_opens(&out.opened);
+        for result in &out.results[..3] {
+            assert_eq!(
+                result.as_ref().unwrap_err().state(),
+                vfsi_core::FailureState::NotAttempted
+            );
+        }
+        assert_eq!(
+            out.results[2].as_ref().unwrap_err().cause().raw_os_error(),
+            Some(libc::EOVERFLOW)
+        );
+        assert_eq!(out.results[3].as_ref().unwrap().0, b"ab");
+        fs.unlink_impl(&path).unwrap();
+    }
+
+    #[cfg(feature = "test-faults")]
+    #[test]
     fn live_short_write_ignores_empty_and_rejected_overlapping_siblings() {
         use crate::client::{FileRef, PathWriteOp};
         let Some(server) = crate::live_test_server() else {

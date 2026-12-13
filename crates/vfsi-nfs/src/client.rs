@@ -673,6 +673,7 @@ struct PathIoOpen {
 }
 
 enum PathIoChunkResult {
+    Rejected(vfsi_core::OpError),
     Repack { max_items: usize },
     Retry,
     Response(CompoundRes),
@@ -1744,6 +1745,28 @@ impl NfsClient {
         }
     }
 
+    // After repacking, a single path may still exceed a negotiated limit.
+    // Reject just that input before advancing the owner or submitting any I/O.
+    fn path_io_limit_error(
+        &self,
+        compound: &Compound,
+        map: &ExecutionMap,
+    ) -> RpcResult<Option<vfsi_core::OpError>> {
+        let status = if compound.op_count().saturating_add(1) > self.max_ops {
+            nfsstat4_NFS4ERR_TOO_MANY_OPS
+        } else if !self.compound_request_fits(compound)? {
+            nfsstat4_NFS4ERR_REQ_TOO_BIG
+        } else {
+            return Ok(None);
+        };
+        if map.ranges.len() != 1 {
+            return Err(RpcError::op(0, status));
+        }
+        Ok(Some(vfsi_core::OpError::not_attempted(
+            vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(status)),
+        )))
+    }
+
     fn send_path_io_chunk(&mut self, chunk: PathIoChunk<'_>) -> RpcResult<PathIoChunkResult> {
         let PathIoChunk {
             tag,
@@ -1767,9 +1790,8 @@ impl NfsClient {
                 max_items: map.ranges.len() - 1,
             });
         }
-        CompoundBudget::new(self.max_ops).ensure(compound)?;
-        if !self.compound_request_fits(compound)? {
-            return Err(RpcError::op(0, nfsstat4_NFS4ERR_REQ_TOO_BIG));
+        if let Some(error) = self.path_io_limit_error(compound, map)? {
+            return Ok(PathIoChunkResult::Rejected(error));
         }
         self.ensure_usable()?;
         self.session.path_owner.seqid = base_seq.wrapping_add(opens_in_chunk as u32);
@@ -3487,6 +3509,15 @@ impl NfsClient {
                         part_off = chunk_part_off;
                         continue;
                     }
+                    PathIoChunkResult::Rejected(error) => {
+                        let caller = map.ranges[0].0;
+                        errors[caller] = Some(error);
+                        global = caller + 1;
+                        part_off = 0;
+                        continuation = None;
+                        max_items = usize::MAX;
+                        continue;
+                    }
                     PathIoChunkResult::Retry => {
                         max_items = usize::MAX;
                         global = chunk_start;
@@ -3972,6 +4003,23 @@ impl NfsClient {
                     }
                     let op = &ops[global];
                     let start = part_off;
+                    // Reject local errors before adding a range or closing a
+                    // preceding OPEN. Invalid inputs must not affect repacking.
+                    let rejection = if op.offset.checked_add(op.count as u64).is_none() {
+                        Some(std::io::Error::from_raw_os_error(libc::EOVERFLOW))
+                    } else if matches!(&op.file, FileRef::Path(path) if split_path_bytes(path).is_err())
+                    {
+                        Some(vfsi_core::internal::errors::from_status(
+                            vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_INVAL),
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(cause) = rejection {
+                        errors[global] = Some(vfsi_core::OpError::not_attempted(cause));
+                        global += 1;
+                        continue;
+                    }
                     // Leave reply-array overhead in the response byte budget.
                     let room = if self.max_response_bytes > 0 {
                         if payload > 0 {
@@ -4090,7 +4138,10 @@ impl NfsClient {
                 }
 
                 if map.ranges.is_empty() {
-                    failed.get_or_insert((chunk_start, nfsstat4_NFS4ERR_TOO_MANY_OPS));
+                    if global == n {
+                        break;
+                    }
+                    failed.get_or_insert((global, nfsstat4_NFS4ERR_TOO_MANY_OPS));
                     break;
                 }
                 if close_in_compound && opened_path.is_some() {
@@ -4105,9 +4156,15 @@ impl NfsClient {
                     part_off = chunk_part_off;
                     continue;
                 }
-                CompoundBudget::new(self.max_ops).ensure(&c)?;
-                if !self.compound_request_fits(&c)? {
-                    return Err(RpcError::op(chunk_start, nfsstat4_NFS4ERR_REQ_TOO_BIG));
+                if let Some(error) = self.path_io_limit_error(&c, &map)? {
+                    let caller = map.ranges[0].0;
+                    errors[caller] = Some(error);
+                    global = caller + 1;
+                    part_off = 0;
+                    continuation = None;
+                    max_items = usize::MAX;
+                    failed = None;
+                    continue;
                 }
                 self.session.path_owner.seqid = base_seq.wrapping_add(opens_in_chunk as u32);
                 submitted = map.ranges.clone();
