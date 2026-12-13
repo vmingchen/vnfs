@@ -344,6 +344,24 @@ impl Auto {
         }
     }
 
+    /// A child containing a mount point needs kernel READDIR. Omit its
+    /// optional direct seed rather than handing out a seed we cannot honor.
+    pub(super) fn mounted_children(
+        &self,
+        path: &Path,
+        mounts: &MountTable,
+    ) -> Option<Arc<HashSet<std::ffi::OsString>>> {
+        let host = self.host_path(path)?;
+        let children: HashSet<_> = mounts
+            .mount_points
+            .iter()
+            .filter_map(|point| point.parent())
+            .filter(|parent| parent.parent() == Some(&host))
+            .filter_map(|parent| parent.file_name().map(std::ffi::OsStr::to_owned))
+            .collect();
+        (!children.is_empty()).then(|| Arc::new(children))
+    }
+
     /// READDIR on the direct session sees the entry beneath a covering mount.
     /// Use kernel routing when an immediate entry has its own mount.
     pub(super) fn resolve_directory_page(

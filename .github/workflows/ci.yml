@@ -782,15 +782,29 @@ jobs:
           sudo mount -t nfs4 -o ro,vers=4.${{ matrix.minor-version }},proto=tcp,sec=sys,port=2049,nosharecache 127.0.0.1:/ /mnt/vnfs-ci-discovery-ro
           bind_target=/mnt/vnfs-ci-auto/.vnfs-auto-bind
           bind_source=$(mktemp)
-          nested_root=/mnt/vnfs-ci-auto/.vnfs-auto-nested
+          nested_parent=$(mktemp -d /mnt/vnfs-ci-auto/.vnfs-auto-nested.XXXXXXXX)
+          nested_root=$nested_parent/covered
           nested_source=$(mktemp -d)
-          trap 'sudo umount "$nested_root/child" 2>/dev/null || true; rm -f "$nested_root/child/hidden"; rmdir "$nested_root/child" "$nested_root" "$nested_source" 2>/dev/null || true; sudo umount "$bind_target" 2>/dev/null || true; rm -f "$bind_target" "$bind_source"; sudo umount /mnt/vnfs-ci-discovery-ro; sudo umount /mnt/vnfs-ci-auto-alias; sudo umount /mnt/vnfs-ci-auto' EXIT
+          cleanup() {
+            sudo umount "$nested_parent/second/child" 2>/dev/null || true
+            sudo umount "$nested_root/child" 2>/dev/null || true
+            rm -f "$nested_root/child/hidden"
+            rmdir "$nested_root/child" "$nested_root" "$nested_parent/second/child" \
+              "$nested_parent/second" "$nested_parent/plain" "$nested_parent" "$nested_source" 2>/dev/null || true
+            sudo umount "$bind_target" 2>/dev/null || true
+            rm -f "$bind_target" "$bind_source"
+            sudo umount /mnt/vnfs-ci-discovery-ro
+            sudo umount /mnt/vnfs-ci-auto-alias
+            sudo umount /mnt/vnfs-ci-auto
+          }
+          trap cleanup EXIT
           printf 'underlying NFS\n' > "$bind_target"
           printf 'bind source\n' > "$bind_source"
           sudo mount --bind "$bind_source" "$bind_target"
-          mkdir "$nested_root" "$nested_root/child"
+          mkdir "$nested_root" "$nested_root/child" "$nested_parent/plain" "$nested_parent/second" "$nested_parent/second/child"
           printf 'preserve\n' > "$nested_root/child/hidden"
           sudo mount --bind "$nested_source" "$nested_root/child"
+          sudo mount --bind "$nested_source" "$nested_parent/second/child"
           VFSI_AUTO_TEST_MOUNT=/mnt/vnfs-ci-auto VFSI_AUTO_TEST_ALIAS_MOUNT=/mnt/vnfs-ci-auto-alias VFSI_AUTO_TEST_READONLY_MOUNT=/mnt/vnfs-ci-discovery-ro VFSI_AUTO_TEST_BIND="$bind_target" VFSI_AUTO_TEST_NESTED_ROOT="$nested_root" \
             cargo test -p vnfs --features test-faults --lib auto::tests::live_ -- --ignored --nocapture --test-threads=1 \
               --skip live_retained_directory_cursor_rechecks_filesystem_credentials

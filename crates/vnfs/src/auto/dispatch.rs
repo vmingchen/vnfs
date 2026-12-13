@@ -901,25 +901,40 @@ impl Auto {
                         saved.route.check_credentials(path)?;
                         if child {
                             let resolved = self.resolve_directory_page(path, &mounts, Some(&saved));
-                            if saved.route.same_backend(&resolved.route)
-                                && saved.backend_path == resolved.path
+                            if !saved.route.same_backend(&resolved.route)
+                                || saved.backend_path != resolved.path
                             {
-                                (saved.route, saved.backend_path, Some(saved.cursor))
-                            } else {
-                                (resolved.route, resolved.path, None)
+                                // Reopening by name could select a replacement parent.
+                                return Err(io::Error::from_raw_os_error(libc::ESTALE));
                             }
-                        } else {
-                            (saved.route, saved.backend_path, Some(saved.cursor))
                         }
+                        let excluded = if child && matches!(saved.route, Route::Nfs(_)) {
+                            self.mounted_children(path, &mounts)
+                        } else {
+                            saved.mounted_children
+                        };
+                        (
+                            saved.route,
+                            saved.backend_path,
+                            Some(saved.cursor),
+                            excluded,
+                        )
                     }
                     None => {
                         let resolved = self.resolve_directory_page(path, &mounts, None);
-                        (resolved.route, resolved.path, None)
+                        let excluded = if matches!(resolved.route, Route::Nfs(_)) {
+                            self.mounted_children(path, &mounts)
+                        } else {
+                            None
+                        };
+                        (resolved.route, resolved.path, None, excluded)
                     }
                 })
             })();
             match state {
-                Ok((route, path, cursor)) => states.push((index, route, path, cursor)),
+                Ok((route, path, cursor, excluded)) => {
+                    states.push((index, route, path, cursor, excluded))
+                }
                 Err(cause) => {
                     output[index] = Some(Err(
                         OpError::not_attempted(cause).with_context("vlistdir_pages", path)
@@ -1006,11 +1021,17 @@ impl Auto {
                                     backend_path: state.2.clone(),
                                     public_path: paths[index].to_path_buf(),
                                     owner: self.owner.clone(),
+                                    mounted_children: state.4.clone(),
                                     cursor,
                                 })
                             });
                             let children = children
                                 .into_iter()
+                                .filter(|(path, _)| {
+                                    !state.4.as_ref().is_some_and(|excluded| {
+                                        path.file_name().is_some_and(|name| excluded.contains(name))
+                                    })
+                                })
                                 .map(|(backend_path, cursor)| {
                                     let public_path = match &state.1 {
                                         Route::Posix => backend_path.clone(),
@@ -1025,6 +1046,7 @@ impl Auto {
                                             backend_path,
                                             public_path: public_path.clone(),
                                             owner: self.owner.clone(),
+                                            mounted_children: None,
                                             cursor,
                                         }),
                                     );

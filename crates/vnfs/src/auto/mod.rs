@@ -93,6 +93,8 @@ struct RoutedDirectoryCursor {
     public_path: PathBuf,
     owner: Arc<()>,
     cursor: vfsi_sync::DirPageCursor,
+    // The continuation retains the original page's mount exclusions.
+    mounted_children: Option<Arc<HashSet<std::ffi::OsString>>>,
 }
 
 struct RoutedChildDirectoryCursor(RoutedDirectoryCursor);
