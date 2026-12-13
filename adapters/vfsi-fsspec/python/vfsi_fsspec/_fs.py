@@ -1507,25 +1507,27 @@ _NativeSession = namedtuple("_NativeSession", "native identity pid generation")
 class _ResilientClient:
     """Own a native session with fork detection and safe read reconnects."""
 
-    _IDEMPOTENT = {
-        "minor_version",
-        "smb_dialect",
-        "capabilities",
-        "server_copy_enabled",
-        "stat",
-        "lstat",
-        "exists",
-        "stat_many",
-        "lstat_many",
-        "exists_many",
-        "read_many",
-        "read_all_many",
-        "listdir",
-        "listdir_many",
-        "walk",
-        "readlink",
-        "getcwd",
-    }
+    _IDEMPOTENT = frozenset(
+        {
+            "minor_version",
+            "smb_dialect",
+            "capabilities",
+            "server_copy_enabled",
+            "stat",
+            "lstat",
+            "exists",
+            "stat_many",
+            "lstat_many",
+            "exists_many",
+            "read_many",
+            "read_all_many",
+            "listdir",
+            "listdir_many",
+            "walk",
+            "readlink",
+            "getcwd",
+        }
+    )
 
     def __init__(self, native_module, factory_args, auto_reconnect=True):
         self._native_module = native_module
