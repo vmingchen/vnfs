@@ -133,6 +133,9 @@ impl NfsFh {
 
 pub struct NfsClient {
     session: Session,
+    // Compare before and after a synchronous multi-step operation to tell
+    // local packing errors from failures after an earlier RPC was attempted.
+    dispatch_count: u64,
     root: NfsFh,
     /// Caller cap for an encoded request, including a reserved RPC/auth
     /// envelope. The effective cap never exceeds CREATE_SESSION's confirmed
@@ -1453,6 +1456,7 @@ impl NfsClient {
             server_max_request_bytes,
             configured_max_request_bytes,
             rpc_envelope_reserve,
+            dispatch_count: 0,
             deferred_path_closes: Vec::new(),
             quarantined_opens: false,
             next_public_open_owner_id: 0,
@@ -1545,6 +1549,10 @@ impl NfsClient {
         readdir_response_limits(self.read_compound_bytes(), operations, usize::MAX)
     }
 
+    pub(crate) fn dispatch_count(&self) -> u64 {
+        self.dispatch_count
+    }
+
     pub fn root(&self) -> &NfsFh {
         &self.root
     }
@@ -1569,7 +1577,7 @@ impl NfsClient {
 
     // If even SEQUENCE cannot fit, no input can be dispatched. This is a
     // batch configuration error, unlike one oversized path or payload.
-    fn ensure_sequence_fits(&self, count: usize) -> vfsi_core::VfResult<()> {
+    pub(crate) fn ensure_sequence_fits(&self, count: usize) -> vfsi_core::VfResult<()> {
         if count != 0 && self.max_request_arg_bytes() <= crate::compound::SEQUENCE_XDR_BYTES {
             return Err(vfsi_core::internal::errors::from_status(
                 vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_REQ_TOO_BIG),
@@ -1858,6 +1866,7 @@ impl NfsClient {
         if !self.compound_request_fits(compound)? {
             return Err(RpcError::op(0, nfsv41_sys::nfsstat4_NFS4ERR_REQ_TOO_BIG));
         }
+        self.dispatch_count = self.dispatch_count.wrapping_add(1);
         let sent_ops = compound.op_count().saturating_add(1);
         #[cfg(feature = "test-faults")]
         if self.reject_next_compound_tag.as_deref() == Some(compound.tag_bytes()) {
@@ -2271,6 +2280,12 @@ impl NfsClient {
         }
     }
 
+    // Fixed-handle WRITE reserves 128 bytes per compound and 256 per
+    // item below. Unlike a path operation it needs no LOOKUP headroom.
+    pub(crate) fn descriptor_write_bytes(&self) -> usize {
+        self.max_request_arg_bytes().saturating_sub(128 + 256)
+    }
+
     /// WRITE independent `[PUTFH, WRITE]` pairs in bounded compounds.
     /// Preserve successful replies and resume only the proven unexecuted
     /// suffix after a status error. Lost submitted replies are never replayed.
@@ -2280,7 +2295,7 @@ impl NfsClient {
         let rejection = |op: &WriteOp<'_>| {
             if op.offset.checked_add(op.data.len() as u64).is_none() {
                 Some(std::io::Error::from_raw_os_error(libc::EOVERFLOW))
-            } else if op.data.len().saturating_add(256) > byte_budget {
+            } else if byte_budget < 256 || op.data.len() > self.descriptor_write_bytes() {
                 Some(vfsi_core::internal::errors::from_status(
                     vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_REQ_TOO_BIG),
                 ))

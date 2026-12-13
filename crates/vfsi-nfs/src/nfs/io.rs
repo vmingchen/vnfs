@@ -120,6 +120,16 @@ fn read_can_reconnect(request: &ReadOp, error: &OpError) -> bool {
     }
 }
 
+fn read_size_error(cause: std::io::Error, dispatched: bool) -> OpError {
+    if !dispatched {
+        OpError::not_attempted(cause)
+    } else if vfsi_core::transport_kind(&cause).is_some() {
+        OpError::unknown(cause, None)
+    } else {
+        OpError::failed(cause, None)
+    }
+}
+
 struct DescriptorReadPlan {
     ops: Vec<crate::client::ReadOp>,
     owners: Vec<usize>,
@@ -367,6 +377,7 @@ impl NfsVecFs {
         if reads.iter().all(|read| read.file.is_fd()) {
             return self.descriptor_read_results(reads);
         }
+        self.nfs.ensure_sequence_fits(reads.len())?;
         if self.merged_mode == MergedIoMode::Off {
             return self.phased_read_results(reads);
         }
@@ -411,20 +422,12 @@ impl NfsVecFs {
                             ))
                         })?,
                     VfOffset::End => {
-                        let file = self.resolve_tcfile(&read.file, true).map_err(|cause| {
-                            if vfsi_core::transport_kind(&(cause)).is_some() {
-                                OpError::unknown(cause, None)
-                            } else {
-                                OpError::failed(cause, None)
-                            }
-                        })?;
-                        self.file_size(&file).map_err(|cause| {
-                            if vfsi_core::transport_kind(&(cause)).is_some() {
-                                OpError::unknown(cause, None)
-                            } else {
-                                OpError::failed(cause, None)
-                            }
-                        })?
+                        let before = self.nfs.dispatch_count();
+                        self.resolve_tcfile(&read.file, true)
+                            .and_then(|fh| self.file_size(&fh))
+                            .map_err(|cause| {
+                                read_size_error(cause, self.nfs.dispatch_count() != before)
+                            })?
                     }
                     _ => {
                         return Err(OpError::not_attempted(std::io::Error::from(
@@ -658,7 +661,14 @@ impl NfsVecFs {
     }
 
     fn descriptor_read_plan(&mut self, reads: &[ReadOp]) -> DescriptorReadPlan {
-        let per = self.nfs.read_per_op_bytes().clamp(1, u32::MAX as usize);
+        // READ carries a count, not the payload, in its request. Avoid
+        // expanding a small request limit into one plan entry per byte.
+        let per = self
+            .nfs
+            .read_per_op_bytes()
+            .max(256)
+            .min(self.nfs.read_compound_bytes().saturating_sub(256).max(1))
+            .min(u32::MAX as usize);
         let mut plan = DescriptorReadPlan {
             ops: Vec::with_capacity(reads.len()),
             owners: Vec::with_capacity(reads.len()),
@@ -683,18 +693,14 @@ impl NfsVecFs {
                 VfOffset::At(offset) => offset,
                 VfOffset::Cur => open.cur_offset,
                 VfOffset::End => {
-                    plan.metadata_started = true;
-                    match self.file_size(&open.fh) {
+                    let before = self.nfs.dispatch_count();
+                    let size = self.file_size(&open.fh);
+                    let dispatched = self.nfs.dispatch_count() != before;
+                    plan.metadata_started |= dispatched;
+                    match size {
                         Ok(size) => size,
                         Err(cause) => {
-                            plan.reject(
-                                index,
-                                if vfsi_core::transport_kind(&(cause)).is_some() {
-                                    OpError::unknown(cause, None)
-                                } else {
-                                    OpError::failed(cause, None)
-                                },
-                            );
+                            plan.reject(index, read_size_error(cause, dispatched));
                             continue;
                         }
                     }
@@ -763,6 +769,7 @@ impl NfsVecFs {
         if reads.is_empty() {
             return Ok(Vec::new());
         }
+        self.nfs.ensure_sequence_fits(reads.len())?;
         let DescriptorReadPlan {
             ops,
             owners,
@@ -888,6 +895,7 @@ impl NfsVecFs {
         if let Some(_index) = reads.iter().position(|op| op.length > isize::MAX as usize) {
             return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
         }
+        self.nfs.ensure_sequence_fits(reads.len())?;
         vfsi_core::internal::read_with_owned_buffers(reads, |reads, buffers| {
             self.descriptor_read_into_results(reads, buffers)
         })
@@ -1117,7 +1125,11 @@ impl NfsVecFs {
         &mut self,
         writes: &[WriteOp<&FileOperand, &[u8]>],
     ) -> VecResult<WriteOutput> {
-        let per = self.nfs.per_op_bytes();
+        self.nfs.ensure_sequence_fits(writes.len())?;
+        // Bound plan storage even when the request limit only permits a
+        // few payload bytes. The normal short-write loop sends each suffix.
+        let per = self.nfs.per_op_bytes().max(256);
+        let wire_limit = self.nfs.descriptor_write_bytes().max(1);
         let mut ops = Vec::new();
         let mut offsets = vec![0; writes.len()];
         let mut ranges = vec![0..0; writes.len()];
@@ -1227,6 +1239,7 @@ impl NfsVecFs {
                     {
                         break;
                     }
+                    let before = self.nfs.dispatch_count();
                     let offset = if needs_size[index] {
                         self.file_size(handle)
                     } else if request.offset() == VfOffset::Cur {
@@ -1246,7 +1259,7 @@ impl NfsVecFs {
                     let offset = match offset {
                         Ok(offset) => offset,
                         Err(cause) => {
-                            failures[index] = Some(if needs_size[index] {
+                            failures[index] = Some(if self.nfs.dispatch_count() != before {
                                 OpError::failed(cause, None)
                             } else {
                                 OpError::not_attempted(cause)
@@ -1291,7 +1304,8 @@ impl NfsVecFs {
                         fh: op.fh.clone(),
                         stateid: op.stateid,
                         offset: op.offset + progress[wire] as u64,
-                        data: &op.data[progress[wire]..],
+                        data: &op.data[progress[wire]
+                            ..op.data.len().min(progress[wire].saturating_add(wire_limit))],
                     }
                 })
                 .collect();
@@ -1688,6 +1702,7 @@ impl NfsVecFs {
         if writes.iter().all(|write| write.file().is_fd()) {
             return self.vwrite_batch_nfs(writes);
         }
+        self.nfs.ensure_sequence_fits(writes.len())?;
         // Cursor/end/append offsets depend on preceding writes. Resolve
         // them at execution time while retaining every group's outcomes.
         let dependent_offsets = writes.iter().any(|write| {
@@ -2497,6 +2512,41 @@ mod descriptor_outcome_tests {
             )
             .unwrap();
         let fd = file.fd().unwrap();
+        fs.nfs.set_max_compound_bytes(1);
+        let _ = crate::compound::thread_compound_stats();
+        let reads = [ReadOp::new(file.clone(), VfOffset::End, 1)];
+        let mut buffer = [0];
+        assert!(fs.descriptor_read_results(&reads).is_err());
+        assert!(
+            fs.descriptor_read_into_results(&reads, &mut [&mut buffer])
+                .is_err()
+        );
+        assert!(
+            fs.vwrite_batch_nfs(&[WriteOp::new(&file, VfOffset::End, b"x".as_slice())])
+                .is_err()
+        );
+        assert_eq!(crate::compound::thread_compound_stats().0, 0);
+        fs.nfs.set_max_compound_bytes(1100);
+        fs.set_merged_mode("full");
+        let named = fs
+            .read_unrecovered(&[ReadOp::from_os_path(&path, VfOffset::End, 1)])
+            .unwrap();
+        assert_eq!(
+            named[0].as_ref().unwrap_err().state(),
+            FailureState::NotAttempted
+        );
+        let read = fs.descriptor_read_results(&reads).unwrap();
+        let write = fs
+            .vwrite_batch_nfs(&[WriteOp::new(&file, VfOffset::End, b"x".as_slice())])
+            .unwrap();
+        for error in [
+            read[0].as_ref().unwrap_err(),
+            write[0].as_ref().unwrap_err(),
+        ] {
+            assert_eq!(error.state(), FailureState::NotAttempted);
+        }
+        assert_eq!(crate::compound::thread_compound_stats().0, 0);
+        fs.nfs.set_max_compound_bytes(0);
         let fh = std::mem::replace(
             &mut fs.open_files.get_mut(&fd).unwrap().fh,
             crate::client::NfsFh::test_from_bytes([1]),
@@ -2540,6 +2590,29 @@ mod descriptor_outcome_tests {
             .unwrap();
         assert!(failed[0].is_err());
         assert_eq!(fs.open_files[&fd].cur_offset, before);
+        // A tiny but usable request budget must not create one planned
+        // operation per byte. READ data travels in the response.
+        fs.nfs.set_max_compound_bytes(2048);
+        let reads = [ReadOp::at(file.clone(), 3, 1024)];
+        assert!(fs.descriptor_read_plan(&reads).ops.len() <= 4);
+        let data = [7; 1024];
+        let _ = crate::compound::thread_compound_stats();
+        let result = fs
+            .vwrite_batch_nfs(&[WriteOp::new(&file, VfOffset::Cur, data.as_slice())])
+            .unwrap();
+        assert_eq!(result[0].as_ref().unwrap().bytes_written, data.len());
+        assert!(crate::compound::thread_compound_stats().0 <= 5);
+        let result = fs.descriptor_read_results(&reads).unwrap();
+        assert_eq!(result[0].as_ref().unwrap().data, data);
+        fs.nfs.set_max_compound_bytes(1536);
+        let tail = [8; 259];
+        let result = fs
+            .vwrite_batch_nfs(&[WriteOp::new(&file, VfOffset::Cur, tail.as_slice())])
+            .unwrap();
+        assert_eq!(result[0].as_ref().unwrap().bytes_written, tail.len());
+        assert_eq!(fs.open_files[&fd].cur_offset, 3 + 1024 + 259);
+        assert_eq!(fs.read_raw_impl(&file, 3 + 1024, 259).unwrap(), tail);
+        fs.nfs.set_max_compound_bytes(0);
         fs.close_impl(&file).unwrap();
         fs.unlink_impl(&path).unwrap();
     }
