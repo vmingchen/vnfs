@@ -16,7 +16,7 @@ import tempfile
 import threading
 import uuid
 import weakref
-from collections import OrderedDict, deque, namedtuple
+from collections import Counter, OrderedDict, deque, namedtuple
 from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
@@ -4833,24 +4833,32 @@ class _DeferredWriteFile:
         self._closed = True
         self._prepared = True
 
+    @property
+    def _pending_publication(self):
+        return not (self._committed or self._discard_pending or self._published)
+
     @staticmethod
-    def _check_append_snapshots(appends, files):
-        # A manually committed writer can finish after another writer seeded
-        # its append spool. Publishing that snapshot would undo the commit.
+    def _check_writers(files, history):
+        pending = [file for file in files if file._pending_publication]
+        appends = [file for file in pending if file._snapshot_at]
         if not appends:
             return
+        # A manually committed writer can finish after another writer seeded
+        # its append spool. Publishing that snapshot would undo the commit.
         oldest = min(file._snapshot_at for file in appends)
-        newer = [file for file in files if file._published_at > oldest]
-        if not newer:
+        newer = [file for file in history if file._published_at > oldest]
+        if len(pending) == 1 and not newer:
             return
-        paths = list(dict.fromkeys(file.path for file in appends + newer))
+        paths = list(dict.fromkeys(file.path for file in pending + newer))
         keys = appends[0].fs._transaction_entry_keys(paths) if len(paths) > 1 else {}
         latest = {}
         for file in newer:
             key = keys.get(file.path, file.path)
             latest[key] = max(latest.get(key, 0), file._published_at)
+        writers = Counter(keys.get(file.path, file.path) for file in pending)
         for file in appends:
-            if latest.get(keys.get(file.path, file.path), 0) > file._snapshot_at:
+            key = keys.get(file.path, file.path)
+            if writers[key] > 1 or latest.get(key, 0) > file._snapshot_at:
                 raise ValueError(
                     f"transactional append requires a single writer for {file.path!r}"
                 )
@@ -4865,6 +4873,19 @@ class _DeferredWriteFile:
 
     @staticmethod
     def finalize_many(files):
+        files = list(files)
+        if files:
+            fs = files[0].fs
+            for file in files:
+                file._check_process()
+                if file.fs is not fs:
+                    raise ValueError("staged files must share a filesystem")
+            history = fs.transaction.files if fs._intrans else files
+            _DeferredWriteFile._check_writers(files, history)
+        _DeferredWriteFile._publish_prepared(files)
+
+    @staticmethod
+    def _publish_prepared(files):
         pending = [
             (index, file) for index, file in enumerate(files) if not file._committed
         ]
@@ -4875,17 +4896,8 @@ class _DeferredWriteFile:
             if not file._published and not file._prepared:
                 raise ValueError("staged file is not prepared")
         fs = pending[0][1].fs
-        if fs._intrans:
-            # Manual finalization runs before transaction completion drains
-            # the enrolled writers. Check ownership before resolving aliases.
-            _DeferredWriteFile._check_append_snapshots(
-                [
-                    file
-                    for _, file in pending
-                    if file._snapshot_at and not file._published
-                ],
-                fs.transaction.files,
-            )
+        if any(file.fs is not fs for _, file in pending):
+            raise ValueError("staged files must share a filesystem")
         with fs._cache_mutation(
             (file.path for _, file in pending if not file._published),
             namespace=True,
@@ -5042,36 +5054,11 @@ class _VfsiTransaction(Transaction):
             try:
                 if inherited:
                     raise ConnectionError("transaction is unusable after fork")
-                pending = [
-                    file
-                    for file in files
-                    if not file._committed
-                    and not file._discard_pending
-                    and not file._published
-                ]
-                appends = [file for file in pending if "a" in file.mode]
-                _DeferredWriteFile._check_append_snapshots(appends, files)
-                if len(pending) > 1 and appends:
-                    paths = list(dict.fromkeys(file.path for file in pending))
-                    target = pending[0].fs
-                    keys = (
-                        target._transaction_entry_keys(paths) if len(paths) > 1 else {}
-                    )
-                    appending_by_path = {}
-                    for file in pending:
-                        path = keys.get(file.path, file.path)
-                        appending = "a" in file.mode
-                        if path in appending_by_path and (
-                            appending or appending_by_path[path]
-                        ):
-                            raise ValueError(
-                                f"transactional append requires a single writer for {file.path!r}"
-                            )
-                        appending_by_path[path] = appending
+                _DeferredWriteFile._check_writers(files, files)
                 for file in files:
                     file.prepare()
                     prepared.append(file)
-                _DeferredWriteFile.finalize_many(prepared)
+                _DeferredWriteFile._publish_prepared(prepared)
             except BaseException as error:
                 try:
                     _DeferredWriteFile.discard_many(files)
@@ -5938,7 +5925,7 @@ class VfsiFileSystem(AbstractFileSystem):
 
         keys = self._canonical_entry_keys(paths, ignores_case=ignores_case)
         if keys is None:
-            raise ValueError("cannot resolve transactional append destination aliases")
+            raise ValueError("cannot resolve transaction destination aliases")
         return keys
 
     def _evict_dircache(
@@ -10401,9 +10388,18 @@ class VfsiFileSystem(AbstractFileSystem):
 
         # Existing staged content already creates this name. Enroll an
         # exclusive create only after the native touch and its cache guard.
-        if stage_create and not any(
-            file.path == internal for file in self.transaction.files
-        ):
+        if stage_create:
+            pending = {
+                file.path
+                for file in self.transaction.files
+                if file._pending_publication
+            }
+            if internal in pending:
+                return
+            if pending:
+                keys = self._transaction_entry_keys([internal, *pending])
+                if any(keys[path] == keys[internal] for path in pending):
+                    return
             self._write_batch([internal], [b""], mode="create")
 
     def symlink(self, target, path, **kwargs):
@@ -10412,10 +10408,8 @@ class VfsiFileSystem(AbstractFileSystem):
         if isinstance(protocols, str):
             protocols = (protocols,)
         scheme, _, suffix = target.partition(":")
-        if (
-            target.startswith("/")
-            or (scheme.lower() in protocols and suffix.startswith("/"))
-            or (scheme in protocols and suffix.startswith(":"))
+        if target.startswith("/") or (
+            scheme.lower() in protocols and suffix.startswith("/")
         ):
             # Registered URL targets and absolute names use the configured
             # root. Relative names (including ordinary colon names) stay literal.

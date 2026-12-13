@@ -720,3 +720,21 @@ def test_append_snapshot_cannot_replace_newer_manual_publication(
                 pytest.fail("manual append replaced a newer publication")
     assert fs.cat_file("/dir/file") == b"published"
     assert not fs.exists(append.temp_path)
+
+
+@pytest.mark.parametrize("alias", [True, False])
+def test_manual_batch_checks_append_conflict_before_rename(fs, alias):
+    fs.mkdir("/dir")
+    fs.symlink("/dir", "/alias")
+    fs.pipe_file("/dir/file", b"original")
+    with pytest.raises(ValueError, match="single writer"):
+        with fs.transaction:
+            writer = fs.open("/dir/file", "wb")
+            writer.write(b"replacement")
+            append = fs.open("/alias/file" if alias else "/dir/file", "ab")
+            append.write(b"tail")
+            writer.prepare()
+            append.prepare()
+            writer.finalize_many([writer, append])
+            pytest.fail("batch published conflicting snapshots")
+    assert fs.cat_file("/dir/file") == b"original"

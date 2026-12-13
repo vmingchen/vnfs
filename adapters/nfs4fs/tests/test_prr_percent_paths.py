@@ -70,7 +70,7 @@ def test_symlink_target_uses_registered_url_parsing(fs, url):
     assert fs.cat_file("/link") == b"literal percent"
 
 
-@pytest.mark.parametrize("name", ["nfs4:literal", "NFS4::literal"])
+@pytest.mark.parametrize("name", ["nfs4:literal", "NFS4::literal", "nfs4::literal"])
 def test_relative_symlink_target_keeps_a_literal_colon(fs, name):
     fs.pipe_file("/" + name, b"relative")
     fs.symlink(name, "/link")

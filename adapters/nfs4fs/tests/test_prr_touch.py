@@ -158,3 +158,16 @@ def test_transactional_touch_does_not_stage_after_cache_failure(dummy_fs, monkey
     assert fs.cat_file("/healthy") == b"prior successful write"
     assert not fs.exists("/failed")
     assert not fs._client._fds
+
+
+@pytest.mark.parametrize("discard", [True, False])
+def test_transactional_touch_tracks_only_pending_aliases(fs, discard):
+    fs.mkdir("/dir")
+    fs.symlink("/dir", "/alias")
+    with fs.transaction:
+        writer = fs.open("/dir/file", "wb")
+        writer.write(b"staged")
+        if discard:
+            writer.discard()
+        fs.touch("/dir/file" if discard else "/alias/file", truncate=False)
+    assert fs.cat_file("/dir/file") == (b"" if discard else b"staged")
