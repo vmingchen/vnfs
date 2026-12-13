@@ -72,7 +72,9 @@ def paired_medians(report, regime, field, variants):
     pairs = None
     for variant in variants:
         samples = [s for s in report['samples'] if s['regime'] == regime and s[field] == variant]
-        timings = [s['elapsed_ns'] / 1e6 for s in samples if s['phase'] == 'timing']
+        timings = [s.get('elapsed_ns') for s in samples if s['phase'] == 'timing']
+        if any(type(ns) is not int or ns <= 0 for ns in timings):
+            raise ValueError('invalid timing sample')
         counts = [s['wire']['rpc_calls'] for s in samples if s['phase'] == 'capture']
         if len(timings) < 3 or not counts:
             raise ValueError('insufficient publishable samples')
@@ -80,7 +82,7 @@ def paired_medians(report, regime, field, variants):
         if len(current) != len(samples) or (pairs is not None and current != pairs):
             raise ValueError('mismatched sample pairs')
         pairs = current
-        values.append((statistics.median(timings), statistics.median(counts)))
+        values.append((statistics.median(timings) / 1e6, statistics.median(counts)))
     return values
 
 

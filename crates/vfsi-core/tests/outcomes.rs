@@ -561,3 +561,32 @@ fn owned_native_reads_reject_foreign_results_and_misassociated_progress() {
     assert_eq!(progress.offset(), 8);
     assert_eq!(progress.data(), Some(b"y".as_slice()));
 }
+
+#[test]
+fn owned_reads_require_progress_only_for_nonempty_requests_before_eof() {
+    use vfsi_core::{FailureState, ReadIntoResult, ReadOp, VfOffset};
+    let reads = [1, 0, 1].map(|len| ReadOp::from_fd(10, VfOffset::At(0), len));
+    let results = vfsi_core::internal::read_with_owned_buffers(&reads, |requests, _| {
+        Ok(requests
+            .iter()
+            .enumerate()
+            .map(|(index, request)| {
+                Ok(ReadIntoResult {
+                    file: request.file.clone(),
+                    offset: 0,
+                    bytes_read: 0,
+                    eof: index == 2,
+                })
+            })
+            .collect())
+    })
+    .unwrap();
+    let error = results[0].as_ref().unwrap_err();
+    assert_eq!(error.state(), FailureState::Unknown);
+    assert_eq!(
+        transport_kind(error.cause()),
+        Some(TransportKind::InvalidReply)
+    );
+    assert!(!results[1].as_ref().unwrap().eof);
+    assert!(results[2].as_ref().unwrap().eof);
+}

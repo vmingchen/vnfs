@@ -2526,32 +2526,13 @@ impl HandleBackend for LocalBackend {
                 }
             }
         }
-        let mut results = if prepared.is_empty() {
+        let results = if prepared.is_empty() {
             Vec::new()
         } else {
             self.io
                 .sync(&prepared, matches!(mode, vfsi_core::api::SyncMode::Data))
         };
-        if results.len() > prepared.len() {
-            results = prepared
-                .iter()
-                .map(|_| {
-                    Err(OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply(
-                            "too many synchronization outcomes",
-                        ),
-                        None,
-                    ))
-                })
-                .collect();
-        } else {
-            results.resize_with(prepared.len(), || {
-                Err(OpError::unknown(
-                    vfsi_core::internal::errors::invalid_reply("missing synchronization outcome"),
-                    None,
-                ))
-            });
-        }
+        let mut results = vfsi_core::internal::vec_result_slots(Ok(results), prepared.len());
         for result in &mut results {
             if result
                 .as_ref()

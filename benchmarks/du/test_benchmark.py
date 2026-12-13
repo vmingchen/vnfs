@@ -338,6 +338,11 @@ class BenchmarkTests(unittest.TestCase):
                     pair=0, wire={'rpc_calls': 1}))
             return dict(candidate={}, regimes={'native': {}}, samples=samples)
         self.assertIn('1.000', table(report()))
+        for value in [0, -1, True, None, float('nan'), float('inf')]:
+            data = report()
+            data['samples'][0]['elapsed_ns'] = value
+            with self.assertRaisesRegex(ValueError, 'invalid timing sample'):
+                table(data)
         data = report()
         data['samples'][-1]['pair'] = 1
         with self.assertRaisesRegex(ValueError, 'mismatched sample pairs'):

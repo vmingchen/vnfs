@@ -313,32 +313,10 @@ impl<F: VectorBackend> FsClient<F> {
         }
         if !descriptors.is_empty() {
             let result = self.lock()?.vclose_impl(&descriptors);
-            let mut results = match result {
-                Ok(results) if results.len() <= descriptors.len() => results,
-                Ok(_) => descriptors
-                    .iter()
-                    .map(|_| {
-                        Err(OpError::unknown(
-                            vfsi_core::internal::errors::invalid_reply("too many close outcomes"),
-                            None,
-                        ))
-                    })
-                    .collect(),
-                Err(error) => {
-                    if positions.len() == files.len() {
-                        return Err(error);
-                    }
-                    vfsi_core::internal::errors::fanout(error, descriptors.len())
-                        .map(|error| Err(OpError::not_attempted(error)))
-                        .collect()
-                }
+            let results = match result {
+                Err(error) if positions.len() == files.len() => return Err(error),
+                result => vfsi_core::internal::vec_result_slots(result, descriptors.len()),
             };
-            results.resize_with(descriptors.len(), || {
-                Err(OpError::unknown(
-                    vfsi_core::internal::errors::invalid_reply("missing close outcome"),
-                    None,
-                ))
-            });
             for (index, result) in positions.into_iter().zip(results) {
                 let result = match result {
                     Err(error) if error.progress().is_some() => Err(OpError::unknown(

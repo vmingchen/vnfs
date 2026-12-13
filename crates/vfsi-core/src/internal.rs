@@ -566,6 +566,7 @@ pub fn read_with_owned_buffers(
             Ok(read)
                 if read.file == request.file
                     && read.bytes_read <= data.len()
+                    && (request.length == 0 || read.bytes_read != 0 || read.eof)
                     && read.offset.checked_add(read.bytes_read as u64).is_some()
                     && !matches!(request.offset, VfOffset::At(offset) if offset != read.offset) =>
             {
@@ -578,7 +579,7 @@ pub fn read_with_owned_buffers(
                 })
             }
             Ok(_) => Err(OpError::unknown(
-                errors::invalid_reply("invalid buffered read file, offset or length"),
+                errors::invalid_reply("invalid buffered read file, offset, length or progress"),
                 None,
             )),
             Err(error) => {

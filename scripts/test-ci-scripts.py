@@ -1334,6 +1334,19 @@ if kind != "missing" or pair == 0:
         after['cases'][0]['p50_ns'] = 50
         ratios, _ = self.paired.metrics(before, after)
         self.assertEqual(ratios, {'uring/read': 2})
+        self.assertEqual(self.paired.metrics(None, None), ({}, None))
+        empty = dict(before, cases=[])
+        with self.assertRaisesRegex(RuntimeError, 'empty structured report'):
+            self.paired.metrics(empty, empty)
+        for ns in (0, -1, True, None, float('nan'), float('inf'), 2**64):
+            invalid = dict(before, cases=[dict(case, p50_ns=ns)])
+            for args in [(before, invalid), (invalid, after)]:
+                with self.subTest(ns=ns), self.assertRaisesRegex(RuntimeError, 'invalid operation timing'):
+                    self.paired.metrics(*args)
+        ambiguous = dict(before, cases=[dict(case, backend='a/b', case='c'),
+                                        dict(case, backend='a', case='b/c')])
+        with self.assertRaisesRegex(RuntimeError, 'ambiguous'):
+            self.paired.metrics(ambiguous, ambiguous)
         after['cases'][0]['rounds'] = 19
         with self.assertRaisesRegex(RuntimeError, 'geometry'):
             self.paired.metrics(before, after)
