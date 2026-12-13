@@ -5780,22 +5780,40 @@ class VfsiFileSystem(AbstractFileSystem):
             **kwargs,
         )
 
-    def glob(self, path, *args, **kwargs):
-        # fsspec checks the trailing separator before stripping the protocol:
-        # it means directories only, and must survive path normalization.
+    @classmethod
+    def _directory_operand(cls, path):
+        """Check for a trailing slash before normalization removes it."""
+        # Plain filenames containing %2F stay literal. Only registered URLs
+        # decode percent escapes, and only the final escape can yield a slash.
+        return path.endswith("/") or (
+            path.endswith(("%2F", "%2f")) and cls._decode_path(path).endswith("/")
+        )
+
+    def _strip_pattern(self, path, *, explicit_glob=False):
+        # fsspec uses the trailing separator to select directories only.
+        # Preserve that distinction until glob sees the normalized pattern.
         path = _path_string(path)
-        directories_only = isinstance(path, str) and path.endswith("/")
-        path = self._checked_strip_protocol(path)
-        if directories_only and path != "/":
-            path += "/"
-        return super().glob(path, *args, **kwargs)
+        internal = self._checked_strip_protocol(path)
+        if (
+            isinstance(path, str)
+            and internal != "/"
+            and self._directory_operand(path)
+            and (explicit_glob or has_magic(internal))
+        ):
+            return internal + "/"
+        return internal
+
+    def glob(self, path, *args, **kwargs):
+        return super().glob(
+            self._strip_pattern(path, explicit_glob=True), *args, **kwargs
+        )
 
     def expand_path(
         self, path, recursive=False, maxdepth=None, assume_literal=False, **kwargs
     ):
         return _expand_paths(
             self,
-            self._checked_strip_protocol,
+            self._checked_strip_protocol if assume_literal else self._strip_pattern,
             path,
             recursive,
             maxdepth,
@@ -7199,7 +7217,12 @@ class VfsiFileSystem(AbstractFileSystem):
                 start=kwargs.get("start"),
                 end=kwargs.get("end"),
             )
-        internals = [self._checked_strip_protocol(entry) for entry in path]
+        strip = (
+            self._checked_strip_protocol
+            if kwargs.get("assume_literal")
+            else self._strip_pattern
+        )
+        internals = [strip(entry) for entry in path]
         # Expand the whole selection together: an unmatched glob is not a
         # missing literal, and overlapping selections must consume the read
         # budget and report progress only once per canonical path.
@@ -8134,7 +8157,7 @@ class VfsiFileSystem(AbstractFileSystem):
             exists = source_is_str and (
                 source_is_file
                 if source_is_glob
-                else dest_is_dir and not trailing_sep(rpath)
+                else dest_is_dir and not self._directory_operand(rpath)
             )
             lpaths = other_paths(
                 rpaths,
@@ -8442,7 +8465,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     return
             source_is_file = len(lpaths) == 1
             dest_is_dir = isinstance(rpath, str) and (
-                trailing_sep(rpath) or self.isdir(rpath)
+                self._directory_operand(rpath) or self.isdir(rpath)
             )
             rpath = (
                 self._checked_strip_protocol(rpath)
@@ -9776,8 +9799,8 @@ class VfsiFileSystem(AbstractFileSystem):
             and not source_is_glob
             and recursive
             and maxdepth is None
-            and not path1.endswith("/")
-            and not (isinstance(path2, str) and path2.endswith("/"))
+            and not self._directory_operand(path1)
+            and not self._directory_operand(path2)
         ):
             src = self._checked_strip_protocol(path1)
             dst = self._checked_strip_protocol(path2)
@@ -9846,12 +9869,12 @@ class VfsiFileSystem(AbstractFileSystem):
                 return
         source_is_file = len(paths1) == 1
         dest_is_dir = isinstance(path2, str) and (
-            trailing_sep(path2) or self.isdir(path2)
+            self._directory_operand(path2) or self.isdir(path2)
         )
         exists = source_is_str and (
             source_is_file
             if source_is_glob
-            else dest_is_dir and not trailing_sep(path1)
+            else dest_is_dir and not self._directory_operand(path1)
         )
         # Decode the destination before appending literal source names.
         # Otherwise a basename such as %61 would turn into a different file.

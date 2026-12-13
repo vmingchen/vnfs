@@ -423,3 +423,32 @@ def test_literal_transfer_preserves_single_destination(fs, tmp_path):
     assert fs.cat_file("/copy") == b"data"
     fs.get("/a[1]", tmp_path / "out", assume_literal=True)
     assert (tmp_path / "out").read_bytes() == b"data"
+
+
+def test_encoded_trailing_slash_selects_directory_contents(fs, tmp_path):
+    fs.mkdir("/src")
+    fs.mkdir("/dst")
+    fs.pipe_file("/src/item", b"contents")
+    fs.pipe_file("/file", b"regular")
+    assert fs.glob("nfs4:///*%2F") == fs.glob("nfs4:///*/")
+    assert fs.expand_path("nfs4:///*%2F") == ["/dst", "/src"]
+    assert fs.cat(["nfs4:///*%2F"], recursive=True) == {"/src/item": b"contents"}
+    fs.copy("nfs4:///src%2f", "/dst", recursive=True)
+    assert fs.find("/dst") == ["/dst/item"]
+    fs.get("nfs4:///src%2F", tmp_path, recursive=True)
+    assert (tmp_path / "item").read_bytes() == b"contents"
+
+
+def test_encoded_destination_slash_is_url_only(fs, tmp_path):
+    fs.auto_mkdir = True
+    fs.pipe_file("/file", b"data")
+    fs.copy("/file", "nfs4:///new%2F")
+    assert fs.cat_file("/new/file") == b"data"
+    local = tmp_path / "item"
+    local.write_bytes(b"upload")
+    fs.put(local, "nfs4:///upload%2f")
+    assert fs.cat_file("/upload/item") == b"upload"
+    fs.copy("/file", "/literal%2F")
+    assert fs.cat_file("/literal%2F") == b"data"
+    fs.copy("/file", "nfs4:///quoted%252F")
+    assert fs.cat_file("/quoted%2F") == b"data"
