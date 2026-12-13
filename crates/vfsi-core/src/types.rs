@@ -1021,6 +1021,20 @@ impl DirEntry {
         self.path.file_name()
     }
 
+    /// Check the final name and parent with a single reverse component scan.
+    pub(crate) fn is_child_of(&self, parent: &Path) -> bool {
+        let mut components = self.path.components();
+        if !matches!(
+            components.next_back(),
+            Some(std::path::Component::Normal(_))
+        ) {
+            return false;
+        }
+        let actual = components.as_path();
+        // Skip component normalization for byte-identical parents.
+        actual.as_os_str() == parent.as_os_str() || actual == parent
+    }
+
     pub fn file_type(&self) -> VfType {
         self.metadata.file_type()
     }

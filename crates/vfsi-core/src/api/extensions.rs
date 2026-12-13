@@ -1978,9 +1978,10 @@ fn checked_pages<F: Vfsi + ?Sized, P: AsRef<Path>, C: Into<crate::api::ListDirCo
             page.path == root
         };
         if !valid_path
-            || page.entries.iter().any(|entry| {
-                entry.file_name().is_none() || entry.path().parent() != Some(page.path.as_path())
-            })
+            || page
+                .entries
+                .iter()
+                .any(|entry| !entry.is_child_of(&page.path))
         {
             return Err(crate::internal::errors::invalid_reply(
                 "invalid directory visitor page",

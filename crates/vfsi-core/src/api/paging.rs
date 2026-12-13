@@ -221,9 +221,7 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
                     if listing.path != path
                         || listing.entries.len() > size
                         || (listing.entries.is_empty() && next.is_some())
-                        || listing.entries.iter().any(|entry| {
-                            entry.file_name().is_none() || entry.path().parent() != Some(path)
-                        })
+                        || listing.entries.iter().any(|entry| !entry.is_child_of(path))
                     {
                         return Err(invalid("invalid directory page parent or progress"));
                     }
@@ -335,10 +333,10 @@ pub(super) fn fallback_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
         };
         let valid = (|| -> Result<usize> {
             if pending[index] != listing.path
-                || listing.entries.iter().any(|entry| {
-                    entry.file_name().is_none()
-                        || entry.path().parent() != Some(listing.path.as_path())
-                })
+                || listing
+                    .entries
+                    .iter()
+                    .any(|entry| !entry.is_child_of(&listing.path))
             {
                 return Err(crate::internal::errors::invalid_reply(
                     "invalid directory page parent",
@@ -452,7 +450,7 @@ pub(super) fn collect_directory<F: Vfsi + ?Sized>(
                 .listing
                 .entries
                 .iter()
-                .any(|entry| entry.file_name().is_none() || entry.path().parent() != Some(path))
+                .any(|entry| !entry.is_child_of(path))
         {
             return Err(crate::internal::errors::invalid_reply(
                 "invalid directory page progress",
@@ -522,6 +520,23 @@ mod tests {
                 ..Default::default()
             }),
         )
+    }
+
+    #[test]
+    fn child_validation_preserves_path_component_semantics() {
+        for child in [
+            "", "/", ".", "..", "a", "./a", "/a", "/a/b", "/a//b/.", "/a/..", "a/../b",
+        ] {
+            let item = entry(child);
+            for parent in ["", "/", ".", "/a", "/a/", "/a/.", "a/..", "a"] {
+                let path = std::path::Path::new(parent);
+                assert_eq!(
+                    item.is_child_of(path),
+                    item.file_name().is_some() && item.path().parent() == Some(path),
+                    "child {child:?}, parent {parent:?}"
+                );
+            }
+        }
     }
 
     #[test]
