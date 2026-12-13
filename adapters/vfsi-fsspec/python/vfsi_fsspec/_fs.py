@@ -4632,7 +4632,7 @@ class _DeferredWriteFile:
             self._stage_owned = False
             self._staging_error = None
             self._published = False
-            self._published_at = 0
+            self._publication_attempt = 0
             self._snapshot_at = next(self._events) if "a" in mode else None
             parent = posixpath.dirname(path) or "/"
             # Keep the staging component independent of the destination length;
@@ -4846,7 +4846,14 @@ class _DeferredWriteFile:
         # A manually committed writer can finish after another writer seeded
         # its append spool. Publishing that snapshot would undo the commit.
         oldest = min(file._snapshot_at for file in appends)
-        newer = [file for file in history if file._published_at > oldest]
+        # A failed batch may have published any sibling, even after the
+        # reported failure. A writer's own retry is not a competing writer.
+        current = set(appends)
+        newer = [
+            file
+            for file in history
+            if file._publication_attempt > oldest and file not in current
+        ]
         if len(pending) == 1 and not newer:
             return
         paths = list(dict.fromkeys(file.path for file in pending + newer))
@@ -4854,7 +4861,7 @@ class _DeferredWriteFile:
         latest = {}
         for file in newer:
             key = keys.get(file.path, file.path)
-            latest[key] = max(latest.get(key, 0), file._published_at)
+            latest[key] = max(latest.get(key, 0), file._publication_attempt)
         writers = Counter(keys.get(file.path, file.path) for file in pending)
         for file in appends:
             key = keys.get(file.path, file.path)
@@ -4913,6 +4920,7 @@ class _DeferredWriteFile:
                     _DeferredWriteFile.discard_many(file for _, file in run)
                 elif exclusive:
                     for index, file in run:
+                        file._publication_attempt = next(file._events)
                         try:
                             fs._client.hardlink(
                                 fs._native_path(file.temp_path),
@@ -4922,11 +4930,15 @@ class _DeferredWriteFile:
                             file._label_publication_error(error, index)
                             raise
                         file._published = True
-                        file._published_at = next(file._events)
                         file._closed = True
                         file.discard()  # unlink only our staging name and close spool
                 else:
                     batch = list(run)
+                    # Record dispatch independently of cleanup ownership. A
+                    # timeout or interruption can hide successful renames.
+                    attempt = next(_DeferredWriteFile._events)
+                    for _, file in batch:
+                        file._publication_attempt = attempt
                     try:
                         fs._client.rename_many(
                             [
@@ -4947,7 +4959,6 @@ class _DeferredWriteFile:
                     # that may fail and be retried.
                     for _, file in batch:
                         file._published = True
-                        file._published_at = next(file._events)
                         file._closed = True
                         file._prepared = False
                         file._stage_owned = False

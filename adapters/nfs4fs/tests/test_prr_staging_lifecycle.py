@@ -738,3 +738,50 @@ def test_manual_batch_checks_append_conflict_before_rename(fs, alias):
             writer.finalize_many([writer, append])
             pytest.fail("batch published conflicting snapshots")
     assert fs.cat_file("/dir/file") == b"original"
+
+
+@pytest.mark.parametrize("method", ["rename_many", "hardlink"])
+def test_uncertain_publication_invalidates_older_append(fs, monkeypatch, method):
+    exclusive = method == "hardlink"
+    if not exclusive:
+        fs.pipe_file("/file", b"original")
+    publish = getattr(fs._client, method)
+
+    def lose_reply(*args):
+        publish(*args)
+        raise TimeoutError("publication reply lost")
+
+    with pytest.raises(ValueError, match="single writer"):
+        with fs.transaction:
+            append = fs.open("/file", "ab")
+            append.write(b"tail")
+            writer = fs.open("/file", "xb" if exclusive else "wb")
+            writer.write(b"replacement")
+            with monkeypatch.context() as patch:
+                patch.setattr(fs._client, method, lose_reply)
+                with pytest.raises(TimeoutError):
+                    writer.commit()
+            writer.discard()
+    assert fs.cat_file("/file") == b"replacement"
+    assert not fs.exists(writer.temp_path)
+
+
+def test_partial_rename_invalidates_older_append(dummy_fs):
+    fs = dummy_fs
+    fs.pipe_file("/file", b"original")
+    fs.mkdir("/dir")
+    with pytest.raises(ValueError, match="single writer"):
+        with fs.transaction:
+            append = fs.open("/file", "ab")
+            append.write(b"tail")
+            first = fs.open("/file", "wb")
+            first.write(b"published")
+            second = fs.open("/dir", "wb")
+            first.prepare()
+            second.prepare()
+            with pytest.raises(IsADirectoryError):
+                first.finalize_many([first, second])
+            first.discard()
+            second.discard()
+            assert fs.cat_file("/file") == b"published"
+    assert fs.cat_file("/file") == b"published"

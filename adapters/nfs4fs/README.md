@@ -455,6 +455,10 @@ visible when the TTL expires or when the caller requests a refresh. Use
   of file size. `put_file` creates missing parents during commit preparation.
   Nested transaction starts on the same filesystem raise `RuntimeError`.
   A transactional append requires a single staged writer for its destination.
+  A manually prepared writer accepts no further writes. If another writer
+  attempted to publish the same entry after an append captured its contents,
+  committing that stale append raises `ValueError`, even if the publication
+  reply was lost.
   If other destinations are staged in the same transaction, their parent
   aliases must resolve before publication. Update modes containing `+` and directory uploads are rejected within
   a transaction before mutation. Other namespace operations such as `mkdir`
