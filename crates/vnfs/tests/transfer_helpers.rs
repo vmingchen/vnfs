@@ -11,6 +11,8 @@ use vnfs::{directory::*, error::*, files::*, helpers::*, posix::*};
 enum Fault {
     None,
     StreamOffset(u64),
+    IgnoreStreamStop,
+    InvalidStreamIndex,
     ShortRead,
     EarlyEof(usize),
     ShortNativeCopy,
@@ -634,6 +636,18 @@ impl Vfsi for Harness {
         c: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
     ) -> vfsi_core::VecResult<StreamCompletion> {
         self.calls.borrow_mut().stream_calls += 1;
+        if self.fault.get() == Fault::InvalidStreamIndex {
+            let mut callback = c;
+            let _ = callback(1, 0, b"abc");
+            let _ = callback(0, 0, b"abc");
+            return Ok(vec![Ok(StreamCompletion::Complete)]);
+        }
+        if self.fault.get() == Fault::IgnoreStreamStop {
+            let mut callback = c;
+            let _ = callback(0, 0, b"abc");
+            let _ = callback(0, 0, b"abc");
+            return Ok(vec![Ok(StreamCompletion::Complete)]);
+        }
         if let Fault::StreamOffset(offset) = self.fault.get() {
             let mut callback = c;
             for (offset, data) in [(0, b"abc".as_slice()), (offset, b"def".as_slice())] {
@@ -3065,25 +3079,69 @@ fn tree_rejects_misplaced_writes_and_closes_the_batch() {
 
 #[test]
 fn writers_reject_oversized_chunks_before_writing() {
+    for fault in [Fault::StreamOffset(3), Fault::IgnoreStreamStop] {
+        let root = tempfile::tempdir().unwrap();
+        let fs = Harness::new(root.path());
+        fs.fault.set(fault);
+        let options = StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(2).unwrap());
+        let mut output = Vec::new();
+        let error = copy_to_writer(&fs, "/source", &mut output, options).unwrap_err();
+        assert_eq!(
+            vfsi_core::transport_kind(&error),
+            Some(TransportKind::InvalidReply)
+        );
+        assert!(output.is_empty());
+
+        let mut outputs = [Vec::new()];
+        let error = copy_to_writers(&fs, &["/source"], &mut outputs, options).unwrap_err();
+        assert_eq!(error.index(), Some(0));
+        assert_eq!(
+            vfsi_core::transport_kind(error.cause()),
+            Some(TransportKind::InvalidReply)
+        );
+        assert!(outputs[0].is_empty());
+        assert_eq!(fs.calls.borrow().stream_calls, 2);
+    }
+}
+
+#[test]
+fn interrupted_writers_are_never_called_again_after_a_stop() {
+    struct Interrupted(usize);
+    impl std::io::Write for Interrupted {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            self.0 += 1;
+            if self.0 == 1 {
+                Ok(1)
+            } else {
+                Err(std::io::Error::other("writer stopped"))
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            unreachable!()
+        }
+    }
     let root = tempfile::tempdir().unwrap();
     let fs = Harness::new(root.path());
-    fs.fault.set(Fault::StreamOffset(3));
-    let options = StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(2).unwrap());
+    fs.fault.set(Fault::IgnoreStreamStop);
+    let mut output = Interrupted(0);
+    assert!(copy_to_writer(&fs, "/source", &mut output, StreamOptions::new()).is_err());
+    assert_eq!(output.0, 2);
+    let mut outputs = [Interrupted(0)];
+    let error = copy_to_writers(&fs, &["/source"], &mut outputs, StreamOptions::new()).unwrap_err();
+    assert_eq!(error.index(), Some(0));
+    assert_eq!(outputs[0].0, 2);
+}
+
+#[test]
+fn invalid_stream_index_stops_delivery_even_if_the_producer_continues() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = Harness::new(root.path());
+    fs.fault.set(Fault::InvalidStreamIndex);
     let mut output = Vec::new();
-    let error = copy_to_writer(&fs, "/source", &mut output, options).unwrap_err();
+    let error = copy_to_writer(&fs, "/source", &mut output, StreamOptions::new()).unwrap_err();
     assert_eq!(
         vfsi_core::transport_kind(&error),
         Some(TransportKind::InvalidReply)
     );
     assert!(output.is_empty());
-
-    let mut outputs = [Vec::new()];
-    let error = copy_to_writers(&fs, &["/source"], &mut outputs, options).unwrap_err();
-    assert_eq!(error.index(), Some(0));
-    assert_eq!(
-        vfsi_core::transport_kind(error.cause()),
-        Some(TransportKind::InvalidReply)
-    );
-    assert!(outputs[0].is_empty());
-    assert_eq!(fs.calls.borrow().stream_calls, 2);
 }

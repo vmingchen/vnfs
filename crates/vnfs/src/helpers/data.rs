@@ -15,36 +15,17 @@ pub fn copy_to_writer(
     writer: &mut impl Write,
     options: StreamOptions,
 ) -> Result<u64> {
-    let path = path.as_ref();
-    let mut written = 0u64;
-    let mut write_error = None;
-    let completion = source.read_stream_with_options(path, options, |offset, data| {
-        let next = writer_chunk_end(written, offset, data.len(), options)?;
-        if let Err(error) = writer.write_all(data) {
-            write_error = Some(vfsi_core::internal::errors::with_context(
-                error,
-                "copy_to_writer",
-                path,
-            ));
-            return Ok(std::ops::ControlFlow::Break(()));
-        }
-        written = next;
-        Ok(std::ops::ControlFlow::Continue(()))
-    });
-    if let Some(error) = write_error {
-        return Err(error);
-    }
-    if completion? != StreamCompletion::Complete {
-        return Err(vfsi_core::internal::errors::with_context(
-            vfsi_core::internal::errors::transport(
-                vfsi_core::TransportKind::Other,
-                "incomplete source stream",
-            ),
-            "copy_to_writer",
-            path,
-        ));
-    }
-    Ok(written)
+    let mut written = [0];
+    copy_to_writers_ordered(
+        source,
+        &[path.as_ref()],
+        std::slice::from_mut(writer),
+        &mut written,
+        options,
+        "copy_to_writer",
+    )
+    .map_err(IndexedError::into_cause)?;
+    Ok(written[0])
 }
 
 /// Scheduling for [copy_to_writers]; ordered streaming is the default.
@@ -144,31 +125,41 @@ pub fn copy_to_writers<P: AsRef<Path>, W: Write>(
     if let Some(budget) = options.round_robin_bytes {
         return copy_to_writers_round_robin(source, paths, writers, options.stream, budget);
     }
-    copy_to_writers_ordered(source, paths, writers, options.stream)
+    let mut written = vec![0u64; paths.len()];
+    let paths: Vec<&Path> = paths.iter().map(AsRef::as_ref).collect();
+    copy_to_writers_ordered(
+        source,
+        &paths,
+        writers,
+        &mut written,
+        options.stream,
+        "copy_to_writers",
+    )?;
+    Ok(written)
 }
 
-fn copy_to_writers_ordered<P: AsRef<Path>, W: Write>(
+fn copy_to_writers_ordered<W: Write>(
     source: &impl Vfsi,
-    paths: &[P],
+    paths: &[&Path],
     writers: &mut [W],
+    written: &mut [u64],
     options: StreamOptions,
-) -> std::result::Result<Vec<u64>, IndexedError> {
-    let mut written = vec![0u64; paths.len()];
+    operation: &'static str,
+) -> std::result::Result<(), IndexedError> {
     let mut write_error = None;
-    let paths: Vec<&Path> = paths.iter().map(AsRef::as_ref).collect();
-    let completion = source.stream_batch(&paths, options, |index, offset, data| {
-        let Some(position) = written.get_mut(index) else {
-            return Err(vfsi_core::internal::errors::invalid_reply(
-                "invalid writer stream index",
-            ));
-        };
-        let next = writer_chunk_end(*position, offset, data.len(), options)?;
-        if let Err(error) = write_chunk(&mut writers[index], data, index, paths[index]) {
-            write_error = Some(error);
-            return Ok(std::ops::ControlFlow::Break(()));
-        }
-        *position = next;
-        Ok(std::ops::ControlFlow::Continue(()))
+    let completion = source.stream_batch(paths, options, |index, offset, data| {
+        Ok(deliver_until_error(&mut write_error, || {
+            let position = written.get_mut(index).ok_or_else(|| {
+                IndexedError::unattributed(vfsi_core::internal::errors::invalid_reply(
+                    "invalid writer stream index",
+                ))
+            })?;
+            let next = writer_chunk_end(*position, offset, data.len(), options)
+                .map_err(|error| IndexedError::at(index, error))?;
+            write_chunk(&mut writers[index], data, index, paths[index], operation)?;
+            *position = next;
+            Ok(())
+        }))
     });
     if let Some(error) = write_error {
         return Err(error);
@@ -188,13 +179,13 @@ fn copy_to_writers_ordered<P: AsRef<Path>, W: Write>(
                         vfsi_core::TransportKind::Other,
                         "incomplete source stream",
                     ),
-                    "copy_to_writers",
+                    operation,
                     paths[index],
                 ),
             ));
         }
     }
-    Ok(written)
+    Ok(())
 }
 
 // This engine uses the portable vector operations, so backend implementations
@@ -272,7 +263,13 @@ fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
                             )
                         })?;
                     if !data.is_empty() {
-                        write_chunk(&mut writers[index], data, index, opens[local].path())?;
+                        write_chunk(
+                            &mut writers[index],
+                            data,
+                            index,
+                            opens[local].path(),
+                            "copy_to_writers",
+                        )?;
                     }
                     written[index] = next;
                     if !result.eof() {
@@ -293,6 +290,22 @@ fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
         close?;
     }
     Ok(written)
+}
+
+// A producer that ignores Break must never replay a partially written
+// chunk or hide a validation failure behind a successful completion.
+fn deliver_until_error<E>(
+    failure: &mut Option<E>,
+    deliver: impl FnOnce() -> std::result::Result<(), E>,
+) -> std::ops::ControlFlow<()> {
+    if failure.is_none() {
+        *failure = deliver().err();
+    }
+    if failure.is_some() {
+        std::ops::ControlFlow::Break(())
+    } else {
+        std::ops::ControlFlow::Continue(())
+    }
 }
 
 fn writer_chunk_end(
@@ -316,11 +329,12 @@ fn write_chunk(
     data: &[u8],
     index: usize,
     path: &Path,
+    operation: &'static str,
 ) -> std::result::Result<(), IndexedError> {
     writer.write_all(data).map_err(|error| {
         IndexedError::at(
             index,
-            vfsi_core::internal::errors::with_context(error, "copy_to_writers", path),
+            vfsi_core::internal::errors::with_context(error, operation, path),
         )
     })
 }
