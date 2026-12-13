@@ -20,6 +20,7 @@ enum Fault {
     PrematureEof(usize),
     BadRead,
     BadWrite,
+    WrongWriteOffset,
     WrongOffset,
     LostWrite,
     Close,
@@ -394,6 +395,9 @@ impl Vfsi for Harness {
                     ))
                 })
                 .collect());
+        }
+        if self.fault.get() == Fault::WrongWriteOffset {
+            out[0].as_mut().unwrap().offset = 1;
         }
         if self.fault.get() == Fault::BadWrite {
             out[0].as_mut().unwrap().bytes_written += 1;
@@ -3037,4 +3041,24 @@ fn atomic_directory_move_keeps_uninspected_links_intact() {
     assert_eq!(summary.roots_renamed, 1);
     assert_eq!(summary.entries_skipped, 0);
     assert_eq!(fs.read_link("/dst/src/link").unwrap(), Path::new("target"));
+}
+
+#[test]
+fn tree_rejects_misplaced_writes_and_closes_the_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Harness::new(temp.path());
+    fs.fault.set(Fault::WrongWriteOffset);
+    let error = TreeBuilder::new()
+        .add_file("z", b"last")
+        .add_file("a", b"first")
+        .create(&fs, "/tree")
+        .unwrap_err();
+    assert_eq!(error.index(), Some(1));
+    assert_eq!(
+        vfsi_core::transport_kind(error.cause()),
+        Some(TransportKind::InvalidReply)
+    );
+    let calls = fs.calls.borrow();
+    assert_eq!(calls.writes, 1);
+    assert_eq!(calls.closes, 2);
 }
