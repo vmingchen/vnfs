@@ -179,3 +179,34 @@ def test_prepared_writer_freezes_staged_contents(dummy_fs, transaction):
             writer.commit()
     assert dummy_fs.cat_file("/file") == b"first"
     assert writer._spool.closed
+
+
+@pytest.mark.parametrize("mode", ["wb", "xb", "ab"])
+def test_failed_discard_never_publishes_on_transaction_exit(
+    dummy_fs, monkeypatch, mode
+):
+    fs = dummy_fs
+    if mode != "xb":
+        fs.pipe_file("/target", b"original")
+    with fs.transaction:
+        writer = fs.open("/target", mode)
+        writer.write(b"discarded")
+        writer.prepare()
+
+        def fail_remove(*args):
+            raise PermissionError(errno.EACCES, "stage removal failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(fs, "rm", fail_remove)
+            with pytest.raises(PermissionError):
+                writer.discard()
+        assert fs.exists(writer.temp_path)
+        if mode == "ab":
+            fs.pipe_file("/target", b"replacement")
+    assert not fs.exists(writer.temp_path)
+    if mode == "xb":
+        assert not fs.exists("/target")
+    else:
+        assert fs.cat_file("/target") == (
+            b"replacement" if mode == "ab" else b"original"
+        )

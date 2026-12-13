@@ -697,3 +697,26 @@ def test_staged_write_rejects_commit_during_progress(
     assert fs.cat_file("/prior") == b"keep"
     assert not fs.exists("/target")
     assert not fs._client._fds
+
+
+@pytest.mark.parametrize("manual", [True, False])
+@pytest.mark.parametrize("alias", [True, False])
+def test_append_snapshot_cannot_replace_newer_manual_publication(
+    dummy_fs, manual, alias
+):
+    fs = dummy_fs
+    fs.mkdir("/dir")
+    fs.symlink("/dir", "/alias")
+    fs.pipe_file("/dir/file", b"original")
+    with pytest.raises(ValueError, match="single writer"):
+        with fs.transaction:
+            writer = fs.open("/dir/file", "wb")
+            writer.write(b"published")
+            append = fs.open("/alias/file" if alias else "/dir/file", "ab")
+            append.write(b"-tail")
+            writer.commit()
+            if manual:
+                append.commit()
+                pytest.fail("manual append replaced a newer publication")
+    assert fs.cat_file("/dir/file") == b"published"
+    assert not fs.exists(append.temp_path)

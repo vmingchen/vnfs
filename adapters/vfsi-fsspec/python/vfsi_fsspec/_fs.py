@@ -25,7 +25,7 @@ from copy import copy
 from functools import partial
 from glob import has_magic
 from ipaddress import IPv6Address
-from itertools import groupby
+from itertools import count, groupby
 from stat import S_ISCHR, S_ISDIR, S_ISREG
 from stringprep import in_table_b1, map_table_b2
 from unicodedata import normalize, unidata_version
@@ -4598,6 +4598,8 @@ class _BufferGroup:
 class _DeferredWriteFile:
     """Disk-spooled transactional write staged beside its destination."""
 
+    _events = count(1)
+
     def __init__(self, fs, path, mode="wb", *, create_parents=False):
         if not fs._native_has_create_permissions:
             raise ImportError(
@@ -4625,10 +4627,13 @@ class _DeferredWriteFile:
             )
             self._closed = False
             self._committed = False
+            self._discard_pending = False
             self._prepared = False
             self._stage_owned = False
             self._staging_error = None
             self._published = False
+            self._published_at = 0
+            self._snapshot_at = next(self._events) if "a" in mode else None
             parent = posixpath.dirname(path) or "/"
             # Keep the staging component independent of the destination length;
             # a valid NAME_MAX-sized basename must still be writable atomically.
@@ -4752,6 +4757,9 @@ class _DeferredWriteFile:
     def prepare(self):
         """Upload to a same-directory temporary file without exposing target."""
         self._check_staging_state()
+        if self._discard_pending:
+            self.discard()
+            return
         if self._prepared or self._published or self._committed:
             return
         if "x" in self.mode and self._run_scalar(self.fs.exists, self.path):
@@ -4825,6 +4833,28 @@ class _DeferredWriteFile:
         self._closed = True
         self._prepared = True
 
+    @staticmethod
+    def _check_append_snapshots(appends, files):
+        # A manually committed writer can finish after another writer seeded
+        # its append spool. Publishing that snapshot would undo the commit.
+        if not appends:
+            return
+        oldest = min(file._snapshot_at for file in appends)
+        newer = [file for file in files if file._published_at > oldest]
+        if not newer:
+            return
+        paths = list(dict.fromkeys(file.path for file in appends + newer))
+        keys = appends[0].fs._transaction_entry_keys(paths) if len(paths) > 1 else {}
+        latest = {}
+        for file in newer:
+            key = keys.get(file.path, file.path)
+            latest[key] = max(latest.get(key, 0), file._published_at)
+        for file in appends:
+            if latest.get(keys.get(file.path, file.path), 0) > file._snapshot_at:
+                raise ValueError(
+                    f"transactional append requires a single writer for {file.path!r}"
+                )
+
     def finalize(self):
         self._run_scalar(self.finalize_many, [self])
 
@@ -4845,6 +4875,17 @@ class _DeferredWriteFile:
             if not file._published and not file._prepared:
                 raise ValueError("staged file is not prepared")
         fs = pending[0][1].fs
+        if fs._intrans:
+            # Manual finalization runs before transaction completion drains
+            # the enrolled writers. Check ownership before resolving aliases.
+            _DeferredWriteFile._check_append_snapshots(
+                [
+                    file
+                    for _, file in pending
+                    if file._snapshot_at and not file._published
+                ],
+                fs.transaction.files,
+            )
         with fs._cache_mutation(
             (file.path for _, file in pending if not file._published),
             namespace=True,
@@ -4869,6 +4910,7 @@ class _DeferredWriteFile:
                             file._label_publication_error(error, index)
                             raise
                         file._published = True
+                        file._published_at = next(file._events)
                         file._closed = True
                         file.discard()  # unlink only our staging name and close spool
                 else:
@@ -4893,6 +4935,7 @@ class _DeferredWriteFile:
                     # that may fail and be retried.
                     for _, file in batch:
                         file._published = True
+                        file._published_at = next(file._events)
                         file._closed = True
                         file._prepared = False
                         file._stage_owned = False
@@ -4906,11 +4949,15 @@ class _DeferredWriteFile:
         self.finalize()
 
     def discard(self):
+        # Revoke publication before either cleanup step can fail. Transaction
+        # completion may retry cleanup but must never publish discarded bytes.
+        self._discard_pending = True
+        self._closed = True
+        self._prepared = False
         if self._pid != os.getpid():
             # The parent still owns any remote stage. The rolled spool has
             # no pending buffered writes, so closing this copy is local.
             self._stage_owned = False
-            self._prepared = False
         primary = None
         try:
             if self._stage_owned:
@@ -4919,7 +4966,6 @@ class _DeferredWriteFile:
                 except FileNotFoundError:
                     pass
                 self._stage_owned = False
-                self._prepared = False
         except BaseException as error:
             primary = error
             raise
@@ -4930,8 +4976,8 @@ class _DeferredWriteFile:
                 if primary is not None:
                     raise primary from cleanup
                 raise
-            self._closed = True
         self._committed = True
+        self._discard_pending = False
         self._staging_error = None
 
     @property
@@ -4996,8 +5042,16 @@ class _VfsiTransaction(Transaction):
             try:
                 if inherited:
                     raise ConnectionError("transaction is unusable after fork")
-                pending = [file for file in files if not file._committed]
-                if len(pending) > 1 and any("a" in file.mode for file in pending):
+                pending = [
+                    file
+                    for file in files
+                    if not file._committed
+                    and not file._discard_pending
+                    and not file._published
+                ]
+                appends = [file for file in pending if "a" in file.mode]
+                _DeferredWriteFile._check_append_snapshots(appends, files)
+                if len(pending) > 1 and appends:
                     paths = list(dict.fromkeys(file.path for file in pending))
                     target = pending[0].fs
                     keys = (
