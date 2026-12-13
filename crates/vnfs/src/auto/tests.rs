@@ -2891,10 +2891,7 @@ fn live_auto_root_replacement_keeps_original_directory() {
     fs::create_dir(&root).unwrap();
     fs::write(root.join("file"), b"original").unwrap();
     let client = Auto::new(&root).unwrap();
-    assert!(matches!(
-        client.route_for("/file"),
-        AutoRoute::DirectNfs { .. }
-    ));
+    require_live_direct_route(&client, Path::new("/file"));
     fs::rename(&root, &old).unwrap();
     fs::create_dir(&root).unwrap();
     fs::write(root.join("file"), b"replacement").unwrap();
@@ -2924,6 +2921,7 @@ fn live_write_all_keeps_dependencies_across_route_boundaries() {
     fs::write(&path, b"").unwrap();
     fs::write(&other, b"").unwrap();
     let client = Auto::new("/").unwrap();
+    require_live_direct_route(&client, &path);
     let Route::Nfs(connection) = client.resolve(&path, &read_mounts(false)).route else {
         panic!("expected a direct route");
     };
