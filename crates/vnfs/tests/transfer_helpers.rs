@@ -3062,3 +3062,28 @@ fn tree_rejects_misplaced_writes_and_closes_the_batch() {
     assert_eq!(calls.writes, 1);
     assert_eq!(calls.closes, 2);
 }
+
+#[test]
+fn writers_reject_oversized_chunks_before_writing() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = Harness::new(root.path());
+    fs.fault.set(Fault::StreamOffset(3));
+    let options = StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(2).unwrap());
+    let mut output = Vec::new();
+    let error = copy_to_writer(&fs, "/source", &mut output, options).unwrap_err();
+    assert_eq!(
+        vfsi_core::transport_kind(&error),
+        Some(TransportKind::InvalidReply)
+    );
+    assert!(output.is_empty());
+
+    let mut outputs = [Vec::new()];
+    let error = copy_to_writers(&fs, &["/source"], &mut outputs, options).unwrap_err();
+    assert_eq!(error.index(), Some(0));
+    assert_eq!(
+        vfsi_core::transport_kind(error.cause()),
+        Some(TransportKind::InvalidReply)
+    );
+    assert!(outputs[0].is_empty());
+    assert_eq!(fs.calls.borrow().stream_calls, 2);
+}

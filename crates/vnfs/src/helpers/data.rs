@@ -19,14 +19,7 @@ pub fn copy_to_writer(
     let mut written = 0u64;
     let mut write_error = None;
     let completion = source.read_stream_with_options(path, options, |offset, data| {
-        if offset != written {
-            return Err(vfsi_core::internal::errors::invalid_reply(
-                "invalid writer stream offset",
-            ));
-        }
-        let next = written
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+        let next = writer_chunk_end(written, offset, data.len(), options)?;
         if let Err(error) = writer.write_all(data) {
             write_error = Some(vfsi_core::internal::errors::with_context(
                 error,
@@ -169,14 +162,7 @@ fn copy_to_writers_ordered<P: AsRef<Path>, W: Write>(
                 "invalid writer stream index",
             ));
         };
-        if offset != *position {
-            return Err(vfsi_core::internal::errors::invalid_reply(
-                "invalid writer stream offset",
-            ));
-        }
-        let next = position
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+        let next = writer_chunk_end(*position, offset, data.len(), options)?;
         if let Err(error) = write_chunk(&mut writers[index], data, index, paths[index]) {
             write_error = Some(error);
             return Ok(std::ops::ControlFlow::Break(()));
@@ -307,6 +293,22 @@ fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
         close?;
     }
     Ok(written)
+}
+
+fn writer_chunk_end(
+    written: u64,
+    offset: u64,
+    length: usize,
+    options: StreamOptions,
+) -> Result<u64> {
+    if offset != written || length > options.chunk_size() {
+        return Err(vfsi_core::internal::errors::invalid_reply(
+            "invalid writer stream offset or chunk length",
+        ));
+    }
+    written
+        .checked_add(length as u64)
+        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))
 }
 
 fn write_chunk(
