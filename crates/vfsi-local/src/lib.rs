@@ -233,7 +233,7 @@ pub struct LocalBackend {
     /// without Linux's dirfd-relative `openat2` resolution.
     #[cfg(any(not(target_os = "linux"), test))]
     root_canon: PathBuf,
-    root_dir: File,
+    root_dir: Arc<File>,
     cwd: PathBuf,
     next_fd: i32,
     open_files: HashMap<i32, LocalOpen>,
@@ -548,6 +548,13 @@ impl LocalBackend {
         local_filesystem_stats(fd, index)
     }
 
+    /// Share the pinned resolution anchor with the Linux mount router.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn root_anchor(&self) -> Arc<File> {
+        Arc::clone(&self.root_dir)
+    }
+
     /// Open an existing directory with an explicit synchronous executor.
     pub fn new(root: PathBuf, engine: impl io::DescriptorIo + 'static) -> VfResult<Self> {
         let root_error = |error: std::io::Error| {
@@ -570,7 +577,7 @@ impl LocalBackend {
             root: root_canon.clone(),
             #[cfg(any(not(target_os = "linux"), test))]
             root_canon,
-            root_dir,
+            root_dir: Arc::new(root_dir),
             cwd: PathBuf::new(),
             next_fd: 0,
             open_files: HashMap::new(),

@@ -2799,3 +2799,33 @@ fn live_directory_open_results_keep_siblings_across_route_cohorts() {
     }
     remote.remove_dir_all(&base).unwrap();
 }
+
+#[test]
+#[ignore = "requires VFSI_AUTO_TEST_MOUNT pointing to a direct NFS mount"]
+fn live_auto_root_replacement_keeps_original_directory() {
+    let mount = std::env::var("VFSI_AUTO_TEST_MOUNT").expect("mount fixture");
+    let temp = tempfile::tempdir_in(mount).unwrap();
+    let root = temp.path().join("root");
+    let old = temp.path().join("old");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"original").unwrap();
+    let client = Auto::new(&root).unwrap();
+    assert!(matches!(
+        client.route_for("/file"),
+        AutoRoute::DirectNfs { .. }
+    ));
+    fs::rename(&root, &old).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"replacement").unwrap();
+
+    assert_eq!(client.route_for("/file"), AutoRoute::Posix);
+    assert_eq!(client.read("/file").unwrap(), b"original");
+    let mut files = client
+        .open_batch(&[OpenOp::new("/file", OpenFlags::READ)])
+        .unwrap();
+    assert!(matches!(files[0].route, Route::Posix));
+    client.close_batch(&mut files).unwrap();
+    client.write("/file", b"changed").unwrap();
+    assert_eq!(fs::read(old.join("file")).unwrap(), b"changed");
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"replacement");
+}

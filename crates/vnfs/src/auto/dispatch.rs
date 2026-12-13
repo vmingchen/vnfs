@@ -110,7 +110,7 @@ impl Auto {
             return Ok(Vec::new());
         }
         let paths: Vec<_> = paths.iter().map(AsRef::as_ref).collect();
-        let mounts = read_mounts(true);
+        let mounts = self.routing_mounts(true);
         let resolved: Vec<_> = paths
             .iter()
             .map(|path| self.resolve_tree(path, &mounts))
@@ -265,7 +265,7 @@ impl Auto {
             return Ok(Vec::new());
         }
         let pairs = pair_paths(pairs);
-        let mounts = read_mounts(false);
+        let mounts = self.routing_mounts(false);
         let (sources, links): (Vec<_>, Vec<_>) = pairs
             .iter()
             .map(|(source, link)| self.resolve_entry_pair(source, link, &mounts))
@@ -350,9 +350,10 @@ impl Auto {
                 continue;
             }
             let route = match target {
-                Target::Path(path) => {
-                    self.resolve(path, mounts.get_or_insert_with(|| read_mounts(false)))
-                }
+                Target::Path(path) => self.resolve(
+                    path,
+                    mounts.get_or_insert_with(|| self.routing_mounts(false)),
+                ),
                 Target::File(file) => Resolved {
                     route: file.route.clone(),
                     path: file.path.clone(),
@@ -438,9 +439,10 @@ impl Auto {
         for (index, input) in inputs.iter().enumerate() {
             let target = input.as_target();
             let route = match target {
-                Target::Path(path) => {
-                    self.resolve(path, mounts.get_or_insert_with(|| read_mounts(false)))
-                }
+                Target::Path(path) => self.resolve(
+                    path,
+                    mounts.get_or_insert_with(|| self.routing_mounts(false)),
+                ),
                 Target::File(file) => {
                     let valid = self.check_owner(file, index).and_then(|()| {
                         if file.is_closed() {
@@ -617,7 +619,7 @@ impl Auto {
                 .with_context("vmkdir", path)));
             }
         }
-        let mounts = read_mounts(true);
+        let mounts = self.routing_mounts(true);
         let resolved: Vec<_> = operands
             .iter()
             .map(|path| self.resolve(path, &mounts))
@@ -670,7 +672,7 @@ impl Auto {
             return Ok(Vec::new());
         }
         let paths: Vec<_> = paths.iter().map(AsRef::as_ref).collect();
-        let mounts = read_mounts(true);
+        let mounts = self.routing_mounts(true);
         let resolved: Vec<_> = paths
             .iter()
             .map(|path| {
@@ -722,7 +724,7 @@ impl Auto {
             return Ok(Vec::new());
         }
         let pairs = pair_paths(pairs);
-        let mounts = read_mounts(false);
+        let mounts = self.routing_mounts(false);
         let mut sources: Vec<_> = pairs
             .iter()
             .map(|(from, _)| {
@@ -844,8 +846,12 @@ impl Auto {
             let seed = cursor
                 .and_then(|cursor| cursor.state::<RoutedChildDirectoryCursor>())
                 .map(|child| &child.0);
-            self.resolve_directory_page(path, mounts.get_or_insert_with(|| read_mounts(true)), seed)
-                .route
+            self.resolve_directory_page(
+                path,
+                mounts.get_or_insert_with(|| self.routing_mounts(true)),
+                seed,
+            )
+            .route
         };
         let first = route(path, cursor);
         let Route::Nfs(connection) = &first else {
@@ -880,7 +886,7 @@ impl Auto {
                 .as_ref()
                 .is_none_or(|cursor| cursor.is::<RoutedChildDirectoryCursor>())
         }) {
-            read_mounts(true)
+            self.routing_mounts(true)
         } else {
             MountTable::default()
         };
@@ -1059,7 +1065,7 @@ impl Auto {
         options: crate::ReadAllOptions,
     ) -> vfsi_core::VecResult<Vec<u8>> {
         let paths: Vec<_> = paths.iter().map(AsRef::as_ref).collect();
-        let mounts = read_mounts(false);
+        let mounts = self.routing_mounts(false);
         let resolved: Vec<_> = paths
             .iter()
             .map(|&path| {
@@ -1121,7 +1127,7 @@ impl Auto {
             return Ok(Vec::new());
         }
         vfsi_core::internal::validate_open_requests(requests)?;
-        let mounts = read_mounts(true);
+        let mounts = self.routing_mounts(true);
         let resolved = self.resolve_open_batch(requests, &mounts);
         self.vopen_resolved(requests, &resolved)
     }
@@ -1581,7 +1587,7 @@ impl Auto {
             return Ok(Vec::new());
         }
         let pairs = pair_paths(pairs);
-        let mounts = read_mounts(false);
+        let mounts = self.routing_mounts(false);
         let (sources, targets): (Vec<_>, Vec<_>) = pairs
             .iter()
             .map(|(from, to)| self.resolve_entry_pair(from, to, &mounts))

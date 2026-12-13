@@ -3,7 +3,6 @@
 use super::*;
 use std::ffi::OsStr;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use vfsi_core::FsObjId;
 use vfsi_core::internal::{ObservedObject, errors};
 
@@ -79,8 +78,26 @@ impl Resolved {
 }
 
 impl Auto {
+    pub(super) fn routing_mounts(&self, covering: bool) -> MountTable {
+        self.check_root(read_mounts(covering))
+    }
+
+    fn check_root(&self, mut mounts: MountTable) -> MountTable {
+        // Direct routing uses the original host spelling. If it no longer
+        // reaches the pinned POSIX directory, keep the entire cohort mounted.
+        // A bind mount may share device and inode but have different options.
+        if !mounts.eligible.is_empty()
+            && !self
+                .root_identity
+                .is_some_and(|anchor| anchor.matches(&self.root))
+        {
+            mounts.eligible.clear();
+        }
+        mounts
+    }
+
     pub(crate) fn same_object_namespace_impl(&self, left: &Path, right: &Path) -> bool {
-        let mounts = read_mounts(false);
+        let mounts = self.routing_mounts(false);
         match (
             self.resolve(left, &mounts).route,
             self.resolve(right, &mounts).route,
@@ -98,7 +115,7 @@ impl Auto {
             return Vec::new();
         }
         let mounts = match read_mounts_for_identity() {
-            Ok(mounts) => mounts,
+            Ok(mounts) => self.check_root(mounts),
             Err(error) => {
                 return vfsi_core::internal::errors::fanout(error, pairs.len())
                     .map(Err)
@@ -240,12 +257,8 @@ impl Auto {
             return Ok(false);
         }
         use vfsi_local::open_rooted_path;
-        let root = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-            .open(&self.root)?;
         let entries = [left, right].map(|path| {
-            let file = open_rooted_path(&root, path, false)?;
+            let file = open_rooted_path(&self.root_anchor, path, false)?;
             let fd = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
             let id =
                 path_mount_id(&fd).ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))?;
@@ -294,7 +307,7 @@ impl Auto {
         if pairs.is_empty() {
             return Vec::new();
         }
-        let mounts = read_mounts(false);
+        let mounts = self.routing_mounts(false);
         pairs
             .iter()
             .map(|&(from, to)| {
@@ -389,7 +402,7 @@ impl Auto {
     /// can still choose Posix (for example, when its target is a symlink).
     /// Inspect an opened [`AutoFile`] to see the route actually used.
     pub fn route_for(&self, path: impl AsRef<Path>) -> AutoRoute {
-        let mounts = read_mounts(false);
+        let mounts = self.routing_mounts(false);
         self.resolve(path.as_ref(), &mounts).route.public()
     }
 
@@ -562,18 +575,13 @@ impl Auto {
         use vfsi_local::open_rooted_path;
 
         let rooted = |path: &Path| path_from_bytes(&normalize_bytes(path_bytes(path)));
-        let root = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-            .open(&self.root)
-            .ok()?;
         let mut path = rooted(path);
         for _ in 0..=40 {
             // Resolve ancestors with the same rooted kernel lookup as Local.
             // For a final link, mirror Local's absolute and relative rebasing
             // so a dangling destination can still use its real parent mount.
             let parent = path.parent().unwrap_or(Path::new(""));
-            let directory = open_rooted_path(&root, parent, true).ok()?;
+            let directory = open_rooted_path(&self.root_anchor, parent, true).ok()?;
             let anchor = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
             let entry = anchor.join(path.file_name().unwrap_or(OsStr::new(".")));
             if fs::symlink_metadata(&entry).is_ok_and(|attrs| attrs.file_type().is_symlink()) {
@@ -588,7 +596,7 @@ impl Auto {
                 };
                 continue;
             }
-            return match open_rooted_path(&root, &path, false) {
+            return match open_rooted_path(&self.root_anchor, &path, false) {
                 Ok(actual) => {
                     path_mount_id(Path::new(&format!("/proc/self/fd/{}", actual.as_raw_fd())))
                 }

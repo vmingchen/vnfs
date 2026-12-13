@@ -391,25 +391,61 @@ pub fn decode_mount_field(field: &[u8]) -> Option<PathBuf> {
 #[doc(hidden)]
 pub fn path_mount_id(path: &Path) -> Option<u64> {
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    checked_statx(libc::AT_FDCWD, &path, 0, libc::STATX_MNT_ID).map(|stat| stat.stx_mnt_id)
+}
+
+/// Kernel identity for comparing a pinned directory with its host spelling.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MountAnchor {
+    mount: u64,
+    device: (u32, u32),
+    inode: u64,
+}
+
+impl MountAnchor {
+    pub fn from_file(file: &fs::File) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        Self::lookup(file.as_raw_fd(), c"", libc::AT_EMPTY_PATH)
+    }
+
+    pub fn matches(self, path: &Path) -> bool {
+        std::ffi::CString::new(path.as_os_str().as_bytes())
+            .ok()
+            .and_then(|path| Self::lookup(libc::AT_FDCWD, &path, 0))
+            == Some(self)
+    }
+
+    fn lookup(fd: libc::c_int, path: &std::ffi::CStr, flags: libc::c_int) -> Option<Self> {
+        // Only immutable identity fields are needed. Avoid forcing an NFS
+        // attribute refresh for every vector routed through this directory.
+        let stat = checked_statx(
+            fd,
+            path,
+            flags | libc::AT_STATX_DONT_SYNC,
+            libc::STATX_MNT_ID | libc::STATX_INO,
+        )?;
+        Some(Self {
+            mount: stat.stx_mnt_id,
+            device: (stat.stx_dev_major, stat.stx_dev_minor),
+            inode: stat.stx_ino,
+        })
+    }
+}
+
+fn checked_statx(
+    fd: libc::c_int,
+    path: &std::ffi::CStr,
+    flags: libc::c_int,
+    mask: libc::c_uint,
+) -> Option<libc::statx> {
     // SAFETY: statx is a C integer aggregate and admits zero initialization before use as
     // syscall output.
     let mut stat: libc::statx = unsafe { std::mem::zeroed() };
-    // SAFETY: the CString and writable statx output remain live until this synchronous
+    // SAFETY: the C string and writable statx output remain live until this synchronous
     // syscall returns.
-    let result = unsafe {
-        libc::statx(
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            0,
-            libc::STATX_MNT_ID,
-            &mut stat,
-        )
-    };
-    if result != 0 || stat.stx_mask & libc::STATX_MNT_ID == 0 {
-        None
-    } else {
-        Some(stat.stx_mnt_id)
-    }
+    let result = unsafe { libc::statx(fd, path.as_ptr(), flags, mask, &mut stat) };
+    (result == 0 && stat.stx_mask & mask == mask).then_some(stat)
 }
 
 /// Identity that a separate AUTH_SYS connection can faithfully reproduce.
