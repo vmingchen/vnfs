@@ -2662,6 +2662,58 @@ mod descriptor_outcome_tests {
         }
         assert_eq!(results[2].as_ref().unwrap().data, b"ab");
         fs.remove_impl(&root, true).unwrap();
+        fs.nfs.set_max_compound_bytes(1);
+        let _ = crate::compound::thread_compound_stats();
+        assert!(
+            fs.nfs
+                .readv_path_compound(&[], true)
+                .unwrap()
+                .results
+                .is_empty()
+        );
+        assert!(
+            fs.nfs
+                .writev_path_compound(&[], true)
+                .unwrap()
+                .results
+                .is_empty()
+        );
+        let write = PathWriteOp {
+            file: FileRef::Path(path_bytes(&path).to_vec()),
+            offset: 0,
+            data: b"x",
+            create: false,
+            truncate: false,
+            stateid: None,
+        };
+        let error = fs
+            .nfs
+            .writev_path_compound(&[write], true)
+            .err()
+            .expect("no room for SEQUENCE");
+        assert_eq!(
+            vfsi_core::native_status(&error),
+            Some(vfsi_core::StatusCode::Nfs(
+                nfsv41_sys::nfsstat4_NFS4ERR_REQ_TOO_BIG
+            ))
+        );
+        assert!(fs.nfs.writev(&[]).unwrap().is_empty());
+        let raw = crate::client::WriteOp {
+            fh: fs.nfs.root().clone(),
+            stateid: nfsv41_sys::stateid4 {
+                seqid: 0,
+                other: [0; 12],
+            },
+            offset: 0,
+            data: b"x",
+        };
+        let raw_error = fs.nfs.writev(&[raw]).unwrap_err();
+        assert_eq!(
+            vfsi_core::native_status(&raw_error),
+            vfsi_core::native_status(&error)
+        );
+        assert_eq!(crate::compound::thread_compound_stats().0, 0);
+        fs.nfs.set_max_compound_bytes(0);
         fs.unlink_impl(&path).unwrap();
     }
 

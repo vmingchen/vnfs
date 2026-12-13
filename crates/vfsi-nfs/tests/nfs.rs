@@ -610,9 +610,9 @@ fn same_file_dependent_writes_remain_serialized() {
                 .map(|_| ())
             }
             .unwrap();
-            // End and append also perform the two eager size validations and
-            // refresh the second request's position after the first finishes.
-            assert_eq!(compounds, if kind < 2 { 2 } else { 5 } + u64::from(short));
+            // End and append query size once per write, after its predecessor
+            // finishes. Short-write repair reuses the resolved position.
+            assert_eq!(compounds, if kind < 2 { 2 } else { 4 } + u64::from(short));
             assert_eq!(waves, if short { 3 } else { 2 });
             assert_eq!(results[1].offset, if kind == 0 { 2 } else { 4 });
             assert_eq!(cursor, if kind == 1 { 6 } else { 0 });

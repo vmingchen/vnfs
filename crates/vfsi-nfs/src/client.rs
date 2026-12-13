@@ -1567,6 +1567,17 @@ impl NfsClient {
             .saturating_sub(self.rpc_envelope_reserve)
     }
 
+    // If even SEQUENCE cannot fit, no input can be dispatched. This is a
+    // batch configuration error, unlike one oversized path or payload.
+    fn ensure_sequence_fits(&self, count: usize) -> vfsi_core::VfResult<()> {
+        if count != 0 && self.max_request_arg_bytes() <= crate::compound::SEQUENCE_XDR_BYTES {
+            return Err(vfsi_core::internal::errors::from_status(
+                vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_REQ_TOO_BIG),
+            ));
+        }
+        Ok(())
+    }
+
     fn compound_request_fits(&self, compound: &Compound) -> RpcResult<bool> {
         let arg_limit = self
             .max_request_arg_bytes()
@@ -2264,6 +2275,7 @@ impl NfsClient {
     /// Preserve successful replies and resume only the proven unexecuted
     /// suffix after a status error. Lost submitted replies are never replayed.
     pub fn writev(&mut self, ops: &[WriteOp<'_>]) -> vfsi_core::VecResult<(u32, u32)> {
+        self.ensure_sequence_fits(ops.len())?;
         let byte_budget = self.max_request_arg_bytes().saturating_sub(128);
         let rejection = |op: &WriteOp<'_>| {
             if op.offset.checked_add(op.data.len() as u64).is_none() {
@@ -3167,6 +3179,7 @@ impl NfsClient {
         recover_path_errors: bool,
     ) -> vfsi_core::VfResult<(PathWriteOutcome, Option<PathWriteRepair>)> {
         use vfsi_core::{FailureState, IoProgress, OpError};
+        self.ensure_sequence_fits(ops.len())?;
         let n = ops.len();
         let reject = |op: &PathWriteOp<'_>| {
             if op.offset.checked_add(op.data.len() as u64).is_none() {
@@ -3850,6 +3863,7 @@ impl NfsClient {
         close_in_compound: bool,
     ) -> vfsi_core::VfResult<PathReadOutcome> {
         use vfsi_core::{FailureState, IoProgress, OpError};
+        self.ensure_sequence_fits(ops.len())?;
         let mut results = Vec::with_capacity(ops.len());
         let mut opened = Vec::new();
         let mut close_failed = None;

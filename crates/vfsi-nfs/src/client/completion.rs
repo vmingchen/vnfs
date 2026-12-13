@@ -97,11 +97,7 @@ impl super::NfsClient {
         } else {
             super::RequestSafety::Mutation
         };
-        if !ops.is_empty() && self.max_request_arg_bytes() <= crate::compound::SEQUENCE_XDR_BYTES {
-            return Err(vfsi_core::internal::errors::from_status(
-                vfsi_core::StatusCode::Nfs(nfsv41_sys::nfsstat4_NFS4ERR_REQ_TOO_BIG),
-            ));
-        }
+        self.ensure_sequence_fits(ops.len())?;
         let read_limit = if tag == b"readv" {
             self.session.read_ops_per_compound()
         } else {
