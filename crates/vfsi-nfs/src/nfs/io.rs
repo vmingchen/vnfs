@@ -2040,9 +2040,10 @@ impl NfsVecFs {
                 self.merged_mode = MergedIoMode::Off;
             }
             let take = repair
+                .as_ref()
                 .map(|repair| repair.index)
                 .unwrap_or(outcome.results.len());
-            let confirmed = repair.map_or(0, |repair| {
+            let confirmed = repair.as_ref().map_or(0, |repair| {
                 match outcome.results[repair.index]
                     .as_ref()
                     .err()
@@ -2069,11 +2070,27 @@ impl NfsVecFs {
             let pending = retry_path_write(original, repair.kind, offsets[index], confirmed);
             // OPEN already ran for a stateid rejection. Never repeat CREATE or
             // a completed truncate, and never replay acknowledged payload bytes.
-            let repaired = self
-                .vwrite_path_fallback_nfs(&[pending])
-                .unwrap_or_else(|cause| vec![Err(OpError::failed(cause, None))])
-                .pop()
-                .expect("one repaired write");
+            let repaired = if let Some(handle) = repair.opened {
+                self.nfs
+                    .resume_path_write(
+                        handle,
+                        pending.truncates(),
+                        offsets[index] + confirmed as u64,
+                        pending.data(),
+                    )
+                    .map(|stable| WriteOutput {
+                        file: (*original.file()).clone(),
+                        offset: offsets[index],
+                        bytes_written: pending.data().len(),
+                        stable: stable == stable_how4_FILE_SYNC4,
+                    })
+            } else {
+                // Only a symlink rejection before OPEN needs path resolution.
+                self.vwrite_path_fallback_nfs(&[pending])
+                    .unwrap_or_else(|cause| vec![Err(OpError::failed(cause, None))])
+                    .pop()
+                    .expect("one repaired write")
+            };
             let mut repaired = repaired
                 .map(|mut result| {
                     result.offset = offsets[index];
@@ -2459,6 +2476,173 @@ mod descriptor_outcome_tests {
         let error = failure.unwrap();
         assert_eq!(crate::test_native_code(error.cause()), libc::EACCES as u32);
         assert_eq!(error.state(), FailureState::Unknown);
+    }
+
+    #[cfg(feature = "test-faults")]
+    #[test]
+    fn live_short_merged_io_repairs_the_opened_object_after_rename() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use vfsi_core::internal::faults::{FaultInjector, OpenFaultPoint};
+
+        struct Replace {
+            server: String,
+            minor: u32,
+            path: PathBuf,
+            moved: AtomicBool,
+        }
+        impl FaultInjector for Replace {
+            fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+                if matches!(
+                    point,
+                    OpenFaultPoint::BeforeReadRepair { .. }
+                        | OpenFaultPoint::BeforeWriteRepair { .. }
+                        | OpenFaultPoint::BeforePathCloseBatch
+                ) && !self.moved.swap(true, Ordering::Relaxed)
+                {
+                    let mut other = NfsVecFs::connect_minor(&self.server, self.minor)?;
+                    other.rename_impl(&self.path, &self.path.with_file_name("moved"))?;
+                    other.rename_impl(&self.path.with_file_name("replacement"), &self.path)?;
+                }
+                Ok(())
+            }
+        }
+
+        let Some(server) = crate::live_test_server() else {
+            return;
+        };
+        let minor = std::env::var("VFSI_NFS_MINOR")
+            .unwrap_or_else(|_| "1".into())
+            .parse()
+            .unwrap();
+        enum Case {
+            Read,
+            Write,
+            Alias,
+            WriteStateid,
+            TruncateStateid,
+        }
+        for case in [
+            Case::Read,
+            Case::Write,
+            Case::Alias,
+            Case::WriteStateid,
+            Case::TruncateStateid,
+        ] {
+            let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
+            fs.set_merged_mode("full");
+            fs.nfs.set_max_compound_bytes(64 * 1024);
+            let payload = vec![b'X'; 160 * 1024];
+            let original = if matches!(case, Case::Read) {
+                vec![b'O'; fs.nfs.read_compound_bytes().min(4 * 1024 * 1024) + 4096]
+            } else {
+                b"original".to_vec()
+            };
+            let dir = PathBuf::from(format!("/vfsi-short-rename-{}", std::process::id()));
+            fs.ensure_dir_impl(&dir, 0o755).unwrap();
+            let path = dir.join("target");
+            for (name, data) in [
+                ("target", original.as_slice()),
+                ("replacement", b"new-file".as_slice()),
+            ] {
+                let file = fs
+                    .open_raw_impl(
+                        &dir.join(name),
+                        libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                        0o600,
+                    )
+                    .unwrap();
+                fs.write_raw_impl(&file, 0, data).unwrap();
+                fs.close_impl(&file).unwrap();
+            }
+            let swapped = if matches!(case, Case::Alias) {
+                let alias = dir.join("alias");
+                fs.vhardlink_impl(&[&path], &[&alias]).unwrap()[0]
+                    .as_ref()
+                    .unwrap();
+                alias
+            } else {
+                path.clone()
+            };
+            let swap = Arc::new(Replace {
+                server: server.clone(),
+                minor,
+                path: swapped.clone(),
+                moved: false.into(),
+            });
+            fs.set_fault_injector(swap.clone());
+            let target = FileOperand::from_os_path(&path);
+            if matches!(case, Case::Alias) {
+                fs.nfs.test_short_merged_write_once(2);
+                let alias = FileOperand::from_os_path(&swapped);
+                let results = fs
+                    .write_results(&[
+                        WriteOp::new(&target, VfOffset::At(0), b"complete".as_slice()),
+                        WriteOp::new(&alias, VfOffset::At(2), b"later!".as_slice()),
+                    ])
+                    .unwrap();
+                assert_eq!(results[1].as_ref().unwrap().bytes_written, 6);
+                assert_eq!(fs.read_raw_impl(&target, 0, 8).unwrap(), b"colater!");
+                assert_eq!(
+                    results[0].as_ref().unwrap_err().progress(),
+                    Some(&IoProgress::Write { bytes_written: 2 })
+                );
+            } else if matches!(case, Case::WriteStateid | Case::TruncateStateid) {
+                let mut request = WriteOp::new(&target, VfOffset::At(0), b"new".as_slice());
+                let expected = if matches!(case, Case::TruncateStateid) {
+                    fs.nfs.fail_merged_truncate_once = true;
+                    request = request.with_truncate();
+                    b"new".as_slice()
+                } else {
+                    fs.nfs.test_fail_merged_write_once(0, 0);
+                    b"newginal".as_slice()
+                };
+                assert_eq!(
+                    fs.write_results(&[request]).unwrap()[0]
+                        .as_ref()
+                        .unwrap()
+                        .bytes_written,
+                    3
+                );
+                assert_eq!(
+                    fs.read_raw_impl(&FileOperand::from_os_path(&dir.join("moved")), 0, 8)
+                        .unwrap(),
+                    expected
+                );
+            } else if matches!(case, Case::Write) {
+                fs.nfs.test_short_merged_write_once(2);
+                let results = fs
+                    .write_results(&[WriteOp::new(&target, VfOffset::At(0), payload.as_slice())])
+                    .unwrap();
+                assert_eq!(results[0].as_ref().unwrap().bytes_written, payload.len());
+                let moved = fs
+                    .read_raw_impl(
+                        &FileOperand::from_os_path(&dir.join("moved")),
+                        0,
+                        payload.len(),
+                    )
+                    .unwrap();
+                assert_eq!(moved.len(), payload.len());
+                assert!(moved == payload);
+            } else {
+                fs.nfs.test_short_merged_read_once(2);
+                let results = fs
+                    .read_results(&[ReadOp::at(target.clone(), 0, original.len())])
+                    .unwrap();
+                let data = &results[0].as_ref().unwrap().data;
+                assert_eq!(data.len(), original.len());
+                assert!(data == &original);
+            }
+            assert!(swap.moved.load(Ordering::Relaxed));
+            assert_eq!(
+                fs.read_raw_impl(&FileOperand::from_os_path(&swapped), 0, 8)
+                    .unwrap(),
+                b"new-file"
+            );
+            fs.remove_impl(&dir, true).unwrap();
+        }
     }
 
     #[cfg(feature = "test-faults")]
