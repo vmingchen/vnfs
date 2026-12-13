@@ -266,10 +266,14 @@ def test_grouped_reader_can_follow_relative_dangling_alias(
 
 
 @pytest.mark.parametrize("cache_type", ["all", "mmap"])
+@pytest.mark.parametrize("creator", ["/target", "/alias"])
 @pytest.mark.parametrize(
-    "target", ["missing/../target", "target/", "directory/../target/."]
+    "target",
+    ["missing/../target", "target/", "directory/../target/.", "nfs4:///target%2F"],
 )
-def test_grouped_reader_preserves_directory_requirements(dummy_fs, cache_type, target):
+def test_grouped_reader_preserves_directory_requirements(
+    dummy_fs, cache_type, target, creator
+):
     fs = dummy_fs
     fs.pipe_file("/writer", b"original")
     fs.mkdir("/directory")
@@ -278,7 +282,7 @@ def test_grouped_reader_preserves_directory_requirements(dummy_fs, cache_type, t
         fs.open_many(
             [
                 OpenFile(fs, "/writer", mode="wb"),
-                OpenFile(fs, "/target", mode="wb"),
+                OpenFile(fs, creator, mode="wb"),
                 OpenFile(fs, "/alias", mode="rb"),
             ],
             cache_type=cache_type,

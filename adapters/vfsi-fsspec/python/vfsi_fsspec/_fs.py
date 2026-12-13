@@ -1294,13 +1294,18 @@ class _OwnedStream(io.IOBase):
         self._check_open()
         if not self._gzip_reader:
             return self._stream.seek(offset, whence)
+        # Argument errors leave the decoder intact, including buffered data.
+        offset = operator.index(offset)
+        if not -(1 << 63) <= offset < 1 << 63:
+            raise OverflowError("gzip seek offset exceeds signed 64-bit range")
+        whence = operator.index(whence)
+        if whence not in (io.SEEK_SET, io.SEEK_CUR, io.SEEK_END):
+            raise ValueError(f"invalid whence: {whence}")
         start = self.tell()
         try:
             if self._gzip_resume is not None:
                 # An explicit seek can recover even if the old checkpoint is
                 # past the new EOF. Resolve relative seeks before rebuilding.
-                offset = operator.index(offset)
-                whence = operator.index(whence)
                 if whence == io.SEEK_CUR:
                     if offset == 0:
                         return start
@@ -8763,9 +8768,14 @@ class VfsiFileSystem(AbstractFileSystem):
                 break
             if modes[index][0] != "x" or index in absent_exclusive:
                 creators.setdefault(paths[index], index)
-        dependent = {
-            index for index in missing if creators.get(paths[index], index) < index
-        }
+        # A shared spelling can hide a dangling symlink that requires a
+        # directory. Resolve it before an unrelated writer can truncate data.
+        # A sole writer has no unrelated destination at risk.
+        dependent = set()
+        if len(writers) == 1:
+            dependent.update(
+                index for index in missing if creators.get(paths[index], index) < index
+            )
         if unchecked_creator is not None:
             dependent.update(
                 index
@@ -8990,6 +9000,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 readers = []
                 possible_creations = []
                 emptied_paths = set()
+                truncated_readers = set()
                 earlier_creator = False
                 for index, (path, mode) in enumerate(zip(paths, modes)):
                     if mode[0] in "wax":
@@ -9000,7 +9011,9 @@ class VfsiFileSystem(AbstractFileSystem):
                         size = discovered_sizes[index]
                         empty_mmap = mmap_readers and size in (None, 0)
                         if empty_mmap and path in emptied_paths:
-                            continue
+                            if len(mutating_paths) == 1:
+                                continue
+                            truncated_readers.add(index)
                         if earlier_creator and (eager_readers or empty_mmap):
                             possible_creations.append(index)
                         readers.append(index)
@@ -9008,12 +9021,23 @@ class VfsiFileSystem(AbstractFileSystem):
                 if possible_creations:
                     lookup = [paths[index] for index in possible_creations]
                     try:
-                        _, errors = self._client.stat_many(
+                        attrs, errors = self._client.stat_many(
                             [self._native_path(path) for path in lookup]
                         )
                     except Exception as error:
                         _rebase_error(error, possible_creations, lookup)
                         raise
+                    # A regular file opened for truncation needs no mmap.
+                    # Missing aliases must still pass the creator check.
+                    if truncated_readers:
+                        existing = {
+                            index
+                            for index, attr in zip(possible_creations, attrs)
+                            if index in truncated_readers
+                            and attr is not None
+                            and attr["type"] == "file"
+                        }
+                        readers = [index for index in readers if index not in existing]
                     # An earlier append or a writer reached through a dangling
                     # link can create the empty file in the original batch.
                     missing = {

@@ -1650,3 +1650,31 @@ def test_gzip_budget_rejection_retains_checkpoint_during_outage(dummy_fs, monkey
         assert reader.read(20) == payload[100:120]
         reader.rewind()
         assert reader.read(20) == payload[:20]
+
+
+@pytest.mark.parametrize(
+    "offset, whence, error",
+    [
+        ("bad", 0, TypeError),
+        (1, None, TypeError),
+        (0, 999, ValueError),
+        (1 << 100, 0, OverflowError),
+    ],
+)
+def test_invalid_gzip_seek_does_not_replay_buffered_input(
+    dummy_fs, monkeypatch, offset, whence, error
+):
+    dummy_fs.pipe_file("/data.gz", gzip.compress(b"0123456789" * 200))
+    with dummy_fs.open(
+        "/data.gz", "rb", compression="gzip", cache_type="none"
+    ) as reader:
+        assert reader.read(7) == b"0123456"
+
+        def unexpected_read(*args):
+            pytest.fail("invalid seek must not cause another backing read")
+
+        monkeypatch.setattr(dummy_fs._client, "pread", unexpected_read)
+        with pytest.raises(error):
+            reader.seek(offset, whence)
+        assert reader.tell() == 7
+        assert reader.read(1) == b"7"
