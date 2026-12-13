@@ -95,24 +95,9 @@ pub(super) fn make_fs(
 /// pointer contract for their documented lengths and the full call duration.
 #[no_mangle]
 pub unsafe extern "C" fn vfsi_dummy_open(root: *const c_char, out: *mut *mut vfsi_fs) -> c_int {
-    ffi_guard!(libc::EIO, {
-        if root.is_null() || out.is_null() {
-            return libc::EINVAL;
-        }
-        // SAFETY: non-null C strings are NUL-terminated and readable throughout this call,
-        // as required by the exported ABI.
-        let Some(root) = (unsafe { cstr_path(root) }) else {
-            return libc::EINVAL;
-        };
-        let fs = match vfsi_posix::backend(root) {
-            Ok(fs) => Box::new(fs) as Box<dyn BindingBackend>,
-            Err(error) => return vf_code(&error),
-        };
-        // SAFETY: out was checked for null; the caller provides writable storage for this
-        // returned handle.
-        unsafe { *out = make_fs(fs, PathBuf::from("/"), PathBuf::from("/")) };
-        0
-    })
+    // SAFETY: forward the caller's pointers under the same contract. The
+    // default roots are static C strings. The mounted constructor guards panics.
+    unsafe { vfsi_dummy_open_mount(root, c"/".as_ptr(), out) }
 }
 
 /// Create a local-directory vfsi backend rooted at `root`, treating
@@ -151,6 +136,13 @@ pub unsafe extern "C" fn vfsi_dummy_open_mount(
     })
 }
 
+fn valid_mount_root(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+}
+
 /// Connect to an NFSv4 server at `host` and open the export root.
 /// Negotiate NFSv4.2, falling back to NFSv4.1.
 ///
@@ -159,29 +151,9 @@ pub unsafe extern "C" fn vfsi_dummy_open_mount(
 /// pointer contract for their documented lengths and the full call duration.
 #[no_mangle]
 pub unsafe extern "C" fn vfsi_nfs_open(host: *const c_char, out: *mut *mut vfsi_fs) -> c_int {
-    ffi_guard!(libc::EIO, {
-        if host.is_null() || out.is_null() {
-            return libc::EINVAL;
-        }
-        // SAFETY: C callers must pass a NUL-terminated host string.
-        // SAFETY: host was checked non-null and the caller supplies a live
-        // NUL-terminated string for the full operation.
-        let Ok(host) = unsafe { CStr::from_ptr(host) }.to_str() else {
-            return libc::EINVAL;
-        };
-        match NfsVecFs::connect(host)
-            .map(|f| Box::new(f) as Box<dyn BindingBackend>)
-            .map_err(|e| vf_code(&e))
-        {
-            Ok(fs) => {
-                // SAFETY: out was checked for null; the caller provides writable storage
-                // for this returned handle.
-                unsafe { *out = make_fs(fs, PathBuf::from("/"), PathBuf::from("/")) };
-                0
-            }
-            Err(code) => code,
-        }
-    })
+    // SAFETY: forward the caller's pointers under the same contract. The
+    // default roots are static C strings. The mounted constructor guards panics.
+    unsafe { vfsi_nfs_open_mount_export(host, c"/".as_ptr(), c"/".as_ptr(), out) }
 }
 
 /// Connect using an explicit supported NFS minor version (1 or 2).
@@ -221,6 +193,7 @@ pub unsafe extern "C" fn vfsi_nfs_open_minor(
 
 /// Connect to an NFSv4.1/4.2 server and treat `mountpoint` (a local kernel mount
 /// path) as the vfsi root. Callers can then pass ordinary kernel paths.
+/// The mountpoint must be absolute and contain no `..` components.
 ///
 /// # Safety
 /// All pointers, buffers and callbacks must satisfy the module-level C
@@ -231,11 +204,9 @@ pub unsafe extern "C" fn vfsi_nfs_open_mount(
     mountpoint: *const c_char,
     out: *mut *mut vfsi_fs,
 ) -> c_int {
-    ffi_guard!(libc::EIO, {
-        // SAFETY: this forwards the same caller-owned C pointers and lengths;
-        // the additional export root is a static NUL-terminated C string.
-        unsafe { vfsi_nfs_open_mount_export(host, c"/".as_ptr(), mountpoint, out) }
-    })
+    // SAFETY: forward the caller's pointers and a static export root to
+    // the panic-guarded constructor under the same contract.
+    unsafe { vfsi_nfs_open_mount_export(host, c"/".as_ptr(), mountpoint, out) }
 }
 
 /// Discover a Linux NFS mount and inherit its version, port and security.
@@ -321,6 +292,7 @@ pub unsafe extern "C" fn vfsi_nfs_mount_info(
 
 /// Connect to an NFSv4.1/4.2 server, mapping a local kernel `mountpoint` to the
 /// server-side `export_root` beneath the NFSv4 pseudo-root.
+/// Both paths must be absolute and contain no `..` components.
 ///
 /// # Safety
 /// All pointers, buffers and callbacks must satisfy the module-level C
@@ -348,13 +320,7 @@ pub unsafe extern "C" fn vfsi_nfs_open_mount_export(
         }) else {
             return libc::EINVAL;
         };
-        if !export_root.is_absolute() || !mountpoint.is_absolute() {
-            return libc::EINVAL;
-        }
-        if export_root
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
+        if !valid_mount_root(&export_root) || !valid_mount_root(&mountpoint) {
             return libc::EINVAL;
         }
         match NfsVecFs::connect(host)
@@ -387,45 +353,20 @@ pub unsafe extern "C" fn vfsi_smb_open(
     domain: *const c_char,
     out: *mut *mut vfsi_fs,
 ) -> c_int {
-    ffi_guard!(libc::EIO, {
-        if out.is_null() {
-            return libc::EINVAL;
-        }
-        let (Some(server), Some(share), Some(username), Some(password), Some(domain)) = (
-            // SAFETY: non-null C strings are NUL-terminated and readable throughout this
-            // call, as required by the exported ABI.
-            unsafe { cstr_utf8(server) },
-            // SAFETY: non-null C strings are NUL-terminated and readable throughout this
-            // call, as required by the exported ABI.
-            unsafe { cstr_utf8(share) },
-            // SAFETY: non-null C strings are NUL-terminated and readable throughout this
-            // call, as required by the exported ABI.
-            unsafe { cstr_utf8(username) },
-            // SAFETY: non-null C strings are NUL-terminated and readable throughout this
-            // call, as required by the exported ABI.
-            unsafe { cstr_utf8(password) },
-            // SAFETY: non-null C strings are NUL-terminated and readable throughout this
-            // call, as required by the exported ABI.
-            unsafe { cstr_utf8(domain) },
-        ) else {
-            return libc::EINVAL;
-        };
-        match SmbVecFs::connect(&server, &share, &username, &password, &domain) {
-            Ok(backend) => {
-                // SAFETY: out was checked for null; the caller provides writable storage
-                // for this returned handle.
-                unsafe {
-                    *out = make_fs(
-                        Box::new(backend) as Box<dyn BindingBackend>,
-                        PathBuf::from("/"),
-                        PathBuf::from("/"),
-                    )
-                };
-                0
-            }
-            Err(error) => vf_code(&error),
-        }
-    })
+    // SAFETY: forward the caller's pointers under the same contract. The
+    // default roots are static C strings. The mounted constructor guards panics.
+    unsafe {
+        vfsi_smb_open_mount(
+            server,
+            share,
+            username,
+            password,
+            domain,
+            c"/".as_ptr(),
+            c"/".as_ptr(),
+            out,
+        )
+    }
 }
 
 /// Connect to an SMB2/3 share and map a kernel-visible `mountpoint` onto
@@ -476,13 +417,7 @@ pub unsafe extern "C" fn vfsi_smb_open_mount(
         }) else {
             return libc::EINVAL;
         };
-        if !share_root.is_absolute()
-            || !mountpoint.is_absolute()
-            || share_root
-                .components()
-                .chain(mountpoint.components())
-                .any(|component| matches!(component, Component::ParentDir))
-        {
+        if !valid_mount_root(&share_root) || !valid_mount_root(&mountpoint) {
             return libc::EINVAL;
         }
         if share_root.to_str().is_none() {

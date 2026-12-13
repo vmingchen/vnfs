@@ -2,6 +2,7 @@
 
 import datetime
 import errno
+import gzip
 import hashlib
 import inspect
 import io
@@ -16,7 +17,7 @@ import tempfile
 import threading
 import uuid
 import weakref
-from collections import OrderedDict, deque, namedtuple
+from collections import Counter, OrderedDict, deque, namedtuple
 from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
@@ -59,13 +60,18 @@ _ERR_UNSUPPORTED = 0xFFFF_FFFE
 _NFS_RETRY_UNCACHED_REP = 10068
 
 
-def _allows_partial_fetch(cache, start, end):
+def _allows_partial_fetch(cache, start, end, requested_end):
     if type(cache) is ReadAheadCache:
         return True
     # BytesCache can extend a prefix, but prepending must bridge the
     # entire gap before the existing range to preserve its offsets.
     return type(cache) is BytesCache and not (
-        cache.start is not None and start < cache.start and end == cache.start
+        cache.start is not None
+        and start < cache.start
+        and end == cache.start
+        # More distant reads replace the window even if read-ahead ends
+        # exactly where the old window starts.
+        and cache.end - requested_end <= cache.blocksize
     )
 
 
@@ -100,6 +106,8 @@ def _same_host(first, second):
 
 def _normalize_mode(mode, *, compression=None):
     """Collapse 'b'/'t' characters: 'rt'/'r'/'rb' -> 'r', 'wb+' -> 'w+', ..."""
+    if type(mode) is str and mode in ("rb", "wb", "ab", "xb"):
+        return mode[0]
     if not isinstance(mode, str):
         raise TypeError("mode must be a string")
     base = mode.replace("b", "").replace("t", "")
@@ -221,7 +229,9 @@ def _check_transfer_destination(source, path, identity, index=None):
         )
     )
     if same:
-        error = shutil.SameFileError(f"{source[0]!r} and {path!r} are the same file")
+        error = shutil.SameFileError(
+            errno.EINVAL, f"{source[0]!r} and {path!r} are the same file", path
+        )
         raise _oserror(error, path, index=index)
 
 
@@ -519,12 +529,23 @@ def _allocation_error(path, requested, limit):
     )
 
 
-def _rewind_rejected_read(stream, consumed, error):
+def _read_checkpoint(stream):
+    # A decoder may consume bytes before raising, including on its first
+    # call. The number of bytes returned cannot recover the initial offset.
     try:
         if stream.seekable():
-            stream.seek(stream.tell() - consumed)
-    except Exception as rewind_error:
-        raise error from rewind_error
+            return stream.tell()
+    except (AttributeError, OSError, NotImplementedError):
+        pass
+    return None
+
+
+def _rewind_rejected_read(stream, start, error):
+    if start is not None:
+        try:
+            stream.seek(start)
+        except Exception as rewind_error:
+            raise error from rewind_error
 
 
 def _bounded_readlines(stream, hint, fs, path):
@@ -532,6 +553,7 @@ def _bounded_readlines(stream, hint, fs, path):
     limit = fs.read_all_max_total_bytes
     lines = []
     consumed = 0
+    start = _read_checkpoint(stream)
     try:
         while True:
             # The extra byte distinguishes EOF from a list over budget.
@@ -543,9 +565,13 @@ def _bounded_readlines(stream, hint, fs, path):
             lines.append(line)
             if hint > 0 and consumed > hint:
                 return lines
-    except OSError as error:
-        if error.errno == errno.EFBIG and consumed:
-            _rewind_rejected_read(stream, consumed, error)
+    except BaseException as error:
+        # Earlier lines also belong to this failed call. Restoring a gzip
+        # checkpoint must not require the backing file to be available yet.
+        if stream._gzip_reader and start is not None:
+            stream._gzip_resume = start
+        else:
+            _rewind_rejected_read(stream, start, error)
         raise
 
 
@@ -1142,6 +1168,8 @@ class _OwnedStream(io.IOBase):
         self._read_path = getattr(self._raw, "path", path)
         self._closed = False
         self._owner_close_pending = True
+        self._gzip_reader = isinstance(stream, gzip.GzipFile) and writer is None
+        self._gzip_resume = None
 
     def _check_open(self):
         if self._closed:
@@ -1152,6 +1180,12 @@ class _OwnedStream(io.IOBase):
             self._writer._check_write_state()
 
     def __getattr__(self, name):
+        if name == "rewind" and self._gzip_reader:
+
+            def rewind():
+                self.seek(0)
+
+            return rewind
         attribute = getattr(self._stream, name)
         if not callable(attribute):
             return attribute
@@ -1235,12 +1269,62 @@ class _OwnedStream(io.IOBase):
         self._check_open()
         return self._stream.seekable()
 
+    def _read_stream(self):
+        # An interrupted gzip header can consume input without moving the
+        # decoded cursor. Rebuild on the pinned file when the caller retries.
+        # Keep the checkpoint until the entire seek succeeds, even if the
+        # backing file remains unavailable across several attempts.
+        start = self._gzip_resume
+        if start is not None:
+            self._check_open()
+            self._owner.seek(0)
+            decoder = gzip.GzipFile(fileobj=self._owner, mode="rb")
+            try:
+                if start and decoder.seek(start) != start:
+                    raise OSError(
+                        errno.EIO, "short gzip seek during recovery", self._read_path
+                    )
+            except BaseException:
+                decoder.close()
+                raise
+            previous, self._stream = self._stream, decoder
+            self._gzip_resume = None
+            previous.close()
+        return self._stream
+
     def seek(self, offset, whence=0):
         self._check_open()
-        return self._stream.seek(offset, whence)
+        if not self._gzip_reader:
+            return self._stream.seek(offset, whence)
+        # Argument errors leave the decoder intact, including buffered data.
+        offset = operator.index(offset)
+        if not -(1 << 63) <= offset < 1 << 63:
+            raise OverflowError("gzip seek offset exceeds signed 64-bit range")
+        whence = operator.index(whence)
+        if whence not in (io.SEEK_SET, io.SEEK_CUR, io.SEEK_END):
+            raise ValueError(f"invalid whence: {whence}")
+        start = self.tell()
+        try:
+            if self._gzip_resume is not None:
+                # An explicit seek can recover even if the old checkpoint is
+                # past the new EOF. Resolve relative seeks before rebuilding.
+                if whence == io.SEEK_CUR:
+                    if offset == 0:
+                        return start
+                    # A valid relative seek can exceed the signed absolute
+                    # range. Gzip stops at EOF when seeking past the end.
+                    offset = min(start + offset, (1 << 63) - 1)
+                    whence = io.SEEK_SET
+                self._gzip_resume = 0
+            return self._read_stream().seek(offset, whence)
+        except BaseException:
+            self._gzip_resume = start
+            raise
 
     def tell(self):
         self._check_open()
+        if self._gzip_resume is not None:
+            return self._gzip_resume
         return self._stream.tell()
 
     def truncate(self, size=None):
@@ -1261,9 +1345,22 @@ class _OwnedStream(io.IOBase):
         self._check_open()
         return self._stream.fileno()
 
-    def _read_bounded(self, method, size, *, single=False, line=False, advances=True):
+    def _read_bounded(self, operation, size):
         self._check_open()
         size = -1 if size is None else operator.index(size)
+        # Validate and handle zero-byte probes before replaying gzip input.
+        # peek(0) is a hint and may still return data.
+        if self._gzip_resume is not None and size == 0 and operation != "peek":
+            return b""
+        stream = self._read_stream()
+        method = (
+            getattr(stream, "read1", stream.read)
+            if operation == "read1"
+            else getattr(stream, operation)
+        )
+        single = operation in ("read1", "peek")
+        line = operation == "readline"
+        advances = operation != "peek"
         fs = self._policy_fs
         if fs is None:
             return method(size)
@@ -1273,39 +1370,45 @@ class _OwnedStream(io.IOBase):
         remaining = limit + 1 if size < 0 else min(size, limit + 1)
         chunks = []
         consumed = 0
-        step = sys.maxsize if single and size >= 0 else _CODEC_READ_CHUNK
-        while True:
-            requested = min(remaining, step)
-            data = method(requested)
-            consumed += len(data)
-            if consumed > limit:
-                error = _allocation_error(self._read_path, consumed, limit)
-                if advances:
-                    _rewind_rejected_read(self._stream, consumed, error)
-                raise error
-            if not chunks and (
-                single
-                or len(data) < requested
-                or len(data) == remaining
-                or (line and data.endswith(b"\n"))
-            ):
-                return data
-            if data:
-                chunks.append(data)
-            if len(data) < requested or (line and data.endswith(b"\n")):
-                break
-            remaining -= len(data)
-            if remaining == 0:
-                break
-            step = min(step * 2, _CODEC_INPUT_FLOOR)
-        return b"".join(chunks)
+        start = (
+            _read_checkpoint(self._stream) if advances or self._gzip_reader else None
+        )
+        try:
+            step = sys.maxsize if single and size >= 0 else _CODEC_READ_CHUNK
+            while True:
+                requested = min(remaining, step)
+                data = method(requested)
+                consumed += len(data)
+                if consumed > limit:
+                    raise _allocation_error(self._read_path, consumed, limit)
+                if not chunks and (
+                    single
+                    or len(data) < requested
+                    or len(data) == remaining
+                    or (line and data.endswith(b"\n"))
+                ):
+                    return data
+                if data:
+                    chunks.append(data)
+                if len(data) < requested or (line and data.endswith(b"\n")):
+                    break
+                remaining -= len(data)
+                if remaining == 0:
+                    break
+                step = min(step * 2, _CODEC_INPUT_FLOOR)
+            return b"".join(chunks)
+        except BaseException as error:
+            if self._gzip_reader and start is not None:
+                self._gzip_resume = start
+            else:
+                _rewind_rejected_read(self._stream, start, error)
+            raise
 
     def read(self, size=-1):
-        return self._read_bounded(self._stream.read, size)
+        return self._read_bounded("read", size)
 
     def read1(self, size=-1):
-        method = getattr(self._stream, "read1", self._stream.read)
-        return self._read_bounded(method, size, single=True)
+        return self._read_bounded("read1", size)
 
     def _readinto(self, b, read):
         view = _writable_byte_view(b)
@@ -1321,10 +1424,10 @@ class _OwnedStream(io.IOBase):
 
     def peek(self, size=0):
         # Codecs treat size as a hint and may return more; check actual bytes.
-        return self._read_bounded(self._stream.peek, size, single=True, advances=False)
+        return self._read_bounded("peek", size)
 
     def readline(self, size=-1):
-        return self._read_bounded(self._stream.readline, size, line=True)
+        return self._read_bounded("readline", size)
 
     def readlines(self, hint=-1):
         self._check_open()
@@ -1404,25 +1507,27 @@ _NativeSession = namedtuple("_NativeSession", "native identity pid generation")
 class _ResilientClient:
     """Own a native session with fork detection and safe read reconnects."""
 
-    _IDEMPOTENT = {
-        "minor_version",
-        "smb_dialect",
-        "capabilities",
-        "server_copy_enabled",
-        "stat",
-        "lstat",
-        "exists",
-        "stat_many",
-        "lstat_many",
-        "exists_many",
-        "read_many",
-        "read_all_many",
-        "listdir",
-        "listdir_many",
-        "walk",
-        "readlink",
-        "getcwd",
-    }
+    _IDEMPOTENT = frozenset(
+        {
+            "minor_version",
+            "smb_dialect",
+            "capabilities",
+            "server_copy_enabled",
+            "stat",
+            "lstat",
+            "exists",
+            "stat_many",
+            "lstat_many",
+            "exists_many",
+            "read_many",
+            "read_all_many",
+            "listdir",
+            "listdir_many",
+            "walk",
+            "readlink",
+            "getcwd",
+        }
+    )
 
     def __init__(self, native_module, factory_args, auto_reconnect=True):
         self._native_module = native_module
@@ -1533,6 +1638,25 @@ class _ResilientClient:
                 errno.EBADF, "session changed before dispatch"
             )
         return target(*args, **kwargs)
+
+    # Scalar descriptor calls must never be replayed on a new session.
+    # Resolve the current native handle at call time without constructing
+    # a dynamic dispatch closure or performing two readiness checks.
+    def pread(self, *args, **kwargs):
+        self.ensure_ready()
+        return self._native.pread(*args, **kwargs)
+
+    def fstat(self, *args, **kwargs):
+        self.ensure_ready()
+        return self._native.fstat(*args, **kwargs)
+
+    def open(self, *args, **kwargs):
+        self.ensure_ready()
+        return self._native.open(*args, **kwargs)
+
+    def close(self, *args, **kwargs):
+        self.ensure_ready()
+        return self._native.close(*args, **kwargs)
 
     def __getattr__(self, name):
         self.ensure_ready()
@@ -1816,8 +1940,10 @@ class _ClientPool:
             return by_owner
 
     def _close_live_token(self, token):
-        for owner, tokens in self._tokens_by_owner([token]).items():
-            self._close_live_tokens(owner, tokens, scalar=True)
+        with self._lock:
+            mapping = self._live_descriptor(token)
+        if mapping is not None:
+            self._close_live_tokens(mapping[0], [token], scalar=True)
 
     def _close_live_tokens(self, owner, tokens, *, scalar=False):
         if not self.closed and self._pid != os.getpid():
@@ -1825,7 +1951,14 @@ class _ClientPool:
         # Revalidate after taking the same lock used for session retirement.
         # Keep it through CLOSE so the vector cannot acquire stale tokens.
         with self._client_locks[owner]:
-            live = self._tokens_by_owner(tokens).get(owner)
+            if scalar:
+                with self._lock:
+                    mapping = self._live_descriptor(tokens[0])
+                if mapping is None or mapping[0] != owner:
+                    return
+                live = tokens
+            else:
+                live = self._tokens_by_owner(tokens).get(owner)
             if live:
                 try:
                     if scalar:
@@ -2178,8 +2311,11 @@ class _ClientPool:
 
             def fd_call(token, *args, **kwargs):
                 self.ensure_ready()
-                owner, _, client = self._resolve(token)
+                # A single-session pool already knows which lock to take.
+                # Resolve the token under that lock, including after reconnect.
+                owner = 0 if len(self._client_locks) == 1 else self._resolve(token)[0]
                 with self._client_locks[owner]:
+                    client = self._active_client(owner)
                     session = client._session
                     _, native_fd, _ = self._resolve(token)
                     try:
@@ -2206,19 +2342,22 @@ class _ClientPool:
             def fd_many_call(tokens, *args, **kwargs):
                 self.ensure_ready()
                 tokens = tuple(tokens)
-                resolved = self._resolve_many(tokens)
-                owners = {owner for owner, _, _ in resolved}
-                if len(owners) > 1:
-                    raise ValueError("descriptor vector spans multiple native sessions")
-                if not resolved:
+                if not tokens:
                     owner = self._choose_owner()
                     native_fds = []
+                elif len(self._client_locks) == 1:
+                    owner = 0
                 else:
+                    resolved = self._resolve_many(tokens)
                     owner = resolved[0][0]
+                    if any(item[0] != owner for item in resolved):
+                        raise ValueError(
+                            "descriptor vector spans multiple native sessions"
+                        )
                 with self._client_locks[owner]:
-                    client = resolved[0][2] if resolved else self._active_client(owner)
+                    client = self._active_client(owner)
                     session = client._session
-                    if resolved:
+                    if tokens:
                         resolved = self._resolve_many(tokens)
                         native_fds = [native_fd for _, native_fd, _ in resolved]
                     try:
@@ -2488,7 +2627,7 @@ class _RawVfsiFile(io.RawIOBase):
             # Invalidate only under the setup lock. A concurrent worker
             # may already have installed a replacement for this token.
             fd = self._ensure_open()
-        except (OSError, NotImplementedError) as recovery:
+        except (OSError, NotImplementedError, ValueError) as recovery:
             if prefix and recovery is not error:
                 raise error from recovery
             raise
@@ -2496,7 +2635,7 @@ class _RawVfsiFile(io.RawIOBase):
             suffix = self.fs._client.pread(
                 fd, length - len(prefix), offset + len(prefix)
             )
-        except (OSError, NotImplementedError) as retry:
+        except (OSError, NotImplementedError, ValueError) as retry:
             if prefix and retry is not error:
                 if getattr(retry, "failure_state", None) == "not_attempted":
                     raise error from retry
@@ -2601,7 +2740,7 @@ class _RawVfsiFile(io.RawIOBase):
                 chunks.append(chunk)
                 position += len(chunk)
                 remaining -= len(chunk)
-        except (OSError, NotImplementedError) as error:
+        except (OSError, NotImplementedError, ValueError) as error:
             if chunks:
                 _prepend_read_prefix(error, b"".join(chunks), self._pos)
             raise
@@ -2955,8 +3094,14 @@ class VfsiFile(AbstractBufferedFile):
         )
 
     def _fetch_range(self, start, end):
+        # fsspec requests full final blocks. Do not probe past the size
+        # pinned by this handle once the final partial block is complete.
+        if self._requested_read_end is not None:
+            end = min(end, self.size)
+            if start >= end:
+                return b""
         if self._requested_read_end is not None and _allows_partial_fetch(
-            self.cache, start, end
+            self.cache, start, end, self._requested_read_end
         ):
             # These caches retain only the bytes they actually receive, so
             # they can skip speculation beyond the active allocation cap.
@@ -2987,12 +3132,18 @@ class VfsiFile(AbstractBufferedFile):
             or self.cache_type == "adaptive"
             or (
                 type(cache) is BytesCache
-                and not _allows_partial_fetch(cache, start, end)
+                and self._requested_read_end is not None
+                and not _allows_partial_fetch(
+                    cache, start, end, self._requested_read_end
+                )
             )
         ):
             required_end = min(end, self.size)
         if len(data) < required_end - start:
-            raise OSError(errno.EIO, "short read while filling cache", self.path)
+            error = OSError(errno.EIO, "short read while filling cache", self.path)
+            error.read_eof = True
+            _prepend_read_prefix(error, data, start)
+            raise error
         return data
 
     def _read_cache_range(self, start, end):
@@ -3016,7 +3167,7 @@ class VfsiFile(AbstractBufferedFile):
                 chunk = self._raw._pread_at(
                     start + len(result), end - start - len(result)
                 )
-            except (OSError, NotImplementedError) as error:
+            except (OSError, NotImplementedError, ValueError) as error:
                 _prepend_read_prefix(error, result, start)
                 raise
             if not chunk:
@@ -3082,7 +3233,7 @@ class VfsiFile(AbstractBufferedFile):
                 if value and len(value) < lengths[index]:
                     try:
                         value += self._fetch_range(start + len(value), end)
-                    except (OSError, NotImplementedError) as error:
+                    except (OSError, NotImplementedError, ValueError) as error:
                         _prepend_read_prefix(error, value, start)
                         raise
                 yield value
@@ -3307,8 +3458,10 @@ class VfsiFile(AbstractBufferedFile):
                 self.fs._check_read_allocation(len(data), self.path)
                 if size >= 0 and len(data) == size:
                     return bytes(data)
-        except OSError as error:
-            if error.errno == errno.EFBIG:
+        except BaseException:
+            # No bytes have been delivered to the caller, even if earlier
+            # blocks were consumed before the failing read.
+            if not self.closed and self.tell() != start:
                 self.seek(start)
             raise
 
@@ -3318,17 +3471,17 @@ class VfsiFile(AbstractBufferedFile):
 
     def readlines(self, hint=-1):
         hint = -1 if hint is None else operator.index(hint)
-        if hint <= 0:
-            return _binary_lines(self.read())
-
-        limit = self.fs.read_all_max_total_bytes
-        if limit == 0:
-            self.readline(1)  # Check for data even when no bytes may be returned.
-            return []
         start = self.tell()
-        data = bytearray()
-        chunk_size = min(self.blocksize, hint + 1)
         try:
+            if hint <= 0:
+                return _binary_lines(self.read())
+
+            limit = self.fs.read_all_max_total_bytes
+            if limit == 0:
+                self.readline(1)  # Check for data even when no bytes may be returned.
+                return []
+            data = bytearray()
+            chunk_size = min(self.blocksize, hint + 1)
             while True:
                 previous = len(data)
                 # Read one extra byte at the budget boundary to recognize EOF.
@@ -3347,11 +3500,13 @@ class VfsiFile(AbstractBufferedFile):
                     break
                 self.fs._check_read_allocation(len(data), self.path)
                 chunk_size = min(self.blocksize, chunk_size * 2)
-        except OSError as error:
-            if error.errno == errno.EFBIG:
+            return _binary_lines(bytes(data))
+        except BaseException:
+            # No bytes have been delivered to the caller, even if earlier
+            # blocks were consumed before the failing read.
+            if not self.closed and self.tell() != start:
                 self.seek(start)
             raise
-        return _binary_lines(bytes(data))
 
     def readinto(self, b):
         if self.closed:
@@ -4038,7 +4193,7 @@ class _BufferGroup:
             type(index) is not int or index != self._file_index(file)
         ):
             return False
-        filename = error.filename
+        filename = getattr(error, "filename", None)
         if filename is None:
             return True
         if filename not in (file.path, self.fs._native_path(file.path)):
@@ -4069,7 +4224,7 @@ class _BufferGroup:
                     [offsets[index] + len(partial[index]) for index in pending],
                     [lengths[index] - len(partial[index]) for index in pending],
                 )
-            except OSError as error:
+            except (OSError, NotImplementedError, ValueError) as error:
                 # A grouped reopen can fail on a different file. Only attach
                 # progress when the exception can describe this continuation.
                 if len(pending) == 1:
@@ -4144,7 +4299,7 @@ class _BufferGroup:
                         [lengths[index] - len(prefixes[index]) for index in retry],
                         reconnect=True,
                     )
-                except OSError:
+                except (OSError, NotImplementedError, ValueError):
                     # Reconnect cannot erase successful siblings or replace the
                     # original failure when recovery itself is unavailable.
                     resumed = [outcomes[index] for index in retry]
@@ -4181,7 +4336,7 @@ class _BufferGroup:
             coverage_end = (
                 required_end
                 if required_end is not None
-                and _allows_partial_fetch(current.cache, start, end)
+                and _allows_partial_fetch(current.cache, start, end, required_end)
                 else end
             )
             for cached_key, value in list(self._ranges.items()):
@@ -4713,6 +4868,8 @@ class _BufferGroup:
 class _DeferredWriteFile:
     """Disk-spooled transactional write staged beside its destination."""
 
+    _events = count(1)
+
     def __init__(self, fs, path, mode="wb", *, create_parents=False):
         if not fs._native_has_create_permissions:
             raise ImportError(
@@ -4740,10 +4897,14 @@ class _DeferredWriteFile:
             )
             self._closed = False
             self._committed = False
+            self._discard_pending = False
             self._prepared = False
             self._stage_owned = False
             self._staging_error = None
             self._published = False
+            self._publication_attempt = 0
+            self._stale_append = False
+            self._snapshot_at = next(self._events) if "a" in mode else None
             parent = posixpath.dirname(path) or "/"
             # Keep the staging component independent of the destination length;
             # a valid NAME_MAX-sized basename must still be writable atomically.
@@ -4867,6 +5028,9 @@ class _DeferredWriteFile:
     def prepare(self):
         """Upload to a same-directory temporary file without exposing target."""
         self._check_staging_state()
+        if self._discard_pending:
+            self.discard()
+            return
         if self._prepared or self._published or self._committed:
             return
         if "x" in self.mode and self._run_scalar(self.fs.exists, self.path):
@@ -4936,7 +5100,51 @@ class _DeferredWriteFile:
             else:
                 self._stage_owned = False
             raise
+        # The stage is a snapshot. Further spool writes would never be published.
+        self._closed = True
         self._prepared = True
+
+    @property
+    def _pending_publication(self):
+        return not (self._committed or self._discard_pending or self._published)
+
+    @staticmethod
+    def _check_writers(files, history):
+        pending = [file for file in files if file._pending_publication]
+        appends = [file for file in pending if file._snapshot_at]
+        if not appends:
+            return
+        # A manually committed writer can finish after another writer seeded
+        # its append spool. Publishing that snapshot would undo the commit.
+        for file in appends:
+            if file._stale_append:
+                raise ValueError(
+                    f"transactional append requires a single writer for {file.path!r}"
+                )
+        oldest = min(file._snapshot_at for file in appends)
+        # A failed batch may have published any sibling, even after the
+        # reported failure. A writer's own retry is not a competing writer.
+        current = set(appends)
+        newer = [
+            file
+            for file in history
+            if file._publication_attempt > oldest and file not in current
+        ]
+        if len(pending) == 1 and not newer:
+            return
+        paths = list(dict.fromkeys(file.path for file in pending + newer))
+        keys = appends[0].fs._transaction_entry_keys(paths) if len(paths) > 1 else {}
+        latest = {}
+        for file in newer:
+            key = keys.get(file.path, file.path)
+            latest[key] = max(latest.get(key, 0), file._publication_attempt)
+        writers = Counter(keys.get(file.path, file.path) for file in pending)
+        for file in appends:
+            key = keys.get(file.path, file.path)
+            if writers[key] > 1 or latest.get(key, 0) > file._snapshot_at:
+                raise ValueError(
+                    f"transactional append requires a single writer for {file.path!r}"
+                )
 
     def finalize(self):
         self._run_scalar(self.finalize_many, [self])
@@ -4948,6 +5156,46 @@ class _DeferredWriteFile:
 
     @staticmethod
     def finalize_many(files):
+        files = list(files)
+        if files:
+            fs = files[0].fs
+            for file in files:
+                file._check_process()
+                if file.fs is not fs:
+                    raise ValueError("staged files must share a filesystem")
+            history = fs.transaction.files if fs._intrans else files
+            _DeferredWriteFile._check_writers(files, history)
+        _DeferredWriteFile._publish_prepared(files)
+
+    @staticmethod
+    def _record_publication(files):
+        # A failed batch can publish any member. Keep cleanup ownership
+        # separate from this conservative record of attempted publication.
+        fs = files[0].fs
+        if fs._intrans:
+            # A parent alias may disappear before transaction completion.
+            # Remember conflicts while both paths still resolve.
+            publishing = set(files)
+            appends = [
+                file
+                for file in fs.transaction.files
+                if file._snapshot_at
+                and file._pending_publication
+                and file not in publishing
+            ]
+            if appends:
+                paths = list(dict.fromkeys(file.path for file in files + appends))
+                keys = fs._transaction_entry_keys(paths) if len(paths) > 1 else {}
+                targets = {keys.get(file.path, file.path) for file in files}
+                for file in appends:
+                    if keys.get(file.path, file.path) in targets:
+                        file._stale_append = True
+        attempt = next(_DeferredWriteFile._events)
+        for file in files:
+            file._publication_attempt = attempt
+
+    @staticmethod
+    def _publish_prepared(files):
         pending = [
             (index, file) for index, file in enumerate(files) if not file._committed
         ]
@@ -4955,7 +5203,11 @@ class _DeferredWriteFile:
             return
         for _, file in pending:
             file._check_process()
+            if not file._published and not file._prepared:
+                raise ValueError("staged file is not prepared")
         fs = pending[0][1].fs
+        if any(file.fs is not fs for _, file in pending):
+            raise ValueError("staged files must share a filesystem")
         with fs._cache_mutation(
             (file.path for _, file in pending if not file._published),
             namespace=True,
@@ -4971,6 +5223,7 @@ class _DeferredWriteFile:
                     _DeferredWriteFile.discard_many(file for _, file in run)
                 elif exclusive:
                     for index, file in run:
+                        _DeferredWriteFile._record_publication([file])
                         try:
                             fs._client.hardlink(
                                 fs._native_path(file.temp_path),
@@ -4984,6 +5237,7 @@ class _DeferredWriteFile:
                         file.discard()  # unlink only our staging name and close spool
                 else:
                     batch = list(run)
+                    _DeferredWriteFile._record_publication([file for _, file in batch])
                     try:
                         fs._client.rename_many(
                             [
@@ -5017,11 +5271,15 @@ class _DeferredWriteFile:
         self.finalize()
 
     def discard(self):
+        # Revoke publication before either cleanup step can fail. Transaction
+        # completion may retry cleanup but must never publish discarded bytes.
+        self._discard_pending = True
+        self._closed = True
+        self._prepared = False
         if self._pid != os.getpid():
             # The parent still owns any remote stage. The rolled spool has
             # no pending buffered writes, so closing this copy is local.
             self._stage_owned = False
-            self._prepared = False
         primary = None
         try:
             if self._stage_owned:
@@ -5030,7 +5288,6 @@ class _DeferredWriteFile:
                 except FileNotFoundError:
                     pass
                 self._stage_owned = False
-                self._prepared = False
         except BaseException as error:
             primary = error
             raise
@@ -5041,8 +5298,8 @@ class _DeferredWriteFile:
                 if primary is not None:
                     raise primary from cleanup
                 raise
-            self._closed = True
         self._committed = True
+        self._discard_pending = False
         self._staging_error = None
 
     @property
@@ -5107,28 +5364,11 @@ class _VfsiTransaction(Transaction):
             try:
                 if inherited:
                     raise ConnectionError("transaction is unusable after fork")
-                pending = [file for file in files if not file._committed]
-                if len(pending) > 1 and any("a" in file.mode for file in pending):
-                    paths = list(dict.fromkeys(file.path for file in pending))
-                    target = pending[0].fs
-                    keys = (
-                        target._transaction_entry_keys(paths) if len(paths) > 1 else {}
-                    )
-                    appending_by_path = {}
-                    for file in pending:
-                        path = keys.get(file.path, file.path)
-                        appending = "a" in file.mode
-                        if path in appending_by_path and (
-                            appending or appending_by_path[path]
-                        ):
-                            raise ValueError(
-                                f"transactional append requires a single writer for {file.path!r}"
-                            )
-                        appending_by_path[path] = appending
+                _DeferredWriteFile._check_writers(files, files)
                 for file in files:
                     file.prepare()
                     prepared.append(file)
-                _DeferredWriteFile.finalize_many(prepared)
+                _DeferredWriteFile._publish_prepared(prepared)
             except BaseException as error:
                 try:
                     _DeferredWriteFile.discard_many(files)
@@ -5634,6 +5874,11 @@ class VfsiFileSystem(AbstractFileSystem):
         path = _path_string(path)
         if not isinstance(path, str):
             path = str(path)
+        return posixpath.normpath(cls._decode_path(path)).rstrip("/") or cls.root_marker
+
+    @classmethod
+    def _decode_path(cls, path):
+        """Decode a protocol path without collapsing symlink target components."""
         scheme, separator, _ = path.partition(":")
         if separator:
             protos = (cls.protocol,) if isinstance(cls.protocol, str) else cls.protocol
@@ -5654,11 +5899,8 @@ class VfsiFileSystem(AbstractFileSystem):
                     path = path[len(protocol) + 3 :]
                 elif path.startswith(protocol + "::"):
                     path = path[len(protocol) + 2 :]
-        # The server/share is configured separately; export paths have one
-        # root separator. normpath alone preserves exactly two leading slashes.
-        path = "/" + path.lstrip("/")
-        path = posixpath.normpath(path).rstrip("/")
-        return path or cls.root_marker
+        # Export paths have one root separator, even for a double slash.
+        return "/" + path.lstrip("/")
 
     @classmethod
     def _parent(cls, path):
@@ -5669,9 +5911,17 @@ class VfsiFileSystem(AbstractFileSystem):
 
     def _checked_strip_protocol(self, path):
         """Normalize an instance path without silently changing its server."""
+        # Plain paths have no authority. Keep str subclasses on the full
+        # path because they may carry an authority separately.
+        if type(path) is str and ":" not in path:
+            return type(self)._strip_protocol(path)
         if isinstance(path, list):
             return [self._checked_strip_protocol(item) for item in path]
         path = _path_string(path)
+        self._check_authority(path)
+        return type(self)._strip_protocol(path)
+
+    def _check_authority(self, path):
         if isinstance(path, str):
             requested_host = (
                 path.authority
@@ -5683,7 +5933,6 @@ class VfsiFileSystem(AbstractFileSystem):
                     f"URL authority {requested_host!r} does not match "
                     f"filesystem host {self.host!r}"
                 )
-        return type(self)._strip_protocol(path)
 
     def unstrip_protocol(self, name):
         """Format an internal path as a URL that resolves to the same file."""
@@ -5990,7 +6239,7 @@ class VfsiFileSystem(AbstractFileSystem):
 
         keys = self._canonical_entry_keys(paths, ignores_case=ignores_case)
         if keys is None:
-            raise ValueError("cannot resolve transactional append destination aliases")
+            raise ValueError("cannot resolve transaction destination aliases")
         return keys
 
     def _evict_dircache(
@@ -8679,9 +8928,14 @@ class VfsiFileSystem(AbstractFileSystem):
                 break
             if modes[index][0] != "x" or index in absent_exclusive:
                 creators.setdefault(paths[index], index)
-        dependent = {
-            index for index in missing if creators.get(paths[index], index) < index
-        }
+        # A shared spelling can hide a dangling symlink that requires a
+        # directory. Resolve it before an unrelated writer can truncate data.
+        # A sole writer has no unrelated destination at risk.
+        dependent = set()
+        if len(writers) == 1:
+            dependent.update(
+                index for index in missing if creators.get(paths[index], index) < index
+            )
         if unchecked_creator is not None:
             dependent.update(
                 index
@@ -8906,6 +9160,7 @@ class VfsiFileSystem(AbstractFileSystem):
                 readers = []
                 possible_creations = []
                 emptied_paths = set()
+                truncated_readers = set()
                 earlier_creator = False
                 for index, (path, mode) in enumerate(zip(paths, modes)):
                     if mode[0] in "wax":
@@ -8916,7 +9171,9 @@ class VfsiFileSystem(AbstractFileSystem):
                         size = discovered_sizes[index]
                         empty_mmap = mmap_readers and size in (None, 0)
                         if empty_mmap and path in emptied_paths:
-                            continue
+                            if len(mutating_paths) == 1:
+                                continue
+                            truncated_readers.add(index)
                         if earlier_creator and (eager_readers or empty_mmap):
                             possible_creations.append(index)
                         readers.append(index)
@@ -8924,12 +9181,23 @@ class VfsiFileSystem(AbstractFileSystem):
                 if possible_creations:
                     lookup = [paths[index] for index in possible_creations]
                     try:
-                        _, errors = self._client.stat_many(
+                        attrs, errors = self._client.stat_many(
                             [self._native_path(path) for path in lookup]
                         )
                     except Exception as error:
                         _rebase_error(error, possible_creations, lookup)
                         raise
+                    # A regular file opened for truncation needs no mmap.
+                    # Missing aliases must still pass the creator check.
+                    if truncated_readers:
+                        existing = {
+                            index
+                            for index, attr in zip(possible_creations, attrs)
+                            if index in truncated_readers
+                            and attr is not None
+                            and attr["type"] == "file"
+                        }
+                        readers = [index for index in readers if index not in existing]
                     # An earlier append or a writer reached through a dangling
                     # link can create the empty file in the original batch.
                     missing = {
@@ -10453,9 +10721,28 @@ class VfsiFileSystem(AbstractFileSystem):
 
         # Existing staged content already creates this name. Enroll an
         # exclusive create only after the native touch and its cache guard.
-        if stage_create and not any(
-            file.path == internal for file in self.transaction.files
-        ):
+        if stage_create:
+            # Parent aliases cannot change the leaf name. Avoid probing
+            # every staged parent on each distinct touch in a transaction.
+            def leaf_key(path):
+                name = posixpath.basename(path)
+                if self._native_has_casefold_probe:
+                    return _casefold_copy_name(name, linux=self.backend == "dummy")
+                return name
+
+            leaf = leaf_key(internal)
+            pending = set()
+            for file in self.transaction.files:
+                if not file._pending_publication:
+                    continue
+                if file.path == internal:
+                    return
+                if leaf_key(file.path) == leaf:
+                    pending.add(file.path)
+            if pending:
+                keys = self._transaction_entry_keys([internal, *pending])
+                if any(keys[path] == keys[internal] for path in pending):
+                    return
             self._write_batch([internal], [b""], mode="create")
 
     def symlink(self, target, path, **kwargs):
@@ -10464,14 +10751,19 @@ class VfsiFileSystem(AbstractFileSystem):
         if isinstance(protocols, str):
             protocols = (protocols,)
         scheme, _, suffix = target.partition(":")
-        if (
-            target.startswith("/")
-            or (scheme.lower() in protocols and suffix.startswith("/"))
-            or (scheme in protocols and suffix.startswith(":"))
+        if target.startswith("/") or (
+            scheme.lower() in protocols and suffix.startswith("/")
         ):
             # Registered URL targets and absolute names use the configured
             # root. Relative names (including ordinary colon names) stay literal.
-            target = self._native_path(self._checked_strip_protocol(target))
+            self._check_authority(target)
+            target = self._decode_path(target)
+            # A parent can traverse a symlink before climbing. Folding it
+            # lexically would change the referent, and prefixing a configured
+            # root could let the stored target climb above that root.
+            if ".." in target.split("/"):
+                raise ValueError("absolute symlink target contains '..'")
+            target = self._native_path(target)
         internal = self._checked_strip_protocol(path)
         with self._cache_mutation([internal], namespace=True, follow_final=False):
             self._client.symlink(target, self._native_path(internal))

@@ -62,6 +62,9 @@ def test_failed_manual_preparation_retains_cleanup_ownership(dummy_fs, monkeypat
                 file.prepare()
             assert error.value is mutation_error
         assert dummy_fs.exists(file.temp_path)
+        with pytest.raises(ValueError, match="not prepared"):
+            file.finalize()
+        assert not dummy_fs.exists("/destination")
         file.discard()
         assert not dummy_fs.exists(file.temp_path)
         assert not dummy_fs.exists("/destination")
@@ -157,3 +160,53 @@ def test_renamed_stages_are_all_released_before_closing_spools(dummy_fs, monkeyp
     assert first._spool.closed and second._spool.closed
     assert dummy_fs.cat_file("/first") == b"first"
     assert dummy_fs.cat_file("/second") == b"second"
+
+
+@pytest.mark.parametrize("transaction", [True, False])
+def test_prepared_writer_freezes_staged_contents(dummy_fs, transaction):
+    from contextlib import nullcontext
+
+    with dummy_fs.transaction if transaction else nullcontext():
+        writer = dummy_fs.open("/file", "wb", autocommit=False)
+        writer.write(b"first")
+        writer.prepare()
+        assert writer.closed
+        with pytest.raises(ValueError, match="closed"):
+            writer.write(b"later")
+        with pytest.raises(ValueError, match="closed"):
+            writer.truncate(0)
+        if not transaction:
+            writer.commit()
+    assert dummy_fs.cat_file("/file") == b"first"
+    assert writer._spool.closed
+
+
+@pytest.mark.parametrize("mode", ["wb", "xb", "ab"])
+def test_failed_discard_never_publishes_on_transaction_exit(
+    dummy_fs, monkeypatch, mode
+):
+    fs = dummy_fs
+    if mode != "xb":
+        fs.pipe_file("/target", b"original")
+    with fs.transaction:
+        writer = fs.open("/target", mode)
+        writer.write(b"discarded")
+        writer.prepare()
+
+        def fail_remove(*args):
+            raise PermissionError(errno.EACCES, "stage removal failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(fs, "rm", fail_remove)
+            with pytest.raises(PermissionError):
+                writer.discard()
+        assert fs.exists(writer.temp_path)
+        if mode == "ab":
+            fs.pipe_file("/target", b"replacement")
+    assert not fs.exists(writer.temp_path)
+    if mode == "xb":
+        assert not fs.exists("/target")
+    else:
+        assert fs.cat_file("/target") == (
+            b"replacement" if mode == "ab" else b"original"
+        )

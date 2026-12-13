@@ -19,17 +19,11 @@ pub enum ResolvePath {
     NoFollow,
 }
 
-pub(super) fn has_directory_qualifier(path: &Path) -> bool {
-    let spelling = path.as_os_str().as_encoded_bytes();
-    spelling.ends_with(b"/") || spelling.ends_with(b"/.")
-}
-
 fn validate_terminal(path: &Path) -> Result<()> {
-    if has_directory_qualifier(path)
-        || path.as_os_str().as_encoded_bytes().ends_with(b"/..")
+    if vfsi_core::path::requires_directory(path)
         || !matches!(
             path.components().next_back(),
-            Some(std::path::Component::Normal(_))
+            Some(std::path::Component::Normal(name)) if !name.as_encoded_bytes().contains(&0)
         )
     {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
@@ -151,13 +145,27 @@ impl PathMapper {
     /// Restore the absolute local spelling of a backend path. Does not stat it.
     pub fn local_path(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
         let path = path.as_ref();
-        if path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+        if path.as_os_str().as_encoded_bytes().contains(&0)
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
         {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
-        Ok(self.local_root.join(path.strip_prefix("/").unwrap_or(path)))
+        // Path::strip_prefix normalizes away a final slash or dot. Remove
+        // only the leading separators so the host still enforces ENOTDIR.
+        #[cfg(unix)]
+        let relative = {
+            use std::os::unix::ffi::OsStrExt;
+            let mut bytes = path.as_os_str().as_bytes();
+            while let Some(rest) = bytes.strip_prefix(b"/") {
+                bytes = rest;
+            }
+            Path::new(OsStr::from_bytes(bytes))
+        };
+        #[cfg(not(unix))]
+        let relative = path.strip_prefix("/").unwrap_or(path);
+        Ok(self.local_root.join(relative))
     }
 }
 

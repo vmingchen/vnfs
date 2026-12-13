@@ -190,12 +190,18 @@ impl VectorBackend for NfsVecFs {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let rejected = self.read_only && flags.iter().any(|flags| open_flags_mutate(*flags));
-        let mut results = if rejected {
-            let indices: Vec<_> = flags
-                .iter()
-                .enumerate()
-                .filter_map(|(index, flags)| (!open_flags_mutate(*flags)).then_some(index))
+        let read_only = self.read_only;
+        let rejection = |index: usize| {
+            if read_only && open_flags_mutate(flags[index]) {
+                Some(libc::EROFS)
+            } else {
+                self.open_path_rejection(paths[index])
+            }
+        };
+        let mut results = if (0..paths.len()).any(|index| rejection(index).is_some()) {
+            let rejections: Vec<_> = (0..paths.len()).map(rejection).collect();
+            let indices: Vec<_> = (0..paths.len())
+                .filter(|&index| rejections[index].is_none())
                 .collect();
             let pending: Vec<_> = indices.iter().map(|&index| paths[index]).collect();
             let valid_flags: Vec<_> = indices.iter().map(|&index| flags[index]).collect();
@@ -210,17 +216,16 @@ impl VectorBackend for NfsVecFs {
                     .map(|cause| Err(vfsi_core::OpError::not_attempted(cause)))
                     .collect()
             });
-            let mut output: Vec<_> = (0..paths.len())
-                .map(|_| {
-                    Err(vfsi_core::OpError::not_attempted(
-                        std::io::Error::from_raw_os_error(libc::EROFS),
-                    ))
+            let mut outcomes = outcomes.into_iter();
+            rejections
+                .into_iter()
+                .map(|rejection| match rejection {
+                    Some(errno) => Err(vfsi_core::OpError::not_attempted(
+                        std::io::Error::from_raw_os_error(errno),
+                    )),
+                    None => outcomes.next().expect("one outcome per admitted OPEN"),
                 })
-                .collect();
-            for (index, outcome) in indices.into_iter().zip(outcomes) {
-                output[index] = outcome;
-            }
-            output
+                .collect()
         } else {
             self.openv_merged(paths, flags, modes)?
         };
@@ -767,6 +772,15 @@ impl VectorBackend for NfsVecFs {
         let mut indices = Vec::with_capacity(dirs.len());
         for (index, dir) in dirs.iter().enumerate() {
             match self.server_vf_path(&dir.file) {
+                // Namespace roots retain EBUSY from resolve_link_parents.
+                Ok(path)
+                    if path != self.connection.root
+                        && dir.file.path().is_some_and(vfsi_core::path::terminal_dot) =>
+                {
+                    slots[index] = Some(Err(OpError::not_attempted(
+                        std::io::ErrorKind::InvalidInput.into(),
+                    )));
+                }
                 Ok(path) => {
                     paths.push(self.visible_path(&path));
                     indices.push(index);
@@ -886,12 +900,7 @@ impl VectorBackend for NfsVecFs {
                 },
             );
         }
-        let files: Vec<_> = paths
-            .iter()
-            .map(|path| FileOperand::from_os_path(path))
-            .collect();
-        let refs: Vec<_> = files.iter().collect();
-        let resolved = self.resolve_files_nfs(&refs, false)?;
+        let resolved = self.resolve_link_sources(paths, None)?;
         let mut slots = (0..paths.len()).map(|_| None).collect::<Vec<_>>();
         let mut ops = Vec::with_capacity(paths.len());
         let mut indices = Vec::with_capacity(paths.len());
@@ -936,12 +945,7 @@ impl VectorBackend for NfsVecFs {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
         self.ensure_writable(newpaths.len())?;
-        let files: Vec<_> = oldpaths
-            .iter()
-            .map(|path| FileOperand::from_os_path(path))
-            .collect();
-        let refs: Vec<_> = files.iter().collect();
-        let sources = self.resolve_files_nfs(&refs, false)?;
+        let sources = self.resolve_link_sources(oldpaths, Some(newpaths))?;
         let mut slots = (0..newpaths.len()).map(|_| None).collect::<Vec<_>>();
         let mut candidates = Vec::with_capacity(newpaths.len());
         for (index, source) in sources.into_iter().enumerate() {

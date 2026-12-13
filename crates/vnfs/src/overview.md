@@ -63,8 +63,8 @@ are in the [package README](https://github.com/vmingchen/vnfs/tree/main/crates/v
 applications using `vnfs` need no additional dependency or import path.
 `Vfsi` contains vectorized execution primitives. `VfsiExt` supplies scalar operations and
 convenience helpers (`read_files`, `write_files`, scalar open, and default-option
-listing/streaming) without scalarizing vectors. `VfsiExt::read_dirs_with_options`
-collects pages returned by `Vfsi::vlistdirs`; `VfsiExt::read_stream_with_options`
+listing/streaming) without scalarizing vectors. `VfsiExt::read_dirs_each`
+and `VfsiExt::read_trees` collect pages returned by `Vfsi::vlistdirs`; `VfsiExt::read_stream_with_options`
 adapts `Vfsi::vstream` to one path. Import the traits with `vnfs::prelude::*`
 and operation types from `vnfs::files` or `vnfs::directory`.
 
@@ -87,7 +87,9 @@ and operation types from `vnfs::files` or `vnfs::directory`.
 
 - Vector calls return one independent outcome per accepted input and are
   **non-atomic**. Results retain input order; execution order is backend-defined.
-  `OpError` preserves certainty and confirmed progress without a separate index.
+  `OpError` records the failure state without a separate index. Write and
+  stream failures can include confirmed progress. Failed `vread` requests
+  expose no partial result.
   Strict helpers select one `IndexedError` after execution and discard other
   outcomes. Neither a result position nor a helper index is a committed-prefix
   count; do not blindly replay writes after an ambiguous transport failure.

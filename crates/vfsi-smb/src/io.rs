@@ -574,7 +574,7 @@ impl SmbVecFs {
             },
         };
         if (append || !matches!(op.offset(), VfOffset::At(_)))
-            && (completed.is_ok() || confirmed != 0)
+            && confirmed != 0
             && let Some(open) = self.open_files.get_mut(&fd)
         {
             open.cur_offset = offset + confirmed as u64;

@@ -49,7 +49,7 @@ impl<F: VectorBackend> FsClient<F> {
         let mut indices = Vec::new();
         let mut rejected = Vec::new();
         for (index, (op, path)) in directories.iter().zip(&paths).enumerate() {
-            if !seen.insert(*path) {
+            if vfsi_core::path::terminal_dot(path) || !seen.insert(*path) {
                 if rejected.is_empty() {
                     indices.extend(0..index);
                 }
@@ -155,14 +155,44 @@ impl<F: VectorBackend> FsClient<F> {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
-        let extents: Vec<_> = pairs
-            .iter()
-            .map(|(from, to)| {
-                crate::ExtentPair::from_os_paths(from.as_ref(), 0, to.as_ref(), 0, None)
-            })
-            .collect();
+        // Both regular and no-follow copies can create a destination.
+        // Reject directory-only endpoints before either path is normalized.
+        let mut extents = Vec::with_capacity(pairs.len());
+        let mut rejected = Vec::new();
+        for (index, (from, to)) in pairs.iter().enumerate() {
+            let (from, to) = (from.as_ref(), to.as_ref());
+            if vfsi_core::path::requires_directory(from) || vfsi_core::path::requires_directory(to)
+            {
+                rejected.push((index, to));
+            } else {
+                extents.push(crate::ExtentPair::from_os_paths(from, 0, to, 0, None));
+            }
+        }
         let paths: Vec<_> = extents.iter().map(|pair| pair.dst_path.as_path()).collect();
-        namespace_results(self.lock()?.vcopy_impl(&extents, options), &paths, "vcopy")
+        let results = if extents.is_empty() {
+            Vec::new()
+        } else {
+            namespace_results(self.lock()?.vcopy_impl(&extents, options), &paths, "vcopy")?
+        };
+        if rejected.is_empty() {
+            return Ok(results);
+        }
+        let mut results = results.into_iter();
+        let mut rejected = rejected.into_iter().peekable();
+        Ok((0..pairs.len())
+            .map(|index| {
+                if let Some((_, to)) = rejected.next_if(|&(slot, _)| slot == index) {
+                    Err(
+                        vfsi_core::OpError::not_attempted(std::io::Error::from_raw_os_error(
+                            libc::ENOTDIR,
+                        ))
+                        .with_context("vcopy", to),
+                    )
+                } else {
+                    results.next().expect("validated copy count")
+                }
+            })
+            .collect())
     }
 }
 

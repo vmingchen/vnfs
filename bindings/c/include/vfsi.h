@@ -627,6 +627,7 @@ int vfsi_nfs_open_minor(const char *host, uint32_t minorversion, struct vfsi_fs 
 /**
  * Connect to an NFSv4.1/4.2 server and treat `mountpoint` (a local kernel mount
  * path) as the vfsi root. Callers can then pass ordinary kernel paths.
+ * The mountpoint must be absolute and contain no `..` components.
  *
  * # Safety
  * All pointers, buffers and callbacks must satisfy the module-level C
@@ -661,6 +662,7 @@ int vfsi_nfs_mount_info(const char *path, vfsi_nfs_mount_cb cb, void *userdata);
 /**
  * Connect to an NFSv4.1/4.2 server, mapping a local kernel `mountpoint` to the
  * server-side `export_root` beneath the NFSv4 pseudo-root.
+ * Both paths must be absolute and contain no `..` components.
  *
  * # Safety
  * All pointers, buffers and callbacks must satisfy the module-level C

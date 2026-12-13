@@ -82,6 +82,49 @@ mod tests {
         (root, fs)
     }
 
+    #[cfg(feature = "test-faults")]
+    #[test]
+    fn failed_close_receipts_survive_descriptor_wrap_and_deferred_cleanup() {
+        use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
+        for deferred in [false, true] {
+            let (root, mut backend) = fs("close-receipt");
+            std::fs::write(root.0.join("file"), b"readable").unwrap();
+            let script = std::sync::Arc::new(FaultScript::one(
+                OpenFaultPoint::AfterCloseReply { index: 0 },
+                std::io::Error::from_raw_os_error(libc::EIO),
+            ));
+            backend.set_fault_injector(script.clone());
+            let file = backend
+                .open_raw_impl(Path::new("/file"), libc::O_RDONLY, 0)
+                .unwrap();
+            if deferred {
+                assert_eq!(
+                    backend.close_deferred(&file).unwrap_err().raw_os_error(),
+                    Some(libc::EIO)
+                );
+            } else {
+                let error = backend
+                    .vclose_impl(std::slice::from_ref(&file))
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.state(), FailureState::Failed);
+                assert_eq!(error.cause().raw_os_error(), Some(libc::EIO));
+            }
+            assert!(script.is_consumed());
+            assert!(backend.open_files.is_empty());
+            backend.next_fd = i32::MAX;
+            let other = backend
+                .open_raw_impl(Path::new("/file"), libc::O_RDONLY, 0)
+                .unwrap();
+            assert_ne!(file.fd(), other.fd());
+            backend.close_deferred(&file).unwrap();
+            assert!(backend.closed_after_error.is_empty());
+            backend.close_impl(&other).unwrap();
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn copy_reports_prefix_at_file_size_limit() {
@@ -1311,6 +1354,45 @@ mod tests {
         fs.close_impl(&fd).unwrap();
     }
 
+    #[cfg(feature = "test-faults")]
+    #[test]
+    fn path_close_error_reports_confirmed_write_without_replaying_siblings() {
+        use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
+        let (root, mut backend) = fs("path-close");
+        let script = std::sync::Arc::new(FaultScript::one(
+            OpenFaultPoint::BeforePathClose,
+            std::io::Error::from_raw_os_error(libc::EIO),
+        ));
+        backend.set_fault_injector(script.clone());
+        let paths = ["/a/", "/a", "/b", "/", "/child/.."].map(FileOperand::from_path);
+        let writes = paths
+            .each_ref()
+            .map(|file| WriteOp::new(file, VfOffset::At(0), &b"data"[..]).with_creation());
+        let outcomes = backend.vwrite_impl(&writes).unwrap();
+        assert_eq!(
+            outcomes[0].as_ref().unwrap_err().state(),
+            FailureState::NotAttempted
+        );
+        let error = outcomes[1].as_ref().unwrap_err();
+        assert_eq!(error.state(), FailureState::Failed);
+        assert_eq!(error.cause().raw_os_error(), Some(libc::EIO));
+        assert_eq!(
+            error.progress(),
+            Some(&IoProgress::Write { bytes_written: 4 })
+        );
+        assert!(outcomes[2].is_ok());
+        for outcome in &outcomes[3..] {
+            assert_eq!(
+                outcome.as_ref().unwrap_err().cause().raw_os_error(),
+                Some(libc::EISDIR)
+            );
+        }
+        assert!(script.is_consumed());
+        for path in ["a", "b"] {
+            assert_eq!(std::fs::read(root.0.join(path)).unwrap(), b"data");
+        }
+    }
+
     #[test]
     fn borrowed_write_and_direct_read_into_preserve_offsets_and_eof() {
         let (_root, mut fs) = fs("borrowed-io");
@@ -1370,6 +1452,12 @@ mod tests {
             })
             .unwrap();
         assert_eq!(w[0].offset, 11);
+        assert_eq!(fs.seek_raw_impl(&fd, 0, SeekFrom::Cur).unwrap(), 0);
+        let next = fs
+            .writev_one(WriteOp::new(&fd, VfOffset::Cur, b"H".as_slice()))
+            .unwrap();
+        assert_eq!(next.offset, 0);
+        assert_eq!(fs.seek_raw_impl(&fd, 0, SeekFrom::Cur).unwrap(), 1);
         fs.close_impl(&fd).unwrap();
 
         // A read positioned at End starts at the file size, so it is at EOF.
@@ -1556,6 +1644,31 @@ mod tests {
         assert_eq!(std::fs::metadata(root.0.join("f")).unwrap().len(), 1);
         assert_eq!(std::fs::read(root.0.join("f")).unwrap(), b"x");
         fs.close_impl(&fd).unwrap();
+    }
+
+    #[test]
+    fn typed_unlink_preserves_directory_qualified_files_and_links() {
+        let (root, mut backend) = fs("typed-unlink");
+        std::fs::write(root.0.join("victim"), b"keep").unwrap();
+        std::os::unix::fs::symlink("victim", root.0.join("link")).unwrap();
+        std::fs::write(root.0.join("valid"), b"remove").unwrap();
+        let files = ["/victim/", "/link/", "/valid"].map(FileOperand::from_path);
+        let results = backend.remove_entries(&files, Some(false)).unwrap();
+        for result in &results[..2] {
+            let error = result.as_ref().unwrap_err();
+            assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+            assert_eq!(error.cause().raw_os_error(), Some(libc::ENOTDIR));
+        }
+        assert!(results[2].is_ok());
+        assert!(!root.0.join("valid").exists());
+        assert!(root.0.join("link").is_symlink());
+        assert_eq!(std::fs::read(root.0.join("victim")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn raw_file_paths_require_regular_file_syntax() {
+        let (_root, mut backend) = fs("raw-file-intent");
+        vfsi_sync::test_support::raw_file_path_intent(&mut backend, Path::new("/"));
     }
 
     #[test]
@@ -5295,6 +5408,11 @@ mod tests {
         let append = backend
             .open_raw_impl(Path::new("/log"), libc::O_WRONLY | libc::O_APPEND, 0)
             .unwrap();
+        let empty = backend
+            .writev_one(WriteOp::new(&append, VfOffset::Cur, b"".as_slice()))
+            .unwrap();
+        assert_eq!(empty.bytes_written, 0);
+        assert_eq!(backend.seek_raw_impl(&append, 0, SeekFrom::Cur).unwrap(), 0);
         let first = backend
             .writev_one(WriteOp::new(&append, VfOffset::Cur, b"1".as_slice()))
             .unwrap();
@@ -5400,7 +5518,7 @@ mod tests {
             assert_eq!(std::fs::read(root.0.join("last")).unwrap(), b"z");
             assert_eq!(
                 backend.seek_raw_impl(&first, 0, SeekFrom::Cur).unwrap(),
-                if [1, 2, 3].contains(&mode) { 3 } else { 0 }
+                if [1, 3].contains(&mode) { 3 } else { 0 }
             );
             assert_eq!(
                 backend.seek_raw_impl(&last, 0, SeekFrom::Cur).unwrap(),

@@ -697,3 +697,106 @@ def test_staged_write_rejects_commit_during_progress(
     assert fs.cat_file("/prior") == b"keep"
     assert not fs.exists("/target")
     assert not fs._client._fds
+
+
+@pytest.mark.parametrize("manual", [True, False])
+@pytest.mark.parametrize("alias", [True, False])
+def test_append_snapshot_cannot_replace_newer_manual_publication(
+    dummy_fs, manual, alias
+):
+    fs = dummy_fs
+    fs.mkdir("/dir")
+    fs.symlink("/dir", "/alias")
+    fs.pipe_file("/dir/file", b"original")
+    with pytest.raises(ValueError, match="single writer"):
+        with fs.transaction:
+            writer = fs.open("/dir/file", "wb")
+            writer.write(b"published")
+            append = fs.open("/alias/file" if alias else "/dir/file", "ab")
+            append.write(b"-tail")
+            writer.commit()
+            if manual:
+                append.commit()
+                pytest.fail("manual append replaced a newer publication")
+    assert fs.cat_file("/dir/file") == b"published"
+    assert not fs.exists(append.temp_path)
+
+
+@pytest.mark.parametrize("alias", [True, False])
+def test_manual_batch_checks_append_conflict_before_rename(fs, alias):
+    fs.mkdir("/dir")
+    fs.symlink("/dir", "/alias")
+    fs.pipe_file("/dir/file", b"original")
+    with pytest.raises(ValueError, match="single writer"):
+        with fs.transaction:
+            writer = fs.open("/dir/file", "wb")
+            writer.write(b"replacement")
+            append = fs.open("/alias/file" if alias else "/dir/file", "ab")
+            append.write(b"tail")
+            writer.prepare()
+            append.prepare()
+            writer.finalize_many([writer, append])
+            pytest.fail("batch published conflicting snapshots")
+    assert fs.cat_file("/dir/file") == b"original"
+
+
+@pytest.mark.parametrize("method", ["rename_many", "hardlink"])
+def test_uncertain_publication_invalidates_older_append(fs, monkeypatch, method):
+    exclusive = method == "hardlink"
+    if not exclusive:
+        fs.pipe_file("/file", b"original")
+    publish = getattr(fs._client, method)
+
+    def lose_reply(*args):
+        publish(*args)
+        raise TimeoutError("publication reply lost")
+
+    with pytest.raises(ValueError, match="single writer"):
+        with fs.transaction:
+            append = fs.open("/file", "ab")
+            append.write(b"tail")
+            writer = fs.open("/file", "xb" if exclusive else "wb")
+            writer.write(b"replacement")
+            with monkeypatch.context() as patch:
+                patch.setattr(fs._client, method, lose_reply)
+                with pytest.raises(TimeoutError):
+                    writer.commit()
+            writer.discard()
+    assert fs.cat_file("/file") == b"replacement"
+    assert not fs.exists(writer.temp_path)
+
+
+def test_partial_rename_invalidates_older_append(dummy_fs):
+    fs = dummy_fs
+    fs.pipe_file("/file", b"original")
+    fs.mkdir("/dir")
+    with pytest.raises(ValueError, match="single writer"):
+        with fs.transaction:
+            append = fs.open("/file", "ab")
+            append.write(b"tail")
+            first = fs.open("/file", "wb")
+            first.write(b"published")
+            second = fs.open("/dir", "wb")
+            first.prepare()
+            second.prepare()
+            with pytest.raises(IsADirectoryError):
+                first.finalize_many([first, second])
+            first.discard()
+            second.discard()
+            assert fs.cat_file("/file") == b"published"
+    assert fs.cat_file("/file") == b"published"
+
+
+def test_removing_publication_alias_cannot_revive_stale_append(fs):
+    fs.mkdir("/dir")
+    fs.symlink("/dir", "/alias")
+    fs.pipe_file("/dir/file", b"original")
+    with pytest.raises(ValueError, match="single writer"):
+        with fs.transaction:
+            append = fs.open("/dir/file", "ab")
+            append.write(b"tail")
+            writer = fs.open("/alias/file", "wb")
+            writer.write(b"published")
+            writer.commit()
+            fs.rm("/alias")
+    assert fs.cat_file("/dir/file") == b"published"

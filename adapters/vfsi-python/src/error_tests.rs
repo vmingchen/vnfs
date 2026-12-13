@@ -425,6 +425,7 @@ fn malformed_scalar_write_completions_are_nonretryable_invalid_replies() {
     Python::initialize();
     for (method, overflow) in [
         ("write", false),
+        ("write", true),
         ("pwrite", false),
         ("write_positioned", false),
         ("write_positioned", true),

@@ -2,6 +2,15 @@
 
 use super::*;
 
+// Project caller-owned operands once before routing. Fallback and error
+// reporting must use the same names as the initial resolution.
+fn pair_paths<P: AsRef<Path>, Q: AsRef<Path>>(pairs: &[(P, Q)]) -> Vec<(&Path, &Path)> {
+    pairs
+        .iter()
+        .map(|(from, to)| (from.as_ref(), to.as_ref()))
+        .collect()
+}
+
 impl Auto {
     pub(crate) fn limits_impl(&self) -> ResourceLimits {
         self.limits
@@ -255,10 +264,11 @@ impl Auto {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
+        let pairs = pair_paths(pairs);
         let mounts = read_mounts(false);
         let (sources, links): (Vec<_>, Vec<_>) = pairs
             .iter()
-            .map(|(source, link)| self.resolve_entry_pair(source.as_ref(), link.as_ref(), &mounts))
+            .map(|(source, link)| self.resolve_entry_pair(source, link, &mounts))
             .unzip();
         let mut output = Vec::with_capacity(pairs.len());
         let mut start = 0;
@@ -286,7 +296,7 @@ impl Auto {
                         libc::EXDEV,
                     )))
                 };
-                output.push(result.map_err(|error| error.with_context("vhardlink", link.as_ref())));
+                output.push(result.map_err(|error| error.with_context("vhardlink", *link)));
             }
             start = end;
         }
@@ -297,99 +307,14 @@ impl Auto {
         &self,
         inputs: &[P],
     ) -> vfsi_core::VecResult<crate::FilesystemStats> {
-        use vfsi_core::{OpError, Target};
-        let mut output: Vec<Option<vfsi_core::OpResult<crate::FilesystemStats>>> =
-            (0..inputs.len()).map(|_| None).collect();
-        if inputs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut mounts = None;
-        let mut targets = Vec::with_capacity(inputs.len());
-        let mut resolved = Vec::with_capacity(inputs.len());
-        let mut indices = Vec::with_capacity(inputs.len());
-        for (index, input) in inputs.iter().enumerate() {
-            let target = input.as_target();
-            let route = match target {
-                Target::Path(path) => {
-                    self.resolve(path, mounts.get_or_insert_with(|| read_mounts(false)))
-                }
-                Target::File(file) => {
-                    let valid = self.check_owner(file, index).and_then(|()| {
-                        if file.is_closed() {
-                            Err(std::io::Error::from_raw_os_error(libc::EBADF))
-                        } else {
-                            Ok(())
-                        }
-                    });
-                    if let Err(error) = valid {
-                        output[index] = Some(Err(
-                            OpError::not_attempted(error).with_context("vstatfs", &file.path)
-                        ));
-                        continue;
-                    }
-                    Resolved {
-                        route: file.route.clone(),
-                        path: file.path.clone(),
-                    }
-                }
-            };
-            indices.push(index);
-            targets.push(target);
-            resolved.push(route);
-        }
-        let mut start = 0;
-        while start < targets.len() {
-            let end = cohort_end(&resolved, start);
-            macro_rules! batch {
-                ($variant:ident) => {{
-                    (start..end)
-                        .map(|index| match targets[index] {
-                            Target::Path(_) => Target::Path(resolved[index].path.as_path()),
-                            Target::File(file) => match &file.inner {
-                                AutoFileInner::$variant(inner) => Target::File(inner),
-                                _ => unreachable!("validated route"),
-                            },
-                        })
-                        .collect::<Vec<_>>()
-                }};
-            }
-            let result = match &resolved[start].route {
-                Route::Posix => self.mounted.vstatfs(&batch!(Posix)),
-                Route::Nfs(connection) => connection.client.vstatfs(&batch!(Nfs)),
-            };
-            let results = match result {
-                Ok(results) if results.len() == end - start => results,
-                Ok(_) => (start..end)
-                    .map(|_| {
-                        Err(OpError::unknown(
-                            vfsi_core::internal::errors::invalid_reply(
-                                "invalid routed statfs outcome count",
-                            ),
-                            None,
-                        ))
-                    })
-                    .collect(),
-                Err(error) => vfsi_core::internal::errors::fanout(error, end - start)
-                    .map(|error| Err(OpError::not_attempted(error)))
-                    .collect(),
-            };
-            for (local, result) in results.into_iter().enumerate() {
-                let index = start + local;
-                output[indices[index]] = Some(result.map_err(|error| {
-                    let path = match targets[index] {
-                        Target::Path(path) => path,
-                        Target::File(file) => file.path.as_path(),
-                    };
-                    error.with_context("vstatfs", path)
-                }));
-            }
-            start = end;
-        }
-        Ok(output
-            .into_iter()
-            .map(|slot| slot.expect("every routed statfs input assigned"))
-            .collect())
+        self.query_targets(
+            inputs,
+            "vstatfs",
+            |batch| self.mounted.vstatfs(batch),
+            |client, batch| client.vstatfs(batch),
+        )
     }
+
     /// Update route-coherent batches of paths and open objects.
     pub(crate) fn vsetattrs_impl<P: vfsi_core::AsTarget<AutoFile>>(
         &self,
@@ -483,8 +408,25 @@ impl Auto {
         inputs: &[P],
         options: crate::AttrsOptions,
     ) -> vfsi_core::VecResult<crate::Attrs> {
+        self.query_targets(
+            inputs,
+            "vgetattrs",
+            |batch| self.mounted.vgetattrs(batch, options),
+            |client, batch| client.vgetattrs(batch, options),
+        )
+    }
+
+    // Validate handles once and restore the original slot order after
+    // querying each consecutive group on its own backend.
+    fn query_targets<P: vfsi_core::AsTarget<AutoFile>, T>(
+        &self,
+        inputs: &[P],
+        operation: &'static str,
+        local: impl Fn(&[vfsi_core::Target<'_, OpenFile<LocalBackend>>]) -> vfsi_core::VecResult<T>,
+        direct: impl Fn(&NfsClient, &[vfsi_core::Target<'_, NfsFile>]) -> vfsi_core::VecResult<T>,
+    ) -> vfsi_core::VecResult<T> {
         use vfsi_core::{OpError, Target};
-        let mut output: Vec<Option<vfsi_core::OpResult<crate::Attrs>>> =
+        let mut output: Vec<Option<vfsi_core::OpResult<T>>> =
             (0..inputs.len()).map(|_| None).collect();
         if inputs.is_empty() {
             return Ok(Vec::new());
@@ -509,13 +451,14 @@ impl Auto {
                     });
                     if let Err(error) = valid {
                         output[index] = Some(Err(
-                            OpError::not_attempted(error).with_context("vgetattrs", &file.path)
+                            OpError::not_attempted(error).with_context(operation, &file.path)
                         ));
                         continue;
                     }
                     Resolved {
                         route: file.route.clone(),
-                        path: file.path.clone(),
+                        // Handle requests borrow the original file for dispatch and errors.
+                        path: PathBuf::new(),
                     }
                 }
             };
@@ -540,8 +483,8 @@ impl Auto {
                 }};
             }
             let result = match &resolved[start].route {
-                Route::Posix => self.mounted.vgetattrs(&batch!(Posix), options),
-                Route::Nfs(connection) => connection.client.vgetattrs(&batch!(Nfs), options),
+                Route::Posix => local(&batch!(Posix)),
+                Route::Nfs(connection) => direct(&connection.client, &batch!(Nfs)),
             };
             let results = match result {
                 Ok(results) if results.len() == end - start => results,
@@ -566,7 +509,7 @@ impl Auto {
                         Target::Path(path) => path,
                         Target::File(file) => file.path.as_path(),
                     };
-                    error.with_context("vgetattrs", path)
+                    error.with_context(operation, path)
                 }));
             }
             start = end;
@@ -663,20 +606,21 @@ impl Auto {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
+        let operands: Vec<_> = paths.iter().map(crate::MkDirOp::path).collect();
         let mut seen = std::collections::HashSet::with_capacity(paths.len());
         let mut slots = (0..paths.len()).map(|_| None).collect::<Vec<_>>();
-        for (index, op) in paths.iter().enumerate() {
-            if !seen.insert(op.path()) {
+        for (index, &path) in operands.iter().enumerate() {
+            if vfsi_core::path::terminal_dot(path) || !seen.insert(path) {
                 slots[index] = Some(Err(OpError::not_attempted(std::io::Error::from(
                     std::io::ErrorKind::InvalidInput,
                 ))
-                .with_context("vmkdir", op.path())));
+                .with_context("vmkdir", path)));
             }
         }
         let mounts = read_mounts(true);
-        let resolved: Vec<_> = paths
+        let resolved: Vec<_> = operands
             .iter()
-            .map(|op| self.resolve(op.path(), &mounts))
+            .map(|path| self.resolve(path, &mounts))
             .collect();
         let mut start = 0;
         while start < paths.len() {
@@ -703,7 +647,7 @@ impl Auto {
                             .next()
                             .expect("validated directory route count")
                             .map_err(|error| {
-                                error.with_context("vmkdir", paths[start + offset].path())
+                                error.with_context("vmkdir", operands[start + offset])
                             }),
                     );
                 }
@@ -731,7 +675,8 @@ impl Auto {
             .iter()
             .map(|path| {
                 if mode != vfsi_core::api::RemoveMode::Contents
-                    && self.host_path(path).as_deref() == Some(self.root.as_path())
+                    && (vfsi_core::path::requires_directory(path)
+                        || self.host_path(path).as_deref() == Some(self.root.as_path()))
                 {
                     // The Auto root may sit below the backend export root.
                     // Preserve local namespace admission on this operand.
@@ -776,28 +721,28 @@ impl Auto {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
+        let pairs = pair_paths(pairs);
         let mounts = read_mounts(false);
         let mut sources: Vec<_> = pairs
             .iter()
             .map(|(from, _)| {
                 if options.follow_source_symlinks() {
-                    self.resolve(from.as_ref(), &mounts)
+                    self.resolve(from, &mounts)
                 } else {
-                    self.resolve_entry(from.as_ref(), &mounts)
+                    self.resolve_entry(from, &mounts)
                 }
             })
             .collect();
         let mut targets: Vec<_> = pairs
             .iter()
-            .map(|(_, to)| self.resolve(to.as_ref(), &mounts))
+            .map(|(_, to)| self.resolve(to, &mounts))
             .collect();
         let mut slots = (0..pairs.len()).map(|_| None).collect::<Vec<_>>();
         for (index, (source, target)) in sources.iter_mut().zip(&mut targets).enumerate() {
             if source.route.same_backend(&target.route) {
                 continue;
             }
-            let from = pairs[index].0.as_ref();
-            let to = pairs[index].1.as_ref();
+            let (from, to) = pairs[index];
             // Keep both operands under kernel resolution when the mounted
             // spelling still addresses the same eligible backend.
             let mounted_pair = if options.follow_source_symlinks() {
@@ -868,9 +813,8 @@ impl Auto {
                 .copied()
                 .zip(route_results(result, indices.len()))
             {
-                slots[index] = Some(
-                    result.map_err(|error| error.with_context("vcopy", pairs[index].1.as_ref())),
-                );
+                slots[index] =
+                    Some(result.map_err(|error| error.with_context("vcopy", pairs[index].1)));
             }
             start = end;
         }
@@ -1114,10 +1058,19 @@ impl Auto {
         paths: &[P],
         options: crate::ReadAllOptions,
     ) -> vfsi_core::VecResult<Vec<u8>> {
+        let paths: Vec<_> = paths.iter().map(AsRef::as_ref).collect();
         let mounts = read_mounts(false);
         let resolved: Vec<_> = paths
             .iter()
-            .map(|path| self.resolve(path.as_ref(), &mounts))
+            .map(|&path| {
+                // Preserve the application root even when it maps to an
+                // ordinary subdirectory of a larger direct NFS export.
+                if vfsi_core::path::requires_directory(path) {
+                    Resolved::posix(path)
+                } else {
+                    self.resolve(path, &mounts)
+                }
+            })
             .collect();
         let mut output = Vec::with_capacity(paths.len());
         let mut remaining = options.max_total_bytes();
@@ -1153,9 +1106,9 @@ impl Auto {
                     )));
                 } else {
                     remaining -= bytes;
-                    output.push(outcome.map_err(|error| {
-                        error.with_context("vread", paths[start + index].as_ref())
-                    }));
+                    output.push(
+                        outcome.map_err(|error| error.with_context("vread", paths[start + index])),
+                    );
                 }
             }
             start = end;
@@ -1627,10 +1580,11 @@ impl Auto {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
+        let pairs = pair_paths(pairs);
         let mounts = read_mounts(false);
         let (sources, targets): (Vec<_>, Vec<_>) = pairs
             .iter()
-            .map(|(from, to)| self.resolve_entry_pair(from.as_ref(), to.as_ref(), &mounts))
+            .map(|(from, to)| self.resolve_entry_pair(from, to, &mounts))
             .unzip();
         let mut slots = (0..pairs.len()).map(|_| None).collect::<Vec<_>>();
         for (index, (source, target)) in sources.iter().zip(&targets).enumerate() {
@@ -1643,9 +1597,9 @@ impl Auto {
                 None
             };
             if let Some(cause) = cause {
-                slots[index] =
-                    Some(Err(OpError::not_attempted(cause)
-                        .with_context("vrename", pairs[index].0.as_ref())));
+                slots[index] = Some(Err(
+                    OpError::not_attempted(cause).with_context("vrename", pairs[index].0)
+                ));
             }
         }
         let mut start = 0;
@@ -1671,9 +1625,8 @@ impl Auto {
                 .copied()
                 .zip(route_results(result, indices.len()))
             {
-                slots[index] = Some(
-                    result.map_err(|error| error.with_context("vrename", pairs[index].0.as_ref())),
-                );
+                slots[index] =
+                    Some(result.map_err(|error| error.with_context("vrename", pairs[index].0)));
             }
             start = end;
         }

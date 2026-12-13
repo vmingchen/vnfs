@@ -291,6 +291,23 @@ impl Vfsi for PortableFs {
                 .borrow_mut()
                 .push(paths.iter().map(|p| p.as_ref().to_owned()).collect());
         }
+        if self.shape.get() == 25 {
+            assert_eq!(paths.len(), 2);
+            for (index, name) in [(1, "x"), (0, "a"), (1, "y"), (0, "b")] {
+                let path = paths[index].as_ref();
+                callback(
+                    index,
+                    DirectoryListing {
+                        path: path.to_owned(),
+                        entries: vec![tree_entry(&path.join(name), false)],
+                    },
+                )?;
+            }
+            return Ok(vec![
+                Ok(TraversalCompletion::Complete),
+                Ok(TraversalCompletion::Complete),
+            ]);
+        }
         let mut results = Vec::new();
         if self.tree.get() && self.shape.get() == 11 {
             return Err(std::io::Error::from_raw_os_error(libc::EIO));
@@ -335,7 +352,10 @@ impl Vfsi for PortableFs {
                             index
                         },
                         DirectoryListing {
-                            path: if self.tree.get() && self.shape.get() == 10 {
+                            path: if self.tree.get()
+                                && (self.shape.get() == 10
+                                    || (self.shape.get() == 28 && index == 1))
+                            {
                                 "/wrong-parent".into()
                             } else if self.shape.get() == 15 {
                                 path.as_ref().components().collect()
@@ -367,6 +387,14 @@ impl Vfsi for PortableFs {
                 break;
             }
         }
+        if self.shape.get() == 26 {
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        }
+        if self.shape.get() == 27 && !results.is_empty() {
+            results[0] = Err(vfsi_core::OpError::not_attempted(
+                std::io::Error::from_raw_os_error(libc::EIO),
+            ));
+        }
         if self.shape.get() == 12 && !results.is_empty() {
             results[0] = Err(vfsi_core::OpError::failed(
                 std::io::Error::from_raw_os_error(libc::EIO),
@@ -375,7 +403,7 @@ impl Vfsi for PortableFs {
         }
         if self.tree.get() {
             match self.shape.get() {
-                7 => {
+                7 | 28 => {
                     results.pop();
                 }
                 8 => results.push(Ok(TraversalCompletion::Complete)),
@@ -1001,6 +1029,168 @@ fn file_replacement_rejects_a_success_at_the_wrong_offset() {
 }
 
 #[test]
+fn empty_directory_batches_do_not_dispatch_or_skip_option_validation() {
+    let fs = tree_fs();
+    let paths: &[&str] = &[];
+    assert!(fs.read_dirs(paths).unwrap().is_empty());
+    assert!(
+        fs.read_dirs_each(paths, ListDirOptions::new())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fs.read_trees(paths, ListDirOptions::tree())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fs.read_dirs_each(paths, ListDirOptions::tree())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(fs.listings.get(), 0);
+}
+
+#[test]
+fn flat_collection_does_not_allocate_a_map_or_tree_per_root() {
+    let fs = PortableFs::default();
+    let paths = ["/empty"; 256];
+    let (_, native, _) = allocation::measure(|| {
+        fs.vlistdirs(&paths, ListDirOptions::new(), |_, _| {
+            Ok(ControlFlow::Continue(()))
+        })
+        .unwrap()
+    });
+    let (flat, strict, _) = allocation::measure(|| fs.read_dirs(&paths).unwrap());
+    let (each, independent, _) =
+        allocation::measure(|| fs.read_dirs_each(&paths, ListDirOptions::new()).unwrap());
+    assert_eq!(flat.len(), paths.len());
+    assert_eq!(each.len(), paths.len());
+    // Allow a fixed number of buffers for slots, validation and final output.
+    assert!(strict <= native + 4);
+    assert!(independent <= native + 4);
+}
+
+#[test]
+fn interleaved_pages_belong_to_input_slots_even_when_paths_match() {
+    let fs = tree_fs();
+    fs.shape.set(25);
+    let paths = ["/same", "/same"];
+    let strict = fs.read_dirs(&paths).unwrap();
+    let each = fs.read_dirs_each(&paths, ListDirOptions::new()).unwrap();
+    for listings in [strict, each.into_iter().map(|slot| slot.unwrap()).collect()] {
+        let expected = [["a", "b"], ["x", "y"]];
+        assert_eq!(listings.len(), 2);
+        for (listing, names) in listings.iter().zip(expected) {
+            assert_eq!(listing.entries.len(), 2);
+            for (entry, name) in listing.entries.iter().zip(names) {
+                assert_eq!(entry.path(), Path::new("/same").join(name));
+            }
+        }
+    }
+    assert_eq!(fs.listings.get(), 2);
+}
+
+#[test]
+fn shallow_collection_keeps_duplicate_empty_and_failed_roots_in_one_visit() {
+    let fs = tree_fs();
+    let opts = ListDirOptions::new().with_fields(Attributes::MODE);
+    let paths = ["/tree", "/empty", "/tree"];
+    let listings = fs.read_dirs_each(&paths, opts).unwrap();
+    assert_eq!(fs.listings.get(), 1);
+    assert_eq!(fs.page_calls.get(), 5);
+    assert_eq!(listings.len(), 3);
+    for (path, result) in paths.iter().zip(listings) {
+        let listing = result.unwrap();
+        assert_eq!(listing.path, Path::new(path));
+        assert_eq!(listing.entries.len(), if *path == "/empty" { 0 } else { 6 });
+    }
+    // The second page exceeds the aggregate limit. Discard that root's
+    // first page but retain both independent empty siblings.
+    let results = fs
+        .read_dirs_each(&["/empty", "/tree", "/empty"], opts.with_max_entries(2))
+        .unwrap();
+    assert!(results[0].is_ok() && results[2].is_ok());
+    assert_eq!(
+        results[1].as_ref().unwrap_err().cause().raw_os_error(),
+        Some(libc::EFBIG)
+    );
+    assert_eq!(fs.listings.get(), 2);
+    assert_eq!(
+        fs.read_dirs_each(&paths, opts.with_recursive(true))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(fs.listings.get(), 2);
+}
+
+#[test]
+fn shallow_collection_preserves_rejection_and_independent_outcome_errors() {
+    let fs = tree_fs();
+    let opts = ListDirOptions::new();
+    fs.shape.set(11);
+    assert_eq!(
+        fs.read_dirs_each(&["/tree"], opts)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EIO)
+    );
+    for shape in [12, 27] {
+        fs.shape.set(shape);
+        let results = fs.read_dirs_each(&["/tree", "/empty"], opts).unwrap();
+        let error = results[0].as_ref().unwrap_err();
+        assert_eq!(error.state(), FailureState::Unknown);
+        assert_eq!(
+            vfsi_core::transport_kind(error.cause()),
+            Some(TransportKind::InvalidReply)
+        );
+        assert!(error.progress().is_none());
+        assert!(results[1].is_ok());
+    }
+    fs.shape.set(26);
+    assert_eq!(
+        fs.read_dirs(&["/tree", "/empty"]).unwrap_err().index(),
+        None
+    );
+    let results = fs.read_dirs_each(&["/tree", "/empty"], opts).unwrap();
+    for result in results {
+        let error = result.unwrap_err();
+        assert_eq!(error.state(), FailureState::Unknown);
+        assert_eq!(error.cause().raw_os_error(), Some(libc::EIO));
+    }
+    for shape in [7, 8, 9, 10, 14, 15, 16] {
+        fs.shape.set(shape);
+        let results = fs.read_dirs_each(&["/tree"], opts).unwrap();
+        assert_eq!(results.len(), 1);
+        let error = results[0].as_ref().unwrap_err();
+        assert_eq!(
+            vfsi_core::transport_kind(error.cause()),
+            Some(TransportKind::InvalidReply)
+        );
+    }
+}
+
+#[test]
+fn missing_outcome_for_a_rejected_page_keeps_successful_siblings() {
+    let fs = tree_fs();
+    fs.shape.set(28);
+    let results = fs
+        .read_dirs_each(&["/empty", "/tree"], ListDirOptions::new())
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results[0].as_ref().unwrap().entries.is_empty());
+    let error = results[1].as_ref().unwrap_err();
+    assert_eq!(error.state(), FailureState::Unknown);
+    assert_eq!(
+        vfsi_core::transport_kind(error.cause()),
+        Some(TransportKind::InvalidReply)
+    );
+    assert_eq!(fs.listings.get(), 1);
+}
+
+#[test]
 fn directory_collection_rejects_incomplete_or_misassociated_pages() {
     let fs = tree_fs();
     for shape in [10, 14, 15] {
@@ -1453,4 +1643,38 @@ fn native_operand_preserves_vfsi_slash_base_and_path_spelling() {
             _ => panic!("path operand must retain its spelling"),
         }
     }
+}
+
+#[test]
+fn visitor_projects_each_root_once_for_dispatch_and_validation() {
+    struct Root(Cell<usize>);
+    impl AsRef<Path> for Root {
+        fn as_ref(&self) -> &Path {
+            let calls = self.0.get();
+            self.0.set(calls + 1);
+            Path::new(if calls == 0 { "/empty" } else { "/other" })
+        }
+    }
+    let roots = [Root(Cell::new(0))];
+    let fs = PortableFs::default();
+    let result = fs
+        .visit_dir_pages(&roots, ListDirOptions::new(), |index, page| {
+            assert_eq!(index, 0);
+            assert_eq!(page.path, Path::new("/empty"));
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+        .unwrap();
+    assert_eq!(result, [TraversalCompletion::Complete]);
+    assert_eq!(roots[0].0.get(), 1);
+    roots[0].0.set(0);
+    assert_eq!(fs.read_dirs(&roots).unwrap()[0].path, Path::new("/empty"));
+    assert_eq!(roots[0].0.get(), 1);
+}
+
+#[test]
+fn collected_directory_requires_a_root_page_even_when_empty() {
+    let fs = PortableFs::default();
+    fs.shape.set(15);
+    let error = fs.read_dirs(&["/missing-page", "/empty"]).unwrap_err();
+    assert_eq!(error.index(), Some(0));
 }

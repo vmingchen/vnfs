@@ -14,6 +14,10 @@ enum Fault {
     ShortRead,
     EarlyEof(usize),
     ShortNativeCopy,
+
+    MissingDirectoryPage,
+    IgnoredPageError,
+    PrematureEof(usize),
     BadRead,
     BadWrite,
     WrongOffset,
@@ -352,6 +356,11 @@ impl Vfsi for Harness {
         {
             *read = ReadOutput::owned(read.offset(), vec![0; ranges[0].1 + 1], true);
         }
+        if let Fault::PrematureEof(count) = self.fault.get()
+            && let Some(Ok(read)) = out.first_mut()
+        {
+            *read = ReadOutput::buffered(read.offset(), count, true);
+        }
         if self.fault.get() == Fault::BadRead {
             out.pop();
         }
@@ -553,6 +562,25 @@ impl Vfsi for Harness {
             .directory_waves
             .push(p.iter().map(|path| path.as_ref().to_path_buf()).collect());
         let fault = self.fault.get();
+        if fault == Fault::IgnoredPageError {
+            let mut callback = c;
+            for path in [p[0].as_ref().to_owned(), "/wrong".into()] {
+                let _ = callback(
+                    0,
+                    DirectoryListing {
+                        path,
+                        entries: vec![],
+                    },
+                );
+            }
+            return Ok(vec![Ok(TraversalCompletion::Complete)]);
+        }
+        if fault == Fault::MissingDirectoryPage {
+            return Ok(p
+                .iter()
+                .map(|_| Ok(TraversalCompletion::Complete))
+                .collect());
+        }
         if matches!(
             fault,
             Fault::DirectoryBackendFirst
@@ -1161,6 +1189,79 @@ fn move_rename_and_cross_device_fallback_are_not_general_retry() {
                 payload()
             );
         }
+    }
+}
+
+#[test]
+fn transfer_validates_the_same_operand_it_normalized() {
+    struct Source(std::cell::Cell<usize>);
+    impl AsRef<std::path::Path> for Source {
+        fn as_ref(&self) -> &std::path::Path {
+            let calls = self.0.get();
+            self.0.set(calls + 1);
+            std::path::Path::new(if calls == 0 { "/src/a/" } else { "/src/a" })
+        }
+    }
+    let (root, fs) = fixture();
+    for moving in [false, true] {
+        let sources = [Source(std::cell::Cell::new(0))];
+        let result = if moving {
+            move_items(&fs, &sources, "/dst", TransferOptions::new())
+        } else {
+            copy_items(&fs, &sources, "/dst", TransferOptions::new())
+        };
+        assert_eq!(result.unwrap_err().index(), Some(0));
+        assert_eq!(sources[0].0.get(), 1);
+        assert!(!root.path().join("dst").exists());
+        assert_eq!(std::fs::read(root.path().join("src/a")).unwrap(), payload());
+    }
+}
+
+#[test]
+fn move_checks_directory_syntax_before_mutating_the_namespace() {
+    let (_root, fs) = fixture();
+    let error = move_items(
+        &fs,
+        &["/src/a", "/src/nested/."],
+        "/dst",
+        TransferOptions::new().with_max_entries(1),
+    )
+    .unwrap_err();
+    assert_eq!(error.index(), None);
+    assert_eq!(error.cause().raw_os_error(), Some(libc::EFBIG));
+    for source in ["/src/a/", "/src/a/.", "/src/./"] {
+        let (root, fs) = fixture();
+        let error = move_items(&fs, &[source], "/dst", TransferOptions::new()).unwrap_err();
+        assert_eq!(error.index(), Some(0));
+        assert!(!root.path().join("dst").exists());
+        assert_eq!(std::fs::read(root.path().join("src/a")).unwrap(), payload());
+    }
+    let (root, fs) = fixture();
+    move_items(&fs, &["/src/"], "/dst", TransferOptions::new()).unwrap();
+    assert_eq!(
+        std::fs::read(root.path().join("dst/src/a")).unwrap(),
+        payload()
+    );
+}
+
+#[test]
+fn move_retains_sources_after_incomplete_directory_or_file_copy() {
+    for (source, fault) in [
+        ("/src", Fault::MissingDirectoryPage),
+        ("/src", Fault::IgnoredPageError),
+        ("/src/a", Fault::PrematureEof(0)),
+        ("/src/a", Fault::PrematureEof(1)),
+    ] {
+        let (root, fs) = fixture();
+        fs.fault.set(fault);
+        let error = move_items(&fs, &[source], "/dst", TransferOptions::new()).unwrap_err();
+        assert_eq!(error.index(), Some(0));
+        assert_eq!(fs.calls.borrow().removes, 0);
+        assert_eq!(std::fs::read(root.path().join("src/a")).unwrap(), payload());
+        assert_eq!(
+            std::fs::read(root.path().join("src/nested/b")).unwrap(),
+            b"second"
+        );
     }
 }
 
@@ -2102,15 +2203,20 @@ fn batch_copy_error_or_close_error_retains_every_source() {
     for fault in [Fault::LostWrite, Fault::Close] {
         let (t, fs) = fixture();
         fs.fault.set(fault);
-        assert!(
-            move_items(
-                &fs,
-                &["/src/a", "/src/empty"],
-                "/out",
-                TransferOptions::new()
-            )
-            .is_err()
-        );
+        let error = move_items(
+            &fs,
+            &["/src/a", "/src/empty"],
+            "/out",
+            TransferOptions::new(),
+        )
+        .unwrap_err();
+        if fault == Fault::LostWrite {
+            assert_eq!(error.index(), Some(0));
+            assert_eq!(
+                vfsi_core::internal::errors::path(error.cause()),
+                Some(std::path::Path::new("/out/a"))
+            );
+        }
         assert!(t.path().join("src/a").exists());
         assert!(t.path().join("src/empty").exists());
         let calls = fs.calls.borrow();
@@ -2628,7 +2734,7 @@ fn replacement_preflight_errors_preserve_every_destination_and_original_root_ind
                 assert_eq!(error.cause().kind(), std::io::ErrorKind::PermissionDenied);
                 assert_eq!(
                     vfsi_core::internal::errors::path(error.cause()),
-                    Some(Path::new("/c"))
+                    Some(Path::new("/dst/c"))
                 );
             } else {
                 assert_eq!(error.index(), None);
@@ -2866,4 +2972,69 @@ fn overlapping_bind_aliases_preserve_directory_and_regular_sources() {
     assert_eq!(copied.entries_skipped, 1);
     assert_eq!(fs.read("/safe/tree/item").unwrap(), b"copy");
     assert_eq!(fs.read_link("/safe/loop").unwrap(), Path::new("loop"));
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
+fn delayed_destination_close_error_retains_local_move_source() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use vfsi_core::internal::faults::{FaultInjector, OpenFaultPoint};
+    struct FailClose(AtomicUsize);
+    impl FaultInjector for FailClose {
+        fn check(&self, point: &OpenFaultPoint) -> std::io::Result<()> {
+            if matches!(point, OpenFaultPoint::AfterCloseReply { index: 0 })
+                && self.0.fetch_sub(1, Ordering::Relaxed) == 1
+            {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            Ok(())
+        }
+    }
+    for native in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"keep").unwrap();
+        std::fs::create_dir(root.path().join("dest")).unwrap();
+        let mut options = TransferOptions::new();
+        if native {
+            std::fs::write(root.path().join("dest/file"), b"old").unwrap();
+            options = options.with_existing(Existing::Replace);
+        }
+        let mut backend = vfsi_posix::backend(root.path()).unwrap();
+        // First CLOSE releases the source (descriptor copy) or exclusive
+        // reservation (native COPY). The second closes the written destination.
+        let fault = Arc::new(FailClose(AtomicUsize::new(2)));
+        backend.set_fault_injector(fault.clone());
+        let fs = vfsi_sync::FsClient::new(backend);
+        let error = move_items(&fs, &["/file"], "/dest", options).unwrap_err();
+        assert_eq!(error.index(), Some(0));
+        assert_eq!(
+            vfsi_core::internal::errors::to_errno(error.cause()),
+            libc::EIO
+        );
+        assert_eq!(fault.0.load(Ordering::Relaxed), 0);
+        assert_eq!(std::fs::read(root.path().join("file")).unwrap(), b"keep");
+        assert_eq!(
+            std::fs::read(root.path().join("dest/file")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(fs.into_inner().unwrap().test_open_handle_count(), 0);
+    }
+}
+
+#[test]
+fn atomic_directory_move_keeps_uninspected_links_intact() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = Posix::new(root.path()).unwrap();
+    fs.create_dir("/src").unwrap();
+    fs.symlink("target", "/src/link").unwrap();
+    let options = TransferOptions::new()
+        .with_existing(Existing::Replace)
+        .with_unsupported_entries(UnsupportedEntry::Skip);
+    let summary = move_items(&fs, &["/src"], "/dst", options).unwrap();
+    assert_eq!(summary.roots_renamed, 1);
+    assert_eq!(summary.entries_skipped, 0);
+    assert_eq!(fs.read_link("/dst/src/link").unwrap(), Path::new("target"));
 }

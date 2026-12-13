@@ -4367,12 +4367,14 @@ fn std_io_write_all_reports_write_zero_without_retrying() {
     let client = FsClient::new(backend);
     let file = client.open_options().append(true).open("/file").unwrap();
     let mut io = client.std_io(&file);
-    io.seek(SeekFrom::Start(3)).unwrap();
+    io.seek(SeekFrom::Start(1)).unwrap();
+    assert_eq!(io.write(b"").unwrap(), 0);
+    assert_eq!(io.stream_position().unwrap(), 1);
     assert_eq!(
         io.write_all(b"data").unwrap_err().kind(),
         std::io::ErrorKind::WriteZero
     );
-    assert_eq!(io.stream_position().unwrap(), 3);
+    assert_eq!(io.stream_position().unwrap(), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     drop(io);
     file.close().unwrap();
@@ -5099,6 +5101,13 @@ fn generic_path_conversion_can_reenter_namespace_operations() {
             self.1
         }
     }
+    struct Once(std::cell::Cell<bool>);
+    impl AsRef<std::path::Path> for Once {
+        fn as_ref(&self) -> &std::path::Path {
+            assert!(!self.0.replace(true), "read path was projected again");
+            std::path::Path::new("/original")
+        }
+    }
     let fs = FsClient::new(DefaultBackend {
         scalar: ScalarOnly {
             read_failure: true,
@@ -5106,6 +5115,13 @@ fn generic_path_conversion_can_reenter_namespace_operations() {
         },
         ..Default::default()
     });
+    let errors = fs
+        .read_files_native(&[Once(false.into())], Default::default())
+        .unwrap();
+    assert_eq!(
+        vfsi_core::internal::errors::path(errors[0].as_ref().unwrap_err().cause()),
+        Some(std::path::Path::new("/original"))
+    );
     let path = |name: &'static str| ReentrantPath(&fs, std::path::Path::new(name));
     assert!(
         fs.vrename(&[(path("/from"), path("/to"))], Default::default())
@@ -6274,6 +6290,30 @@ fn close_isolates_foreign_and_closed_handles_and_still_batches_valid_siblings() 
     drop(files);
     assert_eq!(client.into_inner().unwrap().scalar.close_calls, 3);
     assert_eq!(other.into_inner().unwrap().scalar.close_calls, 1);
+}
+
+#[test]
+fn scalar_close_rejects_impossible_progress_without_losing_ownership() {
+    let client = FsClient::new(CloseProbe {
+        response: Some(Ok(vec![Err(vfsi_core::OpError::unknown(
+            std::io::Error::from(std::io::ErrorKind::Interrupted),
+            Some(vfsi_core::IoProgress::Write { bytes_written: 1 }),
+        ))])),
+        ..Default::default()
+    });
+    let mut file = client.open("/file").unwrap();
+    let error = file.try_close().unwrap_err();
+    assert_eq!(
+        vfsi_core::transport_kind(&error),
+        Some(vfsi_core::TransportKind::InvalidReply)
+    );
+    assert_eq!(
+        vfsi_core::internal::errors::path(&error),
+        Some(std::path::Path::new("/file"))
+    );
+    assert!(!file.is_closed());
+    file.try_close().unwrap();
+    assert!(file.is_closed());
 }
 
 #[test]
@@ -7725,12 +7765,17 @@ fn copy_projects_each_path_once_before_backend_locking() {
     let pairs = [
         (path("/first"), path("/one")),
         (path("/bad"), path("/two")),
+        (path("/dir/"), path("/rejected")),
         (path("/last"), path("/three")),
     ];
     let results = fs.vcopy(&pairs, CopyOptions::new()).unwrap();
-    assert!(results[0].is_ok() && results[2].is_ok());
+    assert!(results[0].is_ok() && results[3].is_ok());
     assert!(results[1].is_err());
-    assert_eq!(calls.get(), 6);
+    assert_eq!(
+        results[2].as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::NotAttempted
+    );
+    assert_eq!(calls.get(), 8);
     assert_eq!(batches.load(Ordering::SeqCst), 1);
 }
 

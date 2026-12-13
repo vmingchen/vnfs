@@ -1,4 +1,3 @@
-use super::path::has_directory_qualifier;
 use crate::{
     Attributes, Attrs, AttrsOptions, ControlFlow, CopyOptions, DepthLimit, Error, ListDirOptions,
     OpenFlags, OpenOp, ReadOp, ReadOptions, SetAttrsOp, Vfsi, VfsiExt, WriteOp, WriteOptions,
@@ -7,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use vfsi_core::IndexedError;
 use vfsi_core::internal::{ObservedObject, TraversalBudget};
+use vfsi_core::path::requires_directory;
 type Result<T> = std::result::Result<T, IndexedError>;
 
 /// Destination-file policy. Existing directories are merged, never replaced.
@@ -25,7 +25,9 @@ pub enum CopyLayout {
     Container,
     Contents,
 }
-/// Symlinks and special objects are not copied or followed in this initial helper.
+/// Policy for symlinks and special objects encountered while inspecting roots
+/// or copying children. An atomic directory rename moves the entire subtree
+/// without inspecting its children.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UnsupportedEntry {
     #[default]
@@ -313,11 +315,24 @@ fn fields() -> Attributes {
     Attributes::MODE | Attributes::SIZE | Attributes::identity()
 }
 fn mapped(error: IndexedError, tasks: &[impl std::borrow::Borrow<Task>]) -> IndexedError {
+    mapped_path(error, tasks, |task| &task.source)
+}
+fn destination_error(
+    error: IndexedError,
+    tasks: &[impl std::borrow::Borrow<Task>],
+) -> IndexedError {
+    mapped_path(error, tasks, |task| &task.destination)
+}
+fn mapped_path(
+    error: IndexedError,
+    tasks: &[impl std::borrow::Borrow<Task>],
+    path: impl Fn(&Task) -> &Path,
+) -> IndexedError {
     match error.index() {
         Some(index) => match tasks.get(index).map(std::borrow::Borrow::borrow) {
             Some(task) => error
                 .map_index(|_| task.root)
-                .with_context("transfer", &task.source),
+                .with_context("transfer", path(task)),
             None => contract("transfer: invalid batch error index"),
         },
         None => error,
@@ -338,12 +353,19 @@ fn overlaps_path(paths: &BTreeSet<PathBuf>, path: &Path) -> bool {
             .is_some_and(|next| next.starts_with(path))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferKind {
+    CopyItems,
+    CopyTree,
+    MoveItems,
+}
+
 fn roots<P: AsRef<Path>>(
     fs: &impl Vfsi,
     sources: &[P],
     destination: &Path,
     options: TransferOptions,
-    exact: bool,
+    kind: TransferKind,
     budget: &mut TraversalBudget,
     max_path_bytes: usize,
 ) -> Result<Vec<Task>> {
@@ -352,14 +374,19 @@ fn roots<P: AsRef<Path>>(
             libc::EFBIG,
         )));
     }
+    let exact = kind == TransferKind::CopyTree;
     let destination = normalize(destination, max_path_bytes).map_err(IndexedError::unattributed)?;
+    // Validate exactly the spelling that was normalized. AsRef may execute
+    // caller code and is not guaranteed to return the same path twice.
+    let mut originals = Vec::with_capacity(sources.len());
     let mut tasks = Vec::with_capacity(sources.len());
     let separate_destinations = options.layout != CopyLayout::Contents;
     let mut seen_sources = BTreeSet::new();
     let mut seen_destinations = BTreeSet::new();
     for (root, source) in sources.iter().enumerate() {
-        let source =
-            normalize(source.as_ref(), max_path_bytes).map_err(|e| IndexedError::at(root, e))?;
+        let original = source.as_ref();
+        originals.push(original);
+        let source = normalize(original, max_path_bytes).map_err(|e| IndexedError::at(root, e))?;
         let dest = if exact || !separate_destinations {
             destination.clone()
         } else {
@@ -401,7 +428,7 @@ fn roots<P: AsRef<Path>>(
     for batch in tasks.chunks_mut(options.batch_size) {
         let paths: Vec<_> = batch.iter().map(|t| &t.source).collect();
         let metadata = fs
-            .getattrs_all(
+            .attrs_batch(
                 &paths,
                 AttrsOptions::new()
                     .with_fields(fields())
@@ -412,8 +439,8 @@ fn roots<P: AsRef<Path>>(
             return Err(contract("transfer: invalid metadata cardinality"));
         }
         for (task, metadata) in batch.iter_mut().zip(metadata) {
-            let requested = sources[task.root].as_ref();
-            if !metadata.is_dir() && (exact || has_directory_qualifier(requested)) {
+            let requested = originals[task.root];
+            if !metadata.is_dir() && (exact || requires_directory(requested)) {
                 return Err(IndexedError::at(
                     task.root,
                     vfsi_core::internal::errors::with_context(
@@ -422,6 +449,10 @@ fn roots<P: AsRef<Path>>(
                         requested,
                     ),
                 ));
+            }
+            // Normalizing a final dot would move its containing directory.
+            if kind == TransferKind::MoveItems && vfsi_core::path::terminal_dot(requested) {
+                return Err(invalid(task.root, requested));
             }
             if !metadata.is_dir()
                 && !metadata.is_file()
@@ -990,7 +1021,7 @@ fn ensure_dirs(
             {
                 let task = &mut tasks[index];
                 let attrs = fs.symlink_attrs(&task.destination).map_err(|error| {
-                    mapped(IndexedError::at(0, error), std::slice::from_ref(task))
+                    destination_error(IndexedError::at(0, error), std::slice::from_ref(task))
                 })?;
                 if !attrs.is_dir() {
                     return Err(invalid(task.root, &task.destination));
@@ -1015,7 +1046,12 @@ fn ensure_dirs(
                     )?;
                 }
             }
-            Err(error) => return Err(mapped(IndexedError::at(index, error.into_cause()), tasks)),
+            Err(error) => {
+                return Err(destination_error(
+                    IndexedError::at(index, error.into_cause()),
+                    tasks,
+                ));
+            }
         }
     }
     Ok(())
@@ -1042,7 +1078,11 @@ fn run<P: AsRef<Path>>(
         sources,
         destination,
         options,
-        exact,
+        if exact {
+            TransferKind::CopyTree
+        } else {
+            TransferKind::CopyItems
+        },
         &mut budget,
         max_path_bytes,
     )?;
@@ -1167,7 +1207,7 @@ fn copy_independent_roots(
         let options_visit = budget.remaining_options(ListDirOptions::new().with_fields(fields()));
         let mut callback_error = None;
         let completed = fs
-            .listdirs_all(&paths, options_visit, |index, page| {
+            .visit_dir_pages(&paths, options_visit, |index, page| {
                 let result = (|| {
                     let parent = wave
                         .get(index)
@@ -1273,6 +1313,9 @@ fn copy_independent_roots(
                 Some((input, callback)) if e.index() == Some(input) => callback,
                 _ => mapped(e, &wave),
             })?;
+        if let Some((_, error)) = callback_error {
+            return Err(error);
+        }
         if completed.len() > wave.len()
             || (!summary.stopped
                 && (completed.len() != wave.len()
@@ -1482,9 +1525,13 @@ fn copy_batch(
                 OpenOp::new(&t.destination, OpenFlags::WRITE | OpenFlags::CREATE_NEW).mode(0o600)
             })
             .collect();
-        let handles = fs.open_batch(&requests).map_err(|e| mapped(e, tasks))?;
+        let handles = fs
+            .open_batch(&requests)
+            .map_err(|e| destination_error(e, tasks))?;
         let valid = handles.len() == tasks.len();
-        let close = fs.close_files(handles).map_err(|e| mapped(e, tasks));
+        let close = fs
+            .close_files(handles)
+            .map_err(|e| destination_error(e, tasks));
         if !valid {
             return Err(contract(
                 "transfer: invalid native COPY reservation cardinality",
@@ -1492,8 +1539,9 @@ fn copy_batch(
         }
         close?;
         let pairs: Vec<_> = tasks.iter().map(|t| (&t.source, &t.destination)).collect();
-        fs.copies_all(&pairs, CopyOptions::default())
-            .map_err(|e| mapped(e, tasks))?;
+        fs.copy_batch(&pairs, CopyOptions::default())
+            .map_err(|e| destination_error(e, tasks))?;
+
         if state.verify_native_copies {
             verify_move_destinations(fs, tasks)?;
         }
@@ -1556,7 +1604,7 @@ fn copy_batch(
                         state.skipped.insert(task.root);
                     }
                     Err(error) => {
-                        return Err(mapped(
+                        return Err(destination_error(
                             IndexedError::at(0, error.into_cause()),
                             std::slice::from_ref(task),
                         ));
@@ -1572,7 +1620,9 @@ fn copy_batch(
                 .iter()
                 .map(|t| OpenOp::new(&t.destination, flags).mode(0o600))
                 .collect();
-            destinations = fs.open_batch(&requests).map_err(|e| mapped(e, tasks))?;
+            destinations = fs
+                .open_batch(&requests)
+                .map_err(|e| destination_error(e, tasks))?;
             if destinations.len() != tasks.len() {
                 return Err(contract("transfer: invalid destination OPEN cardinality"));
             }
@@ -1601,7 +1651,7 @@ fn copy_batch(
                 });
             let read = fs
                 .read_batch(reads, ReadOptions::new())
-                .map_err(|e| active_error(e, &active, &selected, tasks))?;
+                .map_err(|e| active_error(e, &active, &selected, tasks, |t| &t.source))?;
             if read.len() != active.len() {
                 return Err(contract("transfer: invalid READ cardinality"));
             }
@@ -1624,7 +1674,7 @@ fn copy_batch(
                         task.root,
                         std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
                     )
-                    .with_context("transfer", &task.source));
+                    .with_context("transfer read", &task.source));
                 }
                 if result.bytes_read() == 0 && remaining != 0 {
                     return Err(contract("transfer: READ made no progress"));
@@ -1643,7 +1693,7 @@ fn copy_batch(
                 .collect();
             let written = fs
                 .write_batch(&writes, WriteOptions::new().with_write_all(true))
-                .map_err(|e| active_error(e, &active, &selected, tasks))?;
+                .map_err(|e| active_error(e, &active, &selected, tasks, |t| &t.destination))?;
             if written.len() != read.len() {
                 return Err(contract("transfer: invalid WRITE cardinality"));
             }
@@ -1707,8 +1757,8 @@ fn copy_batch(
                     )
                 })
                 .unzip();
-            fs.setattrs_all(&updates)
-                .map_err(|e| mapped(e, &completed))?;
+            fs.set_attrs_batch(&updates)
+                .map_err(|e| destination_error(e, &completed))?;
         }
         Ok(())
     })();
@@ -1739,7 +1789,7 @@ fn verify_move_destinations(fs: &impl Vfsi, tasks: &[Task]) -> Result<()> {
     };
     let paths: Vec<_> = tasks.iter().map(|task| &task.destination).collect();
     let destinations = fs
-        .getattrs_all(
+        .attrs_batch(
             &paths,
             AttrsOptions::new()
                 .with_fields(Attributes::MODE | Attributes::SIZE)
@@ -1782,6 +1832,7 @@ fn active_error(
     active: &[usize],
     selected: &[usize],
     tasks: &[Task],
+    path: impl Fn(&Task) -> &Path,
 ) -> IndexedError {
     if let Some(task) = error
         .index()
@@ -1791,7 +1842,7 @@ fn active_error(
     {
         error
             .map_index(|_| task.root)
-            .with_context("transfer", &task.source)
+            .with_context("transfer", path(task))
     } else {
         error
     }
@@ -1914,26 +1965,28 @@ fn prepare_replace(
     }
     if let Some(index) = failure {
         let (task, outcome) = observed.into_iter().nth(index).unwrap();
-        return Err(mapped(
+        return Err(destination_error(
             IndexedError::at(0, outcome.unwrap_err().into_cause()),
             std::slice::from_ref(task),
         ));
     }
     if !existing.is_empty() {
         let paths: Vec<_> = existing.iter().map(|t| &t.destination).collect();
-        fs.removes_all(
+        fs.remove_batch(
             &paths,
             crate::RemoveMode::Entry,
             crate::RemoveOptions::new(),
         )
-        .map_err(|e| mapped(e, &existing))?;
+        .map_err(|e| destination_error(e, &existing))?;
     }
     Ok(())
 }
 
 /// Move roots within the client's namespace. Rename is attempted only for
 /// Container+Replace without progress or a depth override, using an atomic
-/// absent-destination check. Cross-device, existing-destination and unsupported
+/// absent-destination check. A renamed directory retains every descendant,
+/// including links and special files, without applying child filters.
+/// Cross-device, existing-destination and unsupported
 /// rename errors permit copy/delete fallback after reconciling partial progress.
 /// Other modes copy first; source deletion occurs only after complete copying
 /// and successful explicit CLOSE, with no skipped entries. Native COPY fallback
@@ -1985,7 +2038,7 @@ fn move_run<P: AsRef<Path>>(
         sources,
         destination,
         options,
-        false,
+        TransferKind::MoveItems,
         &mut budget,
         max_path_bytes,
     )?;
@@ -2113,7 +2166,7 @@ fn move_run<P: AsRef<Path>>(
             .collect();
         if !complete.is_empty() {
             let paths: Vec<_> = complete.iter().map(|task| &task.source).collect();
-            fs.removes_all(&paths, crate::RemoveMode::Tree, crate::RemoveOptions::new())
+            fs.remove_batch(&paths, crate::RemoveMode::Tree, crate::RemoveOptions::new())
                 .map_err(|error| mapped(error, &complete))?;
             for task in &complete {
                 state.retire(task);
@@ -2152,7 +2205,7 @@ fn prepare_rename_fallback(
     }
     match fs.symlink_attrs(&task.destination) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(mapped(IndexedError::at(0, error), tasks)),
+        Err(error) => return Err(destination_error(IndexedError::at(0, error), tasks)),
         Ok(target) => {
             if same_file(
                 fs,

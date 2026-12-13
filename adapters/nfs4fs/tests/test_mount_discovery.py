@@ -211,10 +211,11 @@ def _remove_transfer_fixture(directory):
     shutil.rmtree(directory)
 
 
+@pytest.mark.parametrize("compound", [False, True])
 @pytest.mark.parametrize("alias", [False, True])
 @pytest.mark.parametrize("missing_identity", [None, "fileid", "fs_id"])
 def test_mounted_transfers_reject_same_file_without_truncation(
-    alias, missing_identity, tmp_path, monkeypatch
+    compound, alias, missing_identity, tmp_path, monkeypatch
 ):
     mount = os.environ.get("VFSI_NFS_TEST_MOUNT")
     if not mount:
@@ -233,8 +234,9 @@ def test_mounted_transfers_reject_same_file_without_truncation(
             def rejected_transfer():
                 if missing_identity:
                     return pytest.raises(OSError, match="cannot verify.*identity")
-                return pytest.raises(shutil.SameFileError)
+                return pytest.raises(shutil.SameFileError, match="are the same file")
 
+            monkeypatch.setattr(fs, "_use_compound_open_attrs", lambda: compound)
             if missing_identity:
                 fstat = fs._client.fstat
 
@@ -299,30 +301,15 @@ def test_mounted_pair_checks_opened_identity_after_path_replacement(
             fs.pipe({"/protected": payload, "/candidate": b"other file"})
             protected = directory / "protected"
             candidate = directory / "candidate"
-            # Replace the path after classification and before the actual OPEN,
-            # including the reader's combined OPEN and GETATTR.
-            if method == "get" and fs._use_compound_open_attrs():
-                open_read = fs._client._open_read_many_with_attrs
+            open_transfer = fs._open_transfer_file
 
-                def open_replacement_read(paths):
-                    assert paths == [fs._native_path("/candidate")]
+            def open_replacement(path, mode, index, **kwargs):
+                if path == "/candidate":
                     candidate.unlink()
                     os.link(protected, candidate)
-                    return open_read(paths)
+                return open_transfer(path, mode, index, **kwargs)
 
-                monkeypatch.setattr(
-                    fs._client, "_open_read_many_with_attrs", open_replacement_read
-                )
-            else:
-                open_descriptor = fs._open_descriptor
-
-                def open_replacement(path, mode, **kwargs):
-                    if path == "/candidate":
-                        candidate.unlink()
-                        os.link(protected, candidate)
-                    return open_descriptor(path, mode, **kwargs)
-
-                monkeypatch.setattr(fs, "_open_descriptor", open_replacement)
+            monkeypatch.setattr(fs, "_open_transfer_file", open_replacement)
             with pytest.raises(shutil.SameFileError):
                 if method == "get":
                     fs.get(["/candidate"], [protected])

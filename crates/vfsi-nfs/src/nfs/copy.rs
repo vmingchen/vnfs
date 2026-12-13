@@ -531,6 +531,7 @@ impl NfsVecFs {
                     ));
                 }
                 let result = (|| {
+                    vfsi_core::internal::validate_copy_paths(pair)?;
                     let source = if no_follow_source {
                         self.server_path(&pair.src_path)
                     } else {

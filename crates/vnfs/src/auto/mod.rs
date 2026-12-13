@@ -33,8 +33,9 @@ impl Auto {
     /// root `/work` plus application `/a` addresses host `/work/a`.
     /// The root is a namespace convention, not a security sandbox.
     pub fn new(root: impl AsRef<Path>) -> VfResult<Self> {
-        let root = fs::canonicalize(root.as_ref())
-            .map_err(|e| vfsi_core::internal::errors::with_context(e, "connect", root.as_ref()))?;
+        let requested = root.as_ref();
+        let root = fs::canonicalize(requested)
+            .map_err(|e| vfsi_core::internal::errors::with_context(e, "connect", requested))?;
         Ok(Self {
             mounted: Posix::new(&root)?.inner,
             root,

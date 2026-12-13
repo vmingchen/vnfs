@@ -15,7 +15,13 @@ def verify(path):
     report = json.loads(path.read_text())
     if report.get('output_parity') is not True:
         raise ValueError('experiment did not complete')
-    raw, keys = path.parent / 'raw', set()
+    if not report['samples']:
+        raise ValueError('no benchmark samples')
+    expected = report.get('stdout_sorted_sha256')
+    if expected is None:
+        expected = report['samples'][0].get('stdout_sorted_sha256')
+    count = report['fixture']['directories'] + report['fixture']['regular_files']
+    raw, keys, stems = path.parent / 'raw', set(), set()
     for sample in report['samples']:
         method = sample.get('variant', sample.get('method'))
         key = tuple(sample[k] for k in ('regime', 'phase', 'pair')) + (method,)
@@ -23,11 +29,15 @@ def verify(path):
             raise ValueError('duplicate sample')
         keys.add(key)
         stem = raw / sample['raw']
+        if stem in stems:
+            raise ValueError('duplicate raw sample')
+        stems.add(stem)
         data = gzip.decompress(Path(str(stem) + '.stdout.gz').read_bytes())
         lines = data.splitlines()
         digest = hashlib.sha256(b'\n'.join(sorted(lines)) + b'\n').hexdigest()
-        expected = report.get('stdout_sorted_sha256', report['samples'][0]['stdout_sorted_sha256'])
-        if digest != expected or len(lines) != report['fixture']['directories'] + report['fixture']['regular_files']:
+        if (digest != expected or len(lines) != count
+                or sample.get('stdout_sorted_sha256', digest) != digest
+                or sample.get('stdout_lines', count) != count):
             raise ValueError('raw output parity failed')
         stderr = gzip.decompress(Path(str(stem) + '.stderr.gz').read_bytes()).decode()
         if method != 'kernel' and not re.search(r'\[vnfs\] rpc_calls=[1-9][0-9]*', stderr):
@@ -57,20 +67,32 @@ def verify(path):
     return report
 
 
+def paired_medians(report, regime, field, variants):
+    values = []
+    pairs = None
+    for variant in variants:
+        samples = [s for s in report['samples'] if s['regime'] == regime and s[field] == variant]
+        timings = [s.get('elapsed_ns') for s in samples if s['phase'] == 'timing']
+        if any(type(ns) is not int or ns <= 0 for ns in timings):
+            raise ValueError('invalid timing sample')
+        counts = [s['wire']['rpc_calls'] for s in samples if s['phase'] == 'capture']
+        if len(timings) < 3 or not counts:
+            raise ValueError('insufficient publishable samples')
+        current = {(s['phase'], s['pair']) for s in samples}
+        if len(current) != len(samples) or (pairs is not None and current != pairs):
+            raise ValueError('mismatched sample pairs')
+        pairs = current
+        values.append((statistics.median(timings) / 1e6, statistics.median(counts)))
+    return values
+
+
 def table(report):
     if 'candidate' in report:
         rows = ['| Network | Kernel, ms | Frozen VFSI, ms | Candidate, ms | vs kernel | vs frozen VFSI | RPCs: kernel / frozen / candidate |',
                 '|---|---:|---:|---:|---:|---:|---|']
         for regime in report['regimes']:
-            values = {}
-            for variant in ['kernel', 'frozen-vfsi', 'candidate-vfsi']:
-                samples = [s for s in report['samples'] if s['regime']==regime and s['variant']==variant]
-                timings = [s['elapsed_ns']/1e6 for s in samples if s['phase']=='timing']
-                counts = [s['wire']['rpc_calls'] for s in samples if s['phase']=='capture']
-                if len(timings) < 3 or not counts:
-                    raise ValueError('insufficient publishable samples')
-                values[variant] = statistics.median(timings), statistics.median(counts)
-            kernel, frozen, candidate = (values[v] for v in ['kernel', 'frozen-vfsi', 'candidate-vfsi'])
+            kernel, frozen, candidate = paired_medians(
+                report, regime, 'variant', ('kernel', 'frozen-vfsi', 'candidate-vfsi'))
             rows.append(f'| {regime} | {kernel[0]:.3f} | {frozen[0]:.3f} | {candidate[0]:.3f} | '
                         f'{kernel[0]/candidate[0]:.2f}× | {frozen[0]/candidate[0]:.2f}× | '
                         f'{kernel[1]:,.0f} / {frozen[1]:,.0f} / {candidate[1]:,.0f} |')
@@ -78,15 +100,7 @@ def table(report):
     rows = ['| Network | Measured RTT, ms | Kernel median, ms | VFSI median, ms | Speedup | Kernel RPCs | VFSI RPCs | Parity |',
             '|---|---:|---:|---:|---:|---:|---:|---|']
     for regime, network in report['regimes'].items():
-        values = {}
-        for method in ['kernel', 'vfsi']:
-            samples = [s for s in report['samples'] if s['regime'] == regime and s['method'] == method]
-            timings = [s['elapsed_ns']/1e6 for s in samples if s['phase'] == 'timing']
-            counts = [s['wire']['rpc_calls'] for s in samples if s['phase'] == 'capture']
-            if len(timings) < 3 or not counts:
-                raise ValueError('insufficient publishable samples')
-            values[method] = statistics.median(timings), statistics.median(counts)
-        kernel, vfsi = values['kernel'], values['vfsi']
+        kernel, vfsi = paired_medians(report, regime, 'method', ('kernel', 'vfsi'))
         rows.append(f'| {regime} | {network["ping_rtt_median_ms"]:.3f} | {kernel[0]:.3f} | {vfsi[0]:.3f} | '
                     f'{kernel[0]/vfsi[0]:.2f}× | {kernel[1]:,.0f} | {vfsi[1]:,.0f} | Identical |')
     return '\n'.join(rows)

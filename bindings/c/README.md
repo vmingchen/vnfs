@@ -131,7 +131,9 @@ vfsi_nfs_open_mount_export("server", "/exports/repos", "/mnt/repos", &fs);
 ```
 
 The older `vfsi_nfs_open_mount()` remains available and maps the local
-mountpoint to the NFSv4 pseudo-root (`/`).
+mountpoint to the NFSv4 pseudo-root (`/`). Both constructors require absolute
+mountpoints and export roots without `..` components. Invalid paths return
+`EINVAL` before a connection is attempted.
 
 `vfsi_nfs_open()` negotiates NFSv4.2 and falls back to v4.1.
 `vfsi_nfs_open_minor()` pins either minor version. Use

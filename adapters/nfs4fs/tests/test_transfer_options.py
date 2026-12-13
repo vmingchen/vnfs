@@ -6,6 +6,7 @@ import gzip
 import io
 import lzma
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -1487,3 +1488,204 @@ def test_dummy_upload_checks_the_opened_destination(
             dummy_fs.put_file(str(source), "/target")
     assert source.read_bytes() == target.read_bytes() == payload
     assert not dummy_fs._client._fds
+
+
+@pytest.mark.parametrize("method", ["read", "readline", "readlines"])
+def test_codec_suffix_failure_rewinds_undelivered_data(dummy_fs, monkeypatch, method):
+    data = (b"first\n" if method == "readlines" else b"") + b"x" * (100 << 10)
+    dummy_fs.pipe_file("/data.gz", gzip.compress(data))
+    with dummy_fs.open("/data.gz", "rb", compression="gzip") as file:
+        codec = file._stream
+        operation = "read" if method == "read" else "readline"
+        original = getattr(codec, operation)
+        failure = OSError(errno.EIO, "injected read error")
+
+        def fail_suffix(size):
+            if codec.tell():
+                raise failure
+            return original(size)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(codec, operation, fail_suffix)
+            with pytest.raises(OSError) as caught:
+                getattr(file, method)()
+        assert caught.value is failure
+        assert file.tell() == 0
+        assert file.read(4) == data[:4]
+
+
+@pytest.mark.parametrize("method", ["read", "readline", "readlines"])
+@pytest.mark.parametrize("length", [100, 200000])
+def test_truncated_gzip_restores_original_offset(dummy_fs, method, length):
+    dummy_fs.pipe_file("/truncated.gz", gzip.compress(b"x" * length)[:-5])
+    with dummy_fs.open("/truncated.gz", "rb", compression="gzip") as file:
+        file.seek(7)
+        with pytest.raises(EOFError):
+            getattr(file, method)()
+        assert file.tell() == 7
+        assert file.read(3) == b"xxx"
+
+
+@pytest.mark.parametrize(
+    "method", ["read", "readline", "readlines", "peek", "read1", "seek"]
+)
+@pytest.mark.parametrize("cache_type", ["none", "bytes", "blockcache", "readahead"])
+@pytest.mark.parametrize("code", [errno.EIO, errno.EFBIG])
+def test_gzip_retry_after_partial_header(
+    dummy_fs, monkeypatch, method, cache_type, code
+):
+    payload = b"hello\n" * 200
+    dummy_fs.pipe_file("/data.gz", gzip.compress(payload))
+    pread = dummy_fs._client.pread
+    failure = OSError(code, "header read failed")
+    calls = 0
+
+    def fail_second(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise failure
+        return pread(*args)
+
+    with dummy_fs.open(
+        "/data.gz", "rb", compression="gzip", block_size=4, cache_type=cache_type
+    ) as reader:
+        with monkeypatch.context() as patch:
+            patch.setattr(dummy_fs._client, "pread", fail_second)
+            with pytest.raises(OSError) as caught:
+                if method == "seek":
+                    reader.seek(5)
+                else:
+                    getattr(reader, method)()
+        assert caught.value is failure
+        assert reader.tell() == 0
+        assert reader.read() == payload
+
+
+@pytest.mark.parametrize("method", ["read", "read1", "readline", "readlines", "peek"])
+@pytest.mark.parametrize("initial", ["read", "readlines"])
+def test_gzip_retry_when_rewind_also_fails(dummy_fs, monkeypatch, method, initial):
+    payload = b"prefix-first line\n" + random.Random(121).randbytes(256 << 10)
+    dummy_fs.pipe_file("/data.gz", gzip.compress(payload))
+    with dummy_fs.open(
+        "/data.gz", "rb", compression="gzip", cache_type="none"
+    ) as reader:
+        assert reader.read(7) == payload[:7]
+
+        def unavailable(*args):
+            raise OSError(errno.EIO, "source unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dummy_fs._client, "pread", unavailable)
+            with pytest.raises(OSError, match="unavailable"):
+                getattr(reader, initial)()
+            assert reader.tell() == 7
+            assert reader.read(0) == reader.read1(0) == reader.readline(0) == b""
+            assert reader.readinto(bytearray()) == reader.readinto1(bytearray()) == 0
+            with pytest.raises(TypeError):
+                reader.read("invalid")
+            assert reader.tell() == 7
+            with pytest.raises(OSError, match="unavailable"):
+                reader.read(3)
+            assert reader.tell() == 7
+
+        result = getattr(reader, method)()
+        if method == "readlines":
+            result = b"".join(result)
+        assert result and result == payload[7 : 7 + len(result)]
+        assert reader.tell() == (7 if method == "peek" else 7 + len(result))
+
+
+@pytest.mark.parametrize(
+    "offset, whence", [(2, os.SEEK_SET), (-1, os.SEEK_END), (-5, os.SEEK_CUR)]
+)
+def test_gzip_retry_rejects_short_recovery_seek(dummy_fs, monkeypatch, offset, whence):
+    payload = random.Random(121).randbytes(256 << 10)
+    dummy_fs.pipe_file("/data.gz", gzip.compress(payload))
+    with dummy_fs.open(
+        "/data.gz", "rb", compression="gzip", cache_type="none"
+    ) as reader:
+        assert reader.read(7) == payload[:7]
+
+        def unavailable(*args):
+            raise OSError(errno.EIO, "source unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dummy_fs._client, "pread", unavailable)
+            with pytest.raises(OSError, match="unavailable"):
+                reader.read()
+        dummy_fs.pipe_file("/data.gz", gzip.compress(b"abc"))
+        with pytest.raises(OSError, match="short gzip seek"):
+            reader.read(1)
+        assert reader.tell() == 7
+        assert reader.seek(offset, whence) == 2
+        assert reader.read() == b"c"
+        reader.seek(0)
+        assert reader.read() == b"abc"
+
+
+def test_gzip_budget_rejection_retains_checkpoint_during_outage(dummy_fs, monkeypatch):
+    payload = random.Random(122).randbytes(256 << 10)
+    dummy_fs.pipe_file("/data.gz", gzip.compress(payload))
+    dummy_fs.read_all_max_total_bytes = 128 << 10
+    with dummy_fs.open(
+        "/data.gz", "rb", compression="gzip", cache_type="none"
+    ) as reader:
+        assert reader.read(100) == payload[:100]
+        pread = dummy_fs._client.pread
+
+        def fail_rewind(fd, length, offset):
+            if not offset:
+                raise OSError(errno.EIO, "rewind unavailable")
+            return pread(fd, length, offset)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dummy_fs._client, "pread", fail_rewind)
+            with pytest.raises(OSError) as caught:
+                reader.read()
+            assert caught.value.errno == errno.EFBIG
+            with pytest.raises(OSError, match="rewind unavailable"):
+                reader.read(1)
+            assert reader.tell() == 100
+        assert reader.read(20) == payload[100:120]
+        reader.rewind()
+        assert reader.read(20) == payload[:20]
+
+
+@pytest.mark.parametrize(
+    "offset, whence, error",
+    [
+        ("bad", 0, TypeError),
+        (1, None, TypeError),
+        (0, 999, ValueError),
+        (1 << 100, 0, OverflowError),
+    ],
+)
+def test_invalid_gzip_seek_does_not_replay_buffered_input(
+    dummy_fs, monkeypatch, offset, whence, error
+):
+    dummy_fs.pipe_file("/data.gz", gzip.compress(b"0123456789" * 200))
+    with dummy_fs.open(
+        "/data.gz", "rb", compression="gzip", cache_type="none"
+    ) as reader:
+        assert reader.read(7) == b"0123456"
+
+        def unexpected_read(*args):
+            pytest.fail("invalid seek must not cause another backing read")
+
+        monkeypatch.setattr(dummy_fs._client, "pread", unexpected_read)
+        with pytest.raises(error):
+            reader.seek(offset, whence)
+        assert reader.tell() == 7
+        assert reader.read(1) == b"7"
+
+
+def test_gzip_recovery_large_relative_seek_stops_at_eof(dummy_fs):
+    dummy_fs.pipe_file("/data.gz", gzip.compress(b"abcde"))
+    dummy_fs.read_all_max_total_bytes = 2
+    with dummy_fs.open("/data.gz", "rb", compression="gzip") as reader:
+        assert reader.read(2) == b"ab"
+        with pytest.raises(OSError) as caught:
+            reader.read()
+        assert caught.value.errno == errno.EFBIG
+        assert reader.seek((1 << 63) - 1, os.SEEK_CUR) == 5

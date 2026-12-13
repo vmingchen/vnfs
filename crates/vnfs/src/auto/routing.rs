@@ -460,7 +460,11 @@ impl Auto {
         let suffix = host_path
             .strip_prefix(&spec.mount_point)
             .expect("covering mount");
-        let backend_path = Path::new("/").join(suffix);
+        let mut backend_path = Path::new("/").join(suffix);
+        // strip_prefix uses components and drops directory-only suffixes.
+        if vfsi_core::path::requires_directory(path) {
+            backend_path.push("");
+        }
         if missing > 1
             && !native_parents_are_directories(&connection.client, &backend_path, missing)
         {
@@ -477,7 +481,10 @@ impl Auto {
     /// for symlink ancestors, mountpoints, and special terminal operands.
     pub(super) fn resolve_entry(&self, path: &Path, mounts: &MountTable) -> Resolved {
         let resolved = self.resolve(path, mounts);
-        if mounts.eligible.is_empty() || matches!(&resolved.route, Route::Nfs(_)) {
+        if vfsi_core::path::requires_directory(path)
+            || mounts.eligible.is_empty()
+            || matches!(&resolved.route, Route::Nfs(_))
+        {
             return resolved;
         }
         let Some(host) = self.host_path(path) else {
@@ -513,6 +520,10 @@ impl Auto {
         to: &Path,
         mounts: &MountTable,
     ) -> (Resolved, Resolved) {
+        // Projection must preserve the original spelling of both operands.
+        if vfsi_core::path::requires_directory(from) || vfsi_core::path::requires_directory(to) {
+            return (Resolved::posix(from), Resolved::posix(to));
+        }
         let source = self.resolve_entry(from, mounts);
         let target = self.resolve_entry(to, mounts);
         // Both operands must use one backend. If a same-mount operand needs
@@ -604,30 +615,35 @@ impl Auto {
 
     pub(super) fn connection(&self, spec: &MountSpec) -> Option<NfsConnection> {
         let credentials = AuthSysIdentity::current()?;
-        if let Ok(cache) = self.connections.lock()
-            && let Some(existing) = cache.get(&spec.id)
-            && existing.spec == *spec
-            && existing.credentials == credentials
-        {
-            return Some(existing.clone());
-        }
-        // Mount aliases to the same endpoint/root share one filesystem client.
-        // Route metadata retains each mount point solely for path translation.
-        let alias = self
-            .connections
-            .lock()
-            .ok()?
-            .values()
-            .find(|existing| {
-                existing.spec.server == spec.server
-                    && existing.spec.export == spec.export
-                    && existing.spec.minor == spec.minor
-                    && existing.credentials == credentials
-            })
-            .cloned();
+        // Apply the same exact-route and alias rules before connecting and
+        // when checking for a concurrent discovery before publication.
+        let exact = |cache: &HashMap<u64, NfsConnection>| {
+            cache
+                .get(&spec.id)
+                .filter(|entry| entry.spec == *spec && entry.credentials == credentials)
+                .cloned()
+        };
+        let alias = |cache: &HashMap<u64, NfsConnection>| {
+            cache
+                .values()
+                .find(|entry| {
+                    entry.spec.server == spec.server
+                        && entry.spec.export == spec.export
+                        && entry.spec.minor == spec.minor
+                        && entry.credentials == credentials
+                })
+                .cloned()
+        };
+        let prior = {
+            let cache = self.connections.lock().ok()?;
+            if let Some(existing) = exact(&cache) {
+                return Some(existing);
+            }
+            alias(&cache)
+        };
         // Connection failure is a pre-dispatch fallback. Never replay a
         // possibly completed mutation through the mounted backend.
-        let client = if let Some(existing) = &alias {
+        let client = if let Some(existing) = &prior {
             existing.client.clone()
         } else {
             Nfs::builder(spec.server.as_ref())
@@ -645,38 +661,28 @@ impl Auto {
         if AuthSysIdentity::current().as_ref() != Some(&credentials) {
             return None;
         }
+        let mut cache = self.connections.lock().ok()?;
+        if let Some(existing) = exact(&cache) {
+            return Some(existing);
+        }
+        // Prefer a concurrently published alias. Keep any superseded client
+        // alive until the cache lock has been released.
+        let (client, identity) = if let Some(existing) = alias(&cache) {
+            (existing.client.clone(), existing.identity.clone())
+        } else {
+            (
+                client,
+                prior
+                    .as_ref()
+                    .map_or_else(|| Arc::new(()), |existing| existing.identity.clone()),
+            )
+        };
         let connection = Arc::new(NfsConnectionState {
             spec: spec.clone(),
             client,
-            identity: alias
-                .as_ref()
-                .map_or_else(|| Arc::new(()), |existing| existing.identity.clone()),
+            identity,
             credentials,
         });
-        let mut cache = self.connections.lock().ok()?;
-        if let Some(existing) = cache.get(&spec.id)
-            && existing.spec == *spec
-            && existing.credentials == connection.credentials
-        {
-            return Some(existing.clone());
-        }
-        // Resolve simultaneous discoveries of different aliases to one client
-        // before publishing either route to callers.
-        let connection = if let Some(existing) = cache.values().find(|existing| {
-            existing.spec.server == spec.server
-                && existing.spec.export == spec.export
-                && existing.spec.minor == spec.minor
-                && existing.credentials == connection.credentials
-        }) {
-            Arc::new(NfsConnectionState {
-                spec: spec.clone(),
-                client: existing.client.clone(),
-                identity: existing.identity.clone(),
-                credentials: connection.credentials.clone(),
-            })
-        } else {
-            connection
-        };
         let retired = cache.insert(spec.id, connection.clone());
         self.track_retired_connections(retired.as_slice());
         drop(cache);
@@ -701,6 +707,9 @@ impl Auto {
             .iter()
             .map(|request| {
                 let fallback = || Resolved::posix(request.path());
+                if vfsi_core::path::requires_directory(request.path()) {
+                    return fallback();
+                }
                 let Some(host) = self.host_path(request.path()) else {
                     return fallback();
                 };

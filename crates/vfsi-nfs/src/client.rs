@@ -133,6 +133,9 @@ impl NfsFh {
 
 pub struct NfsClient {
     session: Session,
+    // Compare before and after a synchronous multi-step operation to tell
+    // local packing errors from failures after an earlier RPC was attempted.
+    dispatch_count: u64,
     root: NfsFh,
     /// Caller cap for an encoded request, including a reserved RPC/auth
     /// envelope. The effective cap never exceeds CREATE_SESSION's confirmed
@@ -543,6 +546,17 @@ impl CompoundBudget {
         }
     }
 
+    // The initial payload estimate does not know the actual parent walk.
+    // After OPEN and GETFH, leave room for CLOSE and split the remaining
+    // data. Keep one I/O op so the final guard rejects an impossible input.
+    fn fit_io(self, used: usize, close: bool, start: usize, end: usize, per_op: usize) -> usize {
+        let slots = self
+            .max_ops
+            .saturating_sub(used + usize::from(close))
+            .max(1);
+        end.min(start.saturating_add(slots.saturating_mul(per_op)))
+    }
+
     fn ensure(self, compound: &Compound) -> RpcResult<()> {
         if compound.op_count().saturating_add(1) > self.max_ops {
             Err(RpcError::op(0, nfsstat4_NFS4ERR_TOO_MANY_OPS))
@@ -625,6 +639,34 @@ pub struct PathReadOp {
     pub stateid: Option<stateid4>,
 }
 
+// A path OPEN may serve several adjacent I/O operations. On short I/O
+// recover its GETFH from this reply, even if CLOSE already ran. A new
+// pathname lookup could select a replacement after a concurrent rename.
+#[derive(Clone, Copy)]
+struct PathIoReply<'a> {
+    res: &'a CompoundRes,
+    index: usize,
+}
+
+impl PathIoReply<'_> {
+    fn opened_handle(self) -> RpcResult<NfsFh> {
+        for i in (1..self.index).rev() {
+            match self.res.op(i).resop {
+                nfs_opnum4_NFS4_OP_READ | nfs_opnum4_NFS4_OP_WRITE | nfs_opnum4_NFS4_OP_SETATTR => {
+                    continue;
+                }
+                nfs_opnum4_NFS4_OP_GETFH if self.res.op_status(i) == nfsstat4_NFS4_OK => {
+                    return Ok(NfsFh::from_nfs_fh(self.res.getfh(i)));
+                }
+                _ => break,
+            }
+        }
+        Err(RpcError::transport(
+            "missing filehandle for merged I/O repair",
+        ))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PathIoOpen {
     access: u32,
@@ -634,12 +676,14 @@ struct PathIoOpen {
 }
 
 enum PathIoChunkResult {
+    Rejected(vfsi_core::OpError),
     Repack { max_items: usize },
     Retry,
     Response(CompoundRes),
 }
 
 struct PathIoTarget<'a> {
+    continuation: Option<&'a NfsFh>,
     compound: &'a mut Compound,
     cursor: &'a mut CfhCursor,
     map: &'a mut ExecutionMap,
@@ -738,8 +782,9 @@ pub(crate) fn is_stateid_error(status: u32) -> bool {
 /// A protocol-proven path rejection that the native namespace layer can repair
 /// before any later logical mutation. This is private continuation metadata,
 /// never a completed-prefix guarantee in the public vector API.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct PathWriteRepair {
+    pub opened: Option<NfsFh>,
     pub index: usize,
     pub kind: PathWriteRepairKind,
     pub prefix_stable: bool,
@@ -1067,7 +1112,7 @@ fn first_failed_range(res: &CompoundRes, map: &ExecutionMap) -> RpcResult<Option
 
 mod path_open_cleanup;
 pub(crate) use path_open_cleanup::latest_path_open_closes;
-use path_open_cleanup::record_path_open_owners;
+pub(crate) use path_open_cleanup::record_path_open_owners;
 
 #[cfg(all(test, feature = "test-faults"))]
 mod session_recovery_tests;
@@ -1416,6 +1461,7 @@ impl NfsClient {
             server_max_request_bytes,
             configured_max_request_bytes,
             rpc_envelope_reserve,
+            dispatch_count: 0,
             deferred_path_closes: Vec::new(),
             quarantined_opens: false,
             next_public_open_owner_id: 0,
@@ -1508,6 +1554,10 @@ impl NfsClient {
         readdir_response_limits(self.read_compound_bytes(), operations, usize::MAX)
     }
 
+    pub(crate) fn dispatch_count(&self) -> u64 {
+        self.dispatch_count
+    }
+
     pub fn root(&self) -> &NfsFh {
         &self.root
     }
@@ -1528,6 +1578,17 @@ impl NfsClient {
         self.max_compound_bytes
             .min(self.server_max_request_bytes)
             .saturating_sub(self.rpc_envelope_reserve)
+    }
+
+    // If even SEQUENCE cannot fit, no input can be dispatched. This is a
+    // batch configuration error, unlike one oversized path or payload.
+    pub(crate) fn ensure_sequence_fits(&self, count: usize) -> vfsi_core::VfResult<()> {
+        if count != 0 && self.max_request_arg_bytes() <= crate::compound::SEQUENCE_XDR_BYTES {
+            return Err(vfsi_core::internal::errors::from_status(
+                vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_REQ_TOO_BIG),
+            ));
+        }
+        Ok(())
     }
 
     fn compound_request_fits(&self, compound: &Compound) -> RpcResult<bool> {
@@ -1602,44 +1663,56 @@ impl NfsClient {
                     target.map.note_ops(1);
                     *target.opened_path = None;
                 }
-                let (leaf, nops) = target.cursor.set_parent(&mut *target.compound, path)?;
-                target.map.note_ops(nops);
                 let seqid = target.base_seq.wrapping_add(*target.opens_in_chunk as u32);
-                if open.truncate_create {
-                    target.compound.open_claim_null_create_mode(
-                        seqid,
+                if let Some(handle) = target.continuation {
+                    // The final input of the previous compound is the first
+                    // here. Never repeat a lookup, creation or truncation.
+                    target.compound.putfh(&handle.as_nfs_fh());
+                    target.map.note_ops(1);
+                    target.compound.open_claim_fh(
                         open.access,
-                        OPEN4_SHARE_DENY_NONE,
                         self.session.clientid,
                         &self.session.path_owner.name,
-                        leaf,
-                        Some(PATH_WRITE_CREATE_MODE),
-                        true,
-                    );
-                } else if open.create == OpenCreate::Unchecked {
-                    // A creation-mode attribute is required even without
-                    // truncation; otherwise the server creates the file with
-                    // mode zero and the caller cannot reopen it.
-                    target.compound.open_claim_null_create_mode(
-                        seqid,
-                        open.access,
-                        OPEN4_SHARE_DENY_NONE,
-                        self.session.clientid,
-                        &self.session.path_owner.name,
-                        leaf,
-                        Some(PATH_WRITE_CREATE_MODE),
-                        false,
                     );
                 } else {
-                    target.compound.open_claim_null(
-                        seqid,
-                        open.access,
-                        OPEN4_SHARE_DENY_NONE,
-                        self.session.clientid,
-                        &self.session.path_owner.name,
-                        make_open_how(open.create),
-                        leaf,
-                    );
+                    let (leaf, nops) = target.cursor.set_parent(&mut *target.compound, path)?;
+                    target.map.note_ops(nops);
+                    if open.truncate_create {
+                        target.compound.open_claim_null_create_mode(
+                            seqid,
+                            open.access,
+                            OPEN4_SHARE_DENY_NONE,
+                            self.session.clientid,
+                            &self.session.path_owner.name,
+                            leaf,
+                            Some(PATH_WRITE_CREATE_MODE),
+                            true,
+                        );
+                    } else if open.create == OpenCreate::Unchecked {
+                        // A creation-mode attribute is required even without
+                        // truncation; otherwise the server creates the file with
+                        // mode zero and the caller cannot reopen it.
+                        target.compound.open_claim_null_create_mode(
+                            seqid,
+                            open.access,
+                            OPEN4_SHARE_DENY_NONE,
+                            self.session.clientid,
+                            &self.session.path_owner.name,
+                            leaf,
+                            Some(PATH_WRITE_CREATE_MODE),
+                            false,
+                        );
+                    } else {
+                        target.compound.open_claim_null(
+                            seqid,
+                            open.access,
+                            OPEN4_SHARE_DENY_NONE,
+                            self.session.clientid,
+                            &self.session.path_owner.name,
+                            make_open_how(open.create),
+                            leaf,
+                        );
+                    }
                 }
                 *target.opens_in_chunk += 1;
                 target.map.note_ops(1);
@@ -1696,6 +1769,28 @@ impl NfsClient {
         }
     }
 
+    // After repacking, a single path may still exceed a negotiated limit.
+    // Reject just that input before advancing the owner or submitting any I/O.
+    fn path_io_limit_error(
+        &self,
+        compound: &Compound,
+        map: &ExecutionMap,
+    ) -> RpcResult<Option<vfsi_core::OpError>> {
+        let status = if compound.op_count().saturating_add(1) > self.max_ops {
+            nfsstat4_NFS4ERR_TOO_MANY_OPS
+        } else if !self.compound_request_fits(compound)? {
+            nfsstat4_NFS4ERR_REQ_TOO_BIG
+        } else {
+            return Ok(None);
+        };
+        if map.ranges.len() != 1 {
+            return Err(RpcError::op(0, status));
+        }
+        Ok(Some(vfsi_core::OpError::not_attempted(
+            vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(status)),
+        )))
+    }
+
     fn send_path_io_chunk(&mut self, chunk: PathIoChunk<'_>) -> RpcResult<PathIoChunkResult> {
         let PathIoChunk {
             tag,
@@ -1719,9 +1814,8 @@ impl NfsClient {
                 max_items: map.ranges.len() - 1,
             });
         }
-        CompoundBudget::new(self.max_ops).ensure(compound)?;
-        if !self.compound_request_fits(compound)? {
-            return Err(RpcError::op(0, nfsstat4_NFS4ERR_REQ_TOO_BIG));
+        if let Some(error) = self.path_io_limit_error(compound, map)? {
+            return Ok(PathIoChunkResult::Rejected(error));
         }
         self.ensure_usable()?;
         self.session.path_owner.seqid = base_seq.wrapping_add(opens_in_chunk as u32);
@@ -1777,6 +1871,7 @@ impl NfsClient {
         if !self.compound_request_fits(compound)? {
             return Err(RpcError::op(0, nfsv41_sys::nfsstat4_NFS4ERR_REQ_TOO_BIG));
         }
+        self.dispatch_count = self.dispatch_count.wrapping_add(1);
         let sent_ops = compound.op_count().saturating_add(1);
         #[cfg(feature = "test-faults")]
         if self.reject_next_compound_tag.as_deref() == Some(compound.tag_bytes()) {
@@ -2190,15 +2285,22 @@ impl NfsClient {
         }
     }
 
+    // Fixed-handle WRITE reserves 128 bytes per compound and 256 per
+    // item below. Unlike a path operation it needs no LOOKUP headroom.
+    pub(crate) fn descriptor_write_bytes(&self) -> usize {
+        self.max_request_arg_bytes().saturating_sub(128 + 256)
+    }
+
     /// WRITE independent `[PUTFH, WRITE]` pairs in bounded compounds.
     /// Preserve successful replies and resume only the proven unexecuted
     /// suffix after a status error. Lost submitted replies are never replayed.
     pub fn writev(&mut self, ops: &[WriteOp<'_>]) -> vfsi_core::VecResult<(u32, u32)> {
+        self.ensure_sequence_fits(ops.len())?;
         let byte_budget = self.max_request_arg_bytes().saturating_sub(128);
         let rejection = |op: &WriteOp<'_>| {
             if op.offset.checked_add(op.data.len() as u64).is_none() {
                 Some(std::io::Error::from_raw_os_error(libc::EOVERFLOW))
-            } else if op.data.len().saturating_add(256) > byte_budget {
+            } else if byte_budget < 256 || op.data.len() > self.descriptor_write_bytes() {
                 Some(vfsi_core::internal::errors::from_status(
                     vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_REQ_TOO_BIG),
                 ))
@@ -2864,42 +2966,95 @@ impl NfsClient {
     // still own their path OPENs. Neither ownership may be borrowed here.
     fn with_path_io_repair_target<T, E>(
         &mut self,
-        file: &FileRef,
-        stateid: Option<&stateid4>,
+        target: (&FileRef, Option<&stateid4>),
+        reply: PathIoReply<'_>,
         access: u32,
         caller: usize,
         mut map_error: impl FnMut(RpcError) -> E,
         repair: impl FnOnce(&mut Self, &NfsFh, &stateid4) -> Result<T, E>,
     ) -> Result<T, E> {
-        match file {
-            FileRef::Handle(fh) => repair(self, fh, stateid.unwrap_or(&SPECIAL_STATEID)),
-            FileRef::Path(path) => {
-                let (parent, name) = split_path_bytes(path)
-                    .map_err(|_| map_error(RpcError::op(caller, nfsstat4_NFS4ERR_INVAL)))?;
-                let parent = self
-                    .resolve(parent)
-                    .map_err(|error| map_error(error.with_op_index(caller)))?;
-                let (fh, stateid) = self
-                    .open(&parent, name, access, OpenCreate::NoCreate)
-                    .map_err(|error| map_error(error.with_op_index(caller)))?;
-                let result = repair(self, &fh, &stateid);
-                self.close_path_or_defer(vec![CloseOp { fh, stateid }]);
-                result
+        match target {
+            (FileRef::Handle(fh), stateid) => repair(self, fh, stateid.unwrap_or(&SPECIAL_STATEID)),
+            (FileRef::Path(_), _) => {
+                let handle = reply.opened_handle().map_err(&mut map_error)?;
+                self.with_reopened_handle(handle, access, caller, map_error, repair)
             }
         }
+    }
+
+    fn with_reopened_handle<T, E>(
+        &mut self,
+        handle: NfsFh,
+        access: u32,
+        caller: usize,
+        mut map_error: impl FnMut(RpcError) -> E,
+        repair: impl FnOnce(&mut Self, &NfsFh, &stateid4) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut outcome = self
+            .openv_handle_compound(&[(handle, access)])
+            .map_err(|error| map_error(error.with_op_index(caller)))?;
+        if let Some((_, status)) = outcome.failed {
+            return Err(map_error(RpcError::op(caller, status)));
+        }
+        let (fh, stateid) = outcome
+            .opened
+            .pop()
+            .flatten()
+            .ok_or_else(|| map_error(RpcError::transport("missing repair OPEN result")))?;
+        let result = repair(self, &fh, &stateid);
+        self.close_path_or_defer(vec![CloseOp { fh, stateid }]);
+        result
+    }
+
+    pub(crate) fn resume_path_write(
+        &mut self,
+        handle: NfsFh,
+        truncate: bool,
+        offset: u64,
+        data: &[u8],
+    ) -> vfsi_core::OpResult<u32> {
+        self.with_reopened_handle(
+            handle,
+            OPEN4_SHARE_ACCESS_WRITE,
+            0,
+            io_progress::write_rpc_error,
+            |client, fh, stateid| {
+                if truncate {
+                    let mut c = Compound::new();
+                    c.tag(b"truncate");
+                    c.putfh(&fh.as_nfs_fh());
+                    c.setattr_with_stateid(None, Some(0), stateid);
+                    let res = client
+                        .call_compound(&mut c)
+                        .map_err(io_progress::write_rpc_error)?;
+                    client
+                        .session
+                        .expect_all_ok(&res)
+                        .map_err(io_progress::write_rpc_error)?;
+                    c.check_setattr(&res, 2)?;
+                }
+                let limit = client.per_op_bytes();
+                complete_write_suffix(client, offset, data, |client, offset, suffix| {
+                    client
+                        .write(fh, stateid, offset, &suffix[..suffix.len().min(limit)])
+                        .map_err(io_progress::write_rpc_error)
+                })
+            },
+        )
     }
 
     fn repair_path_read(
         &mut self,
         op: &PathReadOp,
+        reply: PathIoReply<'_>,
         caller: usize,
         offset: u64,
         count: usize,
         output: &mut Vec<u8>,
     ) -> RpcResult<bool> {
         self.with_path_io_repair_target(
-            &op.file,
-            op.stateid.as_ref(),
+            (&op.file, op.stateid.as_ref()),
+            reply,
             OPEN4_SHARE_ACCESS_READ,
             caller,
             std::convert::identity,
@@ -2920,6 +3075,7 @@ impl NfsClient {
         &mut self,
         ops: &[PathWriteOp<'_>],
         later: &[(usize, usize, usize)],
+        reply: PathIoReply<'_>,
         caller: usize,
         part: usize,
         data: &[u8],
@@ -2928,8 +3084,8 @@ impl NfsClient {
         let offset =
             checked_offset(op.offset, part, caller).map_err(io_progress::write_rpc_error)?;
         self.with_path_io_repair_target(
-            &op.file,
-            op.stateid.as_ref(),
+            (&op.file, op.stateid.as_ref()),
+            reply,
             OPEN4_SHARE_ACCESS_WRITE,
             caller,
             io_progress::write_rpc_error,
@@ -2939,23 +3095,50 @@ impl NfsClient {
                 // Never repair an earlier gap through a later accepted write.
                 let end = checked_offset(offset, data.len(), caller)
                     .map_err(io_progress::write_rpc_error)?;
-                for &(index, _, _) in later {
+                for &(index, start, stop) in later {
                     if index <= caller {
                         continue;
                     }
                     let next = &ops[index];
                     let overlaps = next.truncate
-                        || (next.offset < end
+                        || (!next.data.is_empty()
+                            && next.offset < end
                             && offset
                                 < checked_offset(next.offset, next.data.len(), index)
                                     .map_err(io_progress::write_rpc_error)?);
                     if !overlaps {
                         continue;
                     }
+                    // A rejected sibling has no bytes to protect. Truncation
+                    // may already have happened at OPEN or SETATTR even if
+                    // its WRITE failed or the payload was empty.
+                    let res = reply.res;
+                    let Some(last) = (start..stop.min(res.nops())).rev().find(|&i| {
+                        res.op_status(i) == nfsstat4_NFS4_OK
+                            && match res.op(i).resop {
+                                nfs_opnum4_NFS4_OP_WRITE => res.write(i).count != 0,
+                                nfs_opnum4_NFS4_OP_SETATTR => next.truncate,
+                                nfs_opnum4_NFS4_OP_OPEN | nfs_opnum4_NFS4_OP_GETFH => {
+                                    next.truncate && next.create
+                                }
+                                _ => false,
+                            }
+                    }) else {
+                        continue;
+                    };
+                    // Only the reply identifies the object that accepted
+                    // a later write. Its name may already be reused.
                     let alias = match &next.file {
                         FileRef::Handle(handle) => handle == fh,
-                        FileRef::Path(path) => {
-                            client.resolve(path).map_err(io_progress::write_rpc_error)? == *fh
+                        FileRef::Path(_) => {
+                            let later = PathIoReply {
+                                res,
+                                index: last + 1,
+                            };
+                            later
+                                .opened_handle()
+                                .map_err(io_progress::write_rpc_error)?
+                                == *fh
                         }
                     };
                     if alias {
@@ -2994,9 +3177,9 @@ impl NfsClient {
     /// follow-up compound (the portable fallback).
     ///
     /// Each input keeps its own result and confirmed WRITE prefix. A known
-    /// unexecuted suffix resumes without replaying completed inputs. Path references may be resolved again across compound
-    /// boundaries or short-I/O repair; use Handle references when object identity
-    /// must remain pinned across concurrent namespace changes.
+    /// unexecuted suffix resumes without replaying completed inputs. Short
+    /// transfers and split compounds resume on the handle returned by OPEN.
+    /// Use Handle references to pin identity across independent requests.
     pub fn writev_path_compound(
         &mut self,
         ops: &[PathWriteOp<'_>],
@@ -3016,6 +3199,7 @@ impl NfsClient {
         recover_path_errors: bool,
     ) -> vfsi_core::VfResult<(PathWriteOutcome, Option<PathWriteRepair>)> {
         use vfsi_core::{FailureState, IoProgress, OpError};
+        self.ensure_sequence_fits(ops.len())?;
         let n = ops.len();
         let reject = |op: &PathWriteOp<'_>| {
             if op.offset.checked_add(op.data.len() as u64).is_none() {
@@ -3103,6 +3287,7 @@ impl NfsClient {
             // Bytes of ops[global] already emitted across earlier compounds
             // (>0 means ops[global] is being continued mid-file).
             let mut part_off = 0usize;
+            let mut continuation = None;
             let mut max_items = usize::MAX;
             while global < n {
                 submitted.clear();
@@ -3178,6 +3363,7 @@ impl NfsClient {
                     map.begin(global);
                     let newly_opened = match self.prepare_path_io_target(
                         &mut PathIoTarget {
+                            continuation: continuation.as_ref().filter(|_| start != 0),
                             compound: &mut c,
                             cursor: &mut cursor,
                             map: &mut map,
@@ -3206,6 +3392,13 @@ impl NfsClient {
                             break;
                         }
                     };
+                    let end = CompoundBudget::new(self.max_ops).fit_io(
+                        map.next,
+                        close_in_compound && opened_path.is_some(),
+                        start,
+                        end,
+                        per_op,
+                    );
                     let stateid = match &op.file {
                         FileRef::Path(_) => &SPECIAL_STATEID,
                         FileRef::Handle(_) => op.stateid.as_ref().unwrap_or(&SPECIAL_STATEID),
@@ -3349,6 +3542,15 @@ impl NfsClient {
                         part_off = chunk_part_off;
                         continue;
                     }
+                    PathIoChunkResult::Rejected(error) => {
+                        let caller = map.ranges[0].0;
+                        errors[caller] = Some(error);
+                        global = caller + 1;
+                        part_off = 0;
+                        continuation = None;
+                        max_items = usize::MAX;
+                        continue;
+                    }
                     PathIoChunkResult::Retry => {
                         max_items = usize::MAX;
                         global = chunk_start;
@@ -3360,7 +3562,7 @@ impl NfsClient {
                         response
                     }
                 };
-                record_path_open_owners(&res, &mut opened);
+                record_path_open_owners(&res, continuation.as_ref(), &mut opened);
                 let report = map.analyze(&res).map_err(|error| {
                     submitted.clone_from(&map.ranges);
                     RpcError::transport_with_kind(
@@ -3460,6 +3662,7 @@ impl NfsClient {
                                 ops,
                                 &map.ranges[..report.completed_count
                                     + usize::from(report.failure.is_some())],
+                                PathIoReply { res: &res, index },
                                 *caller,
                                 part + received,
                                 &ops[*caller].data[part + received..part + requested],
@@ -3562,7 +3765,19 @@ impl NfsClient {
                         None
                     };
                     if let Some(kind) = kind {
+                        let opened = match kind {
+                            PathWriteRepairKind::Symlink => None,
+                            PathWriteRepairKind::WriteStateid
+                            | PathWriteRepairKind::TruncateStateid => Some(
+                                PathIoReply {
+                                    res: &res,
+                                    index: failure.op_index,
+                                }
+                                .opened_handle()?,
+                            ),
+                        };
                         repair = Some(PathWriteRepair {
+                            opened,
                             index: failure.caller,
                             kind,
                             prefix_stable: committed[failure.caller]
@@ -3572,6 +3787,21 @@ impl NfsClient {
                         break;
                     }
                 }
+                continuation = if part_off != 0
+                    && errors[global].is_none()
+                    && matches!(ops[global].file, FileRef::Path(_))
+                {
+                    let &(_, _, end) = map.ranges.last().expect("partial path range");
+                    Some(
+                        PathIoReply {
+                            res: &res,
+                            index: end,
+                        }
+                        .opened_handle()?,
+                    )
+                } else {
+                    None
+                };
                 if chunk_start == global && part_off == 0 {
                     // No progress (capacity check failed even for one op): bail.
                     errors[chunk_start].get_or_insert_with(|| {
@@ -3643,8 +3873,8 @@ impl NfsClient {
 
     /// Batched path-based READs in one compound per chunk, same shape as
     /// [`writev_path_compound`](Self::writev_path_compound) but with READ and
-    /// no creation. Path references may be resolved again across compound
-    /// boundaries or short-I/O repair; Handle references keep the opened object.
+    /// no creation. Short reads and split compounds use the opened handle
+    /// for the remainder of that input.
     /// Execute all independent path reads, retaining one outcome per input.
     /// Only proven unexecuted suffixes are submitted after a known item failure.
     pub fn readv_path_compound(
@@ -3653,6 +3883,7 @@ impl NfsClient {
         close_in_compound: bool,
     ) -> vfsi_core::VfResult<PathReadOutcome> {
         use vfsi_core::{FailureState, IoProgress, OpError};
+        self.ensure_sequence_fits(ops.len())?;
         let mut results = Vec::with_capacity(ops.len());
         let mut opened = Vec::new();
         let mut close_failed = None;
@@ -3766,6 +3997,7 @@ impl NfsClient {
             // Bytes of ops[global] already fetched across earlier compounds
             // (>0 means ops[global] is being continued mid-file).
             let mut part_off = 0usize;
+            let mut continuation = None;
             let mut max_items = usize::MAX;
             while global < n {
                 submitted.clear();
@@ -3805,6 +4037,23 @@ impl NfsClient {
                     }
                     let op = &ops[global];
                     let start = part_off;
+                    // Reject local errors before adding a range or closing a
+                    // preceding OPEN. Invalid inputs must not affect repacking.
+                    let rejection = if op.offset.checked_add(op.count as u64).is_none() {
+                        Some(std::io::Error::from_raw_os_error(libc::EOVERFLOW))
+                    } else if matches!(&op.file, FileRef::Path(path) if split_path_bytes(path).is_err())
+                    {
+                        Some(vfsi_core::internal::errors::from_status(
+                            vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_INVAL),
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(cause) = rejection {
+                        errors[global] = Some(vfsi_core::OpError::not_attempted(cause));
+                        global += 1;
+                        continue;
+                    }
                     // Leave reply-array overhead in the response byte budget.
                     let room = if self.max_response_bytes > 0 {
                         if payload > 0 {
@@ -3831,6 +4080,7 @@ impl NfsClient {
                     map.begin(global);
                     let newly_opened = match self.prepare_path_io_target(
                         &mut PathIoTarget {
+                            continuation: continuation.as_ref().filter(|_| start != 0),
                             compound: &mut c,
                             cursor: &mut cursor,
                             map: &mut map,
@@ -3855,6 +4105,13 @@ impl NfsClient {
                             break;
                         }
                     };
+                    let end = CompoundBudget::new(self.max_ops).fit_io(
+                        map.next,
+                        close_in_compound && opened_path.is_some(),
+                        start,
+                        end,
+                        per_op,
+                    );
                     let stateid = match &op.file {
                         FileRef::Path(_) => &SPECIAL_STATEID,
                         FileRef::Handle(_) => op.stateid.as_ref().unwrap_or(&SPECIAL_STATEID),
@@ -3915,7 +4172,10 @@ impl NfsClient {
                 }
 
                 if map.ranges.is_empty() {
-                    failed.get_or_insert((chunk_start, nfsstat4_NFS4ERR_TOO_MANY_OPS));
+                    if global == n {
+                        break;
+                    }
+                    failed.get_or_insert((global, nfsstat4_NFS4ERR_TOO_MANY_OPS));
                     break;
                 }
                 if close_in_compound && opened_path.is_some() {
@@ -3930,9 +4190,15 @@ impl NfsClient {
                     part_off = chunk_part_off;
                     continue;
                 }
-                CompoundBudget::new(self.max_ops).ensure(&c)?;
-                if !self.compound_request_fits(&c)? {
-                    return Err(RpcError::op(chunk_start, nfsstat4_NFS4ERR_REQ_TOO_BIG));
+                if let Some(error) = self.path_io_limit_error(&c, &map)? {
+                    let caller = map.ranges[0].0;
+                    errors[caller] = Some(error);
+                    global = caller + 1;
+                    part_off = 0;
+                    continuation = None;
+                    max_items = usize::MAX;
+                    failed = None;
+                    continue;
                 }
                 self.session.path_owner.seqid = base_seq.wrapping_add(opens_in_chunk as u32);
                 submitted = map.ranges.clone();
@@ -3948,7 +4214,7 @@ impl NfsClient {
                     }
                 }
                 max_items = usize::MAX;
-                record_path_open_owners(&res, &mut opened);
+                record_path_open_owners(&res, continuation.as_ref(), &mut opened);
                 let report = map.analyze(&res).map_err(|error| {
                     RpcError::transport_with_kind(
                         vfsi_core::TransportKind::InvalidReply,
@@ -4049,6 +4315,10 @@ impl NfsClient {
                                     checked_offset(ops[*caller].offset, output.len(), *caller)?;
                                 match self.repair_path_read(
                                     &ops[*caller],
+                                    PathIoReply {
+                                        res: &res,
+                                        index: j,
+                                    },
                                     *caller,
                                     offset,
                                     requested as usize - len,
@@ -4107,6 +4377,18 @@ impl NfsClient {
                     global += 1;
                     part_off = 0;
                 }
+                continuation = if part_off != 0 && matches!(ops[global].file, FileRef::Path(_)) {
+                    let &(_, _, end) = map.ranges.last().expect("partial path range");
+                    Some(
+                        PathIoReply {
+                            res: &res,
+                            index: end,
+                        }
+                        .opened_handle()?,
+                    )
+                } else {
+                    None
+                };
                 if chunk_start == global && part_off == 0 {
                     failed.get_or_insert((chunk_start, nfsstat4_NFS4ERR_TOO_MANY_OPS));
                     break;

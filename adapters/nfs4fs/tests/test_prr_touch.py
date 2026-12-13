@@ -158,3 +158,38 @@ def test_transactional_touch_does_not_stage_after_cache_failure(dummy_fs, monkey
     assert fs.cat_file("/healthy") == b"prior successful write"
     assert not fs.exists("/failed")
     assert not fs._client._fds
+
+
+@pytest.mark.parametrize("discard", [True, False])
+def test_transactional_touch_tracks_only_pending_aliases(fs, discard):
+    fs.mkdir("/dir")
+    fs.symlink("/dir", "/alias")
+    with fs.transaction:
+        writer = fs.open("/dir/file", "wb")
+        writer.write(b"staged")
+        if discard:
+            writer.discard()
+        fs.touch("/dir/file" if discard else "/alias/file", truncate=False)
+    assert fs.cat_file("/dir/file") == (b"" if discard else b"staged")
+
+
+def test_transactional_touch_skips_alias_probes_for_distinct_names(
+    dummy_fs, monkeypatch
+):
+    fs = dummy_fs
+    paths = [f"/dir{i}/file{i}" for i in range(8)]
+    for i in range(len(paths)):
+        fs.mkdir(f"/dir{i}")
+    probes = []
+    resolve = fs._transaction_entry_keys
+
+    def record(candidates):
+        probes.extend(candidates)
+        return resolve(candidates)
+
+    monkeypatch.setattr(fs, "_transaction_entry_keys", record)
+    with fs.transaction:
+        for path in paths:
+            fs.touch(path, truncate=False)
+    assert probes == []
+    assert all(fs.exists(path) for path in paths)

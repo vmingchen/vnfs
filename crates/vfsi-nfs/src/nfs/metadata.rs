@@ -418,19 +418,24 @@ impl NfsVecFs {
         follow: bool,
     ) -> vfsi_core::VecResult<()> {
         self.ensure_writable(attrs.len())?;
-        if attrs
-            .iter()
-            .all(|attr| !attr.masks.intersects(AttrMask::UID | AttrMask::GID))
-        {
+        // Directory-only spellings need the resolved type before SETATTR.
+        let needs_resolution = |attr: &VfAttrs| {
+            attr.masks.intersects(AttrMask::UID | AttrMask::GID)
+                || attr
+                    .file
+                    .path()
+                    .is_some_and(vfsi_core::path::requires_directory)
+        };
+        if !attrs.iter().any(needs_resolution) {
             return self.vsetattrs_merged_nfs(attrs, follow);
         }
         let mut output = Vec::with_capacity(attrs.len());
         let mut start = 0;
         while start < attrs.len() {
-            let phased = attrs[start].masks.intersects(AttrMask::UID | AttrMask::GID);
+            let phased = needs_resolution(&attrs[start]);
             let count = attrs[start..]
                 .iter()
-                .take_while(|attr| attr.masks.intersects(AttrMask::UID | AttrMask::GID) == phased)
+                .take_while(|attr| needs_resolution(attr) == phased)
                 .count();
             let result = if phased {
                 self.vsetattrs_phased_nfs(&attrs[start..start + count], follow)
@@ -629,6 +634,17 @@ impl NfsVecFs {
         for (index, resolution) in candidates.into_iter().zip(resolved) {
             let attr = &attrs[index];
             match resolution {
+                Ok((_, kind))
+                    if kind != nfs_ftype4_NF4DIR
+                        && attr
+                            .file
+                            .path()
+                            .is_some_and(vfsi_core::path::requires_directory) =>
+                {
+                    slots[index] = Some(Err(OpError::not_attempted(
+                        std::io::Error::from_raw_os_error(libc::ENOTDIR),
+                    )));
+                }
                 Ok((_, kind))
                     if nofollow_symlink_setattr_is_unsupported(follow, kind, attr.masks) =>
                 {
@@ -832,7 +848,8 @@ impl NfsVecFs {
         }
         Ok(slots
             .into_iter()
-            .map(|slot| {
+            .zip(attrs)
+            .map(|(slot, attr)| {
                 slot.unwrap_or_else(|| {
                     Err(OpError::unknown(
                         vfsi_core::internal::errors::invalid_reply(
@@ -840,6 +857,10 @@ impl NfsVecFs {
                         ),
                         None,
                     ))
+                })
+                .and_then(|()| {
+                    vfsi_core::internal::validate_attr_path(attr)
+                        .map_err(|cause| OpError::failed(cause, None))
                 })
             })
             .collect())

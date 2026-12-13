@@ -10,7 +10,9 @@ cat >"$work/headers.c" <<'C'
 #include <vfsi.h>
 #include <vfsi_dynamic.h>
 #include <vfsi_posix.h>
-int main(void) { return VFSI_ABI_VERSION != 3; }
+#if !defined(VFSI_ABI_VERSION) || VFSI_ABI_VERSION != 3
+#error "Expected VFSI ABI version 3"
+#endif
 C
 for standard in c99 c11; do
     "${CC:-cc}" -std="$standard" -Wall -Wextra -Werror \

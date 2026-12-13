@@ -566,6 +566,7 @@ pub fn read_with_owned_buffers(
             Ok(read)
                 if read.file == request.file
                     && read.bytes_read <= data.len()
+                    && (request.length == 0 || read.bytes_read != 0 || read.eof)
                     && read.offset.checked_add(read.bytes_read as u64).is_some()
                     && !matches!(request.offset, VfOffset::At(offset) if offset != read.offset) =>
             {
@@ -578,7 +579,7 @@ pub fn read_with_owned_buffers(
                 })
             }
             Ok(_) => Err(OpError::unknown(
-                errors::invalid_reply("invalid buffered read file, offset or length"),
+                errors::invalid_reply("invalid buffered read file, offset, length or progress"),
                 None,
             )),
             Err(error) => {
@@ -740,4 +741,29 @@ pub mod errors {
         with_context, with_message,
     };
     pub use crate::outcome::share_op_cause;
+}
+
+/// Check both names before a copy backend normalizes paths or opens a destination.
+pub fn validate_copy_paths(pair: &crate::ExtentPair) -> crate::OpResult<()> {
+    if crate::path::requires_directory(&pair.src_path)
+        || crate::path::requires_directory(&pair.dst_path)
+    {
+        return Err(crate::OpError::not_attempted(
+            std::io::Error::from_raw_os_error(libc::ENOTDIR),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate directory-only syntax against the type returned by GETATTR.
+pub fn validate_attr_path(attr: &crate::VfAttrs) -> std::io::Result<()> {
+    if attr.ftype != crate::VfType::Directory
+        && attr
+            .file
+            .path()
+            .is_some_and(crate::path::requires_directory)
+    {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    Ok(())
 }

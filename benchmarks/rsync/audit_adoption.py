@@ -83,6 +83,11 @@ def expected_cases(fixture):
     return cases
 
 
+def read_trial(stem, suffix, mode="rb"):
+    with gzip.open(str(stem) + suffix, mode) as stream:
+        return stream.read()
+
+
 def audit(root, fixture_path, output):
     if output.exists():
         raise FileExistsError("audit output must be a new file: " + str(output))
@@ -121,7 +126,7 @@ def audit(root, fixture_path, output):
         stem = root / row["regime"] / (row["scenario"] + "-" + row["method"])
         raw = json.loads(Path(str(stem) + ".json").read_text())
         assert raw == {key: value for key, value in row.items() if key != "regime"}
-        contents = gzip.open(str(stem) + ".tree.json.gz", "rb").read()
+        contents = read_trial(stem, ".tree.json.gz")
         assert hashlib.sha256(contents).hexdigest() == row["manifest_sha256"]
         rows = json.loads(contents)
         assert len(rows) == row["entries"]
@@ -150,7 +155,7 @@ def audit(root, fixture_path, output):
                     if rows.get(k) != cases[row["scenario"]].get(k)
                 ][:8],
             )
-        stderr = gzip.open(str(stem) + ".stderr.gz", "rt").read()
+        stderr = read_trial(stem, ".stderr.gz", "rt")
         trace = "\n".join(
             line for line in stderr.splitlines() if line.startswith("vfsi:")
         )
@@ -160,7 +165,7 @@ def audit(root, fixture_path, output):
         )
         if expected_status == 23:
             assert "Permission denied" in stderr
-        stdout = gzip.open(str(stem) + ".stdout.gz", "rb").read()
+        stdout = read_trial(stem, ".stdout.gz")
         assert hashlib.sha256(stdout).hexdigest() == row["stdout_sha256"]
         assert len(stdout.splitlines()) == row["stdout_lines"]
         if row["wire"]:
@@ -179,7 +184,7 @@ def audit(root, fixture_path, output):
             )
             scans.add((regime, method))
             stem = root / regime / ("scan-stock" if method == "kernel" else "scan-vfsi")
-            stdout = gzip.open(str(stem) + ".stdout.gz", "rb").read()
+            stdout = read_trial(stem, ".stdout.gz")
             assert hashlib.sha256(stdout).hexdigest() == row["stdout_sha256"]
             assert (
                 len(stdout.splitlines())
@@ -188,7 +193,7 @@ def audit(root, fixture_path, output):
             if parity is None:
                 parity = stdout
             assert stdout == parity
-            stderr = gzip.open(str(stem) + ".stderr.gz", "rt").read()
+            stderr = read_trial(stem, ".stderr.gz", "rt")
             assert adoption.checked_trace(stderr, method) == row["traced_entries"]
             recheck_wire(stem, row["wire"])
             decoded += 1

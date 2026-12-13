@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use super::path::has_directory_qualifier;
 use crate::{OpenFlags, OpenOp, WriteOp};
 use vfsi_core::IndexedError;
+use vfsi_core::path::requires_directory;
 
 /// A successfully created tree. Dropping this value does not delete files.
 /// Use the owning client's `remove_dir_all(tree.root())` for explicit cleanup.
@@ -151,7 +151,7 @@ impl TreeBuilder {
                     std::io::Error::from_raw_os_error(libc::EFBIG),
                 ));
             }
-            if data.is_some() && has_directory_qualifier(path) {
+            if data.is_some() && requires_directory(path) {
                 return Err(error(index, libc::EINVAL, path));
             }
             let normalized = relative_path(path).map_err(|()| error(index, libc::EINVAL, path))?;
@@ -272,7 +272,7 @@ impl TreeBuilder {
                     .iter()
                     .map(|(path, _)| crate::MkDirOp::new(path, 0o777))
                     .collect();
-                fs.mkdirs_all(&paths)
+                fs.create_dir_batch(&paths)
                     .map_err(|e| entry_error(e, batch, &self.entries))?;
             }
         }

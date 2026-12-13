@@ -1012,44 +1012,6 @@ impl VectorBackend for SmbVecFs {
             .collect())
     }
 
-    fn vsymlink_impl(
-        &mut self,
-        oldpaths: &[&Path],
-        newpaths: &[&Path],
-    ) -> vfsi_core::VecResult<()> {
-        if oldpaths.len() != newpaths.len() {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-        }
-        if oldpaths.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
-    }
-
-    fn vreadlink_impl(&mut self, paths: &[&Path]) -> vfsi_core::VecResult<Vec<u8>> {
-        if paths.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
-    }
-
-    fn vhardlink_impl(
-        &mut self,
-        oldpaths: &[&Path],
-        newpaths: &[&Path],
-    ) -> vfsi_core::VecResult<()> {
-        if oldpaths.len() != newpaths.len() {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-        }
-        if oldpaths.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
-    }
-
     fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<()> {
         Ok(self.copy_extent_results(pairs, false))
     }

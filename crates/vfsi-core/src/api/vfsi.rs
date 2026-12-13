@@ -113,7 +113,7 @@ pub trait Vfsi {
     /// Exactly one outcome per input, in input order; execution may be unordered.
     /// Outer errors reject the call before dispatch. Item failures do not suppress
     /// independent siblings. Unsupported fields are `None`.
-    /// Use VfsiExt::statfs_all for lossy all-success collection.
+    /// Use VfsiExt::statfs_batch for lossy all-success collection.
     fn vstatfs<P: crate::AsTarget<Self::File>>(
         &self,
         targets: &[P],
@@ -132,7 +132,7 @@ pub trait Vfsi {
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt, AttrsOptions, Attributes, WriteOp};
     /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// let entries = fs.getattrs_all(&["/file-1", "/link"],
+    /// let entries = fs.attrs_batch(&["/file-1", "/link"],
     ///     AttrsOptions::new().with_fields(Attributes::MODE | Attributes::SIZE)
     ///         .with_follow_final_symlink(false))?;
     /// # let _ = entries;
@@ -162,13 +162,13 @@ pub trait Vfsi {
     /// A failed operation may have changed some attributes; Unknown means its
     /// effects cannot be confirmed. No rollback or automatic replay is promised.
     /// Handle-targeted size changes require a handle opened for writing.
-    /// Empty vectors succeed without I/O. Use VfsiExt::setattrs_all for strict
+    /// Empty vectors succeed without I/O. Use VfsiExt::set_attrs_batch for strict
     /// first-error selection after the entire vector has executed.
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt, Permissions, SetAttrsOp};
     /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// fs.setattrs_all(&[
+    /// fs.set_attrs_batch(&[
     ///     SetAttrsOp::new("/file-1").permissions(Permissions::from_mode(0o640)).len(1024),
     ///     SetAttrsOp::new("/file-2").len(0),
     /// ])?;
@@ -180,7 +180,7 @@ pub trait Vfsi {
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt, Target, SetAttrsOp};
     /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// fs.setattrs_all(&[
+    /// fs.set_attrs_batch(&[
     ///     SetAttrsOp::file(file).len(1024),
     ///     SetAttrsOp::new(Target::Path(std::path::Path::new("/other"))).len(0)
     ///         .with_follow_final_symlink(false),
@@ -367,7 +367,8 @@ pub trait Vfsi {
     /// separate calls.
     /// This is not transactional or a vector-wide execution-order guarantee.
     ///
-    /// Handles opened for append select EOF regardless of the requested offset.
+    /// Nonempty append writes select EOF regardless of the requested offset.
+    /// Empty writes may return the supplied offset without querying EOF.
     /// With completion enabled, a successful input means its full payload was written.
     /// Short writes are completed at their remaining offsets; this does not
     /// authorize replay after an ambiguous failure or guarantee durability.
@@ -429,7 +430,7 @@ pub trait Vfsi {
     /// use vfsi_core::api::{Vfsi, VfsiExt, MkDirOp};
     /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
     /// fs.create_dir_all("/workspace").map_err(vfsi_core::IndexedError::unattributed)?;
-    /// fs.mkdirs_all(&[MkDirOp::new("/workspace/input", 0o750), MkDirOp::new("/workspace/output", 0o700)])?;
+    /// fs.create_dir_batch(&[MkDirOp::new("/workspace/input", 0o750), MkDirOp::new("/workspace/output", 0o700)])?;
     /// # Ok(())
     /// # }
     /// ```
@@ -452,7 +453,7 @@ pub trait Vfsi {
     /// ```no_run
     /// use vfsi_core::api::{CopyOptions, Vfsi, VfsiExt, WriteOp};
     /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// fs.copies_all(&[
+    /// fs.copy_batch(&[
     ///     ("/input/file-1", "/output/file-1"),
     ///     ("/input/file-2", "/output/file-2"),
     /// ], CopyOptions::default())?;
@@ -479,7 +480,7 @@ pub trait Vfsi {
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt, RemoveMode, RemoveOptions};
     /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// fs.removes_all(&["/scratch-1", "/scratch-2"],
+    /// fs.remove_batch(&["/scratch-1", "/scratch-2"],
     ///     RemoveMode::Contents, RemoveOptions::new())?;
     /// # Ok(())
     /// # }
@@ -500,7 +501,7 @@ pub trait Vfsi {
     /// ```no_run
     /// use vfsi_core::api::{RenameMode, Vfsi, VfsiExt};
     /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// fs.renames_all(
+    /// fs.rename_batch(
     ///     &[("/old-1", "/new-1"), ("/old-2", "/new-2")],
     ///     Default::default(), // ordinary replacement semantics
     /// )?;
@@ -528,7 +529,7 @@ pub trait Vfsi {
     /// Pages may interleave between roots. Outcome position is input identity,
     /// not execution order or a completed-prefix count.
     ///
-    /// For sorting and enter/leave events, use VfsiExt::listdir with WalkOptions.
+    /// For sorting and enter/leave events, use VfsiExt::walk with WalkOptions.
     /// Metadata is selected on directory pages, not through per-entry stat
     /// calls. Entry symlinks are never followed during recursive descent.
     /// Descendants reopened by pathname reject symlinks in every component.
@@ -541,8 +542,8 @@ pub trait Vfsi {
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt, ListDirOptions, ControlFlow};
     /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// fs.listdirs_all(&["/tree-1", "/tree-2"],
-    ///     ListDirOptions::new().with_recursive(true).with_max_depth(vfsi_core::api::DepthLimit::new(8).expect("finite depth")),
+    /// fs.visit_dir_pages(&["/tree-1", "/tree-2"],
+    ///     ListDirOptions::tree().with_max_depth(vfsi_core::api::DepthLimit::new(8).expect("finite depth")),
     ///     |index, page| {
     ///         println!("{index}: {} ({} entries)", page.path.display(), page.entries.len());
     ///         Ok(ControlFlow::Continue(()))
@@ -606,7 +607,7 @@ pub trait Vfsi {
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt, StreamOptions};
     /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// fs.streams_all(&["/large-1", "/large-2"],
+    /// fs.stream_batch(&["/large-1", "/large-2"],
     ///     StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(1024 * 1024).unwrap()), |index, offset, data| {
     ///         println!("{index}: {} bytes at {offset}", data.len());
     ///         Ok(std::ops::ControlFlow::Continue(()))

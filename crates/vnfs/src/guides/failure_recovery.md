@@ -22,7 +22,7 @@ Use the cause's `kind()` for portable classification,
 authentication provenance. `raw_os_error()` is not a protocol status accessor.
 Unknown foreign causes remain valid standard errors without invented native facts.
 
-Strict `VfsiExt` helpers such as `read_batch` and `listdirs_all` select the first
+Strict `VfsiExt` helpers such as `read_batch` and `visit_dir_pages` select the first
 failed input after execution and return `IndexedError`. Its `index()` is helper
 attribution, not a completed-prefix count; it does not retain certainty, progress,
 or sibling outcomes. Keep `VecResult` when those details matter. Singular helpers
@@ -54,8 +54,12 @@ The direct NFS client can reconnect and retry side-effect-free reads and
 metadata queries once after supported transport or session failures. Reconnect
 attempts use bounded exponential backoff through `NfsRecoveryPolicy`.
 Configure `Nfs::builder(host).auto_reconnect(false)` before connecting to disable
-automatic recovery. A pathname read that has already confirmed bytes returns
-its prefix and error if it would need to reconnect for the remaining range.
+automatic recovery. Once a native pathname read has confirmed bytes, the
+client stops if completing that range would require reconnecting. Looking up
+the pathname again could select a different file. The native layer tracks
+the confirmed prefix internally. Public `vread` reports the error and failure
+state without exposing that prefix. Use `vstream` to track progress through
+successful callbacks.
 
 Recovery reopens retained NFS objects with batched `OPEN(CLAIM_FH)`, preserving
 descriptor numbers, offsets, and independent open owners. Saved paths are
@@ -87,7 +91,7 @@ own, with trusted ancestors:
 ```rust,no_run
 use vnfs::files::VfsiExt;
 use vnfs::directory::RemoveOptions;
-# fn example(fs: &vnfs::nfs::NfsClient) -> vnfs::Result<()> {
+# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::Result<()> {
 fs.remove_dir_contents_with_options(
     "/owned-scratch-directory",
     RemoveOptions::new().with_batch_size(std::num::NonZeroUsize::new(32)),

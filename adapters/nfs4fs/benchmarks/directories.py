@@ -27,20 +27,24 @@ def _populate(root: Path, directories: int, files_per_dir: int, payload: bytes) 
             (directory / f"file-{file_index:05d}").write_bytes(payload)
 
 
-def _check_tree(entries: dict, directories: int, files_per_dir: int, size: int) -> None:
-    files = [entry for entry in entries.values() if entry["type"] == "file"]
-    dirs = [entry for entry in entries.values() if entry["type"] == "directory"]
-    if len(files) != directories * files_per_dir or len(dirs) < directories:
-        observed = [
-            (Path(name).name, entry.get("type"))
-            for name, entry in list(entries.items())[:8]
-        ]
-        raise RuntimeError(
-            f"incomplete tree: {len(dirs)} directories, {len(files)} files; "
-            f"first entries: {observed}"
-        )
-    if sum(entry["size"] for entry in files) != directories * files_per_dir * size:
-        raise RuntimeError("tree has the wrong total file size")
+def _check_tree(
+    entries: dict, root: str, directories: int, files_per_dir: int, size: int
+) -> None:
+    # Some fsspec implementations include the starting directory in find().
+    expected = directories * (files_per_dir + 1) + int(root in entries)
+    if len(entries) != expected:
+        raise RuntimeError(f"expected {expected} entries, got {len(entries)}")
+    if root in entries and entries[root]["type"] != "directory":
+        raise RuntimeError(f"expected a directory at {root}")
+    for index in range(directories):
+        directory = f"{root}/dir-{index:05d}"
+        if entries.get(directory, {}).get("type") != "directory":
+            raise RuntimeError(f"missing directory {directory}")
+        for file_index in range(files_per_dir):
+            path = f"{directory}/file-{file_index:05d}"
+            entry = entries.get(path, {})
+            if entry.get("type") != "file" or entry.get("size") != size:
+                raise RuntimeError(f"expected a {size}-byte file at {path}")
 
 
 def _summary(samples: list[float]) -> dict[str, float]:
@@ -112,7 +116,7 @@ def main() -> None:
     prefix = args.remote_root.strip("/")
     fixture_run = (args.fixture_root or args.mount_root) / prefix / run_name
     mounted_run = args.mount_root / prefix / run_name
-    payload = bytes((i % 251 for i in range(args.bytes_per_file)))
+    payload = bytes(i % 251 for i in range(args.bytes_per_file))
     results: dict[str, dict[str, list[float | int]]] = {
         operation: {
             "nfs4fs_ms": [],
@@ -208,6 +212,7 @@ def main() -> None:
                 if entries is not None:
                     _check_tree(
                         entries,
+                        fs._strip_protocol(path),
                         args.directories,
                         args.files_per_dir,
                         args.bytes_per_file,

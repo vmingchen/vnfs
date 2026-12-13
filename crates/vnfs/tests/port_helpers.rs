@@ -48,6 +48,95 @@ fn mapping_preserves_final_links_and_rejects_escapes_and_destructive_dot_paths()
 }
 
 #[test]
+fn reverse_mapping_preserves_directory_only_spellings() {
+    let root = tempfile::tempdir().unwrap();
+    let mapper = PathMapper::new(root.path()).unwrap();
+    std::fs::write(root.path().join("file"), b"data").unwrap();
+    for prefix in ["", "/", "///"] {
+        for suffix in ["/", "/."] {
+            let spelling = format!("file{suffix}");
+            let mapped = mapper.local_path(format!("{prefix}{spelling}")).unwrap();
+            assert_eq!(
+                mapped.as_os_str(),
+                mapper.local_root().join(spelling).as_os_str()
+            );
+            assert_eq!(
+                std::fs::metadata(mapped).unwrap_err().raw_os_error(),
+                Some(libc::ENOTDIR)
+            );
+        }
+    }
+}
+
+#[test]
+fn mapping_rejects_nul_without_requiring_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let mapper = PathMapper::new(root.path()).unwrap();
+    let valid = mapper
+        .local_root()
+        .join(std::ffi::OsStr::from_bytes(b"name-\xff"));
+    let invalid = root.path().join("bad\0name");
+    let mapped = mapper.map(&valid, ResolvePath::NoFollow).unwrap();
+    assert_eq!(mapper.local_path(mapped).unwrap(), valid);
+    assert_eq!(
+        mapper
+            .map(&invalid, ResolvePath::NoFollow)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        mapper
+            .map_many(&[valid, invalid], ResolvePath::NoFollow)
+            .unwrap_err()
+            .index(),
+        Some(1)
+    );
+    assert_eq!(
+        mapper.local_path("/bad\0name").unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn mount_discovery_and_auto_report_the_root_they_tried_to_resolve() {
+    struct Root(PathBuf, std::cell::Cell<bool>);
+    impl AsRef<Path> for Root {
+        fn as_ref(&self) -> &Path {
+            if self.1.replace(true) {
+                Path::new("/")
+            } else {
+                &self.0
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root(dir.path().join("missing"), false.into());
+    let error = vnfs::mounted::Auto::new(&root).unwrap_err();
+    assert_eq!(
+        vfsi_core::internal::errors::path(&error),
+        Some(root.0.as_path())
+    );
+    for path in [root.0, PathBuf::from("relative")] {
+        let expected = if path.is_absolute() {
+            io::ErrorKind::NotFound
+        } else {
+            io::ErrorKind::InvalidInput
+        };
+        let root = Root(path, false.into());
+        let error = vnfs::nfs::Nfs::discover_mount(&root).unwrap_err();
+        assert_eq!(error.kind(), expected);
+        assert_eq!(
+            vfsi_core::internal::errors::path(&error),
+            Some(root.0.as_path())
+        );
+    }
+}
+
+#[test]
 fn local_path_setup_errors_retain_the_original_io_source() {
     let root = tempfile::tempdir().unwrap();
     let missing = root.path().join("missing");
@@ -518,6 +607,42 @@ fn multiple_writers_stream_heterogeneous_files_through_one_vector() {
         .unwrap()
         .is_empty()
     );
+}
+
+#[test]
+fn writer_errors_name_the_opened_source_for_both_schedules() {
+    struct Source(std::cell::Cell<bool>);
+    impl AsRef<Path> for Source {
+        fn as_ref(&self) -> &Path {
+            Path::new(if self.0.replace(true) {
+                "/wrong"
+            } else {
+                "/source"
+            })
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let fs = Posix::new(root.path()).unwrap();
+    fs.write("/source", b"data").unwrap();
+    let ordered = WriterCopyOptions::new();
+    for options in [
+        ordered,
+        ordered.with_round_robin(std::num::NonZeroUsize::new(4).unwrap()),
+    ] {
+        let error = copy_to_writers(
+            &fs,
+            &[Source(false.into())],
+            &mut [&mut [0u8; 1][..]],
+            options,
+        )
+        .unwrap_err();
+        assert_eq!(error.index(), Some(0));
+        assert_eq!(
+            vfsi_core::internal::errors::path(error.cause()),
+            Some(Path::new("/source"))
+        );
+        assert_eq!(error.cause().kind(), io::ErrorKind::WriteZero);
+    }
 }
 
 #[test]

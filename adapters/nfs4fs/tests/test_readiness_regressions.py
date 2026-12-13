@@ -341,7 +341,9 @@ def test_recovery_policy_controls_native_rpc_reconnects(nfs_fs, reconnect, opera
             root=nfs_fs._root,
             auth="auth_sys",
             auto_reconnect=reconnect,
-            request_timeout=0.25,
+            # The update setup includes a truncating OPEN through the proxy.
+            # Allow it to finish before deliberately cutting the connection.
+            request_timeout=2 if operation == "update" else 0.25,
             connect_timeout=2,
             skip_instance_cache=True,
         ) as filesystem:

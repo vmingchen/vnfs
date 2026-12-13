@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub struct NfsMountSession {
     mount: NfsMount,
-    fs: super::NfsClient,
+    fs: super::Nfs,
     paths: PathMapper,
 }
 
@@ -35,19 +35,24 @@ impl NfsMountSession {
         mount.builder()?.connect_session()
     }
 
-    pub(crate) fn from_connected(mount: NfsMount, fs: super::NfsClient) -> Self {
+    pub(crate) fn from_connected(mount: NfsMount, fs: super::Nfs) -> Self {
         let paths = PathMapper::from_validated_root(mount.local_path().to_path_buf());
         Self { mount, fs, paths }
     }
 
     /// The validated direct NFS client.
-    pub fn fs(&self) -> &super::NfsClient {
+    pub fn fs(&self) -> &super::Nfs {
         &self.fs
     }
 
     /// Information about the discovered kernel mount.
     pub fn mount(&self) -> &NfsMount {
         &self.mount
+    }
+
+    /// Borrow the session's validated path mapper without rediscovering the mount.
+    pub fn paths(&self) -> &PathMapper {
+        &self.paths
     }
 
     /// The local directory whose contents form this session's namespace root.

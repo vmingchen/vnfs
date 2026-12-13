@@ -36,9 +36,13 @@ during setup, when that path is available.
 
 | Driver | Timed operations | Validation |
 | --- | --- | --- |
-| `small_files.py` | Bulk `pipe` and `cat` across many small files | Every returned payload |
-| `directories.py` | `find(withdirs=True)` and recursive `rm` across a multi-directory tree | File count, byte total, and removal |
+| `small_files.py` | Bulk `pipe` and `cat` across many small files | Every returned payload and each written file on the backing export |
+| `directories.py` | `find(withdirs=True)` and recursive `rm` across a multi-directory tree | Directory and file names, individual sizes, and removal |
 | `large_file.py` | One sequential open/read/close using bounded chunks (`cache_type="none"` for nfs4fs) | Byte count and BLAKE2b digest |
+
+With `--reuse-paths`, the small-file driver changes the first byte of each
+write payload between rounds to detect stale files. It checks both clients’
+writes through the backing export after each round, outside the timers.
 
 `small_files.py --batch-size` varies the maximum files sent to one nfs4fs
 batch; its default remains the package default (128). The large-file driver's

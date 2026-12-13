@@ -290,9 +290,11 @@ class Nfs4FileSystem(_VfsiFileSystem):
             ):
                 raise _stale_handle_error(internal)
             size = readers[0]._last_attrs.get("size")
-            if size is None:
+            if type(size) is not int or not 0 <= size < 1 << 64:
                 raise OSError(
-                    errno.EIO, "pipelined read requires file size metadata", internal
+                    errno.EIO,
+                    "pipelined read requires valid file size metadata",
+                    internal,
                 )
             if size == 0:
                 return 0
@@ -328,7 +330,7 @@ class Nfs4FileSystem(_VfsiFileSystem):
                     if filled < length:
                         try:
                             chunk = reader._pread_at(offset + filled, length - filled)
-                        except (OSError, NotImplementedError) as error:
+                        except (OSError, NotImplementedError, ValueError) as error:
                             _prepend_read_prefix(
                                 error, memoryview(data)[:filled], offset
                             )

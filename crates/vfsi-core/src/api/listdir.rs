@@ -19,11 +19,9 @@ pub(super) fn listdir<F: Vfsi + ?Sized>(
     // Keep the native paging engine, including anchored child cursors, linear
     // deep-path traversal, sibling batching, recovery and aggregate budgets.
     let mut stopped = false;
-    let mut saw_root = false;
     let completions = fs
-        .listdirs_all(&[root], options, |_, page| {
-            // listdirs_all checks the callback index and validates page paths.
-            saw_root |= page.path == root;
+        .visit_dir_pages(&[root], options, |_, page| {
+            // visit_dir_pages checks the callback index and validates page paths.
             let relative = page.path.strip_prefix(root).map_err(|_| {
                 crate::internal::errors::invalid_reply("invalid listdir page parent")
             })?;
@@ -59,11 +57,6 @@ pub(super) fn listdir<F: Vfsi + ?Sized>(
     if completions.as_slice() != [expected] {
         return Err(crate::internal::errors::invalid_reply(
             "invalid listdir completion count",
-        ));
-    }
-    if !stopped && !saw_root {
-        return Err(crate::internal::errors::invalid_reply(
-            "listdir completed without a root listing",
         ));
     }
     Ok(expected)

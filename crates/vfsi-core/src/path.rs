@@ -3,17 +3,36 @@
 //! Unix filenames are byte strings. `PathBuf`/`OsStr` store them losslessly,
 //! but NFS component operations and caches are easier with byte slices.
 
+use std::path::Path;
 #[cfg(unix)]
 use std::{
     ffi::OsString,
     os::unix::ffi::{OsStrExt, OsStringExt},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 /// View a native Unix path as its raw bytes.
 #[cfg(unix)]
 pub fn path_bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
+}
+
+/// Check the original entry spelling before lexical normalization erases
+/// a final dot or resolves a parent component.
+#[doc(hidden)]
+pub fn terminal_dot(path: &Path) -> bool {
+    let raw = path.as_os_str().as_encoded_bytes();
+    matches!(raw.last(), Some(b'.' | b'/'))
+        && matches!(
+            trim_slashes(raw).rsplit(|&b| b == b'/').next(),
+            Some(b"." | b"..")
+        )
+}
+
+/// A regular file cannot satisfy these terminal path components.
+#[doc(hidden)]
+pub fn requires_directory(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().ends_with(b"/") || terminal_dot(path)
 }
 
 /// Reconstruct a native Unix path from raw bytes.
@@ -109,7 +128,6 @@ pub fn cstring_from_bytes(bytes: &[u8]) -> Option<std::ffi::CString> {
     std::ffi::CString::new(bytes).ok()
 }
 
-#[cfg(unix)]
 fn trim_slashes(path: &[u8]) -> &[u8] {
     let start = path.iter().position(|&b| b != b'/').unwrap_or(path.len());
     let end = path

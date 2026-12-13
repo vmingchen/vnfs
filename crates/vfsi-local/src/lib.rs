@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, FileTimes, OpenOptions};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{
     DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink,
@@ -237,6 +237,9 @@ pub struct LocalBackend {
     cwd: PathBuf,
     next_fd: i32,
     open_files: HashMap<i32, LocalOpen>,
+    // A failed OS close consumes the fd. Retain only a logical receipt
+    // until the caller acknowledges it via retry or Drop.
+    closed_after_error: std::collections::HashSet<Fd>,
     #[cfg(test)]
     directory_page_sizes: Vec<usize>,
     #[cfg(feature = "test-faults")]
@@ -266,10 +269,13 @@ impl PinnedStreamReads<'_> {
                     read.file = file.clone();
                     Ok(())
                 } else {
-                    self.backend.pin_read_path(&read.file).map(|file| {
-                        read.file = file.clone();
-                        *opened = Some(file);
-                    })
+                    self.backend
+                        .pin_read_path(&read.file)
+                        .map_err(vfsi_core::OpError::into_cause)
+                        .map(|file| {
+                            read.file = file.clone();
+                            *opened = Some(file);
+                        })
                 }
             } else {
                 Ok(())
@@ -345,9 +351,19 @@ impl LocalBackend {
             .iter()
             .map(|file| {
                 let relative = self.vf_path(file).map_err(OpError::not_attempted)?;
-                if relative.as_os_str().is_empty() {
+                if relative.as_os_str().is_empty()
+                    || file.path().is_some_and(vfsi_core::path::terminal_dot)
+                {
                     return Err(OpError::not_attempted(std::io::Error::from_raw_os_error(
                         libc::EBUSY,
+                    )));
+                }
+                let trailing_slash = file
+                    .path()
+                    .is_some_and(|path| path_bytes(path).ends_with(b"/"));
+                if trailing_slash && directories == Some(false) {
+                    return Err(OpError::not_attempted(std::io::Error::from_raw_os_error(
+                        libc::ENOTDIR,
                     )));
                 }
                 let path = self
@@ -355,12 +371,7 @@ impl LocalBackend {
                     .map_err(OpError::not_attempted)?;
                 let directory = match directories {
                     Some(expect_directory) => expect_directory,
-                    None if file
-                        .path()
-                        .is_some_and(|path| path_bytes(path).ends_with(b"/")) =>
-                    {
-                        true
-                    }
+                    None if trailing_slash => true,
                     None => std::fs::symlink_metadata(&path)
                         .map_err(|error| OpError::failed(error, None))?
                         .is_dir(),
@@ -480,7 +491,7 @@ impl LocalBackend {
             let md = std::fs::symlink_metadata(&p)?;
             self.fill_attrs(a, Some(&p), &md)?;
         }
-        Ok(())
+        vfsi_core::internal::validate_attr_path(a)
     }
 
     // Shared native outcome iterators. New vector dispatch must collect all
@@ -523,11 +534,16 @@ impl LocalBackend {
             if anchored.nofollow_on_open {
                 return Err(std::io::Error::from_raw_os_error((ERR_NOENT) as i32));
             }
-            anchored
+            let target = anchored
                 .anchor
                 .as_ref()
-                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Unsupported))?
-                .as_raw_fd()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Unsupported))?;
+            if file.path().is_some_and(vfsi_core::path::requires_directory)
+                && !target.metadata()?.is_dir()
+            {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+            target.as_raw_fd()
         };
         local_filesystem_stats(fd, index)
     }
@@ -558,6 +574,7 @@ impl LocalBackend {
             cwd: PathBuf::new(),
             next_fd: 0,
             open_files: HashMap::new(),
+            closed_after_error: Default::default(),
             #[cfg(test)]
             directory_page_sizes: Vec::new(),
             #[cfg(feature = "test-faults")]
@@ -585,7 +602,47 @@ impl LocalBackend {
     }
 
     fn insert_open_file(&mut self, open: LocalOpen) -> VfResult<Fd> {
-        vfsi_core::insert_fd(&mut self.next_fd, &mut self.open_files, open)
+        vfsi_core::insert_fd_unreserved(&mut self.next_fd, &mut self.open_files, open, |fd| {
+            self.closed_after_error.contains(&fd)
+        })
+    }
+
+    fn close_file(file: File) -> VfResult<()> {
+        let fd = file.into_raw_fd();
+        // SAFETY: into_raw_fd transferred sole ownership. Never retry close,
+        // even on EINTR, since another thread can already have reused fd.
+        if unsafe { libc::close(fd) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    fn close_one(&mut self, file: &FileOperand, receipt: Option<usize>) -> vfsi_core::OpResult<()> {
+        use vfsi_core::OpError;
+        let fd = file
+            .fd()
+            .ok_or_else(|| OpError::not_attempted(std::io::ErrorKind::InvalidInput.into()))?;
+        if self.closed_after_error.remove(&fd) {
+            return Ok(());
+        }
+        let open = self.open_files.remove(&fd).ok_or_else(|| {
+            OpError::not_attempted(std::io::Error::from_raw_os_error(libc::EBADF))
+        })?;
+        let result = Arc::try_unwrap(open.file)
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EBUSY))
+            .and_then(Self::close_file);
+        #[cfg(feature = "test-faults")]
+        let result = result.and_then(|()| match receipt {
+            Some(index) => self.inject_open_fault(OpenFaultPoint::AfterCloseReply { index }),
+            None => Ok(()),
+        });
+        result.map_err(|cause| {
+            if receipt.is_some() {
+                self.closed_after_error.insert(fd);
+            }
+            OpError::failed(cause, None)
+        })
     }
 
     /// Map a (possibly cwd-relative) path onto the real filesystem.
@@ -864,6 +921,7 @@ impl LocalBackend {
             && md.file_type().is_symlink()
         {
             let target = std::fs::read_link(&no_follow)?;
+            let directory_only = vfsi_core::path::requires_directory(&target);
             let target_path = if target.is_absolute() {
                 // Chroot semantics, matching the NFS backend: an absolute
                 // target resolves inside the root (leading "/" is the root,
@@ -874,7 +932,13 @@ impl LocalBackend {
             } else {
                 p.parent().unwrap_or(Path::new("")).join(target)
             };
-            return self.real_path_depth(&target_path, depth + 1);
+            let resolved = self.real_path_depth(&target_path, depth + 1)?;
+            // The recursive walk can return a missing leaf for O_CREAT.
+            // A directory-only link target must already be a directory.
+            if directory_only && !std::fs::metadata(&resolved)?.is_dir() {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+            return Ok(resolved);
         }
 
         #[cfg(target_os = "linux")]
@@ -1289,6 +1353,13 @@ impl LocalBackend {
             return Self::setattr_file(open.file.as_ref(), a, i, || Ok(()));
         }
         let p = self.real_path(&self.tcfile_path(&a.file)?)?;
+        if a.file
+            .path()
+            .is_some_and(vfsi_core::path::requires_directory)
+            && !std::fs::metadata(&p)?.is_dir()
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
         self.setattr_path(a, i, &p, true)
     }
 
@@ -1449,9 +1520,25 @@ impl LocalBackend {
             .collect()
     }
 
-    fn pin_read_path(&mut self, file: &FileOperand) -> VfResult<FileOperand> {
+    fn regular_io_path(&self, file: &FileOperand) -> VfResult<PathBuf> {
         let path = self.vf_path(file)?;
+        if file.path().is_some_and(vfsi_core::path::requires_directory) {
+            let errno = if path.as_os_str().is_empty() {
+                libc::EISDIR
+            } else {
+                libc::ENOTDIR
+            };
+            return Err(std::io::Error::from_raw_os_error(errno));
+        }
+        Ok(path)
+    }
+
+    fn pin_read_path(&mut self, file: &FileOperand) -> vfsi_core::OpResult<FileOperand> {
+        let path = self
+            .regular_io_path(file)
+            .map_err(vfsi_core::OpError::not_attempted)?;
         self.open_path_impl(VfPathBase::Abs, &path, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+            .map_err(|error| vfsi_core::OpError::failed(error, None))
     }
 
     fn pin_read_cohort(
@@ -1471,9 +1558,7 @@ impl LocalBackend {
                 if !Self::is_path_read(file) {
                     return Ok((file.clone(), false));
                 }
-                self.pin_read_path(file)
-                    .map(|file| (file, true))
-                    .map_err(|error| OpError::failed(error, None))
+                self.pin_read_path(file).map(|file| (file, true))
             })
             .collect()
     }
@@ -1501,6 +1586,14 @@ impl LocalBackend {
             return Err(vfsi_core::OpError::not_attempted(
                 std::io::Error::from_raw_os_error((ERR_EBADF) as i32),
             ));
+        }
+        if op
+            .file
+            .path()
+            .is_some_and(vfsi_core::path::requires_directory)
+        {
+            self.regular_io_path(&op.file)
+                .map_err(vfsi_core::OpError::not_attempted)?;
         }
         if let VfOffset::At(offset) = op.offset {
             checked_offset(offset, op.length as u64, 0)
@@ -1858,7 +1951,7 @@ impl LocalBackend {
                 (o.file.as_ref(), off, true)
             }
             FileOperand::Path { .. } | FileOperand::Cwd | FileOperand::CwdPath(_) => {
-                let p = self.real_path(&self.tcfile_path(&op.file)?)?;
+                let p = self.real_path(&self.root.join(self.regular_io_path(&op.file)?))?;
                 // Implicit positional reads must never wait in OPEN for a
                 // FIFO writer. The positional syscall reports ESPIPE.
                 let flags = libc::O_NONBLOCK
@@ -1950,8 +2043,8 @@ impl LocalBackend {
                     }
                 }
                 let path = self
-                    .tcfile_path(op.file())
-                    .and_then(|path| self.real_path(&path))
+                    .regular_io_path(op.file())
+                    .and_then(|path| self.real_path(&self.root.join(path)))
                     .map_err(OpError::not_attempted)?;
                 let mut options = OpenOptions::new();
                 options
@@ -1982,6 +2075,15 @@ impl LocalBackend {
                                 OpError::failed(cause, progress)
                             }
                         });
+                let close = Self::close_file(file);
+                #[cfg(feature = "test-faults")]
+                let close =
+                    close.and_then(|()| self.inject_open_fault(OpenFaultPoint::BeforePathClose));
+                let result = result.and_then(|bytes_written| {
+                    close.map(|()| bytes_written).map_err(|cause| {
+                        OpError::failed(cause, Some(vfsi_core::IoProgress::Write { bytes_written }))
+                    })
+                });
                 (Some(off), false, result)
             }
             _ => {
@@ -1991,10 +2093,11 @@ impl LocalBackend {
             }
         };
         let confirmed = io::confirmed_write_bytes(&result);
+        // Like reads, End selects a position independently of the cursor.
         if let Some(off) = off
             && descriptor
-            && !matches!(op.offset(), VfOffset::At(_))
-            && (result.is_ok() || confirmed != 0)
+            && op.offset() == VfOffset::Cur
+            && confirmed != 0
         {
             self.advance_offset(op.file(), off + confirmed as u64);
         }
@@ -2213,6 +2316,7 @@ impl LocalBackend {
     }
 
     fn copy_extent(&self, p: &ExtentPair) -> vfsi_core::OpResult<u64> {
+        vfsi_core::internal::validate_copy_paths(p)?;
         let source = self
             .real_path(&self.resolve(&p.src_path))
             .map_err(|cause| vfsi_core::OpError::failed(cause, None))?;
@@ -2344,6 +2448,17 @@ impl LocalBackend {
                 copied,
             )
         })?;
+        let destination_close = Self::close_file(dst);
+        #[cfg(feature = "test-faults")]
+        let destination_close = destination_close
+            .and_then(|()| self.inject_open_fault(OpenFaultPoint::AfterCloseReply { index: 0 }));
+        let source_close = Self::close_file(src);
+        destination_close.and(source_close).map_err(|cause| {
+            vfsi_core::internal::add_copy_write_prefix(
+                vfsi_core::OpError::failed(cause, None),
+                copied,
+            )
+        })?;
         Ok(copied)
     }
 }
@@ -2412,32 +2527,13 @@ impl HandleBackend for LocalBackend {
                 }
             }
         }
-        let mut results = if prepared.is_empty() {
+        let results = if prepared.is_empty() {
             Vec::new()
         } else {
             self.io
                 .sync(&prepared, matches!(mode, vfsi_core::api::SyncMode::Data))
         };
-        if results.len() > prepared.len() {
-            results = prepared
-                .iter()
-                .map(|_| {
-                    Err(OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply(
-                            "too many synchronization outcomes",
-                        ),
-                        None,
-                    ))
-                })
-                .collect();
-        } else {
-            results.resize_with(prepared.len(), || {
-                Err(OpError::unknown(
-                    vfsi_core::internal::errors::invalid_reply("missing synchronization outcome"),
-                    None,
-                ))
-            });
-        }
+        let mut results = vfsi_core::internal::vec_result_slots(Ok(results), prepared.len());
         for result in &mut results {
             if result
                 .as_ref()
@@ -2510,6 +2606,22 @@ impl HandleBackend for LocalBackend {
                 .join(OsStr::from_bytes(&normalize_bytes(path_bytes(pathname)))),
             VfPathBase::Cwd => self.resolve(pathname),
         };
+        // Enforce directory intent at the kernel even after normalization.
+        // O_CREAT | O_DIRECTORY has inconsistent semantics across kernels.
+        let flags =
+            if pathname.as_os_str().is_empty() || vfsi_core::path::requires_directory(pathname) {
+                if flags & O_CREAT != 0 {
+                    let errno = if resolved == self.root || pathname.as_os_str().is_empty() {
+                        libc::EISDIR
+                    } else {
+                        libc::ENOTDIR
+                    };
+                    return Err(std::io::Error::from_raw_os_error(errno));
+                }
+                flags | libc::O_DIRECTORY
+            } else {
+                flags
+            };
         let p =
             if flags & libc::O_NOFOLLOW != 0 || flags & O_CREAT != 0 && flags & libc::O_EXCL != 0 {
                 // Preserve the final entry for exclusive creation and O_NOFOLLOW.
@@ -2569,21 +2681,20 @@ impl HandleBackend for LocalBackend {
     fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
         Ok(files
             .iter()
-            .map(|file| {
-                self.close_impl(file)
-                    .map_err(vfsi_core::OpError::not_attempted)
-            })
+            .enumerate()
+            .map(|(index, file)| self.close_one(file, Some(index)))
             .collect())
     }
 
-    fn close_impl(&mut self, tcf: &FileOperand) -> VfResult<()> {
-        if !tcf.is_fd() {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-        }
-        self.open_files
-            .remove(&tcf.fd().unwrap())
-            .map(|_| ())
-            .ok_or_else(|| std::io::Error::from_raw_os_error((ERR_EBADF) as i32))
+    fn close_deferred(&mut self, file: &FileOperand) -> VfResult<()> {
+        // The shared cleanup queue retains failed requests for another drain.
+        self.close_one(file, Some(0))
+            .map_err(vfsi_core::OpError::into_cause)
+    }
+
+    fn close_impl(&mut self, file: &FileOperand) -> VfResult<()> {
+        self.close_one(file, None)
+            .map_err(vfsi_core::OpError::into_cause)
     }
 
     fn chdir(&mut self, path: &Path) -> VfResult<()> {
@@ -2946,6 +3057,13 @@ impl VectorBackend for LocalBackend {
                         return Ok(());
                     }
                     let p = self.no_follow_path(&self.tcfile_path(&a.file)?)?;
+                    if a.file
+                        .path()
+                        .is_some_and(vfsi_core::path::requires_directory)
+                        && !std::fs::symlink_metadata(&p)?.is_dir()
+                    {
+                        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                    }
                     if a.masks.intersects(AttrMask::UID | AttrMask::GID)
                         && a.masks.difference(AttrMask::UID | AttrMask::GID).is_empty()
                     {
@@ -3063,6 +3181,11 @@ impl VectorBackend for LocalBackend {
             .enumerate()
             .map(|(index, (src, dst))| {
                 let paths = (|| {
+                    if src.path().is_some_and(vfsi_core::path::terminal_dot)
+                        || dst.path().is_some_and(vfsi_core::path::terminal_dot)
+                    {
+                        return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+                    }
                     let source_path = self.vf_path(src)?;
                     let destination_path = self.vf_path(dst)?;
                     let mut source = self.no_follow_path(&self.root.join(&source_path))?;
@@ -3161,6 +3284,11 @@ impl VectorBackend for LocalBackend {
             .iter()
             .enumerate()
             .map(|(index, attrs)| {
+                if attrs.file.path().is_some_and(vfsi_core::path::terminal_dot) {
+                    return Err(OpError::not_attempted(
+                        std::io::ErrorKind::InvalidInput.into(),
+                    ));
+                }
                 let path = self
                     .vf_path(&attrs.file)
                     .and_then(|path| self.no_follow_path(&self.root.join(path)))
@@ -3198,6 +3326,11 @@ impl VectorBackend for LocalBackend {
             .iter()
             .zip(newpaths)
             .map(|(old, new)| {
+                if vfsi_core::path::requires_directory(new) {
+                    return Err(vfsi_core::OpError::not_attempted(
+                        std::io::Error::from_raw_os_error(libc::ENOTDIR),
+                    ));
+                }
                 let new = self
                     .no_follow_path(&self.resolve(new))
                     .map_err(vfsi_core::OpError::not_attempted)?;
@@ -3210,6 +3343,11 @@ impl VectorBackend for LocalBackend {
         Ok(paths
             .iter()
             .map(|path| {
+                if vfsi_core::path::requires_directory(path) {
+                    return Err(vfsi_core::OpError::not_attempted(
+                        std::io::Error::from_raw_os_error(libc::ENOTDIR),
+                    ));
+                }
                 let path = self
                     .no_follow_path(&self.resolve(path))
                     .map_err(vfsi_core::OpError::not_attempted)?;
@@ -3232,6 +3370,13 @@ impl VectorBackend for LocalBackend {
             .iter()
             .zip(newpaths)
             .map(|(old, new)| {
+                if vfsi_core::path::requires_directory(new)
+                    || vfsi_core::path::requires_directory(old)
+                {
+                    return Err(vfsi_core::OpError::not_attempted(
+                        std::io::Error::from_raw_os_error(libc::ENOTDIR),
+                    ));
+                }
                 let new = self
                     .no_follow_path(&self.resolve(new))
                     .map_err(vfsi_core::OpError::not_attempted)?;
@@ -3264,6 +3409,7 @@ impl VectorBackend for LocalBackend {
         let mut outcomes = Vec::with_capacity(pairs.len());
         for pair in pairs {
             let result = (|| {
+                vfsi_core::internal::validate_copy_paths(pair)?;
                 let from_io = |cause| vfsi_core::OpError::failed(cause, None);
                 let source = self
                     .no_follow_path(&self.resolve(&pair.src_path))
@@ -3313,7 +3459,7 @@ impl VectorBackend for LocalBackend {
         )
     }
     fn remove_tree_preflight(&self, path: &Path) -> VfResult<()> {
-        if self.abs_path(path).as_os_str().is_empty() {
+        if self.abs_path(path).as_os_str().is_empty() || vfsi_core::path::terminal_dot(path) {
             Err(std::io::Error::from_raw_os_error(libc::EBUSY))
         } else {
             Ok(())
@@ -3362,6 +3508,7 @@ impl VectorBackend for LocalBackend {
                 }
                 written += 1;
             }
+            Self::close_file(file)?;
             counts.push(written);
         }
         Ok(counts)

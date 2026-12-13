@@ -120,6 +120,8 @@ def metrics(before, after):
         raise RuntimeError('benchmark fixture objects differ between commands')
     keyed = lambda report: {(c['backend'], c['case']): c for c in report['cases']}
     a, b = keyed(before), keyed(after)
+    if not a or not b:
+        raise RuntimeError('empty structured report')
     if a.keys() != b.keys() or len(a) != len(before['cases']) or len(b) != len(after['cases']):
         raise RuntimeError('structured report case sets differ or contain duplicates')
     geometry = {}
@@ -139,9 +141,13 @@ def metrics(before, after):
         for field, expected, observed in zip(fields + optional_fields, geometry[key], shape(b[key])):
             if expected != observed:
                 raise RuntimeError(f'case geometry differs: {key}/{field}')
-        if min(a[key]['p50_ns'], b[key]['p50_ns']) <= 0:
+        timings = (a[key].get('p50_ns'), b[key].get('p50_ns'))
+        if any(type(ns) is not int or not 0 < ns < 2**64 for ns in timings):
             raise RuntimeError('invalid operation timing')
-        ratios['/'.join(key)] = a[key]['p50_ns'] / b[key]['p50_ns']
+        name = '/'.join(key)
+        if name in ratios:
+            raise RuntimeError('ambiguous structured case name')
+        ratios[name] = timings[0] / timings[1]
     return ratios, (fixture, geometry)
 
 

@@ -61,34 +61,10 @@ impl<F: HandleBackend> FsClient<F> {
         } else {
             self.lock()?.vfsync_impl(&raw, mode)
         };
-        let mut outcomes = match outcomes {
-            Ok(outcomes) if outcomes.len() <= raw.len() => outcomes,
-            Ok(_) => raw
-                .iter()
-                .map(|_| {
-                    Err(OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply(
-                            "too many synchronization outcomes",
-                        ),
-                        None,
-                    ))
-                })
-                .collect(),
-            Err(error) => {
-                if rejected.is_empty() {
-                    return Err(error);
-                }
-                vfsi_core::internal::errors::fanout(error, raw.len())
-                    .map(|error| Err(OpError::not_attempted(error)))
-                    .collect()
-            }
+        let outcomes = match outcomes {
+            Err(error) if rejected.is_empty() => return Err(error),
+            result => vfsi_core::internal::vec_result_slots(result, raw.len()),
         };
-        outcomes.resize_with(raw.len(), || {
-            Err(OpError::unknown(
-                vfsi_core::internal::errors::invalid_reply("missing synchronization outcome"),
-                None,
-            ))
-        });
         let results = outcomes.into_iter().zip(projected).map(|(result, file)| {
             let result = match result {
                 Err(error) if error.progress().is_some() => Err(OpError::unknown(
@@ -380,7 +356,15 @@ impl<F: VectorBackend> FsClient<F> {
             }
         }
         for ((index, attr), status) in indices.into_iter().zip(attrs).zip(statuses) {
-            output[index] = Some(status.map(|()| vfsi_core::metadata_from_attrs(attr)));
+            output[index] = Some(status.and_then(|()| {
+                // The lookup already returned the resolved type, including after
+                // following a symlink. No separate metadata probe is needed.
+                vfsi_core::internal::validate_attr_path(&attr).map_err(|cause| {
+                    OpError::failed(cause, None)
+                        .with_context("vgetattrs", attr.file.path().expect("rejected path"))
+                })?;
+                Ok(vfsi_core::metadata_from_attrs(attr))
+            }));
         }
         Ok(output
             .into_iter()

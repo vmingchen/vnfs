@@ -7,6 +7,37 @@ use vfsi_nfs::mount::decode_mount_field;
 use vfsi_sync::DEFAULT_READ_ALLV_MAX_TOTAL_BYTES;
 
 #[test]
+fn auto_projects_mutation_paths_once_even_on_failure() {
+    struct Once(&'static str, std::cell::Cell<bool>);
+    impl AsRef<Path> for Once {
+        fn as_ref(&self) -> &Path {
+            assert!(!self.1.replace(true), "repeated projection of {}", self.0);
+            Path::new(self.0)
+        }
+    }
+    let once = |path| Once(path, std::cell::Cell::new(false));
+    let root = tempfile::tempdir().unwrap();
+    let client = Auto::new(root.path()).unwrap();
+    let dirs = [
+        crate::MkDirOp::new(once("/requested"), 0o700),
+        crate::MkDirOp::new(once("/invalid/."), 0o700),
+    ];
+    let outcomes = client.vmkdir_impl(&dirs).unwrap();
+    assert!(outcomes[0].is_ok() && outcomes[1].is_err());
+    assert!(root.path().join("requested").is_dir());
+    assert!(!root.path().join("invalid").exists());
+    let pairs = || [(once("/missing"), once("/dest"))];
+    assert!(client.vcopy_impl(&pairs(), Default::default()).unwrap()[0].is_err());
+    assert!(client.vhardlink_impl(&pairs()).unwrap()[0].is_err());
+    assert!(
+        client
+            .vrename_impl(&pairs(), crate::RenameMode::Replace)
+            .unwrap()[0]
+            .is_err()
+    );
+}
+
+#[test]
 fn auto_empty_batches_do_not_read_mounts() {
     let root = tempfile::tempdir().unwrap();
     let client = Auto::new(root.path()).unwrap();
@@ -2041,6 +2072,20 @@ fn live_tree_remove_rejects_auto_root_below_nfs_export() {
     let client = Auto::new(fixture.path()).unwrap();
     require_live_direct_route(&client, Path::new("/"));
 
+    let reads = client
+        .vread(
+            ["/", "/keep", "/child/.."].map(crate::ReadOp::whole),
+            Default::default(),
+        )
+        .unwrap();
+    for index in [0, 2] {
+        assert_eq!(
+            vfsi_core::internal::errors::to_errno(reads[index].as_ref().unwrap_err().cause()),
+            libc::EISDIR
+        );
+    }
+    assert_eq!(reads[1].as_ref().unwrap().data(), Some(&b"keep"[..]));
+
     let results = client
         .vremove(
             &["/", "/remove"],
@@ -2224,6 +2269,14 @@ fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_cop
     let mut alias_spec = connection.spec.clone();
     alias_spec.id = u64::MAX;
     let alias = client.connection(&alias_spec).unwrap();
+    assert!(Arc::ptr_eq(
+        &alias,
+        &client.connection(&alias_spec).unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        &connection,
+        &client.connection(&connection.spec).unwrap()
+    ));
     assert!(Route::Nfs(connection.clone()).same_backend(&Route::Nfs(alias)));
     let fixture = tempfile::tempdir().unwrap();
     let source = mount.join(format!(".vfsi-route-identity-{}", std::process::id()));

@@ -465,9 +465,9 @@ fn invalid_client_owner_fails_before_network_io() {
             .expect("invalid client owner must be rejected");
         assert_eq!(vfsi_core::native_status(&error), None);
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(vfsi_core::transport_kind(&error), None);
         assert_eq!(
-            vfsi_core::internal::errors::operation(&(error)),
+            vfsi_core::internal::errors::operation(&error),
             Some("connect")
         );
     }
@@ -482,9 +482,9 @@ fn client_pool_validates_size_and_gives_explicit_owners_distinct_ids() {
             .expect("invalid pool size must be rejected before network I/O");
         assert_eq!(vfsi_core::native_status(&error), None);
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(vfsi_core::transport_kind(&error), None);
         assert_eq!(
-            vfsi_core::internal::errors::operation(&(error)),
+            vfsi_core::internal::errors::operation(&error),
             Some("connect_pool")
         );
     }
@@ -1723,6 +1723,28 @@ fn live_readlink_retains_other_parent_cohorts_after_lookup_reply_loss() {
             vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
         })
         .unwrap();
+    let bad = refs[0].join(".");
+    crate::compound::thread_compound_stats();
+    let rejected = fs.vreadlink_impl(&[&bad]).unwrap();
+    assert_eq!(
+        rejected[0].as_ref().unwrap_err().state(),
+        FailureState::NotAttempted
+    );
+    let rejected = fs
+        .vhardlink_impl(&[&bad, refs[0], refs[0]], &[refs[1], &bad, Path::new("/")])
+        .unwrap();
+    for (slot, errno) in rejected
+        .iter()
+        .zip([libc::ENOTDIR, libc::ENOTDIR, libc::EBUSY])
+    {
+        let error = slot.as_ref().unwrap_err();
+        assert_eq!(error.state(), FailureState::NotAttempted);
+        assert_eq!(error.cause().raw_os_error(), Some(errno));
+    }
+    assert_eq!(crate::compound::thread_compound_stats().0, 0);
+    let mixed = fs.vreadlink_impl(&[&bad, refs[0]]).unwrap();
+    assert!(mixed[0].is_err());
+    assert_eq!(mixed[1].as_ref().unwrap(), b"../raw-target");
     let fault = Arc::new(FaultScript::one(
         OpenFaultPoint::AfterLookupChunkReply { first: 0 },
         vfsi_core::internal::errors::transport(
@@ -1801,6 +1823,14 @@ fn live_link_lookup_loss_never_claims_an_unsubmitted_mutation_is_uncertain() {
         ];
         let targets: Vec<_> = sources.iter().map(Path::new).collect();
         let refs: Vec<_> = paths.iter().map(Path::new).collect();
+        if hard {
+            let bad = targets[0].join("");
+            let valid = Path::new(&directory).join("mixed");
+            let mixed = fs
+                .vhardlink_impl(&[&bad, targets[0]], &[refs[0], &valid])
+                .unwrap();
+            assert!(mixed[0].is_err() && mixed[1].is_ok(), "{mixed:?}");
+        }
         let fault = Arc::new(FaultScript::one(
             OpenFaultPoint::AfterLookupChunkReply { first: 0 },
             vfsi_core::internal::errors::transport(

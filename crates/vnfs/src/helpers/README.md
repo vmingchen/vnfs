@@ -30,7 +30,7 @@ For an application-owned frontier, `Vfsi::vlistdir_pages` returns owned pages
 and optional unique cursors in cohorts of at most 32 operands, split by backend
 capacity. Continuations pin the opened directory; a child seed resolves its
 name relative to the observed parent and does not pin that child's identity. It lets tools such as `ls` retain their sort and display policy without owning a
-second traversal engine. Use `listdir` with `WalkOptions::new(listing_options).with_enter_leave(true)` for pre/post-order entry
+second traversal engine. Use `walk` with `WalkOptions::new(listing_options).with_enter_leave(true)` for pre/post-order entry
 events and `vlistdirs` to batch independent, already-approved directories.
 
 `helpers::copy_to_writer` streams a source to a caller-owned `std::io::Write`
@@ -75,7 +75,7 @@ use vnfs::nfs::mount::NfsMountSession;
 
 let session = NfsMountSession::from_mount("/mnt/nfs/project")?;
 let path = session.map("/mnt/nfs/project/README", ResolvePath::Follow)?;
-let attrs = session.fs().getattrs_all(&[path], AttrsOptions::new()
+let attrs = session.fs().attrs_batch(&[path], AttrsOptions::new()
     .with_fields(Attributes::MODE | Attributes::SIZE))?;
 assert!(attrs[0].contains(Attributes::MODE | Attributes::SIZE));
 println!("NFS server: {}", session.mount().host());
@@ -127,7 +127,7 @@ YAML loading, automatic temporary-root selection, file permissions, and cleanup
 guards are intentionally not included in this initial helper.
 
 Tests cover local semantics and injected partial failures. The live NFS test
-compares compound counts against the same tree created with `batch_size(1)`:
+compares compound counts against the same tree created with a batch size of one.
 
 ```sh
 VFSI_NFS_SERVER=127.0.0.1:2049 VFSI_NFS_REQUIRED=1 \
@@ -175,7 +175,7 @@ copy route and neither progress nor permission preservation is requested.
 Transfers across incompatible routes use bounded reads and writes on open
 handles. Native COPY sets `bytes_copied` to `None`. Links and special objects
 are rejected unless explicitly skipped. New files initially use mode 0600;
-`preserve_permissions(true)` applies source file permission bits after completion
+`with_preserve_permissions(true)` applies source file permission bits after completion
 and fails if the backend cannot supply/apply them. It does not preserve directory
 modes, ownership, timestamps, ACLs, sparse layout or hard-link topology.
 
@@ -183,12 +183,15 @@ modes, ownership, timestamps, ACLs, sparse layout or hard-link topology.
 fallible callback returning `ControlFlow`. Byte progress counts accepted writes,
 not durability; directory events have zero file sizes/bytes. Stop takes effect
 after the current vector wave, so sibling writes may already have completed.
-Descriptor copies stop at the initially observed file size; growth is ignored.
+Descriptor copies ignore growth past the initially observed size and fail on premature EOF.
 
 `move_items` and its progress variant delete a root only after copying and
 explicit CLOSE succeed, without skips or cancellation. `Container + Replace`
 without progress or depth overrides attempts an atomic rename to an absent
-destination. Cross-device, existing-destination and unsupported-rename errors
+destination. Renaming a directory moves all its children intact, including
+links and special files. The unsupported-entry policy applies to inspected
+roots and to entries visited during copying. Cross-device, existing-destination
+and unsupported-rename errors
 permit copy/delete fallback for the explicitly failed inputs. Confirmed renames
 are counted directly; unknown outcomes never trigger copy/delete fallback.
 Other modes copy first, preserving exclusive conflict checks. Failure,
