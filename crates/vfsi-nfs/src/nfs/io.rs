@@ -2480,6 +2480,67 @@ mod descriptor_outcome_tests {
 
     #[cfg(feature = "test-faults")]
     #[test]
+    fn live_short_write_ignores_empty_and_rejected_overlapping_siblings() {
+        use crate::client::{FileRef, PathWriteOp};
+        let Some(server) = crate::live_test_server() else {
+            return;
+        };
+        let minor = std::env::var("VFSI_NFS_MINOR")
+            .unwrap_or_else(|_| "1".into())
+            .parse()
+            .unwrap();
+        let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
+        let name = format!("vfsi-empty-alias-{}", std::process::id());
+        let path = PathBuf::from(format!("/{name}"));
+        let file = fs
+            .open_raw_impl(&path, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600)
+            .unwrap();
+        for rejected in [false, true] {
+            fs.write_raw_impl(&file, 0, b"original").unwrap();
+            let open = &fs.open_files[&file.fd().unwrap()];
+            let path_ref = || FileRef::Path(name.as_bytes().to_vec());
+            let ops = [
+                PathWriteOp {
+                    file: path_ref(),
+                    offset: 0,
+                    data: b"complete",
+                    create: false,
+                    truncate: false,
+                    stateid: None,
+                },
+                PathWriteOp {
+                    file: if rejected {
+                        FileRef::Handle(open.fh.clone())
+                    } else {
+                        path_ref()
+                    },
+                    offset: 4,
+                    data: if rejected { b"x" } else { b"" },
+                    create: false,
+                    truncate: false,
+                    stateid: rejected.then_some(open.stateid),
+                },
+            ];
+            fs.nfs.test_short_merged_write_once(2);
+            if rejected {
+                fs.nfs.test_fail_merged_write_once(1, 0);
+            }
+            let result = fs.nfs.writev_path_compound(&ops, true).unwrap();
+            fs.close_path_opens(&result.opened);
+            assert_eq!(result.results[0].as_ref().unwrap().0, 8);
+            if rejected {
+                assert!(result.results[1].is_err());
+            } else {
+                assert_eq!(result.results[1].as_ref().unwrap().0, 0);
+            }
+            assert_eq!(fs.read_raw_impl(&file, 0, 8).unwrap(), b"complete");
+        }
+        fs.close_impl(&file).unwrap();
+        fs.unlink_impl(&path).unwrap();
+    }
+
+    #[cfg(feature = "test-faults")]
+    #[test]
     fn live_short_merged_io_repairs_the_opened_object_after_rename() {
         use std::sync::{
             Arc,

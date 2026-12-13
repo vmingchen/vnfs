@@ -3047,39 +3047,43 @@ impl NfsClient {
                     }
                     let next = &ops[index];
                     let overlaps = next.truncate
-                        || (next.offset < end
+                        || (!next.data.is_empty()
+                            && next.offset < end
                             && offset
                                 < checked_offset(next.offset, next.data.len(), index)
                                     .map_err(io_progress::write_rpc_error)?);
                     if !overlaps {
                         continue;
                     }
+                    // A rejected sibling has no bytes to protect. Truncation
+                    // may already have happened at OPEN or SETATTR even if
+                    // its WRITE failed or the payload was empty.
+                    let res = reply.res;
+                    let Some(last) = (start..stop.min(res.nops())).rev().find(|&i| {
+                        res.op_status(i) == nfsstat4_NFS4_OK
+                            && match res.op(i).resop {
+                                nfs_opnum4_NFS4_OP_WRITE => res.write(i).count != 0,
+                                nfs_opnum4_NFS4_OP_SETATTR => next.truncate,
+                                nfs_opnum4_NFS4_OP_OPEN | nfs_opnum4_NFS4_OP_GETFH => {
+                                    next.truncate && next.create
+                                }
+                                _ => false,
+                            }
+                    }) else {
+                        continue;
+                    };
+                    // Only the reply identifies the object that accepted
+                    // a later write. Its name may already be reused.
                     let alias = match &next.file {
                         FileRef::Handle(handle) => handle == fh,
                         FileRef::Path(_) => {
-                            // Only the reply identifies the object that accepted
-                            // a later write. Its name may already be reused.
-                            let res = reply.res;
-                            let limit = stop.min(res.nops());
-                            let Some(last) = (start..limit).rev().find(|&i| {
-                                res.op_status(i) == nfsstat4_NFS4_OK
-                                    && (res.op(i).resop == nfs_opnum4_NFS4_OP_WRITE
-                                        || (next.truncate
-                                            && matches!(
-                                                res.op(i).resop,
-                                                nfs_opnum4_NFS4_OP_OPEN
-                                                    | nfs_opnum4_NFS4_OP_GETFH
-                                                    | nfs_opnum4_NFS4_OP_SETATTR
-                                            )))
-                            }) else {
-                                continue;
-                            };
-                            PathIoReply {
+                            let later = PathIoReply {
                                 res,
                                 index: last + 1,
-                            }
-                            .opened_handle()
-                            .map_err(io_progress::write_rpc_error)?
+                            };
+                            later
+                                .opened_handle()
+                                .map_err(io_progress::write_rpc_error)?
                                 == *fh
                         }
                     };
