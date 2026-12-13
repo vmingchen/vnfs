@@ -1523,3 +1523,39 @@ def test_truncated_gzip_restores_original_offset(dummy_fs, method, length):
             getattr(file, method)()
         assert file.tell() == 7
         assert file.read(3) == b"xxx"
+
+
+@pytest.mark.parametrize(
+    "method", ["read", "readline", "readlines", "peek", "read1", "seek"]
+)
+@pytest.mark.parametrize("cache_type", ["none", "bytes", "blockcache", "readahead"])
+@pytest.mark.parametrize("code", [errno.EIO, errno.EFBIG])
+def test_gzip_retry_after_partial_header(
+    dummy_fs, monkeypatch, method, cache_type, code
+):
+    payload = b"hello\n" * 200
+    dummy_fs.pipe_file("/data.gz", gzip.compress(payload))
+    pread = dummy_fs._client.pread
+    failure = OSError(code, "header read failed")
+    calls = 0
+
+    def fail_second(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise failure
+        return pread(*args)
+
+    with dummy_fs.open(
+        "/data.gz", "rb", compression="gzip", block_size=4, cache_type=cache_type
+    ) as reader:
+        with monkeypatch.context() as patch:
+            patch.setattr(dummy_fs._client, "pread", fail_second)
+            with pytest.raises(OSError) as caught:
+                if method == "seek":
+                    reader.seek(5)
+                else:
+                    getattr(reader, method)()
+        assert caught.value is failure
+        assert reader.tell() == 0
+        assert reader.read() == payload

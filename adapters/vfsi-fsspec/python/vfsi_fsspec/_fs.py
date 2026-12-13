@@ -2,6 +2,7 @@
 
 import datetime
 import errno
+import gzip
 import hashlib
 import inspect
 import io
@@ -1160,6 +1161,7 @@ class _OwnedStream(io.IOBase):
         self._read_path = getattr(self._raw, "path", path)
         self._closed = False
         self._owner_close_pending = True
+        self._gzip_reader = isinstance(stream, gzip.GzipFile) and writer is None
 
     def _check_open(self):
         if self._closed:
@@ -1253,9 +1255,30 @@ class _OwnedStream(io.IOBase):
         self._check_open()
         return self._stream.seekable()
 
+    def _restore_gzip(self, start, error):
+        # An interrupted header (even during peek or seek) can consume input
+        # without moving the decoded cursor. Seeking to that same position
+        # is a no-op. Rebuild the decoder on the pinned backing file.
+        try:
+            self._owner.seek(0)
+            decoder = gzip.GzipFile(fileobj=self._owner, mode="rb")
+            previous, self._stream = self._stream, decoder
+            previous.close()
+            if start:
+                decoder.seek(start)
+        except Exception as rewind_error:
+            raise error from rewind_error
+
     def seek(self, offset, whence=0):
         self._check_open()
-        return self._stream.seek(offset, whence)
+        if not self._gzip_reader:
+            return self._stream.seek(offset, whence)
+        start = self._stream.tell()
+        try:
+            return self._stream.seek(offset, whence)
+        except BaseException as error:
+            self._restore_gzip(start, error)
+            raise
 
     def tell(self):
         self._check_open()
@@ -1291,7 +1314,9 @@ class _OwnedStream(io.IOBase):
         remaining = limit + 1 if size < 0 else min(size, limit + 1)
         chunks = []
         consumed = 0
-        start = _read_checkpoint(self._stream) if advances else None
+        start = (
+            _read_checkpoint(self._stream) if advances or self._gzip_reader else None
+        )
         try:
             step = sys.maxsize if single and size >= 0 else _CODEC_READ_CHUNK
             while True:
@@ -1317,7 +1342,10 @@ class _OwnedStream(io.IOBase):
                 step = min(step * 2, _CODEC_INPUT_FLOOR)
             return b"".join(chunks)
         except BaseException as error:
-            _rewind_rejected_read(self._stream, start, error)
+            if self._gzip_reader and start is not None and consumed <= limit:
+                self._restore_gzip(start, error)
+            else:
+                _rewind_rejected_read(self._stream, start, error)
             raise
 
     def read(self, size=-1):
