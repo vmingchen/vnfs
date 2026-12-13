@@ -647,3 +647,22 @@ def test_read_block_bounds_delimiter_probes_and_result(fs):
     with pytest.raises(OSError) as error:
         fs.read_block("/lines", 0, 1, b"\n")
     assert error.value.errno == errno.EFBIG
+
+
+def test_recursive_cat_selects_only_files(fs):
+    fs.makedirs("/src/sub")
+    fs.mkdir("/empty")
+    fs.pipe_file("/src/sub/data", b"data")
+    fs.pipe_file("/sibling", b"other")
+    for path in ("/src", "nfs4:///s*/"):
+        expected = {"/src/sub/data": b"data"}
+        assert fs.cat(path, recursive=True) == expected
+        assert fs.cat([path], recursive=True) == expected
+    for path in ("/empty", "/e*/"):
+        assert fs.cat(path, recursive=True) == {}
+    assert fs.cat("/src", recursive=True, maxdepth=1) == {}
+    assert fs.cat("/sibling", recursive=True) == b"other"
+    with pytest.raises(FileNotFoundError):
+        fs.cat("/missing", recursive=True)
+    with pytest.raises(ValueError, match="maxdepth"):
+        fs.cat("/sibling", maxdepth=0)

@@ -7205,24 +7205,16 @@ class VfsiFileSystem(AbstractFileSystem):
     ):
         path = _path_string(path)
         callback = Callback.as_callback(callback)
-        if isinstance(path, str):
-            paths = self.expand_path(path, recursive=recursive, **kwargs)
-            if len(paths) == 1 and paths[0] == self._checked_strip_protocol(path):
-                # Single literal path: cat_file semantics (raise on error).
-                return self.cat_file(paths[0], callback=callback, **kwargs)
-            return self._cat_batch(
-                paths,
-                on_error,
-                callback=callback,
-                start=kwargs.get("start"),
-                end=kwargs.get("end"),
-            )
+        scalar = isinstance(path, str)
+        maxdepth = kwargs.get("maxdepth")
+        if maxdepth is not None and maxdepth < 1:
+            raise ValueError("maxdepth must be at least 1")
         strip = (
             self._checked_strip_protocol
             if kwargs.get("assume_literal")
             else self._strip_pattern
         )
-        internals = [strip(entry) for entry in path]
+        internals = [strip(path)] if scalar else [strip(entry) for entry in path]
         # Expand the whole selection together: an unmatched glob is not a
         # missing literal, and overlapping selections must consume the read
         # budget and report progress only once per canonical path.
@@ -7239,10 +7231,12 @@ class VfsiFileSystem(AbstractFileSystem):
                     for p in self.find(entry, withdirs=False, **kwargs)
                 }
             )
+            if scalar and not paths and not self.exists(internals[0]):
+                raise FileNotFoundError(internals)
         elif literal:
             # Preserve caller order and the no-expansion fast path for literal
             # vectors while deduplicating canonical aliases.
-            paths = list(dict.fromkeys(internals))
+            paths = internals if scalar else list(dict.fromkeys(internals))
         else:
             paths = (
                 self.expand_path(internals, recursive=recursive, **kwargs)
@@ -7251,6 +7245,9 @@ class VfsiFileSystem(AbstractFileSystem):
             )
             if recursive:
                 paths = [p for p in paths if not self.isdir(p)]
+        if scalar and len(paths) == 1 and paths[0] == internals[0]:
+            # Single literal path: cat_file semantics (raise on error).
+            return self.cat_file(paths[0], callback=callback, **kwargs)
         return self._cat_batch(
             paths,
             on_error,
