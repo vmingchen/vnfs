@@ -64,6 +64,8 @@ _CACHE_SERVER_KEY = "vfsi_server_identity"
 _CACHE_FORMAT = 1
 _MAX_FAST_JSON_BLOCKS = 4096
 _MAX_FAST_JSON_RECORDS = 128
+_MAX_SNAPSHOT_CHARS = 256 * 1024
+_MAX_SNAPSHOT_RECORDS = 1024
 _MAX_BLOCKS_PER_SMALL_RECORD = _MAX_FAST_JSON_BLOCKS // _MAX_FAST_JSON_RECORDS
 _CACHE_LOCK_NAME = ".vfsi-cache.lock"
 _SEED_INVALIDATIONS_NAME = ".vfsi-invalidated-seeds.json"
@@ -146,10 +148,17 @@ def _load_json_metadata(filename, *, seed_versions=None, snapshot=None):
     try:
         with open(filename, encoding="utf-8") as file:
             text = file.read()
-            cached = snapshot.get(text) if snapshot is not None else None
-            if cached is not None:
-                return _copy_cache_records(cached)
+            if snapshot is not None:
+                if len(text) > _MAX_SNAPSHOT_CHARS:
+                    snapshot.clear()
+                    snapshot = None
+                elif snapshot.get("text") != text:
+                    snapshot.clear()
+                elif (cached := snapshot.get("records")) is not None:
+                    return _copy_cache_records(cached)
             records = json.loads(text)
+            if snapshot is None:
+                del text
             if seed_versions is not None and filename in seed_versions:
                 seed_versions[filename] = _metadata_version(os.fstat(file.fileno()))
         if not isinstance(records, dict):
@@ -187,12 +196,11 @@ def _load_json_metadata(filename, *, seed_versions=None, snapshot=None):
         }
     # Keep one small snapshot per single-layer wrapper. Compare actual
     # contents, since another writer may reuse timestamps and filenames.
-    if snapshot is not None and len(text) <= 256 * 1024 and len(records) <= 1024:
+    if snapshot is not None and len(records) <= _MAX_SNAPSHOT_RECORDS:
         # Defer building a template until a second load sees the same data.
         # Cold fills and active writers typically replace the index each time.
-        if text not in snapshot:
-            snapshot.clear()
-            snapshot[text] = None
+        if not snapshot:
+            snapshot["text"] = text
         elif all(
             not isinstance(value, (list, dict))
             or (
@@ -203,7 +211,7 @@ def _load_json_metadata(filename, *, seed_versions=None, snapshot=None):
             for detail in records.values()
             for key, value in detail.items()
         ):
-            snapshot[text] = records
+            snapshot["records"] = records
             return _copy_cache_records(records)
     return records
 
@@ -1657,13 +1665,17 @@ def _install_fsspec_blockcache_wrappers():
                 )
                 metadata._load = partial(_load_json_metadata, seed_versions=versions)
             else:
-                metadata._load = partial(_load_json_metadata, snapshot={})
+                snapshot = fields["_vfsi_json_snapshot"] = {}
+                metadata._load = partial(_load_json_metadata, snapshot=snapshot)
             fields["_vfsi_json_loader"] = metadata._load
             metadata._save = _save_json_metadata
         elif versions is not None:
             for filename in versions:
                 versions[filename] = None
         result = original_load_cache(cache_fs)
+        # fsspec skips the loader entirely when the index has been removed.
+        if "_vfsi_json_snapshot" in fields and not metadata.cached_files[-1]:
+            fields["_vfsi_json_snapshot"].clear()
         if len(cache_fs.storage) > 1:
             fields["_vfsi_seed_invalidations"] = _load_seed_invalidations(cache_fs)
             _filter_readonly_generations(

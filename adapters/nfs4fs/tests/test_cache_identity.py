@@ -846,3 +846,39 @@ def test_cache_reload_does_not_share_nested_metadata_extensions(tmp_path):
             detail = cache._metadata.cached_files[-1]["/data"]
             assert detail == entry
             detail["extra"]["labels"].append("b")
+
+
+@pytest.mark.parametrize("replacement", ["clear", "oversized", "many-records"])
+def test_unused_metadata_snapshot_releases_block_sets(
+    tmp_path, monkeypatch, replacement
+):
+    import weakref
+
+    from vfsi_fsspec import _blockcache
+
+    target, cache = _cached_fs(tmp_path, check_files=False)
+    with target:
+        filename = tmp_path / "cache" / "cache"
+        filename.write_text(json.dumps({"/data": {"fn": "data", "blocks": [0]}}))
+        copy_records = _blockcache._copy_cache_records
+        templates = []
+
+        def observe(records):
+            templates.append(weakref.ref(records["/data"]["blocks"]))
+            return copy_records(records)
+
+        monkeypatch.setattr(_blockcache, "_copy_cache_records", observe)
+        cache.load_cache()
+        cache.load_cache()
+        assert templates[-1]() == {0}
+
+        if replacement == "clear":
+            cache.clear_cache()
+        else:
+            if replacement == "oversized":
+                records = {"/big": {"fn": "big", "extra": "x" * (256 * 1024)}}
+            else:
+                records = {str(i): {"fn": str(i)} for i in range(1025)}
+            filename.write_text(json.dumps(records))
+            cache.load_cache()
+        assert templates[-1]() is None
