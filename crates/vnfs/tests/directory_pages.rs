@@ -14,6 +14,50 @@ fn collect(
 }
 
 #[test]
+fn collect_with_cursors_resumes_and_charges_all_pages() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = Posix::new(root.path()).unwrap();
+    fs.create_dir_all("/tree/child").unwrap();
+    fs.write("/tree/child/data", b"x").unwrap();
+    for i in 0..130 {
+        fs.write(format!("/tree/f{i}"), b"x").unwrap();
+    }
+    let options = ListDirOptions::new().with_allow_symlink_components(false);
+    let (entries, mut children) = fs.read_dir_with_cursors("/tree", None, options).unwrap();
+    assert_eq!(entries.len(), 131);
+    let first = fs
+        .dir_pages_batch(&["/tree"], vec![None], options, std::num::NonZeroUsize::MIN)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let next = first.continuation.unwrap();
+    let (rest, _) = fs
+        .read_dir_with_cursors("/tree", Some(next), options)
+        .unwrap();
+    assert_eq!(rest.len(), 130);
+    assert!(
+        rest.iter()
+            .all(|e| e.path() != first.listing.entries[0].path())
+    );
+    // POSIX may omit seeds. The caller then opens the child by path.
+    let child = children.remove(Path::new("/tree/child"));
+    let (files, _) = fs
+        .read_dir_with_cursors("/tree/child", child, options)
+        .unwrap();
+    assert_eq!(files[0].path(), Path::new("/tree/child/data"));
+    let error = fs
+        .read_dir_with_cursors("/tree", None, options.with_max_entries(130))
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+    assert_eq!(
+        fs.read_dir_with_cursors("/tree", None, options.with_recursive(true))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
 fn blanket_collection_preserves_empty_roots_children_duplicates_and_multi_page_entries() {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path()).unwrap();

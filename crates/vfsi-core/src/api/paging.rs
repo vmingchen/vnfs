@@ -438,14 +438,14 @@ pub(super) fn collect_directory<F: Vfsi + ?Sized>(
     let mut children = Vec::new();
     loop {
         let mut pages = fs
-            .dir_pages_all(
+            .dir_pages_batch(
                 &[path],
                 vec![cursor],
                 options,
                 NonZeroUsize::new(128).expect("nonzero page size"),
             )
             .map_err(crate::IndexedError::into_cause)?;
-        let mut page = pages.pop().expect("validated page count");
+        let page = pages.pop().expect("validated page count");
         if page.listing.path != path
             || (page.listing.entries.is_empty() && page.continuation.is_some())
             || page
@@ -487,8 +487,13 @@ pub(super) fn collect_directory<F: Vfsi + ?Sized>(
         options = options
             .with_max_entries(remaining_entries)
             .with_max_path_bytes(remaining_bytes);
-        entries.append(&mut page.listing.entries);
-        children.append(&mut page.children);
+        if entries.is_empty() {
+            entries = page.listing.entries;
+            children = page.children;
+        } else {
+            entries.extend(page.listing.entries);
+            children.extend(page.children);
+        }
         cursor = page.continuation;
         if cursor.is_none() {
             return Ok((entries, children));

@@ -1058,6 +1058,39 @@ pub trait VfsiExt: Vfsi {
         )
     }
 
+    /// Collect one shallow directory, retaining optional child cursors by path.
+    ///
+    /// Pass `None` for a fresh listing, or remove the child's cursor from
+    /// the parent map and pass it with that child's path. A continuation
+    /// cursor collects only the remaining entries. Missing child cursors
+    /// require a fresh lookup, so set the desired symlink policy explicitly.
+    /// Entry and path budgets apply across pages. Errors discard the staged
+    /// listing and cursors before the caller processes any entries.
+    fn read_dir_with_cursors(
+        &self,
+        path: impl AsRef<Path>,
+        cursor: Option<crate::api::DirectoryCursor>,
+        options: crate::api::ListDirOptions,
+    ) -> Result<(
+        Vec<crate::api::DirEntry>,
+        std::collections::HashMap<std::path::PathBuf, crate::api::DirectoryCursor>,
+    )> {
+        if options.recursive() {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let (entries, children) =
+            super::paging::collect_directory(self, path.as_ref(), cursor, options)?;
+        let mut seeds = std::collections::HashMap::with_capacity(children.len());
+        for child in children {
+            if seeds.insert(child.path().to_owned(), child).is_some() {
+                return Err(crate::internal::errors::invalid_reply(
+                    "duplicate child directory cursor",
+                ));
+            }
+        }
+        Ok((entries, seeds))
+    }
+
     // Visit directories
     /// List one directory through callbacks, optionally recursively.
     /// For independent roots and owned pages, prefer [`Vfsi::vlistdirs`].
@@ -1245,8 +1278,7 @@ pub trait VfsiExt: Vfsi {
         budget.charge(root)?;
         let mut pending = vec![(root.to_path_buf(), 0usize, None)];
         while let Some((path, depth, cursor)) = pending.pop() {
-            let (mut entries, seeds) = super::paging::collect_directory(
-                self,
+            let (mut entries, mut seeds) = self.read_dir_with_cursors(
                 &path,
                 cursor,
                 budget.remaining_options(
@@ -1267,10 +1299,6 @@ pub trait VfsiExt: Vfsi {
             }
             entries.sort_by(&mut order);
             let listing = DirectoryListing { path, entries };
-            let mut seeds: std::collections::HashMap<_, _> = seeds
-                .into_iter()
-                .map(|cursor| (cursor.path().to_path_buf(), cursor))
-                .collect();
             let children: Vec<_> = listing
                 .entries
                 .iter()
