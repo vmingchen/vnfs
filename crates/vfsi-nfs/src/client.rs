@@ -1097,7 +1097,7 @@ fn first_failed_range(res: &CompoundRes, map: &ExecutionMap) -> RpcResult<Option
 
 mod path_open_cleanup;
 pub(crate) use path_open_cleanup::latest_path_open_closes;
-use path_open_cleanup::record_path_open_owners;
+pub(crate) use path_open_cleanup::record_path_open_owners;
 
 #[cfg(all(test, feature = "test-faults"))]
 mod session_recovery_tests;
@@ -3476,7 +3476,7 @@ impl NfsClient {
                         response
                     }
                 };
-                record_path_open_owners(&res, &mut opened);
+                record_path_open_owners(&res, continuation.as_ref(), &mut opened);
                 let report = map.analyze(&res).map_err(|error| {
                     submitted.clone_from(&map.ranges);
                     RpcError::transport_with_kind(
@@ -3701,7 +3701,10 @@ impl NfsClient {
                         break;
                     }
                 }
-                continuation = if part_off != 0 && matches!(ops[global].file, FileRef::Path(_)) {
+                continuation = if part_off != 0
+                    && errors[global].is_none()
+                    && matches!(ops[global].file, FileRef::Path(_))
+                {
                     let &(_, _, end) = map.ranges.last().expect("partial path range");
                     Some(
                         PathIoReply {
@@ -4091,7 +4094,7 @@ impl NfsClient {
                     }
                 }
                 max_items = usize::MAX;
-                record_path_open_owners(&res, &mut opened);
+                record_path_open_owners(&res, continuation.as_ref(), &mut opened);
                 let report = map.analyze(&res).map_err(|error| {
                     RpcError::transport_with_kind(
                         vfsi_core::TransportKind::InvalidReply,

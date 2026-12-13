@@ -80,7 +80,7 @@ fn mapping_rejects_nul_without_requiring_utf8() {
 }
 
 #[test]
-fn auto_reports_the_root_it_tried_to_resolve() {
+fn mount_discovery_and_auto_report_the_root_they_tried_to_resolve() {
     struct Root(PathBuf, std::cell::Cell<bool>);
     impl AsRef<Path> for Root {
         fn as_ref(&self) -> &Path {
@@ -99,6 +99,20 @@ fn auto_reports_the_root_it_tried_to_resolve() {
         vfsi_core::internal::errors::path(&error),
         Some(root.0.as_path())
     );
+    for path in [root.0, PathBuf::from("relative")] {
+        let expected = if path.is_absolute() {
+            io::ErrorKind::NotFound
+        } else {
+            io::ErrorKind::InvalidInput
+        };
+        let root = Root(path, false.into());
+        let error = vnfs::nfs::Nfs::discover_mount(&root).unwrap_err();
+        assert_eq!(error.kind(), expected);
+        assert_eq!(
+            vfsi_core::internal::errors::path(&error),
+            Some(root.0.as_path())
+        );
+    }
 }
 
 #[test]

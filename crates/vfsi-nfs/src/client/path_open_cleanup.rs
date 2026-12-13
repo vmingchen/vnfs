@@ -5,8 +5,9 @@ use nfsv41_sys::stateid4;
 
 /// Retain only owners not retired by a successful inline CLOSE. Healthy
 /// full compounds borrow reply handles and allocate no cleanup-owner entries.
-pub(super) fn record_path_open_owners(
+pub(crate) fn record_path_open_owners(
     response: &crate::compound::CompoundRes,
+    continuation: Option<&NfsFh>,
     opened: &mut Vec<(NfsFh, stateid4)>,
 ) {
     use nfsv41_sys::{nfs_opnum4_NFS4_OP_CLOSE, nfs_opnum4_NFS4_OP_GETFH, nfs_opnum4_NFS4_OP_OPEN};
@@ -25,6 +26,12 @@ pub(super) fn record_path_open_owners(
                     && response.op_status(index + 1) == 0
                 {
                     pending = Some((index + 1, response.open(index).stateid));
+                } else if index == 2
+                    && let Some(fh) = continuation
+                {
+                    // SEQUENCE, PUTFH, OPEN(CLAIM_FH) succeeded. Even if
+                    // GETFH fails, CLOSE needs this newest stateid.
+                    opened.push((fh.clone(), response.open(index).stateid));
                 }
             }
             nfs_opnum4_NFS4_OP_CLOSE => {

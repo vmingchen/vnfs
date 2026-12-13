@@ -5101,6 +5101,13 @@ fn generic_path_conversion_can_reenter_namespace_operations() {
             self.1
         }
     }
+    struct Once(std::cell::Cell<bool>);
+    impl AsRef<std::path::Path> for Once {
+        fn as_ref(&self) -> &std::path::Path {
+            assert!(!self.0.replace(true), "read path was projected again");
+            std::path::Path::new("/original")
+        }
+    }
     let fs = FsClient::new(DefaultBackend {
         scalar: ScalarOnly {
             read_failure: true,
@@ -5108,6 +5115,13 @@ fn generic_path_conversion_can_reenter_namespace_operations() {
         },
         ..Default::default()
     });
+    let errors = fs
+        .read_files_native(&[Once(false.into())], Default::default())
+        .unwrap();
+    assert_eq!(
+        vfsi_core::internal::errors::path(errors[0].as_ref().unwrap_err().cause()),
+        Some(std::path::Path::new("/original"))
+    );
     let path = |name: &'static str| ReentrantPath(&fs, std::path::Path::new(name));
     assert!(
         fs.vrename(&[(path("/from"), path("/to"))], Default::default())

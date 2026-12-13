@@ -374,7 +374,12 @@ impl<F: VectorBackend> FsClient<F> {
                         _ => 0,
                     },
                 };
-                result.map_err(|error| error.with_context("read_files", paths[index].as_ref()))
+                result.map_err(|error| {
+                    error.with_context(
+                        "read_files",
+                        files[index].path().expect("constructed path operand"),
+                    )
+                })
             })
             .collect())
     }

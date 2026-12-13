@@ -1880,18 +1880,19 @@ mod response_validation_tests {
     fn ignores_open_without_a_successful_getfh_in_the_executed_prefix() {
         let mut map = crate::planner::ExecutionMap::new();
         map.begin(42);
-        map.note_ops(2);
+        map.note_ops(3);
         map.end();
 
         let operations =
-            unsafe { libc::calloc(3, std::mem::size_of::<nfs_resop4>()).cast::<nfs_resop4>() };
+            unsafe { libc::calloc(4, std::mem::size_of::<nfs_resop4>()).cast::<nfs_resop4>() };
         assert!(!operations.is_null());
         unsafe {
             *operations.add(0) = res(nfs_opnum4_NFS4_OP_SEQUENCE);
             (*operations.add(0)).nfs_resop4_u.opsequence.sr_status = nfsstat4_NFS4_OK;
-            *operations.add(1) = res(nfs_opnum4_NFS4_OP_OPEN);
-            (*operations.add(1)).nfs_resop4_u.opopen.status = nfsstat4_NFS4_OK;
-            (*operations.add(1))
+            *operations.add(1) = res(nfs_opnum4_NFS4_OP_PUTFH);
+            *operations.add(2) = res(nfs_opnum4_NFS4_OP_OPEN);
+            (*operations.add(2)).nfs_resop4_u.opopen.status = nfsstat4_NFS4_OK;
+            (*operations.add(2))
                 .nfs_resop4_u
                 .opopen
                 .OPEN4res_u
@@ -1900,24 +1901,34 @@ mod response_validation_tests {
                 seqid: 11,
                 other: [12; 12],
             };
-            *operations.add(2) = res(nfs_opnum4_NFS4_OP_GETFH);
-            (*operations.add(2)).nfs_resop4_u.opgetfh.status = nfsstat4_NFS4ERR_IO;
+            *operations.add(3) = res(nfs_opnum4_NFS4_OP_GETFH);
+            (*operations.add(3)).nfs_resop4_u.opgetfh.status = nfsstat4_NFS4ERR_IO;
         }
         let response = CompoundRes {
             res: reply(nfsstat4_NFS4ERR_IO, unsafe {
-                std::slice::from_raw_parts_mut(operations, 3)
+                std::slice::from_raw_parts_mut(operations, 4)
             }),
         };
         let report = map.analyze(&response).unwrap();
-        assert_eq!(report.failure.unwrap().op_index, 2);
+        assert_eq!(report.failure.unwrap().op_index, 3);
         let mut opened = 0;
         response.for_each_open_result(map.executed_ranges(&report), |_, _| opened += 1);
         assert_eq!(opened, 0);
         // OPEN's malformed/reply-loss cleanup scans the submitted ranges,
         // rather than a report's known-success prefix. Failed GETFH carries
         // no success union and must not be inspected or visited there either.
-        response.for_each_open_result([(1, 3)], |_, _| opened += 1);
+        response.for_each_open_result([(1, 4)], |_, _| opened += 1);
         assert_eq!(opened, 0);
+
+        let mut owners = Vec::new();
+        crate::client::record_path_open_owners(&response, None, &mut owners);
+        assert!(owners.is_empty());
+        let handle = crate::client::NfsFh::test_from_bytes([7]);
+        crate::client::record_path_open_owners(&response, Some(&handle), &mut owners);
+        assert_eq!(owners.len(), 1);
+        assert_eq!(owners[0].0, handle);
+        assert_eq!(owners[0].1.seqid, 11);
+        assert_eq!(owners[0].1.other, [12; 12]);
     }
 
     #[test]

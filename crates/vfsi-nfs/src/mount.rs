@@ -40,15 +40,16 @@ pub struct NfsMount {
 
 impl NfsMount {
     pub fn discover(path: impl AsRef<Path>) -> VfResult<Self> {
-        if !path.as_ref().is_absolute() {
+        let requested = path.as_ref();
+        if !requested.is_absolute() {
             return Err(vfsi_core::internal::errors::with_context(
                 std::io::Error::from(std::io::ErrorKind::InvalidInput),
                 "mount path must be absolute",
-                path.as_ref(),
+                requested,
             ));
         }
-        let path = fs::canonicalize(path.as_ref()).map_err(|error| {
-            vfsi_core::internal::errors::with_context(error, "from_mount", path.as_ref())
+        let path = fs::canonicalize(requested).map_err(|error| {
+            vfsi_core::internal::errors::with_context(error, "from_mount", requested)
         })?;
         let metadata = fs::metadata(&path).map_err(|error| {
             vfsi_core::internal::errors::with_context(error, "from_mount", &path)

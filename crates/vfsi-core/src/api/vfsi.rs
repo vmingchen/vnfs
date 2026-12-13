@@ -367,7 +367,8 @@ pub trait Vfsi {
     /// separate calls.
     /// This is not transactional or a vector-wide execution-order guarantee.
     ///
-    /// Handles opened for append select EOF regardless of the requested offset.
+    /// Nonempty append writes select EOF regardless of the requested offset.
+    /// Empty writes may return the supplied offset without querying EOF.
     /// With completion enabled, a successful input means its full payload was written.
     /// Short writes are completed at their remaining offsets; this does not
     /// authorize replay after an ambiguous failure or guarantee durability.
