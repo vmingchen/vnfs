@@ -3,7 +3,7 @@
 use super::*;
 
 impl<F: VectorBackend> FsClient<F> {
-    /// Read independent inputs with a 16 MiB aggregate request limit.
+    /// Read independent inputs within the configured aggregate request limit (16 MiB by default).
     /// Outcomes retain input order; a failed input does not discard siblings.
     #[doc(hidden)]
     pub fn vread_native(&self, requests: &[FsRead<'_, F>]) -> vfsi_core::VecResult<FsReadResult> {

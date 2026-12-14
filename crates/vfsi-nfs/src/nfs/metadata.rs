@@ -1,6 +1,7 @@
 //! NFS attribute decoding and metadata operations.
 
 use super::*;
+use crate::client::READDIR_ATTRS;
 
 // ---------------------------------------------------------------------------
 // NFS attribute parsing
@@ -33,31 +34,11 @@ pub(super) struct AttrValues {
     has_named_attr: bool,
 }
 
-/// The full set of supported FATTR4 ids, in wire (increasing) order. Must
-/// match `crate::client::READDIR_ATTRS`.
-const FULL_ATTR_IDS: [u32; 15] = [
-    FATTR4_TYPE,
-    FATTR4_CHANGE,
-    FATTR4_SIZE,
-    FATTR4_NAMED_ATTR,
-    FATTR4_FSID,
-    FATTR4_FILEID,
-    FATTR4_MODE,
-    FATTR4_NUMLINKS,
-    FATTR4_OWNER,
-    FATTR4_OWNER_GROUP,
-    FATTR4_RAWDEV,
-    FATTR4_SPACE_USED,
-    FATTR4_TIME_ACCESS,
-    FATTR4_TIME_METADATA,
-    FATTR4_TIME_MODIFY,
-];
-
 pub(super) fn request_mask_to_attr_list(masks: &AttrMask) -> Vec<u32> {
     // Every supported mask bit contributes one attribute, plus mandatory TYPE.
     let count = 1 + (*masks & AttrMask::all()).bits().count_ones() as usize;
     let mut ids = Vec::with_capacity(count);
-    for id in FULL_ATTR_IDS {
+    for id in READDIR_ATTRS {
         let wanted = match id {
             FATTR4_TYPE => true, // always fetch type (cheap, aids listdir)
             FATTR4_CHANGE => masks.contains(AttrMask::CHANGE),
@@ -88,14 +69,14 @@ pub(super) fn parse_returned_attrs(bitmap: &bitmap4, list: &[u8]) -> VfResult<At
     if bitmap.bitmap4_len as usize > bitmap.map.len() {
         return Err(attr_decode_error());
     }
-    let mut ids = [0; FULL_ATTR_IDS.len()];
+    let mut ids = [0; READDIR_ATTRS.len()];
     let mut count = 0;
     for (word, &bits) in bitmap.map[..bitmap.bitmap4_len as usize].iter().enumerate() {
         let mut bits = bits;
         while bits != 0 {
             let bit = bits.trailing_zeros();
             let id = word as u32 * 32 + bit;
-            if !FULL_ATTR_IDS.contains(&id) {
+            if !READDIR_ATTRS.contains(&id) {
                 return Err(attr_decode_error());
             }
             ids[count] = id;

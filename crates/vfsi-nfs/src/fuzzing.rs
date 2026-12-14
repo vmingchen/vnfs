@@ -11,6 +11,7 @@ use std::os::raw::c_char;
 
 use nfsv41_sys::*;
 
+use crate::client::READDIR_ATTRS;
 use crate::compound::validate_response_ops;
 use crate::nfs::validate_attr_list;
 
@@ -21,24 +22,6 @@ const OPS: [nfs_opnum4; 6] = [
     nfs_opnum4_NFS4_OP_READLINK,
     nfs_opnum4_NFS4_OP_GETATTR,
     u32::MAX,
-];
-
-const ATTRS: [u32; 15] = [
-    FATTR4_TYPE,
-    FATTR4_CHANGE,
-    FATTR4_SIZE,
-    FATTR4_NAMED_ATTR,
-    FATTR4_FSID,
-    FATTR4_FILEID,
-    FATTR4_MODE,
-    FATTR4_NUMLINKS,
-    FATTR4_OWNER,
-    FATTR4_OWNER_GROUP,
-    FATTR4_RAWDEV,
-    FATTR4_SPACE_USED,
-    FATTR4_TIME_ACCESS,
-    FATTR4_TIME_METADATA,
-    FATTR4_TIME_MODIFY,
 ];
 
 struct Bytes<'a> {
@@ -224,7 +207,7 @@ pub fn attribute_list(data: &[u8]) {
     let id_bytes = rest.get(..count).unwrap_or(rest);
     let ids: Vec<_> = id_bytes
         .iter()
-        .map(|selector| ATTRS[usize::from(*selector) % ATTRS.len()])
+        .map(|selector| READDIR_ATTRS[usize::from(*selector) % READDIR_ATTRS.len()])
         .collect();
     let list = rest.get(id_bytes.len()..).unwrap_or_default();
     let _ = validate_attr_list(&ids, list);

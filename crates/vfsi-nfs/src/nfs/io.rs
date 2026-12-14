@@ -884,7 +884,7 @@ impl NfsVecFs {
                     file: read.file.clone(),
                     offset,
                     bytes_read: length,
-                    eof,
+                    eof: read.length != 0 && eof,
                 }));
             }
         }
@@ -1643,7 +1643,7 @@ impl NfsVecFs {
                     file: read.file.clone(),
                     offset,
                     data,
-                    eof,
+                    eof: read.length != 0 && eof,
                 })
             })
             .collect()

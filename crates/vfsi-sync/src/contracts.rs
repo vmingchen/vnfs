@@ -85,54 +85,9 @@ pub(crate) fn validate_read_results(
     requests: &[ReadOp],
     results: &[ReadOutput],
 ) -> Result<(), IndexedError> {
-    if results.len() != requests.len() {
-        return Err(contract_error(
-            operation,
-            None,
-            format!(
-                "returned {} results for {} requests",
-                results.len(),
-                requests.len()
-            ),
-        ));
-    }
-    for (index, (request, result)) in requests.iter().zip(results).enumerate() {
-        if result.file != request.file {
-            return Err(contract_error(
-                operation,
-                Some(index),
-                "result file does not match request",
-            ));
-        }
-        if result.data.len() > request.length {
-            return Err(contract_error(
-                operation,
-                Some(index),
-                format!(
-                    "returned {} bytes for a {}-byte read",
-                    result.data.len(),
-                    request.length
-                ),
-            ));
-        }
-        if let VfOffset::At(expected) = request.offset
-            && result.offset != expected
-        {
-            return Err(contract_error(
-                operation,
-                Some(index),
-                format!("result offset {} does not match {expected}", result.offset),
-            ));
-        }
-        if request.length != 0 && result.data.is_empty() && !result.eof {
-            return Err(contract_error(
-                operation,
-                Some(index),
-                "read made no progress without reporting EOF",
-            ));
-        }
-    }
-    Ok(())
+    validate_reads(operation, requests, results, |r| {
+        (&r.file, r.offset, r.data.len(), r.eof)
+    })
 }
 
 pub(crate) fn validate_read_into_results(
@@ -140,45 +95,65 @@ pub(crate) fn validate_read_into_results(
     requests: &[ReadOp],
     results: &[ReadIntoResult],
 ) -> Result<(), IndexedError> {
-    if results.len() != requests.len() {
+    validate_reads(operation, requests, results, |r| {
+        (&r.file, r.offset, r.bytes_read, r.eof)
+    })
+}
+
+fn validate_count(operation: &str, requests: usize, results: usize) -> Result<(), IndexedError> {
+    if results != requests {
         return Err(contract_error(
             operation,
             None,
-            format!(
-                "returned {} results for {} requests",
-                results.len(),
-                requests.len()
-            ),
+            format!("returned {results} results for {requests} requests"),
         ));
     }
+    Ok(())
+}
+
+fn validate_reads<T>(
+    operation: &str,
+    requests: &[ReadOp],
+    results: &[T],
+    fields: impl Fn(&T) -> (&FileOperand, u64, usize, bool),
+) -> Result<(), IndexedError> {
+    validate_count(operation, requests.len(), results.len())?;
     for (index, (request, result)) in requests.iter().zip(results).enumerate() {
-        if result.file != request.file {
+        let (file, offset, bytes_read, eof) = fields(result);
+        if file != &request.file {
             return Err(contract_error(
                 operation,
                 Some(index),
                 "result file does not match request",
             ));
         }
-        if result.bytes_read > request.length {
+        if bytes_read > request.length {
             return Err(contract_error(
                 operation,
                 Some(index),
                 format!(
                     "returned {} bytes for a {}-byte read",
-                    result.bytes_read, request.length
+                    bytes_read, request.length
                 ),
             ));
         }
         if let VfOffset::At(expected) = request.offset
-            && result.offset != expected
+            && offset != expected
         {
             return Err(contract_error(
                 operation,
                 Some(index),
-                format!("result offset {} does not match {expected}", result.offset),
+                format!("result offset {offset} does not match {expected}"),
             ));
         }
-        if request.length != 0 && result.bytes_read == 0 && !result.eof {
+        if request.length == 0 && eof {
+            return Err(contract_error(
+                operation,
+                Some(index),
+                "zero-length read reported EOF",
+            ));
+        }
+        if request.length != 0 && bytes_read == 0 && !eof {
             return Err(contract_error(
                 operation,
                 Some(index),
@@ -194,17 +169,7 @@ pub(crate) fn validate_write_results(
     requests: &[WriteOp<&FileOperand, &[u8]>],
     results: &[WriteOutput],
 ) -> Result<(), IndexedError> {
-    if results.len() != requests.len() {
-        return Err(contract_error(
-            operation,
-            None,
-            format!(
-                "returned {} results for {} requests",
-                results.len(),
-                requests.len()
-            ),
-        ));
-    }
+    validate_count(operation, requests.len(), results.len())?;
     for (index, (request, result)) in requests.iter().zip(results).enumerate() {
         if result.file != *request.file() {
             return Err(contract_error(
@@ -263,6 +228,34 @@ mod contract_tests {
             offset: 0,
             data: vec![1],
             eof: true,
+        }
+    }
+
+    #[test]
+    fn zero_length_reads_cannot_establish_eof() {
+        let requests = [ReadOp::at(FileOperand::from_path("/file"), 0, 0)];
+        for eof in [false, true] {
+            let owned = ReadOutput {
+                data: Vec::new(),
+                eof,
+                ..result()
+            };
+            let buffered = ReadIntoResult {
+                file: owned.file.clone(),
+                offset: 0,
+                bytes_read: 0,
+                eof,
+            };
+            for outcome in [
+                validate_read_results("test", &requests, &[owned]),
+                validate_read_into_results("test", &requests, &[buffered]),
+            ] {
+                if eof {
+                    assert_contract_error(outcome.unwrap_err(), Some(0), "zero-length read");
+                } else {
+                    outcome.unwrap();
+                }
+            }
         }
     }
 

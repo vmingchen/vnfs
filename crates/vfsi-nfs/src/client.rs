@@ -580,8 +580,7 @@ fn checked_offset(base: u64, delta: usize, op_index: usize) -> RpcResult<u64> {
         .ok_or_else(|| RpcError::op(op_index, nfsstat4_NFS4ERR_INVAL))
 }
 
-/// FATTR4 attribute ids requested for every READDIR entry, in wire order.
-/// Keep in sync with the parse order in `nfs.rs::parse_attrs`. Note:
+/// Supported FATTR4 IDs in wire order. READDIR and GETATTR can request a subset.
 /// FATTR4_TIME_CREATE is intentionally absent (ganesha omits it, and it maps
 /// to creation time, not stat's ctime). FATTR4_NAMED_ATTR is the per-object
 /// "has a non-empty named attribute directory" boolean (RFC 5661 s5.8.1.8).

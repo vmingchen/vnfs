@@ -627,6 +627,13 @@ fn fs_id_and_fileid_decode_as_one_fs_obj_id() {
 }
 
 #[test]
+fn zero_length_read_discards_wire_eof() {
+    let reads = [ReadOp::at(FileOperand::from_fd(42), 10, 0)];
+    let output = NfsVecFs::assemble_reads(&reads, [10], [Ok((Vec::new(), true))]);
+    assert!(!output[0].as_ref().unwrap().eof);
+}
+
+#[test]
 fn allocation_read_assembly_transfers_payloads_and_preserves_result_order() {
     let reads = [
         ReadOp::at(FileOperand::from_path("/first"), 10, 4),

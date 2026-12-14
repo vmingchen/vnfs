@@ -1708,6 +1708,24 @@ fn readv_eof() {
         .expect("readv")[0];
     assert_eq!(r.data.len(), payload.len());
     assert!(r.eof, "short read must set eof");
+
+    // A zero-length request conveys no EOF information, even at the file end.
+    let zero = ReadOp::from_path(&f, VfOffset::At(payload.len() as u64), 0);
+    let empty = c.vread_impl(&[zero]).unwrap().pop().unwrap().unwrap();
+    assert!(empty.data.is_empty());
+    assert!(!empty.eof);
+
+    let fd = c.open_raw_impl(Path::new(&f), libc::O_RDONLY, 0).unwrap();
+    let zero = ReadOp::at(fd.clone(), payload.len() as u64, 0);
+    let buffered = c
+        .vread_into_impl(&[zero], &mut [&mut []])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(buffered.bytes_read, 0);
+    assert!(!buffered.eof);
+    c.close_impl(&fd).unwrap();
 }
 
 // ---------------------------------------------------------------------------
