@@ -1031,3 +1031,28 @@ def test_transaction_rollback_closes_codec(dummy_fs, mode, retain):
         with pytest.raises(ValueError):
             writer.write(data)
     assert not dummy_fs.exists("/wrapped")
+
+
+@pytest.mark.parametrize("failure", ["text_flush", "codec_write", "codec_flush"])
+def test_transaction_rejects_caught_wrapper_error(dummy_fs, monkeypatch, failure):
+    fs = dummy_fs
+    fs.pipe_file("/wrapped", b"original")
+
+    def fail(*args):
+        raise OSError(errno.EIO, "wrapper failed")
+
+    with pytest.raises(OSError, match="wrapper failed"):
+        with fs.transaction:
+            writer = fs.open("/wrapped", "wt", compression="gzip")
+            writer.write("payload")
+            with monkeypatch.context() as patch:
+                if failure == "text_flush":
+                    patch.setattr(writer, "flush", fail)
+                else:
+                    patch.setattr(writer.buffer._stream, failure.split("_")[1], fail)
+                with pytest.raises(OSError, match="wrapper failed"):
+                    if failure == "text_flush":
+                        writer.close()
+                    else:
+                        writer.flush()
+    assert fs.cat_file("/wrapped") == b"original"

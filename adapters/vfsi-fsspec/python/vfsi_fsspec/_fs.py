@@ -1123,6 +1123,15 @@ class _WriteSpool(tempfile.SpooledTemporaryFile):
             stack.pop_all()
 
 
+def _record_staging_error(owner, error):
+    # A caller can catch an encoder failure inside a transaction. Never
+    # publish the incomplete spool, even if subsequent cleanup succeeds.
+    if isinstance(owner, _OwnedStream):
+        owner = owner._owner
+    if isinstance(owner, _DeferredWriteFile) and owner._staging_error is None:
+        owner._staging_error = error
+
+
 class _CompleteWriter:
     """Supply the complete writes expected by text encoders and codecs."""
 
@@ -1169,11 +1178,7 @@ class _CompleteWriter:
             # just the unwritten portion. Suppress further writes, including
             # a misplaced trailer or publication of a partial staged stream.
             self._failed = True
-            if (
-                isinstance(self.owner, _DeferredWriteFile)
-                and self.owner._staging_error is None
-            ):
-                self.owner._staging_error = error
+            _record_staging_error(self.owner, error)
             raise
         return len(data)
 
@@ -1244,8 +1249,9 @@ class _TextIOWrapper(PickleableTextIOWrapper):
                 )
                 return
             super().close()
-        except BaseException:
+        except BaseException as error:
             self._close_failed = True
+            _record_staging_error(self.buffer, error)
             raise
         self._close_failed = False
 
@@ -1343,10 +1349,7 @@ class _OwnedStream(io.IOBase):
                 self._stream.close()
                 self._check_write_state()
         except BaseException as error:
-            # A caught trailer failure must still prevent publication.
-            owner = self._owner
-            if isinstance(owner, _DeferredWriteFile) and owner._staging_error is None:
-                owner._staging_error = error
+            _record_staging_error(self._owner, error)
             raise
 
     def __enter__(self):
@@ -1443,12 +1446,20 @@ class _OwnedStream(io.IOBase):
     def write(self, data):
         self._check_open()
         self._check_write_state()
-        return self._stream.write(data)
+        try:
+            return self._stream.write(data)
+        except BaseException as error:
+            _record_staging_error(self._owner, error)
+            raise
 
     def flush(self):
         self._check_open()
         self._check_write_state()
-        return self._stream.flush()
+        try:
+            return self._stream.flush()
+        except BaseException as error:
+            _record_staging_error(self._owner, error)
+            raise
 
     def fileno(self):
         self._check_open()
@@ -5112,7 +5123,7 @@ class _DeferredWriteFile:
             try:
                 wrapper.close()
             except BaseException as error:
-                self._staging_error = error
+                _record_staging_error(self, error)
                 raise
 
     def prepare(self):
