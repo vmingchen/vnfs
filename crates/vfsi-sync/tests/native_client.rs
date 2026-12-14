@@ -1447,6 +1447,7 @@ fn default_directory_visitor_uses_native_pages_without_materializing_a_listing()
 
 #[derive(Default)]
 struct WorkflowOverride {
+    whole_results: Option<vfsi_sync::VecResult<Vec<u8>>>,
     scalar: ScalarOnly,
     calls: Vec<&'static str>,
 }
@@ -1472,7 +1473,9 @@ impl VectorBackend for WorkflowOverride {
         _: vfsi_sync::ReadAllOptions,
     ) -> vfsi_sync::VecResult<Vec<u8>> {
         self.calls.push("read_all");
-        Ok(files.iter().map(|_| Ok(b"override".to_vec())).collect())
+        self.whole_results
+            .take()
+            .unwrap_or_else(|| Ok(files.iter().map(|_| Ok(b"override".to_vec())).collect()))
     }
 
     fn read_dir_page_with_fields_impl(
@@ -5990,6 +5993,47 @@ fn whole_file_shrinking_cohorts_keep_data_and_original_positions() {
     assert_eq!(outcomes[2].as_ref().unwrap(), b"a");
     assert_eq!(backend.waves.len(), 2);
     assert_eq!(backend.waves[1], [(files[1].clone(), VfOffset::At(2))]);
+}
+
+#[test]
+fn whole_file_close_failure_survives_an_exhausted_budget() {
+    let failed_close = |data| {
+        Err(vfsi_sync::OpError::failed(
+            std::io::Error::from_raw_os_error(libc::EIO),
+            Some(vfsi_sync::IoProgress::Read(
+                vfsi_core::api::ReadOutput::owned(0, data, true),
+            )),
+        ))
+    };
+    let client = FsClient::new(WorkflowOverride {
+        whole_results: Some(Ok(vec![
+            Ok(vec![1]),
+            failed_close(Vec::new()),
+            failed_close(vec![2]),
+        ])),
+        ..Default::default()
+    });
+    let outcomes = client
+        .read_files_native(
+            &["/first", "/empty", "/oversized"],
+            vfsi_sync::ReadAllOptions::new().with_max_total_bytes(1),
+        )
+        .unwrap();
+    assert_eq!(outcomes[0].as_ref().unwrap(), &[1]);
+    let close = outcomes[1].as_ref().unwrap_err();
+    assert_eq!(
+        vfsi_core::native_status(close.cause()),
+        Some(vfsi_core::StatusCode::Errno(libc::EIO as u32))
+    );
+    assert!(
+        matches!(close.progress(),Some(vfsi_sync::IoProgress::Read(prefix)) if prefix.eof() && prefix.bytes_read()==0)
+    );
+    let oversized = outcomes[2].as_ref().unwrap_err();
+    assert_eq!(
+        vfsi_core::transport_kind(oversized.cause()),
+        Some(vfsi_core::TransportKind::InvalidReply)
+    );
+    assert!(oversized.progress().is_none());
 }
 
 #[test]

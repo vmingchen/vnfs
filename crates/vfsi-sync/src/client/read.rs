@@ -113,7 +113,12 @@ impl<F: VectorBackend> FsClient<F> {
                                     Ok(read_result(result))
                                 })
                                 .map_err(|error| {
-                                    validate_read_error(request.offset, request.length, error, true)
+                                    validate_range_read_error(
+                                        request.offset,
+                                        request.length,
+                                        error,
+                                        true,
+                                    )
                                 })
                         })
                         .collect()
@@ -268,7 +273,7 @@ impl<F: VectorBackend> FsClient<F> {
                                     })
                                 })
                                 .map_err(|error| {
-                                    validate_read_error(
+                                    validate_range_read_error(
                                         request.offset,
                                         request.length,
                                         error,
@@ -354,7 +359,15 @@ impl<F: VectorBackend> FsClient<F> {
             .enumerate()
             .map(|(index, result)| {
                 let result = result
-                    .map_err(|error| validate_read_error(VfOffset::At(0), remaining, error, true))
+                    // An exhausted byte budget still admits an empty whole file,
+                    // including confirmed EOF followed by a CLOSE failure.
+                    .map_err(|error| {
+                        check_read_failure(error, |prefix| {
+                            prefix.data().is_some()
+                                && prefix.offset() == 0
+                                && prefix.bytes_read() <= remaining
+                        })
+                    })
                     .and_then(|data| {
                         if data.len() > remaining {
                             Err(OpError::unknown(
@@ -387,19 +400,27 @@ impl<F: VectorBackend> FsClient<F> {
 
 // Malformed progress is not safe to publish as confirmed data. Preserve valid
 // prefixes without cloning their allocation; sibling results stay intact.
-fn validate_read_error(
+fn validate_range_read_error(
     offset: VfOffset,
     length: usize,
     error: vfsi_core::OpError,
     owned: bool,
 ) -> vfsi_core::OpError {
+    check_read_failure(error, |progress| {
+        progress.data().is_some() == owned
+            && vfsi_core::internal::valid_read_prefix(offset, length, progress)
+    })
+}
+
+fn check_read_failure(
+    error: vfsi_core::OpError,
+    valid_prefix: impl FnOnce(&vfsi_core::api::ReadOutput) -> bool,
+) -> vfsi_core::OpError {
     use vfsi_core::{FailureState, IoProgress, OpError};
     let valid = match error.progress() {
         None => true,
         Some(IoProgress::Read(progress)) => {
-            error.state() != FailureState::NotAttempted
-                && progress.data().is_some() == owned
-                && vfsi_core::internal::valid_read_prefix(offset, length, progress)
+            error.state() != FailureState::NotAttempted && valid_prefix(progress)
         }
         Some(IoProgress::Write { .. } | IoProgress::Stream { .. }) => false,
     };
@@ -426,7 +447,7 @@ fn failed_read_drops_an_overflowing_prefix() {
             std::io::Error::other("failed"),
             Some(IoProgress::Read(progress)),
         );
-        let error = validate_read_error(VfOffset::At(u64::MAX), 1, failure, owned);
+        let error = validate_range_read_error(VfOffset::At(u64::MAX), 1, failure, owned);
         assert_eq!(error.state(), FailureState::Unknown);
         assert!(error.progress().is_none());
     }
