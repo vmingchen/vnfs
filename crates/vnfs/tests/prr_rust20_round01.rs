@@ -1,6 +1,7 @@
 #![cfg(all(feature = "posix", unix))]
 
 use std::{cell::RefCell, ops::ControlFlow, path::Path};
+use vfsi_sync::test_support::test_native_code;
 use vnfs::{directory::*, error::*, files::*, helpers::*, posix::*};
 
 #[derive(Default)]
@@ -378,15 +379,4 @@ fn contents_collision_splits_only_the_necessary_file_cohort() {
     );
     assert_eq!(fs.calls.borrow().copies, [2, 1]);
     assert_eq!(fs.calls.borrow().opens, [2, 1]);
-}
-
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
-    }
 }

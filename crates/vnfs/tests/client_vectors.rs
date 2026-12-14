@@ -1,4 +1,5 @@
 #![cfg(all(feature = "auto", target_os = "linux"))]
+use vfsi_sync::test_support::test_native_code;
 use vnfs::directory::{Attributes, AttrsOptions};
 use vnfs::files::{OpenFlags, OpenOp, Vfsi, VfsiExt, WriteOp};
 
@@ -446,16 +447,5 @@ fn close_outcomes_on_posix_and_mounted_routing() {
                 "/closes",
             );
         }
-    }
-}
-
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
     }
 }

@@ -3,6 +3,7 @@ use std::{
     io::{self, Write},
     num::NonZeroUsize,
 };
+use vfsi_sync::test_support::test_native_code;
 
 fn options(chunk: usize, budget: usize) -> WriterCopyOptions {
     WriterCopyOptions::from(StreamOptions::new().with_chunk_size(NonZeroUsize::new(chunk).unwrap()))
@@ -420,15 +421,4 @@ fn round_robin_later_close_error_retains_global_index_and_partial_effects() {
     assert_eq!(fs.calls.borrow().opens, 2);
     assert_eq!(fs.calls.borrow().closes, 4);
     assert_eq!(source_handles(root.path()), 0);
-}
-
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
-    }
 }

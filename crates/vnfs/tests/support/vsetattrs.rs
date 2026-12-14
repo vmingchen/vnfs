@@ -2,6 +2,7 @@
     test,
     allow(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)
 )]
+use vfsi_sync::test_support::test_native_code;
 use vnfs::directory::{Attributes, AttrsOptions, Permissions};
 use vnfs::files::{Vfsi, VfsiExt};
 
@@ -386,15 +387,4 @@ pub fn check_ownership(fs: &impl Vfsi, directory: &str) {
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
     fs.close_batch(&mut files).unwrap();
-}
-
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
-    }
 }

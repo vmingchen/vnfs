@@ -3,6 +3,7 @@
 use std::{path::Path, sync::Arc};
 use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
 use vfsi_sync::backend::HandleBackend;
+use vfsi_sync::test_support::test_native_code;
 
 #[test]
 fn creation_permission_fault_releases_the_unregistered_descriptor() {
@@ -71,15 +72,4 @@ fn failed_lookup_does_not_consume_creation_permission_fault() {
     assert_eq!(test_native_code(&(error)), libc::ENOENT as u32);
     assert!(!script.is_consumed());
     assert_eq!(backend.test_open_handle_count(), 0);
-}
-
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
-    }
 }

@@ -3,6 +3,8 @@
 use std::path::Path;
 use vfsi_nfs::NfsVecFs;
 use vfsi_sync::backend::{HandleBackend, VectorBackend};
+#[cfg(feature = "test-faults")]
+use vfsi_sync::test_support::test_native_code;
 use vfsi_sync::{FileOperand, VfOffset};
 
 fn server() -> Option<String> {
@@ -87,17 +89,6 @@ fn mixed_append(mode: &str) {
             assert_eq!(other, b"!YZ");
             assert_eq!(results[usize::from(reverse)].offset, 3);
         }
-    }
-}
-#[cfg(feature = "test-faults")]
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
     }
 }
 

@@ -20,6 +20,7 @@ use vfsi_nfs::NfsConnectOptions;
 use vfsi_nfs::{NfsEvent, NfsObserver, NfsVecFs};
 use vfsi_sync::backend::{HandleBackend, VectorBackend};
 use vfsi_sync::test_support::borrow_writes;
+use vfsi_sync::test_support::test_native_code;
 use vfsi_sync::*;
 use vnfs::files::VfsiExt;
 use vnfs::nfs::{Nfs, NfsReadPoolOptions};
@@ -7203,15 +7204,4 @@ fn public_nfs_stream_outcomes_preserve_siblings_and_delivery_progress() {
     let fs = Nfs::builder(test_host()).connect().unwrap();
     vfsi_sync::test_support::public_stream_results(&fs, &root);
     fs.remove_dir_all(&root).unwrap();
-}
-
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
-    }
 }

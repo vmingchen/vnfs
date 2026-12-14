@@ -7,6 +7,8 @@
 
 #[cfg(all(feature = "auto", target_os = "linux"))]
 use std::io::Read;
+#[cfg(all(feature = "posix", unix))]
+use vfsi_sync::test_support::test_native_code;
 #[cfg(all(feature = "auto", target_os = "linux"))]
 use vnfs::files::Vfsi;
 #[cfg(any(feature = "nfs", all(feature = "posix", unix)))]
@@ -1349,18 +1351,6 @@ fn public_stream_outcomes_preserve_siblings_and_delivery_progress() {
         vfsi_sync::test_support::public_stream_results(&fs, "/mounted_streams");
     }
     std::fs::remove_dir_all(root).unwrap();
-}
-
-#[cfg(all(feature = "posix", unix))]
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
-    }
 }
 
 #[cfg(all(feature = "posix", unix))]

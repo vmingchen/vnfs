@@ -1,3 +1,4 @@
+use vfsi_sync::test_support::test_native_code;
 use vnfs::files::{FilesystemStats, Target, Vfsi, VfsiExt};
 
 fn check_stats(stats: &FilesystemStats) {
@@ -77,15 +78,4 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
 
     assert_eq!(test_native_code(error.cause()), libc::EBADF as u32);
     fs.close_batch(&mut files[1..]).unwrap();
-}
-
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
-    }
 }

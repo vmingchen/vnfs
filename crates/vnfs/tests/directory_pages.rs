@@ -1,6 +1,7 @@
 #![cfg(all(feature = "auto", target_os = "linux"))]
 use std::ops::ControlFlow;
 use std::path::Path;
+use vfsi_sync::test_support::test_native_code;
 use vnfs::directory::{ListDirOptions, TraversalCompletion, WalkControl, WalkEventKind};
 use vnfs::files::{Vfsi, VfsiExt};
 use vnfs::posix::Posix;
@@ -866,15 +867,4 @@ fn portable_page_quota_and_preflight_errors_do_not_start_a_path_lookup() {
         ),
         libc::EFBIG as u32
     );
-}
-
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
-    }
 }

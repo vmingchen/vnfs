@@ -3,6 +3,7 @@
 use std::path::Path;
 use vfsi_nfs::NfsVecFs;
 use vfsi_sync::backend::{HandleBackend, VectorBackend};
+use vfsi_sync::test_support::test_native_code;
 use vfsi_sync::{FileOperand, VfType};
 
 fn connect() -> Option<NfsVecFs> {
@@ -397,17 +398,6 @@ fn grouped_remove_keeps_same_parent_names_batched() {
         compounds <= 7,
         "fallback should resolve once and remove one batch: {compounds}"
     );
-}
-
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
-    }
 }
 
 #[test]

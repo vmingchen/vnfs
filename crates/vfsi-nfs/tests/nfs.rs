@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vfsi_sync::backend::{HandleBackend, VectorBackend};
 use vfsi_sync::test_support::borrow_writes;
+#[cfg(feature = "test-faults")]
+use vfsi_sync::test_support::test_native_code;
 use vfsi_sync::*;
 
 use vfsi_core::RpcError;
@@ -4137,18 +4139,6 @@ fn merged_write_outcomes_isolate_local_rejections_without_splitting_healthy_batc
     }
     let root = client.root().clone();
     client.remove(&root, &name).unwrap();
-}
-
-#[cfg(feature = "test-faults")]
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
-    }
 }
 
 #[test]

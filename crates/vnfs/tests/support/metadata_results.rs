@@ -1,4 +1,5 @@
 use std::path::Path;
+use vfsi_sync::test_support::test_native_code;
 use vnfs::directory::{Attributes, AttrsOptions};
 use vnfs::error::FailureState;
 use vnfs::files::{FileHandle, OpenFlags, OpenOp, Target, Vfsi, VfsiExt};
@@ -92,15 +93,4 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     fs.close_batch(&mut files[1..]).unwrap();
     foreign.close().unwrap();
     assert!(fs.vgetattrs::<&str>(&[], options).unwrap().is_empty());
-}
-
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
-    }
 }

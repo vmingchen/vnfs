@@ -8,6 +8,19 @@ use crate::backend::VectorBackend;
 use crate::*;
 use std::path::{Path, PathBuf};
 
+/// Extract the native code and attribute missing-status failures to the assertion site.
+#[track_caller]
+pub fn test_native_code(error: &std::io::Error) -> u32 {
+    match vfsi_core::native_status(error) {
+        Some(
+            vfsi_core::StatusCode::Errno(code)
+            | vfsi_core::StatusCode::Nfs(code)
+            | vfsi_core::StatusCode::Smb(code),
+        ) => code,
+        _ => panic!("expected a native status, got {error:?}"),
+    }
+}
+
 mod stream_results;
 pub use stream_results::public_stream_results;
 

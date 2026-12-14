@@ -3,6 +3,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
 };
+use vfsi_sync::test_support::test_native_code;
 use vnfs::helpers::{PathMapper, ResolvePath};
 use vnfs::{directory::*, files::*, helpers::*, posix::*};
 
@@ -694,17 +695,6 @@ fn multiple_writers_preserve_write_error_and_never_replay_partial_output() {
     );
     assert_eq!(writers[0].bytes, b"first");
     assert_eq!(writers[1].bytes, b"se");
-}
-
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
-    }
 }
 
 #[test]

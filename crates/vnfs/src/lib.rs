@@ -289,13 +289,4 @@ pub(crate) use native_nfs::NfsVersion;
 pub(crate) use vfsi_core::api::ReadIntoResult;
 
 #[cfg(test)]
-fn test_native_code(error: &std::io::Error) -> u32 {
-    match vfsi_core::native_status(error) {
-        Some(
-            vfsi_core::StatusCode::Errno(code)
-            | vfsi_core::StatusCode::Nfs(code)
-            | vfsi_core::StatusCode::Smb(code),
-        ) => code,
-        _ => panic!("expected a native error, got {error:?}"),
-    }
-}
+use vfsi_sync::test_support::test_native_code;
