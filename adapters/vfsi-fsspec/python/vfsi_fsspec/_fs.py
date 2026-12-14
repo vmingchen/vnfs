@@ -5049,6 +5049,13 @@ class _DeferredWriteFile:
                 self._spool.seek(0, io.SEEK_END)
             stack.pop_all()
 
+    def __del__(self):
+        # A transaction abandoned without completion still owns its local
+        # wrapper. Never publish files or remove remote stages from GC.
+        if getattr(self, "_wrapper", None) is not None:
+            with suppress(BaseException):
+                self._finish_wrapper()
+
     def _run_scalar(self, operation, *args):
         try:
             return operation(*args)

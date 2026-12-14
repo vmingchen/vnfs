@@ -839,3 +839,46 @@ def test_inherited_codec_discard_does_not_finalize_into_parent_spool(tmp_path):
         check=True,
         timeout=15,
     )
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.parametrize("failed", [False, True])
+def test_abandoned_transaction_closes_wrappers_before_spool(tmp_path, failed):
+    script = textwrap.dedent("""
+        import gc
+        import os
+        import sys
+
+        import nfs4fs
+
+        errors = []
+        sys.unraisablehook = lambda args: errors.append(str(args.exc_value))
+        for codec in (None, "gzip", "bz2", "xz", "zip"):
+            fs = nfs4fs.Nfs4FileSystem(
+                backend="dummy", dummy_root=sys.argv[1],
+                transaction_spool_threshold=2, skip_instance_cache=True,
+            )
+            transaction = fs.start_transaction()
+            writer = fs.open("/data", "wt", compression=codec, encoding="ascii")
+            writer.write("prefix")
+            writer.flush()
+            writer.write("tail")
+            if sys.argv[2] == "True":
+                try:
+                    writer.write("é")
+                except UnicodeEncodeError:
+                    pass
+            child = os.fork()
+            del writer, transaction, fs
+            gc.collect()
+            if child == 0:
+                os._exit(int(bool(errors)))
+            assert os.waitpid(child, 0)[1] == 0, codec
+            assert not errors, (codec, errors)
+        """)
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(failed)],
+        check=True,
+        timeout=15,
+    )
+    assert not (tmp_path / "data").exists()
