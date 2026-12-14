@@ -64,10 +64,15 @@ impl Telemetry {
         c.request_bytes.fetch_add(bytes, Ordering::Relaxed);
         c.rpc_nanos.fetch_add(nanos, Ordering::Relaxed);
         c.max_operations.fetch_max(operations, Ordering::Relaxed);
-        c.transport_errors
-            .fetch_add(u64::from(status.is_none()), Ordering::Relaxed);
-        c.nfs_errors
-            .fetch_add(u64::from(status.is_some_and(|s| s != 0)), Ordering::Relaxed);
+        match status {
+            Some(0) => {}
+            Some(_) => {
+                c.nfs_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {
+                c.transport_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         c.calls.fetch_add(1, Ordering::Relaxed);
     }
 }
