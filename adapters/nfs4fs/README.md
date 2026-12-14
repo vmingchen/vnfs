@@ -487,6 +487,11 @@ visible when the TTL expires or when the caller requests a refresh. Use
   Outside a transaction, a later write or callback failure can leave an empty
   or partially written file. Cleanup closes the descriptor but does not unlink
   the destination, which may have been replaced by another writer.
+- For compressed text, use UTF-8 or specify the same byte order on both
+  write and read (for example, `encoding="utf-16-le"` or `"utf-32-be"`).
+  On nonseekable compression streams such as bzip2 and xz, Python's text
+  wrapper can omit the byte-order mark that the generic `utf-16` and
+  `utf-32` readers require.
 - ZIP append is unsupported. When `fs.open` or `fs.open_many` resolves ZIP
   compression, append mode raises `NotImplementedError` before opening writers.
   Write a new ZIP archive to a separate path to replace its contents.
