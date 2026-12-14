@@ -1203,6 +1203,7 @@ class _TextIOWrapper(PickleableTextIOWrapper):
     """Preserve application failures when text-stream cleanup also fails."""
 
     _close_failed = False
+    _closing_text = False
 
     def __init__(self, buffer, *args, **kwargs):
         fs = getattr(buffer, "_policy_fs", None)
@@ -1231,13 +1232,21 @@ class _TextIOWrapper(PickleableTextIOWrapper):
         return owner
 
     def write(self, data):
-        if not self.closed:
-            check = getattr(super().buffer, "_check_write_state", None)
-            if check is not None:
-                check()
-        return super().write(data)
+        if self.closed:
+            raise ValueError("I/O operation on closed file")
+        check = getattr(super().buffer, "_check_write_state", None)
+        if check is not None:
+            check()
+        try:
+            return super().write(data)
+        except BaseException as error:
+            # Error handlers may raise arbitrary exceptions while encoding.
+            if isinstance(data, str):
+                _record_staging_error(self.buffer, error)
+            raise
 
     def close(self):
+        self._closing_text = True
         try:
             if self._close_failed and self.closed:
                 # The binary layer may be closed to I/O while it still owns
@@ -1253,6 +1262,8 @@ class _TextIOWrapper(PickleableTextIOWrapper):
             self._close_failed = True
             _record_staging_error(self.buffer, error)
             raise
+        finally:
+            self._closing_text = False
         self._close_failed = False
 
     def __exit__(self, *args):
@@ -5102,6 +5113,13 @@ class _DeferredWriteFile:
         if self._pid != os.getpid():
             self.discard()
             return
+        # Closing .buffer directly bypasses the text encoder. Only detach()
+        # transfers ownership after flushing any pending characters.
+        if (
+            isinstance(self._wrapper, _TextIOWrapper)
+            and not self._wrapper._closing_text
+        ):
+            _record_staging_error(self, ValueError("buffer closed before text stream"))
         # The spool is retained until the transaction prepares or discards it.
         self._closed = True
         self._wrapper = None

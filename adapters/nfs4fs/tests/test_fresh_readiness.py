@@ -1056,3 +1056,51 @@ def test_transaction_rejects_caught_wrapper_error(dummy_fs, monkeypatch, failure
                     else:
                         writer.flush()
     assert fs.cat_file("/wrapped") == b"original"
+
+
+@pytest.mark.parametrize("compression", [None, "gzip"])
+@pytest.mark.parametrize(
+    "errors,expected",
+    [("strict", UnicodeEncodeError), ("unknown-handler", LookupError)],
+)
+def test_transaction_rejects_caught_encoding_failure(
+    dummy_fs, compression, errors, expected
+):
+    fs = dummy_fs
+    fs.pipe_file("/wrapped", b"original")
+    with pytest.raises(expected):
+        with fs.transaction:
+            writer = fs.open(
+                "/wrapped",
+                "wt",
+                encoding="ascii",
+                errors=errors,
+                compression=compression,
+            )
+            writer.write("prefix")
+            with pytest.raises(expected):
+                writer.write("é")
+    assert fs.cat_file("/wrapped") == b"original"
+
+
+@pytest.mark.parametrize("compression", [None, "gzip"])
+def test_transaction_rejects_premature_buffer_close(dummy_fs, compression):
+    fs = dummy_fs
+    fs.pipe_file("/wrapped", b"original")
+    with pytest.raises(ValueError, match="before text"):
+        with fs.transaction:
+            writer = fs.open("/wrapped", "wt", compression=compression)
+            writer.write("pending")
+            writer.buffer.close()
+    assert fs.cat_file("/wrapped") == b"original"
+
+
+@pytest.mark.parametrize("compression", [None, "gzip"])
+def test_rejected_write_after_text_close_keeps_staged_data(dummy_fs, compression):
+    with dummy_fs.transaction:
+        with dummy_fs.open("/wrapped", "wt", compression=compression) as writer:
+            writer.write("complete")
+        with pytest.raises(ValueError):
+            writer.write("late")
+    data = dummy_fs.cat_file("/wrapped")
+    assert (gzip.decompress(data) if compression else data) == b"complete"
