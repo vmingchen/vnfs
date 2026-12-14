@@ -532,6 +532,28 @@ pub fn vec_result_slots<T>(
     }
 }
 
+/// Check a confirmed read prefix before copying it or publishing progress.
+/// A short prefix on failure need not have reached EOF.
+pub fn valid_read_prefix(
+    offset: crate::VfOffset,
+    length: usize,
+    read: &crate::api::ReadOutput,
+) -> bool {
+    !matches!(offset, crate::VfOffset::At(expected) if expected != read.offset())
+        && read.bytes_read() <= length
+        && (length != 0 || !read.eof())
+        && read
+            .offset()
+            .checked_add(read.bytes_read() as u64)
+            .is_some()
+}
+
+/// Only positioned writes have a known start when a backend reports partial failure.
+pub fn valid_write_prefix(offset: crate::VfOffset, length: usize, written: usize) -> bool {
+    written <= length
+        && !matches!(offset, crate::VfOffset::At(start) if start.checked_add(written as u64).is_none())
+}
+
 /// Adapt a buffered descriptor batch to owned results. Failed allocations
 /// are isolated before dispatch, so they do not suppress valid sibling reads.
 pub fn read_with_owned_buffers(
@@ -577,6 +599,7 @@ pub fn read_with_owned_buffers(
             Ok(read)
                 if read.file == request.file
                     && read.bytes_read <= data.len()
+                    && (request.length != 0 || !read.eof)
                     && (request.length == 0 || read.bytes_read != 0 || read.eof)
                     && read.offset.checked_add(read.bytes_read as u64).is_some()
                     && !matches!(request.offset, VfOffset::At(offset) if offset != read.offset) =>
@@ -627,9 +650,7 @@ pub fn own_read_error(error: crate::OpError, offset: u64, mut buffer: Vec<u8>) -
     let progress = match progress {
         Some(IoProgress::Read(prefix))
             if prefix.is_buffered()
-                && prefix.offset() == offset
-                && prefix.bytes_read() <= buffer.len()
-                && offset.checked_add(prefix.bytes_read() as u64).is_some() =>
+                && valid_read_prefix(crate::VfOffset::At(offset), buffer.len(), &prefix) =>
         {
             buffer.truncate(prefix.bytes_read());
             Some(IoProgress::Read(crate::api::ReadOutput::owned(
@@ -777,4 +798,28 @@ pub fn validate_attr_path(attr: &crate::VfAttrs) -> std::io::Result<()> {
         return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
     }
     Ok(())
+}
+
+#[test]
+fn buffered_zero_length_eof_is_rejected_before_ownership_conversion() {
+    use crate::{FileOperand, IoProgress, OpError, ReadOp};
+    let requests = [ReadOp::at(FileOperand::from_fd(7), 0, 0)];
+    let replies = read_with_owned_buffers(&requests, |_, _| {
+        Ok(vec![Ok(crate::ReadIntoResult {
+            file: requests[0].file.clone(),
+            offset: 0,
+            bytes_read: 0,
+            eof: true,
+        })])
+    })
+    .unwrap();
+    assert!(replies[0].is_err());
+    let progress = IoProgress::Read(crate::api::ReadOutput::buffered(0, 0, true));
+    let error = own_read_error(
+        OpError::failed(std::io::Error::other("failed"), Some(progress)),
+        0,
+        Vec::new(),
+    );
+    assert_eq!(error.state(), crate::FailureState::Unknown);
+    assert!(error.progress().is_none());
 }

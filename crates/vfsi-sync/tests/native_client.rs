@@ -5636,6 +5636,22 @@ fn native_client_invalid_read_completion_does_not_discard_valid_siblings() {
 }
 
 #[test]
+fn buffered_fallback_rejects_overflowing_prefix_before_copying() {
+    let mut backend = ReadOutcomes {
+        fail_first: true,
+        ..Default::default()
+    };
+    let requests = [ReadOp::at(FileOperand::from_fd(7), u64::MAX, 1)];
+    let mut buffer = [99];
+    let results = backend
+        .vread_into_impl(&requests, &mut [&mut buffer])
+        .unwrap();
+    let error = results[0].as_ref().unwrap_err();
+    assert!(error.progress().is_none());
+    assert_eq!(buffer, [99]);
+}
+
+#[test]
 fn native_buffer_client_keeps_confirmed_prefix_and_successful_sibling_storage() {
     let client = FsClient::new(ReadOutcomes::default());
     let file = client.open("/file").unwrap();

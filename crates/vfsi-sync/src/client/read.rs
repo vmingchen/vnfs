@@ -399,16 +399,7 @@ fn validate_read_error(
         Some(IoProgress::Read(progress)) => {
             error.state() != FailureState::NotAttempted
                 && progress.data().is_some() == owned
-                && progress.bytes_read() <= length
-                && (length != 0 || !progress.eof())
-                && progress
-                    .offset()
-                    .checked_add(progress.bytes_read() as u64)
-                    .is_some()
-                && match offset {
-                    VfOffset::At(offset) => progress.offset() == offset,
-                    _ => true,
-                }
+                && vfsi_core::internal::valid_read_prefix(offset, length, progress)
         }
         Some(IoProgress::Write { .. } | IoProgress::Stream { .. }) => false,
     };

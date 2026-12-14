@@ -4330,9 +4330,21 @@ fn extended_vectors_keep_siblings_and_confirmed_failed_prefixes() {
         [2, 1, 2]
     );
     assert_eq!(results[1].offset_known, 0);
+    // A failed positioned write cannot confirm a prefix wrapping past u64::MAX.
+    let mut results = results;
+    writes[1].offset = u64::MAX;
+    assert_eq!(
+        unsafe { vfsi_pwritev_ex(fs, writes.as_mut_ptr(), 3, results.as_mut_ptr()) }.category,
+        VFSI_ERROR_NONE
+    );
+    assert_eq!(
+        writes.iter().map(|r| r.wrote).collect::<Vec<_>>(),
+        [2, 0, 2]
+    );
+    assert_eq!(results[1].status.category, VFSI_ERROR_TRANSPORT);
+    writes[1].offset = 9;
     // Invalid handles are per input and cannot suppress valid siblings.
     writes[1].fd = 999;
-    let mut results = results;
     assert_eq!(
         unsafe { vfsi_pwritev_ex(fs, writes.as_mut_ptr(), 3, results.as_mut_ptr()) }.category,
         VFSI_ERROR_NONE

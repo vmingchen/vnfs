@@ -1785,8 +1785,7 @@ impl LocalBackend {
         match error.progress() {
             None => error,
             Some(vfsi_core::IoProgress::Read(read))
-                if read.offset() == offset
-                    && read.bytes_read() <= length
+                if vfsi_core::internal::valid_read_prefix(VfOffset::At(offset), length, read)
                     && read.is_buffered() != owned =>
             {
                 error

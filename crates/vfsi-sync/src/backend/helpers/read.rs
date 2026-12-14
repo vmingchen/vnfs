@@ -384,8 +384,11 @@ fn collect_whole_reads(
                         None => (Vec::new(), false, Some((cause, state))),
                         Some(IoProgress::Read(prefix))
                             if prefix.data().is_some()
-                                && prefix.offset() == data[index].len() as u64
-                                && prefix.bytes_read() <= length
+                                && vfsi_core::internal::valid_read_prefix(
+                                    VfOffset::At(data[index].len() as u64),
+                                    length,
+                                    &prefix,
+                                )
                                 && state != FailureState::NotAttempted =>
                         {
                             let eof = prefix.eof();

@@ -168,13 +168,11 @@ pub unsafe extern "C" fn vfsi_preadv_ex(
                         match progress {
                             IoProgress::Read(read)
                                 if valid_state
-                                    && read.offset() == ops[index].offset
-                                    && read.bytes_read() <= ops[index].len
-                                    && (ops[index].len != 0 || !read.eof())
-                                    && read
-                                        .offset()
-                                        .checked_add(read.bytes_read() as u64)
-                                        .is_some()
+                                    && vfsi_core::internal::valid_read_prefix(
+                                        requests[local].offset,
+                                        requests[local].length,
+                                        read,
+                                    )
                                     && read.data().is_some() =>
                             {
                                 let bytes = read.data().expect("validated owned prefix");
@@ -320,7 +318,12 @@ pub unsafe extern "C" fn vfsi_pwritev_ex(
                         let valid_state = error.state() != FailureState::NotAttempted;
                         match progress {
                             IoProgress::Write { bytes_written }
-                                if valid_state && *bytes_written <= ops[index].len =>
+                                if valid_state
+                                    && vfsi_core::internal::valid_write_prefix(
+                                        requests[local].offset(),
+                                        ops[index].len,
+                                        *bytes_written,
+                                    ) =>
                             {
                                 ops[index].wrote = *bytes_written
                             }

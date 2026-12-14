@@ -106,6 +106,24 @@ fn independent_read_prefix(reads: &[ReadOp]) -> usize {
         .unwrap_or(reads.len())
 }
 
+// The wire EOF flag on an empty READ cannot establish EOF for the caller.
+// Preserve the final CLOSE status alongside the normalized read prefix.
+fn read_close_error(
+    op: &crate::client::PathReadOp,
+    data: Vec<u8>,
+    eof: bool,
+    status: u32,
+) -> OpError {
+    OpError::failed(
+        vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(status)),
+        Some(IoProgress::Read(vfsi_core::api::ReadOutput::owned(
+            op.offset,
+            data,
+            op.count != 0 && eof,
+        ))),
+    )
+}
+
 fn read_can_reconnect(request: &ReadOp, error: &OpError) -> bool {
     match error.progress() {
         Some(IoProgress::Read(prefix)) => {
@@ -486,7 +504,7 @@ impl NfsVecFs {
                             .map(|slot| slot.expect("every NFS read resolved"))
                             .collect());
                     }
-                    let close_owner = outcome.close_failed.and_then(|_| {
+                    let close_owner = outcome.close_failed.and_then(|status| {
                         ops.iter()
                             .enumerate()
                             .rev()
@@ -498,7 +516,7 @@ impl NfsVecFs {
                                         })
                                     })
                             })
-                            .map(|(index, _)| index)
+                            .map(|(index, _)| (index, status))
                     });
                     if outcome.close_failed.is_some() {
                         self.merged_mode = MergedIoMode::OpenWrite;
@@ -510,21 +528,10 @@ impl NfsVecFs {
                             .enumerate()
                             .map(|(index, result)| {
                                 result.and_then(|(data, eof)| {
-                                    if Some(index) == close_owner {
-                                        Err(OpError::failed(
-                                            vfsi_core::internal::errors::from_status(
-                                                vfsi_core::StatusCode::Nfs(
-                                                    outcome.close_failed.expect("close failure"),
-                                                ),
-                                            ),
-                                            Some(IoProgress::Read(
-                                                vfsi_core::api::ReadOutput::owned(
-                                                    ops[index].offset,
-                                                    data,
-                                                    eof,
-                                                ),
-                                            )),
-                                        ))
+                                    if let Some((_, status)) =
+                                        close_owner.filter(|(owner, _)| *owner == index)
+                                    {
+                                        Err(read_close_error(&ops[index], data, eof, status))
                                     } else {
                                         Ok((data, eof))
                                     }
@@ -2207,6 +2214,28 @@ mod path_write_tests {
 #[cfg(test)]
 mod descriptor_outcome_tests {
     use super::*;
+
+    #[test]
+    fn zero_length_read_preserves_a_final_close_error() {
+        let op = crate::client::PathReadOp {
+            file: crate::client::FileRef::Path(b"file".to_vec()),
+            offset: 7,
+            count: 0,
+            stateid: None,
+        };
+        let error = read_close_error(&op, Vec::new(), true, ERR_IO);
+        assert_eq!(
+            vfsi_core::native_status(error.cause()),
+            Some(vfsi_core::StatusCode::Nfs(ERR_IO))
+        );
+        let Some(IoProgress::Read(prefix)) = error.progress() else {
+            panic!("missing progress")
+        };
+        assert_eq!(
+            (prefix.offset(), prefix.bytes_read(), prefix.eof()),
+            (7, 0, false)
+        );
+    }
 
     #[test]
     fn phased_io_counts_temporary_open_as_submission() {

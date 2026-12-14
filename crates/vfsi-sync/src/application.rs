@@ -23,8 +23,11 @@ fn stream_read(
     match result {
         Ok(read) => {
             if read.data().is_none()
-                || read.offset() != offset
-                || read.bytes_read() > chunk
+                || !vfsi_core::internal::valid_read_prefix(
+                    vfsi_core::VfOffset::At(offset),
+                    chunk,
+                    &read,
+                )
                 || (read.bytes_read() == 0 && !read.eof())
             {
                 (None, Some(invalid()))
@@ -39,8 +42,11 @@ fn stream_read(
                 Some(IoProgress::Read(read))
                     if state != FailureState::NotAttempted
                         && read.data().is_some()
-                        && read.offset() == offset
-                        && read.bytes_read() <= chunk =>
+                        && vfsi_core::internal::valid_read_prefix(
+                            vfsi_core::VfOffset::At(offset),
+                            chunk,
+                            &read,
+                        ) =>
                 {
                     Some(read)
                 }

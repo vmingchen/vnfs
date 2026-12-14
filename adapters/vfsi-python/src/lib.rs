@@ -593,13 +593,7 @@ fn valid_read_failure(error: &vfsi_core::OpError, op: &ReadOp) -> bool {
         Some(vfsi_core::IoProgress::Read(read)) => {
             error.state() != vfsi_core::FailureState::NotAttempted
                 && read.data().is_some()
-                && !matches!(op.offset, VfOffset::At(offset) if read.offset() != offset)
-                && read.bytes_read() <= op.length
-                && (op.length != 0 || !read.eof())
-                && read
-                    .offset()
-                    .checked_add(read.bytes_read() as u64)
-                    .is_some()
+                && vfsi_core::internal::valid_read_prefix(op.offset, op.length, read)
         }
         _ => false,
     }
@@ -654,11 +648,10 @@ fn valid_write_failure(error: &vfsi_core::OpError, op: &WriteOp, append: bool) -
     match error.progress() {
         None => true,
         Some(vfsi_core::IoProgress::Write { bytes_written }) => {
-            error.state() != vfsi_core::FailureState::NotAttempted && *bytes_written <= op.data().len()
-                // Append ignores the requested position. Failure progress
-                // carries only the count, so its actual offset is unknown.
-                && !matches!(op.offset(), VfOffset::At(offset)
-                    if !append && offset.checked_add(*bytes_written as u64).is_none())
+            // Append ignores the requested position and reports only a count on failure.
+            let offset = if append { VfOffset::End } else { op.offset() };
+            error.state() != vfsi_core::FailureState::NotAttempted
+                && vfsi_core::internal::valid_write_prefix(offset, op.data().len(), *bytes_written)
         }
         _ => false,
     }
@@ -1734,37 +1727,28 @@ impl NfsClient {
                     })
                     .collect());
             }
-            let outcomes = outcomes
+            Ok(outcomes
                 .into_iter()
                 .enumerate()
                 .map(|(index, outcome)| match outcome {
-                    Ok(read) => {
-                        if validate_read_completion("preadv", index, &ops[index], &read).is_err()
-                            || (ops[index].length != 0 && read.data.is_empty() && !read.eof)
-                        {
-                            return Ok(Err(vfsi_core::OpError::unknown(
-                                vfsi_core::internal::errors::invalid_reply(
-                                    "invalid read completion",
-                                ),
-                                None,
-                            )));
-                        }
-                        Ok(Ok(read))
+                    Ok(read)
+                        if validate_read_completion("preadv", index, &ops[index], &read)
+                            .is_ok()
+                            && (ops[index].length == 0 || !read.data.is_empty() || read.eof) =>
+                    {
+                        Ok(read)
                     }
-                    Err(error) => {
-                        if !valid_read_failure(&error, &ops[index]) {
-                            return Ok(Err(vfsi_core::OpError::unknown(
-                                vfsi_core::internal::errors::invalid_reply(
-                                    "invalid read failure progress",
-                                ),
-                                None,
-                            )));
-                        }
-                        Ok(Err(error))
-                    }
+                    Ok(_) => Err(vfsi_core::OpError::unknown(
+                        vfsi_core::internal::errors::invalid_reply("invalid read completion"),
+                        None,
+                    )),
+                    Err(error) if valid_read_failure(&error, &ops[index]) => Err(error),
+                    Err(_) => Err(vfsi_core::OpError::unknown(
+                        vfsi_core::internal::errors::invalid_reply("invalid read failure progress"),
+                        None,
+                    )),
                 })
-                .collect::<PyResult<Vec<_>>>()?;
-            Ok(outcomes)
+                .collect())
         })
     }
 }

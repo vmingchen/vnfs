@@ -621,7 +621,12 @@ fn validate_write_error(
     let valid = match error.progress() {
         None => true,
         Some(IoProgress::Write { bytes_written }) => {
-            error.state() != FailureState::NotAttempted && *bytes_written <= request.data().len()
+            error.state() != FailureState::NotAttempted
+                && vfsi_core::internal::valid_write_prefix(
+                    request.offset(),
+                    request.data().len(),
+                    *bytes_written,
+                )
         }
         Some(IoProgress::Read(_) | IoProgress::Stream { .. }) => false,
     };
