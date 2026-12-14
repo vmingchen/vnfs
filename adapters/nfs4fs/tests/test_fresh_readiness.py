@@ -1104,3 +1104,34 @@ def test_rejected_write_after_text_close_keeps_staged_data(dummy_fs, compression
             writer.write("late")
     data = dummy_fs.cat_file("/wrapped")
     assert (gzip.decompress(data) if compression else data) == b"complete"
+
+
+@pytest.mark.parametrize("compression", ["gzip", "bz2", "xz"])
+def test_transaction_codec_rejected_input_allows_retry(dummy_fs, compression):
+    with dummy_fs.transaction:
+        with dummy_fs.open("/wrapped", "wb", compression=compression) as writer:
+            with pytest.raises(TypeError):
+                writer.write("not bytes")
+            writer.write(b"valid")
+    with dummy_fs.open("/wrapped", "rb", compression=compression) as reader:
+        assert reader.read() == b"valid"
+
+
+@pytest.mark.parametrize("caught", [True, False])
+def test_transaction_cleanup_preserves_encoder_cause(dummy_fs, monkeypatch, caught):
+    cause = OSError(errno.EIO, "underlying failure")
+
+    def fail(data):
+        raise RuntimeError("encoder failed") from cause
+
+    with pytest.raises(RuntimeError, match="encoder failed") as error:
+        with dummy_fs.transaction:
+            writer = dummy_fs.open("/wrapped", "wb", compression="gzip")
+            monkeypatch.setattr(writer._stream, "write", fail)
+            try:
+                writer.write(b"payload")
+            except RuntimeError:
+                if not caught:
+                    raise
+    assert error.value.__cause__ is cause
+    assert not dummy_fs.exists("/wrapped")

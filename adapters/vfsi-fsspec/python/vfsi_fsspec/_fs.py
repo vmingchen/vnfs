@@ -1457,6 +1457,9 @@ class _OwnedStream(io.IOBase):
     def write(self, data):
         self._check_open()
         self._check_write_state()
+        # Reject invalid buffers before the codec can consume any input.
+        if self._writer is not None and type(data) is not bytes:
+            data = memoryview(data).cast("B")
         try:
             return self._stream.write(data)
         except BaseException as error:
@@ -5467,7 +5470,7 @@ class _VfsiTransaction(Transaction):
         try:
             return super().__exit__(exc_type, exc_value, traceback)
         except BaseException as cleanup:
-            if exc_value is not None:
+            if exc_value is not None and exc_value is not cleanup:
                 raise exc_value from cleanup
             raise
 
@@ -5499,7 +5502,8 @@ class _VfsiTransaction(Transaction):
                 try:
                     _DeferredWriteFile.discard_many(files)
                 except BaseException as cleanup_error:
-                    raise error from cleanup_error
+                    if cleanup_error is not error:
+                        raise error from cleanup_error
                 raise
         finally:
             if fs is not None:
