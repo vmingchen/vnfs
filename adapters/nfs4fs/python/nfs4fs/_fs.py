@@ -186,8 +186,12 @@ class Nfs4FileSystem(_VfsiFileSystem):
         max_buffered_bytes = _positive_index(max_buffered_bytes, "max_buffered_bytes")
         if workers > self.connection_pool_size:
             raise ValueError("workers must be between 1 and connection_pool_size")
-        if chunk_size > min(1 << 20, self.read_all_max_total_bytes):
+        if chunk_size > 1 << 20:
             raise ValueError("chunk_size must be positive and at most 1 MiB")
+        if chunk_size > self.read_all_max_total_bytes:
+            raise ValueError(
+                f"chunk_size exceeds read_all_max_total_bytes ({self.read_all_max_total_bytes})"
+            )
         in_flight_limit = min(max_in_flight, workers)
         if in_flight_limit * chunk_size > max_buffered_bytes:
             raise ValueError("read-ahead exceeds max_buffered_bytes")

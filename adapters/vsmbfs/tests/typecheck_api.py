@@ -1,5 +1,6 @@
 """Static public-API smoke test; mypy checks this file in CI."""
 
+from typing_extensions import assert_type
 from vsmbfs import VsmbFile, VsmbFileSystem
 
 
@@ -11,4 +12,5 @@ def use_api(fs: VsmbFileSystem) -> None:
     handle: VsmbFile = fs.open("/a", "rb")
     assert handle.read() == b"a"
     handle.close()
-    fs.close()
+    with fs as opened:
+        assert_type(opened, VsmbFileSystem)

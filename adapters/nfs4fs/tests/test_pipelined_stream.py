@@ -502,6 +502,18 @@ def test_interrupted_executor_teardown_keeps_reader_cleanup(fs, monkeypatch, run
     assert not fs._client._fds
 
 
+def test_pipelined_stream_reports_configured_chunk_limit(tmp_path):
+    with fsspec.filesystem(
+        "nfs4",
+        backend="dummy",
+        dummy_root=str(tmp_path),
+        read_all_max_total_bytes=1024,
+        skip_instance_cache=True,
+    ) as fs:
+        with pytest.raises(ValueError, match="read_all_max_total_bytes.*1024"):
+            fs.read_stream_pipelined("/missing", lambda *_: None, chunk_size=4096)
+
+
 def test_pipelined_stream_validates_budget_and_closed_state(fs):
     fs.pipe_file("/data", b"x")
     with pytest.raises(ValueError, match="connection_pool_size"):
