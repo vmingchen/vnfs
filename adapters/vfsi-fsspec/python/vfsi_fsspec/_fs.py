@@ -1368,6 +1368,14 @@ class _OwnedStream(io.IOBase):
                     return  # The pool still owns the deferred native close.
                 self._close_owner(None, None, None)
             return
+        # The codec may be finalized before its transaction during GC.
+        # Let the inherited owner isolate its spool before any trailer writes.
+        if (
+            isinstance(self._owner, _DeferredWriteFile)
+            and self._owner._pid != os.getpid()
+        ):
+            self._owner.discard()
+            self._owner._check_process()
         # Finalization can emit bytes. Retry only backing-file cleanup.
         self._closed = True
         try:
@@ -5054,7 +5062,10 @@ class _DeferredWriteFile:
         # wrapper. Never publish files or remove remote stages from GC.
         if getattr(self, "_wrapper", None) is not None:
             with suppress(BaseException):
-                self._finish_wrapper()
+                if self._pid != os.getpid():
+                    self.discard()
+                else:
+                    self._finish_wrapper()
         spool = getattr(self, "_spool", None)
         if spool is not None:
             with suppress(BaseException):
