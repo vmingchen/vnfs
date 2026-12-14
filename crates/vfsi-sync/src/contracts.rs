@@ -232,6 +232,22 @@ mod contract_tests {
     }
 
     #[test]
+    fn seek_checks_the_final_position_before_narrowing() {
+        use crate::backend::helpers::checked_seek_offset;
+        assert_eq!(checked_seek_offset(1 << 63, -1).unwrap(), i64::MAX);
+        assert_eq!(checked_seek_offset(u64::MAX, i64::MIN).unwrap(), i64::MAX);
+        assert_eq!(checked_seek_offset(1 << 63, i64::MIN).unwrap(), 0);
+        assert_eq!(
+            checked_seek_offset(1 << 63, 0).unwrap_err().raw_os_error(),
+            Some(libc::EOVERFLOW)
+        );
+        assert_eq!(
+            checked_seek_offset(0, -1).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+    }
+
+    #[test]
     fn zero_length_reads_cannot_establish_eof() {
         let requests = [ReadOp::at(FileOperand::from_path("/file"), 0, 0)];
         for eof in [false, true] {

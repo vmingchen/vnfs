@@ -325,22 +325,19 @@ impl HandleBackend for SmbVecFs {
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
         let open = self.live_file(fd)?;
         let base = match whence {
-            SeekFrom::Set => 0i128,
-            SeekFrom::Cur => open.cur_offset as i128,
+            SeekFrom::Set => 0,
+            SeekFrom::Cur => open.cur_offset,
             SeekFrom::End => self
                 .query_size_outcome(open.file_id)
-                .map_err(OpError::into_cause)? as i128,
+                .map_err(OpError::into_cause)?,
             _ => return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
         };
-        let new = base + offset as i128;
-        if !(0..=i64::MAX as i128).contains(&new) {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-        }
+        let new = vfsi_sync::backend::helpers::checked_seek_offset(base, offset)?;
         self.open_files
             .get_mut(&fd)
             .expect("descriptor validated")
             .cur_offset = new as u64;
-        Ok(new as i64)
+        Ok(new)
     }
     fn read_file_impl(&mut self, file: &FileOperand, max_bytes: usize) -> VfResult<Vec<u8>> {
         vfsi_sync::backend::helpers::native_read_file_impl_default(self, file, max_bytes)

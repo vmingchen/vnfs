@@ -2738,37 +2738,22 @@ impl HandleBackend for LocalBackend {
     }
 
     fn seek_raw_impl(&mut self, tcf: &FileOperand, offset: i64, whence: SeekFrom) -> VfResult<i64> {
-        if !tcf.is_fd() {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-        }
-        let cur = self
+        let fd = tcf
+            .fd()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let open = self
             .open_files
-            .get(&tcf.fd().unwrap())
-            .map(|o| o.cur_offset)
-            .ok_or_else(|| std::io::Error::from_raw_os_error((ERR_EBADF) as i32))?;
+            .get_mut(&fd)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(ERR_EBADF as i32))?;
         let base = match whence {
-            SeekFrom::Set => 0i128,
-            SeekFrom::Cur => i128::from(cur),
-            SeekFrom::End => {
-                let o = self
-                    .open_files
-                    .get(&tcf.fd().unwrap())
-                    .ok_or_else(|| std::io::Error::from_raw_os_error((ERR_EBADF) as i32))?;
-                let len = o.file.metadata()?.len();
-                i128::from(len)
-            }
+            SeekFrom::Set => 0,
+            SeekFrom::Cur => open.cur_offset,
+            SeekFrom::End => open.file.metadata()?.len(),
             _ => return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
         };
-        let new = base
-            .checked_add(i128::from(offset))
-            .ok_or_else(|| Self::overflow(0))?;
-        if new < 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-        }
-        let new = u64::try_from(new).map_err(|_| Self::overflow(0))?;
-        let reported = i64::try_from(new).map_err(|_| Self::overflow(0))?;
-        self.advance_offset(tcf, new);
-        Ok(reported)
+        let new = vfsi_sync::backend::helpers::checked_seek_offset(base, offset)?;
+        open.cur_offset = new as u64;
+        Ok(new)
     }
     fn read_file_impl(&mut self, file: &FileOperand, max_bytes: usize) -> VfResult<Vec<u8>> {
         vfsi_sync::backend::helpers::native_read_file_impl_default(self, file, max_bytes)

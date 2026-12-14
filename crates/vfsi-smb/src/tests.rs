@@ -1312,6 +1312,23 @@ fn sync_test_files(fs: &mut SmbVecFs, name: &str) -> (PathBuf, Vec<FileOperand>)
 }
 
 #[test]
+fn live_seek_overflow_keeps_the_previous_cursor() {
+    let Some(mut fs) = sync_test_backend() else {
+        return;
+    };
+    let (path, files) = sync_test_files(&mut fs, "seek-overflow");
+    let file = &files[0];
+    fs.seek_raw_impl(file, i64::MAX, SeekFrom::Set).unwrap();
+    let error = fs.seek_raw_impl(file, 1, SeekFrom::Cur).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EOVERFLOW));
+    assert_eq!(fs.seek_raw_impl(file, 0, SeekFrom::Cur).unwrap(), i64::MAX);
+    for outcome in fs.vclose_owned_impl(files).unwrap() {
+        outcome.unwrap();
+    }
+    fs.unlink_impl(&path).unwrap();
+}
+
+#[test]
 fn live_opening_a_directory_drains_its_session_cleanup_queue() {
     use std::sync::atomic::Ordering;
 

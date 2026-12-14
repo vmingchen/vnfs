@@ -2,15 +2,6 @@
 
 use super::*;
 
-// A negative displacement may bring an unsigned NFS size back into off_t range.
-fn checked_seek_offset(base: u64, offset: i64) -> VfResult<i64> {
-    let position = i128::from(base) + i128::from(offset);
-    if position < 0 {
-        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-    }
-    i64::try_from(position).map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))
-}
-
 pub(super) fn object_ref_for_group<'a>(
     fh: &'a [u8],
     id: Option<FsObjId>,
@@ -511,7 +502,7 @@ impl HandleBackend for NfsVecFs {
             SeekFrom::End => self.file_size(&open.fh.clone())?,
             _ => return Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
         };
-        let new = checked_seek_offset(base, offset)?;
+        let new = vfsi_sync::backend::helpers::checked_seek_offset(base, offset)?;
         self.advance_offset(tcf, new as u64);
         Ok(new)
     }
@@ -557,21 +548,6 @@ impl HandleBackend for NfsVecFs {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn seek_checks_the_final_position_before_narrowing() {
-        assert_eq!(checked_seek_offset(1 << 63, -1).unwrap(), i64::MAX);
-        assert_eq!(checked_seek_offset(u64::MAX, i64::MIN).unwrap(), i64::MAX);
-        assert_eq!(checked_seek_offset(1 << 63, i64::MIN).unwrap(), 0);
-        assert_eq!(
-            checked_seek_offset(1 << 63, 0).unwrap_err().raw_os_error(),
-            Some(libc::EOVERFLOW)
-        );
-        assert_eq!(
-            checked_seek_offset(0, -1).unwrap_err().raw_os_error(),
-            Some(libc::EINVAL)
-        );
-    }
 
     #[test]
     fn nonexclusive_create_race_opens_the_winning_file_without_creation_mode() {

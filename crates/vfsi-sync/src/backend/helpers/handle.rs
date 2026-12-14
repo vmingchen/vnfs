@@ -78,6 +78,15 @@ pub fn native_open_impl_default<F: HandleBackend + ?Sized>(
         .map_err(|error| vfsi_core::internal::errors::with_context(error, "open", request.path()))
 }
 
+/// Apply the signed displacement before narrowing an unsigned file size or cursor.
+pub fn checked_seek_offset(base: u64, offset: i64) -> VfResult<i64> {
+    let position = i128::from(base) + i128::from(offset);
+    if position < 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    i64::try_from(position).map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))
+}
+
 pub fn native_seek_impl_default<F: HandleBackend + ?Sized>(
     backend: &mut F,
     file: &FileOperand,

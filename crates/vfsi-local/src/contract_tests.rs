@@ -1825,23 +1825,13 @@ mod tests {
         assert!(fs.exists_impl(Path::new("/sub/dst2")).unwrap());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn no_replace_empty_vector_is_a_noop() {
         let (_root, mut fs) = fs("rename-noreplace-empty");
         assert!(
-            {
-                let rename_pairs = &[];
-                vfsi_core::internal::collect_vec_result(
-                    fs.vrename_with_options_impl(
-                        rename_pairs,
-                        vfsi_core::api::RenameMode::NoReplace,
-                    ),
-                    rename_pairs.len(),
-                )
-                .map(|_| ())
-            }
-            .is_ok()
+            fs.vrename_with_options_impl(&[], vfsi_core::api::RenameMode::NoReplace)
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -1944,26 +1934,6 @@ mod tests {
         }
         .unwrap_err();
         assert_eq!(test_native_code(error.cause()), libc::EINVAL as u32);
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn no_replace_empty_vector_is_a_noop() {
-        let (_root, mut fs) = fs("rename-noreplace-empty");
-        assert!(
-            {
-                let rename_pairs = &[];
-                vfsi_core::internal::collect_vec_result(
-                    fs.vrename_with_options_impl(
-                        rename_pairs,
-                        vfsi_core::api::RenameMode::NoReplace,
-                    ),
-                    rename_pairs.len(),
-                )
-                .map(|_| ())
-            }
-            .is_ok()
-        );
     }
 
     #[test]
