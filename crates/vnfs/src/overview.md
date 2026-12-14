@@ -96,8 +96,9 @@ and operation types from `vnfs::files` or `vnfs::directory`.
 - `vread` defaults to the client’s 16 MiB aggregate byte budget.
   Adjust [`ResourceLimits`] or [`ReadOptions`],
   or stream instead. Directory collection and traversal have separate budgets.
-  These are not a process-wide peak-memory cap. The explicit `std_io` adapter bounds collecting reads; caller-managed buffering
-  does not inherit an allocation limit.
+  The budget includes ranges read into caller-provided buffers. It applies per
+  call. The `std_io` adapter also limits collecting reads such as `read_to_end`.
+  Repeated calls to `read` can stream more than the budget in total.
 - `vread` range requests and `vwrite` may return short progress. Whole-file
   requests complete or fail; they never silently truncate. Use `vwrite`
   with `WriteOptions::new().with_write_all(true)` to complete

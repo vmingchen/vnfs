@@ -258,7 +258,7 @@ pub trait Vfsi {
     /// use vfsi_core::api::Vfsi;
     /// # fn example(fs: &impl Vfsi) {
     /// let limits = fs.limits();
-    /// println!("owned-read budget: {} bytes", limits.max_read_bytes());
+    /// println!("aggregate read budget: {} bytes", limits.max_read_bytes());
     /// println!("walk depth: {}", limits.max_walk_depth().get());
     /// # }
     /// ```

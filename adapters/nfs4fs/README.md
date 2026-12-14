@@ -235,22 +235,26 @@ fsspec `LocalFileSystem` on the same kernel NFS mount, checks results, and
 reports timings alongside nfs4fs RPC counts. The large-file driver explicitly
 disables per-open read caching so it measures the streaming path.
 
-For stable large files, opt-in `read_stream_pipelined()` overlaps positional
-reads across independent native sessions while delivering chunks in order:
+For stable large files, `read_stream_pipelined()` overlaps positional reads
+across independent native sessions and calls `on_chunk(offset, data)` in file
+order. By default it uses `min(3, connection_pool_size)` workers. The default
+pool has one session. This example configures three.
 
 ```python
-fs = fsspec.filesystem(
+import fsspec
+
+with fsspec.filesystem(
     "nfs4", host="nfs.example", auth="auth_sys", connection_pool_size=3
-)
-with open("download.bin", "wb") as output:
-    fs.read_stream_pipelined(
-        "/large.bin", lambda offset, data: output.write(data), workers=3
-    )
+) as fs:
+    with open("download.bin", "wb") as output:
+        fs.read_stream_pipelined(
+            "/large.bin", lambda offset, data: output.write(data)
+        )
 ```
 
 Read-ahead is capped at one chunk per worker-owned descriptor, up to
 `max_in_flight` chunks and `max_buffered_bytes` of read-ahead payload. With the
-default three workers and 1 MiB chunks, at most 3 MiB of payload is in flight.
+three workers above and the default 1 MiB chunks, at most 3 MiB is in flight.
 Short-read assembly and data retained by callbacks use additional memory.
 Concurrent file modifications can affect the streamed results.
 On the development VM, a 64 MiB warm-file read with approximately 5 ms RTT
@@ -259,11 +263,13 @@ client's warm page-cache read was still faster. See the
 [benchmark methodology](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/benchmarks/README.md)
 for the measured workload and limits.
 
-All data-transfer entry points accept fsspec's `callback=` argument. Bulk
-operations (`cat`, `cat_ranges`, `pipe`, `get`, `put`, and `copy`) report item
-progress on the parent callback and byte progress on a branched callback for
-each file. Single-file operations report bytes directly, and oversized
-streaming transfers update after every chunk.
+For fsspec progress reporting, pass `callback=` to `cat`, `cat_ranges`, `pipe`,
+`get`, `put`, or `copy`. For bulk inputs, the parent callback tracks items
+and a branched callback tracks bytes for each file. Single-file calls to
+`cat(path)` and `pipe(path, data)` report bytes directly, as do `cat_file`,
+`pipe_file`, `get_file`, `put_file`, and `cp_file`. Oversized streaming transfers
+update after every chunk.
+`read_stream_pipelined()` uses the separate `on_chunk` argument shown above.
 
 ## File buffering
 

@@ -2,11 +2,16 @@
 
 ## Bound allocations
 
-Owned reads inherit a 16 MiB aggregate payload budget. `ReadOptions` permits a
-nonzero per-call override; `None` inherits the client policy, not unlimited.
-Range lengths are checked before dispatch; whole-file reads fail on overflow.
-Limits bound logical data, not RPC envelopes, allocator overhead, or all process
-memory. Caller-managed buffers and read pools have separate memory policies.
+`vread` shares one byte budget across the batch. The default is 16 MiB.
+`ReadOptions` accepts a nonzero per-call override. `None` uses the client limit.
+
+Before dispatch, the combined lengths of all requested ranges and caller-provided
+buffers must fit the budget. The bytes returned by these reads reduce the budget
+available for whole files. A whole file that exceeds the remaining budget fails
+without returning truncated data.
+
+The limit covers logical payload bytes. RPC envelopes, allocator overhead and
+other process memory are outside it. Read pools have their own limits.
 
 ```rust,no_run
 use vnfs::prelude::*;
