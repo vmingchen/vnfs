@@ -4,6 +4,9 @@
 //! keeps memory use bounded and measures the normal decode/callback path, not
 //! a zero-copy experiment.
 
+mod benchmark;
+
+use benchmark::median;
 use std::error::Error;
 use std::io;
 use std::time::{Duration, Instant};
@@ -132,16 +135,6 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
         .into());
     }
     Ok(parsed)
-}
-
-fn median(mut values: Vec<f64>) -> f64 {
-    values.sort_by(f64::total_cmp);
-    let middle = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        (values[middle - 1] + values[middle]) / 2.0
-    } else {
-        values[middle]
-    }
 }
 
 fn read_once(

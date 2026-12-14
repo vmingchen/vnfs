@@ -86,7 +86,10 @@ impl PathMapper {
         let requested = local_root.as_ref();
         let local_root =
             std::fs::canonicalize(requested).map_err(|error| io_error(requested, error))?;
-        if !local_root.is_dir() {
+        if !std::fs::metadata(&local_root)
+            .map_err(|error| io_error(requested, error))?
+            .is_dir()
+        {
             return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
         }
         Ok(Self::from_validated_root(local_root))

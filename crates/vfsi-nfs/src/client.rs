@@ -2311,7 +2311,7 @@ impl NfsClient {
             }
             if !valid.is_empty() {
                 let results = self.writev(&valid).unwrap_or_else(|cause| {
-                    vfsi_core::internal::errors::fanout(cause, (0..valid.len()).len())
+                    vfsi_core::internal::errors::fanout(cause, valid.len())
                         .map(|cause| Err(vfsi_core::OpError::not_attempted(cause)))
                         .collect()
                 });
@@ -3229,11 +3229,9 @@ impl NfsClient {
                             close_failed = outcome.close_failed;
                             outcome.results
                         }
-                        Err(cause) => {
-                            vfsi_core::internal::errors::fanout(cause, (0..valid.len()).len())
-                                .map(|cause| Err(OpError::not_attempted(cause)))
-                                .collect()
-                        }
+                        Err(cause) => vfsi_core::internal::errors::fanout(cause, valid.len())
+                            .map(|cause| Err(OpError::not_attempted(cause)))
+                            .collect(),
                     };
                 for (index, result) in indices.into_iter().zip(results) {
                     slots[index] = Some(result);

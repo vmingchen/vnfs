@@ -476,9 +476,8 @@ impl NfsVecFs {
                             "invalid merged READ outcome count",
                         );
                         {
-                            let causes =
-                                vfsi_core::internal::errors::fanout(cause, (indices).len());
-                            for (index, cause) in (indices).into_iter().zip(causes) {
+                            let causes = vfsi_core::internal::errors::fanout(cause, indices.len());
+                            for (index, cause) in indices.into_iter().zip(causes) {
                                 output[index] = Some(Err(OpError::unknown(cause, None)));
                             }
                         }
@@ -565,8 +564,8 @@ impl NfsVecFs {
                                 });
                                 {
                                     let causes =
-                                        vfsi_core::internal::errors::fanout(cause, (retry).len());
-                                    for (index, cause) in (retry).into_iter().zip(causes) {
+                                        vfsi_core::internal::errors::fanout(cause, retry.len());
+                                    for (index, cause) in retry.into_iter().zip(causes) {
                                         results[index] = Err(OpError::unknown(cause, None));
                                     }
                                 }
@@ -589,8 +588,8 @@ impl NfsVecFs {
                     }
                 }
                 Err(cause) => {
-                    let causes = vfsi_core::internal::errors::fanout(cause, (indices).len());
-                    for (index, cause) in (indices).into_iter().zip(causes) {
+                    let causes = vfsi_core::internal::errors::fanout(cause, indices.len());
+                    for (index, cause) in indices.into_iter().zip(causes) {
                         output[index] = Some(Err(if reads[index].offset == VfOffset::End {
                             OpError::failed(cause, None)
                         } else {
@@ -803,7 +802,7 @@ impl NfsVecFs {
             match wire {
                 Ok(results) => results,
                 Err(cause) if !metadata_started => return Err(cause),
-                Err(cause) => vfsi_core::internal::errors::fanout(cause, (0..ops.len()).len())
+                Err(cause) => vfsi_core::internal::errors::fanout(cause, ops.len())
                     .map(|cause| Err(OpError::not_attempted(cause)))
                     .collect(),
             }
@@ -811,7 +810,7 @@ impl NfsVecFs {
         if results.len() != ops.len() {
             let cause =
                 vfsi_core::internal::errors::invalid_reply("NFS READ returned wrong result count");
-            results = vfsi_core::internal::errors::fanout(cause, (0..ops.len()).len())
+            results = vfsi_core::internal::errors::fanout(cause, ops.len())
                 .map(|cause| Err(OpError::unknown(cause, None)))
                 .collect();
         }
@@ -1555,7 +1554,7 @@ impl NfsVecFs {
             let results = self
                 .vopen_raw_impl(&pending, &vec![libc::O_RDONLY; count], &vec![0; count])
                 .unwrap_or_else(|cause| {
-                    vfsi_core::internal::errors::fanout(cause, (0..count).len())
+                    vfsi_core::internal::errors::fanout(cause, count)
                         .map(|cause| Err(OpError::not_attempted(cause)))
                         .collect()
                 });
@@ -1607,8 +1606,8 @@ impl NfsVecFs {
                     vfsi_core::internal::errors::invalid_reply("invalid phased READ result count")
                 });
                 {
-                    let causes = vfsi_core::internal::errors::fanout(cause, (indices).len());
-                    for (index, cause) in (indices).into_iter().zip(causes) {
+                    let causes = vfsi_core::internal::errors::fanout(cause, indices.len());
+                    for (index, cause) in indices.into_iter().zip(causes) {
                         output[index] = Some(Err(if invalid_count {
                             OpError::unknown(cause, None)
                         } else if !reads[index].file.is_fd() {
@@ -1989,8 +1988,8 @@ impl NfsVecFs {
                         )
                     });
                     {
-                        let causes = vfsi_core::internal::errors::fanout(cause, (indices).len());
-                        for (index, cause) in (indices).into_iter().zip(causes) {
+                        let causes = vfsi_core::internal::errors::fanout(cause, indices.len());
+                        for (index, cause) in indices.into_iter().zip(causes) {
                             output[index] = Some(Err(if invalid_count {
                                 OpError::unknown(cause, None)
                             } else if !writes[index].file().is_fd() {

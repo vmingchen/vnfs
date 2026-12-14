@@ -769,8 +769,8 @@ impl NfsVecFs {
             }
             Err(error) => {
                 {
-                    let causes = vfsi_core::internal::errors::fanout(error, (indices).len());
-                    for (index, error) in (indices).into_iter().zip(causes) {
+                    let causes = vfsi_core::internal::errors::fanout(error, indices.len());
+                    for (index, error) in indices.into_iter().zip(causes) {
                         slots[index] = Some(Err(OpError::not_attempted(error)));
                     }
                 }
@@ -890,8 +890,8 @@ impl NfsVecFs {
                 }
             }
             Err(error) => {
-                let causes = vfsi_core::internal::errors::fanout(error, (indices).len());
-                for (index, error) in (indices).into_iter().zip(causes) {
+                let causes = vfsi_core::internal::errors::fanout(error, indices.len());
+                for (index, error) in indices.into_iter().zip(causes) {
                     outcomes[index] = Some(Err(OpError::not_attempted(error)));
                 }
             }

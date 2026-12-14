@@ -2,6 +2,9 @@
 //! Defaults to the public API; --api backend or both isolates native execution.
 //! All read payload validation happens after the measured interval.
 
+mod benchmark;
+
+use benchmark::median;
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -305,16 +308,6 @@ fn checked_elapsed<T>(
     let result = result?;
     validate(&result)?;
     Ok((elapsed, result))
-}
-
-fn median(mut values: Vec<f64>) -> f64 {
-    values.sort_by(f64::total_cmp);
-    let middle = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        (values[middle - 1] + values[middle]) / 2.0
-    } else {
-        values[middle]
-    }
 }
 
 fn sample_median(samples: &[Sample], select: impl Fn(&Sample) -> f64) -> f64 {

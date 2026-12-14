@@ -245,8 +245,8 @@ impl NfsVecFs {
                 Ok(fh) => fh,
                 Err(error) => {
                     {
-                        let causes = vfsi_core::internal::errors::fanout(error, (entries).len());
-                        for ((index, _), error) in (entries).into_iter().zip(causes) {
+                        let causes = vfsi_core::internal::errors::fanout(error, entries.len());
+                        for ((index, _), error) in entries.into_iter().zip(causes) {
                             out[index] =
                                 Some(Err(if vfsi_core::transport_kind(&(error)).is_some() {
                                     OpError::unknown(error, None)
@@ -964,8 +964,8 @@ impl NfsVecFs {
                 Ok(parent) => parent,
                 Err(cause) => {
                     {
-                        let causes = vfsi_core::internal::errors::fanout(cause, (entries).len());
-                        for ((index, _), cause) in (entries).into_iter().zip(causes) {
+                        let causes = vfsi_core::internal::errors::fanout(cause, entries.len());
+                        for ((index, _), cause) in entries.into_iter().zip(causes) {
                             slots[index] = Some(Err(OpError::not_attempted(cause)));
                         }
                     }

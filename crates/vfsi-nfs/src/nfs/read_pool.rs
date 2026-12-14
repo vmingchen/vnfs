@@ -547,13 +547,7 @@ impl NfsReadPool {
                 }
                 Ok(WorkerEvent::Stopped { worker }) if worker < self.effective_workers => {
                     self.worker_alive[worker] = false;
-                    let stopped_jobs: Vec<_> = jobs
-                        .iter()
-                        .filter_map(|(&index, &assigned)| (assigned == worker).then_some(index))
-                        .collect();
-                    for index in stopped_jobs {
-                        jobs.remove(&index);
-                    }
+                    jobs.retain(|_, assigned| *assigned != worker);
                     primary_error.get_or_insert_with(|| {
                         vfsi_core::internal::errors::transport(
                             vfsi_core::TransportKind::Other,
@@ -613,13 +607,7 @@ impl NfsReadPool {
                 }
                 Ok(WorkerEvent::Stopped { worker }) if worker < self.effective_workers => {
                     self.worker_alive[worker] = false;
-                    let stopped_jobs: Vec<_> = jobs
-                        .iter()
-                        .filter_map(|(&index, &assigned)| (assigned == worker).then_some(index))
-                        .collect();
-                    for index in stopped_jobs {
-                        jobs.remove(&index);
-                    }
+                    jobs.retain(|_, assigned| *assigned != worker);
                     primary_error.get_or_insert_with(|| {
                         vfsi_core::internal::errors::transport(
                             vfsi_core::TransportKind::Other,

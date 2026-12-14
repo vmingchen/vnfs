@@ -97,7 +97,7 @@ pub(super) fn copy_slots<T>(
                 .collect();
         }
         Err(cause) => {
-            return vfsi_core::internal::errors::fanout(cause, (0..count).len())
+            return vfsi_core::internal::errors::fanout(cause, count)
                 .map(|cause| Err(OpError::not_attempted(cause)))
                 .collect();
         }
