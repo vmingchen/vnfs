@@ -262,7 +262,7 @@ fn writer_bridge_handles_short_writes_and_never_replays_failed_output() {
 fn ordered_walk_preserves_sorting_prunes_before_io_and_callbacks_are_unlocked() {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path()).unwrap();
-    for p in ["/a", "/b", "/prune", "/empty"] {
+    for p in ["/a", "/b", "/b/skipped", "/prune", "/empty"] {
         fs.create_dir(p).unwrap();
     }
     fs.write("/a/file", b"x").unwrap();
@@ -287,8 +287,14 @@ fn ordered_walk_preserves_sorting_prunes_before_io_and_callbacks_are_unlocked() 
             |listing, depth| {
                 assert!(fs.attrs(&listing.path).unwrap().is_dir());
                 assert_eq!(depth, usize::from(listing.path != Path::new("/")));
+                // Skipping /b must discard its staged child but retain /a.
+                let skip = listing.path == Path::new("/b");
                 paths.push(listing.path);
-                Ok(WalkControl::Continue)
+                Ok(if skip {
+                    WalkControl::SkipSubtree
+                } else {
+                    WalkControl::Continue
+                })
             },
         )
         .unwrap();

@@ -1306,34 +1306,39 @@ pub trait VfsiExt: Vfsi {
             }
             entries.sort_by(&mut order);
             let listing = DirectoryListing { path, entries };
-            let children: Vec<_> = listing
-                .entries
-                .iter()
-                .filter(|entry| entry.attrs().is_dir() && descend(entry))
-                .map(|entry| (entry.path().to_path_buf(), seeds.remove(entry.path())))
-                .collect();
+            // Stage directly on the DFS stack. Run descend in listing order
+            // and reverse only this directory's children after visitor approval.
+            let start = pending.len();
+            for entry in &listing.entries {
+                if entry.attrs().is_dir() && descend(entry) {
+                    pending.push((
+                        entry.path().to_owned(),
+                        depth + 1,
+                        seeds.remove(entry.path()),
+                    ));
+                }
+            }
             match visitor(listing, depth)? {
                 crate::api::WalkControl::Stop => {
                     return Ok(crate::api::TraversalCompletion::Stopped);
                 }
-                crate::api::WalkControl::SkipSubtree => continue,
+                crate::api::WalkControl::SkipSubtree => pending.truncate(start),
                 crate::api::WalkControl::Continue => {}
             }
-            if depth >= options.max_depth_or(Default::default()).get() && !children.is_empty() {
+            if pending.len() == start {
+                continue;
+            }
+            if depth >= options.max_depth_or(Default::default()).get() {
                 if !options.truncate_at_max_depth() {
                     return Err(crate::internal::errors::with_context(
                         std::io::Error::from_raw_os_error(libc::EFBIG),
                         "visit_dirs_ordered",
-                        &children[0].0,
+                        &pending[start].0,
                     ));
                 }
+                pending.truncate(start);
             } else {
-                pending.extend(
-                    children
-                        .into_iter()
-                        .rev()
-                        .map(|(child, cursor)| (child, depth + 1, cursor)),
-                );
+                pending[start..].reverse();
             }
         }
         Ok(crate::api::TraversalCompletion::Complete)
