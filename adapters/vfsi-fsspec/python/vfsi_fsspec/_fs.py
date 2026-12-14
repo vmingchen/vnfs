@@ -5452,8 +5452,8 @@ class _DeferredWriteFile:
         try:
             # Close codecs while their private spool can still accept trailers.
             if inherited:
-                # Never call an inherited codec here. Its destructor may
-                # still emit a trailer after the backing spool is gone.
+                # Detach the inherited spool before any codec finalization.
+                # Do not invoke arbitrary third-party codecs in the child.
                 stream = self._wrapper
                 if isinstance(stream, _TextIOWrapper):
                     stream = stream.buffer
@@ -5461,6 +5461,10 @@ class _DeferredWriteFile:
                     stream._closed = True
                     stream._owner_close_pending = False
                     stream._writer.owner = _DiscardedCodecOutput()
+                    # Python 3.14 warns before closing a collected gzip writer.
+                    if type(stream._stream) is gzip.GzipFile:
+                        stream._writer._failed = False  # Only the child sink remains.
+                        stream._stream.close()
             else:
                 self._finish_wrapper()
             if self._stage_owned:

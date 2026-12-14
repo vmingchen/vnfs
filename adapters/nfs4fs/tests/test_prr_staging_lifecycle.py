@@ -803,7 +803,8 @@ def test_removing_publication_alias_cannot_revive_stale_append(fs):
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
-def test_inherited_codec_discard_does_not_finalize_into_parent_spool(tmp_path):
+@pytest.mark.parametrize("mode", ["wb", "wt"])
+def test_inherited_codec_discard_does_not_finalize_into_parent_spool(tmp_path, mode):
     script = textwrap.dedent("""
         import gc
         import os
@@ -811,16 +812,20 @@ def test_inherited_codec_discard_does_not_finalize_into_parent_spool(tmp_path):
 
         import nfs4fs
 
+        mode = sys.argv[2]
+        def payload(text):
+            return text.encode() if mode == "wb" else text
+
         with nfs4fs.Nfs4FileSystem(
             backend="dummy", dummy_root=sys.argv[1],
             transaction_spool_threshold=2, skip_instance_cache=True,
         ) as fs:
             for codec in ("gzip", "bz2", "xz", "zip"):
                 with fs.transaction as transaction:
-                    writer = fs.open("/data", "wt", compression=codec)
-                    writer.write("parent")
+                    writer = fs.open("/data", mode, compression=codec)
+                    writer.write(payload("parent"))
                     writer.flush()
-                    writer.write(" tail")
+                    writer.write(payload(" tail"))
                     child = os.fork()
                     if child == 0:
                         errors = []
@@ -835,7 +840,7 @@ def test_inherited_codec_discard_does_not_finalize_into_parent_spool(tmp_path):
                     assert reader.read() == "parent tail"
         """)
     subprocess.run(
-        [sys.executable, "-c", script, str(tmp_path)],
+        [sys.executable, "-Werror::ResourceWarning", "-c", script, str(tmp_path), mode],
         check=True,
         timeout=15,
     )
@@ -889,3 +894,20 @@ def test_abandoned_transaction_closes_wrappers_before_spool(tmp_path, failed):
         timeout=15,
     )
     assert not (tmp_path / "data").exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_inherited_gzip_discard_after_parent_spool_failure(dummy_fs, monkeypatch):
+    def fail(data):
+        raise OSError(errno.ENOSPC, "spool full")
+
+    with pytest.raises(OSError) as error:
+        with dummy_fs.transaction as transaction:
+            writer = dummy_fs.open("/failed", "wb", compression="gzip")
+            monkeypatch.setattr(transaction.files[0]._spool, "write", fail)
+            with pytest.raises(OSError):
+                writer.write(b"payload")
+                writer.flush()
+            _run_transaction_child(lambda: transaction.complete(commit=False))
+    assert error.value.errno == errno.ENOSPC
+    assert not dummy_fs.exists("/failed")
