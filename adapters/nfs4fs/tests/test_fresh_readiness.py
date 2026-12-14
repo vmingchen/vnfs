@@ -1163,3 +1163,27 @@ def test_zip_append_rejected_before_mutation(dummy_fs, mode, route):
     assert fs.cat_file("/data.zip") == original
     with fs.open("/data.zip", "rb", compression="zip") as reader:
         assert reader.read() == b"original"
+
+
+def test_transaction_closes_zip_archive_after_encoding_error(dummy_fs, monkeypatch):
+    import zipfile
+
+    archives = []
+    initialize = zipfile.ZipFile.__init__
+
+    def track(archive, *args, **kwargs):
+        initialize(archive, *args, **kwargs)
+        archives.append(archive)
+
+    monkeypatch.setattr(zipfile.ZipFile, "__init__", track)
+    with pytest.raises(UnicodeEncodeError):
+        with dummy_fs.transaction:
+            writer = dummy_fs.open(
+                "/out.zip", "wt", compression="zip", encoding="ascii"
+            )
+            writer.write("prefix")
+            writer.write("é")
+    assert writer.closed
+    assert len(archives) == 1
+    assert archives[0].fp is None
+    assert not dummy_fs.exists("/out.zip")

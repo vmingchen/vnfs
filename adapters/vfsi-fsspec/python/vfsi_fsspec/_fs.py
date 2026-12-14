@@ -17,6 +17,7 @@ import tempfile
 import threading
 import uuid
 import weakref
+import zipfile
 from collections import Counter, OrderedDict, deque, namedtuple
 from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -32,6 +33,7 @@ from stringprep import in_table_b1, map_table_b2
 from unicodedata import normalize, unidata_version
 from urllib.parse import unquote, urlsplit
 
+from fsspec import compression as fsspec_compression
 from fsspec.caching import (
     AllBytes,
     BlockCache,
@@ -1282,7 +1284,8 @@ class _OwnedStream(io.IOBase):
 
     _input_floor = 0
 
-    def __init__(self, stream, owner, *, fs=None, path=None, writer=None):
+    def __init__(self, stream, owner, *, fs=None, path=None, writer=None, archive=None):
+        self._archive = archive
         self._stream = stream
         self._owner = owner
         self._writer = writer
@@ -1361,6 +1364,8 @@ class _OwnedStream(io.IOBase):
         try:
             with ExitStack() as stack:
                 stack.push(self._close_owner)
+                if self._archive is not None:
+                    stack.push(partial(_close_reader_on_exit, self._archive))
                 self._stream.close()
                 self._check_write_state()
         except BaseException as error:
@@ -1585,6 +1590,21 @@ def _codec_stream(codec, file, mode, *, fs=None, path=None):
         elif isinstance(file, _OwnedStream):
             file._input_floor = _CODEC_INPUT_FLOOR
     writer = None if mode == "r" else _CompleteWriter(file)
+    if (
+        writer is not None
+        and codec == "zip"
+        and compr[codec] is getattr(fsspec_compression, "unzip", None)
+    ):
+        # fsspec's default ZIP writer only closes the archive if member
+        # close succeeds. Own both so neither outlives the backing spool.
+        with ExitStack() as stack:
+            archive = _open_with_cleanup(stack, zipfile.ZipFile, writer, mode="w")
+            member = _open_with_cleanup(stack, archive.open, "file", mode="w")
+            result = _OwnedStream(
+                member, file, fs=fs, path=path, writer=writer, archive=archive
+            )
+            stack.pop_all()
+            return result
     stream = compr[codec](file if writer is None else writer, mode=mode)
     return _OwnedStream(stream, file, fs=fs, path=path, writer=writer)
 
