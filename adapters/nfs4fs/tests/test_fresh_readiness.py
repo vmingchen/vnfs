@@ -971,3 +971,63 @@ def test_raw_read_close_after_partial_progress(dummy_fs, monkeypatch):
         assert caught.value.read_prefix == b"ab"
         assert caught.value.read_offset == 0
         assert reader.tell() == 0
+
+
+@pytest.mark.parametrize(
+    "mode,compression", [("wt", None), ("wt", "gzip"), ("wb", "gzip")]
+)
+def test_transaction_finishes_open_scalar_wrapper(fs, mode, compression):
+    with fs.transaction:
+        writer = fs.open("/wrapped", mode, compression=compression)
+        writer.write("payload" if mode == "wt" else b"payload")
+        assert not fs.exists("/wrapped")
+    assert writer.closed
+    data = fs.cat_file("/wrapped")
+    assert (gzip.decompress(data) if compression else data) == b"payload"
+
+
+def test_transaction_rejects_caught_codec_close_failure(fs, monkeypatch):
+    fs.pipe_file("/wrapped", b"original")
+
+    def fail():
+        close()
+        raise OSError(errno.EIO, "codec finalization failed")
+
+    with pytest.raises(OSError, match="codec finalization failed"):
+        with fs.transaction:
+            writer = fs.open("/wrapped", "wb", compression="gzip")
+            writer.write(b"payload")
+            close = writer._stream.close
+            with monkeypatch.context() as patch:
+                patch.setattr(writer._stream, "close", fail)
+                with pytest.raises(OSError, match="codec finalization failed"):
+                    writer.close()
+    assert fs.cat_file("/wrapped") == b"original"
+
+
+def test_transaction_finishes_detached_codec(fs):
+    with fs.transaction:
+        writer = fs.open("/wrapped", "wt", compression="gzip")
+        writer.write("one")
+        binary = writer.detach()
+        binary.write(b"two")
+    assert binary.closed
+    assert gzip.decompress(fs.cat_file("/wrapped")) == b"onetwo"
+
+
+@pytest.mark.parametrize("mode", ["wb", "wt"])
+@pytest.mark.parametrize("retain", [True, False])
+def test_transaction_rollback_closes_codec(dummy_fs, mode, retain):
+    with pytest.raises(RuntimeError, match="abort"):
+        with dummy_fs.transaction:
+            writer = dummy_fs.open("/wrapped", mode, compression="gzip")
+            data = "text" if mode == "wt" else b"bytes"
+            writer.write(data)
+            if not retain:
+                del writer
+            raise RuntimeError("abort")
+    if retain:
+        assert writer.closed
+        with pytest.raises(ValueError):
+            writer.write(data)
+    assert not dummy_fs.exists("/wrapped")

@@ -1218,7 +1218,12 @@ class _TextIOWrapper(PickleableTextIOWrapper):
 
     def detach(self):
         owner = super().detach()
-        return owner.owner if isinstance(owner, _CompleteWriter) else owner
+        if isinstance(owner, _CompleteWriter):
+            owner = owner.owner
+        file = owner._owner if isinstance(owner, _OwnedStream) else owner
+        if isinstance(file, _DeferredWriteFile) and file._wrapper is self:
+            file._wrapper = None if file is owner else owner
+        return owner
 
     def write(self, data):
         if not self.closed:
@@ -1332,10 +1337,17 @@ class _OwnedStream(io.IOBase):
             return
         # Finalization can emit bytes. Retry only backing-file cleanup.
         self._closed = True
-        with ExitStack() as stack:
-            stack.push(self._close_owner)
-            self._stream.close()
-            self._check_write_state()
+        try:
+            with ExitStack() as stack:
+                stack.push(self._close_owner)
+                self._stream.close()
+                self._check_write_state()
+        except BaseException as error:
+            # A caught trailer failure must still prevent publication.
+            owner = self._owner
+            if isinstance(owner, _DeferredWriteFile) and owner._staging_error is None:
+                owner._staging_error = error
+            raise
 
     def __enter__(self):
         self._check_open()
@@ -1584,6 +1596,10 @@ def _open_with_wrappers(fs, opener, path, mode="rb", compression=None, **kwargs)
                 )
             if text:
                 stream = _TextIOWrapper(stream, **text_kwargs)
+            if isinstance(file, _DeferredWriteFile):
+                # fsspec enrolls the binary spool, but pending text and
+                # compression trailers belong to the outermost stream.
+                file._wrapper = stream
             stack.pop_all()
             return stream
     except BaseException as primary:
@@ -4961,6 +4977,7 @@ class _DeferredWriteFile:
             self._prepared = False
             self._stage_owned = False
             self._staging_error = None
+            self._wrapper = None
             self._published = False
             self._publication_attempt = 0
             self._stale_append = False
@@ -5076,6 +5093,7 @@ class _DeferredWriteFile:
             return
         # The spool is retained until the transaction prepares or discards it.
         self._closed = True
+        self._wrapper = None
 
     @staticmethod
     def discard_many(files):
@@ -5088,6 +5106,15 @@ class _DeferredWriteFile:
         if error is not None:
             raise error
 
+    def _finish_wrapper(self):
+        wrapper, self._wrapper = self._wrapper, None
+        if wrapper is not None:
+            try:
+                wrapper.close()
+            except BaseException as error:
+                self._staging_error = error
+                raise
+
     def prepare(self):
         """Upload to a same-directory temporary file without exposing target."""
         self._check_staging_state()
@@ -5096,6 +5123,8 @@ class _DeferredWriteFile:
             return
         if self._prepared or self._published or self._committed:
             return
+        self._finish_wrapper()
+        self._check_staging_state()
         if "x" in self.mode and self._run_scalar(self.fs.exists, self.path):
             raise FileExistsError(errno.EEXIST, "File exists", self.path)
         try:
@@ -5337,14 +5366,17 @@ class _DeferredWriteFile:
         # Revoke publication before either cleanup step can fail. Transaction
         # completion may retry cleanup but must never publish discarded bytes.
         self._discard_pending = True
-        self._closed = True
         self._prepared = False
-        if self._pid != os.getpid():
+        inherited = self._pid != os.getpid()
+        if inherited:
             # The parent still owns any remote stage. The rolled spool has
             # no pending buffered writes, so closing this copy is local.
             self._stage_owned = False
         primary = None
         try:
+            # Close codecs while their private spool can still accept trailers.
+            if not inherited:
+                self._finish_wrapper()
             if self._stage_owned:
                 try:
                     self._run_scalar(self.fs.rm, self.temp_path)
@@ -5355,6 +5387,8 @@ class _DeferredWriteFile:
             primary = error
             raise
         finally:
+            self._closed = True
+            self._wrapper = None
             try:
                 self._spool.close()
             except BaseException as cleanup:
