@@ -1848,6 +1848,36 @@ fn c_vector_reads_never_copy_beyond_the_requested_output_length() {
 }
 
 #[test]
+fn c_rejects_completions_that_overflow_the_end_offset() {
+    let file = FileOperand::from_fd(1);
+    let reads = [ReadOp::at(file.clone(), u64::MAX, 1)];
+    let writes: [WriteOp<&FileOperand, &[u8]>; 1] =
+        [WriteOp::new(&file, vfsi_sync::VfOffset::At(u64::MAX), b"x")];
+    for count in 0..=1 {
+        let read = vfsi_sync::ReadOutput {
+            file: file.clone(),
+            offset: u64::MAX,
+            data: vec![0; count],
+            eof: true,
+        };
+        let write = vfsi_sync::WriteOutput {
+            file: file.clone(),
+            offset: u64::MAX,
+            bytes_written: count,
+            stable: true,
+        };
+        assert_eq!(
+            super::io::validate_c_read_results(&reads, &[read]).is_ok(),
+            count == 0
+        );
+        assert_eq!(
+            super::io::validate_c_write_results(&writes, &[write]).is_ok(),
+            count == 0
+        );
+    }
+}
+
+#[test]
 fn zero_length_read_rejects_spurious_eof() {
     let file = FileOperand::from_fd(1);
     let requests = [ReadOp::at(file.clone(), 7, 0)];

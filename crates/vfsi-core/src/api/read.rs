@@ -453,27 +453,25 @@ pub fn consume_ops<'a, H: crate::api::FileHandle + 'a, R, B>(
         return Ok(expected);
     }
     if buffer_count == 0 {
-        let allocated = read_phase(owned(&owned_ops, remaining), owned_ops.len())
+        return Ok(read_phase(owned(&owned_ops, remaining), owned_ops.len())
             .into_iter()
             .enumerate()
-            .map(|(local, result)| {
-                let index = if mixed { owned_indices[local] } else { local };
-                let whole = matches!(owned_ops[local].source, Source::Whole(_));
+            .map(|(index, result)| {
+                let whole = matches!(owned_ops[index].source, Source::Whole(_));
                 let bounds = if whole {
                     None
                 } else {
                     Some(compact_bounds[index])
                 };
-                let result = checked_read(
+                checked_read(
                     result.map(|read| ReadOutput::owned(read.offset, read.data, read.eof)),
                     false,
                     bounds,
                     whole,
                     &mut remaining,
-                );
-                (index, result)
-            });
-        return Ok(allocated.map(|(_, result)| result).collect());
+                )
+            })
+            .collect());
     }
     // The iterator borrows bounds from expected. Keep the mutable output update
     // in the same pass after reading that input's original bounds.
@@ -559,6 +557,7 @@ fn checked_read(
             && expected.is_none_or(|(offset, length)| {
                 read.offset() == offset
                     && read.bytes_read() <= length
+                    && (length != 0 || !read.eof())
                     && (result.is_err() || length == 0 || read.bytes_read() != 0 || read.eof())
             })
             && (!whole || read.offset() == 0 && (result.is_err() || read.eof()));
@@ -743,6 +742,30 @@ mod option_layout_tests {
 #[cfg(test)]
 mod compact_read_tests {
     use super::*;
+    #[test]
+    fn zero_length_ranges_do_not_establish_whole_file_eof() {
+        let mut remaining = 0;
+        for eof in [true, false] {
+            let owned = ReadOutput::owned(0, Vec::new(), eof);
+            let buffered = ReadOutput::buffered(0, 0, eof);
+            assert_eq!(
+                ReadBounds::Range(0, 0)
+                    .check_success(owned, &mut remaining)
+                    .is_err(),
+                eof
+            );
+            assert_eq!(
+                ReadBounds::Buffered(0, 0)
+                    .check_success(buffered, &mut remaining)
+                    .is_err(),
+                eof
+            );
+        }
+        ReadBounds::Whole(1)
+            .check_success(ReadOutput::owned(0, Vec::new(), true), &mut remaining)
+            .unwrap();
+    }
+
     #[test]
     fn compact_read_results_preserve_owned_and_buffered_empty_progress() {
         if cfg!(target_pointer_width = "64") {

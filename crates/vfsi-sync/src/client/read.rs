@@ -400,6 +400,11 @@ fn validate_read_error(
             error.state() != FailureState::NotAttempted
                 && progress.data().is_some() == owned
                 && progress.bytes_read() <= length
+                && (length != 0 || !progress.eof())
+                && progress
+                    .offset()
+                    .checked_add(progress.bytes_read() as u64)
+                    .is_some()
                 && match offset {
                     VfOffset::At(offset) => progress.offset() == offset,
                     _ => true,
@@ -414,5 +419,24 @@ fn validate_read_error(
             vfsi_core::internal::errors::invalid_reply("invalid read failure progress"),
             None,
         )
+    }
+}
+
+#[test]
+fn failed_read_drops_an_overflowing_prefix() {
+    use vfsi_core::{FailureState, IoProgress, OpError, api::ReadOutput};
+    for owned in [false, true] {
+        let progress = if owned {
+            ReadOutput::owned(u64::MAX, vec![1], false)
+        } else {
+            ReadOutput::buffered(u64::MAX, 1, false)
+        };
+        let failure = OpError::failed(
+            std::io::Error::other("failed"),
+            Some(IoProgress::Read(progress)),
+        );
+        let error = validate_read_error(VfOffset::At(u64::MAX), 1, failure, owned);
+        assert_eq!(error.state(), FailureState::Unknown);
+        assert!(error.progress().is_none());
     }
 }

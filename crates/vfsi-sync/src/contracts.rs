@@ -146,6 +146,13 @@ fn validate_reads<T>(
                 format!("result offset {offset} does not match {expected}"),
             ));
         }
+        if offset.checked_add(bytes_read as u64).is_none() {
+            return Err(contract_error(
+                operation,
+                Some(index),
+                "read offset overflow",
+            ));
+        }
         if request.length == 0 && eof {
             return Err(contract_error(
                 operation,
@@ -187,6 +194,17 @@ pub(crate) fn validate_write_results(
                     result.bytes_written,
                     request.data().len()
                 ),
+            ));
+        }
+        if result
+            .offset
+            .checked_add(result.bytes_written as u64)
+            .is_none()
+        {
+            return Err(contract_error(
+                operation,
+                Some(index),
+                "write offset overflow",
             ));
         }
         if let VfOffset::At(expected) = request.offset()
@@ -245,6 +263,38 @@ mod contract_tests {
             checked_seek_offset(0, -1).unwrap_err().raw_os_error(),
             Some(libc::EINVAL)
         );
+    }
+
+    #[test]
+    fn completion_end_must_fit_in_the_offset_domain() {
+        let file = FileOperand::from_fd(3);
+        let reads = [ReadOp::at(file.clone(), u64::MAX, 1)];
+        let writes: [WriteOp<&FileOperand, &[u8]>; 1] =
+            [WriteOp::new(&file, VfOffset::At(u64::MAX), b"x")];
+        for count in 0..=1 {
+            let read = ReadIntoResult {
+                file: file.clone(),
+                offset: u64::MAX,
+                bytes_read: count,
+                eof: true,
+            };
+            let write = WriteOutput {
+                file: file.clone(),
+                offset: u64::MAX,
+                bytes_written: count,
+                stable: true,
+            };
+            for result in [
+                validate_read_into_results("test", &reads, &[read]),
+                validate_write_results("test", &writes, &[write]),
+            ] {
+                if count == 0 {
+                    result.unwrap();
+                } else {
+                    assert_contract_error(result.unwrap_err(), Some(0), "offset overflow");
+                }
+            }
+        }
     }
 
     #[test]

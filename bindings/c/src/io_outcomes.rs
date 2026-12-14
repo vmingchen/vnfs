@@ -170,6 +170,11 @@ pub unsafe extern "C" fn vfsi_preadv_ex(
                                 if valid_state
                                     && read.offset() == ops[index].offset
                                     && read.bytes_read() <= ops[index].len
+                                    && (ops[index].len != 0 || !read.eof())
+                                    && read
+                                        .offset()
+                                        .checked_add(read.bytes_read() as u64)
+                                        .is_some()
                                     && read.data().is_some() =>
                             {
                                 let bytes = read.data().expect("validated owned prefix");
@@ -303,16 +308,6 @@ pub unsafe extern "C" fn vfsi_pwritev_ex(
                     std::slice::from_ref(&value),
                 )
                 .map_err(|cause| OpError::unknown(cause, None))?;
-                if value
-                    .offset
-                    .checked_add(value.bytes_written as u64)
-                    .is_none()
-                {
-                    return Err(OpError::unknown(
-                        invalid_backend_reply("write offset overflow"),
-                        None,
-                    ));
-                }
                 Ok(value)
             });
             match outcome {

@@ -25,6 +25,15 @@ pub(super) fn validate_c_read_results(
                 read.length,
             )));
         }
+        if result
+            .offset
+            .checked_add(result.data.len() as u64)
+            .is_none()
+        {
+            return Err(invalid_backend_reply(format!(
+                "vread_impl result {index} offset overflow"
+            )));
+        }
         if let vfsi_sync::VfOffset::At(expected) = read.offset {
             if result.offset != expected {
                 return Err(invalid_backend_reply(format!(
@@ -69,6 +78,15 @@ pub(super) fn validate_c_write_results(
                 "vwrite_impl result {index} reported {} bytes written for a {}-byte write",
                 result.bytes_written,
                 write.data().len(),
+            )));
+        }
+        if result
+            .offset
+            .checked_add(result.bytes_written as u64)
+            .is_none()
+        {
+            return Err(invalid_backend_reply(format!(
+                "vwrite_impl result {index} offset overflow"
             )));
         }
         if let vfsi_sync::VfOffset::At(expected) = write.offset() {

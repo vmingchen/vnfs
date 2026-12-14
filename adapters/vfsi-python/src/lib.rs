@@ -595,6 +595,7 @@ fn valid_read_failure(error: &vfsi_core::OpError, op: &ReadOp) -> bool {
                 && read.data().is_some()
                 && !matches!(op.offset, VfOffset::At(offset) if read.offset() != offset)
                 && read.bytes_read() <= op.length
+                && (op.length != 0 || !read.eof())
                 && read
                     .offset()
                     .checked_add(read.bytes_read() as u64)
