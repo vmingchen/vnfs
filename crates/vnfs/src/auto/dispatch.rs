@@ -785,38 +785,16 @@ impl Auto {
                 .with_context("vcopy", to)));
             }
         }
-        let mut start = 0;
-        while start < pairs.len() {
-            let end = cohort_end(&sources, start);
-            let indices: Vec<_> = (start..end)
-                .filter(|&index| slots[index].is_none())
-                .collect();
-            let batch: Vec<_> = indices
-                .iter()
-                .map(|&index| (sources[index].path.as_path(), targets[index].path.as_path()))
-                .collect();
-            let result = if batch.is_empty() {
-                Ok(Vec::new())
-            } else {
-                match &sources[start].route {
-                    Route::Posix => self.mounted.vcopy(&batch, options),
-                    Route::Nfs(connection) => connection.client.vcopy(&batch, options),
-                }
-            };
-            for (index, result) in indices
-                .iter()
-                .copied()
-                .zip(route_results(result, indices.len()))
-            {
-                slots[index] =
-                    Some(result.map_err(|error| error.with_context("vcopy", pairs[index].1)));
-            }
-            start = end;
-        }
-        Ok(slots
-            .into_iter()
-            .map(|slot| slot.expect("all copy routes assigned"))
-            .collect())
+        dispatch_pairs(
+            &sources,
+            &targets,
+            slots,
+            |route, batch| match route {
+                Route::Posix => self.mounted.vcopy(batch, options),
+                Route::Nfs(connection) => connection.client.vcopy(batch, options),
+            },
+            |index, error| error.with_context("vcopy", pairs[index].1),
+        )
     }
 
     pub(crate) fn directory_page_batch_size(&self, paths: &[&Path]) -> VfResult<usize> {
@@ -1623,38 +1601,16 @@ impl Auto {
                 ));
             }
         }
-        let mut start = 0;
-        while start < pairs.len() {
-            let end = cohort_end(&sources, start);
-            let indices: Vec<_> = (start..end)
-                .filter(|&index| slots[index].is_none())
-                .collect();
-            let batch: Vec<_> = indices
-                .iter()
-                .map(|&index| (sources[index].path.as_path(), targets[index].path.as_path()))
-                .collect();
-            let result = if batch.is_empty() {
-                Ok(Vec::new())
-            } else {
-                match &sources[start].route {
-                    Route::Posix => self.mounted.vrename(&batch, options),
-                    Route::Nfs(connection) => connection.client.vrename(&batch, options),
-                }
-            };
-            for (index, result) in indices
-                .iter()
-                .copied()
-                .zip(route_results(result, indices.len()))
-            {
-                slots[index] =
-                    Some(result.map_err(|error| error.with_context("vrename", pairs[index].0)));
-            }
-            start = end;
-        }
-        Ok(slots
-            .into_iter()
-            .map(|slot| slot.expect("all rename routes assigned"))
-            .collect())
+        dispatch_pairs(
+            &sources,
+            &targets,
+            slots,
+            |route, batch| match route {
+                Route::Posix => self.mounted.vrename(batch, options),
+                Route::Nfs(connection) => connection.client.vrename(batch, options),
+            },
+            |index, error| error.with_context("vrename", pairs[index].0),
+        )
     }
 }
 
@@ -1670,6 +1626,43 @@ pub(super) fn project_nfs_child(
             vfsi_core::internal::errors::invalid_reply("invalid NFS directory page child path")
         })?;
     Ok(public_root.join(name))
+}
+
+// Keep contiguous backend runs in input order. Slots populated during
+// preflight already carry their own errors and must never be dispatched.
+fn dispatch_pairs(
+    sources: &[Resolved],
+    targets: &[Resolved],
+    mut slots: Vec<Option<vfsi_core::OpResult<()>>>,
+    mut dispatch: impl FnMut(&Route, &[(&Path, &Path)]) -> vfsi_core::VecResult<()>,
+    context: impl Fn(usize, vfsi_core::OpError) -> vfsi_core::OpError,
+) -> vfsi_core::VecResult<()> {
+    let mut start = 0;
+    let mut batch = Vec::new();
+    while start < sources.len() {
+        let end = cohort_end(sources, start);
+        batch.clear();
+        for index in start..end {
+            if slots[index].is_none() {
+                batch.push((sources[index].path.as_path(), targets[index].path.as_path()));
+            }
+        }
+        if !batch.is_empty() {
+            let results = route_results(dispatch(&sources[start].route, &batch), batch.len());
+            let pending = slots[start..end]
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, slot)| slot.is_none());
+            for ((offset, slot), result) in pending.zip(results) {
+                *slot = Some(result.map_err(|error| context(start + offset, error)));
+            }
+        }
+        start = end;
+    }
+    Ok(slots
+        .into_iter()
+        .map(|slot| slot.expect("all pair routes assigned"))
+        .collect())
 }
 
 fn cohort_end(resolved: &[Resolved], start: usize) -> usize {
