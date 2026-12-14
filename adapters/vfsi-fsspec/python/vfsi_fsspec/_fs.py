@@ -122,7 +122,7 @@ def _same_host(first, second):
 
 def _normalize_mode(mode, *, compression=None):
     """Collapse 'b'/'t' characters: 'rt'/'r'/'rb' -> 'r', 'wb+' -> 'w+', ..."""
-    if type(mode) is str and mode in ("rb", "wb", "ab", "xb"):
+    if compression is None and type(mode) is str and mode in ("rb", "wb", "ab", "xb"):
         return mode[0]
     if not isinstance(mode, str):
         raise TypeError("mode must be a string")
@@ -138,6 +138,10 @@ def _normalize_mode(mode, *, compression=None):
         "x+",
     ):
         raise ValueError(f"unsupported mode: {mode!r}")
+    if compression == "zip" and base == "a":
+        # fsspec creates a fresh archive and backpatches its directory.
+        # Append-only writes would place those updates at EOF instead.
+        raise NotImplementedError("ZIP append is unsupported")
     if compression is not None and base.endswith("+"):
         raise NotImplementedError("compressed update modes are unsupported")
     return base

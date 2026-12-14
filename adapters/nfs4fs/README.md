@@ -487,6 +487,9 @@ visible when the TTL expires or when the caller requests a refresh. Use
   Outside a transaction, a later write or callback failure can leave an empty
   or partially written file. Cleanup closes the descriptor but does not unlink
   the destination, which may have been replaced by another writer.
+- ZIP append is unsupported. When `fs.open` or `fs.open_many` resolves ZIP
+  compression, append mode raises `NotImplementedError` before opening writers.
+  Write a new ZIP archive to a separate path to replace its contents.
 - `fs.open(..., compression=...)` uses the adapter's codec handling and
   decoded read limit. The shared engine also applies those limits to
   `fsspec.open()` and `fsspec.core.OpenFile` for the `nfs4` and `vfsi` protocols,

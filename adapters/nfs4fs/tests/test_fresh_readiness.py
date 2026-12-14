@@ -1135,3 +1135,31 @@ def test_transaction_cleanup_preserves_encoder_cause(dummy_fs, monkeypatch, caug
                     raise
     assert error.value.__cause__ is cause
     assert not dummy_fs.exists("/wrapped")
+
+
+@pytest.mark.parametrize("mode", ["ab", "at"])
+@pytest.mark.parametrize("route", ["direct", "transaction", "group"])
+def test_zip_append_rejected_before_mutation(dummy_fs, mode, route):
+    from contextlib import nullcontext
+
+    fs = dummy_fs
+    with fs.open("/data.zip", "wb", compression="zip") as writer:
+        writer.write(b"original")
+    original = fs.cat_file("/data.zip")
+    fs.pipe_file("/other", b"keep")
+    with fs.transaction if route == "transaction" else nullcontext():
+        with pytest.raises(NotImplementedError, match="ZIP append"):
+            if route == "group":
+                fs.open_many(
+                    [
+                        OpenFile(fs, "/other", "wb"),
+                        OpenFile(fs, "/data.zip", mode, compression="zip"),
+                    ]
+                )
+            else:
+                with fs.open("/data.zip", mode, compression="infer") as writer:
+                    writer.write(b"new" if mode == "ab" else "new")
+    assert fs.cat_file("/other") == b"keep"
+    assert fs.cat_file("/data.zip") == original
+    with fs.open("/data.zip", "rb", compression="zip") as reader:
+        assert reader.read() == b"original"
