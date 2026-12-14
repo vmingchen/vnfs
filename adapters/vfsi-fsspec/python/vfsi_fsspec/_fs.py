@@ -5055,6 +5055,10 @@ class _DeferredWriteFile:
         if getattr(self, "_wrapper", None) is not None:
             with suppress(BaseException):
                 self._finish_wrapper()
+        spool = getattr(self, "_spool", None)
+        if spool is not None:
+            with suppress(BaseException):
+                spool.close()
 
     def _run_scalar(self, operation, *args):
         try:

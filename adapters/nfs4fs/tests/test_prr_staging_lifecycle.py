@@ -877,7 +877,14 @@ def test_abandoned_transaction_closes_wrappers_before_spool(tmp_path, failed):
             assert not errors, (codec, errors)
         """)
     subprocess.run(
-        [sys.executable, "-c", script, str(tmp_path), str(failed)],
+        [
+            sys.executable,
+            "-Werror::ResourceWarning",
+            "-c",
+            script,
+            str(tmp_path),
+            str(failed),
+        ],
         check=True,
         timeout=15,
     )
