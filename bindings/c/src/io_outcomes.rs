@@ -108,13 +108,7 @@ pub unsafe extern "C" fn vfsi_preadv_ex(
         }
         // SAFETY: the live, aligned records now have every field initialized.
         let ops = unsafe { std::slice::from_raw_parts_mut(ops, count) };
-        let mut invalid_payload = None;
-        for (index, op) in ops.iter().enumerate() {
-            if op.len > 0 && op.buf.is_null() && invalid_payload.is_none() {
-                invalid_payload = Some(index);
-            }
-        }
-        if let Some(index) = invalid_payload {
+        if let Some(index) = ops.iter().position(|op| op.len > 0 && op.buf.is_null()) {
             return vfsi_result::invalid(index, "null payload");
         }
         let table = match lock_or_io(&fs.files) {
@@ -251,13 +245,7 @@ pub unsafe extern "C" fn vfsi_pwritev_ex(
         }
         // SAFETY: the live, aligned records now have every field initialized.
         let ops = unsafe { std::slice::from_raw_parts_mut(ops, count) };
-        let mut invalid_payload = None;
-        for (index, op) in ops.iter().enumerate() {
-            if op.len > 0 && op.buf.is_null() && invalid_payload.is_none() {
-                invalid_payload = Some(index);
-            }
-        }
-        if let Some(index) = invalid_payload {
+        if let Some(index) = ops.iter().position(|op| op.len > 0 && op.buf.is_null()) {
             return vfsi_result::invalid(index, "null payload");
         }
         let table = match lock_or_io(&fs.files) {

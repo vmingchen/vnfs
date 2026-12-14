@@ -33,6 +33,11 @@ pub(super) fn validate_c_read_results(
                 )));
             }
         }
+        if read.length == 0 && result.eof {
+            return Err(invalid_backend_reply(format!(
+                "vread_impl result {index} reported EOF for a zero-length read",
+            )));
+        }
         if read.length != 0 && result.data.is_empty() && !result.eof {
             return Err(invalid_backend_reply(format!(
                 "vread_impl result {index} made no progress without EOF",

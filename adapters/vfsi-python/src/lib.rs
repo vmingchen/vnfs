@@ -558,6 +558,12 @@ fn validate_read_completion(
             ),
         ));
     }
+    if op.length == 0 && result.eof {
+        return Err(contract_error(
+            operation,
+            format!("result {index} reported EOF for a zero-length read"),
+        ));
+    }
     if result.data.len() > op.length {
         return Err(contract_error(
             operation,
@@ -4074,6 +4080,7 @@ mod tests {
         };
         assert!(read(0, 1, vec![], false).is_err());
         assert!(read(0, 0, vec![], false).is_ok());
+        assert!(read(0, 0, vec![], true).is_err());
         assert!(read(0, 1, vec![], true).is_ok());
         assert!(read(u64::MAX, 1, vec![1], true).is_err());
     }

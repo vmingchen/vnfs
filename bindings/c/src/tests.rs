@@ -1848,6 +1848,21 @@ fn c_vector_reads_never_copy_beyond_the_requested_output_length() {
 }
 
 #[test]
+fn zero_length_read_rejects_spurious_eof() {
+    let file = FileOperand::from_fd(1);
+    let requests = [ReadOp::at(file.clone(), 7, 0)];
+    let mut results = [vfsi_sync::ReadOutput {
+        file,
+        offset: 7,
+        data: Vec::new(),
+        eof: false,
+    }];
+    super::io::validate_c_read_results(&requests, &results).unwrap();
+    results[0].eof = true;
+    assert!(super::io::validate_c_read_results(&requests, &results).is_err());
+}
+
+#[test]
 fn c_vector_reads_reject_malformed_backend_results_before_copying() {
     for malformed_reply in [
         MalformedReply::ReadWrongFile,
