@@ -184,6 +184,7 @@ fn mixed_dispatch_keeps_order_and_error_indices_with_unknown_iterator_lengths() 
     for count in [3, 32, 1024] {
         for buffered_first in [false, true] {
             for fail in [false, true] {
+                // Zero-length reads do not probe EOF in either dispatch phase.
                 let mut buffers = vec![[]; count];
                 let ops = buffers
                     .iter_mut()
@@ -219,7 +220,7 @@ fn mixed_dispatch_keeps_order_and_error_indices_with_unknown_iterator_lengths() 
                                 Ok(OwnedReadResult {
                                     offset,
                                     data: Vec::new(),
-                                    eof: true,
+                                    eof: false,
                                 })
                             })
                             .collect())
@@ -232,7 +233,7 @@ fn mixed_dispatch_keeps_order_and_error_indices_with_unknown_iterator_lengths() 
                                 Ok(ReadIntoResult {
                                     offset,
                                     bytes_read: 0,
-                                    eof: true,
+                                    eof: false,
                                 })
                             })
                             .collect())
