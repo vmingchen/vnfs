@@ -1138,6 +1138,15 @@ def _record_staging_error(owner, error):
         owner._staging_error = error
 
 
+class _DiscardedCodecOutput(io.BytesIO):
+    """Child-only sink for inherited codec destructors, including ZIP seeks."""
+
+    def write(self, data):
+        # A trailer can follow a seek to a large offset in the parent file.
+        # Never allocate space for that offset or touch the parent's spool.
+        return memoryview(data).nbytes
+
+
 class _CompleteWriter:
     """Supply the complete writes expected by text encoders and codecs."""
 
@@ -5431,7 +5440,17 @@ class _DeferredWriteFile:
         primary = None
         try:
             # Close codecs while their private spool can still accept trailers.
-            if not inherited:
+            if inherited:
+                # Never call an inherited codec here. Its destructor may
+                # still emit a trailer after the backing spool is gone.
+                stream = self._wrapper
+                if isinstance(stream, _TextIOWrapper):
+                    stream = stream.buffer
+                if isinstance(stream, _OwnedStream) and stream._writer is not None:
+                    stream._closed = True
+                    stream._owner_close_pending = False
+                    stream._writer.owner = _DiscardedCodecOutput()
+            else:
                 self._finish_wrapper()
             if self._stage_owned:
                 try:

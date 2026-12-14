@@ -800,3 +800,42 @@ def test_removing_publication_alias_cannot_revive_stale_append(fs):
             writer.commit()
             fs.rm("/alias")
     assert fs.cat_file("/dir/file") == b"published"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_inherited_codec_discard_does_not_finalize_into_parent_spool(tmp_path):
+    script = textwrap.dedent("""
+        import gc
+        import os
+        import sys
+
+        import nfs4fs
+
+        with nfs4fs.Nfs4FileSystem(
+            backend="dummy", dummy_root=sys.argv[1],
+            transaction_spool_threshold=2, skip_instance_cache=True,
+        ) as fs:
+            for codec in ("gzip", "bz2", "xz", "zip"):
+                with fs.transaction as transaction:
+                    writer = fs.open("/data", "wt", compression=codec)
+                    writer.write("parent")
+                    writer.flush()
+                    writer.write(" tail")
+                    child = os.fork()
+                    if child == 0:
+                        errors = []
+                        sys.unraisablehook = lambda args: errors.append(str(args.exc_value))
+                        transaction.complete(commit=False)
+                        closed = writer.closed
+                        del writer
+                        gc.collect()
+                        os._exit(int(not closed or bool(errors)))
+                    assert os.waitpid(child, 0)[1] == 0, codec
+                with fs.open("/data", "rt", compression=codec) as reader:
+                    assert reader.read() == "parent tail"
+        """)
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        check=True,
+        timeout=15,
+    )
