@@ -3646,3 +3646,48 @@ def test_partial_final_block_does_not_probe_past_snapshot(
         assert reader.read(1) == b"i"
         assert reader.read(1) == b"j"
     assert calls == [(8, 2)]
+
+
+@pytest.mark.parametrize("mode", ["wb", "ab", "r+b"])
+def test_binary_writelines_completes_short_writes(dummy_fs, monkeypatch, mode):
+    fs = dummy_fs
+    fs.pipe_file("/lines", b"old")
+    method = "write_positioned" if mode == "ab" else "pwrite"
+    write = getattr(fs._client, method)
+
+    def short_write(fd, data, *args):
+        return write(fd, data[:1], *args)
+
+    monkeypatch.setattr(fs._client, method, short_write)
+    with fs.open("/lines", mode) as stream:
+        lines = iter([b"abc", b"", memoryview(b"defg").cast("H")])
+        assert stream.writelines(lines) is None
+    assert fs.cat_file("/lines") == (b"old" if mode == "ab" else b"") + b"abcdefg"
+    with pytest.raises(ValueError):
+        stream.writelines([])
+
+
+def test_binary_writelines_stops_on_zero_progress(dummy_fs, monkeypatch):
+    monkeypatch.setattr(dummy_fs._client, "pwrite", lambda *args: 0)
+    lines = iter([b"abc", b"def"])
+    with dummy_fs.open("/lines", "wb") as stream:
+        with pytest.raises(OSError) as caught:
+            stream.writelines(lines)
+        assert caught.value.errno == errno.EIO
+    assert next(lines) == b"def"
+
+
+@pytest.mark.parametrize("transactional", [False, True])
+def test_binary_writelines_buffered_and_staged(dummy_fs, transactional):
+    from contextlib import nullcontext
+
+    fs = dummy_fs
+    fs.pipe_file("/lines", b"old")
+    with fs.transaction if transactional else nullcontext():
+        with fs.open("/lines", "wb", write_buffering=True, block_size=2) as stream:
+            stream.writelines(iter([b"abc", bytearray(b"de"), b"f"]))
+        if transactional:
+            assert fs.cat_file("/lines") == b"old"
+    assert fs.cat_file("/lines") == b"abcdef"
+    with pytest.raises(ValueError):
+        stream.writelines([])

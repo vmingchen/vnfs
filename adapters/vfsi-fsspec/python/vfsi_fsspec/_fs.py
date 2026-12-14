@@ -1066,6 +1066,20 @@ def _write_fully(
             on_progress(written)
 
 
+def _write_lines(stream, lines):
+    if stream.closed:
+        raise ValueError("I/O operation on closed file")
+    # IOBase ignores short write counts. Complete each line before
+    # advancing the iterator, measuring typed buffers in bytes.
+    for line in lines:
+        if type(line) is not bytes:
+            line = bytes(memoryview(line))
+        if line:
+            _write_fully(stream, line)
+        else:
+            stream.write(line)  # Preserve write-state checks for empty lines.
+
+
 class _WriteSpool(tempfile.SpooledTemporaryFile):
     """Keep the rolled spool free of userspace writes and locks at fork."""
 
@@ -3598,6 +3612,9 @@ class VfsiFile(AbstractBufferedFile):
             return self._raw.readinto(b)
         return super().readinto(_writable_byte_view(b))
 
+    def writelines(self, lines, /):
+        _write_lines(self, lines)
+
     def write(self, data):
         if self.closed:
             raise ValueError("I/O operation on closed file")
@@ -5006,6 +5023,9 @@ class _DeferredWriteFile:
 
     def seekable(self):
         return True
+
+    def writelines(self, lines, /):
+        _write_lines(self, lines)
 
     def write(self, data):
         if self._closed:
