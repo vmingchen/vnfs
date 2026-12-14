@@ -359,6 +359,7 @@ enum MalformedReply {
     ListingMissingName,
     ListingNulDirectory,
     ReadMiddleTransport,
+    ReadIgnoreBudget,
     ReadReject,
     WriteReject,
     ReadPanic,
@@ -585,6 +586,26 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
         } else {
             Ok(())
         }
+    }
+
+    fn vread_all_with_options_impl(
+        &mut self,
+        files: &[FileOperand],
+        options: vfsi_sync::ReadAllOptions,
+    ) -> vfsi_sync::VecResult<Vec<u8>> {
+        if self.malformed_reply == Some(MalformedReply::ReadIgnoreBudget) {
+            return Ok(files
+                .iter()
+                .map(|file| {
+                    Ok(if file.path() == Some(Path::new("/empty")) {
+                        Vec::new()
+                    } else {
+                        vec![1]
+                    })
+                })
+                .collect());
+        }
+        vfsi_sync::backend::helpers::vread_all_with_options_impl_default(self, files, options)
     }
 
     fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
@@ -4275,6 +4296,40 @@ fn independent_io_fixture(malformed_reply: MalformedReply) -> *mut vfsi_fs {
         );
     }
     fs
+}
+
+#[test]
+fn read_paths_checks_the_complete_batch_before_any_callback() {
+    unsafe extern "C" fn count(
+        _: *const c_char,
+        _: *const u8,
+        _: usize,
+        user: *mut c_void,
+    ) -> bool {
+        // SAFETY: this callback receives the exclusive counter below.
+        unsafe { *user.cast::<usize>() += 1 };
+        true
+    }
+    let fs = independent_io_fixture(MalformedReply::ReadIgnoreBudget);
+    for (path, budget, expected_calls) in [(c"/data", 1, 0), (c"/data", 2, 2), (c"/empty", 0, 2)] {
+        let paths = [path.as_ptr(); 2];
+        let mut calls = 0usize;
+        // SAFETY: the fixture, path array and counter remain live throughout the call.
+        let result = unsafe {
+            vfsi_read_paths_with_limit(
+                fs,
+                paths.as_ptr(),
+                paths.len(),
+                budget,
+                Some(count),
+                (&mut calls as *mut usize).cast(),
+            )
+        };
+        assert_eq!(result == 0, expected_calls != 0);
+        assert_eq!(calls, expected_calls);
+    }
+    // SAFETY: all calls have completed and the fixture is no longer used.
+    unsafe { vfsi_free(fs) };
 }
 
 #[test]

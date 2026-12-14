@@ -770,11 +770,7 @@ pub unsafe extern "C" fn vfsi_read_paths_with_limit(
     ffi_guard!(libc::EIO, {
         // SAFETY: non-null inputs point to live, aligned ABI objects for this call;
         // mutable outputs are exclusive.
-        let (Some(fs), false, false) = (unsafe { fs.as_ref() }, paths.is_null(), cb.is_none())
-        else {
-            return libc::EINVAL;
-        };
-        let Some(cb) = cb else {
+        let (Some(fs), false, Some(cb)) = (unsafe { fs.as_ref() }, paths.is_null(), cb) else {
             return libc::EINVAL;
         };
         let mut cpaths = Vec::with_capacity(count);
@@ -802,6 +798,13 @@ pub unsafe extern "C" fn vfsi_read_paths_with_limit(
                     vfsi_sync::internal::collect_vec_result(Ok(outcomes), files.len())
                         .map_err(vfsi_core::IndexedError::into_cause)
                 })?;
+            // Check the whole reply before a callback can observe a partial batch.
+            let mut remaining = max_bytes;
+            for data in &datas {
+                remaining = remaining.checked_sub(data.len()).ok_or_else(|| {
+                    invalid_backend_reply("whole-file backend exceeded byte budget")
+                })?;
+            }
             for (path, data) in cpaths.iter().zip(datas.iter()) {
                 // SAFETY: the supplied callback runs on the calling thread
                 // while the path snapshot and result data are alive.

@@ -661,11 +661,7 @@ pub unsafe extern "C" fn vfsi_listdirv(
     ffi_guard!(libc::EIO, {
         // SAFETY: non-null inputs point to live, aligned ABI objects for this call;
         // mutable outputs are exclusive.
-        let (Some(fs), false, false) = (unsafe { fs.as_ref() }, dirs.is_null(), cb.is_none())
-        else {
-            return libc::EINVAL;
-        };
-        let Some(cb) = cb else {
+        let (Some(fs), false, Some(cb)) = (unsafe { fs.as_ref() }, dirs.is_null(), cb) else {
             return libc::EINVAL;
         };
         let mut paths = Vec::with_capacity(count);
