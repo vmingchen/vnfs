@@ -49,6 +49,15 @@ pub const VFSI_ERROR_INDETERMINATE: u32 = 6;
 /// Fixed capacity of [`vfsi_result::message`], including its trailing NUL.
 pub const VFSI_RESULT_MESSAGE_SIZE: usize = 160;
 const C_INDEX_UNKNOWN: usize = usize::MAX;
+/// ABI-v3 file type values for vfsi_attrs.ftype.
+pub const VFSI_FTYPE_REGULAR: u32 = 1;
+pub const VFSI_FTYPE_DIRECTORY: u32 = 2;
+pub const VFSI_FTYPE_BLOCK: u32 = 3;
+pub const VFSI_FTYPE_CHAR: u32 = 4;
+pub const VFSI_FTYPE_SYMLINK: u32 = 5;
+pub const VFSI_FTYPE_SOCKET: u32 = 6;
+pub const VFSI_FTYPE_FIFO: u32 = 7;
+
 pub const VFSI_ATTR_MODE: u32 = 1 << 0;
 pub const VFSI_ATTR_SIZE: u32 = 1 << 1;
 pub const VFSI_ATTR_NLINK: u32 = 1 << 2;
@@ -638,7 +647,12 @@ pub struct vfsi_listing_options {
     pub max_path_bytes: usize,
     pub attributes: u32,
 }
-/// Complete=1, stopped=2, not completed=0. Empty directories are explicitly
+/// Values of vfsi_listing_result.completion.
+pub const VFSI_LISTING_INCOMPLETE: u32 = 0;
+pub const VFSI_LISTING_COMPLETE: u32 = 1;
+pub const VFSI_LISTING_STOPPED: u32 = 2;
+
+/// Check completion against VFSI_LISTING_COMPLETE. Empty directories are explicitly
 /// complete with zero delivered entries. Failure leaves every result incomplete.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

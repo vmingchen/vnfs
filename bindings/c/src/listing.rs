@@ -176,13 +176,13 @@ pub(super) fn deliver_listing<R>(
     mut callback: impl FnMut(usize, R) -> bool,
 ) {
     for result in results.iter_mut() {
-        result.completion = 1;
+        result.completion = VFSI_LISTING_COMPLETE;
     }
     for (index, row) in rows {
         results[index].delivered += 1;
         if !callback(index, row) {
             for result in results.iter_mut() {
-                result.completion = 2;
+                result.completion = VFSI_LISTING_STOPPED;
             }
             break;
         }

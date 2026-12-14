@@ -60,11 +60,10 @@ static inline int function(const vfsi_attrs *attrs, stat_type *out)             
     if (attrs->atime_nsec >= 1000000000 || attrs->mtime_nsec >= 1000000000 ||    \
         attrs->ctime_nsec >= 1000000000)                                         \
         return EINVAL;                                                           \
-    /* ABI-v3 file type codes: regular=1, directory=2, symlink=5. */             \
     switch (attrs->ftype) {                                                      \
-    case 1: type = VFSI_STAT_REG; break;                                               \
-    case 2: type = VFSI_STAT_DIR; break;                                               \
-    case 5: type = VFSI_STAT_LNK; break;                                               \
+    case VFSI_FTYPE_REGULAR: type = VFSI_STAT_REG; break;                        \
+    case VFSI_FTYPE_DIRECTORY: type = VFSI_STAT_DIR; break;                      \
+    case VFSI_FTYPE_SYMLINK: type = VFSI_STAT_LNK; break;                        \
     default: return ENOTSUP;                                                     \
     }                                                                            \
     memset(out, 0, sizeof(*out));                                                \

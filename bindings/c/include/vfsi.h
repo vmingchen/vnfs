@@ -68,6 +68,23 @@
  */
 #define VFSI_RESULT_MESSAGE_SIZE 160
 
+/**
+ * ABI-v3 file type values for vfsi_attrs.ftype.
+ */
+#define VFSI_FTYPE_REGULAR 1
+
+#define VFSI_FTYPE_DIRECTORY 2
+
+#define VFSI_FTYPE_BLOCK 3
+
+#define VFSI_FTYPE_CHAR 4
+
+#define VFSI_FTYPE_SYMLINK 5
+
+#define VFSI_FTYPE_SOCKET 6
+
+#define VFSI_FTYPE_FIFO 7
+
 #define VFSI_ATTR_MODE (1 << 0)
 
 #define VFSI_ATTR_SIZE (1 << 1)
@@ -147,6 +164,15 @@
 #define VFSI_IO_FAILED 2
 
 #define VFSI_IO_UNKNOWN 3
+
+/**
+ * Values of vfsi_listing_result.completion.
+ */
+#define VFSI_LISTING_INCOMPLETE 0
+
+#define VFSI_LISTING_COMPLETE 1
+
+#define VFSI_LISTING_STOPPED 2
 
 /**
  * Version of the additive listing callback with scoped object identity.
@@ -295,7 +321,7 @@ typedef bool (*vfsi_indexed_listdir_cursor_cb)(size_t,
                                                void*);
 
 /**
- * Complete=1, stopped=2, not completed=0. Empty directories are explicitly
+ * Check completion against VFSI_LISTING_COMPLETE. Empty directories are explicitly
  * complete with zero delivered entries. Failure leaves every result incomplete.
  */
 typedef struct vfsi_listing_result {

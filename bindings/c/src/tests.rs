@@ -1,6 +1,22 @@
 use super::*;
 use std::ffi::CString;
 
+#[test]
+fn sdk_file_type_codes_match_core() {
+    use vfsi_sync::VfType::*;
+    for (kind, code) in [
+        (Regular, VFSI_FTYPE_REGULAR),
+        (Directory, VFSI_FTYPE_DIRECTORY),
+        (BlockDevice, VFSI_FTYPE_BLOCK),
+        (CharDevice, VFSI_FTYPE_CHAR),
+        (Symlink, VFSI_FTYPE_SYMLINK),
+        (Socket, VFSI_FTYPE_SOCKET),
+        (Fifo, VFSI_FTYPE_FIFO),
+    ] {
+        assert_eq!(vfsi_sync::file_type_to_nfs(&kind), code);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn c_scalar_and_vector_opens_honor_directory_and_nofollow_flags() {
