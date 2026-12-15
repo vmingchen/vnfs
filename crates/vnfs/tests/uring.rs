@@ -41,7 +41,7 @@ fn opaque_facade_batches_and_retains_successes_around_foreign_handles() {
     assert_eq!(results[1].data(), Some(b"hello".as_slice()));
     assert_eq!(telemetry.snapshot().waves, 2);
     assert_eq!(telemetry.snapshot().completions, 3);
-    fs.close_batch(&mut files).unwrap();
+    fs.close_files_mut(&mut files).unwrap();
     assert!(files.iter().all(|f| f.is_closed()));
     assert!(
         fs.read_batch([ReadOp::range(&files[0], 0, 1)], Default::default())

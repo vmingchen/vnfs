@@ -1102,7 +1102,11 @@ struct RemoveFlags {
     _reserved: u8,
 }
 
-/// Options controlling recursive removal.
+/// Removal policy for paths and directory trees.
+///
+/// Path removal defaults to [`Entry`](crate::api::RemoveMode::Entry).
+/// Operations whose names specify the scope (`remove_tree`, `empty_tree`
+/// and `vempty_trees`) always use that scope regardless of the selected mode.
 ///
 /// The `continue_on_error`/`retries` behavior was previously hardcoded in the
 /// NFS backend; exposing it lets callers choose GNU `rm -r` semantics (delete
@@ -1112,6 +1116,7 @@ struct RemoveFlags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "configuration and requests have no effect until used"]
 pub struct RemoveOptions {
+    mode: crate::api::RemoveMode,
     /// Continue within a root after a per-entry failure. When false, stop that
     /// root after already-submitted work completes; independent roots continue.
     flags: RemoveFlags,
@@ -1125,6 +1130,7 @@ pub struct RemoveOptions {
 impl Default for RemoveOptions {
     fn default() -> Self {
         Self {
+            mode: crate::api::RemoveMode::Entry,
             flags: RemoveFlags::new(),
             batch: None,
             retries: 4,
@@ -1133,6 +1139,17 @@ impl Default for RemoveOptions {
 }
 
 impl RemoveOptions {
+    /// Choose which entries to remove for each path.
+    pub fn with_mode(mut self, mode: crate::api::RemoveMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Scope requested for path removal.
+    pub const fn mode(self) -> crate::api::RemoveMode {
+        self.mode
+    }
+
     /// Configured batch size; `None` allows backend adaptation.
     pub const fn batch_size(self) -> Option<std::num::NonZeroUsize> {
         self.batch

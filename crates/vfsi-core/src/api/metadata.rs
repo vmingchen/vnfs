@@ -11,9 +11,13 @@ struct AttrsFlags {
 
 /// Select metadata fields and whether to follow the final symlink.
 /// Ancestor symlinks use ordinary backend path-resolution semantics.
-/// ```compile_fail
+/// To inspect the link itself, disable following the final symlink.
+///
+/// ```
 /// use vfsi_core::api::AttrsOptions;
-/// AttrsOptions::new().with_follow_symlinks(false);
+///
+/// let options = AttrsOptions::new().with_follow_final_symlink(false);
+/// assert!(!options.follow_final_symlink());
 /// ```
 #[derive(Clone, Copy, Debug)]
 #[must_use = "configuration and requests have no effect until used"]

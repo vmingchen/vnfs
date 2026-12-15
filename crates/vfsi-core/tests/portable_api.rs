@@ -29,6 +29,8 @@ impl FileHandle for TestFile {
 
 #[derive(Default)]
 struct PortableFs {
+    opens: Cell<usize>,
+    mkdirs: Cell<usize>,
     reads: Cell<usize>,
     streams: Cell<usize>,
     writes: Cell<usize>,
@@ -40,26 +42,27 @@ struct PortableFs {
     page_calls: Cell<usize>,
     closed: Cell<usize>,
     waves: RefCell<Vec<Vec<PathBuf>>>,
+    replacement_paths: RefCell<Vec<PathBuf>>,
     directory_options: RefCell<Vec<ListDirOptions>>,
-    removals: RefCell<Vec<(Vec<PathBuf>, RemoveOptions)>>,
+    removals: RefCell<Vec<(Vec<PathBuf>, RemoveMode, RemoveOptions)>>,
 }
 impl Vfsi for PortableFs {
     fn capabilities(&self) -> Result<vfsi_core::Capabilities> {
         Ok(vfsi_core::Capabilities::empty())
     }
-    fn vsymlink<P: AsRef<Path>, Q: AsRef<Path>>(&self, _: &[(P, Q)]) -> vfsi_core::VecResult<()> {
+    fn vsymlink(&self, _: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> vfsi_core::VecResult<()> {
         panic!("unexpected symlink")
     }
-    fn vreadlink<P: AsRef<Path>>(&self, _: &[P]) -> vfsi_core::VecResult<std::path::PathBuf> {
+    fn vreadlink(&self, _: &[impl AsRef<Path>]) -> vfsi_core::VecResult<std::path::PathBuf> {
         panic!("unexpected readlink")
     }
-    fn vhardlink<P: AsRef<Path>, Q: AsRef<Path>>(&self, _: &[(P, Q)]) -> vfsi_core::VecResult<()> {
+    fn vhardlink(&self, _: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> vfsi_core::VecResult<()> {
         panic!("unexpected hardlink")
     }
 
-    fn vstatfs<P: vfsi_core::AsTarget<Self::File>>(
+    fn vstatfs(
         &self,
-        targets: &[P],
+        targets: &[impl vfsi_core::AsTarget<Self::File>],
     ) -> vfsi_core::VecResult<vfsi_core::FilesystemStats> {
         if targets.is_empty() {
             Ok(Vec::new())
@@ -68,11 +71,14 @@ impl Vfsi for PortableFs {
         }
     }
     fn vfsync(&self, files: &[&Self::File], _: SyncMode) -> vfsi_core::VecResult<()> {
+        if self.shape.get() == 63 {
+            return Err(ErrorKind::Other.into());
+        }
         Ok(files.iter().map(|_| Ok(())).collect())
     }
-    fn vsetattrs<P: vfsi_core::AsTarget<Self::File>>(
+    fn vsetattrs(
         &self,
-        updates: &[vfsi_core::SetAttrsOp<P>],
+        updates: &[vfsi_core::SetAttrsOp<impl vfsi_core::AsTarget<Self::File>>],
     ) -> vfsi_core::VecResult<()> {
         Ok(updates.iter().map(|_| Ok(())).collect())
     }
@@ -82,9 +88,9 @@ impl Vfsi for PortableFs {
     fn limits(&self) -> ResourceLimits {
         ResourceLimits::default()
     }
-    fn vgetattrs<P: AsTarget<Self::File>>(
+    fn vgetattrs(
         &self,
-        paths: &[P],
+        paths: &[impl AsTarget<Self::File>],
         options: AttrsOptions,
     ) -> vfsi_core::VecResult<Attrs> {
         assert!(self.tree.get(), "unexpected metadata");
@@ -107,6 +113,23 @@ impl Vfsi for PortableFs {
             .collect())
     }
     fn vopen(&self, requests: &[OpenOp]) -> vfsi_core::VecResult<TestFile> {
+        self.opens.set(self.opens.get() + 1);
+        if self.shape.get() >= 60 {
+            let mut paths = self.replacement_paths.borrow_mut();
+            assert!(paths.is_empty(), "one open vector");
+            for request in requests {
+                assert_eq!(request.flags(), OpenFlags::WRITE | OpenFlags::CREATE_NEW);
+                assert_eq!(request.path().parent(), Some(Path::new("/dir")));
+                assert_eq!(request.creation_mode(), 0o600);
+                paths.push(request.path().to_owned());
+            }
+            if self.shape.get() == 60 {
+                return Ok(vec![
+                    Ok(TestFile),
+                    Err(OpError::failed(ErrorKind::AlreadyExists.into(), None)),
+                ]);
+            }
+        }
         Ok(requests.iter().map(|_| Ok(TestFile)).collect())
     }
     fn vread<'a>(
@@ -182,6 +205,8 @@ impl Vfsi for PortableFs {
                     Some(IoProgress::Write { bytes_written: 2 }),
                 ))]);
             }
+            61 => (0, 1), // short successful write
+            62..=64 => (0, 2),
             17 => (5, 1),
             18 => (5, 3),
             19 => (u64::MAX, 1),
@@ -204,39 +229,56 @@ impl Vfsi for PortableFs {
     }
     fn vclose(&self, files: &mut [TestFile]) -> vfsi_core::VecResult<()> {
         self.closed.set(self.closed.get() + files.len());
+        if self.shape.get() == 62 {
+            return Err(ErrorKind::Other.into());
+        }
         Ok(files.iter().map(|_| Ok(())).collect())
     }
-    fn vmkdir<P: AsRef<Path>>(&self, _: &[vfsi_core::MkDirOp<P>]) -> vfsi_core::VecResult<()> {
-        panic!("unexpected mkdir")
+    fn vmkdir(&self, ops: &[vfsi_core::CreateDirOp<impl AsRef<Path>>]) -> vfsi_core::VecResult<()> {
+        self.mkdirs.set(self.mkdirs.get() + 1);
+        assert!(ops.iter().all(|op| op.mode() == 0o777));
+        Ok(ops.iter().map(|_| Ok(())).collect())
     }
-    fn vcopy<P: AsRef<Path>, Q: AsRef<Path>>(
+    fn vcopy(
         &self,
-        _pairs: &[(P, Q)],
+        _pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         _: vfsi_core::api::CopyOptions,
     ) -> vfsi_core::VecResult<()> {
         panic!("unexpected copy")
     }
-    fn vrename<P: AsRef<Path>, Q: AsRef<Path>>(
+    fn vrename(
         &self,
-        pairs: &[(P, Q)],
+        pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         _: RenameMode,
     ) -> vfsi_core::VecResult<()> {
+        if self.shape.get() >= 60 {
+            assert_eq!(
+                self.shape.get(),
+                64,
+                "published after a preparation failure"
+            );
+            assert_eq!(self.closed.get(), 2);
+            assert_eq!(pairs.len(), 2);
+            return Ok(vec![
+                Ok(()),
+                Err(OpError::unknown(ErrorKind::TimedOut.into(), None)),
+            ]);
+        }
         if pairs.is_empty() {
             Ok(Vec::new())
         } else {
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
         }
     }
-    fn vremove<P: AsRef<Path>>(
+    fn vremove(
         &self,
-        paths: &[P],
-        mode: RemoveMode,
+        paths: &[impl AsRef<Path>],
         options: RemoveOptions,
     ) -> vfsi_core::VecResult<()> {
-        assert_eq!(mode, RemoveMode::Contents);
         self.removals.borrow_mut().push((
             paths.iter().map(|path| path.as_ref().to_owned()).collect(),
-            options,
+            options.mode(),
+            options.with_mode(RemoveMode::Entry),
         ));
         if self.shape.get() == 6 {
             Err(vfsi_core::internal::errors::transport(
@@ -247,9 +289,9 @@ impl Vfsi for PortableFs {
             Ok(paths.iter().map(|_| Ok(())).collect())
         }
     }
-    fn vstream<P: AsRef<Path>>(
+    fn vstream(
         &self,
-        paths: &[P],
+        paths: &[impl AsRef<Path>],
         _: StreamOptions,
         mut callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
     ) -> vfsi_core::VecResult<StreamCompletion> {
@@ -264,6 +306,26 @@ impl Vfsi for PortableFs {
                 ))]);
             }
             return Ok(vec![Ok(StreamCompletion::Complete)]);
+        }
+        if let shape @ 32..=37 = self.shape.get() {
+            use StreamCompletion::{Complete, Stopped};
+            // A faulty backend can ignore a rejected chunk or misreport a stop.
+            let _ = callback(0, 0, b"a");
+            let completion = match shape {
+                32..=34 => {
+                    let (offset, chunk): (_, &[u8]) = match shape {
+                        32 => (0, b"duplicate"),
+                        33 => (2, b"b"),
+                        _ => (1, b"bc"),
+                    };
+                    let _ = callback(0, offset, chunk);
+                    Complete
+                }
+                35 => Stopped { next_offset: 2 },
+                36 => Complete,
+                _ => Stopped { next_offset: 1 },
+            };
+            return Ok(vec![Ok(completion)]);
         }
         assert!(self.shape.get() == 13, "unexpected stream");
         self.streams.set(self.streams.get() + 1);
@@ -290,9 +352,9 @@ impl Vfsi for PortableFs {
             })
             .collect())
     }
-    fn vlistdirs<P: AsRef<Path>, C: Into<vfsi_core::api::ListDirControl>>(
+    fn vlistdirs<C: Into<vfsi_core::api::ListDirControl>>(
         &self,
-        paths: &[P],
+        paths: &[impl AsRef<Path>],
         options: ListDirOptions,
         mut callback: impl FnMut(usize, DirectoryListing) -> Result<C>,
     ) -> vfsi_core::VecResult<TraversalCompletion> {
@@ -519,20 +581,53 @@ fn malformed_std_io_write_replies_require_cursor_recovery() {
 }
 
 #[test]
-fn path_contents_helpers_dispatch_once_without_handles_or_listing() {
+fn remove_dispatches_one_entry_without_metadata_or_replay() {
+    let fs = PortableFs::default();
+    let path = Path::new("/entry");
+    fs.remove(path).unwrap();
+    assert_eq!(
+        *fs.removals.borrow(),
+        [(
+            vec![path.to_owned()],
+            RemoveMode::Entry,
+            RemoveOptions::default()
+        )]
+    );
+    assert_eq!(fs.metadata.get(), 0);
+    assert_eq!(fs.listings.get(), 0);
+
+    fs.shape.set(6);
+    let error = fs.remove(path).unwrap_err();
+    assert_eq!(
+        vfsi_core::transport_kind(&error),
+        Some(vfsi_core::TransportKind::Other)
+    );
+    assert_eq!(
+        fs.removals.borrow().len(),
+        2,
+        "a lost reply must not trigger a retry"
+    );
+}
+
+#[test]
+fn empty_tree_helpers_dispatch_once_without_handles_or_listing() {
     let fs = tree_fs();
     let path = Path::new("/empty");
     let options = RemoveOptions::new()
         .with_batch_size(std::num::NonZeroUsize::new(2))
         .with_continue_on_error(true)
         .with_retries(1);
-    fs.remove_dir_contents(path).unwrap();
-    fs.remove_dir_contents_with_options(path, options).unwrap();
+    fs.empty_tree(path).unwrap();
+    fs.empty_tree_with_options(path, options).unwrap();
     assert_eq!(
         *fs.removals.borrow(),
         [
-            (vec![path.to_owned()], RemoveOptions::default()),
-            (vec![path.to_owned()], options)
+            (
+                vec![path.to_owned()],
+                RemoveMode::Contents,
+                RemoveOptions::default()
+            ),
+            (vec![path.to_owned()], RemoveMode::Contents, options)
         ]
     );
     assert_eq!(fs.metadata.get(), 2, "one no-follow validation per call");
@@ -543,9 +638,7 @@ fn path_contents_helpers_dispatch_once_without_handles_or_listing() {
     );
 
     fs.shape.set(6);
-    let error = fs
-        .remove_dir_contents_with_options(path, options)
-        .unwrap_err();
+    let error = fs.empty_tree_with_options(path, options).unwrap_err();
     assert!(vfsi_core::transport_kind(&(error)).is_some());
     let _: &std::io::Error = &error;
     assert_eq!(
@@ -874,12 +967,12 @@ fn blanket_extensions_preserve_vector_dispatch_and_root_grouping() {
     assert_eq!(fs.reads.get(), 1);
     assert_eq!(fs.read("/a").unwrap(), [0]);
     assert_eq!(fs.reads.get(), 2);
-    let trees = fs
-        .read_dirs_with_options(&["/a", "/b"], ListDirOptions::new())
+    let listings = fs
+        .list_dirs_with_options(&["/a", "/b"], ListDirOptions::new())
         .unwrap();
     assert_eq!(fs.listings.get(), 1);
-    assert_eq!(trees[0][0].path, Path::new("/a"));
-    assert_eq!(trees[1][0].path, Path::new("/b"));
+    assert_eq!(listings[0].path, Path::new("/a"));
+    assert_eq!(listings[1].path, Path::new("/b"));
 }
 
 #[test]
@@ -887,7 +980,7 @@ fn directory_visitors_do_not_publish_malformed_entries() {
     let fs = PortableFs::default();
     fs.shape.set(16);
     let error = fs
-        .visit_dir_pages(
+        .walk_pages(
             &["/tree"],
             ListDirOptions::new(),
             |_, _| -> Result<ControlFlow<()>> {
@@ -1052,19 +1145,19 @@ fn file_replacement_rejects_a_success_at_the_wrong_offset() {
 fn empty_directory_batches_do_not_dispatch_or_skip_option_validation() {
     let fs = tree_fs();
     let paths: &[&str] = &[];
-    assert!(fs.read_dirs(paths).unwrap().is_empty());
+    assert!(fs.list_dirs(paths).unwrap().is_empty());
     assert!(
-        fs.read_dirs_each(paths, ListDirOptions::new())
+        fs.list_dirs_each(paths, ListDirOptions::new())
             .unwrap()
             .is_empty()
     );
     assert!(
-        fs.read_trees(paths, ListDirOptions::tree())
+        fs.tree_dirs_with_options(paths, ListDirOptions::tree())
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        fs.read_dirs_each(paths, ListDirOptions::tree())
+        fs.list_dirs_each(paths, ListDirOptions::tree())
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidInput
@@ -1082,9 +1175,9 @@ fn flat_collection_does_not_allocate_a_map_or_tree_per_root() {
         })
         .unwrap()
     });
-    let (flat, strict, _) = allocation::measure(|| fs.read_dirs(&paths).unwrap());
+    let (flat, strict, _) = allocation::measure(|| fs.list_dirs(&paths).unwrap());
     let (each, independent, _) =
-        allocation::measure(|| fs.read_dirs_each(&paths, ListDirOptions::new()).unwrap());
+        allocation::measure(|| fs.list_dirs_each(&paths, ListDirOptions::new()).unwrap());
     assert_eq!(flat.len(), paths.len());
     assert_eq!(each.len(), paths.len());
     // Allow a fixed number of buffers for slots, validation and final output.
@@ -1097,8 +1190,8 @@ fn interleaved_pages_belong_to_input_slots_even_when_paths_match() {
     let fs = tree_fs();
     fs.shape.set(25);
     let paths = ["/same", "/same"];
-    let strict = fs.read_dirs(&paths).unwrap();
-    let each = fs.read_dirs_each(&paths, ListDirOptions::new()).unwrap();
+    let strict = fs.list_dirs(&paths).unwrap();
+    let each = fs.list_dirs_each(&paths, ListDirOptions::new()).unwrap();
     for listings in [strict, each.into_iter().map(|slot| slot.unwrap()).collect()] {
         let expected = [["a", "b"], ["x", "y"]];
         assert_eq!(listings.len(), 2);
@@ -1117,7 +1210,7 @@ fn shallow_collection_keeps_duplicate_empty_and_failed_roots_in_one_visit() {
     let fs = tree_fs();
     let opts = ListDirOptions::new().with_fields(Attributes::MODE);
     let paths = ["/tree", "/empty", "/tree"];
-    let listings = fs.read_dirs_each(&paths, opts).unwrap();
+    let listings = fs.list_dirs_each(&paths, opts).unwrap();
     assert_eq!(fs.listings.get(), 1);
     assert_eq!(fs.page_calls.get(), 5);
     assert_eq!(listings.len(), 3);
@@ -1129,7 +1222,7 @@ fn shallow_collection_keeps_duplicate_empty_and_failed_roots_in_one_visit() {
     // The second page exceeds the aggregate limit. Discard that root's
     // first page but retain both independent empty siblings.
     let results = fs
-        .read_dirs_each(&["/empty", "/tree", "/empty"], opts.with_max_entries(2))
+        .list_dirs_each(&["/empty", "/tree", "/empty"], opts.with_max_entries(2))
         .unwrap();
     assert!(results[0].is_ok() && results[2].is_ok());
     assert_eq!(
@@ -1138,7 +1231,7 @@ fn shallow_collection_keeps_duplicate_empty_and_failed_roots_in_one_visit() {
     );
     assert_eq!(fs.listings.get(), 2);
     assert_eq!(
-        fs.read_dirs_each(&paths, opts.with_recursive(true))
+        fs.list_dirs_each(&paths, opts.with_recursive(true))
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidInput
@@ -1152,14 +1245,14 @@ fn shallow_collection_preserves_rejection_and_independent_outcome_errors() {
     let opts = ListDirOptions::new();
     fs.shape.set(11);
     assert_eq!(
-        fs.read_dirs_each(&["/tree"], opts)
+        fs.list_dirs_each(&["/tree"], opts)
             .unwrap_err()
             .raw_os_error(),
         Some(libc::EIO)
     );
     for shape in [12, 27] {
         fs.shape.set(shape);
-        let results = fs.read_dirs_each(&["/tree", "/empty"], opts).unwrap();
+        let results = fs.list_dirs_each(&["/tree", "/empty"], opts).unwrap();
         let error = results[0].as_ref().unwrap_err();
         assert_eq!(error.state(), FailureState::Unknown);
         assert_eq!(
@@ -1171,10 +1264,10 @@ fn shallow_collection_preserves_rejection_and_independent_outcome_errors() {
     }
     fs.shape.set(26);
     assert_eq!(
-        fs.read_dirs(&["/tree", "/empty"]).unwrap_err().index(),
+        fs.list_dirs(&["/tree", "/empty"]).unwrap_err().index(),
         None
     );
-    let results = fs.read_dirs_each(&["/tree", "/empty"], opts).unwrap();
+    let results = fs.list_dirs_each(&["/tree", "/empty"], opts).unwrap();
     for result in results {
         let error = result.unwrap_err();
         assert_eq!(error.state(), FailureState::Unknown);
@@ -1182,7 +1275,7 @@ fn shallow_collection_preserves_rejection_and_independent_outcome_errors() {
     }
     for shape in [7, 8, 9, 10, 14, 15, 16] {
         fs.shape.set(shape);
-        let results = fs.read_dirs_each(&["/tree"], opts).unwrap();
+        let results = fs.list_dirs_each(&["/tree"], opts).unwrap();
         assert_eq!(results.len(), 1);
         let error = results[0].as_ref().unwrap_err();
         assert_eq!(
@@ -1197,7 +1290,7 @@ fn missing_outcome_for_a_rejected_page_keeps_successful_siblings() {
     let fs = tree_fs();
     fs.shape.set(28);
     let results = fs
-        .read_dirs_each(&["/empty", "/tree"], ListDirOptions::new())
+        .list_dirs_each(&["/empty", "/tree"], ListDirOptions::new())
         .unwrap();
     assert_eq!(results.len(), 2);
     assert!(results[0].as_ref().unwrap().entries.is_empty());
@@ -1216,7 +1309,7 @@ fn directory_collection_rejects_incomplete_or_misassociated_pages() {
     for shape in [10, 14, 15] {
         fs.shape.set(shape);
         let error = fs
-            .read_dirs_with_options(&["/tree"], ListDirOptions::new())
+            .list_dirs_with_options(&["/tree"], ListDirOptions::new())
             .unwrap_err();
         assert_eq!(error.index(), Some(0));
         assert_eq!(
@@ -1230,15 +1323,15 @@ fn directory_collection_rejects_incomplete_or_misassociated_pages() {
 fn directory_collection_bounds_entries_and_retained_paths() {
     let fs = tree_fs();
     let error = fs
-        .read_dirs_with_options(&["/one", "/two"], ListDirOptions::new().with_max_entries(1))
+        .list_dirs_with_options(&["/one", "/two"], ListDirOptions::new().with_max_entries(1))
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(error.cause().raw_os_error(), Some(libc::EFBIG));
 
     let fs = tree_fs();
     let options = ListDirOptions::new().with_recursive(true);
-    let trees = fs.read_dirs_with_options(&["/tree"], options).unwrap();
-    let listing = &trees[0][0];
+    let tree = fs.tree("/tree").unwrap();
+    let listing = &tree[0];
     let path_bytes = listing.path.as_os_str().len()
         + listing
             .entries
@@ -1246,15 +1339,15 @@ fn directory_collection_bounds_entries_and_retained_paths() {
             .map(|entry| entry.path().as_os_str().len())
             .sum::<usize>();
     assert_eq!(
-        fs.read_dirs_with_options(&["/tree"], options.with_max_path_bytes(path_bytes))
-            .unwrap()[0][0]
+        fs.tree_with_options("/tree", options.with_max_path_bytes(path_bytes))
+            .unwrap()[0]
             .entries
             .len(),
         6,
         "count the directory path only once across its two pages",
     );
     let error = fs
-        .read_dirs_with_options(&["/tree"], options.with_max_path_bytes(path_bytes - 1))
+        .tree_dirs_with_options(&["/tree"], options.with_max_path_bytes(path_bytes - 1))
         .unwrap_err();
     assert_eq!(error.index(), Some(0));
     assert_eq!(error.cause().raw_os_error(), Some(libc::EFBIG));
@@ -1312,13 +1405,12 @@ impl DirHandle for TestFile {
 #[test]
 fn directory_defaults_match_with_or_without_explicit_options() {
     let fs = PortableFs::default();
-    fs.read_dir("/a").unwrap();
-    fs.read_dir_with_options("/b", ListDirOptions::new())
+    fs.list("/a").unwrap();
+    fs.list_with_options("/b", ListDirOptions::new()).unwrap();
+    fs.list_dirs(&["/c"]).unwrap();
+    fs.list_dirs_with_options(&["/d"], ListDirOptions::new())
         .unwrap();
-    fs.read_dirs(&["/c"]).unwrap();
-    fs.read_dirs_with_options(&["/d"], ListDirOptions::new())
-        .unwrap();
-    fs.visit_dir_pages(&["/e"], ListDirOptions::new(), |_, _| {
+    fs.walk_pages(&["/e"], ListDirOptions::new(), |_, _| {
         Ok(ControlFlow::Continue(()))
     })
     .unwrap();
@@ -1338,7 +1430,7 @@ fn directory_defaults_match_with_or_without_explicit_options() {
         ));
     }
     let selected = Attributes::UID | Attributes::GID | Attributes::MTIME | Attributes::CHANGE;
-    fs.read_dir_with_options("/g", ListDirOptions::new().with_fields(selected))
+    fs.list_with_options("/g", ListDirOptions::new().with_fields(selected))
         .unwrap();
     assert_eq!(
         fs.directory_options.borrow()[0].fields(),
@@ -1350,7 +1442,7 @@ fn directory_defaults_match_with_or_without_explicit_options() {
 fn collecting_and_page_adapters_reject_unhandled_policies_before_io() {
     let fs = PortableFs::default();
     assert_eq!(
-        fs.read_dir_with_options("/missing", ListDirOptions::new().with_recursive(true))
+        fs.list_with_options("/missing", ListDirOptions::new().with_recursive(true))
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidInput
@@ -1408,12 +1500,15 @@ fn directory_budget_overrides_remain_distinct_from_client_defaults() {
 fn default_portable_paging_collects_complete_roots_without_backend_types() {
     let fs = tree_fs();
     let pages = fs
-        .dir_pages_batch(
+        .vlistdir_pages(
             &["/tree", "/empty"],
             vec![None, None],
             ListDirOptions::new(),
             std::num::NonZeroUsize::new(1).unwrap(),
         )
+        .unwrap()
+        .into_iter()
+        .collect::<std::result::Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(pages.len(), 2);
     assert_eq!(pages[0].listing.entries.len(), 6);
@@ -1426,12 +1521,14 @@ fn default_portable_paging_collects_complete_roots_without_backend_types() {
     let fs = tree_fs();
     assert_eq!(
         vfsi_core::native_status(
-            fs.dir_pages_batch(
+            fs.vlistdir_pages(
                 &["/tree"],
                 vec![None],
                 ListDirOptions::new().with_max_entries(1),
                 std::num::NonZeroUsize::new(1).unwrap()
             )
+            .unwrap()
+            .remove(0)
             .unwrap_err()
             .cause()
         ),
@@ -1509,7 +1606,7 @@ fn visitor_rejects_not_attempted_after_successful_delivery() {
     fs.shape.set(27);
     for count in [1, 32, 33] {
         let error = fs
-            .visit_dir_pages(&vec!["/root"; count], ListDirOptions::new(), |_, _| {
+            .walk_pages(&vec!["/root"; count], ListDirOptions::new(), |_, _| {
                 Ok(std::ops::ControlFlow::Continue(()))
             })
             .unwrap_err();
@@ -1527,7 +1624,7 @@ fn visitor_suppresses_repeated_failed_root_but_keeps_healthy_pages() {
     fs.shape.set(29);
     let mut seen = Vec::new();
     let error = fs
-        .visit_dir_pages(&["/healthy", "/bad"], ListDirOptions::new(), |index, _| {
+        .walk_pages(&["/healthy", "/bad"], ListDirOptions::new(), |index, _| {
             seen.push(index);
             if index == 1 {
                 return Err(std::io::Error::other("callback failed"));
@@ -1548,7 +1645,7 @@ fn visitor_does_not_redeliver_after_stop() {
     fs.shape.set(25);
     let mut calls = 0;
     let error = fs
-        .visit_entries(&["/first", "/second"], ListDirOptions::new(), |_, _| {
+        .walk_entries(&["/first", "/second"], ListDirOptions::new(), |_, _| {
             calls += 1;
             Ok(std::ops::ControlFlow::Break(()))
         })
@@ -1610,13 +1707,37 @@ fn fallback_pages_keep_known_roots_when_completion_slots_are_missing() {
 }
 
 #[test]
+fn stream_checks_offsets_chunk_limits_and_stop_before_reporting_success() {
+    use std::ops::ControlFlow;
+    let fs = PortableFs::default();
+    for shape in 32..=37 {
+        fs.shape.set(shape);
+        let options = StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::MIN);
+        let mut bytes = Vec::new();
+        let result = fs.stream_with_options("/a", options, |_, chunk| {
+            bytes.extend_from_slice(chunk);
+            Ok(if matches!(shape, 35 | 36) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        });
+        assert_eq!(bytes, b"a");
+        assert_eq!(
+            vfsi_core::transport_kind(&result.unwrap_err()),
+            Some(vfsi_core::TransportKind::InvalidReply)
+        );
+    }
+}
+
+#[test]
 fn scalar_stream_rejects_ignored_callback_errors_without_replay() {
     let fs = PortableFs::default();
     for shape in [30, 31] {
         fs.shape.set(shape);
         let mut calls = 0;
         let error = fs
-            .read_stream("/file", |_, _| {
+            .stream("/file", |_, _| {
                 calls += 1;
                 Err(std::io::Error::other("consumer failed"))
             })
@@ -1630,12 +1751,12 @@ fn scalar_stream_rejects_ignored_callback_errors_without_replay() {
 }
 
 #[test]
-fn stream_batch_checks_indices_and_stops_delivery_without_masking_sibling_errors() {
+fn stream_files_checks_indices_and_stops_delivery_without_masking_sibling_errors() {
     let fs = PortableFs::default();
     fs.shape.set(13);
     fs.stream_index_shift.set(99);
     let error = fs
-        .stream_batch(&["/a"], StreamOptions::new(), |_, _, _| {
+        .stream_files_with_options(&["/a"], StreamOptions::new(), |_, _, _| {
             panic!("foreign stream input")
         })
         .unwrap_err();
@@ -1648,7 +1769,7 @@ fn stream_batch_checks_indices_and_stops_delivery_without_masking_sibling_errors
     fs.stream_index_shift.set(0);
     let mut seen = Vec::new();
     let error = fs
-        .stream_batch(
+        .stream_files_with_options(
             &["/a", "/missing", "/b"],
             StreamOptions::new(),
             |index, _, _| {
@@ -1668,15 +1789,11 @@ fn strict_stream_collection_dispatches_once_and_does_not_invent_a_prefix() {
     fs.shape.set(13);
     let mut seen = Vec::new();
     let error = fs
-        .stream_batch(
-            &["/a", "/missing", "/b"],
-            StreamOptions::new(),
-            |index, _, bytes| {
-                assert_eq!(bytes, b"payload");
-                seen.push(index);
-                Ok(std::ops::ControlFlow::Continue(()))
-            },
-        )
+        .stream_files(&["/a", "/missing", "/b"], |index, _, bytes| {
+            assert_eq!(bytes, b"payload");
+            seen.push(index);
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(error.cause().kind(), std::io::ErrorKind::NotFound);
@@ -1708,7 +1825,7 @@ fn scalar_stream_preserves_nested_callback_error_after_rich_normalization() {
     let source = expected.get_ref().unwrap() as *const (dyn std::error::Error + Send + Sync);
     let mut expected = Some(expected);
     let actual = fs
-        .read_stream_with_options("/a", StreamOptions::new(), |_, _| {
+        .stream_with_options("/a", StreamOptions::new(), |_, _| {
             Err(expected.take().expect("callback error must not replay"))
         })
         .unwrap_err();
@@ -1736,7 +1853,7 @@ fn scalar_stream_rejects_foreign_callback_indices_before_delivery() {
         fs.shape.set(13);
         fs.stream_index_shift.set(index);
         let mut delivered = Vec::new();
-        let result = fs.read_stream_with_options("/a", StreamOptions::new(), |offset, bytes| {
+        let result = fs.stream_with_options("/a", StreamOptions::new(), |offset, bytes| {
             assert_eq!(offset, 0);
             delivered.extend_from_slice(bytes);
             Ok(std::ops::ControlFlow::Continue(()))
@@ -1793,7 +1910,7 @@ fn visitor_projects_each_root_once_for_dispatch_and_validation() {
     let roots = [Root(Cell::new(0))];
     let fs = PortableFs::default();
     let result = fs
-        .visit_dir_pages(&roots, ListDirOptions::new(), |index, page| {
+        .walk_pages(&roots, ListDirOptions::new(), |index, page| {
             assert_eq!(index, 0);
             assert_eq!(page.path, Path::new("/empty"));
             Ok(std::ops::ControlFlow::Continue(()))
@@ -1802,7 +1919,7 @@ fn visitor_projects_each_root_once_for_dispatch_and_validation() {
     assert_eq!(result, [TraversalCompletion::Complete]);
     assert_eq!(roots[0].0.get(), 1);
     roots[0].0.set(0);
-    assert_eq!(fs.read_dirs(&roots).unwrap()[0].path, Path::new("/empty"));
+    assert_eq!(fs.list_dirs(&roots).unwrap()[0].path, Path::new("/empty"));
     assert_eq!(roots[0].0.get(), 1);
 }
 
@@ -1810,7 +1927,7 @@ fn visitor_projects_each_root_once_for_dispatch_and_validation() {
 fn collected_directory_requires_a_root_page_even_when_empty() {
     let fs = PortableFs::default();
     fs.shape.set(15);
-    let error = fs.read_dirs(&["/missing-page", "/empty"]).unwrap_err();
+    let error = fs.list_dirs(&["/missing-page", "/empty"]).unwrap_err();
     assert_eq!(error.index(), Some(0));
 }
 
@@ -1822,7 +1939,7 @@ fn required_fields_reject_only_incomplete_results_without_retrying() {
         .with_fields(Attributes::MODE);
     assert!(options.fields().contains(Attributes::SIZE));
     let results = fs
-        .read_dirs_each(&["/empty", "/tree", "/empty"], options)
+        .list_dirs_each(&["/empty", "/tree", "/empty"], options)
         .unwrap();
     assert!(results[0].is_ok() && results[2].is_ok());
     assert_eq!(
@@ -1831,18 +1948,18 @@ fn required_fields_reject_only_incomplete_results_without_retrying() {
     );
     assert_eq!(fs.listings.get(), 1);
     assert_eq!(
-        fs.read_dirs_batch(&["/empty", "/tree"], options)
+        fs.list_dirs_with_options(&["/empty", "/tree"], options)
             .unwrap_err()
             .index(),
         Some(1)
     );
     assert!(
-        fs.read_dirs_batch(&["/empty"], ListDirOptions::tree())
+        fs.list_dirs_with_options(&["/empty"], ListDirOptions::tree())
             .is_err()
     );
     assert_eq!(fs.listings.get(), 2);
     assert_eq!(
-        fs.read_dirs_batch(&["/tree"], options.with_required_fields(Attributes::MODE))
+        fs.list_dirs_with_options(&["/tree"], options.with_required_fields(Attributes::MODE))
             .unwrap()[0]
             .entries
             .len(),
@@ -1852,11 +1969,13 @@ fn required_fields_reject_only_incomplete_results_without_retrying() {
     let query = AttrsOptions::nofollow(Attributes::MODE).with_required_fields(Attributes::SIZE);
     assert!(query.fields().contains(Attributes::SIZE));
     assert_eq!(
-        fs.attrs_batch(&["/tree"], query).unwrap_err().index(),
+        fs.attrs_targets_with_options(&["/tree"], query)
+            .unwrap_err()
+            .index(),
         Some(0)
     );
     assert_eq!(fs.metadata.get(), 1);
-    assert!(fs.read_dir_with_cursors("/tree", None, options).is_err());
+    assert!(fs.list_with_cursors("/tree", None, options).is_err());
 }
 
 #[test]
@@ -1874,4 +1993,66 @@ fn retained_paths_respect_limits_and_preserve_policy() {
     let unlimited = ListDirOptions::unlimited().remaining_after(limits, 1, 1);
     assert_eq!(unlimited.max_entries(), Some(usize::MAX));
     assert_eq!(unlimited.max_path_bytes(), Some(usize::MAX));
+}
+
+#[test]
+fn replacement_cleans_only_confirmed_temporary_files_and_never_replays() {
+    for shape in 60..=64 {
+        let fs = PortableFs::default();
+        fs.shape.set(shape);
+        let options = ReplaceOptions::new().with_sync(SyncMode::Data);
+        let error = fs
+            .replace_files_with_options(&[("/dir/a", b"aa"), ("/dir/b", b"bb")], options)
+            .unwrap_err();
+        let paths = fs.replacement_paths.borrow();
+        assert_ne!(paths[0], paths[1]);
+        assert_eq!(fs.writes.get(), usize::from(shape != 60));
+        let removals = fs.removals.borrow();
+        match shape {
+            60 => {
+                assert_eq!(error.index(), Some(1));
+                assert_eq!(error.cause().kind(), ErrorKind::AlreadyExists);
+                assert_eq!(fs.closed.get(), 1);
+                assert_eq!(removals[0].0, paths[..1]);
+            }
+            61..=63 => {
+                assert_eq!(fs.closed.get(), 2);
+                assert_eq!(removals[0].0, *paths);
+            }
+            64 => {
+                assert_eq!(error.index(), Some(1));
+                assert_eq!(error.cause().kind(), ErrorKind::TimedOut);
+                assert!(removals.is_empty());
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn create_dir_all_uses_one_request_when_parent_exists() {
+    let fs = PortableFs::default();
+    fs.create_dir_all("/existing/parent/new").unwrap();
+    assert_eq!(fs.mkdirs.get(), 1);
+    assert_eq!(fs.metadata.get(), 0);
+}
+
+#[test]
+fn plural_helpers_submit_one_vector_per_call() {
+    let fs = PortableFs::default();
+    let paths = ["/a", "/b", "/c"];
+    fs.create_dirs(&paths).unwrap();
+    assert_eq!(fs.mkdirs.get(), 1);
+    let files = fs.create_files(&paths).unwrap();
+    assert_eq!(files.len(), paths.len());
+    assert_eq!(fs.opens.get(), 1);
+    fs.close_files(files).unwrap();
+    fs.close_files(fs.open_files(&paths).unwrap()).unwrap();
+    assert_eq!(fs.opens.get(), 2);
+    fs.remove_paths(&paths).unwrap();
+    let removals = fs.removals.borrow();
+    assert_eq!(removals.len(), 1);
+    assert_eq!(removals[0].0, paths.map(PathBuf::from));
+    assert_eq!(removals[0].1, RemoveMode::Entry);
+    assert_eq!(fs.metadata.get(), 0);
 }

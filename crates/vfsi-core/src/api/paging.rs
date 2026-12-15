@@ -1,7 +1,5 @@
 //! Owned, connection-scoped directory paging for application frontiers.
-use super::{
-    Attributes, DirectoryListing, ListDirOptions, Result, TraversalCompletion, Vfsi, VfsiExt,
-};
+use super::{Attributes, DirectoryListing, ListDirOptions, Result, TraversalCompletion, Vfsi};
 use crate::VfResult;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -421,6 +419,20 @@ pub(super) fn fallback_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
     Ok(output.into_iter().map(Option::unwrap).collect())
 }
 
+// The collector requests exactly one directory at a time. Check the reply
+// before accepting entries or using a continuation cursor.
+fn checked_page(
+    outcomes: crate::VecResult<DirectoryPage>,
+    options: ListDirOptions,
+) -> Result<DirectoryPage> {
+    let [outcome]: [_; 1] = outcomes?
+        .try_into()
+        .map_err(|_| crate::internal::errors::invalid_reply("invalid vector outcome count"))?;
+    let page = outcome.map_err(crate::OpError::into_cause)?;
+    options.check_entries(&page.listing)?;
+    Ok(page)
+}
+
 /// Collect a bounded directory while preserving child seeds and continuations.
 pub(super) fn collect_directory<F: Vfsi + ?Sized>(
     fs: &F,
@@ -433,15 +445,13 @@ pub(super) fn collect_directory<F: Vfsi + ?Sized>(
     let mut entries = Vec::new();
     let mut children = Vec::new();
     loop {
-        let mut pages = fs
-            .dir_pages_batch(
-                &[path],
-                vec![cursor],
-                options,
-                NonZeroUsize::new(128).expect("nonzero page size"),
-            )
-            .map_err(crate::IndexedError::into_cause)?;
-        let page = pages.pop().expect("validated page count");
+        let outcomes = fs.vlistdir_pages(
+            &[path],
+            vec![cursor],
+            options,
+            NonZeroUsize::new(128).expect("nonzero page size"),
+        );
+        let page = checked_page(outcomes, options)?;
         if page.listing.path != path
             || (page.listing.entries.is_empty() && page.continuation.is_some())
             || page
@@ -518,6 +528,30 @@ mod tests {
                 ..Default::default()
             }),
         )
+    }
+
+    #[test]
+    fn checked_page_rejects_wrong_counts_and_missing_required_metadata() {
+        let page = || {
+            Ok(DirectoryPage {
+                listing: DirectoryListing {
+                    path: "/root".into(),
+                    entries: vec![entry("/root/child")],
+                },
+                continuation: None,
+                children: Vec::new(),
+            })
+        };
+        for outcomes in [vec![], vec![page(), page()]] {
+            let error = checked_page(Ok(outcomes), ListDirOptions::new()).unwrap_err();
+            assert_eq!(
+                crate::transport_kind(&error),
+                Some(crate::TransportKind::InvalidReply)
+            );
+        }
+        let options = ListDirOptions::new().with_required_fields(Attributes::SIZE);
+        let error = checked_page(Ok(vec![page()]), options).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
     }
 
     #[test]

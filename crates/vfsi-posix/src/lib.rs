@@ -113,9 +113,9 @@ mod tests {
             .unwrap();
         assert_eq!(eof[0].bytes_read(), 0);
         assert!(eof[0].eof());
-        fs.sync_batch(&files.iter().collect::<Vec<_>>(), SyncMode::Data)
+        fs.sync_files(&files.iter().collect::<Vec<_>>(), SyncMode::Data)
             .unwrap();
-        fs.sync_batch(&files.iter().collect::<Vec<_>>(), SyncMode::All)
+        fs.sync_files(&files.iter().collect::<Vec<_>>(), SyncMode::All)
             .unwrap();
         fs.close_files(files).unwrap();
         assert_eq!(std::fs::read(root.path().join("a")).unwrap(), b"alpha");

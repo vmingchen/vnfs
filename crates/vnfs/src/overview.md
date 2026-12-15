@@ -1,121 +1,113 @@
-# vNFS: fewer round trips for many files
-
-`vnfs` is a synchronous Rust client for NFSv4.1 and NFSv4.2. Use familiar
-scalar operations for one file, and **submit independent work together** when
-processing many files or directories. The backend packs vectors into NFSv4
-COMPOUND requests within the server's negotiated operation and byte limits.
-You do not need to construct protocol operations yourself.
+`vnfs` is a vectorized Rust client for NFSv4.1 and NFSv4.2. It reduces
+network round trips by packing multiple filesystem operations into a single
+NFS COMPOUND RPC. This is especially useful for reading many small files
+or listing directories with metadata.
 
 ## Start here
 
-```no_run
-# #[cfg(feature = "nfs")]
-# fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-use vnfs::files::{Vfsi, VfsiExt, ReadOp};
-use vnfs::nfs::{Nfs};
+Read two files from `/export/application` on an NFS server.
 
-let fs = Nfs::builder("nfs.example.com")
-    .root("/export/application")
-    .connect()?;
-// Replaces these files; their parent must already exist.
-fs.write_files(&[
-    ("/file-1", b"hello".as_slice()),
-    ("/file-2", b"world".as_slice()),
-])?;
-let results = fs.vread([
-    ReadOp::whole("/file-1"),
-    ReadOp::whole("/file-2"),
-], Default::default())?;
-assert_eq!(results[0].as_ref().unwrap().data(), Some(b"hello".as_slice()));
-assert_eq!(results[1].as_ref().unwrap().data(), Some(b"world".as_slice()));
-# Ok(())
-# }
-# #[cfg(not(feature = "nfs"))]
-# fn main() {}
+```no_run
+use vnfs::nfs::Nfs;
+use vnfs::VfsiExt;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let fs = Nfs::builder("nfs.example.com")
+        .root("/export/application")
+        .connect()?;
+
+    let paths = ["/config.toml", "/defaults.toml"];
+    let files = fs.read_files(&paths)?;
+    for (path, contents) in paths.iter().zip(files) {
+        println!("{path}: {} bytes", contents.len());
+    }
+    Ok(())
+}
 ```
 
-Both whole-file reads share batched OPEN, READ, and CLOSE phases. Retained
-handles keep each read on the same file through EOF. `write_files` batches
-OPEN, complete WRITE, and CLOSE for destinations that resolve to distinct files.
-Larger batches split at server limits, and successful results retain input order.
-See [the runnable examples](files/index.html)
-for complete workflows.
+`read_files` returns the contents in the same order as the paths. Passing
+both paths together lets the client batch work across files. Larger batches
+can span several RPCs to respect the server's limits.
 
-Paths are relative to the configured remote namespace: `/file-1` above names
-`/export/application/file-1`, not a host-local file. This root is not a security
-sandbox. Linux native build prerequisites and instructions for running the small-file benchmark
-are in the [package README](https://github.com/vmingchen/vnfs/tree/main/crates/vnfs#readme).
+[`Nfs`](nfs::Nfs) connects directly to the server without a kernel mount.
+Calls are synchronous. See the [installation instructions](https://github.com/vmingchen/vnfs/tree/main/crates/vnfs#try-it)
+for build prerequisites.
 
 ## Choose the API by task
 
-| Task | Recommended API | Example |
+Start with [`VfsiExt`]. Choose a verb based on how much data you want to keep.
+`fs.list("/src")` returns the immediate children of `/src`, while
+`fs.tree("/src")` returns a listing for every directory in the tree,
+including `/src` itself. Use `walk` to process entries as you go.
+
+| Task | One path | Multiple paths |
 | --- | --- | --- |
-| Many complete small files | [`Vfsi::vread`], [`VfsiExt::write_files`] | [Bulk files](files/index.html#bulk-files) |
-| Repeated or positional I/O | [`Vfsi::vopen`], [`Vfsi::vread`], [`Vfsi::vwrite`] | [Open handles](files/index.html#open-handles) |
-| One large file | [`Vfsi::vstream`] | [Bounded streaming](files/index.html#bounded-streaming) |
-| Many directory listings with attributes | [`Vfsi::vlistdirs`] | [Directories](directory/index.html#runnable-example) |
-| Large trees without collecting everything | [`Vfsi::vlistdirs`] with [`ListDirOptions::with_recursive`] | [Directories](directory/index.html#runnable-example) |
-| Declarative fresh directory tree | `helpers::TreeBuilder` | [Builder example](helpers::TreeBuilder) |
-| Existing Linux NFS mount | `nfs::mount::NfsMountSession::from_mount` for a connection plus local-path mapping; `nfs::Nfs::from_mount` for a connection only | [Mount discovery](nfs::Nfs::from_mount) |
-| Backend-independent application code | `Vfsi`, `VfsiExt`, `FileHandle` | [Generic workflows](files/index.html) |
+| [Read complete files](files/index.html#bulk-files) | [`read`](VfsiExt::read) | [`read_files`](VfsiExt::read_files) |
+| Write directly to files | [`write`](VfsiExt::write) | [`write_files`](VfsiExt::write_files) |
+| Publish each file by atomic rename | [`replace`](VfsiExt::replace) | [`replace_files`](VfsiExt::replace_files) |
+| Read metadata | [`attrs`](VfsiExt::attrs) | [`attrs_targets`](VfsiExt::attrs_targets) |
+| Query filesystem statistics | [`statfs`](VfsiExt::statfs) | [`statfs_targets`](VfsiExt::statfs_targets) |
+| Collect immediate children | [`list`](VfsiExt::list) | [`list_dirs`](VfsiExt::list_dirs) |
+| Collect directory listings recursively | [`tree`](VfsiExt::tree) | [`tree_dirs`](VfsiExt::tree_dirs) |
+| [Process directory entries or pages incrementally](directory/index.html#runnable-example) | [`walk`](VfsiExt::walk) | [`walk_pages`](VfsiExt::walk_pages) |
+| Open files for reading | [`open`](VfsiExt::open) | [`open_files`](VfsiExt::open_files) |
+| Create or truncate files for writing | [`create`](VfsiExt::create) | [`create_files`](VfsiExt::create_files) |
+| [Process file contents in chunks](files/index.html#bounded-streaming) | [`stream`](VfsiExt::stream) | [`stream_files`](VfsiExt::stream_files) |
+| Create directories | [`create_dir`](VfsiExt::create_dir) | [`create_dirs`](VfsiExt::create_dirs) |
+| Copy file contents | [`copy`](VfsiExt::copy) | [`copy_files`](VfsiExt::copy_files) |
+| Move or rename entries | [`rename`](VfsiExt::rename) | [`rename_paths`](VfsiExt::rename_paths) |
+| [Remove files or directories](nfs/index.html#recursive-removal-and-races) | [`remove`](VfsiExt::remove) | [`remove_paths`](VfsiExt::remove_paths) |
+| Set modification time to now | [`touch`](VfsiExt::touch) | [`touch_files`](VfsiExt::touch_files) |
+| Create symbolic links | [`symlink`](VfsiExt::symlink) | [`symlinks`](VfsiExt::symlinks) |
+| Read symbolic link targets | [`read_link`](VfsiExt::read_link) | [`read_links`](VfsiExt::read_links) |
+| Create hard links | [`hard_link`](VfsiExt::hard_link) | [`hard_links`](VfsiExt::hard_links) |
 
-`Vfsi` and `VfsiExt` are defined in `vfsi-core` and re-exported here;
-applications using `vnfs` need no additional dependency or import path.
-`Vfsi` contains vectorized execution primitives. `VfsiExt` supplies scalar operations and
-convenience helpers (`read_files`, `write_files`, scalar open, and default-option
-listing/streaming) without scalarizing vectors. `VfsiExt::read_dirs_each`
-and `VfsiExt::read_trees` collect pages returned by `Vfsi::vlistdirs`; `VfsiExt::read_stream_with_options`
-adapts `Vfsi::vstream` to one path. Import the traits with `vnfs::prelude::*`
-and operation types from `vnfs::files` or `vnfs::directory`.
+Use [`files::OpenOptions`] with [`VfsiExt::open_with_options`] for one path or
+[`VfsiExt::open_files_with_options`] for several paths with shared flags.
 
-## API map
+A target can be a path or an open file. Use [`files::Target`] to mix both
+in a call to `attrs_targets` or `statfs_targets`. Methods ending in `_batch`
+take operation descriptors, such as [`files::OpenOp`] for [`VfsiExt::open_batch`].
 
-- [NFS guides](nfs/index.html): standard I/O, failure recovery, authentication, and operational tuning.
-- [`nfs`]: direct connections, owned handles, authentication, read pools, tuning.
-- [`files`]: portable I/O traits, read/write results, resource limits.
-- [`directory`]: metadata selection, listings, traversal and removal options.
-- [`error`]: standard causes, protocol statuses, per-input certainty and indexed helper errors.
-- [`helpers`]: high-level workflows such as creating a directory tree.
-- `mounted` (Linux, `auto` feature): kernel access and automatic routing, **not** coherent caching
-  between kernel and direct clients.
-- [`diagnostics`]: optional process-wide compound/RPC counters.
-- [`prelude`]: the core traits and result/error types for generic code.
-- Separate `vfsi-*` crates: advanced backend implementation; ordinary
-  applications should not need these implementation crates.
+`copy_files` takes `(source, destination)` pairs. For a directory, use
+[`helpers::copy_tree`] to copy the whole tree to an exact destination path.
+Use [`helpers::copy_items`] to copy a mix of files and directories into one directory.
 
-## Guarantees and operational choices
+`remove` deletes a file, a symlink or an empty directory. For a nonempty
+directory, [`remove_tree`](VfsiExt::remove_tree) deletes the whole tree and
+[`empty_tree`](VfsiExt::empty_tree) deletes all descendants but keeps the root.
 
-- Vector calls return one independent outcome per accepted input and are
-  **non-atomic**. Results retain input order; execution order is backend-defined.
-  `OpError` records the failure state without a separate index. Write and
-  stream failures can include confirmed progress. Failed `vread` requests
-  expose no partial result.
-  Strict helpers select one `IndexedError` after execution and discard other
-  outcomes. Neither a result position nor a helper index is a committed-prefix
-  count; do not blindly replay writes after an ambiguous transport failure.
-- `vread` defaults to the client’s 16 MiB aggregate byte budget.
-  Adjust [`ResourceLimits`] or [`ReadOptions`],
-  or stream instead. Directory collection and traversal have separate budgets.
-  The budget includes ranges read into caller-provided buffers. It applies per
-  call. The `std_io` adapter also limits collecting reads such as `read_to_end`.
-  Repeated calls to `read` can stream more than the budget in total.
-- `vread` range requests and `vwrite` may return short progress. Whole-file
-  requests complete or fail; they never silently truncate. Use `vwrite`
-  with `WriteOptions::new().with_write_all(true)` to complete
-  successful short writes; do not mistake a short read without EOF for completion.
-  Positional requests preserve the file cursor.
-- Files close best-effort on drop. Use explicit `VfsiExt::close_files` to surface cleanup
-  failures or `vclose` to retain local cleanup ownership on failure. Writes
-  are not automatically durable; use `VfsiExt::sync_data` or `VfsiExt::sync_all` as needed.
-- Cloning a client shares its session and lock, not independent parallelism.
-  [`nfs::NfsClientPool`] distributes workloads across independent sessions;
-  [`nfs::NfsReadPool`] provides bounded pipelined large-file reads.
-- Default AUTH_SYS conveys Unix identity without cryptographic peer authentication
-  or encryption. Enable `rpcsec-gss` and select [`nfs::NfsAuth`] explicitly
-  for Kerberos. Requested secure authentication fails rather than downgrades.
-- Direct NFS access, including mount discovery, does not share or invalidate
-  the Linux kernel client's caches. Mixing the two requires an explicit coherence
-  policy. Traversal and reads do not provide a filesystem snapshot.
+Use [`Vfsi`] when you need a separate result for every input, even if some
+operations fail. For example, [`vread`](Vfsi::vread) keeps [per-file read
+results](nfs/index.html#keep-per-file-read-results), and [`vstream`](Vfsi::vstream)
+tracks [streaming progress per file](nfs/index.html#large-files-and-parallelism).
+
+For [ranges on open handles](files/index.html#open-handles), use
+[`VfsiExt::read_batch`] and [`VfsiExt::write_batch`]. To create a new
+directory tree, use [`helpers::TreeBuilder`](helpers/index.html#treebuilder).
+To connect through a Linux NFS mount, use
+[`Nfs::from_mount`](nfs/index.html#existing-mounts).
+
+`use vnfs::prelude::*;` brings both traits into scope. Where their examples
+import types from `vfsi_core::api`, you can use [`files`] for I/O requests
+and options, [`directory`] for metadata and traversal, and [`error`] for errors.
+
+## Working with batches
+
+- By default, [`VfsiExt::read_files`] and [`Vfsi::vread`] can
+  read up to 16 MiB per batch. [Set a different limit](nfs/index.html#bound-allocations)
+  or [stream large files](nfs/index.html#large-files-and-parallelism).
+- A batch can succeed in part. [`VfsiExt::read_files`] returns
+  one error if any read fails. [`Vfsi::vread`] keeps the successful results.
+  See [handling partial failures](nfs/index.html#failure-partial-progress-and-recovery)
+  before retrying a write.
+- Clones share a session. For parallel work, use
+  [`nfs::NfsClientPool`] for independent batches or [`nfs::NfsReadPool`]
+  for ranges of one large file.
+
+The [`nfs`] guides cover [standard Rust I/O](nfs/index.html#standard-rust-io-and-handle-lifecycle),
+[authentication](nfs/index.html#optional-kerberos-authentication), and
+[working with existing mounts](nfs/index.html#existing-mounts).
 
 ## Cargo features
 
@@ -129,5 +121,5 @@ and operation types from `vnfs::files` or `vnfs::directory`.
 | `uring` | Rooted local filesystem access with batched Linux io_uring I/O |
 | `test-faults` | Fault injection for tests, not normal application use |
 
-SMB is provided by the separate `vfsi-smb` library, not this crate.
+For SMB, use the separate `vfsi-smb` library.
 The public API is pre-1.0 and may change between releases.

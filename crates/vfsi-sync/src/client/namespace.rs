@@ -37,7 +37,7 @@ impl<F: VectorBackend> FsClient<F> {
     /// Create independent directories, isolating duplicate-input rejections.
     pub(crate) fn vmkdir<P: AsRef<Path>>(
         &self,
-        directories: &[vfsi_core::MkDirOp<P>],
+        directories: &[vfsi_core::CreateDirOp<P>],
     ) -> vfsi_core::VecResult<()> {
         use vfsi_core::OpError;
         if directories.is_empty() {

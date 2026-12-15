@@ -1,24 +1,18 @@
 # Standard Rust I/O and handle lifecycle
 
-Import `vnfs::prelude::*` for vector primitives (`Vfsi`) and conveniences
-(`VfsiExt`). Prefer vectors for independent work on multiple files; scalar
-helpers support interoperability and one-file workflows.
-
-`Nfs` is cheaply cloneable; clones share a synchronized connection, not
-independent RPC parallelism. Owned handles can coexist and move to worker
-threads. Handles expose lifecycle operations; I/O and metadata go through the
-filesystem traits.
+Use `fs.read_files` or `fs.write_files` for whole files. When a library
+expects a standard Rust reader or writer, open the file and pass it
+`fs.std_io(&file)`. Import `vnfs::VfsiExt` to use these methods.
 
 ## The standard-I/O adapter
 
-`fs.std_io(&file)` borrows the filesystem and handle and implements `Read`,
-`Write`, and `Seek` through the vector engine. Each new adapter starts at offset
-zero. Retain the same adapter to preserve its cursor; use `stream_position()`
-to inspect it. Its concrete type is intentionally private.
+The adapter implements `Read`, `Write`, and `Seek`. Each adapter borrows the
+client and the file and starts at offset zero. Keep the same adapter to
+preserve your position between calls.
 
 ```rust,no_run
 use std::io::{Read, Seek};
-use vnfs::prelude::*;
+use vnfs::VfsiExt;
 use vnfs::nfs::Nfs;
 
 fn main() -> std::io::Result<()> {
@@ -49,24 +43,43 @@ or `fs.sync_all(&file)` explicitly when durability errors matter.
 
 ## Opening and closing
 
-The shared `fs.open_options()` builder provides scalar `open` and vector
-`vopen`, both built on `Vfsi::vopen`.
+Use `fs.open` to read an existing file or `fs.create` to create or truncate
+one. For several paths, use `open_files` or `create_files`. To choose access
+flags, pass the same [`OpenOptions`](crate::files::OpenOptions) value to
+`open_with_options` or `open_files_with_options`.
 
-Use `file.try_close()` or `fs.vclose(&mut files)` to retain local cleanup
-ownership on failure. Consuming `file.close()` surfaces the error but leaves
-cleanup to Drop on failure; `close_files` similarly consumes a group. Drop
-is best-effort, may perform or defer cleanup, and cannot report errors. An
-armed handle after a failed close is not proof that it remains open remotely.
+```no_run
+use vnfs::files::{FileHandle, OpenOptions, Vfsi, VfsiExt};
+# fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+let options = OpenOptions::new().with_read(true).with_write(true);
+let file = fs.open_with_options("/config", options)?;
+file.close()?;
+
+let files = fs.open_files_with_options(&["/a", "/b"], options)
+    .map_err(vnfs::error::IndexedError::into_cause)?;
+fs.close_files(files).map_err(vnfs::error::IndexedError::into_cause)
+# }
+```
+
+`OpenOptions::new()` starts with no access flags. Enable read, write or append
+before opening a file. Use `open_batch` for a mix of flags in one call.
+
+Call `file.close()` when you need to check for close errors. Dropping the
+handle attempts cleanup but cannot report an error. For durability, call
+`fs.sync_data(&file)` or `fs.sync_all(&file)` before closing.
+
+If you need to keep the handle when closing fails, call `file.try_close()`.
+For a group, `fs.vclose(&mut files)` keeps unresolved handles and
+`fs.close_files(files)` consumes them all. A retained handle does not prove
+the file is still open on the server.
+
 On POSIX and io_uring, explicit close reports operating system errors.
 If the OS close fails, retrying `try_close()` acknowledges cleanup without
-closing the numeric descriptor again. Use `fs.sync_data(&file)` or
-`fs.sync_all(&file)` before close to check for writeback errors and request
-durability.
+closing the numeric descriptor again.
 
 Standard-I/O adapters report the operation's `std::io::Error` cause. Use
 `Vfsi` vector results to inspect individual completion states and confirmed
-progress. Sparse attribute getters such as `Attrs::len()` return `None` for
-missing fields.
+progress.
 
 See [failure and recovery](#failure-partial-progress-and-recovery) and
 [resource limits](#bound-allocations).

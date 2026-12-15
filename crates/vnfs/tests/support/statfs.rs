@@ -11,7 +11,7 @@ fn check_stats(stats: &FilesystemStats) {
 }
 
 pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
-    assert!(fs.statfs_batch::<&str>(&[]).unwrap().is_empty());
+    assert!(fs.statfs_targets(&[] as &[&str]).unwrap().is_empty());
     let paths: Vec<_> = (0..64).map(|i| format!("{directory}/stats-{i}")).collect();
     fs.write_files(
         &paths
@@ -20,7 +20,7 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    let stats = fs.statfs_batch(&paths).unwrap();
+    let stats = fs.statfs_targets(&paths).unwrap();
     assert_eq!(stats.len(), paths.len());
     for value in &stats {
         check_stats(value);
@@ -47,19 +47,21 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
         Target::File(&files[0]),
         Target::Path(std::path::Path::new(&paths[1])),
     ];
-    let stats = fs.statfs_batch(&mixed).unwrap();
+    let stats = fs.statfs_targets(&mixed).unwrap();
     assert_eq!(stats[0].total_bytes(), stats[1].total_bytes());
     // A renamed handle must not reopen its missing original name.
     check_stats(&fs.statfs(Target::File(&files[0])).unwrap());
-    let error = fs.statfs_batch(&[&paths[1], &paths[0]]).unwrap_err();
+    let error = fs.statfs_targets(&[&paths[1], &paths[0]]).unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(test_native_code(error.cause()), libc::ENOENT as u32);
-    let error = other.statfs_batch(&[Target::File(&files[1])]).unwrap_err();
+    let error = other
+        .statfs_targets(&[Target::File(&files[1])])
+        .unwrap_err();
     assert_eq!(error.index(), Some(0));
     assert_eq!(error.cause().kind(), std::io::ErrorKind::InvalidInput);
-    fs.close_batch(&mut files[..1]).unwrap();
+    fs.close_files_mut(&mut files[..1]).unwrap();
     let error = fs
-        .statfs_batch(&[Target::File(&files[1]), Target::File(&files[0])])
+        .statfs_targets(&[Target::File(&files[1]), Target::File(&files[0])])
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(test_native_code(error.cause()), libc::EBADF as u32);
@@ -77,5 +79,5 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     assert_eq!(error.state(), vnfs::error::FailureState::NotAttempted);
 
     assert_eq!(test_native_code(error.cause()), libc::EBADF as u32);
-    fs.close_batch(&mut files[1..]).unwrap();
+    fs.close_files_mut(&mut files[1..]).unwrap();
 }

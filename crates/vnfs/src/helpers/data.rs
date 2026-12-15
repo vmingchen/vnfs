@@ -147,7 +147,7 @@ fn copy_to_writers_ordered<W: Write>(
     operation: &'static str,
 ) -> std::result::Result<(), IndexedError> {
     let mut write_error = None;
-    // stream_batch checks indices and cardinality and stops delivery on Break.
+    // stream_files_with_options checks indices and cardinality and stops delivery on Break.
     // Keep a writer failure ahead of any later source or cleanup error.
     let mut deliver = |index: usize, offset: u64, data: &[u8]| {
         let next = writer_chunk_end(written[index], offset, data.len(), options)
@@ -156,7 +156,7 @@ fn copy_to_writers_ordered<W: Write>(
         written[index] = next;
         Ok(())
     };
-    let completion = source.stream_batch(paths, options, |index, offset, data| {
+    let completion = source.stream_files_with_options(paths, options, |index, offset, data| {
         match deliver(index, offset, data) {
             Ok(()) => Ok(std::ops::ControlFlow::Continue(())),
             Err(error) => {
@@ -282,7 +282,7 @@ fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
         // failures. Preserve the operation error when cleanup also fails.
         let count = files.len();
         let close = source
-            .close_batch(&mut files)
+            .close_files_mut(&mut files)
             .map_err(|error| writer_stream_error(error, base, |i| (i < count).then_some(i)));
         operation?;
         close?;

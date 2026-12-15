@@ -402,7 +402,7 @@ mod tests {
         std::fs::write(root.0.join("left"), b"left").unwrap();
         std::fs::write(root.0.join("right"), b"right").unwrap();
         let error = client
-            .rename_batch(
+            .rename_paths_with_options(
                 &[
                     ("/existing", "/existing"),
                     ("/missing", "/missing"),
@@ -512,10 +512,12 @@ mod tests {
         let client = FsClient::new(backend);
         std::fs::write(root.0.join("file"), b"original").unwrap();
         let file = client
-            .open_options()
-            .read(true)
-            .write(true)
-            .open("/file")
+            .open_with_options(
+                "/file",
+                vfsi_core::api::OpenOptions::new()
+                    .with_read(true)
+                    .with_write(true),
+            )
             .unwrap();
         std::fs::remove_file(root.0.join("file")).unwrap();
         std::fs::write(root.0.join("file"), b"replacement").unwrap();
@@ -5625,6 +5627,25 @@ mod tests {
         assert_eq!(std::fs::read(root.0.join("zero")).unwrap(), b"");
         assert_eq!(std::fs::read(root.0.join("valid")).unwrap(), b"\0bc");
     }
+    #[test]
+    fn copy_offsets_preserve_prefix_and_truncate_at_actual_end() {
+        let (root, mut backend) = fs("copy-offsets");
+        std::fs::write(root.0.join("source"), b"0123456789").unwrap();
+        for (length, expected) in [
+            (Some(4), &b"ab3456"[..]),
+            (Some(12), b"ab3456789"),
+            (None, b"ab3456789"),
+            (Some(0), b"ab"),
+        ] {
+            let dst = root.0.join("destination");
+            std::fs::write(&dst, b"abcdefghijk").unwrap();
+            let pair = ExtentPair::new("/source", 3, "/destination", 2, length);
+            let outcomes = backend.copy_data_with_counts(&[pair]).unwrap();
+            assert_eq!(*outcomes[0].as_ref().unwrap(), (expected.len() - 2) as u64);
+            assert_eq!(std::fs::read(dst).unwrap(), expected);
+        }
+    }
+
     #[test]
     fn copy_range_overflow_preserves_destinations_and_siblings() {
         let (root, mut backend) = fs("copy-overflow-preflight");

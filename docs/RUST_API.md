@@ -48,7 +48,7 @@ from the native backend operation types at the core crate root.
 
 `Vfsi` owns options-aware native vector execution. `VfsiExt` is blanket implemented
 for every `Vfsi` and supplies composed workflows and conventional scalar conveniences (`open`, `attrs`,
-`read_dir`, etc.). Generic applications need a
+`list`, etc.). Generic applications need a
 `Vfsi` bound and a `VfsiExt` import; they do not implement extensions separately.
 
 Concrete clients do not duplicate these helpers as inherent methods. Native
@@ -61,13 +61,17 @@ client's traversal limits unless you override them.
 
 | Result | Helper |
 | --- | --- |
-| One shallow listing per root, all required | `read_dirs(paths)` or `read_dirs_batch(paths, options)` |
-| Independent shallow outcomes with selected fields | `read_dirs_each(paths, options)` |
-| Recursive listings grouped by root | `read_trees(paths, options)` |
-| Bounded owned pages or borrowed entries | `visit_dir_pages`, `visit_entries` |
+| Immediate children of one directory | `list(path)` or `list_with_options(path, options)` |
+| One shallow listing per root, all required | `list_dirs(paths)` or `list_dirs_with_options(paths, options)` |
+| Independent shallow outcomes with selected fields | `list_dirs_each(paths, options)` |
+| Recursive listings for one root | `tree(path)` or `tree_with_options(path, options)` |
+| Recursive listings grouped by root | `tree_dirs(paths)` or `tree_dirs_with_options(paths, options)` |
+| One page per directory with explicit cursors | `Vfsi::vlistdir_pages` |
+| Bounded owned pages or borrowed entries | `walk_pages`, `walk_entries` |
 | Events for one root, with optional sorting or pruning | `walk`, `walk_with_errors` |
+| Complete directory listings in depth-first order with custom sorting | `walk_tree_ordered` |
 
-`read_dirs_each` rejects recursive options. Duplicate inputs get separate slots.
+`list_dirs_each` rejects recursive options. Duplicate inputs get separate slots.
 A failed root discards its partial pages. On `VfsiExt`, use
 `with_fields(requested).with_required_fields(required)` to request both
 sets and reject missing required metadata before delivering the affected page.
@@ -75,10 +79,9 @@ Raw `Vfsi` operations request the union and leave checks to `Attrs::require`.
 Use `options.remaining_after(fs.limits(), pending_entries, pending_bytes)`
 to reserve space for a traversal stack. Pass the original options each time.
 
-The hidden strict batch aliases have been removed. Use the documented
-`*_batch` methods, e.g. `attrs_batch` for `getattrs_all` and `copy_batch` for
-`copies_all`. Use `walk`, `walk_with_errors`, `visit_dir_pages` and
-`visit_entries` for the former `listdir`, `listdir_with_errors`,
+The hidden strict batch aliases have been removed. Use `attrs_targets` for
+`getattrs_all` and `copy_files_with_options` for `copies_all`. Use `walk`, `walk_with_errors`, `walk_pages` and
+`walk_entries` for the former `listdir`, `listdir_with_errors`,
 `listdirs_all` and `visit_entries_with_options` respectively.
 
 `Vfsi::vlistdirs` handles both shallow and recursive visits through
@@ -94,17 +97,26 @@ produce several pages, each with the same parent path. The visitor uses
 bounded cohorts (up to 32 directories for NFS) and at most 128 delivered entries
 per page, starting with one entry to preserve early cancellation. Fallback
 backends consume one directory snapshot before starting another.
-`VfsiExt::visit_entries` adapts pages to borrowed per-entry callbacks. Budgets are shared across roots; unspecified limits inherit the
+`VfsiExt::walk_entries` adapts pages to borrowed per-entry callbacks. Budgets are shared across roots; unspecified limits inherit the
 client policy. Metadata selection is pushed into paged enumeration, without
 per-entry stat requests. Recursive traversal does not follow entry symlinks.
 
-Removal uses `vremove(paths, mode, options)`, with explicit
-`RemoveMode::Entry`, `Tree`, or `Contents`. Contents mode preserves root entries
-and rejects final root symlinks at admission. A path-based backend can resolve names
-again during removal. When directory identity must remain stable, use
-`vremove_dir_contents` on a backend that supports retained directory handles.
-Vector result positions identify failed inputs. The strict helper returns an indexed error and partial mutations
-may remain.
+Use `remove_paths(paths)` for nonrecursive removal. To choose a different
+scope, set `RemoveOptions::new().with_mode(mode)`. Pass those options to
+`remove_paths_with_options(paths, options)` for a single indexed error or
+`vremove(paths, options)` to keep each outcome.
+
+| Remove | One path | Batch mode |
+| --- | --- | --- |
+| File, symlink or empty directory | `remove` | `RemoveMode::Entry` |
+| Directory and descendants | `remove_tree` | `RemoveMode::Tree` |
+| Descendants only | `empty_tree` | `RemoveMode::Contents` |
+
+`remove(path)` submits one nonrecursive removal without a separate type check.
+Use `remove_file` to reject directories or `remove_dir` to require an empty
+directory. `remove_tree` and `empty_tree` require a directory. In batches,
+`Tree` also accepts files and symlinks. `Contents` rejects final symlinks.
+An error can follow partial removal.
 
 `Nfs`, `NfsFile`, `NfsDir`, and their borrowed vector requests are opaque
 application handles. `Posix` provides the corresponding local/kernel-backed
@@ -176,8 +188,9 @@ client, preventing accidental cross-session descriptor use.
 
 `Nfs::builder(host)` returns an application `NfsBuilder`; `connect()` creates the
 concrete `Nfs`. `NfsVecFs` and `NfsClientBuilder` remain in `vfsi-nfs`
-for backend embedding. `VfsiExt::open_options` is the shared file-open builder
-and mirrors `std::fs::OpenOptions`. File handles expose lifecycle operations;
+for backend embedding. Configure access and creation flags with
+`vnfs::files::OpenOptions`. The same value works for one file or several files
+and can be reused with different clients. File handles expose lifecycle operations and
 I/O runs through `Vfsi` vectors. Use `fs.std_io(&file)` for an explicit
 `std::io::{Read, Write, Seek}` adapter with an independent cursor. Its concrete
 type is private; use `Seek::stream_position` to query the cursor. Prepare
@@ -195,11 +208,40 @@ operations without constructing `VfAttrs` or calling backend traits directly.
 `Attributes` selects only needed attributes; `Attrs` reports optional
 fields such as size, permissions, allocated blocks, device ID, full mode,
 and named-attribute presence as `Option`, so missing values are not confused
-with zero. Use `symlink_attrs_with(path, fields)` for a no-follow query, and `vlistdirs`
+with zero. Use `attrs_with_options(path, AttrsOptions::nofollow(fields))` for a no-follow query, and `vlistdirs`
 to visit pages for several directory operands, with
-`ListDirOptions::with_recursive(true)` for bounded recursive trees. Use the
-`VfsiExt::read_trees` collector only when retained listings are
-needed. `DirectoryListing` carries paths and already-fetched entry metadata.
+`ListDirOptions::with_recursive(true)` for bounded recursive trees. Use `VfsiExt::tree` or
+`VfsiExt::tree_dirs` when you need to keep the listings. `DirectoryListing`
+carries paths and already-fetched entry metadata.
+
+Use `replace` when readers must see either the old contents or the complete
+new file. `replace_files` takes `(path, contents)` pairs and batches exclusive
+creation, writing, optional sync, close and rename. Each destination changes
+atomically. A batch can publish only some files if a rename fails.
+
+The temporary files live alongside their destinations. Their names include
+a timestamp, process ID where available, counter, random salt and input index.
+Exclusive creation prevents a collision from overwriting an existing entry.
+The parent directories must remain stable and trusted during the operation.
+
+The new file requests mode `0o600` by default. Existing permissions and other
+metadata are not copied. Use `vnfs::files::ReplaceOptions` with
+`replace_with_options` or `replace_files_with_options` to set permissions,
+request `SyncMode::All` before renaming, or disable overwrites on backends
+supporting atomic no-replace. File sync does not sync the parent directory.
+A lost rename reply can leave the outcome uncertain. Check destinations
+before retrying. Cleanup of temporary files is best effort.
+
+Use `touch` for one existing file or `touch_files` for several. Both follow
+symlinks and update only the modification time. Each batch uses one timestamp
+from the client's clock. Missing files are left uncreated.
+
+Use `copy` for one file or `copy_files` for independent `(source, destination)`
+pairs. Both follow source symlinks by default. To recreate the links, pass
+`CopyOptions::new().with_follow_source_symlinks(false)` to `copy_with_options`
+or `copy_files_with_options`. For recursive copies, use `helpers::copy_tree`
+for one tree or `helpers::copy_items` for mixed sources going into one directory.
+
 `vcopy` and `vremove` retain input-positioned outcomes without imposing execution
 order or promising transactionality.
 
@@ -336,7 +378,7 @@ backend-defined. A missing path or invalid handle does not suppress independent
 siblings. OpError retains its native cause and distinguishes NotAttempted,
 Failed and Unknown completion; vector position identifies the input.
 
-VfsiExt::statfs_batch and VfsiExt::attrs_batch collect all values or return the
+`VfsiExt::statfs_targets` and `VfsiExt::attrs_targets` collect all values or return the
 first error in input order after execution finishes. Use the vector methods
 when recovery depends on the other outcomes or completion information. The
 singular `statfs` helper applies the same policy to one target.
@@ -445,7 +487,7 @@ Applications needing all input outcomes or progress should keep `VecResult`.
 
 Prefer `try_close()` and `vclose(&mut files)` when cleanup errors matter.
 The vector returns one outcome per input and retires every confirmed success,
-including siblings after a failure. `close_batch` deliberately selects the
+including siblings after a failure. `close_files_mut` deliberately selects the
 first error in input order; it preserves that cleanup bookkeeping.
 Unsuccessful inputs retain local cleanup ownership. After an ambiguous reply,
 use the retained handle for cleanup only. A successful retry can retire the
@@ -463,14 +505,16 @@ the synchronous core does not depend on Tokio.
 
 ## Resource-bounded reads
 
-An API that discovers the amount of data itself and returns an owned buffer
-must impose a finite default allocation limit and expose an explicit override.
-`Vfsi::vread` with whole-file `ReadOp::whole` requests, `VfsiExt::read_files`,
-and `VfsiExt::read_to_string` therefore inherit a 16 MiB client budget.
-Callers may select another bound with `ReadOptions` on `vread`,
-`read_files_with_options`, or `read_to_string_with_options`. A
-`ReadOptions::with_max_total_bytes(NonZeroUsize)` override must be nonzero;
-New options inherit the client default. Native backend whole-file collection uses
+Use `VfsiExt::read_files` to read complete small files in input order. Use
+`Vfsi::vread` with `ReadOp::whole` to keep per-file outcomes or combine
+whole files and ranges. Both methods use the same vectorized read path.
+
+These methods and `VfsiExt::read_to_string` inherit a 16 MiB client budget
+by default. To change the limit for one call, pass a `NonZeroUsize` to
+`ReadOptions::with_max_total_bytes`. Pass the resulting options to
+`vread`, `read_files_with_options`, or `read_to_string_with_options`.
+
+Native backend whole-file collection uses
 the separate `ReadAllOptions` type on `VectorBackend::vread_all_with_options_impl`.
 `ResourceLimits` sets client defaults through `NfsBuilder::limits`,
 `Nfs::with_limits`, or `Auto::with_limits`. Existing clones retain their
@@ -485,8 +529,9 @@ after translation into the public namespace, including mount prefixes.
 
 `vread` range requests are bounded by their caller-supplied lengths and the
 aggregate budget. Applications processing larger or untrusted files can use
-`Vfsi::vstream`, `VfsiExt::read_stream`, `fs.std_io(&file)`, or repeated
-positional vectors. The adapter uses singleton `vread`, `vwrite`, `vgetattrs`,
+`VfsiExt::stream` for one file, `VfsiExt::stream_files` for several, or
+`Vfsi::vstream` for per-file outcomes. Other options include
+`fs.std_io(&file)` and repeated positional vectors. The adapter uses singleton `vread`, `vwrite`, `vgetattrs`,
 and `vfsync` calls against the retained handle; rename does not redirect it.
 Each adapter has an independent cursor. Its `read_to_end` and `read_to_string`
 limit newly collected bytes to the client's read budget. On overflow,
@@ -501,13 +546,16 @@ explicit default options: mode, size, link count, file ID, and filesystem ID.
 Select UID/GID, timestamps, change IDs, or other additional fields explicitly
 with ListDirOptions::with_fields to request their backend and decoding work.
 
-Allocating directory APIs are bounded for the same reason. `VfsiExt::read_dir`
-uses finite entry and combined-path-byte defaults; `read_dir_with_options` and
+Allocating directory APIs are bounded for the same reason. `VfsiExt::list`
+uses finite entry and combined-path-byte defaults; `list_with_options` and
 `ListDirOptions` select tighter limits or explicitly opt into unlimited
-collection. `read_dirs_batch` applies these limits across the entire
-returned vector. Use `read_trees(&[root], ListDirOptions::new())`
-for recursive collection with the default depth limit. The result contains
-one tree per input root. NFS multi-directory listing
+collection. `list_dirs_with_options` applies these limits across the entire
+returned vector. Use `tree(root)` to collect a directory and its descendants
+with the default depth limit. `tree_dirs(roots)` returns one group of listings
+per root in input order. Both `tree_with_options` and `tree_dirs_with_options`
+enable recursion automatically and preserve the other traversal settings.
+
+NFS multi-directory listing
 delivers each bounded READDIR page before requesting continuation pages, so
 early-stop callbacks can finish after one page. Applications
 needing to consume one directory incrementally can use `walk`
@@ -525,10 +573,14 @@ directory entry in the current page; admission happens before descendant I/O.
 This separates admission from presentation, so applications can reduce totals
 in post-order without speculative reads of excluded directories. Ordinary
 `ControlFlow<()>` page callbacks continue to work.
-`visit_dirs_ordered` still supplies custom ordering and complete listings. Sorting and enter/leave controls belong to `WalkOptions`, accepted by `walk`;
+
+`walk_tree_ordered` enables recursion automatically, with a comparator for
+sibling order and a predicate for choosing which directories to visit.
+It delivers a complete listing per directory. For individual events, `walk`
+accepts `WalkOptions` to control sorting and enter/leave events. The
 page primitives and collecting helpers accept only `ListDirOptions`.
-The shallow read_dir_with_options helper also rejects recursive options; use
-`read_trees` for recursive collection.
+The shallow `list_with_options` helper also rejects recursive options; use
+`tree_with_options` for recursive collection.
 `vgetattrs` accepts paths and retained handles through `AsTarget`, including
 mixed vectors of `Target::path(...)` and `Target::file(...)`. Handle queries
 retain object identity; unsupported backends return an error instead of
@@ -552,27 +604,24 @@ errors propagate. This replaces the previous boolean directory callbacks.
 Synchronization returns `VecResult<()>`. A rejected or closed handle does
 not suppress valid siblings. Known failures, uncertain replies and unattempted
 inputs remain distinct; successful synchronization of another input is retained.
-`VfsiExt::sync_batch` selects one error only after the vector finishes.
+`VfsiExt::sync_files` selects one error only after the vector finishes.
 The existing singular `sync_data` and `sync_all` conveniences delegate to
 that vector engine.
 
 
-For recursive removal, `VfsiExt::remove_dir_all` is fail-fast and
-`remove_dir_all_with_options`, `remove_dir_contents_with_options`, and
-`Vfsi::vremove(paths, mode, options)` expose `RemoveOptions` at the application layer.
-Scalar contents removal uses `remove_dir_contents(path)` or
-`remove_dir_contents_with_options(path, options)`; multiple roots use `vremove`
-with `RemoveMode::Contents`. These calls resolve the current pathname and do not
-retain a directory's identity across separate calls or renames. Use trusted
-ancestor paths, not a diagnostic name from an old handle.
+Use `remove_tree_with_options` and `empty_tree_with_options`
+to set a batch size, retry limit or continuation policy for one directory.
+By default, an entry error stops further work within that root once submitted
+work finishes. Independent roots can still succeed. Backends using the generic
+remover reject non-default options.
 
-The core `Vfsi::vopen_dirs` and `vremove_dir_contents` operations remain for
-explicit retained-directory vectors. They require genuine directory descriptors;
-path-only tokens return `Unsupported` rather than imply handle safety. Both return
-`VecResult`, preserving successful siblings and per-input failure knowledge.
-`VfsiExt::open_dirs` deliberately collects all-success results and drops acquired
-siblings on failure; their cleanup owners release or queue the resources.
-`remove_contents_batch` provides strict removal collection without rollback.
+Path calls resolve the current name. Use trusted ancestors because a rename
+can redirect removal even after a type check. To empty previously opened
+directories, pass handles from `Vfsi::vopen_dirs` to
+`Vfsi::vempty_trees`. Each directory has its own outcome.
+These operations require genuine directory handles. A path-only backend
+can return `Unsupported`.
+
 The NFS path remover holds resolved directory filehandles for the call;
 the scalar extension does not collect directory contents itself.
 The NFS remover processes
@@ -647,28 +696,141 @@ with a connected client. Clone the client to share its session. On Linux,
 `session.paths()` borrows the same mapper used by `session.map` and
 `session.map_many`.
 
-Use `attrs_batch(paths, AttrsOptions::follow(fields))` or
+Use `attrs_targets_with_options(paths, AttrsOptions::follow(fields))` or
 `AttrsOptions::nofollow(fields)` to choose final symlink handling.
 Strict batch helpers select the first error by input index. Keep the vector
-methods when you need sibling outcomes or progress. The former names below
-still forward to the same implementations.
+methods when you need sibling outcomes or progress.
+
+### Path and target arguments
+
+`VfsiExt` and `Vfsi` use `impl Trait` for path, target and byte inputs.
+Pass a slice such as `fs.open_files(&["a", "b"])`. For an empty batch,
+give the slice a type, for example `let paths: &[&str] = &[];` followed by
+`fs.open_files(paths)`. Remove explicit input types such as `::<&str>`
+from method calls.
+
+When implementing `Vfsi`, match the trait signature, including
+`paths: &[impl AsRef<Path>]`. The callback result in `vlistdirs` and
+`walk_pages` still has a named type parameter `C` so callers can choose
+any type that converts to `ListDirControl`.
+
+### Shortcuts and explicit options
+
+`open_files(paths)` opens existing files for reading. `create_files(paths)`
+creates or truncates files for writing. Both return open handles. Use
+`fs.open_files_with_options(paths, options)` for shared flags or `open_batch`
+for per-file flags. Construct `options` with
+`OpenOptions::new().with_read(true).with_write(true)` or
+`OpenOptions::from_flags(flags)`. The `with_*` methods return a new value. Use `create_dirs(paths)` for independent
+directories whose parents exist.
+
+| Former call | Current call |
+| --- | --- |
+| `fs.open_options().read(true)` | `OpenOptions::new().with_read(true)` |
+| `open_with(request)` or `open_op(request)` | `fs.open_with_options(path, OpenOptions::from_flags(flags).with_mode(mode))` |
+| `options.open(path)` | `fs.open_with_options(path, options)` |
+| `options.vopen(paths)` or `options.open_files(paths)` | `fs.open_files_with_options(paths, options)`. Use `Vfsi::vopen(requests)` to keep individual outcomes. |
+| `MkDirOp::new(path, mode)` | `CreateDirOp::new(path, mode)` |
+| `read_dir_with_cursors` | `list_with_cursors` |
+| `visit_entries` | `walk_entries` |
+| `symlink_attrs_with(path, fields)` | `attrs_with_options(path, AttrsOptions::nofollow(fields))` |
+| `attrs_targets(targets, options)` | `attrs_targets_with_options(targets, options)` or `attrs_targets(targets)` for defaults |
+| `remove_paths(paths, mode, options)` | `remove_paths_with_options(paths, options.with_mode(mode))` or `remove_paths(paths)` for ordinary nonrecursive removal |
+| `vremove(paths, mode, options)` | `vremove(paths, options.with_mode(mode))`. Implementations read `options.mode()`. |
+
+### Multi-object method renames
+
+Plural names describe the objects being processed. Methods ending in
+`_batch` take explicit operation descriptors such as `OpenOp` or `WriteOp`.
+
+| Former `VfsiExt` method | Replacement |
+| --- | --- |
+| `attrs_batch` | `attrs_targets_with_options` or `attrs_targets` for defaults |
+| `statfs_batch` | `statfs_targets` for paths, open files or both |
+| `rename_batch(pairs, mode)` | `rename_paths_with_options(pairs, mode)`, or `rename_paths(pairs)` for ordinary replacement |
+| `symlink_batch` | `symlinks` |
+| `hard_link_batch` | `hard_links` |
+| `read_link_batch` | `read_links` |
+| `sync_batch` | `sync_files` |
+| `close_batch(&mut files)` | `close_files_mut(&mut files)` to retain failed handles, or `close_files(files)` to consume all handles |
+
+### Streaming and listing renames
+
+Update calls to `VfsiExt` using the following table. The old names have
+been removed. The vector methods `vstream`, `vlistdirs` and `vlistdir_pages`
+and the separate `NfsReadPool::read_stream` method are unchanged.
 
 | Former name | Current name |
 | --- | --- |
-| `listdirs_all` | `visit_dir_pages` |
+| `read_stream` | `stream` |
+| `read_stream_with_options` | `stream_with_options` |
+| `stream_batch` | `stream_files_with_options`, or `stream_files` to use the client's chunk size |
+| `read_dir` | `list` |
+| `read_dir_with_options` | `list_with_options` |
+| `read_dirs` | `list_dirs` |
+| `read_dirs_batch` | `list_dirs_with_options` |
+| `read_dirs_each` | `list_dirs_each` |
+| `read_trees` | `tree_dirs_with_options`, or `tree_dirs` for client defaults |
+| `visit_dir_pages` | `walk_pages` |
+| `visit_dirs_ordered` | `walk_tree_ordered` |
+| `dir_pages_batch` | `Vfsi::vlistdir_pages` for manual pagination |
+
+For manual pagination, import `Vfsi`. After the call succeeds, check each
+directory's outcome. Successful pages keep their cursors even if another
+directory fails. To enforce a metadata requirement, call
+`entry.attrs().require(options.required_fields())?` on each entry before
+using the page. `VfsiExt::walk_pages` handles pagination and required-field
+checks automatically.
+
+For the former hidden `read_dirs_with_options` helper, use
+`list_dirs_with_options` for shallow listings and `tree_dirs_with_options` for
+recursive ones. Shallow results are flat, so `listings[i][0]` becomes `listings[i]`.
+Recursive results remain grouped by root.
+
+### Removal renames
+
+The renamed methods keep their arguments. The new `remove(path)` accepts
+files, symlinks and empty directories. Keep `remove_file` or `remove_dir`
+when the type check matters.
+
+| Former name | Current name |
+| --- | --- |
+| `remove_dir_all` | `remove_tree` |
+| `remove_dir_all_with_options` | `remove_tree_with_options` |
+| `remove_dir_contents` | `empty_tree` |
+| `remove_dir_contents_with_options` | `empty_tree_with_options` |
+| `remove_batch` | `remove_paths_with_options` |
+| `Vfsi::vremove_dir_contents` | `Vfsi::vempty_trees` |
+| `remove_contents_batch` | `Vfsi::vempty_trees` with per-directory outcomes |
+
+For open directories, import `Vfsi`. The outer `Result` reports a failure
+of the call itself. To propagate the first directory error, check the
+returned outcomes in order.
+
+```rust
+for outcome in fs.vempty_trees(&handles, options)? {
+    outcome?;
+}
+```
+
+### Earlier renames
+
+| Former name | Current name |
+| --- | --- |
+| `listdirs_all` | `walk_pages` |
 | `listdir` | `walk` |
 | `listdir_with_errors` | `walk_with_errors` |
-| `visit_entries_with_options` | `visit_entries` |
-| `getattrs_all` | `attrs_batch` |
+| `visit_entries_with_options` | `walk_entries` |
+| `getattrs_all` | `attrs_targets_with_options` |
 | `setattrs_all` | `set_attrs_batch` |
-| `statfs_all` | `statfs_batch` |
+| `statfs_all` | `statfs_targets` |
 | `mkdirs_all` | `create_dir_batch` |
-| `copies_all` | `copy_batch` |
-| `renames_all` | `rename_batch` |
-| `removes_all` | `remove_batch` |
-| `hardlinks_all` | `hard_link_batch` |
-| `symlinks_all` | `symlink_batch` |
-| `readlinks_all` | `read_link_batch` |
-| `streams_all` | `stream_batch` |
-| `dir_pages_all` | `dir_pages_batch` |
-| `remove_contents_all` | `remove_contents_batch` |
+| `copies_all` or `copy_batch` | `copy_files_with_options`, or `copy_files` with default options |
+| `renames_all` | `rename_paths_with_options` |
+| `removes_all` | `remove_paths_with_options` |
+| `hardlinks_all` | `hard_links` |
+| `symlinks_all` | `symlinks` |
+| `readlinks_all` | `read_links` |
+| `streams_all` | `stream_files_with_options` |
+| `dir_pages_all` | `Vfsi::vlistdir_pages` with per-directory outcomes |
+| `remove_contents_all` | `Vfsi::vempty_trees` with per-directory outcomes |

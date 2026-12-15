@@ -175,7 +175,7 @@ fn directory_continuations_run_in_vector_waves_and_cancellation_marks_unfinished
 }
 
 #[test]
-fn unified_collection_keeps_grouping_limits_and_generic_metadata_paths() {
+fn listings_and_trees_keep_grouping_limits_and_generic_metadata_paths() {
     use crate::{Attributes, ListDirOptions};
     let root = tempfile::tempdir().unwrap();
     let fs = Probe {
@@ -188,14 +188,11 @@ fn unified_collection_keeps_grouping_limits_and_generic_metadata_paths() {
     fs.write("/a/sub/f", b"payload").unwrap();
     fs.write("/b/f", b"x").unwrap();
     let shallow = ListDirOptions::new().with_fields(Attributes::SIZE);
-    let listed = fs.read_dirs_with_options(&["/a", "/b"], shallow).unwrap();
+    let listed = fs.list_dirs_with_options(&["/a", "/b"], shallow).unwrap();
     assert_eq!(listed.len(), 2);
-    assert!(listed.iter().all(|tree| tree.len() == 1));
-    assert_eq!(listed[0][0].path, Path::new("/a"));
-    assert_eq!(listed[1][0].entries[0].attrs().len().unwrap(), 1);
-    let trees = fs
-        .read_dirs_with_options(&["/a", "/b"], shallow.with_recursive(true))
-        .unwrap();
+    assert_eq!(listed[0].path, Path::new("/a"));
+    assert_eq!(listed[1].entries[0].attrs().len().unwrap(), 1);
+    let trees = fs.tree_dirs_with_options(&["/a", "/b"], shallow).unwrap();
     assert_eq!(trees[0].len(), 2);
     assert_eq!(trees[1].len(), 1);
     assert!(
@@ -206,36 +203,35 @@ fn unified_collection_keeps_grouping_limits_and_generic_metadata_paths() {
                 && entry.attrs().len().unwrap() == 7)
     );
     assert_eq!(
-        fs.read_dirs_with_options(&["/a", "/a"], shallow.with_max_entries(1))
+        fs.list_dirs_with_options(&["/a", "/a"], shallow.with_max_entries(1))
             .unwrap_err()
             .index(),
         Some(1)
     );
     assert_eq!(
-        fs.read_dirs_with_options(&["/a", "/missing"], shallow)
+        fs.list_dirs_with_options(&["/a", "/missing"], shallow)
             .unwrap_err()
             .index(),
         Some(1)
     );
     assert!(
-        fs.read_dirs_with_options::<&str>(&[], shallow)
+        fs.list_dirs_with_options(&[] as &[&str], shallow)
             .unwrap()
             .is_empty()
     );
     let truncated = fs
-        .read_dirs_with_options(
-            &["/a"],
+        .tree_with_options(
+            "/a",
             shallow
-                .with_recursive(true)
                 .with_max_depth(vfsi_core::api::DepthLimit::new(0).expect("finite depth"))
                 .with_truncate_at_max_depth(true),
         )
         .unwrap();
-    assert_eq!(truncated[0].len(), 1);
+    assert_eq!(truncated.len(), 1);
     std::os::unix::fs::symlink(root.path().join("a"), root.path().join("link")).unwrap();
     let paths = vec![String::from("/link"), String::from("/b")];
     let metadata = fs
-        .attrs_batch(
+        .attrs_targets_with_options(
             &paths,
             crate::AttrsOptions::new().with_follow_final_symlink(false),
         )
@@ -243,7 +239,7 @@ fn unified_collection_keeps_grouping_limits_and_generic_metadata_paths() {
     assert!(metadata[0].is_symlink());
     assert!(metadata[1].is_dir());
     assert!(
-        fs.attrs_batch(
+        fs.attrs_targets_with_options(
             &[std::path::PathBuf::from("/link")],
             crate::AttrsOptions::new().with_follow_final_symlink(false)
         )
@@ -251,7 +247,7 @@ fn unified_collection_keeps_grouping_limits_and_generic_metadata_paths() {
             .is_symlink()
     );
     assert!(
-        fs.attrs_batch(
+        fs.attrs_targets_with_options(
             &["/link"],
             crate::AttrsOptions::new().with_follow_final_symlink(false)
         )
@@ -259,8 +255,8 @@ fn unified_collection_keeps_grouping_limits_and_generic_metadata_paths() {
             .is_symlink()
     );
     assert!(
-        fs.attrs_batch::<String>(
-            &[],
+        fs.attrs_targets_with_options(
+            &[] as &[String],
             crate::AttrsOptions::new().with_follow_final_symlink(false)
         )
         .unwrap()
@@ -285,7 +281,7 @@ fn unified_visiting_preserves_depth_defaults_fields_and_failures() {
     std::os::unix::fs::symlink(root.path().join("tree/sub"), root.path().join("other/link"))
         .unwrap();
     let mut seen = Vec::new();
-    fs.visit_entries(&["/tree"], ListDirOptions::new(), |_, entry| {
+    fs.walk_entries(&["/tree"], ListDirOptions::new(), |_, entry| {
         seen.push(entry.path().to_path_buf());
         // Callback may reenter the same filesystem.
         assert!(fs.attrs(entry.path()).is_ok());
@@ -294,7 +290,7 @@ fn unified_visiting_preserves_depth_defaults_fields_and_failures() {
     .unwrap();
     assert_eq!(seen, [std::path::PathBuf::from("/tree/sub")]);
     assert!(
-        fs.visit_entries(
+        fs.walk_entries(
             &["/tree"],
             ListDirOptions::new().with_recursive(true),
             |_, _| Ok(ControlFlow::Continue(()))
@@ -305,7 +301,7 @@ fn unified_visiting_preserves_depth_defaults_fields_and_failures() {
         .with_recursive(true)
         .with_max_entries(10);
     assert!(
-        fs.visit_entries(
+        fs.walk_entries(
             &["/tree"],
             recursive.with_max_depth(vfsi_core::api::DepthLimit::new(0).expect("finite depth")),
             |_, _| Ok(ControlFlow::Continue(()))
@@ -314,7 +310,7 @@ fn unified_visiting_preserves_depth_defaults_fields_and_failures() {
     );
     for (depth, count) in [(0, 1), (1, 3), (2, 3)] {
         let mut seen = Vec::new();
-        fs.visit_entries(
+        fs.walk_entries(
             &["/tree"],
             recursive
                 .with_max_depth(if depth == usize::MAX {
@@ -337,21 +333,21 @@ fn unified_visiting_preserves_depth_defaults_fields_and_failures() {
     }
     // Symlink entries are delivered but never traversed.
     let mut seen = Vec::new();
-    fs.visit_entries(&["/other"], recursive, |_, entry| {
+    fs.walk_entries(&["/other"], recursive, |_, entry| {
         seen.push(entry.path().to_path_buf());
         Ok(ControlFlow::Continue(()))
     })
     .unwrap();
     assert_eq!(seen, [std::path::PathBuf::from("/other/link")]);
     assert_eq!(
-        fs.visit_entries(&["/tree", "/missing"], recursive, |_, _| Ok(
+        fs.walk_entries(&["/tree", "/missing"], recursive, |_, _| Ok(
             ControlFlow::Break(())
         ))
         .unwrap(),
         [TraversalCompletion::Stopped; 2]
     );
     let error = fs
-        .visit_entries(&["/other", "/tree"], recursive, |index, _| {
+        .walk_entries(&["/other", "/tree"], recursive, |index, _| {
             if index == 1 {
                 Err(std::io::Error::from_raw_os_error(libc::EIO))
             } else {
@@ -361,7 +357,7 @@ fn unified_visiting_preserves_depth_defaults_fields_and_failures() {
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert!(
-        fs.visit_entries::<&str>(&[], recursive, |_, _| panic!("empty vector"))
+        fs.walk_entries(&[] as &[&str], recursive, |_, _| panic!("empty vector"))
             .unwrap()
             .is_empty()
     );
@@ -380,13 +376,13 @@ fn removal_modes_preserve_roots_symlinks_and_vector_indices() {
     // Probe has no inherent removal methods: these calls exercise Vfsi/VfsiExt.
     std::fs::create_dir_all(root.path().join("tree/nested")).unwrap();
     std::fs::write(root.path().join("tree/nested/file"), b"keep").unwrap();
-    assert!(
-        fs.remove_batch(&["/tree"], RemoveMode::Entry, Default::default())
-            .is_err()
-    );
+    assert!(fs.remove_paths(&["/tree"]).is_err());
     assert!(root.path().join("tree/nested/file").exists());
-    fs.remove_batch(&["/tree"], RemoveMode::Contents, Default::default())
-        .unwrap();
+    fs.remove_paths_with_options(
+        &["/tree"],
+        RemoveOptions::new().with_mode(RemoveMode::Contents),
+    )
+    .unwrap();
     assert!(root.path().join("tree").is_dir());
     assert!(
         std::fs::read_dir(root.path().join("tree"))
@@ -399,36 +395,39 @@ fn removal_modes_preserve_roots_symlinks_and_vector_indices() {
     std::fs::write(root.path().join("outside/file"), b"safe").unwrap();
     symlink(root.path().join("outside"), root.path().join("link")).unwrap();
     let error = fs
-        .remove_batch(
+        .remove_paths_with_options(
             &["/tree", "/link"],
-            RemoveMode::Contents,
-            Default::default(),
+            RemoveOptions::new().with_mode(RemoveMode::Contents),
         )
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert!(root.path().join("tree").is_dir());
     assert!(root.path().join("outside/file").exists());
-    fs.remove_batch(&["/link"], RemoveMode::Tree, Default::default())
+    fs.remove_paths_with_options(&["/link"], RemoveOptions::new().with_mode(RemoveMode::Tree))
         .unwrap();
     assert!(root.path().join("outside/file").exists());
-    fs.remove_batch(&["/outside"], RemoveMode::Tree, Default::default())
-        .unwrap();
+    fs.remove_paths_with_options(
+        &["/outside"],
+        RemoveOptions::new().with_mode(RemoveMode::Tree),
+    )
+    .unwrap();
     assert!(!root.path().join("outside").exists());
-    fs.remove_batch(&["/tree"], RemoveMode::Entry, Default::default())
-        .unwrap();
+    fs.remove_paths(&["/tree"]).unwrap();
 
     for mode in [RemoveMode::Entry, RemoveMode::Tree, RemoveMode::Contents] {
-        fs.vremove::<&str>(&[], mode, RemoveOptions::new()).unwrap();
+        fs.vremove(&[] as &[&str], RemoveOptions::new().with_mode(mode))
+            .unwrap();
     }
     std::fs::create_dir(root.path().join("policy")).unwrap();
     std::fs::write(root.path().join("policy/file"), b"unchanged").unwrap();
     // The mounted generic remover rejects unsupported custom policy. Contents
     // must forward it rather than silently falling back to default options.
     assert!(
-        fs.remove_batch(
+        fs.remove_paths_with_options(
             &["/policy"],
-            RemoveMode::Contents,
-            RemoveOptions::new().with_retries(0)
+            RemoveOptions::new()
+                .with_retries(0)
+                .with_mode(RemoveMode::Contents)
         )
         .is_err()
     );
@@ -521,7 +520,7 @@ fn blanket_helpers_preserve_order_empty_files_limits_and_error_indices() {
         1,
         "one vector dispatch, not a scalar read loop"
     );
-    assert!(fs.read_files::<&str>(&[]).unwrap().is_empty());
+    assert!(fs.read_files(&[] as &[&str]).unwrap().is_empty());
     assert_eq!(
         fs.read_files(&["/a", "/b", "/a"])
             .unwrap_err()
@@ -547,7 +546,7 @@ fn blanket_helpers_preserve_order_empty_files_limits_and_error_indices() {
     fs.write("/a", &[0xff]).unwrap();
     assert_eq!(
         fs.read_to_string("/a").unwrap_err().kind(),
-        crate::ErrorKind::InvalidInput
+        crate::ErrorKind::InvalidData
     );
     assert_eq!(
         fs.write_files(&[("/a", b"bad"), ("/a", b"bad")])
@@ -564,7 +563,7 @@ fn blanket_helpers_preserve_order_empty_files_limits_and_error_indices() {
     assert_eq!(fs.read_files(&["/copy"]).unwrap(), [b"de".to_vec()]);
     let mut file = fs.create("/created").unwrap();
     assert!(!file.is_closed());
-    fs.close_batch(std::slice::from_mut(&mut file)).unwrap();
+    fs.close_files_mut(std::slice::from_mut(&mut file)).unwrap();
     assert!(file.is_closed());
     fs.close_files(vec![file]).unwrap();
 }
@@ -724,19 +723,16 @@ fn default_listing_and_stream_helpers_respect_client_limits_and_reentry() {
     fs.create_dir("/dir").unwrap();
     fs.write_files(&[("/dir/a", b"abc"), ("/dir/b", b"def")])
         .unwrap();
-    assert!(fs.read_dir("/dir").is_err());
+    assert!(fs.list("/dir").is_err());
     assert!(
-        fs.read_dirs_with_options(
-            &["/dir"],
-            crate::ListDirOptions::new()
-                .with_fields(crate::Attributes::stat())
-                .with_recursive(true)
+        fs.tree_with_options(
+            "/dir",
+            crate::ListDirOptions::new().with_fields(crate::Attributes::stat())
         )
-        .map(|mut trees| trees.remove(0))
         .is_err()
     );
     let mut payload = Vec::new();
-    fs.read_stream("/dir/a", |offset, bytes| {
+    fs.stream("/dir/a", |offset, bytes| {
         assert!(bytes.len() <= 2);
         assert_eq!(offset as usize, payload.len());
         // Reenter the same client from its callback.
@@ -761,8 +757,8 @@ fn vector_walk_budgets_count_entries_not_listing_containers() {
         shape: Cell::new(0),
     };
     fs.vmkdir(&[
-        crate::MkDirOp::new("/a", 0o777),
-        crate::MkDirOp::new("/b", 0o777),
+        crate::CreateDirOp::new("/a", 0o777),
+        crate::CreateDirOp::new("/b", 0o777),
     ])
     .and_then(|outcomes| {
         let count = outcomes.len();
@@ -776,7 +772,7 @@ fn vector_walk_budgets_count_entries_not_listing_containers() {
         .with_recursive(true)
         .with_max_entries(2);
     let trees = fs
-        .read_dirs_with_options(&["/a", "/b"], options.with_fields(crate::Attributes::MODE))
+        .tree_dirs_with_options(&["/a", "/b"], options.with_fields(crate::Attributes::MODE))
         .unwrap();
     assert_eq!(
         trees
@@ -787,7 +783,7 @@ fn vector_walk_budgets_count_entries_not_listing_containers() {
         2
     );
     assert_eq!(
-        fs.read_dirs_with_options(
+        fs.tree_dirs_with_options(
             &["/a", "/b"],
             options
                 .with_max_entries(1)
@@ -800,7 +796,7 @@ fn vector_walk_budgets_count_entries_not_listing_containers() {
     fs.remove_file("/a/f").unwrap();
     fs.remove_file("/b/f").unwrap();
     assert!(
-        fs.read_dirs_with_options(
+        fs.tree_dirs_with_options(
             &["/a", "/b"],
             options
                 .with_max_entries(0)
@@ -809,7 +805,7 @@ fn vector_walk_budgets_count_entries_not_listing_containers() {
         .is_ok()
     );
     assert_eq!(
-        fs.read_dirs_with_options(
+        fs.tree_dirs_with_options(
             &["/a", "/b"],
             options
                 .with_max_path_bytes(3)
@@ -830,8 +826,8 @@ fn vector_walk_visitors_charge_root_paths_once_and_honor_cancellation() {
         shape: Cell::new(0),
     };
     fs.vmkdir(&[
-        crate::MkDirOp::new("/a", 0o777),
-        crate::MkDirOp::new("/b", 0o777),
+        crate::CreateDirOp::new("/a", 0o777),
+        crate::CreateDirOp::new("/b", 0o777),
     ])
     .and_then(|outcomes| {
         let count = outcomes.len();
@@ -845,12 +841,12 @@ fn vector_walk_visitors_charge_root_paths_once_and_honor_cancellation() {
         .with_max_entries(0)
         .with_max_path_bytes(4);
     assert_eq!(
-        fs.visit_entries(&["/a", "/b"], options, |_, _| panic!("empty roots"))
+        fs.walk_entries(&["/a", "/b"], options, |_, _| panic!("empty roots"))
             .unwrap(),
         [crate::TraversalCompletion::Complete; 2]
     );
     assert_eq!(
-        fs.visit_entries(
+        fs.walk_entries(
             &["/a", "/b"],
             options.with_max_path_bytes(2),
             |_, _| panic!("empty roots")
@@ -862,7 +858,7 @@ fn vector_walk_visitors_charge_root_paths_once_and_honor_cancellation() {
     fs.write_files(&[("/a/f", b"x"), ("/b/f", b"y")]).unwrap();
     let options = options.with_max_entries(2).with_max_path_bytes(12);
     let mut seen = Vec::new();
-    fs.visit_entries(&["/a", "/b"], options, |index, entry| {
+    fs.walk_entries(&["/a", "/b"], options, |index, entry| {
         seen.push((index, entry.path().to_path_buf()));
         Ok(std::ops::ControlFlow::Continue(()))
     })
@@ -875,7 +871,7 @@ fn vector_walk_visitors_charge_root_paths_once_and_honor_cancellation() {
         ]
     );
     assert_eq!(
-        fs.visit_entries(&["/a", "/b"], options.with_max_path_bytes(11), |_, _| Ok(
+        fs.walk_entries(&["/a", "/b"], options.with_max_path_bytes(11), |_, _| Ok(
             std::ops::ControlFlow::Continue(())
         ))
         .unwrap_err()
@@ -883,7 +879,7 @@ fn vector_walk_visitors_charge_root_paths_once_and_honor_cancellation() {
         Some(1)
     );
     assert_eq!(
-        fs.visit_entries(
+        fs.walk_entries(
             &["/a", "/missing"],
             options.with_max_path_bytes(6),
             |_, _| Ok(std::ops::ControlFlow::Break(()))
@@ -910,19 +906,13 @@ fn singleton_walk_reports_the_root_index_not_an_entry_index() {
     // not leak the backend's per-entry index.
     assert_eq!(
         fs.mounted
-            .read_dirs_with_options(
-                &["/a"],
-                options
-                    .with_fields(crate::Attributes::MODE)
-                    .with_recursive(true)
-            )
-            .map(|mut trees| trees.remove(0))
+            .tree_dirs_with_options(&["/a"], options.with_fields(crate::Attributes::MODE))
             .unwrap_err()
             .index(),
         Some(0)
     );
     assert_eq!(
-        fs.read_dirs_with_options(&["/a"], options.with_fields(crate::Attributes::MODE))
+        fs.tree_dirs_with_options(&["/a"], options.with_fields(crate::Attributes::MODE))
             .unwrap_err()
             .index(),
         Some(0)
@@ -946,27 +936,19 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
         fs.rename("/one/a", "/one/renamed").unwrap();
     }
     scalar(&fs);
-    fs.rename_batch(
-        &[("/one/renamed", "/one/a"), ("/two/b", "/two/c")],
-        crate::RenameMode::Replace,
-    )
-    .unwrap();
+    fs.rename_paths(&[("/one/renamed", "/one/a"), ("/two/b", "/two/c")])
+        .unwrap();
     let error = fs
-        .rename_batch(
-            &[("/one/a", "/one/moved"), ("/absent", "/two/moved")],
-            crate::RenameMode::Replace,
-        )
+        .rename_paths(&[("/one/a", "/one/moved"), ("/absent", "/two/moved")])
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert!(root.path().join("one/moved").exists());
 
     let roots = ["/one", "/two"];
     let trees = fs
-        .read_dirs_with_options(
+        .tree_dirs_with_options(
             &roots,
-            crate::ListDirOptions::new()
-                .with_recursive(true)
-                .with_fields(crate::Attributes::MODE),
+            crate::ListDirOptions::new().with_fields(crate::Attributes::MODE),
         )
         .unwrap();
     assert_eq!(trees.len(), 2);
@@ -976,28 +958,16 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
             .with_recursive(true)
             .with_max_entries(limit);
         assert_eq!(
-            fs.read_dirs_with_options(
-                &["/two"],
-                options
-                    .with_fields(crate::Attributes::MODE)
-                    .with_recursive(true)
-            )
-            .map(|mut trees| trees.remove(0))
-            .is_ok(),
+            fs.tree_with_options("/two", options.with_fields(crate::Attributes::MODE))
+                .is_ok(),
             fs.mounted
-                .read_dirs_with_options(
-                    &["/two"],
-                    options
-                        .with_fields(crate::Attributes::MODE)
-                        .with_recursive(true)
-                )
-                .map(|mut trees| trees.remove(0))
+                .tree_with_options("/two", options.with_fields(crate::Attributes::MODE))
                 .is_ok()
         );
     }
     let mut seen = Vec::new();
     let completion = fs
-        .visit_entries(&roots, crate::ListDirOptions::new(), |index, entry| {
+        .walk_entries(&roots, crate::ListDirOptions::new(), |index, entry| {
             seen.push(index);
             assert!(fs.attrs(entry.path()).is_ok()); // callbacks can reenter
             Ok(std::ops::ControlFlow::Break(()))
@@ -1008,7 +978,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
 
     let mut seen = Vec::new();
     let completion = fs
-        .visit_entries(
+        .walk_entries(
             &roots,
             crate::ListDirOptions::new().with_recursive(true),
             |index, _| {
@@ -1021,7 +991,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
     assert_eq!(seen, [0]);
 
     let error = fs
-        .visit_entries(
+        .walk_entries(
             &["/two", "/two"],
             crate::ListDirOptions::new().with_max_entries(1),
             |_, _| Ok(std::ops::ControlFlow::Continue(())),
@@ -1029,7 +999,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     let error = fs
-        .visit_entries(
+        .walk_entries(
             &["/two", "/two"],
             crate::ListDirOptions::new().with_max_path_bytes("/two/c".len()),
             |_, _| Ok(std::ops::ControlFlow::Continue(())),
@@ -1037,10 +1007,9 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert!(
-        fs.read_dirs_with_options(
+        fs.tree_dirs_with_options(
             &["/two", "/two"],
             crate::ListDirOptions::new()
-                .with_recursive(true)
                 .with_max_entries(1)
                 .with_fields(crate::Attributes::MODE)
         )
@@ -1070,7 +1039,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
     assert_eq!(error.cause().kind(), std::io::ErrorKind::NotFound);
     assert_eq!(seen, [0]);
     let error = fs
-        .stream_batch(
+        .stream_files_with_options(
             &["/one/moved", "/absent"],
             crate::StreamOptions::new(),
             |_, _, _| Ok(std::ops::ControlFlow::Continue(())),
@@ -1079,15 +1048,14 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
     assert_eq!(error.index(), Some(1));
     assert!(fs.remove_file("/one").is_err());
     assert!(fs.remove_dir("/one/moved").is_err());
-    fs.remove_batch(
+    fs.remove_paths_with_options(
         &roots,
-        crate::RemoveMode::Contents,
-        crate::RemoveOptions::new(),
+        crate::RemoveOptions::new().with_mode(crate::RemoveMode::Contents),
     )
     .unwrap();
-    assert!(fs.read_dir("/one").unwrap().is_empty());
-    assert!(fs.read_dir("/two").unwrap().is_empty());
+    assert!(fs.list("/one").unwrap().is_empty());
+    assert!(fs.list("/two").unwrap().is_empty());
     fs.remove_dir("/two").unwrap();
-    fs.remove_dir_all("/one").unwrap();
-    assert!(fs.read_dir("/").unwrap().is_empty());
+    fs.remove_tree("/one").unwrap();
+    assert!(fs.list("/").unwrap().is_empty());
 }

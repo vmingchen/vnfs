@@ -2,31 +2,58 @@
 
 ## Vectors are not transactions
 
-An NFS COMPOUND executes in order until the first failing protocol operation.
-Its prefix may have succeeded; its suffix was not executed. A logical vector
-can span compounds, and a logical request can span chunks. Public vector
-methods return `VecResult<T>`: an outer `std::io::Error` rejects the call before
-dispatch; otherwise every input has its own value or `OpError`. Result positions
-preserve input order, while execution order is backend-defined. Completed work
-is not rolled back, and an ordinary item error does not cancel independent inputs.
+If one operation fails, others in the same batch may already have succeeded.
+The client cannot roll them back. Choose how much information to keep.
 
-An `OpError` retains an index-free standard error, `FailureState`
-(`NotAttempted`, `Failed`, or `Unknown`). Write failures can also report
-acknowledged bytes, and stream failures can report the offset reached by
-successful callbacks. A result position or error category alone cannot establish
-that retrying a mutation is safe.
+- Use helpers such as `read_files` or `walk_pages` if one error is
+  enough. They report the first error in input order. An
+  `IndexedError` identifies the affected input when possible.
+- Use vector methods such as `vread` or `vwrite` to keep every result.
+  First check whether the call itself failed. Then check each input's
+  outcome, in the order you supplied the inputs.
 
-Use the cause's `kind()` for portable classification,
-`vnfs::error::native_status(cause)` for optional typed errno/NFS/SMB details, and
-`transport_kind(cause)` for known timeout, connection, invalid-reply, or
-authentication provenance. `raw_os_error()` is not a protocol status accessor.
-Unknown foreign causes remain valid standard errors without invented native facts.
+### Keep per-file read results
 
-Strict `VfsiExt` helpers such as `read_batch` and `visit_dir_pages` select the first
-failed input after execution and return `IndexedError`. Its `index()` is helper
-attribution, not a completed-prefix count; it does not retain certainty, progress,
-or sibling outcomes. Keep `VecResult` when those details matter. Singular helpers
-and standard-I/O adapters return `std::io::Error`.
+Use `read_files` when all files are required. If a missing file should leave
+the other results available, submit `ReadOp::whole` requests with `vread`.
+
+```rust,no_run
+use vnfs::files::{ReadOp, ReadOptions};
+use vnfs::Vfsi;
+
+# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::Result<()> {
+let paths = ["/config", "/optional"];
+let reads = paths.iter().map(ReadOp::whole);
+let outcomes = fs.vread(reads, ReadOptions::new())?;
+
+for (path, outcome) in paths.iter().zip(outcomes) {
+    match outcome {
+        Ok(read) => println!("{path}: {} bytes", read.bytes_read()),
+        Err(error) => eprintln!("{path}: {error}"),
+    }
+}
+# Ok(())
+# }
+```
+
+### Decide whether to retry
+
+An error's index tells you which input failed. It cannot tell you which
+other operations completed. One batch can span several NFS COMPOUND RPCs.
+Within each COMPOUND the server stops at the first failing operation.
+Independent requests in other RPCs can still succeed.
+
+Check each `OpError` for the underlying I/O error and its `FailureState`
+(`NotAttempted`, `Failed`, or `Unknown`). Write errors can report acknowledged
+bytes. Stream errors can report the offset reached by successful callbacks.
+If you need this information, keep the vector results. An `IndexedError`
+discards this detail. Check the destination before repeating a write whose
+outcome is uncertain.
+
+Use `kind()` on the underlying error for portable handling. For more
+detail, `vnfs::error::native_status` can identify an errno or protocol
+status, and `vnfs::error::transport_kind` can classify transport errors.
+Both can return `None`. Use `raw_os_error()` only for OS error codes.
 
 ## Short I/O and ownership
 
@@ -44,7 +71,7 @@ return their cause and failure state without a partial result.
 `vclose(&mut files)` returns one outcome per input and disarms every
 confirmed success, even when a sibling fails. Failed or uncertain inputs
 retain cleanup ownership; already closed inputs succeed without dispatch.
-`close_batch` selects the first error in input order after the batch;
+`close_files_mut` selects the first error in input order after the batch;
 `close_files` consumes the handles and falls back to best-effort cleanup.
 Retained ownership does not establish remote open state.
 
@@ -80,39 +107,49 @@ checkpoint. Reads and traversal are not snapshots of changing filesystems.
 
 ## Recursive removal and races
 
-Path-taking removal can race with replacement of components before resolution.
-The NFS remover traverses retained directory filehandles, but resolving the
-initial directory remains a caller-side race. Path-only backend tokens are
-not secure directory handles.
+[`remove`](crate::VfsiExt::remove) deletes a single file, symlink or empty
+directory. Use [`remove_file`](crate::VfsiExt::remove_file) to reject
+directories or [`remove_dir`](crate::VfsiExt::remove_dir) to require one.
 
-Use the path convenience API for directories whose removal you intentionally
-own, with trusted ancestors:
+[`remove_tree`](crate::VfsiExt::remove_tree) and
+[`empty_tree`](crate::VfsiExt::empty_tree) both remove all descendants.
+`remove_tree` also deletes the root directory. `empty_tree` keeps it.
+Both reject a symlink at the root and remove child symlinks without
+following their targets.
+
+[`remove_paths`](crate::VfsiExt::remove_paths) removes files, symlinks and
+empty directories. For recursive removal, set [`RemoveOptions::with_mode`](crate::directory::RemoveOptions::with_mode).
+Pass the options to [`remove_paths_with_options`](crate::VfsiExt::remove_paths_with_options)
+for the first error in input order or [`vremove`](crate::Vfsi::vremove) for each outcome.
+
+| Mode | What gets removed |
+| --- | --- |
+| `Entry` | A file, symlink or empty directory |
+| `Tree` | A file, symlink or directory with all its descendants |
+| `Contents` | Everything inside a directory, keeping the directory itself |
+
+A failure can leave some entries removed and others in place. On NFS,
+[`RemoveOptions`](crate::directory::RemoveOptions) controls the batch size,
+transient retries and whether to continue within a root after an entry fails.
+This example limits each batch to 32 entries while clearing a scratch directory.
 
 ```rust,no_run
-use vnfs::files::VfsiExt;
+use std::num::NonZeroUsize;
 use vnfs::directory::RemoveOptions;
+use vnfs::VfsiExt;
 # fn example(fs: &vnfs::nfs::Nfs) -> vnfs::Result<()> {
-fs.remove_dir_contents_with_options(
-    "/owned-scratch-directory",
-    RemoveOptions::new().with_batch_size(std::num::NonZeroUsize::new(32)),
-)?;
+let options = RemoveOptions::new().with_batch_size(NonZeroUsize::new(32));
+fs.empty_tree_with_options("/scratch", options)?;
 # Ok(())
 # }
 ```
 
-The root must be a directory, not a symlink; child symlinks are removed without
-following their targets. Each path call resolves the name anew. If a directory
-was renamed, pass its intended current path; a saved pathname can now identify
-a replacement object. A preflight attribute check does not eliminate namespace
-races. The NFS path remover retains a directory filehandle internally for the
-duration of removal, not across separate application calls.
+Each path call resolves the name again. Use trusted ancestors because a
+concurrent rename can redirect a removal even after a type check. The NFS
+client retains the resolved directory handle for the duration of the call.
 
-Workflows that explicitly require a retained directory identity use the core
-`Vfsi::vopen_dirs`/`vremove_dir_contents` operations on a supported backend.
-Path-only tokens must be rejected by those operations, and opening a genuine
-handle still does not secure attacker-controlled ancestors. The scalar
-extension API uses paths rather than exposing another handle workflow.
-
-`RemoveOptions` selects fail-fast/best-effort behavior, batch caps, and
-transient-entry retries on supported backends. Generic removers reject
-non-default tuning rather than ignore it.
+If a directory might move between calls, use
+[`vopen_dirs`](crate::Vfsi::vopen_dirs). Check each open result before passing
+the handles to [`vempty_trees`](crate::Vfsi::vempty_trees).
+Check the returned outcome for each directory, even when the call succeeds.
+These operations require a backend that supports retained directory handles.

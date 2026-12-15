@@ -2168,7 +2168,7 @@ mod tests {
         let mut bytes = Vec::new();
         let mut offsets = Vec::new();
         let completion = fs
-            .stream_batch(
+            .stream_files_with_options(
                 &["/file"],
                 StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(10).unwrap()),
                 |index, offset, chunk| {

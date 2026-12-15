@@ -103,7 +103,7 @@ Keep `FsClient`'s native dispatch methods distinct from portable `Vfsi` methods:
 native projections use `vread_native`, `vwrite_native`, and their semantic
 variants. Native compatibility helpers such as `vclose_owned` are not additional
 methods on the `vnfs` application facade. Applications compose vectors through
-`VfsiExt`, including `open_options`, `close_files`, and `std_io`.
+`VfsiExt`, including `open_with_options`, `close_files`, and `std_io`.
 
 C/Python bindings retain their own exported operation names, descriptor ownership,
 raw input conversion, and partial-result behavior. They use object-safe native

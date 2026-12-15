@@ -6,7 +6,7 @@ use vfsi_core::{FailureState, IoProgress};
 pub fn public_stream_results(fs: &impl Vfsi, directory: &str) {
     let options = StreamOptions::new().with_chunk_size(NonZeroUsize::new(2).unwrap());
     assert!(
-        fs.vstream::<&str>(&[], options, |_, _, _| panic!("empty stream"))
+        fs.vstream(&[] as &[&str], options, |_, _, _| panic!("empty stream"))
             .unwrap()
             .is_empty()
     );

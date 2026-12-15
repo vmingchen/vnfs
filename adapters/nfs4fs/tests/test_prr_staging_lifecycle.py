@@ -911,3 +911,49 @@ def test_inherited_gzip_discard_after_parent_spool_failure(dummy_fs, monkeypatch
             _run_transaction_child(lambda: transaction.complete(commit=False))
     assert error.value.errno == errno.ENOSPC
     assert not dummy_fs.exists("/failed")
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_inherited_transaction_never_calls_custom_codec_close(tmp_path):
+    script = textwrap.dedent("""
+        import gc
+        import os
+        import sys
+        import nfs4fs
+        from fsspec.compression import compr
+
+        calls = []
+
+        class Codec:
+            def __init__(self, file, mode):
+                self.file = file
+
+            def close(self):
+                calls.append(os.getpid())
+
+        compr["test-codec"] = Codec
+        fs = nfs4fs.Nfs4FileSystem(
+            backend="dummy", dummy_root=sys.argv[1], skip_instance_cache=True
+        )
+        transaction = fs.start_transaction()
+        writer = fs.open("/data", "wb", compression="test-codec")
+        for explicit in (False, True):
+            child = os.fork()
+            if child == 0:
+                if explicit:
+                    try:
+                        writer.close()
+                    except ConnectionError:
+                        assert writer.closed
+                    else:
+                        os._exit(2)
+                del writer, transaction, fs
+                gc.collect()
+                os._exit(int(bool(calls)))
+            assert os.waitpid(child, 0)[1] == 0, explicit
+        transaction.complete(commit=False)
+        assert calls == [os.getpid()]
+        """)
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)], check=True, timeout=15
+    )

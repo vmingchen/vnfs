@@ -20,8 +20,8 @@ pub(super) fn listdir<F: Vfsi + ?Sized>(
     // deep-path traversal, sibling batching, recovery and aggregate budgets.
     let mut stopped = false;
     let completions = fs
-        .visit_dir_pages(&[root], options, |_, page| {
-            // visit_dir_pages checks the callback index and validates page paths.
+        .walk_pages(&[root], options, |_, page| {
+            // walk_pages checks the callback index and validates page paths.
             let relative = page.path.strip_prefix(root).map_err(|_| {
                 crate::internal::errors::invalid_reply("invalid listdir page parent")
             })?;

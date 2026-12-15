@@ -79,9 +79,7 @@ fn run(config: support::Config) -> Result<(), Box<dyn std::error::Error>> {
     use std::{
         num::NonZeroUsize, os::fd::AsRawFd, os::unix::fs::FileExt, path::Path, time::Instant,
     };
-    use vnfs::files::{
-        OpenFlags, OpenOp, ReadOp, ReadOptions, Vfsi, VfsiExt, WriteOp, WriteOptions,
-    };
+    use vnfs::files::{ReadOp, ReadOptions, Vfsi, VfsiExt, WriteOp, WriteOptions};
 
     fn measure(
         (fs, root): (&impl Vfsi, &Path),
@@ -111,11 +109,11 @@ fn run(config: support::Config) -> Result<(), Box<dyn std::error::Error>> {
         let files = if whole {
             Vec::new()
         } else {
-            fs.open_batch(
-                &paths
-                    .iter()
-                    .map(|path| OpenOp::new(path, OpenFlags::READ | OpenFlags::WRITE))
-                    .collect::<Vec<_>>(),
+            fs.open_files_with_options(
+                paths,
+                vnfs::files::OpenOptions::new()
+                    .with_read(true)
+                    .with_write(true),
             )?
         };
         let mut buffers: Vec<_> = lengths.iter().map(|&length| vec![0u8; length]).collect();
@@ -317,7 +315,7 @@ fn run(config: support::Config) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let cpu_start = support::cpu_seconds()?;
                     let start = Instant::now();
-                    let listings = fs.read_dirs(&case.paths)?;
+                    let listings = fs.list_dirs(&case.paths)?;
                     let elapsed = start.elapsed().as_nanos() as u64;
                     let used_cpu = support::cpu_seconds()? - cpu_start;
                     assert_eq!(listings.len(), case.paths.len());

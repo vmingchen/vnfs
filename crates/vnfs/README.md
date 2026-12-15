@@ -5,19 +5,18 @@
 [![CI](https://github.com/vmingchen/vnfs/actions/workflows/ci.yml/badge.svg)](https://github.com/vmingchen/vnfs/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-**Many NFS files. Fewer network round trips.**
+`vnfs` is a vectorized Rust client for NFSv4.1 and NFSv4.2. It reduces
+network round trips by packing multiple filesystem operations into a single
+NFS COMPOUND RPC. This is especially useful for reading many small files
+or listing directories with metadata.
 
-`vnfs` is a synchronous Rust client for NFSv4.1/4.2. Submit independent file
-operations together, and the backend packs them into NFS COMPOUND requests
-within the server's negotiated operation and byte limits. It is especially
-useful for small files and directory metadata, where latency dominates.
-Connect directly to a server—no kernel mount required.
+Connect directly to the server from Rust without a kernel mount.
 
 ## Try it
 
 ```toml
 [dependencies]
-vnfs = "0.0.47"
+vnfs = "0.0.48"
 ```
 
 On Ubuntu 24.04 or newer, install the Linux native build prerequisites:
@@ -26,38 +25,71 @@ On Ubuntu 24.04 or newer, install the Linux native build prerequisites:
 sudo apt-get install build-essential cmake clang libclang-dev pkg-config liburcu-dev
 ```
 
-Write two files, then read them together. Their parent directory must exist;
-`write_files` replaces existing contents.
+Read two files from `/export/application` on an NFS server.
 
 ```rust,no_run
-use vnfs::prelude::*;
 use vnfs::nfs::Nfs;
-use vnfs::files::ReadOp;
+use vnfs::VfsiExt;
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fs = Nfs::builder("nfs.example.com")
         .root("/export/application")
         .connect()?;
 
-    fs.write_files(&[
-        ("/file-1", b"hello".as_slice()),
-        ("/file-2", b"world".as_slice()),
-    ])?;
-    let results = fs.vread([
-        ReadOp::whole("/file-1"),
-        ReadOp::whole("/file-2"),
-    ], Default::default())?;
-    assert_eq!(results[0].as_ref().unwrap().data(), Some(b"hello".as_slice()));
-    assert_eq!(results[1].as_ref().unwrap().data(), Some(b"world".as_slice()));
+    let paths = ["/config.toml", "/defaults.toml"];
+    let files = fs.read_files(&paths)?;
+    for (path, contents) in paths.iter().zip(files) {
+        println!("{path}: {} bytes", contents.len());
+    }
     Ok(())
 }
 ```
 
-The two whole-file reads share batched OPEN, READ, and CLOSE compounds.
-Retained handles keep each read on the same file through EOF. Writes also
-batch OPEN, WRITE, and CLOSE. Larger batches split at server limits, and
-successful results retain input order. Paths are relative to the configured
-remote root, which is not a security sandbox.
+`read_files` returns the contents in the same order as the paths. Passing
+both paths together lets the client batch work across files. Larger batches
+can span several RPCs to respect the server's limits.
+
+## Choose your workflow
+
+| Task | One path | Multiple paths |
+| --- | --- | --- |
+| Read complete files | `read` | `read_files` |
+| Write directly to files | `write` | `write_files` |
+| Publish each file by atomic rename | `replace` | `replace_files` |
+| Read metadata | `attrs` | `attrs_targets` |
+| Query filesystem statistics | `statfs` | `statfs_targets` |
+| Collect immediate children | `list` | `list_dirs` |
+| Collect directory listings recursively | `tree` | `tree_dirs` |
+| Process directory entries or pages incrementally | `walk` | `walk_pages` |
+| Open files for reading | `open` | `open_files` |
+| Create or truncate files for writing | `create` | `create_files` |
+| Process file contents in chunks | `stream` | `stream_files` |
+| Create directories | `create_dir` | `create_dirs` |
+| Copy file contents | `copy` | `copy_files` |
+| Move or rename entries | `rename` | `rename_paths` |
+| Remove files or directories | `remove` | `remove_paths` |
+| Set modification time to now | `touch` | `touch_files` |
+| Create symbolic links | `symlink` | `symlinks` |
+| Read symbolic link targets | `read_link` | `read_links` |
+| Create hard links | `hard_link` | `hard_links` |
+
+- **Copying** — `copy_files` takes `(source, destination)` pairs.
+  Use `helpers::copy_tree` for a directory tree or `helpers::copy_items`
+  for a mix of files and directories going into one directory.
+- **Removal** — `remove` deletes a file, symlink or empty directory.
+  Use `remove_tree` to delete a whole tree or `empty_tree` to keep its root.
+- **Per-file outcomes** — `vread` keeps successful reads available if another
+  input fails. It also accepts a mix of whole files and ranges.
+- **Opening files** — pass a reusable `OpenOptions` value to `open_with_options`
+  or `open_files_with_options`. Use `open_batch` for per-file flags.
+- **Repeated I/O** — open handles with `vopen`, then use `ReadOp::range` or
+  `ReadOp::into` with `vread` and `WriteOp::at` with `vwrite`.
+- **Large files** — see [streaming and resource limits][operations] for
+  pipelined reads.
+
+Import `vnfs::VfsiExt` for helpers such as `read_files` and `vnfs::Vfsi` for
+the underlying vector operations. Both are in `vnfs::prelude::*`. See the
+[compiled examples][examples] and [API overview][api].
 
 ## Small-file benchmark
 
@@ -78,41 +110,21 @@ must address the same export. vNFS retains no file data between these calls.
 Use the recorded timings and RPC counts to compare clients on your workload.
 Results depend on server limits, cache policy, and network latency.
 
-## Choose your workflow
+## Using vNFS in an application
 
-- **Small files:** `vread` and `write_files` batch independent work.
-- **Repeated I/O:** `vopen`, `ReadOp::range`/`ReadOp::into`, and `vwrite` use owned
-  handles and optional caller-provided buffers.
-- **Directories:** `vlistdirs` pages listings with selected `Attributes`, avoiding
-  a separate stat per entry. `ListDirOptions::with_recursive(true)` visits trees.
-- **Large files:** `vstream` bounds memory; read pools hide RTT with independent
-  sessions. See [streaming and resource limits][operations].
+The API is pre-1.0. The crate supports Linux and Rust 1.88 or later. It
+includes the ntirpc sources needed for the native build. Calls are synchronous.
+In async applications, run them on a bounded pool of blocking workers.
 
-Import `vnfs::prelude::*`: `Vfsi` supplies vector operations, and `VfsiExt`
-adds scalar conveniences without replacing the vector engine. Start with the
-[compiled examples][examples] or the [API overview][api].
-
-Already mounted on Linux? `Nfs::from_mount("/mnt/data")?` discovers a supported
-NFSv4 TCP AUTH_SYS connection. `Posix` always uses the kernel; opt-in `Auto`
-can route suitable mounts directly. **Direct clients do not share or invalidate
-kernel caches.** See [mount discovery and routing][operations] before mixing them.
-
-## Before production
-
-The API is beta and may change before 1.0. Linux and Rust 1.88+ are supported.
-Native builds compile pinned, packaged ntirpc source; no system libntirpc or
-build-time source download is required. NFS and server-side COPY are enabled
-by default; SMB has a separate `vfsi-smb` package.
-
-Vector operations are **not transactions**: errors can follow completed work.
-Owned reads default to a shared 16 MiB data budget; stream larger files. AUTH_SYS
-is the default for trusted networks. Async applications should use bounded
-blocking workers; there is no async API, RPC-over-TLS, or delegation support.
-
-- [Standard Rust I/O and handle lifecycle][scalar]
-- [Failure, partial progress, and recovery][failure]
-- [Optional Kerberos authentication][auth]
-- [Streaming, limits, and mount routing][operations]
+- [Standard Rust I/O][scalar] explains how to use `Read`, `Write`, and `Seek`
+  with an open file and when to sync and close it.
+- [Failure and recovery][failure] explains how to handle a batch that only
+  partly succeeds.
+- [Authentication][auth] covers the default AUTH_SYS mode for trusted networks
+  and how to enable Kerberos.
+- [Resource limits and mount routing][operations] covers the default 16 MiB
+  read budget per batch and connecting through an existing Linux mount.
+  Direct clients and the kernel maintain separate caches.
 
 The vector API builds on the FAST'17 paper
 [vNFS: Maximizing NFS Performance with Compounds and Vectorized I/O][fast].

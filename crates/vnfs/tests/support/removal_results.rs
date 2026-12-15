@@ -2,11 +2,15 @@ use vnfs::directory::{RemoveMode, RemoveOptions};
 use vnfs::files::{Vfsi, VfsiExt};
 
 pub fn check(fs: &impl Vfsi, base: &str) {
+    remove_one_entry(fs, base);
     terminal_components(fs, base);
     assert!(
-        fs.vremove::<&str>(&[], RemoveMode::Tree, RemoveOptions::default())
-            .unwrap()
-            .is_empty()
+        fs.vremove(
+            &[] as &[&str],
+            RemoveOptions::default().with_mode(RemoveMode::Tree)
+        )
+        .unwrap()
+        .is_empty()
     );
     for mode in [RemoveMode::Entry, RemoveMode::Tree, RemoveMode::Contents] {
         let dir = format!("{base}/{mode:?}");
@@ -24,7 +28,9 @@ pub fn check(fs: &impl Vfsi, base: &str) {
                 fs.write(format!("{root}/nested/file"), b"data").unwrap();
             }
         }
-        let results = fs.vremove(&roots, mode, RemoveOptions::default()).unwrap();
+        let results = fs
+            .vremove(&roots, RemoveOptions::default().with_mode(mode))
+            .unwrap();
         assert_eq!(results.len(), roots.len());
         assert!(results[0].is_ok(), "{mode:?}: {:?}", results[0]);
         let error = results[1].as_ref().unwrap_err();
@@ -34,7 +40,7 @@ pub fn check(fs: &impl Vfsi, base: &str) {
         for root in [&roots[0], &roots[2]] {
             if mode == RemoveMode::Contents {
                 assert!(fs.attrs(root).unwrap().is_dir());
-                assert!(fs.read_dir(root).unwrap().is_empty());
+                assert!(fs.list(root).unwrap().is_empty());
             } else {
                 assert_eq!(
                     fs.attrs(root).unwrap_err().kind(),
@@ -42,7 +48,7 @@ pub fn check(fs: &impl Vfsi, base: &str) {
                 );
             }
         }
-        fs.remove_dir_all(&dir).unwrap();
+        fs.remove_tree(&dir).unwrap();
     }
 
     let outside = format!("{base}/outside");
@@ -57,8 +63,7 @@ pub fn check(fs: &impl Vfsi, base: &str) {
     let outcomes = fs
         .vremove(
             &[&link, &healthy],
-            RemoveMode::Contents,
-            RemoveOptions::default(),
+            RemoveOptions::default().with_mode(RemoveMode::Contents),
         )
         .unwrap();
     assert_eq!(outcomes.len(), 2);
@@ -71,10 +76,42 @@ pub fn check(fs: &impl Vfsi, base: &str) {
         "wrong-type root must not suppress a sibling"
     );
     assert_eq!(fs.read(&keep).unwrap(), b"must remain");
-    assert!(fs.read_dir(&healthy).unwrap().is_empty());
+    assert!(fs.list(&healthy).unwrap().is_empty());
     fs.remove_file(&link).unwrap();
-    fs.remove_dir_all(&outside).unwrap();
+    fs.remove_tree(&outside).unwrap();
     fs.remove_dir(&healthy).unwrap();
+}
+
+fn remove_one_entry(fs: &impl Vfsi, base: &str) {
+    let dir = format!("{base}/single");
+    let file = format!("{dir}/data");
+    let link = format!("{base}/single-link");
+    fs.create_dir(&dir).unwrap();
+    fs.write(&file, b"keep").unwrap();
+    fs.symlink("single", &link).unwrap();
+
+    assert!(fs.remove(&dir).is_err(), "remove must not recurse");
+    assert!(fs.remove_dir(&link).is_err());
+    assert!(fs.remove_tree(&link).is_err());
+    fs.remove(&link).unwrap();
+    assert_eq!(fs.read(&file).unwrap(), b"keep");
+    assert_eq!(
+        fs.symlink_attrs(&link).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+
+    assert!(fs.remove_dir(&file).is_err());
+    fs.remove(&file).unwrap();
+    assert_eq!(
+        fs.remove(&file).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(fs.remove_file(&dir).is_err());
+    fs.remove(&dir).unwrap();
+    assert_eq!(
+        fs.attrs(&dir).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
 }
 
 fn terminal_components(fs: &impl Vfsi, base: &str) {
@@ -217,8 +254,7 @@ fn terminal_components(fs: &impl Vfsi, base: &str) {
                     p("link/"),
                     p(sibling),
                 ],
-                mode,
-                RemoveOptions::default(),
+                RemoveOptions::default().with_mode(mode),
             )
             .unwrap();
         assert!(
@@ -229,9 +265,9 @@ fn terminal_components(fs: &impl Vfsi, base: &str) {
         assert_eq!(fs.read(p("file")).unwrap(), b"keep");
         assert!(fs.symlink_attrs(p("link")).is_ok());
     }
-    assert!(fs.remove_dir_all(p("protected/child/..")).is_err());
+    assert!(fs.remove_tree(p("protected/child/..")).is_err());
     assert_eq!(fs.read(p("protected/child")).unwrap(), b"preserved");
     fs.remove_file(p("link")).unwrap();
     fs.remove_file(p("file")).unwrap();
-    fs.remove_dir_all(p("protected/")).unwrap();
+    fs.remove_tree(p("protected/")).unwrap();
 }

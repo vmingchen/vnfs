@@ -1,14 +1,10 @@
-use vnfs::files::{OpenFlags, OpenOp, Vfsi, VfsiExt};
+use vnfs::files::{Vfsi, VfsiExt};
 use vnfs::nfs::Nfs;
 
 // Read one bounded range per handle and keep the bytes actually read.
 pub fn run(fs: &impl Vfsi, paths: &[String]) -> vnfs::Result<Vec<Vec<u8>>> {
-    let requests: Vec<_> = paths
-        .iter()
-        .map(|path| OpenOp::new(path, OpenFlags::READ))
-        .collect();
     let files = fs
-        .open_batch(&requests)
+        .open_files(paths)
         .map_err(vnfs::error::IndexedError::into_cause)?;
     let mut buffers = vec![[0_u8; 4096]; files.len()];
     let result = {

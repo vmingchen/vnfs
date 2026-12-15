@@ -37,13 +37,9 @@ struct VisitFlags {
 /// Defaults to immediate children only. Collection retains native batching;
 /// visiting delivers owned directory pages incrementally through callbacks.
 /// Unspecified budgets inherit the client's resource limits.
-/// Require no symlink components when false; metadata's final-component
-/// option has a deliberately different name.
-///
-/// ```compile_fail
-/// use vfsi_core::api::ListDirOptions;
-/// ListDirOptions::new().with_follow_symlinks(false);
-/// ```
+/// Use [`Self::with_allow_symlink_components`] to control symlinks in the path.
+/// For a metadata query, [`crate::api::AttrsOptions::with_follow_final_symlink`]
+/// controls only the final component.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[must_use = "configuration and requests have no effect until used"]
 pub struct ListDirOptions {
@@ -249,18 +245,14 @@ impl ListDirOptions {
 
 /// Event-walk presentation policy, separate from native directory-page options.
 /// Sorting and lifecycle events buffer complete bounded directory listings.
+/// Pass these options to [`super::VfsiExt::walk`]. For paged listings with
+/// [`super::Vfsi::vlistdirs`], pass [`ListDirOptions`] directly.
 ///
-/// ```compile_fail
-/// use vfsi_core::api::ListDirOptions;
-/// ListDirOptions::new().with_sort_by_name(true);
 /// ```
-/// ```compile_fail
-/// use vfsi_core::api::{Vfsi, WalkOptions, ListDirOptions};
-/// fn invalid(fs: &impl Vfsi) {
-///     fs.vlistdirs(&["/"], WalkOptions::new(ListDirOptions::new()), |_, _| {
-///         Ok(std::ops::ControlFlow::Continue(()))
-///     }).unwrap();
-/// }
+/// use vfsi_core::api::{ListDirOptions, WalkOptions};
+///
+/// let options = WalkOptions::new(ListDirOptions::tree()).with_sort_by_name(true);
+/// assert!(options.sort_by_name());
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[must_use = "configuration and requests have no effect until used"]

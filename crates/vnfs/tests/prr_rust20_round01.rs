@@ -24,29 +24,29 @@ impl Vfsi for Counted {
     fn limits(&self) -> ResourceLimits {
         self.fs.limits()
     }
-    fn vstatfs<P: AsTarget<Self::File>>(&self, p: &[P]) -> vfsi_core::VecResult<FilesystemStats> {
+    fn vstatfs(&self, p: &[impl AsTarget<Self::File>]) -> vfsi_core::VecResult<FilesystemStats> {
         self.fs.vstatfs(p)
     }
-    fn vgetattrs<P: AsTarget<Self::File>>(
+    fn vgetattrs(
         &self,
-        p: &[P],
+        p: &[impl AsTarget<Self::File>],
         o: AttrsOptions,
     ) -> vfsi_core::VecResult<Attrs> {
         self.fs.vgetattrs(p, o)
     }
-    fn vsetattrs<P: AsTarget<Self::File>>(&self, p: &[SetAttrsOp<P>]) -> vfsi_core::VecResult<()> {
+    fn vsetattrs(&self, p: &[SetAttrsOp<impl AsTarget<Self::File>>]) -> vfsi_core::VecResult<()> {
         self.fs.vsetattrs(p)
     }
     fn vfsync(&self, p: &[&Self::File], o: SyncMode) -> vnfs::VecResult<()> {
         self.fs.vfsync(p, o)
     }
-    fn vsymlink<P: AsRef<Path>, Q: AsRef<Path>>(&self, p: &[(P, Q)]) -> vfsi_core::VecResult<()> {
+    fn vsymlink(&self, p: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> vfsi_core::VecResult<()> {
         self.fs.vsymlink(p)
     }
-    fn vreadlink<P: AsRef<Path>>(&self, p: &[P]) -> vfsi_core::VecResult<std::path::PathBuf> {
+    fn vreadlink(&self, p: &[impl AsRef<Path>]) -> vfsi_core::VecResult<std::path::PathBuf> {
         self.fs.vreadlink(p)
     }
-    fn vhardlink<P: AsRef<Path>, Q: AsRef<Path>>(&self, p: &[(P, Q)]) -> vfsi_core::VecResult<()> {
+    fn vhardlink(&self, p: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> vfsi_core::VecResult<()> {
         self.fs.vhardlink(p)
     }
     fn vopen(&self, p: &[OpenOp]) -> vnfs::VecResult<Self::File> {
@@ -73,43 +73,38 @@ impl Vfsi for Counted {
     fn vclose(&self, p: &mut [Self::File]) -> vnfs::VecResult<()> {
         self.fs.vclose(p)
     }
-    fn vmkdir<P: AsRef<Path>>(&self, p: &[MkDirOp<P>]) -> vfsi_core::VecResult<()> {
+    fn vmkdir(&self, p: &[CreateDirOp<impl AsRef<Path>>]) -> vfsi_core::VecResult<()> {
         self.fs.vmkdir(p)
     }
-    fn vcopy<P: AsRef<Path>, Q: AsRef<Path>>(
+    fn vcopy(
         &self,
-        p: &[(P, Q)],
+        p: &[(impl AsRef<Path>, impl AsRef<Path>)],
         o: CopyOptions,
     ) -> vfsi_core::VecResult<()> {
         self.calls.borrow_mut().copies.push(p.len());
         self.fs.vcopy(p, o)
     }
-    fn vremove<P: AsRef<Path>>(
-        &self,
-        p: &[P],
-        m: RemoveMode,
-        o: RemoveOptions,
-    ) -> vfsi_core::VecResult<()> {
-        self.fs.vremove(p, m, o)
+    fn vremove(&self, p: &[impl AsRef<Path>], o: RemoveOptions) -> vfsi_core::VecResult<()> {
+        self.fs.vremove(p, o)
     }
-    fn vrename<P: AsRef<Path>, Q: AsRef<Path>>(
+    fn vrename(
         &self,
-        p: &[(P, Q)],
+        p: &[(impl AsRef<Path>, impl AsRef<Path>)],
         o: RenameMode,
     ) -> vfsi_core::VecResult<()> {
         self.fs.vrename(p, o)
     }
-    fn vlistdirs<P: AsRef<Path>, C: Into<vfsi_core::api::ListDirControl>>(
+    fn vlistdirs<C: Into<vfsi_core::api::ListDirControl>>(
         &self,
-        p: &[P],
+        p: &[impl AsRef<Path>],
         o: ListDirOptions,
         c: impl FnMut(usize, DirectoryListing) -> Result<C>,
     ) -> vfsi_core::VecResult<TraversalCompletion> {
         self.fs.vlistdirs(p, o, c)
     }
-    fn vstream<P: AsRef<Path>>(
+    fn vstream(
         &self,
-        p: &[P],
+        p: &[impl AsRef<Path>],
         o: StreamOptions,
         c: impl FnMut(usize, u64, &[u8]) -> Result<ControlFlow<()>>,
     ) -> vfsi_core::VecResult<StreamCompletion> {

@@ -2353,7 +2353,7 @@ impl LocalBackend {
         self.io
             .check_write_admission()
             .map_err(vfsi_core::OpError::not_attempted)?;
-        let (src, dst, length) = (|| -> VfResult<_> {
+        let (src, dst, length, _kernel_len) = (|| -> VfResult<_> {
             let dp = self.real_path(&self.resolve(&p.dst_path))?;
             // A FIFO must not stall the whole copy vector waiting for a peer.
             let open_flags = |path: &AnchoredPath| {
@@ -2400,11 +2400,9 @@ impl LocalBackend {
                 return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
             }
             let mut length = p.length;
-            if p.dst_offset > p.src_offset
-                && length != Some(0)
-                && src_metadata.dev() == dst_metadata.dev()
-                && src_metadata.ino() == dst_metadata.ino()
-            {
+            let same_file = src_metadata.dev() == dst_metadata.dev()
+                && src_metadata.ino() == dst_metadata.ino();
+            if same_file && p.dst_offset > p.src_offset && length != Some(0) {
                 let Some(requested) = length else {
                     // A forward to-EOF alias copy can extend its own source.
                     return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
@@ -2418,9 +2416,14 @@ impl LocalBackend {
                 // by its own writes beyond the original source EOF.
                 length = Some(actual);
             }
-            Ok((src, dst, length))
+            // Some virtual files report zero size despite returning data on read.
+            let kernel_len = if same_file { 0 } else { copy_len };
+            Ok((src, dst, length, kernel_len))
         })()
         .map_err(|cause| vfsi_core::OpError::failed(cause, None))?;
+        #[cfg(target_os = "linux")]
+        let mut method =
+            copy_linux::Method::start(&src, &dst, p.src_offset, p.dst_offset, _kernel_len);
         let mut so = p.src_offset;
         let mut doff = p.dst_offset;
         let mut copied: u64 = 0;
@@ -2432,14 +2435,34 @@ impl LocalBackend {
                 break;
             }
             let remaining = length.map_or(u64::MAX, |l| l - copied);
-            let chunk_len = remaining.min(1 << 20) as usize;
-            buf.resize(chunk_len, 0);
-            let n = src.read_at(&mut buf, so).map_err(|cause| {
+            let failure = |cause| {
                 vfsi_core::internal::add_copy_write_prefix(
                     vfsi_core::OpError::failed(cause, None),
                     copied,
                 )
-            })?;
+            };
+            #[cfg(target_os = "linux")]
+            if let Some(n) = method
+                .step(&src, &dst, remaining.min(i64::MAX as u64 - so.max(doff)))
+                .map_err(failure)?
+            {
+                // A virtual file can report a positive size but return a
+                // spurious initial EOF from copy_file_range. Verify by read.
+                if n == 0 && copied == 0 {
+                    method = copy_linux::Method::Buffered;
+                    continue;
+                }
+                if n == 0 {
+                    break;
+                }
+                so += n;
+                doff += n;
+                copied += n;
+                continue;
+            }
+            let chunk_len = remaining.min(1 << 20) as usize;
+            buf.resize(chunk_len, 0);
+            let n = src.read_at(&mut buf, so).map_err(failure)?;
             if n == 0 {
                 break; // EOF
             }
@@ -2489,6 +2512,8 @@ impl LocalBackend {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod copy_linux;
 #[cfg(target_os = "linux")]
 mod transfer_mounts;
 

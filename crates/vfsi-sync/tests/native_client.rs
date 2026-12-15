@@ -5,7 +5,7 @@ use std::sync::{
 };
 
 use vfsi_core::IndexedError;
-use vfsi_sync::api::ReadOptions;
+use vfsi_sync::api::{OpenOptions, ReadOptions};
 // Snapshot observable facts for assertions without cloning/reconstructing a cause.
 #[derive(Debug, PartialEq, Eq)]
 struct ErrorFacts {
@@ -111,7 +111,7 @@ fn client_policy_applies_to_scalar_vector_and_into_reads_before_dispatch() {
     assert_eq!(buffer, [0xff; 4]);
     let mut offsets = Vec::new();
     let result = client
-        .read_stream("/file", |offset, bytes| {
+        .stream("/file", |offset, bytes| {
             offsets.push((offset, bytes.len()));
             Ok(if offset == 0 {
                 std::ops::ControlFlow::Continue(())
@@ -127,7 +127,7 @@ fn client_policy_applies_to_scalar_vector_and_into_reads_before_dispatch() {
     );
     assert_eq!(
         client
-            .read_stream("/file", |_, _| Ok(std::ops::ControlFlow::Continue(())))
+            .stream("/file", |_, _| Ok(std::ops::ControlFlow::Continue(())))
             .unwrap(),
         vfsi_sync::StreamCompletion::Complete
     );
@@ -1383,7 +1383,7 @@ fn ordered_directory_root_uses_strict_legacy_paging() {
     let client = FsClient::new(concrete);
     let mut visited = 0;
     client
-        .visit_dirs_ordered(
+        .walk_tree_ordered(
             "/tree",
             ListDirOptions::new(),
             |_, _| std::cmp::Ordering::Equal,
@@ -2244,7 +2244,7 @@ fn setattrs_ops_batch_policy_runs_and_isolate_invalid_siblings() {
     let backend = ScalarOnly::default();
     let calls = Arc::clone(&backend.attrs_calls);
     let fs = FsClient::new(backend);
-    fs.vsetattrs::<&str>(&[]).unwrap();
+    fs.vsetattrs(&[] as &[vfsi_core::SetAttrsOp<&str>]).unwrap();
     assert!(calls.lock().unwrap().is_empty());
     fs.set_attrs_batch(&[
         SetAttrsOp::new("/a").len(1),
@@ -2337,11 +2337,13 @@ fn owned_handle_keeps_backend_alive_after_standard_io_adapter_is_dropped() {
     let closes = Arc::clone(&backend.close_observed);
     let client = FsClient::new(backend);
     let file = client
-        .open_options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .open("/file")
+        .open_with_options(
+            "/file",
+            OpenOptions::new()
+                .with_read(true)
+                .with_write(true)
+                .with_create(true),
+        )
         .unwrap();
     {
         let mut io = client.std_io(&file);
@@ -2376,7 +2378,7 @@ fn std_io_rejects_backend_results_that_violate_io_contracts() {
         ..Default::default()
     });
     let file = client
-        .open_with(OpenOp::new("/file", OpenFlags::WRITE))
+        .open_with_options("/file", OpenOptions::from_flags(OpenFlags::WRITE))
         .unwrap();
     let error = client.std_io(&file).write(b"data").unwrap_err();
     assert_eq!(
@@ -2420,10 +2422,8 @@ fn convenience_string_errors_retain_operation_and_path_context() {
         ..ScalarOnly::default()
     });
     let error = client.read_to_string("/not-utf8").unwrap_err();
-    assert_eq!(
-        vfsi_core::internal::errors::to_errno(&(error)) as u32,
-        vfsi_sync::ERR_INVAL
-    );
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(vfsi_core::internal::errors::to_errno(&error), libc::EBADMSG);
     assert_eq!(
         vfsi_core::internal::errors::operation(&(error)),
         Some("read_to_string")
@@ -2723,7 +2723,9 @@ fn write_allv_dependency_schedule_treats_validated_empty_requests_as_complete() 
     let calls = Arc::clone(&backend.calls);
     let client = FsClient::new(backend);
     let file = client.open("/same").unwrap();
-    let append = client.open_options().append(true).open("/same").unwrap();
+    let append = client
+        .open_with_options("/same", OpenOptions::new().with_append(true))
+        .unwrap();
     let data = b"AAAA";
     let later = b"BB";
     let independent = b"CC";
@@ -2865,8 +2867,12 @@ fn write_allv_dependency_schedule_matches_reference_waves() {
         let client = FsClient::new(backend);
         let files = [client.open("/a").unwrap(), client.open("/b").unwrap()];
         let appends = [
-            client.open_options().append(true).open("/a").unwrap(),
-            client.open_options().append(true).open("/b").unwrap(),
+            client
+                .open_with_options("/a", OpenOptions::new().with_append(true))
+                .unwrap(),
+            client
+                .open_with_options("/b", OpenOptions::new().with_append(true))
+                .unwrap(),
         ];
         let requests: Vec<_> = specifications
             .iter()
@@ -2971,7 +2977,7 @@ fn write_allv_retries_short_writes_in_vector_waves() {
         ..ScalarOnly::default()
     });
     let file = client
-        .open_with(OpenOp::new("/file", OpenFlags::WRITE))
+        .open_with_options("/file", OpenOptions::from_flags(OpenFlags::WRITE))
         .unwrap();
     let results = client
         .vwrite_all_native(&[
@@ -3006,7 +3012,7 @@ fn write_allv_preserves_order_for_overlapping_short_writes() {
         ..ScalarOnly::default()
     });
     let file = client
-        .open_with(OpenOp::new("/file", OpenFlags::WRITE))
+        .open_with_options("/file", OpenOptions::from_flags(OpenFlags::WRITE))
         .unwrap();
     let results = client
         .vwrite_all_native(&[
@@ -3037,7 +3043,7 @@ fn write_allv_waits_for_every_earlier_overlapping_request() {
         ..ScalarOnly::default()
     });
     let file = client
-        .open_with(OpenOp::new("/file", OpenFlags::WRITE))
+        .open_with_options("/file", OpenOptions::from_flags(OpenFlags::WRITE))
         .unwrap();
     client
         .vwrite_all_native(&[
@@ -3062,7 +3068,7 @@ fn write_allv_rejects_zero_progress() {
         ..ScalarOnly::default()
     });
     let file = client
-        .open_with(OpenOp::new("/file", OpenFlags::WRITE))
+        .open_with_options("/file", OpenOptions::from_flags(OpenFlags::WRITE))
         .unwrap();
     let error = client
         .vwrite_all_native(&[file.write_request_at(0, b"data")])
@@ -3088,10 +3094,10 @@ fn strict_write_all_collection_does_not_suppress_a_healthy_sibling() {
     });
     let other = FsClient::new(ScalarOnly::default());
     let local_file = client
-        .open_with(OpenOp::new("/local", OpenFlags::WRITE))
+        .open_with_options("/local", OpenOptions::from_flags(OpenFlags::WRITE))
         .unwrap();
     let foreign_file = other
-        .open_with(OpenOp::new("/foreign", OpenFlags::WRITE))
+        .open_with_options("/foreign", OpenOptions::from_flags(OpenFlags::WRITE))
         .unwrap();
     let error = client
         .vwrite_all_native(&[
@@ -3150,7 +3156,7 @@ fn vector_results_must_match_their_requests_and_io_limits() {
         ..ScalarOnly::default()
     });
     let file = client
-        .open_with(OpenOp::new("/file", OpenFlags::WRITE))
+        .open_with_options("/file", OpenOptions::from_flags(OpenFlags::WRITE))
         .unwrap();
     let error = client
         .vwrite_native(&[file.write_request_at(0, b"x")])
@@ -3206,9 +3212,9 @@ fn failed_try_closev_retains_handles_for_explicit_retry() {
         ..ScalarOnly::default()
     });
     let mut files = vec![client.open("/file").unwrap()];
-    assert!(client.close_batch(&mut files).is_err());
+    assert!(client.close_files_mut(&mut files).is_err());
     assert_eq!(files[0].path(), std::path::Path::new("/file"));
-    client.close_batch(&mut files).unwrap();
+    client.close_files_mut(&mut files).unwrap();
     drop(files);
     let backend = client.into_inner().unwrap();
     assert_eq!(backend.close_calls, 2);
@@ -3246,7 +3252,7 @@ fn stream_callback_can_reenter_client_and_drop_another_file() {
     let mut other = Some(client.open("/other").unwrap());
     let mut received = Vec::new();
     client
-        .read_stream_with_options(
+        .stream_with_options(
             "/file",
             vfsi_sync::StreamOptions::new()
                 .with_chunk_size(std::num::NonZeroUsize::new(2).unwrap()),
@@ -3474,7 +3480,7 @@ fn stream_cohorts_batch_small_files_with_bounded_memory_and_ordered_callbacks() 
     .with_limits(vfsi_sync::ResourceLimits::new().with_max_read_bytes(16));
     let mut seen = Vec::new();
     let result = client
-        .stream_batch(
+        .stream_files_with_options(
             &["/a", "/b", "/c", "/d", "/e"],
             vfsi_sync::StreamOptions::new()
                 .with_chunk_size(std::num::NonZeroUsize::new(8).unwrap()),
@@ -3621,7 +3627,7 @@ fn stream_cohorts_never_replay_transport_failures_and_close_all_opened_files() {
             ..Default::default()
         });
         let error = client
-            .stream_batch(&["/a", "/b"], vfsi_sync::StreamOptions::new(), |_, _, _| {
+            .stream_files_with_options(&["/a", "/b"], vfsi_sync::StreamOptions::new(), |_, _, _| {
                 panic!("no data confirmed")
             })
             .unwrap_err();
@@ -3758,7 +3764,7 @@ fn stream_callback_errors_preserve_indexed_and_unattributed_transport_failures()
         // Scalar callbacks accept IO errors, so attribution loss is explicit.
         let mut expected = Some(expected.into_cause());
         let actual = client
-            .read_stream("/file", |_, _| {
+            .stream("/file", |_, _| {
                 Err(expected.take().expect("failed callback must not replay"))
             })
             .unwrap_err();
@@ -4152,7 +4158,7 @@ fn filesystem_statistics_validate_backend_shape_and_isolate_invalid_handles() {
             ..Default::default()
         });
         assert!(
-            vfsi_core::transport_kind(client.statfs_batch(&["/a", "/b"]).unwrap_err().cause())
+            vfsi_core::transport_kind(client.statfs_targets(&["/a", "/b"]).unwrap_err().cause())
                 .is_some()
         );
     }
@@ -4161,13 +4167,13 @@ fn filesystem_statistics_validate_backend_shape_and_isolate_invalid_handles() {
         ..Default::default()
     });
     assert!(
-        vfsi_core::transport_kind(client.statfs_batch(&["/a", "/b"]).unwrap_err().cause())
+        vfsi_core::transport_kind(client.statfs_targets(&["/a", "/b"]).unwrap_err().cause())
             .is_some()
     );
     let backend = ScalarOnly::default();
     let calls = backend.stats_calls.clone();
     let client = FsClient::new(backend);
-    client.statfs_batch::<&str>(&[]).unwrap();
+    client.statfs_targets(&[] as &[&str]).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let mut file = client.open("/file").unwrap();
     file.try_close().unwrap();
@@ -4175,7 +4181,10 @@ fn filesystem_statistics_validate_backend_shape_and_isolate_invalid_handles() {
         vfsi_sync::Target::Path(std::path::Path::new("/a")),
         vfsi_sync::Target::File(&file),
     ];
-    assert_eq!(client.statfs_batch(&targets).unwrap_err().index(), Some(1));
+    assert_eq!(
+        client.statfs_targets(&targets).unwrap_err().index(),
+        Some(1)
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let other = FsClient::new(ScalarOnly::default());
     let foreign = other.open("/foreign").unwrap();
@@ -4183,7 +4192,10 @@ fn filesystem_statistics_validate_backend_shape_and_isolate_invalid_handles() {
         vfsi_sync::Target::Path(std::path::Path::new("/a")),
         vfsi_sync::Target::File(&foreign),
     ];
-    assert_eq!(client.statfs_batch(&targets).unwrap_err().index(), Some(1));
+    assert_eq!(
+        client.statfs_targets(&targets).unwrap_err().index(),
+        Some(1)
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
@@ -4196,7 +4208,7 @@ fn portable_handle_queries_and_sync_preserve_valid_siblings() {
     let fs = FsClient::new(backend);
     let a = fs.open("/a").unwrap();
     let mut b = fs.open("/b").unwrap();
-    fs.attrs_batch(
+    fs.attrs_targets_with_options(
         &[
             Target::file(&a),
             Target::Path(std::path::Path::new("/path")),
@@ -4208,7 +4220,7 @@ fn portable_handle_queries_and_sync_preserve_valid_siblings() {
     assert_eq!(queries.lock().unwrap()[0].1.len(), 3);
     assert!(queries.lock().unwrap()[0].1[0].is_fd());
     // No-follow applies to path operands, not retained objects.
-    fs.attrs_batch(
+    fs.attrs_targets_with_options(
         &[
             Target::file(&a),
             Target::Path(std::path::Path::new("/link")),
@@ -4226,14 +4238,14 @@ fn portable_handle_queries_and_sync_preserve_valid_siblings() {
             .collect::<Vec<_>>(),
         [true, true, false, true]
     );
-    fs.sync_batch(&[&a, &b], SyncMode::All).unwrap();
+    fs.sync_files(&[&a, &b], SyncMode::All).unwrap();
     assert_eq!(syncs.lock().unwrap()[0].0, SyncMode::All);
     assert_eq!(syncs.lock().unwrap()[0].1.len(), 2);
     let foreign_fs = FsClient::new(AttrsBackend::default());
     let foreign = foreign_fs.open("/foreign").unwrap();
     let before = queries.lock().unwrap().len();
     assert_eq!(
-        fs.attrs_batch(
+        fs.attrs_targets_with_options(
             &[Target::file(&a), Target::file(&foreign)],
             AttrsOptions::new()
         )
@@ -4242,28 +4254,29 @@ fn portable_handle_queries_and_sync_preserve_valid_siblings() {
         Some(1)
     );
     assert_eq!(
-        fs.sync_batch(&[&a, &foreign], SyncMode::Data)
+        fs.sync_files(&[&a, &foreign], SyncMode::Data)
             .unwrap_err()
             .index(),
         Some(1)
     );
     b.try_close().unwrap();
     assert_eq!(
-        fs.attrs_batch(&[Target::file(&a), Target::file(&b)], AttrsOptions::new())
+        fs.attrs_targets(&[Target::file(&a), Target::file(&b)])
             .unwrap_err()
             .index(),
         Some(1)
     );
     assert_eq!(
-        fs.sync_batch(&[&a, &b], SyncMode::All).unwrap_err().index(),
+        fs.sync_files(&[&a, &b], SyncMode::All).unwrap_err().index(),
         Some(1)
     );
     assert_eq!(queries.lock().unwrap().len(), before + 2);
     assert_eq!(syncs.lock().unwrap().len(), 3);
     assert_eq!(syncs.lock().unwrap()[1].1.len(), 1);
     assert_eq!(syncs.lock().unwrap()[2].1.len(), 1);
-    fs.attrs_batch::<&str>(&[], AttrsOptions::new()).unwrap();
-    fs.sync_batch(&[], SyncMode::All).unwrap();
+    fs.attrs_targets_with_options(&[] as &[&str], AttrsOptions::new())
+        .unwrap();
+    fs.sync_files(&[], SyncMode::All).unwrap();
     assert_eq!(queries.lock().unwrap().len(), before + 2);
     assert_eq!(syncs.lock().unwrap().len(), 3);
     assert_eq!(syncs.lock().unwrap()[1].1.len(), 1);
@@ -4297,7 +4310,7 @@ fn sync_errors_preserve_valid_indices_and_reject_invalid_backend_indices() {
         });
         let a = fs.open("/a").unwrap();
         let b = fs.open("/b").unwrap();
-        let error = fs.sync_batch(&[&a, &b], SyncMode::Data).unwrap_err();
+        let error = fs.sync_files(&[&a, &b], SyncMode::Data).unwrap_err();
         let calls = std::cell::Cell::new(0);
         let projected_error = fs
             .vfsync_projected_native(&[&a, &b], SyncMode::Data, |file| {
@@ -4339,10 +4352,10 @@ fn std_io_write_all_retries_interruptions_without_replaying_progress() {
             let calls = Arc::clone(&backend.write_calls);
             let client = FsClient::new(backend);
             let file = client
-                .open_options()
-                .write(true)
-                .append(append)
-                .open("/file")
+                .open_with_options(
+                    "/file",
+                    OpenOptions::new().with_write(true).with_append(append),
+                )
                 .unwrap();
             let mut io = client.std_io(&file);
             io.seek(SeekFrom::Start(3)).unwrap();
@@ -4369,7 +4382,9 @@ fn std_io_write_all_reports_write_zero_without_retrying() {
     };
     let calls = Arc::clone(&backend.write_calls);
     let client = FsClient::new(backend);
-    let file = client.open_options().append(true).open("/file").unwrap();
+    let file = client
+        .open_with_options("/file", OpenOptions::new().with_append(true))
+        .unwrap();
     let mut io = client.std_io(&file);
     io.seek(SeekFrom::Start(1)).unwrap();
     assert_eq!(io.write(b"").unwrap(), 0);
@@ -4400,10 +4415,10 @@ fn append_adapters_share_completion_and_report_actual_end_after_short_writes() {
                 .remove(0)
         } else {
             client
-                .open_options()
-                .read(true)
-                .append(true)
-                .open("/file")
+                .open_with_options(
+                    "/file",
+                    OpenOptions::new().with_read(true).with_append(true),
+                )
                 .unwrap()
         };
         let mut io = client.std_io(&file);
@@ -4428,7 +4443,9 @@ fn append_adapters_share_completion_and_report_actual_end_after_short_writes() {
         append_gap: 3,
         ..Default::default()
     });
-    let file = client.open_options().append(true).open("/file").unwrap();
+    let file = client
+        .open_with_options("/file", OpenOptions::new().with_append(true))
+        .unwrap();
     let mut io = client.std_io(&file);
     io.write_all(b"abcdef").unwrap();
     assert_eq!(io.stream_position().unwrap(), 15); // [3..5), [8..10), [13..15)
@@ -4441,7 +4458,9 @@ fn complete_append_vectors_order_short_writes_and_never_replay_failures() {
         max_write_once: Some(2),
         ..Default::default()
     });
-    let file = client.open_options().append(true).open("/file").unwrap();
+    let file = client
+        .open_with_options("/file", OpenOptions::new().with_append(true))
+        .unwrap();
     let results = client
         .write_batch(
             &[
@@ -4477,7 +4496,9 @@ fn complete_append_vectors_order_short_writes_and_never_replay_failures() {
             };
             let calls = Arc::clone(&backend.calls);
             let client = FsClient::new(backend);
-            let file = client.open_options().append(true).open("/file").unwrap();
+            let file = client
+                .open_with_options("/file", OpenOptions::new().with_append(true))
+                .unwrap();
             let data = b"abcdef";
             let mut io = client.std_io(&file);
             let actual = io.write_all(data).unwrap_err();
@@ -4608,14 +4629,18 @@ fn directory_vectors_preflight_all_handles_and_use_retained_descriptors() {
     let removed = Arc::clone(&backend.removed);
     let closed = Arc::clone(&backend.closed);
     let fs = FsClient::new(backend);
-    assert!(fs.open_dirs::<&str>(&[]).unwrap().is_empty());
-    fs.vremove_dir_contents(&[], RemoveOptions::default())
-        .unwrap();
-    let mut dirs = fs.open_dirs(&["/0", "/1"]).unwrap();
+    assert!(fs.vopen_dirs(&[] as &[&str]).unwrap().is_empty());
+    fs.vempty_trees(&[], RemoveOptions::default()).unwrap();
+    let mut dirs = fs
+        .vopen_dirs(&["/0", "/1"])
+        .unwrap()
+        .into_iter()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
     let other = FsClient::new(DirectoryProbe::default());
-    let foreign = other.open_dirs(&["/1"]).unwrap().remove(0);
+    let foreign = other.vopen_dirs(&["/1"]).unwrap().remove(0).unwrap();
     let outcomes = fs
-        .vremove_dir_contents(&[&dirs[0], &foreign], RemoveOptions::default())
+        .vempty_trees(&[&dirs[0], &foreign], RemoveOptions::default())
         .unwrap();
     assert!(outcomes[0].is_ok());
     assert_eq!(
@@ -4625,7 +4650,7 @@ fn directory_vectors_preflight_all_handles_and_use_retained_descriptors() {
     assert_eq!(*removed.lock().unwrap(), [0]);
     dirs[1].try_close().unwrap();
     let outcomes = fs
-        .vremove_dir_contents(
+        .vempty_trees(
             &[&dirs[1], &dirs[0]],
             RemoveOptions::new().with_continue_on_error(true),
         )
@@ -4636,11 +4661,11 @@ fn directory_vectors_preflight_all_handles_and_use_retained_descriptors() {
     );
     assert!(outcomes[1].is_ok());
     assert_eq!(*removed.lock().unwrap(), [0, 0]);
-    let second = fs.open_dirs(&["/2"]).unwrap().remove(0);
+    let second = fs.vopen_dirs(&["/2"]).unwrap().remove(0).unwrap();
     fs.clone()
-        .vremove_dir_contents(&[&dirs[0], &second], RemoveOptions::default())
+        .vempty_trees(&[&dirs[0], &second], RemoveOptions::default())
         .unwrap();
-    fs.vremove_dir_contents(
+    fs.vempty_trees(
         &[&second],
         RemoveOptions::new().with_batch_size(std::num::NonZeroUsize::new(1)),
     )
@@ -4676,9 +4701,14 @@ fn directory_vector_errors_preserve_index_and_do_not_replay_transport_failures()
         };
         let removed = Arc::clone(&backend.removed);
         let fs = FsClient::new(backend);
-        let dirs = fs.open_dirs(&["/0", "/1", "/2"]).unwrap();
+        let dirs = fs
+            .vopen_dirs(&["/0", "/1", "/2"])
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
         let outcomes = fs
-            .vremove_dir_contents(
+            .vempty_trees(
                 &dirs.iter().collect::<Vec<_>>(),
                 vfsi_sync::RemoveOptions::new().with_continue_on_error(keep_going),
             )
@@ -4712,13 +4742,18 @@ fn directory_vector_errors_preserve_index_and_do_not_replay_transport_failures()
 }
 
 #[test]
-fn strict_directory_open_cleans_up_all_successful_siblings() {
+fn collecting_directory_opens_drops_successful_handles_on_both_sides_of_error() {
     let backend = DirectoryProbe::default();
     let closed = Arc::clone(&backend.closed);
     let fs = FsClient::new(backend);
+    let result = fs
+        .vopen_dirs(&["/0", "/missing", "/2"])
+        .unwrap()
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>();
     assert_eq!(
-        fs.open_dirs(&["/0", "/missing", "/2"]).unwrap_err().index(),
-        Some(1)
+        result.unwrap_err().cause().kind(),
+        std::io::ErrorKind::NotFound
     );
     fs.drain_cleanup().unwrap();
     let mut closed = closed.lock().unwrap().clone();
@@ -4727,26 +4762,24 @@ fn strict_directory_open_cleans_up_all_successful_siblings() {
 }
 
 #[test]
-fn portable_open_builder_preflights_and_preserves_all_flag_combinations() {
+fn portable_open_options_preflight_and_preserves_all_flag_combinations() {
     for bits in 0..64 {
         let [read, write, append, truncate, create, exclusive] =
             [0, 1, 2, 3, 4, 5].map(|bit| bits & (1 << bit) != 0);
         let backend = ScalarOnly::default();
         let opened = Arc::clone(&backend.open_requests);
         let client = FsClient::new(backend);
-        // Both paths name the same portable builder type.
-        let mut options: vfsi_core::api::OpenOptions<'_, _> = client.open_options();
-        options
-            .read(read)
-            .write(write)
-            .append(append)
-            .truncate(truncate)
-            .create(create)
-            .create_new(exclusive)
-            .mode(0o640);
-        let cloned: vfsi_sync::OpenOptions<'_, _> = options.clone();
-        let one = options.open("/one");
-        let many = cloned.vopen(&["/two", "/three"]);
+        let options = OpenOptions::new()
+            .with_read(read)
+            .with_write(write)
+            .with_append(append)
+            .with_truncate(truncate)
+            .with_create(create)
+            .with_create_new(exclusive)
+            .with_mode(0o640);
+        let shared: vfsi_sync::OpenOptions = options;
+        let one = client.open_with_options("/one", options);
+        let many = client.open_files_with_options(&["/two", "/three"], shared);
         let writable = write || append;
         if (!read && !writable) || ((truncate || create || exclusive) && !writable) {
             assert_eq!(one.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
@@ -5132,7 +5165,7 @@ fn generic_path_conversion_can_reenter_namespace_operations() {
             .is_err()
     );
     assert!(
-        fs.vmkdir(&[vfsi_core::api::MkDirOp::new(path("/dir"), 0o777)])
+        fs.vmkdir(&[vfsi_core::api::CreateDirOp::new(path("/dir"), 0o777)])
             .map_err(IndexedError::unattributed)
             .and_then(|outcomes| {
                 let count = outcomes.len();
@@ -5173,14 +5206,14 @@ fn generic_path_conversion_can_reenter_namespace_operations() {
     );
     assert!(pages.is_ok_and(|pages| pages.len() == 1));
     let closed = fs
-        .open_dirs(&[
+        .vopen_dirs(&[
             ReentrantPath(&fs, std::path::Path::new("/0")),
             ReentrantPath(&fs, std::path::Path::new("/1")),
         ])
         .unwrap();
     assert_eq!(closed.len(), 2);
     for dir in closed {
-        dir.close().unwrap();
+        dir.unwrap().close().unwrap();
     }
 }
 
@@ -5210,8 +5243,12 @@ fn complete_append_ignores_overflowing_offsets_in_planning_and_short_repairs() {
             };
             let calls = backend.calls.clone();
             let client = FsClient::new(backend);
-            let first = client.open_options().append(true).open("/same").unwrap();
-            let alias = client.open_options().append(true).open("/same").unwrap();
+            let first = client
+                .open_with_options("/same", OpenOptions::new().with_append(true))
+                .unwrap();
+            let alias = client
+                .open_with_options("/same", OpenOptions::new().with_append(true))
+                .unwrap();
             let result = client.write_batch(
                 &[
                     PublicWrite::at(&first, offset, b"abcde"),
@@ -5250,7 +5287,9 @@ fn complete_append_ignores_overflowing_offsets_in_planning_and_short_repairs() {
         max_write_once: Some(2),
         ..Default::default()
     });
-    let file = client.open_options().append(true).open("/file").unwrap();
+    let file = client
+        .open_with_options("/file", OpenOptions::new().with_append(true))
+        .unwrap();
     client
         .write_batch(
             &[PublicWrite::at(&file, u64::MAX, b"abcde")],
@@ -5330,14 +5369,14 @@ fn directory_projection_does_not_add_or_fabricate_unrequested_size() {
     });
     let options = vfsi_sync::ListDirOptions::new().with_fields(vfsi_sync::AttrMask::MODE);
     let page = client
-        .dir_pages_batch(
+        .vlistdir_pages(
             &["/tree"],
             vec![None],
             options,
             std::num::NonZeroUsize::new(1).unwrap(),
         )
         .unwrap()
-        .pop()
+        .remove(0)
         .unwrap();
     assert!(
         page.listing
@@ -5349,7 +5388,7 @@ fn directory_projection_does_not_add_or_fabricate_unrequested_size() {
     drop(page);
     fields.lock().unwrap().clear();
     client
-        .visit_dir_pages(&["/tree"], options, |_, page| {
+        .walk_pages(&["/tree"], options, |_, page| {
             assert!(
                 page.entries
                     .iter()
@@ -6296,7 +6335,7 @@ fn close_outcomes_retire_successes_and_keep_each_failure_owner_without_replay() 
     );
     assert_eq!(batches.lock().unwrap().len(), 1);
     // Already closed siblings are not resubmitted by the strict helper.
-    client.close_batch(&mut files).unwrap();
+    client.close_files_mut(&mut files).unwrap();
     assert_eq!(
         batches
             .lock()
@@ -6638,20 +6677,18 @@ fn owned_open_validates_shapes_and_never_creates_duplicate_cleanup_owners() {
     }
 }
 #[test]
-fn singular_and_builder_opens_delegate_to_the_same_vector_hook() {
+fn singular_and_shared_options_opens_delegate_to_the_same_vector_hook() {
     let backend = OwnedOpenProbe::default();
     let opens = backend.opens.clone();
     let client = FsClient::new(backend);
     client.open("/one").unwrap().close().unwrap();
     client
-        .open_with(OpenOp::new("/two", OpenFlags::READ))
+        .open_with_options("/two", OpenOptions::from_flags(OpenFlags::READ))
         .unwrap()
         .close()
         .unwrap();
     let files = client
-        .open_options()
-        .read(true)
-        .vopen(&["/three", "/four"])
+        .open_files_with_options(&["/three", "/four"], OpenOptions::new().with_read(true))
         .unwrap();
     client.close_files(files).unwrap();
     assert_eq!(*opens.lock().unwrap(), [1, 1, 2]);
@@ -7292,7 +7329,7 @@ fn readlink_results_preserve_siblings_validate_shape_and_never_replay() {
         };
         let calls = backend.calls.clone();
         let fs = FsClient::new(backend);
-        assert!(fs.vreadlink::<&str>(&[]).unwrap().is_empty());
+        assert!(fs.vreadlink(&[] as &[&str]).unwrap().is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let result = fs.vreadlink(&["/first", "/bad", "/last"]);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -7337,9 +7374,7 @@ fn readlink_results_preserve_siblings_validate_shape_and_never_replay() {
     let backend = NamespaceProbe::default();
     let calls = backend.calls.clone();
     let fs = FsClient::new(backend);
-    let error = fs
-        .read_link_batch(&["/first", "/bad", "/last"])
-        .unwrap_err();
+    let error = fs.read_links(&["/first", "/bad", "/last"]).unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(
         vfsi_core::internal::errors::to_errno(error.cause()) as u32,
@@ -7370,9 +7405,9 @@ fn link_results_keep_siblings_and_strict_helpers_dispatch_once() {
             let calls = backend.calls.clone();
             let fs = FsClient::new(backend);
             let empty = if hard {
-                fs.vhardlink::<&str, &str>(&[])
+                fs.vhardlink(&[] as &[(&str, &str)])
             } else {
-                fs.vsymlink::<&str, &str>(&[])
+                fs.vsymlink(&[] as &[(&str, &str)])
             };
             assert!(empty.unwrap().is_empty());
             assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -7418,8 +7453,8 @@ fn link_results_keep_siblings_and_strict_helpers_dispatch_once() {
     let calls = backend.calls.clone();
     let fs = FsClient::new(backend);
     for error in [
-        fs.symlink_batch(&pairs).unwrap_err(),
-        fs.hard_link_batch(&pairs).unwrap_err(),
+        fs.symlinks(&pairs).unwrap_err(),
+        fs.hard_links(&pairs).unwrap_err(),
     ] {
         assert_eq!(error.index(), Some(1));
         assert_eq!(
@@ -7435,11 +7470,11 @@ fn link_results_keep_siblings_and_strict_helpers_dispatch_once() {
 
 #[test]
 fn directory_results_isolate_duplicates_and_preserve_shape_and_context() {
-    use vfsi_sync::{FailureState, MkDirOp};
+    use vfsi_sync::{CreateDirOp, FailureState};
     let inputs = [
-        MkDirOp::new("/first", 0o700),
-        MkDirOp::new("/bad", 0o750),
-        MkDirOp::new("/last", 0o777),
+        CreateDirOp::new("/first", 0o700),
+        CreateDirOp::new("/bad", 0o750),
+        CreateDirOp::new("/last", 0o777),
     ];
     for shape in 0..5 {
         let backend = NamespaceProbe {
@@ -7448,7 +7483,11 @@ fn directory_results_isolate_duplicates_and_preserve_shape_and_context() {
         };
         let calls = backend.calls.clone();
         let fs = FsClient::new(backend);
-        assert!(fs.vmkdir::<&str>(&[]).unwrap().is_empty());
+        assert!(
+            fs.vmkdir(&[] as &[vfsi_core::CreateDirOp<&str>])
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let results = fs.vmkdir(&inputs);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -7494,10 +7533,10 @@ fn directory_results_isolate_duplicates_and_preserve_shape_and_context() {
         let calls = backend.calls.clone();
         let fs = FsClient::new(backend);
         let inputs = [
-            MkDirOp::new("/first", 0o700),
-            MkDirOp::new("/first", 0o750),
-            MkDirOp::new("/bad", 0o777),
-            MkDirOp::new("/last", 0o755),
+            CreateDirOp::new("/first", 0o700),
+            CreateDirOp::new("/first", 0o750),
+            CreateDirOp::new("/bad", 0o777),
+            CreateDirOp::new("/last", 0o755),
         ];
         let results = fs.vmkdir(&inputs).unwrap();
         assert_eq!(results.len(), 4);
@@ -7546,7 +7585,11 @@ fn setattrs_results_validate_shapes_project_once_and_preserve_nonprefix_successe
         };
         let calls = backend.calls.clone();
         let fs = FsClient::new(backend);
-        assert!(fs.vsetattrs::<&str>(&[]).unwrap().is_empty());
+        assert!(
+            fs.vsetattrs(&[] as &[vfsi_core::SetAttrsOp<&str>])
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let updates = [
             SetAttrsOp::new("/first").len(1),
@@ -7634,7 +7677,7 @@ fn rename_results_preserve_siblings_validate_shape_and_dispatch_once() {
         let calls = backend.calls.clone();
         let fs = FsClient::new(backend);
         assert!(
-            fs.vrename::<&str, &str>(&[], RenameMode::Replace)
+            fs.vrename(&[] as &[(&str, &str)], RenameMode::Replace)
                 .unwrap()
                 .is_empty()
         );
@@ -7682,10 +7725,7 @@ fn rename_results_preserve_siblings_validate_shape_and_dispatch_once() {
     let calls = backend.calls.clone();
     let fs = FsClient::new(backend);
     let error = fs
-        .rename_batch(
-            &[("/first", "/one"), ("/bad", "/two"), ("/last", "/three")],
-            RenameMode::Replace,
-        )
+        .rename_paths(&[("/first", "/one"), ("/bad", "/two"), ("/last", "/three")])
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -7741,7 +7781,7 @@ fn copy_results_preserve_siblings_validate_shape_and_dispatch_once() {
         let calls = backend.calls.clone();
         let fs = FsClient::new(backend);
         assert!(
-            fs.vcopy::<&str, &str>(&[], CopyOptions::new())
+            fs.vcopy(&[] as &[(&str, &str)], CopyOptions::new())
                 .unwrap()
                 .is_empty()
         );
@@ -7789,7 +7829,7 @@ fn copy_results_preserve_siblings_validate_shape_and_dispatch_once() {
     let calls = backend.calls.clone();
     let fs = FsClient::new(backend);
     let error = fs
-        .copy_batch(
+        .copy_files_with_options(
             &[("/first", "/one"), ("/bad", "/two"), ("/last", "/three")],
             CopyOptions::new(),
         )
@@ -7880,12 +7920,15 @@ fn removal_results_validate_shapes_and_preserve_siblings_in_one_dispatch() {
             let calls = backend.calls.clone();
             let fs = FsClient::new(backend);
             assert!(
-                fs.vremove::<&str>(&[], mode, RemoveOptions::default())
+                fs.vremove(&[] as &[&str], RemoveOptions::default().with_mode(mode))
                     .unwrap()
                     .is_empty()
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
-            let results = fs.vremove(&["/first", "/bad", "/last"], mode, RemoveOptions::default());
+            let results = fs.vremove(
+                &["/first", "/bad", "/last"],
+                RemoveOptions::default().with_mode(mode),
+            );
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             if shape == 4 {
                 assert_eq!(results.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
@@ -7926,7 +7969,10 @@ fn removal_results_validate_shapes_and_preserve_siblings_in_one_dispatch() {
         let calls = backend.calls.clone();
         let fs = FsClient::new(backend);
         let error = fs
-            .remove_batch(&["/first", "/bad", "/last"], mode, RemoveOptions::default())
+            .remove_paths_with_options(
+                &["/first", "/bad", "/last"],
+                RemoveOptions::default().with_mode(mode),
+            )
             .unwrap_err();
         assert_eq!(error.index(), Some(1));
         assert_eq!(
@@ -7964,7 +8010,7 @@ fn removal_projects_each_path_once_before_backend_locking() {
     };
     let paths = [path("/first"), path("/bad"), path("/last")];
     let results = fs
-        .vremove(&paths, RemoveMode::Tree, RemoveOptions::default())
+        .vremove(&paths, RemoveOptions::default().with_mode(RemoveMode::Tree))
         .unwrap();
     assert!(results[0].is_ok() && results[2].is_ok());
     assert!(results[1].is_err());
@@ -7983,7 +8029,7 @@ fn directory_open_results_validate_owned_resources_and_preserve_known_siblings()
         let opens = backend.opens.clone();
         let closed = backend.closed.clone();
         let fs = FsClient::new(backend);
-        assert!(fs.vopen_dirs::<&str>(&[]).unwrap().is_empty());
+        assert!(fs.vopen_dirs(&[] as &[&str]).unwrap().is_empty());
         assert_eq!(opens.load(Ordering::SeqCst), 0);
         let results = fs.vopen_dirs(&["/0", "/1", "/2"]);
         assert_eq!(opens.load(Ordering::SeqCst), 1);
@@ -8247,9 +8293,11 @@ fn stream_budget_rejection_is_before_io_and_oversized_hints_stay_bounded() {
         .with_limits(vfsi_sync::ResourceLimits::new().with_max_read_bytes(0));
     assert!(
         client
-            .vstream::<&str>(&[], vfsi_sync::StreamOptions::new(), |_, _, _| panic!(
-                "empty"
-            ))
+            .vstream(
+                &[] as &[&str],
+                vfsi_sync::StreamOptions::new(),
+                |_, _, _| panic!("empty")
+            )
             .unwrap()
             .is_empty()
     );
@@ -8274,7 +8322,7 @@ fn stream_budget_rejection_is_before_io_and_oversized_hints_stay_bounded() {
     .with_limits(vfsi_sync::ResourceLimits::new().with_max_read_bytes(2));
     let mut received = Vec::new();
     let result = client
-        .stream_batch(
+        .stream_files_with_options(
             &["/a"],
             vfsi_sync::StreamOptions::new(),
             |_, offset, bytes| {
@@ -8320,10 +8368,10 @@ fn standard_single_write_acknowledges_prefix_and_defers_original_error() {
             let calls = backend.calls.clone();
             let fs = FsClient::new(backend);
             let file = fs
-                .open_options()
-                .write(true)
-                .append(append)
-                .open("/file")
+                .open_with_options(
+                    "/file",
+                    OpenOptions::new().with_write(true).with_append(append),
+                )
                 .unwrap();
             let mut io = fs.std_io(&file);
             assert_eq!(io.write(b"data").unwrap(), 2);

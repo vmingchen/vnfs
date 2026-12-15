@@ -1,10 +1,10 @@
 [package]
 name = "vnfs"
-version = "0.0.47"
+version = "0.0.48"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Ergonomic scalar and vectorized NFSv4 client for Rust"
+description = "Vectorized Rust client for NFSv4.1 and NFSv4.2 that batches operations to reduce network round trips"
 readme = "README.md"
 repository = "https://github.com/vmingchen/vnfs"
 documentation = "https://docs.rs/vnfs"

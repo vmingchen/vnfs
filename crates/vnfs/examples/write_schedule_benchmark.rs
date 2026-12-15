@@ -246,7 +246,7 @@ fn measure<F: VectorBackend + 'static>(
         .iter()
         .map(|path| {
             client
-                .open_with(OpenOp::new(path, flags))
+                .open_with_options(path, vnfs::files::OpenOptions::from_flags(flags))
                 .expect("open benchmark file")
         })
         .collect();

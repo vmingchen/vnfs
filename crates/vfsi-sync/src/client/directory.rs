@@ -191,7 +191,7 @@ impl<F: VectorBackend> FsClient<F> {
     }
 
     /// Isolate invalid owners before one native mutation dispatch.
-    pub(crate) fn vremove_dir_contents_impl(
+    pub(crate) fn vempty_trees_impl(
         &self,
         dirs: &[&FsDir<F>],
         options: RemoveOptions,
@@ -209,7 +209,7 @@ impl<F: VectorBackend> FsClient<F> {
                 slots[index] = Some(Err(OpError::not_attempted(
                     std::io::Error::from_raw_os_error((crate::ERR_EBADF) as i32),
                 )
-                .with_context("vremove_dir_contents", &dir.path)));
+                .with_context("vempty_trees", &dir.path)));
             } else {
                 native.push(dir.dir.as_ref().expect("live owned directory"));
                 indices.push(index);
@@ -221,7 +221,7 @@ impl<F: VectorBackend> FsClient<F> {
                 self.lock()?
                     .remove_dir_contents_handles_with_options_impl(&native, options),
                 &paths,
-                "vremove_dir_contents",
+                "vempty_trees",
             )
             .unwrap_or_else(|cause| {
                 vfsi_core::internal::errors::fanout(cause, native.len())

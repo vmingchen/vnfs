@@ -56,7 +56,7 @@ pub fn tree_stats(
     stats.add(&metadata)?;
     if metadata.is_dir() {
         let completion = fs
-            .visit_dir_pages(
+            .walk_pages(
                 &[root],
                 options.with_recursive(true).with_fields(fields),
                 |index, page| {

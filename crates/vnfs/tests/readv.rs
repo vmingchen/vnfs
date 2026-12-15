@@ -298,6 +298,6 @@ fn text_options_inherit_or_override_budgets_and_preserve_utf8_errors() {
         fs.read_to_string_with_options("/invalid", options)
             .unwrap_err()
             .kind(),
-        vnfs::error::ErrorKind::InvalidInput
+        vnfs::error::ErrorKind::InvalidData
     );
 }

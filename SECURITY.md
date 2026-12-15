@@ -7,9 +7,8 @@ included in the next release. Older prereleases are not maintained separately.
 
 ## Recursive removal
 
-The path-taking removal APIs (`remove_dir_all`, `remove_dir_contents`, and
-`vremove`) are
-subject to the entry-point TOCTOU described by
+The path-taking removal APIs (`remove_tree`, `empty_tree`, `remove_paths_with_options` and
+`vremove`) are subject to the entry-point TOCTOU described by
 [RUSTSEC-2023-0018](https://rustsec.org/advisories/RUSTSEC-2023-0018.html): a
 concurrent actor can replace a path component with a symlink between the caller
 naming the path and removal starting. A no-follow preflight check does not
@@ -21,7 +20,7 @@ across renames or path replacement.
 The NFS path remover retains directory filehandles internally while traversing
 the tree. This does not pin the initial pathname between separate application
 calls, and other backends' traversal guarantees may differ. Explicit
-retained-directory workflows use `Vfsi::vopen_dirs` and `vremove_dir_contents`
+retained-directory workflows use `Vfsi::vopen_dirs` and `vempty_trees`
 on backends with genuine handles; even opening such a handle does not secure
 attacker-controlled ancestors. See
 [recursive removal and races](crates/vnfs/src/guides/failure_recovery.md#recursive-removal-and-races).

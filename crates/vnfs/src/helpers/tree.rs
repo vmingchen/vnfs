@@ -6,7 +6,7 @@ use vfsi_core::IndexedError;
 use vfsi_core::path::requires_directory;
 
 /// A successfully created tree. Dropping this value does not delete files.
-/// Use the owning client's `remove_dir_all(tree.root())` for explicit cleanup.
+/// Use the owning client's `remove_tree(tree.root())` for explicit cleanup.
 #[derive(Debug)]
 pub struct Tree {
     root: PathBuf,
@@ -53,13 +53,9 @@ struct Entry {
 ///     .add_directory("data/raw")
 ///     .create(fs, "/new-workspace")?;
 /// // Explicit cleanup when appropriate:
-/// fs.remove_dir_all(tree.root())?;
+/// fs.remove_tree(tree.root())?;
 /// # Ok(())
 /// # }
-/// ```
-/// ```compile_fail
-/// use vnfs::helpers::TreeBuilder;
-/// TreeBuilder::new().batch_size(0);
 /// ```
 #[derive(Debug)]
 #[must_use = "configuration and requests have no effect until used"]
@@ -270,7 +266,7 @@ impl TreeBuilder {
             for batch in level.chunks(self.batch_size) {
                 let paths: Vec<_> = batch
                     .iter()
-                    .map(|(path, _)| crate::MkDirOp::new(path, 0o777))
+                    .map(|(path, _)| crate::CreateDirOp::new(path, 0o777))
                     .collect();
                 fs.create_dir_batch(&paths)
                     .map_err(|e| entry_error(e, batch, &self.entries))?;

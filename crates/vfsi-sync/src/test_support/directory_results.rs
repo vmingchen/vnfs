@@ -8,16 +8,21 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
     let page_size = NonZeroUsize::new(1).unwrap();
     let options = ListDirOptions::new().with_fields(AttrMask::MODE);
     assert!(
-        fs.vlistdirs::<&str, std::ops::ControlFlow<()>>(&[], options, |_, _| panic!(
+        fs.vlistdirs::<std::ops::ControlFlow<()>>(&[] as &[&str], options, |_, _| panic!(
             "empty visitor does no work"
         ),)
             .unwrap()
             .is_empty()
     );
     assert!(
-        fs.vlistdir_pages::<&str>(&[], vec![], options.with_recursive(true), page_size)
-            .unwrap()
-            .is_empty()
+        fs.vlistdir_pages(
+            &[] as &[&str],
+            vec![],
+            options.with_recursive(true),
+            page_size
+        )
+        .unwrap()
+        .is_empty()
     );
     if let Err(error) = fs.create_dir(directory) {
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);

@@ -126,7 +126,7 @@ fn buffered_writes_report_unstable_until_explicit_sync() {
         assert_eq!(std::fs::read(root.path().join("file")).unwrap(), b"payload");
         for mode in [SyncMode::Data, SyncMode::All] {
             let before = telemetry.snapshot().submissions;
-            fs.sync_batch(&[&files[0]], mode).unwrap();
+            fs.sync_files(&[&files[0]], mode).unwrap();
             assert_eq!(telemetry.snapshot().submissions, before + 1);
         }
         assert!(
@@ -187,9 +187,9 @@ fn read_write_sync_vectors_are_bounded_and_match_local() {
                 .iter()
                 .all(|r| r.bytes_written == 133)
         );
-        fs.sync_batch(&files.iter().collect::<Vec<_>>(), SyncMode::Data)
+        fs.sync_files(&files.iter().collect::<Vec<_>>(), SyncMode::Data)
             .unwrap();
-        fs.sync_batch(&files.iter().collect::<Vec<_>>(), SyncMode::All)
+        fs.sync_files(&files.iter().collect::<Vec<_>>(), SyncMode::All)
             .unwrap();
         let actual = fs
             .read_batch(
@@ -409,7 +409,7 @@ fn namespace_fallback_and_whole_file_limits_preserve_contracts() {
     assert_eq!(results[1].data(), Some(b"world".as_slice()));
     let budget = ReadOptions::new().with_max_total_bytes(NonZeroUsize::new(4).unwrap());
     assert!(fs.read_batch([ReadOp::whole("/a")], budget).is_err());
-    assert_eq!(fs.read_dir("/").unwrap().len(), 2);
+    assert_eq!(fs.list("/").unwrap().len(), 2);
     let outcomes = fs
         .vrename(
             &[

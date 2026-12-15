@@ -4,13 +4,18 @@ use std::path::PathBuf;
 /// Default payload limit for APIs that allocate and return complete contents.
 pub const DEFAULT_READ_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default size of each chunk delivered by the bounded single-file stream API.
+/// Default maximum chunk size for streaming reads (1 MiB).
 pub const DEFAULT_READ_STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Default aggregate payload limit for complete-file vector reads.
 pub const DEFAULT_READ_ALLV_MAX_TOTAL_BYTES: usize = DEFAULT_READ_MAX_BYTES;
 
-/// Tuning options for bounded single-file streaming reads.
+/// Limit the size of each chunk delivered by a streaming read.
+///
+/// Use the same options for one file with [`VfsiExt::stream_with_options`]
+/// or several files with [`VfsiExt::stream_files_with_options`] or [`Vfsi::vstream`].
+/// The limit applies to each callback, so a stream can deliver a file larger
+/// than the chunk size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use = "configuration and requests have no effect until used"]
 pub struct StreamOptions {
@@ -18,26 +23,33 @@ pub struct StreamOptions {
 }
 
 impl StreamOptions {
+    /// Start with a maximum chunk size of 1 MiB.
     pub const fn new() -> Self {
         Self {
             chunk_size: std::num::NonZeroUsize::new(DEFAULT_READ_STREAM_CHUNK_BYTES).unwrap(),
         }
     }
 
-    /// Set the nonzero maximum bytes delivered to the callback at once.
+    /// Set the maximum number of bytes per callback.
     ///
-    /// ```compile_fail
-    /// use vfsi_core::api::StreamOptions;
-    /// let options = StreamOptions::new().with_chunk_size(0);
+    /// [`NonZeroUsize`](std::num::NonZeroUsize) rules out a zero-byte chunk.
+    /// Short reads, the client's read budget and negotiated server limits
+    /// can all produce smaller chunks.
+    ///
     /// ```
+    /// use std::num::NonZeroUsize;
+    /// # use vfsi_core::api::StreamOptions;
     ///
-    /// NFS and other backends may return smaller chunks due to negotiated
-    /// protocol limits. A larger setting does not bypass those limits.
+    /// let size = NonZeroUsize::new(256 * 1024).unwrap();
+    /// let options = StreamOptions::new().with_chunk_size(size);
+    /// assert_eq!(options.chunk_size(), 256 * 1024);
+    /// ```
     pub const fn with_chunk_size(mut self, bytes: std::num::NonZeroUsize) -> Self {
         self.chunk_size = bytes;
         self
     }
 
+    /// Return the configured maximum chunk size in bytes.
     pub const fn chunk_size(self) -> usize {
         self.chunk_size.get()
     }
@@ -131,8 +143,13 @@ pub struct WriteOutput {
 /// Completion of a streaming read. Stopping does not mean EOF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamCompletion {
+    /// The stream reached EOF.
     Complete,
-    Stopped { next_offset: u64 },
+    /// Delivery stopped at the callback’s request, possibly on the last chunk.
+    Stopped {
+        /// Byte offset after the last delivered chunk, or zero for an unvisited file.
+        next_offset: u64,
+    },
 }
 
 /// Completion of a callback-based directory traversal.
@@ -151,7 +168,7 @@ pub struct ResourceLimits {
     /// Not a process-memory cap. Collecting reads through `VfsiExt::std_io`
     /// enforce this budget; explicit caller buffers remain caller-managed.
     max_read_bytes: usize,
-    /// Default request size for client `read_stream`, not file `Read` or pools.
+    /// Default chunk size for `stream` and `stream_files`.
     stream_chunk_bytes: std::num::NonZeroUsize,
     /// Aggregate entries delivered/collected by a directory call or tree walk.
     max_directory_entries: usize,
@@ -195,6 +212,9 @@ impl ResourceLimits {
     /// Read the configured policy value.
     pub const fn stream_chunk_size(self) -> usize {
         self.stream_chunk_bytes.get()
+    }
+    pub(super) const fn stream_options(self) -> StreamOptions {
+        StreamOptions::new().with_chunk_size(self.stream_chunk_bytes)
     }
     /// Set the aggregate directory entry budget; zero is a valid budget.
     pub const fn with_max_directory_entries(mut self, value: usize) -> Self {

@@ -11,12 +11,15 @@ use vfsi_nfs::{
 };
 use vfsi_sync::FsClient;
 
-/// Supported NFS protocol selection. Auto negotiates v4.2 then v4.1.
+/// Choose which NFS version to use when connecting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NfsVersion {
+    /// Try NFSv4.2 first and fall back to NFSv4.1 when needed.
     #[default]
     Auto,
+    /// Require NFSv4.1.
     V4_1,
+    /// Require NFSv4.2.
     V4_2,
 }
 
@@ -46,10 +49,12 @@ struct NfsClientPoolInner {
 }
 
 impl NfsClientPool {
+    /// Return the number of independent clients in the pool.
     pub fn len(&self) -> usize {
         self.inner.clients.len()
     }
 
+    /// Return whether the pool has no clients.
     pub fn is_empty(&self) -> bool {
         self.inner.clients.is_empty()
     }
@@ -83,6 +88,7 @@ impl Nfs {
         NfsBuilder::from_mount(path)?.connect()
     }
 
+    /// Configure a direct connection to a server by hostname or address.
     pub fn builder(host: impl Into<String>) -> NfsBuilder {
         NfsBuilder {
             inner: NfsClientBuilder::new(host),
@@ -92,6 +98,10 @@ impl Nfs {
         }
     }
 
+    /// Connect to the server's NFS root using the default settings.
+    ///
+    /// Use [`Self::builder`] to choose a different root, authentication mode,
+    /// or timeout.
     pub fn connect(host: impl Into<String>) -> VfResult<Nfs> {
         Self::builder(host).connect()
     }
@@ -169,7 +179,24 @@ impl NfsMount {
     }
 }
 
-/// NFS configuration builder whose `connect` returns an owned native client.
+/// Configure a direct NFS connection before calling [`Self::connect`].
+///
+/// Start with [`Nfs::builder`] and set [`Self::root`] to the directory you
+/// want to work in. By default the client uses the server's NFS root (`/`),
+/// negotiates the protocol version, and authenticates with AUTH_SYS.
+///
+/// ```no_run
+/// use std::time::Duration;
+/// use vnfs::nfs::Nfs;
+///
+/// # fn example() -> vnfs::Result<()> {
+/// let fs = Nfs::builder("nfs.example.com")
+///     .root("/export/application")
+///     .request_timeout(Duration::from_secs(10))
+///     .connect()?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 #[must_use = "configuration and requests have no effect until used"]
 pub struct NfsBuilder {
@@ -220,6 +247,7 @@ impl NfsBuilder {
         self
     }
 
+    /// Choose the NFS version. The default is [`NfsVersion::Auto`].
     pub fn version(mut self, version: NfsVersion) -> Self {
         self.inner = self.inner.minor_version(match version {
             NfsVersion::Auto => None,
@@ -229,11 +257,15 @@ impl NfsBuilder {
         self
     }
 
+    /// Set the transport setup timeout. The default is 10 seconds.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.inner = self.inner.connect_timeout(timeout);
         self
     }
 
+    /// Set the timeout for an individual RPC. The default is 5 seconds.
+    ///
+    /// A batch can require several RPCs, each with its own timeout.
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.inner = self.inner.request_timeout(timeout);
         self
@@ -247,26 +279,37 @@ impl NfsBuilder {
         self
     }
 
+    /// Set the NFS client-owner identity used to manage server state.
+    ///
+    /// Use 1 to 1024 bytes. Concurrent clients using the same server and
+    /// credentials must have distinct identities.
     pub fn client_owner(mut self, owner: impl Into<Vec<u8>>) -> Self {
         self.inner = self.inner.client_owner(owner);
         self
     }
 
+    /// Choose how the client recovers from NFS session and state errors.
     pub fn recovery_policy(mut self, policy: NfsRecoveryPolicy) -> Self {
         self.inner = self.inner.recovery_policy(policy);
         self
     }
 
+    /// Enable or disable automatic reconnection after a connection loss.
     pub fn auto_reconnect(mut self, enabled: bool) -> Self {
         self.inner = self.inner.auto_reconnect(enabled);
         self
     }
 
+    /// Limit the payload size of an NFS COMPOUND request.
+    ///
+    /// Pass zero to restore the client default. The server's negotiated
+    /// limits still apply.
     pub fn max_compound_bytes(mut self, bytes: usize) -> Self {
         self.inner = self.inner.max_compound_bytes(bytes);
         self
     }
 
+    /// Receive NFS events through a shared observer.
     pub fn observer(mut self, observer: Arc<dyn NfsObserver>) -> Self {
         self.inner = self.inner.observer(observer);
         self
@@ -280,6 +323,7 @@ impl NfsBuilder {
         self
     }
 
+    /// Open one connection using the configured settings.
     pub fn connect(self) -> VfResult<Nfs> {
         self.inner.connect().map(|backend| Nfs {
             inner: FsClient::new(backend).with_limits(self.limits),
@@ -312,8 +356,11 @@ impl NfsBuilder {
         self
     }
 
-    /// Connect 1–64 independent clients. Distribute separate vector cohorts
-    /// across members; one vector call itself remains on one session.
+    /// Open 1 to 64 independent sessions for parallel batches.
+    ///
+    /// Use [`NfsClientPool::next_client`] to distribute batches. Each batch
+    /// stays on a single session. To read one large file in parallel, use
+    /// [`Self::connect_read_pool`].
     pub fn connect_pool(self, size: usize) -> VfResult<NfsClientPool> {
         let clients = self
             .inner
@@ -502,8 +549,9 @@ mod mount_tests {
             fs.write_files(&[("/.mount-forbidden", b"forbidden")])
                 .map_err(vfsi_core::IndexedError::into_cause),
             fs.create_dir("/.mount-forbidden"),
+            fs.remove("/marker"),
             fs.remove_file("/marker"),
-            fs.remove_dir_all("/child"),
+            fs.remove_tree("/child"),
             fs.rename("/marker", "/.other-forbidden"),
         ];
         for result in results {

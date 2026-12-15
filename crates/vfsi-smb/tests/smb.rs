@@ -627,12 +627,14 @@ fn rust_native_file_workflow_on_smb() {
     client.create_dir(&root).unwrap();
     let paths = [root.join("one"), root.join("two")];
     let files = client
-        .open_options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .vopen(&paths)
+        .open_files_with_options(
+            &paths,
+            vfsi_core::api::OpenOptions::new()
+                .with_read(true)
+                .with_write(true)
+                .with_create(true)
+                .with_truncate(true),
+        )
         .unwrap();
     client
         .vwrite_native(&[
@@ -855,7 +857,7 @@ fn owned_partial_close_drains_live_and_already_closed_handles() {
         .map(|path| OpenOp::new(path, OpenFlags::WRITE | OpenFlags::CREATE_NEW))
         .collect();
     let mut files = client.open_batch(&requests).unwrap();
-    let error = client.close_batch(&mut files).unwrap_err();
+    let error = client.close_files_mut(&mut files).unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert!(script.is_consumed());
     drop(files);
@@ -1371,7 +1373,7 @@ fn ordered_paging_declines_unsupported_strict_fresh_directory_opens() {
     fs.ensure_dir_impl(&root, 0o777).unwrap();
     let client = vfsi_sync::FsClient::new(fs);
     let error = client
-        .visit_dirs_ordered(
+        .walk_tree_ordered(
             &root,
             ListDirOptions::new(),
             |_, _| std::cmp::Ordering::Equal,
@@ -1380,7 +1382,7 @@ fn ordered_paging_declines_unsupported_strict_fresh_directory_opens() {
         )
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-    assert!(client.read_dir(&root).unwrap().is_empty());
+    assert!(client.list(&root).unwrap().is_empty());
     client
         .into_inner()
         .ok()

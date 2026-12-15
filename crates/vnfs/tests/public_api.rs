@@ -136,12 +136,12 @@ fn application_traversal_and_mutation_do_not_require_backend_imports() {
             | vnfs::directory::Attributes::BLOCKS
             | vnfs::directory::Attributes::NLINK;
         let listings = client
-            .read_dirs_with_options(
+            .list_dirs_with_options(
                 &["/a", "/b"],
                 vnfs::directory::ListDirOptions::new().with_fields(fields),
             )
             .map_err(vfsi_core::IndexedError::into_cause)?;
-        for directory in listings.into_iter().flatten() {
+        for directory in listings {
             for entry in directory.entries {
                 let _ = (entry.path(), entry.attrs().blocks());
             }
@@ -152,27 +152,15 @@ fn application_traversal_and_mutation_do_not_require_backend_imports() {
                 .with_fields(fields)
                 .with_follow_final_symlink(false),
         )?;
-        let _ = client
-            .read_dirs_with_options(
-                &["/a"],
-                vnfs::directory::ListDirOptions::new()
-                    .with_fields(fields)
-                    .with_recursive(true),
-            )
-            .map(|mut trees| trees.remove(0))
+        let _ = client.tree_with_options(
+            "/a",
+            vnfs::directory::ListDirOptions::new().with_fields(fields),
+        )?;
+        client
+            .copy_files(&[("/a/source", "/a/copy")])
             .map_err(vfsi_core::IndexedError::into_cause)?;
         client
-            .copy_batch(
-                &[("/a/source", "/a/copy")],
-                vnfs::files::CopyOptions::default(),
-            )
-            .map_err(vfsi_core::IndexedError::into_cause)?;
-        client
-            .remove_batch(
-                &["/a/copy"],
-                vnfs::directory::RemoveMode::Entry,
-                Default::default(),
-            )
+            .remove_paths(&["/a/copy"])
             .map_err(vfsi_core::IndexedError::into_cause)
     }
     let _ = app as fn(&vnfs::nfs::NfsClient) -> vnfs::Result<()>;
@@ -230,10 +218,12 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
     );
     assert_eq!(client.read_to_string("/sub/a").unwrap(), "abc");
     let mut files = client
-        .open_options()
-        .read(true)
-        .write(true)
-        .vopen(&["/sub/a", "/sub/b"])
+        .open_files_with_options(
+            &["/sub/a", "/sub/b"],
+            vnfs::files::OpenOptions::new()
+                .with_read(true)
+                .with_write(true),
+        )
         .unwrap();
     let mut a = [0; 4];
     let mut b = [0; 2];
@@ -283,7 +273,7 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
     );
     assert_eq!(
         client
-            .read_stream("/sub/a", |_, _| Ok(std::ops::ControlFlow::Break(())))
+            .stream("/sub/a", |_, _| Ok(std::ops::ControlFlow::Break(())))
             .unwrap(),
         vnfs::files::StreamCompletion::Stopped { next_offset: 2 }
     );
@@ -299,21 +289,19 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
     );
     assert_eq!(
         client
-            .read_dirs_with_options(
-                &["/sub"],
+            .tree_with_options(
+                "/sub",
                 vnfs::directory::ListDirOptions::new()
                     .with_fields(vnfs::directory::Attributes::stat())
-                    .with_recursive(true)
             )
-            .map(|mut trees| trees.remove(0))
             .unwrap()[0]
             .entries
             .len(),
         2
     );
-    client.close_batch(&mut files).unwrap();
+    client.close_files_mut(&mut files).unwrap();
     assert!(files.iter().all(|file| file.is_closed()));
-    client.close_batch(&mut files).unwrap();
+    client.close_files_mut(&mut files).unwrap();
     assert!(client.std_io(&files[0]).read(&mut a).is_err());
     let foreign = vnfs::mounted::Auto::new(&root).unwrap();
     let file = client.open("/sub/a").unwrap();
@@ -334,10 +322,7 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
     assert_eq!(client.attrs("/sub/a").unwrap().len().unwrap(), 2);
     client.create_dir_with_mode("/copies", 0o700).unwrap();
     client
-        .copy_batch(
-            &[("/sub/a", "/copies/a"), ("/sub/b", "/copies/b")],
-            vnfs::files::CopyOptions::default(),
-        )
+        .copy_files(&[("/sub/a", "/copies/a"), ("/sub/b", "/copies/b")])
         .unwrap();
     client.hard_link("/sub/a", "/copies/hard").unwrap();
     client.symlink("a", "/sub/link").unwrap();
@@ -347,7 +332,7 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
     );
     assert!(client.symlink_attrs("/sub/link").unwrap().is_symlink());
     let metadata = client
-        .attrs_batch(
+        .attrs_targets_with_options(
             &[
                 std::path::Path::new("/sub/a"),
                 std::path::Path::new("/sub/link"),
@@ -357,7 +342,7 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
         .unwrap();
     assert!(metadata[0].is_file());
     assert!(metadata[1].is_symlink());
-    let listings = client.read_dirs(&["/sub", "/copies"]).unwrap();
+    let listings = client.list_dirs(&["/sub", "/copies"]).unwrap();
     assert_eq!(
         listings
             .iter()
@@ -367,7 +352,7 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
     );
     assert!(
         client
-            .read_dirs_with_options(
+            .list_dirs_with_options(
                 &["/sub", "/copies"],
                 vnfs::directory::ListDirOptions::new()
                     .with_max_entries(5)
@@ -376,19 +361,21 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
             .is_err()
     );
     assert_eq!(
-        client.open_dirs(&["/sub"]).unwrap_err().cause().kind(),
+        client
+            .vopen_dirs(&["/sub"])
+            .unwrap()
+            .remove(0)
+            .unwrap_err()
+            .cause()
+            .kind(),
         vnfs::error::ErrorKind::Unsupported
     );
     client
-        .remove_batch(
-            &["/copies/a", "/copies/b", "/copies/hard"],
-            vnfs::directory::RemoveMode::Entry,
-            Default::default(),
-        )
+        .remove_paths(&["/copies/a", "/copies/b", "/copies/hard"])
         .unwrap();
-    client.remove_dir_contents("/copies").unwrap();
-    client.remove_dir_all("/copies").unwrap();
-    client.remove_dir_contents("/sub").unwrap();
+    client.empty_tree("/copies").unwrap();
+    client.remove_tree("/copies").unwrap();
+    client.empty_tree("/sub").unwrap();
     client.remove_dir("/sub").unwrap();
     std::fs::remove_dir(&root).unwrap();
 }
@@ -487,10 +474,10 @@ fn one_generic_application_uses_mounted_auto_or_direct_nfs_without_backend_types
         assert_eq!(contents, b"abc");
         files[0].try_close()?;
         client
-            .close_batch(&mut files)
+            .close_files_mut(&mut files)
             .map_err(vfsi_core::IndexedError::into_cause)?;
         client
-            .close_batch(&mut files)
+            .close_files_mut(&mut files)
             .map_err(vfsi_core::IndexedError::into_cause)?;
         assert!(files.iter().all(|file| file.is_closed()));
         assert_eq!(
@@ -510,7 +497,7 @@ fn one_generic_application_uses_mounted_auto_or_direct_nfs_without_backend_types
         );
         assert_eq!(
             client
-                .read_dirs(&[prefix])
+                .list_dirs(&[prefix])
                 .map_err(vfsi_core::IndexedError::into_cause)?[0]
                 .entries
                 .len(),
@@ -525,7 +512,7 @@ fn one_generic_application_uses_mounted_auto_or_direct_nfs_without_backend_types
             vnfs::directory::TraversalCompletion::Complete
         );
         assert_eq!(visited, 2);
-        client.remove_dir_all(prefix)
+        client.remove_tree(prefix)
     }
     // Compile the identical function against direct NFS without connecting.
     let _ = workflow::<vnfs::nfs::NfsClient>;
@@ -559,26 +546,20 @@ fn traversal_depths_share_finite_and_unlimited_semantics_without_panics() {
         let converted = walk;
         assert!(converted.recursive());
         let explicit = fs
-            .read_dirs_with_options(
-                &["/tree"],
-                walk.with_fields(Attributes::MODE).with_recursive(true),
-            )
-            .map(|mut trees| trees.remove(0))
+            .tree_with_options("/tree", walk.with_fields(Attributes::MODE))
             .unwrap();
         let direct = fs
-            .read_dirs_with_options(
-                &["/tree"],
-                ListDirOptions::new()
-                    .with_recursive(true)
-                    .with_max_depth(if depth == usize::MAX {
-                        vfsi_core::api::DepthLimit::unlimited()
-                    } else {
-                        vfsi_core::api::DepthLimit::new(depth).expect("finite depth")
-                    }),
+            .tree_with_options(
+                "/tree",
+                ListDirOptions::new().with_max_depth(if depth == usize::MAX {
+                    vfsi_core::api::DepthLimit::unlimited()
+                } else {
+                    vfsi_core::api::DepthLimit::new(depth).expect("finite depth")
+                }),
             )
             .unwrap();
         assert_eq!(explicit.len(), 2);
-        assert_eq!(direct[0].len(), 2);
+        assert_eq!(direct.len(), 2);
         let inherited = vnfs::posix::Posix::new(root.path()).unwrap().with_limits(
             ResourceLimits::new().with_max_walk_depth(if depth == usize::MAX {
                 vfsi_core::api::DepthLimit::unlimited()
@@ -588,52 +569,44 @@ fn traversal_depths_share_finite_and_unlimited_semantics_without_panics() {
         );
         assert_eq!(
             inherited
-                .read_dirs_with_options(
-                    &["/tree"],
+                .tree_with_options(
+                    "/tree",
                     vnfs::directory::ListDirOptions::new()
                         .with_fields(vnfs::directory::Attributes::stat())
-                        .with_recursive(true)
                 )
-                .map(|mut trees| trees.remove(0))
                 .unwrap()
                 .len(),
             2
         );
     }
     assert!(
-        fs.read_dirs_with_options(
-            &["/tree"],
+        fs.tree_with_options(
+            "/tree",
             vnfs::directory::ListDirOptions::new()
                 .with_max_depth(vfsi_core::api::DepthLimit::new(0).expect("finite depth"))
                 .with_fields(Attributes::MODE)
-                .with_recursive(true)
         )
-        .map(|mut trees| trees.remove(0))
         .is_err()
     );
     assert_eq!(
-        fs.read_dirs_with_options(
-            &["/tree"],
+        fs.tree_with_options(
+            "/tree",
             vnfs::directory::ListDirOptions::new()
                 .with_max_depth(vfsi_core::api::DepthLimit::new(0).expect("finite depth"))
                 .with_truncate_at_max_depth(true)
                 .with_fields(Attributes::MODE)
-                .with_recursive(true)
         )
-        .map(|mut trees| trees.remove(0))
         .unwrap()
         .len(),
         1
     );
     assert_eq!(
-        fs.read_dirs_with_options(
-            &["/tree"],
+        fs.tree_with_options(
+            "/tree",
             vnfs::directory::ListDirOptions::new()
                 .with_max_depth(vfsi_core::api::DepthLimit::new(1).expect("finite depth"))
                 .with_fields(Attributes::MODE)
-                .with_recursive(true)
         )
-        .map(|mut trees| trees.remove(0))
         .unwrap()
         .len(),
         2
@@ -804,7 +777,7 @@ fn explicit_io_adapter_bounds_collecting_reads_and_preserves_retained_identity()
         fs.rename("/original", "/moved").unwrap();
         fs.write("/original", b"replacement").unwrap();
         let metadata = fs
-            .attrs_batch(
+            .attrs_targets_with_options(
                 &[
                     vnfs::files::Target::file(&file),
                     vnfs::files::Target::Path(std::path::Path::new("/original")),
@@ -849,10 +822,12 @@ fn explicit_io_adapter_bounds_collecting_reads_and_preserves_retained_identity()
         assert_eq!(fs.std_io(&exact).read_to_end(&mut output).unwrap(), 3);
         assert_eq!(output, b"abc");
         let writable = fs
-            .open_options()
-            .read(true)
-            .write(true)
-            .open("/exact")
+            .open_with_options(
+                "/exact",
+                vnfs::files::OpenOptions::new()
+                    .with_read(true)
+                    .with_write(true),
+            )
             .unwrap();
         let mut io = fs.std_io(&writable);
         io.seek(SeekFrom::Start(1)).unwrap();
@@ -863,13 +838,13 @@ fn explicit_io_adapter_bounds_collecting_reads_and_preserves_retained_identity()
         let mut closed = fs.open("/exact").unwrap();
         closed.try_close().unwrap();
         assert_eq!(
-            fs.sync_batch(&[&file, &closed], vnfs::files::SyncMode::All)
+            fs.sync_files(&[&file, &closed], vnfs::files::SyncMode::All)
                 .unwrap_err()
                 .index(),
             Some(1)
         );
         assert_eq!(
-            fs.attrs_batch(
+            fs.attrs_targets_with_options(
                 &[
                     vnfs::files::Target::file(&file),
                     vnfs::files::Target::file(&closed)
@@ -882,15 +857,17 @@ fn explicit_io_adapter_bounds_collecting_reads_and_preserves_retained_identity()
         );
         let mut buffer = [0; 1];
         assert!(fs.std_io(&closed).read(&mut buffer).is_err());
-        fs.sync_batch(&[&file, &exact, &writable], vnfs::files::SyncMode::Data)
+        fs.sync_files(&[&file, &exact, &writable], vnfs::files::SyncMode::Data)
             .unwrap();
         // Both concrete and routed clients keep append behavior behind vectors.
         fs.write("/append", b"abc").unwrap();
         let append = fs
-            .open_options()
-            .read(true)
-            .append(true)
-            .open("/append")
+            .open_with_options(
+                "/append",
+                vnfs::files::OpenOptions::new()
+                    .with_read(true)
+                    .with_append(true),
+            )
             .unwrap();
         let mut io = fs.std_io(&append);
         assert_eq!(io.write(b"d").unwrap(), 1);
@@ -1019,7 +996,10 @@ fn invalid_open_batch_cannot_create_or_truncate_earlier_files() {
         }
         // Append alone is writable under the existing portable contract.
         let file = fs
-            .open_with(OpenOp::new("/existing", OpenFlags::APPEND))
+            .open_with_options(
+                "/existing",
+                vnfs::files::OpenOptions::from_flags(OpenFlags::APPEND),
+            )
             .unwrap();
         fs.close_files(vec![file]).unwrap();
     }
@@ -1169,10 +1149,10 @@ fn complete_writes_order_hardlinks_and_renamed_open_instances() {
         );
         fs.write("/object", b"......").unwrap();
         let first = fs
-            .open_with(vnfs::files::OpenOp::new(
+            .open_with_options(
                 "/object",
-                vnfs::files::OpenFlags::WRITE,
-            ))
+                vnfs::files::OpenOptions::from_flags(vnfs::files::OpenFlags::WRITE),
+            )
             .unwrap();
         if rename {
             fs.rename("/object", "/alias").unwrap();
@@ -1180,10 +1160,10 @@ fn complete_writes_order_hardlinks_and_renamed_open_instances() {
             fs.hard_link("/object", "/alias").unwrap();
         }
         let second = fs
-            .open_with(vnfs::files::OpenOp::new(
+            .open_with_options(
                 "/alias",
-                vnfs::files::OpenFlags::WRITE,
-            ))
+                vnfs::files::OpenOptions::from_flags(vnfs::files::OpenFlags::WRITE),
+            )
             .unwrap();
         fs.vwrite_all_native(&[
             first.write_request_at(0, b"AAAA"),
@@ -1226,14 +1206,14 @@ fn symlink_policy_names_distinguish_final_metadata_from_directory_components() {
         Some(4)
     );
     assert!(
-        fs.read_dir_with_options(
+        fs.list_with_options(
             "/parent/child",
             ListDirOptions::new().with_allow_symlink_components(false)
         )
         .is_err()
     );
     assert_eq!(
-        fs.read_dir_with_options(
+        fs.list_with_options(
             "/parent/child",
             ListDirOptions::new().with_allow_symlink_components(true)
         )
@@ -1361,40 +1341,44 @@ fn directory_helpers_preserve_scope_and_symlink_policy() {
     };
     let root = tempfile::tempdir().unwrap();
     let fs = vnfs::posix::Posix::new(root.path()).unwrap();
-    fs.create_dir_batch(&["/one", "/two"].map(|path| vnfs::directory::MkDirOp::new(path, 0o755)))
-        .unwrap();
+    fs.create_dir_batch(
+        &["/one", "/two"].map(|path| vnfs::directory::CreateDirOp::new(path, 0o755)),
+    )
+    .unwrap();
     fs.create_dir("/one/child").unwrap();
     fs.write("/one/child/file", b"data").unwrap();
     fs.symlink("child/file", "/one/link").unwrap();
     let fields = Attributes::SIZE | Attributes::MODE;
     let links = ["/one/link"];
     assert!(
-        fs.symlink_attrs_with(links[0], fields)
+        fs.attrs_with_options(links[0], AttrsOptions::nofollow(fields))
             .unwrap()
             .is_symlink()
     );
     assert!(
-        fs.attrs_batch(&links, AttrsOptions::nofollow(fields))
+        fs.attrs_targets_with_options(&links, AttrsOptions::nofollow(fields))
             .unwrap()[0]
             .is_symlink()
     );
     assert_eq!(
-        fs.attrs_batch(&links, AttrsOptions::follow(fields))
+        fs.attrs_targets_with_options(&links, AttrsOptions::follow(fields))
             .unwrap()[0]
             .len(),
         Some(4)
     );
     let options = ListDirOptions::new().with_fields(fields);
     let listings = fs
-        .read_dirs_each(&["/one", "/missing", "/two"], options)
+        .list_dirs_each(&["/one", "/missing", "/two"], options)
         .unwrap();
     assert_eq!(listings[0].as_ref().unwrap().entries.len(), 2);
     assert!(listings[1].is_err());
     assert!(listings[2].as_ref().unwrap().entries.is_empty());
-    let trees = fs.read_trees(&["/one", "/two"], options).unwrap();
+    let trees = fs
+        .tree_dirs_with_options(&["/one", "/two"], options)
+        .unwrap();
     assert_eq!((trees[0].len(), trees[1].len()), (2, 1));
     let mut entries = Vec::new();
-    fs.visit_entries(&["/one"], ListDirOptions::tree(), |index, entry| {
+    fs.walk_entries(&["/one"], ListDirOptions::tree(), |index, entry| {
         assert_eq!(index, 0);
         entries.push(entry.path().to_owned());
         Ok(ControlFlow::Continue(()))
