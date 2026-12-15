@@ -55,8 +55,7 @@ jobs:
           components: rust-src
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
+          ci/install-ubuntu-packages.sh clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
       - name: AddressSanitizer NFS parser and response tests
         env:
           ASAN_OPTIONS: detect_leaks=0
@@ -96,8 +95,7 @@ jobs:
           components: clippy,rustfmt
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
+          ci/install-ubuntu-packages.sh clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
           test ! -e /usr/include/ntirpc/rpc/rpc.h
       - run: cargo fmt --all --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -341,8 +339,7 @@ jobs:
         run: uv venv --python 3.9 --seed .venv
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
+          ci/install-ubuntu-packages.sh clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: python-${{ matrix.python-version }}
@@ -377,8 +374,7 @@ jobs:
           python-version: "3.14"
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
+          ci/install-ubuntu-packages.sh clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: python-package
@@ -614,8 +610,7 @@ jobs:
           python-version: "3.12"
       - name: Install NFS client and native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev iproute2 nfs-common e2fsprogs
+          ci/install-ubuntu-packages.sh clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev iproute2 nfs-common e2fsprogs
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: vnfs-test-server
@@ -690,10 +685,9 @@ jobs:
           python-version: "3.12"
       - name: Install NFS and build dependencies
         run: |
-          sudo apt-get update
           packages=(clang libclang-dev cmake pkg-config iproute2 libkrb5-dev liburcu-dev nfs-common rpcbind)
           if [[ $NFS_CI_BACKEND == ganesha ]]; then packages+=(nfs-ganesha nfs-ganesha-vfs); fi
-          sudo apt-get install -y "${packages[@]}"
+          ci/install-ubuntu-packages.sh "${packages[@]}"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: nfs-${{ matrix.minor-version }}-${{ matrix.backend }}
@@ -1087,10 +1081,9 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
           packages=(clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev krb5-admin-server krb5-kdc krb5-user iproute2 nfs-common rpcbind)
           if [[ $NFS_CI_BACKEND == ganesha ]]; then packages+=(nfs-ganesha nfs-ganesha-vfs); fi
-          sudo apt-get install -y "${packages[@]}"
+          ci/install-ubuntu-packages.sh "${packages[@]}"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: nfs-gss-${{ matrix.backend }}
@@ -1130,8 +1123,7 @@ jobs:
           python-version: "3.12"
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev nfs-common rpcbind
+          ci/install-ubuntu-packages.sh clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev nfs-common rpcbind
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: nfs-server-copy-${{ matrix.backend }}
@@ -1327,8 +1319,7 @@ jobs:
           python-version: "3.12"
       - name: Install Samba and build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev samba smbclient
+          ci/install-ubuntu-packages.sh clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev samba smbclient
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: smb-${{ matrix.name }}

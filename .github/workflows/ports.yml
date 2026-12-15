@@ -10,6 +10,7 @@ on:
       - "bindings/c/**"
       - "ecosystem/**"
       - "ci/ports/**"
+      - "ci/install-ubuntu-packages.sh"
       - "ci/check-ecosystem.py"
       - "ci/check-promotion.py"
       - "scripts/test-ci-scripts.py"
@@ -54,7 +55,7 @@ jobs:
         with:
           key: ports-abi
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
+        run: ci/install-ubuntu-packages.sh clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
       - name: ABI v3 old-client and optional-symbol contracts
         run: |
           cargo build -p vfsi-c
@@ -80,8 +81,7 @@ jobs:
           key: ports-${{ matrix.id }}
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          ci/install-ubuntu-packages.sh \
             autoconf automake build-essential clang cmake gawk \
             libacl1-dev libattr1-dev libclang-dev libkrb5-dev libssl-dev liburcu-dev \
             pkg-config python3-cmarkgfm gettext

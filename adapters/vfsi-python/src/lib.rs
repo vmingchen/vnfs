@@ -25,14 +25,14 @@ use vfsi_core::{
     VF_CAP_HARDLINKS, VF_CAP_LSTAT, VF_CAP_NON_UTF8_PATHS, VF_CAP_POSIX_METADATA,
     VF_CAP_SERVER_COPY, VF_CAP_SYMLINKS, VfAttrs, VfOffset, VfType, WriteOp, WriteOutput,
 };
-#[cfg(feature = "dummy")]
-use vfsi_posix::PosixBackend;
 #[cfg(feature = "nfs-rpcsec-gss")]
 use vfsi_nfs::RpcsecGssProtection;
 #[cfg(feature = "nfs")]
 use vfsi_nfs::compound::{compound_stats, rpc_stats};
 #[cfg(feature = "nfs")]
 use vfsi_nfs::{NfsAuth, NfsClientBuilder};
+#[cfg(feature = "dummy")]
+use vfsi_posix::PosixBackend;
 #[cfg(feature = "smb")]
 use vfsi_smb::{SmbConnectOptions, SmbVecFs};
 use vfsi_sync::{ListDirOptions, ReadAllOptions};
