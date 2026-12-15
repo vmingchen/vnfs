@@ -2792,6 +2792,36 @@ impl NfsClient {
         } else {
             Vec::new()
         };
+        // Both the full response and a successfully opened prefix use the
+        // original request indices, even when OPEN spans several compounds.
+        let verifier_cleanup = |opened: &[(NfsFh, stateid4, VerifierStorageAttrs)]| {
+            let mut timestamp = None;
+            let mut indices = Vec::new();
+            let mut requests = Vec::new();
+            for (index, (fh, _, attrs)) in opened.iter().enumerate() {
+                if ops[index].create == OpenCreate::Exclusive
+                    && (attrs.mode || attrs.atime || attrs.mtime)
+                {
+                    indices.push(index);
+                    requests.push(verifier_cleanup_setattr(
+                        fh,
+                        *attrs,
+                        None,
+                        *timestamp.get_or_insert_with(current_timestamp),
+                    ));
+                }
+            }
+            (indices, requests)
+        };
+        let closes = |opened: &[(NfsFh, stateid4, VerifierStorageAttrs)]| {
+            opened
+                .iter()
+                .map(|(fh, stateid, _)| CloseOp {
+                    fh: fh.clone(),
+                    stateid: *stateid,
+                })
+                .collect::<Vec<_>>()
+        };
         let clientid = self.session.clientid;
         let out = self.batch_ops_fallible_with_failure(
             b"openv",
@@ -2825,75 +2855,26 @@ impl NfsClient {
                 Ok((NfsFh::from_nfs_fh(fh), open_result.stateid, attrs))
             },
             |client, opened: &[(NfsFh, stateid4, VerifierStorageAttrs)]| {
-                let timestamp = current_timestamp();
-                let cleanup_indices: Vec<usize> = opened
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, (_, _, attrs))| {
-                        (ops[index].create == OpenCreate::Exclusive
-                            && (attrs.mode || attrs.atime || attrs.mtime))
-                            .then_some(index)
-                    })
-                    .collect();
-                if !cleanup_indices.is_empty() {
-                    let cleanup: Vec<SetattrOp> = cleanup_indices
-                        .iter()
-                        .map(|&index| {
-                            verifier_cleanup_setattr(
-                                &opened[index].0,
-                                opened[index].2,
-                                None,
-                                timestamp,
-                            )
-                        })
-                        .collect();
+                let (_, cleanup) = verifier_cleanup(opened);
+                if !cleanup.is_empty() {
                     let _ = client.setattr_many(&cleanup);
                 }
                 if matches!(slot, OwnerSlot::Path) {
                     client.session.path_owner.seqid = base.wrapping_add(opened.len() as u32);
                 }
-                let closes: Vec<CloseOp> = opened
-                    .iter()
-                    .map(|(fh, stateid, _)| CloseOp {
-                        fh: fh.clone(),
-                        stateid: *stateid,
-                    })
-                    .collect();
-                client.close_open_cleanup(closes, slot);
+                client.close_open_cleanup(closes(opened), slot);
             },
         )?;
         if matches!(slot, OwnerSlot::Path) {
             self.session.path_owner.seqid = base.wrapping_add(n as u32);
         }
-        let timestamp = current_timestamp();
-        let cleanup_indices: Vec<usize> = out
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (_, _, attrs))| {
-                (ops[index].create == OpenCreate::Exclusive
-                    && (attrs.mode || attrs.atime || attrs.mtime))
-                    .then_some(index)
-            })
-            .collect();
-        if !cleanup_indices.is_empty() {
-            let cleanup: Vec<SetattrOp> = cleanup_indices
-                .iter()
-                .map(|&index| {
-                    verifier_cleanup_setattr(&out[index].0, out[index].2, None, timestamp)
-                })
-                .collect();
-            if let Err(error) = collect_rpc_results(self.setattr_many(&cleanup), cleanup.len()) {
-                let error = remap_cleanup_error(error, &cleanup_indices);
-                let closes: Vec<CloseOp> = out
-                    .iter()
-                    .map(|(fh, stateid, _)| CloseOp {
-                        fh: fh.clone(),
-                        stateid: *stateid,
-                    })
-                    .collect();
-                self.close_open_cleanup(closes, slot);
-                return Err(error);
-            }
+        let (cleanup_indices, cleanup) = verifier_cleanup(&out);
+        if !cleanup.is_empty()
+            && let Err(error) = collect_rpc_results(self.setattr_many(&cleanup), cleanup.len())
+        {
+            let error = remap_cleanup_error(error, &cleanup_indices);
+            self.close_open_cleanup(closes(&out), slot);
+            return Err(error);
         }
         Ok(out
             .into_iter()

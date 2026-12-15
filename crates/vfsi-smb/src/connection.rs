@@ -109,7 +109,7 @@ impl SmbVecFs {
                     "SMB session setup timed out",
                 )
             })?
-            .map_err(|e| smb_error(e, 0))?;
+            .map_err(smb_error)?;
         client
             .connection_mut()
             .set_response_timeout(Some(options.request_timeout));
@@ -129,7 +129,7 @@ impl SmbVecFs {
                     "SMB share connection timed out",
                 )
             })?
-            .map_err(|e| smb_error(e, 0))?;
+            .map_err(smb_error)?;
         check_share_routing(tree.is_dfs || tree.dfs_origin.is_some(), share)?;
         let tree = Arc::new(ShareSession::new(tree, client.connection().clone()));
         Ok(Self {
@@ -181,12 +181,12 @@ impl SmbVecFs {
             && let Err(error) = self.runtime.block_on(self.client.reconnect())
         {
             self.client.connection().mark_dead();
-            return Err(smb_error(error, 0));
+            return Err(smb_error(error));
         }
         let tree = self
             .runtime
             .block_on(self.client.connect_share(&self.tree.share_name))
-            .map_err(|error| smb_error(error, 0))
+            .map_err(smb_error)
             .and_then(|tree| {
                 check_share_routing(tree.is_dfs || tree.dfs_origin.is_some(), &tree.share_name)?;
                 Ok(tree)
@@ -453,7 +453,7 @@ impl SmbVecFs {
                 &request,
                 Some(tree_id),
             ))
-            .map_err(|error| request_wire_error(error, Some(0)))?;
+            .map_err(request_wire_error)?;
         self.decode_create_or_retire(&frame, 0)
             .map_err(|cause| wire_failure(cause, None))
     }
@@ -461,12 +461,12 @@ impl SmbVecFs {
     pub(super) fn decode_create_or_retire(
         &self,
         frame: &smb2::client::Frame,
-        index: usize,
+        _index: usize,
     ) -> VfResult<CreateResponse> {
-        protocol::decode_standalone_create(frame, index, |body| {
+        protocol::decode_standalone_create(frame, |body| {
             #[cfg(feature = "test-faults")]
             if self
-                .inject_open_fault(OpenFaultPoint::MalformedSmbCreateReply { index })
+                .inject_open_fault(OpenFaultPoint::MalformedSmbCreateReply { index: _index })
                 .is_err()
             {
                 return &[];

@@ -8806,3 +8806,41 @@ fn metadata_queries_reject_byte_progress_without_losing_siblings_or_batching() {
         }
     }
 }
+
+#[test]
+fn namespace_rejections_preserve_preflight_errors_and_skip_empty_dispatch() {
+    use vfsi_core::{
+        FailureState,
+        api::{CopyOptions, CreateDirOp},
+    };
+    let backend = NamespaceProbe {
+        shape: 4,
+        ..Default::default()
+    };
+    let calls = backend.calls.clone();
+    let fs = FsClient::new(backend);
+    let dirs = fs.vmkdir(&[CreateDirOp::new("/dir/.", 0o700)]).unwrap();
+    assert_eq!(
+        dirs[0].as_ref().unwrap_err().state(),
+        FailureState::NotAttempted
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let pairs = [("/dir/", "/bad"), ("/src", "/dst")];
+    let results = fs.vcopy(&pairs, CopyOptions::new()).unwrap();
+    assert_eq!(results.len(), pairs.len());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    for (result, (path, errno)) in results
+        .iter()
+        .zip([("/bad", libc::ENOTDIR), ("/dst", libc::EOPNOTSUPP)])
+    {
+        let error = result.as_ref().unwrap_err();
+        assert_eq!(error.state(), FailureState::NotAttempted);
+        assert_eq!(vfsi_core::internal::errors::to_errno(error.cause()), errno);
+        assert_eq!(
+            vfsi_core::internal::errors::path(error.cause()),
+            Some(std::path::Path::new(path))
+        );
+    }
+    assert_eq!(fs.copy_files(&pairs).unwrap_err().index(), Some(0));
+}

@@ -197,7 +197,7 @@ impl HandleBackend for SmbVecFs {
         flags: i32,
         mode: u32,
     ) -> VfResult<FileOperand> {
-        validate_create_mode(flags, mode, 0)?;
+        validate_create_mode(flags, mode)?;
         let path = match base {
             VfPathBase::Abs => OsString::from_vec(normalize_bytes(path_bytes(pathname))).into(),
             VfPathBase::Cwd => self.abs_path(pathname),

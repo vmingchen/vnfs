@@ -297,13 +297,16 @@ pub trait Vfsi {
     /// neither a snapshot nor path confinement.
     ///
     /// ```no_run
-    /// use vfsi_core::api::{Attributes, AttrsOptions, Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// let options = AttrsOptions::new()
-    ///     .with_fields(Attributes::MODE | Attributes::SIZE)
-    ///     .with_follow_final_symlink(false);
-    /// let entries = fs.attrs_targets_with_options(&["/file-1", "/link"], options)?;
-    /// # let _ = entries;
+    /// use vfsi_core::api::{Attributes, AttrsOptions, Vfsi};
+    /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+    /// let options = AttrsOptions::nofollow(Attributes::MODE | Attributes::SIZE);
+    /// let paths = ["/file-1", "/link"];
+    /// for (path, result) in paths.iter().zip(fs.vgetattrs(&paths, options)?) {
+    ///     match result {
+    ///         Ok(attrs) => println!("{path} size {:?}", attrs.len()),
+    ///         Err(error) => eprintln!("{path} {error}"),
+    ///     }
+    /// }
     /// # Ok(())
     /// # }
     /// ```
@@ -491,13 +494,13 @@ pub trait Vfsi {
     /// transferred to the backend and remains pending until session teardown.
     ///
     /// ```no_run
-    /// use vfsi_core::api::{FileHandle, OpenFlags, OpenOp, Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// let mut files = fs.open_batch(&[OpenOp::new("/file-1", OpenFlags::READ)])?;
-    /// if let Err(error) = fs.close_files_mut(&mut files) {
-    ///     let retained = files.iter().filter(|file| !file.is_closed()).count();
-    ///     eprintln!("{retained} handles retain cleanup ownership: {error}");
-    ///     return Err(error); // Drop attempts cleanup of retained handles.
+    /// use vfsi_core::api::{FileHandle, Vfsi};
+    /// # fn example<F: Vfsi>(fs: &F, files: &mut [F::File]) -> std::io::Result<()> {
+    /// let outcomes = fs.vclose(files)?;
+    /// for (file, outcome) in files.iter().zip(outcomes) {
+    ///     if let Err(error) = outcome {
+    ///         eprintln!("close failed ({error}), cleanup retained = {}", !file.is_closed());
+    ///     }
     /// }
     /// # Ok(())
     /// # }
@@ -570,14 +573,18 @@ pub trait Vfsi {
     /// a dependency-aware tree builder to create fresh trees.
     ///
     /// ```no_run
-    /// use vfsi_core::api::{Vfsi, VfsiExt, CreateDirOp};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// fs.create_dir_all("/workspace")
-    ///     .map_err(vfsi_core::IndexedError::unattributed)?;
-    /// fs.create_dir_batch(&[
+    /// use vfsi_core::api::{CreateDirOp, Vfsi, VfsiExt};
+    /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+    /// fs.create_dir_all("/workspace")?;
+    /// let dirs = [
     ///     CreateDirOp::new("/workspace/input", 0o750),
     ///     CreateDirOp::new("/workspace/output", 0o700),
-    /// ])?;
+    /// ];
+    /// for (dir, result) in dirs.iter().zip(fs.vmkdir(&dirs)?) {
+    ///     if let Err(error) = result {
+    ///         eprintln!("{} {error}", dir.path().display());
+    ///     }
+    /// }
     /// # Ok(())
     /// # }
     /// ```
@@ -627,9 +634,15 @@ pub trait Vfsi {
     /// with unknown effects are never replayed.
     ///
     /// ```no_run
-    /// use vfsi_core::api::{RenameMode, Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// fs.rename_paths(&[("/old-1", "/new-1"), ("/old-2", "/new-2")])?;
+    /// use vfsi_core::api::{RenameMode, Vfsi};
+    /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+    /// let pairs = [("/old-1", "/new-1"), ("/old-2", "/new-2")];
+    /// let results = fs.vrename(&pairs, RenameMode::Replace)?;
+    /// for ((from, to), result) in pairs.iter().zip(results) {
+    ///     if let Err(error) = result {
+    ///         eprintln!("{from} -> {to} failed ({:?})", error.state());
+    ///     }
+    /// }
     /// # Ok(())
     /// # }
     /// ```
@@ -731,27 +744,33 @@ pub trait Vfsi {
     /// after execution.
     ///
     /// ```no_run
-    /// use vfsi_core::api::{Vfsi, VfsiExt, Permissions, SetAttrsOp};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// fs.set_attrs_batch(&[
+    /// use vfsi_core::api::{Vfsi, Permissions, SetAttrsOp};
+    /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+    /// let results = fs.vsetattrs(&[
     ///     SetAttrsOp::new("/file-1")
     ///         .permissions(Permissions::from_mode(0o640))
     ///         .len(1024),
     ///     SetAttrsOp::new("/file-2").len(0),
     /// ])?;
+    /// for result in results {
+    ///     result.map_err(vfsi_core::OpError::into_cause)?;
+    /// }
     /// # Ok(())
     /// # }
     /// ```
     /// Handle targets and paths can share a batch:
     ///
     /// ```no_run
-    /// use vfsi_core::api::{Vfsi, VfsiExt, Target, SetAttrsOp};
-    /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// fs.set_attrs_batch(&[
+    /// use vfsi_core::api::{Vfsi, Target, SetAttrsOp};
+    /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> std::io::Result<()> {
+    /// let results = fs.vsetattrs(&[
     ///     SetAttrsOp::file(file).len(1024),
     ///     SetAttrsOp::new(Target::Path(std::path::Path::new("/other"))).len(0)
     ///         .with_follow_final_symlink(false),
     /// ])?;
+    /// for result in results {
+    ///     result.map_err(vfsi_core::OpError::into_cause)?;
+    /// }
     /// # Ok(())
     /// # }
     /// ```

@@ -43,25 +43,20 @@ impl<F: VectorBackend> FsClient<F> {
         if directories.is_empty() {
             return Ok(Vec::new());
         }
-        let paths: Vec<_> = directories.iter().map(|op| op.path()).collect();
-        let mut seen = HashSet::with_capacity(paths.len());
-        let mut raw = Vec::with_capacity(paths.len());
-        let mut indices = Vec::new();
+        let mut paths = Vec::with_capacity(directories.len());
+        let mut seen = HashSet::with_capacity(directories.len());
+        let mut raw = Vec::with_capacity(directories.len());
         let mut rejected = Vec::new();
-        for (index, (op, path)) in directories.iter().zip(&paths).enumerate() {
-            if vfsi_core::path::terminal_dot(path) || !seen.insert(*path) {
-                if rejected.is_empty() {
-                    indices.extend(0..index);
-                }
+        for (index, op) in directories.iter().enumerate() {
+            let path = op.path();
+            if vfsi_core::path::terminal_dot(path) || !seen.insert(path) {
                 rejected.push((
                     index,
                     OpError::not_attempted(std::io::Error::from(std::io::ErrorKind::InvalidInput))
                         .with_context("vmkdir", path),
                 ));
             } else {
-                if !rejected.is_empty() {
-                    indices.push(index);
-                }
+                paths.push(path);
                 raw.push(crate::VfAttrs {
                     file: FileOperand::from_os_path(path),
                     masks: AttrMask::MODE,
@@ -70,29 +65,9 @@ impl<F: VectorBackend> FsClient<F> {
                 });
             }
         }
-        let result = self.lock()?.vmkdir_impl(&raw);
-        if rejected.is_empty() {
-            return namespace_results(result, &paths, "vmkdir");
-        }
-        let active_paths: Vec<_> = indices.iter().map(|&index| paths[index]).collect();
-        let result = match result {
-            Ok(result) => Ok(result),
-            Err(cause) => Ok(vfsi_core::internal::errors::fanout(cause, raw.len())
-                .map(|cause| Err(OpError::not_attempted(cause)))
-                .collect()),
-        };
-        let outcomes = namespace_results(result, &active_paths, "vmkdir")?;
-        let mut slots = (0..paths.len()).map(|_| None).collect::<Vec<_>>();
-        for (index, error) in rejected {
-            slots[index] = Some(Err(error));
-        }
-        for (index, result) in indices.into_iter().zip(outcomes) {
-            slots[index] = Some(result);
-        }
-        Ok(slots
-            .into_iter()
-            .map(|slot| slot.expect("all directory inputs assigned"))
-            .collect())
+        dispatch_namespace(&paths, "vmkdir", rejected, || {
+            self.lock()?.vmkdir_impl(&raw)
+        })
     }
 
     /// Create independent symbolic links in one native vector phase.
@@ -163,37 +138,48 @@ impl<F: VectorBackend> FsClient<F> {
             let (from, to) = (from.as_ref(), to.as_ref());
             if vfsi_core::path::requires_directory(from) || vfsi_core::path::requires_directory(to)
             {
-                rejected.push((index, to));
+                rejected.push((
+                    index,
+                    vfsi_core::OpError::not_attempted(std::io::Error::from_raw_os_error(
+                        libc::ENOTDIR,
+                    ))
+                    .with_context("vcopy", to),
+                ));
             } else {
                 extents.push(crate::ExtentPair::from_os_paths(from, 0, to, 0, None));
             }
         }
         let paths: Vec<_> = extents.iter().map(|pair| pair.dst_path.as_path()).collect();
-        let results = if extents.is_empty() {
-            Vec::new()
-        } else {
-            namespace_results(self.lock()?.vcopy_impl(&extents, options), &paths, "vcopy")?
-        };
-        if rejected.is_empty() {
-            return Ok(results);
-        }
-        let mut results = results.into_iter();
-        let mut rejected = rejected.into_iter().peekable();
-        Ok((0..pairs.len())
-            .map(|index| {
-                if let Some((_, to)) = rejected.next_if(|&(slot, _)| slot == index) {
-                    Err(
-                        vfsi_core::OpError::not_attempted(std::io::Error::from_raw_os_error(
-                            libc::ENOTDIR,
-                        ))
-                        .with_context("vcopy", to),
-                    )
-                } else {
-                    results.next().expect("validated copy count")
-                }
-            })
-            .collect())
+        dispatch_namespace(&paths, "vcopy", rejected, || {
+            self.lock()?.vcopy_impl(&extents, options)
+        })
     }
+}
+
+// A rejection of the submitted subgroup must not erase earlier per-input errors.
+fn dispatch_namespace(
+    paths: &[&Path],
+    operation: &'static str,
+    rejected: Vec<(usize, vfsi_core::OpError)>,
+    dispatch: impl FnOnce() -> vfsi_core::VecResult<()>,
+) -> vfsi_core::VecResult<()> {
+    if rejected.is_empty() {
+        return namespace_results(dispatch(), paths, operation);
+    }
+    let results = if paths.is_empty() {
+        Vec::new()
+    } else {
+        let outcomes = dispatch().unwrap_or_else(|cause| {
+            vfsi_core::internal::errors::fanout(cause, paths.len())
+                .map(|cause| Err(vfsi_core::OpError::not_attempted(cause)))
+                .collect()
+        });
+        namespace_results(Ok(outcomes), paths, operation)?
+    };
+    Ok(vfsi_core::internal::merge_rejected(
+        results.into_iter(),
+        rejected,
+    ))
 }
 
 // COPY can confirm a written prefix. Other namespace and metadata operations

@@ -24,7 +24,7 @@ fn timeout_connection_auth_and_invalid_data_keep_typed_provenance() {
             vfsi_core::TransportKind::InvalidReply,
         ),
     ] {
-        let error = smb_error(source, None);
+        let error = smb_error(source);
         assert_eq!(vfsi_core::transport_kind(&(error)), Some(kind));
 
         assert_eq!(vfsi_core::native_status(&(error)), None);
@@ -74,13 +74,10 @@ fn known_server_statuses_keep_their_original_domain() {
             std::io::ErrorKind::PermissionDenied,
         ),
     ] {
-        let error = smb_error(
-            SmbError::Protocol {
-                status,
-                command: Command::Create,
-            },
-            4,
-        );
+        let error = smb_error(SmbError::Protocol {
+            status,
+            command: Command::Create,
+        });
         assert_eq!(
             vfsi_core::native_status(&(error)),
             Some(StatusCode::Smb(status.0))
@@ -100,19 +97,14 @@ fn truncated_compounds_have_invalid_reply_provenance() {
 #[test]
 fn path_read_reconnect_eligibility_preserves_definite_status() {
     for status in [NtStatus::OBJECT_NAME_NOT_FOUND, NtStatus::ACCESS_DENIED] {
-        let cause = smb_error(
-            SmbError::Protocol {
-                status,
-                command: Command::Read,
-            },
-            None,
-        );
+        let cause = smb_error(SmbError::Protocol {
+            status,
+            command: Command::Read,
+        });
         assert!(!protocol::is_path_read_reconnect_error(&cause));
     }
     for error in [SmbError::Timeout, SmbError::Disconnected] {
-        assert!(protocol::is_path_read_reconnect_error(&smb_error(
-            error, None
-        )));
+        assert!(protocol::is_path_read_reconnect_error(&smb_error(error)));
     }
     assert!(!protocol::is_path_read_reconnect_error(
         &compound_cardinality_error(1, 3)

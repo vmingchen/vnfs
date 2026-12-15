@@ -48,7 +48,7 @@ impl DirectoryReader {
                     retried = true;
                 }
                 Err(error) => {
-                    let error = request_wire_error(error, Some(0));
+                    let error = request_wire_error(error);
                     return Err(if retried {
                         after_prior_dispatch(error)
                     } else {
@@ -132,11 +132,11 @@ impl DirectoryReader {
             .connection
             .execute_compound(&operations)
             .await
-            .map_err(|error| request_wire_error(error, Some(0)))?;
+            .map_err(request_wire_error)?;
         let frames = collect_compound(frames, count).map_err(wire)?;
-        require_status(&frames[0], Command::QueryInfo, 0).map_err(wire)?;
+        require_status(&frames[0], Command::QueryInfo).map_err(wire)?;
         let identity = QueryInfoResponse::unpack(&mut ReadCursor::new(&frames[0].body))
-            .map_err(|error| wire(smb_error(error, 0)))?;
+            .map_err(|error| wire(smb_error(error)))?;
         let identity = u64::from_le_bytes(
             identity
                 .output_buffer
@@ -151,7 +151,7 @@ impl DirectoryReader {
         );
         let path = if self.names_supported {
             let frame = &frames[1];
-            require_command(frame, Command::QueryInfo, 0).map_err(wire)?;
+            require_command(frame, Command::QueryInfo).map_err(wire)?;
             if matches!(
                 frame.header.status,
                 NtStatus::INVALID_INFO_CLASS
@@ -161,9 +161,9 @@ impl DirectoryReader {
                 self.names_supported = false;
                 fallback.to_path_buf()
             } else {
-                require_status(frame, Command::QueryInfo, 0).map_err(wire)?;
+                require_status(frame, Command::QueryInfo).map_err(wire)?;
                 let response = QueryInfoResponse::unpack(&mut ReadCursor::new(&frame.body))
-                    .map_err(|error| wire(smb_error(error, 0)))?;
+                    .map_err(|error| wire(smb_error(error)))?;
                 directory_name(&response.output_buffer).map_err(wire)?
             }
         } else {
@@ -234,9 +234,9 @@ impl DirectoryReader {
                 DirectoryQueryReply::Data => {}
             }
             let response = QueryDirectoryResponse::unpack(&mut ReadCursor::new(&frame.body))
-                .map_err(|error| wire(smb_error(error, 0)))?;
+                .map_err(|error| wire(smb_error(error)))?;
             let raw = parse_entries(self.class, &response.output_buffer)
-                .map_err(|error| wire(smb_error(error, 0)))?;
+                .map_err(|error| wire(smb_error(error)))?;
             if raw.is_empty() {
                 return Err(wire(vfsi_core::internal::errors::invalid_reply(
                     "SMB directory page made no progress",
@@ -281,7 +281,7 @@ impl Drop for DirectoryReader {
 }
 
 fn directory_query_error(error: SmbError, dispatched: bool) -> vfsi_core::OpError {
-    let error = request_wire_error(error, Some(0));
+    let error = request_wire_error(error);
     if dispatched {
         after_prior_dispatch(error)
     } else {
@@ -300,7 +300,7 @@ fn directory_query_reply(
     first_query: bool,
     class: FileInformationClass,
 ) -> VfResult<DirectoryQueryReply> {
-    require_command(frame, Command::QueryDirectory, 0)?;
+    require_command(frame, Command::QueryDirectory)?;
     match frame.header.status {
         NtStatus::NO_MORE_FILES => Ok(DirectoryQueryReply::Exhausted),
         // MS-FSA §2.1.5.6.3 reports no wildcard matches on the first
@@ -312,7 +312,7 @@ fn directory_query_reply(
             Ok(DirectoryQueryReply::RetryWithoutFileIds)
         }
         _ => {
-            require_status(frame, Command::QueryDirectory, 0)?;
+            require_status(frame, Command::QueryDirectory)?;
             Ok(DirectoryQueryReply::Data)
         }
     }

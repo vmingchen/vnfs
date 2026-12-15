@@ -553,16 +553,25 @@ pub fn sync_result_slots(
             context(index, error)
         })
     });
+    merge_rejected(results, rejected)
+}
+
+/// Restore preflight errors in input order. Each rejection must identify a
+/// distinct slot in the combined vector, in ascending order.
+pub fn merge_rejected<T>(
+    results: impl ExactSizeIterator<Item = crate::OpResult<T>>,
+    rejected: Vec<(usize, crate::OpError)>,
+) -> Vec<crate::OpResult<T>> {
     if rejected.is_empty() {
         return results.collect();
     }
-    let total = submitted + rejected.len();
+    let total = results.len() + rejected.len();
     let mut rejected = rejected.into_iter().peekable();
     let mut results = results;
     (0..total)
         .map(|index| match rejected.next_if(|(slot, _)| *slot == index) {
             Some((_, error)) => Err(error),
-            None => results.next().expect("one result per submitted handle"),
+            None => results.next().expect("one result per submitted input"),
         })
         .collect()
 }

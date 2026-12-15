@@ -106,7 +106,7 @@ impl ShareSession {
         match self.tree.close_handle(&mut connection, file_id).await {
             Ok(()) => Ok(()),
             Err(_) if !self.is_current() => Ok(()),
-            Err(error) => Err(protocol::request_wire_error(error, None)),
+            Err(error) => Err(protocol::request_wire_error(error)),
         }
     }
 
@@ -141,7 +141,7 @@ impl ShareSession {
         self.tree
             .disconnect(&mut connection)
             .await
-            .map_err(|error| smb_error(error, None))?;
+            .map_err(smb_error)?;
         // TREE_DISCONNECT released this share's handles. Retained cursors
         // can still outlive the backend while the connection remains live.
         self.retired.store(true, Ordering::Release);

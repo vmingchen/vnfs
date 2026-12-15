@@ -18,11 +18,11 @@ pub(super) async fn query_size_on(
     let frame = connection
         .execute(Command::QueryInfo, &request, Some(tree_id))
         .await
-        .map_err(|error| request_wire_error(error, Some(0)))?;
+        .map_err(request_wire_error)?;
     let decoded = (|| {
-        require_status(&frame, Command::QueryInfo, 0)?;
-        let response = QueryInfoResponse::unpack(&mut ReadCursor::new(&frame.body))
-            .map_err(|error| smb_error(error, 0))?;
+        require_status(&frame, Command::QueryInfo)?;
+        let response =
+            QueryInfoResponse::unpack(&mut ReadCursor::new(&frame.body)).map_err(smb_error)?;
         let size = response.output_buffer.get(8..16).ok_or_else(|| {
             vfsi_core::internal::errors::invalid_reply("short SMB FileStandardInformation response")
         })?;
@@ -69,15 +69,15 @@ impl SmbVecFs {
         let responses = self
             .runtime
             .block_on(self.client.connection_mut().execute_compound(&operations))
-            .map_err(|error| smb_error(error, 0))?;
+            .map_err(smb_error)?;
         let responses = collect_compound(responses, operations.len())?;
         for response in &responses {
-            require_status(response, Command::QueryInfo, 0)?;
+            require_status(response, Command::QueryInfo)?;
         }
         let basic = QueryInfoResponse::unpack(&mut ReadCursor::new(&responses[0].body))
-            .map_err(|error| smb_error(error, 0))?;
+            .map_err(smb_error)?;
         let standard = QueryInfoResponse::unpack(&mut ReadCursor::new(&responses[1].body))
-            .map_err(|error| smb_error(error, 0))?;
+            .map_err(smb_error)?;
         handle_info(&basic.output_buffer, &standard.output_buffer)
     }
 
@@ -146,9 +146,9 @@ impl SmbVecFs {
         self.execute_set_info(&request, index)
     }
 
-    fn execute_set_info(&mut self, request: &SetInfoRequest, index: usize) -> OpResult<()> {
+    fn execute_set_info(&mut self, request: &SetInfoRequest, _index: usize) -> OpResult<()> {
         #[cfg(feature = "test-faults")]
-        self.inject_open_fault(OpenFaultPoint::BeforeSmbSetInfo { index })
+        self.inject_open_fault(OpenFaultPoint::BeforeSmbSetInfo { index: _index })
             .map_err(OpError::not_attempted)?;
         let tree_id = self.tree.tree_id;
         let frame = self
@@ -158,8 +158,8 @@ impl SmbVecFs {
                 request,
                 Some(tree_id),
             ))
-            .map_err(|error| request_wire_error(error, Some(index)))?;
-        require_status(&frame, Command::SetInfo, index).map_err(|cause| wire_failure(cause, None))
+            .map_err(request_wire_error)?;
+        require_status(&frame, Command::SetInfo).map_err(|cause| wire_failure(cause, None))
     }
 
     pub(super) fn set_times_path(
@@ -195,7 +195,7 @@ impl SmbVecFs {
                     retried = true;
                 }
                 Err(error) => {
-                    let error = request_wire_error(error, Some(index));
+                    let error = request_wire_error(error);
                     return Err(if retried {
                         after_prior_dispatch(error)
                     } else {
@@ -247,7 +247,7 @@ impl SmbVecFs {
             }
             result => result,
         };
-        self.follow_stat_link(path, info.map_err(|error| smb_error(error, 0))?)
+        self.follow_stat_link(path, info.map_err(smb_error)?)
     }
 
     pub(super) fn follow_stat_link(
@@ -272,7 +272,7 @@ impl SmbVecFs {
                 &request,
                 Some(self.tree.tree_id),
             ))
-            .map_err(|error| smb_error(error, 0))?;
+            .map_err(smb_error)?;
         let opened = self.decode_create_or_retire(&frame, 0)?;
         let result = self.query_handle_info(opened.file_id);
         let close = self.close_temporary_handle(opened.file_id);
