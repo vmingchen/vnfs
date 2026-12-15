@@ -1,8 +1,8 @@
 //! NFSv4.1 and NFSv4.2 implementation of the vectorized [`VectorBackend`] API.
 //!
-//! [`NfsVecFs`] is the analog of the C `tc_init()` module handle: it connects
-//! to an NFSv4.1 or NFSv4.2 server, coalesces vector operations into as few compounds as
-//! the server supports, and destroys its session/clientid on drop.
+//! [`NfsVecFs`] batches vector operations into NFS COMPOUND requests within
+//! server limits. On drop, it attempts to release its session and any client
+//! ID it owns.
 //!
 //! NFSv4 referrals and filesystem migration are unsupported. `NFS4ERR_MOVED`
 //! is surfaced as `Unsupported` with the original NFS status. Vector outcomes

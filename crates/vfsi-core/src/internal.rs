@@ -531,6 +531,42 @@ pub fn vec_result_slots<T>(
     }
 }
 
+/// Normalize synchronization outcomes and restore handles rejected before
+/// dispatch. Rejections must be in input order with distinct original indices.
+pub fn sync_result_slots(
+    outcomes: crate::VecResult<()>,
+    submitted: usize,
+    rejected: Vec<(usize, crate::OpError)>,
+    mut context: impl FnMut(usize, crate::OpError) -> crate::OpError,
+) -> Vec<crate::OpResult<()>> {
+    let results = vec_result_slots(outcomes, submitted);
+    let results = results.into_iter().enumerate().map(|(index, result)| {
+        result.map_err(|error| {
+            let error = if error.progress().is_some() {
+                crate::OpError::unknown(
+                    errors::invalid_reply("synchronization cannot report I/O byte progress"),
+                    None,
+                )
+            } else {
+                error
+            };
+            context(index, error)
+        })
+    });
+    if rejected.is_empty() {
+        return results.collect();
+    }
+    let total = submitted + rejected.len();
+    let mut rejected = rejected.into_iter().peekable();
+    let mut results = results;
+    (0..total)
+        .map(|index| match rejected.next_if(|(slot, _)| *slot == index) {
+            Some((_, error)) => Err(error),
+            None => results.next().expect("one result per submitted handle"),
+        })
+        .collect()
+}
+
 /// Check a confirmed read prefix before copying it or publishing progress.
 /// A short prefix on failure need not have reached EOF.
 pub fn valid_read_prefix(

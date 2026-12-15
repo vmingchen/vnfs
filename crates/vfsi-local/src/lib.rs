@@ -2552,7 +2552,6 @@ impl HandleBackend for LocalBackend {
     ) -> vfsi_core::VecResult<()> {
         use vfsi_core::OpError;
         let mut prepared = Vec::with_capacity(files.len());
-        let mut indices = Vec::new();
         let mut rejected = Vec::new();
         for (index, file) in files.iter().enumerate() {
             let open = file
@@ -2565,15 +2564,9 @@ impl HandleBackend for LocalBackend {
                 });
             match open {
                 Ok(open) => {
-                    if !rejected.is_empty() {
-                        indices.push(index);
-                    }
                     prepared.push(&open.file);
                 }
                 Err(error) => {
-                    if rejected.is_empty() {
-                        indices.extend(0..index);
-                    }
                     rejected.push((index, OpError::not_attempted(error)));
                 }
             }
@@ -2584,35 +2577,12 @@ impl HandleBackend for LocalBackend {
             self.io
                 .sync(&prepared, matches!(mode, vfsi_core::api::SyncMode::Data))
         };
-        let mut results = vfsi_core::internal::vec_result_slots(Ok(results), prepared.len());
-        for result in &mut results {
-            if result
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.progress().is_some())
-            {
-                *result = Err(OpError::unknown(
-                    vfsi_core::internal::errors::invalid_reply(
-                        "synchronization cannot report I/O byte progress",
-                    ),
-                    None,
-                ));
-            }
-        }
-        if rejected.is_empty() {
-            return Ok(results);
-        }
-        let mut output: Vec<_> = (0..files.len()).map(|_| None).collect();
-        for (index, result) in indices.into_iter().zip(results) {
-            output[index] = Some(result);
-        }
-        for (index, error) in rejected {
-            output[index] = Some(Err(error));
-        }
-        Ok(output
-            .into_iter()
-            .map(|slot| slot.expect("every sync input assigned"))
-            .collect())
+        Ok(vfsi_core::internal::sync_result_slots(
+            Ok(results),
+            prepared.len(),
+            rejected,
+            |_, error| error,
+        ))
     }
 
     #[cfg(target_os = "linux")]

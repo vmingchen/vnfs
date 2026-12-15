@@ -30,7 +30,6 @@ impl<F: HandleBackend> FsClient<F> {
         }
         let mut raw = Vec::with_capacity(files.len());
         let mut projected = Vec::with_capacity(files.len());
-        let mut indices = Vec::new();
         let mut rejected = Vec::new();
         for (index, input) in files.iter().enumerate() {
             let file = project(input);
@@ -39,16 +38,10 @@ impl<F: HandleBackend> FsClient<F> {
                 .and_then(|()| file.raw().cloned())
             {
                 Ok(file_raw) => {
-                    if !rejected.is_empty() {
-                        indices.push(index);
-                    }
                     raw.push(file_raw);
                     projected.push(file);
                 }
                 Err(error) => {
-                    if rejected.is_empty() {
-                        indices.extend(0..index);
-                    }
                     rejected.push((
                         index,
                         OpError::not_attempted(error).with_context("vfsync", &file.path),
@@ -61,36 +54,15 @@ impl<F: HandleBackend> FsClient<F> {
         } else {
             self.lock()?.vfsync_impl(&raw, mode)
         };
-        let outcomes = match outcomes {
-            Err(error) if rejected.is_empty() => return Err(error),
-            result => vfsi_core::internal::vec_result_slots(result, raw.len()),
-        };
-        let results = outcomes.into_iter().zip(projected).map(|(result, file)| {
-            let result = match result {
-                Err(error) if error.progress().is_some() => Err(OpError::unknown(
-                    vfsi_core::internal::errors::invalid_reply(
-                        "synchronization cannot report I/O byte progress",
-                    ),
-                    None,
-                )),
-                result => result,
-            };
-            result.map_err(|error| error.with_context("vfsync", &file.path))
-        });
-        if rejected.is_empty() {
-            return Ok(results.collect());
+        if rejected.is_empty() && outcomes.is_err() {
+            return outcomes;
         }
-        let mut output: Vec<_> = (0..files.len()).map(|_| None).collect();
-        for (index, result) in indices.into_iter().zip(results) {
-            output[index] = Some(result);
-        }
-        for (index, error) in rejected {
-            output[index] = Some(Err(error));
-        }
-        Ok(output
-            .into_iter()
-            .map(|slot| slot.expect("every sync input assigned"))
-            .collect())
+        Ok(vfsi_core::internal::sync_result_slots(
+            outcomes,
+            raw.len(),
+            rejected,
+            |index, error| error.with_context("vfsync", &projected[index].path),
+        ))
     }
 
     /// Query filesystems using one native vector of paths and retained handles.

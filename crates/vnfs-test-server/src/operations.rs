@@ -1031,14 +1031,11 @@ fn copy_range(
         return Err(nfsstat4_NFS4ERR_INVAL);
     }
     if count != 0 {
-        check_write_offset(max_write_offset, args.ca_dst_offset, count)?;
-        if args
-            .ca_dst_offset
-            .checked_add(count)
-            .is_none_or(|end| end > i64::MAX as u64)
-        {
-            return Err(nfsstat4_NFS4ERR_FBIG);
-        }
+        check_write_offset(
+            max_write_offset.min(i64::MAX as u64),
+            args.ca_dst_offset,
+            count,
+        )?;
     }
 
     Ok(CopyRange {
@@ -1277,7 +1274,8 @@ pub(crate) fn status(error: io::Error) -> nfsstat4 {
         Some(libc::EROFS) => nfsstat4_NFS4ERR_ROFS,
         Some(libc::EFBIG) => nfsstat4_NFS4ERR_FBIG,
         Some(libc::ESTALE) => nfsstat4_NFS4ERR_STALE,
-        Some(libc::EMFILE) => nfsstat4_NFS4ERR_RESOURCE,
+        Some(libc::EMFILE | libc::ENFILE) => nfsstat4_NFS4ERR_RESOURCE,
+        Some(libc::EMLINK) => nfsstat4_NFS4ERR_MLINK,
         Some(libc::ENOSPC) => nfsstat4_NFS4ERR_NOSPC,
         Some(libc::EEXIST) => nfsstat4_NFS4ERR_EXIST,
         Some(libc::ENOTEMPTY) => nfsstat4_NFS4ERR_NOTEMPTY,
@@ -3700,4 +3698,16 @@ fn read_after_truncate_marks_an_empty_reply_as_eof() {
     let mut reply = Words::default();
     reply.read_data(&file, 0, size, 16).unwrap();
     assert_eq!(reply.0, [0, 0, 0, 1, 0, 0, 0, 0]);
+}
+
+#[test]
+fn map_link_and_descriptor_limits_to_nfs_status() {
+    for (errno, expected) in [
+        (libc::EMLINK, nfsstat4_NFS4ERR_MLINK),
+        (libc::EMFILE, nfsstat4_NFS4ERR_RESOURCE),
+        (libc::ENFILE, nfsstat4_NFS4ERR_RESOURCE),
+        (libc::EIO, nfsstat4_NFS4ERR_IO),
+    ] {
+        assert_eq!(status(io::Error::from_raw_os_error(errno)), expected);
+    }
 }

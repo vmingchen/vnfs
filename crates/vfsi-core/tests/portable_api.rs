@@ -452,7 +452,7 @@ impl Vfsi for PortableFs {
                         break;
                     }
                 }
-                Ok(if stopped {
+                Ok(if stopped && self.shape.get() != 38 {
                     TraversalCompletion::Stopped
                 } else {
                     TraversalCompletion::Complete
@@ -1597,6 +1597,26 @@ fn fallback_pages_quarantine_inconsistent_outcomes_without_losing_healthy_roots(
         assert!(error.progress().is_none());
         assert!(outcomes.next().unwrap().is_ok());
         assert_eq!(fs.listings.get(), 1, "one vector, without replay");
+    }
+}
+
+#[test]
+fn visitor_rejects_completions_inconsistent_with_callback_stop() {
+    use std::ops::ControlFlow;
+    let fs = PortableFs::default();
+    for (shape, decision) in [
+        (14, ControlFlow::Continue(())),
+        (38, ControlFlow::Break(())),
+    ] {
+        fs.shape.set(shape);
+        let error = fs
+            .walk_pages(&["/root"], ListDirOptions::new(), |_, _| Ok(decision))
+            .unwrap_err();
+        assert_eq!(error.index(), Some(0));
+        assert_eq!(
+            vfsi_core::transport_kind(error.cause()),
+            Some(vfsi_core::TransportKind::InvalidReply)
+        );
     }
 }
 

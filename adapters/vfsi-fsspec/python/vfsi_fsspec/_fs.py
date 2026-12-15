@@ -27,7 +27,7 @@ from copy import copy
 from functools import partial
 from glob import has_magic
 from ipaddress import IPv6Address
-from itertools import count, groupby, islice
+from itertools import chain, count, groupby, islice
 from stat import S_ISCHR, S_ISDIR, S_ISREG
 from stringprep import in_table_b1, map_table_b2
 from unicodedata import normalize, unidata_version
@@ -11102,7 +11102,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     ):
                         file_info = dict(infos[0])
                         files = {"": file_info} if detail else [""]
-                        yield internal, [], files
+                        yield internal, {} if detail else [], files
                         return
                     dirs, files = self._walk_entries(infos)
                     children_by_name = {
@@ -11157,7 +11157,7 @@ class VfsiFileSystem(AbstractFileSystem):
                         else:
                             _WalkBudget(self, internal).account([info])
                             files = {"": info} if detail else [""]
-                            yield internal, [], files
+                            yield internal, {} if detail else [], files
                             return
                     elif on_error == "raise":
                         raise
@@ -11184,9 +11184,9 @@ class VfsiFileSystem(AbstractFileSystem):
                 continue
             pending.append((directory, True))
             children = [
-                self._checked_strip_protocol(info["name"])
-                for info in by_dir.get(directory, ({}, {}))[0].values()
-                if self._checked_strip_protocol(info["name"]) in visible
+                child
+                for info in by_dir[directory][0].values()
+                if (child := self._checked_strip_protocol(info["name"])) in visible
             ]
             pending.extend((child, False) for child in reversed(children))
         for directory in order:
@@ -11207,10 +11207,7 @@ class VfsiFileSystem(AbstractFileSystem):
         for _, dirs, files in self.walk(
             internal, maxdepth=maxdepth, detail=True, **kwargs
         ):
-            entries = list(files.values())
-            if withdirs:
-                entries.extend(dirs.values() if isinstance(dirs, dict) else [])
-            for info in entries:
+            for info in chain(files.values(), dirs.values() if withdirs else ()):
                 full = self._checked_strip_protocol(info["name"])
                 if maxdepth is not None and _depth(full) > root_depth + maxdepth:
                     continue
@@ -11234,15 +11231,10 @@ class VfsiFileSystem(AbstractFileSystem):
         for _, dirs, files in self.walk(
             internal, maxdepth=maxdepth, detail=True, **kwargs
         ):
-            for info in files.values():
+            for info in chain(files.values(), dirs.values() if withdirs else ()):
                 entry = self._checked_strip_protocol(info["name"])
                 if max_entry_depth is None or _depth(entry) <= max_entry_depth:
                     sizes[info["name"]] = info.get("size") or 0
-            if withdirs:
-                for info in dirs.values():
-                    entry = self._checked_strip_protocol(info["name"])
-                    if max_entry_depth is None or _depth(entry) <= max_entry_depth:
-                        sizes[info["name"]] = info.get("size") or 0
         if not sizes and self.isfile(internal):
             info = self.info(internal)
             sizes[info["name"]] = info.get("size") or 0

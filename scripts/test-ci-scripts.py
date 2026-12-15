@@ -1550,6 +1550,35 @@ class EcosystemBaselineTests(unittest.TestCase):
     def test_current_baseline_validates(self):
         self.checker.main()
 
+    def test_boolean_is_not_an_abi_number(self):
+        import re
+        registry = self.checker.REGISTRY
+        registry.write_text(re.sub(r'vfsi_c_abi = [0-9]+', 'vfsi_c_abi = true', registry.read_text(), count=1))
+        with self.assertRaisesRegex(SystemExit, 'non-negative integer'):
+            self.checker.main()
+
+    def test_schema_and_abi_require_integer_literals(self):
+        for name, field, replacement, message in [
+            ('ports', 'schema_version = 1', 'schema_version = true', 'schema_version'),
+            ('versions', 'schema_version = 1', 'schema_version = 1.0', 'schema'),
+            ('versions', 'abi = 3', 'abi = 3.0', 'ABI'),
+        ]:
+            with self.subTest(name=name, field=field):
+                path = self.root / 'ecosystem' / f'{name}.toml'
+                original = path.read_text()
+                try:
+                    path.write_text(original.replace(field, replacement, 1))
+                    with self.assertRaisesRegex(SystemExit, message):
+                        self.checker.main()
+                finally:
+                    path.write_text(original)
+
+    def test_missing_rust_package_has_a_baseline_diagnostic(self):
+        baseline = self.root / 'ecosystem/versions.toml'
+        baseline.write_text(baseline.read_text().replace('vnfs = {', 'other = {', 1))
+        with self.assertRaisesRegex(SystemExit, 'rust packages differ'):
+            self.checker.main()
+
     def test_missing_port_and_stale_manifest_pin_are_rejected(self):
         registry = self.checker.REGISTRY
         original = registry.read_text()

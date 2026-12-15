@@ -816,9 +816,8 @@ pub trait VfsiExt: Vfsi {
     ///
     /// The entry and path-byte limits apply across all input directories.
     ///
-    /// There is one listing per input directory, in input order; entry order is
-    /// backend-defined. Entries include metadata, avoiding a separate scalar
-    /// stat per child. The default policy comes from this client's limits.
+    /// Entry order is backend-defined. Entries include metadata, avoiding a
+    /// separate stat per child. The default policy comes from this client's limits.
     /// Use [`list_dirs_with_options`](VfsiExt::list_dirs_with_options) to select
     /// attributes, or a visitor instead of collecting large listings.
     ///
@@ -1058,7 +1057,7 @@ pub trait VfsiExt: Vfsi {
             .len())
             .map(|_| std::collections::HashMap::new())
             .collect();
-        let completions = self.walk_pages(paths, options, |index, page| {
+        self.walk_pages(paths, options, |index, page| {
             let tree = &mut trees[index];
             let positions = &mut positions[index];
             let slot = positions.get(&page.path).copied();
@@ -1078,15 +1077,6 @@ pub trait VfsiExt: Vfsi {
             }
             Ok(std::ops::ControlFlow::Continue(()))
         })?;
-        if let Some(index) = completions
-            .iter()
-            .position(|completion| *completion != crate::api::TraversalCompletion::Complete)
-        {
-            return Err(crate::IndexedError::at(
-                index,
-                crate::internal::errors::invalid_reply("incomplete collected directory traversal"),
-            ));
-        }
         Ok(trees)
     }
 
@@ -1230,18 +1220,32 @@ pub trait VfsiExt: Vfsi {
         // separately because roots can repeat and pages can interleave.
         let mut roots_seen = DeliveryHistory::new(paths.len(), false);
         let seen = roots_seen.states();
+        let mut stopped_by = None;
         let (_, result) = checked_pages(self, &roots, options, |index, page| {
             let root = page.path == roots[index];
-            let control = callback(index, page)?;
+            let control = callback(index, page)?.into();
+            if control == crate::api::ListDirControl::Stop {
+                stopped_by = Some(index);
+            }
             seen[index] |= root;
             Ok(control)
         });
         let completions = crate::internal::collect_vec_result(result, paths.len())?;
         for (index, completion) in completions.iter().enumerate() {
-            if *completion == crate::api::TraversalCompletion::Complete && !seen[index] {
+            // A stop also cancels unfinished siblings, but previously completed
+            // roots keep their results.
+            let valid = match completion {
+                crate::api::TraversalCompletion::Complete => {
+                    seen[index] && stopped_by != Some(index)
+                }
+                crate::api::TraversalCompletion::Stopped => stopped_by.is_some(),
+            };
+            if !valid {
                 return Err(crate::IndexedError::at(
                     index,
-                    crate::internal::errors::invalid_reply("directory traversal omitted root page"),
+                    crate::internal::errors::invalid_reply(
+                        "inconsistent directory traversal completion",
+                    ),
                 ));
             }
         }
