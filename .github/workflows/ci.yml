@@ -158,7 +158,6 @@ jobs:
           cat >"$package_list" <<'PACKAGES'
           vfsi-core crates/vfsi-core/Cargo.toml
           vfsi-sync crates/vfsi-sync/Cargo.toml
-          vfsi-local crates/vfsi-local/Cargo.toml
           vfsi-posix crates/vfsi-posix/Cargo.toml
           vfsi-uring crates/vfsi-uring/Cargo.toml
           vfsi-nfs crates/vfsi-nfs/Cargo.toml
@@ -280,7 +279,7 @@ jobs:
           # The default auto feature intentionally includes vfsi-posix as a
           # mounted-path fallback; the NFS-only feature set must not.
           if cargo tree -p vnfs --no-default-features --features nfs \
-              --edges normal --prefix none | grep -Eq '^(vfsi-local|vfsi-posix) '; then
+              --edges normal --prefix none | grep -q '^vfsi-posix '; then
             echo "the NFS-only feature set must not include local backends" >&2
             exit 1
           fi

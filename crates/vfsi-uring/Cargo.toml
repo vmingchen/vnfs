@@ -13,12 +13,11 @@ bitfields = { workspace = true }
 io-uring = "0.7.17"
 libc = { workspace = true }
 vfsi-core = { workspace = true }
-vfsi-local = { workspace = true }
+vfsi-posix = { workspace = true }
 vfsi-sync = { workspace = true }
 
 [dev-dependencies]
 vfsi-sync = { workspace = true, features = ["test-support"] }
-vfsi-posix = { workspace = true }
 tempfile = "3.27.0"
 
 [lints]

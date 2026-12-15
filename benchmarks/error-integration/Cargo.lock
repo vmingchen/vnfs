@@ -1007,15 +1007,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vfsi-local"
-version = "0.5.9"
-dependencies = [
- "libc",
- "vfsi-core",
- "vfsi-sync",
-]
-
-[[package]]
 name = "vfsi-nfs"
 version = "0.5.9"
 dependencies = [
@@ -1031,8 +1022,8 @@ dependencies = [
 name = "vfsi-posix"
 version = "0.5.9"
 dependencies = [
+ "libc",
  "vfsi-core",
- "vfsi-local",
  "vfsi-sync",
 ]
 
@@ -1065,7 +1056,7 @@ dependencies = [
  "io-uring",
  "libc",
  "vfsi-core",
- "vfsi-local",
+ "vfsi-posix",
  "vfsi-sync",
 ]
 
@@ -1077,7 +1068,6 @@ dependencies = [
  "libc",
  "nfsv41-sys",
  "vfsi-core",
- "vfsi-local",
  "vfsi-nfs",
  "vfsi-posix",
  "vfsi-sync",

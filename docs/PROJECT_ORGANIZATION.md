@@ -75,8 +75,7 @@ crates/
   vfsi-sync/            scalar and vectorized synchronous interfaces
   vfsi-nfs/             NFSv4.1 and NFSv4.2 backend
   vfsi-smb/             optional SMB2 and SMB3 backend
-  vfsi-local/           shared local namespace, handles and executor contract
-  vfsi-posix/           ordered POSIX syscall executor and backend factory
+  vfsi-posix/           local namespace, handles and ordered POSIX executor
   vfsi-uring/           bounded, batched Linux io_uring executor and factory
   nfsv41-sys/           generated NFS protocol bindings
 bindings/
@@ -142,8 +141,7 @@ not every manifest dependency:
 ```text
 vfsi-core -> vfsi-sync -> vfsi-nfs -> vnfs
                        -> vfsi-smb
-                       -> vfsi-local -> vfsi-posix
-                                     -> vfsi-uring
+                       -> vfsi-posix -> vfsi-uring
 
 vfsi-nfs + vfsi-posix + vfsi-smb ---> vfsi-c
 vfsi-python ----------------------> nfs4fs / vsmb (native bindings)
@@ -166,14 +164,13 @@ Protocol-specific keywords remain on their owning packages: for example,
 `vfsi-smb`, `vsmb`, and `vsmbfs`. Third-party packages keep their upstream
 metadata.
 
-`vfsi-local` owns rooted path resolution, descriptor/cursor ownership,
+`vfsi-posix` owns rooted path resolution, descriptor/cursor ownership,
 validation, namespace operations, traversal and ordered dependent-I/O helpers.
-It requires an explicit `DescriptorIo` executor; it has no implicit POSIX mode.
-`vfsi-posix` selects ordinary ordered syscalls; `vfsi-uring` selects bounded ring
-batches for independent descriptor I/O. Both depend on `vfsi-local`, not on each
-other. Shared syscall helpers let the ring backend preserve append/dependency
-ordering without depending on the POSIX executor crate. Application operations
-and traits remain in `vfsi-core`, not in the executor interface.
+`vfsi_posix::connect` and `vfsi_posix::backend` select ordered POSIX syscalls.
+`PosixBackend::new` accepts any `DescriptorIo` executor. On Linux, `vfsi-uring`
+uses bounded ring batches for independent descriptor I/O and shared syscall
+helpers for ordered operations such as appends. Application operations and
+traits remain in `vfsi-core`.
 
 Applications use `vnfs::posix::Posix` with the `posix` feature or
 `vnfs::uring::Uring` with `uring` on Linux. `vnfs::mounted::Auto` uses `Posix`

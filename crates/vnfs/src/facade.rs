@@ -306,7 +306,7 @@ pub use nfs::*;
 mod posix {
     use super::*;
     use std::path::Path;
-    owned_client!(Posix, PosixFile, PosixDir, vfsi_local::LocalBackend);
+    owned_client!(Posix, PosixFile, PosixDir, vfsi_posix::PosixBackend);
     impl Posix {
         /// Access this existing host directory through kernel filesystem operations.
         /// Namespace rooting is not a security sandbox.
@@ -322,7 +322,7 @@ pub use posix::*;
 mod uring {
     use super::*;
     use std::path::Path;
-    owned_client!(Uring, UringFile, UringDir, vfsi_local::LocalBackend);
+    owned_client!(Uring, UringFile, UringDir, vfsi_posix::PosixBackend);
     impl Uring {
         /// Open a Linux local backend with bounded io_uring descriptor batches.
         /// Setup errors are reported; no implicit syscall-backend fallback.

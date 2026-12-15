@@ -16,8 +16,8 @@ all-features = true
 [features]
 default = ["nfs", "server-copy", "auto"]
 nfs = ["dep:nfsv41-sys", "dep:vfsi-nfs"]
-posix = ["dep:vfsi-posix", "dep:vfsi-local"]
-uring = ["dep:vfsi-uring", "dep:vfsi-local"]
+posix = ["dep:vfsi-posix"]
+uring = ["dep:vfsi-uring", "dep:vfsi-posix"]
 auto = ["nfs", "posix"]
 server-copy = ["vfsi-nfs?/server-copy"]
 rpcsec-gss = ["nfs", "vfsi-nfs/rpcsec-gss"]
@@ -25,7 +25,7 @@ test-faults = [
     "vfsi-core/test-faults",
     "vfsi-sync/test-faults",
     "vfsi-nfs?/test-faults",
-    "vfsi-local?/test-faults",
+    "vfsi-posix?/test-faults",
 ]
 
 [dependencies]
@@ -33,7 +33,6 @@ bitfields = { workspace = true }
 libc = { workspace = true }
 nfsv41-sys = { workspace = true, optional = true }
 vfsi-core = { workspace = true }
-vfsi-local = { workspace = true, optional = true }
 vfsi-posix = { workspace = true, optional = true }
 vfsi-nfs = { workspace = true, optional = true }
 vfsi-sync = { workspace = true }

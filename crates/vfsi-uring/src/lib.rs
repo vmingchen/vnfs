@@ -97,7 +97,7 @@ pub use engine::{Stats, Telemetry};
 pub fn connect(
     root: impl AsRef<Path>,
     options: Options,
-) -> VfResult<vfsi_sync::FsClient<vfsi_local::LocalBackend>> {
+) -> VfResult<vfsi_sync::FsClient<vfsi_posix::PosixBackend>> {
     connect_with_telemetry(root, options).map(|(fs, _)| fs)
 }
 
@@ -108,10 +108,10 @@ pub fn connect(
 pub fn connect_with_telemetry(
     root: impl AsRef<Path>,
     options: Options,
-) -> VfResult<(vfsi_sync::FsClient<vfsi_local::LocalBackend>, Telemetry)> {
+) -> VfResult<(vfsi_sync::FsClient<vfsi_posix::PosixBackend>, Telemetry)> {
     let (engine, telemetry) = engine::Engine::new(options).map_err(|e| {
         vfsi_core::internal::errors::with_context(e, "io_uring_setup", root.as_ref())
     })?;
-    let backend = vfsi_local::LocalBackend::new(root.as_ref().to_path_buf(), engine)?;
+    let backend = vfsi_posix::PosixBackend::new(root.as_ref().to_path_buf(), engine)?;
     Ok((vfsi_sync::FsClient::new(backend), telemetry))
 }

@@ -18,7 +18,6 @@ libc = "0.2.191"
 libntirpc-sys = { workspace = true }
 vfsi-sync = { workspace = true }
 vfsi-nfs = { workspace = true, features = ["server-copy"] }
-vfsi-local = { workspace = true }
 vfsi-posix = { workspace = true }
 vfsi-smb = { workspace = true, features = ["server-copy"] }
 

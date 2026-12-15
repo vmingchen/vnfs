@@ -1,6 +1,6 @@
 //! Synchronous descriptor execution seam for local backend implementers.
 //!
-//! Namespace resolution, ownership and cursors remain in [`crate::LocalBackend`].
+//! Namespace resolution, ownership and cursors remain in [`crate::PosixBackend`].
 //! Engines must drain submitted operations before returning, preserve result
 //! order and cardinality, and never retain borrowed files or buffers. Owned
 //! destinations may be retained if draining fails; never return them while
@@ -238,24 +238,6 @@ pub fn sync_ordered(files: &[&Arc<File>], data_only: bool) -> Vec<OpResult<()>> 
             .map_err(|error| OpError::failed(error, None))
         })
         .collect()
-}
-
-// Unit tests exercise shared machinery without introducing a dev-dependency
-// cycle from vfsi-local back to a concrete executor.
-#[cfg(test)]
-impl DescriptorIo for () {
-    fn ordered(&self) -> bool {
-        true
-    }
-    fn read(&mut self, operations: &mut [Read<'_>]) -> Vec<OpResult<usize>> {
-        read_ordered(operations)
-    }
-    fn write(&mut self, operations: &[Write<'_>]) -> Vec<OpResult<usize>> {
-        write_ordered(operations)
-    }
-    fn sync(&mut self, files: &[&Arc<File>], data_only: bool) -> Vec<OpResult<()>> {
-        sync_ordered(files, data_only)
-    }
 }
 
 #[cfg(test)]

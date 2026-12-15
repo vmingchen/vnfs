@@ -15,7 +15,7 @@ use crate::{
     DirEntry, Nfs, OpenFlags, OpenOp, OwnedReadResult as ReadOutput, ReadIntoResult,
     ResourceLimits, Result as VfResult, WriteOutput,
 };
-use vfsi_local::LocalBackend;
+use vfsi_posix::PosixBackend;
 use vfsi_sync::{FsClient, OpenFile};
 type NfsClient = FsClient<vfsi_nfs::NfsVecFs>;
 type NfsFile = OpenFile<vfsi_nfs::NfsVecFs>;
@@ -116,7 +116,7 @@ pub struct Auto {
     root: PathBuf,
     root_anchor: Arc<fs::File>,
     root_identity: Option<vfsi_nfs::mount::MountAnchor>,
-    mounted: FsClient<LocalBackend>,
+    mounted: FsClient<PosixBackend>,
     connections: Mutex<HashMap<u64, NfsConnection>>,
     retired_connections: Mutex<Vec<Weak<routing::NfsConnectionState>>>,
     owner: Arc<()>,

@@ -78,7 +78,7 @@ def validate_reuse_build(prior_build, expected_configuration):
 
 def compiler_profiles(log):
     """Read Cargo artifact profiles even when its incremental cache is fresh."""
-    targets = {'vfsi_core', 'vfsi_sync', 'vfsi_local', 'vfsi_posix', 'vnfs',
+    targets = {'vfsi_core', 'vfsi_sync', 'vfsi_posix', 'vnfs',
                'write_schedule_benchmark'}
     profiles = {}
     for line in log.splitlines():

@@ -1029,15 +1029,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vfsi-local"
-version = "0.5.9"
-dependencies = [
- "libc",
- "vfsi-core",
- "vfsi-sync",
-]
-
-[[package]]
 name = "vfsi-nfs"
 version = "0.5.9"
 dependencies = [
@@ -1053,8 +1044,8 @@ dependencies = [
 name = "vfsi-posix"
 version = "0.5.9"
 dependencies = [
+ "libc",
  "vfsi-core",
- "vfsi-local",
  "vfsi-sync",
 ]
 
@@ -1065,7 +1056,6 @@ dependencies = [
  "libc",
  "pyo3",
  "vfsi-core",
- "vfsi-local",
  "vfsi-nfs",
  "vfsi-posix",
  "vfsi-smb",

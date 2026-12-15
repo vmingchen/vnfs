@@ -8,7 +8,7 @@ mode=''
 package='' target='' filter=''
 usage() {
   echo 'Usage: scripts/test-rust.sh [--fast | --full | --package NAME (--lib | --test TARGET) [--filter PATTERN]]'
-  echo '--fast (default; --quick alias): portable/core, sync, local and POSIX unit/fault tests only.'
+  echo '--fast (default; --quick alias): portable/core, sync, and POSIX unit/fault tests only.'
   echo '--full: complete server-independent Rust suite, native dependency tests, doctests and detached adapters.'
   echo 'Fast omits two large-tree stress cases; full and focused selections retain them.'
   echo '--package: one root-workspace package and target, using the normal test features.'
@@ -38,7 +38,7 @@ if [[ -n "$package$target$filter" ]]; then
     bad_args 'Focused mode requires a package and one target, without --fast or --full'
   focused=(cargo test -p "$package")
   case "$package" in
-    vfsi-core|vfsi-local|vfsi-posix) focused+=(--features test-faults) ;;
+    vfsi-core|vfsi-posix) focused+=(--features test-faults) ;;
     vfsi-sync) focused+=(--features 'test-faults test-support') ;;
     vnfs) focused+=(--features 'posix test-faults') ;;
     vfsi-nfs) focused+=(--all-features) ;;
@@ -105,8 +105,8 @@ if [[ "${mode:-fast}" == fast ]]; then
   # Native-free unit tests only: no NFS/SMB, facade integration targets,
   # doctests, C SDK, detached adapters, formatting or Clippy. Profiled tree
   # stress cases remain unchanged and unfiltered in full mode.
-  run cargo test -p vfsi-core -p vfsi-sync -p vfsi-local -p vfsi-posix --lib \
-    --features "vfsi-core/test-faults vfsi-sync/test-faults vfsi-sync/test-support vfsi-local/test-faults" \
+  run cargo test -p vfsi-core -p vfsi-sync -p vfsi-posix --lib \
+    --features "vfsi-core/test-faults vfsi-sync/test-faults vfsi-sync/test-support vfsi-posix/test-faults" \
     -- --skip contract_tests::tests::recursive_copy_uses_bounded_directory_pages_and_native_file_batches \
     --skip contract_tests::tests::deep_recursive_operations_use_bounded_call_stack
   exit 0
@@ -119,8 +119,8 @@ run python3 scripts/test-ci-scripts.py
 # sets, and the live NFS/SMB integration suites run in their dedicated jobs.
 # Enable deterministic fault injection in these suites too; otherwise
 # cfg(feature = "test-faults") regressions are silently omitted.
-run cargo test -p vfsi-core -p vfsi-sync -p vfsi-local -p vfsi-posix \
-  --features "vfsi-core/test-faults vfsi-sync/test-faults vfsi-sync/test-support vfsi-local/test-faults"
+run cargo test -p vfsi-core -p vfsi-sync -p vfsi-posix \
+  --features "vfsi-core/test-faults vfsi-sync/test-faults vfsi-sync/test-support vfsi-posix/test-faults"
 run cargo test -p vfsi-nfs --lib --all-features
 run cargo test -p vfsi-smb --lib
 run cargo test -p nfsv41-sys

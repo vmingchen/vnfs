@@ -375,10 +375,10 @@ class RustRunnerTests(unittest.TestCase):
                 self.assertEqual(len(calls), 1, calls)
                 args = shlex.split(calls[0])
                 packages = [args[i + 1] for i, a in enumerate(args) if a == "-p"]
-                self.assertEqual(packages, ["vfsi-core", "vfsi-sync", "vfsi-local", "vfsi-posix"])
+                self.assertEqual(packages, ["vfsi-core", "vfsi-sync", "vfsi-posix"])
                 self.assertIn("--lib", args)
                 self.assertIn("vfsi-sync/test-faults", calls[0])
-                self.assertIn("vfsi-local/test-faults", calls[0])
+                self.assertIn("vfsi-posix/test-faults", calls[0])
                 self.assertFalse(any(a in args for a in ("--test", "--doc", "--manifest-path")))
                 self.assertNotIn("clippy", args)
                 self.assertNotIn("fmt", args)
@@ -440,11 +440,11 @@ class RustRunnerTests(unittest.TestCase):
         self.assertEqual(calls.count("scripts/test-ci-scripts.py"), 1)
         self.assertEqual(calls.count("native-tests"), 1)
         common = next(call for call in calls if call.startswith("test -p vfsi-core "))
-        for package in ("vfsi-core", "vfsi-sync", "vfsi-local", "vfsi-posix"):
+        for package in ("vfsi-core", "vfsi-sync", "vfsi-posix"):
             self.assertIn("-p " + package, common)
         self.assertNotIn("--lib", shlex.split(common))
         for feature in ("vfsi-core/test-faults", "vfsi-sync/test-faults",
-                        "vfsi-sync/test-support", "vfsi-local/test-faults"):
+                        "vfsi-sync/test-support", "vfsi-posix/test-faults"):
             self.assertIn(feature, common)
         for adapter in ("vfsi-python", "nfs4fs", "vsmb"):
             self.assertEqual(sum("--manifest-path adapters/" + adapter + "/Cargo.toml" in call
@@ -471,7 +471,7 @@ class RustRunnerTests(unittest.TestCase):
     def test_fast_stress_filters_reference_existing_unignored_tests(self):
         root = Path(__file__).resolve().parents[1]
         runner = (root / "scripts/test-rust.sh").read_text()
-        local = (root / "crates/vfsi-local/src/contract_tests.rs").read_text()
+        local = (root / "crates/vfsi-posix/src/contract_tests.rs").read_text()
         names = [line.split("--skip ", 1)[1].split()[0].removeprefix("contract_tests::tests::")
                  for line in runner.splitlines() if "--skip " in line]
         self.assertEqual(len(names), 2)
@@ -749,7 +749,6 @@ class RustRunnerTests(unittest.TestCase):
         for package, features in [
             ("vfsi-core", "test-faults"),
             ("vfsi-sync", "test-faults test-support"),
-            ("vfsi-local", "test-faults"),
             ("vfsi-posix", "test-faults"),
             ("vfsi-uring", ""),
             ("vnfs", "posix test-faults"),

@@ -18,7 +18,7 @@ impl Route {
 }
 
 pub(super) enum AutoDirInner {
-    Posix(vfsi_sync::FsDir<LocalBackend>),
+    Posix(vfsi_sync::FsDir<PosixBackend>),
     Nfs(vfsi_sync::FsDir<vfsi_nfs::NfsVecFs>),
 }
 
@@ -65,7 +65,7 @@ impl AutoDir {
 }
 
 pub(super) enum AutoFileInner {
-    Posix(OpenFile<LocalBackend>),
+    Posix(OpenFile<PosixBackend>),
     Nfs(NfsFile),
 }
 

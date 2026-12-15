@@ -21,8 +21,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use vfsi_local::LocalBackend;
 use vfsi_nfs::nfs::NfsVecFs;
+use vfsi_posix::PosixBackend;
 use vfsi_smb::SmbVecFs;
 const LEGACY_ERROR_RPC: u32 = u32::MAX;
 const LEGACY_ERROR_UNSUPPORTED: u32 = u32::MAX - 1;
@@ -831,7 +831,7 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
         false
     }
 }
-impl BindingBackend for LocalBackend {
+impl BindingBackend for PosixBackend {
     fn supports_directory_qualified_mutations(&self) -> bool {
         cfg!(target_os = "linux")
     }

@@ -5,6 +5,12 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Consolidated the local filesystem backend in `vfsi-posix`. Replace
+  `vfsi-local` dependencies with `vfsi-posix` and use
+  `vfsi_posix::PosixBackend` in place of `vfsi_local::LocalBackend`.
+  The `vfsi_posix::connect` and `vfsi_posix::backend` functions, the
+  `vnfs` feature `posix`, and `vnfs::posix::Posix` are unchanged.
+
 ## 2026-12-15 — vnfs 0.0.48
 
 This patch release includes VFSI core and backends 0.5.9 and vfsi-c 0.3.32.

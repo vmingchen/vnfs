@@ -634,8 +634,8 @@ fn portable_traits_and_options_are_reexports_not_parallel_contracts() {
             accepts_core_extension(fs);
         }
         // Prove bounds in both directions without opening a connection.
-        let _ = accepts_core::<vfsi_sync::FsClient<vfsi_local::LocalBackend>>;
-        let _ = accepts_vnfs_extension::<vfsi_sync::FsClient<vfsi_local::LocalBackend>>;
+        let _ = accepts_core::<vfsi_sync::FsClient<vfsi_posix::PosixBackend>>;
+        let _ = accepts_vnfs_extension::<vfsi_sync::FsClient<vfsi_posix::PosixBackend>>;
     }
     let core: vfsi_core::api::ReadOptions = vnfs::files::ReadOptions::new();
     let _: vnfs::files::ReadOptions = core;
@@ -1115,14 +1115,14 @@ fn canonical_open_descriptors_and_operands_preserve_ownership() {
 #[test]
 fn complete_writes_order_hardlinks_and_renamed_open_instances() {
     use std::os::unix::fs::FileExt;
-    use vfsi_local::io::{DescriptorIo, Read, Write};
+    use vfsi_posix::io::{DescriptorIo, Read, Write};
     struct ShortWriter;
     impl DescriptorIo for ShortWriter {
         fn ordered(&self) -> bool {
             true
         }
         fn read(&mut self, requests: &mut [Read<'_>]) -> Vec<vfsi_core::OpResult<usize>> {
-            vfsi_local::io::read_ordered(requests)
+            vfsi_posix::io::read_ordered(requests)
         }
         fn write(&mut self, requests: &[Write<'_>]) -> Vec<vfsi_core::OpResult<usize>> {
             requests
@@ -1139,13 +1139,13 @@ fn complete_writes_order_hardlinks_and_renamed_open_instances() {
             files: &[&std::sync::Arc<std::fs::File>],
             data: bool,
         ) -> Vec<vfsi_core::OpResult<()>> {
-            vfsi_local::io::sync_ordered(files, data)
+            vfsi_posix::io::sync_ordered(files, data)
         }
     }
     for rename in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let fs = vfsi_sync::FsClient::new(
-            vfsi_local::LocalBackend::new(root.path().to_path_buf(), ShortWriter).unwrap(),
+            vfsi_posix::PosixBackend::new(root.path().to_path_buf(), ShortWriter).unwrap(),
         );
         fs.write("/object", b"......").unwrap();
         let first = fs

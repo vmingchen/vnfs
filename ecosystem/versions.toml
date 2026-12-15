@@ -10,7 +10,6 @@ code_revision = "64d18af32a91966a42c2e8b6cfda608392157ebc"
 [rust]
 nfsv41-sys = { version = "0.1.21", revision = "bd1bc936a93014aaf84bfe37fe97ba2fa3ae1cfd" }
 vfsi-core = { version = "0.5.9", revision = "64d18af32a91966a42c2e8b6cfda608392157ebc" }
-vfsi-local = { version = "0.5.9", revision = "64d18af32a91966a42c2e8b6cfda608392157ebc" }
 vfsi-nfs = { version = "0.5.9", revision = "64d18af32a91966a42c2e8b6cfda608392157ebc" }
 vfsi-posix = { version = "0.5.9", revision = "64d18af32a91966a42c2e8b6cfda608392157ebc" }
 vfsi-smb = { version = "0.5.9", revision = "64d18af32a91966a42c2e8b6cfda608392157ebc" }

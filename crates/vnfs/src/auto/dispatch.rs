@@ -414,7 +414,7 @@ impl Auto {
         &self,
         inputs: &[P],
         operation: &'static str,
-        local: impl Fn(&[vfsi_core::Target<'_, OpenFile<LocalBackend>>]) -> vfsi_core::VecResult<T>,
+        local: impl Fn(&[vfsi_core::Target<'_, OpenFile<PosixBackend>>]) -> vfsi_core::VecResult<T>,
         direct: impl Fn(&NfsClient, &[vfsi_core::Target<'_, NfsFile>]) -> vfsi_core::VecResult<T>,
     ) -> vfsi_core::VecResult<T> {
         use vfsi_core::{OpError, Target};

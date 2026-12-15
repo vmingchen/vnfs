@@ -45,8 +45,8 @@ Choose the starting layer from the current boundaries:
   `vfsi-sync` and public `vnfs` targets. Portable helpers live in
   `crates/vfsi-core/src/api`.
 - Native dispatch and handle ownership: `vfsi-sync` unit tests and `native_client`.
-- Local namespace and traversal: `vfsi-local`, followed by relevant
-  `vfsi-posix` and public directory/helper targets. For io_uring execution changes,
+- Local namespace and traversal: `vfsi-posix`, followed by relevant
+  public POSIX and directory/helper targets. For io_uring execution changes,
   also run the real-ring `uring` job on a Linux host that permits io_uring.
 - NFS facade, Auto routing, and application regressions: relevant `vnfs` targets.
   NFS/SMB protocol changes also need backend unit/fault and live integration tests.
@@ -64,14 +64,14 @@ Examples:
 ```sh
 ./scripts/test-rust.sh --package vfsi-core --test portable_api
 ./scripts/test-rust.sh --package vfsi-sync --test native_client
-./scripts/test-rust.sh --package vfsi-local --lib
+./scripts/test-rust.sh --package vfsi-posix --lib
 ```
 
 ## Validation and runner scope
 
 Use `./scripts/test-rust.sh --fast` (also the no-argument default) for normal
 local iteration and handoff, plus focused tests for changed behavior. Fast mode
-runs core, sync, local, and POSIX library unit/fault tests, excluding two profiled
+runs core, sync, and POSIX library unit/fault tests, excluding two profiled
 large-tree stress cases retained in full/focused runs. It does not build
 NFS/SMB, the C SDK, or Python extensions, or run integration tests and doctests.
 

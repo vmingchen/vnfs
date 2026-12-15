@@ -268,7 +268,7 @@ is null for heterogeneous cases. The large sibling counts toward the same
 preflight payload limit and shared read budget.
 The default is `target`, because `/tmp` can be RAM-backed. The benchmark uses
 identical `FsClient` adapters over the same root, comparing `vfsi-posix` against
-`vfsi-uring`, both over shared `LocalBackend` machinery. It validates
+`vfsi-uring`, both over shared `PosixBackend` machinery. It validates
 distinct file/range patterns, poisons read buffers before each call, changes
 write payloads every round, and independently reads written files through the
 standard filesystem API. Validation and source reset stay outside timing. It

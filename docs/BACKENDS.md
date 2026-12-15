@@ -25,8 +25,8 @@ generic over the relevant backend trait, including `?Sized` where needed for
 dynamic dispatch. Trait defaults delegate to them; native overrides preserve
 batching and retained-object semantics. NFS compounds/recovery, SMB transport
 and COPYCHUNK, and local anchored descriptors belong to their backend crates.
-`vfsi-local` supplies shared local machinery; `vfsi-posix` and `vfsi-uring`
-select distinct descriptor-I/O executors.
+`vfsi-posix` supplies the local backend and its ordered POSIX executor.
+`vfsi-uring` uses the same backend with a Linux io_uring executor.
 
 Use the [trait definitions](../crates/vfsi-sync/src/backend/mod.rs) as the exact
 method inventory. Protocol backends expose negotiation details. Shared types

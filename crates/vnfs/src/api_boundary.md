@@ -101,7 +101,7 @@ fn exclusive(file: &vnfs::nfs::NfsFile) {
 ```
 
 ```compile_fail,E0308
-fn mounted(client: &vnfs::posix::Posix) -> &vfsi_sync::FsClient<vfsi_local::LocalBackend> { client }
+fn mounted(client: &vnfs::posix::Posix) -> &vfsi_sync::FsClient<vfsi_posix::PosixBackend> { client }
 ```
 
 ```no_run

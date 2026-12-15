@@ -43,8 +43,8 @@ old binaries/profiles are not a retained reproducibility archive.
 Measured on the development VM: ARM64, four vCPUs, Linux `7.0.0-28-generic`,
 ext4 on `/dev/sda1`, optimized Cargo release profile. No artificial latency,
 direct I/O, SQPOLL, or privileged cache drops. Both clients use the same
-`FsClient`/`Vfsi` adapter and `LocalBackend` over the same local root.
-The benchmark's `local/` labels select `vfsi-posix`.
+`FsClient`/`Vfsi` adapter and `PosixBackend` over the same local root.
+The benchmark's `local/` labels select the POSIX executor in `vfsi-posix`.
 
 ```sh
 cargo run --release --locked -p vnfs --no-default-features --features uring,posix \

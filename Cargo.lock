@@ -1362,7 +1362,6 @@ dependencies = [
  "libntirpc-sys",
  "tempfile",
  "vfsi-core",
- "vfsi-local",
  "vfsi-nfs",
  "vfsi-posix",
  "vfsi-smb",
@@ -1377,16 +1376,6 @@ dependencies = [
  "bitflags",
  "libc",
  "proptest",
-]
-
-[[package]]
-name = "vfsi-local"
-version = "0.5.9"
-dependencies = [
- "libc",
- "proptest",
- "vfsi-core",
- "vfsi-sync",
 ]
 
 [[package]]
@@ -1406,9 +1395,10 @@ dependencies = [
 name = "vfsi-posix"
 version = "0.5.9"
 dependencies = [
+ "libc",
+ "proptest",
  "tempfile",
  "vfsi-core",
- "vfsi-local",
  "vfsi-sync",
 ]
 
@@ -1443,7 +1433,6 @@ dependencies = [
  "libc",
  "tempfile",
  "vfsi-core",
- "vfsi-local",
  "vfsi-posix",
  "vfsi-sync",
 ]
@@ -1458,7 +1447,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "vfsi-core",
- "vfsi-local",
  "vfsi-nfs",
  "vfsi-posix",
  "vfsi-sync",

@@ -1,4 +1,4 @@
-//! Tests for the `std::fs`-backed [`LocalBackend`]. These need no NFS server:
+//! Tests for the `std::fs`-backed [`PosixBackend`]. These need no NFS server:
 //! the suite runs against a temporary directory, proving the `VectorBackend` API
 //! works on non-NFS filesystems too.
 
@@ -10,7 +10,7 @@ use vfsi_sync::*;
 
 use std::path::Path;
 use tempfile::TempDir;
-use vfsi_local::LocalBackend;
+use vfsi_posix::PosixBackend;
 use vfsi_sync::VfOffset;
 
 #[test]
@@ -151,8 +151,8 @@ use std::sync::Arc;
 #[cfg(feature = "test-faults")]
 use vfsi_sync::internal::faults::{FaultScript, OpenFaultPoint};
 
-/// A `LocalBackend` rooted at a fresh unique temp directory.
-fn dummy() -> (TempDir, LocalBackend) {
+/// A `PosixBackend` rooted at a fresh unique temp directory.
+fn dummy() -> (TempDir, PosixBackend) {
     let root = TempDir::new().unwrap();
     let backend = vfsi_posix::backend(root.path()).unwrap();
     (root, backend)

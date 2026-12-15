@@ -37,39 +37,28 @@ mod tests {
             }
         }
     }
-    use crate::LocalBackend;
+    use crate::PosixBackend;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    /// A unique temporary directory that is removed on drop.
-    struct TempRoot(PathBuf);
+    /// Keep both the backend root and its siblings private to this test.
+    struct TempRoot(PathBuf, tempfile::TempDir);
 
     impl TempRoot {
         fn new(tag: &str) -> TempRoot {
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir().join(format!(
-                "vnfs-vecfs-test-{}-{}-{}",
-                tag,
-                std::process::id(),
-                n
-            ));
-            let _ = std::fs::remove_dir_all(&p);
-            TempRoot(p)
+            let parent = tempfile::Builder::new().prefix(tag).tempdir().unwrap();
+            TempRoot(parent.path().join("root"), parent)
         }
-    }
 
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+        fn sibling(&self, name: &str) -> PathBuf {
+            self.1.path().join(name)
         }
     }
 
     /// A fresh dummy backend rooted at a unique temp directory.
-    fn fs(tag: &str) -> (TempRoot, LocalBackend) {
+    fn fs(tag: &str) -> (TempRoot, PosixBackend) {
         let root = TempRoot::new(tag);
         std::fs::create_dir(&root.0).unwrap();
-        let fs = LocalBackend::new(root.0.clone(), ()).unwrap();
+        let fs = crate::backend(&root.0).unwrap();
         (root, fs)
     }
 
@@ -577,9 +566,7 @@ mod tests {
         std::fs::create_dir(&root.0).unwrap();
         let not_a_directory = root.0.join("file");
         std::fs::write(&not_a_directory, b"not a directory").unwrap();
-        let error = LocalBackend::new(not_a_directory.clone(), ())
-            .err()
-            .unwrap();
+        let error = crate::backend(&not_a_directory).err().unwrap();
         assert_eq!(test_native_code(&(error)), libc::ENOTDIR as u32);
         assert_eq!(
             vfsi_core::internal::errors::path(&(error)),
@@ -593,7 +580,7 @@ mod tests {
         let root = TempRoot::new("root-errors");
         std::fs::create_dir(&root.0).unwrap();
         let missing = root.0.join("missing/child");
-        let error = LocalBackend::new(missing.clone(), ()).err().unwrap();
+        let error = crate::backend(&missing).err().unwrap();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert_eq!(
             vfsi_core::internal::errors::path(&(error)),
@@ -604,7 +591,7 @@ mod tests {
         let blocked = root.0.join("blocked");
         std::fs::create_dir(&blocked).unwrap();
         std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o0)).unwrap();
-        let result = LocalBackend::new(blocked.clone(), ());
+        let result = crate::backend(&blocked);
         std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Root bypasses directory permissions; unprivileged runs exercise EACCES.
         // SAFETY: geteuid has no arguments or preconditions.
@@ -627,7 +614,7 @@ mod tests {
         std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o300)).unwrap();
         // Restore permissions before inspecting any result, including setup failures.
         let result = (|| -> std::io::Result<_> {
-            let mut backend = LocalBackend::new(root.0.clone(), ())?;
+            let mut backend = crate::backend(&root.0)?;
             let file = FileOperand::from_path("/known");
             backend
                 .vwrite_impl(&borrow_writes(&[WriteOp::at(
@@ -714,7 +701,7 @@ mod tests {
         let (send, receive) = std::sync::mpsc::channel();
         let thread_path = fifo.clone();
         let worker = std::thread::spawn(move || {
-            send.send(LocalBackend::new(thread_path, ()).err().unwrap())
+            send.send(crate::backend(thread_path).err().unwrap())
                 .unwrap();
         });
         let error = receive
@@ -728,7 +715,7 @@ mod tests {
         );
     }
 
-    fn write(fs: &mut LocalBackend, path: &str, data: &[u8]) {
+    fn write(fs: &mut PosixBackend, path: &str, data: &[u8]) {
         fs.vwrite_impl(&borrow_writes(&[WriteOp::at(
             FileOperand::from_path(path),
             0,
@@ -847,7 +834,7 @@ mod tests {
             max_read: usize::MAX,
             owned_pointer: None,
         };
-        let retained = LocalBackend::new(root.0.clone(), executor).unwrap();
+        let retained = PosixBackend::new(root.0.clone(), executor).unwrap();
         for mut backend in [standard, retained] {
             let paths = ["/pipe", "/regular"].map(FileOperand::from_path);
             let outcomes = backend
@@ -895,7 +882,7 @@ mod tests {
                 std::fs::remove_file(root.0.join("c")).unwrap();
             }
             let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let mut fs = LocalBackend::new(
+            let mut fs = PosixBackend::new(
                 root.0.clone(),
                 PathReadExecutor {
                     batch_size: std::num::NonZeroUsize::new(2),
@@ -1003,7 +990,7 @@ mod tests {
             let path = root.0.join("a");
             std::fs::write(&path, b"original").unwrap();
             std::fs::write(root.0.join("b"), b"borrowed").unwrap();
-            let mut backend = LocalBackend::new(
+            let mut backend = PosixBackend::new(
                 root.0.clone(),
                 PathReadExecutor {
                     batch_size,
@@ -1043,7 +1030,7 @@ mod tests {
         std::fs::create_dir(&root.0).unwrap();
         let path = root.0.join("a");
         std::fs::write(&path, b"original").unwrap();
-        let mut backend = LocalBackend::new(
+        let mut backend = PosixBackend::new(
             root.0.clone(),
             PathReadExecutor {
                 batch_size: None,
@@ -1082,7 +1069,7 @@ mod tests {
         let root = TempRoot::new("native-stream-first-wave");
         std::fs::create_dir(&root.0).unwrap();
         std::fs::write(root.0.join("a"), b"content").unwrap();
-        let mut backend = LocalBackend::new(
+        let mut backend = PosixBackend::new(
             root.0.clone(),
             PathReadExecutor {
                 batch_size: std::num::NonZeroUsize::new(2),
@@ -1148,7 +1135,7 @@ mod tests {
             std::fs::create_dir(&root.0).unwrap();
             std::fs::write(root.0.join("file"), contents).unwrap();
             let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let mut backend = LocalBackend::new(
+            let mut backend = PosixBackend::new(
                 root.0.clone(),
                 PathReadExecutor {
                     batch_size: std::num::NonZeroUsize::new(4),
@@ -1214,7 +1201,7 @@ mod tests {
             let expected = vec![0x5a; length];
             std::fs::write(root.0.join("file"), &expected).unwrap();
             let pointer = Arc::new(AtomicUsize::new(0));
-            let mut fs = LocalBackend::new(
+            let mut fs = PosixBackend::new(
                 root.0.clone(),
                 PathReadExecutor {
                     batch_size: std::num::NonZeroUsize::new(2),
@@ -2004,7 +1991,7 @@ mod tests {
             })
             .unwrap();
         assert!(fs.exists_impl(Path::new("/escape")).unwrap());
-        assert!(!root.0.parent().unwrap().join("escape").exists());
+        assert!(!root.sibling("escape").exists());
 
         // "/.." and "/../../x" stay under the root.
         let st = fs.stat_impl(Path::new("/..")).unwrap();
@@ -2022,7 +2009,7 @@ mod tests {
             })
             .unwrap();
         assert!(fs.exists_impl(Path::new("/sub2")).unwrap());
-        assert!(!root.0.parent().unwrap().join("sub2").exists());
+        assert!(!root.sibling("sub2").exists());
 
         // A lexical "a/../b" path resolves to b.
         write(&mut fs, "/a", b"");
@@ -2067,7 +2054,7 @@ mod tests {
 
         // An OS-absolute path (e.g. the root's parent) is treated as a
         // root-relative path: it cannot escape or touch the outside file.
-        let outside = root.0.parent().unwrap().join("outside-target");
+        let outside = root.sibling("outside-target");
         std::fs::write(&outside, b"outside").unwrap();
         let inside_target = root.0.join(
             outside
@@ -2126,7 +2113,7 @@ mod tests {
 
         // A dangling symlink to an absolute path still cannot touch the
         // outside of the root when creating through it.
-        let dangling = root.0.parent().unwrap().join("never-created");
+        let dangling = root.sibling("never-created");
         fs.symlink_raw_impl(Path::new(&dangling), Path::new("/evil2"))
             .unwrap();
         assert_eq!(
@@ -2149,7 +2136,6 @@ mod tests {
         );
         assert!(!dangling.exists());
         assert!(!inside_target.exists(), "nothing was created inside either");
-        let _ = std::fs::remove_file(&outside);
 
         // A dangling relative symlink whose target is inside the root is
         // created through (POSIX O_CREAT semantics).
@@ -2265,7 +2251,7 @@ mod tests {
 
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
-        LocalBackend::set_positioned_write_flags(&anchored, &mut options);
+        PosixBackend::set_positioned_write_flags(&anchored, &mut options);
         options.open(&anchored).unwrap();
 
         assert!(root.0.join("moved/new").exists());
@@ -2326,7 +2312,7 @@ mod tests {
         // Insert the leaf after resolution; the host kernel would follow this
         // absolute target outside the configured client root.
         std::os::unix::fs::symlink(&victim, &missing).unwrap();
-        let error = LocalBackend::chown_path(&update, &anchored, true, 3).unwrap_err();
+        let error = PosixBackend::chown_path(&update, &anchored, true, 3).unwrap_err();
         assert_eq!(test_native_code(&(error)), ERR_NOENT);
         let after = std::fs::metadata(&victim).unwrap();
         assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
@@ -2360,7 +2346,7 @@ mod tests {
         assert!(!anchored.nofollow_on_open);
         std::fs::rename(&original, &moved).unwrap();
         std::os::unix::fs::symlink(&victim, &original).unwrap();
-        LocalBackend::chown_path(&update, &anchored, true, 0).unwrap();
+        PosixBackend::chown_path(&update, &anchored, true, 0).unwrap();
         assert_eq!(std::fs::metadata(&moved).unwrap().uid(), uid);
         let after = std::fs::metadata(&victim).unwrap();
         assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
@@ -2380,7 +2366,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside.0, root.0.join("inside")).unwrap();
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
-        LocalBackend::set_positioned_write_flags(&anchored, &mut options);
+        PosixBackend::set_positioned_write_flags(&anchored, &mut options);
         options.open(&anchored).unwrap();
 
         assert!(root.0.join("moved/new").exists());
@@ -2518,8 +2504,8 @@ mod tests {
         // From cwd /a, "a/../y" resolves to /a/y (the ".." cancels the "a").
         assert!(fs.exists_impl(Path::new("/a/y")).unwrap());
         assert!(!fs.exists_impl(Path::new("/y")).unwrap());
-        assert!(!root.0.parent().unwrap().join("x").exists());
-        assert!(!root.0.parent().unwrap().join("y").exists());
+        assert!(!root.sibling("x").exists());
+        assert!(!root.sibling("y").exists());
 
         // ".." from the root clamps at the root instead of escaping.
         fs.chdir(Path::new("/")).unwrap();
@@ -2536,7 +2522,7 @@ mod tests {
             })
             .unwrap();
         assert!(fs.exists_impl(Path::new("/z")).unwrap());
-        assert!(!root.0.parent().unwrap().join("z").exists());
+        assert!(!root.sibling("z").exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -4810,7 +4796,7 @@ mod tests {
             std::fs::create_dir(&root.0).unwrap();
             std::fs::write(root.0.join("file"), b"abcd").unwrap();
             let calls = std::sync::Arc::new(AtomicUsize::new(0));
-            let mut fs = LocalBackend::new(
+            let mut fs = PosixBackend::new(
                 root.0.clone(),
                 OutcomeReadExecutor {
                     owned,
@@ -4912,7 +4898,7 @@ mod tests {
                         std::fs::create_dir(&root.0).unwrap();
                         std::fs::write(root.0.join("file"), b"abcdef").unwrap();
                         let calls = std::sync::Arc::new(AtomicUsize::new(0));
-                        let mut fs = LocalBackend::new(
+                        let mut fs = PosixBackend::new(
                             root.0.clone(),
                             CardinalityReadExecutor {
                                 calls: calls.clone(),
@@ -4988,7 +4974,7 @@ mod tests {
                 let root = TempRoot::new("read-outcome-prefix");
                 std::fs::create_dir(&root.0).unwrap();
                 std::fs::write(root.0.join("file"), b"abcd").unwrap();
-                let mut fs = LocalBackend::new(
+                let mut fs = PosixBackend::new(
                     root.0.clone(),
                     OutcomeReadExecutor {
                         owned,
@@ -5114,7 +5100,7 @@ mod tests {
                 let root = TempRoot::new("write-outcome-mapping");
                 std::fs::create_dir(&root.0).unwrap();
                 let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-                let mut backend = LocalBackend::new(
+                let mut backend = PosixBackend::new(
                     root.0.clone(),
                     WriteOutcomeExecutor {
                         results,
@@ -5209,7 +5195,7 @@ mod tests {
         std::fs::write(root.0.join("file"), b"old").unwrap();
         std::fs::hard_link(root.0.join("file"), root.0.join("alias")).unwrap();
         let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut backend = LocalBackend::new(
+        let mut backend = PosixBackend::new(
             root.0.clone(),
             WriteOutcomeExecutor {
                 results: Vec::new(),

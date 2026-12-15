@@ -44,7 +44,7 @@ type ReadRequestTrace = Arc<Mutex<Vec<Vec<(u64, usize)>>>>;
 type ReadBufferTrace = Arc<Mutex<Vec<(usize, usize, usize)>>>;
 
 pub(crate) struct FaultBackend {
-    pub(crate) inner: LocalBackend,
+    pub(crate) inner: PosixBackend,
     pub(crate) read_error: Option<IndexedError>,
     pub(crate) read_errors: std::collections::VecDeque<IndexedError>,
     pub(crate) read_item_errors: Vec<(usize, std::io::Error)>,
