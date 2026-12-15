@@ -4521,6 +4521,7 @@ fn complete_append_vectors_order_short_writes_and_never_replay_failures() {
 struct DirectoryProbe {
     scalar: ScalarOnly,
     opens: Arc<AtomicUsize>,
+    reject_removal: bool,
     open_shape: u8,
     removed: Arc<Mutex<Vec<i32>>>,
     closed: Arc<Mutex<Vec<i32>>>,
@@ -4582,6 +4583,9 @@ impl VectorBackend for DirectoryProbe {
         dirs: &[&vfsi_sync::VfDir],
         _: vfsi_sync::RemoveOptions,
     ) -> vfsi_sync::VecResult<()> {
+        if self.reject_removal {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
         use vfsi_sync::OpError;
         let mut fatal: Option<Arc<std::io::Error>> = None;
         Ok(dirs
@@ -4619,6 +4623,33 @@ impl VectorBackend for DirectoryProbe {
         };
         self.closed.lock().unwrap().push(*fd);
         Ok(())
+    }
+}
+
+#[test]
+fn directory_rejection_preserves_handle_paths() {
+    let fs = FsClient::new(DirectoryProbe {
+        reject_removal: true,
+        ..Default::default()
+    });
+    let dirs = fs
+        .vopen_dirs(&["/0", "/1"])
+        .unwrap()
+        .into_iter()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    let outcomes = fs
+        .vempty_trees(&[&dirs[0], &dirs[1]], vfsi_sync::RemoveOptions::default())
+        .unwrap();
+    assert_eq!(outcomes.len(), 2);
+    for (result, path) in outcomes.iter().zip(["/0", "/1"]) {
+        let error = result.as_ref().unwrap_err();
+        assert_eq!(error.state(), vfsi_sync::FailureState::NotAttempted);
+        assert_eq!(error.cause().kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(
+            vfsi_core::internal::errors::path(error.cause()),
+            Some(std::path::Path::new(path))
+        );
     }
 }
 

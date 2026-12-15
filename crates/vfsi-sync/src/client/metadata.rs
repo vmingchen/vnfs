@@ -52,7 +52,8 @@ impl<F: HandleBackend> FsClient<F> {
         let outcomes = if raw.is_empty() {
             Ok(Vec::new())
         } else {
-            self.lock()?.vfsync_impl(&raw, mode)
+            self.lock()
+                .and_then(|mut backend| backend.vfsync_impl(&raw, mode))
         };
         if rejected.is_empty() && outcomes.is_err() {
             return outcomes;

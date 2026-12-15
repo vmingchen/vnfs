@@ -166,6 +166,16 @@ fn dispatch_namespace(
     if rejected.is_empty() {
         return namespace_results(dispatch(), paths, operation);
     }
+    dispatch_namespace_slots(paths, operation, rejected, dispatch)
+}
+
+// Retained-directory removal also reports whole-batch rejection per handle.
+pub(super) fn dispatch_namespace_slots(
+    paths: &[&Path],
+    operation: &'static str,
+    rejected: Vec<(usize, vfsi_core::OpError)>,
+    dispatch: impl FnOnce() -> vfsi_core::VecResult<()>,
+) -> vfsi_core::VecResult<()> {
     let results = if paths.is_empty() {
         Vec::new()
     } else {
