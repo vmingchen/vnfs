@@ -1139,7 +1139,7 @@ def _record_staging_error(owner, error):
 
 
 class _DiscardedCodecOutput(io.BytesIO):
-    """Child-only sink for inherited codec destructors, including ZIP seeks."""
+    """Sink for abandoned and inherited codec destructors, including ZIP seeks."""
 
     def write(self, data):
         # A trailer can follow a seek to a large offset in the parent file.
@@ -1288,12 +1288,36 @@ class _TextIOWrapper(PickleableTextIOWrapper):
         return type(self), self.args
 
 
+def _discard_codec(writer, stream, archive):
+    # Never flush a trailer to an inherited or abandoned transaction spool.
+    writer.owner = _DiscardedCodecOutput()
+    writer._failed = False
+    try:
+        stream.close()
+    finally:
+        if archive is not None:
+            archive.close()
+
+
 class _OwnedStream(io.IOBase):
     """A codec stream whose close also releases its explicitly owned file."""
 
     _input_floor = 0
 
     def __init__(self, stream, owner, *, fs=None, path=None, writer=None, archive=None):
+        self._discard_codec = None
+        if (
+            writer is not None
+            and isinstance(owner, _DeferredWriteFile)
+            and (type(stream) is gzip.GzipFile or archive is not None)
+        ):
+            # Cyclic GC can clear gzip's internal weakref before its buffer
+            # flushes, or finalize a ZIP archive before its member. Keep the
+            # codec outside the cycle without rooting the transaction.
+            writer.owner = weakref.proxy(owner)
+            self._discard_codec = weakref.finalize(
+                self, _discard_codec, writer, stream, archive
+            )
         self._archive = archive
         self._stream = stream
         self._owner = owner
@@ -1381,6 +1405,12 @@ class _OwnedStream(io.IOBase):
         try:
             with ExitStack() as stack:
                 stack.push(self._close_owner)
+                if self._discard_codec is not None:
+                    if self._owner._staging_error is not None:
+                        # Drain rejected gzip writes away from the spool.
+                        self._discard_codec()
+                        raise self._owner._staging_error
+                    self._discard_codec.detach()
                 if self._archive is not None:
                     stack.push(partial(_close_reader_on_exit, self._archive))
                 self._stream.close()
@@ -5471,11 +5501,10 @@ class _DeferredWriteFile:
                 if isinstance(stream, _OwnedStream) and stream._writer is not None:
                     stream._closed = True
                     stream._owner_close_pending = False
-                    stream._writer.owner = _DiscardedCodecOutput()
-                    # Python 3.14 warns before closing a collected gzip writer.
-                    if type(stream._stream) is gzip.GzipFile:
-                        stream._writer._failed = False  # Only the child sink remains.
-                        stream._stream.close()
+                    if stream._discard_codec is not None:
+                        stream._discard_codec()
+                    else:
+                        stream._writer.owner = _DiscardedCodecOutput()
             else:
                 self._finish_wrapper()
             if self._stage_owned:
