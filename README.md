@@ -68,8 +68,8 @@ VFSI is beta. The Rust API may change before 1.0. Native packages target
 Linux and expose synchronous APIs. Read-only NFS operations can recover
 from transport and session failures. If a mutation loses its reply and its
 outcome is unknown, the client reports the uncertainty without replaying it.
-See the [production notes](crates/vnfs/README.md#before-production) and the
-[documentation index](docs/README.md).
+See [Using vNFS in an application](crates/vnfs/README.md#using-vnfs-in-an-application)
+and the [documentation index](docs/README.md).
 
 Issues and focused pull requests are welcome. Start with
 [CONTRIBUTING.md](CONTRIBUTING.md); security reports follow
