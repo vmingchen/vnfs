@@ -136,6 +136,7 @@ impl PathMapper {
         result.push(name);
         Ok(result)
     }
+
     /// Map a cohort, resolving each distinct parent once for no-follow operands.
     /// Follow mode retains ordinary per-operand canonicalization. This is a
     /// bounded caller-owned cohort, not a persistent path or metadata cache.
@@ -170,15 +171,27 @@ impl PathMapper {
         policy: ResolvePath,
     ) -> impl Iterator<Item = Result<PathBuf>> + 'a {
         // A cohort of siblings needs one canonical parent and no hash table.
+        // Keep a mapped prefix for in-root parents. Outside parents still need
+        // the per-name root check in map_terminal.
+        enum Parent {
+            Mapped(PathBuf),
+            Outside(PathBuf),
+        }
         let mut first_parent = None;
         let mut other_parents = std::collections::HashMap::new();
         paths.iter().map(move |path| {
             let path = path.as_ref();
-            if policy == ResolvePath::Follow {
+            if policy == ResolvePath::Follow || paths.len() == 1 {
                 return self.map(path, policy);
             }
             let (parent, name) = terminal(path)?;
-            let resolve = || std::fs::canonicalize(parent).map_err(|e| io_error(parent, e));
+            let resolve = || {
+                let host = std::fs::canonicalize(parent).map_err(|e| io_error(parent, e))?;
+                Ok::<_, Error>(match host.strip_prefix(&self.local_root) {
+                    Ok(suffix) => Parent::Mapped(Path::new("/").join(suffix)),
+                    Err(_) => Parent::Outside(host),
+                })
+            };
             let resolved = match &first_parent {
                 None => &first_parent.insert((parent, resolve()?)).1,
                 Some((first, resolved)) if *first == parent => resolved,
@@ -187,7 +200,16 @@ impl PathMapper {
                     Entry::Vacant(entry) => entry.insert(resolve()?),
                 },
             };
-            self.map_terminal(resolved, name)
+            match resolved {
+                Parent::Mapped(prefix) => {
+                    let mut path =
+                        PathBuf::with_capacity(prefix.as_os_str().len() + name.len() + 1);
+                    path.push(prefix);
+                    path.push(name);
+                    Ok(path)
+                }
+                Parent::Outside(host) => self.map_terminal(host, name),
+            }
         })
     }
 

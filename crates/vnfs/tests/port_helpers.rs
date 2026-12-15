@@ -535,6 +535,29 @@ fn ordered_walk_preserves_the_input_roots_component_policy() {
 }
 
 #[test]
+fn nofollow_batches_reuse_mapped_parents_without_admitting_root_siblings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("mount");
+    std::fs::create_dir_all(root.join("nested")).unwrap();
+    std::os::unix::fs::symlink("nested", root.join("alias")).unwrap();
+    let mapper = PathMapper::new(&root).unwrap();
+    let paths = [
+        root.clone(),
+        root.join("alias/a"),
+        root.join("top"),
+        root.join("alias/b"),
+        temp.path().join("outside"),
+    ];
+    assert_eq!(
+        mapper.map_many(&paths[..4], ResolvePath::NoFollow).unwrap(),
+        ["/", "/nested/a", "/top", "/nested/b"].map(PathBuf::from)
+    );
+    let error = mapper.map_many(&paths, ResolvePath::NoFollow).unwrap_err();
+    assert_eq!(error.index(), Some(4));
+    assert_eq!(error.cause().raw_os_error(), Some(libc::EXDEV));
+}
+
+#[test]
 fn cohort_mapping_matches_scalar_mapping_and_rejects_links_escapes_and_dot_operands() {
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
