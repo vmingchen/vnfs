@@ -2369,6 +2369,92 @@ pub trait VfsiExt: Vfsi {
     ) -> std::result::Result<(), crate::IndexedError> {
         crate::internal::collect_vec_result(self.vfsync(files, mode), files.len()).map(|_| ())
     }
+
+    // Source compatibility for the published 0.0.47 coreutils and findutils
+    // ports. Retire these delegates once both registry pins use the new API.
+    #[doc(hidden)]
+    #[deprecated(note = "use attrs_with_options with AttrsOptions::nofollow")]
+    fn symlink_attrs_with(
+        &self,
+        path: impl AsRef<Path>,
+        fields: crate::api::Attributes,
+    ) -> Result<Attrs> {
+        self.attrs_with_options(path.as_ref(), crate::api::AttrsOptions::nofollow(fields))
+    }
+
+    #[doc(hidden)]
+    #[deprecated(note = "use attrs_targets_with_options")]
+    fn attrs_batch(
+        &self,
+        targets: &[impl AsTarget<Self::File>],
+        options: crate::api::AttrsOptions,
+    ) -> std::result::Result<Vec<Attrs>, crate::IndexedError> {
+        self.attrs_targets_with_options(targets, options)
+    }
+
+    #[doc(hidden)]
+    #[deprecated(note = "use list")]
+    fn read_dir(&self, path: impl AsRef<Path>) -> Result<Vec<crate::api::DirEntry>> {
+        self.list(path)
+    }
+
+    #[doc(hidden)]
+    #[deprecated(note = "use list_with_options")]
+    fn read_dir_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        options: crate::api::ListDirOptions,
+    ) -> Result<Vec<crate::api::DirEntry>> {
+        self.list_with_options(path, options)
+    }
+
+    #[doc(hidden)]
+    #[deprecated(note = "use list_dirs_each")]
+    fn read_dirs_each(
+        &self,
+        paths: &[impl AsRef<Path>],
+        options: crate::api::ListDirOptions,
+    ) -> crate::VecResult<DirectoryListing> {
+        self.list_dirs_each(paths, options)
+    }
+
+    #[doc(hidden)]
+    #[deprecated(note = "use list_with_cursors")]
+    fn read_dir_with_cursors(
+        &self,
+        path: impl AsRef<Path>,
+        cursor: Option<crate::api::DirectoryCursor>,
+        options: crate::api::ListDirOptions,
+    ) -> Result<(
+        Vec<crate::api::DirEntry>,
+        std::collections::HashMap<std::path::PathBuf, crate::api::DirectoryCursor>,
+    )> {
+        self.list_with_cursors(path, cursor, options)
+    }
+
+    #[doc(hidden)]
+    #[deprecated(note = "use walk_tree_ordered")]
+    fn visit_dirs_ordered(
+        &self,
+        root: impl AsRef<Path>,
+        options: crate::api::ListDirOptions,
+        order: impl FnMut(&crate::api::DirEntry, &crate::api::DirEntry) -> std::cmp::Ordering,
+        descend: impl FnMut(&crate::api::DirEntry) -> bool,
+        visitor: impl FnMut(DirectoryListing, usize) -> Result<crate::api::WalkControl>,
+    ) -> Result<crate::api::TraversalCompletion> {
+        self.walk_tree_ordered(root, options, order, descend, visitor)
+    }
+
+    #[doc(hidden)]
+    #[deprecated(note = "use walk_pages")]
+    fn visit_dir_pages<C: Into<crate::api::ListDirControl>>(
+        &self,
+        paths: &[impl AsRef<Path>],
+        options: crate::api::ListDirOptions,
+        callback: impl FnMut(usize, DirectoryListing) -> Result<C>,
+    ) -> std::result::Result<Vec<crate::api::TraversalCompletion>, crate::IndexedError> {
+        self.walk_pages(paths, options, callback)
+    }
 }
 
 impl<C: Vfsi + ?Sized> VfsiExt for C {}
