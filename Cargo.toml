@@ -16,7 +16,7 @@ resolver = "2"
 [workspace.dependencies]
 bitfields = "3.2.4"
 libc = "0.2.191"
-libntirpc-sys = "0.3.8"
+libntirpc-sys = "0.3.9"
 nfsv41-sys = { path = "crates/nfsv41-sys", version = "0.1.21" }
 vfsi-core = { path = "crates/vfsi-core", version = "0.5.9" }
 vfsi-posix = { path = "crates/vfsi-posix", version = "0.5.9" }
