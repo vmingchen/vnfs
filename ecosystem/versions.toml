@@ -5,17 +5,17 @@ schema_version = 1
 [platform]
 canonical = "https://github.com/vmingchen/vnfs"
 mirror = "https://github.com/vfsi/vfsi"
-code_revision = "64d18af32a91966a42c2e8b6cfda608392157ebc"
+code_revision = "d783d78cbca6a7f3547403b76d946faf8315ca8d"
 
 [rust]
 nfsv41-sys = { version = "0.1.21", revision = "bd1bc936a93014aaf84bfe37fe97ba2fa3ae1cfd" }
-vfsi-core = { version = "0.5.9", revision = "64d18af32a91966a42c2e8b6cfda608392157ebc" }
-vfsi-nfs = { version = "0.5.9", revision = "64d18af32a91966a42c2e8b6cfda608392157ebc" }
-vfsi-posix = { version = "0.5.9", revision = "64d18af32a91966a42c2e8b6cfda608392157ebc" }
+vfsi-core = { version = "0.6.0", revision = "d783d78cbca6a7f3547403b76d946faf8315ca8d" }
+vfsi-nfs = { version = "0.6.0", revision = "d783d78cbca6a7f3547403b76d946faf8315ca8d" }
+vfsi-posix = { version = "0.6.0", revision = "d783d78cbca6a7f3547403b76d946faf8315ca8d" }
 vfsi-smb = { version = "0.5.9", revision = "64d18af32a91966a42c2e8b6cfda608392157ebc" }
-vfsi-sync = { version = "0.5.9", revision = "64d18af32a91966a42c2e8b6cfda608392157ebc" }
-vfsi-uring = { version = "0.5.9", revision = "64d18af32a91966a42c2e8b6cfda608392157ebc" }
-vnfs = { version = "0.0.48", revision = "64d18af32a91966a42c2e8b6cfda608392157ebc" }
+vfsi-sync = { version = "0.6.0", revision = "d783d78cbca6a7f3547403b76d946faf8315ca8d" }
+vfsi-uring = { version = "0.6.0", revision = "d783d78cbca6a7f3547403b76d946faf8315ca8d" }
+vnfs = { version = "0.0.49", revision = "d783d78cbca6a7f3547403b76d946faf8315ca8d" }
 
 [c]
 package = "vfsi-c"
