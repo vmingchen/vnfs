@@ -204,7 +204,7 @@ pub(super) use writes::write_open_files;
 /// | Method | Purpose |
 /// | --- | --- |
 /// | [`filesystem_stats`](Self::filesystem_stats) | Query the filesystem containing a path or open file. |
-/// | [`filesystem_stats_targets`](Self::filesystem_stats_targets) | Query the filesystem for each target in input order. |
+/// | [`filesystem_stats_targets`](Self::filesystem_stats_targets) | Query the filesystem for each path or open file in input order. |
 ///
 /// # Batches and operation descriptors
 ///
