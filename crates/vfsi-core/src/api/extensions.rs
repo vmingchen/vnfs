@@ -23,10 +23,11 @@ pub(super) use writes::write_open_files;
 ///
 /// # Methods by task
 ///
-/// - [Read](#read-file-contents) · [Write](#write-and-replace-files) · [Query metadata](#query-metadata)
+/// - [Read](#read-file-contents) · [Write](#write-and-replace-files) · [File attributes](#file-attributes)
 /// - [Traverse](#list-and-traverse-directories) · [Open and close](#open-and-close-files) · [Stream](#stream-file-contents)
 /// - [Create directories](#create-directories) · [Copy and rename](#copy-and-rename) · [Remove](#remove-files-and-directories)
 /// - [Modify metadata](#modify-metadata) · [Links](#work-with-links) · [I/O and sync](#use-handles-and-synchronize-data)
+/// - [Filesystem information](#filesystem-information)
 ///
 /// ## Read file contents
 ///
@@ -56,19 +57,17 @@ pub(super) use writes::write_open_files;
 /// | [`replace_files`](Self::replace_files) | Publish multiple files with a separate atomic rename for each. |
 /// | [`replace_files_with_options`](Self::replace_files_with_options) | Share permissions, sync, and overwrite settings across file replacements. |
 ///
-/// ## Query metadata
+/// ## File attributes
 ///
-/// Choose file attributes or statistics about the containing filesystem.
+/// Use `attrs` for the target of a symlink and `symlink_attrs` for the link itself.
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`attrs`](Self::attrs) | Read standard metadata for one path or open file. |
+/// | [`attrs`](Self::attrs) | Read file attributes like `stat(2)` for a path or `fstat(2)` for an open file. |
 /// | [`attrs_with_options`](Self::attrs_with_options) | Select metadata fields and symlink handling for one target. |
 /// | [`attrs_targets`](Self::attrs_targets) | Read standard metadata for multiple paths or open files. |
 /// | [`attrs_targets_with_options`](Self::attrs_targets_with_options) | Select metadata fields and symlink handling for multiple targets. |
-/// | [`symlink_attrs`](Self::symlink_attrs) | Inspect the final directory entry without following a symbolic link. |
-/// | [`statfs`](Self::statfs) | Query filesystem statistics for one path or open file. |
-/// | [`statfs_targets`](Self::statfs_targets) | Query filesystem statistics for multiple paths or open files. |
+/// | [`symlink_attrs`](Self::symlink_attrs) | Read attributes without following the final symlink, like `lstat(2)`. |
 ///
 /// ## List and traverse directories
 ///
@@ -197,6 +196,15 @@ pub(super) use writes::write_open_files;
 /// | [`sync_data`](Self::sync_data) | Synchronize one open file’s data. |
 /// | [`sync_all`](Self::sync_all) | Synchronize one open file’s data and metadata. |
 /// | [`sync_files`](Self::sync_files) | Synchronize multiple open files with the same sync mode. |
+///
+/// ## Filesystem information
+///
+/// Use these methods for capacity, free space, and limits of the containing filesystem.
+///
+/// | Method | Purpose |
+/// | --- | --- |
+/// | [`filesystem_stats`](Self::filesystem_stats) | Query the filesystem containing a path or open file. |
+/// | [`filesystem_stats_targets`](Self::filesystem_stats_targets) | Query the filesystem for each target in input order. |
 ///
 /// # Batches and operation descriptors
 ///
@@ -635,10 +643,10 @@ pub trait VfsiExt: Vfsi {
         super::replace::replace_files(self, entries, options)
     }
 
-    // Query metadata --------------------------------------------------------------
-    // Choose file attributes or statistics about the containing filesystem.
+    // File attributes --------------------------------------------------------------
+    // Use `attrs` for the target of a symlink and `symlink_attrs` for the link itself.
 
-    /// Read standard metadata for one path or open file.
+    /// Read file attributes like `stat(2)` for a path or `fstat(2)` for an open file.
     ///
     /// Paths follow the final symlink. Use [`Self::symlink_attrs`] to inspect
     /// the link itself. To query a file after a rename, pass its open handle
@@ -652,6 +660,7 @@ pub trait VfsiExt: Vfsi {
     /// # Ok(())
     /// # }
     /// ```
+    #[doc(alias = "stat", alias = "fstat")]
     fn attrs(&self, path: impl AsTarget<Self::File>) -> Result<Attrs> {
         attrs_query(self, path, crate::api::AttrsOptions::new(), "attrs")
     }
@@ -715,7 +724,7 @@ pub trait VfsiExt: Vfsi {
         )
     }
 
-    /// Inspect the final directory entry without following a symbolic link.
+    /// Read attributes without following the final symlink, like `lstat(2)`.
     ///
     /// Ancestor components can still follow symlinks. Use
     /// [`Self::attrs_with_options`] with [`AttrsOptions::nofollow`](crate::api::AttrsOptions::nofollow)
@@ -729,6 +738,7 @@ pub trait VfsiExt: Vfsi {
     /// # Ok(())
     /// # }
     /// ```
+    #[doc(alias = "lstat")]
     fn symlink_attrs(&self, path: impl AsRef<Path>) -> Result<Attrs> {
         attrs_query(
             self,
@@ -736,26 +746,6 @@ pub trait VfsiExt: Vfsi {
             crate::api::AttrsOptions::nofollow(crate::api::Attributes::stat()),
             "symlink_attrs",
         )
-    }
-
-    /// Query filesystem statistics for one path or open file.
-    fn statfs(&self, target: impl AsTarget<Self::File>) -> Result<crate::FilesystemStats> {
-        single_completion(
-            self.statfs_targets(&[target])
-                .map_err(crate::IndexedError::into_cause)?,
-            "statfs backend",
-        )
-    }
-
-    /// Query filesystem statistics for multiple paths or open files.
-    ///
-    /// This returns the first error in input order. Use [`Vfsi::vstatfs`] to keep successful
-    /// results alongside failures.
-    fn statfs_targets(
-        &self,
-        targets: &[impl AsTarget<Self::File>],
-    ) -> std::result::Result<Vec<crate::FilesystemStats>, crate::IndexedError> {
-        crate::internal::collect_vec_result(self.vstatfs(targets), targets.len())
     }
 
     // List and traverse directories -----------------------------------------------
@@ -2368,6 +2358,48 @@ pub trait VfsiExt: Vfsi {
         mode: crate::api::SyncMode,
     ) -> std::result::Result<(), crate::IndexedError> {
         crate::internal::collect_vec_result(self.vfsync(files, mode), files.len()).map(|_| ())
+    }
+
+    // Filesystem information ------------------------------------------------------
+    // Query capacity, free space, and limits of the containing filesystem.
+
+    /// Query the filesystem containing a path or open file.
+    ///
+    /// Use this for capacity, free space, and filesystem limits. For the size,
+    /// permissions, or timestamps of the file itself, use [`Self::attrs`].
+    /// Fields the backend cannot report return `None`.
+    ///
+    /// ```no_run
+    /// use vfsi_core::api::{Vfsi, VfsiExt};
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// let file = fs.attrs("/data/report.txt")?;
+    /// let volume = fs.filesystem_stats("/data/report.txt")?;
+    /// println!("File size: {:?} bytes", file.len());
+    /// println!("Available space: {:?} bytes", volume.available_bytes());
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[doc(alias = "statfs", alias = "statvfs")]
+    fn filesystem_stats(
+        &self,
+        target: impl AsTarget<Self::File>,
+    ) -> Result<crate::FilesystemStats> {
+        single_completion(
+            self.filesystem_stats_targets(&[target])
+                .map_err(crate::IndexedError::into_cause)?,
+            "statfs backend",
+        )
+    }
+
+    /// Query the filesystem for each path or open file in input order.
+    ///
+    /// This returns the first error in input order. Use [`Vfsi::vstatfs`] to keep successful
+    /// results alongside failures.
+    fn filesystem_stats_targets(
+        &self,
+        targets: &[impl AsTarget<Self::File>],
+    ) -> std::result::Result<Vec<crate::FilesystemStats>, crate::IndexedError> {
+        crate::internal::collect_vec_result(self.vstatfs(targets), targets.len())
     }
 
     // Source compatibility for the published 0.0.47 coreutils and findutils

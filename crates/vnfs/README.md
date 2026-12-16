@@ -56,8 +56,7 @@ can span several RPCs to respect the server's limits.
 | Read complete files | `read` | `read_files` |
 | Write directly to files | `write` | `write_files` |
 | Publish each file by atomic rename | `replace` | `replace_files` |
-| Read metadata | `attrs` | `attrs_targets` |
-| Query filesystem statistics | `statfs` | `statfs_targets` |
+| Read file attributes (`stat(2)`) | `attrs` | `attrs_targets` |
 | Collect immediate children | `list` | `list_dirs` |
 | Collect directory listings recursively | `tree` | `tree_dirs` |
 | Process directory entries or pages incrementally | `walk` | `walk_pages` |
@@ -72,6 +71,7 @@ can span several RPCs to respect the server's limits.
 | Create symbolic links | `symlink` | `symlinks` |
 | Read symbolic link targets | `read_link` | `read_links` |
 | Create hard links | `hard_link` | `hard_links` |
+| Query filesystem capacity and limits | `filesystem_stats` | `filesystem_stats_targets` |
 
 - **Copying** — `copy_files` takes `(source, destination)` pairs.
   Use `helpers::copy_tree` for a directory tree or `helpers::copy_items`

@@ -45,8 +45,7 @@ including `/src` itself. Use `walk` to process entries as you go.
 | [Read complete files](files/index.html#bulk-files) | [`read`](VfsiExt::read) | [`read_files`](VfsiExt::read_files) |
 | Write directly to files | [`write`](VfsiExt::write) | [`write_files`](VfsiExt::write_files) |
 | Publish each file by atomic rename | [`replace`](VfsiExt::replace) | [`replace_files`](VfsiExt::replace_files) |
-| Read metadata | [`attrs`](VfsiExt::attrs) | [`attrs_targets`](VfsiExt::attrs_targets) |
-| Query filesystem statistics | [`statfs`](VfsiExt::statfs) | [`statfs_targets`](VfsiExt::statfs_targets) |
+| Read file attributes (`stat(2)`) | [`attrs`](VfsiExt::attrs) | [`attrs_targets`](VfsiExt::attrs_targets) |
 | Collect immediate children | [`list`](VfsiExt::list) | [`list_dirs`](VfsiExt::list_dirs) |
 | Collect directory listings recursively | [`tree`](VfsiExt::tree) | [`tree_dirs`](VfsiExt::tree_dirs) |
 | [Process directory entries or pages incrementally](directory/index.html#runnable-example) | [`walk`](VfsiExt::walk) | [`walk_pages`](VfsiExt::walk_pages) |
@@ -61,12 +60,13 @@ including `/src` itself. Use `walk` to process entries as you go.
 | Create symbolic links | [`symlink`](VfsiExt::symlink) | [`symlinks`](VfsiExt::symlinks) |
 | Read symbolic link targets | [`read_link`](VfsiExt::read_link) | [`read_links`](VfsiExt::read_links) |
 | Create hard links | [`hard_link`](VfsiExt::hard_link) | [`hard_links`](VfsiExt::hard_links) |
+| Query filesystem capacity and limits | [`filesystem_stats`](VfsiExt::filesystem_stats) | [`filesystem_stats_targets`](VfsiExt::filesystem_stats_targets) |
 
 Use [`files::OpenOptions`] with [`VfsiExt::open_with_options`] for one path or
 [`VfsiExt::open_files_with_options`] for several paths with shared flags.
 
 A target can be a path or an open file. Use [`files::Target`] to mix both
-in a call to `attrs_targets` or `statfs_targets`. Methods ending in `_batch`
+in a call to `attrs_targets` or `filesystem_stats_targets`. Methods ending in `_batch`
 take operation descriptors, such as [`files::OpenOp`] for [`VfsiExt::open_batch`].
 
 `copy_files` takes `(source, destination)` pairs. For a directory, use

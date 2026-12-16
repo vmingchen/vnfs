@@ -4158,8 +4158,13 @@ fn filesystem_statistics_validate_backend_shape_and_isolate_invalid_handles() {
             ..Default::default()
         });
         assert!(
-            vfsi_core::transport_kind(client.statfs_targets(&["/a", "/b"]).unwrap_err().cause())
-                .is_some()
+            vfsi_core::transport_kind(
+                client
+                    .filesystem_stats_targets(&["/a", "/b"])
+                    .unwrap_err()
+                    .cause()
+            )
+            .is_some()
         );
     }
     let client = FsClient::new(ScalarOnly {
@@ -4167,13 +4172,18 @@ fn filesystem_statistics_validate_backend_shape_and_isolate_invalid_handles() {
         ..Default::default()
     });
     assert!(
-        vfsi_core::transport_kind(client.statfs_targets(&["/a", "/b"]).unwrap_err().cause())
-            .is_some()
+        vfsi_core::transport_kind(
+            client
+                .filesystem_stats_targets(&["/a", "/b"])
+                .unwrap_err()
+                .cause()
+        )
+        .is_some()
     );
     let backend = ScalarOnly::default();
     let calls = backend.stats_calls.clone();
     let client = FsClient::new(backend);
-    client.statfs_targets(&[] as &[&str]).unwrap();
+    client.filesystem_stats_targets(&[] as &[&str]).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let mut file = client.open("/file").unwrap();
     file.try_close().unwrap();
@@ -4182,7 +4192,10 @@ fn filesystem_statistics_validate_backend_shape_and_isolate_invalid_handles() {
         vfsi_sync::Target::File(&file),
     ];
     assert_eq!(
-        client.statfs_targets(&targets).unwrap_err().index(),
+        client
+            .filesystem_stats_targets(&targets)
+            .unwrap_err()
+            .index(),
         Some(1)
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -4193,7 +4206,10 @@ fn filesystem_statistics_validate_backend_shape_and_isolate_invalid_handles() {
         vfsi_sync::Target::File(&foreign),
     ];
     assert_eq!(
-        client.statfs_targets(&targets).unwrap_err().index(),
+        client
+            .filesystem_stats_targets(&targets)
+            .unwrap_err()
+            .index(),
         Some(1)
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);

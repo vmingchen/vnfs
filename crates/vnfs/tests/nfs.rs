@@ -6531,7 +6531,7 @@ fn filesystem_stats_nfs_vectors() {
     let mut files = fs.open_files(&paths).unwrap();
     let targets: Vec<_> = files.iter().map(vnfs::files::Target::File).collect();
     let _ = vfsi_nfs::compound::thread_compound_stats();
-    let stats = fs.statfs_targets(&targets).unwrap();
+    let stats = fs.filesystem_stats_targets(&targets).unwrap();
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
     assert!(
         compounds < 16,

@@ -323,7 +323,7 @@ pub trait Vfsi {
     ///
     /// Outcomes follow input order even if execution does not. Outer errors reject the call
     /// before dispatch. One failed query leaves independent results available. Use
-    /// [`statfs_targets`](super::VfsiExt::statfs_targets) if every query must succeed.
+    /// [`filesystem_stats_targets`](super::VfsiExt::filesystem_stats_targets) if every query must succeed.
     fn vstatfs(
         &self,
         targets: &[impl AsTarget<Self::File>],

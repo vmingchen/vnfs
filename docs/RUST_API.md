@@ -378,10 +378,10 @@ backend-defined. A missing path or invalid handle does not suppress independent
 siblings. OpError retains its native cause and distinguishes NotAttempted,
 Failed and Unknown completion; vector position identifies the input.
 
-`VfsiExt::statfs_targets` and `VfsiExt::attrs_targets` collect all values or return the
+`VfsiExt::filesystem_stats_targets` and `VfsiExt::attrs_targets` collect all values or return the
 first error in input order after execution finishes. Use the vector methods
-when recovery depends on the other outcomes or completion information. The
-singular `statfs` helper applies the same policy to one target.
+when recovery depends on the other outcomes or completion information. For one
+target, use `attrs` for file metadata or `filesystem_stats` for capacity and limits.
 
 ### Filesystem capacity and limits
 
@@ -746,7 +746,8 @@ Plural names describe the objects being processed. Methods ending in
 | Former `VfsiExt` method | Replacement |
 | --- | --- |
 | `attrs_batch` | `attrs_targets_with_options` or `attrs_targets` for defaults |
-| `statfs_batch` | `statfs_targets` for paths, open files or both |
+| `statfs` | `filesystem_stats` for the containing filesystem |
+| `statfs_targets` or `statfs_batch` | `filesystem_stats_targets` for paths, open files or both |
 | `rename_batch(pairs, mode)` | `rename_paths_with_options(pairs, mode)`, or `rename_paths(pairs)` for ordinary replacement |
 | `symlink_batch` | `symlinks` |
 | `hard_link_batch` | `hard_links` |
@@ -823,7 +824,7 @@ for outcome in fs.vempty_trees(&handles, options)? {
 | `visit_entries_with_options` | `walk_entries` |
 | `getattrs_all` | `attrs_targets_with_options` |
 | `setattrs_all` | `set_attrs_batch` |
-| `statfs_all` | `statfs_targets` |
+| `statfs_all` | `filesystem_stats_targets` |
 | `mkdirs_all` | `create_dir_batch` |
 | `copies_all` or `copy_batch` | `copy_files_with_options`, or `copy_files` with default options |
 | `renames_all` | `rename_paths_with_options` |

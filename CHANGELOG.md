@@ -5,6 +5,10 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Rename `VfsiExt::statfs` and `statfs_targets` to `filesystem_stats` and
+  `filesystem_stats_targets`. Use `attrs` for file metadata (`stat(2)`).
+  The low-level `Vfsi::vstatfs` method is unchanged.
+
 - Consolidated the local filesystem backend in `vfsi-posix`. Replace
   `vfsi-local` dependencies with `vfsi-posix` and use
   `vfsi_posix::PosixBackend` in place of `vfsi_local::LocalBackend`.

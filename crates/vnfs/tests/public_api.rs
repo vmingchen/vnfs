@@ -734,7 +734,7 @@ fn filesystem_stats_local_and_routed_handles() {
         &vnfs::mounted::Auto::new(root.path()).unwrap(),
         "/auto",
     );
-    let stats = mounted.statfs("/").unwrap();
+    let stats = mounted.filesystem_stats("/").unwrap();
     assert!(stats.fragment_size().unwrap() > 0);
     assert!(stats.block_size().unwrap() > 0);
     assert_eq!(stats.read_only(), Some(false));
@@ -746,13 +746,16 @@ fn filesystem_stats_local_and_routed_handles() {
     let file = mounted.open("/local/renamed").unwrap();
     mounted.remove_file("/local/renamed").unwrap();
     assert_eq!(
-        mounted.statfs(Target::File(&file)).unwrap().total_bytes(),
+        mounted
+            .filesystem_stats(Target::File(&file))
+            .unwrap()
+            .total_bytes(),
         stats.total_bytes()
     );
     file.close().unwrap();
     std::os::unix::fs::symlink("local/stats-1", root.path().join("symlink")).unwrap();
     assert_eq!(
-        mounted.statfs("/symlink").unwrap().total_bytes(),
+        mounted.filesystem_stats("/symlink").unwrap().total_bytes(),
         stats.total_bytes()
     );
     // Compare static values against the POSIX source independently.

@@ -231,7 +231,7 @@ fn stable_targets<C: Vfsi>(fs: &C, other: &C) {
     assert_eq!(fs.attrs_targets(&targets).unwrap()[0].len(), Some(8));
     assert_eq!(targets[0].calls.get(), 1);
     targets[0].calls.set(0);
-    assert_eq!(fs.statfs_targets(&targets).unwrap().len(), 1);
+    assert_eq!(fs.filesystem_stats_targets(&targets).unwrap().len(), 1);
     assert_eq!(targets[0].calls.get(), 1);
     let updates = [SetAttrsOp::new(ChangingTarget::new(
         Target::File(&file),
@@ -256,7 +256,7 @@ fn stable_targets<C: Vfsi>(fs: &C, other: &C) {
     );
     assert_eq!(targets[0].calls.get(), 1);
     targets[0].calls.set(0);
-    let error = fs.statfs_targets(&targets).unwrap_err();
+    let error = fs.filesystem_stats_targets(&targets).unwrap_err();
     assert_eq!(
         vfsi_core::internal::errors::path(error.cause()),
         Some(missing)
