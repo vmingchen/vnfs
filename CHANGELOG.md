@@ -5,10 +5,18 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-16 — vnfs 0.0.49
+
+This release includes vfsi-core, vfsi-sync, vfsi-posix, vfsi-nfs, and
+vfsi-uring 0.5.10. The Rust API is still evolving and includes breaking changes.
+
+- Require libntirpc-sys 0.3.9 for NFS and refresh Rust dependencies.
+- Preserve per-operation errors in mixed batches and reuse parent path
+  mappings for sibling paths when the final symlink is left unresolved.
+
 - Rename `VfsiExt::statfs` and `statfs_targets` to `filesystem_stats` and
   `filesystem_stats_targets`. Use `attrs` for file metadata (`stat(2)`).
   The low-level `Vfsi::vstatfs` method is unchanged.
-
 - Consolidated the local filesystem backend in `vfsi-posix`. Replace
   `vfsi-local` dependencies with `vfsi-posix` and use
   `vfsi_posix::PosixBackend` in place of `vfsi_local::LocalBackend`.
