@@ -5,6 +5,10 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Add `VfsiExt::chmod_targets`, `chown_targets`, and `truncate_targets` to apply
+  the same change to multiple paths or open files. Rename `touch_files` to
+  `touch_targets` to reflect the same support for mixed targets.
+
 ## 2026-12-16 — vfsi-c 0.3.33 and vfsi-smb 0.6.0
 
 The C SDK now uses VFSI 0.6.0 for NFS, SMB, and POSIX. The C ABI remains v3.

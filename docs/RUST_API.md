@@ -232,7 +232,15 @@ supporting atomic no-replace. File sync does not sync the parent directory.
 A lost rename reply can leave the outcome uncertain. Check destinations
 before retrying. Cleanup of temporary files is best effort.
 
-Use `touch` for one existing file or `touch_files` for several. Both follow
+Use `chmod_targets` for permissions, `chown_targets` for ownership, and
+`truncate_targets` for file length. Each applies one change to multiple paths
+or open handles. Paths follow the final symlink. With `chown_targets`, pass
+`None` to leave the owner or group unchanged. Use `set_attrs_batch` for
+different changes per target. These helpers report the first error in input
+order. Other changes may have succeeded, so use `vsetattrs` when you need
+each outcome.
+
+Use `touch` for one existing file or `touch_targets` for several. Both follow
 symlinks and update only the modification time. Each batch uses one timestamp
 from the client's clock. Missing files are left uncreated.
 
@@ -746,6 +754,7 @@ Plural names describe the objects being processed. Methods ending in
 | Former `VfsiExt` method | Replacement |
 | --- | --- |
 | `attrs_batch` | `attrs_targets_with_options` or `attrs_targets` for defaults |
+| `touch_files` | `touch_targets` for paths, open files or both |
 | `statfs` | `filesystem_stats` for the containing filesystem |
 | `statfs_targets` or `statfs_batch` | `filesystem_stats_targets` for paths, open files or both |
 | `rename_batch(pairs, mode)` | `rename_paths_with_options(pairs, mode)`, or `rename_paths(pairs)` for ordinary replacement |

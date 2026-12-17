@@ -39,6 +39,7 @@ struct PortableFs {
     shape: Cell<u8>,
     tree: Cell<bool>,
     metadata: Cell<usize>,
+    updates: RefCell<Vec<Vec<SetAttrsOp<()>>>>,
     page_calls: Cell<usize>,
     closed: Cell<usize>,
     waves: RefCell<Vec<Vec<PathBuf>>>,
@@ -80,6 +81,9 @@ impl Vfsi for PortableFs {
         &self,
         updates: &[vfsi_core::SetAttrsOp<impl vfsi_core::AsTarget<Self::File>>],
     ) -> vfsi_core::VecResult<()> {
+        self.updates
+            .borrow_mut()
+            .push(updates.iter().map(|op| op.with_target(())).collect());
         Ok(updates.iter().map(|_| Ok(())).collect())
     }
 
@@ -527,6 +531,73 @@ fn tree_fs() -> PortableFs {
         tree: Cell::new(true),
         ..Default::default()
     }
+}
+
+#[test]
+fn uniform_metadata_changes_use_one_vector_per_call() {
+    let fs = PortableFs::default();
+    let file = TestFile;
+    let targets = [
+        Target::Path(Path::new("a")),
+        Target::file(&file),
+        Target::Path(Path::new("b")),
+    ];
+    let mode = Permissions::from_mode(0o640);
+    fs.chmod_targets(&targets, mode).unwrap();
+    fs.chown_targets(&targets, Some(42), None).unwrap();
+    fs.chown_targets(&targets, None, Some(7)).unwrap();
+    fs.chown_targets(&targets, Some(42), Some(7)).unwrap();
+    fs.truncate_targets(&targets, 0).unwrap();
+    fs.touch_targets(&targets).unwrap();
+    let batches = fs.updates.take();
+    let [modes, owners, groups, both, lengths, times] = batches.as_slice() else {
+        panic!("expected one batch per update");
+    };
+    assert!(batches.iter().all(|batch| batch.len() == targets.len()));
+    for op in modes {
+        assert_eq!(op.requested_permissions(), Some(mode));
+    }
+    for (batch, ids) in [
+        (owners, (Some(42), None)),
+        (groups, (None, Some(7))),
+        (both, (Some(42), Some(7))),
+    ] {
+        for op in batch {
+            assert_eq!((op.requested_uid(), op.requested_gid()), ids);
+        }
+    }
+    assert!(lengths.iter().all(|op| op.requested_len() == Some(0)));
+    let timestamp = times[0].requested_modified().unwrap();
+    assert!(
+        times
+            .iter()
+            .all(|op| op.requested_modified() == Some(timestamp))
+    );
+}
+
+#[test]
+fn empty_metadata_updates_skip_dispatch() {
+    let fs = PortableFs::default();
+    let mode = Permissions::from_mode(0o640);
+    let empty: &[&str] = &[];
+    fs.chmod_targets(empty, mode).unwrap();
+    fs.chown_targets(empty, None, Some(42)).unwrap();
+    fs.truncate_targets(empty, 1).unwrap();
+    fs.touch_targets(empty).unwrap();
+    assert!(fs.updates.borrow().is_empty());
+}
+
+#[test]
+fn single_target_metadata_needs_no_extra_descriptor_allocation() {
+    let fs = PortableFs::default();
+    // Reserve the mock's recording space outside the measured calls.
+    fs.updates.borrow_mut().reserve(3);
+    let op = SetAttrsOp::new("a").len(0);
+    let (_, direct, _) = allocation::measure(|| fs.set_attrs_batch(&[op]).unwrap());
+    let (_, scalar, _) = allocation::measure(|| fs.truncate("a", 0).unwrap());
+    let (_, single, _) = allocation::measure(|| fs.truncate_targets(&["a"], 0).unwrap());
+    assert_eq!(scalar, direct);
+    assert_eq!(single, direct);
 }
 
 #[test]

@@ -56,7 +56,10 @@ including `/src` itself. Use `walk` to process entries as you go.
 | Copy file contents | [`copy`](VfsiExt::copy) | [`copy_files`](VfsiExt::copy_files) |
 | Move or rename entries | [`rename`](VfsiExt::rename) | [`rename_paths`](VfsiExt::rename_paths) |
 | [Remove files or directories](nfs/index.html#recursive-removal-and-races) | [`remove`](VfsiExt::remove) | [`remove_paths`](VfsiExt::remove_paths) |
-| Set modification time to now | [`touch`](VfsiExt::touch) | [`touch_files`](VfsiExt::touch_files) |
+| Set modification time to now | [`touch`](VfsiExt::touch) | [`touch_targets`](VfsiExt::touch_targets) |
+| Set file length | [`truncate`](VfsiExt::truncate) | [`truncate_targets`](VfsiExt::truncate_targets) |
+| Change permissions | [`chmod`](VfsiExt::chmod) | [`chmod_targets`](VfsiExt::chmod_targets) |
+| Change owner or group | [`chown`](VfsiExt::chown) | [`chown_targets`](VfsiExt::chown_targets) |
 | Create symbolic links | [`symlink`](VfsiExt::symlink) | [`symlinks`](VfsiExt::symlinks) |
 | Read symbolic link targets | [`read_link`](VfsiExt::read_link) | [`read_links`](VfsiExt::read_links) |
 | Create hard links | [`hard_link`](VfsiExt::hard_link) | [`hard_links`](VfsiExt::hard_links) |
@@ -66,7 +69,9 @@ Use [`files::OpenOptions`] with [`VfsiExt::open_with_options`] for one path or
 [`VfsiExt::open_files_with_options`] for several paths with shared flags.
 
 A target can be a path or an open file. Use [`files::Target`] to mix both
-in a call to `attrs_targets` or `filesystem_stats_targets`. Methods ending in `_batch`
+in any `_targets` call. Metadata updates such as [`VfsiExt::chmod_targets`]
+apply the same change to every target. Use [`VfsiExt::set_attrs_batch`] for
+different changes per target. Methods ending in `_batch`
 take operation descriptors, such as [`files::OpenOp`] for [`VfsiExt::open_batch`].
 
 `copy_files` takes `(source, destination)` pairs. For a directory, use

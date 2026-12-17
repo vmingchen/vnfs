@@ -162,15 +162,19 @@ pub(super) use writes::write_open_files;
 ///
 /// ## Modify metadata
 ///
-/// Change one property or combine updates in a batch.
+/// Use `_targets` to apply the same change to paths, open files, or both.
+/// Use [`set_attrs_batch`](Self::set_attrs_batch) for different changes per target.
 ///
 /// | Method | Purpose |
 /// | --- | --- |
 /// | [`touch`](Self::touch) | Set one existing file’s modification time to the client’s current time. |
-/// | [`touch_files`](Self::touch_files) | Set multiple files’ modification times to the same client timestamp. |
+/// | [`touch_targets`](Self::touch_targets) | Set multiple files’ modification times to the same client timestamp. |
 /// | [`truncate`](Self::truncate) | Shrink or extend a file to the requested length. |
+/// | [`truncate_targets`](Self::truncate_targets) | Shrink or extend multiple files to the same length. |
 /// | [`chmod`](Self::chmod) | Change the permissions of a path or open file. |
+/// | [`chmod_targets`](Self::chmod_targets) | Apply the same permissions to multiple paths or open files. |
 /// | [`chown`](Self::chown) | Change the owner, group, or both for a path or open file. |
+/// | [`chown_targets`](Self::chown_targets) | Set the same owner, group, or both on multiple paths or open files. |
 /// | [`set_attrs_batch`](Self::set_attrs_batch) | Apply individual metadata changes to multiple paths or handles. |
 ///
 /// ## Work with links
@@ -2149,7 +2153,7 @@ pub trait VfsiExt: Vfsi {
     }
 
     // Modify metadata -------------------------------------------------------------
-    // Change one property or combine updates in a batch.
+    // Apply a shared change to multiple targets or specify individual changes.
 
     /// Set one existing file’s modification time to the client’s current time.
     ///
@@ -2165,7 +2169,7 @@ pub trait VfsiExt: Vfsi {
     /// # }
     /// ```
     fn touch(&self, target: impl AsTarget<Self::File>) -> Result<()> {
-        self.set_attrs_batch(&[SetAttrsOp::new(target).modified(std::time::SystemTime::now())])
+        self.touch_targets(&[target])
             .map_err(crate::IndexedError::into_cause)
     }
 
@@ -2178,26 +2182,39 @@ pub trait VfsiExt: Vfsi {
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
     /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// fs.touch_files(&["/a.csv", "/b.csv"])?;
+    /// fs.touch_targets(&["/a.csv", "/b.csv"])?;
     /// # Ok(())
     /// # }
     /// ```
-    fn touch_files(
+    fn touch_targets(
         &self,
         targets: &[impl AsTarget<Self::File>],
     ) -> std::result::Result<(), crate::IndexedError> {
-        let now = std::time::SystemTime::now();
-        let updates: Vec<_> = targets
-            .iter()
-            .map(|target| SetAttrsOp::new(target.as_target()).modified(now))
-            .collect();
-        self.set_attrs_batch(&updates)
+        update_targets(
+            self,
+            targets,
+            SetAttrsOp::new(()).modified(std::time::SystemTime::now()),
+        )
     }
 
     /// Shrink or extend a file to the requested length.
     fn truncate(&self, target: impl AsTarget<Self::File>, len: u64) -> Result<()> {
-        self.set_attrs_batch(&[SetAttrsOp::new(target).len(len)])
+        self.truncate_targets(&[target], len)
             .map_err(crate::IndexedError::into_cause)
+    }
+
+    /// Shrink or extend multiple files to the same length.
+    ///
+    /// A length of zero empties each file. Open handles require write access.
+    /// Paths follow the final symlink.
+    /// Returns the first error in input order. Later changes may have succeeded.
+    /// Use [`Vfsi::vsetattrs`] to inspect every outcome.
+    fn truncate_targets(
+        &self,
+        targets: &[impl AsTarget<Self::File>],
+        len: u64,
+    ) -> std::result::Result<(), crate::IndexedError> {
+        update_targets(self, targets, SetAttrsOp::new(()).len(len))
     }
 
     /// Change the permissions of a path or open file.
@@ -2206,8 +2223,31 @@ pub trait VfsiExt: Vfsi {
         target: impl AsTarget<Self::File>,
         permissions: crate::api::Permissions,
     ) -> Result<()> {
-        self.set_attrs_batch(&[SetAttrsOp::new(target).permissions(permissions)])
+        self.chmod_targets(&[target], permissions)
             .map_err(crate::IndexedError::into_cause)
+    }
+
+    /// Apply the same permissions to multiple paths or open files.
+    ///
+    /// Paths follow the final symlink.
+    /// Returns the first error in input order. Later changes may have succeeded.
+    /// Use [`Vfsi::vsetattrs`] to inspect every outcome.
+    ///
+    /// ```no_run
+    /// use vfsi_core::api::{Permissions, Target, Vfsi, VfsiExt};
+    /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> Result<(), vfsi_core::IndexedError> {
+    /// let path = "/data/report.csv";
+    /// let targets = [Target::path(&path), Target::file(file)];
+    /// fs.chmod_targets(&targets, Permissions::from_mode(0o640))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn chmod_targets(
+        &self,
+        targets: &[impl AsTarget<Self::File>],
+        permissions: crate::api::Permissions,
+    ) -> std::result::Result<(), crate::IndexedError> {
+        update_targets(self, targets, SetAttrsOp::new(()).permissions(permissions))
     }
 
     /// Change the owner, group, or both for a path or open file.
@@ -2221,15 +2261,30 @@ pub trait VfsiExt: Vfsi {
         uid: Option<u32>,
         gid: Option<u32>,
     ) -> Result<()> {
-        let mut op = SetAttrsOp::new(target);
+        self.chown_targets(&[target], uid, gid)
+            .map_err(crate::IndexedError::into_cause)
+    }
+
+    /// Set the same owner, group, or both on multiple paths or open files.
+    ///
+    /// `None` leaves the corresponding ID unchanged. Use `None` instead of
+    /// `u32::MAX`, which is invalid. Paths follow the final symlink.
+    /// Returns the first error in input order. Later changes may have succeeded.
+    /// Use [`Vfsi::vsetattrs`] to inspect every outcome.
+    fn chown_targets(
+        &self,
+        targets: &[impl AsTarget<Self::File>],
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> std::result::Result<(), crate::IndexedError> {
+        let mut op = SetAttrsOp::new(());
         if let Some(uid) = uid {
             op = op.uid(uid);
         }
         if let Some(gid) = gid {
             op = op.gid(gid);
         }
-        self.set_attrs_batch(&[op])
-            .map_err(crate::IndexedError::into_cause)
+        update_targets(self, targets, op)
     }
 
     /// Apply individual metadata changes to multiple paths or handles.
@@ -2542,6 +2597,26 @@ fn require_directory<C: Vfsi + ?Sized>(fs: &C, path: &Path, operation: &'static 
     }
     Ok(())
 }
+
+fn update_targets<C: Vfsi + ?Sized>(
+    client: &C,
+    targets: &[impl AsTarget<C::File>],
+    change: SetAttrsOp<()>,
+) -> std::result::Result<(), crate::IndexedError> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    // Scalar helpers also come through here. Keep their descriptor on the stack.
+    if let [target] = targets {
+        return client.set_attrs_batch(&[change.with_target(target.as_target())]);
+    }
+    let updates: Vec<_> = targets
+        .iter()
+        .map(|target| change.with_target(target.as_target()))
+        .collect();
+    client.set_attrs_batch(&updates)
+}
+
 fn attrs_query<C: Vfsi + ?Sized>(
     client: &C,
     target: impl AsTarget<C::File>,

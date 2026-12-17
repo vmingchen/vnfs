@@ -89,6 +89,14 @@ pub fn check_many(fs: &impl Vfsi, directory: &str) {
         );
     }
     let missing = format!("{directory}/missing");
+    let mode = Permissions::from_mode(0o640);
+    let error = fs
+        .chmod_targets(&[&paths[0], &missing, &paths[1]], mode)
+        .unwrap_err();
+    assert_eq!(error.index(), Some(1));
+    for item in fs.attrs_targets_with_options(&paths[..2], options).unwrap() {
+        assert_eq!(item.permissions().unwrap().mode() & 0o777, 0o640);
+    }
     let error = fs
         .set_attrs_batch(&[
             vnfs::directory::SetAttrsOp::new(&paths[0]).len(7),
@@ -125,8 +133,8 @@ fn check_touch(fs: &impl Vfsi, directory: &str) {
     let attrs = fs.attrs_with_options(&first, times).unwrap();
     assert!((start..=SystemTime::now()).contains(&attrs.modified().unwrap()));
     assert_eq!(attrs.accessed(), Some(old));
-    fs.touch_files(&[] as &[&str]).unwrap();
-    fs.touch_files(&[&first, &second]).unwrap();
+    fs.touch_targets(&[] as &[&str]).unwrap();
+    fs.touch_targets(&[&first, &second]).unwrap();
     let attrs = fs
         .attrs_targets_with_options(&[&first, &second], times)
         .unwrap();
@@ -136,7 +144,7 @@ fn check_touch(fs: &impl Vfsi, directory: &str) {
     assert_eq!(fs.read(&first).unwrap(), b"one");
     assert_eq!(fs.read(&second).unwrap(), b"two");
 
-    let error = fs.touch_files(&[&first, &missing, &second]).unwrap_err();
+    let error = fs.touch_targets(&[&first, &missing, &second]).unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(error.cause().kind(), std::io::ErrorKind::NotFound);
     assert_eq!(
@@ -235,7 +243,7 @@ pub fn check_handles(fs: &impl Vfsi, directory: &str) {
     let handle = Target::file(&files[0]);
     let replacement = Target::path(&paths[0]);
     fs.touch(Target::file(&files[0])).unwrap();
-    fs.touch_files(&[handle, replacement]).unwrap();
+    fs.touch_targets(&[handle, replacement]).unwrap();
     let times = fs
         .attrs_targets_with_options(
             &[&renamed[0], &paths[0]],
@@ -279,12 +287,17 @@ pub fn check_handles(fs: &impl Vfsi, directory: &str) {
             & 0o7777,
         0o600
     );
+    let mixed = [Target::file(&files[0]), Target::path(&paths[0])];
+    fs.truncate_targets(&mixed, 0).unwrap();
+    fs.chmod_targets(&mixed, Permissions::from_mode(0o644))
+        .unwrap();
+    for item in fs.attrs_targets(&[&renamed[0], &paths[0]]).unwrap() {
+        assert_eq!(item.len(), Some(0));
+        assert_eq!(item.permissions().unwrap().mode() & 0o777, 0o644);
+    }
     files[1].try_close().unwrap();
     let error = fs
-        .set_attrs_batch(&[
-            vnfs::directory::SetAttrsOp::new(Target::File(&files[0])).len(5),
-            vnfs::directory::SetAttrsOp::new(Target::File(&files[1])).len(5),
-        ])
+        .truncate_targets(&[Target::file(&files[0]), Target::file(&files[1])], 5)
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(test_native_code(error.cause()), libc::EBADF as u32);
@@ -341,23 +354,13 @@ pub fn check_ownership(fs: &impl Vfsi, directory: &str) {
     let privileged = unsafe { libc::geteuid() } == 0;
     let new_uid = if privileged { 10001 } else { uid };
     let new_gid = if privileged { 10002 } else { gid };
-    let updates: Vec<_> = paths
-        .iter()
-        .map(|p| vnfs::directory::SetAttrsOp::new(p).uid(new_uid))
-        .collect();
-    fs.set_attrs_batch(&updates).unwrap();
+    fs.chown_targets(&paths, Some(new_uid), None).unwrap();
     for attrs in fs.attrs_targets_with_options(&paths, options).unwrap() {
         assert_eq!(attrs.uid(), Some(new_uid));
         assert_eq!(attrs.gid(), Some(gid));
         assert_eq!(attrs.len(), Some(9));
     }
-    fs.set_attrs_batch(
-        &paths
-            .iter()
-            .map(|p| vnfs::directory::SetAttrsOp::new(p).gid(new_gid))
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
+    fs.chown_targets(&paths, None, Some(new_gid)).unwrap();
     for attrs in fs.attrs_targets_with_options(&paths, options).unwrap() {
         assert_eq!(attrs.uid(), Some(new_uid));
         assert_eq!(attrs.gid(), Some(new_gid));
@@ -417,6 +420,11 @@ pub fn check_ownership(fs: &impl Vfsi, directory: &str) {
         .unwrap();
     assert_eq!(attrs(&link, false).uid(), Some(new_uid));
     assert_eq!(attrs(&paths[1], true).uid(), Some(uid));
+    let mixed = [Target::file(&files[0]), Target::path(&paths[0])];
+    fs.chown_targets(&mixed, Some(uid), Some(gid)).unwrap();
+    for item in fs.attrs_targets_with_options(&mixed, options).unwrap() {
+        assert_eq!((item.uid(), item.gid()), (Some(uid), Some(gid)));
+    }
     // Following chown must change the target without changing link ownership.
     fs.chown(&link, Some(uid), Some(gid)).unwrap();
     assert_eq!(attrs(&link, false).uid(), Some(new_uid));

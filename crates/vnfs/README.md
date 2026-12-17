@@ -67,7 +67,10 @@ can span several RPCs to respect the server's limits.
 | Copy file contents | `copy` | `copy_files` |
 | Move or rename entries | `rename` | `rename_paths` |
 | Remove files or directories | `remove` | `remove_paths` |
-| Set modification time to now | `touch` | `touch_files` |
+| Set modification time to now | `touch` | `touch_targets` |
+| Set file length | `truncate` | `truncate_targets` |
+| Change permissions | `chmod` | `chmod_targets` |
+| Change owner or group | `chown` | `chown_targets` |
 | Create symbolic links | `symlink` | `symlinks` |
 | Read symbolic link targets | `read_link` | `read_links` |
 | Create hard links | `hard_link` | `hard_links` |
