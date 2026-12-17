@@ -5,6 +5,10 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-16 — vfsi-c 0.3.33 and vfsi-smb 0.6.0
+
+The C SDK now uses VFSI 0.6.0 for NFS, SMB, and POSIX. The C ABI remains v3.
+
 ## 2026-12-16 — vnfs 0.0.49
 
 This release includes vfsi-core, vfsi-sync, vfsi-posix, vfsi-nfs, and
