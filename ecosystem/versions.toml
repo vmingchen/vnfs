@@ -12,16 +12,16 @@ nfsv41-sys = { version = "0.1.21", revision = "bd1bc936a93014aaf84bfe37fe97ba2fa
 vfsi-core = { version = "0.6.0", revision = "d783d78cbca6a7f3547403b76d946faf8315ca8d" }
 vfsi-nfs = { version = "0.6.0", revision = "d783d78cbca6a7f3547403b76d946faf8315ca8d" }
 vfsi-posix = { version = "0.6.0", revision = "d783d78cbca6a7f3547403b76d946faf8315ca8d" }
-vfsi-smb = { version = "0.5.9", revision = "64d18af32a91966a42c2e8b6cfda608392157ebc" }
+vfsi-smb = { version = "0.6.0", revision = "c7c6b9920095eba4e2d25d2c6174a660de2f22d1" }
 vfsi-sync = { version = "0.6.0", revision = "d783d78cbca6a7f3547403b76d946faf8315ca8d" }
 vfsi-uring = { version = "0.6.0", revision = "d783d78cbca6a7f3547403b76d946faf8315ca8d" }
 vnfs = { version = "0.0.49", revision = "d783d78cbca6a7f3547403b76d946faf8315ca8d" }
 
 [c]
 package = "vfsi-c"
-version = "0.3.32"
+version = "0.3.33"
 abi = 3
-revision = "64d18af32a91966a42c2e8b6cfda608392157ebc"
+revision = "c7c6b9920095eba4e2d25d2c6174a660de2f22d1"
 # First implementation commit; shipped in vfsi-c 0.3.11 while preserving ABI v3.
 scoped_identity_revision = "037759665d9857e216702b6a92d53e37ff8f4fb5"
 scoped_identity_published = true
