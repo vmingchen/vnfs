@@ -21,6 +21,7 @@ use crate::session::Session;
 use vfsi_core::path::split_path_bytes;
 use vfsi_core::{RpcError, RpcResult};
 mod completion;
+pub(crate) use completion::finish_slots;
 mod io_progress;
 mod open;
 mod path_mutation;
@@ -844,7 +845,8 @@ type PathMutationRun<T> = (Vec<vfsi_core::OpResult<T>>, Option<PathRepair>);
 #[derive(Clone, Copy)]
 pub(crate) struct PathRepair {
     pub(crate) input: usize,
-    pub(crate) failed_op: u32,
+    /// None for a local size rejection before dispatch.
+    pub(crate) failed_op: Option<u32>,
 }
 
 /// One path-based OPEN for a merged compound.
@@ -2350,6 +2352,7 @@ impl NfsClient {
             b"removev",
             1,
             names.len(),
+            false,
             |compound, _, index| {
                 let name = &names[index];
                 if name.is_empty() || name.contains(&0) || name.contains(&b'/') {
@@ -4645,6 +4648,7 @@ impl NfsClient {
             b"setattrv1",
             5,
             ops.len(),
+            false,
             |compound, cursor, index| {
                 let op = &ops[index];
                 let mut count = match &op.file {
@@ -4796,6 +4800,7 @@ impl NfsClient {
             b"removev1",
             3,
             paths.len(),
+            repair_ancestors,
             |compound, cursor, index| {
                 if paths[index].contains(&0) {
                     return Err(vfsi_core::internal::errors::from_status(
@@ -4845,6 +4850,7 @@ impl NfsClient {
             b"renamev1",
             8,
             pairs.len(),
+            false,
             |compound, cursor, index| {
                 let pair = &pairs[index];
                 // Validate BOTH names before either directory walk appends operations.

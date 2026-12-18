@@ -8,6 +8,7 @@ impl NfsClient {
         tag: &'static [u8],
         per_file: usize,
         count: usize,
+        repair_oversized: bool,
         mut build: impl FnMut(&mut Compound, &mut CfhCursor, usize) -> vfsi_core::VfResult<usize>,
         mut decode: impl FnMut(&CompoundRes, usize, usize) -> vfsi_core::OpResult<T>,
         mut repairable: impl FnMut(u32, u32) -> bool,
@@ -92,33 +93,36 @@ impl NfsClient {
                     global = chunk_start;
                     continue;
                 }
-                if let Err(error) = CompoundBudget::new(self.max_ops).ensure(&compound) {
-                    if map.ranges.len() == 1 {
-                        slots[map.ranges[0].0] = Some(Err(OpError::not_attempted(
-                            vfsi_core::internal::errors::from_rpc(error),
-                        )));
-                        max_items = usize::MAX;
-                        continue;
+                let rejection =
+                    if let Err(error) = CompoundBudget::new(self.max_ops).ensure(&compound) {
+                        Some(vfsi_core::internal::errors::from_rpc(error))
+                    } else if !self
+                        .compound_request_fits(&compound)
+                        .map_err(vfsi_core::internal::errors::from_rpc)?
+                    {
+                        Some(vfsi_core::internal::errors::from_status(
+                            vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_REQ_TOO_BIG),
+                        ))
+                    } else {
+                        None
+                    };
+                if let Some(cause) = rejection {
+                    if map.ranges.len() != 1 {
+                        return Err(cause);
                     }
-                    return Err(vfsi_core::internal::errors::from_rpc(error));
-                }
-                if !self
-                    .compound_request_fits(&compound)
-                    .map_err(vfsi_core::internal::errors::from_rpc)?
-                {
-                    if map.ranges.len() == 1 {
-                        let index = map.ranges[0].0;
-                        slots[index] = Some(Err(OpError::not_attempted(
-                            vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
-                                nfsstat4_NFS4ERR_REQ_TOO_BIG,
-                            )),
-                        )));
-                        max_items = usize::MAX;
-                        continue;
+                    let input = map.ranges[0].0;
+                    slots[input] = Some(Err(OpError::not_attempted(cause)));
+                    if repair_oversized {
+                        // Preserve ordering. The caller resolves this parent by
+                        // handle before any later mutation can be submitted.
+                        repair = Some(PathRepair {
+                            input,
+                            failed_op: None,
+                        });
+                        break;
                     }
-                    return Err(vfsi_core::internal::errors::from_status(
-                        vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_REQ_TOO_BIG),
-                    ));
+                    max_items = usize::MAX;
+                    continue;
                 }
                 self.ensure_usable()
                     .map_err(vfsi_core::internal::errors::from_rpc)?;
@@ -190,7 +194,7 @@ impl NfsClient {
                     if repairable(failure.status, failed_op) {
                         repair = Some(PathRepair {
                             input: failure.caller,
-                            failed_op,
+                            failed_op: Some(failed_op),
                         });
                         break;
                     }
@@ -214,7 +218,7 @@ impl NfsClient {
             let error = slots[repair_point.input]
                 .as_mut()
                 .and_then(|result| result.as_mut().err())
-                .expect("repair has a failed lookup or guard");
+                .expect("repair retains its rejection");
             let cause = vfsi_core::internal::errors::from_shared(
                 &vfsi_core::internal::errors::share_op_cause(error),
             );

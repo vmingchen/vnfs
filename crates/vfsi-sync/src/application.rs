@@ -364,8 +364,10 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
             .with_context("vector traversal", front.1.as_ref()));
             continue;
         }
-        let validate_final = policy.recursive()
-            || (policy.allow_symlink_components() && !policy.allow_final_symlink());
+        // A no-follow GETATTR still resolves ancestors. Strict opens check
+        // the whole path themselves, including the root's final component.
+        let validate_final = policy.allow_symlink_components()
+            && (policy.recursive() || !policy.allow_final_symlink());
         if validate_final && front.2 == 0 {
             if let Err(error) = validate_root(front.1.as_ref()) {
                 let attempted = error.state() != FailureState::NotAttempted;

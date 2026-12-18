@@ -25,6 +25,13 @@ fn strict_walk_checks_ancestors_before_exposing_root_metadata() {
         });
         assert!(!visited && result.is_err(), "{path}: {result:?}");
     }
+    // The strict directory open must reject the ancestor before looking up
+    // a missing descendant, in both shallow and recursive modes.
+    let strict = ListDirOptions::new().with_allow_symlink_components(false);
+    let shallow = fs.list_with_options("/alias/missing", strict).unwrap_err();
+    let recursive = fs.tree_with_options("/alias/missing", strict).unwrap_err();
+    assert_ne!(shallow.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(recursive.kind(), shallow.kind());
     let limited = Posix::new(root.path())
         .unwrap()
         .with_limits(vnfs::files::ResourceLimits::new().with_max_directory_entries(0));

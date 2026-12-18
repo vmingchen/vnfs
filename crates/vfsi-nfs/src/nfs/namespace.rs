@@ -435,7 +435,7 @@ impl NfsVecFs {
     /// component-wise walk that follows each symlink with READLINK, splicing
     /// its target into the remaining path (hop-capped at 40).
     pub(super) fn resolve_path(&mut self, root_rel: &Path, follow_final: bool) -> VfResult<NfsFh> {
-        self.resolve_path_and_type(root_rel, follow_final)
+        self.resolve_path_inner(root_rel, follow_final, false)
             .map(|(fh, _)| fh)
     }
 
@@ -445,6 +445,15 @@ impl NfsVecFs {
         &mut self,
         root_rel: &Path,
         follow_final: bool,
+    ) -> VfResult<(NfsFh, u32)> {
+        self.resolve_path_inner(root_rel, follow_final, true)
+    }
+
+    fn resolve_path_inner(
+        &mut self,
+        root_rel: &Path,
+        follow_final: bool,
+        need_type: bool,
     ) -> VfResult<(NfsFh, u32)> {
         let mut path = normalize_bytes(path_bytes(root_rel));
         let mut directory_only = false;
@@ -460,14 +469,14 @@ impl NfsVecFs {
             if hops > 40 {
                 return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
             }
-            let resolved = if follow_final {
+            let resolved = if follow_final || need_type {
                 self.nfs.resolve_with_type(&path)
             } else {
                 self.nfs.resolve(&path).map(|handle| (handle, 0))
             };
             match resolved {
                 Ok((fh, ftype)) => {
-                    if ftype != nfs_ftype4_NF4LNK {
+                    if !follow_final || ftype != nfs_ftype4_NF4LNK {
                         return checked(fh, ftype, directory_only);
                     }
                     let target = self
@@ -618,6 +627,22 @@ impl NfsVecFs {
         self.resolve_path(path, true)
     }
 
+    // NOTDIR at the mutation itself may describe a real type mismatch.
+    // Only repair a confirmed symlink parent. An inconclusive transport
+    // failure must stop dispatch without changing the known failed slot.
+    fn has_symlink_parent(&mut self, paths: &[&[u8]]) -> VfResult<bool> {
+        for path in paths {
+            if let Ok((parent, _)) = split_path_bytes(path) {
+                match self.resolve_path_and_type(&path_from_bytes(parent), false) {
+                    Ok((_, nfs_ftype4_NF4LNK)) => return Ok(true),
+                    Err(error) if vfsi_core::transport_kind(&error).is_some() => return Err(error),
+                    _ => {}
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Preserve merged rename completions and repair only a proven-unexecuted
     /// ancestor lookup before allowing later mutations to run.
     pub(super) fn vrename_nfs(
@@ -639,6 +664,9 @@ impl NfsVecFs {
                 Ok(pair) => {
                     indices.push(index);
                     prepared.push(pair);
+                }
+                Err(cause) if vfsi_core::transport_kind(&cause).is_some() => {
+                    return Ok(crate::client::finish_slots(slots, &[], cause));
                 }
                 Err(cause) => slots[index] = Some(Err(OpError::not_attempted(cause))),
             }
@@ -670,19 +698,20 @@ impl NfsVecFs {
             // Some servers use NOTDIR for an incompatible named destination.
             // At RENAME, repair that status only after observing a symlink
             // parent. An ordinary failed rename must never be issued again.
-            if point.failed_op == nfs_opnum4_NFS4_OP_RENAME
+            if point.failed_op == Some(nfs_opnum4_NFS4_OP_RENAME)
                 && failure.as_ref().err().is_some_and(|error| {
                     vfsi_core::native_status(error.cause())
                         == Some(vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_NOTDIR))
                 })
             {
                 let pair = &prepared[start + relative];
-                let follows_parent = [&pair.src, &pair.dst].into_iter().any(|path| {
-                    split_path_bytes(path).ok().is_some_and(|(parent, _)| {
-                        self.resolve_path_and_type(&path_from_bytes(parent), false)
-                            .is_ok_and(|(_, kind)| kind == nfs_ftype4_NF4LNK)
-                    })
-                });
+                let follows_parent = match self.has_symlink_parent(&[&pair.src, &pair.dst]) {
+                    Ok(found) => found,
+                    Err(cause) => {
+                        slots[index] = Some(failure);
+                        return Ok(crate::client::finish_slots(slots, &[], cause));
+                    }
+                };
                 if !follows_parent {
                     slots[index] = Some(failure);
                     start += relative + 1;
@@ -706,13 +735,16 @@ impl NfsVecFs {
                 Err(cause) => Err(OpError::failed(cause, None)),
             };
             start += relative + 1;
-            let uncertain = repaired
+            let fatal = repaired
                 .as_mut()
                 .err()
-                .filter(|error| error.state() == vfsi_core::FailureState::Unknown)
+                .filter(|error| {
+                    error.state() == vfsi_core::FailureState::Unknown
+                        || vfsi_core::transport_kind(error.cause()).is_some()
+                })
                 .map(vfsi_core::internal::errors::share_op_cause);
             slots[index] = Some(repaired);
-            if let Some(cause) = uncertain {
+            if let Some(cause) = fatal {
                 // Later renames may depend on the repaired entry's name.
                 for &pending in &indices[start..] {
                     slots[pending] = Some(Err(OpError::not_attempted(
@@ -837,6 +869,9 @@ impl NfsVecFs {
                     paths.push(path_bytes(&path).to_vec());
                     indices.push(index);
                 }
+                Err(cause) if vfsi_core::transport_kind(&cause).is_some() => {
+                    return Ok(crate::client::finish_slots(slots, &[], cause));
+                }
                 Err(cause) => slots[index] = Some(Err(OpError::not_attempted(cause))),
             }
         }
@@ -866,21 +901,24 @@ impl NfsVecFs {
             let index = indices[start + point.input];
             let failure = results.next().expect("repair retains failed REMOVE");
             let path = &paths[start + point.input];
-            let repairable = point.failed_op != nfs_opnum4_NFS4_OP_REMOVE
+            let repairable = point.failed_op != Some(nfs_opnum4_NFS4_OP_REMOVE)
                 || failure.as_ref().err().is_some_and(|error| {
                     vfsi_core::native_status(error.cause())
                         == Some(vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_SYMLINK))
                 })
-                || split_path_bytes(path).ok().is_some_and(|(parent, _)| {
-                    self.resolve_path_and_type(&path_from_bytes(parent), false)
-                        .is_ok_and(|(_, kind)| kind == nfs_ftype4_NF4LNK)
-                });
+                || match self.has_symlink_parent(&[path]) {
+                    Ok(found) => found,
+                    Err(cause) => {
+                        slots[index] = Some(failure);
+                        return Ok(crate::client::finish_slots(slots, &[], cause));
+                    }
+                };
             if !repairable {
                 slots[index] = Some(failure);
                 start += point.input + 1;
                 continue;
             }
-            // The merged driver stopped at this proven parent-type rejection.
+            // The merged driver stopped before mutation on a size or parent-type rejection.
             // Every later prepared input is untouched. Resolve those parents
             // together so a symlink ancestor does not degrade into singleton RPCs.
             // Do not reconsider inputs rejected before dispatch, even if a
@@ -912,7 +950,7 @@ impl NfsVecFs {
                 }
             } else {
                 for (offset, result) in outcomes.into_iter().enumerate() {
-                    slots[pending[offset]] = Some(if offset == 0 {
+                    slots[pending[offset]] = Some(if offset == 0 && point.failed_op.is_some() {
                         result.map_err(|error| {
                             if error.state() == vfsi_core::FailureState::NotAttempted {
                                 OpError::failed(error.into_cause(), None)
@@ -933,10 +971,10 @@ impl NfsVecFs {
             .collect())
     }
 
-    /// Resolve each distinct parent once and preserve every native REMOVE result.
+    /// Batch adjacent siblings without moving a parent ahead of its children.
     pub(super) fn removev_phased(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
         use vfsi_core::OpError;
-        let mut groups = std::collections::BTreeMap::<Box<[u8]>, Vec<(usize, Vec<u8>)>>::new();
+        let mut prepared = Vec::with_capacity(files.len());
         let mut slots = (0..files.len()).map(|_| None).collect::<Vec<_>>();
         for (index, file) in files.iter().enumerate() {
             let request = self.removal_entry_path(file).and_then(|path| {
@@ -945,13 +983,17 @@ impl NfsVecFs {
                 Ok((Box::<[u8]>::from(parent), name.to_vec()))
             });
             match request {
-                Ok((parent, name)) => groups.entry(parent).or_default().push((index, name)),
+                Ok((parent, name)) => prepared.push((index, parent, name)),
+                Err(cause) if vfsi_core::transport_kind(&cause).is_some() => {
+                    return Ok(crate::client::finish_slots(slots, &[], cause));
+                }
                 Err(cause) => slots[index] = Some(Err(OpError::not_attempted(cause))),
             }
         }
-        for (parent, entries) in groups {
+        for entries in prepared.chunk_by(|a, b| a.1 == b.1) {
+            let parent = &entries[0].1;
             let parent = match self
-                .resolve_path_and_type(&path_from_bytes(&parent), true)
+                .resolve_path_and_type(&path_from_bytes(parent), true)
                 .and_then(|(handle, kind)| {
                     if kind == nfs_ftype4_NF4DIR {
                         Ok(handle)
@@ -962,17 +1004,20 @@ impl NfsVecFs {
                     }
                 }) {
                 Ok(parent) => parent,
+                Err(cause) if vfsi_core::transport_kind(&cause).is_some() => {
+                    return Ok(crate::client::finish_slots(slots, &[], cause));
+                }
                 Err(cause) => {
                     {
                         let causes = vfsi_core::internal::errors::fanout(cause, entries.len());
-                        for ((index, _), cause) in entries.into_iter().zip(causes) {
-                            slots[index] = Some(Err(OpError::not_attempted(cause)));
+                        for ((index, _, _), cause) in entries.iter().zip(causes) {
+                            slots[*index] = Some(Err(OpError::not_attempted(cause)));
                         }
                     }
                     continue;
                 }
             };
-            let names: Vec<_> = entries.iter().map(|(_, name)| name.clone()).collect();
+            let names: Vec<_> = entries.iter().map(|(_, _, name)| name.clone()).collect();
             let results = self
                 .nfs
                 .remove_many(&parent, &names)
@@ -981,8 +1026,23 @@ impl NfsVecFs {
                         .map(|cause| Err(OpError::not_attempted(cause)))
                         .collect()
                 });
-            for ((index, _), result) in entries.into_iter().zip(results) {
-                slots[index] = Some(result);
+            let mut fatal = None;
+            for ((index, _, _), mut result) in entries.iter().zip(results) {
+                if fatal.is_none()
+                    && let Err(error) = &mut result
+                    && (error.state() == vfsi_core::FailureState::Unknown
+                        || vfsi_core::transport_kind(error.cause()).is_some())
+                {
+                    fatal = Some(vfsi_core::internal::errors::share_op_cause(error));
+                }
+                slots[*index] = Some(result);
+            }
+            if let Some(cause) = fatal {
+                return Ok(crate::client::finish_slots(
+                    slots,
+                    &[],
+                    vfsi_core::internal::errors::from_shared(&cause),
+                ));
             }
         }
         Ok(slots

@@ -53,7 +53,7 @@ pub(super) fn decode_fixed<const OPS: usize, T>(
 
 /// Finish after infrastructure failure, preserving established input outcomes.
 /// Only ranges included in the current submitted compound are uncertain.
-pub(super) fn finish_slots<T>(
+pub(crate) fn finish_slots<T>(
     mut slots: Vec<Option<OpResult<T>>>,
     submitted: &[(usize, usize, usize)],
     cause: std::io::Error,

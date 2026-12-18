@@ -1825,6 +1825,106 @@ fn make_file(path: &str, content: &[u8]) -> NfsVecFs {
 
 #[cfg(feature = "test-faults")]
 #[test]
+fn remove_aborts_before_mutation_on_trailing_slash_lookup_loss() {
+    use vnfs::directory::{RemoveMode, RemoveOptions};
+    let dir = setup_dir("remove_slash_loss");
+    let fs = file_helper_client();
+    let paths = [format!("{dir}/first"), format!("{dir}/second/")];
+    fs.create_dirs(&paths).unwrap();
+    let mut backend = client();
+    let script = Arc::new(FaultScript::one(
+        OpenFaultPoint::AfterLookupChunkReply { first: 0 },
+        vfsi_core::internal::errors::transport(
+            vfsi_core::TransportKind::Other,
+            "lost directory lookup",
+        ),
+    ));
+    backend.set_fault_injector(script.clone());
+    let results = backend
+        .remove_paths_with_options_impl(
+            &paths.each_ref().map(Path::new),
+            RemoveMode::Entry,
+            RemoveOptions::default(),
+        )
+        .unwrap();
+    assert!(script.is_consumed());
+    assert_eq!(results.len(), 2);
+    for (result, path) in results.into_iter().zip(paths) {
+        let error = result.unwrap_err();
+        assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+        assert!(vfsi_core::transport_kind(error.cause()).is_some());
+        assert!(fs.attrs(path).unwrap().is_dir());
+    }
+    fs.remove_tree(dir).unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
+fn oversized_remove_preserves_siblings_and_stops_after_lost_reply() {
+    use vnfs::directory::{RemoveMode, RemoveOptions};
+    let dir = setup_dir("oversized_remove");
+    let fs = file_helper_client();
+    let deep = format!("{dir}/a/b/c/d/e/f/g/h/i/j");
+    let paths = [
+        format!("{dir}/first"),
+        format!("{deep}/child"),
+        format!("{dir}/last"),
+    ];
+    for path in &paths {
+        fs.create_dir_all(path).unwrap();
+    }
+    let mut backend = client();
+    backend.test_limit_compound_operations(8);
+    let outcomes = backend
+        .remove_paths_with_options_impl(
+            &paths.each_ref().map(Path::new),
+            RemoveMode::Directory,
+            RemoveOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    for path in &paths {
+        assert_eq!(
+            fs.attrs(path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    let paths = [format!("{deep}/b/one"), format!("{deep}/a/two")];
+    for path in &paths {
+        fs.create_dir_all(path).unwrap();
+    }
+    let script = Arc::new(FaultScript::one(
+        OpenFaultPoint::AfterRemoveCompoundReply { first: 0 },
+        vfsi_core::internal::errors::transport(
+            vfsi_core::TransportKind::Other,
+            "lost removal reply",
+        ),
+    ));
+    backend.set_fault_injector(script.clone());
+    let outcomes = backend
+        .remove_paths_with_options_impl(
+            &paths.each_ref().map(Path::new),
+            RemoveMode::Entry,
+            RemoveOptions::default(),
+        )
+        .unwrap();
+    assert!(script.is_consumed());
+    assert_eq!(
+        outcomes[0].as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::Unknown
+    );
+    assert_eq!(
+        outcomes[1].as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::NotAttempted
+    );
+    assert!(fs.attrs(&paths[1]).unwrap().is_dir());
+    fs.remove_tree(dir).unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
 fn oversized_getattr_keeps_independent_shallow_siblings() {
     let dir = setup_dir("oversized_getattr");
     let fs = file_helper_client();

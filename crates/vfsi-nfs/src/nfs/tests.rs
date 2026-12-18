@@ -2267,6 +2267,11 @@ fn live_rename_ancestor_repair_precedes_later_alias_mutations() {
         fs.close_impl(&file).unwrap();
         let alias = root.join("alias");
         fs.symlink_impl(Path::new("real"), &alias).unwrap();
+        assert_eq!(
+            fs.resolve_path_and_type(&alias, false).unwrap().1,
+            nfs_ftype4_NF4LNK,
+            "a NOTDIR repair probe must identify the link itself",
+        );
         let source = if source_link {
             alias.join("old")
         } else {
