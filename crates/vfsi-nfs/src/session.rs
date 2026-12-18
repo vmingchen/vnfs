@@ -274,17 +274,8 @@ impl Session {
         let ok = res.create_session(0);
         self.sessionid = ok.csr_sessionid;
         self.session_created = true;
-        // The server returns its confirmed channel attributes; compounds must
-        // stay under these (the client's advertised values are only a
-        // request). Zero is invalid and must not silently restore a larger
-        // client-side default.
         let fore = &ok.csr_fore_chan_attrs;
-        if fore.ca_maxrequestsize == 0 || fore.ca_maxresponsesize == 0 || fore.ca_maxoperations == 0
-        {
-            return Err(RpcError::transport(
-                "server returned invalid zero-valued fore-channel limits",
-            ));
-        }
+        validate_fore_channel(fore)?;
         self.max_requestsize = fore.ca_maxrequestsize as usize;
         self.max_responsesize = fore.ca_maxresponsesize as usize;
         self.max_operations = fore.ca_maxoperations as usize;
@@ -599,6 +590,24 @@ fn rdma_ird_none() -> channel_attrs4__bindgen_ty_1 {
     }
 }
 
+fn validate_fore_channel(fore: &channel_attrs4) -> RpcResult<()> {
+    // Hard lower bounds for the first session compound with its 16-byte tag.
+    // Actual credentials and RPCSEC_GSS wrapping can require more space.
+    const REQUEST: u32 = 40 + 20 + 28 + 36 + 8; // RPC, credential, COMPOUND, SEQUENCE, RECLAIM_COMPLETE
+    const RESPONSE: u32 = 24 + 28 + 44 + 8; // accepted RPC, COMPOUND, SEQUENCE, RECLAIM_COMPLETE
+    if fore.ca_maxrequestsize < REQUEST
+        || fore.ca_maxresponsesize < RESPONSE
+        || fore.ca_maxoperations < 2
+        || fore.ca_maxrequests == 0
+    {
+        return Err(RpcError::transport_with_kind(
+            vfsi_core::TransportKind::InvalidReply,
+            "server returned unusable fore-channel limits",
+        ));
+    }
+    Ok(())
+}
+
 /// Fore-channel attributes requested for a new session.
 fn fore_channel_attrs() -> channel_attrs4 {
     channel_attrs4 {
@@ -656,6 +665,37 @@ fn create_session_args_with_sequence(clientid: clientid4, sequence: u32) -> CREA
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmed_channel_must_support_the_first_session_compound() {
+        let mut fore = fore_channel_attrs();
+        fore.ca_maxoperations = 2;
+        fore.ca_maxrequests = 1;
+        fore.ca_maxrequestsize = 132;
+        fore.ca_maxresponsesize = 104;
+        validate_fore_channel(&fore).unwrap();
+        for (requests, operations, request_size, response_size) in [
+            (0, 2, 4096, 4096),
+            (1, 0, 4096, 4096),
+            (1, 1, 4096, 4096),
+            (1, 2, 0, 4096),
+            (1, 2, fore.ca_maxrequestsize - 1, 4096),
+            (1, 2, 4096, 0),
+            (1, 2, 4096, fore.ca_maxresponsesize - 1),
+        ] {
+            let invalid = channel_attrs4 {
+                ca_maxrequests: requests,
+                ca_maxoperations: operations,
+                ca_maxrequestsize: request_size,
+                ca_maxresponsesize: response_size,
+                ..fore
+            };
+            assert_eq!(
+                validate_fore_channel(&invalid).unwrap_err().transport_kind,
+                Some(vfsi_core::TransportKind::InvalidReply)
+            );
+        }
+    }
 
     fn minor_mismatch() -> RpcError {
         RpcError::op(0, nfsstat4_NFS4ERR_MINOR_VERS_MISMATCH)

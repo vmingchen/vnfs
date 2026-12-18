@@ -18,10 +18,28 @@ fn short_and_zero_copy_writes_are_errors_without_replay() {
                 .unwrap();
             assert_eq!(copied, vec![None]);
             assert_eq!(error_codes(&errors), HashMap::from([(0, libc::EIO as u32)]));
+            let failures = errors.into_pyobject(py).unwrap();
+            let error = failures.get_item(0).unwrap().unwrap();
             assert_eq!(
-                errors.copy_progress.get(&0),
-                Some(&(vfsi_core::FailureState::Failed, written as u64))
+                error
+                    .getattr("failure_state")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "failed"
             );
+            if written == 0 {
+                assert!(!error.hasattr("bytes_written").unwrap());
+            } else {
+                assert_eq!(
+                    error
+                        .getattr("bytes_written")
+                        .unwrap()
+                        .extract::<usize>()
+                        .unwrap(),
+                    written
+                );
+            }
             assert_eq!(calls.lock().unwrap().len(), 1);
             assert_eq!(
                 std::fs::read(root.0.join("dst")).unwrap(),

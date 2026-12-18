@@ -1437,7 +1437,6 @@ impl NfsClient {
             client_owner,
             client_verifier,
         )?;
-        let root = session_mount_root(&mut session)?;
         let configured_max_request_bytes = std::num::NonZeroUsize::new(DEFAULT_MAX_COMPOUND_BYTES);
         let max_compound_bytes =
             effective_request_limit(session.max_requestsize, configured_max_request_bytes);
@@ -1454,6 +1453,8 @@ impl NfsClient {
                 "negotiated NFS request limit {max_compound_bytes} is too small for the RPC/authentication envelope"
             )));
         }
+        validate_mount_limits(max_ops, max_response_bytes)?;
+        let root = session_mount_root(&mut session)?;
         Ok(NfsClient {
             session,
             root,
@@ -5662,6 +5663,19 @@ impl NfsClient {
     }
 }
 
+fn validate_mount_limits(max_ops: usize, max_response_bytes: usize) -> RpcResult<()> {
+    // Accepted RPC, tagged COMPOUND, SEQUENCE, PUTROOTFH and GETFH,
+    // before the variable-length file handle or authentication overhead.
+    const MIN_REPLY: usize = 24 + 20 + 44 + 8 + 12;
+    if max_ops < 3 || max_response_bytes < MIN_REPLY {
+        return Err(RpcError::transport_with_kind(
+            vfsi_core::TransportKind::InvalidReply,
+            "fore-channel cannot fit SEQUENCE, PUTROOTFH and GETFH",
+        ));
+    }
+    Ok(())
+}
+
 fn session_mount_root(session: &mut Session) -> RpcResult<NfsFh> {
     let mut c = Compound::new();
     c.tag(b"mount");
@@ -6313,6 +6327,19 @@ mod tests {
             }
         }
         assert_eq!(CompoundBudget::new(4).merged_limit(16, 4), 0);
+    }
+
+    #[test]
+    fn mount_requires_room_for_three_operations_and_their_reply() {
+        super::validate_mount_limits(3, 108).unwrap();
+        for (ops, bytes) in [(2, 4096), (3, 107)] {
+            assert_eq!(
+                super::validate_mount_limits(ops, bytes)
+                    .unwrap_err()
+                    .transport_kind,
+                Some(vfsi_core::TransportKind::InvalidReply)
+            );
+        }
     }
 
     #[test]
