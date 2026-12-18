@@ -1,7 +1,7 @@
 //! Retained directory cursors and recursive removal state.
 
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Reject an NFS server response that repeats any continuation cookie, which
 /// would otherwise let a multi-page cycle make READDIR loop forever. Cookie
@@ -49,6 +49,26 @@ pub(super) struct RemoveDir {
     pub(super) root: usize,
     /// This entry completes the caller's root rather than an internal child.
     pub(super) is_root: bool,
+}
+
+// Keep retry budgets across verification scans and cookie restarts.
+// Only continued failures allocate storage. The same directory may be
+// supplied as two independent roots, each with its own retry budget.
+#[derive(Default)]
+struct RemovalScans {
+    changed_parents: HashSet<NfsFh>,
+    exhausted: HashMap<usize, HashMap<NfsFh, HashSet<Vec<u8>>>>,
+}
+
+impl RemovalScans {
+    fn mark_exhausted(&mut self, root: usize, parent: &NfsFh, name: &[u8]) {
+        self.exhausted
+            .entry(root)
+            .or_default()
+            .entry(parent.clone())
+            .or_default()
+            .insert(name.to_vec());
+    }
 }
 
 /// A unit of work for the recursive remover.
@@ -419,10 +439,9 @@ impl NfsVecFs {
         Ok((parent, name.to_vec()))
     }
 
-    /// Drive recursive removal. Directories are processed depth-first (memory
-    /// bounded by the current path) so that, at each directory, the batch of
-    /// work under it is vectorized. Empty directories are collected in `ready`
-    /// and removed a parent at a time, so sibling REMOVEs are batched too.
+    /// Traverse depth-first and batch sibling removals within each directory.
+    /// Keep empty directories in `ready` until their parent resumes its scan.
+    /// Names that exhausted their retry budget remain excluded across scans.
     pub(super) fn run_rm_tasks(
         &mut self,
         mut stack: Vec<RmTask>,
@@ -430,7 +449,7 @@ impl NfsVecFs {
         options: RemoveOptions,
     ) -> Vec<vfsi_core::OpResult<()>> {
         let mut ready: std::collections::HashMap<NfsFh, Vec<_>> = std::collections::HashMap::new();
-        let mut changed_parents = std::collections::HashSet::new();
+        let mut scans = RemovalScans::default();
         let mut fatal = roots.iter().any(|root| root.fatal_cause().is_some());
         while !fatal {
             let Some(task) = stack.pop() else {
@@ -463,7 +482,7 @@ impl NfsVecFs {
                             seen_cookies,
                             pass_changed,
                             &mut stack,
-                            &mut changed_parents,
+                            &mut scans,
                             &mut roots,
                             options,
                         )?;
@@ -476,12 +495,11 @@ impl NfsVecFs {
                         pass_changed,
                     } => {
                         let children_removed = match ready.remove(&dir.fh) {
-                            Some(children) => {
-                                self.remove_list(&dir.fh, &children, &mut roots, options)?
-                            }
+                            Some(children) => self
+                                .remove_list(&dir.fh, &children, &mut roots, options, &mut scans)?,
                             None => false,
                         };
-                        let child_changed = changed_parents.remove(&dir.fh);
+                        let child_changed = scans.changed_parents.remove(&dir.fh);
                         let changed =
                             files_removed || children_removed || child_changed || pass_changed;
                         match next_rm_scan(cookie, changed) {
@@ -500,7 +518,7 @@ impl NfsVecFs {
                     }
                     RmTask::Finish(dir) => {
                         if let Some(children) = ready.remove(&dir.fh) {
-                            self.remove_list(&dir.fh, &children, &mut roots, options)?;
+                            self.remove_list(&dir.fh, &children, &mut roots, options, &mut scans)?;
                         }
                         if roots[dir.root].stopped(options) {
                             return Ok(());
@@ -523,7 +541,7 @@ impl NfsVecFs {
         if !fatal {
             for (parent, children) in ready {
                 if matches!(
-                    self.remove_list(&parent, &children, &mut roots, options),
+                    self.remove_list(&parent, &children, &mut roots, options, &mut scans),
                     Err(RemoveStop::Fatal)
                 ) {
                     fatal = true;
@@ -633,7 +651,7 @@ impl NfsVecFs {
         mut seen_cookies: HashSet<u64>,
         pass_changed: bool,
         stack: &mut Vec<RmTask>,
-        changed_parents: &mut std::collections::HashSet<NfsFh>,
+        scans: &mut RemovalScans,
         roots: &mut [RemoveRoot],
         options: RemoveOptions,
     ) -> RemoveRun<()> {
@@ -673,9 +691,10 @@ impl NfsVecFs {
                         &[(dir.name, dir.root, dir.is_root)],
                         roots,
                         options,
+                        scans,
                     )?;
                     if removed {
-                        changed_parents.insert(parent.clone());
+                        scans.changed_parents.insert(parent.clone());
                     }
                 } else {
                     return note_read_error(roots, dir.root, error, options);
@@ -707,7 +726,14 @@ impl NfsVecFs {
 
         let mut file_names = Vec::new();
         let mut dir_names = Vec::new();
+        let exhausted = scans
+            .exhausted
+            .get(&dir.root)
+            .and_then(|dirs| dirs.get(&dir.fh));
         for entry in entries {
+            if exhausted.is_some_and(|names| names.contains(entry.name.as_slice())) {
+                continue;
+            }
             let values = parse_metadata_attrs(&entry.attrmask, &entry.attrs).map_err(|cause| {
                 note_read_error(roots, dir.root, cause, options)
                     .err()
@@ -722,7 +748,7 @@ impl NfsVecFs {
         // Files (and symlinks, and empty directories) go in one batched pass.
         // A name that turned out to be a non-empty directory is promoted.
         let (promoted, files_removed) =
-            self.remove_names(&dir.fh, &file_names, dir.root, roots, options)?;
+            self.remove_names(&dir.fh, &file_names, dir.root, roots, options, scans)?;
         dir_names.extend(promoted);
 
         let children = self.lookup_children(&dir.fh, &dir_names, dir.root, roots, options)?;
@@ -762,6 +788,7 @@ impl NfsVecFs {
         root: usize,
         roots: &mut [RemoveRoot],
         options: RemoveOptions,
+        scans: &mut RemovalScans,
     ) -> RemoveRun<(Vec<Vec<u8>>, bool)> {
         let mut subdirs = Vec::new();
         let mut removed = false;
@@ -823,6 +850,9 @@ impl NfsVecFs {
                                 error.into_cause(),
                             )
                             .map(|changed| {
+                                if !changed {
+                                    scans.mark_exhausted(root, dir, name);
+                                }
                                 removed |= changed;
                             })
                         }
@@ -851,6 +881,7 @@ impl NfsVecFs {
         entries: &[(Box<[u8]>, usize, bool)],
         roots: &mut [RemoveRoot],
         options: RemoveOptions,
+        scans: &mut RemovalScans,
     ) -> RemoveRun<bool> {
         let mut removed = false;
         let mut start = 0;
@@ -948,6 +979,9 @@ impl NfsVecFs {
                                 error.into_cause(),
                             )
                             .map(|changed| {
+                                if !changed {
+                                    scans.mark_exhausted(*root, parent, name);
+                                }
                                 if changed && *is_root {
                                     roots[*root].complete();
                                 }
@@ -1608,7 +1642,7 @@ mod verifier_tests {
                     HashSet::from([42]),
                     changed,
                     &mut stack,
-                    &mut HashSet::new(),
+                    &mut RemovalScans::default(),
                     &mut roots,
                     RemoveOptions::new(),
                 );

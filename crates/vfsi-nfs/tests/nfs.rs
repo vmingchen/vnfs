@@ -370,25 +370,40 @@ fn recursive_remove_does_not_restart_each_page_after_a_persistent_entry_failure(
 #[test]
 fn recursive_remove_retries_a_transient_entry_only_when_configured() {
     let Some(mut fs) = connect() else { return };
-    for (retries, failures) in [(0u32, 1usize), (0, 2), (1, 1), (1, 2)] {
+    for (retries, failures, directory) in [
+        (0u32, 1usize, false),
+        (0, 2, false),
+        (1, 1, false),
+        (1, 2, false),
+        (0, 1, true),
+        (1, 2, true),
+    ] {
         let root = format!(
             "/vfsi-remove-retry-{}-{retries}-{failures}",
             std::process::id()
         );
         let path = format!("{root}/transient");
         fs.ensure_dir_impl(Path::new(&root), 0o755).unwrap();
-        fs.vwrite_impl(&borrow_writes(&[vfsi_sync::WriteOp::at(
-            vfsi_sync::FileOperand::from_path(&path),
-            0,
-            b"x".to_vec(),
-        )
-        .with_creation()]))
-            .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
-            .unwrap();
+        // A successful sibling forces a verification scan. That scan must
+        // not give an exhausted entry another REMOVE attempt.
+        let sibling = format!("{root}/sibling");
+        fs.ensure_dir_impl(Path::new(&sibling), 0o755).unwrap();
+        if directory {
+            fs.ensure_dir_impl(Path::new(&path), 0o755).unwrap();
+        } else {
+            fs.vwrite_impl(&borrow_writes(&[vfsi_sync::WriteOp::at(
+                vfsi_sync::FileOperand::from_path(&path),
+                0,
+                b"x".to_vec(),
+            )
+            .with_creation()]))
+                .map_err(vfsi_core::IndexedError::unattributed)
+                .and_then(|outcomes| {
+                    let count = outcomes.len();
+                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                })
+                .unwrap();
+        }
         let point = OpenFaultPoint::BeforeRemoveChunk {
             first_name: b"transient".to_vec(),
         };
@@ -409,12 +424,14 @@ fn recursive_remove_retries_a_transient_entry_only_when_configured() {
                     vfsi_core::api::RemoveMode::Tree,
                     vfsi_sync::RemoveOptions::new()
                         .with_batch_size(std::num::NonZeroUsize::new(1))
+                        .with_continue_on_error(true)
                         .with_retries(retries),
                 ),
                 remove_roots.len(),
             )
             .map(|_| ())
         };
+        assert!(!fs.exists_impl(Path::new(&sibling)).unwrap());
         let exists = fs.exists_impl(Path::new(&path)).unwrap();
         fs.set_fault_injector(Arc::new(FaultScript::new([])));
         if exists {
