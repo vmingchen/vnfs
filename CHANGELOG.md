@@ -5,6 +5,15 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-18 — vnfs 0.0.50, VFSI 0.7.0, vfsi-c 0.3.34 and nfsv41-sys 0.1.22
+
+The VFSI crates move to 0.7 because the Rust API removes methods and adds
+removal modes. The C ABI remains v3.
+
+- Look up strict walk roots without listing siblings on POSIX and NFS.
+- Finish recursive NFS removals in input order and scope retries to each root.
+- Return requested delegation timestamps from NFS callback attribute queries.
+
 - Accept attribute masks directly in `attrs_with_options` and
   `attrs_targets_with_options`. Add `rename_with_options` for one pair.
 - Replace `close_files_mut(&mut files)` with `close_files(&mut files)`.
