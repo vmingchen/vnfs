@@ -1184,23 +1184,39 @@ impl VectorBackend for NfsVecFs {
         }
         let mut stack = Vec::new();
         let mut roots: Vec<_> = (0..objs.len()).map(|_| RemoveRoot::Pending).collect();
+        // Check every root before the first lookup, including Contents,
+        // which operates by handle and never enters the parent lookup loop.
+        #[cfg(feature = "test-faults")]
+        for root in 0..roots.len() {
+            if let Err(cause) = self.before_remove_type(root) {
+                let fatal = vfsi_core::transport_kind(&cause).is_some();
+                roots[root] = RemoveRoot::Failed(OpError::not_attempted(cause));
+                if fatal {
+                    return Ok(self.run_rm_tasks(stack, roots, options));
+                }
+            }
+        }
         if !matches!(mode, RemoveMode::Entry | RemoveMode::Tree) {
             // NFS REMOVE accepts both files and directories. Check typed roots
             // in one no-follow vector. Only Contents can work entirely by handle.
             let files: Vec<_> = objs
                 .iter()
-                .map(|path| FileOperand::from_os_path(path))
+                .zip(&roots)
+                .filter(|(_, state)| matches!(state, RemoveRoot::Pending))
+                .map(|(path, _)| FileOperand::from_os_path(path))
                 .collect();
             let refs: Vec<_> = files.iter().collect();
-            for (root, result) in self
-                .resolve_files_nfs(&refs, false)?
-                .into_iter()
+            let results = self.resolve_files_nfs(&refs, false)?;
+            for ((root, state), result) in roots
+                .iter_mut()
                 .enumerate()
+                .filter(|(_, state)| matches!(state, RemoveRoot::Pending))
+                .zip(results)
             {
                 match result {
                     Ok((_, kind)) if mode == RemoveMode::File => {
                         if kind == nfs_ftype4_NF4DIR {
-                            roots[root] = RemoveRoot::Failed(OpError::not_attempted(
+                            *state = RemoveRoot::Failed(OpError::not_attempted(
                                 std::io::Error::from_raw_os_error(vfsi_core::ERR_ISDIR as i32),
                             ));
                         }
@@ -1219,25 +1235,17 @@ impl VectorBackend for NfsVecFs {
                         pass_changed: false,
                     }),
                     Ok(_) => {
-                        roots[root] = RemoveRoot::Failed(OpError::not_attempted(
+                        *state = RemoveRoot::Failed(OpError::not_attempted(
                             std::io::Error::from_raw_os_error((ERR_NOTDIR) as i32),
                         ))
                     }
-                    Err(error) => roots[root] = RemoveRoot::Failed(error),
+                    Err(error) => *state = RemoveRoot::Failed(error),
                 }
             }
         }
         if mode != RemoveMode::Contents {
             for (root, path) in objs.iter().enumerate() {
                 if !matches!(roots[root], RemoveRoot::Pending) {
-                    continue;
-                }
-                if let Err(cause) = self.before_remove_type(root) {
-                    let fatal = vfsi_core::transport_kind(&(cause)).is_some();
-                    roots[root] = RemoveRoot::Failed(OpError::not_attempted(cause));
-                    if fatal {
-                        break;
-                    }
                     continue;
                 }
                 match self.remove_parent_handle(path) {

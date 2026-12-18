@@ -7,6 +7,38 @@ use vnfs::files::{Vfsi, VfsiExt};
 use vnfs::posix::Posix;
 
 #[test]
+fn strict_walk_checks_ancestors_before_exposing_root_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = Posix::new(root.path()).unwrap();
+    fs.create_dir_all("/real/dir").unwrap();
+    fs.write("/real/file", b"data").unwrap();
+    std::os::unix::fs::symlink("real", root.path().join("alias")).unwrap();
+    let options = vnfs::directory::WalkOptions::new(
+        ListDirOptions::tree().with_allow_symlink_components(false),
+    )
+    .with_enter_leave(true);
+    for path in ["/alias/dir", "/alias/file"] {
+        let mut visited = false;
+        let result = fs.walk(path, options, |_| {
+            visited = true;
+            Ok(WalkControl::Stop)
+        });
+        assert!(!visited && result.is_err(), "{path}: {result:?}");
+    }
+    let limited = Posix::new(root.path())
+        .unwrap()
+        .with_limits(vnfs::files::ResourceLimits::new().with_max_directory_entries(0));
+    let options = vnfs::directory::WalkOptions::new(options.listing_options().with_max_entries(1))
+        .with_enter_leave(true);
+    assert_eq!(
+        limited
+            .walk("/real/dir", options, |_| Ok(WalkControl::Stop))
+            .unwrap(),
+        TraversalCompletion::Stopped
+    );
+}
+
+#[test]
 fn collect_with_cursors_resumes_and_charges_all_pages() {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path()).unwrap();

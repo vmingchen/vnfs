@@ -75,6 +75,64 @@ pub(super) fn listdir_with_errors<F: Vfsi + ?Sized>(
     buffered(fs, root, presentation, visitor, on_error)
 }
 
+// A final-component lstat can still follow an ancestor. For a strict
+// lifecycle walk, obtain the root entry from its no-follow parent cursor
+// so even a visitor that immediately stops never sees a redirected root.
+fn strict_root_attrs<F: Vfsi + ?Sized>(
+    fs: &F,
+    root: &Path,
+    options: super::ListDirOptions,
+) -> Result<crate::Attrs> {
+    if root
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    let Some((parent, name)) = root.parent().zip(root.file_name()).filter(|(parent, _)| {
+        crate::path::requires_directory(root)
+            || parent
+                .components()
+                .any(|c| matches!(c, std::path::Component::Normal(_)))
+    }) else {
+        // No named ancestor can redirect a final-component lstat.
+        return fs.attrs_with_options(
+            root,
+            AttrsOptions::nofollow(options.fields())
+                .with_required_fields(options.required_fields()),
+        );
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    // Stream the parent one page at a time. Unrelated sibling names
+    // are not walk entries; the event walker charges the selected root.
+    let query = super::ListDirOptions::unlimited()
+        .with_allow_symlink_components(false)
+        .with_fields(options.fields());
+    let mut found = None;
+    fs.walk_pages(&[parent], query, |_, page| {
+        if let Some(entry) = page
+            .entries
+            .into_iter()
+            .find(|e| e.file_name() == Some(name))
+        {
+            found = Some(entry.into_parts().1);
+            return Ok(ControlFlow::Break(()));
+        }
+        Ok(ControlFlow::Continue(()))
+    })
+    .map_err(crate::IndexedError::into_cause)?;
+    let attrs = found.ok_or_else(|| Error::from_raw_os_error(libc::ENOENT))?;
+    if crate::path::requires_directory(root) && !attrs.is_dir() {
+        return Err(Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    attrs.require(options.required_fields())?;
+    Ok(attrs)
+}
+
 fn buffered<F: Vfsi + ?Sized>(
     fs: &F,
     root: &Path,
@@ -85,12 +143,15 @@ fn buffered<F: Vfsi + ?Sized>(
     let options = presentation.listing_options();
     let fields = options.fields();
     let lifecycle = presentation.enter_leave();
-    let attrs = if lifecycle {
+    let attrs = if lifecycle && !options.allow_symlink_components() {
+        strict_root_attrs(fs, root, options)
+            .map_err(|error| crate::internal::errors::with_context(error, "walk", root))?
+    } else if lifecycle {
         fs.attrs_with_options(
             root,
             AttrsOptions::nofollow(fields).with_required_fields(options.required_fields()),
         )?
-    } else if options.recursive() {
+    } else if options.recursive() && options.allow_symlink_components() {
         // Descent needs the root type, but entry-only walks never deliver
         // the root and must not require the caller's other fields on it.
         fs.attrs_with_options(root, AttrsOptions::nofollow(crate::AttrMask::MODE))?

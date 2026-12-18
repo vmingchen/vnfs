@@ -1004,6 +1004,8 @@ pub trait VfsiExt: Vfsi {
     /// return Unsupported instead of checking and then following the path.
     /// Ordinary shallow listing retains the backend's path resolution; use
     /// `with_allow_symlink_components(false)` to require no-follow directory opens explicitly.
+    /// Strict lifecycle walks reject `..` components. For nested roots they read the
+    /// parent directory to obtain the root's metadata before the first callback.
     ///
     /// The root is depth zero and its children have depth one. Directory depth
     /// limits control descent; shallow mode ignores them. Lifecycle mode charges

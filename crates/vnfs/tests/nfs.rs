@@ -1823,6 +1823,29 @@ fn make_file(path: &str, content: &[u8]) -> NfsVecFs {
     c
 }
 
+#[cfg(feature = "test-faults")]
+#[test]
+fn oversized_getattr_keeps_independent_shallow_siblings() {
+    let dir = setup_dir("oversized_getattr");
+    let fs = file_helper_client();
+    let deep = format!("{dir}/a/b/c/d/e/f/g/h/i/j");
+    fs.create_dir_all(&deep).unwrap();
+    let mut c = client();
+    c.test_limit_compound_operations(8);
+    for paths in [[&deep, &dir, &dir], [&dir, &deep, &dir]] {
+        let mut attrs = paths.map(|path| VfAttrs {
+            file: FileOperand::from_path(path),
+            masks: AttrMask::MODE,
+            ..VfAttrs::default()
+        });
+        let results = c.vgetattrs_impl(&mut attrs).unwrap();
+        assert_eq!(results.len(), paths.len());
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert!(attrs.iter().all(|attr| attr.ftype == VfType::Directory));
+    }
+    fs.remove_tree(dir).unwrap();
+}
+
 #[test]
 fn getattrsv() {
     let dir = setup_dir("getattrsv");
@@ -3273,13 +3296,24 @@ fn typed_remove_aborts_the_batch_on_type_lookup_transport_failure() {
     let dir = setup_dir("typed_remove_fault");
     let fs = file_helper_client();
     let mut backend = client();
-    for mode in [RemoveMode::File, RemoveMode::Directory] {
+    for mode in [
+        RemoveMode::File,
+        RemoveMode::Directory,
+        RemoveMode::Contents,
+        RemoveMode::DirectoryTree,
+    ] {
         let paths = [format!("{dir}/a"), format!("{dir}/b")];
         if mode == RemoveMode::File {
             fs.write_files(&[(&paths[0], b"a"), (&paths[1], b"b")])
                 .unwrap();
         } else {
             fs.create_dirs(&paths).unwrap();
+        }
+        let recursive = matches!(mode, RemoveMode::DirectoryTree | RemoveMode::Contents);
+        if recursive {
+            for path in &paths {
+                fs.write(format!("{path}/kept"), b"keep").unwrap();
+            }
         }
         let script = Arc::new(FaultScript::one(
             OpenFaultPoint::BeforeRemoveType { index: 1 },
@@ -3303,8 +3337,15 @@ fn typed_remove_aborts_the_batch_on_type_lookup_transport_failure() {
             assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
             assert!(vfsi_core::transport_kind(error.cause()).is_some());
             fs.attrs_nofollow(path).unwrap();
+            if recursive {
+                fs.attrs(format!("{path}/kept")).unwrap();
+            }
         }
-        fs.remove_paths(&paths).unwrap();
+        if recursive {
+            fs.remove_trees(&paths).unwrap();
+        } else {
+            fs.remove_paths(&paths).unwrap();
+        }
     }
     fs.remove_dir(dir).unwrap();
 }

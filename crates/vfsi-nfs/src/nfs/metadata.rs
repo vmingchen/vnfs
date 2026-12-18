@@ -754,31 +754,9 @@ impl NfsVecFs {
         }
         let results = match self.nfs.getattr_path_with_bitmap(&ops) {
             Ok(results) => results,
-            // Scalar OPEN checks the final symlink before resolving its
-            // parent. Split this lookup too if it exceeds either request limit.
-            Err(error)
-                if attrs.len() == 1
-                    && matches!(
-                        vfsi_core::native_status(&error),
-                        Some(vfsi_core::StatusCode::Nfs(
-                            nfsstat4_NFS4ERR_TOO_MANY_OPS | nfsstat4_NFS4ERR_REQ_TOO_BIG
-                        ))
-                    ) =>
-            {
-                return self.getattr_phased_results(attrs, follow);
-            }
-            Err(error) => {
-                {
-                    let causes = vfsi_core::internal::errors::fanout(error, indices.len());
-                    for (index, error) in indices.into_iter().zip(causes) {
-                        slots[index] = Some(Err(OpError::not_attempted(error)));
-                    }
-                }
-                return Ok(slots
-                    .into_iter()
-                    .map(|slot| slot.expect("metadata input assigned"))
-                    .collect());
-            }
+            Err(error) => vfsi_core::internal::errors::fanout(error, indices.len())
+                .map(|cause| Err(OpError::not_attempted(cause)))
+                .collect(),
         };
 
         let mut fallback = Vec::new();
@@ -807,7 +785,10 @@ impl NfsVecFs {
                     && matches!(
                         vfsi_core::native_status(error.cause()),
                         Some(vfsi_core::StatusCode::Nfs(
-                            nfsstat4_NFS4ERR_INVAL | nfsstat4_NFS4ERR_SYMLINK
+                            nfsstat4_NFS4ERR_INVAL
+                                | nfsstat4_NFS4ERR_SYMLINK
+                                | nfsstat4_NFS4ERR_TOO_MANY_OPS
+                                | nfsstat4_NFS4ERR_REQ_TOO_BIG
                         ))
                     )
             }) {
@@ -816,7 +797,7 @@ impl NfsVecFs {
             slots[index] = Some(operation);
         }
         if !fallback.is_empty() {
-            // Root paths and ancestor symlinks share a batched phased fallback.
+            // Root paths, ancestor symlinks and oversized lookups share a phased fallback.
             // Never repeat successful siblings or flatten this into singleton RPCs.
             let mut pending: Vec<_> = fallback.iter().map(|&index| attrs[index].clone()).collect();
             let results = self.getattr_phased_results(&mut pending, follow)?;

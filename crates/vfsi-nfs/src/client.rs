@@ -4501,6 +4501,20 @@ impl NfsClient {
                                 nfsstat4_NFS4ERR_REQ_TOO_BIG,
                             ))
                         });
+                    // An oversized singleton cannot fit any merged chunk.
+                    // Preserve other slots so only this path needs phased lookup.
+                    if ops.len() > 1
+                        && matches!(
+                            vfsi_core::native_status(&cause),
+                            Some(vfsi_core::StatusCode::Nfs(
+                                nfsstat4_NFS4ERR_TOO_MANY_OPS | nfsstat4_NFS4ERR_REQ_TOO_BIG
+                            ))
+                        )
+                    {
+                        slots[map.ranges[0].0] = Some(Err(OpError::not_attempted(cause)));
+                        max_items = usize::MAX;
+                        continue;
+                    }
                     if !dispatched {
                         return Err(cause);
                     }
