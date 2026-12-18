@@ -3302,14 +3302,18 @@ impl NfsClient {
                     .iter()
                     .flat_map(|&index| [sources[index].as_path(), dests[index].as_path()])
                     .collect();
-                let identity_positions: Vec<usize> = existing_candidates
-                    .iter()
-                    .flat_map(|&index| [index, index])
-                    .collect();
-                let (attrs, mut identity_errors) =
-                    attrs_many_impl(fs, &identity_paths, AttrMask::identity(), true).map_err(
-                        |e| to_py_indexed(remap_subset_error(e, &identity_positions), None),
-                    )?;
+                let (attrs, mut identity_errors) = attrs_many_impl(
+                    fs,
+                    &identity_paths,
+                    AttrMask::identity(),
+                    true,
+                )
+                .map_err(|e| {
+                    to_py_indexed(
+                        remap_subset_error(e.map_index(|slot| slot / 2), &existing_candidates),
+                        None,
+                    )
+                })?;
                 for (pair_index, &index) in existing_candidates.iter().enumerate() {
                     // An absent destination cannot alias its source. Other
                     // identity failures must stop this pair before a truncating

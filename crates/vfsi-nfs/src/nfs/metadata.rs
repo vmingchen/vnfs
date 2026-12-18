@@ -509,13 +509,7 @@ impl NfsVecFs {
             {
                 Ok(result) => result,
                 Err(cause) => {
-                    {
-                        let causes =
-                            vfsi_core::internal::errors::fanout(cause, indices[start..].len());
-                        for (&index, cause) in indices[start..].iter().zip(causes) {
-                            slots[index] = Some(Err(OpError::not_attempted(cause)));
-                        }
-                    }
+                    reject_pending_mutations(&mut slots, &indices[start..], cause);
                     break;
                 }
             };

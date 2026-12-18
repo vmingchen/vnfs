@@ -363,15 +363,21 @@ enum TransferKind {
     MoveItems,
 }
 
-fn roots<P: AsRef<Path>>(
+fn prepare_transfer<P: AsRef<Path>>(
     fs: &impl Vfsi,
     sources: &[P],
     destination: &Path,
     options: TransferOptions,
     kind: TransferKind,
-    budget: &mut TraversalBudget,
-    max_path_bytes: usize,
-) -> Result<Vec<Task>> {
+) -> Result<(Vec<Task>, TraversalBudget)> {
+    let limits = fs.limits();
+    let max_entries = options
+        .max_entries
+        .unwrap_or(limits.max_directory_entries());
+    let max_path_bytes = options
+        .max_path_bytes
+        .unwrap_or(limits.max_directory_path_bytes());
+    let mut budget = TraversalBudget::new(max_entries, max_path_bytes);
     if sources.len() > budget.remaining_entries() {
         return Err(IndexedError::unattributed(Error::from_raw_os_error(
             libc::EFBIG,
@@ -507,7 +513,25 @@ fn roots<P: AsRef<Path>>(
             .collect();
         fs.check_transfer_mounts(&paths, max_path_bytes)?;
     }
-    Ok(tasks)
+    // Create the shared container only after validating all roots and overlaps.
+    if !exact && let Some(task) = tasks.first() {
+        let container = Task {
+            source: task.source.clone(),
+            destination,
+            metadata: task.metadata.clone(),
+            size: 0,
+            root: 0,
+            depth: 0,
+            fresh_destination: false,
+            descriptor_copy: false,
+        };
+        let mut containers = [container];
+        ensure_dirs(fs, &mut containers, None, options.batch_size)?;
+        for task in &mut tasks {
+            task.fresh_destination = containers[0].fresh_destination;
+        }
+    }
+    Ok((tasks, budget))
 }
 
 fn reject_aliased_overlap(
@@ -1068,15 +1092,7 @@ fn run<P: AsRef<Path>>(
     exact: bool,
     mut progress: Progress<'_>,
 ) -> Result<TransferSummary> {
-    let limits = fs.limits();
-    let max_entries = options
-        .max_entries
-        .unwrap_or(limits.max_directory_entries());
-    let max_path_bytes = options
-        .max_path_bytes
-        .unwrap_or(limits.max_directory_path_bytes());
-    let mut budget = TraversalBudget::new(max_entries, max_path_bytes);
-    let mut roots = roots(
+    let (roots, mut budget) = prepare_transfer(
         fs,
         sources,
         destination,
@@ -1086,31 +1102,10 @@ fn run<P: AsRef<Path>>(
         } else {
             TransferKind::CopyItems
         },
-        &mut budget,
-        max_path_bytes,
     )?;
     let mut summary = TransferSummary::default();
     if roots.is_empty() {
         return Ok(summary);
-    }
-    // The container must exist or be creatable; its parent must already exist.
-    if !exact {
-        let container = Task {
-            source: roots[0].source.clone(),
-            destination: normalize(destination, max_path_bytes)
-                .map_err(IndexedError::unattributed)?,
-            metadata: roots[0].metadata.clone(),
-            size: 0,
-            root: 0,
-            depth: 0,
-            fresh_destination: false,
-            descriptor_copy: false,
-        };
-        let mut containers = [container];
-        ensure_dirs(fs, &mut containers, None, options.batch_size)?;
-        for task in &mut roots {
-            task.fresh_destination = containers[0].fresh_destination;
-        }
     }
     let mut state = CopyState::new(roots.iter());
     copy_roots(
@@ -2023,43 +2018,9 @@ fn move_run<P: AsRef<Path>>(
     options: TransferOptions,
     mut progress: Progress<'_>,
 ) -> Result<TransferSummary> {
-    let limits = fs.limits();
-    let max_entries = options
-        .max_entries
-        .unwrap_or(limits.max_directory_entries());
-    let max_path_bytes = options
-        .max_path_bytes
-        .unwrap_or(limits.max_directory_path_bytes());
-    let mut budget = TraversalBudget::new(max_entries, max_path_bytes);
-    // Validate all roots/overlaps before the first mutation.
-    let mut tasks = roots(
-        fs,
-        sources,
-        destination,
-        options,
-        TransferKind::MoveItems,
-        &mut budget,
-        max_path_bytes,
-    )?;
+    let (mut tasks, mut budget) =
+        prepare_transfer(fs, sources, destination, options, TransferKind::MoveItems)?;
     let mut summary = TransferSummary::default();
-    if let Some(task) = tasks.first() {
-        let container = Task {
-            source: task.source.clone(),
-            destination: normalize(destination, max_path_bytes)
-                .map_err(IndexedError::unattributed)?,
-            metadata: task.metadata.clone(),
-            size: 0,
-            root: 0,
-            depth: 0,
-            fresh_destination: false,
-            descriptor_copy: false,
-        };
-        let mut containers = [container];
-        ensure_dirs(fs, &mut containers, None, options.batch_size)?;
-        for task in &mut tasks {
-            task.fresh_destination = containers[0].fresh_destination;
-        }
-    }
     // Contents operands can share destinations. Only the first root can rely
     // on a newly created container: earlier roots may create later targets.
     // Container roots were preflighted as independent and can be vectorized.

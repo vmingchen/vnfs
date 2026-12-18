@@ -3,6 +3,17 @@
 use super::*;
 use std::os::unix::ffi::OsStrExt;
 
+pub(super) fn reject_pending_mutations(
+    slots: &mut [Option<vfsi_core::OpResult<()>>],
+    pending: &[usize],
+    cause: std::io::Error,
+) {
+    let causes = vfsi_core::internal::errors::fanout(cause, pending.len());
+    for (&index, cause) in pending.iter().zip(causes) {
+        slots[index] = Some(Err(vfsi_core::OpError::not_attempted(cause)));
+    }
+}
+
 fn directory_target(target: &[u8]) -> bool {
     vfsi_core::path::requires_directory(Path::new(std::ffi::OsStr::from_bytes(target)))
 }
@@ -676,13 +687,7 @@ impl NfsVecFs {
             let (results, repair) = match self.nfs.rename_path_results(&prepared[start..], true) {
                 Ok(result) => result,
                 Err(cause) => {
-                    {
-                        let causes =
-                            vfsi_core::internal::errors::fanout(cause, indices[start..].len());
-                        for (&index, cause) in indices[start..].iter().zip(causes) {
-                            slots[index] = Some(Err(OpError::not_attempted(cause)));
-                        }
-                    }
+                    reject_pending_mutations(&mut slots, &indices[start..], cause);
                     break;
                 }
             };
@@ -882,13 +887,7 @@ impl NfsVecFs {
             let (results, repair) = match self.nfs.remove_path_results(&paths[start..], true) {
                 Ok(results) => results,
                 Err(cause) => {
-                    {
-                        let causes =
-                            vfsi_core::internal::errors::fanout(cause, indices[start..].len());
-                        for (&index, cause) in indices[start..].iter().zip(causes) {
-                            slots[index] = Some(Err(OpError::not_attempted(cause)));
-                        }
-                    }
+                    reject_pending_mutations(&mut slots, &indices[start..], cause);
                     break;
                 }
             };
