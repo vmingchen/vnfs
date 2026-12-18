@@ -428,7 +428,10 @@ impl NfsVecFs {
                     let uncertain = results
                         .iter_mut()
                         .filter_map(|result| result.as_mut().err())
-                        .find(|error| error.state() == vfsi_core::FailureState::Unknown)
+                        .find(|error| {
+                            error.state() == vfsi_core::FailureState::Unknown
+                                || vfsi_core::transport_kind(error.cause()).is_some()
+                        })
                         .map(vfsi_core::internal::errors::share_op_cause);
                     output.extend(results);
                     if let Some(cause) = uncertain {
@@ -559,7 +562,10 @@ impl NfsVecFs {
             let uncertain = repaired
                 .as_mut()
                 .err()
-                .filter(|error| error.state() == vfsi_core::FailureState::Unknown)
+                .filter(|error| {
+                    error.state() == vfsi_core::FailureState::Unknown
+                        || vfsi_core::transport_kind(error.cause()).is_some()
+                })
                 .map(vfsi_core::internal::errors::share_op_cause);
             slots[index] = Some(repaired);
             if let Some(cause) = uncertain {

@@ -839,6 +839,8 @@ pub struct PathSetattrOp {
 }
 
 // A private protocol continuation, never exposed as Vfsi execution progress.
+/// A repair returns only the prefix through the rejected input. The caller
+/// retains the untouched suffix and resumes it after the repair.
 type PathMutationRun<T> = (Vec<vfsi_core::OpResult<T>>, Option<PathRepair>);
 
 /// Backend-only continuation at a parent/guard rejection, before later mutations.
@@ -4648,7 +4650,7 @@ impl NfsClient {
             b"setattrv1",
             5,
             ops.len(),
-            false,
+            guards.is_some(),
             |compound, cursor, index| {
                 let op = &ops[index];
                 let mut count = match &op.file {
@@ -4850,7 +4852,7 @@ impl NfsClient {
             b"renamev1",
             8,
             pairs.len(),
-            false,
+            repair_ancestors,
             |compound, cursor, index| {
                 let pair = &pairs[index];
                 // Validate BOTH names before either directory walk appends operations.

@@ -720,9 +720,10 @@ impl NfsVecFs {
             }
             let mut repaired = match self.renamev_phased(&pairs[index..index + 1]) {
                 Ok(mut results) if results.len() == 1 => results.pop().unwrap().map_err(|error| {
-                    // The merged call already submitted this logical input.
-                    // A rejected repair must not turn it into NotAttempted.
-                    if error.state() == vfsi_core::FailureState::NotAttempted {
+                    // A size rejection never submitted the logical input.
+                    if point.failed_op.is_some()
+                        && error.state() == vfsi_core::FailureState::NotAttempted
+                    {
                         OpError::failed(error.into_cause(), None)
                     } else {
                         error
@@ -732,6 +733,7 @@ impl NfsVecFs {
                     vfsi_core::internal::errors::invalid_reply("invalid rename repair count"),
                     None,
                 )),
+                Err(cause) if point.failed_op.is_none() => Err(OpError::not_attempted(cause)),
                 Err(cause) => Err(OpError::failed(cause, None)),
             };
             start += relative + 1;

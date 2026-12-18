@@ -1925,6 +1925,72 @@ fn oversized_remove_preserves_siblings_and_stops_after_lost_reply() {
 
 #[cfg(feature = "test-faults")]
 #[test]
+fn oversized_rename_preserves_chained_dependencies() {
+    let dir = setup_dir("oversized_rename");
+    let fs = file_helper_client();
+    let deep = format!("{dir}/a/b/c/d/e/f/g/h/i/j");
+    fs.create_dir_all(&deep).unwrap();
+    for limit in [8, 12] {
+        let mut backend = client();
+        backend.test_limit_compound_operations(limit);
+        let paths = [
+            format!("{deep}/source"),
+            format!("{dir}/middle"),
+            format!("{dir}/last"),
+        ];
+        fs.write(&paths[0], b"original").unwrap();
+        let pairs = paths
+            .windows(2)
+            .map(|pair| {
+                (
+                    FileOperand::from_path(&pair[0]),
+                    FileOperand::from_path(&pair[1]),
+                )
+            })
+            .collect::<Vec<_>>();
+        let results = backend.vrename_impl(&pairs).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(fs.read(&paths[2]).unwrap(), b"original");
+        fs.remove_file(&paths[2]).unwrap();
+    }
+    fs.remove_tree(dir).unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
+fn oversized_setattr_keeps_shallow_siblings() {
+    let dir = setup_dir("oversized_setattr");
+    let fs = file_helper_client();
+    let deep = format!("{dir}/a/b/c/d/e/f/g/h/i/j");
+    fs.create_dir_all(&deep).unwrap();
+    let paths = [
+        format!("{dir}/first"),
+        format!("{deep}/child"),
+        format!("{dir}/last"),
+    ];
+    let mut backend = client();
+    backend.test_limit_compound_operations(8);
+    let updates = paths.each_ref().map(|path| {
+        fs.write(path, b"data").unwrap();
+        VfAttrs {
+            file: FileOperand::from_path(path),
+            masks: AttrMask::MODE,
+            mode: 0o640,
+            ..VfAttrs::default()
+        }
+    });
+    let results = backend.vsetattrs_raw_impl(&updates).unwrap();
+    assert_eq!(results.len(), paths.len());
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    for path in paths {
+        assert_eq!(fs.attrs(path).unwrap().mode().unwrap() & 0o777, 0o640);
+    }
+    fs.remove_tree(dir).unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
 fn oversized_getattr_keeps_independent_shallow_siblings() {
     let dir = setup_dir("oversized_getattr");
     let fs = file_helper_client();

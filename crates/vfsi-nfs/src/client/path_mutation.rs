@@ -20,7 +20,9 @@ impl NfsClient {
                 vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_TOO_MANY_OPS),
             ));
         }
-        let mut slots = (0..count).map(|_| None).collect::<Vec<_>>();
+        // Grow with the submitted prefix. Allocating the whole suffix on
+        // each single-input repair would make repeated rejections quadratic.
+        let mut slots = Vec::with_capacity(count.min(64));
         let mut submitted = Vec::new();
         let mut dispatched = false;
         let mut repair = None;
@@ -51,6 +53,9 @@ impl NfsClient {
                     {
                         break;
                     }
+                    if global == slots.len() {
+                        slots.push(None);
+                    }
                     // Builders must validate a rejected input before appending wire operations.
                     let operation_count = match build(&mut compound, &mut cursor, global) {
                         Ok(count) => count,
@@ -73,11 +78,21 @@ impl NfsClient {
                     if global == count {
                         break;
                     }
+                    if global == slots.len() {
+                        slots.push(None);
+                    }
                     slots[global] = Some(Err(OpError::not_attempted(
                         vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
                             nfsstat4_NFS4ERR_TOO_MANY_OPS,
                         )),
                     )));
+                    if repair_oversized {
+                        repair = Some(PathRepair {
+                            input: global,
+                            failed_op: None,
+                        });
+                        break;
+                    }
                     global += 1;
                     continue;
                 }
@@ -212,34 +227,27 @@ impl NfsClient {
             if !dispatched {
                 return Err(cause);
             }
+            slots.resize_with(count, || None);
             return Ok((completion::finish_slots(slots, &submitted, cause), None));
         }
-        if let Some(repair_point) = repair {
-            let error = slots[repair_point.input]
-                .as_mut()
-                .and_then(|result| result.as_mut().err())
-                .expect("repair retains its rejection");
-            let cause = vfsi_core::internal::errors::from_shared(
-                &vfsi_core::internal::errors::share_op_cause(error),
-            );
-            Ok((completion::finish_slots(slots, &[], cause), repair))
-        } else {
-            Ok((
-                slots
-                    .into_iter()
-                    .map(|slot| {
-                        slot.unwrap_or_else(|| {
-                            Err(OpError::unknown(
-                                vfsi_core::internal::errors::invalid_reply(
-                                    "missing path mutation result",
-                                ),
-                                None,
-                            ))
-                        })
-                    })
-                    .collect(),
-                None,
-            ))
+        if let Some(point) = repair {
+            slots.truncate(point.input + 1);
         }
+        Ok((
+            slots
+                .into_iter()
+                .map(|slot| {
+                    slot.unwrap_or_else(|| {
+                        Err(OpError::unknown(
+                            vfsi_core::internal::errors::invalid_reply(
+                                "missing path mutation result",
+                            ),
+                            None,
+                        ))
+                    })
+                })
+                .collect(),
+            repair,
+        ))
     }
 }
