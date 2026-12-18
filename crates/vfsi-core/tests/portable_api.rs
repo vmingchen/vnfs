@@ -32,6 +32,7 @@ struct PortableFs {
     opens: Cell<usize>,
     mkdirs: Cell<usize>,
     reads: Cell<usize>,
+    buffered_eof: bool,
     streams: Cell<usize>,
     writes: Cell<usize>,
     stream_index_shift: Cell<usize>,
@@ -173,7 +174,7 @@ impl Vfsi for PortableFs {
             .map(|(index, mut op)| {
                 if let Some((_, offset, buffer)) = op.buffer_parts_mut() {
                     buffer.fill(index as u8);
-                    ReadOutput::buffered(offset, buffer.len(), false)
+                    ReadOutput::buffered(offset, buffer.len(), self.buffered_eof)
                 } else if let Some((_, offset, length)) = op.range_parts() {
                     ReadOutput::owned(offset, vec![index as u8; length.min(1)], false)
                 } else {
@@ -660,6 +661,27 @@ fn single_target_metadata_needs_no_extra_descriptor_allocation() {
     let (_, single, _) = allocation::measure(|| fs.truncate_targets(&["a"], 0).unwrap());
     assert_eq!(scalar, direct);
     assert_eq!(single, direct);
+}
+
+#[test]
+fn std_io_collecting_a_full_utf8_chunk_reuses_the_read_buffer() {
+    use std::io::Read;
+
+    let fs = PortableFs {
+        buffered_eof: true,
+        ..Default::default()
+    };
+    let file = TestFile;
+    let mut bytes = Vec::new();
+    let mut text = String::new();
+    let (_, reads, read_bytes) =
+        allocation::measure(|| fs.std_io(&file).read_to_end(&mut bytes).unwrap());
+    let (_, strings, string_bytes) =
+        allocation::measure(|| fs.std_io(&file).read_to_string(&mut text).unwrap());
+    assert!(!bytes.is_empty());
+    assert_eq!(bytes.len(), bytes.capacity());
+    assert_eq!(bytes, text.as_bytes());
+    assert_eq!((strings, string_bytes), (reads, read_bytes));
 }
 
 #[test]
