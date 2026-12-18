@@ -2114,12 +2114,12 @@ pub trait VfsiExt: Vfsi {
     /// limit, a one-byte EOF probe can advance the cursor without appending that byte before
     /// returning `EFBIG`.
     ///
-    /// If a write acknowledges a prefix and then fails, `write` returns the short count. The
-    /// next I/O, flush, or seek reports the saved error. A nonempty `write_all` also reports a
-    /// failure after full acknowledgment. If the actual append offset is unknown, reestablish
-    /// the cursor with an absolute or end-relative seek after observing the error. Uncertain
-    /// writes without confirmed progress and malformed write replies also leave the cursor
-    /// unresolved.
+    /// If a write fails after confirming bytes, `write` returns the confirmed count, which
+    /// can equal the full buffer length. The next nonempty read or write, flush, or seek
+    /// reports the saved error. A nonempty `write_all` reports the failure before returning.
+    /// After observing the error, restore the cursor with an absolute or end-relative seek.
+    /// Uncertain writes without confirmed progress and malformed write replies also leave
+    /// the cursor unresolved.
     ///
     /// The adapter returns the underlying [`std::io::Error`], including for whole-call
     /// rejections. Uncertain writes and errors after acknowledged bytes never surface as

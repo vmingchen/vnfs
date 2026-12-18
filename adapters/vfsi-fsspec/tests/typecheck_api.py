@@ -76,6 +76,8 @@ def file_opening(fs: VfsiFileSystem) -> None:
     writer = fs.open("/a", "wb")
     writer.writable()
     writer.write(b"content")
+    writer.writelines([b"a", bytearray(b"b"), memoryview(b"c")])
+    writer.writelines(["text"])  # type: ignore[list-item]
     writer.close()
     files = fs.open_many([])
     fs.commit_many(files)

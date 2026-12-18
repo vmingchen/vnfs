@@ -37,8 +37,14 @@ Collectors retry interruptions before any bytes are confirmed. An interruption
 after a confirmed prefix is returned as an error with its original native status.
 Repeated reads into caller-managed buffers do not impose a total-stream allocation cap.
 
-`Write::flush` requests backend durability (`sync_data`), not merely flushing a
-user-space buffer, and can cost a network round trip. Call `fs.sync_data(&file)`
+If a write fails after confirming bytes, `write` returns the confirmed count.
+Even a full count can leave an error for the next nonempty read or write,
+flush, or seek. A nonempty `write_all` reports the failure before returning.
+After observing the error, use `SeekFrom::Start` or `SeekFrom::End` to
+restore the cursor.
+
+`Write::flush` reports any saved error first. Otherwise it requests backend
+durability (`sync_data`), which can cost a network round trip. Call `fs.sync_data(&file)`
 or `fs.sync_all(&file)` explicitly when durability errors matter.
 
 ## Opening and closing

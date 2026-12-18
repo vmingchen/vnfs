@@ -23,7 +23,8 @@ void vnfs_callback_destroy(struct vnfs_callback_channel *);
 bool vnfs_callback_connected(const struct vnfs_callback_channel *);
 bool vnfs_callback_rebind(struct vnfs_callback_channel *, void *);
 /* 0: unacknowledged, 1: CB_SEQUENCE acknowledged, 2: callback accepted, 3: no matching layout, 4: retry callback. */
-/* For CB_GETATTR, the optional output holds change followed by size. */
+/* For CB_GETATTR, attributes holds XDR change and size (16 bytes), followed
+ * by delegation access and modification times when requested (40 bytes total). */
 int vnfs_callback_call(struct vnfs_callback_channel *, CB_COMPOUND4args *, uint8_t *attributes, size_t attribute_size);
 
 #endif /* !NFSV41_WRAPPER_H */

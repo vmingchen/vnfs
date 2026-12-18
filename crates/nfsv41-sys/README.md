@@ -14,7 +14,7 @@ manual memory management. Higher-level protocol wrappers live in `vfsi-nfs`;
 | File | Purpose |
 |------|---------|
 | `src/nfsv41.h` | NFS-Ganesha's NFSv4.1 protocol header (structs + static-inline XDR codecs) |
-| `src/wrapper.c` | Five `xdr_wrap_*` extern entry points around the `static inline` codecs (Rust cannot call static-inline functions directly) |
+| `src/wrapper.c` | Five `xdr_wrap_*` entry points for the inline codecs and callback channel helpers for the test server |
 | `src/wrapper.h` | The bindgen input header (includes `nfsv41.h`, declares the wrappers) |
 | `src/lib.rs` | `include!` of generated bindings; native linkage comes from `libntirpc-sys` |
 | `build.rs` | Compiles `wrapper.c` into `libnfsv41.a` and runs bindgen |
@@ -81,7 +81,7 @@ cargo test -p nfsv41-sys
 ## Improvement roadmap
 
 - **Pure-Rust codecs via `xdrgen`.** The workspace carries
-  `protocols/nfsv4/nfsv41.x`, the RFC 5661 XDR specification. A Rust codec could
+  `protocols/nfsv4/nfsv41.x`, the NFSv4.1 XDR specification from RFC 5662. A Rust codec could
   use `xdrgen` to generate typed `Pack`/`Unpack` implementations with the
   `xdr-codec` runtime. This would remove the C compiler, `wrapper.c`, bindgen,
   and the `-Wno-incompatible-pointer-types` workaround from XDR generation.
@@ -97,8 +97,8 @@ cargo test -p nfsv41-sys
 
 ### How xdrgen generates Rust
 
-`xdrgen` (used together with the `xdr-codec` runtime) turns an RFC 4506 /
-RFC 5661 XDR specification into plain Rust source:
+`xdrgen` (used together with the `xdr-codec` runtime) turns an XDR
+specification such as RFC 5662 into Rust source:
 
 1. **Parse.** The XDR grammar is parsed (xdrgen's parser is built on
    `nom`) into an AST of typedefs, structs, unions, enums, constants, and
@@ -117,11 +117,11 @@ RFC 5661 XDR specification into plain Rust source:
    (e.g. the `%`-passthrough `authsys_parms`) get hand-written
    `Pack`/`Unpack` impls.
 
-In a `build.rs` the whole thing is one call:
+A workspace build script in `crates/nfsv41-sys` could start with this call.
 
 ```rust
 fn main() {
-    xdrgen::compile("protocols/nfsv4/nfsv41.x").unwrap();
+    xdrgen::compile("../../protocols/nfsv4/nfsv41.x").unwrap();
 }
 ```
 
