@@ -478,7 +478,7 @@ pub fn collect_vec_result<T>(
 }
 
 /// Extract a single outcome without collecting a second vector.
-pub(crate) fn collect_one<T>(results: crate::VecResult<T>) -> crate::VfResult<T> {
+pub fn collect_one<T>(results: crate::VecResult<T>) -> crate::VfResult<T> {
     let mut results = results?;
     if results.len() != 1 {
         return Err(errors::invalid_reply("invalid vector outcome count"));

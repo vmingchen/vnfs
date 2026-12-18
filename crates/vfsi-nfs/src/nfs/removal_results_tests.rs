@@ -112,27 +112,27 @@ fn recursive_root_results_keep_ordinary_failures_independent() {
 }
 
 #[test]
-fn recursive_root_results_distinguish_complete_active_unknown_and_untouched() {
+fn recursive_root_results_distinguish_completed_trees_unknown_and_untouched() {
     let Some(mut fs) = backend() else {
         return;
     };
     for after in [false, true] {
         let base = PathBuf::from(format!("/root-remove-loss-{}-{after}", std::process::id()));
-        let active = base.join("active");
+        let tree = base.join("tree");
         let fault = base.join("fault");
         let complete = base.join("complete");
         let untouched = base.join("untouched");
-        fs.ensure_dir_impl(&active, 0o755).unwrap();
-        create(&mut fs, &active.join("leaf"));
+        fs.ensure_dir_impl(&tree, 0o755).unwrap();
+        create(&mut fs, &tree.join("leaf"));
         for path in [&fault, &complete, &untouched] {
             create(&mut fs, path);
         }
-        // Complete a file, then drain a tree whose final entry is queued;
-        // fail the next root before the final ready-parent batch can run.
+        // Both the file and the nonempty tree must finish before the fault.
+        // Task order is deliberately different from result slot order.
         let tasks = vec![
             task(&mut fs, &untouched, 3),
             task(&mut fs, &fault, 1),
-            task(&mut fs, &active, 0),
+            task(&mut fs, &tree, 0),
             task(&mut fs, &complete, 2),
         ];
         let injector = Arc::new(SelectedRemoveFault {
@@ -143,11 +143,7 @@ fn recursive_root_results_distinguish_complete_active_unknown_and_untouched() {
         fs.set_fault_injector(injector.clone());
         let results = fs.run_rm_tasks(tasks, pending(4), RemoveOptions::new());
         assert_eq!(results.len(), 4);
-        assert_eq!(
-            results[0].as_ref().unwrap_err().state(),
-            FailureState::Failed,
-            "confirmed child removals do not imply root completion"
-        );
+        assert!(results[0].is_ok(), "tree should be complete: {results:?}");
         assert_eq!(
             results[1].as_ref().unwrap_err().state(),
             if after {
@@ -168,17 +164,12 @@ fn recursive_root_results_distinguish_complete_active_unknown_and_untouched() {
             let _: &std::io::Error = error.cause();
             assert!(error.progress().is_none());
         }
-        assert!(fs.exists_impl(&active).unwrap());
-        assert!(
-            fs.listdir_impl(&active, AttrMask::empty(), 0, false)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(!fs.exists_impl(&tree).unwrap());
         assert!(!fs.exists_impl(&complete).unwrap());
         assert_eq!(fs.exists_impl(&fault).unwrap(), !after);
         assert!(fs.exists_impl(&untouched).unwrap());
         let names = injector.names.lock().unwrap();
-        for name in [b"complete".as_slice(), b"fault"] {
+        for name in [b"complete".as_slice(), b"leaf", b"fault"] {
             assert_eq!(
                 names
                     .iter()

@@ -1841,6 +1841,84 @@ fn make_file(path: &str, content: &[u8]) -> NfsVecFs {
 
 #[cfg(feature = "test-faults")]
 #[test]
+fn recursive_remove_finishes_each_root_before_starting_the_next() {
+    use vnfs::directory::{RemoveMode, RemoveOptions};
+    let dir = setup_dir("remove_root_order");
+    let fs = file_helper_client();
+    let paths = [format!("{dir}/first"), format!("{dir}/second")];
+    fs.create_dirs(&paths).unwrap();
+    fs.write(format!("{}/child", paths[0]), b"payload").unwrap();
+    let mut backend = client();
+    let script = Arc::new(FaultScript::one(
+        OpenFaultPoint::BeforeRemoveChunk {
+            first_name: b"second".to_vec(),
+        },
+        vfsi_core::internal::errors::transport(
+            vfsi_core::TransportKind::Other,
+            "second root unavailable",
+        ),
+    ));
+    backend.set_fault_injector(script.clone());
+    let results = backend
+        .remove_paths_with_options_impl(
+            &paths.each_ref().map(Path::new),
+            RemoveMode::DirectoryTree,
+            RemoveOptions::default(),
+        )
+        .unwrap();
+    assert!(script.is_consumed());
+    assert_eq!(results.len(), 2);
+    assert!(results[0].is_ok(), "{results:?}");
+    assert_eq!(
+        results[1].as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::NotAttempted
+    );
+    assert_eq!(
+        fs.attrs(&paths[0]).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(fs.attrs(&paths[1]).unwrap().is_dir());
+    fs.remove_tree(dir).unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
+fn recursive_remove_scopes_exhausted_names_to_one_root() {
+    use vnfs::directory::{RemoveMode, RemoveOptions};
+    let dir = setup_dir("remove_retry_scope");
+    let fs = file_helper_client();
+    let child = format!("{dir}/child");
+    fs.write(&child, b"payload").unwrap();
+    let mut backend = client();
+    let script = Arc::new(FaultScript::one(
+        OpenFaultPoint::BeforeRemoveChunk {
+            first_name: b"child".to_vec(),
+        },
+        vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
+            nfsv41_sys::nfsstat4_NFS4ERR_DELAY,
+        )),
+    ));
+    backend.set_fault_injector(script.clone());
+    let results = backend
+        .remove_paths_with_options_impl(
+            &[Path::new(&dir); 2],
+            RemoveMode::Contents,
+            RemoveOptions::new()
+                .with_retries(0)
+                .with_continue_on_error(true),
+        )
+        .unwrap();
+    assert!(script.is_consumed());
+    assert!(
+        matches!(results.as_slice(), [Err(_), Ok(())]),
+        "{results:?}"
+    );
+    assert!(fs.list(&dir).unwrap().is_empty());
+    fs.remove_dir(dir).unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
 fn remove_aborts_before_mutation_on_trailing_slash_lookup_loss() {
     use vnfs::directory::{RemoveMode, RemoveOptions};
     let dir = setup_dir("remove_slash_loss");
@@ -6223,6 +6301,25 @@ fn directory_path_resolution_preserves_shallow_symlinks_and_rejects_strict_alias
     let link = format!("{dir}/link");
     fs.symlink("target", &link).unwrap();
     let linked_child = format!("{link}/child");
+    let strict = vnfs::directory::WalkOptions::new(
+        ListDirOptions::tree().with_allow_symlink_components(false),
+    )
+    .with_enter_leave(true);
+    let _ = vfsi_nfs::compound::thread_compound_stats();
+    fs.walk(&link, strict, |event| {
+        assert!(event.entry.attrs().is_symlink());
+        Ok(vnfs::directory::WalkControl::Stop)
+    })
+    .unwrap();
+    assert_eq!(vfsi_nfs::compound::thread_compound_stats().0, 1);
+    assert!(
+        fs.walk(&linked_child, strict, |_| panic!("followed ancestor"))
+            .is_err()
+    );
+    assert!(
+        fs.walk(format!("{link}/"), strict, |_| panic!("followed leaf"))
+            .is_err()
+    );
     for path in [&link, &linked_child] {
         assert_eq!(
             fs.list_with_options(path, ListDirOptions::new())
@@ -6271,6 +6368,15 @@ fn recursive_directory_pages_keep_linear_deep_tree_compound_counts() {
             .unwrap();
     }
     fs.write(format!("{path}/leaf"), b"x").unwrap();
+    let strict = vnfs::directory::WalkOptions::new(
+        ListDirOptions::tree().with_allow_symlink_components(false),
+    )
+    .with_enter_leave(true);
+    fs.walk(&path, strict, |event| {
+        assert!(event.entry.attrs().is_dir());
+        Ok(vnfs::directory::WalkControl::Stop)
+    })
+    .unwrap();
     let _ = vfsi_nfs::compound::thread_compound_stats();
     let tree = fs.tree(&dir).unwrap();
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;

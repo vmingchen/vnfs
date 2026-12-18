@@ -46,6 +46,27 @@ fn strict_walk_checks_ancestors_before_exposing_root_metadata() {
 }
 
 #[test]
+fn strict_walk_only_needs_search_permission_on_the_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let fs = Posix::new(root.path()).unwrap();
+    fs.create_dir_all("/parent").unwrap();
+    fs.write("/parent/file", b"x").unwrap();
+    let parent = root.path().join("parent");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o111)).unwrap();
+    let options = vnfs::directory::WalkOptions::new(
+        ListDirOptions::tree().with_allow_symlink_components(false),
+    )
+    .with_enter_leave(true);
+    let result = fs.walk("/parent/file", options, |event| {
+        assert_eq!(event.kind, WalkEventKind::Entry);
+        Ok(WalkControl::Stop)
+    });
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result.unwrap(), TraversalCompletion::Stopped);
+}
+
+#[test]
 fn collect_with_cursors_resumes_and_charges_all_pages() {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path()).unwrap();

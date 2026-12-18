@@ -262,6 +262,17 @@ impl VectorBackend for NfsVecFs {
         self.getattr_with_recovery(attrs, true)
     }
 
+    fn strict_child_attrs_impl(
+        &mut self,
+        parent: &Path,
+        name: &std::ffi::OsStr,
+        fields: AttrMask,
+    ) -> VfResult<Option<VfAttrs>> {
+        let path = parent.join(name);
+        self.read_with_recovery(|client| client.strict_path_attrs(&path, fields))
+            .map(Some)
+    }
+
     fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
         self.getattr_with_recovery(attrs, false)
     }

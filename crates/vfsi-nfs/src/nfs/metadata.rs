@@ -715,6 +715,47 @@ impl NfsVecFs {
         )
     }
 
+    // Raw LOOKUPs reject symlink ancestors and leave a final symlink intact.
+    // The ordinary getattr fallback would resolve symlinks in the parent.
+    pub(super) fn strict_path_attrs(&mut self, path: &Path, masks: AttrMask) -> VfResult<VfAttrs> {
+        let server_path = self.server_path(path);
+        let op = crate::client::PathGetattrOp {
+            file: crate::client::FileRef::Path(vfsi_core::path::path_bytes(&server_path).to_vec()),
+            attrs: request_mask_to_attr_list(&masks),
+        };
+        let result = vfsi_core::internal::collect_one(
+            self.nfs.getattr_path_with_bitmap(std::slice::from_ref(&op)),
+        );
+        let (bitmap, list) = match result {
+            Ok(reply) => reply,
+            Err(error)
+                if matches!(
+                    vfsi_core::native_status(&error),
+                    Some(vfsi_core::StatusCode::Nfs(
+                        nfsstat4_NFS4ERR_TOO_MANY_OPS | nfsstat4_NFS4ERR_REQ_TOO_BIG
+                    ))
+                ) =>
+            {
+                // Split deep paths across compounds without changing lookup policy.
+                let fh = self.resolve_directory_path(
+                    path,
+                    vfsi_sync::backend::DirectorySymlinkPolicy::NoFollow,
+                )?;
+                self.nfs
+                    .getattr_with_bitmap(&fh, &op.attrs)
+                    .map_err(vfsi_core::internal::errors::from_rpc)?
+            }
+            Err(error) => return Err(error),
+        };
+        let mut attrs = VfAttrs {
+            file: FileOperand::from_os_path(path),
+            masks,
+            ..Default::default()
+        };
+        apply_attrs(&mut attrs, &parse_metadata_attrs(&bitmap, &list)?);
+        Ok(attrs)
+    }
+
     pub(super) fn getattrsv_impl(
         &mut self,
         attrs: &mut [VfAttrs],

@@ -39,6 +39,7 @@ struct PortableFs {
     listings: Cell<usize>,
     shape: Cell<u8>,
     tree: Cell<bool>,
+    case_insensitive: bool,
     metadata: Cell<usize>,
     updates: RefCell<Vec<Vec<SetAttrsOp<()>>>>,
     page_calls: Cell<usize>,
@@ -49,6 +50,22 @@ struct PortableFs {
     removals: RefCell<Vec<(Vec<PathBuf>, RemoveMode, RemoveOptions)>>,
 }
 impl Vfsi for PortableFs {
+    fn strict_child_attrs(
+        &self,
+        parent: &Path,
+        name: &std::ffi::OsStr,
+        _: Attributes,
+    ) -> Option<Result<Attrs>> {
+        self.case_insensitive.then(|| {
+            assert_eq!(parent, Path::new("/tree"));
+            if name.eq_ignore_ascii_case("ReadMe") {
+                Ok(tree_entry(Path::new("/tree/ReadMe"), false).attrs().clone())
+            } else {
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+        })
+    }
+
     fn capabilities(&self) -> Result<vfsi_core::Capabilities> {
         Ok(vfsi_core::Capabilities::empty())
     }
@@ -1023,6 +1040,30 @@ fn listdir_lifecycle_sorts_prunes_and_balances_directory_events() {
             .flatten()
             .all(|p| p != Path::new("/tree/prune") && p != Path::new("/tree/link"))
     );
+}
+
+#[test]
+fn strict_walk_preserves_backend_name_matching_and_requested_spelling() {
+    let fs = PortableFs {
+        case_insensitive: true,
+        ..tree_fs()
+    };
+    let options = WalkOptions::new(ListDirOptions::tree().with_allow_symlink_components(false))
+        .with_enter_leave(true);
+    let mut seen = Vec::new();
+    fs.walk("/tree/readme", options, |event| {
+        seen.push(event.entry.path().to_owned());
+        Ok(WalkControl::Continue)
+    })
+    .unwrap();
+    assert_eq!(seen, [Path::new("/tree/readme")]);
+    assert_eq!(
+        fs.walk("/tree/missing", options, |_| panic!("missing root"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(fs.page_calls.get(), 0);
 }
 
 #[test]

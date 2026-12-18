@@ -413,7 +413,7 @@ impl PosixBackend {
             let path = cstring_from_bytes(path_bytes(relative))
                 .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
             let how = OpenHow {
-                flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+                flags: (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
                 mode: 0,
                 resolve: 0x10 | 0x04, // RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS
             };
@@ -3003,6 +3003,17 @@ impl VectorBackend for PosixBackend {
 
     fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
         Ok(self.getattr_results(attrs, true).collect())
+    }
+
+    fn strict_child_attrs_impl(
+        &mut self,
+        parent: &Path,
+        name: &std::ffi::OsStr,
+        fields: AttrMask,
+    ) -> VfResult<Option<VfAttrs>> {
+        let anchor = self.strict_directory_path(parent)?;
+        self.directory_entry_attrs(&anchor, &parent.join(name), name, fields)
+            .map(Some)
     }
 
     fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {

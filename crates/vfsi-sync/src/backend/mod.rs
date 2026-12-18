@@ -353,6 +353,19 @@ pub trait VectorBackend: HandleBackend {
         }
     }
 
+    /// Resolve the parent without following any symlinks and stat one child
+    /// without following the leaf. The caller supplies a single normal name.
+    /// Return Ok(None) to use strict directory pages, never for a missing entry.
+    #[doc(hidden)]
+    fn strict_child_attrs_impl(
+        &mut self,
+        _parent: &Path,
+        _name: &std::ffi::OsStr,
+        _fields: AttrMask,
+    ) -> VfResult<Option<VfAttrs>> {
+        Ok(None)
+    }
+
     fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
         if attrs.is_empty() {
             Ok(Vec::new())

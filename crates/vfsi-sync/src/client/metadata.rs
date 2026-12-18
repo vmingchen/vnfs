@@ -233,6 +233,20 @@ impl<F: HandleBackend> FsClient<F> {
 }
 
 impl<F: VectorBackend> FsClient<F> {
+    pub(crate) fn strict_child_metadata(
+        &self,
+        parent: &Path,
+        name: &std::ffi::OsStr,
+        fields: AttrMask,
+    ) -> VfResult<Option<Attrs>> {
+        if Path::new(name).file_name() != Some(name) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        self.lock()?
+            .strict_child_attrs_impl(parent, name, fields | AttrMask::MODE)
+            .map(|attrs| attrs.map(vfsi_core::metadata_from_attrs))
+    }
+
     /// Vector metadata query with explicit fields and final-symlink handling.
     /// Ancestor symlinks follow the backend's normal namespace semantics.
     #[doc(hidden)]

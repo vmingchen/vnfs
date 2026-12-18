@@ -3,6 +3,19 @@ use crate::{
     Attrs, DirectoryListing, FileHandle, OpenOp, ResourceLimits, Result, Vfsi, WriteOutput,
 };
 use std::path::Path;
+macro_rules! forward_strict_child_attrs {
+    () => {
+        fn strict_child_attrs(
+            &self,
+            parent: &Path,
+            name: &std::ffi::OsStr,
+            fields: vfsi_core::api::Attributes,
+        ) -> Option<Result<Attrs>> {
+            self.inner.strict_child_attrs(parent, name, fields)
+        }
+    };
+}
+
 macro_rules! client_methods {
     ($client:ty, $receiver:path) => {
         client_methods!($client, $receiver, <$client>::vread_impl, $receiver);
@@ -44,6 +57,8 @@ impl FileHandle for crate::NfsFile {
 }
 #[cfg(feature = "nfs")]
 impl Vfsi for crate::NfsClient {
+    forward_strict_child_attrs!();
+
     type File = crate::NfsFile;
     type Dir = crate::NfsDir;
     fn normalizes_symlink_targets_lexically(&self) -> bool {
@@ -63,6 +78,8 @@ impl crate::DirHandle for crate::uring::UringDir {
 }
 #[cfg(all(feature = "uring", target_os = "linux"))]
 impl Vfsi for crate::Uring {
+    forward_strict_child_attrs!();
+
     fn check_transfer_mounts(
         &self,
         roots: &[vfsi_core::internal::TransferRoot<'_>],
@@ -84,6 +101,15 @@ mod routed {
         vfsi_sync::__vfsi_file_methods!(crate::AutoFile);
     }
     impl Vfsi for crate::Auto {
+        fn strict_child_attrs(
+            &self,
+            parent: &Path,
+            name: &std::ffi::OsStr,
+            fields: vfsi_core::api::Attributes,
+        ) -> Option<Result<Attrs>> {
+            self.strict_child_attrs_impl(parent, name, fields)
+        }
+
         fn check_transfer_mounts(
             &self,
             roots: &[vfsi_core::internal::TransferRoot<'_>],
@@ -115,6 +141,8 @@ mod routed {
 
 #[cfg(all(feature = "posix", unix))]
 impl Vfsi for crate::Posix {
+    forward_strict_child_attrs!();
+
     fn check_transfer_mounts(
         &self,
         roots: &[vfsi_core::internal::TransferRoot<'_>],

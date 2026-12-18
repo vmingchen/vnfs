@@ -56,14 +56,12 @@ pub(super) struct RemoveDir {
 #[derive(Default)]
 struct RemovalScans {
     changed_parents: HashSet<NfsFh>,
-    exhausted: HashMap<usize, HashMap<NfsFh, HashSet<Vec<u8>>>>,
+    exhausted: HashMap<NfsFh, HashSet<Vec<u8>>>,
 }
 
 impl RemovalScans {
-    fn mark_exhausted(&mut self, root: usize, parent: &NfsFh, name: &[u8]) {
+    fn mark_exhausted(&mut self, parent: &NfsFh, name: &[u8]) {
         self.exhausted
-            .entry(root)
-            .or_default()
             .entry(parent.clone())
             .or_default()
             .insert(name.to_vec());
@@ -447,13 +445,21 @@ impl NfsVecFs {
         mut roots: Vec<RemoveRoot>,
         options: RemoveOptions,
     ) -> Vec<vfsi_core::OpResult<()>> {
-        let mut ready: std::collections::HashMap<NfsFh, Vec<_>> = std::collections::HashMap::new();
+        let mut current_root = stack.last().map(RmTask::root);
+        let mut ready: HashMap<NfsFh, Vec<_>> = HashMap::new();
         let mut scans = RemovalScans::default();
         let mut fatal = roots.iter().any(|root| root.fatal_cause().is_some());
         while !fatal {
             let Some(task) = stack.pop() else {
                 break;
             };
+            // Depth-first traversal finishes or stops a root before the next
+            // starts. Discard failed names and any abandoned child batches.
+            if current_root != Some(task.root()) {
+                current_root = Some(task.root());
+                scans = RemovalScans::default();
+                ready.clear();
+            }
             if roots[task.root()].stopped(options) {
                 continue;
             }
@@ -522,31 +528,31 @@ impl NfsVecFs {
                         if roots[dir.root].stopped(options) {
                             return Ok(());
                         }
-                        if let Some(parent) = dir.parent {
-                            ready.entry(parent).or_default().push((
-                                dir.name,
-                                dir.root,
-                                dir.is_root,
-                            ));
-                        } else if dir.is_root {
-                            roots[dir.root].complete();
+                        if dir.is_root {
+                            // A root has no parent task to flush its REMOVE. Finish it
+                            // before a later root can fail or observe the empty directory.
+                            if let Some(parent) = dir.parent {
+                                self.remove_list(
+                                    &parent,
+                                    &[(dir.name, dir.root, true)],
+                                    &mut roots,
+                                    options,
+                                    &mut scans,
+                                )?;
+                            } else {
+                                roots[dir.root].complete();
+                            }
+                        } else if let Some(parent) = dir.parent {
+                            ready
+                                .entry(parent)
+                                .or_default()
+                                .push((dir.name, dir.root, false));
                         }
                     }
                 }
                 Ok(())
             })();
             fatal = matches!(result, Err(RemoveStop::Fatal));
-        }
-        if !fatal {
-            for (parent, children) in ready {
-                if matches!(
-                    self.remove_list(&parent, &children, &mut roots, options, &mut scans),
-                    Err(RemoveStop::Fatal)
-                ) {
-                    fatal = true;
-                    break;
-                }
-            }
         }
         finish_remove_roots(roots, fatal)
     }
@@ -725,10 +731,7 @@ impl NfsVecFs {
 
         let mut file_names = Vec::new();
         let mut dir_names = Vec::new();
-        let exhausted = scans
-            .exhausted
-            .get(&dir.root)
-            .and_then(|dirs| dirs.get(&dir.fh));
+        let exhausted = scans.exhausted.get(&dir.fh);
         for entry in entries {
             if exhausted.is_some_and(|names| names.contains(entry.name.as_slice())) {
                 continue;
@@ -850,7 +853,7 @@ impl NfsVecFs {
                             )
                             .map(|changed| {
                                 if !changed {
-                                    scans.mark_exhausted(root, dir, name);
+                                    scans.mark_exhausted(dir, name);
                                 }
                                 removed |= changed;
                             })
@@ -979,7 +982,7 @@ impl NfsVecFs {
                             )
                             .map(|changed| {
                                 if !changed {
-                                    scans.mark_exhausted(*root, parent, name);
+                                    scans.mark_exhausted(parent, name);
                                 }
                                 if changed && *is_root {
                                     roots[*root].complete();

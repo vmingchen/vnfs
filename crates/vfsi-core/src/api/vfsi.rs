@@ -166,6 +166,18 @@ pub trait Vfsi {
     /// A directory handle that retains its identity across renames.
     type Dir: DirHandle + 'static;
 
+    /// Look up one child without following symlinks in the parent or leaf.
+    /// Return None only if the portable parent-page fallback is needed.
+    #[doc(hidden)]
+    fn strict_child_attrs(
+        &self,
+        _parent: &Path,
+        _name: &std::ffi::OsStr,
+        _fields: super::Attributes,
+    ) -> Option<Result<Attrs>> {
+        None
+    }
+
     // Read and write files --------------------------------------------------------
     // Choose whole files or ranges for reads and open handles for writes.
 

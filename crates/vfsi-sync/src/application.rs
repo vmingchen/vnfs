@@ -650,6 +650,15 @@ impl<F: crate::backend::VectorBackend> vfsi_core::api::DirHandle for crate::FsDi
 }
 
 impl<F: crate::backend::VectorBackend + 'static> Vfsi for crate::FsClient<F> {
+    fn strict_child_attrs(
+        &self,
+        parent: &Path,
+        name: &std::ffi::OsStr,
+        fields: vfsi_core::api::Attributes,
+    ) -> Option<Result<Attrs>> {
+        self.strict_child_metadata(parent, name, fields).transpose()
+    }
+
     fn normalizes_symlink_targets_lexically(&self) -> bool {
         crate::FsClient::normalizes_symlink_targets_lexically(self)
     }

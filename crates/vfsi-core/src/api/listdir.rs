@@ -76,7 +76,7 @@ pub(super) fn listdir_with_errors<F: Vfsi + ?Sized>(
 }
 
 // A final-component lstat can still follow an ancestor. For a strict
-// lifecycle walk, obtain the root entry from its no-follow parent cursor
+// lifecycle walk, look up the root relative to its no-follow parent
 // so even a visitor that immediately stops never sees a redirected root.
 fn strict_root_attrs<F: Vfsi + ?Sized>(
     fs: &F,
@@ -107,6 +107,24 @@ fn strict_root_attrs<F: Vfsi + ?Sized>(
     } else {
         parent
     };
+    let attrs = match fs.strict_child_attrs(parent, name, options.fields()) {
+        Some(result) => result?,
+        None => scan_child_attrs(fs, parent, name, options)?,
+    };
+    if crate::path::requires_directory(root) && !attrs.is_dir() {
+        return Err(Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    attrs.require(options.required_fields())?;
+    Ok(attrs)
+}
+
+// Compatibility for portable backends that only implement strict directory pages.
+fn scan_child_attrs<F: Vfsi + ?Sized>(
+    fs: &F,
+    parent: &Path,
+    name: &std::ffi::OsStr,
+    options: super::ListDirOptions,
+) -> Result<crate::Attrs> {
     // Stream the parent one page at a time. Unrelated sibling names
     // are not walk entries; the event walker charges the selected root.
     let query = super::ListDirOptions::unlimited()
@@ -125,12 +143,7 @@ fn strict_root_attrs<F: Vfsi + ?Sized>(
         Ok(ControlFlow::Continue(()))
     })
     .map_err(crate::IndexedError::into_cause)?;
-    let attrs = found.ok_or_else(|| Error::from_raw_os_error(libc::ENOENT))?;
-    if crate::path::requires_directory(root) && !attrs.is_dir() {
-        return Err(Error::from_raw_os_error(libc::ENOTDIR));
-    }
-    attrs.require(options.required_fields())?;
-    Ok(attrs)
+    found.ok_or_else(|| Error::from_raw_os_error(libc::ENOENT))
 }
 
 fn buffered<F: Vfsi + ?Sized>(

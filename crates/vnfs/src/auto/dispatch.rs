@@ -395,6 +395,25 @@ impl Auto {
             .collect())
     }
 
+    pub(crate) fn strict_child_attrs_impl(
+        &self,
+        parent: &Path,
+        name: &std::ffi::OsStr,
+        fields: vfsi_core::api::Attributes,
+    ) -> Option<VfResult<crate::Attrs>> {
+        let resolved = self.resolve_directory_page(parent, &self.routing_mounts(true), None);
+        match resolved.route {
+            Route::Posix => self
+                .mounted
+                .strict_child_attrs(&resolved.path, name, fields),
+            Route::Nfs(connection) => {
+                connection
+                    .client
+                    .strict_child_attrs(&resolved.path, name, fields)
+            }
+        }
+    }
+
     pub(crate) fn vgetattrs_impl<P: vfsi_core::AsTarget<AutoFile>>(
         &self,
         inputs: &[P],
