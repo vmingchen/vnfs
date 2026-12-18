@@ -1,15 +1,52 @@
 use crate::api::{
-    AsTarget, Attrs, CopyOptions, CreateDirOp, DirectoryListing, Error, OpenOp, OpenOptions,
-    Result, SetAttrsOp,
+    AsTarget, Attrs, BatchResult, CopyOptions, CreateDirOp, DirectoryListing, Error, OpenOp,
+    OpenOptions, Result, SetAttrsOp,
 };
 use std::path::Path;
 
 use super::{FileHandle, Vfsi};
 mod listings;
+mod metadata;
+mod reads;
+mod streaming;
+mod traversal;
 mod writes;
-use listings::{ShallowListings, checked_pages, collect_shallow, complete_listing, shallow_pages};
+
+use listings::{ShallowListings, collect_shallow, complete_listing, shallow_pages};
+use metadata::{attrs_query, update_targets};
 use writes::collect_write_results;
 pub(super) use writes::write_open_files;
+
+// Keep one temporary descriptor inline without splitting larger requests.
+pub(super) enum Scratch<T> {
+    One([T; 1]),
+    Many(Vec<T>),
+}
+
+impl<T> Scratch<T> {
+    pub(super) fn new(len: usize, mut make: impl FnMut(usize) -> T) -> Self {
+        match len {
+            1 => Self::One([make(0)]),
+            _ => Self::Many((0..len).map(make).collect()),
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::One(one) => one,
+            Self::Many(many) => many,
+        }
+    }
+}
+
+impl<T> AsMut<[T]> for Scratch<T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        match self {
+            Self::One(one) => one,
+            Self::Many(many) => many,
+        }
+    }
+}
 
 /// Work with files and directories one path at a time or in batches.
 ///
@@ -18,7 +55,7 @@ pub(super) use writes::write_open_files;
 ///
 /// A target can be a path or an open file. Submit independent paths together
 /// so the backend can batch work. A batch may span multiple requests and
-/// is never a transaction. Helpers returning [`crate::IndexedError`] report one
+/// is never a transaction. Helpers returning [`BatchResult`] report one
 /// error and discard other outcomes. Use [`Vfsi`] to keep each result.
 ///
 /// # Methods by task
@@ -59,19 +96,20 @@ pub(super) use writes::write_open_files;
 ///
 /// ## File attributes
 ///
-/// Use `attrs` for the target of a symlink and `symlink_attrs` for the link itself.
+/// Use `attrs` for the target of a symlink and `attrs_nofollow` for the link itself.
 ///
 /// | Method | Purpose |
 /// | --- | --- |
 /// | [`attrs`](Self::attrs) | Read file attributes like `stat(2)` for a path or `fstat(2)` for an open file. |
+/// | [`attrs_nofollow`](Self::attrs_nofollow) | Read attributes without following the final symlink, like `lstat(2)`. |
 /// | [`attrs_with_options`](Self::attrs_with_options) | Select metadata fields and symlink handling for one target. |
 /// | [`attrs_targets`](Self::attrs_targets) | Read standard metadata for multiple paths or open files. |
 /// | [`attrs_targets_with_options`](Self::attrs_targets_with_options) | Select metadata fields and symlink handling for multiple targets. |
-/// | [`symlink_attrs`](Self::symlink_attrs) | Read attributes without following the final symlink, like `lstat(2)`. |
 ///
 /// ## List and traverse directories
 ///
-/// Use `list` for children, `tree` for recursive listings, and `walk` for callbacks.
+/// `list` helpers always return immediate children. `tree` helpers and `walk_ordered`
+/// always recurse within configured limits. Other walks honor the recursion flag.
 ///
 /// | Method | Purpose |
 /// | --- | --- |
@@ -89,7 +127,7 @@ pub(super) use writes::write_open_files;
 /// | [`walk_with_errors`](Self::walk_with_errors) | Decide which directory listing errors to skip during a walk. |
 /// | [`walk_entries`](Self::walk_entries) | Visit one entry at a time across multiple roots. |
 /// | [`walk_pages`](Self::walk_pages) | Visit one page of entries at a time across multiple roots. |
-/// | [`walk_tree_ordered`](Self::walk_tree_ordered) | Walk one tree depth-first with custom sorting and descent rules. |
+/// | [`walk_ordered`](Self::walk_ordered) | Walk one tree depth-first with custom sorting and descent rules. |
 ///
 /// ## Open and close files
 ///
@@ -104,8 +142,7 @@ pub(super) use writes::write_open_files;
 /// | [`open_batch`](Self::open_batch) | Open files with individual flags and permissions for each request. |
 /// | [`create`](Self::create) | Open one file for writing, creating or truncating it. |
 /// | [`create_files`](Self::create_files) | Open several files for writing, creating or truncating each. |
-/// | [`close_files`](Self::close_files) | Close multiple files and consume their handles. |
-/// | [`close_files_mut`](Self::close_files_mut) | Close files in place while retaining ownership of the handles. |
+/// | [`close_files`](Self::close_files) | Close multiple files, borrowing or consuming their handles. |
 ///
 /// ## Stream file contents
 ///
@@ -141,6 +178,7 @@ pub(super) use writes::write_open_files;
 /// | [`copy_files`](Self::copy_files) | Copy multiple file pairs, following source symlinks. |
 /// | [`copy_files_with_options`](Self::copy_files_with_options) | Copy file pairs with a shared source symlink policy. |
 /// | [`rename`](Self::rename) | Move one entry using the default replacement rules. |
+/// | [`rename_with_options`](Self::rename_with_options) | Move one entry with explicit replacement or exchange rules. |
 /// | [`rename_paths`](Self::rename_paths) | Move multiple entries using the default replacement rules. |
 /// | [`rename_paths_with_options`](Self::rename_paths_with_options) | Choose replacement, no replacement, or exchange for multiple renames. |
 ///
@@ -151,14 +189,16 @@ pub(super) use writes::write_open_files;
 /// | Method | Purpose |
 /// | --- | --- |
 /// | [`remove`](Self::remove) | Remove one file, symlink, or empty directory. |
-/// | [`remove_file`](Self::remove_file) | Remove a file or symlink after checking that it is not a directory. |
-/// | [`remove_dir`](Self::remove_dir) | Remove one empty directory after checking its type. |
+/// | [`remove_file`](Self::remove_file) | Remove a non-directory entry, including a symlink. |
+/// | [`remove_dir`](Self::remove_dir) | Remove one empty directory, rejecting symlinks. |
 /// | [`remove_paths`](Self::remove_paths) | Remove multiple entries without descending into directories. |
 /// | [`remove_paths_with_options`](Self::remove_paths_with_options) | Select a shared removal mode and error policy for multiple paths. |
 /// | [`remove_tree`](Self::remove_tree) | Recursively delete a directory and its descendants. |
 /// | [`remove_tree_with_options`](Self::remove_tree_with_options) | Delete a directory tree with custom batching, retries, or error handling. |
+/// | [`remove_trees`](Self::remove_trees) | Delete multiple directory trees, including their roots. |
 /// | [`empty_tree`](Self::empty_tree) | Delete all descendants while keeping the root directory. |
 /// | [`empty_tree_with_options`](Self::empty_tree_with_options) | Empty a directory with custom batching, retries, or error handling. |
+/// | [`empty_trees`](Self::empty_trees) | Empty multiple directory trees, keeping their roots. |
 ///
 /// ## Modify metadata
 ///
@@ -227,10 +267,10 @@ pub(super) use writes::write_open_files;
 /// type explicitly, as in `let paths: &[&str] = &[];`.
 ///
 /// ```no_run
-/// use vfsi_core::{IndexedError, Vfsi, VfsiExt};
+/// use vfsi_core::{BatchResult, Vfsi, VfsiExt};
 /// use std::path::Path;
 ///
-/// fn rename(fs: &impl Vfsi) -> Result<(), IndexedError> {
+/// fn rename(fs: &impl Vfsi) -> BatchResult<()> {
 ///     fs.rename_paths(&[("draft", Path::new("final"))])
 /// }
 /// ```
@@ -240,12 +280,18 @@ pub(super) use writes::write_open_files;
 /// Use [`remove_paths_with_options`](Self::remove_paths_with_options) to choose
 /// a [`RemoveMode`](crate::api::RemoveMode) for the whole batch.
 ///
-/// - `Entry` removes files, symlinks, and empty directories.
-/// - `Tree` also removes nonempty directories and all descendants.
-/// - `Contents` empties each directory and keeps its root.
+/// | One path | Several paths | Mode |
+/// | --- | --- | --- |
+/// | [`remove`](Self::remove) | [`remove_paths`](Self::remove_paths) | `Entry` for files, symlinks or empty directories |
+/// | [`remove_file`](Self::remove_file) | `remove_paths_with_options` | `File` rejects directories |
+/// | [`remove_dir`](Self::remove_dir) | `remove_paths_with_options` | `Directory` requires an empty directory |
+/// | [`remove_tree`](Self::remove_tree) | [`remove_trees`](Self::remove_trees) | `DirectoryTree` removes each directory and its descendants |
+/// | [`empty_tree`](Self::empty_tree) | [`empty_trees`](Self::empty_trees) | `Contents` keeps each directory root |
+/// | — | `remove_paths_with_options` | `Tree` accepts mixed files, symlinks and directory trees |
 ///
-/// [`remove_tree`](Self::remove_tree) requires a directory. Use [`Vfsi::vremove`]
-/// to keep each outcome or [`Vfsi::vempty_trees`] for open directories.
+/// POSIX enforces `File` and `Directory` at deletion. NFS checks the type before
+/// removing the name, so a concurrent rename can change what gets removed.
+/// Use [`Vfsi::vremove`] for per-path outcomes or [`Vfsi::vempty_trees`] for open directories.
 pub trait VfsiExt: Vfsi {
     // Read file contents ----------------------------------------------------------
     // Choose bytes, UTF-8 text, or a mix of files and ranges.
@@ -284,7 +330,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// let contents = fs.read_files(&["/file-1", "/file-2"])?;
     /// for bytes in contents {
     ///     println!("{} bytes", bytes.len());
@@ -292,10 +338,7 @@ pub trait VfsiExt: Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn read_files(
-        &self,
-        paths: &[impl AsRef<Path>],
-    ) -> std::result::Result<Vec<Vec<u8>>, crate::IndexedError> {
+    fn read_files(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<Vec<u8>>> {
         self.read_files_with_options(paths, crate::api::ReadOptions::default())
     }
 
@@ -307,7 +350,7 @@ pub trait VfsiExt: Vfsi {
     /// ```no_run
     /// use std::num::NonZeroUsize;
     /// use vfsi_core::api::{Vfsi, VfsiExt, ReadOptions};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// let limit = NonZeroUsize::new(1024 * 1024).unwrap();
     /// let options = ReadOptions::new().with_max_total_bytes(limit);
     /// let files = fs.read_files_with_options(&["/config", "/defaults"], options)?;
@@ -319,7 +362,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::ReadOptions,
-    ) -> std::result::Result<Vec<Vec<u8>>, crate::IndexedError> {
+    ) -> BatchResult<Vec<Vec<u8>>> {
         let results = self.read_batch(
             paths
                 .iter()
@@ -392,60 +435,8 @@ pub trait VfsiExt: Vfsi {
         &self,
         ops: impl IntoIterator<Item = crate::api::ReadOp<'a, Self::File>>,
         options: crate::api::ReadOptions,
-    ) -> std::result::Result<Vec<crate::api::ReadOutput>, crate::IndexedError> {
-        use super::read::ReadBounds;
-
-        let mut count = 0;
-        let mut first = None;
-        let mut rest = Vec::new();
-        let mut requested = Some(0usize);
-        let (result, unconsumed) = {
-            let mut ops = ops.into_iter().fuse().inspect(|op| {
-                count += 1;
-                let bounds = op.bounds();
-                requested = requested.and_then(|bytes| bytes.checked_add(bounds.requested_len()));
-                // One inline record covers a whole-file-only batch.
-                if let ReadBounds::Whole(_) = bounds
-                    && let Some(ReadBounds::Whole(run)) = rest.last_mut().or(first.as_mut())
-                {
-                    *run += 1;
-                } else if first.is_none() {
-                    first = Some(bounds);
-                } else {
-                    rest.push(bounds);
-                }
-            });
-            let result = self.vread(&mut ops, options);
-            let unconsumed = result.is_ok() && ops.next().is_some();
-            (result, unconsumed)
-        };
-        if unconsumed {
-            return Err(crate::IndexedError::unattributed(
-                crate::internal::errors::invalid_reply("read vector did not consume every request"),
-            ));
-        }
-        let outcomes = result.map_err(crate::IndexedError::unattributed)?;
-        let budget = options.max_total_bytes_or(self.limits().max_read_bytes());
-        let mut remaining = budget;
-        let mut bounds = first
-            .into_iter()
-            .chain(rest)
-            .flat_map(|run| std::iter::repeat_n(run, run.run_len()));
-        let reads = crate::internal::collect_checked(Ok(outcomes), count, |_, read| {
-            bounds
-                .next()
-                .expect("validated read outcome count")
-                .check_success(read, &mut remaining)
-                .map_err(crate::OpError::into_cause)
-        })?;
-        if requested.is_none_or(|bytes| bytes > budget) {
-            return Err(crate::IndexedError::unattributed(
-                crate::internal::errors::invalid_reply(
-                    "read requests exceed aggregate byte budget",
-                ),
-            ));
-        }
-        Ok(reads)
+    ) -> BatchResult<Vec<crate::api::ReadOutput>> {
+        reads::read_batch(self, ops, options)
     }
 
     // Write and replace files -----------------------------------------------------
@@ -508,7 +499,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// fs.write_files(&[
     ///     ("/file-1", b"hello".as_slice()),
     ///     ("/file-2", b"world".as_slice()),
@@ -516,41 +507,8 @@ pub trait VfsiExt: Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn write_files(
-        &self,
-        entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
-    ) -> std::result::Result<(), crate::IndexedError> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let mut seen = std::collections::HashSet::with_capacity(entries.len());
-        let mut requests = Vec::with_capacity(entries.len());
-        for (index, (path, _)) in entries.iter().enumerate() {
-            let path = path.as_ref();
-            if !seen.insert(path) {
-                return Err(crate::IndexedError::at(
-                    index,
-                    crate::internal::errors::with_context(
-                        std::io::Error::from(std::io::ErrorKind::InvalidInput),
-                        "write_files",
-                        path,
-                    ),
-                ));
-            }
-            requests.push(OpenOp::for_positioned_io(
-                path,
-                crate::api::OpenFlags::WRITE
-                    | crate::api::OpenFlags::CREATE
-                    | crate::api::OpenFlags::TRUNCATE,
-            ));
-        }
-        drop(seen);
-        let files = self.open_batch(&requests)?;
-        drop(requests);
-        let result = write_open_files(self, &files, entries);
-        let close_result = self.close_files(files);
-        result?;
-        close_result
+    fn write_files(&self, entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)]) -> BatchResult<()> {
+        writes::write_files(self, entries)
     }
 
     /// Write byte ranges to open files and return results in request order.
@@ -563,7 +521,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         requests: &[crate::api::WriteOp<'a, Self::File>],
         options: crate::api::WriteOptions,
-    ) -> std::result::Result<Vec<crate::api::WriteOutput>, crate::IndexedError> {
+    ) -> BatchResult<Vec<crate::api::WriteOutput>> {
         collect_write_results(self.vwrite(requests, options), requests, options, false)
     }
 
@@ -619,15 +577,12 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// fs.replace_files(&[("/a", b"one"), ("/b", b"two")])?;
     /// # Ok(())
     /// # }
     /// ```
-    fn replace_files(
-        &self,
-        entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
-    ) -> std::result::Result<(), crate::IndexedError> {
+    fn replace_files(&self, entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)]) -> BatchResult<()> {
         self.replace_files_with_options(entries, super::ReplaceOptions::new())
     }
 
@@ -643,16 +598,16 @@ pub trait VfsiExt: Vfsi {
         &self,
         entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
         options: super::ReplaceOptions,
-    ) -> std::result::Result<(), crate::IndexedError> {
+    ) -> BatchResult<()> {
         super::replace::replace_files(self, entries, options)
     }
 
     // File attributes --------------------------------------------------------------
-    // Use `attrs` for the target of a symlink and `symlink_attrs` for the link itself.
+    // Use `attrs` for the target of a symlink and `attrs_nofollow` for the link itself.
 
     /// Read file attributes like `stat(2)` for a path or `fstat(2)` for an open file.
     ///
-    /// Paths follow the final symlink. Use [`Self::symlink_attrs`] to inspect
+    /// Paths follow the final symlink. Use [`Self::attrs_nofollow`] to inspect
     /// the link itself. To query a file after a rename, pass its open handle
     /// with [`crate::api::Target::file`]. Missing fields return `None`.
     ///
@@ -669,8 +624,37 @@ pub trait VfsiExt: Vfsi {
         attrs_query(self, path, crate::api::AttrsOptions::new(), "attrs")
     }
 
+    /// Read attributes without following the final symlink, like `lstat(2)`.
+    ///
+    /// A dangling symlink returns the link's own attributes. Other files and
+    /// directories behave as with [`Self::attrs`]. Ancestor components can still
+    /// follow symlinks.
+    ///
+    /// To select specific fields, use [`Self::attrs_with_options`] with
+    /// [`AttrsOptions::nofollow`](crate::api::AttrsOptions::nofollow).
+    ///
+    /// ```no_run
+    /// use vfsi_core::api::{Vfsi, VfsiExt};
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// let attrs = fs.attrs_nofollow("/link-or-file")?;
+    /// println!("symlink={}", attrs.is_symlink());
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[doc(alias = "lstat")]
+    fn attrs_nofollow(&self, path: impl AsRef<Path>) -> Result<Attrs> {
+        attrs_query(
+            self,
+            path,
+            crate::api::AttrsOptions::nofollow(crate::api::Attributes::stat()),
+            "attrs_nofollow",
+        )
+    }
+
     /// Select metadata fields and symlink handling for one target.
     ///
+    /// Pass an `Attributes` mask directly to follow the final symlink, or
+    /// `AttrsOptions` to control symlink handling and required fields.
     /// The backend may also request type and size. Optional fields can be
     /// absent, so check their `Option` values or use [`Attrs::require`].
     /// Use [`Self::attrs_targets_with_options`] for several paths or handles.
@@ -678,10 +662,10 @@ pub trait VfsiExt: Vfsi {
     /// ```no_run
     /// use vfsi_core::api::{Attributes, AttrsOptions, Vfsi, VfsiExt};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
-    /// let options = AttrsOptions::new()
-    ///     .with_fields(Attributes::MODE | Attributes::BLOCKS)
-    ///     .with_follow_final_symlink(false);
-    /// let attrs = fs.attrs_with_options("/file-1", options)?;
+    /// let fields = Attributes::MODE | Attributes::BLOCKS;
+    /// let attrs = fs.attrs_with_options("/file-1", fields)?;
+    /// let link = fs.attrs_with_options("/link", AttrsOptions::nofollow(fields))?;
+    /// # let _ = link;
     /// if let Some(blocks) = attrs.blocks() {
     ///     println!("allocated blocks: {blocks}");
     /// }
@@ -691,30 +675,30 @@ pub trait VfsiExt: Vfsi {
     fn attrs_with_options(
         &self,
         path: impl AsTarget<Self::File>,
-        options: crate::api::AttrsOptions,
+        options: impl Into<crate::api::AttrsOptions>,
     ) -> Result<Attrs> {
-        attrs_query(self, path, options, "attrs_with_options")
+        attrs_query(self, path, options.into(), "attrs_with_options")
     }
 
     /// Read standard metadata for multiple paths or open files.
     ///
     /// Use [`Self::attrs_targets_with_options`] to select fields or symlink behavior.
-    fn attrs_targets(
-        &self,
-        targets: &[impl AsTarget<Self::File>],
-    ) -> std::result::Result<Vec<Attrs>, crate::IndexedError> {
+    fn attrs_targets(&self, targets: &[impl AsTarget<Self::File>]) -> BatchResult<Vec<Attrs>> {
         self.attrs_targets_with_options(targets, crate::api::AttrsOptions::new())
     }
 
     /// Select metadata fields and symlink handling for multiple targets.
     ///
-    /// Use [`super::Target`] to mix paths and handles. This returns the first error in input
+    /// Pass an `Attributes` mask to follow final symlinks or `AttrsOptions` for
+    /// custom behavior. Use [`super::Target`] to mix paths and handles.
+    /// This returns the first error in input
     /// order and discards the other outcomes. Use [`Vfsi::vgetattrs`] to keep each result.
     fn attrs_targets_with_options(
         &self,
         targets: &[impl AsTarget<Self::File>],
-        options: crate::api::AttrsOptions,
-    ) -> std::result::Result<Vec<Attrs>, crate::IndexedError> {
+        options: impl Into<crate::api::AttrsOptions>,
+    ) -> BatchResult<Vec<Attrs>> {
+        let options = options.into();
         let required = options.required_fields();
         crate::internal::collect_checked(
             self.vgetattrs(targets, options),
@@ -725,30 +709,6 @@ pub trait VfsiExt: Vfsi {
                 }
                 Ok(attrs)
             },
-        )
-    }
-
-    /// Read attributes without following the final symlink, like `lstat(2)`.
-    ///
-    /// Ancestor components can still follow symlinks. Use
-    /// [`Self::attrs_with_options`] with [`AttrsOptions::nofollow`](crate::api::AttrsOptions::nofollow)
-    /// to select specific fields.
-    ///
-    /// ```no_run
-    /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
-    /// let attrs = fs.symlink_attrs("/link-or-file")?;
-    /// println!("symlink={}", attrs.is_symlink());
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[doc(alias = "lstat")]
-    fn symlink_attrs(&self, path: impl AsRef<Path>) -> Result<Attrs> {
-        attrs_query(
-            self,
-            path,
-            crate::api::AttrsOptions::nofollow(crate::api::Attributes::stat()),
-            "symlink_attrs",
         )
     }
 
@@ -776,7 +736,7 @@ pub trait VfsiExt: Vfsi {
 
     /// List one directory with selected metadata and custom limits.
     ///
-    /// This method rejects recursive options. Use [`Self::tree_with_options`]
+    /// This always lists immediate children. Use [`Self::tree_with_options`]
     /// to include descendants or [`Self::list_dirs_with_options`] to share
     /// a budget across several shallow listings.
     ///
@@ -794,13 +754,6 @@ pub trait VfsiExt: Vfsi {
         path: impl AsRef<Path>,
         options: crate::api::ListDirOptions,
     ) -> Result<Vec<crate::api::DirEntry>> {
-        if options.recursive() {
-            return Err(crate::internal::errors::with_context(
-                std::io::Error::from(std::io::ErrorKind::InvalidInput),
-                "list_with_options requires shallow options",
-                path.as_ref(),
-            ));
-        }
         let listings =
             collect_shallow(self, &[path], options).map_err(crate::IndexedError::into_cause)?;
         Ok(single_completion(listings, "list")?.entries)
@@ -817,7 +770,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// for listing in fs.list_dirs(&["/input", "/output"])? {
     ///     for entry in listing.entries {
     ///         let size = entry.attrs().len();
@@ -827,29 +780,20 @@ pub trait VfsiExt: Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn list_dirs(
-        &self,
-        paths: &[impl AsRef<Path>],
-    ) -> std::result::Result<Vec<DirectoryListing>, crate::IndexedError> {
+    fn list_dirs(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<DirectoryListing>> {
         self.list_dirs_with_options(paths, crate::api::ListDirOptions::new())
     }
 
     /// List several directories with selected metadata and shared limits.
     ///
-    /// Each input produces one listing. All directories share the entry and
+    /// Each input produces one shallow listing, even with recursive options. All directories share the entry and
     /// path-byte limits. Use [`Self::tree_dirs`] for recursive groups or
     /// [`Self::list_dirs_each`] for per-directory results on failure.
     fn list_dirs_with_options(
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::ListDirOptions,
-    ) -> std::result::Result<Vec<DirectoryListing>, crate::IndexedError> {
-        if options.recursive() {
-            return Err(crate::IndexedError::unattributed(Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "list_dirs_with_options requires shallow options",
-            )));
-        }
+    ) -> BatchResult<Vec<DirectoryListing>> {
         collect_shallow(self, paths, options)
     }
 
@@ -858,10 +802,9 @@ pub trait VfsiExt: Vfsi {
     /// A single batched visit shares the entry and path budgets across roots.
     /// Duplicate paths keep separate slots. A failed root loses its partial
     /// pages while successful siblings keep theirs. No request is retried.
-    /// Recursive options are rejected before dispatch. Use
+    /// This always lists immediate children. Use
     /// [`Self::tree_dirs`] for trees.
-    /// As with [`vlistdirs`](Vfsi::vlistdirs), check required metadata with
-    /// [`Attrs::require`] before using potentially sparse attributes.
+    /// Missing required fields fail the affected root before delivery.
     ///
     /// ```no_run
     /// use vfsi_core::api::{Attributes, ListDirOptions, Vfsi, VfsiExt};
@@ -882,12 +825,6 @@ pub trait VfsiExt: Vfsi {
         paths: &[impl AsRef<Path>],
         options: crate::api::ListDirOptions,
     ) -> crate::VecResult<DirectoryListing> {
-        if options.recursive() {
-            return Err(Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "list_dirs_each requires shallow options",
-            ));
-        }
         let ShallowListings {
             pages,
             delivered,
@@ -920,6 +857,7 @@ pub trait VfsiExt: Vfsi {
 
     /// List one directory and retain available cursors for its children.
     ///
+    /// This always lists immediate children, even with recursive options.
     /// The returned map associates each available cursor with its child path.
     ///
     /// Pass `None` for a fresh listing, or remove the child's cursor from
@@ -937,11 +875,12 @@ pub trait VfsiExt: Vfsi {
         Vec<crate::api::DirEntry>,
         std::collections::HashMap<std::path::PathBuf, crate::api::DirectoryCursor>,
     )> {
-        if options.recursive() {
-            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-        }
-        let (entries, children) =
-            super::paging::collect_directory(self, path.as_ref(), cursor, options)?;
+        let (entries, children) = super::paging::collect_directory(
+            self,
+            path.as_ref(),
+            cursor,
+            options.with_recursive(false),
+        )?;
         let mut seeds = std::collections::HashMap::with_capacity(children.len());
         for child in children {
             if seeds.insert(child.path().to_owned(), child).is_some() {
@@ -983,10 +922,10 @@ pub trait VfsiExt: Vfsi {
         path: impl AsRef<Path>,
         options: crate::api::ListDirOptions,
     ) -> Result<Vec<DirectoryListing>> {
-        let trees = self
-            .tree_dirs_with_options(&[path], options)
+        let mut tree = Vec::new();
+        listings::collect_trees(self, &[path], options, std::slice::from_mut(&mut tree))
             .map_err(crate::IndexedError::into_cause)?;
-        single_completion(trees, "tree")
+        Ok(tree)
     }
 
     /// Collect several trees recursively, grouping listings by root.
@@ -997,7 +936,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// let roots = ["/src", "/docs"];
     /// for (root, tree) in roots.iter().zip(fs.tree_dirs(&roots)?) {
     ///     println!("{root}: {} directories", tree.len());
@@ -1005,10 +944,7 @@ pub trait VfsiExt: Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn tree_dirs(
-        &self,
-        paths: &[impl AsRef<Path>],
-    ) -> std::result::Result<Vec<Vec<DirectoryListing>>, crate::IndexedError> {
+    fn tree_dirs(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<Vec<DirectoryListing>>> {
         self.tree_dirs_with_options(paths, crate::api::ListDirOptions::new())
     }
 
@@ -1020,7 +956,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt, Attributes, ListDirOptions};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// let options = ListDirOptions::new()
     ///     .with_fields(Attributes::MODE)
     ///     .with_max_entries(10_000)
@@ -1039,38 +975,9 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::ListDirOptions,
-    ) -> std::result::Result<Vec<Vec<DirectoryListing>>, crate::IndexedError> {
-        let options = options.with_recursive(true);
-        let options = options.resolve(self.limits());
-        let mut budget = crate::internal::TraversalBudget::new(
-            options.max_entries().expect("resolved"),
-            options.max_path_bytes().expect("resolved"),
-        );
+    ) -> BatchResult<Vec<Vec<DirectoryListing>>> {
         let mut trees: Vec<Vec<DirectoryListing>> = (0..paths.len()).map(|_| Vec::new()).collect();
-        let mut positions: Vec<std::collections::HashMap<std::path::PathBuf, usize>> = (0..paths
-            .len())
-            .map(|_| std::collections::HashMap::new())
-            .collect();
-        self.walk_pages(paths, options, |index, page| {
-            let tree = &mut trees[index];
-            let positions = &mut positions[index];
-            let slot = positions.get(&page.path).copied();
-            if slot.is_none() {
-                budget.charge_path(&page.path)?;
-            }
-            for entry in &page.entries {
-                budget.charge(entry.path())?;
-            }
-            if let Some(slot) = slot {
-                tree[slot].entries.extend(page.entries);
-            } else {
-                positions.insert(page.path.clone(), tree.len());
-                // Keep the first page's path and entry storage; later pages
-                // need only a borrowed lookup to find this directory.
-                tree.push(page);
-            }
-            Ok(std::ops::ControlFlow::Continue(()))
-        })?;
+        listings::collect_trees(self, paths, options, &mut trees)?;
         Ok(trees)
     }
 
@@ -1175,13 +1082,14 @@ pub trait VfsiExt: Vfsi {
 
     /// Visit one entry at a time across multiple roots.
     ///
-    /// Empty directories produce pages but no entry callbacks.
+    /// Return `ControlFlow::Break(())` to stop all roots. Empty directories produce
+    /// no entries. Use [`Self::walk_pages`] to see empty directories or prune children.
     fn walk_entries(
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::ListDirOptions,
         mut callback: impl FnMut(usize, &crate::api::DirEntry) -> Result<std::ops::ControlFlow<()>>,
-    ) -> std::result::Result<Vec<crate::api::TraversalCompletion>, crate::IndexedError> {
+    ) -> BatchResult<Vec<crate::api::TraversalCompletion>> {
         self.walk_pages(paths, options, |index, page| {
             for entry in &page.entries {
                 if callback(index, entry)?.is_break() {
@@ -1198,7 +1106,8 @@ pub trait VfsiExt: Vfsi {
     /// `ListDirOptions::tree()` to descend into subdirectories.
     /// The callback receives the root's input index and an owned page.
     /// A directory can span several pages, and roots can interleave.
-    /// For individual entry events, use [`Self::walk`].
+    /// Return `ControlFlow` to continue or stop, or [`crate::api::ListDirControl`]
+    /// to prune selected children. For individual entries, use [`Self::walk_entries`].
     ///
     /// If any root fails, this returns the first error in input order.
     /// Use [`Vfsi::vlistdirs`] to keep each root's outcome.
@@ -1206,44 +1115,9 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::ListDirOptions,
-        mut callback: impl FnMut(usize, DirectoryListing) -> Result<C>,
-    ) -> std::result::Result<Vec<crate::api::TraversalCompletion>, crate::IndexedError> {
-        // Keep the roots stable across backend dispatch and every callback.
-        let roots: Vec<&Path> = paths.iter().map(AsRef::as_ref).collect();
-        // Empty directories also deliver a root page. Track input slots
-        // separately because roots can repeat and pages can interleave.
-        let mut roots_seen = DeliveryHistory::new(paths.len(), false);
-        let seen = roots_seen.states();
-        let mut stopped_by = None;
-        let (_, result) = checked_pages(self, &roots, options, |index, page| {
-            let root = page.path == roots[index];
-            let control = callback(index, page)?.into();
-            if control == crate::api::ListDirControl::Stop {
-                stopped_by = Some(index);
-            }
-            seen[index] |= root;
-            Ok(control)
-        });
-        let completions = crate::internal::collect_vec_result(result, paths.len())?;
-        for (index, completion) in completions.iter().enumerate() {
-            // A stop also cancels unfinished siblings, but previously completed
-            // roots keep their results.
-            let valid = match completion {
-                crate::api::TraversalCompletion::Complete => {
-                    seen[index] && stopped_by != Some(index)
-                }
-                crate::api::TraversalCompletion::Stopped => stopped_by.is_some(),
-            };
-            if !valid {
-                return Err(crate::IndexedError::at(
-                    index,
-                    crate::internal::errors::invalid_reply(
-                        "inconsistent directory traversal completion",
-                    ),
-                ));
-            }
-        }
-        Ok(completions)
+        callback: impl FnMut(usize, DirectoryListing) -> Result<C>,
+    ) -> BatchResult<Vec<crate::api::TraversalCompletion>> {
+        traversal::walk_pages(self, paths, options, callback)
     }
 
     /// Walk one tree depth-first with custom sorting and descent rules.
@@ -1272,7 +1146,7 @@ pub trait VfsiExt: Vfsi {
     /// use vfsi_core::api::{Attributes, ListDirOptions, Result, Vfsi, VfsiExt, WalkControl};
     /// # fn example(fs: &impl Vfsi) -> Result<()> {
     /// let options = ListDirOptions::new().with_fields(Attributes::MODE);
-    /// fs.walk_tree_ordered(
+    /// fs.walk_ordered(
     ///     "/input",
     ///     options,
     ///     |a, b| a.path().cmp(b.path()),
@@ -1287,80 +1161,15 @@ pub trait VfsiExt: Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn walk_tree_ordered(
+    fn walk_ordered(
         &self,
         root: impl AsRef<Path>,
         options: crate::api::ListDirOptions,
-        mut order: impl FnMut(&crate::api::DirEntry, &crate::api::DirEntry) -> std::cmp::Ordering,
-        mut descend: impl FnMut(&crate::api::DirEntry) -> bool,
-        mut visitor: impl FnMut(DirectoryListing, usize) -> Result<crate::api::WalkControl>,
+        order: impl FnMut(&crate::api::DirEntry, &crate::api::DirEntry) -> std::cmp::Ordering,
+        descend: impl FnMut(&crate::api::DirEntry) -> bool,
+        visitor: impl FnMut(DirectoryListing, usize) -> Result<crate::api::WalkControl>,
     ) -> Result<crate::api::TraversalCompletion> {
-        let options = options.walk_options(self.limits());
-        let root = root.as_ref();
-        let mut budget = crate::internal::TraversalBudget::new(
-            options.max_entries_or(crate::api::DEFAULT_DIRECTORY_MAX_ENTRIES),
-            options.max_path_bytes_or(crate::api::DEFAULT_DIRECTORY_MAX_PATH_BYTES),
-        );
-        budget.charge(root)?;
-        let mut pending = vec![(root.to_path_buf(), 0usize, None)];
-        while let Some((path, depth, cursor)) = pending.pop() {
-            let (mut entries, mut seeds) = self.list_with_cursors(
-                &path,
-                cursor,
-                budget.remaining_options(
-                    options
-                        .with_recursive(false)
-                        // Native child seeds resolve relative to the observed
-                        // parent; path-only fallback must reject swapped symlinks.
-                        .with_allow_symlink_components(
-                            depth == 0 && options.allow_symlink_components(),
-                        )
-                        .without_following_final_symlink(),
-                ),
-            )?;
-            for entry in &entries {
-                budget.charge(entry.path()).map_err(|error| {
-                    crate::internal::errors::with_context(error, "walk_tree_ordered", entry.path())
-                })?;
-            }
-            entries.sort_by(&mut order);
-            let listing = DirectoryListing { path, entries };
-            // Stage directly on the DFS stack. Run descend in listing order
-            // and reverse only this directory's children after visitor approval.
-            let start = pending.len();
-            for entry in &listing.entries {
-                if entry.attrs().is_dir() && descend(entry) {
-                    pending.push((
-                        entry.path().to_owned(),
-                        depth + 1,
-                        seeds.remove(entry.path()),
-                    ));
-                }
-            }
-            match visitor(listing, depth)? {
-                crate::api::WalkControl::Stop => {
-                    return Ok(crate::api::TraversalCompletion::Stopped);
-                }
-                crate::api::WalkControl::SkipSubtree => pending.truncate(start),
-                crate::api::WalkControl::Continue => {}
-            }
-            if pending.len() == start {
-                continue;
-            }
-            if depth >= options.max_depth_or(Default::default()).get() {
-                if !options.truncate_at_max_depth() {
-                    return Err(crate::internal::errors::with_context(
-                        std::io::Error::from_raw_os_error(libc::EFBIG),
-                        "walk_tree_ordered",
-                        &pending[start].0,
-                    ));
-                }
-                pending.truncate(start);
-            } else {
-                pending[start..].reverse();
-            }
-        }
-        Ok(crate::api::TraversalCompletion::Complete)
+        traversal::walk_ordered(self, root, options, order, descend, visitor)
     }
 
     // Open and close files --------------------------------------------------------
@@ -1374,7 +1183,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{FileHandle, ReadOp, Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// let file = fs.open("/config").map_err(vfsi_core::IndexedError::unattributed)?;
     /// let mut header = [0_u8; 128];
     /// let reads = [ReadOp::into(&file, 0, &mut header)];
@@ -1419,10 +1228,7 @@ pub trait VfsiExt: Vfsi {
     /// Use [`Self::open_files_with_options`] for shared flags or
     /// [`Self::open_batch`] for different flags per file.
     /// Uses one [`Vfsi::vopen`] call. See [`Self::open_batch`] for error handling.
-    fn open_files(
-        &self,
-        paths: &[impl AsRef<Path>],
-    ) -> std::result::Result<Vec<Self::File>, crate::IndexedError> {
+    fn open_files(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<Self::File>> {
         self.open_files_with_options(paths, OpenOptions::new().with_read(true))
     }
 
@@ -1434,7 +1240,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{OpenOptions, Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// let options = OpenOptions::new().with_read(true).with_write(true);
     /// let files = fs.open_files_with_options(&["/a", "/b"], options)?;
     /// fs.close_files(files)?;
@@ -1445,12 +1251,9 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: OpenOptions,
-    ) -> std::result::Result<Vec<Self::File>, crate::IndexedError> {
-        let requests: Vec<_> = paths
-            .iter()
-            .map(|path| options.request(path.as_ref()))
-            .collect();
-        self.open_batch(&requests)
+    ) -> BatchResult<Vec<Self::File>> {
+        let requests = Scratch::new(paths.len(), |i| options.request(paths[i].as_ref()));
+        self.open_batch(requests.as_slice())
     }
 
     /// Open files with individual flags and permissions for each request.
@@ -1461,10 +1264,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// Files already created or truncated stay that way. Use [`Vfsi::vopen`]
     /// to keep each handle or error and decide how to proceed.
-    fn open_batch(
-        &self,
-        requests: &[OpenOp],
-    ) -> std::result::Result<Vec<Self::File>, crate::IndexedError> {
+    fn open_batch(&self, requests: &[OpenOp]) -> BatchResult<Vec<Self::File>> {
         let outcomes = self
             .vopen(requests)
             .map_err(crate::IndexedError::unattributed)?;
@@ -1507,7 +1307,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt, FileHandle, WriteOp, WriteOptions};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// let file = fs.create("/output")
     ///     .map_err(vfsi_core::IndexedError::unattributed)?;
     /// let writes = [WriteOp::at(&file, 0, b"complete contents")];
@@ -1527,43 +1327,29 @@ pub trait VfsiExt: Vfsi {
     ///
     /// Parents must exist. If an open fails, other files may already have
     /// been created or truncated. Use [`Self::write_files`] for complete contents.
-    fn create_files(
-        &self,
-        paths: &[impl AsRef<Path>],
-    ) -> std::result::Result<Vec<Self::File>, crate::IndexedError> {
+    fn create_files(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<Self::File>> {
         self.open_files_with_options(paths, OpenOptions::create_or_truncate())
     }
 
-    /// Close multiple files and consume their handles.
+    /// Close multiple files, borrowing or consuming their handles.
     ///
-    /// On failure, dropping the handles attempts any remaining cleanup. Use
-    /// [`Vfsi::vclose`] to retain handles whose close failed. To request durable
-    /// writes, call [`Self::sync_data`] or [`Self::sync_all`] before closing.
+    /// Pass `&mut files` to keep failed handles available for cleanup or
+    /// `files` to consume them and let drop attempt any remaining cleanup.
+    /// Returns the first error in input order. Use [`Vfsi::vclose`] for
+    /// per-file outcomes. Sync writes before closing if durability matters.
+    /// When passing an iterator's results directly, use `collect::<Vec<_>>()`.
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// let files = fs.open_files(&["/config", "/manifest"])?;
     /// fs.close_files(files)?; // Report close errors.
     /// # Ok(())
     /// # }
     /// ```
-    fn close_files(
-        &self,
-        mut files: Vec<Self::File>,
-    ) -> std::result::Result<(), crate::IndexedError> {
-        self.close_files_mut(&mut files)
-    }
-
-    /// Close files in place while retaining ownership of the handles.
-    ///
-    /// Failed handles remain available for cleanup. This returns the first error in input order
-    /// after processing the batch. Use [`Self::close_files`] to give up all handles.
-    fn close_files_mut(
-        &self,
-        files: &mut [Self::File],
-    ) -> std::result::Result<(), crate::IndexedError> {
-        crate::internal::collect_vec_result(self.vclose(files), files.len()).map(|_| ())
+    fn close_files(&self, mut files: impl AsMut<[Self::File]>) -> BatchResult<()> {
+        let files = files.as_mut();
+        crate::internal::collect_unit(self.vclose(files), files.len())
     }
 
     // Stream file contents --------------------------------------------------------
@@ -1659,7 +1445,7 @@ pub trait VfsiExt: Vfsi {
     /// ```no_run
     /// use std::ops::ControlFlow;
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// let paths = ["/images", "/labels"];
     /// fs.stream_files(&paths, |index, offset, chunk| {
     ///     println!("{} at {offset}: {} bytes", paths[index], chunk.len());
@@ -1672,7 +1458,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
-    ) -> std::result::Result<Vec<crate::api::StreamCompletion>, crate::IndexedError> {
+    ) -> BatchResult<Vec<crate::api::StreamCompletion>> {
         self.stream_files_with_options(paths, self.limits().stream_options(), callback)
     }
 
@@ -1685,69 +1471,9 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::StreamOptions,
-        mut callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
-    ) -> std::result::Result<Vec<crate::api::StreamCompletion>, crate::IndexedError> {
-        use crate::api::StreamCompletion;
-        // Track the next accepted offset per file. None prevents any further
-        // delivery for a rejected file. Keep small streams allocation-free.
-        let mut history = DeliveryHistory::new(paths.len(), Some(0u64));
-        let offsets = history.states();
-        let mut stopped_by = None;
-        let mut invalid_index = false;
-        let mut result = self.vstream(paths, options, |index, offset, data| {
-            if invalid_index || index >= paths.len() {
-                invalid_index = true;
-                return Err(crate::internal::errors::invalid_reply(
-                    "invalid stream input index",
-                ));
-            }
-            let expected = offsets[index].take();
-            if stopped_by.is_some()
-                || expected != Some(offset)
-                || data.is_empty()
-                || data.len() > options.chunk_size()
-            {
-                return Err(crate::internal::errors::invalid_reply(
-                    "unexpected stream offset or chunk size",
-                ));
-            }
-            let next = offset
-                .checked_add(data.len() as u64)
-                .ok_or_else(|| crate::internal::errors::invalid_reply("stream offset overflow"))?;
-            let control = callback(index, offset, data)?;
-            offsets[index] = Some(next);
-            if control.is_break() {
-                stopped_by = Some(index);
-            }
-            Ok(control)
-        });
-        if invalid_index {
-            return Err(crate::IndexedError::unattributed(
-                crate::internal::errors::invalid_reply("invalid stream input index"),
-            ));
-        }
-        if let Ok(slots) = &mut result {
-            for (index, (offset, slot)) in offsets.iter().zip(slots).enumerate() {
-                let inconsistent = match slot {
-                    Ok(StreamCompletion::Complete) => offset.is_none() || stopped_by == Some(index),
-                    Ok(StreamCompletion::Stopped { next_offset }) => {
-                        stopped_by.is_none() || *offset != Some(*next_offset)
-                    }
-                    Err(error) => {
-                        *offset != Some(0) && error.state() == crate::FailureState::NotAttempted
-                    }
-                };
-                if inconsistent {
-                    *slot = Err(crate::OpError::unknown(
-                        crate::internal::errors::invalid_reply(
-                            "outcome contradicts stream delivery",
-                        ),
-                        None,
-                    ));
-                }
-            }
-        }
-        crate::internal::collect_vec_result(result, paths.len())
+        callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
+    ) -> BatchResult<Vec<crate::api::StreamCompletion>> {
+        streaming::stream_files_with_options(self, paths, options, callback)
     }
 
     // Create directories ----------------------------------------------------------
@@ -1779,26 +1505,17 @@ pub trait VfsiExt: Vfsi {
     /// Create multiple independent directories with default permissions.
     ///
     /// Each parent must already exist. Use [`Self::create_dir_batch`] for per-path modes.
-    fn create_dirs(
-        &self,
-        paths: &[impl AsRef<Path>],
-    ) -> std::result::Result<(), crate::IndexedError> {
-        let requests: Vec<_> = paths
-            .iter()
-            .map(|path| CreateDirOp::new(path, 0o777))
-            .collect();
-        self.create_dir_batch(&requests)
+    fn create_dirs(&self, paths: &[impl AsRef<Path>]) -> BatchResult<()> {
+        let requests = Scratch::new(paths.len(), |i| CreateDirOp::new(&paths[i], 0o777));
+        self.create_dir_batch(requests.as_slice())
     }
 
     /// Create independent directories with a separate mode for each.
     ///
     /// This calls [`Vfsi::vmkdir`] once and returns the first error in input order. Later
     /// directories may already exist after a failure. There is no retry or rollback.
-    fn create_dir_batch(
-        &self,
-        directories: &[CreateDirOp<impl AsRef<Path>>],
-    ) -> std::result::Result<(), crate::IndexedError> {
-        crate::internal::collect_vec_result(self.vmkdir(directories), directories.len()).map(|_| ())
+    fn create_dir_batch(&self, directories: &[CreateDirOp<impl AsRef<Path>>]) -> BatchResult<()> {
+        crate::internal::collect_unit(self.vmkdir(directories), directories.len())
     }
 
     /// Create a directory and any missing parents.
@@ -1825,12 +1542,28 @@ pub trait VfsiExt: Vfsi {
         // though: a/../b must still create a before resolving b.
         if path.file_name().is_some() && !path.components().any(|part| part == Component::ParentDir)
         {
-            match create_or_check_directory(self, path) {
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::NotFound
-                        && path.parent().and_then(Path::file_name).is_some() => {}
-                result => return result,
+            // Work upward only on NotFound. A successful mkdir or a verified
+            // existing directory anchors the missing suffix.
+            let mut missing = Vec::new();
+            let mut current = path;
+            loop {
+                match create_or_check_directory(self, current) {
+                    Ok(()) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        let Some(parent) = current.parent().filter(|p| p.file_name().is_some())
+                        else {
+                            return Err(error);
+                        };
+                        missing.push(current);
+                        current = parent;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
+            for dir in missing.into_iter().rev() {
+                create_or_check_directory(self, dir)?;
+            }
+            return Ok(());
         }
 
         // Borrow prefixes from the input. Skip roots, "." and ".." themselves.
@@ -1891,15 +1624,12 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// fs.copy_files(&[("/in/a", "/out/a"), ("/in/b", "/out/b")])?;
     /// # Ok(())
     /// # }
     /// ```
-    fn copy_files(
-        &self,
-        pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
-    ) -> std::result::Result<(), crate::IndexedError> {
+    fn copy_files(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> BatchResult<()> {
         self.copy_files_with_options(pairs, CopyOptions::default())
     }
 
@@ -1911,8 +1641,8 @@ pub trait VfsiExt: Vfsi {
         &self,
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: CopyOptions,
-    ) -> std::result::Result<(), crate::IndexedError> {
-        crate::internal::collect_vec_result(self.vcopy(pairs, options), pairs.len()).map(|_| ())
+    ) -> BatchResult<()> {
+        crate::internal::collect_unit(self.vcopy(pairs, options), pairs.len())
     }
 
     /// Move one entry using the default replacement rules.
@@ -1930,7 +1660,20 @@ pub trait VfsiExt: Vfsi {
     /// # }
     /// ```
     fn rename(&self, source: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
-        self.rename_paths(&[(source, destination)])
+        self.rename_with_options(source, destination, crate::api::RenameMode::Replace)
+    }
+
+    /// Move one entry with explicit replacement or exchange rules.
+    ///
+    /// Use [`RenameMode::NoReplace`](crate::api::RenameMode::NoReplace) to
+    /// fail if the destination exists. Unsupported modes return an error.
+    fn rename_with_options(
+        &self,
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+        mode: crate::api::RenameMode,
+    ) -> Result<()> {
+        self.rename_paths_with_options(&[(source, destination)], mode)
             .map_err(crate::IndexedError::into_cause)
     }
 
@@ -1940,10 +1683,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// Returns the first error in input order. Other renames may have succeeded.
     /// Use [`Vfsi::vrename`] to keep each outcome.
-    fn rename_paths(
-        &self,
-        pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
-    ) -> std::result::Result<(), crate::IndexedError> {
+    fn rename_paths(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> BatchResult<()> {
         self.rename_paths_with_options(pairs, crate::api::RenameMode::Replace)
     }
 
@@ -1957,8 +1697,8 @@ pub trait VfsiExt: Vfsi {
         &self,
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: crate::api::RenameMode,
-    ) -> std::result::Result<(), crate::IndexedError> {
-        crate::internal::collect_vec_result(self.vrename(pairs, options), pairs.len()).map(|_| ())
+    ) -> BatchResult<()> {
+        crate::internal::collect_unit(self.vrename(pairs, options), pairs.len())
     }
 
     // Remove files and directories ------------------------------------------------
@@ -1986,7 +1726,7 @@ pub trait VfsiExt: Vfsi {
             .map_err(crate::IndexedError::into_cause)
     }
 
-    /// Remove a file or symlink after checking that it is not a directory.
+    /// Remove a non-directory entry, including a symlink.
     ///
     /// A missing path is an error. For directories, use [`Self::remove_dir`]
     /// or [`Self::remove_tree`]. For mixed batches, [`Self::remove_paths_with_options`]
@@ -2004,18 +1744,14 @@ pub trait VfsiExt: Vfsi {
     /// # }
     /// ```
     fn remove_file(&self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        if self.symlink_attrs(path)?.is_dir() {
-            return Err(crate::internal::errors::with_context(
-                std::io::Error::from_raw_os_error((crate::ERR_ISDIR) as i32),
-                "remove_file",
-                path,
-            ));
-        }
-        self.remove(path)
+        self.remove_paths_with_options(
+            &[path],
+            crate::RemoveOptions::new().with_mode(crate::api::RemoveMode::File),
+        )
+        .map_err(crate::IndexedError::into_cause)
     }
 
-    /// Remove one empty directory after checking its type.
+    /// Remove one empty directory, rejecting symlinks.
     ///
     /// A nonempty directory causes an error. Use [`Self::empty_tree`]
     /// to empty it or [`Self::remove_tree`] to remove the whole tree.
@@ -2030,9 +1766,11 @@ pub trait VfsiExt: Vfsi {
     /// # }
     /// ```
     fn remove_dir(&self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        require_directory(self, path, "remove_dir")?;
-        self.remove(path)
+        self.remove_paths_with_options(
+            &[path],
+            crate::RemoveOptions::new().with_mode(crate::api::RemoveMode::Directory),
+        )
+        .map_err(crate::IndexedError::into_cause)
     }
 
     /// Remove multiple entries without descending into directories.
@@ -2042,15 +1780,12 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// fs.remove_paths(&["/tmp/a", "/tmp/b"])?;
     /// # Ok(())
     /// # }
     /// ```
-    fn remove_paths(
-        &self,
-        paths: &[impl AsRef<Path>],
-    ) -> std::result::Result<(), crate::IndexedError> {
+    fn remove_paths(&self, paths: &[impl AsRef<Path>]) -> BatchResult<()> {
         self.remove_paths_with_options(paths, crate::RemoveOptions::new())
     }
 
@@ -2065,7 +1800,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{RemoveMode, RemoveOptions, Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// let paths = ["/scratch-1", "/scratch-2"];
     /// fs.remove_paths_with_options(&paths, RemoveOptions::new().with_mode(RemoveMode::Contents))?;
     /// # Ok(())
@@ -2075,8 +1810,8 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::RemoveOptions,
-    ) -> std::result::Result<(), crate::IndexedError> {
-        crate::internal::collect_vec_result(self.vremove(paths, options), paths.len()).map(|_| ())
+    ) -> BatchResult<()> {
+        crate::internal::collect_unit(self.vremove(paths, options), paths.len())
     }
 
     /// Recursively delete a directory and its descendants.
@@ -2086,7 +1821,7 @@ pub trait VfsiExt: Vfsi {
     /// A failure can leave part of the tree in place. Use trusted ancestor
     /// paths because concurrent path changes can redirect path-based operations.
     /// Use [`Self::remove_tree_with_options`] to tune recursive removal
-    /// or [`Self::remove_paths_with_options`] with `RemoveMode::Tree` for several roots.
+    /// or [`Self::remove_trees`] for several directory roots. `RemoveMode::Tree` also accepts files and symlinks.
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
@@ -2107,10 +1842,23 @@ pub trait VfsiExt: Vfsi {
         path: impl AsRef<Path>,
         options: crate::api::RemoveOptions,
     ) -> Result<()> {
-        let path = path.as_ref();
-        require_directory(self, path, "remove_tree")?;
-        self.remove_paths_with_options(&[path], options.with_mode(crate::api::RemoveMode::Tree))
-            .map_err(crate::IndexedError::into_cause)
+        self.remove_paths_with_options(
+            &[path],
+            options.with_mode(crate::api::RemoveMode::DirectoryTree),
+        )
+        .map_err(crate::IndexedError::into_cause)
+    }
+
+    /// Delete multiple directory trees, including their roots.
+    ///
+    /// Each root must be a directory. Files and symlinks at the root are
+    /// rejected. Other roots can still succeed. Use [`Vfsi::vremove`] with
+    /// `RemoveMode::DirectoryTree` for per-root outcomes.
+    fn remove_trees(&self, paths: &[impl AsRef<Path>]) -> BatchResult<()> {
+        self.remove_paths_with_options(
+            paths,
+            crate::RemoveOptions::new().with_mode(crate::api::RemoveMode::DirectoryTree),
+        )
     }
 
     /// Delete all descendants while keeping the root directory.
@@ -2123,7 +1871,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// Each call resolves the current path. Use trusted ancestors and account
     /// for possible renames between calls. For several roots, use
-    /// [`Self::remove_paths_with_options`] with `RemoveMode::Contents`.
+    /// [`Self::empty_trees`].
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
@@ -2146,10 +1894,20 @@ pub trait VfsiExt: Vfsi {
         path: impl AsRef<Path>,
         options: crate::api::RemoveOptions,
     ) -> Result<()> {
-        let path = path.as_ref();
-        require_directory(self, path, "empty_tree")?;
         self.remove_paths_with_options(&[path], options.with_mode(crate::api::RemoveMode::Contents))
             .map_err(crate::IndexedError::into_cause)
+    }
+
+    /// Empty multiple directory trees, keeping their roots.
+    ///
+    /// Each root must be a directory. Files and symlinks at the root are
+    /// rejected. Other roots can still succeed. Use [`Vfsi::vremove`] with
+    /// `RemoveMode::Contents` for per-root outcomes.
+    fn empty_trees(&self, paths: &[impl AsRef<Path>]) -> BatchResult<()> {
+        self.remove_paths_with_options(
+            paths,
+            crate::RemoveOptions::new().with_mode(crate::api::RemoveMode::Contents),
+        )
     }
 
     // Modify metadata -------------------------------------------------------------
@@ -2181,15 +1939,12 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
     /// fs.touch_targets(&["/a.csv", "/b.csv"])?;
     /// # Ok(())
     /// # }
     /// ```
-    fn touch_targets(
-        &self,
-        targets: &[impl AsTarget<Self::File>],
-    ) -> std::result::Result<(), crate::IndexedError> {
+    fn touch_targets(&self, targets: &[impl AsTarget<Self::File>]) -> BatchResult<()> {
         update_targets(
             self,
             targets,
@@ -2209,11 +1964,7 @@ pub trait VfsiExt: Vfsi {
     /// Paths follow the final symlink.
     /// Returns the first error in input order. Later changes may have succeeded.
     /// Use [`Vfsi::vsetattrs`] to inspect every outcome.
-    fn truncate_targets(
-        &self,
-        targets: &[impl AsTarget<Self::File>],
-        len: u64,
-    ) -> std::result::Result<(), crate::IndexedError> {
+    fn truncate_targets(&self, targets: &[impl AsTarget<Self::File>], len: u64) -> BatchResult<()> {
         update_targets(self, targets, SetAttrsOp::new(()).len(len))
     }
 
@@ -2235,7 +1986,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Permissions, Target, Vfsi, VfsiExt};
-    /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> Result<(), vfsi_core::IndexedError> {
+    /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> vfsi_core::BatchResult<()> {
     /// let path = "/data/report.csv";
     /// let targets = [Target::path(&path), Target::file(file)];
     /// fs.chmod_targets(&targets, Permissions::from_mode(0o640))?;
@@ -2246,7 +1997,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         targets: &[impl AsTarget<Self::File>],
         permissions: crate::api::Permissions,
-    ) -> std::result::Result<(), crate::IndexedError> {
+    ) -> BatchResult<()> {
         update_targets(self, targets, SetAttrsOp::new(()).permissions(permissions))
     }
 
@@ -2276,7 +2027,7 @@ pub trait VfsiExt: Vfsi {
         targets: &[impl AsTarget<Self::File>],
         uid: Option<u32>,
         gid: Option<u32>,
-    ) -> std::result::Result<(), crate::IndexedError> {
+    ) -> BatchResult<()> {
         let mut op = SetAttrsOp::new(());
         if let Some(uid) = uid {
             op = op.uid(uid);
@@ -2294,8 +2045,8 @@ pub trait VfsiExt: Vfsi {
     fn set_attrs_batch(
         &self,
         updates: &[SetAttrsOp<impl AsTarget<Self::File>>],
-    ) -> std::result::Result<(), crate::IndexedError> {
-        crate::internal::collect_vec_result(self.vsetattrs(updates), updates.len()).map(|_| ())
+    ) -> BatchResult<()> {
+        crate::internal::collect_unit(self.vsetattrs(updates), updates.len())
     }
 
     // Work with links -------------------------------------------------------------
@@ -2313,31 +2064,22 @@ pub trait VfsiExt: Vfsi {
     ///
     /// This returns the first error in input order. Later links may already exist. Use
     /// [`Vfsi::vsymlink`] to check each outcome before retrying.
-    fn symlinks(
-        &self,
-        pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
-    ) -> std::result::Result<(), crate::IndexedError> {
-        crate::internal::collect_vec_result(self.vsymlink(pairs), pairs.len()).map(|_| ())
+    fn symlinks(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> BatchResult<()> {
+        crate::internal::collect_unit(self.vsymlink(pairs), pairs.len())
     }
 
     /// Read the target stored in one symbolic link.
     ///
     /// For multiple paths, use [`Self::read_links`].
     fn read_link(&self, path: impl AsRef<Path>) -> Result<std::path::PathBuf> {
-        let mut targets = self
-            .read_links(&[path])
-            .map_err(crate::IndexedError::into_cause)?;
-        Ok(targets.pop().expect("validated readlink count"))
+        crate::internal::collect_one(self.vreadlink(&[path]))
     }
 
     /// Read symbolic link targets in input order.
     ///
     /// This returns the first error in input order. Use [`Vfsi::vreadlink`] to keep successful
     /// results alongside failures.
-    fn read_links(
-        &self,
-        paths: &[impl AsRef<Path>],
-    ) -> std::result::Result<Vec<std::path::PathBuf>, crate::IndexedError> {
+    fn read_links(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<std::path::PathBuf>> {
         crate::internal::collect_vec_result(self.vreadlink(paths), paths.len())
     }
 
@@ -2353,11 +2095,8 @@ pub trait VfsiExt: Vfsi {
     ///
     /// This returns the first error in input order. Later links may already exist. Use
     /// [`Vfsi::vhardlink`] to check each outcome before retrying.
-    fn hard_links(
-        &self,
-        pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
-    ) -> std::result::Result<(), crate::IndexedError> {
-        crate::internal::collect_vec_result(self.vhardlink(pairs), pairs.len()).map(|_| ())
+    fn hard_links(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> BatchResult<()> {
+        crate::internal::collect_unit(self.vhardlink(pairs), pairs.len())
     }
 
     // Use handles and synchronize data --------------------------------------------
@@ -2407,12 +2146,8 @@ pub trait VfsiExt: Vfsi {
     ///
     /// This returns the first error in input order. Flushes can finish in any order. Use
     /// [`Vfsi::vfsync`] to check each outcome before retrying.
-    fn sync_files(
-        &self,
-        files: &[&Self::File],
-        mode: crate::api::SyncMode,
-    ) -> std::result::Result<(), crate::IndexedError> {
-        crate::internal::collect_vec_result(self.vfsync(files, mode), files.len()).map(|_| ())
+    fn sync_files(&self, files: &[&Self::File], mode: crate::api::SyncMode) -> BatchResult<()> {
+        crate::internal::collect_unit(self.vfsync(files, mode), files.len())
     }
 
     // Filesystem information ------------------------------------------------------
@@ -2439,11 +2174,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         target: impl AsTarget<Self::File>,
     ) -> Result<crate::FilesystemStats> {
-        single_completion(
-            self.filesystem_stats_targets(&[target])
-                .map_err(crate::IndexedError::into_cause)?,
-            "statfs backend",
-        )
+        crate::internal::collect_one(self.vstatfs(&[target]))
     }
 
     /// Query the filesystem for each path or open file in input order.
@@ -2453,75 +2184,14 @@ pub trait VfsiExt: Vfsi {
     fn filesystem_stats_targets(
         &self,
         targets: &[impl AsTarget<Self::File>],
-    ) -> std::result::Result<Vec<crate::FilesystemStats>, crate::IndexedError> {
+    ) -> BatchResult<Vec<crate::FilesystemStats>> {
         crate::internal::collect_vec_result(self.vstatfs(targets), targets.len())
     }
 
-    // Source compatibility for the published 0.0.47 coreutils and findutils
-    // ports. Retire these delegates once both registry pins use the new API.
+    // Still used by the pinned coreutils ls port.
     #[doc(hidden)]
-    #[deprecated(note = "use attrs_with_options with AttrsOptions::nofollow")]
-    fn symlink_attrs_with(
-        &self,
-        path: impl AsRef<Path>,
-        fields: crate::api::Attributes,
-    ) -> Result<Attrs> {
-        self.attrs_with_options(path.as_ref(), crate::api::AttrsOptions::nofollow(fields))
-    }
-
-    #[doc(hidden)]
-    #[deprecated(note = "use attrs_targets_with_options")]
-    fn attrs_batch(
-        &self,
-        targets: &[impl AsTarget<Self::File>],
-        options: crate::api::AttrsOptions,
-    ) -> std::result::Result<Vec<Attrs>, crate::IndexedError> {
-        self.attrs_targets_with_options(targets, options)
-    }
-
-    #[doc(hidden)]
-    #[deprecated(note = "use list")]
-    fn read_dir(&self, path: impl AsRef<Path>) -> Result<Vec<crate::api::DirEntry>> {
-        self.list(path)
-    }
-
-    #[doc(hidden)]
-    #[deprecated(note = "use list_with_options")]
-    fn read_dir_with_options(
-        &self,
-        path: impl AsRef<Path>,
-        options: crate::api::ListDirOptions,
-    ) -> Result<Vec<crate::api::DirEntry>> {
-        self.list_with_options(path, options)
-    }
-
-    #[doc(hidden)]
-    #[deprecated(note = "use list_dirs_each")]
-    fn read_dirs_each(
-        &self,
-        paths: &[impl AsRef<Path>],
-        options: crate::api::ListDirOptions,
-    ) -> crate::VecResult<DirectoryListing> {
-        self.list_dirs_each(paths, options)
-    }
-
-    #[doc(hidden)]
-    #[deprecated(note = "use list_with_cursors")]
-    fn read_dir_with_cursors(
-        &self,
-        path: impl AsRef<Path>,
-        cursor: Option<crate::api::DirectoryCursor>,
-        options: crate::api::ListDirOptions,
-    ) -> Result<(
-        Vec<crate::api::DirEntry>,
-        std::collections::HashMap<std::path::PathBuf, crate::api::DirectoryCursor>,
-    )> {
-        self.list_with_cursors(path, cursor, options)
-    }
-
-    #[doc(hidden)]
-    #[deprecated(note = "use walk_tree_ordered")]
-    fn visit_dirs_ordered(
+    #[deprecated(note = "use walk_ordered")]
+    fn walk_tree_ordered(
         &self,
         root: impl AsRef<Path>,
         options: crate::api::ListDirOptions,
@@ -2529,18 +2199,7 @@ pub trait VfsiExt: Vfsi {
         descend: impl FnMut(&crate::api::DirEntry) -> bool,
         visitor: impl FnMut(DirectoryListing, usize) -> Result<crate::api::WalkControl>,
     ) -> Result<crate::api::TraversalCompletion> {
-        self.walk_tree_ordered(root, options, order, descend, visitor)
-    }
-
-    #[doc(hidden)]
-    #[deprecated(note = "use walk_pages")]
-    fn visit_dir_pages<C: Into<crate::api::ListDirControl>>(
-        &self,
-        paths: &[impl AsRef<Path>],
-        options: crate::api::ListDirOptions,
-        callback: impl FnMut(usize, DirectoryListing) -> Result<C>,
-    ) -> std::result::Result<Vec<crate::api::TraversalCompletion>, crate::IndexedError> {
-        self.walk_pages(paths, options, callback)
+        self.walk_ordered(root, options, order, descend, visitor)
     }
 }
 
@@ -2585,55 +2244,6 @@ fn create_or_check_directory(fs: &(impl Vfsi + ?Sized), path: &Path) -> Result<(
         }
         result => result,
     }
-}
-
-fn require_directory<C: Vfsi + ?Sized>(fs: &C, path: &Path, operation: &'static str) -> Result<()> {
-    if !fs.symlink_attrs(path)?.is_dir() {
-        return Err(crate::internal::errors::with_context(
-            std::io::Error::from_raw_os_error((crate::ERR_NOTDIR) as i32),
-            operation,
-            path,
-        ));
-    }
-    Ok(())
-}
-
-fn update_targets<C: Vfsi + ?Sized>(
-    client: &C,
-    targets: &[impl AsTarget<C::File>],
-    change: SetAttrsOp<()>,
-) -> std::result::Result<(), crate::IndexedError> {
-    if targets.is_empty() {
-        return Ok(());
-    }
-    // Scalar helpers also come through here. Keep their descriptor on the stack.
-    if let [target] = targets {
-        return client.set_attrs_batch(&[change.with_target(target.as_target())]);
-    }
-    let updates: Vec<_> = targets
-        .iter()
-        .map(|target| change.with_target(target.as_target()))
-        .collect();
-    client.set_attrs_batch(&updates)
-}
-
-fn attrs_query<C: Vfsi + ?Sized>(
-    client: &C,
-    target: impl AsTarget<C::File>,
-    options: crate::api::AttrsOptions,
-    operation: &'static str,
-) -> Result<Attrs> {
-    let target = target.as_target();
-    let path = match target {
-        crate::Target::Path(path) => path,
-        crate::Target::File(file) => file.path(),
-    };
-    let results = client
-        .attrs_targets_with_options(&[target], options)
-        .map_err(crate::IndexedError::into_cause)
-        .map_err(|error| crate::internal::errors::with_context(error, operation, path))?;
-    single_completion(results, "vgetattrs")
-        .map_err(|error| crate::internal::errors::with_context(error, operation, path))
 }
 
 #[derive(Clone, Copy, PartialEq)]

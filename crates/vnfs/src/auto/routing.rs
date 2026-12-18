@@ -223,7 +223,7 @@ impl Auto {
                 return Ok(*id);
             }
             let current = if attrs.is_symlink() {
-                self.mounted.symlink_attrs(path)?
+                self.mounted.attrs_nofollow(path)?
             } else {
                 self.mounted.attrs(path)?
             };
@@ -298,7 +298,11 @@ impl Auto {
             let connection = self
                 .connection(mount)
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
-            object_identity(&connection.client.symlink_attrs(Path::new("/").join(path))?)
+            object_identity(
+                &connection
+                    .client
+                    .attrs_nofollow(Path::new("/").join(path))?,
+            )
         };
         Ok(native_id(left_mount, &left_path)? == native_id(right_mount, &right_path)?)
     }
@@ -765,7 +769,7 @@ impl Auto {
                                 };
                                 return connection
                                     .client
-                                    .symlink_attrs(&resolved.path)
+                                    .attrs_nofollow(&resolved.path)
                                     .is_ok_and(|attrs| attrs.is_dir())
                                     .then_some(connection);
                             }

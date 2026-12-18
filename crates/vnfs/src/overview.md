@@ -48,13 +48,15 @@ including `/src` itself. Use `walk` to process entries as you go.
 | Read file attributes (`stat(2)`) | [`attrs`](VfsiExt::attrs) | [`attrs_targets`](VfsiExt::attrs_targets) |
 | Collect immediate children | [`list`](VfsiExt::list) | [`list_dirs`](VfsiExt::list_dirs) |
 | Collect directory listings recursively | [`tree`](VfsiExt::tree) | [`tree_dirs`](VfsiExt::tree_dirs) |
-| [Process directory entries or pages incrementally](directory/index.html#runnable-example) | [`walk`](VfsiExt::walk) | [`walk_pages`](VfsiExt::walk_pages) |
+| [Process directory entries or pages incrementally](directory/index.html#runnable-example) | [`walk`](VfsiExt::walk) | [`walk_entries`](VfsiExt::walk_entries), [`walk_pages`](VfsiExt::walk_pages) |
 | Open files for reading | [`open`](VfsiExt::open) | [`open_files`](VfsiExt::open_files) |
 | Create or truncate files for writing | [`create`](VfsiExt::create) | [`create_files`](VfsiExt::create_files) |
 | [Process file contents in chunks](files/index.html#bounded-streaming) | [`stream`](VfsiExt::stream) | [`stream_files`](VfsiExt::stream_files) |
 | Create directories | [`create_dir`](VfsiExt::create_dir) | [`create_dirs`](VfsiExt::create_dirs) |
 | Copy file contents | [`copy`](VfsiExt::copy) | [`copy_files`](VfsiExt::copy_files) |
 | Move or rename entries | [`rename`](VfsiExt::rename) | [`rename_paths`](VfsiExt::rename_paths) |
+| Delete directory trees | [`remove_tree`](VfsiExt::remove_tree) | [`remove_trees`](VfsiExt::remove_trees) |
+| Empty directories recursively | [`empty_tree`](VfsiExt::empty_tree) | [`empty_trees`](VfsiExt::empty_trees) |
 | [Remove files or directories](nfs/index.html#recursive-removal-and-races) | [`remove`](VfsiExt::remove) | [`remove_paths`](VfsiExt::remove_paths) |
 | Set modification time to now | [`touch`](VfsiExt::touch) | [`touch_targets`](VfsiExt::touch_targets) |
 | Set file length | [`truncate`](VfsiExt::truncate) | [`truncate_targets`](VfsiExt::truncate_targets) |
@@ -68,11 +70,22 @@ including `/src` itself. Use `walk` to process entries as you go.
 Use [`files::OpenOptions`] with [`VfsiExt::open_with_options`] for one path or
 [`VfsiExt::open_files_with_options`] for several paths with shared flags.
 
+[`attrs`](VfsiExt::attrs) follows the final symlink. Use
+[`attrs_nofollow`](VfsiExt::attrs_nofollow) to inspect the link itself,
+even when its target is missing.
+
+Pass a field mask to [`VfsiExt::attrs_with_options`] or
+[`VfsiExt::attrs_targets_with_options`] to request selected attributes.
+Use [`directory::AttrsOptions`] when you also need a symlink or required-field policy.
+
 A target can be a path or an open file. Use [`files::Target`] to mix both
 in any `_targets` call. Metadata updates such as [`VfsiExt::chmod_targets`]
 apply the same change to every target. Use [`VfsiExt::set_attrs_batch`] for
 different changes per target. Methods ending in `_batch`
 take operation descriptors, such as [`files::OpenOp`] for [`VfsiExt::open_batch`].
+
+Use [`VfsiExt::rename_with_options`] with [`directory::RenameMode::NoReplace`]
+to avoid overwriting an existing destination.
 
 `copy_files` takes `(source, destination)` pairs. For a directory, use
 [`helpers::copy_tree`] to copy the whole tree to an exact destination path.
@@ -82,7 +95,12 @@ Use [`helpers::copy_items`] to copy a mix of files and directories into one dire
 directory, [`remove_tree`](VfsiExt::remove_tree) deletes the whole tree and
 [`empty_tree`](VfsiExt::empty_tree) deletes all descendants but keeps the root.
 
-Use [`Vfsi`] when you need a separate result for every input, even if some
+Use [`VfsiExt::walk_ordered`] to sort each directory before descending.
+For metadata queries and directory listings, call `require_all()` after
+selecting fields if a missing field should fail the operation.
+
+Single-item helpers return [`Result`]. A [`BatchResult`] reports one error
+and can identify the failed input. Use [`Vfsi`] and [`VecResult`] when you need a separate result for every input, even if some
 operations fail. For example, [`vread`](Vfsi::vread) keeps [per-file read
 results](nfs/index.html#keep-per-file-read-results), and [`vstream`](Vfsi::vstream)
 tracks [streaming progress per file](nfs/index.html#large-files-and-parallelism).

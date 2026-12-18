@@ -65,7 +65,7 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
         .unwrap_err();
     assert_eq!(error.index(), Some(0));
     assert_eq!(error.cause().kind(), std::io::ErrorKind::InvalidInput);
-    fs.close_files_mut(&mut files[..1]).unwrap();
+    fs.close_files(&mut files[..1]).unwrap();
     let error = fs
         .filesystem_stats_targets(&[Target::File(&files[1]), Target::File(&files[0])])
         .unwrap_err();
@@ -85,5 +85,5 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     assert_eq!(error.state(), vnfs::error::FailureState::NotAttempted);
 
     assert_eq!(test_native_code(error.cause()), libc::EBADF as u32);
-    fs.close_files_mut(&mut files[1..]).unwrap();
+    fs.close_files(&mut files[1..]).unwrap();
 }

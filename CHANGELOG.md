@@ -5,6 +5,24 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Accept attribute masks directly in `attrs_with_options` and
+  `attrs_targets_with_options`. Add `rename_with_options` for one pair.
+- Replace `close_files_mut(&mut files)` with `close_files(&mut files)`.
+  Passing an owned collection still consumes it.
+- Keep all `list` helpers shallow even when given recursive options.
+  Tree collectors always recurse. Walk callbacks retain their traversal settings.
+- Avoid retrying existing ancestors in `create_dir_all` and reduce temporary
+  allocations for single-path listings, writes and replacements.
+
+- Rename `VfsiExt::symlink_attrs` to `attrs_nofollow` to match its `lstat(2)` behavior.
+- Add `BatchResult<T>` for batches reporting one indexed error and
+  `require_all()` for attribute queries and directory listings.
+- Rename `walk_tree_ordered` to `walk_ordered`. Keep the old spelling for
+  the pinned coreutils port and retire the deprecated 0.0.47 helpers.
+- Add `remove_trees` and `empty_trees` for directory roots. New `RemoveMode`
+  variants `File`, `Directory` and `DirectoryTree` require backend support.
+  `Tree` continues to accept mixed roots.
+
 - Add `VfsiExt::chmod_targets`, `chown_targets`, and `truncate_targets` to apply
   the same change to multiple paths or open files. Rename `touch_files` to
   `touch_targets` to reflect the same support for mixed targets.

@@ -188,7 +188,7 @@ fn check_mixed_policies(fs: &impl Vfsi, directory: &str) {
     ])
     .unwrap();
     assert_eq!(fs.attrs(&first).unwrap().len().unwrap(), 7);
-    assert!(fs.symlink_attrs(&link).unwrap().is_symlink());
+    assert!(fs.attrs_nofollow(&link).unwrap().is_symlink());
     // Invalid input is isolated across policy boundaries.
     let error = fs
         .set_attrs_batch(&[
@@ -451,5 +451,5 @@ pub fn check_ownership(fs: &impl Vfsi, directory: &str) {
         let error = fs.chown(&paths[0], Some(0), None).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
-    fs.close_files_mut(&mut files).unwrap();
+    fs.close_files(&mut files).unwrap();
 }

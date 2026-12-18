@@ -2095,7 +2095,11 @@ fn no_replace_is_atomic_and_reports_existing_destination() {
     assert_eq!(error.cause().kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read(t.path().join("source")).unwrap(), b"source");
     assert_eq!(std::fs::read(t.path().join("exists")).unwrap(), b"existing");
-    fs.rename_paths_with_options(&[("/source", "/new")], RenameMode::NoReplace)
+    let error = fs
+        .rename_with_options("/source", "/exists", RenameMode::NoReplace)
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    fs.rename_with_options("/source", "/new", RenameMode::NoReplace)
         .unwrap();
     assert_eq!(std::fs::read(t.path().join("new")).unwrap(), b"source");
 }
@@ -2864,8 +2868,8 @@ fn overlapping_bind_aliases_preserve_directory_and_regular_sources() {
     .unwrap();
     assert_eq!(copied.directories_processed, 1);
 
-    let alias = fs.symlink_attrs("/mirror/same").unwrap();
-    let original = fs.symlink_attrs("/base/folder/same").unwrap();
+    let alias = fs.attrs_nofollow("/mirror/same").unwrap();
+    let original = fs.attrs_nofollow("/base/folder/same").unwrap();
     assert!(alias.fs_obj_id().is_some());
     assert_eq!(alias.fs_obj_id(), original.fs_obj_id());
 
@@ -2899,7 +2903,7 @@ fn overlapping_bind_aliases_preserve_directory_and_regular_sources() {
     assert_eq!(error.index(), Some(1), "{error:?}");
     assert_eq!(error.cause().kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(
-        fs.symlink_attrs("/inverse/source/sub/new")
+        fs.attrs_nofollow("/inverse/source/sub/new")
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::NotFound
@@ -2914,7 +2918,7 @@ fn overlapping_bind_aliases_preserve_directory_and_regular_sources() {
         b"directory payload"
     );
     assert_eq!(
-        fs.symlink_attrs("/base/folder/same/payload")
+        fs.attrs_nofollow("/base/folder/same/payload")
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::NotFound,
@@ -2935,7 +2939,7 @@ fn overlapping_bind_aliases_preserve_directory_and_regular_sources() {
         b"replacement contents"
     );
     assert_eq!(
-        fs.symlink_attrs("/base/file").unwrap_err().kind(),
+        fs.attrs_nofollow("/base/file").unwrap_err().kind(),
         std::io::ErrorKind::NotFound,
     );
 
@@ -2948,7 +2952,7 @@ fn overlapping_bind_aliases_preserve_directory_and_regular_sources() {
         assert_eq!(fs.read("/deep/a/sub/file").unwrap(), b"replacement payload");
         assert_eq!(fs.read("/deep/b/nested/file").unwrap(), b"later source");
         assert_eq!(
-            fs.symlink_attrs("/deep/dest/first").unwrap_err().kind(),
+            fs.attrs_nofollow("/deep/dest/first").unwrap_err().kind(),
             std::io::ErrorKind::NotFound,
         );
     }

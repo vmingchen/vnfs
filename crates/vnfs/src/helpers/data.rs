@@ -282,7 +282,7 @@ fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
         // failures. Preserve the operation error when cleanup also fails.
         let count = files.len();
         let close = source
-            .close_files_mut(&mut files)
+            .close_files(&mut files)
             .map_err(|error| writer_stream_error(error, base, |i| (i < count).then_some(i)));
         operation?;
         close?;

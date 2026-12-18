@@ -332,8 +332,8 @@ fn opaque_adapters_preserve_batch_allocations_and_borrowed_storage() {
     drop(writes);
     drop(raw_writes);
 
-    let ((), cost) = measured(|| mounted.close_files_mut(&mut files).unwrap());
-    let ((), raw_cost) = measured(|| raw.close_files_mut(&mut raw_files).unwrap());
+    let ((), cost) = measured(|| mounted.close_files(&mut files).unwrap());
+    let ((), raw_cost) = measured(|| raw.close_files(&mut raw_files).unwrap());
     assert_eq!(cost, raw_cost);
     assert!(files.iter().all(|file| file.is_closed()));
     let mut buffers = [[0; 7]; 3];
@@ -393,15 +393,9 @@ fn opaque_requests_preserve_owner_preflight_and_error_sources() {
             .unwrap(),
         b"original"
     );
-    assert!(
-        other
-            .close_files_mut(std::slice::from_mut(&mut file))
-            .is_err()
-    );
+    assert!(other.close_files(std::slice::from_mut(&mut file)).is_err());
     assert!(!file.is_closed());
-    owner
-        .close_files_mut(std::slice::from_mut(&mut file))
-        .unwrap();
+    owner.close_files(std::slice::from_mut(&mut file)).unwrap();
     assert!(file.is_closed());
     let error = std::io::Read::read(&mut owner.std_io(&file), &mut [0; 1]).unwrap_err();
     assert_eq!(
@@ -428,9 +422,7 @@ fn handles_remain_send_sync_and_clients_remain_cheaply_cloneable() {
     assert_eq!(allocations, (0, 0), "client clone must share its backend");
     client.write("/shared", b"data").unwrap();
     let mut file = client.open("/shared").unwrap();
-    clone
-        .close_files_mut(std::slice::from_mut(&mut file))
-        .unwrap();
+    clone.close_files(std::slice::from_mut(&mut file)).unwrap();
     assert!(
         file.is_closed(),
         "clones must retain the same ownership identity"

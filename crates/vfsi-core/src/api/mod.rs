@@ -17,7 +17,9 @@ pub use crate::{
     AttrMask as Attributes, Attrs, Capabilities, CopyOptions, DirEntry, FilesystemStats, FsObjId,
     OpenFlags, OpenOp, Permissions, RemoveOptions, StatusCode, TransportKind, VfType as FileType,
 };
-pub use crate::{FailureState, IndexedError, IoProgress, OpError, OpResult, VecResult};
+pub use crate::{
+    BatchResult, FailureState, IndexedError, IoProgress, OpError, OpResult, VecResult,
+};
 /// Per-pair rename semantics requested by [`Vfsi::vrename`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RenameMode {
@@ -82,6 +84,12 @@ pub enum RemoveMode {
     /// Remove a file, symlink or empty directory without descending into it.
     #[default]
     Entry,
+    /// Remove a non-directory entry, including a symlink.
+    File,
+    /// Remove an empty directory. Reject a final symlink.
+    Directory,
+    /// Recursively remove a directory. Reject files and symlinks at the root.
+    DirectoryTree,
     /// Remove a file, symlink or whole directory tree. Symlink targets are left intact.
     Tree,
     /// Remove descendants while retaining the directory root. Final symlinks
@@ -105,9 +113,9 @@ pub mod internal {
 /// Common imports for backend-independent application code.
 pub mod prelude {
     pub use super::{
-        AsTarget, Attributes, AttrsOptions, ControlFlow, CopyOptions, CreateDirOp, DirHandle,
-        FileHandle, ListDirControl, ListDirOptions, OpenFlags, OpenOp, ReadOp, ReadOptions,
-        ReadOutput, RemoveMode, RemoveOptions, RenameMode, ResourceLimits, SetAttrsOp,
+        AsTarget, Attributes, AttrsOptions, BatchResult, ControlFlow, CopyOptions, CreateDirOp,
+        DirHandle, FileHandle, ListDirControl, ListDirOptions, OpenFlags, OpenOp, ReadOp,
+        ReadOptions, ReadOutput, RemoveMode, RemoveOptions, RenameMode, ResourceLimits, SetAttrsOp,
         StreamOptions, SyncMode, Target, Vfsi, VfsiExt, WalkOptions, WriteOp, WriteOptions,
     };
 }

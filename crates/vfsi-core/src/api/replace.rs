@@ -1,3 +1,4 @@
+use super::extensions::Scratch;
 use super::{
     FailureState, IndexedError, OpenFlags, OpenOp, Permissions, RemoveOptions, RenameMode,
     SyncMode, Vfsi, VfsiExt,
@@ -5,7 +6,7 @@ use super::{
 use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Error, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
@@ -105,7 +106,10 @@ pub(super) fn replace_files<F: Vfsi + ?Sized, P: AsRef<Path>, B: AsRef<[u8]>>(
     if entries.is_empty() {
         return Ok(());
     }
-    let mut seen = HashSet::with_capacity(entries.len());
+    let mut seen = HashSet::new();
+    if entries.len() > 1 {
+        seen.reserve(entries.len());
+    }
     let mut destinations = Vec::with_capacity(entries.len());
     for (i, (path, _)) in entries.iter().enumerate() {
         let path = path.as_ref();
@@ -115,7 +119,7 @@ pub(super) fn replace_files<F: Vfsi + ?Sized, P: AsRef<Path>, B: AsRef<[u8]>>(
             || bytes.ends_with(b"/")
             || bytes.ends_with(b"/.")
             || bytes.contains(&0)
-            || !seen.insert(path)
+            || (entries.len() > 1 && !seen.insert(path))
         {
             return Err(IndexedError::at(i, Error::from(ErrorKind::InvalidInput))
                 .with_context("replace", path));
@@ -123,28 +127,32 @@ pub(super) fn replace_files<F: Vfsi + ?Sized, P: AsRef<Path>, B: AsRef<[u8]>>(
         destinations.push(path);
     }
     let prefix = temp_prefix();
-    let temps: Vec<PathBuf> = destinations
-        .iter()
-        .enumerate()
-        .map(|(i, path)| path.with_file_name(format!("{prefix}-{i:x}")))
-        .collect();
-    if let Some(i) = temps.iter().position(|path| seen.contains(path.as_path())) {
+    let names = Scratch::new(destinations.len(), |i| {
+        destinations[i].with_file_name(format!("{prefix}-{i:x}"))
+    });
+    let temps = names.as_slice();
+    if let Some(i) = temps.iter().position(|path| {
+        if let [destination] = destinations.as_slice() {
+            path == destination
+        } else {
+            seen.contains(path.as_path())
+        }
+    }) {
         return Err(IndexedError::at(i, Error::from(ErrorKind::AlreadyExists))
             .with_context("replace", destinations[i]));
     }
     drop(seen);
-    let requests: Vec<_> = temps
-        .iter()
-        .map(|path| {
-            OpenOp::for_positioned_io(path, OpenFlags::WRITE | OpenFlags::CREATE_NEW)
-                .mode(options.permissions.mode())
-        })
-        .collect();
-    let opened = fs.vopen(&requests).map_err(IndexedError::unattributed)?;
+    let requests = Scratch::new(temps.len(), |i| {
+        OpenOp::for_positioned_io(&temps[i], OpenFlags::WRITE | OpenFlags::CREATE_NEW)
+            .mode(options.permissions.mode())
+    });
+    let opened = fs
+        .vopen(requests.as_slice())
+        .map_err(IndexedError::unattributed)?;
     drop(requests);
     if opened.len() != entries.len() {
         // A malformed reply cannot establish which names we own.
-        let _ = fs.close_files(opened.into_iter().flatten().collect());
+        let _ = fs.close_files(opened.into_iter().flatten().collect::<Vec<_>>());
         return Err(IndexedError::unattributed(
             crate::internal::errors::invalid_reply("invalid replacement open count"),
         ));
@@ -183,17 +191,14 @@ pub(super) fn replace_files<F: Vfsi + ?Sized, P: AsRef<Path>, B: AsRef<[u8]>>(
         cleanup(fs, &owned);
         return Err(context(error));
     }
-    let pairs: Vec<_> = owned
-        .iter()
-        .copied()
-        .zip(destinations.iter().copied())
-        .collect();
+    let storage = Scratch::new(owned.len(), |i| (owned[i], destinations[i]));
+    let pairs = storage.as_slice();
     let mode = if options.overwrite {
         RenameMode::Replace
     } else {
         RenameMode::NoReplace
     };
-    let results = fs.vrename(&pairs, mode);
+    let results = fs.vrename(pairs, mode);
     match &results {
         Err(_) => cleanup(fs, &owned), // rejected before dispatch
         Ok(outcomes) if outcomes.len() == pairs.len() => {
@@ -213,7 +218,5 @@ pub(super) fn replace_files<F: Vfsi + ?Sized, P: AsRef<Path>, B: AsRef<[u8]>>(
         }
         _ => {}
     }
-    crate::internal::collect_vec_result(results, pairs.len())
-        .map(|_| ())
-        .map_err(context)
+    crate::internal::collect_unit(results, pairs.len()).map_err(context)
 }

@@ -671,8 +671,8 @@ fn rust_native_client_workflow_on_nfs() {
         .symlink_raw_impl(Path::new("missing"), Path::new(&dangling))
         .unwrap();
     assert!(client.attrs(&link).unwrap().is_file());
-    assert!(client.symlink_attrs(&link).unwrap().is_symlink());
-    assert!(client.symlink_attrs(&dangling).unwrap().is_symlink());
+    assert!(client.attrs_nofollow(&link).unwrap().is_symlink());
+    assert!(client.attrs_nofollow(&dangling).unwrap().is_symlink());
     assert_eq!(
         client
             .attrs_targets_with_options(
@@ -825,6 +825,15 @@ fn create_dir_all_skips_existing_ancestors() {
     assert!(
         actual > 0 && actual <= baseline,
         "create_dir_all={actual}, create_dir={baseline}"
+    );
+    // One missing parent costs a failed leaf mkdir, parent mkdir and leaf retry,
+    // independent of how many ancestors already exist.
+    fs.create_dir_all(format!("{parent}/new/missing/leaf"))
+        .unwrap();
+    let nested = thread_compound_stats().0;
+    assert!(
+        nested > 0 && nested <= 3 * baseline,
+        "nested={nested}, baseline={baseline}"
     );
     fs.remove_tree(dir).unwrap();
 }
@@ -2704,7 +2713,7 @@ fn scalar_write_follows_final_symlink_chains_and_creates_dangling_targets() {
     fs.write(&link, b"").unwrap();
     assert_eq!(fs.attrs(&target).unwrap().len().unwrap(), 0);
     for path in [&link, &chain, &dangling] {
-        assert!(fs.symlink_attrs(path).unwrap().is_symlink());
+        assert!(fs.attrs_nofollow(path).unwrap().is_symlink());
     }
     fs.remove_tree(&dir).unwrap();
 }
@@ -3255,6 +3264,49 @@ fn confirmed_write_chunk_advances_descriptor_after_later_failure() {
         .map(|_| ())
     }
     .unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
+fn typed_remove_aborts_the_batch_on_type_lookup_transport_failure() {
+    use vnfs::directory::{RemoveMode, RemoveOptions};
+    let dir = setup_dir("typed_remove_fault");
+    let fs = file_helper_client();
+    let mut backend = client();
+    for mode in [RemoveMode::File, RemoveMode::Directory] {
+        let paths = [format!("{dir}/a"), format!("{dir}/b")];
+        if mode == RemoveMode::File {
+            fs.write_files(&[(&paths[0], b"a"), (&paths[1], b"b")])
+                .unwrap();
+        } else {
+            fs.create_dirs(&paths).unwrap();
+        }
+        let script = Arc::new(FaultScript::one(
+            OpenFaultPoint::BeforeRemoveType { index: 1 },
+            vfsi_core::internal::errors::transport(
+                vfsi_core::TransportKind::Other,
+                "injected type lookup failure",
+            ),
+        ));
+        backend.set_fault_injector(script.clone());
+        let outcomes = backend
+            .remove_paths_with_options_impl(
+                &paths.each_ref().map(Path::new),
+                mode,
+                RemoveOptions::default(),
+            )
+            .unwrap();
+        assert!(script.is_consumed());
+        assert_eq!(outcomes.len(), paths.len());
+        for (path, outcome) in paths.iter().zip(outcomes) {
+            let error = outcome.unwrap_err();
+            assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+            assert!(vfsi_core::transport_kind(error.cause()).is_some());
+            fs.attrs_nofollow(path).unwrap();
+        }
+        fs.remove_paths(&paths).unwrap();
+    }
+    fs.remove_dir(dir).unwrap();
 }
 
 #[cfg(feature = "test-faults")]
@@ -4259,6 +4311,58 @@ fn rm_contents_keeps_the_directory() {
             .is_empty(),
         "contents are gone"
     );
+}
+
+#[test]
+fn remove_typed_files_batches_the_check_and_the_delete() {
+    use vfsi_nfs::compound::thread_compound_stats;
+    use vnfs::directory::{RemoveMode, RemoveOptions};
+    let root = setup_dir("remove_typed_files");
+    let fs = file_helper_client();
+    let paths = (0..5).map(|i| format!("{root}/f{i}")).collect::<Vec<_>>();
+    for path in &paths {
+        fs.write(path, b"data").unwrap();
+    }
+    let _ = thread_compound_stats();
+    fs.remove_paths_with_options(&paths, RemoveOptions::new().with_mode(RemoveMode::File))
+        .unwrap();
+    assert_eq!(
+        thread_compound_stats().0,
+        2,
+        "one type check and one delete vector"
+    );
+    fs.remove_dir(&root).unwrap();
+}
+
+#[test]
+fn remove_typed_roots_preserves_mismatches_and_processes_independent_roots() {
+    let dir = setup_dir("remove_typed");
+    let fs = file_helper_client();
+    let tree = format!("{dir}/tree");
+    let link = format!("{dir}/link");
+    let file = format!("{dir}/file");
+    fs.create_dir(&tree).unwrap();
+    fs.write(&file, b"keep").unwrap();
+    fs.symlink("tree", &link).unwrap();
+    assert!(fs.remove_file(&tree).is_err());
+    assert!(fs.remove_dir(&file).is_err());
+    assert!(fs.remove_dir(&link).is_err());
+    fs.write(format!("{tree}/child"), b"x").unwrap();
+    assert_eq!(
+        fs.empty_trees(&[&link, &tree]).unwrap_err().index(),
+        Some(0)
+    );
+    assert!(fs.list(&tree).unwrap().is_empty());
+    fs.write(format!("{tree}/child"), b"x").unwrap();
+    assert_eq!(
+        fs.remove_trees(&[&tree, &link, &file]).unwrap_err().index(),
+        Some(1)
+    );
+    assert!(fs.attrs_nofollow(&tree).is_err());
+    assert_eq!(fs.read(&file).unwrap(), b"keep");
+    fs.remove_file(&link).unwrap();
+    fs.remove_file(&file).unwrap();
+    fs.remove_dir(&dir).unwrap();
 }
 
 #[test]
@@ -5742,9 +5846,13 @@ enum ReplacedDirectory {
 }
 
 fn directory_replacement_is_not_followed(mode: DirectoryVisit, replacement: ReplacedDirectory) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use vnfs::directory::{ControlFlow, ListDirOptions};
     use vnfs::files::Vfsi;
-    let dir = setup_dir("page_child_symlink");
+    // Several symlink tests run this helper concurrently in the same export.
+    static NEXT_CASE: AtomicUsize = AtomicUsize::new(0);
+    let case = NEXT_CASE.fetch_add(1, Ordering::Relaxed);
+    let dir = setup_dir(&format!("page_child_symlink_{case}"));
     let fs = Nfs::builder(test_host())
         .version(if std::env::var("VNFS_TEST_MINOR").as_deref() == Ok("2") {
             vnfs::nfs::NfsVersion::V4_2
@@ -5811,7 +5919,7 @@ fn directory_replacement_is_not_followed(mode: DirectoryVisit, replacement: Repl
     };
     let result = match mode {
         DirectoryVisit::Ordered => fs
-            .walk_tree_ordered(
+            .walk_ordered(
                 &tree,
                 ListDirOptions::new(),
                 |a, b| a.path().cmp(b.path()),
@@ -6132,7 +6240,7 @@ fn vsetattrs_many_nfs_files() {
         compounds < 16,
         "64 handle updates should be batched; got {compounds} compounds"
     );
-    fs.close_files_mut(&mut files).unwrap();
+    fs.close_files(&mut files).unwrap();
     fs.remove_tree(&directory).unwrap();
 }
 
@@ -6540,7 +6648,7 @@ fn filesystem_stats_nfs_vectors() {
     assert!(stats[0].max_file_size().unwrap() > 0);
     assert!(stats[0].block_size().is_none());
     assert!(stats[0].read_only().is_none());
-    fs.close_files_mut(&mut files).unwrap();
+    fs.close_files(&mut files).unwrap();
     fs.remove_tree(directory).unwrap();
 }
 

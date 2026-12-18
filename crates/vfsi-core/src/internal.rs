@@ -477,6 +477,26 @@ pub fn collect_vec_result<T>(
     collect_checked(results, expected, |_, value| Ok(value))
 }
 
+/// Extract a single outcome without collecting a second vector.
+pub(crate) fn collect_one<T>(results: crate::VecResult<T>) -> crate::VfResult<T> {
+    let mut results = results?;
+    if results.len() != 1 {
+        return Err(errors::invalid_reply("invalid vector outcome count"));
+    }
+    results
+        .pop()
+        .expect("one outcome")
+        .map_err(crate::OpError::into_cause)
+}
+
+/// Check unit-valued replies with the same count and index rules as value batches.
+pub(crate) fn collect_unit(
+    results: crate::VecResult<()>,
+    expected: usize,
+) -> crate::BatchResult<()> {
+    collect_vec_result(results, expected).map(drop)
+}
+
 pub(crate) fn collect_checked<T>(
     results: crate::VecResult<T>,
     expected: usize,

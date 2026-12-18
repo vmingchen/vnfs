@@ -97,7 +97,7 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
     // Hard-linking a symlink must link the symlink object rather than its target.
     let symlink_hard = format!("{directory}/hard-symbolic");
     fs.hard_link(&links[0], &symlink_hard).unwrap();
-    assert!(fs.symlink_attrs(&symlink_hard).unwrap().is_symlink());
+    assert!(fs.attrs_nofollow(&symlink_hard).unwrap().is_symlink());
     assert_eq!(fs.read_link(&symlink_hard).unwrap(), Path::new("file-0"));
 
     // Targets are data: retain non-UTF-8, relative, absolute and dangling text.
@@ -225,7 +225,7 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
         vec![b"contents".to_vec(); 2]
     );
     assert_eq!(
-        fs.symlink_attrs(&rejected_hard).unwrap_err().kind(),
+        fs.attrs_nofollow(&rejected_hard).unwrap_err().kind(),
         std::io::ErrorKind::NotFound
     );
     let new_dir = format!("{directory}/fresh-dir");
@@ -350,7 +350,7 @@ fn check_rename_results(fs: &impl Vfsi, directory: &str) {
     let moved = path("moved-link");
     fs.symlink("rename-dst-last", &link).unwrap();
     fs.rename(&link, &moved).unwrap();
-    assert!(fs.symlink_attrs(&moved).unwrap().is_symlink());
+    assert!(fs.attrs_nofollow(&moved).unwrap().is_symlink());
     assert_eq!(fs.read_link(&moved).unwrap(), Path::new("rename-dst-last"));
     assert_eq!(fs.read(&three).unwrap(), b"later");
 }
@@ -413,7 +413,7 @@ fn check_replace(fs: &impl Vfsi, directory: &str) {
     assert_eq!(fs.read(&original).unwrap(), b"original");
     assert_eq!(fs.read(&a).unwrap(), b"new");
     assert!(fs.read(&b).unwrap().is_empty());
-    assert!(!fs.symlink_attrs(&link).unwrap().is_symlink());
+    assert!(!fs.attrs_nofollow(&link).unwrap().is_symlink());
     assert_eq!(fs.read(&link).unwrap(), b"separate");
     let missing = path("missing/child");
     let error = fs

@@ -977,7 +977,7 @@ fn same_replacement_parent(fs: &impl Vfsi, task: &Task, source: &Path) -> Result
         return Ok(true);
     }
     let observe = |path| {
-        fs.symlink_attrs(path).map_err(|error| {
+        fs.attrs_nofollow(path).map_err(|error| {
             IndexedError::at(task.root, error).with_context("transfer replacement parent", path)
         })
     };
@@ -1023,7 +1023,7 @@ fn ensure_dirs(
                     && error.cause().kind() == std::io::ErrorKind::AlreadyExists =>
             {
                 let task = &mut tasks[index];
-                let attrs = fs.symlink_attrs(&task.destination).map_err(|error| {
+                let attrs = fs.attrs_nofollow(&task.destination).map_err(|error| {
                     destination_error(IndexedError::at(0, error), std::slice::from_ref(task))
                 })?;
                 if !attrs.is_dir() {
@@ -2186,7 +2186,7 @@ fn prepare_rename_fallback(
     copies: &mut Vec<Task>,
 ) -> Result<()> {
     let tasks = std::slice::from_ref(task);
-    let source = match fs.symlink_attrs(&task.source) {
+    let source = match fs.attrs_nofollow(&task.source) {
         Ok(source) => source,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(mapped(IndexedError::at(0, failure), tasks));
@@ -2205,7 +2205,7 @@ fn prepare_rename_fallback(
     {
         return Err(invalid(task.root, &task.source));
     }
-    match fs.symlink_attrs(&task.destination) {
+    match fs.attrs_nofollow(&task.destination) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(destination_error(IndexedError::at(0, error), tasks)),
         Ok(target) => {

@@ -69,12 +69,14 @@ client's traversal limits unless you override them.
 | One page per directory with explicit cursors | `Vfsi::vlistdir_pages` |
 | Bounded owned pages or borrowed entries | `walk_pages`, `walk_entries` |
 | Events for one root, with optional sorting or pruning | `walk`, `walk_with_errors` |
-| Complete directory listings in depth-first order with custom sorting | `walk_tree_ordered` |
+| Complete directory listings in depth-first order with custom sorting | `walk_ordered` |
 
-`list_dirs_each` rejects recursive options. Duplicate inputs get separate slots.
+`list_dirs_each` always returns shallow listings. Duplicate inputs get separate slots.
 A failed root discards its partial pages. On `VfsiExt`, use
 `with_fields(requested).with_required_fields(required)` to request both
 sets and reject missing required metadata before delivering the affected page.
+Use `.with_fields(requested).require_all()` on `AttrsOptions` or `ListDirOptions`
+to require the full current selection, including implicit listing fields.
 Raw `Vfsi` operations request the union and leave checks to `Attrs::require`.
 Use `options.remaining_after(fs.limits(), pending_entries, pending_bytes)`
 to reserve space for a traversal stack. Pass the original options each time.
@@ -101,6 +103,10 @@ backends consume one directory snapshot before starting another.
 client policy. Metadata selection is pushed into paged enumeration, without
 per-entry stat requests. Recursive traversal does not follow entry symlinks.
 
+Use `rename_with_options(source, destination, mode)` for a single conditional
+rename and `rename_paths_with_options(pairs, mode)` to apply the same
+`RenameMode` to several pairs.
+
 Use `remove_paths(paths)` for nonrecursive removal. To choose a different
 scope, set `RemoveOptions::new().with_mode(mode)`. Pass those options to
 `remove_paths_with_options(paths, options)` for a single indexed error or
@@ -109,12 +115,16 @@ scope, set `RemoveOptions::new().with_mode(mode)`. Pass those options to
 | Remove | One path | Batch mode |
 | --- | --- | --- |
 | File, symlink or empty directory | `remove` | `RemoveMode::Entry` |
-| Directory and descendants | `remove_tree` | `RemoveMode::Tree` |
+| File or symlink | `remove_file` | `RemoveMode::File` |
+| Empty directory | `remove_dir` | `RemoveMode::Directory` |
+| Directory and descendants | `remove_tree` | `RemoveMode::DirectoryTree` |
+| Mixed files, symlinks and trees | `remove_paths_with_options` | `RemoveMode::Tree` |
 | Descendants only | `empty_tree` | `RemoveMode::Contents` |
 
 `remove(path)` submits one nonrecursive removal without a separate type check.
 Use `remove_file` to reject directories or `remove_dir` to require an empty
-directory. `remove_tree` and `empty_tree` require a directory. In batches,
+directory. `remove_trees` and `empty_trees` require directory roots just like
+their single-path counterparts. For mixed batches,
 `Tree` also accepts files and symlinks. `Contents` rejects final symlinks.
 An error can follow partial removal.
 
@@ -199,16 +209,17 @@ vector requests without issuing I/O using
 and `WriteOp::at(&file, offset, data)`. `read_files` retains opened file
 identities through EOF and batches OPEN, READ, and CLOSE across paths.
 `write_files` batches OPEN, WRITE, and CLOSE. `read_files` inherits a 16 MiB
-aggregate allocation limit by default. `close_files` consumes a group of
-handles and uses the vector backend rather than serializing one close per
-dropped handle.
+aggregate allocation limit by default. `close_files` batches closes for
+an owned collection or a mutable borrow. For example, pass `&mut files`
+to keep handles for cleanup after an error.
 
 Real application ports also need metadata-rich traversal and namespace
 operations without constructing `VfAttrs` or calling backend traits directly.
 `Attributes` selects only needed attributes; `Attrs` reports optional
 fields such as size, permissions, allocated blocks, device ID, full mode,
 and named-attribute presence as `Option`, so missing values are not confused
-with zero. Use `attrs_with_options(path, AttrsOptions::nofollow(fields))` for a no-follow query, and `vlistdirs`
+with zero. Use `attrs_with_options(path, fields)` to follow the final symlink,
+`attrs_with_options(path, AttrsOptions::nofollow(fields))` for a no-follow query, and `vlistdirs`
 to visit pages for several directory operands, with
 `ListDirOptions::with_recursive(true)` for bounded recursive trees. Use `VfsiExt::tree` or
 `VfsiExt::tree_dirs` when you need to keep the listings. `DirectoryListing`
@@ -422,12 +433,12 @@ suppress independent siblings. No operation promises atomicity or rollback.
 For OPEN, callers can retain partial handles or request strict collection:
 
 ```rust,no_run
-use vnfs::{files::OpenOp, error::IndexedError, VecResult, Vfsi, VfsiExt};
+use vnfs::{files::OpenOp, BatchResult, VecResult, Vfsi, VfsiExt};
 
 fn open_group<C: Vfsi>(fs: &C, requests: &[OpenOp]) -> VecResult<C::File> {
     fs.vopen(requests)
 }
-fn open_all<C: Vfsi>(fs: &C, requests: &[OpenOp]) -> Result<Vec<C::File>, IndexedError> {
+fn open_all<C: Vfsi>(fs: &C, requests: &[OpenOp]) -> BatchResult<Vec<C::File>> {
     fs.open_batch(requests)
 }
 ```
@@ -495,8 +506,8 @@ Applications needing all input outcomes or progress should keep `VecResult`.
 
 Prefer `try_close()` and `vclose(&mut files)` when cleanup errors matter.
 The vector returns one outcome per input and retires every confirmed success,
-including siblings after a failure. `close_files_mut` deliberately selects the
-first error in input order; it preserves that cleanup bookkeeping.
+including siblings after a failure. `close_files(&mut files)` selects the
+first error in input order and preserves that cleanup bookkeeping.
 Unsuccessful inputs retain local cleanup ownership. After an ambiguous reply,
 use the retained handle for cleanup only. A successful retry can retire the
 local handle after cleanup transfers to the backend for session teardown.
@@ -582,13 +593,14 @@ This separates admission from presentation, so applications can reduce totals
 in post-order without speculative reads of excluded directories. Ordinary
 `ControlFlow<()>` page callbacks continue to work.
 
-`walk_tree_ordered` enables recursion automatically, with a comparator for
+`walk_ordered` enables recursion automatically, with a comparator for
 sibling order and a predicate for choosing which directories to visit.
 It delivers a complete listing per directory. For individual events, `walk`
 accepts `WalkOptions` to control sorting and enter/leave events. The
 page primitives and collecting helpers accept only `ListDirOptions`.
-The shallow `list_with_options` helper also rejects recursive options; use
-`tree_with_options` for recursive collection.
+All `list` helpers stay shallow, including `list_with_cursors`. The `tree`
+helpers and `walk_ordered` always recurse within the configured limits.
+Other walks honor the recursion flag.
 `vgetattrs` accepts paths and retained handles through `AsTarget`, including
 mixed vectors of `Target::path(...)` and `Target::file(...)`. Handle queries
 retain object identity; unsupported backends return an error instead of
@@ -741,6 +753,7 @@ directories whose parents exist.
 | `MkDirOp::new(path, mode)` | `CreateDirOp::new(path, mode)` |
 | `read_dir_with_cursors` | `list_with_cursors` |
 | `visit_entries` | `walk_entries` |
+| `symlink_attrs(path)` | `attrs_nofollow(path)` |
 | `symlink_attrs_with(path, fields)` | `attrs_with_options(path, AttrsOptions::nofollow(fields))` |
 | `attrs_targets(targets, options)` | `attrs_targets_with_options(targets, options)` or `attrs_targets(targets)` for defaults |
 | `remove_paths(paths, mode, options)` | `remove_paths_with_options(paths, options.with_mode(mode))` or `remove_paths(paths)` for ordinary nonrecursive removal |
@@ -762,7 +775,8 @@ Plural names describe the objects being processed. Methods ending in
 | `hard_link_batch` | `hard_links` |
 | `read_link_batch` | `read_links` |
 | `sync_batch` | `sync_files` |
-| `close_batch(&mut files)` | `close_files_mut(&mut files)` to retain failed handles, or `close_files(files)` to consume all handles |
+| `close_files_mut(&mut files)` | `close_files(&mut files)`. For owned iterators, specify `collect::<Vec<_>>()` when needed. |
+| `close_batch(&mut files)` | `close_files(&mut files)` to retain failed handles, or `close_files(files)` to consume all handles |
 
 ### Streaming and listing renames
 
@@ -782,7 +796,7 @@ and the separate `NfsReadPool::read_stream` method are unchanged.
 | `read_dirs_each` | `list_dirs_each` |
 | `read_trees` | `tree_dirs_with_options`, or `tree_dirs` for client defaults |
 | `visit_dir_pages` | `walk_pages` |
-| `visit_dirs_ordered` | `walk_tree_ordered` |
+| `visit_dirs_ordered` | `walk_ordered` |
 | `dir_pages_batch` | `Vfsi::vlistdir_pages` for manual pagination |
 
 For manual pagination, import `Vfsi`. After the call succeeds, check each

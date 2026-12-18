@@ -50,9 +50,10 @@ fn collect_with_cursors_resumes_and_charges_all_pages() {
     assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
     assert_eq!(
         fs.list_with_cursors("/tree", None, options.with_recursive(true))
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::InvalidInput
+            .unwrap()
+            .0
+            .len(),
+        131
     );
 }
 
@@ -392,7 +393,7 @@ fn listdir_modes_preserve_scope_limits_depth_and_callback_contracts() {
         assert_eq!(
             fs.walk("/tree", options, |event| {
                 calls += 1;
-                fs.symlink_attrs(event.entry.path())?;
+                fs.attrs_nofollow(event.entry.path())?;
                 Ok(WalkControl::Stop)
             })
             .unwrap(),
@@ -551,9 +552,9 @@ fn scalar_collectors_select_named_scope_and_respect_visit_budgets() {
         .with_fields(vnfs::directory::Attributes::MODE);
     assert_eq!(
         fs.list_with_options("/tree", options.with_recursive(true))
-            .unwrap_err()
-            .kind(),
-        vnfs::error::ErrorKind::InvalidInput
+            .unwrap()
+            .len(),
+        2
     );
     let shallow = fs.list_with_options("/tree", options).unwrap();
     assert_eq!(shallow.len(), 2);

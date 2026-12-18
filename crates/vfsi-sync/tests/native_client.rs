@@ -1383,7 +1383,7 @@ fn ordered_directory_root_uses_strict_legacy_paging() {
     let client = FsClient::new(concrete);
     let mut visited = 0;
     client
-        .walk_tree_ordered(
+        .walk_ordered(
             "/tree",
             ListDirOptions::new(),
             |_, _| std::cmp::Ordering::Equal,
@@ -3212,9 +3212,9 @@ fn failed_try_closev_retains_handles_for_explicit_retry() {
         ..ScalarOnly::default()
     });
     let mut files = vec![client.open("/file").unwrap()];
-    assert!(client.close_files_mut(&mut files).is_err());
+    assert!(client.close_files(&mut files).is_err());
     assert_eq!(files[0].path(), std::path::Path::new("/file"));
-    client.close_files_mut(&mut files).unwrap();
+    client.close_files(&mut files).unwrap();
     drop(files);
     let backend = client.into_inner().unwrap();
     assert_eq!(backend.close_calls, 2);
@@ -6382,7 +6382,7 @@ fn close_outcomes_retire_successes_and_keep_each_failure_owner_without_replay() 
     );
     assert_eq!(batches.lock().unwrap().len(), 1);
     // Already closed siblings are not resubmitted by the strict helper.
-    client.close_files_mut(&mut files).unwrap();
+    client.close_files(&mut files).unwrap();
     assert_eq!(
         batches
             .lock()
@@ -6617,7 +6617,12 @@ fn owned_open_keeps_successful_handles_and_original_error_identity_in_one_batch(
         "core OPEN does not close successful siblings"
     );
     client
-        .close_files(outcomes.into_iter().filter_map(Result::ok).collect())
+        .close_files(
+            outcomes
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect::<Vec<_>>(),
+        )
         .unwrap();
     assert_eq!(*closes.lock().unwrap(), [2]);
     assert_eq!(client.into_inner().unwrap().scalar.close_calls, 2);

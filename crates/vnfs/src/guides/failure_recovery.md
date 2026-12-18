@@ -6,7 +6,7 @@ If one operation fails, others in the same batch may already have succeeded.
 The client cannot roll them back. Choose how much information to keep.
 
 - Use helpers such as `read_files` or `walk_pages` if one error is
-  enough. They report the first error in input order. An
+  enough. Their [`BatchResult`](crate::BatchResult) reports one error. An
   `IndexedError` identifies the affected input when possible.
 - Use vector methods such as `vread` or `vwrite` to keep every result.
   First check whether the call itself failed. Then check each input's
@@ -71,8 +71,9 @@ return their cause and failure state without a partial result.
 `vclose(&mut files)` returns one outcome per input and disarms every
 confirmed success, even when a sibling fails. Failed or uncertain inputs
 retain cleanup ownership; already closed inputs succeed without dispatch.
-`close_files_mut` selects the first error in input order after the batch;
-`close_files` consumes the handles and falls back to best-effort cleanup.
+`close_files(&mut files)` keeps the handles and reports the first error in
+input order. Passing `close_files(files)` consumes them and lets drop attempt
+any remaining cleanup.
 Retained ownership does not establish remote open state.
 
 ## Automatic NFS recovery
@@ -125,8 +126,15 @@ for the first error in input order or [`vremove`](crate::Vfsi::vremove) for each
 | Mode | What gets removed |
 | --- | --- |
 | `Entry` | A file, symlink or empty directory |
+| `File` | A non-directory entry, including a symlink |
+| `Directory` | An empty directory |
+| `DirectoryTree` | A directory and all descendants, as in [`remove_trees`](crate::VfsiExt::remove_trees) |
 | `Tree` | A file, symlink or directory with all its descendants |
 | `Contents` | Everything inside a directory, keeping the directory itself |
+
+Use [`empty_trees`](crate::VfsiExt::empty_trees) to keep every directory root.
+POSIX enforces `File` and `Directory` at deletion. NFS checks the type before
+REMOVE, so a concurrent rename can replace the checked name.
 
 A failure can leave some entries removed and others in place. On NFS,
 [`RemoveOptions`](crate::directory::RemoveOptions) controls the batch size,

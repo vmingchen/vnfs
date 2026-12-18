@@ -91,7 +91,7 @@ pub(super) fn shallow_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
     paths: &[P],
     options: crate::api::ListDirOptions,
 ) -> ShallowListings {
-    let options = options.resolve(fs.limits());
+    let options = options.directory_options(fs.limits());
     let mut budget = crate::internal::TraversalBudget::new(
         options.max_entries().expect("resolved"),
         options.max_path_bytes().expect("resolved"),
@@ -99,8 +99,8 @@ pub(super) fn shallow_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
     // The root index identifies a shallow directory even with interleaved
     // pages or duplicate paths. None distinguishes a missing page from empty.
     let mut pages: Vec<Option<DirectoryListing>> = (0..paths.len()).map(|_| None).collect();
-    let roots: Vec<&Path> = paths.iter().map(AsRef::as_ref).collect();
-    let (delivered, outcomes) = checked_pages(fs, &roots, options, |index, page| {
+    let roots = super::Scratch::new(paths.len(), |i| paths[i].as_ref());
+    let (delivered, outcomes) = checked_pages(fs, roots.as_slice(), options, |index, page| {
         for entry in &page.entries {
             budget.charge(entry.path())?;
         }
@@ -155,4 +155,43 @@ pub(super) fn collect_shallow<F: Vfsi + ?Sized, P: AsRef<Path>>(
         }
     }
     incomplete.map_or(Ok(listings), Err)
+}
+
+pub(super) fn collect_trees(
+    fs: &(impl Vfsi + ?Sized),
+    paths: &[impl AsRef<Path>],
+    options: crate::api::ListDirOptions,
+    trees: &mut [Vec<DirectoryListing>],
+) -> crate::BatchResult<()> {
+    use crate::VfsiExt;
+    let options = options.walk_options(fs.limits());
+    let mut budget = crate::internal::TraversalBudget::new(
+        options.max_entries().expect("resolved"),
+        options.max_path_bytes().expect("resolved"),
+    );
+    let mut maps = super::Scratch::new(paths.len(), |_| {
+        std::collections::HashMap::<std::path::PathBuf, usize>::new()
+    });
+    let positions = maps.as_mut();
+    fs.walk_pages(paths, options, |index, page| {
+        let tree = &mut trees[index];
+        let positions = &mut positions[index];
+        let slot = positions.get(&page.path).copied();
+        if slot.is_none() {
+            budget.charge_path(&page.path)?;
+        }
+        for entry in &page.entries {
+            budget.charge(entry.path())?;
+        }
+        if let Some(slot) = slot {
+            tree[slot].entries.extend(page.entries);
+        } else {
+            positions.insert(page.path.clone(), tree.len());
+            // Keep the first page's path and entry storage; later pages
+            // need only a borrowed lookup to find this directory.
+            tree.push(page);
+        }
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    Ok(())
 }

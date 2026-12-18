@@ -1523,7 +1523,7 @@ pub fn public_close_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &
             .collect::<Vec<_>>(),
         [true, false, true, true]
     );
-    let error = fs.close_files_mut(&mut files).unwrap_err();
+    let error = fs.close_files(&mut files).unwrap_err();
     assert_eq!(error.index(), Some(1));
     files[1].try_close().unwrap();
     // Closed foreign handles still fail ownership validation.

@@ -588,6 +588,68 @@ fn empty_metadata_updates_skip_dispatch() {
 }
 
 #[test]
+fn require_all_snapshots_the_effective_request() {
+    let from_mask = AttrsOptions::from(Attributes::SIZE);
+    assert!(from_mask.follow_final_symlink());
+    assert_eq!(from_mask.fields(), Attributes::SIZE);
+    assert!(from_mask.required_fields().is_empty());
+    let query = AttrsOptions::nofollow(Attributes::SIZE).with_required_fields(Attributes::MODE);
+    let strict = query.require_all();
+    assert_eq!(strict.required_fields(), query.fields());
+    assert!(!strict.follow_final_symlink());
+    let listing = ListDirOptions::new().with_fields(Attributes::SIZE);
+    assert_eq!(
+        listing.require_all().required_fields(),
+        Attributes::SIZE | Attributes::MODE
+    );
+    assert_eq!(
+        ListDirOptions::new().require_all().required_fields(),
+        ListDirOptions::new().fields()
+    );
+    let fs = tree_fs();
+    let result: vfsi_core::BatchResult<_> =
+        fs.list_dirs_with_options(&["/tree"], listing.require_all());
+    assert!(result.is_err());
+}
+
+#[test]
+fn close_files_accepts_owned_arrays_and_borrowed_slices() {
+    let fs = PortableFs::default();
+    let mut files = [TestFile, TestFile];
+    fs.close_files(&mut files[..1]).unwrap();
+    fs.close_files([TestFile, TestFile]).unwrap();
+    assert_eq!(fs.closed.get(), 3);
+}
+
+#[test]
+fn single_path_batches_do_not_allocate_request_vectors() {
+    let fs = PortableFs::default();
+    let (_, direct, _) = allocation::measure(|| {
+        fs.create_dir_batch(&[CreateDirOp::new("a", 0o777)])
+            .unwrap()
+    });
+    let (_, batch, _) = allocation::measure(|| fs.create_dirs(&["a"]).unwrap());
+    assert_eq!(direct, batch);
+    let (_, direct, _) =
+        allocation::measure(|| fs.open_batch(&[OpenOp::new("a", OpenFlags::READ)]).unwrap());
+    let (_, batch, _) = allocation::measure(|| fs.open_files(&["a"]).unwrap());
+    assert_eq!(direct, batch);
+}
+
+#[test]
+fn small_metadata_batches_allocate_like_direct_requests() {
+    let fs = PortableFs::default();
+    fs.updates.borrow_mut().reserve(8);
+    let paths = ["a", "b", "c", "d"];
+    let ops = paths.map(|path| SetAttrsOp::new(path).len(0));
+    for n in 1..=4 {
+        let (_, direct, _) = allocation::measure(|| fs.set_attrs_batch(&ops[..n]).unwrap());
+        let (_, batch, _) = allocation::measure(|| fs.truncate_targets(&paths[..n], 0).unwrap());
+        assert_eq!(direct, batch);
+    }
+}
+
+#[test]
 fn single_target_metadata_needs_no_extra_descriptor_allocation() {
     let fs = PortableFs::default();
     // Reserve the mock's recording space outside the measured calls.
@@ -701,7 +763,7 @@ fn empty_tree_helpers_dispatch_once_without_handles_or_listing() {
             (vec![path.to_owned()], RemoveMode::Contents, options)
         ]
     );
-    assert_eq!(fs.metadata.get(), 2, "one no-follow validation per call");
+    assert_eq!(fs.metadata.get(), 0, "backend validates the root");
     assert_eq!(
         fs.listings.get(),
         0,
@@ -717,7 +779,7 @@ fn empty_tree_helpers_dispatch_once_without_handles_or_listing() {
         3,
         "never replay a lost mutation reply"
     );
-    assert_eq!(fs.metadata.get(), 3);
+    assert_eq!(fs.metadata.get(), 0);
 }
 
 #[test]
@@ -1213,7 +1275,7 @@ fn file_replacement_rejects_a_success_at_the_wrong_offset() {
 }
 
 #[test]
-fn empty_directory_batches_do_not_dispatch_or_skip_option_validation() {
+fn empty_directory_batches_do_not_dispatch() {
     let fs = tree_fs();
     let paths: &[&str] = &[];
     assert!(fs.list_dirs(paths).unwrap().is_empty());
@@ -1227,11 +1289,10 @@ fn empty_directory_batches_do_not_dispatch_or_skip_option_validation() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(
+    assert!(
         fs.list_dirs_each(paths, ListDirOptions::tree())
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidInput
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(fs.listings.get(), 0);
 }
@@ -1301,13 +1362,11 @@ fn shallow_collection_keeps_duplicate_empty_and_failed_roots_in_one_visit() {
         Some(libc::EFBIG)
     );
     assert_eq!(fs.listings.get(), 2);
-    assert_eq!(
-        fs.list_dirs_each(&paths, opts.with_recursive(true))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidInput
-    );
-    assert_eq!(fs.listings.get(), 2);
+    let shallow = fs
+        .list_dirs_each(&paths, opts.with_recursive(true))
+        .unwrap();
+    assert_eq!(shallow[0].as_ref().unwrap().entries.len(), 6);
+    assert_eq!(fs.listings.get(), 3);
 }
 
 #[test]
@@ -1510,16 +1569,27 @@ fn directory_defaults_match_with_or_without_explicit_options() {
 }
 
 #[test]
-fn collecting_and_page_adapters_reject_unhandled_policies_before_io() {
+fn listing_verbs_override_only_recursion() {
     let fs = PortableFs::default();
-    assert_eq!(
-        fs.list_with_options("/missing", ListDirOptions::new().with_recursive(true))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidInput
-    );
-    assert_eq!(fs.listings.get(), 0);
-    assert_eq!(fs.metadata.get(), 0);
+    let options = ListDirOptions::tree()
+        .with_fields(Attributes::SIZE)
+        .with_max_entries(12);
+    fs.list_with_options("/dir", options).unwrap();
+    fs.list_dirs_with_options(&["/dir"], options).unwrap();
+    fs.list_dirs_each(&["/dir"], options).unwrap()[0]
+        .as_ref()
+        .unwrap();
+    fs.tree_with_options("/dir", options.with_recursive(false))
+        .unwrap();
+    fs.tree_dirs_with_options(&["/dir"], options.with_recursive(false))
+        .unwrap();
+    let seen = fs.directory_options.take();
+    assert_eq!(seen.len(), 5);
+    for (i, actual) in seen.iter().enumerate() {
+        assert_eq!(actual.recursive(), i >= 3);
+        assert_eq!(actual.fields(), options.fields());
+        assert_eq!(actual.max_entries(), Some(12));
+    }
 }
 
 #[test]
@@ -2044,11 +2114,13 @@ fn required_fields_reject_only_incomplete_results_without_retrying() {
             .index(),
         Some(1)
     );
+    assert_eq!(fs.listings.get(), 2);
     assert!(
         fs.list_dirs_with_options(&["/empty"], ListDirOptions::tree())
-            .is_err()
+            .unwrap()[0]
+            .entries
+            .is_empty()
     );
-    assert_eq!(fs.listings.get(), 2);
     assert_eq!(
         fs.list_dirs_with_options(&["/tree"], options.with_required_fields(Attributes::MODE))
             .unwrap()[0]

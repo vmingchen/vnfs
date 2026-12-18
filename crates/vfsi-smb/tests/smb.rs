@@ -857,7 +857,7 @@ fn owned_partial_close_drains_live_and_already_closed_handles() {
         .map(|path| OpenOp::new(path, OpenFlags::WRITE | OpenFlags::CREATE_NEW))
         .collect();
     let mut files = client.open_batch(&requests).unwrap();
-    let error = client.close_files_mut(&mut files).unwrap_err();
+    let error = client.close_files(&mut files).unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert!(script.is_consumed());
     drop(files);
@@ -1373,7 +1373,7 @@ fn ordered_paging_declines_unsupported_strict_fresh_directory_opens() {
     fs.ensure_dir_impl(&root, 0o777).unwrap();
     let client = vfsi_sync::FsClient::new(fs);
     let error = client
-        .walk_tree_ordered(
+        .walk_ordered(
             &root,
             ListDirOptions::new(),
             |_, _| std::cmp::Ordering::Equal,

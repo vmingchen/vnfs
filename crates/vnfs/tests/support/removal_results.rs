@@ -96,7 +96,7 @@ fn remove_one_entry(fs: &impl Vfsi, base: &str) {
     fs.remove(&link).unwrap();
     assert_eq!(fs.read(&file).unwrap(), b"keep");
     assert_eq!(
-        fs.symlink_attrs(&link).unwrap_err().kind(),
+        fs.attrs_nofollow(&link).unwrap_err().kind(),
         std::io::ErrorKind::NotFound
     );
 
@@ -171,7 +171,7 @@ fn terminal_components(fs: &impl Vfsi, base: &str) {
     assert!(fs.symlink("target", p("bad/.")).is_err());
     for file in ["file/", "file/."] {
         assert!(fs.attrs(p(file)).is_err());
-        assert!(fs.symlink_attrs(p(file)).is_err());
+        assert!(fs.attrs_nofollow(p(file)).is_err());
         assert!(fs.read(p(file)).is_err(), "read {file}");
         assert!(fs.truncate(p(file), 1).is_err(), "truncate {file}");
         assert!(fs.hard_link(p(file), p("bad")).is_err());
@@ -213,7 +213,7 @@ fn terminal_components(fs: &impl Vfsi, base: &str) {
     }
     assert!(stats[1].is_ok() && stats[3].is_ok());
     assert!(fs.attrs(p("dir/.")).unwrap().is_dir());
-    assert!(fs.symlink_attrs(p("dir/")).unwrap().is_dir());
+    assert!(fs.attrs_nofollow(p("dir/")).unwrap().is_dir());
     fs.create_dir(p("protected")).unwrap();
     fs.write(p("protected/child"), b"preserved").unwrap();
     fs.symlink("protected", p("link")).unwrap();
@@ -263,7 +263,7 @@ fn terminal_components(fs: &impl Vfsi, base: &str) {
         );
         assert_eq!(fs.read(p("protected/child")).unwrap(), b"preserved");
         assert_eq!(fs.read(p("file")).unwrap(), b"keep");
-        assert!(fs.symlink_attrs(p("link")).is_ok());
+        assert!(fs.attrs_nofollow(p("link")).is_ok());
     }
     assert!(fs.remove_tree(p("protected/child/..")).is_err());
     assert_eq!(fs.read(p("protected/child")).unwrap(), b"preserved");

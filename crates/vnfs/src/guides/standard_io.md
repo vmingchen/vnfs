@@ -69,8 +69,9 @@ handle attempts cleanup but cannot report an error. For durability, call
 `fs.sync_data(&file)` or `fs.sync_all(&file)` before closing.
 
 If you need to keep the handle when closing fails, call `file.try_close()`.
-For a group, `fs.vclose(&mut files)` keeps unresolved handles and
-`fs.close_files(files)` consumes them all. A retained handle does not prove
+For a group, `fs.close_files(&mut files)` keeps failed handles available for cleanup.
+Use `fs.vclose(&mut files)` for per-file outcomes or `fs.close_files(files)` to
+consume the group. A retained handle does not prove
 the file is still open on the server.
 
 On POSIX and io_uring, explicit close reports operating system errors.

@@ -269,7 +269,7 @@ fn ordered_walk_preserves_sorting_prunes_before_io_and_callbacks_are_unlocked() 
     fs.symlink("/a", "/link").unwrap();
     let mut paths = Vec::new();
     let completion = fs
-        .walk_tree_ordered(
+        .walk_ordered(
             "/",
             ListDirOptions::new().with_fields(Attributes::MODE),
             |a, b| b.path().cmp(a.path()),
@@ -308,7 +308,7 @@ fn ordered_walk_stop_skip_and_limits_are_not_silent_truncation() {
     fs.write("/child/file", b"x").unwrap();
     fs.symlink("/child", "/link").unwrap();
     assert!(
-        fs.walk_tree_ordered(
+        fs.walk_ordered(
             "/link",
             ListDirOptions::new()
                 .with_recursive(true)
@@ -323,7 +323,7 @@ fn ordered_walk_stop_skip_and_limits_are_not_silent_truncation() {
     for control in [WalkControl::Stop, WalkControl::SkipSubtree] {
         let mut calls = 0;
         let status = fs
-            .walk_tree_ordered(
+            .walk_ordered(
                 "/",
                 ListDirOptions::new()
                     .with_recursive(true)
@@ -353,7 +353,7 @@ fn ordered_walk_stop_skip_and_limits_are_not_silent_truncation() {
     let mut calls = 0;
     assert_eq!(
         test_native_code(
-            &(fs.walk_tree_ordered(
+            &(fs.walk_ordered(
                 "/",
                 ListDirOptions::new()
                     .with_recursive(true)
@@ -373,7 +373,7 @@ fn ordered_walk_stop_skip_and_limits_are_not_silent_truncation() {
     assert_eq!(calls, 0);
     assert_eq!(
         test_native_code(
-            &(fs.walk_tree_ordered(
+            &(fs.walk_ordered(
                 "/",
                 ListDirOptions::new()
                     .with_recursive(true)
@@ -398,7 +398,7 @@ fn ordered_walk_depth_zero_delivers_root_and_limits_descent_only() {
     for truncate in [false, true] {
         let mut listings = Vec::new();
         let completion = fs
-            .walk_tree_ordered(
+            .walk_ordered(
                 "/",
                 ListDirOptions::new()
                     .with_recursive(true)
@@ -424,7 +424,7 @@ fn ordered_walk_depth_zero_delivers_root_and_limits_descent_only() {
     fs.create_dir("/child").unwrap();
     let mut strict_listings = Vec::new();
     let error = fs
-        .walk_tree_ordered(
+        .walk_ordered(
             "/",
             ListDirOptions::new()
                 .with_recursive(true)
@@ -444,7 +444,7 @@ fn ordered_walk_depth_zero_delivers_root_and_limits_descent_only() {
 
     let mut truncated_listings = Vec::new();
     let completion = fs
-        .walk_tree_ordered(
+        .walk_ordered(
             "/",
             ListDirOptions::new()
                 .with_recursive(true)
@@ -479,7 +479,7 @@ fn ordered_walk_rejects_replaced_children_and_ancestors() {
             .unwrap();
         let mut changed = false;
         let mut escaped = false;
-        let result = fs.walk_tree_ordered(
+        let result = fs.walk_ordered(
             "/tree",
             ListDirOptions::new(),
             |a, b| a.path().cmp(b.path()),
@@ -511,7 +511,7 @@ fn ordered_walk_preserves_the_input_roots_component_policy() {
     fs.symlink("real", "/alias").unwrap();
     for allow in [false, true] {
         let mut pages = Vec::new();
-        let result = fs.walk_tree_ordered(
+        let result = fs.walk_ordered(
             "/alias/tree",
             ListDirOptions::new().with_allow_symlink_components(allow),
             |a, b| a.path().cmp(b.path()),

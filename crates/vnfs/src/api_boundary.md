@@ -140,7 +140,7 @@ fn missing_extension(fs: &impl Vfsi) {
 
 ```no_run
 use vnfs::files::{Vfsi, VfsiExt};
-fn convenience(fs: &impl Vfsi) -> Result<Vec<Vec<u8>>, vnfs::error::IndexedError> {
+fn convenience(fs: &impl Vfsi) -> vnfs::BatchResult<Vec<Vec<u8>>> {
     fs.read_files(&["/file-1", "/file-2"])
 }
 ```
@@ -373,7 +373,7 @@ Ordering policy compares immutable entries; it cannot replace validated paths:
 use vnfs::files::{Vfsi, VfsiExt};
 use vnfs::directory::{DirEntry, ListDirOptions, WalkControl};
 fn rewrite(fs: &impl Vfsi, replacement: DirEntry) {
-    let _ = fs.walk_tree_ordered("/", ListDirOptions::new(),
+    let _ = fs.walk_ordered("/", ListDirOptions::new(),
         |a, b| { *a = replacement.clone(); a.path().cmp(b.path()) },
         |_| true, |_, _| Ok(WalkControl::Continue));
 }

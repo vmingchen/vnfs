@@ -34,8 +34,9 @@ struct VisitFlags {
 }
 
 /// Shared directory traversal policy for collection and paged visiting.
-/// Defaults to immediate children only. Collection retains native batching;
-/// visiting delivers owned directory pages incrementally through callbacks.
+/// `VfsiExt` list helpers always return immediate children. Tree helpers and
+/// `walk_ordered` always recurse. Other walks default to immediate children.
+/// Collection retains native batching. Page callbacks receive one owned page at a time.
 /// Unspecified budgets inherit the client's resource limits.
 /// Use [`Self::with_allow_symlink_components`] to control symlinks in the path.
 /// For a metadata query, [`crate::api::AttrsOptions::with_follow_final_symlink`]
@@ -82,7 +83,8 @@ impl ListDirOptions {
         Self::new().with_recursive(true)
     }
 
-    /// Descend into directories, without following entry symlinks.
+    /// Control recursion for `walk`, `walk_with_errors`, `walk_entries`,
+    /// `walk_pages` and `vlistdirs`. Descent never follows entry symlinks.
     pub const fn with_recursive(mut self, value: bool) -> Self {
         self.flags.set_recursive(value);
         self
@@ -141,6 +143,12 @@ impl ListDirOptions {
     pub const fn with_required_fields(mut self, fields: Attributes) -> Self {
         self.required = fields;
         self
+    }
+    /// Require every requested field on each `VfsiExt` entry, including `MODE`.
+    /// Raw `Vfsi` operations leave validation to the caller.
+    /// Call this after selecting fields. Later additions remain optional.
+    pub fn require_all(self) -> Self {
+        self.with_required_fields(self.fields())
     }
     pub const fn required_fields(self) -> Attributes {
         self.required

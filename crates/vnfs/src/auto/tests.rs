@@ -868,7 +868,7 @@ fn strict_write_all_collection_retains_healthy_effects_around_local_rejection() 
             )
             .unwrap_err();
         let first = client.read("/first").unwrap();
-        client.close_files_mut(&mut files).unwrap();
+        client.close_files(&mut files).unwrap();
         assert_eq!(first, b"changedl");
         assert_eq!(error.index(), Some(1));
         assert_eq!(
@@ -929,7 +929,7 @@ fn live_dangling_symlink_keeps_kernel_routing() {
         std::io::ErrorKind::NotFound
     );
     assert_eq!(
-        client.symlink_attrs("link").unwrap().file_type(),
+        client.attrs_nofollow("link").unwrap().file_type(),
         crate::FileType::Symlink
     );
     require_live_direct_route(&client, Path::new("missing-target"));
@@ -1148,7 +1148,7 @@ fn live_cross_device_transfer_replaces_file_through_open_handles() {
         assert_eq!(summary.roots_removed, u64::from(!copy));
         assert_eq!(summary.bytes_copied, Some(11));
         assert_eq!(fs::read(&target).unwrap(), b"new payload");
-        let source_attrs = connection.client.symlink_attrs(&resolved.path);
+        let source_attrs = connection.client.attrs_nofollow(&resolved.path);
         if copy {
             assert!(source_attrs.unwrap().is_file());
         } else {
@@ -1248,10 +1248,10 @@ fn live_cross_device_transfer_replaces_file_through_open_handles() {
         let second_direct = PathBuf::from(std::env::var_os("VFSI_AUTO_TEST_ALIAS_MOUNT").unwrap())
             .join(remote.path().file_name().unwrap())
             .join("same-mount/source-0");
-        let earlier_kernel = zero_read_budget.mounted.symlink_attrs(&direct).unwrap();
+        let earlier_kernel = zero_read_budget.mounted.attrs_nofollow(&direct).unwrap();
         require_live_direct_route(&zero_read_budget, &direct);
         require_live_direct_route(&zero_read_budget, &second_direct);
-        let later_native = zero_read_budget.symlink_attrs(&second_direct).unwrap();
+        let later_native = zero_read_budget.attrs_nofollow(&second_direct).unwrap();
         assert_ne!(earlier_kernel.fs_obj_id(), later_native.fs_obj_id());
         let identity = zero_read_budget.compare_routed_objects(&[(
             (direct.as_path(), &earlier_kernel),
@@ -1654,8 +1654,8 @@ fn live_nfs_mount_uses_direct_connection() {
         )
         .unwrap();
     let mut files = files;
-    client.close_files_mut(&mut files).unwrap();
-    client.close_files_mut(&mut files).unwrap();
+    client.close_files(&mut files).unwrap();
+    client.close_files(&mut files).unwrap();
     assert!(files.iter().all(AutoFile::is_closed));
     let paths = [first.as_path(), second.as_path(), local.as_path()];
     assert_eq!(
@@ -1879,7 +1879,7 @@ fn live_write_allv_isolates_invalid_later_requests_across_routes() {
                 second,
                 paths[1].to_path_buf(),
             ));
-            client.close_files_mut(&mut files).unwrap();
+            client.close_files(&mut files).unwrap();
             fs::remove_file(&remote).unwrap();
             fs::remove_file(&local).unwrap();
         }
@@ -2253,7 +2253,7 @@ fn live_entry_mutations_keep_final_symlinks_on_their_parent_route() {
     );
     assert!(
         remote
-            .symlink_attrs(base.join("linked"))
+            .attrs_nofollow(base.join("linked"))
             .unwrap()
             .is_symlink()
     );
@@ -2277,7 +2277,7 @@ fn live_entry_mutations_keep_final_symlinks_on_their_parent_route() {
     );
     assert!(
         remote
-            .symlink_attrs(base.join("moved"))
+            .attrs_nofollow(base.join("moved"))
             .unwrap()
             .is_symlink()
     );
@@ -2894,7 +2894,7 @@ fn live_auto_root_replacement_keeps_original_directory() {
         .open_batch(&[OpenOp::new("/file", OpenFlags::READ)])
         .unwrap();
     assert!(matches!(files[0].route, Route::Posix));
-    client.close_files_mut(&mut files).unwrap();
+    client.close_files(&mut files).unwrap();
     client.write("/file", b"changed").unwrap();
     assert_eq!(fs::read(old.join("file")).unwrap(), b"changed");
     assert_eq!(fs::read(root.join("file")).unwrap(), b"replacement");
@@ -2949,7 +2949,7 @@ fn live_write_all_keeps_dependencies_across_route_boundaries() {
             crate::WriteOptions::new().with_write_all(true),
         )
         .unwrap();
-    client.close_files_mut(&mut files).unwrap();
+    client.close_files(&mut files).unwrap();
     assert!(fault.is_consumed());
     assert_eq!(
         result[0].as_ref().unwrap_err().state(),

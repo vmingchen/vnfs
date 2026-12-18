@@ -909,7 +909,7 @@ impl PosixBackend {
             path.push(name);
         } else {
             // Force normal path traversal through the procfs descriptor;
-            // symlink_attrs on the bare fd entry would describe procfs's
+            // attrs_nofollow on the bare fd entry would describe procfs's
             // magic link rather than the directory it anchors.
             path.push(".");
         }
@@ -3249,6 +3249,27 @@ impl VectorBackend for PosixBackend {
                 }
             })
             .collect())
+    }
+
+    fn remove_paths_with_options_impl(
+        &mut self,
+        paths: &[&Path],
+        mode: vfsi_core::api::RemoveMode,
+        options: vfsi_core::RemoveOptions,
+    ) -> vfsi_core::VecResult<()> {
+        use vfsi_core::api::RemoveMode;
+        if matches!(mode, RemoveMode::File | RemoveMode::Directory) && options == Default::default()
+        {
+            // Let unlink/rmdir enforce the type at the actual mutation.
+            let files: Vec<_> = paths
+                .iter()
+                .map(|path| FileOperand::from_os_path(path))
+                .collect();
+            return self.remove_entries(&files, Some(mode == RemoveMode::Directory));
+        }
+        vfsi_sync::backend::helpers::remove_paths_with_options_impl_default(
+            self, paths, mode, options,
+        )
     }
 
     fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {

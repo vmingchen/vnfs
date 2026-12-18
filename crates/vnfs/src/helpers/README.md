@@ -165,7 +165,7 @@ println!("NFS server: {}", session.mount().host());
 
 ## Choose directory traversal order
 
-Use `VfsiExt::walk_tree_ordered` to sort entries and decide which
+Use `VfsiExt::walk_ordered` to sort entries and decide which
 subdirectories to visit before reading them. The comparator borrows
 entries. The client enforces entry, path, and depth limits. Use `walk`
 with `WalkOptions::recursive().with_enter_leave(true)` for events before

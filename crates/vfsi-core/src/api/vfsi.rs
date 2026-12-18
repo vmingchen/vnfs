@@ -659,8 +659,9 @@ pub trait Vfsi {
     ///
     /// [`RemoveOptions::with_mode`](crate::api::RemoveOptions::with_mode) selects
     /// the scope. The default removes entries without recursing.
-    /// Contents mode preserves each root entry and rejects final root symlinks
-    /// at admission. Path-based backends can resolve names again during removal.
+    /// Check typed roots without following final symlinks. `File` rejects directories.
+    /// `Directory`, `DirectoryTree` and `Contents` require directories. Only `Contents`
+    /// keeps the root. Path-based backends can resolve names again during removal.
     /// When directory identity must remain stable, use
     /// [`Self::vempty_trees`] on a backend that supports retained handles.
     ///

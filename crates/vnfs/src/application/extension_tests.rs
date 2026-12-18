@@ -403,6 +403,24 @@ fn removal_modes_preserve_roots_symlinks_and_vector_indices() {
     assert_eq!(error.index(), Some(1));
     assert!(root.path().join("tree").is_dir());
     assert!(root.path().join("outside/file").exists());
+    assert!(fs.remove_file("/tree").is_err());
+    assert!(fs.remove_dir("/link").is_err());
+    assert!(fs.remove_tree("/link").is_err());
+    assert!(fs.empty_tree("/link").is_err());
+    assert!(fs.remove_dir("/outside/file").is_err());
+    assert_eq!(
+        fs.empty_trees(&["/tree", "/link"]).unwrap_err().index(),
+        Some(1)
+    );
+    fs.create_dir("/second").unwrap();
+    assert_eq!(
+        fs.remove_trees(&["/outside/file", "/second"])
+            .unwrap_err()
+            .index(),
+        Some(0)
+    );
+    assert!(!root.path().join("second").exists());
+    assert!(root.path().join("outside/file").exists());
     fs.remove_paths_with_options(&["/link"], RemoveOptions::new().with_mode(RemoveMode::Tree))
         .unwrap();
     assert!(root.path().join("outside/file").exists());
@@ -563,7 +581,7 @@ fn blanket_helpers_preserve_order_empty_files_limits_and_error_indices() {
     assert_eq!(fs.read_files(&["/copy"]).unwrap(), [b"de".to_vec()]);
     let mut file = fs.create("/created").unwrap();
     assert!(!file.is_closed());
-    fs.close_files_mut(std::slice::from_mut(&mut file)).unwrap();
+    fs.close_files(std::slice::from_mut(&mut file)).unwrap();
     assert!(file.is_closed());
     fs.close_files(vec![file]).unwrap();
 }

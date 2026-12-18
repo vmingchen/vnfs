@@ -674,7 +674,12 @@ impl Auto {
                     // The Auto root may sit below the backend export root.
                     // Preserve local namespace admission on this operand.
                     Resolved::posix(path)
-                } else if mode == vfsi_core::api::RemoveMode::Entry {
+                } else if matches!(
+                    mode,
+                    vfsi_core::api::RemoveMode::Entry
+                        | vfsi_core::api::RemoveMode::File
+                        | vfsi_core::api::RemoveMode::Directory
+                ) {
                     self.resolve(path, &mounts)
                 } else {
                     self.resolve_tree(path, &mounts)
@@ -748,11 +753,11 @@ impl Auto {
                         // dispatching a copy that could reclassify the source.
                         if self
                             .mounted
-                            .symlink_attrs(from)
+                            .attrs_nofollow(from)
                             .is_ok_and(|attrs| attrs.is_symlink())
                             && self
                                 .mounted
-                                .symlink_attrs(to)
+                                .attrs_nofollow(to)
                                 .is_ok_and(|attrs| attrs.is_symlink())
                         {
                             if self.mounted_path_on_route(to, false, &mounts, other) {

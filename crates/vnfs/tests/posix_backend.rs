@@ -116,7 +116,7 @@ fn native_paged_tree_honors_budget_overrides_and_allows_reentry() {
             "/tree",
             vfsi_core::api::ListDirOptions::new().with_recursive(true),
             |entry| {
-                clone.symlink_attrs(entry.entry.path()).unwrap();
+                clone.attrs_nofollow(entry.entry.path()).unwrap();
                 seen.push(entry.entry.path().to_path_buf());
                 Ok(vfsi_core::api::WalkControl::Continue)
             },
@@ -347,7 +347,7 @@ fn application_metadata_and_batch_mutations() {
     assert_eq!(client.read("/copy-2").unwrap(), b"defg");
     client.copy_files(&[("/link", "/followed")]).unwrap();
     assert_eq!(client.read("/followed").unwrap(), b"abc");
-    assert!(!client.symlink_attrs("/followed").unwrap().is_symlink());
+    assert!(!client.attrs_nofollow("/followed").unwrap().is_symlink());
     client
         .copy_files_with_options(
             &[("/link", "/preserved")],
@@ -369,7 +369,7 @@ fn application_metadata_and_batch_mutations() {
         client.read_link("/link-copy").unwrap(),
         Path::new("/source-1")
     );
-    assert!(client.symlink_attrs("/link-copy").unwrap().is_symlink());
+    assert!(client.attrs_nofollow("/link-copy").unwrap().is_symlink());
     client.remove_paths(&["/copy-1", "/copy-2"]).unwrap();
     assert!(client.read("/copy-1").is_err());
 }
@@ -1137,6 +1137,9 @@ fn create_dir_all_preserves_parent_steps_and_rejects_regular_files() {
     fs.create_dir_all("/a/../b/c").unwrap();
     assert!(fs.attrs("/a").unwrap().is_dir());
     fs.create_dir_all("/b/c/").unwrap();
+    fs.symlink("b/c", "/alias").unwrap();
+    fs.create_dir_all("/alias/one/two/three").unwrap();
+    assert!(fs.attrs("/b/c/one/two/three").unwrap().is_dir());
     fs.write("/b/file", b"keep").unwrap();
     for path in ["/b/file", "/b/file/child"] {
         assert_eq!(
@@ -1243,7 +1246,7 @@ fn native_client_covers_idiomatic_file_and_namespace_workflows() {
     );
     assert!(
         client
-            .symlink_attrs("/tree/nested/symlink")
+            .attrs_nofollow("/tree/nested/symlink")
             .unwrap()
             .is_symlink()
     );

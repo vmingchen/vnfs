@@ -145,7 +145,7 @@ fn attrs_query<C: Vfsi>(fs: &C) {
     assert!(links[1].is_symlink());
     assert!(links[2].is_symlink());
     assert!(fs.attrs("/link").unwrap().is_file());
-    assert!(fs.symlink_attrs("/link").unwrap().is_symlink());
+    assert!(fs.attrs_nofollow("/link").unwrap().is_symlink());
     assert!(fs.attrs("/dangling").is_err());
     let partial = fs
         .attrs_targets_with_options(&["/a"], AttrsOptions::new().with_fields(Attributes::FILEID))

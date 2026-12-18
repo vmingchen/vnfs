@@ -123,8 +123,8 @@ pub mod directory {
 ///
 /// - Calls on one file usually return [`std::io::Error`]. Check `kind()`
 ///   for a portable error category.
-/// - Batch helpers such as [`VfsiExt::read_files`] return one
-///   [`error::IndexedError`]. Its index, when present, identifies an input.
+/// - Batch helpers such as [`VfsiExt::read_files`] return [`BatchResult`].
+///   On failure, [`error::IndexedError`] identifies the input when known.
 /// - Vector methods such as [`Vfsi::vread`] return a [`VecResult`].
 ///   Check the outer result first, then inspect each [`error::OpError`]
 ///   for the cause, failure state, and any confirmed I/O progress.
@@ -137,8 +137,8 @@ pub mod error {
     pub use crate::{Error, Result};
     pub use vfsi_core::api::ErrorKind;
     pub use vfsi_core::{
-        FailureState, IndexedError, IoProgress, OpError, OpResult, StatusCode, TransportKind,
-        VecResult, native_status, transport_kind,
+        BatchResult, FailureState, IndexedError, IoProgress, OpError, OpResult, StatusCode,
+        TransportKind, VecResult, native_status, transport_kind,
     };
 }
 
@@ -147,7 +147,7 @@ pub type Result<T> = vfsi_core::VfResult<T>;
 
 /// The standard I/O error returned by filesystem operations.
 pub type Error = std::io::Error;
-pub use vfsi_core::{OpResult, VecResult};
+pub use vfsi_core::{BatchResult, OpResult, VecResult};
 
 #[cfg(any(
     feature = "nfs",
@@ -305,7 +305,7 @@ pub(crate) use auto::{Auto, AutoDir, AutoFile};
 /// Import request types from [`files`] or [`directory`] and choose a client
 /// such as `vnfs::nfs::Nfs` separately.
 pub mod prelude {
-    pub use crate::{Error, Result, Vfsi, VfsiExt};
+    pub use crate::{BatchResult, Error, Result, VecResult, Vfsi, VfsiExt};
 }
 
 // Internal compatibility imports for implementation modules only. These are

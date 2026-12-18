@@ -11,7 +11,7 @@ use std::num::NonZeroUsize;
 use vnfs::files::ReadOptions;
 use vnfs::VfsiExt;
 
-# fn example(fs: &vnfs::nfs::Nfs) -> Result<(), vnfs::error::IndexedError> {
+# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::BatchResult<()> {
 let limit = NonZeroUsize::new(32 * 1024 * 1024).unwrap();
 let options = ReadOptions::new().with_max_total_bytes(limit);
 let files = fs.read_files_with_options(&["/file-1", "/file-2"], options)?;
@@ -126,7 +126,10 @@ Use `walk_pages` to process a directory or a tree one page at a time.
 To collect immediate children, use `list` for one directory or `list_dirs`
 for several. Use `list_dirs_each` to keep a separate result for each directory.
 To collect recursive listings, use `tree` for one root or `tree_dirs` for
-several. Both include the starting directory of each tree.
+several. Both include the starting directory of each tree. Listing and tree
+helpers override the recursion flag and preserve the other settings, including
+metadata selection and resource limits. `walk_ordered` always descends unless
+the visitor, predicate or limits prevent it.
 
 `walk_pages` reports the first error in input order. Use
 [`vlistdirs`](crate::Vfsi::vlistdirs) for a separate outcome per root.
@@ -134,13 +137,19 @@ For manual pagination, [`vlistdir_pages`](crate::Vfsi::vlistdir_pages)
 fetches one page per directory. Check each outcome and pass its continuation
 cursor with the same path to fetch the next page.
 
+For multiple roots, [`walk_entries`](crate::VfsiExt::walk_entries) borrows
+one entry at a time. [`walk_pages`](crate::VfsiExt::walk_pages) delivers
+owned pages, including empty directories. Both accept `ControlFlow` to
+continue or stop. Page visitors can also return `ListDirControl::Prune`
+to skip selected children.
+
 Use `walk` to visit entries. With `WalkOptions::recursive().with_enter_leave(true)`
 you receive `Enter`, `Entry`, and `Leave` events in depth-first order.
 Return `SkipSubtree` on `Enter` to prune a directory. Sorting and depth-first
 events require bounded directory buffers. Plain entry traversal can use
 native paging and makes no depth-first ordering guarantee.
 
-Use [`walk_tree_ordered`](crate::VfsiExt::walk_tree_ordered) for a depth-first
+Use [`walk_ordered`](crate::VfsiExt::walk_ordered) for a depth-first
 walk that delivers a complete listing per directory. You supply the sort
 order and choose which subdirectories to visit before the client reads them.
 

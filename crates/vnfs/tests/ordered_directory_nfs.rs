@@ -81,7 +81,7 @@ fn ordered_visitors_retain_the_observed_parent_after_rename_and_replacement() {
                     },
                 )
             } else {
-                fs.walk_tree_ordered(
+                fs.walk_ordered(
                     &root,
                     ListDirOptions::new(),
                     |a, b| a.path().cmp(b.path()),
@@ -148,7 +148,7 @@ fn ordered_traversal_uses_fewer_rpcs_than_reopening_directory_paths() {
         let baseline_calls = metrics.snapshot().calls - before;
         let before = metrics.snapshot().calls;
         let mut observed = Vec::new();
-        let result = fs.walk_tree_ordered(
+        let result = fs.walk_ordered(
             &root,
             options,
             |a, b| a.path().cmp(b.path()),

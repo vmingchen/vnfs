@@ -68,7 +68,7 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     assert!(results[1].is_err());
 
     let foreign = other.open(&two).unwrap();
-    fs.close_files_mut(&mut files[..1]).unwrap();
+    fs.close_files(&mut files[..1]).unwrap();
     let results = fs
         .vgetattrs(
             &[
@@ -92,7 +92,7 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     }
     assert_eq!(results[1].as_ref().unwrap().len(), Some(6));
     assert_eq!(results[2].as_ref().unwrap().len(), Some(6));
-    fs.close_files_mut(&mut files[1..]).unwrap();
+    fs.close_files(&mut files[1..]).unwrap();
     foreign.close().unwrap();
     assert!(fs.vgetattrs(&[] as &[&str], options).unwrap().is_empty());
 }

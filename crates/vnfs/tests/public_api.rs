@@ -299,9 +299,9 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
             .len(),
         2
     );
-    client.close_files_mut(&mut files).unwrap();
+    client.close_files(&mut files).unwrap();
     assert!(files.iter().all(|file| file.is_closed()));
-    client.close_files_mut(&mut files).unwrap();
+    client.close_files(&mut files).unwrap();
     assert!(client.std_io(&files[0]).read(&mut a).is_err());
     let foreign = vnfs::mounted::Auto::new(&root).unwrap();
     let file = client.open("/sub/a").unwrap();
@@ -330,7 +330,29 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
         client.read_link("/sub/link").unwrap(),
         std::path::Path::new("a")
     );
-    assert!(client.symlink_attrs("/sub/link").unwrap().is_symlink());
+    let mode = vnfs::directory::Attributes::MODE;
+    assert!(
+        client
+            .attrs_with_options("/sub/link", mode)
+            .unwrap()
+            .is_file()
+    );
+    assert!(
+        client
+            .attrs_targets_with_options(&["/sub/link"], mode)
+            .unwrap()[0]
+            .is_file()
+    );
+    assert!(client.attrs("/sub/link").unwrap().is_file());
+    assert!(client.attrs_nofollow("/sub/link").unwrap().is_symlink());
+    assert!(client.attrs_nofollow("/sub/a").unwrap().is_file());
+    client.symlink("missing", "/sub/dangling").unwrap();
+    assert_eq!(
+        client.attrs("/sub/dangling").unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(client.attrs_nofollow("/sub/dangling").unwrap().is_symlink());
+    client.remove_file("/sub/dangling").unwrap();
     let metadata = client
         .attrs_targets_with_options(
             &[
@@ -474,10 +496,10 @@ fn one_generic_application_uses_mounted_auto_or_direct_nfs_without_backend_types
         assert_eq!(contents, b"abc");
         files[0].try_close()?;
         client
-            .close_files_mut(&mut files)
+            .close_files(&mut files)
             .map_err(vfsi_core::IndexedError::into_cause)?;
         client
-            .close_files_mut(&mut files)
+            .close_files(&mut files)
             .map_err(vfsi_core::IndexedError::into_cause)?;
         assert!(files.iter().all(|file| file.is_closed()));
         assert_eq!(
