@@ -2093,6 +2093,26 @@ fn collected_directory_requires_a_root_page_even_when_empty() {
 }
 
 #[test]
+fn recursive_walk_requires_fields_only_on_visible_entries() {
+    let fs = tree_fs();
+    let options = vfsi_core::api::WalkOptions::new(
+        ListDirOptions::tree().with_required_fields(Attributes::SIZE),
+    )
+    .with_sort_by_name(true);
+    let visitor = |_: &WalkEvent| panic!("no entry has the required metadata");
+    assert_eq!(
+        fs.walk("/empty", options, visitor).unwrap(),
+        TraversalCompletion::Complete
+    );
+    assert_eq!(
+        fs.walk("/empty", options.with_enter_leave(true), visitor)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}
+
+#[test]
 fn required_fields_reject_only_incomplete_results_without_retrying() {
     let fs = tree_fs();
     let options = ListDirOptions::new()

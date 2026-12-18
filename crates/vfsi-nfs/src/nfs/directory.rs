@@ -160,12 +160,7 @@ impl RemoveRoot {
 
     fn fatal_cause(&self) -> Option<&std::io::Error> {
         match self {
-            Self::Failed(error)
-                if error.state() == vfsi_core::FailureState::Unknown
-                    || vfsi_core::transport_kind(error.cause()).is_some() =>
-            {
-                Some(error.cause())
-            }
+            Self::Failed(error) if fatal_remove_error(error) => Some(error.cause()),
             _ => None,
         }
     }
@@ -179,6 +174,37 @@ enum RemoveStop {
 
 type RemoveRun<T> = std::result::Result<T, RemoveStop>;
 
+fn fatal_remove_error(error: &vfsi_core::OpError) -> bool {
+    error.state() == vfsi_core::FailureState::Unknown
+        || vfsi_core::transport_kind(error.cause()).is_some()
+}
+
+// A retry is a new mutation. Account for terminal errors in every root
+// first, even when the retryable name precedes one in the returned batch.
+// Only retry candidates need storage, and they retain their original order.
+fn remove_outcomes<T>(
+    mut batch: impl Iterator<Item = (T, vfsi_core::OpResult<()>)>,
+    options: RemoveOptions,
+) -> impl Iterator<Item = (T, vfsi_core::OpResult<()>)> {
+    let mut deferred = VecDeque::new();
+    std::iter::from_fn(move || {
+        for item in batch.by_ref() {
+            if options.retries() > 0
+                && let Err(error) = &item.1
+                && !fatal_remove_error(error)
+                && let Some(vfsi_core::StatusCode::Nfs(status)) =
+                    vfsi_core::native_status(error.cause())
+                && remove_status_is_retryable(status)
+            {
+                deferred.push_back(item);
+            } else {
+                return Some(item);
+            }
+        }
+        deferred.pop_front()
+    })
+}
+
 fn note_error(
     roots: &mut [RemoveRoot],
     root: usize,
@@ -186,8 +212,7 @@ fn note_error(
     options: RemoveOptions,
 ) -> RemoveRun<()> {
     use vfsi_core::{FailureState, OpError};
-    let fatal = error.state() == FailureState::Unknown
-        || vfsi_core::transport_kind(error.cause()).is_some();
+    let fatal = fatal_remove_error(&error);
     if error.state() == FailureState::NotAttempted && !matches!(roots[root], RemoveRoot::Pending) {
         error = OpError::failed(error.into_cause(), None);
     }
@@ -535,9 +560,7 @@ impl NfsVecFs {
                 }
                 Err(error) => error,
             };
-            if error.state() == vfsi_core::FailureState::Unknown
-                || vfsi_core::transport_kind(error.cause()).is_some()
-            {
+            if fatal_remove_error(&error) {
                 return note_error(roots, root, error, options);
             }
             let status = vfsi_core::native_status(error.cause());
@@ -765,7 +788,7 @@ impl NfsVecFs {
                 return Err(RemoveStop::Root);
             }
             let mut stop = None;
-            for (name, result) in chunk.iter().zip(outcomes) {
+            for (name, result) in remove_outcomes(chunk.iter().zip(outcomes), options) {
                 let error = match result {
                     Ok(()) => {
                         roots[root].touch();
@@ -774,9 +797,7 @@ impl NfsVecFs {
                     }
                     Err(error) => error,
                 };
-                let next = if error.state() == vfsi_core::FailureState::Unknown
-                    || vfsi_core::transport_kind(error.cause()).is_some()
-                {
+                let next = if fatal_remove_error(&error) {
                     note_error(roots, root, error, options)
                 } else {
                     match vfsi_core::native_status(error.cause()) {
@@ -791,7 +812,7 @@ impl NfsVecFs {
                             Ok(())
                         }
                         Some(vfsi_core::StatusCode::Nfs(status))
-                            if remove_status_is_retryable(status) =>
+                            if stop.is_none() && remove_status_is_retryable(status) =>
                         {
                             self.retry_remove_name(
                                 dir,
@@ -885,7 +906,9 @@ impl NfsVecFs {
                 return Err(RemoveStop::Fatal);
             }
             let mut fatal = false;
-            for ((_, (name, root, is_root)), result) in active.zip(outcomes) {
+            for ((_, (name, root, is_root)), result) in
+                remove_outcomes(active.zip(outcomes), options)
+            {
                 let error = match result {
                     Ok(()) => {
                         if *is_root {
@@ -898,9 +921,7 @@ impl NfsVecFs {
                     }
                     Err(error) => error,
                 };
-                let next = if error.state() == vfsi_core::FailureState::Unknown
-                    || vfsi_core::transport_kind(error.cause()).is_some()
-                {
+                let next = if fatal_remove_error(&error) {
                     note_error(roots, *root, error, options)
                 } else {
                     match vfsi_core::native_status(error.cause()) {
@@ -914,7 +935,9 @@ impl NfsVecFs {
                             Ok(())
                         }
                         Some(vfsi_core::StatusCode::Nfs(status))
-                            if remove_status_is_retryable(status) =>
+                            if !fatal
+                                && !roots[*root].stopped(options)
+                                && remove_status_is_retryable(status) =>
                         {
                             self.retry_remove_name(
                                 parent,
@@ -1040,9 +1063,7 @@ impl NfsVecFs {
                     return Ok(true);
                 }
                 Err(error) => {
-                    if error.state() == vfsi_core::FailureState::Unknown
-                        || vfsi_core::transport_kind(error.cause()).is_some()
-                    {
+                    if fatal_remove_error(&error) {
                         note_error(roots, root, error, options)?;
                         return Ok(false);
                     }
@@ -1341,6 +1362,38 @@ impl NfsVecFs {
 mod root_state_tests {
     use super::*;
     use vfsi_core::{FailureState, OpError};
+
+    #[test]
+    fn remove_retries_follow_terminal_errors_even_in_the_suffix() {
+        let delay = || {
+            vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
+                nfsstat4_NFS4ERR_DELAY,
+            ))
+        };
+        let outcomes = vec![
+            Err(OpError::failed(delay(), None)),
+            Err(OpError::failed(
+                std::io::ErrorKind::PermissionDenied.into(),
+                None,
+            )),
+            Ok(()),
+            Err(OpError::failed(delay(), None)),
+            Err(OpError::unknown(delay(), None)),
+            Err(OpError::not_attempted(
+                vfsi_core::internal::errors::transport(
+                    vfsi_core::TransportKind::Other,
+                    "lost suffix",
+                ),
+            )),
+        ];
+        let order: Vec<_> = remove_outcomes(
+            outcomes.into_iter().enumerate(),
+            RemoveOptions::new().with_retries(1),
+        )
+        .map(|(i, _)| i)
+        .collect();
+        assert_eq!(order, [1, 2, 4, 5, 0, 3]);
+    }
 
     #[test]
     fn fatal_root_cause_replaces_an_earlier_ordinary_error_without_losing_completed_roots() {

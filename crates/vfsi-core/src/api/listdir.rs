@@ -85,11 +85,15 @@ fn buffered<F: Vfsi + ?Sized>(
     let options = presentation.listing_options();
     let fields = options.fields();
     let lifecycle = presentation.enter_leave();
-    let attrs = if lifecycle || options.recursive() {
+    let attrs = if lifecycle {
         fs.attrs_with_options(
             root,
             AttrsOptions::nofollow(fields).with_required_fields(options.required_fields()),
         )?
+    } else if options.recursive() {
+        // Descent needs the root type, but entry-only walks never deliver
+        // the root and must not require the caller's other fields on it.
+        fs.attrs_with_options(root, AttrsOptions::nofollow(crate::AttrMask::MODE))?
     } else {
         // The entry-only root is never exposed. READDIR validates its type;
         // avoid an unnecessary stat and a no-follow requirement on SMB.

@@ -71,21 +71,20 @@ fn directory_stage_results(
     results
 }
 
-fn removal_stage(
-    result: vfsi_core::VecResult<()>,
-    count: usize,
-    started: &mut bool,
-) -> vfsi_core::OpResult<()> {
+fn removal_stage(result: vfsi_core::VecResult<()>, count: usize) -> vfsi_core::OpResult<()> {
     use vfsi_core::{FailureState, OpError};
     let mut failure: Option<OpError> = None;
     for result in directory_stage_results(result, count) {
         match result {
-            Ok(()) => *started = true,
+            Ok(()) => continue,
             Err(error) => {
-                *started |= error.state() != FailureState::NotAttempted;
+                // A transport failure must stop subsequent roots even if a
+                // sibling failed first. Unknown mutation outcomes take priority.
                 if failure.as_ref().is_none_or(|previous| {
                     previous.state() != FailureState::Unknown
-                        && error.state() == FailureState::Unknown
+                        && (error.state() == FailureState::Unknown
+                            || (vfsi_core::transport_kind(error.cause()).is_some()
+                                && vfsi_core::transport_kind(previous.cause()).is_none()))
                 }) {
                     failure = Some(error);
                 }
@@ -93,7 +92,8 @@ fn removal_stage(
         }
     }
     failure.map_or(Ok(()), |error| {
-        Err(if *started && error.state() == FailureState::NotAttempted {
+        // The scan has already started even if this stage was never sent.
+        Err(if error.state() == FailureState::NotAttempted {
             OpError::failed(error.into_cause(), None)
         } else {
             error
@@ -267,7 +267,6 @@ fn remove_directory_root<F: VectorBackend + ?Sized>(
     use vfsi_core::OpError;
     let mut levels: Vec<Vec<PathBuf>> = Vec::new();
     let mut frontier = vec![root.to_path_buf()];
-    let mut started = true; // This root is entering its directory scan.
     while !frontier.is_empty() {
         let refs: Vec<_> = frontier.iter().map(PathBuf::as_path).collect();
         let mut per_dir: Vec<Vec<VfAttrs>> = (0..refs.len()).map(|_| Vec::new()).collect();
@@ -300,7 +299,7 @@ fn remove_directory_root<F: VectorBackend + ?Sized>(
             }
         }
         if !files.is_empty() {
-            removal_stage(backend.vremove_impl(&files), files.len(), &mut started)?;
+            removal_stage(backend.vremove_impl(&files), files.len())?;
         }
         levels.push(frontier);
         frontier = next;
@@ -313,7 +312,7 @@ fn remove_directory_root<F: VectorBackend + ?Sized>(
             .iter()
             .map(|path| FileOperand::from_os_path(path))
             .collect();
-        removal_stage(backend.vremove_impl(&dirs), dirs.len(), &mut started)?;
+        removal_stage(backend.vremove_impl(&dirs), dirs.len())?;
     }
     Ok(())
 }

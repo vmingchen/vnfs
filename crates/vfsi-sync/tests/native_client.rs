@@ -962,6 +962,7 @@ fn consolidated_write_dispatch_retries_only_successful_short_writes_without_copy
 #[derive(Default)]
 struct AttrsBackend {
     removals: usize,
+    mixed_remove: bool,
     metadata_calls: MetadataCalls,
     metadata_failure: Option<usize>,
     metadata_error_progress: Option<vfsi_core::IoProgress>,
@@ -974,7 +975,43 @@ handle_contract!(AttrsBackend);
 impl VectorBackend for AttrsBackend {
     fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
         self.removals += files.len();
+        if self.mixed_remove && files.len() == 2 {
+            return Ok(vec![
+                Err(vfsi_core::OpError::failed(
+                    std::io::ErrorKind::PermissionDenied.into(),
+                    None,
+                )),
+                Err(vfsi_core::OpError::not_attempted(
+                    vfsi_core::internal::errors::transport(
+                        vfsi_core::TransportKind::Other,
+                        "lost suffix",
+                    ),
+                )),
+            ]);
+        }
         Ok(files.iter().map(|_| Ok(())).collect())
+    }
+
+    fn vlistdirs_impl(
+        &mut self,
+        dirs: &[&std::path::Path],
+        _: vfsi_core::AttrMask,
+        _: usize,
+        _: bool,
+        cb: &mut dyn FnMut(&VfAttrs, &std::path::Path) -> bool,
+    ) -> Result<(), IndexedError> {
+        assert!(self.mixed_remove);
+        assert_eq!(dirs, &[std::path::Path::new("/first")]);
+        for name in ["a", "b"] {
+            cb(
+                &VfAttrs {
+                    file: FileOperand::from_os_path(&dirs[0].join(name)),
+                    ..Default::default()
+                },
+                dirs[0],
+            );
+        }
+        Ok(())
     }
 
     fn vopen_raw_impl(
@@ -1013,6 +1050,11 @@ impl VectorBackend for AttrsBackend {
             .collect())
     }
     fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
+        if self.mixed_remove {
+            for attr in attrs.iter_mut() {
+                attr.ftype = vfsi_core::VfType::Directory;
+            }
+        }
         let requested = attrs.len();
         self.metadata_calls
             .lock()
@@ -7932,6 +7974,38 @@ fn copy_projects_each_path_once_before_backend_locking() {
     );
     assert_eq!(calls.get(), 8);
     assert_eq!(batches.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn recursive_removal_stops_after_transport_even_when_a_child_failed_first() {
+    let mut backend = AttrsBackend {
+        mixed_remove: true,
+        ..Default::default()
+    };
+    let results = vfsi_sync::backend::helpers::remove_paths_impl_default(
+        &mut backend,
+        &["/first".as_ref(), "/second".as_ref()],
+        true,
+    )
+    .unwrap();
+    let [first, second] = results.as_slice() else {
+        panic!("missing root results")
+    };
+    assert_eq!(
+        first.as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::Failed
+    );
+    assert_eq!(
+        second.as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::NotAttempted
+    );
+    for result in results {
+        assert_eq!(
+            vfsi_core::transport_kind(result.unwrap_err().cause()),
+            Some(vfsi_core::TransportKind::Other)
+        );
+    }
+    assert_eq!(backend.removals, 2);
 }
 
 #[test]
