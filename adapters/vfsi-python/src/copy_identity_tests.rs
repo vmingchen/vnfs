@@ -512,3 +512,57 @@ fn zero_listing_quotas_never_authorize_copying_to_source_aliases() {
         }
     }
 }
+
+#[test]
+fn oversized_extent_reply_retains_only_the_confirmed_prefix() {
+    Python::initialize();
+    let root = TestRoot::new();
+    let chunk = COPY_CHUNK_SIZE as u64;
+    std::fs::File::create(root.0.join("source"))
+        .unwrap()
+        .set_len(chunk + 1)
+        .unwrap();
+    std::fs::write(root.0.join("target"), b"old").unwrap();
+    let mut backend = FaultBackend::new(&root.0, None);
+    backend.extent_counts.extend([chunk, 2]);
+    Python::attach(|py| {
+        let error = client(backend)
+            .copy_many(
+                py,
+                vec![
+                    ("/missing".into(), "/unused".into()),
+                    ("/source".into(), "/target".into()),
+                ],
+            )
+            .unwrap_err();
+        let value = error.value(py);
+        assert_eq!(
+            value.getattr("index").unwrap().extract::<usize>().unwrap(),
+            1
+        );
+        assert_eq!(
+            value
+                .getattr("bytes_written")
+                .unwrap()
+                .extract::<u64>()
+                .unwrap(),
+            chunk
+        );
+        assert_eq!(
+            value
+                .getattr("failure_state")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "unknown"
+        );
+        assert_eq!(
+            value
+                .getattr("transport_kind")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "invalid_reply"
+        );
+    });
+}

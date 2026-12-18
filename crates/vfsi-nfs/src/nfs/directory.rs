@@ -12,8 +12,7 @@ pub(super) fn validate_readdir_progress(
     seen_cookies: &mut HashSet<u64>,
 ) -> VfRes {
     if next_cookie != 0 && (next_cookie == requested_cookie || !seen_cookies.insert(next_cookie)) {
-        Err(vfsi_core::internal::errors::transport(
-            vfsi_core::TransportKind::Other,
+        Err(vfsi_core::internal::errors::invalid_reply(
             "READDIR continuation cookie repeated",
         ))
     } else {

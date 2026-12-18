@@ -54,6 +54,7 @@ pub(crate) struct FaultBackend {
     pub(crate) attrs_omit_fileid: Option<PathBuf>,
     pub(crate) listing_omission: Option<PathBuf>,
     pub(crate) attrs_calls: Arc<Mutex<Vec<Vec<PathBuf>>>>,
+    pub(crate) extent_counts: std::collections::VecDeque<u64>,
     pub(crate) extent_errors: std::collections::VecDeque<IndexedError>,
     pub(crate) extent_item_errors: Vec<(usize, vfsi_core::OpError)>,
     pub(crate) extent_calls: Arc<Mutex<Vec<Vec<PathBuf>>>>,
@@ -94,6 +95,7 @@ impl FaultBackend {
             attrs_omit_size: None,
             attrs_omit_fileid: None,
             listing_omission: None,
+            extent_counts: Default::default(),
             extent_errors: Default::default(),
             extent_item_errors: Default::default(),
             extent_calls: Default::default(),
@@ -527,6 +529,10 @@ impl BindingBackend for FaultBackend {
                 .write(true)
                 .open(path)?
                 .set_len(length)?;
+        }
+        if let Some(count) = self.extent_counts.pop_front() {
+            assert_eq!(pairs.len(), 1);
+            return Ok(vec![Ok(count)]);
         }
         let mut rejected = std::mem::take(&mut self.extent_item_errors);
         if let Some(error) = self.extent_errors.pop_front() {

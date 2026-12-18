@@ -283,7 +283,10 @@ fn filtered_pages_follow_verifiers_and_bound_continuations() {
                     assert!(error.cause().to_string().contains("filtered-page limit"));
                 }
                 "cycle" => {
-                    assert!(vfsi_core::transport_kind(result.unwrap_err().cause()).is_some())
+                    assert_eq!(
+                        vfsi_core::transport_kind(result.unwrap_err().cause()),
+                        Some(vfsi_core::TransportKind::InvalidReply)
+                    )
                 }
                 _ => {
                     let error = result.unwrap_err();

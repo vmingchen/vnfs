@@ -1,4 +1,5 @@
 use super::support::FsReadResult as OwnedReadResult;
+use crate::internal::vec_result_slots;
 use crate::{FailureState, IoProgress, OpError, OpResult, VecResult};
 use std::path::Path;
 
@@ -297,7 +298,7 @@ pub fn consume_ops<'a, H: crate::api::FileHandle + 'a, R, B>(
             }
             OpSource::Into(file, offset, buffer) => {
                 return Ok(
-                    read_phase(buffers(&mut [into(file, offset, buffer)], budget), 1)
+                    vec_result_slots(buffers(&mut [into(file, offset, buffer)], budget), 1)
                         .into_iter()
                         .map(|result| {
                             checked_read(
@@ -314,7 +315,7 @@ pub fn consume_ops<'a, H: crate::api::FileHandle + 'a, R, B>(
                 );
             }
         };
-        return Ok(read_phase(owned(&[request], budget), 1)
+        return Ok(vec_result_slots(owned(&[request], budget), 1)
             .into_iter()
             .map(|result| {
                 checked_read(
@@ -420,7 +421,7 @@ pub fn consume_ops<'a, H: crate::api::FileHandle + 'a, R, B>(
     }
     let mut remaining = budget;
     if buffer_count != 0 {
-        for (local, result) in read_phase(buffers(&mut buffer_ops, budget), buffer_count)
+        for (local, result) in vec_result_slots(buffers(&mut buffer_ops, budget), buffer_count)
             .into_iter()
             .enumerate()
         {
@@ -443,29 +444,31 @@ pub fn consume_ops<'a, H: crate::api::FileHandle + 'a, R, B>(
         return Ok(expected);
     }
     if buffer_count == 0 {
-        return Ok(read_phase(owned(&owned_ops, remaining), owned_ops.len())
-            .into_iter()
-            .enumerate()
-            .map(|(index, result)| {
-                let whole = matches!(owned_ops[index].source, Source::Whole(_));
-                let bounds = if whole {
-                    None
-                } else {
-                    Some(compact_bounds[index])
-                };
-                checked_read(
-                    result.map(|read| ReadOutput::owned(read.offset, read.data, read.eof)),
-                    false,
-                    bounds,
-                    whole,
-                    &mut remaining,
-                )
-            })
-            .collect());
+        return Ok(
+            vec_result_slots(owned(&owned_ops, remaining), owned_ops.len())
+                .into_iter()
+                .enumerate()
+                .map(|(index, result)| {
+                    let whole = matches!(owned_ops[index].source, Source::Whole(_));
+                    let bounds = if whole {
+                        None
+                    } else {
+                        Some(compact_bounds[index])
+                    };
+                    checked_read(
+                        result.map(|read| ReadOutput::owned(read.offset, read.data, read.eof)),
+                        false,
+                        bounds,
+                        whole,
+                        &mut remaining,
+                    )
+                })
+                .collect(),
+        );
     }
     // The iterator borrows bounds from expected. Keep the mutable output update
     // in the same pass after reading that input's original bounds.
-    for (local, result) in read_phase(owned(&owned_ops, remaining), owned_ops.len())
+    for (local, result) in vec_result_slots(owned(&owned_ops, remaining), owned_ops.len())
         .into_iter()
         .enumerate()
     {
@@ -486,33 +489,6 @@ pub fn consume_ops<'a, H: crate::api::FileHandle + 'a, R, B>(
         );
     }
     Ok(expected)
-}
-
-// After one phase has dispatched, a later phase's rejection belongs to its own
-// NotAttempted slots. Never erase earlier completions with an outer error.
-fn read_phase<T>(result: VecResult<T>, expected: usize) -> Vec<OpResult<T>> {
-    match result {
-        Ok(mut outcomes) if outcomes.len() <= expected => {
-            outcomes.resize_with(expected, || {
-                Err(OpError::unknown(
-                    crate::internal::errors::invalid_reply("missing read outcome"),
-                    None,
-                ))
-            });
-            outcomes
-        }
-        Ok(_) => (0..expected)
-            .map(|_| {
-                Err(OpError::unknown(
-                    crate::internal::errors::invalid_reply("too many read outcomes"),
-                    None,
-                ))
-            })
-            .collect(),
-        Err(cause) => crate::internal::errors::fanout(cause, expected)
-            .map(|cause| Err(OpError::not_attempted(cause)))
-            .collect(),
-    }
 }
 
 fn checked_read(
@@ -640,24 +616,11 @@ pub fn read_batch<R>(
             Source::Range(range) => ranges.push(range),
         }
     }
-    // Keep index bookkeeping out of homogeneous hot loops altogether.
-    // Only a mixed batch pays for a second pass and its exact-sized maps.
-    let (mut path_indices, mut range_indices) = (Vec::new(), Vec::new());
-    if !paths.is_empty() && !ranges.is_empty() {
-        path_indices.reserve(paths.len());
-        range_indices.reserve(ranges.len());
-        for (i, request) in requests.iter().enumerate() {
-            match request.source {
-                Source::Whole(_) => path_indices.push(i),
-                Source::Range(_) => range_indices.push(i),
-            }
-        }
-    }
     let mut remaining = budget;
     let range_results: Vec<_> = if ranges.is_empty() {
         Vec::new()
     } else {
-        read_phase(read_ranges(&ranges, budget), ranges.len())
+        vec_result_slots(read_ranges(&ranges, budget), ranges.len())
             .into_iter()
             .map(|result| checked_owned(result, false, &mut remaining))
             .collect()
@@ -665,7 +628,7 @@ pub fn read_batch<R>(
     let path_results: Vec<_> = if paths.is_empty() {
         Vec::new()
     } else {
-        read_phase(read_paths(&paths, remaining), paths.len())
+        vec_result_slots(read_paths(&paths, remaining), paths.len())
             .into_iter()
             .map(|result| {
                 checked_owned(
@@ -686,17 +649,18 @@ pub fn read_batch<R>(
     if ranges.is_empty() {
         return Ok(path_results);
     }
-    let mut output: Vec<Option<OpResult<OwnedReadResult>>> =
-        (0..requests.len()).map(|_| None).collect();
-    for (index, result) in range_indices.into_iter().zip(range_results) {
-        output[index] = Some(result);
-    }
-    for (index, result) in path_indices.into_iter().zip(path_results) {
-        output[index] = Some(result);
-    }
-    Ok(output
-        .into_iter()
-        .map(|slot| slot.expect("every owned read input assigned"))
+    // Each phase has exactly one result per request in its original order.
+    let mut ranges = range_results.into_iter();
+    let mut paths = path_results.into_iter();
+    Ok(requests
+        .iter()
+        .map(|request| {
+            match request.source {
+                Source::Whole(_) => paths.next(),
+                Source::Range(_) => ranges.next(),
+            }
+            .expect("every owned read input assigned")
+        })
         .collect())
 }
 

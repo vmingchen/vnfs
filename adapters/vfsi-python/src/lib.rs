@@ -872,8 +872,7 @@ fn attrs_to_dict(py: Python<'_>, a: &VfAttrs) -> PyResult<Py<PyDict>> {
 }
 
 // ---------------------------------------------------------------------------
-// Batched attribute helpers (one compound per batch, retrying dropped
-// per-operation failures)
+// Batched attribute helpers
 // ---------------------------------------------------------------------------
 
 /// Restore the caller's positions after a vector has been filtered or expanded.
@@ -1291,6 +1290,10 @@ fn write_buffered_copies(
                 } else if result.bytes_written == op.data().len() {
                     copied[index] = Some(result.bytes_written as u64);
                 } else {
+                    errors.copy_progress.insert(
+                        index,
+                        (vfsi_core::FailureState::Failed, result.bytes_written as u64),
+                    );
                     errors.insert(index, std::io::Error::from_raw_os_error(libc::EIO));
                 }
             }
@@ -3450,15 +3453,13 @@ impl NfsClient {
                         match result {
                             Ok(count) => {
                                 if count > length {
-                                    terminal_error.get_or_insert_with(|| {
-                                        to_py_err(
-                                            vfsi_core::internal::errors::invalid_reply(
-                                                "copy returned more bytes than requested",
-                                            ),
-                                            None,
-                                            Some(index),
-                                        )
-                                    });
+                                    if terminal_error.is_none() {
+                                        terminal_error = Some(invalid_copy_reply(
+                                            index,
+                                            offsets[index],
+                                            "copy returned more bytes than requested",
+                                        )?);
+                                    }
                                     continue;
                                 }
                                 offsets[index] += count;

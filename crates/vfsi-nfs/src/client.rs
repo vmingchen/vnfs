@@ -5346,7 +5346,10 @@ impl NfsClient {
         let mut seen = std::collections::HashSet::from([requested.value]);
         while page.0.is_empty() && page.1.value != 0 {
             if !seen.insert(page.1.value) {
-                return Err(RpcError::transport("READDIR continuation cookie repeated"));
+                return Err(RpcError::transport_with_kind(
+                    vfsi_core::TransportKind::InvalidReply,
+                    "READDIR continuation cookie repeated",
+                ));
             }
             if seen.len() > 16 {
                 return Err(RpcError::transport_with_kind(
@@ -5356,7 +5359,10 @@ impl NfsClient {
             }
             page = self.readdir_wire_bounded(dir, page.1, attrs, max_response_bytes)?;
             if page.1.value != 0 && seen.contains(&page.1.value) {
-                return Err(RpcError::transport("READDIR continuation cookie repeated"));
+                return Err(RpcError::transport_with_kind(
+                    vfsi_core::TransportKind::InvalidReply,
+                    "READDIR continuation cookie repeated",
+                ));
             }
         }
         Ok(page)
@@ -5434,7 +5440,8 @@ impl NfsClient {
         // EOF is authoritative even when this final page contains entries.
         // Zero is the internal "finished" marker, not a request to restart.
         if ok.reply.eof == 0 && cookie == 0 {
-            return Err(RpcError::transport(
+            return Err(RpcError::transport_with_kind(
+                vfsi_core::TransportKind::InvalidReply,
                 "READDIR page has no continuation progress",
             ));
         }
@@ -6161,10 +6168,11 @@ mod tests {
             42
         );
         reply.reply.entries = std::ptr::null_mut();
-        assert!(
+        assert_eq!(
             super::NfsClient::collect_readdir(&reply)
                 .unwrap_err()
-                .is_transport()
+                .transport_kind,
+            Some(vfsi_core::TransportKind::InvalidReply)
         );
     }
 

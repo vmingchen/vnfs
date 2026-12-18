@@ -1115,7 +1115,10 @@ fn recursive_readdir_rejects_a_stalled_continuation_cookie() {
     let mut seen = std::collections::HashSet::new();
     assert!(validate_readdir_progress(0, 7, &mut seen).is_ok());
     let error = validate_readdir_progress(7, 7, &mut seen).unwrap_err();
-    assert!(vfsi_core::transport_kind(&(error)).is_some());
+    assert_eq!(
+        vfsi_core::transport_kind(&error),
+        Some(vfsi_core::TransportKind::InvalidReply)
+    );
 }
 
 #[test]
@@ -1124,7 +1127,10 @@ fn recursive_readdir_rejects_nonadjacent_cookie_cycles() {
     assert!(validate_readdir_progress(0, 7, &mut seen).is_ok());
     assert!(validate_readdir_progress(7, 11, &mut seen).is_ok());
     let error = validate_readdir_progress(11, 7, &mut seen).unwrap_err();
-    assert!(vfsi_core::transport_kind(&(error)).is_some());
+    assert_eq!(
+        vfsi_core::transport_kind(&error),
+        Some(vfsi_core::TransportKind::InvalidReply)
+    );
     let _: &std::io::Error = &error;
 }
 

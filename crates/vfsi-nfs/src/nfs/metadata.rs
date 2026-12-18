@@ -120,7 +120,11 @@ pub(super) fn parse_attr_list(ids: &[u32], list: &[u8]) -> VfResult<AttrValues> 
                 AttrMask::FS_ID
             }
             FATTR4_NAMED_ATTR => {
-                v.has_named_attr = read_u32(list, &mut off)? != 0;
+                v.has_named_attr = match read_u32(list, &mut off)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(attr_decode_error()),
+                };
                 AttrMask::NAMED_ATTR
             }
             FATTR4_FILEID => {
@@ -964,6 +968,18 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn named_attr_requires_an_xdr_boolean() {
+        for value in [2u32, u32::MAX] {
+            let error = parse_attr_list(&[FATTR4_NAMED_ATTR], &value.to_be_bytes())
+                .expect_err("invalid boolean");
+            assert_eq!(
+                vfsi_core::transport_kind(&error),
+                Some(vfsi_core::TransportKind::InvalidReply)
+            );
         }
     }
 
