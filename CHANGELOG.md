@@ -12,7 +12,7 @@ removal modes. The C ABI remains v3.
 
 - Look up strict walk roots without listing siblings on POSIX and NFS.
 - Finish recursive NFS removals in input order and scope retries to each root.
-- Return requested delegation timestamps from NFS callback attribute queries.
+- Reject conflicting compound and operation statuses in NFS callback replies.
 
 - Accept attribute masks directly in `attrs_with_options` and
   `attrs_targets_with_options`. Add `rename_with_options` for one pair.
