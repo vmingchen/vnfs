@@ -1265,6 +1265,8 @@ impl VectorBackend for NfsVecFs {
                 }
             }
         }
+        // Preflight follows input order. Pop the first root first as well.
+        stack.reverse();
         Ok(self.run_rm_tasks(stack, roots, options))
     }
 
@@ -1352,6 +1354,8 @@ impl VectorBackend for NfsVecFs {
                 }
             }
         }
+        // Preflight follows input order. Pop the first root first as well.
+        stack.reverse();
         Ok(self.run_rm_tasks(stack, roots, options))
     }
 

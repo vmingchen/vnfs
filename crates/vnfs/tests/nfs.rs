@@ -740,6 +740,22 @@ fn native_removal_modes_forward_policy_across_roots() {
         assert!(client.list(&keep).unwrap().is_empty());
         assert!(client.attrs(&keep).unwrap().is_dir());
     }
+    // Selecting the stack-based remover must preserve the same dependency
+    // order as the default compound, even with retries disabled.
+    for mode in [RemoveMode::Entry, RemoveMode::Directory] {
+        for options in [RemoveOptions::new(), RemoveOptions::new().with_retries(0)] {
+            client.create_dir_all(&file).unwrap();
+            let results = client
+                .vremove(&[&file, &keep], options.with_mode(mode))
+                .unwrap();
+            assert_eq!(results.len(), 2);
+            assert!(results.iter().all(Result::is_ok), "{mode:?}: {results:?}");
+            assert_eq!(
+                client.attrs(&keep).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+    }
     client
         .remove_paths_with_options(&[&dir], RemoveOptions::new().with_mode(RemoveMode::Tree))
         .unwrap();
