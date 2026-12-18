@@ -595,11 +595,12 @@ class RustRunnerTests(unittest.TestCase):
         self.assertFalse(any("vfsi-smb" in call or "--manifest-path" in call for call in calls))
         rows = (self.root / "timings").read_text().splitlines()
         self.assertEqual(len(rows), 4)
-        for row in rows[1:]:
+        for row, expected in zip(rows[1:], ("0", "0", "23")):
             command, seconds, status = row.split("\t")
+            self.assertTrue(command)
+            self.assertEqual(status, expected)
             self.assertRegex(seconds, r"^\d+\.\d{3}$")
             self.assertGreaterEqual(float(seconds), 0)
-        self.assertEqual(rows[-1].rsplit("\t", 1)[1], "23")
 
     def test_python_jobs_select_their_virtualenv_for_native_builds(self):
         template = self.root / "venv-template"

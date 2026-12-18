@@ -870,14 +870,14 @@ impl NfsVecFs {
         output: &mut [Option<vfsi_core::OpResult<u64>>],
     ) {
         use vfsi_core::OpError;
-        let explicit: Vec<_> = indices
+        let explicit = indices
             .iter()
             .copied()
-            .filter(|&index| pairs[index].length.is_some_and(|length| length > 0))
-            .collect();
+            .enumerate()
+            .filter(|&(_, index)| pairs[index].length.is_some_and(|length| length > 0));
         let mut attrs: Vec<_> = explicit
-            .iter()
-            .map(|&index| VfAttrs {
+            .clone()
+            .map(|(_, index)| VfAttrs {
                 file: sources[index].as_ref().unwrap().clone(),
                 masks: AttrMask::SIZE,
                 ..VfAttrs::default()
@@ -908,22 +908,14 @@ impl NfsVecFs {
             outcomes
         });
         let mut lengths: Vec<_> = indices.iter().map(|&index| pairs[index].length).collect();
-        for ((index, attrs), result) in explicit.into_iter().zip(attrs).zip(copy_slots(
-            results,
-            lengths
-                .iter()
-                .filter(|length| length.is_some_and(|length| length > 0))
-                .count(),
-        )) {
+        let count = attrs.len();
+        for (((position, index), attrs), result) in
+            explicit.zip(attrs).zip(copy_slots(results, count))
+        {
             match result.and_then(|()| {
                 effective_copy_length(&pairs[index], &attrs).map_err(OpError::not_attempted)
             }) {
-                Ok(length) => {
-                    lengths[indices
-                        .iter()
-                        .position(|&original| original == index)
-                        .unwrap()] = length
-                }
+                Ok(length) => lengths[position] = length,
                 Err(error) => output[index] = Some(Err(copy_after_effect(error, 0))),
             }
         }

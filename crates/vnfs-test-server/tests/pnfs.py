@@ -362,7 +362,7 @@ def recovery(control, restart):
     client.sequence_flags = 0
 
 
-def layout_callback(client, callback_sequence, expected_file, state, status, *, acknowledge=True):
+def layout_callback(client, callback_sequence, expected_file, state, status, *, acknowledge=True, compound_status=None):
     request = read_record(client.stream)
     (xid,) = read_words(request, 1)
     check(read_words(request, 5) == (0, 2, CALLBACK_PROGRAM, 1, 1), "invalid layout recall RPC header")
@@ -378,7 +378,9 @@ def layout_callback(client, callback_sequence, expected_file, state, status, *, 
     check(recalled[:4] == words(2) and recalled[4:] == state[4:], "recall did not advance layout state")
     check(request.read() == b"", "unexpected CB_LAYOUTRECALL data")
 
-    response = words(xid, 1, 0, 0, 0, 0, status) + opaque(b"")
+    if compound_status is None:
+        compound_status = status
+    response = words(xid, 1, 0, 0, 0, 0, compound_status) + opaque(b"")
     response += words(2, CB_SEQUENCE, 0) + client.session
     response += words(callback_sequence, 0, 0, 0, CB_LAYOUTRECALL, status)
     if acknowledge:
@@ -430,7 +432,9 @@ def recall_lifecycle(export):
 
         error(contender, put, resize, DELAY)
         delayed = layout_callback(holder, 1, fh, state, DELAY)
-        recalled = layout_callback(holder, 2, fh, state, 0)
+        # A contradictory compound status must not discard the layout.
+        # The successful CB_SEQUENCE still advances the slot.
+        recalled = layout_callback(holder, 2, fh, state, 0, compound_status=NOMATCHING_LAYOUT)
         check(recalled == delayed, "callback retry changed the layout stateid")
         check(target.stat().st_size == before, "truncate changed the file before layout return")
         segment = struct.pack("!QQ", 0, 8192)

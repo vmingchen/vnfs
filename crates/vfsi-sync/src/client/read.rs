@@ -76,59 +76,31 @@ impl<F: VectorBackend> FsClient<F> {
             let outcomes = self
                 .lock()
                 .and_then(|mut backend| backend.vread_impl(&reads));
-            match outcomes {
-                Err(error) if rejected.is_empty() => {
-                    return Err(error);
-                }
-                Err(error) => vfsi_core::internal::errors::fanout(error, reads.len())
-                    .map(|error| Err(OpError::not_attempted(error)))
-                    .collect(),
-                Ok(mut outcomes) if outcomes.len() <= reads.len() => {
-                    outcomes.resize_with(reads.len(), || {
-                        Err(OpError::unknown(
-                            vfsi_core::internal::errors::invalid_reply("missing read outcome"),
-                            None,
-                        ))
-                    });
-                    outcomes
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, outcome)| {
-                            let request = &reads[index];
-                            outcome
-                                .and_then(|result| {
-                                    validate_read_results(
-                                        "vread_native",
-                                        std::slice::from_ref(request),
-                                        std::slice::from_ref(&result),
-                                    )
-                                    .map_err(vfsi_core::IndexedError::into_cause)
-                                    .map_err(|error| OpError::unknown(error, None))?;
-                                    Ok(read_result(result))
-                                })
-                                .map_err(|error| {
-                                    validate_range_read_error(
-                                        request.offset,
-                                        request.length,
-                                        error,
-                                        true,
-                                    )
-                                })
+            let outcomes = if rejected.is_empty() {
+                Ok(outcomes?)
+            } else {
+                outcomes
+            };
+            vfsi_core::internal::vec_result_slots(outcomes, reads.len())
+                .into_iter()
+                .zip(&reads)
+                .map(|(outcome, request)| {
+                    outcome
+                        .and_then(|result| {
+                            validate_read_results(
+                                "vread_native",
+                                std::slice::from_ref(request),
+                                std::slice::from_ref(&result),
+                            )
+                            .map_err(vfsi_core::IndexedError::into_cause)
+                            .map_err(|error| OpError::unknown(error, None))?;
+                            Ok(read_result(result))
                         })
-                        .collect()
-                }
-                Ok(_) => reads
-                    .iter()
-                    .map(|_| {
-                        Err(OpError::unknown(
-                            vfsi_core::internal::errors::invalid_reply(
-                                "read backend returned too many outcomes",
-                            ),
-                            None,
-                        ))
-                    })
-                    .collect(),
-            }
+                        .map_err(|error| {
+                            validate_range_read_error(request.offset, request.length, error, true)
+                        })
+                })
+                .collect()
         };
         let results = results
             .into_iter()
@@ -203,65 +175,35 @@ impl<F: VectorBackend> FsClient<F> {
                 self.lock()
                     .and_then(|mut backend| backend.vread_into_impl(&reads, &mut buffers))
             };
-            match outcomes {
-                Err(error) if rejected.is_empty() => {
-                    return Err(error);
-                }
-                Err(error) => vfsi_core::internal::errors::fanout(error, reads.len())
-                    .map(|error| Err(OpError::not_attempted(error)))
-                    .collect(),
-                Ok(mut outcomes) if outcomes.len() <= reads.len() => {
-                    outcomes.resize_with(reads.len(), || {
-                        Err(OpError::unknown(
-                            vfsi_core::internal::errors::invalid_reply(
-                                "missing buffered read outcome",
-                            ),
-                            None,
-                        ))
-                    });
-                    outcomes
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, outcome)| {
-                            let request = &reads[index];
-                            outcome
-                                .and_then(|result| {
-                                    validate_read_into_results(
-                                        "vread_into_native",
-                                        std::slice::from_ref(request),
-                                        std::slice::from_ref(&result),
-                                    )
-                                    .map_err(vfsi_core::IndexedError::into_cause)
-                                    .map_err(|error| OpError::unknown(error, None))?;
-                                    Ok(FsReadIntoResult {
-                                        offset: result.offset,
-                                        bytes_read: result.bytes_read,
-                                        eof: result.eof,
-                                    })
-                                })
-                                .map_err(|error| {
-                                    validate_range_read_error(
-                                        request.offset,
-                                        request.length,
-                                        error,
-                                        false,
-                                    )
-                                })
+            let outcomes = if rejected.is_empty() {
+                Ok(outcomes?)
+            } else {
+                outcomes
+            };
+            vfsi_core::internal::vec_result_slots(outcomes, reads.len())
+                .into_iter()
+                .zip(&reads)
+                .map(|(outcome, request)| {
+                    outcome
+                        .and_then(|result| {
+                            validate_read_into_results(
+                                "vread_into_native",
+                                std::slice::from_ref(request),
+                                std::slice::from_ref(&result),
+                            )
+                            .map_err(vfsi_core::IndexedError::into_cause)
+                            .map_err(|error| OpError::unknown(error, None))?;
+                            Ok(FsReadIntoResult {
+                                offset: result.offset,
+                                bytes_read: result.bytes_read,
+                                eof: result.eof,
+                            })
                         })
-                        .collect()
-                }
-                Ok(_) => reads
-                    .iter()
-                    .map(|_| {
-                        Err(OpError::unknown(
-                            vfsi_core::internal::errors::invalid_reply(
-                                "read backend returned too many outcomes",
-                            ),
-                            None,
-                        ))
-                    })
-                    .collect(),
-            }
+                        .map_err(|error| {
+                            validate_range_read_error(request.offset, request.length, error, false)
+                        })
+                })
+                .collect()
         };
         let results = results.into_iter().zip(paths).map(|(result, path)| {
             result.map_err(|error| error.with_context("vread_into_native", path))
@@ -288,25 +230,8 @@ impl<F: VectorBackend> FsClient<F> {
             .iter()
             .map(|path| FileOperand::from_os_path(path.as_ref()))
             .collect();
-        let mut outcomes = self.lock()?.vread_all_with_options_impl(&files, options)?;
-        if outcomes.len() > paths.len() {
-            outcomes = paths
-                .iter()
-                .map(|_| {
-                    Err(OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply("too many whole-file outcomes"),
-                        None,
-                    ))
-                })
-                .collect();
-        } else {
-            outcomes.resize_with(paths.len(), || {
-                Err(OpError::unknown(
-                    vfsi_core::internal::errors::invalid_reply("missing whole-file outcome"),
-                    None,
-                ))
-            });
-        }
+        let outcomes = self.lock()?.vread_all_with_options_impl(&files, options)?;
+        let outcomes = vfsi_core::internal::vec_result_slots(Ok(outcomes), paths.len());
         let mut remaining = options.max_total_bytes();
         Ok(outcomes
             .into_iter()

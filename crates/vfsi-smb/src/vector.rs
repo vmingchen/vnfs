@@ -843,10 +843,10 @@ impl VectorBackend for SmbVecFs {
                 Err(cause) => slots[index] = Some(Err(OpError::not_attempted(cause))),
             }
         }
-        let paths: Vec<_> = prepared.iter().map(|(_, path, _)| path.clone()).collect();
+        let paths = prepared.iter().map(|(_, path, _)| path);
         let connection = self.client.connection_mut().clone();
         let tree = self.tree.clone();
-        if prepared.len() > 1 && paths_are_independent(&paths) {
+        if prepared.len() > 1 && paths_are_independent(paths) {
             let jobs = prepared.into_iter().map(|(index, _, create)| {
                 let connection = connection.clone();
                 let tree = tree.clone();
@@ -964,10 +964,10 @@ impl VectorBackend for SmbVecFs {
                 Err(error) => slots[index] = Some(Err(OpError::not_attempted(error))),
             }
         }
-        let paths: Vec<_> = prepared.iter().map(|(_, path, _)| path.clone()).collect();
+        let paths = prepared.iter().map(|(_, path, _)| path);
         let connection = self.client.connection_mut().clone();
         let tree = self.tree.clone();
-        if prepared.len() > 1 && !self.tree.is_dfs && paths_are_independent(&paths) {
+        if prepared.len() > 1 && !self.tree.is_dfs && paths_are_independent(paths) {
             let jobs = prepared.into_iter().map(|(index, _, create)| {
                 let connection = connection.clone();
                 let tree = tree.clone();

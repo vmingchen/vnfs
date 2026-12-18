@@ -94,6 +94,25 @@ pub(super) fn write_all_at<C>(
     Ok(())
 }
 
+fn validate_read_lengths(reads: &[ReadOp]) -> VfResult<()> {
+    if reads.iter().any(|read| read.length > isize::MAX as usize) {
+        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+    }
+    Ok(())
+}
+
+fn validate_read_buffers(reads: &[ReadOp], buffers: &[&mut [u8]]) -> VfResult<()> {
+    if reads.len() != buffers.len()
+        || reads
+            .iter()
+            .zip(buffers)
+            .any(|(read, buffer)| read.length != buffer.len())
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    Ok(())
+}
+
 // A cursor read observes the actual progress of an earlier read on the same
 // descriptor. Keep all independent inputs in the same compound wave.
 fn independent_read_prefix(reads: &[ReadOp]) -> usize {
@@ -214,12 +233,7 @@ impl NfsVecFs {
     /// Selective read recovery keeps successful siblings and resumes only an
     /// unsuccessful input's remaining range. Prefix storage moves on errors.
     pub(super) fn read_results(&mut self, reads: &[ReadOp]) -> VecResult<ReadOutput> {
-        if let Some(_index) = reads
-            .iter()
-            .position(|read| read.length > isize::MAX as usize)
-        {
-            return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
-        }
+        validate_read_lengths(reads)?;
         let first_end = independent_read_prefix(reads);
         if first_end < reads.len() {
             let mut output = Vec::with_capacity(reads.len());
@@ -383,12 +397,7 @@ impl NfsVecFs {
     }
 
     pub(super) fn read_unrecovered(&mut self, reads: &[ReadOp]) -> VecResult<ReadOutput> {
-        if let Some(_index) = reads
-            .iter()
-            .position(|read| read.length > isize::MAX as usize)
-        {
-            return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
-        }
+        validate_read_lengths(reads)?;
         if reads.is_empty() {
             return Ok(Vec::new());
         }
@@ -762,16 +771,7 @@ impl NfsVecFs {
         reads: &[ReadOp],
         buffers: &mut [&mut [u8]],
     ) -> VecResult<ReadIntoResult> {
-        if reads.len() != buffers.len() {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-        }
-        if let Some(_index) = reads
-            .iter()
-            .zip(buffers.iter())
-            .position(|(op, buffer)| op.length != buffer.len())
-        {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-        }
+        validate_read_buffers(reads, buffers)?;
         if reads.is_empty() {
             return Ok(Vec::new());
         }
@@ -898,9 +898,7 @@ impl NfsVecFs {
     }
 
     pub(super) fn descriptor_read_results(&mut self, reads: &[ReadOp]) -> VecResult<ReadOutput> {
-        if let Some(_index) = reads.iter().position(|op| op.length > isize::MAX as usize) {
-            return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
-        }
+        validate_read_lengths(reads)?;
         self.nfs.ensure_sequence_fits(reads.len())?;
         vfsi_core::internal::read_with_owned_buffers(reads, |reads, buffers| {
             self.descriptor_read_into_results(reads, buffers)
@@ -912,22 +910,8 @@ impl NfsVecFs {
         reads: &[ReadOp],
         buffers: &mut [&mut [u8]],
     ) -> VecResult<ReadIntoResult> {
-        if reads.len() != buffers.len() {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-        }
-        if let Some(_index) = reads
-            .iter()
-            .zip(buffers.iter())
-            .position(|(read, buffer)| read.length != buffer.len())
-        {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-        }
-        if let Some(_index) = reads
-            .iter()
-            .position(|read| read.length > isize::MAX as usize)
-        {
-            return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
-        }
+        validate_read_buffers(reads, buffers)?;
+        validate_read_lengths(reads)?;
         let first_end = independent_read_prefix(reads);
         if first_end < reads.len() {
             let mut output = Vec::with_capacity(reads.len());
@@ -1507,12 +1491,7 @@ impl NfsVecFs {
 
     /// Read paths using separate resolve, probe, OPEN, READ, and CLOSE compounds.
     pub(super) fn phased_read_results(&mut self, reads: &[ReadOp]) -> VecResult<ReadOutput> {
-        if let Some(_index) = reads
-            .iter()
-            .position(|read| read.length > isize::MAX as usize)
-        {
-            return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
-        }
+        validate_read_lengths(reads)?;
         let mut output: Vec<Option<OpResult<ReadOutput>>> =
             (0..reads.len()).map(|_| None).collect();
         let mut files: Vec<Option<FileOperand>> =

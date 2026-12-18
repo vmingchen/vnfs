@@ -3663,7 +3663,7 @@ class VfsiFile(AbstractBufferedFile):
                     end = found + len(char)
                     self.fs._check_read_allocation(end, self.path)
                     self.seek(start + end)
-                    return bytes(data[:end])
+                    return bytes(memoryview(data)[:end])
                 self.fs._check_read_allocation(len(data), self.path)
                 if size >= 0 and len(data) == size:
                     return bytes(data)

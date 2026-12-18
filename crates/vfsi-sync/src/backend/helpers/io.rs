@@ -15,83 +15,63 @@ pub fn vread_into_impl_default<F: VectorBackend + ?Sized>(
         }
     }
     let outcomes = backend.vread_impl(reads)?;
-    if outcomes.len() > reads.len() {
-        return Ok(reads
-            .iter()
-            .map(|_| {
-                Err(OpError::unknown(
-                    vfsi_core::internal::errors::invalid_reply(
-                        "read backend returned too many outcomes",
-                    ),
-                    None,
-                ))
-            })
-            .collect());
-    }
-    let mut outcomes = outcomes.into_iter();
+    let outcomes = vfsi_core::internal::vec_result_slots(Ok(outcomes), reads.len());
     Ok(reads
         .iter()
         .zip(buffers.iter_mut())
-        .map(|(request, buffer)| {
-            let outcome = outcomes.next().unwrap_or_else(|| {
-                Err(OpError::unknown(
-                    vfsi_core::internal::errors::invalid_reply("missing read outcome"),
-                    None,
-                ))
-            });
-            match outcome {
-                Ok(result) => {
-                    validate_read_results(
-                        "vread_into_impl",
-                        std::slice::from_ref(request),
-                        std::slice::from_ref(&result),
-                    )
-                    .map_err(vfsi_core::IndexedError::into_cause)
-                    .map_err(|error| OpError::unknown(error, None))?;
-                    buffer[..result.data.len()].copy_from_slice(&result.data);
-                    Ok(ReadIntoResult {
-                        file: result.file,
-                        offset: result.offset,
-                        bytes_read: result.data.len(),
-                        eof: result.eof,
-                    })
-                }
-                Err(error) => {
-                    let (cause, state, progress) = error.into_parts();
-                    let progress = match progress {
-                        None => None,
-                        Some(IoProgress::Read(prefix))
-                            if state != FailureState::NotAttempted
-                                && prefix.data().is_some()
-                                && vfsi_core::internal::valid_read_prefix(
-                                    request.offset,
-                                    buffer.len(),
-                                    &prefix,
-                                ) =>
-                        {
-                            let data = prefix.data().expect("validated owned prefix");
-                            buffer[..data.len()].copy_from_slice(data);
-                            Some(IoProgress::Read(vfsi_core::api::ReadOutput::buffered(
-                                prefix.offset(),
-                                data.len(),
-                                prefix.eof(),
-                            )))
-                        }
-                        _ => {
-                            return Err(OpError::unknown(
-                                vfsi_core::internal::errors::invalid_reply(
-                                    "invalid owned read failure progress",
-                                ),
-                                None,
-                            ));
-                        }
-                    };
-                    Err(match state {
-                        FailureState::NotAttempted => OpError::not_attempted(cause),
-                        FailureState::Failed => OpError::failed(cause, progress),
-                        FailureState::Unknown => OpError::unknown(cause, progress),
-                    })
-                }
+        .zip(outcomes)
+        .map(|((request, buffer), outcome)| match outcome {
+            Ok(result) => {
+                validate_read_results(
+                    "vread_into_impl",
+                    std::slice::from_ref(request),
+                    std::slice::from_ref(&result),
+                )
+                .map_err(vfsi_core::IndexedError::into_cause)
+                .map_err(|error| OpError::unknown(error, None))?;
+                buffer[..result.data.len()].copy_from_slice(&result.data);
+                Ok(ReadIntoResult {
+                    file: result.file,
+                    offset: result.offset,
+                    bytes_read: result.data.len(),
+                    eof: result.eof,
+                })
+            }
+            Err(error) => {
+                let (cause, state, progress) = error.into_parts();
+                let progress = match progress {
+                    None => None,
+                    Some(IoProgress::Read(prefix))
+                        if state != FailureState::NotAttempted
+                            && prefix.data().is_some()
+                            && vfsi_core::internal::valid_read_prefix(
+                                request.offset,
+                                buffer.len(),
+                                &prefix,
+                            ) =>
+                    {
+                        let data = prefix.data().expect("validated owned prefix");
+                        buffer[..data.len()].copy_from_slice(data);
+                        Some(IoProgress::Read(vfsi_core::api::ReadOutput::buffered(
+                            prefix.offset(),
+                            data.len(),
+                            prefix.eof(),
+                        )))
+                    }
+                    _ => {
+                        return Err(OpError::unknown(
+                            vfsi_core::internal::errors::invalid_reply(
+                                "invalid owned read failure progress",
+                            ),
+                            None,
+                        ));
+                    }
+                };
+                Err(match state {
+                    FailureState::NotAttempted => OpError::not_attempted(cause),
+                    FailureState::Failed => OpError::failed(cause, progress),
+                    FailureState::Unknown => OpError::unknown(cause, progress),
+                })
             }
         })
         .collect())

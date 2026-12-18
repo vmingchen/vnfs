@@ -198,6 +198,14 @@ vnfs_callback_call(struct vnfs_callback_channel *channel, CB_COMPOUND4args *args
 					case NFS4_OP_CB_RECALL:
 					case NFS4_OP_CB_NOTIFY_LOCK:
 					case NFS4_OP_CB_LAYOUTRECALL:
+						/* Only CB_SEQUENCE is trustworthy on conflicting statuses. */
+						if ((op->resop == NFS4_OP_CB_RECALL &&
+						     reply.status != op->nfs_cb_resop4_u.opcbrecall.status) ||
+						    (op->resop == NFS4_OP_CB_NOTIFY_LOCK &&
+						     reply.status != op->nfs_cb_resop4_u.opcbnotify_lock.cnlr_status) ||
+						    (op->resop == NFS4_OP_CB_LAYOUTRECALL &&
+						     reply.status != op->nfs_cb_resop4_u.opcblayoutrecall.clorr_status))
+							break;
 						if (reply.status == NFS4_OK)
 							result = 2;
 						else if (reply.status == NFS4ERR_DELAY)

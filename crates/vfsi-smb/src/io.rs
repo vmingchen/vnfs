@@ -235,11 +235,10 @@ impl SmbVecFs {
         let create = self
             .open_request(path, libc::O_RDONLY)
             .map_err(OpError::not_attempted)?;
-        let tree = self.tree.clone();
         let mut deferred_close = None;
         let result = self.runtime.block_on(concurrent_compound_read_inner(
             self.client.connection_mut().clone(),
-            tree.clone(),
+            self.tree.clone(),
             create,
             offset,
             length,
@@ -303,11 +302,10 @@ impl SmbVecFs {
         let create = self
             .open_request(path, flags)
             .map_err(OpError::not_attempted)?;
-        let tree = self.tree.clone();
         let mut deferred_close = None;
         let result = self.runtime.block_on(concurrent_compound_write_inner(
             self.client.connection_mut().clone(),
-            tree.clone(),
+            self.tree.clone(),
             create,
             offset,
             data.to_vec(),

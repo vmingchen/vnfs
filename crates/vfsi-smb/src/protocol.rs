@@ -41,19 +41,22 @@ pub(super) fn ascii_path_is_prefix(path: &Path, other: &Path) -> bool {
     }
 }
 
-pub(super) fn paths_are_independent(paths: &[PathBuf]) -> bool {
+pub(super) fn paths_are_independent<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf, IntoIter: Clone>,
+) -> bool {
+    let mut paths = paths.into_iter();
     // SMB normally resolves names case-insensitively. ASCII aliases can be
     // compared without allocation; for non-ASCII paths, the server's Unicode
     // upcase rules are not available here, so keep the batch ordered.
     if paths
-        .iter()
+        .clone()
         .any(|path| !path.to_str().is_some_and(str::is_ascii))
     {
         return false;
     }
-    for (index, path) in paths.iter().enumerate() {
-        if paths[index + 1..]
-            .iter()
+    while let Some(path) = paths.next() {
+        if paths
+            .clone()
             .any(|other| ascii_path_is_prefix(path, other) || ascii_path_is_prefix(other, path))
         {
             return false;

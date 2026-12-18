@@ -668,27 +668,27 @@ pub unsafe extern "C" fn vfsi_listdirv(
         for i in 0..count {
             // SAFETY: `dirs` points to `count` NUL-terminated strings.
             let p = unsafe { *dirs.add(i) };
-            // SAFETY: non-null C strings are NUL-terminated and readable throughout this
-            // call, as required by the exported ABI.
-            let Some(path) = (unsafe { cstr_path(p) }) else {
+            if p.is_null() {
                 return libc::EINVAL;
-            };
-            paths.push(path);
+            }
+            // SAFETY: strings are NUL-terminated. Snapshot the spelling before callbacks.
+            paths.push(unsafe { CStr::from_ptr(p) }.to_owned());
         }
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let vpaths: Result<Vec<PathBuf>, std::io::Error> =
-                paths.iter().map(|p| vpath_for(fs, p)).collect();
+            let vpaths: Result<Vec<PathBuf>, std::io::Error> = paths
+                .iter()
+                .map(|p| vpath_for(fs, Path::new(std::ffi::OsStr::from_bytes(p.to_bytes()))))
+                .collect();
             let vpaths = vpaths?;
             let refs: Vec<&Path> = vpaths.iter().map(PathBuf::as_path).collect();
             let mut rows = Vec::new();
             {
                 let mut backend = lock_or_io(&fs.fs)?;
-                let mut vpath_index = std::collections::HashMap::with_capacity(refs.len());
                 let mut start = 0;
                 while start < refs.len() && (max_entries == 0 || rows.len() < max_entries) {
                     // The backend reports the mapped parent, not an input
                     // index. Keep equivalent operands in separate batches.
-                    vpath_index.clear();
+                    let mut vpath_index = std::collections::HashMap::new();
                     let mut end = start;
                     while let Some(&path) = refs.get(end) {
                         let std::collections::hash_map::Entry::Vacant(entry) =
@@ -708,8 +708,10 @@ pub unsafe extern "C" fn vfsi_listdirv(
                             &mut |attrs, dir| {
                                 rows.push((
                                     attrs.clone(),
-                                    dir.to_path_buf(),
-                                    vpath_index.get(dir).copied(),
+                                    vpath_index
+                                        .get(dir)
+                                        .copied()
+                                        .ok_or_else(|| dir.to_path_buf()),
                                 ));
                                 max_entries == 0 || rows.len() < max_entries
                             },
@@ -720,24 +722,27 @@ pub unsafe extern "C" fn vfsi_listdirv(
             }
             if rows
                 .iter()
-                .any(|(attrs, _, _)| !attrs.returned.contains(mask()))
+                .any(|(attrs, _)| !attrs.returned.contains(mask()))
             {
                 return Err(std::io::Error::from_raw_os_error(libc::ENOTSUP));
             }
-            for (attrs, dir, original) in rows {
-                let kernel_dir = match original {
-                    Some(i) => paths[i].clone(),
-                    None => {
+            for (attrs, parent) in rows {
+                let dir = match parent {
+                    Ok(i) => std::borrow::Cow::Borrowed(paths[i].as_c_str()),
+                    Err(dir) => {
                         let rel = dir
                             .strip_prefix(&fs.backend_root)
                             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-                        fs.mountpoint.join(rel)
+                        let mapped = fs.mountpoint.join(rel);
+                        std::borrow::Cow::Owned(
+                            cstr_from_os(mapped.as_os_str().as_bytes()).ok_or_else(|| {
+                                vfsi_core::internal::errors::invalid_reply(
+                                    "invalid listing directory name",
+                                )
+                            })?,
+                        )
                     }
                 };
-                let dir = kernel_dir.as_os_str().as_bytes();
-                let dir = cstr_from_os(dir).ok_or_else(|| {
-                    vfsi_core::internal::errors::invalid_reply("invalid listing directory name")
-                })?;
                 let (a, name) = prepare_listing_entry(&attrs, mask())?;
                 // SAFETY: `c_cb` was provided by C and is invoked from the same
                 // thread while its arguments are alive. No filesystem mutex is held.

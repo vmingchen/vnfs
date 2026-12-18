@@ -5644,7 +5644,7 @@ fn batched_readv_writev_many_files() {
     let dir = setup_dir("batch_rw");
     let mut c = client();
 
-    // Open five files; batched WRITEs and REAADs go through the descriptor
+    // Open five files; batched WRITEs and READs go through the descriptor
     // fast path (one compound per chunk of `[PUTFH, WRITE/READ]` pairs).
     let mut tfs = Vec::new();
     for i in 0..5u8 {
