@@ -4283,7 +4283,10 @@ mod tests {
     #[test]
     fn directory_page_limit_does_not_reserve_unused_entries() {
         let (root, mut backend) = fs("oversize-page");
-        std::fs::write(root.0.join("entry"), b"").unwrap();
+        // The initial reservation must not cap the number of entries returned.
+        for i in 0..257 {
+            std::fs::write(root.0.join(i.to_string()), b"").unwrap();
+        }
         let (entries, next) = backend
             .listdir_page_impl(
                 Path::new("/"),
@@ -4294,7 +4297,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert_eq!(entries.len(), 1);
+        assert_eq!(entries.len(), 257);
         assert!(next.is_none());
     }
 
