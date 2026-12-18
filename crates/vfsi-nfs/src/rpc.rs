@@ -486,16 +486,20 @@ impl RpcClient {
             // Transfer ownership before the C callback can free the allocation.
             let reqp = Box::into_raw(req);
             // SAFETY: reqp owns live request storage; the caller guarantees that
-            // its argument/result graphs match their codecs. Our reference stays
-            // live until the explicit release following setup or wait_reply.
+            // its argument/result graphs match their codecs. We retain ownership
+            // on failure and release through libntirpc after a successful setup.
             let stat = unsafe {
                 waitq_init(reqp);
                 clnt_req_setup(reqp, self.request_timeout)
             };
             if stat != clnt_stat_RPC_SUCCESS {
-                // SAFETY: our request reference remains live after failed setup.
-                // Final release tears down the wait queue and calls req_free_cb.
-                unsafe { clnt_req_release(reqp) };
+                // SAFETY: setup failed before registration and CLNT_REF. We still
+                // exclusively own the Box and its locked queue. clnt_req_release
+                // would wrongly unregister the request and release the client.
+                unsafe {
+                    waitq_fini(reqp);
+                    drop(Box::from_raw(reqp));
+                }
                 return Err(RpcError::transport_with_kind(
                     rpc_transport_kind(stat),
                     format!("clnt_req_setup failed: {stat}"),
@@ -611,10 +615,8 @@ unsafe fn destroy_auth(auth: *mut AUTH) {
 /// Initialize and lock the wait queue embedded in a `clnt_req`.
 ///
 /// libntirpc initializes this in its static-inline `clnt_req_fill`, which is
-/// not a linkable symbol. There is deliberately no matching explicit teardown
-/// here: `clnt_req_release` runs `clnt_req_reset` followed by `clnt_req_fini`,
-/// which destroys the condition variable and unlocks/destroys the mutex
-/// before invoking our free callback.
+/// not a linkable symbol. Successful setup transfers cleanup responsibility
+/// to `clnt_req_release`. Failed setup leaves the queue with the caller.
 unsafe fn waitq_init(reqp: *mut clnt_req) {
     // SAFETY: reqp points to uniquely owned initialized request storage; its embedded
     // mutex/condition storage matches the pthread ABI and is initialized once.
@@ -633,13 +635,10 @@ unsafe fn waitq_init(reqp: *mut clnt_req) {
 
 /// Destroy the wait queue and release the lock taken by [`waitq_init`].
 ///
-/// Mirrors libntirpc's `clnt_req_fini` (condition variable first, then the
-/// mutex) for use by tests. Production code does not call this directly:
-/// `clnt_req_release` performs the same teardown before invoking our free
-/// callback, so finalizing here as well would be a double destroy.
-#[cfg(test)]
-#[allow(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
+/// Mirrors libntirpc's `clnt_req_fini` for an unregistered request.
 unsafe fn waitq_fini(reqp: *mut clnt_req) {
+    // SAFETY: the caller exclusively owns the initialized queue, holds its
+    // mutex, and has no waiters or pending native release callback.
     unsafe {
         libc::pthread_cond_destroy(&mut (*reqp).cc_we.cv as *mut _ as *mut libc::pthread_cond_t);
         libc::pthread_mutex_unlock(&mut (*reqp).cc_we.mtx as *mut _ as *mut libc::pthread_mutex_t);
@@ -760,12 +759,7 @@ mod tests {
 
     #[test]
     fn waitq_init_locks_the_queue_like_clnt_req_fill() {
-        // Production relies on `clnt_req_release` (which calls
-        // `clnt_req_reset` + `clnt_req_fini`) to tear the wait queue down.
-        // This test pins the init half of the contract: `waitq_init` mirrors
-        // `clnt_req_fill` and leaves the mutex locked. `waitq_fini` replicates
-        // libntirpc's teardown so the test itself can release the queue and
-        // reuse the same storage.
+        // Failed setup leaves the locked queue for the caller to destroy.
         let mut req: clnt_req = unsafe { std::mem::zeroed() };
         for _ in 0..16 {
             unsafe { waitq_init(&mut req) };
@@ -846,12 +840,18 @@ mod no_hidden_resend_tests {
             }
             count
         });
-        let rpc = RpcClient::connect_with_timeouts(
+        let mut rpc = RpcClient::connect_with_timeouts(
             &endpoint,
             Duration::from_secs(1),
             Duration::from_millis(100),
         )
         .unwrap();
+        // Force rejection before registration, then reuse the same client.
+        // Only the successful request should reach the peer.
+        let timeout = rpc.request_timeout;
+        rpc.request_timeout.tv_nsec = 1_000_000_000;
+        assert!(crate::compound::Compound::new().call(&rpc).is_err());
+        rpc.request_timeout = timeout;
         assert_eq!(
             crate::compound::Compound::new()
                 .call(&rpc)

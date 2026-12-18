@@ -27,9 +27,11 @@ ordinary I/O remains supported. A method signature alone is not a capability.
 Native modules with independent I/O outcomes provide `preadv`, `pwritev`, `appendv` and
 `read_allv`. These return one success value or exception per input. Exceptions
 retain `failure_state` (`not_attempted`, `failed` or `unknown`) and optional
-`read_prefix`/`read_offset`/`read_eof` or `bytes_written`. Unsupported inputs
-raise `NotImplementedError`. A failed prefix is not a successful
-operation; an unknown mutation must not be replayed.
+`read_prefix`/`read_offset`/`read_eof` or `bytes_written`. Within an accepted
+batch, an unsupported input returns a `NotImplementedError` in its own slot.
+Rejection of the entire batch before dispatch raises an exception.
+A failed operation can still report partial progress. Never replay a mutation
+whose outcome is unknown.
 
 Grouped buffered I/O uses these methods when available: healthy reads are kept,
 only failed read suffixes can recover, and healthy writes continue through later
