@@ -87,14 +87,17 @@ def test_copy_retry_rebases_filtered_file_indices_without_replaying_success(
     ]
 
 
+@pytest.mark.parametrize("failure_state", [None, "failed"])
 def test_copy_does_not_retry_missing_destination_after_partial_progress(
-    dummy_fs, monkeypatch
+    dummy_fs, monkeypatch, failure_state
 ):
     dummy_fs.auto_mkdir = True
     dummy_fs.pipe_file("/source", b"payload")
     calls = []
     failure = FileNotFoundError(errno.ENOENT, "parent moved mid-copy")
     failure.bytes_written = 3
+    if failure_state is not None:
+        failure.failure_state = failure_state
 
     def partial(pairs):
         calls.append(list(pairs))
@@ -103,6 +106,8 @@ def test_copy_does_not_retry_missing_destination_after_partial_progress(
     monkeypatch.setattr(dummy_fs._client, "copy_many", partial)
     with pytest.raises(FileNotFoundError) as error:
         dummy_fs.copy(["/source"], ["/missing/file"])
+    assert error.value is failure
+    assert error.value.index == 0
     assert error.value.bytes_written == 3
     assert calls == [[("/source", "/missing/file")]]
     assert not dummy_fs.exists("/missing")
@@ -395,28 +400,6 @@ def test_copy_error_preserves_confirmed_bytes(tmp_path, copy_budget):
             assert failure.failure_state == "failed"
     assert (root / "native").read_bytes() == b"abcde"
     assert (root / "public").read_bytes() == b"abcde"
-
-
-def test_copy_with_progress_does_not_retry_missing_destination(dummy_fs, monkeypatch):
-    fs = dummy_fs
-    fs.auto_mkdir = True
-    fs.pipe_file("/source", b"payload")
-    failure = FileNotFoundError(errno.ENOENT, "destination changed after copy started")
-    failure.bytes_written = 3
-    failure.failure_state = "failed"
-    calls = []
-
-    def copy_many(pairs):
-        calls.append(pairs)
-        return [None], {0: failure}
-
-    monkeypatch.setattr(fs._client, "copy_many", copy_many)
-    with pytest.raises(FileNotFoundError) as caught:
-        fs.copy(["/source"], ["/missing/out"])
-    assert caught.value is failure
-    assert caught.value.index == 0
-    assert len(calls) == 1
-    assert not fs.exists("/missing")
 
 
 @pytest.mark.parametrize("maxdepth", [None, 1])

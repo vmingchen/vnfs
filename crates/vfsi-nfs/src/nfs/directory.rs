@@ -1361,9 +1361,10 @@ impl NfsVecFs {
                 result
                     .expect("all directory page inputs assigned")
                     .and_then(|mut state| {
-                        let mut output = Vec::new();
-                        let mut seeds = Vec::new();
-                        for entry in state.buffered.drain(..state.buffered.len().min(page_size)) {
+                        let count = state.buffered.len().min(page_size);
+                        let mut output = Vec::with_capacity(count);
+                        let mut seeds = Vec::with_capacity(count);
+                        for entry in state.buffered.drain(..count) {
                             let mut attrs = VfAttrs {
                                 file: FileOperand::from_os_path(
                                     &dirs[index].join(path_from_bytes(&entry.name)),
