@@ -225,28 +225,22 @@ pub fn walk_with_options_impl_default<F: VectorBackend + ?Sized>(
         options.max_entries_or(vfsi_core::api::DEFAULT_DIRECTORY_MAX_ENTRIES),
         options.max_path_bytes_or(vfsi_core::api::DEFAULT_DIRECTORY_MAX_PATH_BYTES),
     );
+    let max_depth = options.max_depth_or(Default::default()).get();
     while let Some((dir, depth)) = stack.pop() {
         let mut entries = backend.listdir_budgeted_impl(&dir, masks, &mut budget, Some("walk"))?;
         sort(dir.as_path(), &mut entries);
-        let subdirs: Vec<PathBuf> = entries
+        let mut subdirs = entries
             .iter()
             .filter(|e| e.ftype == VfType::Directory)
-            .filter_map(|e| e.file.path().map(|p| p.to_path_buf()))
-            .collect();
-        if !subdirs.is_empty()
-            && depth >= options.max_depth_or(Default::default()).get()
-            && !options.truncate_at_max_depth()
-        {
+            .filter_map(|e| e.file.path());
+        if depth < max_depth {
+            stack.extend(subdirs.rev().map(|path| (path.to_path_buf(), depth + 1)));
+        } else if !options.truncate_at_max_depth() && subdirs.next().is_some() {
             return Err(vfsi_core::internal::errors::with_context(
                 std::io::Error::from_raw_os_error(libc::EFBIG),
                 "walk",
                 &dir,
             ));
-        }
-        if depth < options.max_depth_or(Default::default()).get() {
-            for s in subdirs.into_iter().rev() {
-                stack.push((s, depth + 1));
-            }
         }
         out.push(WalkEntry { path: dir, entries });
     }

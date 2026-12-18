@@ -4280,6 +4280,24 @@ mod tests {
                 .is_fifo()
         );
     }
+    #[test]
+    fn directory_page_limit_does_not_reserve_unused_entries() {
+        let (root, mut backend) = fs("oversize-page");
+        std::fs::write(root.0.join("entry"), b"").unwrap();
+        let (entries, next) = backend
+            .listdir_page_impl(
+                Path::new("/"),
+                AttrMask::MODE,
+                None,
+                usize::MAX,
+                usize::MAX,
+                true,
+            )
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(next.is_none());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn directory_cursor_metadata_stays_with_renamed_directory() {

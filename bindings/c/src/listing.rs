@@ -668,11 +668,11 @@ pub unsafe extern "C" fn vfsi_listdirv(
         for i in 0..count {
             // SAFETY: `dirs` points to `count` NUL-terminated strings.
             let p = unsafe { *dirs.add(i) };
-            if p.is_null() {
-                return libc::EINVAL;
-            }
             // SAFETY: strings are NUL-terminated. Snapshot the spelling before callbacks.
-            paths.push(unsafe { CStr::from_ptr(p) }.to_owned());
+            let Some(path) = (unsafe { copy_callback_path(p) }) else {
+                return libc::EINVAL;
+            };
+            paths.push(path);
         }
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let vpaths: Result<Vec<PathBuf>, std::io::Error> = paths

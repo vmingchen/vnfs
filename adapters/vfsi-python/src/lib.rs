@@ -3414,19 +3414,13 @@ impl NfsClient {
                     .filter(|&index| sizes[index].is_some())
                     .collect();
                 while !remaining.is_empty() {
-                    let chunks: Vec<u64> = remaining
-                        .iter()
-                        .map(|&index| {
-                            sizes[index]
-                                .unwrap_or(0)
-                                .saturating_sub(offsets[index])
-                                .min(COPY_CHUNK_SIZE as u64)
-                        })
-                        .collect();
                     let ops: Vec<ExtentPair> = remaining
                         .iter()
-                        .zip(&chunks)
-                        .map(|(&index, &length)| {
+                        .map(|&index| {
+                            let length = sizes[index]
+                                .unwrap_or(0)
+                                .saturating_sub(offsets[index])
+                                .min(COPY_CHUNK_SIZE as u64);
                             ExtentPair::from_os_paths(
                                 &sources[index],
                                 offsets[index],
@@ -3451,7 +3445,8 @@ impl NfsClient {
                     }
                     let mut next = Vec::new();
                     let mut terminal_error = None;
-                    for ((&index, &length), result) in remaining.iter().zip(&chunks).zip(outcomes) {
+                    for ((&index, op), result) in remaining.iter().zip(&ops).zip(outcomes) {
+                        let length = op.length.expect("copy chunks have explicit lengths");
                         match result {
                             Ok(count) => {
                                 if count > length {

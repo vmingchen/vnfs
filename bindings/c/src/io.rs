@@ -462,16 +462,6 @@ pub unsafe extern "C" fn vfsi_pwritev(
     })
 }
 
-/// # Safety
-/// A non-null path must point to a live NUL-terminated C string.
-unsafe fn copy_callback_path(path: *const c_char) -> Option<CString> {
-    if path.is_null() {
-        return None;
-    }
-    // SAFETY: the caller supplies a readable, terminated string.
-    Some(unsafe { CStr::from_ptr(path) }.to_owned())
-}
-
 fn callback_file_operand(fs: &vfsi_fs, path: &CStr) -> Result<FileOperand, std::io::Error> {
     let path = Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()));
     file_vpath_for(fs, path).map(|path| FileOperand::from_os_path(&path))

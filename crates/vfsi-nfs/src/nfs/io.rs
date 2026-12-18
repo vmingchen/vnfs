@@ -1185,12 +1185,17 @@ impl NfsVecFs {
             std::collections::HashMap::<_, (WriteWaveAccess, Arc<std::io::Error>)>::new();
         #[cfg(feature = "test-faults")]
         let mut wave = 0;
-        while done.iter().any(|done| !done) {
+        let mut first_pending = 0;
+        while first_pending < writes.len() {
+            if done[first_pending] {
+                first_pending += 1;
+                continue;
+            }
             let mut selected = Vec::new();
             let mut owners = Vec::new();
             let mut bytes = 0usize;
             let mut active_files = std::collections::HashMap::new();
-            'requests: for (index, request) in writes.iter().enumerate() {
+            'requests: for (index, request) in writes.iter().enumerate().skip(first_pending) {
                 if done[index] {
                     continue;
                 }
@@ -1410,10 +1415,10 @@ impl NfsVecFs {
             }
             // Retry only acknowledged short suffixes of still-healthy inputs.
             // Failed/uncertain logical writes retain their confirmed prefix.
-            for (index, request) in writes.iter().enumerate() {
-                if !activated[index] || done[index] {
-                    continue;
-                }
+            // Chunks for each request are contiguous in submission order.
+            owners.dedup();
+            for index in owners {
+                let request = &writes[index];
                 while next_chunks[index] < ranges[index].end && complete[next_chunks[index]] {
                     complete_prefix[index] += ops[next_chunks[index]].data.len();
                     next_chunks[index] += 1;

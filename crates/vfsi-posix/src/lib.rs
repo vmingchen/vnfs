@@ -775,7 +775,8 @@ impl PosixBackend {
                 }
             }
         };
-        let mut page = Vec::with_capacity(page_size);
+        // A page limit can be much larger than the directory itself.
+        let mut page = Vec::with_capacity(page_size.min(256));
         while page.len() < page_size {
             let Some(entry) = state.entries.next() else {
                 return Ok((page, None));

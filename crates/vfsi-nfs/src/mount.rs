@@ -331,9 +331,11 @@ pub fn parse_mount(line: &[u8]) -> Option<MountInfo> {
     {
         return None;
     }
-    let address: IpAddr = std::str::from_utf8(value(b"addr=")?)
-        .ok()?
-        .trim_matches(['[', ']'])
+    let raw = std::str::from_utf8(value(b"addr=")?).ok()?;
+    let address: IpAddr = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw)
         .parse()
         .ok()?;
     // Linux emits the SunRPC netid, which is tcp6 for an IPv6 TCP peer.
@@ -527,6 +529,8 @@ mod tests {
             ("vers=4.2", "vers=4.0"),
             (" / /mnt", " /sub /mnt"),
             ("addr=192.0.2.7", "addr=192.0.2.7,addr=192.0.2.8"),
+            ("addr=192.0.2.7", "addr=]192.0.2.7["),
+            ("addr=192.0.2.7", "addr=[[2001:db8::7"),
             ("sec=sys", "sec=sys,xprtsec=tls"),
             ("sec=sys", "sec=sys,port=0"),
             ("sec=sys", "sec=sys,port=bad"),

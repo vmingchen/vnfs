@@ -720,6 +720,16 @@ fn lock_or_io<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, std::io::Error> 
 
 /// # Safety
 /// A non-null path must point to a live NUL-terminated C string.
+unsafe fn copy_callback_path(path: *const c_char) -> Option<CString> {
+    if path.is_null() {
+        return None;
+    }
+    // SAFETY: the caller supplies a readable, terminated string.
+    Some(unsafe { CStr::from_ptr(path) }.to_owned())
+}
+
+/// # Safety
+/// A non-null path must point to a live NUL-terminated C string.
 unsafe fn cstr_path(path: *const c_char) -> Option<PathBuf> {
     if path.is_null() {
         return None;
