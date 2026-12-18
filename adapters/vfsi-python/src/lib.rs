@@ -3359,7 +3359,7 @@ impl NfsClient {
             }
             let mut sizes = vec![None; n];
             let mut identity_candidates = Vec::new();
-            let mut source_ids = HashMap::new();
+            let mut source_ids = Vec::new();
             for (&index, attrs) in oversized.iter().zip(attrs) {
                 if let Some(attrs) = attrs {
                     if !attrs.returned.contains(AttrMask::SIZE) {
@@ -3373,9 +3373,7 @@ impl NfsClient {
                     }
                     sizes[index] = Some(attrs.size);
                     identity_candidates.push(index);
-                    if let Some(id) = fs_obj_id(&attrs) {
-                        source_ids.insert(index, id);
-                    }
+                    source_ids.push(fs_obj_id(&attrs));
                 }
             }
 
@@ -3397,10 +3395,13 @@ impl NfsClient {
                         errors.insert(index, err_no);
                     }
                 }
-                for (&index, attrs) in identity_candidates.iter().zip(dest_attrs) {
+                for ((index, source_id), attrs) in identity_candidates
+                    .into_iter()
+                    .zip(source_ids)
+                    .zip(dest_attrs)
+                {
                     if let Some(attrs) = attrs
-                        && let Err(error) =
-                            check_copy_destination_identity(source_ids.get(&index).copied(), &attrs)
+                        && let Err(error) = check_copy_destination_identity(source_id, &attrs)
                     {
                         sizes[index] = None;
                         errors.insert(index, error);

@@ -242,9 +242,14 @@ impl<C: Vfsi + ?Sized> Read for StdIo<'_, C> {
     fn read_to_string(&mut self, output: &mut String) -> io::Result<usize> {
         let mut bytes = Vec::new();
         let result = self.read_to_end(&mut bytes);
-        match std::str::from_utf8(&bytes) {
+        match String::from_utf8(bytes) {
             Ok(text) => {
-                output.push_str(text);
+                // Reuse a full buffer without retaining chunk-sized slack for small reads.
+                if output.capacity() == 0 && text.len() == text.capacity() {
+                    *output = text;
+                } else {
+                    output.push_str(&text);
+                }
                 result
             }
             Err(_) => result.and_then(|_| Err(io::ErrorKind::InvalidData.into())),
