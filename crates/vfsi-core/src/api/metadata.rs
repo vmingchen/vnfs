@@ -11,9 +11,13 @@ struct AttrsFlags {
 
 /// Select metadata fields and whether to follow the final symlink.
 /// Ancestor symlinks use ordinary backend path-resolution semantics.
-/// ```compile_fail
+/// To inspect the link itself, disable following the final symlink.
+///
+/// ```
 /// use vfsi_core::api::AttrsOptions;
-/// AttrsOptions::new().with_follow_symlinks(false);
+///
+/// let options = AttrsOptions::new().with_follow_final_symlink(false);
+/// assert!(!options.follow_final_symlink());
 /// ```
 #[derive(Clone, Copy, Debug)]
 #[must_use = "configuration and requests have no effect until used"]
@@ -22,6 +26,12 @@ pub struct AttrsOptions {
     required: crate::api::Attributes,
     flags: AttrsFlags,
 }
+impl From<crate::api::Attributes> for AttrsOptions {
+    fn from(fields: crate::api::Attributes) -> Self {
+        Self::follow(fields)
+    }
+}
+
 impl Default for AttrsOptions {
     fn default() -> Self {
         Self {
@@ -56,6 +66,12 @@ impl AttrsOptions {
     pub fn with_required_fields(mut self, fields: crate::api::Attributes) -> Self {
         self.required = fields;
         self
+    }
+    /// Require every field currently requested by this query on `VfsiExt`.
+    /// Raw `Vfsi` operations leave validation to the caller.
+    /// Call this after selecting fields. Later additions remain optional.
+    pub fn require_all(self) -> Self {
+        self.with_required_fields(self.fields())
     }
     pub fn required_fields(self) -> crate::api::Attributes {
         self.required

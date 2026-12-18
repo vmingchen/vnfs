@@ -179,7 +179,7 @@ async fn set_info_on_connection(
         let responses = connection
             .execute_compound(&operations)
             .await
-            .map_err(|error| request_wire_error(error, Some(0)))?;
+            .map_err(request_wire_error)?;
         let OpenCompoundResponseState {
             file_id,
             operation_responses,
@@ -191,7 +191,7 @@ async fn set_info_on_connection(
             operations.len(),
             compound_file_id,
             compound_close_status,
-            |error| smb_error(error, 0),
+            smb_error,
             || tree.retire(),
         )
         .map_err(|cause| wire_failure(cause, None))?;
@@ -219,8 +219,8 @@ pub(super) fn finish_set_info(
     close: OpResult<()>,
 ) -> OpResult<()> {
     let result = response
-        .map_err(|error| smb_error(error, 0))
-        .and_then(|frame| require_status(&frame, Command::SetInfo, 0));
+        .map_err(smb_error)
+        .and_then(|frame| require_status(&frame, Command::SetInfo));
     match result {
         Ok(()) => close.map_err(after_prior_dispatch),
         Err(cause) => Err(merge_cleanup_failure(wire_failure(cause, None), close)),
@@ -258,7 +258,7 @@ pub(super) async fn open_close_on_connection(
         let responses = connection
             .execute_compound(&operations)
             .await
-            .map_err(|error| request_wire_error(error, Some(0)))?;
+            .map_err(request_wire_error)?;
         let mut is_reparse_point = false;
         let OpenCompoundResponseState {
             file_id,
@@ -274,7 +274,7 @@ pub(super) async fn open_close_on_connection(
                 Ok(opened.file_id)
             },
             compound_close_status,
-            |error| smb_error(error, 0),
+            smb_error,
             || tree.retire(),
         )
         .map_err(|cause| wire_failure(cause, None))?;
@@ -355,7 +355,7 @@ async fn concurrent_file_identity_inner(
     let responses = connection
         .execute_compound(&operations)
         .await
-        .map_err(|error| request_wire_error(error, Some(0)))?;
+        .map_err(request_wire_error)?;
     let OpenCompoundResponseState {
         file_id,
         operation_responses,
@@ -367,7 +367,7 @@ async fn concurrent_file_identity_inner(
         operations.len(),
         compound_file_id,
         compound_close_status,
-        |error| smb_error(error, 0),
+        smb_error,
         || tree.retire(),
     )
     .map_err(wire)?;
@@ -379,10 +379,10 @@ async fn concurrent_file_identity_inner(
                 .into_iter()
                 .next()
                 .expect("complete compound contains QUERY_INFO response")
-                .map_err(|error| smb_error(error, 0))?;
-            require_status(&response, Command::QueryInfo, 0)?;
+                .map_err(smb_error)?;
+            require_status(&response, Command::QueryInfo)?;
             let response = QueryInfoResponse::unpack(&mut ReadCursor::new(&response.body))
-                .map_err(|error| smb_error(error, 0))?;
+                .map_err(smb_error)?;
             let bytes: [u8; 8] = response
                 .output_buffer
                 .get(..8)
@@ -457,8 +457,8 @@ pub(super) async fn flush_file(
     let frame = connection
         .execute(Command::Flush, &FlushRequest { file_id }, Some(tree_id))
         .await
-        .map_err(|error| request_wire_error(error, Some(0)))?;
-    require_status(&frame, Command::Flush, 0).map_err(|error| wire_failure(error, None))
+        .map_err(request_wire_error)?;
+    require_status(&frame, Command::Flush).map_err(|error| wire_failure(error, None))
 }
 
 pub(super) fn is_path_read_reconnect_error(cause: &std::io::Error) -> bool {
@@ -477,9 +477,9 @@ pub(super) fn wire_failure(cause: std::io::Error, progress: Option<IoProgress>) 
 }
 
 /// Credit acquisition fails before the SDK submits the request.
-pub(super) fn request_wire_error(error: SmbError, index: Option<usize>) -> OpError {
+pub(super) fn request_wire_error(error: SmbError) -> OpError {
     let unsent = matches!(error, SmbError::CreditStarvation { .. });
-    let cause = smb_error(error, index);
+    let cause = smb_error(error);
     if unsent {
         OpError::not_attempted(cause)
     } else {
@@ -489,7 +489,7 @@ pub(super) fn request_wire_error(error: SmbError, index: Option<usize>) -> OpErr
 
 pub(super) fn write_dispatch_error(error: SmbError, written: usize) -> OpError {
     let unsent = matches!(error, SmbError::CreditStarvation { .. });
-    let cause = smb_error(error, 0);
+    let cause = smb_error(error);
     if unsent {
         unsent_write_error(cause, written)
     } else {
@@ -685,7 +685,7 @@ pub(super) async fn concurrent_compound_read_inner(
     let responses = connection
         .execute_compound(&operations)
         .await
-        .map_err(|error| request_wire_error(error, Some(0)))?;
+        .map_err(request_wire_error)?;
     let OpenCompoundResponseState {
         file_id,
         operation_responses,
@@ -697,15 +697,15 @@ pub(super) async fn concurrent_compound_read_inner(
         operations.len(),
         compound_file_id,
         compound_close_status,
-        |error| smb_error(error, 0),
+        smb_error,
         || tree.retire(),
     )
     .map_err(|error| wire_failure(error, None))?;
     // A missing CLOSE does not invalidate the already-validated READ slot.
     // Still return a structural error, carrying those confirmed bytes.
     let data = match operation_responses.into_iter().next() {
-        Some(Ok(response)) => decode_read_response(&response, length, 0),
-        Some(Err(error)) => Err(smb_error(error, 0)),
+        Some(Ok(response)) => decode_read_response(&response, length),
+        Some(Err(error)) => Err(smb_error(error)),
         None => Err(cardinality_error
             .take()
             .unwrap_or_else(|| compound_cardinality_error(1, operations.len()))),
@@ -729,10 +729,10 @@ pub(super) fn decode_write_flush(
         let response = responses
             .next()
             .ok_or_else(|| compound_cardinality_error(1, 4))?
-            .map_err(|error| smb_error(error, 0))?;
-        require_status(&response, Command::Write, 0)?;
+            .map_err(smb_error)?;
+        require_status(&response, Command::Write)?;
         let count = WriteResponse::unpack(&mut ReadCursor::new(&response.body))
-            .map_err(|error| smb_error(error, 0))?
+            .map_err(smb_error)?
             .count as usize;
         if count > requested_length {
             return Err(vfsi_core::internal::errors::invalid_reply(
@@ -749,8 +749,8 @@ pub(super) fn decode_write_flush(
             let response = responses
                 .next()
                 .ok_or_else(|| compound_cardinality_error(2, 4))?
-                .map_err(|error| smb_error(error, 0))?;
-            require_status(&response, Command::Flush, 0)
+                .map_err(smb_error)?;
+            require_status(&response, Command::Flush)
         })();
         flush
             .map(|()| written)
@@ -840,7 +840,7 @@ pub(super) async fn concurrent_compound_write_inner(
     let responses = connection
         .execute_compound(&operations)
         .await
-        .map_err(|error| request_wire_error(error, Some(0)))?;
+        .map_err(request_wire_error)?;
     let OpenCompoundResponseState {
         file_id,
         operation_responses,
@@ -858,7 +858,7 @@ pub(super) async fn concurrent_compound_write_inner(
             compound_file_id(response)
         },
         compound_close_status,
-        |error| smb_error(error, 0),
+        smb_error,
         || tree.retire(),
     )
     .map_err(|cause| write_wire_error(cause, 0))?;
@@ -897,11 +897,7 @@ pub(super) fn normalize_server(server: &str) -> String {
     }
 }
 
-pub(super) fn checked_read_data(
-    data: Vec<u8>,
-    requested: usize,
-    _index: usize,
-) -> VfResult<Vec<u8>> {
+pub(super) fn checked_read_data(data: Vec<u8>, requested: usize) -> VfResult<Vec<u8>> {
     if data.len() > requested {
         return Err(vfsi_core::internal::errors::transport(
             vfsi_core::TransportKind::InvalidReply,
@@ -917,16 +913,14 @@ pub(super) fn checked_read_data(
 pub(super) fn decode_read_response(
     frame: &smb2::client::Frame,
     requested: usize,
-    index: usize,
 ) -> VfResult<Vec<u8>> {
-    require_command(frame, Command::Read, index)?;
+    require_command(frame, Command::Read)?;
     if frame.header.status == NtStatus::END_OF_FILE {
         return Ok(Vec::new());
     }
-    require_status(frame, Command::Read, index)?;
-    let response = ReadResponse::unpack(&mut ReadCursor::new(&frame.body))
-        .map_err(|error| smb_error(error, index))?;
-    checked_read_data(response.data, requested, index)
+    require_status(frame, Command::Read)?;
+    let response = ReadResponse::unpack(&mut ReadCursor::new(&frame.body)).map_err(smb_error)?;
+    checked_read_data(response.data, requested)
 }
 
 pub(super) fn credit_charge(bytes: usize) -> u16 {
@@ -934,11 +928,7 @@ pub(super) fn credit_charge(bytes: usize) -> u16 {
     u16::try_from(charge).unwrap_or(u16::MAX).max(1)
 }
 
-pub(super) fn require_command(
-    frame: &smb2::client::Frame,
-    command: Command,
-    _index: usize,
-) -> VfResult<()> {
+pub(super) fn require_command(frame: &smb2::client::Frame, command: Command) -> VfResult<()> {
     if frame.header.command != command {
         return Err(vfsi_core::internal::errors::invalid_reply(format!(
             "SMB response command {:?}, expected {command:?}",
@@ -948,29 +938,22 @@ pub(super) fn require_command(
     Ok(())
 }
 
-pub(super) fn require_status(
-    frame: &smb2::client::Frame,
-    command: Command,
-    index: usize,
-) -> VfResult<()> {
-    require_command(frame, command, index)?;
+pub(super) fn require_status(frame: &smb2::client::Frame, command: Command) -> VfResult<()> {
+    require_command(frame, command)?;
     if frame.header.status == NtStatus::SUCCESS {
         Ok(())
     } else {
-        Err(smb_error(
-            SmbError::Protocol {
-                status: frame.header.status,
-                command,
-            },
-            index,
-        ))
+        Err(smb_error(SmbError::Protocol {
+            status: frame.header.status,
+            command,
+        }))
     }
 }
 
 // The compound decoder validates the returned FileId before using it.
 fn compound_create(frame: &smb2::client::Frame) -> VfResult<CreateResponse> {
-    require_status(frame, Command::Create, 0)?;
-    CreateResponse::unpack(&mut ReadCursor::new(&frame.body)).map_err(|error| smb_error(error, 0))
+    require_status(frame, Command::Create)?;
+    CreateResponse::unpack(&mut ReadCursor::new(&frame.body)).map_err(smb_error)
 }
 
 fn compound_file_id(frame: &smb2::client::Frame) -> VfResult<FileId> {
@@ -978,17 +961,16 @@ fn compound_file_id(frame: &smb2::client::Frame) -> VfResult<FileId> {
 }
 
 pub(super) fn compound_close_status(frame: &smb2::client::Frame) -> OpResult<()> {
-    require_status(frame, Command::Close, 0).map_err(|cause| wire_failure(cause, None))
+    require_status(frame, Command::Close).map_err(|cause| wire_failure(cause, None))
 }
 
 /// Validate and decode a standalone CREATE reply. An InvalidReply leaves
 /// cleanup ownership unknown, so the caller must retire the original session.
 pub(super) fn decode_standalone_create(
     frame: &smb2::client::Frame,
-    index: usize,
     select_body: impl FnOnce(&[u8]) -> &[u8],
 ) -> VfResult<CreateResponse> {
-    require_status(frame, Command::Create, index)?;
+    require_status(frame, Command::Create)?;
     let response = CreateResponse::unpack(&mut ReadCursor::new(select_body(&frame.body)))
         .map_err(|error| vfsi_core::internal::errors::invalid_reply(error.to_string()))?;
     validate_create_file_id(response.file_id)?;
@@ -1109,12 +1091,11 @@ pub(super) fn collect_compound(
     }
     responses
         .into_iter()
-        .map(|result| result.map_err(|error| smb_error(error, 0)))
+        .map(|result| result.map_err(smb_error))
         .collect()
 }
 
-pub(super) fn smb_error(error: SmbError, index: impl Into<Option<usize>>) -> std::io::Error {
-    let _index = index.into();
+pub(super) fn smb_error(error: SmbError) -> std::io::Error {
     if let SmbError::DfsReferralRequired { path }
     | SmbError::DfsTargetNotAllowed { path, .. }
     | SmbError::DfsTargetUnreachable { path, .. } = &error
@@ -1153,7 +1134,7 @@ pub(super) fn smb_error(error: SmbError, index: impl Into<Option<usize>>) -> std
     vfsi_core::internal::errors::transport(kind, error.to_string())
 }
 
-pub(super) fn validate_create_mode(flags: i32, mode: u32, _index: usize) -> VfResult<()> {
+pub(super) fn validate_create_mode(flags: i32, mode: u32) -> VfResult<()> {
     if flags & libc::O_CREAT != 0 && mode & 0o7777 != 0o666 {
         return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
     }
@@ -1162,8 +1143,8 @@ pub(super) fn validate_create_mode(flags: i32, mode: u32, _index: usize) -> VfRe
 
 #[cfg(test)]
 pub(super) fn validate_open_modes(flags: &[i32], modes: &[u32]) -> VfRes {
-    for (index, (&flags, &mode)) in flags.iter().zip(modes).enumerate() {
-        validate_create_mode(flags, mode, index)?;
+    for (&flags, &mode) in flags.iter().zip(modes) {
+        validate_create_mode(flags, mode)?;
     }
     Ok(())
 }

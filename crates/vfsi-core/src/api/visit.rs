@@ -34,16 +34,13 @@ struct VisitFlags {
 }
 
 /// Shared directory traversal policy for collection and paged visiting.
-/// Defaults to immediate children only. Collection retains native batching;
-/// visiting delivers owned directory pages incrementally through callbacks.
+/// `VfsiExt` list helpers always return immediate children. Tree helpers and
+/// `walk_ordered` always recurse. Other walks default to immediate children.
+/// Collection retains native batching. Page callbacks receive one owned page at a time.
 /// Unspecified budgets inherit the client's resource limits.
-/// Require no symlink components when false; metadata's final-component
-/// option has a deliberately different name.
-///
-/// ```compile_fail
-/// use vfsi_core::api::ListDirOptions;
-/// ListDirOptions::new().with_follow_symlinks(false);
-/// ```
+/// Use [`Self::with_allow_symlink_components`] to control symlinks in the path.
+/// For a metadata query, [`crate::api::AttrsOptions::with_follow_final_symlink`]
+/// controls only the final component.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[must_use = "configuration and requests have no effect until used"]
 pub struct ListDirOptions {
@@ -86,7 +83,8 @@ impl ListDirOptions {
         Self::new().with_recursive(true)
     }
 
-    /// Descend into directories, without following entry symlinks.
+    /// Control recursion for `walk`, `walk_with_errors`, `walk_entries`,
+    /// `walk_pages` and `vlistdirs`. Descent never follows entry symlinks.
     pub const fn with_recursive(mut self, value: bool) -> Self {
         self.flags.set_recursive(value);
         self
@@ -145,6 +143,12 @@ impl ListDirOptions {
     pub const fn with_required_fields(mut self, fields: Attributes) -> Self {
         self.required = fields;
         self
+    }
+    /// Require every requested field on each `VfsiExt` entry, including `MODE`.
+    /// Raw `Vfsi` operations leave validation to the caller.
+    /// Call this after selecting fields. Later additions remain optional.
+    pub fn require_all(self) -> Self {
+        self.with_required_fields(self.fields())
     }
     pub const fn required_fields(self) -> Attributes {
         self.required
@@ -249,18 +253,14 @@ impl ListDirOptions {
 
 /// Event-walk presentation policy, separate from native directory-page options.
 /// Sorting and lifecycle events buffer complete bounded directory listings.
+/// Pass these options to [`super::VfsiExt::walk`]. For paged listings with
+/// [`super::Vfsi::vlistdirs`], pass [`ListDirOptions`] directly.
 ///
-/// ```compile_fail
-/// use vfsi_core::api::ListDirOptions;
-/// ListDirOptions::new().with_sort_by_name(true);
 /// ```
-/// ```compile_fail
-/// use vfsi_core::api::{Vfsi, WalkOptions, ListDirOptions};
-/// fn invalid(fs: &impl Vfsi) {
-///     fs.vlistdirs(&["/"], WalkOptions::new(ListDirOptions::new()), |_, _| {
-///         Ok(std::ops::ControlFlow::Continue(()))
-///     }).unwrap();
-/// }
+/// use vfsi_core::api::{ListDirOptions, WalkOptions};
+///
+/// let options = WalkOptions::new(ListDirOptions::tree()).with_sort_by_name(true);
+/// assert!(options.sort_by_name());
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[must_use = "configuration and requests have no effect until used"]

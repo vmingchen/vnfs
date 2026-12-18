@@ -145,7 +145,7 @@ fn read_once(
     let mut bytes = 0u64;
     let mut chunks = 0u64;
     let started = Instant::now();
-    client.read_stream_with_options(
+    client.stream_with_options(
         path,
         StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(chunk_size).unwrap()),
         |_, data| {

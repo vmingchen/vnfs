@@ -40,7 +40,7 @@ pub(super) struct NfsChildDirectoryCursor {
 /// `fh` addresses the directory itself (for READDIR and child LOOKUPs), while
 /// `parent`/`name` address its entry in the parent for the final REMOVE. No
 /// path is re-resolved after the operand's parent is resolved once. A `None`
-/// parent keeps the directory (used by [`VectorBackend::remove_dir_contents_path_impl`]).
+/// parent retains the root when emptying a tree by path or open handle.
 pub(super) struct RemoveDir {
     pub(super) fh: NfsFh,
     pub(super) parent: Option<NfsFh>,

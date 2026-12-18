@@ -25,14 +25,14 @@ use vfsi_core::{
     VF_CAP_HARDLINKS, VF_CAP_LSTAT, VF_CAP_NON_UTF8_PATHS, VF_CAP_POSIX_METADATA,
     VF_CAP_SERVER_COPY, VF_CAP_SYMLINKS, VfAttrs, VfOffset, VfType, WriteOp, WriteOutput,
 };
-#[cfg(feature = "dummy")]
-use vfsi_local::LocalBackend;
 #[cfg(feature = "nfs-rpcsec-gss")]
 use vfsi_nfs::RpcsecGssProtection;
 #[cfg(feature = "nfs")]
 use vfsi_nfs::compound::{compound_stats, rpc_stats};
 #[cfg(feature = "nfs")]
 use vfsi_nfs::{NfsAuth, NfsClientBuilder};
+#[cfg(feature = "dummy")]
+use vfsi_posix::PosixBackend;
 #[cfg(feature = "smb")]
 use vfsi_smb::{SmbConnectOptions, SmbVecFs};
 use vfsi_sync::{ListDirOptions, ReadAllOptions};
@@ -3637,14 +3637,14 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
     }
 }
 #[cfg(feature = "dummy")]
-impl BindingBackend for LocalBackend {
+impl BindingBackend for PosixBackend {
     fn listdir_following_path(
         &mut self,
         path: &Path,
         masks: AttrMask,
         budget: &mut vfsi_core::internal::TraversalBudget,
     ) -> vfsi_core::VfResult<Vec<VfAttrs>> {
-        LocalBackend::listdir_following_path(self, path, masks, budget)
+        PosixBackend::listdir_following_path(self, path, masks, budget)
     }
 
     fn remove_typed(
@@ -3655,7 +3655,7 @@ impl BindingBackend for LocalBackend {
         self.remove_entries(files, Some(directories))
     }
     fn directory_ignores_case(&mut self, path: &Path) -> std::io::Result<bool> {
-        LocalBackend::directory_ignores_case(self, path)
+        PosixBackend::directory_ignores_case(self, path)
     }
 
     fn copy_extents_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {

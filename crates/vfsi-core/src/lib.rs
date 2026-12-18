@@ -8,7 +8,7 @@
 //!
 //! ```no_run
 //! use vfsi_core::{Vfsi, VfsiExt};
-//! fn load_parts(fs: &impl Vfsi) -> std::result::Result<Vec<Vec<u8>>, vfsi_core::IndexedError> {
+//! fn load_parts(fs: &impl Vfsi) -> vfsi_core::BatchResult<Vec<Vec<u8>>> {
 //!     fs.read_files(&["/file-1", "/file-2"])
 //! }
 //! ```
@@ -20,6 +20,10 @@
 
 mod error;
 mod outcome;
+/// A batch that returns all values on success or one [`IndexedError`] on failure.
+/// Other operations may have succeeded. Use [`VecResult`] for per-input outcomes.
+pub type BatchResult<T> = std::result::Result<T, IndexedError>;
+
 pub use outcome::{FailureState, IoProgress, OpError, OpResult, VecResult};
 #[doc(hidden)]
 pub mod internal;
@@ -36,4 +40,4 @@ pub use types::*;
 
 /// Portable application contracts, operations, options, and extension workflows.
 pub mod api;
-pub use api::{AsTarget, DirHandle, FileHandle, MkDirOp, SetAttrsOp, Target, Vfsi, VfsiExt};
+pub use api::{AsTarget, CreateDirOp, DirHandle, FileHandle, SetAttrsOp, Target, Vfsi, VfsiExt};

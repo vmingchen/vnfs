@@ -50,28 +50,25 @@ impl ResolvePath {
     }
 }
 
-fn validate_terminal(path: &Path) -> Result<()> {
-    if vfsi_core::path::requires_directory(path)
-        || !matches!(
-            path.components().next_back(),
-            Some(std::path::Component::Normal(name)) if !name.as_encoded_bytes().contains(&0)
-        )
-    {
-        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-    }
-    Ok(())
-}
-
 fn terminal(path: &Path) -> Result<(&Path, &OsStr)> {
-    validate_terminal(path)?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    Ok((parent, name))
+    // Check the original spelling before components erase a trailing slash or dot.
+    if vfsi_core::path::requires_directory(path) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut parts = path.components();
+    let name = match parts.next_back() {
+        Some(std::path::Component::Normal(name)) if !name.as_encoded_bytes().contains(&0) => name,
+        _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+    };
+    let parent = parts.as_path();
+    Ok((
+        if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        },
+        name,
+    ))
 }
 
 /// Standalone local-to-root-relative path mapping. It owns no filesystem and
@@ -139,6 +136,7 @@ impl PathMapper {
         result.push(name);
         Ok(result)
     }
+
     /// Map a cohort, resolving each distinct parent once for no-follow operands.
     /// Follow mode retains ordinary per-operand canonicalization. This is a
     /// bounded caller-owned cohort, not a persistent path or metadata cache.
@@ -173,15 +171,27 @@ impl PathMapper {
         policy: ResolvePath,
     ) -> impl Iterator<Item = Result<PathBuf>> + 'a {
         // A cohort of siblings needs one canonical parent and no hash table.
+        // Keep a mapped prefix for in-root parents. Outside parents still need
+        // the per-name root check in map_terminal.
+        enum Parent {
+            Mapped(PathBuf),
+            Outside(PathBuf),
+        }
         let mut first_parent = None;
         let mut other_parents = std::collections::HashMap::new();
         paths.iter().map(move |path| {
             let path = path.as_ref();
-            if policy == ResolvePath::Follow {
+            if policy == ResolvePath::Follow || paths.len() == 1 {
                 return self.map(path, policy);
             }
             let (parent, name) = terminal(path)?;
-            let resolve = || std::fs::canonicalize(parent).map_err(|e| io_error(parent, e));
+            let resolve = || {
+                let host = std::fs::canonicalize(parent).map_err(|e| io_error(parent, e))?;
+                Ok::<_, Error>(match host.strip_prefix(&self.local_root) {
+                    Ok(suffix) => Parent::Mapped(Path::new("/").join(suffix)),
+                    Err(_) => Parent::Outside(host),
+                })
+            };
             let resolved = match &first_parent {
                 None => &first_parent.insert((parent, resolve()?)).1,
                 Some((first, resolved)) if *first == parent => resolved,
@@ -190,7 +200,16 @@ impl PathMapper {
                     Entry::Vacant(entry) => entry.insert(resolve()?),
                 },
             };
-            self.map_terminal(resolved, name)
+            match resolved {
+                Parent::Mapped(prefix) => {
+                    let mut path =
+                        PathBuf::with_capacity(prefix.as_os_str().len() + name.len() + 1);
+                    path.push(prefix);
+                    path.push(name);
+                    Ok(path)
+                }
+                Parent::Outside(host) => self.map_terminal(host, name),
+            }
         })
     }
 
@@ -295,7 +314,29 @@ impl<'a> OperandPaths<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::PathMapper;
+    use super::{PathMapper, terminal};
+    use std::path::Path;
+
+    #[test]
+    fn nofollow_splits_the_final_component_without_erasing_directory_requirements() {
+        for (path, parent) in [
+            ("file", "."),
+            ("./file", "."),
+            ("/file", "/"),
+            ("a//file", "a"),
+        ] {
+            assert_eq!(
+                terminal(Path::new(path)).unwrap(),
+                (Path::new(parent), std::ffi::OsStr::new("file"))
+            );
+        }
+        for path in ["", "/", "file/", "file/.", "file/..", "bad\0name"] {
+            assert_eq!(
+                terminal(Path::new(path)).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+    }
 
     #[test]
     fn validated_root_constructor_performs_no_filesystem_lookup() {

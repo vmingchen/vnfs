@@ -1,24 +1,26 @@
 [package]
 name = "vfsi-posix"
-version = "0.5.8"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "POSIX syscall executor and rooted filesystem backend for VFSI"
+description = "Rooted POSIX filesystem and shared local executor interface for VFSI"
 repository = "https://github.com/vmingchen/vnfs"
-keywords = ["filesystem", "vectorized", "posix", "vfsi"]
+keywords = ["filesystem", "vectorized", "posix", "local", "vfsi"]
 
 [features]
 default = []
-test-faults = ["vfsi-local/test-faults"]
+test-faults = ["vfsi-core/test-faults", "vfsi-sync/test-faults"]
 
 [dependencies]
+libc = { workspace = true }
 vfsi-core = { workspace = true }
-vfsi-local = { workspace = true }
 vfsi-sync = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+proptest = "1.12.0"
+vfsi-sync = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

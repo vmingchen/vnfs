@@ -3,20 +3,22 @@ use vnfs::directory::{Attributes, AttrsOptions};
 use vnfs::files::{Capabilities, Vfsi, VfsiExt};
 
 pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
+    check_plural_helpers(fs, directory);
     check_rename_results(fs, directory);
     check_copy_results(fs, directory);
+    check_replace(fs, directory);
     assert!(
         fs.capabilities().unwrap().contains(
             Capabilities::SYMLINKS | Capabilities::HARDLINKS | Capabilities::POSIX_METADATA
         )
     );
-    fs.vmkdir::<&str>(&[]).unwrap();
-    fs.symlink_batch::<&str, &str>(&[]).unwrap();
-    fs.hard_link_batch::<&str, &str>(&[]).unwrap();
-    assert!(fs.vreadlink::<&str>(&[]).unwrap().is_empty());
+    fs.vmkdir(&[] as &[vfsi_core::CreateDirOp<&str>]).unwrap();
+    fs.symlinks(&[] as &[(&str, &str)]).unwrap();
+    fs.hard_links(&[] as &[(&str, &str)]).unwrap();
+    assert!(fs.vreadlink(&[] as &[&str]).unwrap().is_empty());
 
     let directories: Vec<_> = (0..64)
-        .map(|i| vnfs::directory::MkDirOp::new(format!("{directory}/dir-{i}"), 0o700 | (i % 8)))
+        .map(|i| vnfs::directory::CreateDirOp::new(format!("{directory}/dir-{i}"), 0o700 | (i % 8)))
         .collect();
     fs.vmkdir(&directories)
         .map_err(vfsi_core::IndexedError::unattributed)
@@ -27,7 +29,7 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
         .unwrap();
     let paths: Vec<_> = directories.iter().map(|op| op.path()).collect();
     let attrs = fs
-        .attrs_batch(&paths, AttrsOptions::new().with_fields(Attributes::MODE))
+        .attrs_targets_with_options(&paths, AttrsOptions::new().with_fields(Attributes::MODE))
         .unwrap();
     assert_eq!(attrs.len(), directories.len());
     for (attrs, op) in attrs.iter().zip(&directories) {
@@ -57,11 +59,11 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
         .collect();
     let targets: Vec<_> = (0..64).map(|i| format!("file-{i}")).collect();
     let requests: Vec<_> = targets.iter().zip(&links).collect();
-    fs.symlink_batch(&requests).unwrap();
-    let read = fs.read_link_batch(&links).unwrap();
+    fs.symlinks(&requests).unwrap();
+    let read = fs.read_links(&links).unwrap();
     assert_eq!(read, targets.iter().map(PathBuf::from).collect::<Vec<_>>());
     for attrs in fs
-        .attrs_batch(&links, AttrsOptions::new().with_follow_final_symlink(false))
+        .attrs_targets_with_options(&links, AttrsOptions::new().with_follow_final_symlink(false))
         .unwrap()
     {
         assert!(attrs.is_symlink());
@@ -69,15 +71,15 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
 
     let hardlinks: Vec<_> = (0..64).map(|i| format!("{directory}/hard-{i}")).collect();
     let requests: Vec<_> = files.iter().zip(&hardlinks).collect();
-    fs.hard_link_batch(&requests).unwrap();
+    fs.hard_links(&requests).unwrap();
     let attrs = fs
-        .attrs_batch(
+        .attrs_targets_with_options(
             &files,
             AttrsOptions::new().with_fields(Attributes::FILEID | Attributes::NLINK),
         )
         .unwrap();
     let linked = fs
-        .attrs_batch(
+        .attrs_targets_with_options(
             &hardlinks,
             AttrsOptions::new().with_fields(Attributes::FILEID | Attributes::NLINK),
         )
@@ -95,7 +97,7 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
     // Hard-linking a symlink must link the symlink object rather than its target.
     let symlink_hard = format!("{directory}/hard-symbolic");
     fs.hard_link(&links[0], &symlink_hard).unwrap();
-    assert!(fs.symlink_attrs(&symlink_hard).unwrap().is_symlink());
+    assert!(fs.attrs_nofollow(&symlink_hard).unwrap().is_symlink());
     assert_eq!(fs.read_link(&symlink_hard).unwrap(), Path::new("file-0"));
 
     // Targets are data: retain non-UTF-8, relative, absolute and dangling text.
@@ -103,30 +105,30 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
     let raw = PathBuf::from(std::ffi::OsString::from_vec(b"../dangling-\xff".to_vec()));
     let raw_link = format!("{directory}/raw-link");
     let absolute_link = format!("{directory}/absolute-link");
-    fs.symlink_batch(&[
+    fs.symlinks(&[
         (&raw, &raw_link),
         (&PathBuf::from("/missing/../target"), &absolute_link),
     ])
     .unwrap();
     assert_eq!(
-        fs.read_link_batch(&[&raw_link, &absolute_link]).unwrap(),
+        fs.read_links(&[&raw_link, &absolute_link]).unwrap(),
         [raw.clone(), PathBuf::from("/missing/../target")]
     );
 
     // Native errors identify the original vector item, without replaying.
     let fresh = format!("{directory}/fresh-symbolic");
     let error = fs
-        .symlink_batch(&[("file-0", &fresh), ("file-1", &links[1])])
+        .symlinks(&[("file-0", &fresh), ("file-1", &links[1])])
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(error.cause().kind(), std::io::ErrorKind::AlreadyExists);
     let fresh_hard = format!("{directory}/fresh-hard");
     let error = fs
-        .hard_link_batch(&[(&files[0], &fresh_hard), (&files[1], &hardlinks[1])])
+        .hard_links(&[(&files[0], &fresh_hard), (&files[1], &hardlinks[1])])
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(error.cause().kind(), std::io::ErrorKind::AlreadyExists);
-    let error = fs.read_link_batch(&[&links[0], &files[0]]).unwrap_err();
+    let error = fs.read_links(&[&links[0], &files[0]]).unwrap_err();
     assert_eq!(error.index(), Some(1));
     // Rich results retain both sides of failures, including unchanged raw bytes.
     let missing = format!("{directory}/missing-link");
@@ -223,14 +225,14 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
         vec![b"contents".to_vec(); 2]
     );
     assert_eq!(
-        fs.symlink_attrs(&rejected_hard).unwrap_err().kind(),
+        fs.attrs_nofollow(&rejected_hard).unwrap_err().kind(),
         std::io::ErrorKind::NotFound
     );
     let new_dir = format!("{directory}/fresh-dir");
     let error = fs
         .vmkdir(&[
-            vnfs::directory::MkDirOp::new(std::path::Path::new(&new_dir), 0o711),
-            vnfs::directory::MkDirOp::new(directories[0].path(), 0o755),
+            vnfs::directory::CreateDirOp::new(std::path::Path::new(&new_dir), 0o711),
+            vnfs::directory::CreateDirOp::new(directories[0].path(), 0o755),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
         .and_then(|outcomes| {
@@ -247,8 +249,8 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
     let duplicate = format!("{directory}/duplicate-dir");
     let error = fs
         .vmkdir(&[
-            vnfs::directory::MkDirOp::new(&duplicate, 0o700),
-            vnfs::directory::MkDirOp::new(&duplicate, 0o755),
+            vnfs::directory::CreateDirOp::new(&duplicate, 0o700),
+            vnfs::directory::CreateDirOp::new(&duplicate, 0o755),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
         .and_then(|outcomes| {
@@ -266,10 +268,10 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
     let last = format!("{directory}/mixed-dir-last");
     let missing = format!("{directory}/missing-dir-parent/child");
     let dirs = [
-        vnfs::directory::MkDirOp::new(first.as_str(), 0o700),
-        vnfs::directory::MkDirOp::new(new_dir.as_str(), 0o755),
-        vnfs::directory::MkDirOp::new(missing.as_str(), 0o700),
-        vnfs::directory::MkDirOp::new(last.as_str(), 0o751),
+        vnfs::directory::CreateDirOp::new(first.as_str(), 0o700),
+        vnfs::directory::CreateDirOp::new(new_dir.as_str(), 0o755),
+        vnfs::directory::CreateDirOp::new(missing.as_str(), 0o700),
+        vnfs::directory::CreateDirOp::new(last.as_str(), 0o751),
     ];
     let results = fs.vmkdir(&dirs).unwrap();
     assert_eq!(results.len(), dirs.len());
@@ -298,7 +300,7 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
 fn check_rename_results(fs: &impl Vfsi, directory: &str) {
     use vnfs::{directory::RenameMode, error::FailureState};
     assert!(
-        fs.vrename::<&str, &str>(&[], RenameMode::Replace)
+        fs.vrename(&[] as &[(&str, &str)], RenameMode::Replace)
             .unwrap()
             .is_empty()
     );
@@ -311,7 +313,11 @@ fn check_rename_results(fs: &impl Vfsi, directory: &str) {
         (&one, b"old".as_slice()),
     ])
     .unwrap();
-    let pairs = [(&first, &one), (&missing, &two), (&last, &three)];
+    let pairs = [
+        (first.as_str(), &one),
+        (missing.as_str(), &two),
+        (last.as_str(), &three),
+    ];
     let results = fs.vrename(&pairs, RenameMode::Replace).unwrap();
     assert_eq!(results.len(), 3);
     assert!(results[0].is_ok() && results[2].is_ok());
@@ -336,7 +342,7 @@ fn check_rename_results(fs: &impl Vfsi, directory: &str) {
     );
     fs.write_files(&[(&first, b"again".as_slice()), (&last, b"later".as_slice())])
         .unwrap();
-    let error = fs.rename_batch(&pairs, RenameMode::Replace).unwrap_err();
+    let error = fs.rename_paths(&pairs).unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(fs.read(&one).unwrap(), b"again");
     assert_eq!(fs.read(&three).unwrap(), b"later");
@@ -344,7 +350,7 @@ fn check_rename_results(fs: &impl Vfsi, directory: &str) {
     let moved = path("moved-link");
     fs.symlink("rename-dst-last", &link).unwrap();
     fs.rename(&link, &moved).unwrap();
-    assert!(fs.symlink_attrs(&moved).unwrap().is_symlink());
+    assert!(fs.attrs_nofollow(&moved).unwrap().is_symlink());
     assert_eq!(fs.read_link(&moved).unwrap(), Path::new("rename-dst-last"));
     assert_eq!(fs.read(&three).unwrap(), b"later");
 }
@@ -352,7 +358,11 @@ fn check_rename_results(fs: &impl Vfsi, directory: &str) {
 fn check_copy_results(fs: &impl Vfsi, directory: &str) {
     use vnfs::{error::FailureState, files::CopyOptions};
     let options = CopyOptions::new();
-    assert!(fs.vcopy::<&str, &str>(&[], options).unwrap().is_empty());
+    assert!(
+        fs.vcopy(&[] as &[(&str, &str)], options)
+            .unwrap()
+            .is_empty()
+    );
     let path = |name| format!("{directory}/copy-{name}");
     let (first, missing, last) = (path("first"), path("missing"), path("last"));
     let (one, two, three) = (path("one"), path("two"), path("three"));
@@ -382,8 +392,63 @@ fn check_copy_results(fs: &impl Vfsi, directory: &str) {
     assert_eq!(fs.read(&three).unwrap(), b"three");
     assert_eq!(fs.read(&first).unwrap(), b"one");
     assert_eq!(fs.read(&last).unwrap(), b"three");
-    let error = fs.copy_batch(&pairs, options).unwrap_err();
+    let error = fs.copy_files_with_options(&pairs, options).unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(fs.read(&three).unwrap(), b"three");
     fs.copy(&first, &one).unwrap();
+}
+
+fn check_replace(fs: &impl Vfsi, directory: &str) {
+    use vnfs::files::{ReplaceOptions, SyncMode};
+    let path = |name: &str| format!("{directory}/replace-{name}");
+    let (a, b, link, original) = (path("a"), path("b"), path("link"), path("original"));
+    fs.replace(&a, b"original").unwrap();
+    fs.hard_link(&a, &original).unwrap();
+    fs.symlink("replace-a", &link).unwrap();
+    fs.replace_files_with_options(
+        &[(&a, &b"new"[..]), (&b, b""), (&link, b"separate")],
+        ReplaceOptions::new().with_sync(SyncMode::All),
+    )
+    .unwrap();
+    assert_eq!(fs.read(&original).unwrap(), b"original");
+    assert_eq!(fs.read(&a).unwrap(), b"new");
+    assert!(fs.read(&b).unwrap().is_empty());
+    assert!(!fs.attrs_nofollow(&link).unwrap().is_symlink());
+    assert_eq!(fs.read(&link).unwrap(), b"separate");
+    let missing = path("missing/child");
+    let error = fs
+        .replace_files(&[(&a, b"oops"), (&missing, b"oops")])
+        .unwrap_err();
+    assert_eq!(error.index(), Some(1));
+    assert_eq!(fs.read(&a).unwrap(), b"new");
+    for name in [a, b, link, original] {
+        fs.remove(name).unwrap();
+    }
+}
+
+fn check_plural_helpers(fs: &impl Vfsi, directory: &str) {
+    use vnfs::directory::{RemoveMode, RemoveOptions};
+    let dirs = ["first-dir", "second-dir"].map(|name| format!("{directory}/{name}"));
+    fs.create_dirs(&dirs).unwrap();
+    let paths = dirs.each_ref().map(|dir| format!("{dir}/child"));
+    fs.write(&paths[0], b"old contents").unwrap();
+    let files = fs.create_files(&paths).unwrap();
+    fs.close_files(files).unwrap();
+    assert!(
+        fs.attrs_targets(&paths)
+            .unwrap()
+            .iter()
+            .all(|attrs| attrs.len() == Some(0))
+    );
+    fs.close_files(fs.open_files(&paths).unwrap()).unwrap();
+    assert!(fs.remove_paths(&dirs).is_err());
+    fs.remove_paths_with_options(&dirs, RemoveOptions::new().with_mode(RemoveMode::Contents))
+        .unwrap();
+    assert!(
+        fs.attrs_targets(&dirs)
+            .unwrap()
+            .iter()
+            .all(|attrs| attrs.is_dir())
+    );
+    fs.remove_paths(&dirs).unwrap();
 }

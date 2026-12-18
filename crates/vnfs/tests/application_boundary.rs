@@ -216,8 +216,9 @@ fn auto_range_only_reads_keep_the_legacy_routing_allocation_cost() {
         .write_files(&[("/a", b"abc"), ("/b", b"def")])
         .unwrap();
     let paths = ["/a", "/b"];
-    let auto_files = auto.open_options().read(true).vopen(&paths).unwrap();
-    let files = mounted.open_options().read(true).vopen(&paths).unwrap();
+    let options = vnfs::files::OpenOptions::new().with_read(true);
+    let auto_files = auto.open_files_with_options(&paths, options).unwrap();
+    let files = mounted.open_files_with_options(&paths, options).unwrap();
     let auto_reads: Vec<_> = auto_files
         .iter()
         .map(|file| vnfs::files::ReadOp::range(file, 0, 3))
@@ -234,7 +235,7 @@ fn auto_range_only_reads_keep_the_legacy_routing_allocation_cost() {
     // success payload; scattering needs no partition or extra index vector.
     let routing_bytes = paths.len()
         * (std::mem::size_of::<vnfs::error::OpResult<vnfs::files::ReadOutput>>()
-            + std::mem::size_of::<vfsi_sync::FsRead<'_, vfsi_local::LocalBackend>>());
+            + std::mem::size_of::<vfsi_sync::FsRead<'_, vfsi_posix::PosixBackend>>());
     assert_eq!(cost.0, baseline.0 + 2);
     assert!(
         cost.1 <= baseline.1 + routing_bytes,
@@ -331,8 +332,8 @@ fn opaque_adapters_preserve_batch_allocations_and_borrowed_storage() {
     drop(writes);
     drop(raw_writes);
 
-    let ((), cost) = measured(|| mounted.close_batch(&mut files).unwrap());
-    let ((), raw_cost) = measured(|| raw.close_batch(&mut raw_files).unwrap());
+    let ((), cost) = measured(|| mounted.close_files(&mut files).unwrap());
+    let ((), raw_cost) = measured(|| raw.close_files(&mut raw_files).unwrap());
     assert_eq!(cost, raw_cost);
     assert!(files.iter().all(|file| file.is_closed()));
     let mut buffers = [[0; 7]; 3];
@@ -361,13 +362,7 @@ fn opaque_adapters_preserve_batch_allocations_and_borrowed_storage() {
     assert!(buffers.iter().all(|buffer| buffer == b"payload"));
     mounted.close_files(reopened).unwrap();
     raw.vclose_owned(raw_reopened).unwrap();
-    mounted
-        .remove_batch(
-            &paths,
-            vnfs::directory::RemoveMode::Entry,
-            Default::default(),
-        )
-        .unwrap();
+    mounted.remove_paths(&paths).unwrap();
 }
 
 #[test]
@@ -377,10 +372,12 @@ fn opaque_requests_preserve_owner_preflight_and_error_sources() {
     let other = Posix::new(root.path()).unwrap();
     owner.write("/a", b"original").unwrap();
     let mut file = owner
-        .open_options()
-        .read(true)
-        .write(true)
-        .open("/a")
+        .open_with_options(
+            "/a",
+            vnfs::files::OpenOptions::new()
+                .with_read(true)
+                .with_write(true),
+        )
         .unwrap();
     let (request, allocations) = measured(|| vnfs::files::WriteOp::at(&file, 0, b"changed"));
     assert_eq!(allocations, (0, 0));
@@ -396,9 +393,9 @@ fn opaque_requests_preserve_owner_preflight_and_error_sources() {
             .unwrap(),
         b"original"
     );
-    assert!(other.close_batch(std::slice::from_mut(&mut file)).is_err());
+    assert!(other.close_files(std::slice::from_mut(&mut file)).is_err());
     assert!(!file.is_closed());
-    owner.close_batch(std::slice::from_mut(&mut file)).unwrap();
+    owner.close_files(std::slice::from_mut(&mut file)).unwrap();
     assert!(file.is_closed());
     let error = std::io::Read::read(&mut owner.std_io(&file), &mut [0; 1]).unwrap_err();
     assert_eq!(
@@ -425,7 +422,7 @@ fn handles_remain_send_sync_and_clients_remain_cheaply_cloneable() {
     assert_eq!(allocations, (0, 0), "client clone must share its backend");
     client.write("/shared", b"data").unwrap();
     let mut file = client.open("/shared").unwrap();
-    clone.close_batch(std::slice::from_mut(&mut file)).unwrap();
+    clone.close_files(std::slice::from_mut(&mut file)).unwrap();
     assert!(
         file.is_closed(),
         "clones must retain the same ownership identity"

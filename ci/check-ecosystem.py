@@ -20,9 +20,14 @@ REPOSITORY_PREFIXES = {
 }
 
 
+def matches_integer(value: object, expected: int) -> bool:
+    # TOML booleans and floats compare equal to some integers in Python.
+    return type(value) is int and value == expected
+
+
 def main() -> None:
     data = tomllib.loads(REGISTRY.read_text())
-    if data.get("schema_version") != 1:
+    if not matches_integer(data.get("schema_version"), 1):
         raise SystemExit("ecosystem registry must use schema_version = 1")
 
     components = data.get("component", [])
@@ -66,44 +71,46 @@ def main() -> None:
             raise SystemExit(f"{identifier}: missing compatibility test {test_path}")
 
         abi = component.get("vfsi_c_abi")
-        if not isinstance(abi, int) or abi < 0:
+        if type(abi) is not int or abi < 0:
             raise SystemExit(f"{identifier}: vfsi_c_abi must be a non-negative integer")
 
     ports = {c['id']: c['revision'] for c in components if c['kind'] == 'application-port'}
     if set(ports) != {'coreutils', 'findutils', 'git', 'rsync'}:
         raise SystemExit('register all four current application ports')
     baseline = tomllib.loads((ROOT / 'ecosystem/versions.toml').read_text())
-    if baseline.get('schema_version') != 1 or baseline['platform']['canonical'] != CANONICAL:
+    if not matches_integer(baseline.get('schema_version'), 1) or baseline['platform']['canonical'] != CANONICAL:
         raise SystemExit('invalid baseline schema or canonical repository')
     if baseline['platform']['mirror'] != 'https://github.com/vfsi/vfsi':
         raise SystemExit('invalid platform mirror')
     if baseline['ports'] != ports:
         raise SystemExit('version manifest port revisions differ from the registry')
     versions = {'rust': {}, 'python': {}}
-    for path in [*ROOT.glob('crates/*/Cargo.toml'), ROOT / 'bindings/c/Cargo.toml']:
+    for path in ROOT.glob('crates/*/Cargo.toml'):
         package = tomllib.loads(path.read_text())['package']
         if package.get('publish') is not False:
-            section = baseline['c'] if package['name'] == 'vfsi-c' else baseline['rust'][package['name']]
-            if tuple(map(int, section['version'].split('.'))) > tuple(map(int, package['version'].split('.'))):
-                raise SystemExit(f"{package['name']}: baseline version exceeds source")
-            if package['name'] != 'vfsi-c':
-                versions['rust'][package['name']] = package['version']
+            versions['rust'][package['name']] = package['version']
     for path in ROOT.glob('adapters/*/pyproject.toml'):
         package = tomllib.loads(path.read_text()).get('project', {})
         if 'version' in package:
             versions['python'][package['name']] = package['version']
+    sdk = tomllib.loads((ROOT / 'bindings/c/Cargo.toml').read_text())['package']
+
+    def check_version(name, published, source):
+        if tuple(map(int, published.split('.'))) > tuple(map(int, source.split('.'))):
+            raise SystemExit(f'{name}: baseline version exceeds source')
+
+    check_version(sdk['name'], baseline['c']['version'], sdk['version'])
     for language, expected in versions.items():
         if set(baseline[language]) != set(expected):
             raise SystemExit(f'baseline {language} packages differ from manifests')
         for name, version in expected.items():
-            if tuple(map(int, baseline[language][name]['version'].split('.'))) > tuple(map(int, version.split('.'))):
-                raise SystemExit(f'{name}: baseline version exceeds source')
+            check_version(name, baseline[language][name]['version'], version)
     revisions = [baseline['platform']['code_revision'], baseline['c']['revision'],
                  baseline['c']['scoped_identity_revision'],
                  *(p['revision'] for group in versions for p in baseline[group].values())]
     if any(SHA.fullmatch(rev) is None for rev in revisions):
         raise SystemExit('baseline revisions must be full Git SHAs')
-    if baseline['c']['package'] != 'vfsi-c' or baseline['c']['abi'] != 3:
+    if baseline['c']['package'] != sdk['name'] or sdk['name'] != 'vfsi-c' or not matches_integer(baseline['c']['abi'], 3):
         raise SystemExit('invalid C package/ABI baseline')
     print(f"validated {len(components)} ecosystem components and package baseline")
 

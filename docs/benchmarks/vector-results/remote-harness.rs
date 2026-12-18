@@ -58,7 +58,7 @@ fn run(
         #[cfg(feature = "before")]
         fs.vclose(&mut files[32..33]).unwrap();
         #[cfg(not(feature = "before"))]
-        fs.close_batch(&mut files[32..33]).unwrap();
+        fs.close_files(&mut files[32..33]).unwrap();
     }
     for _ in 0..10 {
         let _ = std::hint::black_box(fs.vread(

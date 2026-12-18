@@ -39,9 +39,13 @@ fn transfers_and_statistics_on_nfsv41_and_nfsv42() {
                 .map_err(vfsi_core::IndexedError::into_cause)?;
             let destination = format!("{root}/no-replace");
             let error = fs
-                .rename_batch(&[(&src, &destination)], RenameMode::NoReplace)
+                .rename_paths_with_options(&[(&src, &destination)], RenameMode::NoReplace)
                 .unwrap_err();
             assert_eq!(error.cause().kind(), std::io::ErrorKind::Unsupported);
+            let error = fs
+                .rename_with_options(&src, &destination, RenameMode::NoReplace)
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
             // Default conflict-safe copying uses bounded descriptor vectors.
             let s = copy_tree(
                 &fs,
@@ -181,7 +185,7 @@ fn transfers_and_statistics_on_nfsv41_and_nfsv42() {
 
             Ok(())
         })();
-        let cleanup = fs.remove_dir_all(&root);
+        let cleanup = fs.remove_tree(&root);
         operation.unwrap();
         cleanup.unwrap();
     }

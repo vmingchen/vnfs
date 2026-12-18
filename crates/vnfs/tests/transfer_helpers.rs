@@ -106,9 +106,9 @@ impl Vfsi for Harness {
     fn capabilities(&self) -> Result<Capabilities> {
         self.fs.capabilities()
     }
-    fn vsetattrs<P: AsTarget<Self::File>>(
+    fn vsetattrs(
         &self,
-        targets: &[SetAttrsOp<P>],
+        targets: &[SetAttrsOp<impl AsTarget<Self::File>>],
     ) -> vfsi_core::VecResult<()> {
         assert!(
             targets
@@ -122,25 +122,22 @@ impl Vfsi for Harness {
         self.calls.borrow_mut().syncs.push((mode, files.len()));
         self.fs.vfsync(files, mode)
     }
-    fn vstatfs<P: AsTarget<Self::File>>(
+    fn vstatfs(
         &self,
-        targets: &[P],
+        targets: &[impl AsTarget<Self::File>],
     ) -> vfsi_core::VecResult<FilesystemStats> {
         self.fs.vstatfs(targets)
     }
-    fn vsymlink<P: AsRef<Path>, Q: AsRef<Path>>(
-        &self,
-        pairs: &[(P, Q)],
-    ) -> vfsi_core::VecResult<()> {
+    fn vsymlink(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> vfsi_core::VecResult<()> {
         self.fs.vsymlink(pairs)
     }
-    fn vreadlink<P: AsRef<Path>>(&self, paths: &[P]) -> vfsi_core::VecResult<std::path::PathBuf> {
+    fn vreadlink(&self, paths: &[impl AsRef<Path>]) -> vfsi_core::VecResult<std::path::PathBuf> {
         self.calls.borrow_mut().readlinks += paths.len();
         self.fs.vreadlink(paths)
     }
-    fn vhardlink<P: AsRef<Path>, Q: AsRef<Path>>(
+    fn vhardlink(
         &self,
-        pairs: &[(P, Q)],
+        pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
     ) -> vfsi_core::VecResult<()> {
         self.fs.vhardlink(pairs)
     }
@@ -159,9 +156,9 @@ impl Vfsi for Harness {
         self.fs.compare_routed_objects(pairs)
     }
 
-    fn vgetattrs<P: AsTarget<Self::File>>(
+    fn vgetattrs(
         &self,
-        p: &[P],
+        p: &[impl AsTarget<Self::File>],
         o: AttrsOptions,
     ) -> vfsi_core::VecResult<Attrs> {
         self.calls.borrow_mut().metadata.push(p.len());
@@ -420,12 +417,12 @@ impl Vfsi for Harness {
         }
         Ok(outcomes)
     }
-    fn vmkdir<P: AsRef<Path>>(&self, p: &[MkDirOp<P>]) -> vfsi_core::VecResult<()> {
+    fn vmkdir(&self, p: &[CreateDirOp<impl AsRef<Path>>]) -> vfsi_core::VecResult<()> {
         self.fs.vmkdir(p)
     }
-    fn vcopy<P: AsRef<Path>, Q: AsRef<Path>>(
+    fn vcopy(
         &self,
-        p: &[(P, Q)],
+        p: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: vnfs::files::CopyOptions,
     ) -> vfsi_core::VecResult<()> {
         self.calls.borrow_mut().copies += 1;
@@ -440,18 +437,13 @@ impl Vfsi for Harness {
         }
         Ok(results)
     }
-    fn vremove<P: AsRef<Path>>(
-        &self,
-        p: &[P],
-        m: RemoveMode,
-        o: RemoveOptions,
-    ) -> vfsi_core::VecResult<()> {
+    fn vremove(&self, p: &[impl AsRef<Path>], o: RemoveOptions) -> vfsi_core::VecResult<()> {
         self.calls.borrow_mut().removes += 1;
-        self.fs.vremove(p, m, o)
+        self.fs.vremove(p, o)
     }
-    fn vrename<P: AsRef<Path>, Q: AsRef<Path>>(
+    fn vrename(
         &self,
-        p: &[(P, Q)],
+        p: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: RenameMode,
     ) -> vnfs::VecResult<()> {
         use vnfs::error::OpError;
@@ -459,7 +451,7 @@ impl Vfsi for Harness {
         match self.fault.get() {
             Fault::PartialCrossDevice => {
                 self.fs
-                    .rename_batch(&[(p[0].0.as_ref(), p[0].1.as_ref())], options)
+                    .rename_paths_with_options(&[(p[0].0.as_ref(), p[0].1.as_ref())], options)
                     .map_err(vfsi_core::IndexedError::into_cause)?;
                 Ok((0..p.len())
                     .map(|index| {
@@ -475,7 +467,7 @@ impl Vfsi for Harness {
             }
             Fault::NonprefixCrossDevice => {
                 self.fs
-                    .rename_batch(
+                    .rename_paths_with_options(
                         &[
                             (p[0].0.as_ref(), p[0].1.as_ref()),
                             (p[2].0.as_ref(), p[2].1.as_ref()),
@@ -522,7 +514,7 @@ impl Vfsi for Harness {
             }
             Fault::LostRename => {
                 self.fs
-                    .rename_batch(p, options)
+                    .rename_paths_with_options(p, options)
                     .map_err(vfsi_core::IndexedError::into_cause)?;
                 Ok(p.iter()
                     .map(|_| {
@@ -557,9 +549,9 @@ impl Vfsi for Harness {
             _ => self.fs.vrename(p, options),
         }
     }
-    fn vlistdirs<P: AsRef<Path>, C: Into<vfsi_core::api::ListDirControl>>(
+    fn vlistdirs<C: Into<vfsi_core::api::ListDirControl>>(
         &self,
-        p: &[P],
+        p: &[impl AsRef<Path>],
         o: ListDirOptions,
         c: impl FnMut(usize, DirectoryListing) -> Result<C>,
     ) -> vfsi_core::VecResult<TraversalCompletion> {
@@ -629,9 +621,9 @@ impl Vfsi for Harness {
         }
         self.fs.vlistdirs(p, o, c)
     }
-    fn vstream<P: AsRef<Path>>(
+    fn vstream(
         &self,
-        p: &[P],
+        p: &[impl AsRef<Path>],
         o: StreamOptions,
         c: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
     ) -> vfsi_core::VecResult<StreamCompletion> {
@@ -2077,18 +2069,37 @@ fn bulk_move_renames_independent_roots_in_one_vector() {
 }
 
 #[test]
+fn rename_paths_replaces_existing_destinations_by_default() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = Posix::new(root.path()).unwrap();
+    fs.write_files(&[("/source", b"new"), ("/existing", b"old")])
+        .unwrap();
+    fs.create_dir("/dir").unwrap();
+    fs.rename_paths(&[("/source", "/existing"), ("/dir", "/moved")])
+        .unwrap();
+    assert_eq!(fs.read("/existing").unwrap(), b"new");
+    assert!(root.path().join("moved").is_dir());
+    assert!(!root.path().join("source").exists());
+    assert!(!root.path().join("dir").exists());
+}
+
+#[test]
 fn no_replace_is_atomic_and_reports_existing_destination() {
     let t = tempfile::tempdir().unwrap();
     let fs = Posix::new(t.path()).unwrap();
     std::fs::write(t.path().join("source"), b"source").unwrap();
     std::fs::write(t.path().join("exists"), b"existing").unwrap();
     let error = fs
-        .rename_batch(&[("/source", "/exists")], RenameMode::NoReplace)
+        .rename_paths_with_options(&[("/source", "/exists")], RenameMode::NoReplace)
         .unwrap_err();
     assert_eq!(error.cause().kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read(t.path().join("source")).unwrap(), b"source");
     assert_eq!(std::fs::read(t.path().join("exists")).unwrap(), b"existing");
-    fs.rename_batch(&[("/source", "/new")], RenameMode::NoReplace)
+    let error = fs
+        .rename_with_options("/source", "/exists", RenameMode::NoReplace)
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    fs.rename_with_options("/source", "/new", RenameMode::NoReplace)
         .unwrap();
     assert_eq!(std::fs::read(t.path().join("new")).unwrap(), b"source");
 }
@@ -2100,7 +2111,7 @@ fn exchange_swaps_names_atomically() {
     std::fs::write(root.path().join("left"), b"left data").unwrap();
     std::fs::write(root.path().join("right"), b"right data").unwrap();
 
-    fs.rename_batch(&[("/left", "/right")], RenameMode::Exchange)
+    fs.rename_paths_with_options(&[("/left", "/right")], RenameMode::Exchange)
         .unwrap();
 
     assert_eq!(
@@ -2120,7 +2131,7 @@ fn exchange_requires_both_names_to_exist() {
     std::fs::write(root.path().join("source"), b"source data").unwrap();
 
     let error = fs
-        .rename_batch(&[("/source", "/missing")], RenameMode::Exchange)
+        .rename_paths_with_options(&[("/source", "/missing")], RenameMode::Exchange)
         .unwrap_err();
 
     assert_eq!(error.cause().kind(), std::io::ErrorKind::NotFound);
@@ -2140,7 +2151,7 @@ fn strict_no_replace_selects_the_error_without_suppressing_later_success() {
     std::fs::write(t.path().join("c"), b"c").unwrap();
     std::fs::write(t.path().join("exists"), b"old").unwrap();
     let error = fs
-        .rename_batch(
+        .rename_paths_with_options(
             &[("/a", "/x"), ("/b", "/exists"), ("/c", "/y")],
             RenameMode::NoReplace,
         )
@@ -2253,10 +2264,7 @@ fn standard_io_adapter_uses_vectors_and_has_an_independent_retained_cursor() {
     let fs = Harness::new(root.path());
     fs.fs.write("/io", b"abcdef").unwrap();
     let file = fs
-        .open_options()
-        .read(true)
-        .write(true)
-        .open("/io")
+        .open_with_options("/io", OpenOptions::new().with_read(true).with_write(true))
         .unwrap();
     let mut io = fs.std_io(&file);
     let mut prefix = [0; 2];
@@ -2316,7 +2324,9 @@ fn standard_io_requires_a_seek_after_an_uncertain_write_without_progress() {
     let root = tempfile::tempdir().unwrap();
     let fs = Harness::new(root.path());
     fs.fs.write("/io", b"before").unwrap();
-    let file = fs.open_options().append(true).open("/io").unwrap();
+    let file = fs
+        .open_with_options("/io", OpenOptions::new().with_append(true))
+        .unwrap();
     let mut writer = fs.std_io(&file);
 
     fs.fault.set(Fault::LostWrite);
@@ -2443,14 +2453,18 @@ fn collecting_adapter_uses_bounded_stream_chunks_without_small_read_waves() {
 }
 
 #[test]
-fn shared_open_builder_dispatches_scalar_and_batch_opens_through_vfsi() {
+fn shared_open_options_dispatch_scalar_and_batch_opens_through_vfsi() {
     let root = tempfile::tempdir().unwrap();
     let fs = Harness::new(root.path());
-    let mut options = fs.open_options();
-    options.read(true).write(true).create_new(true);
-    let first = options.open("/one").unwrap();
+    let options = OpenOptions::new()
+        .with_read(true)
+        .with_write(true)
+        .with_create_new(true);
+    let first = fs.open_with_options("/one", options).unwrap();
     assert_eq!(fs.calls.borrow().opens, 1);
-    let rest = options.clone().vopen(&["/two", "/three"]).unwrap();
+    let rest = fs
+        .open_files_with_options(&["/two", "/three"], options)
+        .unwrap();
     assert_eq!(rest.len(), 2);
     assert_eq!(fs.calls.borrow().opens, 2);
     first.close().unwrap();
@@ -2854,8 +2868,8 @@ fn overlapping_bind_aliases_preserve_directory_and_regular_sources() {
     .unwrap();
     assert_eq!(copied.directories_processed, 1);
 
-    let alias = fs.symlink_attrs("/mirror/same").unwrap();
-    let original = fs.symlink_attrs("/base/folder/same").unwrap();
+    let alias = fs.attrs_nofollow("/mirror/same").unwrap();
+    let original = fs.attrs_nofollow("/base/folder/same").unwrap();
     assert!(alias.fs_obj_id().is_some());
     assert_eq!(alias.fs_obj_id(), original.fs_obj_id());
 
@@ -2889,7 +2903,7 @@ fn overlapping_bind_aliases_preserve_directory_and_regular_sources() {
     assert_eq!(error.index(), Some(1), "{error:?}");
     assert_eq!(error.cause().kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(
-        fs.symlink_attrs("/inverse/source/sub/new")
+        fs.attrs_nofollow("/inverse/source/sub/new")
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::NotFound
@@ -2904,7 +2918,7 @@ fn overlapping_bind_aliases_preserve_directory_and_regular_sources() {
         b"directory payload"
     );
     assert_eq!(
-        fs.symlink_attrs("/base/folder/same/payload")
+        fs.attrs_nofollow("/base/folder/same/payload")
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::NotFound,
@@ -2925,7 +2939,7 @@ fn overlapping_bind_aliases_preserve_directory_and_regular_sources() {
         b"replacement contents"
     );
     assert_eq!(
-        fs.symlink_attrs("/base/file").unwrap_err().kind(),
+        fs.attrs_nofollow("/base/file").unwrap_err().kind(),
         std::io::ErrorKind::NotFound,
     );
 
@@ -2938,7 +2952,7 @@ fn overlapping_bind_aliases_preserve_directory_and_regular_sources() {
         assert_eq!(fs.read("/deep/a/sub/file").unwrap(), b"replacement payload");
         assert_eq!(fs.read("/deep/b/nested/file").unwrap(), b"later source");
         assert_eq!(
-            fs.symlink_attrs("/deep/dest/first").unwrap_err().kind(),
+            fs.attrs_nofollow("/deep/dest/first").unwrap_err().kind(),
             std::io::ErrorKind::NotFound,
         );
     }

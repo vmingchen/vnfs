@@ -474,13 +474,33 @@ pub fn collect_vec_result<T>(
     results: crate::VecResult<T>,
     expected: usize,
 ) -> Result<Vec<T>, crate::IndexedError> {
-    collect_checked(results, expected, |_| Ok(()))
+    collect_checked(results, expected, |_, value| Ok(value))
+}
+
+/// Extract a single outcome without collecting a second vector.
+pub(crate) fn collect_one<T>(results: crate::VecResult<T>) -> crate::VfResult<T> {
+    let mut results = results?;
+    if results.len() != 1 {
+        return Err(errors::invalid_reply("invalid vector outcome count"));
+    }
+    results
+        .pop()
+        .expect("one outcome")
+        .map_err(crate::OpError::into_cause)
+}
+
+/// Check unit-valued replies with the same count and index rules as value batches.
+pub(crate) fn collect_unit(
+    results: crate::VecResult<()>,
+    expected: usize,
+) -> crate::BatchResult<()> {
+    collect_vec_result(results, expected).map(drop)
 }
 
 pub(crate) fn collect_checked<T>(
     results: crate::VecResult<T>,
     expected: usize,
-    validate: impl Fn(&T) -> crate::VfResult<()>,
+    mut validate: impl FnMut(usize, T) -> crate::VfResult<T>,
 ) -> Result<Vec<T>, crate::IndexedError> {
     let results = results.map_err(crate::IndexedError::unattributed)?;
     if results.len() != expected {
@@ -494,8 +514,7 @@ pub(crate) fn collect_checked<T>(
         .map(|(index, result)| {
             let value =
                 result.map_err(|error| crate::IndexedError::at(index, error.into_cause()))?;
-            validate(&value).map_err(|error| crate::IndexedError::at(index, error))?;
-            Ok(value)
+            validate(index, value).map_err(|error| crate::IndexedError::at(index, error))
         })
         .collect()
 }
@@ -530,6 +549,51 @@ pub fn vec_result_slots<T>(
             .map(|cause| Err(OpError::not_attempted(cause)))
             .collect(),
     }
+}
+
+/// Normalize synchronization outcomes and restore handles rejected before
+/// dispatch. Rejections must be in input order with distinct original indices.
+pub fn sync_result_slots(
+    outcomes: crate::VecResult<()>,
+    submitted: usize,
+    rejected: Vec<(usize, crate::OpError)>,
+    mut context: impl FnMut(usize, crate::OpError) -> crate::OpError,
+) -> Vec<crate::OpResult<()>> {
+    let results = vec_result_slots(outcomes, submitted);
+    let results = results.into_iter().enumerate().map(|(index, result)| {
+        result.map_err(|error| {
+            let error = if error.progress().is_some() {
+                crate::OpError::unknown(
+                    errors::invalid_reply("synchronization cannot report I/O byte progress"),
+                    None,
+                )
+            } else {
+                error
+            };
+            context(index, error)
+        })
+    });
+    merge_rejected(results, rejected)
+}
+
+/// Restore preflight errors in input order. Each rejection must identify a
+/// distinct slot in the combined vector, in ascending order.
+pub fn merge_rejected<T>(
+    results: impl ExactSizeIterator<Item = crate::OpResult<T>>,
+    rejected: Vec<(usize, crate::OpError)>,
+) -> Vec<crate::OpResult<T>> {
+    if rejected.is_empty() {
+        return results.collect();
+    }
+    let total = results.len() + rejected.len();
+    let mut rejected = rejected.into_iter().peekable();
+    let mut results = results;
+    (0..total)
+        .map(|index| match rejected.next_if(|(slot, _)| *slot == index) {
+            Some((_, error)) => Err(error),
+            None => results.next().expect("one result per submitted input"),
+        })
+        .collect()
 }
 
 /// Check a confirmed read prefix before copying it or publishing progress.

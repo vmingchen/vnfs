@@ -5,6 +5,114 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Accept attribute masks directly in `attrs_with_options` and
+  `attrs_targets_with_options`. Add `rename_with_options` for one pair.
+- Replace `close_files_mut(&mut files)` with `close_files(&mut files)`.
+  Passing an owned collection still consumes it.
+- Keep all `list` helpers shallow even when given recursive options.
+  Tree collectors always recurse. Walk callbacks retain their traversal settings.
+- Avoid retrying existing ancestors in `create_dir_all` and reduce temporary
+  allocations for single-path listings, writes and replacements.
+
+- Rename `VfsiExt::symlink_attrs` to `attrs_nofollow` to match its `lstat(2)` behavior.
+- Add `BatchResult<T>` for batches reporting one indexed error and
+  `require_all()` for attribute queries and directory listings.
+- Rename `walk_tree_ordered` to `walk_ordered`. Keep the old spelling for
+  the pinned coreutils port and retire the deprecated 0.0.47 helpers.
+- Add `remove_trees` and `empty_trees` for directory roots. New `RemoveMode`
+  variants `File`, `Directory` and `DirectoryTree` require backend support.
+  `Tree` continues to accept mixed roots.
+
+- Add `VfsiExt::chmod_targets`, `chown_targets`, and `truncate_targets` to apply
+  the same change to multiple paths or open files. Rename `touch_files` to
+  `touch_targets` to reflect the same support for mixed targets.
+
+## 2026-12-16 — vfsi-c 0.3.33 and vfsi-smb 0.6.0
+
+The C SDK now uses VFSI 0.6.0 for NFS, SMB, and POSIX. The C ABI remains v3.
+
+## 2026-12-16 — vnfs 0.0.49
+
+This release includes vfsi-core, vfsi-sync, vfsi-posix, vfsi-nfs, and
+vfsi-uring 0.6.0. The 0.6 series keeps the new POSIX backend types separate
+from the 0.5 types required by vnfs 0.0.48.
+
+- Require libntirpc-sys 0.3.9 for NFS and refresh Rust dependencies.
+- Preserve per-operation errors in mixed batches and reuse parent path
+  mappings for sibling paths when the final symlink is left unresolved.
+- Rename `VfsiExt::statfs` and `statfs_targets` to `filesystem_stats` and
+  `filesystem_stats_targets`. Use `attrs` for file metadata (`stat(2)`).
+  The low-level `Vfsi::vstatfs` method is unchanged.
+- Consolidated the local filesystem backend in `vfsi-posix`. Replace
+  `vfsi-local` dependencies with `vfsi-posix` and use
+  `vfsi_posix::PosixBackend` in place of `vfsi_local::LocalBackend`.
+  The `vfsi_posix::connect` and `vfsi_posix::backend` functions, the
+  `vnfs` feature `posix`, and `vnfs::posix::Posix` are unchanged.
+
+## 2026-12-15 — vnfs 0.0.48
+
+This patch release includes VFSI core and backends 0.5.9 and vfsi-c 0.3.32.
+The Rust API is still evolving and includes breaking changes. The C ABI remains v3.
+
+- Validate chunk offsets, sizes and completion reports before accepting stream
+  results. Reduce read and write validation passes and skip unnecessary parent
+  lookups when creating directories.
+- Use kernel-assisted local file copies where supported on Linux. Keep
+  positioned I/O as a fallback.
+- Expose file type and directory completion constants in the C headers and
+  check aggregate read limits before delivering data to C callbacks.
+
+- `VfsiExt::read_to_string` and `read_to_string_with_options` now report
+  invalid UTF-8 as `InvalidData`, matching `std::io::Read::read_to_string`.
+
+- Remove `VfsiExt::open_dirs`. Use `Vfsi::vopen_dirs` and check each
+  directory's result. To require all opens to succeed, collect the outcomes
+  with `.into_iter().collect::<Result<Vec<_>, _>>()?`.
+
+- Use argument-position `impl Trait` in `VfsiExt` and `Vfsi`. Update
+  custom `Vfsi` implementations to match and move explicit input types
+  from method calls to arguments, e.g. `fs.open_files(&[] as &[&str])`.
+
+- Make `OpenOptions` a reusable, client-independent value. Replace
+  `VfsiExt::open_options` and `open_op` with `open_with_options` and
+  `open_files_with_options`. Use `OpenOptions::from_flags` for existing flags.
+
+- Add `open_files`, `create_files` and `create_dirs`. Use `attrs_targets` and
+  `remove_paths` for defaults or their `_with_options` variants for explicit
+  policies. Move the `vremove` mode into `RemoveOptions`. Rename the open,
+  directory cursor and entry helpers and `MkDirOp`. See the
+  [migration table](docs/RUST_API.md#shortcuts-and-explicit-options).
+
+- Add `VfsiExt::replace` and `replace_files` for atomic publication per file.
+  Their `_with_options` variants accept `ReplaceOptions` for permissions,
+  file synchronization and overwrite policy.
+
+- Rename multi-object `VfsiExt` methods to `attrs_targets`, `statfs_targets`,
+  `rename_paths_with_options`, `symlinks`, `hard_links`, `read_links`, `sync_files`
+  and `close_files_mut`. Add `rename_paths` for ordinary replacement.
+  See the [migration table](docs/RUST_API.md#multi-object-method-renames).
+
+- Add `VfsiExt::touch` and `touch_files` to update modification times on
+  existing files. A batch uses one client timestamp for all targets.
+- Replace `VfsiExt::copy_batch(pairs, options)` with `copy_files_with_options(pairs, options)`.
+  Use `copy_files(pairs)` for the default behavior of following source symlinks.
+
+- Remove `VfsiExt::dir_pages_batch`. Use `Vfsi::vlistdir_pages` for manual
+  pagination with individual results or `VfsiExt::walk_pages` for automatic
+  pagination.
+- Rename `VfsiExt::visit_dirs_ordered` to `walk_tree_ordered` and
+  `Vfsi::vremove_dir_contents` to `vempty_trees`. Both operations are recursive.
+- Add `VfsiExt::remove(path)` for files, symlinks and empty directories.
+  Rename the recursive and batch helpers to `remove_tree`, `empty_tree`
+  and `remove_paths`. For open directories, replace `remove_contents_batch`
+  with `Vfsi::vempty_trees` and check each outcome.
+  See the [removal migration table](docs/RUST_API.md#removal-renames).
+- Rename the Rust `VfsiExt` streaming and directory helpers to `stream`,
+  `stream_files`, `list`, `list_dirs`, `tree_dirs` and `walk_pages`.
+  Use `tree` or `tree_with_options` to collect a single tree directly.
+  See the [migration table](docs/RUST_API.md#streaming-and-listing-renames)
+  for option variants and changes to shallow directory results.
+
 ## 2026-12-13 — vnfs 0.0.47
 
 This release includes VFSI core and backends 0.5.8 and vfsi-c 0.3.31.

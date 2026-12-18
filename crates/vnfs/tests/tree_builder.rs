@@ -141,7 +141,7 @@ fn builds_nested_binary_empty_and_directory_entries_without_implicit_cleanup() {
     assert!(client.attrs("/fixture/data/raw").unwrap().is_dir());
     drop(tree);
     assert!(temp.path().join("fixture/config/app.conf").exists());
-    client.remove_dir_all("/fixture").unwrap();
+    client.remove_tree("/fixture").unwrap();
     assert!(!temp.path().join("fixture").exists());
 }
 
@@ -258,7 +258,7 @@ fn empty_tree_and_missing_root_parent_have_explicit_semantics() {
     let temp = tempfile::tempdir().unwrap();
     let client = Posix::new(temp.path()).unwrap();
     TreeBuilder::new().create(&client, "/empty").unwrap();
-    assert!(client.read_dir("/empty").unwrap().is_empty());
+    assert!(client.list("/empty").unwrap().is_empty());
     let error = TreeBuilder::new()
         .add_file("f", "payload")
         .create(&client, "/missing/root")
@@ -274,9 +274,9 @@ fn bulk_directory_creation_preserves_error_context_and_independent_successes() {
     client.create_dir("/taken").unwrap();
     let error = client
         .vmkdir(&[
-            vnfs::directory::MkDirOp::new("/first", 0o777),
-            vnfs::directory::MkDirOp::new("/taken", 0o777),
-            vnfs::directory::MkDirOp::new("/last", 0o777),
+            vnfs::directory::CreateDirOp::new("/first", 0o777),
+            vnfs::directory::CreateDirOp::new("/taken", 0o777),
+            vnfs::directory::CreateDirOp::new("/last", 0o777),
         ])
         .map_err(vnfs::error::IndexedError::unattributed)
         .and_then(|outcomes| {
@@ -295,8 +295,8 @@ fn bulk_directory_creation_preserves_error_context_and_independent_successes() {
     assert!(
         client
             .vmkdir(&[
-                vnfs::directory::MkDirOp::new("/duplicate", 0o777),
-                vnfs::directory::MkDirOp::new("/duplicate", 0o777)
+                vnfs::directory::CreateDirOp::new("/duplicate", 0o777),
+                vnfs::directory::CreateDirOp::new("/duplicate", 0o777)
             ])
             .map_err(vnfs::error::IndexedError::unattributed)
             .and_then(|outcomes| {
@@ -309,7 +309,9 @@ fn bulk_directory_creation_preserves_error_context_and_independent_successes() {
         temp.path().join("duplicate").is_dir(),
         "only the duplicate input is rejected"
     );
-    client.vmkdir::<&str>(&[]).unwrap();
+    client
+        .vmkdir(&[] as &[vfsi_core::CreateDirOp<&str>])
+        .unwrap();
 }
 
 #[test]
@@ -339,8 +341,8 @@ fn routed_client_supports_the_same_builder_and_directory_preflight() {
     assert!(
         client
             .vmkdir(&[
-                vnfs::directory::MkDirOp::new("/duplicate", 0o777),
-                vnfs::directory::MkDirOp::new("/duplicate", 0o777)
+                vnfs::directory::CreateDirOp::new("/duplicate", 0o777),
+                vnfs::directory::CreateDirOp::new("/duplicate", 0o777)
             ])
             .map_err(vnfs::error::IndexedError::unattributed)
             .and_then(|outcomes| {
@@ -353,6 +355,8 @@ fn routed_client_supports_the_same_builder_and_directory_preflight() {
         temp.path().join("duplicate").is_dir(),
         "only the duplicate input is rejected"
     );
-    client.vmkdir::<&str>(&[]).unwrap();
-    client.remove_dir_all(tree.root()).unwrap();
+    client
+        .vmkdir(&[] as &[vfsi_core::CreateDirOp<&str>])
+        .unwrap();
+    client.remove_tree(tree.root()).unwrap();
 }

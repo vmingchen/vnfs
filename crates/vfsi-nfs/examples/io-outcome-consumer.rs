@@ -1,8 +1,6 @@
 //! Public Vfsi consumer for ci/nfs_outcome_fixture.py; no fault API in production.
 use std::io::{Read, Write};
-use vfsi_core::api::{
-    OpenFlags, OpenOp, ReadOp, ReadOptions, Vfsi, VfsiExt, WriteOp, WriteOptions,
-};
+use vfsi_core::api::{OpenFlags, ReadOp, ReadOptions, Vfsi, VfsiExt, WriteOp, WriteOptions};
 use vfsi_core::{FailureState, IoProgress, StatusCode};
 use vfsi_nfs::NfsVecFs;
 use vfsi_sync::FsClient;
@@ -17,10 +15,12 @@ fn main() {
     let path = format!("/vfsi-rust-outcomes-{}", std::process::id());
     let fs = FsClient::new(NfsVecFs::connect_minor(&args[1], minor).unwrap());
     let file = fs
-        .open_with(OpenOp::new(
+        .open_with_options(
             &path,
-            OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE_NEW,
-        ))
+            vfsi_core::api::OpenOptions::from_flags(
+                OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE_NEW,
+            ),
+        )
         .unwrap();
     let mut retired = fs.open(&path).unwrap();
     fs.vclose(std::slice::from_mut(&mut retired))

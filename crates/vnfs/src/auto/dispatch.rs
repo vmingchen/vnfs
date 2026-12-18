@@ -157,7 +157,7 @@ impl Auto {
         Ok(output)
     }
 
-    pub(crate) fn vremove_dir_contents_impl(
+    pub(crate) fn vempty_trees_impl(
         &self,
         dirs: &[&AutoDir],
         options: crate::RemoveOptions,
@@ -171,7 +171,7 @@ impl Auto {
             let cause = if !Arc::ptr_eq(&self.owner, &dir.owner) || dir.is_closed() {
                 Some(vfsi_core::internal::errors::with_context(
                     std::io::Error::from_raw_os_error(libc::EBADF),
-                    "vremove_dir_contents",
+                    "vempty_trees",
                     &dir.path,
                 ))
             } else {
@@ -202,10 +202,8 @@ impl Auto {
                 Ok(Vec::new())
             } else {
                 match &cohort[0].route {
-                    Route::Posix => self.mounted.vremove_dir_contents(&batch!(Posix), options),
-                    Route::Nfs(connection) => connection
-                        .client
-                        .vremove_dir_contents(&batch!(Nfs), options),
+                    Route::Posix => self.mounted.vempty_trees(&batch!(Posix), options),
+                    Route::Nfs(connection) => connection.client.vempty_trees(&batch!(Nfs), options),
                 }
             };
             for (index, result) in indices
@@ -213,9 +211,9 @@ impl Auto {
                 .copied()
                 .zip(route_results(result, indices.len()))
             {
-                slots[index] = Some(result.map_err(|error| {
-                    error.with_context("vremove_dir_contents", &dirs[index].path)
-                }));
+                slots[index] = Some(
+                    result.map_err(|error| error.with_context("vempty_trees", &dirs[index].path)),
+                );
             }
             start = end;
         }
@@ -416,7 +414,7 @@ impl Auto {
         &self,
         inputs: &[P],
         operation: &'static str,
-        local: impl Fn(&[vfsi_core::Target<'_, OpenFile<LocalBackend>>]) -> vfsi_core::VecResult<T>,
+        local: impl Fn(&[vfsi_core::Target<'_, OpenFile<PosixBackend>>]) -> vfsi_core::VecResult<T>,
         direct: impl Fn(&NfsClient, &[vfsi_core::Target<'_, NfsFile>]) -> vfsi_core::VecResult<T>,
     ) -> vfsi_core::VecResult<T> {
         use vfsi_core::{OpError, Target};
@@ -595,13 +593,13 @@ impl Auto {
 
     pub(crate) fn vmkdir_impl<P: AsRef<Path>>(
         &self,
-        paths: &[crate::MkDirOp<P>],
+        paths: &[crate::CreateDirOp<P>],
     ) -> vfsi_core::VecResult<()> {
         use vfsi_core::OpError;
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let operands: Vec<_> = paths.iter().map(crate::MkDirOp::path).collect();
+        let operands: Vec<_> = paths.iter().map(crate::CreateDirOp::path).collect();
         let mut seen = std::collections::HashSet::with_capacity(paths.len());
         let mut slots = (0..paths.len()).map(|_| None).collect::<Vec<_>>();
         for (index, &path) in operands.iter().enumerate() {
@@ -623,7 +621,7 @@ impl Auto {
             let batch: Vec<_> = (start..end)
                 .filter(|&index| slots[index].is_none())
                 .map(|index| {
-                    crate::MkDirOp::new(resolved[index].path.as_path(), paths[index].mode())
+                    crate::CreateDirOp::new(resolved[index].path.as_path(), paths[index].mode())
                 })
                 .collect();
             let result = if batch.is_empty() {
@@ -676,7 +674,12 @@ impl Auto {
                     // The Auto root may sit below the backend export root.
                     // Preserve local namespace admission on this operand.
                     Resolved::posix(path)
-                } else if mode == vfsi_core::api::RemoveMode::Entry {
+                } else if matches!(
+                    mode,
+                    vfsi_core::api::RemoveMode::Entry
+                        | vfsi_core::api::RemoveMode::File
+                        | vfsi_core::api::RemoveMode::Directory
+                ) {
                     self.resolve(path, &mounts)
                 } else {
                     self.resolve_tree(path, &mounts)
@@ -750,11 +753,11 @@ impl Auto {
                         // dispatching a copy that could reclassify the source.
                         if self
                             .mounted
-                            .symlink_attrs(from)
+                            .attrs_nofollow(from)
                             .is_ok_and(|attrs| attrs.is_symlink())
                             && self
                                 .mounted
-                                .symlink_attrs(to)
+                                .attrs_nofollow(to)
                                 .is_ok_and(|attrs| attrs.is_symlink())
                         {
                             if self.mounted_path_on_route(to, false, &mounts, other) {

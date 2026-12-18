@@ -4,9 +4,18 @@
     doc = "Backend-independent filesystem traits and helpers. Enable the `nfs` feature (enabled by default) for the direct NFS client and canonical examples. See [`files`], [`directory`], [`error`], and [`helpers`]."
 )]
 
-/// Direct NFSv4 connections, authentication, tuning, and owned handles.
-/// Start with Nfs::builder for a server. Linux mount discovery and path
-/// mapping live under the mount submodule.
+/// Connect to an NFS server and configure how the client sends requests.
+///
+/// Use [`Nfs::connect`](nfs::Nfs::connect) for the server's default root or
+/// [`Nfs::builder`](nfs::Nfs::builder) to select an export and set options.
+/// On Linux, [`Nfs::from_mount`](nfs::Nfs::from_mount) can reuse the settings
+/// of an existing mount.
+///
+/// - [Read, write, and seek](#the-standard-io-adapter) using standard Rust traits.
+/// - [Handle partial failures](#vectors-are-not-transactions) and inspect per-file results.
+/// - [Choose authentication](#optional-kerberos-authentication) for your server.
+/// - [Stream large files](#large-files-and-parallelism) or [visit directory pages](#directory-callbacks).
+///
 #[cfg(feature = "nfs")]
 #[doc = include_str!("guides/standard_io.md")]
 #[doc = include_str!("guides/failure_recovery.md")]
@@ -27,21 +36,37 @@ pub mod nfs {
     pub mod mount;
 }
 
-/// Linux-mounted paths and opt-in automatic direct NFS routing.
-/// crate::posix::Posix always uses the kernel. Auto can use a separate direct NFS
-/// client; it does not provide cache coherence with kernel access.
+/// Access Linux paths through the kernel or route supported NFS mounts directly.
+///
+/// [`mounted::Auto`] selects a route for each operation. Use
+/// [`crate::posix::Posix`] to keep all I/O on the kernel path. Direct NFS
+/// clients do not share the kernel's caches.
 #[cfg(all(feature = "auto", target_os = "linux"))]
 pub mod mounted {
     pub use crate::auto::{Auto, AutoDir, AutoFile, AutoRoute};
 }
 
-/// Rooted filesystem access through ordinary POSIX syscalls (posix feature).
+/// Access local files and mounted filesystems through the operating system.
+///
+/// Use `Posix::new` to choose the directory that paths resolve against.
 #[cfg(all(feature = "posix", unix))]
 pub mod posix {
     pub use crate::facade::{Posix, PosixDir, PosixFile};
 }
 
-/// Backend-independent file I/O, allocation budgets, and vector result types.
+/// Read, write, and stream files on any supported filesystem.
+///
+/// Use [`VfsiExt`] for [whole files](crate::VfsiExt::read_files) or
+/// [ranges on open handles](crate::VfsiExt::read_batch). Use [`Vfsi`] for
+/// [individual read results](crate::Vfsi::vread) or to
+/// [stream several files](crate::Vfsi::vstream).
+///
+/// [`VfsiExt::replace`] publishes a complete file with one atomic rename.
+/// Use [`files::ReplaceOptions`] to request a file sync before publication,
+/// set creation permissions or require an absent destination.
+///
+/// [`files::ReadOptions`] limits the total bytes in a read batch.
+/// [`files::StreamOptions`] limits the size of each chunk instead.
 #[cfg_attr(
     feature = "nfs",
     doc = "\n\n## Runnable examples\n\n### Bulk files\n\nBatch complete small files while preserving input order.\n"
@@ -59,8 +84,8 @@ pub mod posix {
 #[cfg_attr(feature = "nfs", doc = concat!("\n```no_run\n", include_str!("../examples/stream_file.rs"), "\n```\n"))]
 pub mod files {
     pub use vfsi_core::api::{
-        OpenOptions, ReadOp, ReadOptions, ReadOutput, ResourceLimits, StreamCompletion,
-        StreamOptions, SyncMode, WriteOp, WriteOptions, WriteOutput,
+        OpenOptions, ReadOp, ReadOptions, ReadOutput, ReplaceOptions, ResourceLimits,
+        StreamCompletion, StreamOptions, SyncMode, WriteOp, WriteOptions, WriteOutput,
     };
     pub use vfsi_core::{
         AsTarget, Capabilities, CopyOptions, FileHandle, FilesystemStats, OpenFlags, OpenOp,
@@ -68,7 +93,15 @@ pub mod files {
     };
 }
 
-/// Attrs, bounded directory listings, traversal, and removal policies.
+/// List directories, select metadata, and walk trees.
+///
+/// Use [`VfsiExt::list`] or [`VfsiExt::list_dirs`] for immediate children.
+/// Use [`VfsiExt::tree`] or [`VfsiExt::tree_dirs`] to collect recursive listings.
+/// For large trees, [`VfsiExt::walk`] visits entries and [`VfsiExt::walk_pages`]
+/// delivers pages from one or more roots.
+///
+/// Request fields with [`directory::ListDirOptions::with_fields`] to get
+/// metadata with each entry and avoid a separate lookup.
 #[cfg_attr(
     feature = "nfs",
     doc = "\n\n## Runnable example\n\nBatch directory metadata or visit a tree incrementally.\n"
@@ -77,31 +110,44 @@ pub mod files {
 pub mod directory {
     pub use std::ops::ControlFlow;
     pub use vfsi_core::api::{
-        AttrsOptions, DepthLimit, DirHandle, DirectoryCursor, DirectoryListing, DirectoryPage,
-        ListDirControl, ListDirOptions, MkDirOp, RemoveMode, RemoveOptions, RenameMode, SetAttrsOp,
-        TraversalCompletion, WalkControl, WalkEvent, WalkEventKind, WalkOptions,
+        AttrsOptions, CreateDirOp, DepthLimit, DirHandle, DirectoryCursor, DirectoryListing,
+        DirectoryPage, ListDirControl, ListDirOptions, RemoveMode, RemoveOptions, RenameMode,
+        SetAttrsOp, TraversalCompletion, WalkControl, WalkEvent, WalkEventKind, WalkOptions,
     };
     pub use vfsi_core::{
         AttrMask as Attributes, Attrs, DirEntry, FsObjId, Permissions, VfType as FileType,
     };
 }
 
-/// Standard causes, native classification, per-item certainty and selected helper attribution.
+/// Find out what failed and which inputs were affected.
+///
+/// - Calls on one file usually return [`std::io::Error`]. Check `kind()`
+///   for a portable error category.
+/// - Batch helpers such as [`VfsiExt::read_files`] return [`BatchResult`].
+///   On failure, [`error::IndexedError`] identifies the input when known.
+/// - Vector methods such as [`Vfsi::vread`] return a [`VecResult`].
+///   Check the outer result first, then inspect each [`error::OpError`]
+///   for the cause, failure state, and any confirmed I/O progress.
+///
+/// An input index does not tell you how many operations completed.
+/// Before retrying a write, check whether the server might have applied it.
+/// Use [`error::native_status`] for protocol details and
+/// [`error::transport_kind`] to classify connection errors.
 pub mod error {
     pub use crate::{Error, Result};
     pub use vfsi_core::api::ErrorKind;
     pub use vfsi_core::{
-        FailureState, IndexedError, IoProgress, OpError, OpResult, StatusCode, TransportKind,
-        VecResult, native_status, transport_kind,
+        BatchResult, FailureState, IndexedError, IoProgress, OpError, OpResult, StatusCode,
+        TransportKind, VecResult, native_status, transport_kind,
     };
 }
 
-/// Application-facing result type for the Rust-native API.
+/// A filesystem result with a standard I/O error.
 pub type Result<T> = vfsi_core::VfResult<T>;
 
-/// Application-facing error type for the Rust-native API.
+/// The standard I/O error returned by filesystem operations.
 pub type Error = std::io::Error;
-pub use vfsi_core::{OpResult, VecResult};
+pub use vfsi_core::{BatchResult, OpResult, VecResult};
 
 #[cfg(any(
     feature = "nfs",
@@ -156,7 +202,6 @@ mod readme_examples {}
     all(any(feature = "auto", feature = "uring"), target_os = "linux")
 ))]
 mod facade;
-/// High-level filesystem workflows built on the application API.
 pub mod helpers;
 #[cfg(feature = "nfs")]
 pub(crate) use facade::{NfsClient, NfsDir, NfsFile};
@@ -255,11 +300,12 @@ mod auto;
 #[cfg(all(feature = "auto", target_os = "linux"))]
 pub(crate) use auto::{Auto, AutoDir, AutoFile};
 
-/// Minimal backend-independent imports for generic application code.
-/// Import concrete operations from files and directory, and choose a backend
-/// explicitly from nfs, posix, mounted, or uring.
+/// Import the filesystem traits and common result types with `use vnfs::prelude::*;`.
+///
+/// Import request types from [`files`] or [`directory`] and choose a client
+/// such as `vnfs::nfs::Nfs` separately.
 pub mod prelude {
-    pub use crate::{Error, Result, Vfsi, VfsiExt};
+    pub use crate::{BatchResult, Error, Result, VecResult, Vfsi, VfsiExt};
 }
 
 // Internal compatibility imports for implementation modules only. These are
@@ -272,8 +318,8 @@ pub(crate) use vfsi_core::AttrMask as Attributes;
 pub(crate) use vfsi_core::DirEntry;
 pub(crate) use vfsi_core::VfType as FileType;
 pub(crate) use vfsi_core::api::{
-    DepthLimit, MkDirOp, RemoveMode, RemoveOptions, SetAttrsOp, StreamCompletion, StreamOptions,
-    TraversalCompletion,
+    CreateDirOp, DepthLimit, RemoveMode, RemoveOptions, SetAttrsOp, StreamCompletion,
+    StreamOptions, TraversalCompletion,
 };
 pub(crate) use vfsi_core::{Attrs, CopyOptions, OpenFlags, OpenOp, TransportKind};
 #[cfg(all(feature = "auto", target_os = "linux"))]

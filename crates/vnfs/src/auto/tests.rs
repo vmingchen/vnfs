@@ -19,8 +19,8 @@ fn auto_projects_mutation_paths_once_even_on_failure() {
     let root = tempfile::tempdir().unwrap();
     let client = Auto::new(root.path()).unwrap();
     let dirs = [
-        crate::MkDirOp::new(once("/requested"), 0o700),
-        crate::MkDirOp::new(once("/invalid/."), 0o700),
+        crate::CreateDirOp::new(once("/requested"), 0o700),
+        crate::CreateDirOp::new(once("/invalid/."), 0o700),
     ];
     let outcomes = client.vmkdir_impl(&dirs).unwrap();
     assert!(outcomes[0].is_ok() && outcomes[1].is_err());
@@ -46,7 +46,7 @@ fn auto_empty_batches_do_not_read_mounts() {
     assert!(client.vopen(&[]).unwrap().is_empty());
     assert!(
         client
-            .vcopy::<&str, &str>(&[], vfsi_core::api::CopyOptions::new())
+            .vcopy(&[] as &[(&str, &str)], vfsi_core::api::CopyOptions::new())
             .unwrap()
             .is_empty()
     );
@@ -87,10 +87,10 @@ fn auto_metadata_routes_only_admitted_path_operands() {
     let client = Auto::new(root.path()).unwrap();
     client.write("/file", b"contents").unwrap();
     let file = client
-        .open_with(crate::files::OpenOp::new(
+        .open_with_options(
             "/file",
-            crate::files::OpenFlags::WRITE,
-        ))
+            crate::files::OpenOptions::from_flags(crate::files::OpenFlags::WRITE),
+        )
         .unwrap();
     let reads = &routing::MOUNT_INFO_READS;
     let before = reads.get();
@@ -315,7 +315,7 @@ fn live_retained_directory_cursor_rechecks_filesystem_credentials() {
         .as_nanos();
     let path = PathBuf::from(format!("/auto-cursor-auth-{}-{nonce}", std::process::id()));
     remote
-        .vmkdir(&[crate::MkDirOp::new(&path, 0o700)])
+        .vmkdir(&[crate::CreateDirOp::new(&path, 0o700)])
         .and_then(|outcomes| {
             let count = outcomes.len();
             vfsi_core::internal::collect_vec_result(Ok(outcomes), count)
@@ -435,7 +435,7 @@ fn live_retained_directory_cursor_rechecks_filesystem_credentials() {
         ));
     }
     // Remove only the successfully created remote fixture before assertions.
-    remote.remove_dir_all(&path).unwrap();
+    remote.remove_tree(&path).unwrap();
     assert_eq!(AuthSysIdentity::current().as_ref(), Some(&credentials));
     for result in [file_close, dir_close] {
         assert_eq!(
@@ -481,14 +481,14 @@ fn routed_pages_enforce_public_budgets_and_pin_cursor_ownership() {
     client.write("/dir/b", b"x").unwrap();
     assert_eq!(
         client
-            .read_dirs_with_options(&["/dir"], ListDirOptions::new().with_max_path_bytes(12))
-            .unwrap()[0][0]
+            .list_dirs_with_options(&["/dir"], ListDirOptions::new().with_max_path_bytes(12))
+            .unwrap()[0]
             .entries
             .len(),
         2
     );
     let error = client
-        .read_dirs_with_options(&["/dir"], ListDirOptions::new().with_max_path_bytes(11))
+        .list_dirs_with_options(&["/dir"], ListDirOptions::new().with_max_path_bytes(11))
         .unwrap_err();
     assert_eq!(error.cause().kind(), crate::ErrorKind::FileTooLarge);
     assert_eq!(error.index(), Some(0));
@@ -781,7 +781,7 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
     std::os::unix::fs::symlink("one", root.join("link")).unwrap();
     let metadata = client
         .mounted
-        .attrs_batch(
+        .attrs_targets_with_options(
             &[Path::new("/one"), Path::new("/link")],
             crate::AttrsOptions::new().with_follow_final_symlink(false),
         )
@@ -790,7 +790,7 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
     assert_eq!(metadata[1].file_type(), crate::FileType::Symlink);
     let error = client
         .mounted
-        .attrs_batch(
+        .attrs_targets_with_options(
             &[Path::new("/one"), Path::new("/missing")],
             crate::AttrsOptions::new().with_follow_final_symlink(false),
         )
@@ -868,7 +868,7 @@ fn strict_write_all_collection_retains_healthy_effects_around_local_rejection() 
             )
             .unwrap_err();
         let first = client.read("/first").unwrap();
-        client.close_batch(&mut files).unwrap();
+        client.close_files(&mut files).unwrap();
         assert_eq!(first, b"changedl");
         assert_eq!(error.index(), Some(1));
         assert_eq!(
@@ -929,7 +929,7 @@ fn live_dangling_symlink_keeps_kernel_routing() {
         std::io::ErrorKind::NotFound
     );
     assert_eq!(
-        client.symlink_attrs("link").unwrap().file_type(),
+        client.attrs_nofollow("link").unwrap().file_type(),
         crate::FileType::Symlink
     );
     require_live_direct_route(&client, Path::new("missing-target"));
@@ -1148,7 +1148,7 @@ fn live_cross_device_transfer_replaces_file_through_open_handles() {
         assert_eq!(summary.roots_removed, u64::from(!copy));
         assert_eq!(summary.bytes_copied, Some(11));
         assert_eq!(fs::read(&target).unwrap(), b"new payload");
-        let source_attrs = connection.client.symlink_attrs(&resolved.path);
+        let source_attrs = connection.client.attrs_nofollow(&resolved.path);
         if copy {
             assert!(source_attrs.unwrap().is_file());
         } else {
@@ -1248,10 +1248,10 @@ fn live_cross_device_transfer_replaces_file_through_open_handles() {
         let second_direct = PathBuf::from(std::env::var_os("VFSI_AUTO_TEST_ALIAS_MOUNT").unwrap())
             .join(remote.path().file_name().unwrap())
             .join("same-mount/source-0");
-        let earlier_kernel = zero_read_budget.mounted.symlink_attrs(&direct).unwrap();
+        let earlier_kernel = zero_read_budget.mounted.attrs_nofollow(&direct).unwrap();
         require_live_direct_route(&zero_read_budget, &direct);
         require_live_direct_route(&zero_read_budget, &second_direct);
-        let later_native = zero_read_budget.symlink_attrs(&second_direct).unwrap();
+        let later_native = zero_read_budget.attrs_nofollow(&second_direct).unwrap();
         assert_ne!(earlier_kernel.fs_obj_id(), later_native.fs_obj_id());
         let identity = zero_read_budget.compare_routed_objects(&[(
             (direct.as_path(), &earlier_kernel),
@@ -1346,7 +1346,7 @@ fn live_transfer_identity_queries_batch_existing_direct_paths() {
         require_live_direct_route(&client, path);
     }
     let attrs = client
-        .attrs_batch(
+        .attrs_targets_with_options(
             &paths,
             crate::AttrsOptions::new().with_fields(crate::Attributes::identity()),
         )
@@ -1395,7 +1395,7 @@ fn live_relative_directory_pages_preserve_public_child_paths() {
     let client = Auto::new(fixture.path()).unwrap();
     require_live_direct_route(&client, Path::new("dir"));
     let mut entries: Vec<_> = client
-        .read_dir("dir")
+        .list("dir")
         .unwrap()
         .into_iter()
         .map(|entry| entry.into_parts().0)
@@ -1406,10 +1406,7 @@ fn live_relative_directory_pages_preserve_public_child_paths() {
         [PathBuf::from("dir/file"), PathBuf::from("dir/subdir")]
     );
 
-    let tree = client
-        .read_dirs_with_options(&["dir"], ListDirOptions::new().with_recursive(true))
-        .unwrap()
-        .remove(0);
+    let tree = client.tree("dir").unwrap();
     assert!(tree.iter().any(|listing| {
         listing.path == Path::new("dir/subdir")
             && listing
@@ -1657,8 +1654,8 @@ fn live_nfs_mount_uses_direct_connection() {
         )
         .unwrap();
     let mut files = files;
-    client.close_batch(&mut files).unwrap();
-    client.close_batch(&mut files).unwrap();
+    client.close_files(&mut files).unwrap();
+    client.close_files(&mut files).unwrap();
     assert!(files.iter().all(AutoFile::is_closed));
     let paths = [first.as_path(), second.as_path(), local.as_path()];
     assert_eq!(
@@ -1706,7 +1703,7 @@ fn live_nfs_mount_uses_direct_connection() {
     let linked = client.open(&link).unwrap();
     assert_eq!(linked.route(), AutoRoute::Posix);
     linked.close().unwrap();
-    let entries = client.read_dir(&mount).unwrap();
+    let entries = client.list(&mount).unwrap();
     assert!(entries.iter().any(|entry| entry.path() == first));
     client.remove_file(&link).unwrap();
     client.remove_file(&first).unwrap();
@@ -1882,7 +1879,7 @@ fn live_write_allv_isolates_invalid_later_requests_across_routes() {
                 second,
                 paths[1].to_path_buf(),
             ));
-            client.close_batch(&mut files).unwrap();
+            client.close_files(&mut files).unwrap();
             fs::remove_file(&remote).unwrap();
             fs::remove_file(&local).unwrap();
         }
@@ -1934,13 +1931,10 @@ fn live_auto_traversal_charges_public_path_bytes() {
     };
     let listings = connection
         .client
-        .read_dirs_with_options(
-            &[&route.path],
-            crate::ListDirOptions::unlimited()
-                .with_fields(crate::Attributes::stat())
-                .with_recursive(true),
+        .tree_with_options(
+            &route.path,
+            crate::ListDirOptions::unlimited().with_fields(crate::Attributes::stat()),
         )
-        .map(|mut trees| trees.remove(0))
         .unwrap();
     let backend_entries: usize = listings
         .iter()
@@ -1964,15 +1958,12 @@ fn live_auto_traversal_charges_public_path_bytes() {
         .sum();
     let public_total = public_entries + root.as_os_str().len();
     assert!(public_entries > backend_entries && public_total > backend_total);
-    let walk = client
-        .read_dirs_with_options(
-            &[&root],
-            crate::ListDirOptions::new()
-                .with_max_path_bytes(backend_total)
-                .with_fields(crate::Attributes::stat())
-                .with_recursive(true),
-        )
-        .map(|mut trees| trees.remove(0));
+    let walk = client.tree_with_options(
+        &root,
+        crate::ListDirOptions::new()
+            .with_max_path_bytes(backend_total)
+            .with_fields(crate::Attributes::stat()),
+    );
     let mut dir_bytes = 0;
     let dir = client.walk(
         &root,
@@ -1996,14 +1987,12 @@ fn live_auto_traversal_charges_public_path_bytes() {
     // Exact public budgets remain usable, including both callbacks.
     assert!(
         client
-            .read_dirs_with_options(
-                &[&root],
+            .tree_with_options(
+                &root,
                 crate::ListDirOptions::new()
                     .with_max_path_bytes(public_total)
                     .with_fields(crate::Attributes::stat())
-                    .with_recursive(true)
             )
-            .map(|mut trees| trees.remove(0))
             .is_ok()
     );
     assert!(
@@ -2029,7 +2018,7 @@ fn live_auto_traversal_charges_public_path_bytes() {
     );
     // Clean up through the client that traversed this directory instead
     // of mixing its direct NFS view with kernel directory caches.
-    client.remove_dir_all(&root).unwrap();
+    client.remove_tree(&root).unwrap();
     assert!(
         walk.is_err() && dir.is_err() && tree.is_err(),
         "walk={walk:?}; dir={dir:?}; tree={tree:?}"
@@ -2054,8 +2043,9 @@ fn live_directory_open_errors_report_application_operands() {
     for path in [&first, &missing, &file] {
         require_live_direct_route(&fs, path);
     }
-    let error = fs.open_dirs(&[&first, &missing]).unwrap_err();
-    assert_eq!(error.index(), Some(1));
+    let outcomes = fs.vopen_dirs(&[&first, &missing]).unwrap();
+    assert!(outcomes[0].is_ok());
+    let error = outcomes[1].as_ref().unwrap_err();
     assert_eq!(
         vfsi_core::internal::errors::path(error.cause()),
         Some(missing.as_path())
@@ -2065,10 +2055,10 @@ fn live_directory_open_errors_report_application_operands() {
         Some("vopen_dirs")
     );
     assert_eq!(error.cause().kind(), crate::ErrorKind::NotFound);
+    drop(outcomes);
     fs.drain_cleanup().unwrap();
 
-    let error = fs.open_dirs(&[&file]).unwrap_err();
-    assert_eq!(error.index(), Some(0));
+    let error = fs.vopen_dirs(&[&file]).unwrap().remove(0).unwrap_err();
     assert_eq!(
         vfsi_core::internal::errors::path(error.cause()),
         Some(file.as_path())
@@ -2079,7 +2069,12 @@ fn live_directory_open_errors_report_application_operands() {
     );
     assert_eq!(error.cause().kind(), crate::ErrorKind::NotADirectory);
     assert_eq!(std::fs::read(&file).unwrap(), b"keep");
-    fs.open_dirs(&[&first]).unwrap().remove(0).close().unwrap();
+    fs.vopen_dirs(&[&first])
+        .unwrap()
+        .remove(0)
+        .unwrap()
+        .close()
+        .unwrap();
 }
 
 #[test]
@@ -2132,7 +2127,7 @@ fn live_remove_contents_respects_nested_mounts() {
     };
     let hidden = route.path.join("child/hidden");
     assert_eq!(connection.client.read(&hidden).unwrap(), b"preserve\n");
-    let result = client.remove_dir_contents(&root);
+    let result = client.empty_tree(&root);
     let preserved = connection.client.read(&hidden);
     assert!(
         result.is_err(),
@@ -2170,8 +2165,7 @@ fn live_tree_remove_rejects_auto_root_below_nfs_export() {
     let results = client
         .vremove(
             &["/", "/remove"],
-            RemoveMode::Tree,
-            RemoveOptions::default(),
+            RemoveOptions::default().with_mode(RemoveMode::Tree),
         )
         .unwrap();
     let root = results[0].as_ref().unwrap_err();
@@ -2198,7 +2192,7 @@ fn live_file_bind_mount_uses_covering_mount() {
     let parent = path.parent().unwrap();
     require_live_direct_route(&client, parent);
     let entry = client
-        .read_dir(parent)
+        .list(parent)
         .unwrap()
         .into_iter()
         .find(|entry| entry.path() == path)
@@ -2238,7 +2232,7 @@ fn live_entry_mutations_keep_final_symlinks_on_their_parent_route() {
     struct Cleanup<'a>(&'a vfsi_sync::FsClient<vfsi_nfs::NfsVecFs>, PathBuf);
     impl Drop for Cleanup<'_> {
         fn drop(&mut self) {
-            let _ = self.0.remove_dir_all(&self.1);
+            let _ = self.0.remove_tree(&self.1);
         }
     }
     // Use direct cleanup even on assertion failure: kernel negative dentries
@@ -2259,7 +2253,7 @@ fn live_entry_mutations_keep_final_symlinks_on_their_parent_route() {
     );
     assert!(
         remote
-            .symlink_attrs(base.join("linked"))
+            .attrs_nofollow(base.join("linked"))
             .unwrap()
             .is_symlink()
     );
@@ -2283,7 +2277,7 @@ fn live_entry_mutations_keep_final_symlinks_on_their_parent_route() {
     );
     assert!(
         remote
-            .symlink_attrs(base.join("moved"))
+            .attrs_nofollow(base.join("moved"))
             .unwrap()
             .is_symlink()
     );
@@ -2365,7 +2359,7 @@ fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_cop
     client.write(&source, b"original").unwrap();
     assert!(
         client
-            .copy_batch(&[(&source, &destination)], crate::CopyOptions::default())
+            .copy_files(&[(&source, &destination)])
             .unwrap_err()
             .cause()
             .kind()
@@ -2375,7 +2369,7 @@ fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_cop
     assert_eq!(
         crate::test_native_code(
             client
-                .hard_link_batch(&[(&source, &destination)])
+                .hard_links(&[(&source, &destination)])
                 .unwrap_err()
                 .cause()
         ),
@@ -2384,7 +2378,7 @@ fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_cop
     assert_eq!(
         crate::test_native_code(
             client
-                .rename_batch(&[(&source, &destination)], Default::default())
+                .rename_paths(&[(&source, &destination)])
                 .unwrap_err()
                 .cause()
         ),
@@ -2508,7 +2502,6 @@ fn live_remove_continues_after_errors_across_routes() {
         let outcomes = client
             .vremove(
                 &[&blocked, &local_file, &last],
-                crate::RemoveMode::Entry,
                 crate::RemoveOptions::new().with_continue_on_error(continue_on_error),
             )
             .unwrap();
@@ -2584,7 +2577,6 @@ fn live_remove_keeps_each_route_error_without_replay() {
     let outcomes = client
         .vremove(
             &[&local_file, &remote_file],
-            crate::RemoveMode::Entry,
             crate::RemoveOptions::new().with_continue_on_error(true),
         )
         .unwrap();
@@ -2869,16 +2861,16 @@ fn live_directory_open_results_keep_siblings_across_route_cohorts() {
     remote.create_dir(&first).unwrap();
     remote.write(first.join("keep"), b"replacement").unwrap();
     let results = client
-        .vremove_dir_contents(&dirs.iter().collect::<Vec<_>>(), Default::default())
+        .vempty_trees(&dirs.iter().collect::<Vec<_>>(), Default::default())
         .unwrap();
     assert!(results.iter().all(Result::is_ok));
-    assert!(remote.read_dir(base.join("moved")).unwrap().is_empty());
-    assert!(remote.read_dir(&last).unwrap().is_empty());
+    assert!(remote.list(base.join("moved")).unwrap().is_empty());
+    assert!(remote.list(&last).unwrap().is_empty());
     assert_eq!(remote.read(first.join("keep")).unwrap(), b"replacement");
     for dir in dirs {
         dir.close().unwrap();
     }
-    remote.remove_dir_all(&base).unwrap();
+    remote.remove_tree(&base).unwrap();
 }
 
 #[test]
@@ -2902,7 +2894,7 @@ fn live_auto_root_replacement_keeps_original_directory() {
         .open_batch(&[OpenOp::new("/file", OpenFlags::READ)])
         .unwrap();
     assert!(matches!(files[0].route, Route::Posix));
-    client.close_batch(&mut files).unwrap();
+    client.close_files(&mut files).unwrap();
     client.write("/file", b"changed").unwrap();
     assert_eq!(fs::read(old.join("file")).unwrap(), b"changed");
     assert_eq!(fs::read(root.join("file")).unwrap(), b"replacement");
@@ -2957,7 +2949,7 @@ fn live_write_all_keeps_dependencies_across_route_boundaries() {
             crate::WriteOptions::new().with_write_all(true),
         )
         .unwrap();
-    client.close_batch(&mut files).unwrap();
+    client.close_files(&mut files).unwrap();
     assert!(fault.is_consumed());
     assert_eq!(
         result[0].as_ref().unwrap_err().state(),

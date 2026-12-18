@@ -36,9 +36,7 @@ impl<F: VectorBackend> FsClient<F> {
         let mut requested = 0usize;
         let mut reads = Vec::with_capacity(requests.len());
         let mut paths = Vec::with_capacity(requests.len());
-        // Homogeneous valid batches need neither an index map nor placeholder
-        // results. Allocate them only when preflight rejects an input.
-        let mut indices = Vec::new();
+        // Only rejected inputs need explicit indices to restore request order.
         let mut rejected = Vec::new();
         for (index, request) in requests.iter().map(project).enumerate() {
             requested = requested
@@ -56,16 +54,10 @@ impl<F: VectorBackend> FsClient<F> {
                 .and_then(|()| request.file.raw().cloned());
             match raw {
                 Ok(raw) => {
-                    if !rejected.is_empty() {
-                        indices.push(index);
-                    }
                     reads.push(ReadOp::new(raw, request.offset, request.length));
                     paths.push(request.file.path());
                 }
                 Err(error) => {
-                    if rejected.is_empty() {
-                        indices.extend(0..index);
-                    }
                     rejected.push((
                         index,
                         OpError::not_attempted(error)
@@ -81,7 +73,9 @@ impl<F: VectorBackend> FsClient<F> {
             Vec::new()
         } else {
             // The backend contract permits an outer error only before dispatch.
-            let outcomes = self.lock()?.vread_impl(&reads);
+            let outcomes = self
+                .lock()
+                .and_then(|mut backend| backend.vread_impl(&reads));
             match outcomes {
                 Err(error) if rejected.is_empty() => {
                     return Err(error);
@@ -140,20 +134,7 @@ impl<F: VectorBackend> FsClient<F> {
             .into_iter()
             .zip(paths)
             .map(|(result, path)| result.map_err(|error| error.with_context("vread_native", path)));
-        if rejected.is_empty() {
-            return Ok(results.collect());
-        }
-        let mut output: Vec<_> = (0..requests.len()).map(|_| None).collect();
-        for (index, result) in indices.into_iter().zip(results) {
-            output[index] = Some(result);
-        }
-        for (index, error) in rejected {
-            output[index] = Some(Err(error));
-        }
-        Ok(output
-            .into_iter()
-            .map(|slot| slot.expect("every read input assigned"))
-            .collect())
+        Ok(vfsi_core::internal::merge_rejected(results, rejected))
     }
 
     #[doc(hidden)]
@@ -176,7 +157,6 @@ impl<F: VectorBackend> FsClient<F> {
         let mut requested = 0usize;
         let mut reads = Vec::with_capacity(requests.len());
         let mut paths = Vec::with_capacity(requests.len());
-        let mut indices = Vec::new();
         let mut rejected = Vec::new();
         for (index, request) in requests.iter().enumerate() {
             requested = requested
@@ -194,16 +174,10 @@ impl<F: VectorBackend> FsClient<F> {
                 .and_then(|()| request.file.raw().cloned())
             {
                 Ok(raw) => {
-                    if !rejected.is_empty() {
-                        indices.push(index);
-                    }
                     reads.push(ReadOp::new(raw, request.offset, request.buffer.len()));
                     paths.push(request.file.path());
                 }
                 Err(error) => {
-                    if rejected.is_empty() {
-                        indices.extend(0..index);
-                    }
                     rejected.push((
                         index,
                         OpError::not_attempted(error)
@@ -219,22 +193,15 @@ impl<F: VectorBackend> FsClient<F> {
             Vec::new()
         } else {
             let outcomes = {
-                let mut selected = indices.iter().copied().peekable();
-                let mut buffers: Vec<_> = requests
-                    .iter_mut()
-                    .enumerate()
-                    .filter_map(|(index, request)| {
-                        if rejected.is_empty() {
-                            return Some(&mut *request.buffer);
-                        }
-                        if selected.peek() != Some(&index) {
-                            return None;
-                        }
-                        selected.next();
-                        Some(&mut *request.buffer)
-                    })
-                    .collect();
-                self.lock()?.vread_into_impl(&reads, &mut buffers)
+                let mut skipped = rejected.iter().peekable();
+                let mut buffers = Vec::with_capacity(reads.len());
+                for (index, request) in requests.iter_mut().enumerate() {
+                    if skipped.next_if(|(slot, _)| *slot == index).is_none() {
+                        buffers.push(&mut *request.buffer);
+                    }
+                }
+                self.lock()
+                    .and_then(|mut backend| backend.vread_into_impl(&reads, &mut buffers))
             };
             match outcomes {
                 Err(error) if rejected.is_empty() => {
@@ -299,20 +266,7 @@ impl<F: VectorBackend> FsClient<F> {
         let results = results.into_iter().zip(paths).map(|(result, path)| {
             result.map_err(|error| error.with_context("vread_into_native", path))
         });
-        if rejected.is_empty() {
-            return Ok(results.collect());
-        }
-        let mut output: Vec<_> = (0..requests.len()).map(|_| None).collect();
-        for (index, result) in indices.into_iter().zip(results) {
-            output[index] = Some(result);
-        }
-        for (index, error) in rejected {
-            output[index] = Some(Err(error));
-        }
-        Ok(output
-            .into_iter()
-            .map(|slot| slot.expect("every buffered input assigned"))
-            .collect())
+        Ok(vfsi_core::internal::merge_rejected(results, rejected))
     }
 }
 

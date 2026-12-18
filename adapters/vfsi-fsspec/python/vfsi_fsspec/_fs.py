@@ -27,7 +27,7 @@ from copy import copy
 from functools import partial
 from glob import has_magic
 from ipaddress import IPv6Address
-from itertools import count, groupby, islice
+from itertools import chain, count, groupby, islice
 from stat import S_ISCHR, S_ISDIR, S_ISREG
 from stringprep import in_table_b1, map_table_b2
 from unicodedata import normalize, unidata_version
@@ -1139,7 +1139,7 @@ def _record_staging_error(owner, error):
 
 
 class _DiscardedCodecOutput(io.BytesIO):
-    """Child-only sink for inherited codec destructors, including ZIP seeks."""
+    """Sink for abandoned and inherited codec destructors, including ZIP seeks."""
 
     def write(self, data):
         # A trailer can follow a seek to a large offset in the parent file.
@@ -1288,12 +1288,36 @@ class _TextIOWrapper(PickleableTextIOWrapper):
         return type(self), self.args
 
 
+def _discard_codec(writer, stream, archive):
+    # Never flush a trailer to an inherited or abandoned transaction spool.
+    writer.owner = _DiscardedCodecOutput()
+    writer._failed = False
+    try:
+        stream.close()
+    finally:
+        if archive is not None:
+            archive.close()
+
+
 class _OwnedStream(io.IOBase):
     """A codec stream whose close also releases its explicitly owned file."""
 
     _input_floor = 0
 
     def __init__(self, stream, owner, *, fs=None, path=None, writer=None, archive=None):
+        self._discard_codec = None
+        if (
+            writer is not None
+            and isinstance(owner, _DeferredWriteFile)
+            and (type(stream) is gzip.GzipFile or archive is not None)
+        ):
+            # Cyclic GC can clear gzip's internal weakref before its buffer
+            # flushes, or finalize a ZIP archive before its member. Keep the
+            # codec outside the cycle without rooting the transaction.
+            writer.owner = weakref.proxy(owner)
+            self._discard_codec = weakref.finalize(
+                self, _discard_codec, writer, stream, archive
+            )
         self._archive = archive
         self._stream = stream
         self._owner = owner
@@ -1381,6 +1405,12 @@ class _OwnedStream(io.IOBase):
         try:
             with ExitStack() as stack:
                 stack.push(self._close_owner)
+                if self._discard_codec is not None:
+                    if self._owner._staging_error is not None:
+                        # Drain rejected gzip writes away from the spool.
+                        self._discard_codec()
+                        raise self._owner._staging_error
+                    self._discard_codec.detach()
                 if self._archive is not None:
                     stack.push(partial(_close_reader_on_exit, self._archive))
                 self._stream.close()
@@ -5471,11 +5501,10 @@ class _DeferredWriteFile:
                 if isinstance(stream, _OwnedStream) and stream._writer is not None:
                     stream._closed = True
                     stream._owner_close_pending = False
-                    stream._writer.owner = _DiscardedCodecOutput()
-                    # Python 3.14 warns before closing a collected gzip writer.
-                    if type(stream._stream) is gzip.GzipFile:
-                        stream._writer._failed = False  # Only the child sink remains.
-                        stream._stream.close()
+                    if stream._discard_codec is not None:
+                        stream._discard_codec()
+                    else:
+                        stream._writer.owner = _DiscardedCodecOutput()
             else:
                 self._finish_wrapper()
             if self._stage_owned:
@@ -11102,7 +11131,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     ):
                         file_info = dict(infos[0])
                         files = {"": file_info} if detail else [""]
-                        yield internal, [], files
+                        yield internal, {} if detail else [], files
                         return
                     dirs, files = self._walk_entries(infos)
                     children_by_name = {
@@ -11157,7 +11186,7 @@ class VfsiFileSystem(AbstractFileSystem):
                         else:
                             _WalkBudget(self, internal).account([info])
                             files = {"": info} if detail else [""]
-                            yield internal, [], files
+                            yield internal, {} if detail else [], files
                             return
                     elif on_error == "raise":
                         raise
@@ -11184,9 +11213,9 @@ class VfsiFileSystem(AbstractFileSystem):
                 continue
             pending.append((directory, True))
             children = [
-                self._checked_strip_protocol(info["name"])
-                for info in by_dir.get(directory, ({}, {}))[0].values()
-                if self._checked_strip_protocol(info["name"]) in visible
+                child
+                for info in by_dir[directory][0].values()
+                if (child := self._checked_strip_protocol(info["name"])) in visible
             ]
             pending.extend((child, False) for child in reversed(children))
         for directory in order:
@@ -11207,10 +11236,7 @@ class VfsiFileSystem(AbstractFileSystem):
         for _, dirs, files in self.walk(
             internal, maxdepth=maxdepth, detail=True, **kwargs
         ):
-            entries = list(files.values())
-            if withdirs:
-                entries.extend(dirs.values() if isinstance(dirs, dict) else [])
-            for info in entries:
+            for info in chain(files.values(), dirs.values() if withdirs else ()):
                 full = self._checked_strip_protocol(info["name"])
                 if maxdepth is not None and _depth(full) > root_depth + maxdepth:
                     continue
@@ -11234,15 +11260,10 @@ class VfsiFileSystem(AbstractFileSystem):
         for _, dirs, files in self.walk(
             internal, maxdepth=maxdepth, detail=True, **kwargs
         ):
-            for info in files.values():
+            for info in chain(files.values(), dirs.values() if withdirs else ()):
                 entry = self._checked_strip_protocol(info["name"])
                 if max_entry_depth is None or _depth(entry) <= max_entry_depth:
                     sizes[info["name"]] = info.get("size") or 0
-            if withdirs:
-                for info in dirs.values():
-                    entry = self._checked_strip_protocol(info["name"])
-                    if max_entry_depth is None or _depth(entry) <= max_entry_depth:
-                        sizes[info["name"]] = info.get("size") or 0
         if not sizes and self.isfile(internal):
             info = self.info(internal)
             sizes[info["name"]] = info.get("size") or 0

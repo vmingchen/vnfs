@@ -10,7 +10,7 @@ use std::{
     },
 };
 use vfsi_core::{FailureState, IoProgress, OpError, OpResult};
-use vfsi_local::io::{DescriptorIo, OwnedRead, Read, Write};
+use vfsi_posix::io::{DescriptorIo, OwnedRead, Read, Write};
 
 #[derive(Default)]
 struct Counters {
@@ -711,7 +711,7 @@ impl DescriptorIo for Engine {
             .try_fold(0usize, |bytes, op| bytes.checked_add(op.buffer.len()))
             .is_some_and(|bytes| bytes <= self.options.max_batch_bytes.get());
         if (self.options.flags.cached_reads() && self.nowait_supported) || !fits_window {
-            return vfsi_local::io::read_owned_via_borrowed(self, operations);
+            return vfsi_posix::io::read_owned_via_borrowed(self, operations);
         }
         let mut jobs: Vec<_> = operations
             .iter_mut()
@@ -922,7 +922,7 @@ impl DescriptorIo for Engine {
                 .collect();
         }
         if self.options.flags.syscall_writes() && self.ring.is_some() {
-            let results = vfsi_local::io::write_ordered(operations);
+            let results = vfsi_posix::io::write_ordered(operations);
             self.telemetry.0.syscall_writes.fetch_add(
                 operations
                     .iter()
@@ -1416,7 +1416,7 @@ mod tests {
                 .with_max_batch_bytes(std::num::NonZeroUsize::new(usize::MAX).unwrap()),
         )
         .unwrap();
-        let mut fs = vfsi_local::LocalBackend::new(root.path().to_path_buf(), engine).unwrap();
+        let mut fs = vfsi_posix::PosixBackend::new(root.path().to_path_buf(), engine).unwrap();
         let file = fs
             .open_raw_impl(std::path::Path::new("/file"), libc::O_RDONLY, 0)
             .unwrap();
@@ -2019,7 +2019,7 @@ mod tests {
         let path = root.path().join("file");
         std::fs::write(&path, b"abc").unwrap();
         let (engine, _) = Engine::new(Options::default()).unwrap();
-        let mut fs = vfsi_local::LocalBackend::new(root.path().to_path_buf(), engine).unwrap();
+        let mut fs = vfsi_posix::PosixBackend::new(root.path().to_path_buf(), engine).unwrap();
         let file = fs
             .open_raw_impl(std::path::Path::new("/file"), libc::O_RDONLY, 0)
             .unwrap();
@@ -2072,7 +2072,7 @@ mod tests {
             )
             .unwrap();
             engine.short_completion = Some(2);
-            let mut fs = vfsi_local::LocalBackend::new(root.path().to_path_buf(), engine).unwrap();
+            let mut fs = vfsi_posix::PosixBackend::new(root.path().to_path_buf(), engine).unwrap();
             let file = fs
                 .open_raw_impl(std::path::Path::new("/file"), libc::O_RDONLY, 0)
                 .unwrap();
@@ -2163,12 +2163,12 @@ mod tests {
         let (mut engine, telemetry) = Engine::new(Options::default()).unwrap();
         engine.short_completion = Some(2);
         let fs = vfsi_sync::FsClient::new(
-            vfsi_local::LocalBackend::new(root.path().to_path_buf(), engine).unwrap(),
+            vfsi_posix::PosixBackend::new(root.path().to_path_buf(), engine).unwrap(),
         );
         let mut bytes = Vec::new();
         let mut offsets = Vec::new();
         let completion = fs
-            .stream_batch(
+            .stream_files_with_options(
                 &["/file"],
                 StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(10).unwrap()),
                 |index, offset, chunk| {
@@ -2239,7 +2239,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("file"), b"abcdef").unwrap();
         let (engine, telemetry) = Engine::new(Options::default()).unwrap();
-        let mut fs = vfsi_local::LocalBackend::new(root.path().to_path_buf(), engine).unwrap();
+        let mut fs = vfsi_posix::PosixBackend::new(root.path().to_path_buf(), engine).unwrap();
         let file = fs
             .open_raw_impl(std::path::Path::new("/file"), libc::O_RDWR, 0)
             .unwrap();
@@ -2435,7 +2435,7 @@ mod tests {
         std::fs::write(&path, b"old").unwrap();
         let (mut engine, telemetry) = Engine::new(Options::default()).unwrap();
         engine.ring.take();
-        let mut fs = vfsi_local::LocalBackend::new(root.path().to_path_buf(), engine).unwrap();
+        let mut fs = vfsi_posix::PosixBackend::new(root.path().to_path_buf(), engine).unwrap();
         let append = fs
             .open_raw_impl(
                 std::path::Path::new("/file"),
@@ -2486,7 +2486,7 @@ mod tests {
 
         let (mut engine, telemetry) = Engine::new(Options::default()).unwrap();
         engine.ring.take();
-        let mut fs = vfsi_local::LocalBackend::new(root.path().to_path_buf(), engine).unwrap();
+        let mut fs = vfsi_posix::PosixBackend::new(root.path().to_path_buf(), engine).unwrap();
         let adb = vfsi_core::Adb::blocknum_only("/new-adb", 0, 8, 1, 0, 1);
         assert_eq!(
             fs.vwrite_adb_impl(&[adb]).unwrap_err().raw_os_error(),
@@ -2558,7 +2558,7 @@ mod tests {
                 Options::default().with_queue_depth(std::num::NonZeroU32::new(depth).unwrap()),
             )
             .unwrap();
-            let mut fs = vfsi_local::LocalBackend::new(root.path().to_path_buf(), engine).unwrap();
+            let mut fs = vfsi_posix::PosixBackend::new(root.path().to_path_buf(), engine).unwrap();
             let good = fs
                 .open_raw_impl(std::path::Path::new("/file"), libc::O_RDONLY, 0)
                 .unwrap();

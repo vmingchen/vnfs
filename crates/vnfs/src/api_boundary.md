@@ -101,7 +101,7 @@ fn exclusive(file: &vnfs::nfs::NfsFile) {
 ```
 
 ```compile_fail,E0308
-fn mounted(client: &vnfs::posix::Posix) -> &vfsi_sync::FsClient<vfsi_local::LocalBackend> { client }
+fn mounted(client: &vnfs::posix::Posix) -> &vfsi_sync::FsClient<vfsi_posix::PosixBackend> { client }
 ```
 
 ```no_run
@@ -126,7 +126,7 @@ use vnfs::files::{FileHandle, Vfsi, VfsiExt};
 fn scalar_workflow(fs: &impl Vfsi) -> vnfs::Result<()> {
     fs.write("/file", b"data")?;
     let mut file = fs.open("/file")?;
-    let _ = fs.read_dir("/")?;
+    let _ = fs.list("/")?;
     file.try_close()
 }
 ```
@@ -140,7 +140,7 @@ fn missing_extension(fs: &impl Vfsi) {
 
 ```no_run
 use vnfs::files::{Vfsi, VfsiExt};
-fn convenience(fs: &impl Vfsi) -> Result<Vec<Vec<u8>>, vnfs::error::IndexedError> {
+fn convenience(fs: &impl Vfsi) -> vnfs::BatchResult<Vec<Vec<u8>>> {
     fs.read_files(&["/file-1", "/file-2"])
 }
 ```
@@ -168,8 +168,9 @@ Each single-target execution method belongs to `VfsiExt`, not `Vfsi`.
 
 ```compile_fail,E0599
 use vnfs::files::Vfsi;
-fn open_with(fs: &impl Vfsi) {
-    let _ = fs.open_with(vnfs::files::OpenOp::new("/file", vnfs::files::OpenFlags::READ));
+fn open_with_options(fs: &impl Vfsi) {
+    let options = vnfs::files::OpenOptions::new().with_read(true);
+    let _ = fs.open_with_options("/file", options);
 }
 ```
 
@@ -177,6 +178,13 @@ fn open_with(fs: &impl Vfsi) {
 use vnfs::files::Vfsi;
 fn create_dir_all(fs: &impl Vfsi) {
     let _ = fs.create_dir_all("/dir");
+}
+```
+
+```compile_fail,E0599
+use vnfs::files::Vfsi;
+fn remove(fs: &impl Vfsi) {
+    let _ = fs.remove("/entry");
 }
 ```
 
@@ -196,15 +204,15 @@ fn remove_dir(fs: &impl Vfsi) {
 
 ```compile_fail,E0599
 use vnfs::files::Vfsi;
-fn remove_dir_all(fs: &impl Vfsi) {
-    let _ = fs.remove_dir_all("/dir");
+fn remove_tree(fs: &impl Vfsi) {
+    let _ = fs.remove_tree("/dir");
 }
 ```
 
 ```compile_fail,E0599
 use vnfs::files::Vfsi;
-fn remove_dir_contents(fs: &impl Vfsi) {
-    let _ = fs.remove_dir_contents("/dir");
+fn empty_tree(fs: &impl Vfsi) {
+    let _ = fs.empty_tree("/dir");
 }
 ```
 
@@ -240,8 +248,8 @@ fn listdir(fs: &impl Vfsi) {
 
 ```compile_fail,E0599
 use vnfs::files::Vfsi;
-fn read_stream_with_options(fs: &impl Vfsi) {
-    let _ = fs.read_stream_with_options("/file", vnfs::files::StreamOptions::new(), |_, _| Ok(std::ops::ControlFlow::Continue(())));
+fn stream_with_options(fs: &impl Vfsi) {
+    let _ = fs.stream_with_options("/file", vnfs::files::StreamOptions::new(), |_, _| Ok(std::ops::ControlFlow::Continue(())));
 }
 ```
 
@@ -365,7 +373,7 @@ Ordering policy compares immutable entries; it cannot replace validated paths:
 use vnfs::files::{Vfsi, VfsiExt};
 use vnfs::directory::{DirEntry, ListDirOptions, WalkControl};
 fn rewrite(fs: &impl Vfsi, replacement: DirEntry) {
-    let _ = fs.visit_dirs_ordered("/", ListDirOptions::new(),
+    let _ = fs.walk_ordered("/", ListDirOptions::new(),
         |a, b| { *a = replacement.clone(); a.path().cmp(b.path()) },
         |_| true, |_, _| Ok(WalkControl::Continue));
 }
@@ -409,7 +417,7 @@ Streaming callbacks use the same control type as directory visitors:
 
 ```compile_fail,E0308
 use vnfs::files::{Vfsi, VfsiExt};
-fn bool_callback(fs: &impl Vfsi) { let _ = fs.read_stream("/file", |_, _| Ok(false)); }
+fn bool_callback(fs: &impl Vfsi) { let _ = fs.stream("/file", |_, _| Ok(false)); }
 ```
 
 Standard I/O has one opaque adapter, obtained through `VfsiExt::std_io`.
@@ -446,11 +454,19 @@ fn positional_read<F: vfsi_sync::backend::HandleBackend>(file: &vfsi_sync::OpenF
 }
 ```
 
-The open builder is supplied by `VfsiExt`, with no inherent native alternative:
+The removed client-bound builder and single-request helper remain unavailable:
 
 ```compile_fail,E0599
-fn native_builder<F: vfsi_sync::backend::VectorBackend + 'static>(client: &vfsi_sync::FsClient<F>) {
-    let _ = client.open_options();
+use vnfs::files::{Vfsi, VfsiExt};
+fn client_builder(fs: &impl Vfsi) {
+    let _ = fs.open_options();
+}
+```
+
+```compile_fail,E0599
+use vnfs::files::{OpenFlags, OpenOp, Vfsi, VfsiExt};
+fn removed_single_request(fs: &impl Vfsi) {
+    let _ = fs.open_op(OpenOp::new("/file", OpenFlags::READ));
 }
 ```
 
@@ -475,4 +491,26 @@ error.index = Some(9);
 ```compile_fail,E0609
 let mut error = vnfs::Error::from_raw_os_error(2);
 error.index = Some(9);
+```
+
+## Nonzero batch sizes, chunk sizes, and worker counts
+
+```compile_fail
+use vnfs::helpers::TransferOptions;
+TransferOptions::new().with_batch_size(0);
+```
+
+```compile_fail
+use vnfs::helpers::TransferOptions;
+TransferOptions::new().with_chunk_size(0);
+```
+
+```compile_fail
+use vnfs::helpers::TreeBuilder;
+TreeBuilder::new().batch_size(0);
+```
+
+```compile_fail,E0308
+use vnfs::nfs::NfsReadPoolOptions;
+NfsReadPoolOptions::new().with_worker_count(0);
 ```

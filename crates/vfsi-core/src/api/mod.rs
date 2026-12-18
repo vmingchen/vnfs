@@ -9,9 +9,7 @@
 //! Value-style options use `with_<property>(value)` to configure a copy and
 //! `<property>()` to inspect it. Neither performs I/O. Read-budget overrides
 //! remain optional: `None` inherits the client's policy. Resolve inherited
-//! limits before interpreting them as effective execution budgets. Dedicated
-//! builders such as [`crate::api::OpenOptions`] retain their
-//! standard builder-style verbs.
+//! limits before interpreting them as effective execution budgets.
 
 pub type Result<T> = crate::VfResult<T>;
 pub type Error = std::io::Error;
@@ -19,7 +17,9 @@ pub use crate::{
     AttrMask as Attributes, Attrs, Capabilities, CopyOptions, DirEntry, FilesystemStats, FsObjId,
     OpenFlags, OpenOp, Permissions, RemoveOptions, StatusCode, TransportKind, VfType as FileType,
 };
-pub use crate::{FailureState, IndexedError, IoProgress, OpError, OpResult, VecResult};
+pub use crate::{
+    BatchResult, FailureState, IndexedError, IoProgress, OpError, OpResult, VecResult,
+};
 /// Per-pair rename semantics requested by [`Vfsi::vrename`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RenameMode {
@@ -37,8 +37,8 @@ pub use std::io::ErrorKind;
 pub use std::ops::ControlFlow;
 mod io;
 pub use io::SyncMode;
-mod builders;
-pub use builders::OpenOptions;
+mod open;
+pub use open::OpenOptions;
 mod handles;
 pub use handles::{DirHandle, FileHandle};
 mod vfsi;
@@ -48,9 +48,11 @@ pub use extensions::VfsiExt;
 mod metadata;
 pub use metadata::{AttrsOptions, SetAttrsOp};
 mod mkdir;
-pub use mkdir::MkDirOp;
+pub use mkdir::CreateDirOp;
 mod read;
 pub use read::{ReadOp, ReadOptions, ReadOutput};
+mod replace;
+pub use replace::ReplaceOptions;
 mod write;
 pub use write::{WriteOp, WriteOptions};
 mod visit;
@@ -70,13 +72,25 @@ mod traversal;
 #[doc(hidden)]
 pub use traversal::walk_events;
 pub use traversal::{WalkControl, WalkEvent, WalkEventKind};
-/// What each input to [`Vfsi::vremove`] removes.
+
+// Keep invalid examples in the doctest suite, outside the public API pages.
+#[doc(hidden)]
+#[doc = include_str!("option_contracts.md")]
+mod option_contracts {}
+
+/// Choose what [`VfsiExt::remove_paths_with_options`] or [`Vfsi::vremove`] removes at each path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RemoveMode {
-    /// Remove a file, symlink, or empty directory; do not traverse directories.
+    /// Remove a file, symlink or empty directory without descending into it.
     #[default]
     Entry,
-    /// Remove the entry and, for directories, its descendants.
+    /// Remove a non-directory entry, including a symlink.
+    File,
+    /// Remove an empty directory. Reject a final symlink.
+    Directory,
+    /// Recursively remove a directory. Reject files and symlinks at the root.
+    DirectoryTree,
+    /// Remove a file, symlink or whole directory tree. Symlink targets are left intact.
     Tree,
     /// Remove descendants while retaining the directory root. Final symlinks
     /// are not followed at admission. Path-based backends can resolve names
@@ -87,6 +101,7 @@ pub enum RemoveMode {
 /// Unstable dispatch projections for workspace backend implementations.
 #[doc(hidden)]
 pub mod internal {
+    pub use super::extensions::open_one;
     pub use super::paging::{
         NativeDirectoryCursor, NativeDirectoryPage, native_directory_pages,
         native_directory_pages_with_cursors,
@@ -98,9 +113,9 @@ pub mod internal {
 /// Common imports for backend-independent application code.
 pub mod prelude {
     pub use super::{
-        AsTarget, Attributes, AttrsOptions, ControlFlow, CopyOptions, DirHandle, FileHandle,
-        ListDirControl, ListDirOptions, MkDirOp, OpenFlags, OpenOp, ReadOp, ReadOptions,
-        ReadOutput, RemoveMode, RemoveOptions, RenameMode, ResourceLimits, SetAttrsOp,
+        AsTarget, Attributes, AttrsOptions, BatchResult, ControlFlow, CopyOptions, CreateDirOp,
+        DirHandle, FileHandle, ListDirControl, ListDirOptions, OpenFlags, OpenOp, ReadOp,
+        ReadOptions, ReadOutput, RemoveMode, RemoveOptions, RenameMode, ResourceLimits, SetAttrsOp,
         StreamOptions, SyncMode, Target, Vfsi, VfsiExt, WalkOptions, WriteOp, WriteOptions,
     };
 }

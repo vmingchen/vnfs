@@ -5,12 +5,12 @@ use std::path::Path;
 /// Parents must exist; submit independent siblings together with [`super::Vfsi::vmkdir`].
 #[derive(Clone, Copy, Debug)]
 #[must_use = "configuration and requests have no effect until used"]
-pub struct MkDirOp<P> {
+pub struct CreateDirOp<P> {
     path: P,
     mode: u32,
 }
 
-impl<P: AsRef<Path>> MkDirOp<P> {
+impl<P: AsRef<Path>> CreateDirOp<P> {
     /// Prepare a directory creation. The backend applies these permission bits
     /// rather than relying on the process umask.
     pub fn new(path: P, mode: u32) -> Self {

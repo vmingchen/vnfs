@@ -48,7 +48,7 @@ fn standalone_create_distinguishes_invalid_replies_from_server_rejections() {
         raw: Vec::new(),
     };
     frame.header.status = NtStatus::ACCESS_DENIED;
-    let error = protocol::decode_standalone_create(&frame, 0, |_| {
+    let error = protocol::decode_standalone_create(&frame, |_| {
         panic!("an unrelated command must not reach the CREATE decoder")
     })
     .unwrap_err();
@@ -57,7 +57,7 @@ fn standalone_create_distinguishes_invalid_replies_from_server_rejections() {
         Some(vfsi_core::TransportKind::InvalidReply)
     );
     frame.header.command = Command::Create;
-    let error = protocol::decode_standalone_create(&frame, 0, |_| {
+    let error = protocol::decode_standalone_create(&frame, |_| {
         panic!("a rejected CREATE has no success body")
     })
     .unwrap_err();
@@ -245,11 +245,11 @@ fn unsupported_create_modes_are_rejected_before_io() {
     let error = validate_open_modes(&flags, &modes).unwrap_err();
 
     assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-    assert!(validate_create_mode(libc::O_WRONLY, 0o600, 0).is_ok());
+    assert!(validate_create_mode(libc::O_WRONLY, 0o600).is_ok());
 
     // Conventional defaults intentionally delegate permissions to the
     // server/share security descriptor, as documented at the crate root.
-    assert!(validate_create_mode(libc::O_WRONLY | libc::O_CREAT, 0o666, 0).is_ok());
+    assert!(validate_create_mode(libc::O_WRONLY | libc::O_CREAT, 0o666).is_ok());
     assert!(
         validate_mkdir_modes(&[VfAttrs {
             masks: AttrMask::MODE,
@@ -457,11 +457,11 @@ fn request_deadline_applies_to_the_initial_negotiate() {
 #[test]
 fn read_eof_replies_require_the_matching_read_command() {
     let eof = write_test_frame(Command::Read, NtStatus::END_OF_FILE, None);
-    assert!(decode_read_response(&eof, 8, 3).unwrap().is_empty());
+    assert!(decode_read_response(&eof, 8).unwrap().is_empty());
     for command in [Command::Write, Command::Close, Command::QueryInfo] {
         for status in [NtStatus::END_OF_FILE, NtStatus::SUCCESS] {
             let frame = write_test_frame(command, status, None);
-            let error = decode_read_response(&frame, 8, 3).unwrap_err();
+            let error = decode_read_response(&frame, 8).unwrap_err();
 
             assert_eq!(
                 vfsi_core::transport_kind(&(error)),
@@ -481,9 +481,9 @@ fn directory_special_statuses_require_the_matching_response_command() {
             NtStatus::INVALID_PARAMETER,
         ] {
             let valid = write_test_frame(expected, status, None);
-            require_command(&valid, expected, 2).unwrap();
+            require_command(&valid, expected).unwrap();
             let wrong = write_test_frame(Command::Read, status, None);
-            let error = require_command(&wrong, expected, 2).unwrap_err();
+            let error = require_command(&wrong, expected).unwrap_err();
 
             assert_eq!(
                 vfsi_core::transport_kind(&(error)),
@@ -495,7 +495,7 @@ fn directory_special_statuses_require_the_matching_response_command() {
 
 #[test]
 fn oversized_read_responses_are_rejected_with_invalid_reply_classification() {
-    for (data, requested, index) in [(vec![1, 2, 3], 2, 0), (vec![4, 5, 6, 7], 3, 2)] {
+    for (data, requested) in [(vec![1, 2, 3], 2), (vec![4, 5, 6, 7], 3)] {
         let mut body = smb2::pack::WriteCursor::new();
         smb2::pack::Pack::pack(
             &ReadResponse {
@@ -507,7 +507,7 @@ fn oversized_read_responses_are_rejected_with_invalid_reply_classification() {
             &mut body,
         );
         let response = ReadResponse::unpack(&mut ReadCursor::new(body.as_bytes())).unwrap();
-        let error = checked_read_data(response.data, requested, index).unwrap_err();
+        let error = checked_read_data(response.data, requested).unwrap_err();
 
         assert_eq!(
             vfsi_core::transport_kind(&(error)),
@@ -516,8 +516,8 @@ fn oversized_read_responses_are_rejected_with_invalid_reply_classification() {
         assert!(error.to_string().contains("READ bytes"));
     }
 
-    assert_eq!(checked_read_data(vec![1, 2], 2, 0).unwrap(), [1, 2]);
-    assert!(checked_read_data(Vec::new(), 0, 0).unwrap().is_empty());
+    assert_eq!(checked_read_data(vec![1, 2], 2).unwrap(), [1, 2]);
+    assert!(checked_read_data(Vec::new(), 0).unwrap().is_empty());
 }
 
 #[test]
@@ -604,20 +604,17 @@ fn handle_metadata_checks_lengths_and_decodes_only_reported_fields() {
 
 #[test]
 fn smb_transport_failures_preserve_the_message() {
-    let error = smb_error(SmbError::Disconnected, 3);
+    let error = smb_error(SmbError::Disconnected);
 
     assert_eq!(
         vfsi_core::transport_kind(&error),
         Some(vfsi_core::TransportKind::Connection)
     );
     assert!(error.to_string().contains("Disconnected"));
-    let error = smb_error(
-        SmbError::SendFailed {
-            command: Command::Write,
-            source: std::io::Error::from(std::io::ErrorKind::BrokenPipe),
-        },
-        7,
-    );
+    let error = smb_error(SmbError::SendFailed {
+        command: Command::Write,
+        source: std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+    });
 
     assert!(vfsi_core::transport_kind(&(error)).is_some());
     assert!(error.to_string().contains("Write"));
@@ -661,7 +658,7 @@ fn referral_errors_are_unsupported_and_preserve_native_status() {
             source: Box::new(SmbError::Disconnected),
         },
     ] {
-        let error = smb_error(error, 7);
+        let error = smb_error(error);
 
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
         assert_eq!(
@@ -680,13 +677,10 @@ fn referral_errors_are_unsupported_and_preserve_native_status() {
 #[test]
 fn unmapped_server_status_is_not_a_transport_failure() {
     let status = NtStatus(0xDEAD_BEEF);
-    let error = smb_error(
-        SmbError::Protocol {
-            status,
-            command: Command::Write,
-        },
-        2,
-    );
+    let error = smb_error(SmbError::Protocol {
+        status,
+        command: Command::Write,
+    });
     assert!(!vfsi_core::transport_kind(&(error)).is_some());
 
     assert_eq!(
@@ -2142,7 +2136,7 @@ fn truncated_write_compound_keeps_validated_count_and_cleanup_ownership() {
             4,
             |_| Ok(COMPOUND_TEST_FILE_ID),
             |_| test_close_result(true),
-            |error| smb_error(error, 0),
+            smb_error,
             || panic!("known FileId retains cleanup ownership"),
         )
         .unwrap();
@@ -3600,7 +3594,7 @@ fn smb_credit_starvation_preserves_close_ownership_and_write_progress() {
         waited: Duration::from_millis(1),
     };
     let file_id = FileId::SENTINEL;
-    let error = request_wire_error(starved(), None);
+    let error = request_wire_error(starved());
     assert_eq!(error.state(), FailureState::NotAttempted);
     assert_eq!(
         CloseState::after_failure(file_id, &error),
@@ -3612,7 +3606,7 @@ fn smb_credit_starvation_preserves_close_ownership_and_write_progress() {
     let rename_error = after_prior_dispatch(close_error);
     assert_eq!(rename_error.state(), FailureState::Failed);
 
-    let close_error = request_wire_error(starved(), None);
+    let close_error = request_wire_error(starved());
     let flushed = finish_write_result(Ok(7), Err(close_error), None).unwrap_err();
     assert_eq!(flushed.state(), FailureState::Failed);
     assert_eq!(
@@ -3622,7 +3616,7 @@ fn smb_credit_starvation_preserves_close_ownership_and_write_progress() {
 
     let structural = finish_write_result(
         Ok(7),
-        Err(request_wire_error(starved(), None)),
+        Err(request_wire_error(starved())),
         Some(compound_cardinality_error(3, 4)),
     )
     .unwrap_err();
@@ -3652,14 +3646,11 @@ fn smb_credit_starvation_after_read_keeps_confirmed_bytes() {
     use vfsi_core::{FailureState, IoProgress};
 
     let starved = || {
-        request_wire_error(
-            SmbError::CreditStarvation {
-                needed: 2,
-                available: 1,
-                waited: Duration::from_millis(1),
-            },
-            Some(0),
-        )
+        request_wire_error(SmbError::CreditStarvation {
+            needed: 2,
+            available: 1,
+            waited: Duration::from_millis(1),
+        })
     };
     let before_read = read_error_with_prefix(starved(), 10, Vec::new());
     assert_eq!(before_read.state(), FailureState::NotAttempted);
@@ -3679,7 +3670,7 @@ fn smb_credit_starvation_after_read_keeps_confirmed_bytes() {
 fn wrong_command_close_replies_are_unknown_and_cannot_trigger_fallback() {
     for status in [NtStatus::SUCCESS, NtStatus::INVALID_PARAMETER] {
         let frame = write_test_frame(Command::Write, status, None);
-        let cause = require_status(&frame, Command::Close, 0).unwrap_err();
+        let cause = require_status(&frame, Command::Close).unwrap_err();
         let result = Err(wire_failure(cause, None));
         assert_eq!(
             result.as_ref().unwrap_err().state(),

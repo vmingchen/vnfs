@@ -81,7 +81,7 @@ fn ordered_visitors_retain_the_observed_parent_after_rename_and_replacement() {
                     },
                 )
             } else {
-                fs.visit_dirs_ordered(
+                fs.walk_ordered(
                     &root,
                     ListDirOptions::new(),
                     |a, b| a.path().cmp(b.path()),
@@ -100,9 +100,9 @@ fn ordered_visitors_retain_the_observed_parent_after_rename_and_replacement() {
                     },
                 )
             };
-            let cleanup = fs.remove_dir_all(&root);
+            let cleanup = fs.remove_tree(&root);
             let moved_cleanup = if changed {
-                fs.remove_dir_all(&moved)
+                fs.remove_tree(&moved)
             } else {
                 Ok(())
             };
@@ -137,7 +137,7 @@ fn ordered_traversal_uses_fewer_rpcs_than_reopening_directory_paths() {
         let mut pending = vec![std::path::PathBuf::from(&root)];
         let mut baseline = Vec::new();
         while let Some(path) = pending.pop() {
-            let entries = fs.read_dir_with_options(&path, options).unwrap();
+            let entries = fs.list_with_options(&path, options).unwrap();
             for entry in entries {
                 if entry.attrs().is_dir() {
                     pending.push(entry.path().to_path_buf());
@@ -148,7 +148,7 @@ fn ordered_traversal_uses_fewer_rpcs_than_reopening_directory_paths() {
         let baseline_calls = metrics.snapshot().calls - before;
         let before = metrics.snapshot().calls;
         let mut observed = Vec::new();
-        let result = fs.visit_dirs_ordered(
+        let result = fs.walk_ordered(
             &root,
             options,
             |a, b| a.path().cmp(b.path()),
@@ -164,7 +164,7 @@ fn ordered_traversal_uses_fewer_rpcs_than_reopening_directory_paths() {
             },
         );
         let calls = metrics.snapshot().calls - before;
-        let cleanup = fs.remove_dir_all(&root);
+        let cleanup = fs.remove_tree(&root);
         result.unwrap();
         cleanup.unwrap();
         baseline.sort();

@@ -18,10 +18,9 @@ pub(super) fn listdir<F: Vfsi + ?Sized>(
 
     // Keep the native paging engine, including anchored child cursors, linear
     // deep-path traversal, sibling batching, recovery and aggregate budgets.
-    let mut stopped = false;
     let completions = fs
-        .visit_dir_pages(&[root], options, |_, page| {
-            // visit_dir_pages checks the callback index and validates page paths.
+        .walk_pages(&[root], options, |_, page| {
+            // walk_pages checks the callback index and validates page paths.
             let relative = page.path.strip_prefix(root).map_err(|_| {
                 crate::internal::errors::invalid_reply("invalid listdir page parent")
             })?;
@@ -34,10 +33,7 @@ pub(super) fn listdir<F: Vfsi + ?Sized>(
                 };
                 let decision = visitor(&event)?;
                 match decision {
-                    WalkControl::Stop => {
-                        stopped = true;
-                        return Ok(ControlFlow::Break(()));
-                    }
+                    WalkControl::Stop => return Ok(ControlFlow::Break(())),
                     WalkControl::SkipSubtree
                         if options.recursive() && event.entry.attrs().is_dir() =>
                     {
@@ -49,17 +45,8 @@ pub(super) fn listdir<F: Vfsi + ?Sized>(
             Ok(ControlFlow::Continue(()))
         })
         .map_err(crate::IndexedError::into_cause)?;
-    let expected = if stopped {
-        TraversalCompletion::Stopped
-    } else {
-        TraversalCompletion::Complete
-    };
-    if completions.as_slice() != [expected] {
-        return Err(crate::internal::errors::invalid_reply(
-            "invalid listdir completion count",
-        ));
-    }
-    Ok(expected)
+    // walk_pages validates one completion per root and the visitor's stop decision.
+    Ok(completions[0])
 }
 
 fn pruning_error(path: &Path) -> Error {

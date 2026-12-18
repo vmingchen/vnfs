@@ -1,103 +1,11 @@
-# Rust workflow helpers
-
-`vnfs::helpers` contains high-level workflows built only on the public `Vfsi`
-and `FileHandle` contracts. It is part of `vnfs`, not a separate dependency.
-
-## Application bridges
-
-`helpers::PathMapper` maps local paths to a root-relative namespace without owning
-a filesystem. Use `nfs::mount::NfsMountSession` to bind a validated NFS connection to a mapping.
-Use `helpers::ResolvePath::Follow` for existing source operands and `NoFollow` for links,
-removal operands and new destinations. Mapping preserves non-UTF-8 paths and
-rejects operands outside the mapping root. It is not race-free confinement or a
-kernel/direct-client cache-coherence mechanism. Keep mount configuration stable
-for the session's lifetime.
-
-Use `map_many` to stop on the first invalid path. For independent fallback,
-`mapper.map_each(paths, policy).dispatch(|valid| fs.read_dirs_each(valid, options))`
-submits only mapped paths and restores input order, including duplicates and
-local failures. `OperandPaths::new(typed, backend_root).render(entry.path())`
-restores the operand spelling for display without a filesystem lookup.
-
-On Linux, `NfsMount::discover_operand(path, policy)` selects the directory itself
-or a file's parent and returns the corresponding backend path. Use
-`mount.connect_session()` to open that snapshot. Expanding to the whole mount
-changes the root, so map operands again after expansion.
-
-For direct NFS clients, `nfs::mount::NfsMountSession::from_mount` combines mount
-discovery, connection, mount details, and local-to-remote path mapping. Use it
-when a tool needs to group paths by mount or report the discovered server while
-also issuing direct vector operations. It performs one discovery and validates
-the pinned mount again when connecting. It does not make direct NFS operations
-coherent with concurrent kernel-mounted access.
-
-`VfsiExt::visit_dirs_ordered` provides lazy, application-ordered directory
-listings with entry/path/depth budgets and admission before child-directory I/O.
-Its comparator borrows immutable entries, so sorting cannot rewrite validated
-paths or metadata. Native lifecycle and ordered visitors retain page
-continuations and parent-relative child seeds across unlocked callbacks. Child
-reads start after admission; path-only backends keep strict no-follow descent.
-For an application-owned frontier, `Vfsi::vlistdir_pages` returns owned pages
-and optional unique cursors in cohorts of at most 32 operands, split by backend
-capacity. Continuations pin the opened directory; a child seed resolves its
-name relative to the observed parent and does not pin that child's identity. It lets tools such as `ls` retain their sort and display policy without owning a
-second traversal engine. Use `walk` with `WalkOptions::new(listing_options).with_enter_leave(true)` for pre/post-order entry
-events and `vlistdirs` to batch independent, already-approved directories.
-
-`helpers::copy_to_writer` streams a source to a caller-owned `std::io::Write`
-destination. It handles short writes, uses bounded read chunks, and stops on
-writer failure without replay. Opening/truncating, publication, metadata and
-flushing remain application policy. For a shared filesystem destination, prefer
-the existing vectorized `copy_items` workflows.
-
-```rust,no_run
-use vnfs::files::{StreamOptions};
-use vnfs::helpers::ResolvePath;
-use vnfs::nfs::mount::NfsMountSession;
-use vnfs::helpers::copy_to_writer;
-
-let session = NfsMountSession::from_mount("/mnt/data")?;
-let source = session.map("/mnt/data/input", ResolvePath::Follow)?;
-let mut output = std::fs::File::create("output")?;
-copy_to_writer(session.fs(), source, &mut output,
-    StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(1024 * 1024).unwrap()))?;
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
-
-For multiple admitted destinations, `helpers::copy_to_writers` keeps ordered
-streaming by default and continues to accept `StreamOptions`. Opt into
-interleaved continuation reads with
-`WriterCopyOptions::from(stream_options).with_round_robin(read_budget)`, where
-`read_budget` is a nonzero aggregate payload limit. Cohorts open at most 32
-sources, and both the requested budget and the client's read limit are honored.
-The budget excludes client/RPC overhead and destination storage. Files may
-advance together, so an error can leave several writers partial; input indices
-are not completion boundaries. Destination admission, metadata, flushing and
-publication remain caller responsibilities.
-
-When the application also needs mount information, use the bundled session
-instead of separately discovering the mount and constructing a path mapper:
-
-```rust,no_run
-use vnfs::directory::{Attributes, AttrsOptions};
-use vnfs::files::{Vfsi, VfsiExt};
-use vnfs::helpers::ResolvePath;
-use vnfs::nfs::mount::NfsMountSession;
-
-let session = NfsMountSession::from_mount("/mnt/nfs/project")?;
-let path = session.map("/mnt/nfs/project/README", ResolvePath::Follow)?;
-let attrs = session.fs().attrs_batch(&[path], AttrsOptions::new()
-    .with_fields(Attributes::MODE | Attributes::SIZE))?;
-assert!(attrs[0].contains(Attributes::MODE | Attributes::SIZE));
-println!("NFS server: {}", session.mount().host());
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
-
 ## TreeBuilder
 
+Describe the files and directories first, then call `create` to build them
+under a new root. Its parent must already exist.
+
 ```rust,no_run
-use vnfs::files::{VfsiExt};
-use vnfs::nfs::{Nfs};
+use vnfs::files::VfsiExt;
+use vnfs::nfs::Nfs;
 use vnfs::helpers::TreeBuilder;
 
 let fs = Nfs::connect("server.example.com")?;
@@ -108,58 +16,42 @@ let tree = TreeBuilder::new()
     .create(&fs, "/new-workspace")?;
 
 // Optional, explicit cleanup. Dropping `tree` does not delete anything.
-fs.remove_dir_all(tree.root())?;
+fs.remove_tree(tree.root())?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The same builder accepts mounted/routed clients through `Vfsi`. Paths are
-relative to the tree root in that client's namespace. The root's parent must
-exist; the root itself must not. Entries cannot escape lexically through `..`
-or absolute paths. This is not protection against concurrent namespace changes
-or symlinks in the root's ancestors: use trusted parents.
+Entry paths are relative to the new root. Use a trusted parent directory.
+The builder rejects absolute paths, `..` escapes, duplicate files, and
+file/directory conflicts before I/O. Ancestor symlinks and concurrent
+renames can still change where a path resolves.
 
-Planning performs no I/O. It validates all entries and infers each parent once.
-Creation batches directories by depth, then files through vector OPEN,
-WRITE-all, and CLOSE. File contents remain borrowed from the plan during writes.
-`vmkdir` is also available directly on clients for bulk directory creation
-when the parents already exist.
+The builder infers missing directories and creates them in batches by
+depth before writing files. Repeating a directory declaration is allowed.
+An error can leave a partial tree. Check the path, protocol status, and
+original declaration index to locate a failure.
 
-Defaults: 64 entries per batch, 10,000 entries (including inferred parents),
-16 MiB of contents plus planned paths, and at most 128 path components.
-Configure `batch_size`, `max_entries`, and `max_total_bytes` before adding entries.
-Backend negotiated compound limits can split batches further.
-
-Creation is not transactional. An I/O failure can leave a partial tree; it is
-not silently retried, rolled back, or deleted. Errors retain protocol status,
-path, and the original declaration index. Explicit directories can be repeated,
-but duplicate files and file/directory collisions are rejected before I/O.
-
-YAML loading, automatic temporary-root selection, file permissions, and cleanup
-guards are intentionally not included in this initial helper.
-
-Tests cover local semantics and injected partial failures. The live NFS test
-compares compound counts against the same tree created with a batch size of one.
-
-```sh
-VFSI_NFS_SERVER=127.0.0.1:2049 VFSI_NFS_REQUIRED=1 \
-  cargo test -p vnfs --test tree_builder_nfs -- --nocapture
-```
-
-Set `VFSI_NFS_MINOR=1` or `2` to test just one minor version. CI exercises both
-in its existing NFS integration matrix.
+The defaults are 64 entries per batch, 10,000 entries including inferred
+directories, 16 MiB for contents and paths combined, and 128 path components.
+Set `batch_size`, `max_entries`, or `max_total_bytes` before adding entries.
+The client may split batches further to respect server limits.
 
 ## Copy, move, and tree statistics
 
+Use `copy_items` to copy several paths into one destination. The following
+example then counts the files and logical bytes under that destination.
+
 ```rust,no_run
-use vnfs::nfs::{Nfs};
-use vnfs::directory::{ListDirOptions};
-use vnfs::helpers::copy_items;
-use vnfs::helpers::tree_stats;
-use vnfs::helpers::TransferOptions;
+use std::num::NonZeroUsize;
+use vnfs::directory::ListDirOptions;
+use vnfs::helpers::{TransferOptions, copy_items, tree_stats};
+use vnfs::nfs::Nfs;
 
 let fs = Nfs::connect("server.example.com")?;
-let result = copy_items(&fs, &["/input/images", "/input/config"], "/output",
-    TransferOptions::new().with_batch_size(std::num::NonZeroUsize::new(64).expect("nonzero tuning value")).with_chunk_size(std::num::NonZeroUsize::new(1024 * 1024).expect("nonzero tuning value")))?;
+let options = TransferOptions::new()
+    .with_batch_size(NonZeroUsize::new(16).unwrap())
+    .with_chunk_size(NonZeroUsize::new(256 * 1024).unwrap());
+let sources = ["/input/images", "/input/config"];
+let result = copy_items(&fs, &sources, "/output", options)?;
 println!("copied {} files", result.files_copied);
 let stats = tree_stats(&fs, "/output", ListDirOptions::new())?;
 println!("{} files, {} logical bytes", stats.files, stats.file_bytes);
@@ -225,3 +117,94 @@ or partial destinations. Use quiescent source trees, particularly for moves.
 issuing per-child stats. It reports logical bytes, counts hard links per name,
 does not follow symlinks, and includes the root directory. ListDirOptions controls
 its depth/entry/path budgets; explicitly truncated depth reports only that portion.
+
+## Map local paths to a client
+
+`helpers::PathMapper` maps local paths to a root-relative namespace without owning
+a filesystem. Use `nfs::mount::NfsMountSession` to bind a validated NFS connection to a mapping.
+Use `helpers::ResolvePath::Follow` for existing source operands and `NoFollow` for links,
+removal operands and new destinations. Mapping preserves non-UTF-8 paths and
+rejects operands outside the mapping root. It is not race-free confinement or a
+kernel/direct-client cache-coherence mechanism. Keep mount configuration stable
+for the session's lifetime.
+
+Use `map_many` to stop on the first invalid path. For independent fallback,
+`mapper.map_each(paths, policy).dispatch(|valid| fs.list_dirs_each(valid, options))`
+submits only mapped paths and restores input order, including duplicates and
+local failures. `OperandPaths::new(typed, backend_root).render(entry.path())`
+restores the operand spelling for display without a filesystem lookup.
+
+On Linux, `NfsMount::discover_operand(path, policy)` selects the directory itself
+or a file's parent and returns the corresponding backend path. Use
+`mount.connect_session()` to open that snapshot. Expanding to the whole mount
+changes the root, so map operands again after expansion.
+
+For direct NFS clients, `nfs::mount::NfsMountSession::from_mount` combines mount
+discovery, connection, mount details, and local-to-remote path mapping. Use it
+when a tool needs to group paths by mount or report the discovered server while
+also issuing direct vector operations. It performs one discovery and validates
+the pinned mount again when connecting. It does not make direct NFS operations
+coherent with concurrent kernel-mounted access.
+
+Use one session to inspect the mount and query metadata for a mapped path.
+
+```rust,no_run
+use vnfs::directory::{Attributes, AttrsOptions};
+use vnfs::helpers::ResolvePath;
+use vnfs::nfs::mount::NfsMountSession;
+use vnfs::VfsiExt;
+
+let session = NfsMountSession::from_mount("/mnt/nfs/project")?;
+let path = session.map("/mnt/nfs/project/README", ResolvePath::Follow)?;
+let options = AttrsOptions::follow(Attributes::MODE | Attributes::SIZE);
+let attrs = session.fs().attrs_with_options(path, options)?;
+println!("size: {:?}", attrs.len());
+println!("NFS server: {}", session.mount().host());
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+## Choose directory traversal order
+
+Use `VfsiExt::walk_ordered` to sort entries and decide which
+subdirectories to visit before reading them. The comparator borrows
+entries. The client enforces entry, path, and depth limits. Use `walk`
+with `WalkOptions::recursive().with_enter_leave(true)` for events before
+and after visiting each directory.
+
+Use `Vfsi::vlistdirs` for independent directories. To manage the traversal
+yourself, use `Vfsi::vlistdir_pages`. It returns owned pages and optional
+cursors, processing up to 32 inputs at a time within backend limits.
+A continuation keeps its directory open. A child cursor resolves the name
+relative to the observed parent when you use it, so the child may have
+changed in the meantime.
+
+## Stream files to Rust writers
+
+`helpers::copy_to_writer` streams a source to a caller-owned `std::io::Write`
+destination. It handles short writes, uses bounded read chunks, and stops on
+writer failure without replay. Opening/truncating, publication, metadata and
+flushing remain application policy. For a shared filesystem destination, prefer
+the existing vectorized `copy_items` workflows.
+
+```rust,no_run
+use vnfs::files::StreamOptions;
+use vnfs::helpers::{ResolvePath, copy_to_writer};
+use vnfs::nfs::mount::NfsMountSession;
+
+let session = NfsMountSession::from_mount("/mnt/data")?;
+let source = session.map("/mnt/data/input", ResolvePath::Follow)?;
+let mut output = std::fs::File::create("output")?;
+copy_to_writer(session.fs(), source, &mut output, StreamOptions::new())?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+For multiple destinations, `helpers::copy_to_writers` streams files in input
+order by default. Pass `StreamOptions` to set the chunk size. Opt into
+interleaved continuation reads with
+`WriterCopyOptions::from(stream_options).with_round_robin(read_budget)`, where
+`read_budget` is a nonzero aggregate payload limit. Cohorts open at most 32
+sources, and both the requested budget and the client's read limit are honored.
+The budget excludes client/RPC overhead and destination storage. Files may
+advance together, so an error can leave several writers partial; input indices
+are not completion boundaries. Destination admission, metadata, flushing and
+publication remain caller responsibilities.

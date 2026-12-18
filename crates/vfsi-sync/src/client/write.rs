@@ -212,7 +212,6 @@ impl<F: VectorBackend> FsClient<F> {
         use vfsi_core::OpError;
         let mut writes = Vec::with_capacity(requests.len());
         let mut paths = Vec::with_capacity(requests.len());
-        let mut indices = Vec::new();
         let mut rejected = Vec::new();
         for (index, request) in requests.iter().map(project).enumerate() {
             let file = request.file();
@@ -231,16 +230,10 @@ impl<F: VectorBackend> FsClient<F> {
             });
             match prepared {
                 Ok(raw) => {
-                    if !rejected.is_empty() {
-                        indices.push(index);
-                    }
                     writes.push(WriteOp::new(raw, offset, request.data()));
                     paths.push(file.path());
                 }
                 Err(cause) => {
-                    if rejected.is_empty() {
-                        indices.extend(0..index);
-                    }
                     rejected.push((
                         index,
                         OpError::not_attempted(cause).with_context("vwrite_native", file.path()),
@@ -254,7 +247,9 @@ impl<F: VectorBackend> FsClient<F> {
         let results = if writes.is_empty() {
             Vec::new()
         } else {
-            let outcomes = self.lock()?.vwrite_impl(&writes);
+            let outcomes = self
+                .lock()
+                .and_then(|mut backend| backend.vwrite_impl(&writes));
             match outcomes {
                 Err(cause) if rejected.is_empty() => {
                     return Err(cause);
@@ -305,20 +300,7 @@ impl<F: VectorBackend> FsClient<F> {
         let results = results.into_iter().zip(paths).map(|(result, path)| {
             result.map_err(|error| error.with_context("vwrite_native", path))
         });
-        if rejected.is_empty() {
-            return Ok(results.collect());
-        }
-        let mut output: Vec<_> = (0..requests.len()).map(|_| None).collect();
-        for (index, result) in indices.into_iter().zip(results) {
-            output[index] = Some(result);
-        }
-        for (index, error) in rejected {
-            output[index] = Some(Err(error));
-        }
-        Ok(output
-            .into_iter()
-            .map(|slot| slot.expect("every WRITE input assigned"))
-            .collect())
+        Ok(vfsi_core::internal::merge_rejected(results, rejected))
     }
 
     /// Write every byte in each positional request, retrying short writes in

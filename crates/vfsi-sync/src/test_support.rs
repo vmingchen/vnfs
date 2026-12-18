@@ -1059,7 +1059,7 @@ pub fn run_pruning_suite(
     base: &str,
     recursive_supported: bool,
 ) {
-    use crate::api::{DepthLimit, ListDirControl, MkDirOp};
+    use crate::api::{CreateDirOp, DepthLimit, ListDirControl};
     use std::collections::HashSet;
     fixture_fs.create_dir(base).unwrap();
     let roots = [format!("{base}/a"), format!("{base}/b")];
@@ -1073,7 +1073,7 @@ pub fn run_pruning_suite(
         .vmkdir(
             &children
                 .iter()
-                .map(|path| MkDirOp::new(path, 0o777))
+                .map(|path| CreateDirOp::new(path, 0o777))
                 .collect::<Vec<_>>(),
         )
         .map_err(vfsi_core::IndexedError::unattributed)
@@ -1089,7 +1089,7 @@ pub fn run_pruning_suite(
     let mut counts = [0; 2];
     let mut pages = 0;
     let done = fs
-        .visit_dir_pages(&roots, options, |index, page| {
+        .walk_pages(&roots, options, |index, page| {
             assert_eq!(page.path, Path::new(&roots[index]));
             counts[index] += page.entries.len();
             pages += 1;
@@ -1108,7 +1108,7 @@ pub fn run_pruning_suite(
         let mut delivered_entries = 0;
         let mut delivered_bytes = 0;
         let error = fs
-            .visit_dir_pages(&roots, policy, |_, page| {
+            .walk_pages(&roots, policy, |_, page| {
                 delivered_entries += page.entries.len();
                 delivered_bytes += page
                     .entries
@@ -1138,7 +1138,7 @@ pub fn run_pruning_suite(
     }
     for fail in [false, true] {
         let mut calls = 0;
-        let result = fs.visit_dir_pages(
+        let result = fs.walk_pages(
             &roots,
             options.with_recursive(recursive_supported),
             |_, _| {
@@ -1168,7 +1168,7 @@ pub fn run_pruning_suite(
     }
     if !recursive_supported {
         let error = fs
-            .visit_dir_pages(
+            .walk_pages(
                 &roots,
                 options.with_recursive(true),
                 |_, _| -> VfResult<ListDirControl> {
@@ -1181,7 +1181,7 @@ pub fn run_pruning_suite(
     }
     // Pruning on *every* page precedes the depth check and all child I/O,
     // even on backends which cannot safely reopen a child directory.
-    fs.visit_dir_pages(
+    fs.walk_pages(
         &roots[..1],
         options
             .with_recursive(true)
@@ -1200,7 +1200,7 @@ pub fn run_pruning_suite(
     let mut admitted = HashSet::new();
     let mut pruned = HashSet::new();
     let mut visited = HashSet::new();
-    let result = fs.visit_dir_pages(&roots[..1], options.with_recursive(true), |_, page| {
+    let result = fs.walk_pages(&roots[..1], options.with_recursive(true), |_, page| {
         visited.insert(page.path.clone());
         let mut excluded = Vec::new();
         for entry in page.entries {
@@ -1456,18 +1456,22 @@ pub fn public_sync_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &s
     fs.write_files(&[(&paths[0], b"one".as_slice()), (&paths[1], b"two")])
         .unwrap();
     let files = fs
-        .open_options()
-        .read(true)
-        .write(true)
-        .vopen(&paths)
+        .open_files_with_options(
+            &paths,
+            vfsi_core::api::OpenOptions::new()
+                .with_read(true)
+                .with_write(true),
+        )
         .unwrap();
     let mut closed = fs.open(&paths[0]).unwrap();
     closed.try_close().unwrap();
     let foreign = other
-        .open_options()
-        .read(true)
-        .write(true)
-        .open(&paths[1])
+        .open_with_options(
+            &paths[1],
+            vfsi_core::api::OpenOptions::new()
+                .with_read(true)
+                .with_write(true),
+        )
         .unwrap();
     for mode in [SyncMode::Data, SyncMode::All] {
         let outcomes = fs
@@ -1481,7 +1485,7 @@ pub fn public_sync_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &s
             let _: &std::io::Error = error.cause();
             assert!(error.progress().is_none());
         }
-        let error = fs.sync_batch(&[&foreign, &files[0]], mode).unwrap_err();
+        let error = fs.sync_files(&[&foreign, &files[0]], mode).unwrap_err();
         assert_eq!(error.index(), Some(0));
         assert!(fs.vfsync(&[], mode).unwrap().is_empty());
     }
@@ -1519,7 +1523,7 @@ pub fn public_close_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &
             .collect::<Vec<_>>(),
         [true, false, true, true]
     );
-    let error = fs.close_batch(&mut files).unwrap_err();
+    let error = fs.close_files(&mut files).unwrap_err();
     assert_eq!(error.index(), Some(1));
     files[1].try_close().unwrap();
     // Closed foreign handles still fail ownership validation.

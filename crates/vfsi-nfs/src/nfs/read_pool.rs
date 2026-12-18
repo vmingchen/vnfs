@@ -11,10 +11,21 @@ use vfsi_sync::{FsClient, OpenFile, OpenFlags, OpenOp, StreamCompletion, VfsiExt
 
 use super::{NfsClientBuilder, NfsVecFs};
 
-/// Controls concurrency and memory use for [`NfsReadPool`].
-/// ```compile_fail
-/// use vfsi_nfs::NfsReadPoolOptions;
-/// NfsReadPoolOptions::new().with_worker_count(0);
+/// Configure how far [`NfsReadPool`] reads ahead and how much data it buffers.
+///
+/// The pool limits outstanding ranges to the number of whole chunks that
+/// fit in the buffer budget, up to [`Self::max_in_flight`]. It starts at
+/// most one worker per outstanding range. The getters report the requested
+/// settings even when the pool uses fewer workers.
+///
+/// ```
+/// use std::num::NonZeroUsize;
+/// # use vfsi_nfs::NfsReadPoolOptions;
+///
+/// let options = NfsReadPoolOptions::new()
+///     .with_worker_count(NonZeroUsize::new(2).unwrap())
+///     .with_chunk_size(NonZeroUsize::new(256 * 1024).unwrap());
+/// assert_eq!(options.worker_count(), 2);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use = "configuration and requests have no effect until used"]
@@ -26,6 +37,8 @@ pub struct NfsReadPoolOptions {
 }
 
 impl NfsReadPoolOptions {
+    /// Start with four workers, 1 MiB chunks, up to eight outstanding ranges,
+    /// and a 16 MiB buffer budget.
     pub const fn new() -> Self {
         Self {
             worker_count: 4,
@@ -35,11 +48,13 @@ impl NfsReadPoolOptions {
         }
     }
 
+    /// Set the maximum number of workers. Each worker uses its own NFS session.
     pub const fn with_worker_count(mut self, count: std::num::NonZeroUsize) -> Self {
         self.worker_count = count.get();
         self
     }
 
+    /// Set the maximum number of bytes to request per range.
     pub const fn with_chunk_size(mut self, bytes: std::num::NonZeroUsize) -> Self {
         self.chunk_size = bytes.get();
         self
@@ -51,24 +66,30 @@ impl NfsReadPoolOptions {
         self
     }
 
-    /// Hard budget for completed and in-progress range buffers.
+    /// Limit the total bytes in completed and in-progress range buffers.
+    ///
+    /// Connecting the pool fails if the budget cannot hold one full chunk.
     pub const fn with_max_buffered_bytes(mut self, bytes: usize) -> Self {
         self.max_buffered_bytes = bytes;
         self
     }
 
+    /// Return the requested worker count before applying the other limits.
     pub const fn worker_count(self) -> usize {
         self.worker_count
     }
 
+    /// Return the configured chunk size in bytes.
     pub const fn chunk_size(self) -> usize {
         self.chunk_size
     }
 
+    /// Return the requested limit on outstanding ranges.
     pub const fn max_in_flight(self) -> usize {
         self.max_in_flight
     }
 
+    /// Return the buffer budget in bytes.
     pub const fn max_buffered_bytes(self) -> usize {
         self.max_buffered_bytes
     }
@@ -806,7 +827,12 @@ fn worker_main(
                         return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
                     }
                     let (file, started) = open_stream_file(
-                        || client.open_with(OpenOp::for_positioned_io(&path, OpenFlags::READ)),
+                        || {
+                            vfsi_core::api::internal::open_one(
+                                &client,
+                                OpenOp::for_positioned_io(&path, OpenFlags::READ),
+                            )
+                        },
                         |file| {
                             let mut fields = AttrMask::identity();
                             if worker == 0 {

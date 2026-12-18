@@ -1,7 +1,9 @@
-//! High-level, protocol-independent workflows and rooted path mapping using [`crate::Vfsi`].
+//! Create directory trees, copy or move files, and summarize directory contents.
 //!
-//! Helpers plan work locally and preserve vector operations where possible.
-//! They do not provide transactions, rollback, or a security sandbox.
+//! Start with [`TreeBuilder`] to create a tree, [`copy_items`] or [`move_items`]
+//! to transfer existing paths, and [`tree_stats`] to count files and bytes.
+//! These helpers batch independent operations where possible. An error can
+//! leave completed changes in place.
 
 #![cfg_attr(feature = "nfs", doc = include_str!("README.md"))]
 

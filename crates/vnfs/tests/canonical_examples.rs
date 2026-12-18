@@ -199,7 +199,7 @@ fn canonical_workflows_on_nfsv41_and_nfsv42() -> Result<()> {
             );
             Ok(())
         })();
-        let cleanup = fs.remove_dir_all(tree.root());
+        let cleanup = fs.remove_tree(tree.root());
         result?;
         cleanup?;
     }

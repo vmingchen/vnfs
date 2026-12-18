@@ -2,8 +2,23 @@
 
 ## Bound allocations
 
-`vread` shares one byte budget across the batch. The default is 16 MiB.
-`ReadOptions` accepts a nonzero per-call override. `None` uses the client limit.
+A `read_files` or `vread` batch can return up to 16 MiB by default. Use
+`ReadOptions` to set a different limit for one call. For example, the
+following batch can read up to 32 MiB across both files.
+
+```rust,no_run
+use std::num::NonZeroUsize;
+use vnfs::files::ReadOptions;
+use vnfs::VfsiExt;
+
+# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::BatchResult<()> {
+let limit = NonZeroUsize::new(32 * 1024 * 1024).unwrap();
+let options = ReadOptions::new().with_max_total_bytes(limit);
+let files = fs.read_files_with_options(&["/file-1", "/file-2"], options)?;
+println!("read {} files", files.len());
+# Ok(())
+# }
+```
 
 Before dispatch, the combined lengths of all requested ranges and caller-provided
 buffers must fit the budget. The bytes returned by these reads reduce the budget
@@ -13,21 +28,6 @@ without returning truncated data.
 The limit covers logical payload bytes. RPC envelopes, allocator overhead and
 other process memory are outside it. Read pools have their own limits.
 
-```rust,no_run
-use vnfs::prelude::*;
-use vnfs::files::{ReadOp, ReadOptions, StreamOptions};
-use vnfs::directory::{Attributes, ControlFlow, ListDirOptions};
-use std::num::NonZeroUsize;
-# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::Result<()> {
-let results = fs.vread(
-    [ReadOp::whole("/file-1"), ReadOp::whole("/file-2")],
-    ReadOptions::new().with_max_total_bytes(NonZeroUsize::new(32 * 1024 * 1024).unwrap()),
-)?;
-# let _ = results;
-# Ok(())
-# }
-```
-
 Configure defaults with `NfsBuilder::limits(ResourceLimits)` or
 `Auto::with_limits(ResourceLimits)`. Directory entry/path-byte limits bound
 listings and traversal separately; `ListDirOptions::unlimited()` opts out.
@@ -36,43 +36,84 @@ getters return `None` when a field was not returned.
 
 ## Large files and parallelism
 
-`vstream` delivers bounded chunks (1 MiB by default), possibly smaller according
-to negotiated limits. Its callback may reenter the client. Consume rather than
-retain chunks to keep memory bounded; reads do not promise snapshot consistency.
-The result contains one outcome per file, including successful siblings around a
-failure. Callback errors affect their file; explicit Stop ends delivery for the
-whole call. Errors retain the offset accepted by successful callbacks, while a
-failing callback may have consumed additional bytes. `stream_batch` deliberately
-selects the first error by input position and discards those richer outcomes.
+Use `stream` for one file and `stream_files` for several. Both use the
+client's chunk size, which defaults to 1 MiB. To change it for one call,
+pass `StreamOptions` to `stream_with_options` or `stream_files_with_options`.
+The server's negotiated limits and short reads can produce smaller chunks.
+Process each chunk as it arrives to keep memory bounded. The callback
+can call the client again.
+
+Use `vstream` to keep each file's outcome, including failures. The example
+below counts bytes separately for each input. The `?` handles
+errors that prevent the call from returning individual outcomes. Check each
+outcome to see which files finished successfully.
 
 ```rust,no_run
-use vnfs::prelude::*;
-use vnfs::files::{ReadOp, ReadOptions, StreamOptions};
-use vnfs::directory::{Attributes, ControlFlow, ListDirOptions};
 use std::num::NonZeroUsize;
-# fn example(fs: &vnfs::nfs::Nfs) -> std::result::Result<(), vnfs::error::IndexedError> {
-let mut bytes_seen = 0u64;
-fs.stream_batch(
-    &["/dataset/large.bin"],
-    StreamOptions::new().with_chunk_size(NonZeroUsize::new(4 * 1024 * 1024).unwrap()),
-    |index, offset, chunk| {
-        assert_eq!(index, 0);
-        assert_eq!(offset, bytes_seen);
-        bytes_seen += chunk.len() as u64;
-        Ok(ControlFlow::Continue(()))
-    },
-)?;
+use std::ops::ControlFlow;
+use vnfs::files::StreamOptions;
+use vnfs::Vfsi;
+
+# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::Result<()> {
+let paths = ["/dataset/images", "/dataset/labels"];
+let mut totals = [0_u64; 2];
+let size = NonZeroUsize::new(256 * 1024).unwrap();
+let options = StreamOptions::new().with_chunk_size(size);
+
+let outcomes = fs.vstream(&paths, options, |index, _, chunk| {
+    totals[index] += chunk.len() as u64;
+    Ok(ControlFlow::Continue(()))
+})?;
+
+for (index, outcome) in outcomes.into_iter().enumerate() {
+    let path = paths[index];
+    match outcome {
+        Ok(_) => println!("{path}: {} bytes", totals[index]),
+        Err(error) => eprintln!("{path}: {error}"),
+    }
+}
 # Ok(())
 # }
 ```
 
-Clones share one serialized connection. `connect_pool` creates independent
-sessions for parallel vector cohorts, distributed by `next_client`; it does
-not split a vector across sessions. `connect_read_pool` pipelines ranges from
-one file in order. Defaults are four workers, 1 MiB chunks, eight outstanding
-ranges, and a 16 MiB buffer budget. Sessions persist across streams; worker
-handles open/close per stream. Stopping waits for outstanding reads and closes
-handles. More sessions can increase server load.
+A callback error affects its file. Returning `Ok(ControlFlow::Break(()))` stops
+delivery for the whole call. Errors retain the offset accepted by successful
+callbacks, though a failing callback may have consumed additional bytes.
+`stream_files` and `stream_files_with_options` report the first error in input order.
+Streaming does not provide a snapshot.
+
+### Parallel reads
+
+Cloning a client shares its connection. To run separate batches in parallel,
+create independent sessions with `connect_pool` and choose a session for
+each batch with `next_client`. Each batch stays on one session.
+
+For one large file, `connect_read_pool` reads several ranges concurrently
+and delivers them in order. The pool keeps its sessions open between files.
+
+```rust,no_run
+use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
+use vnfs::nfs::{Nfs, NfsReadPoolOptions};
+
+# fn example() -> vnfs::Result<()> {
+let options = NfsReadPoolOptions::new()
+    .with_worker_count(NonZeroUsize::new(2).unwrap());
+let mut pool = Nfs::builder("nfs.example.com").connect_read_pool(options)?;
+
+pool.read_stream("/dataset/images", |offset, chunk| {
+    println!("{} bytes at {offset}", chunk.len());
+    Ok(ControlFlow::Continue(()))
+})?;
+# Ok(())
+# }
+```
+
+The defaults are four workers, 1 MiB chunks, up to eight outstanding ranges,
+and a 16 MiB buffer budget. The budget must hold at least one chunk and
+can reduce the number of active workers. Each worker opens and closes its
+file handle for each stream. Stopping waits for outstanding reads to finish.
+The callback cannot reenter the same pool.
 
 Tune chunk sizes, workers, and buffer caps against the same file/server, with
 cold and warm runs reported separately. The repository's
@@ -81,24 +122,41 @@ compares single-session and pooled reads and reports setup separately.
 
 ## Directory callbacks
 
-`vlistdirs` delivers bounded pages and returns one outcome per root;
-`vlistdir_pages` returns one owned page outcome per input cursor.
-A root's filesystem or callback error does not cancel independent roots.
-`Stop` ends delivery, marks unfinished roots `Stopped`, and retains failures
-already known from submitted sibling work. Callbacks are never replayed.
-Use `visit_dir_pages` or `dir_pages_batch` to require every root to succeed; these
-helpers discard sibling outcomes on error and imply no retry safety.
-Use `read_dirs` for flat listings, `read_dirs_each` for independent outcomes
-with selected fields, or `read_trees` for recursive groups. Use `visit_entries`
-for borrowed entries without retaining a listing.
-`walk` visits entries. Pass
-`WalkOptions::recursive().with_enter_leave(true)` for
-depth-first Enter/Entry/Leave events and prune with `SkipSubtree` on Enter.
-`Stop` ends the entire traversal. Sorting and lifecycle ordering require
-bounded directory buffers; plain entry traversal retains native paging and
-batching without guaranteeing depth-first order. Callbacks may reenter the
-client; errors/stops can leave events undelivered. Concurrent mutation can
-invalidate continuation cookies.
+Use `walk_pages` to process a directory or a tree one page at a time.
+To collect immediate children, use `list` for one directory or `list_dirs`
+for several. Use `list_dirs_each` to keep a separate result for each directory.
+To collect recursive listings, use `tree` for one root or `tree_dirs` for
+several. Both include the starting directory of each tree. Listing and tree
+helpers override the recursion flag and preserve the other settings, including
+metadata selection and resource limits. `walk_ordered` always descends unless
+the visitor, predicate or limits prevent it.
+
+`walk_pages` reports the first error in input order. Use
+[`vlistdirs`](crate::Vfsi::vlistdirs) for a separate outcome per root.
+For manual pagination, [`vlistdir_pages`](crate::Vfsi::vlistdir_pages)
+fetches one page per directory. Check each outcome and pass its continuation
+cursor with the same path to fetch the next page.
+
+For multiple roots, [`walk_entries`](crate::VfsiExt::walk_entries) borrows
+one entry at a time. [`walk_pages`](crate::VfsiExt::walk_pages) delivers
+owned pages, including empty directories. Both accept `ControlFlow` to
+continue or stop. Page visitors can also return `ListDirControl::Prune`
+to skip selected children.
+
+Use `walk` to visit entries. With `WalkOptions::recursive().with_enter_leave(true)`
+you receive `Enter`, `Entry`, and `Leave` events in depth-first order.
+Return `SkipSubtree` on `Enter` to prune a directory. Sorting and depth-first
+events require bounded directory buffers. Plain entry traversal can use
+native paging and makes no depth-first ordering guarantee.
+
+Use [`walk_ordered`](crate::VfsiExt::walk_ordered) for a depth-first
+walk that delivers a complete listing per directory. You supply the sort
+order and choose which subdirectories to visit before the client reads them.
+
+Stopping ends delivery for the whole traversal. Unfinished roots report
+`Stopped`, and failures already known remain errors. Callbacks can reenter
+the client and are never replayed. Changes to a directory during traversal
+can invalidate continuation cookies.
 
 ## Filesystem object identity and open instances
 
@@ -125,12 +183,17 @@ the mounted path to a direct NFS client when the client is created.
 
 ## Existing mounts
 
-On Linux, `Nfs::from_mount` discovers an absolute directory under an ordinary
-NFSv4.1/4.2 TCP AUTH_SYS mount, verifies remote identity, preserves read-only
-restrictions, and creates a direct connection. `NfsBuilder::from_mount` permits
-tuning before connecting. Unsupported security or ambiguous mappings fail;
-after connection, discovered configurations pin the remote filesystem root,
-credentials, and read-only policy. Reconnect and new sessions made from a
+On Linux, use `Nfs::from_mount("/mnt/data")?` to connect directly to the
+server behind an existing NFS mount. Paths start at the directory you
+supply. The direct client and the kernel have separate caches.
+
+The directory must be on an NFSv4.1 or NFSv4.2 TCP mount using AUTH_SYS.
+The client verifies remote identity and preserves read-only restrictions.
+Unsupported security modes and ambiguous path mappings fail. Use
+`NfsBuilder::from_mount` to adjust settings before connecting.
+
+Once connected, the client retains the remote filesystem root, credentials,
+and read-only policy. Reconnect and new sessions made from a
 resolved configuration do not consult the original kernel mount or discovery
 path. `Auto` shares clients across equivalent endpoint/export/version/credential
 mount aliases. Cross-client links and renames return `EXDEV`; native COPY returns
@@ -153,20 +216,24 @@ backend. Direct credentials are captured per connection; direct handle use
 and retained directory-cursor reuse after a filesystem credential change are
 rejected.
 
-**Direct NFS clients do not share or invalidate kernel caches.** Aliases can
-reach the same objects. Prefer `Posix` for exact kernel semantics or warm
-page-cache reuse; coordinate caches explicitly when mixing direct and kernel I/O.
+Different paths can refer to the same file. Coordinate cache invalidation
+when mixing direct and kernel I/O, or use `Posix` throughout to keep kernel
+page-cache behavior.
 
 ## Diagnostics
 
-Use an opt-in handle for client-scoped, cumulative RPC counters:
+Attach a `Telemetry` handle to count RPCs for a specific client.
 
 ```no_run
 use vnfs::nfs::{Nfs, Telemetry};
-# fn main() -> vnfs::Result<()> {
+use vnfs::VfsiExt;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
 let telemetry = Telemetry::default();
-let fs = Nfs::builder("127.0.0.1").telemetry(telemetry.clone()).connect()?;
-// Perform operations through fs, then inspect without locking it.
+let fs = Nfs::builder("nfs.example.com")
+    .telemetry(telemetry.clone())
+    .connect()?;
+let _files = fs.read_files(&["/config.toml", "/defaults.toml"])?;
 println!("{:?}", telemetry.snapshot());
 # Ok(())
 # }

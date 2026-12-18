@@ -223,7 +223,7 @@ impl Auto {
                 return Ok(*id);
             }
             let current = if attrs.is_symlink() {
-                self.mounted.symlink_attrs(path)?
+                self.mounted.attrs_nofollow(path)?
             } else {
                 self.mounted.attrs(path)?
             };
@@ -256,7 +256,7 @@ impl Auto {
         if mounts.nfs_mount_ids.len() < 2 {
             return Ok(false);
         }
-        use vfsi_local::open_rooted_path;
+        use vfsi_posix::open_rooted_path;
         let entries = [left, right].map(|path| {
             let file = open_rooted_path(&self.root_anchor, path, false)?;
             let fd = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
@@ -298,7 +298,11 @@ impl Auto {
             let connection = self
                 .connection(mount)
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
-            object_identity(&connection.client.symlink_attrs(Path::new("/").join(path))?)
+            object_identity(
+                &connection
+                    .client
+                    .attrs_nofollow(Path::new("/").join(path))?,
+            )
         };
         Ok(native_id(left_mount, &left_path)? == native_id(right_mount, &right_path)?)
     }
@@ -590,7 +594,7 @@ impl Auto {
 
     fn rooted_mount_id(&self, path: &Path, follow_leaf: bool) -> Option<u64> {
         use vfsi_core::path::{normalize_bytes, path_bytes, path_from_bytes};
-        use vfsi_local::open_rooted_path;
+        use vfsi_posix::open_rooted_path;
 
         let rooted = |path: &Path| path_from_bytes(&normalize_bytes(path_bytes(path)));
         let mut path = rooted(path);
@@ -765,7 +769,7 @@ impl Auto {
                                 };
                                 return connection
                                     .client
-                                    .symlink_attrs(&resolved.path)
+                                    .attrs_nofollow(&resolved.path)
                                     .is_ok_and(|attrs| attrs.is_dir())
                                     .then_some(connection);
                             }

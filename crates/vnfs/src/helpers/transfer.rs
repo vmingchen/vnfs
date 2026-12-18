@@ -1,6 +1,6 @@
 use crate::{
-    Attributes, Attrs, AttrsOptions, ControlFlow, CopyOptions, DepthLimit, Error, ListDirOptions,
-    OpenFlags, OpenOp, ReadOp, ReadOptions, SetAttrsOp, Vfsi, VfsiExt, WriteOp, WriteOptions,
+    Attributes, Attrs, AttrsOptions, ControlFlow, DepthLimit, Error, ListDirOptions, OpenFlags,
+    OpenOp, ReadOp, ReadOptions, SetAttrsOp, Vfsi, VfsiExt, WriteOp, WriteOptions,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -41,17 +41,20 @@ struct CopyFlags {
     #[bits(7)]
     _reserved: u8,
 }
-/// Bounded, nontransactional transfer policy. Defaults: fail on existing files,
-/// reject links/special files, 64-file batches and 1 MiB chunks. Aggregate read
-/// storage and traversal limits inherit the client's limits. Options never
-/// disable negotiated backend limits. Failure/cancellation leaves partial output.
-/// ```compile_fail
-/// use vnfs::helpers::TransferOptions;
-/// TransferOptions::new().with_batch_size(0);
+/// Control how files and directories are copied or moved.
+///
+/// By default, transfers reject existing files, symlinks and special files.
+/// They process up to 64 files per batch in chunks of up to 1 MiB. Aggregate
+/// read and traversal budgets come from the client. Backend limits still apply.
+/// Failure or cancellation can leave partial output.
+///
 /// ```
-/// ```compile_fail
+/// use std::num::NonZeroUsize;
 /// use vnfs::helpers::TransferOptions;
-/// TransferOptions::new().with_chunk_size(0);
+///
+/// let options = TransferOptions::new()
+///     .with_batch_size(NonZeroUsize::new(16).unwrap())
+///     .with_chunk_size(NonZeroUsize::new(256 * 1024).unwrap());
 /// ```
 #[derive(Clone, Copy, Debug)]
 #[must_use = "configuration and requests have no effect until used"]
@@ -428,7 +431,7 @@ fn roots<P: AsRef<Path>>(
     for batch in tasks.chunks_mut(options.batch_size) {
         let paths: Vec<_> = batch.iter().map(|t| &t.source).collect();
         let metadata = fs
-            .attrs_batch(
+            .attrs_targets_with_options(
                 &paths,
                 AttrsOptions::new()
                     .with_fields(fields())
@@ -974,7 +977,7 @@ fn same_replacement_parent(fs: &impl Vfsi, task: &Task, source: &Path) -> Result
         return Ok(true);
     }
     let observe = |path| {
-        fs.symlink_attrs(path).map_err(|error| {
+        fs.attrs_nofollow(path).map_err(|error| {
             IndexedError::at(task.root, error).with_context("transfer replacement parent", path)
         })
     };
@@ -1006,7 +1009,7 @@ fn ensure_dirs(
     }
     let paths: Vec<_> = tasks
         .iter()
-        .map(|task| crate::MkDirOp::new(&task.destination, 0o777))
+        .map(|task| crate::CreateDirOp::new(&task.destination, 0o777))
         .collect();
     let outcomes = fs.vmkdir(&paths).map_err(IndexedError::unattributed)?;
     if outcomes.len() != tasks.len() {
@@ -1020,7 +1023,7 @@ fn ensure_dirs(
                     && error.cause().kind() == std::io::ErrorKind::AlreadyExists =>
             {
                 let task = &mut tasks[index];
-                let attrs = fs.symlink_attrs(&task.destination).map_err(|error| {
+                let attrs = fs.attrs_nofollow(&task.destination).map_err(|error| {
                     destination_error(IndexedError::at(0, error), std::slice::from_ref(task))
                 })?;
                 if !attrs.is_dir() {
@@ -1207,7 +1210,7 @@ fn copy_independent_roots(
         let options_visit = budget.remaining_options(ListDirOptions::new().with_fields(fields()));
         let mut callback_error = None;
         let completed = fs
-            .visit_dir_pages(&paths, options_visit, |index, page| {
+            .walk_pages(&paths, options_visit, |index, page| {
                 let result = (|| {
                     let parent = wave
                         .get(index)
@@ -1539,7 +1542,7 @@ fn copy_batch(
         }
         close?;
         let pairs: Vec<_> = tasks.iter().map(|t| (&t.source, &t.destination)).collect();
-        fs.copy_batch(&pairs, CopyOptions::default())
+        fs.copy_files(&pairs)
             .map_err(|e| destination_error(e, tasks))?;
 
         if state.verify_native_copies {
@@ -1789,7 +1792,7 @@ fn verify_move_destinations(fs: &impl Vfsi, tasks: &[Task]) -> Result<()> {
     };
     let paths: Vec<_> = tasks.iter().map(|task| &task.destination).collect();
     let destinations = fs
-        .attrs_batch(
+        .attrs_targets_with_options(
             &paths,
             AttrsOptions::new()
                 .with_fields(Attributes::MODE | Attributes::SIZE)
@@ -1972,12 +1975,8 @@ fn prepare_replace(
     }
     if !existing.is_empty() {
         let paths: Vec<_> = existing.iter().map(|t| &t.destination).collect();
-        fs.remove_batch(
-            &paths,
-            crate::RemoveMode::Entry,
-            crate::RemoveOptions::new(),
-        )
-        .map_err(|e| destination_error(e, &existing))?;
+        fs.remove_paths(&paths)
+            .map_err(|e| destination_error(e, &existing))?;
     }
     Ok(())
 }
@@ -2166,8 +2165,11 @@ fn move_run<P: AsRef<Path>>(
             .collect();
         if !complete.is_empty() {
             let paths: Vec<_> = complete.iter().map(|task| &task.source).collect();
-            fs.remove_batch(&paths, crate::RemoveMode::Tree, crate::RemoveOptions::new())
-                .map_err(|error| mapped(error, &complete))?;
+            fs.remove_paths_with_options(
+                &paths,
+                crate::RemoveOptions::new().with_mode(crate::RemoveMode::Tree),
+            )
+            .map_err(|error| mapped(error, &complete))?;
             for task in &complete {
                 state.retire(task);
             }
@@ -2184,7 +2186,7 @@ fn prepare_rename_fallback(
     copies: &mut Vec<Task>,
 ) -> Result<()> {
     let tasks = std::slice::from_ref(task);
-    let source = match fs.symlink_attrs(&task.source) {
+    let source = match fs.attrs_nofollow(&task.source) {
         Ok(source) => source,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(mapped(IndexedError::at(0, failure), tasks));
@@ -2203,7 +2205,7 @@ fn prepare_rename_fallback(
     {
         return Err(invalid(task.root, &task.source));
     }
-    match fs.symlink_attrs(&task.destination) {
+    match fs.attrs_nofollow(&task.destination) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(destination_error(IndexedError::at(0, error), tasks)),
         Ok(target) => {

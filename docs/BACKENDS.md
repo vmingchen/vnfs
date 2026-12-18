@@ -25,8 +25,8 @@ generic over the relevant backend trait, including `?Sized` where needed for
 dynamic dispatch. Trait defaults delegate to them; native overrides preserve
 batching and retained-object semantics. NFS compounds/recovery, SMB transport
 and COPYCHUNK, and local anchored descriptors belong to their backend crates.
-`vfsi-local` supplies shared local machinery; `vfsi-posix` and `vfsi-uring`
-select distinct descriptor-I/O executors.
+`vfsi-posix` supplies the local backend and its ordered POSIX executor.
+`vfsi-uring` uses the same backend with a Linux io_uring executor.
 
 Use the [trait definitions](../crates/vfsi-sync/src/backend/mod.rs) as the exact
 method inventory. Protocol backends expose negotiation details. Shared types
@@ -103,7 +103,7 @@ Keep `FsClient`'s native dispatch methods distinct from portable `Vfsi` methods:
 native projections use `vread_native`, `vwrite_native`, and their semantic
 variants. Native compatibility helpers such as `vclose_owned` are not additional
 methods on the `vnfs` application facade. Applications compose vectors through
-`VfsiExt`, including `open_options`, `close_files`, and `std_io`.
+`VfsiExt`, including `open_with_options`, `close_files`, and `std_io`.
 
 C/Python bindings retain their own exported operation names, descriptor ownership,
 raw input conversion, and partial-result behavior. They use object-safe native

@@ -1151,6 +1151,11 @@ impl VectorBackend for NfsVecFs {
         )
     }
 
+    #[cfg(feature = "test-faults")]
+    fn before_remove_type(&mut self, index: usize) -> VfResult<()> {
+        self.inject_open_fault(OpenFaultPoint::BeforeRemoveType { index })
+    }
+
     fn remove_paths_with_options_impl(
         &mut self,
         objs: &[&Path],
@@ -1162,6 +1167,14 @@ impl VectorBackend for NfsVecFs {
         if objs.is_empty() {
             return Ok(Vec::new());
         }
+        if matches!(mode, RemoveMode::File | RemoveMode::Directory)
+            && options == RemoveOptions::default()
+        {
+            // Keep the type lookup and the eligible REMOVEs vectorized.
+            return vfsi_sync::backend::helpers::remove_paths_with_options_impl_default(
+                self, objs, mode, options,
+            );
+        }
         if mode == RemoveMode::Entry && options == RemoveOptions::default() {
             let files: Vec<_> = objs
                 .iter()
@@ -1171,9 +1184,9 @@ impl VectorBackend for NfsVecFs {
         }
         let mut stack = Vec::new();
         let mut roots: Vec<_> = (0..objs.len()).map(|_| RemoveRoot::Pending).collect();
-        if mode == RemoveMode::Contents {
-            // Resolve every no-follow directory object in a native vector.
-            // The walker retains these filehandles and never reopens paths.
+        if !matches!(mode, RemoveMode::Entry | RemoveMode::Tree) {
+            // NFS REMOVE accepts both files and directories. Check typed roots
+            // in one no-follow vector. Only Contents can work entirely by handle.
             let files: Vec<_> = objs
                 .iter()
                 .map(|path| FileOperand::from_os_path(path))
@@ -1185,6 +1198,14 @@ impl VectorBackend for NfsVecFs {
                 .enumerate()
             {
                 match result {
+                    Ok((_, kind)) if mode == RemoveMode::File => {
+                        if kind == nfs_ftype4_NF4DIR {
+                            roots[root] = RemoveRoot::Failed(OpError::not_attempted(
+                                std::io::Error::from_raw_os_error(vfsi_core::ERR_ISDIR as i32),
+                            ));
+                        }
+                    }
+                    Ok((_, kind)) if kind == nfs_ftype4_NF4DIR && mode != RemoveMode::Contents => {}
                     Ok((fh, kind)) if kind == nfs_ftype4_NF4DIR => stack.push(RmTask::Enter {
                         dir: RemoveDir {
                             fh,
@@ -1205,12 +1226,13 @@ impl VectorBackend for NfsVecFs {
                     Err(error) => roots[root] = RemoveRoot::Failed(error),
                 }
             }
-        } else {
+        }
+        if mode != RemoveMode::Contents {
             for (root, path) in objs.iter().enumerate() {
-                #[cfg(feature = "test-faults")]
-                if let Err(cause) =
-                    self.inject_open_fault(OpenFaultPoint::BeforeRemoveType { index: root })
-                {
+                if !matches!(roots[root], RemoveRoot::Pending) {
+                    continue;
+                }
+                if let Err(cause) = self.before_remove_type(root) {
                     let fatal = vfsi_core::transport_kind(&(cause)).is_some();
                     roots[root] = RemoveRoot::Failed(OpError::not_attempted(cause));
                     if fatal {
@@ -1223,7 +1245,7 @@ impl VectorBackend for NfsVecFs {
                         parent,
                         name: name.into_boxed_slice(),
                         root,
-                        expand: mode == RemoveMode::Tree,
+                        expand: matches!(mode, RemoveMode::Tree | RemoveMode::DirectoryTree),
                     }),
                     Err(cause) => {
                         let fatal = vfsi_core::transport_kind(&(cause)).is_some();

@@ -133,12 +133,10 @@ fn attrs_query<C: Vfsi>(fs: &C) {
         .unwrap();
     assert!(scalar.file_id().is_some());
     assert_eq!(scalar.len(), None);
-    let follow = fs
-        .attrs_batch(&["/link", "/a"], vnfs::directory::AttrsOptions::new())
-        .unwrap();
+    let follow = fs.attrs_targets(&["/link", "/a"]).unwrap();
     assert!(follow.iter().all(|m| m.is_file() && m.len() == Some(3)));
     let links = fs
-        .attrs_batch(
+        .attrs_targets_with_options(
             &["/a", "/link", "/dangling"],
             AttrsOptions::new().with_follow_final_symlink(false),
         )
@@ -147,10 +145,10 @@ fn attrs_query<C: Vfsi>(fs: &C) {
     assert!(links[1].is_symlink());
     assert!(links[2].is_symlink());
     assert!(fs.attrs("/link").unwrap().is_file());
-    assert!(fs.symlink_attrs("/link").unwrap().is_symlink());
+    assert!(fs.attrs_nofollow("/link").unwrap().is_symlink());
     assert!(fs.attrs("/dangling").is_err());
     let partial = fs
-        .attrs_batch(&["/a"], AttrsOptions::new().with_fields(Attributes::FILEID))
+        .attrs_targets_with_options(&["/a"], AttrsOptions::new().with_fields(Attributes::FILEID))
         .unwrap();
     assert!(partial[0].file_id().is_some());
     assert_eq!(
@@ -159,19 +157,15 @@ fn attrs_query<C: Vfsi>(fs: &C) {
         "unrequested size must remain absent/default"
     );
     assert_eq!(
-        fs.attrs_batch(&["/a", "/missing"], vnfs::directory::AttrsOptions::new())
-            .unwrap_err()
-            .index(),
+        fs.attrs_targets(&["/a", "/missing"]).unwrap_err().index(),
         Some(1)
     );
     assert_eq!(
-        fs.attrs_batch(&["/a", "/dangling"], vnfs::directory::AttrsOptions::new())
-            .unwrap_err()
-            .index(),
+        fs.attrs_targets(&["/a", "/dangling"]).unwrap_err().index(),
         Some(1)
     );
     assert!(
-        fs.attrs_batch::<&str>(&[], AttrsOptions::default())
+        fs.attrs_targets_with_options(&[] as &[&str], AttrsOptions::default())
             .unwrap()
             .is_empty()
     );
@@ -234,13 +228,10 @@ fn stable_targets<C: Vfsi>(fs: &C, other: &C) {
         Target::File(&file),
         Target::File(&foreign),
     )];
-    assert_eq!(
-        fs.attrs_batch(&targets, AttrsOptions::new()).unwrap()[0].len(),
-        Some(8)
-    );
+    assert_eq!(fs.attrs_targets(&targets).unwrap()[0].len(), Some(8));
     assert_eq!(targets[0].calls.get(), 1);
     targets[0].calls.set(0);
-    assert_eq!(fs.statfs_batch(&targets).unwrap().len(), 1);
+    assert_eq!(fs.filesystem_stats_targets(&targets).unwrap().len(), 1);
     assert_eq!(targets[0].calls.get(), 1);
     let updates = [SetAttrsOp::new(ChangingTarget::new(
         Target::File(&file),
@@ -258,14 +249,14 @@ fn stable_targets<C: Vfsi>(fs: &C, other: &C) {
         Target::Path(missing),
         Target::File(&file),
     )];
-    let error = fs.attrs_batch(&targets, AttrsOptions::new()).unwrap_err();
+    let error = fs.attrs_targets(&targets).unwrap_err();
     assert_eq!(
         vfsi_core::internal::errors::path(error.cause()),
         Some(missing)
     );
     assert_eq!(targets[0].calls.get(), 1);
     targets[0].calls.set(0);
-    let error = fs.statfs_batch(&targets).unwrap_err();
+    let error = fs.filesystem_stats_targets(&targets).unwrap_err();
     assert_eq!(
         vfsi_core::internal::errors::path(error.cause()),
         Some(missing)
@@ -311,12 +302,18 @@ fn path_contents_removal_works_without_retained_directory_handles() {
         use vnfs::directory::RemoveOptions;
         fs.create_dir("/dir").unwrap();
         fs.write("/dir/keep", b"keep").unwrap();
-        assert!(fs.open_dirs::<&str>(&[]).unwrap().is_empty());
+        assert!(fs.vopen_dirs(&[] as &[&str]).unwrap().is_empty());
         assert_eq!(
-            fs.open_dirs(&["/dir"]).err().unwrap().cause().kind(),
+            fs.vopen_dirs(&["/dir"])
+                .unwrap()
+                .remove(0)
+                .err()
+                .unwrap()
+                .cause()
+                .kind(),
             vnfs::error::ErrorKind::Unsupported
         );
-        fs.remove_contents_batch(&[], Default::default()).unwrap();
+        assert!(fs.vempty_trees(&[], Default::default()).unwrap().is_empty());
         assert_eq!(fs.read("/dir/keep").unwrap(), b"keep");
 
         fs.create_dir_all("/dir/sub").unwrap();
@@ -327,27 +324,27 @@ fn path_contents_removal_works_without_retained_directory_handles() {
         fs.symlink("dir", "/dir-link").unwrap();
         for path in ["/dir-link", "/dir/keep"] {
             assert_eq!(
-                fs.remove_dir_contents(path).unwrap_err().kind(),
+                fs.empty_tree(path).unwrap_err().kind(),
                 vnfs::error::ErrorKind::NotADirectory
             );
             assert_eq!(fs.read("/dir/keep").unwrap(), b"keep");
         }
-        fs.remove_dir_contents("/dir").unwrap();
+        fs.empty_tree("/dir").unwrap();
         assert!(fs.attrs("/dir").unwrap().is_dir());
-        assert!(fs.read_dir("/dir").unwrap().is_empty());
+        assert!(fs.list("/dir").unwrap().is_empty());
         assert_eq!(fs.read("/outside/keep").unwrap(), b"outside");
 
         fs.write("/dir/file", b"original").unwrap();
         fs.rename("/dir", "/moved").unwrap();
         fs.create_dir("/dir").unwrap();
         fs.write("/dir/file", b"replacement").unwrap();
-        fs.remove_dir_contents("/dir").unwrap();
-        assert!(fs.read_dir("/dir").unwrap().is_empty());
+        fs.empty_tree("/dir").unwrap();
+        assert!(fs.list("/dir").unwrap().is_empty());
         assert_eq!(fs.read("/moved/file").unwrap(), b"original");
-        fs.remove_dir_contents_with_options("/moved", RemoveOptions::default())
+        fs.empty_tree_with_options("/moved", RemoveOptions::default())
             .unwrap();
         assert!(fs.attrs("/moved").unwrap().is_dir());
-        assert!(fs.read_dir("/moved").unwrap().is_empty());
+        assert!(fs.list("/moved").unwrap().is_empty());
         assert_eq!(fs.read("/outside/keep").unwrap(), b"outside");
     }
     for auto in [false, true] {

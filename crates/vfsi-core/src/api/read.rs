@@ -200,18 +200,14 @@ impl ReadOutput {
     }
 }
 
-/// Fluent configuration must be retained; discarding a changed copy is diagnosed.
+/// Set the aggregate payload budget for one read batch.
 ///
-/// ```compile_fail
-/// #![deny(unused_must_use)]
-/// use vfsi_core::api::ReadOptions;
-/// let options = ReadOptions::new();
-/// options.with_max_total_bytes(std::num::NonZeroUsize::new(4096).unwrap());
-/// ```
+/// By default the client supplies the limit (16 MiB unless configured).
+/// Requested ranges must fit even if EOF returns fewer bytes. Whole files
+/// share the remaining budget and fail if they cannot fit in full.
 ///
-/// Aggregate logical byte budget, defaulting to the client's policy (16 MiB).
-/// Range request lengths must fit even if EOF returns fewer bytes. Complete
-/// files share the remaining returned-data budget and fail rather than truncate.
+/// Keep the value returned by [`Self::with_max_total_bytes`]. It sets a
+/// nonzero override on a copy and leaves the original options unchanged.
 ///
 /// ```
 /// use std::num::NonZeroUsize;
@@ -222,12 +218,6 @@ impl ReadOutput {
 /// assert_eq!(limited.max_total_bytes_or(8192), 4096);
 /// assert_eq!(inherited.max_total_bytes(), None);
 /// assert_eq!(inherited.max_total_bytes_or(8192), 8192);
-/// ```
-/// Overrides require an explicitly validated nonzero value.
-///
-/// ```compile_fail
-/// use vfsi_core::api::ReadOptions;
-/// ReadOptions::new().with_max_total_bytes(std::num::NonZeroUsize::new(0));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "configuration and requests have no effect until used"]

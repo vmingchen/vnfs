@@ -1187,3 +1187,14 @@ def test_transaction_closes_zip_archive_after_encoding_error(dummy_fs, monkeypat
     assert len(archives) == 1
     assert archives[0].fp is None
     assert not dummy_fs.exists("/out.zip")
+
+
+@pytest.mark.parametrize("topdown", [True, False])
+def test_single_file_walk_and_du(dummy_fs, topdown):
+    dummy_fs.pipe_file("/single", b"abc")
+    [(path, dirs, files)] = dummy_fs.walk("/single", detail=True, topdown=topdown)
+    assert path == "/single"
+    assert dirs == {}
+    assert files[""]["size"] == 3
+    assert dummy_fs.du("/single", withdirs=True, topdown=topdown) == 3
+    assert list(dummy_fs.walk("/single", topdown=topdown)) == [("/single", [], [""])]

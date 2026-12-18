@@ -127,7 +127,7 @@ pub fn remove_paths_with_options_impl_default<F: VectorBackend + ?Sized>(
     let mut attrs = Vec::new();
     let mut fatal: Option<std::sync::Arc<std::io::Error>> = None;
     for (index, file) in files.iter().enumerate() {
-        if mode == RemoveMode::Tree
+        if matches!(mode, RemoveMode::Tree | RemoveMode::DirectoryTree)
             && let Err(cause) = backend.remove_tree_preflight(objs[index])
         {
             output[index] = Some(Err(OpError::not_attempted(cause)));
@@ -165,7 +165,17 @@ pub fn remove_paths_with_options_impl_default<F: VectorBackend + ?Sized>(
     let mut ready = Vec::new();
     for ((index, attrs), result) in indices.into_iter().zip(attrs).zip(results) {
         match result {
-            Ok(()) if mode == RemoveMode::Contents && attrs.ftype != VfType::Directory => {
+            Ok(()) if mode == RemoveMode::File && attrs.ftype == VfType::Directory => {
+                output[index] = Some(Err(OpError::not_attempted(
+                    std::io::Error::from_raw_os_error(vfsi_core::ERR_ISDIR as i32),
+                )));
+            }
+            Ok(())
+                if matches!(
+                    mode,
+                    RemoveMode::Directory | RemoveMode::DirectoryTree | RemoveMode::Contents
+                ) && attrs.ftype != VfType::Directory =>
+            {
                 output[index] = Some(Err(OpError::not_attempted(
                     std::io::Error::from_raw_os_error((ERR_NOTDIR) as i32),
                 )));
@@ -199,7 +209,9 @@ pub fn remove_paths_with_options_impl_default<F: VectorBackend + ?Sized>(
     // removal vector rather than being reduced to singleton calls.
     let leaves: Vec<_> = ready
         .iter()
-        .filter_map(|&(index, kind)| (kind != VfType::Directory).then_some(index))
+        .filter_map(|&(index, kind)| {
+            (kind != VfType::Directory || mode == RemoveMode::Directory).then_some(index)
+        })
         .collect();
     if !leaves.is_empty() {
         let requests: Vec<_> = leaves.iter().map(|&index| files[index].clone()).collect();

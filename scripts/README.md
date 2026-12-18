@@ -119,7 +119,7 @@ every runner. Cache keys separate Python versions and backend job variants.
 ### Fast edit/test iterations
 
 Run `./scripts/test-rust.sh` or `./scripts/test-rust.sh --fast` (equivalently,
-`./scripts/test-ci-local.sh fast`) for core, sync, local, and POSIX library
+`./scripts/test-ci-local.sh fast`) for core, sync, and POSIX library
 unit tests with fault injection enabled. Two profiled large-tree stress cases
 are excluded only from fast mode; full mode and focused selections retain them.
 No facade integration targets, native RPC/SMB dependencies, doctests, FFI, or

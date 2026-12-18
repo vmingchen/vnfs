@@ -108,7 +108,7 @@ fn copy_frame_response(
     dst_id: FileId,
     chunks: &[CopyChunk],
 ) -> Result<CopyChunkOutcome, (OpError, bool)> {
-    require_command(frame, Command::Ioctl, 0).map_err(|cause| (copy_error(cause), false))?;
+    require_command(frame, Command::Ioctl).map_err(|cause| (copy_error(cause), false))?;
     copy_response(frame.header.status, &frame.body, dst_id, chunks)
 }
 
@@ -137,10 +137,10 @@ fn copy_response(
         }
         let error = wire_error();
         let safe = copy_rejected_before_progress(&error, 0);
-        return Err((copy_error(smb_error(error, None)), safe));
+        return Err((copy_error(smb_error(error)), safe));
     }
     let output = IoctlResponse::unpack(&mut ReadCursor::new(body))
-        .map_err(|error| (copy_error(smb_error(error, None)), false))?;
+        .map_err(|error| (copy_error(smb_error(error)), false))?;
     if output.ctl_code != FSCTL_SRV_COPYCHUNK || output.file_id != dst_id {
         return Err((
             copy_error(vfsi_core::internal::errors::invalid_reply(
@@ -158,7 +158,7 @@ fn copy_response(
         ));
     }
     let response = SrvCopychunkResponse::unpack(&mut ReadCursor::new(&output.output_data))
-        .map_err(|error| (copy_error(smb_error(error, None)), false))?;
+        .map_err(|error| (copy_error(smb_error(error)), false))?;
     if status == NtStatus::INVALID_PARAMETER {
         return Ok(CopyChunkOutcome::Rejected {
             limits: ServerSideCopyLimits {
@@ -173,10 +173,7 @@ fn copy_response(
             .map_err(|cause| (copy_error(cause), false))?;
         let error = wire_error();
         let safe = copy_rejected_before_progress(&error, copied);
-        return Err((
-            copy_progress(copy_error(smb_error(error, None)), copied),
-            safe,
-        ));
+        return Err((copy_progress(copy_error(smb_error(error)), copied), safe));
     }
     let total = copy_acknowledged(chunks, response).map_err(|cause| (copy_error(cause), false))?;
     Ok(CopyChunkOutcome::Copied(
@@ -225,7 +222,7 @@ async fn copy_identity(
     let responses = connection
         .execute_compound(&operations)
         .await
-        .map_err(|error| smb_error(error, 0))?;
+        .map_err(smb_error)?;
     let [file, volume] = <[_; 2]>::try_from(responses)
         .map_err(|responses| compound_cardinality_error(responses.len(), operations.len()))?;
     decode_identity_replies(file, volume)
@@ -236,13 +233,13 @@ fn decode_identity_replies(
     volume: Result<Frame, SmbError>,
 ) -> VfResult<FsObjId> {
     // Preserve waiter errors before interpreting either server status.
-    let file = file.map_err(|error| smb_error(error, 0))?;
-    let volume = volume.map_err(|error| smb_error(error, 0))?;
+    let file = file.map_err(smb_error)?;
+    let volume = volume.map_err(smb_error)?;
     let decode = |response: Frame| {
-        require_status(&response, Command::QueryInfo, 0)?;
+        require_status(&response, Command::QueryInfo)?;
         QueryInfoResponse::unpack(&mut ReadCursor::new(&response.body))
             .map(|response| response.output_buffer)
-            .map_err(|error| smb_error(error, 0))
+            .map_err(smb_error)
     };
     decode_copy_identity(&decode(file)?, &decode(volume)?)
 }
@@ -285,7 +282,7 @@ pub(super) async fn copy_identity_and_close(
             let identity = copy_identity(connection, tree.tree_id, file_id).await;
             return (identity, tree.close_file(file_id).await);
         }
-        Err(error) => return failed(smb_error(error, 0)),
+        Err(error) => return failed(smb_error(error)),
     };
     let close = if close
         .as_ref()
@@ -335,7 +332,7 @@ fn decode_copy_source_close(
                 result
             }
         }
-        Err(error) => Err(OpError::unknown(smb_error(error, 0), None)),
+        Err(error) => Err(OpError::unknown(smb_error(error), None)),
     };
     (decode_identity_replies(file, volume), close)
 }
@@ -734,7 +731,7 @@ impl SmbVecFs {
                 &request,
                 Some(self.tree.tree_id),
             ))
-            .map_err(|error| (request_wire_error(error, None), false))?;
+            .map_err(|error| (request_wire_error(error), false))?;
         copy_frame_response(&frame, dst_id, chunks)
     }
 
@@ -756,7 +753,7 @@ impl SmbVecFs {
         ) {
             Ok(key) => key,
             Err(error) if copy_rejected_before_progress(&error, 0) => return Ok(None),
-            Err(error) => return Err(OpError::failed(smb_error(error, None), None)),
+            Err(error) => return Err(OpError::failed(smb_error(error), None)),
         };
         let mut copied = 0;
         let mut limits = ServerSideCopyLimits::CONSERVATIVE;
@@ -976,7 +973,7 @@ mod benchmarks {
                                             0,
                                             size,
                                         ))
-                                        .map_err(|error| smb_error(error, None))?;
+                                        .map_err(smb_error)?;
                                     backend
                                         .with_temporary_write_handle(&destination, |backend, id| {
                                             backend.set_size_outcome(id, copied, 0)

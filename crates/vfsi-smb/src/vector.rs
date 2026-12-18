@@ -154,18 +154,24 @@ impl VectorBackend for SmbVecFs {
         let tree_id = self.tree.tree_id;
         #[cfg(feature = "test-faults")]
         self.inject_open_fault(OpenFaultPoint::BeforeDispatch { chunk: 0 })?;
-        let requests = resolved.iter().zip(flags).zip(modes).enumerate().map(
-            |(index, ((path, flags), mode))| {
-                validate_create_mode(*flags, *mode, index)
+        let requests = resolved
+            .iter()
+            .zip(flags)
+            .zip(modes)
+            .map(|((path, flags), mode)| {
+                validate_create_mode(*flags, *mode)
                     .and_then(|()| self.path_string(path))
                     .and_then(|path| self.open_request(&path, *flags))
                     .map_err(OpError::not_attempted)
-            },
-        );
+            });
         let malformed_create = std::cell::Cell::new(false);
         #[cfg(feature = "test-faults")]
         let injector = self.fault_injector.clone();
-        let jobs = requests.enumerate().map(|(index, request)| {
+        #[cfg(feature = "test-faults")]
+        let requests = requests.enumerate();
+        let jobs = requests.map(|request| {
+            #[cfg(feature = "test-faults")]
+            let (index, request) = request;
             let connection = connection.clone();
             let malformed_create = &malformed_create;
             #[cfg(feature = "test-faults")]
@@ -176,8 +182,8 @@ impl VectorBackend for SmbVecFs {
                 let frame = connection
                     .execute(Command::Create, &request, Some(tree_id))
                     .await
-                    .map_err(|error| request_wire_error(error, Some(index)))?;
-                let response = protocol::decode_standalone_create(&frame, index, |body| {
+                    .map_err(request_wire_error)?;
+                let response = protocol::decode_standalone_create(&frame, |body| {
                     #[cfg(feature = "test-faults")]
                     if injector.as_ref().is_some_and(|injector| {
                         injector
@@ -398,7 +404,7 @@ impl VectorBackend for SmbVecFs {
                                 .and_then(|path| self.path_string(&path))?;
                             self.client_stat_with_recovery(&path, &mut recovery)?
                         }
-                        Err(error) => return Err(smb_error(error, index)),
+                        Err(error) => return Err(smb_error(error)),
                     };
                     if info.attributes.0 & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                         let path = self

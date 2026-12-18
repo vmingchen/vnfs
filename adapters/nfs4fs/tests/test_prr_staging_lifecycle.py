@@ -853,6 +853,7 @@ def test_abandoned_transaction_closes_wrappers_before_spool(tmp_path, failed):
         import gc
         import os
         import sys
+        import weakref
 
         import nfs4fs
 
@@ -873,9 +874,11 @@ def test_abandoned_transaction_closes_wrappers_before_spool(tmp_path, failed):
                     writer.write("é")
                 except UnicodeEncodeError:
                     pass
+            owner = weakref.ref(transaction.files[0])
             child = os.fork()
             del writer, transaction, fs
             gc.collect()
+            assert owner() is None, codec
             if child == 0:
                 os._exit(int(bool(errors)))
             assert os.waitpid(child, 0)[1] == 0, codec

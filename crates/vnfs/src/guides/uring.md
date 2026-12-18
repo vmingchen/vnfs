@@ -1,16 +1,18 @@
 # Local io_uring backend
 
-Enable the optional Linux backend without bringing in the NFS native library:
+Use `Uring` to batch local file operations on Linux. It implements the same
+`Vfsi` and `VfsiExt` traits as the NFS client. To build just the local
+backend, disable the default features and enable `uring`.
 
 ```toml
 [dependencies]
-vnfs = { version = "0.0.42", default-features = false, features = ["uring"] }
+vnfs = { version = "0.0.49", default-features = false, features = ["uring"] }
 ```
 
-The optional uring feature is available on Linux in the published vnfs crate.
+The following example reads the first 4 KiB of two files under `/data`.
 
 ```no_run
-use vnfs::uring::{Uring};
+use vnfs::uring::Uring;
 use vnfs::files::{Vfsi, VfsiExt, OpenOp, OpenFlags, ReadOp};
 
 # fn main() -> vnfs::Result<()> {
@@ -20,8 +22,8 @@ let files = fs.open_batch(&[
     OpenOp::new("/file-2", OpenFlags::READ),
 ])
 .map_err(vnfs::error::IndexedError::into_cause)?;
-let result = fs.vread(files.iter().map(|file| ReadOp::range(file, 0, 4096)),
-                     Default::default());
+let reads = files.iter().map(|file| ReadOp::range(file, 0, 4096));
+let result = fs.vread(reads, Default::default());
 let close = fs.close_files(files);
 let results = result?;
 close.map_err(vnfs::error::IndexedError::into_cause)?;
@@ -266,7 +268,7 @@ is null for heterogeneous cases. The large sibling counts toward the same
 preflight payload limit and shared read budget.
 The default is `target`, because `/tmp` can be RAM-backed. The benchmark uses
 identical `FsClient` adapters over the same root, comparing `vfsi-posix` against
-`vfsi-uring`, both over shared `LocalBackend` machinery. It validates
+`vfsi-uring`, both over shared `PosixBackend` machinery. It validates
 distinct file/range patterns, poisons read buffers before each call, changes
 write payloads every round, and independently reads written files through the
 standard filesystem API. Validation and source reset stay outside timing. It

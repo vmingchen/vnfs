@@ -3,7 +3,11 @@ use crate::*;
 
 macro_rules! owned_client {
     ($client:ident, $file:ident, $dir:ident, $backend:ty) => {
-        /// Owned application client. Clones share one connection and its lock.
+        /// A filesystem client for reading, writing, and traversing files.
+        ///
+        /// Import [`vnfs::VfsiExt`](crate::VfsiExt) for methods such as `read_files` and
+        /// `write_files`. Use [`vnfs::Vfsi`](crate::Vfsi) for per-input results.
+        /// Clones share the same underlying client and lock.
         #[derive(Debug, Clone)]
         pub struct $client {
             pub(crate) inner: vfsi_sync::FsClient<$backend>,
@@ -108,7 +112,7 @@ macro_rules! owned_client {
             /// An error can follow partially completed mutations.
             pub(crate) fn vmkdir_impl<P: AsRef<Path>>(
                 &self,
-                paths: &[MkDirOp<P>],
+                paths: &[CreateDirOp<P>],
             ) -> vfsi_core::VecResult<()> {
                 self.inner.vmkdir(paths)
             }
@@ -179,13 +183,13 @@ macro_rules! owned_client {
                         .collect()
                 })
             }
-            pub(crate) fn vremove_dir_contents_impl(
+            pub(crate) fn vempty_trees_impl(
                 &self,
                 dirs: &[&$dir],
                 options: RemoveOptions,
             ) -> vfsi_core::VecResult<()> {
                 let dirs: Vec<_> = dirs.iter().map(|dir| &dir.inner).collect();
-                self.inner.vremove_dir_contents(&dirs, options)
+                self.inner.vempty_trees(&dirs, options)
             }
             /// Close one native batch, retiring each confirmed success and
             /// retaining cleanup ownership for unsuccessful inputs.
@@ -235,7 +239,10 @@ macro_rules! owned_client {
                 })
             }
         }
-        /// Opened object with private backend ownership; closes best-effort on Drop.
+        /// An open file. Pass it to the client for I/O or metadata queries.
+        ///
+        /// Call [`Self::close`] to check for close errors. Dropping the handle
+        /// attempts cleanup without reporting errors.
         #[derive(Debug)]
         pub struct $file {
             pub(crate) inner: vfsi_sync::OpenFile<$backend>,
@@ -245,11 +252,11 @@ macro_rules! owned_client {
             pub fn is_closed(&self) -> bool {
                 self.inner.is_closed()
             }
-            /// Name used at open, retained for diagnostics; not updated after rename.
+            /// Return the original path used to open this handle, even after a rename.
             pub fn path(&self) -> &Path {
                 self.inner.path()
             }
-            /// Keep cleanup ownership on failure so the caller can retry explicitly.
+            /// Try to close the handle and keep it available for cleanup on failure.
             pub fn try_close(&mut self) -> Result<()> {
                 self.inner.try_close()
             }
@@ -259,13 +266,13 @@ macro_rules! owned_client {
                 self.inner.close()
             }
         }
-        /// An opened directory, never a publicly extractable backend token.
+        /// An open directory. Use [`Self::close`] to check for close errors.
         #[derive(Debug)]
         pub struct $dir {
             inner: vfsi_sync::FsDir<$backend>,
         }
         impl $dir {
-            /// Name used at open, retained for diagnostics; not updated after rename.
+            /// Return the original path used to open this handle, even after a rename.
             pub fn path(&self) -> &std::path::Path {
                 self.inner.path()
             }
@@ -273,7 +280,7 @@ macro_rules! owned_client {
             pub fn is_closed(&self) -> bool {
                 self.inner.is_closed()
             }
-            /// Keep cleanup ownership on failure so the caller can retry explicitly.
+            /// Try to close the handle and keep it available for cleanup on failure.
             pub fn try_close(&mut self) -> Result<()> {
                 self.inner.try_close()
             }
@@ -299,7 +306,7 @@ pub use nfs::*;
 mod posix {
     use super::*;
     use std::path::Path;
-    owned_client!(Posix, PosixFile, PosixDir, vfsi_local::LocalBackend);
+    owned_client!(Posix, PosixFile, PosixDir, vfsi_posix::PosixBackend);
     impl Posix {
         /// Access this existing host directory through kernel filesystem operations.
         /// Namespace rooting is not a security sandbox.
@@ -315,7 +322,7 @@ pub use posix::*;
 mod uring {
     use super::*;
     use std::path::Path;
-    owned_client!(Uring, UringFile, UringDir, vfsi_local::LocalBackend);
+    owned_client!(Uring, UringFile, UringDir, vfsi_posix::PosixBackend);
     impl Uring {
         /// Open a Linux local backend with bounded io_uring descriptor batches.
         /// Setup errors are reported; no implicit syscall-backend fallback.

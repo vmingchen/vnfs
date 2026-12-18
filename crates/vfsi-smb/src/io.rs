@@ -27,8 +27,8 @@ pub(super) async fn read_chunk_on(
             CreditCharge(credit_charge(length as usize)),
         )
         .await
-        .map_err(|error| request_wire_error(error, Some(0)))?;
-    decode_read_response(&frame, length as usize, 0).map_err(|cause| wire_failure(cause, None))
+        .map_err(request_wire_error)?;
+    decode_read_response(&frame, length as usize).map_err(|cause| wire_failure(cause, None))
 }
 
 impl SmbVecFs {
@@ -166,13 +166,13 @@ impl SmbVecFs {
                     CreditCharge(credit_charge(chunk.len())),
                 ))
                 .map_err(|error| write_dispatch_error(error, written))?;
-            require_status(&frame, Command::Write, 0)
+            require_status(&frame, Command::Write)
                 .map_err(|cause| write_wire_error(cause, written))?;
             #[cfg(feature = "test-faults")]
             self.inject_open_fault(OpenFaultPoint::AfterWriteReply { chunk: chunk_index })
                 .map_err(|cause| write_wire_error(cause, written))?;
             let response = WriteResponse::unpack(&mut ReadCursor::new(&frame.body))
-                .map_err(|e| write_wire_error(smb_error(e, 0), written))?;
+                .map_err(|e| write_wire_error(smb_error(e), written))?;
             let count = response.count as usize;
             if count == 0 {
                 return Err(OpError::failed(

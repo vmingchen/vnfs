@@ -155,9 +155,9 @@ dependencies = [
 
 [[package]]
 name = "getset"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cf442baaabe4213ce7d1239afc26c039180b6456da2cededa316ae2c8a77a77"
+checksum = "f44bc5025378c345a2ac9b9522255226fa256ddf005b2670cac0e4304ea4dda7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -178,9 +178,9 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "jobserver"
-version = "0.1.35"
+version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
 dependencies = [
  "getrandom",
  "libc",
@@ -214,9 +214,9 @@ dependencies = [
 
 [[package]]
 name = "libntirpc-sys"
-version = "0.3.8"
+version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af4caa7a0b09dded5c9d6096a40ba27852aee5870c90b7f7f3d25c5f103c43e2"
+checksum = "a17567d701473febf63a2fdf9b76929f95ad1f34fffc377cfd4f53b9d7aa0eb5"
 dependencies = [
  "bindgen",
  "cc",
@@ -315,9 +315,9 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.4"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustc_version"
@@ -426,7 +426,7 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "vfsi-core"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "bitfields",
  "bitflags",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-nfs"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "bitfields",
  "libc",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-sync"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "libc",
  "vfsi-core",

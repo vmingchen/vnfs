@@ -191,7 +191,7 @@ impl<F: VectorBackend> FsClient<F> {
     }
 
     /// Isolate invalid owners before one native mutation dispatch.
-    pub(crate) fn vremove_dir_contents_impl(
+    pub(crate) fn vempty_trees_impl(
         &self,
         dirs: &[&FsDir<F>],
         options: RemoveOptions,
@@ -200,39 +200,25 @@ impl<F: VectorBackend> FsClient<F> {
         if dirs.is_empty() {
             return Ok(Vec::new());
         }
-        let mut slots: Vec<_> = (0..dirs.len()).map(|_| None).collect();
-        let mut native = Vec::new();
-        let mut indices = Vec::new();
-        let mut paths = Vec::new();
+        let mut rejected = Vec::new();
+        let mut native = Vec::with_capacity(dirs.len());
+        let mut paths = Vec::with_capacity(dirs.len());
         for (index, dir) in dirs.iter().enumerate() {
             if !Arc::ptr_eq(&self.inner, &dir.inner) || dir.is_closed() {
-                slots[index] = Some(Err(OpError::not_attempted(
-                    std::io::Error::from_raw_os_error((crate::ERR_EBADF) as i32),
-                )
-                .with_context("vremove_dir_contents", &dir.path)));
+                let cause = std::io::Error::from_raw_os_error(crate::ERR_EBADF as i32);
+                rejected.push((
+                    index,
+                    OpError::not_attempted(cause).with_context("vempty_trees", &dir.path),
+                ));
             } else {
                 native.push(dir.dir.as_ref().expect("live owned directory"));
-                indices.push(index);
                 paths.push(dir.path.as_path());
             }
         }
-        if !native.is_empty() {
-            let results = super::namespace::namespace_results(
-                self.lock()?
-                    .remove_dir_contents_handles_with_options_impl(&native, options),
-                &paths,
-                "vremove_dir_contents",
-            )
-            .unwrap_or_else(|cause| {
-                vfsi_core::internal::errors::fanout(cause, native.len())
-                    .map(|cause| Err(OpError::not_attempted(cause)))
-                    .collect()
-            });
-            for (index, result) in indices.into_iter().zip(results) {
-                slots[index] = Some(result);
-            }
-        }
-        Ok(slots.into_iter().map(Option::unwrap).collect())
+        super::namespace::dispatch_namespace_slots(&paths, "vempty_trees", rejected, || {
+            self.lock()?
+                .remove_dir_contents_handles_with_options_impl(&native, options)
+        })
     }
 }
 
