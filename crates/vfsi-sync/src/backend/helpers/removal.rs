@@ -107,6 +107,18 @@ pub fn remove_paths_with_options_impl_default<F: VectorBackend + ?Sized>(
     mode: vfsi_core::api::RemoveMode,
     options: RemoveOptions,
 ) -> vfsi_core::VecResult<()> {
+    remove_paths_using(backend, objs, mode, options, remove_directory_root)
+}
+
+/// Share root classification, failure ordering and leaf dispatch with backends
+/// that can delete directory contents relative to a retained descriptor.
+pub fn remove_paths_using<F: VectorBackend + ?Sized>(
+    backend: &mut F,
+    objs: &[&Path],
+    mode: vfsi_core::api::RemoveMode,
+    options: RemoveOptions,
+    mut remove_directory_root: impl FnMut(&mut F, &Path, bool) -> vfsi_core::OpResult<()>,
+) -> vfsi_core::VecResult<()> {
     use vfsi_core::{FailureState, OpError, api::RemoveMode};
     if objs.is_empty() {
         return Ok(Vec::new());

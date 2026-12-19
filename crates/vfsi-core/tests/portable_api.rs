@@ -31,6 +31,7 @@ impl FileHandle for TestFile {
 struct PortableFs {
     opens: Cell<usize>,
     mkdirs: Cell<usize>,
+    mkdir_error: RefCell<Option<vfsi_core::OpError>>,
     reads: Cell<usize>,
     buffered_eof: bool,
     streams: Cell<usize>,
@@ -259,6 +260,10 @@ impl Vfsi for PortableFs {
     }
     fn vmkdir(&self, ops: &[vfsi_core::CreateDirOp<impl AsRef<Path>>]) -> vfsi_core::VecResult<()> {
         self.mkdirs.set(self.mkdirs.get() + 1);
+        if let Some(error) = self.mkdir_error.take() {
+            assert_eq!(ops.len(), 1);
+            return Ok(vec![Err(error)]);
+        }
         assert!(ops.iter().all(|op| op.mode() == 0o777));
         Ok(ops.iter().map(|_| Ok(())).collect())
     }
@@ -833,6 +838,37 @@ fn remove_dispatches_one_entry_without_metadata_or_replay() {
         fs.removals.borrow().len(),
         2,
         "a lost reply must not trigger a retry"
+    );
+}
+
+#[test]
+fn ensure_empty_tree_only_empties_after_a_confirmed_conflict() {
+    use vfsi_core::OpError;
+    let fs = tree_fs();
+    fs.ensure_empty_tree("/new").unwrap();
+    assert!(fs.removals.borrow().is_empty());
+    let exists = || std::io::Error::from(ErrorKind::AlreadyExists);
+    for error in [
+        OpError::unknown(exists(), None),
+        OpError::not_attempted(exists()),
+    ] {
+        fs.mkdir_error.replace(Some(error));
+        assert_eq!(
+            fs.ensure_empty_tree("/old").unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert!(fs.removals.borrow().is_empty());
+    }
+    fs.mkdir_error
+        .replace(Some(OpError::failed(exists(), None)));
+    fs.ensure_empty_tree("/old").unwrap();
+    assert_eq!(
+        *fs.removals.borrow(),
+        [(
+            vec![PathBuf::from("/old")],
+            RemoveMode::Contents,
+            RemoveOptions::default()
+        )]
     );
 }
 

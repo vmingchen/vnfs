@@ -5,6 +5,10 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Add `VfsiExt::ensure_empty_tree`, POSIX directory handles for anchored removal,
+  and `RemoveOptions::with_parallelism`. Batch NFS sibling directory reads
+  and avoid redundant single-page scans when deleting directory trees.
+
 - Extend `walk` with entry pruning, depth filters, postorder, optional link
   following, loop detection, filesystem boundaries and a retained cursor cap.
   Use `walk_by` for custom sibling ordering. Exhaustive matches must handle

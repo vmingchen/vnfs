@@ -2761,6 +2761,7 @@ fn live_directory_open_results_keep_siblings_across_route_cohorts() {
     let local = tempfile::tempdir().unwrap();
     let client = Auto::new(local.path()).unwrap();
     client.create_dir("/local").unwrap();
+    client.write("/local/file", b"local").unwrap();
     let base = PathBuf::from(format!("/routed-directory-open-{}", std::process::id()));
     let first = base.join("first");
     let last = base.join("last");
@@ -2831,10 +2832,12 @@ fn live_directory_open_results_keep_siblings_across_route_cohorts() {
     let mut dirs = Vec::new();
     for (index, result) in results.into_iter().enumerate() {
         match index {
-            0 | 3 => assert_eq!(
-                result.err().unwrap().cause().kind(),
-                crate::ErrorKind::Unsupported
-            ),
+            0 | 3 => {
+                let dir = result.unwrap();
+                assert!(matches!(&dir.route, Route::Posix));
+                assert_eq!(dir.path(), public[index]);
+                dirs.push(dir);
+            }
             2 => {
                 let error = result.err().unwrap();
                 assert_eq!(error.cause().kind(), crate::ErrorKind::NotFound);
@@ -2866,6 +2869,7 @@ fn live_directory_open_results_keep_siblings_across_route_cohorts() {
     assert!(results.iter().all(Result::is_ok));
     assert!(remote.list(base.join("moved")).unwrap().is_empty());
     assert!(remote.list(&last).unwrap().is_empty());
+    assert!(client.list("/local").unwrap().is_empty());
     assert_eq!(remote.read(first.join("keep")).unwrap(), b"replacement");
     for dir in dirs {
         dir.close().unwrap();

@@ -48,6 +48,7 @@ std::thread_local! {
 
 pub mod io;
 mod posix;
+mod removal;
 pub use posix::{PosixIo, backend, connect};
 
 fn checked_offset(base: u64, delta: u64, _index: usize) -> VfResult<u64> {
@@ -160,6 +161,21 @@ struct AnchoredPath {
     nofollow_on_open: bool,
 }
 
+impl AnchoredPath {
+    fn directory(anchor: File) -> Self {
+        let path = if cfg!(target_os = "linux") {
+            PathBuf::from(format!("/proc/self/fd/{}/.", anchor.as_raw_fd()))
+        } else {
+            PathBuf::from(format!("/dev/fd/{}/.", anchor.as_raw_fd()))
+        };
+        Self {
+            path,
+            anchor: Some(anchor),
+            nofollow_on_open: false,
+        }
+    }
+}
+
 impl AsRef<Path> for AnchoredPath {
     fn as_ref(&self) -> &Path {
         &self.path
@@ -241,6 +257,8 @@ pub struct PosixBackend {
     cwd: PathBuf,
     next_fd: i32,
     open_files: HashMap<i32, LocalOpen>,
+    open_dirs: HashMap<Fd, AnchoredPath>,
+    dir_owner: u64,
     // A failed OS close consumes the fd. Retain only a logical receipt
     // until the caller acknowledges it via retry or Drop.
     closed_after_error: std::collections::HashSet<Fd>,
@@ -585,6 +603,8 @@ impl PosixBackend {
             cwd: PathBuf::new(),
             next_fd: 0,
             open_files: HashMap::new(),
+            open_dirs: HashMap::new(),
+            dir_owner: removal::owner_id(),
             closed_after_error: Default::default(),
             #[cfg(test)]
             directory_page_sizes: Vec::new(),
@@ -602,7 +622,7 @@ impl PosixBackend {
     #[cfg(feature = "test-faults")]
     #[doc(hidden)]
     pub fn test_open_handle_count(&self) -> usize {
-        self.open_files.len()
+        self.open_files.len() + self.open_dirs.len()
     }
 
     #[cfg(feature = "test-faults")]
@@ -885,16 +905,7 @@ impl PosixBackend {
         // SAFETY: the preceding open succeeded and returned a new descriptor,
         // transferred exactly once to this owning File.
         let anchor = unsafe { File::from_raw_fd(fd) };
-        let path = if cfg!(target_os = "linux") {
-            PathBuf::from(format!("/proc/self/fd/{}/.", anchor.as_raw_fd()))
-        } else {
-            PathBuf::from(format!("/dev/fd/{}/.", anchor.as_raw_fd()))
-        };
-        Ok(AnchoredPath {
-            path,
-            anchor: Some(anchor),
-            nofollow_on_open: false,
-        })
+        Ok(AnchoredPath::directory(anchor))
     }
 
     #[cfg(target_os = "linux")]
@@ -2596,7 +2607,9 @@ impl HandleBackend for PosixBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        let caps = Capabilities::UNIX_SEMANTICS;
+        let caps = Capabilities::UNIX_SEMANTICS
+            | Capabilities::DIRECTORY_HANDLES
+            | Capabilities::ANCHORED_REMOVAL;
         #[cfg(target_os = "linux")]
         let caps = caps | Capabilities::RENAME_NOREPLACE | Capabilities::RENAME_EXCHANGE;
         caps
@@ -3263,6 +3276,43 @@ impl VectorBackend for PosixBackend {
             .collect())
     }
 
+    fn vopen_dirs_impl(&mut self, paths: &[&Path]) -> vfsi_core::VecResult<VfDir> {
+        Ok(paths
+            .iter()
+            .map(|path| {
+                self.open_removal_dir(path)
+                    .map_err(|err| vfsi_core::OpError::failed(err, None))
+            })
+            .collect())
+    }
+
+    fn close_dir_impl(&mut self, dir: &VfDir) -> VfResult<()> {
+        let fd = self.removal_fd(dir)?;
+        self.open_dirs.remove(&fd);
+        Ok(())
+    }
+
+    fn remove_dir_contents_handles_with_options_impl(
+        &mut self,
+        dirs: &[&VfDir],
+        options: RemoveOptions,
+    ) -> vfsi_core::VecResult<()> {
+        if dirs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let workers = removal::workers(options)?;
+        Ok(dirs
+            .iter()
+            .map(|dir| {
+                let fd = self
+                    .removal_fd(dir)
+                    .map_err(vfsi_core::OpError::not_attempted)?;
+                removal::empty(&self.open_dirs[&fd], workers)
+                    .map_err(|err| vfsi_core::OpError::failed(err, None))
+            })
+            .collect())
+    }
+
     fn remove_paths_with_options_impl(
         &mut self,
         paths: &[&Path],
@@ -3278,6 +3328,21 @@ impl VectorBackend for PosixBackend {
                 .map(|path| FileOperand::from_os_path(path))
                 .collect();
             return self.remove_entries(&files, Some(mode == RemoveMode::Directory));
+        }
+        if !paths.is_empty()
+            && matches!(
+                mode,
+                RemoveMode::Tree | RemoveMode::Contents | RemoveMode::EntryOrTree
+            )
+        {
+            let workers = removal::workers(options)?;
+            return vfsi_sync::backend::helpers::remove_paths_using(
+                self,
+                paths,
+                mode,
+                RemoveOptions::default(),
+                |backend, path, keep| backend.remove_local_tree(path, keep, workers),
+            );
         }
         vfsi_sync::backend::helpers::remove_paths_with_options_impl_default(
             self, paths, mode, options,

@@ -866,7 +866,7 @@ fn open_dir_handle_empties_contents() {
 }
 
 #[test]
-fn owned_directory_handle_refuses_path_only_backend() {
+fn owned_directory_handle_survives_rename_and_rejects_unsupported_options() {
     use vfsi_sync::FsClient;
     use vnfs::directory::RemoveOptions;
     use vnfs::files::VfsiExt;
@@ -875,9 +875,20 @@ fn owned_directory_handle_refuses_path_only_backend() {
     let client = FsClient::new(backend);
     client.create_dir("/d").unwrap();
     client.write("/d/keep", b"x").unwrap();
-    let error = client.vopen_dirs(&["/d"]).unwrap().remove(0).unwrap_err();
-    assert_eq!(error.cause().kind(), std::io::ErrorKind::Unsupported);
-    assert_eq!(client.read("/d/keep").unwrap(), b"x");
+    let dir = client.vopen_dirs(&["/d"]).unwrap().remove(0).unwrap();
+    client.rename("/d", "/moved").unwrap();
+    client.create_dir("/d").unwrap();
+    client.write("/d/keep", b"x").unwrap();
+    for _ in 0..2 {
+        client.write("/moved/file", b"x").unwrap();
+        client
+            .vempty_trees(&[&dir], RemoveOptions::default())
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        assert!(client.list("/moved").unwrap().is_empty());
+        assert_eq!(client.read("/d/keep").unwrap(), b"x");
+    }
 
     let options = RemoveOptions::new().with_continue_on_error(true);
     assert!(VfsiExt::empty_tree_with_options(&client, "/d", options).is_err());
@@ -1693,8 +1704,8 @@ fn optional_operation_capabilities_match_local_and_routed_dispatch() {
     let root = tempfile::tempdir().unwrap();
     let local = vnfs::posix::Posix::new(root.path()).unwrap();
     let caps = local.capabilities().unwrap();
-    assert!(!caps.contains(Capabilities::DIRECTORY_HANDLES));
-    assert!(!caps.contains(Capabilities::ANCHORED_REMOVAL));
+    assert!(caps.contains(Capabilities::DIRECTORY_HANDLES));
+    assert!(caps.contains(Capabilities::ANCHORED_REMOVAL));
     #[cfg(target_os = "linux")]
     assert!(caps.contains(Capabilities::RENAME_NOREPLACE | Capabilities::RENAME_EXCHANGE));
     #[cfg(all(feature = "auto", target_os = "linux"))]

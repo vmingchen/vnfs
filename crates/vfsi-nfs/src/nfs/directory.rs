@@ -136,6 +136,9 @@ pub(super) struct RemoveDir {
 // supplied as two independent roots, each with its own retry budget.
 #[derive(Default)]
 struct RemovalScans {
+    // The stack below the current task is stable during depth-first descent.
+    // Retain at most one group of sibling pages, even in a deep tree.
+    sibling_pages: VecDeque<(usize, VfResult<crate::client::ReaddirPage>)>,
     changed_parents: HashSet<NfsFh>,
     exhausted: HashMap<NfsFh, HashSet<Vec<u8>>>,
 }
@@ -148,6 +151,8 @@ impl RemovalScans {
             .insert(name.to_vec());
     }
 }
+
+const REMOVE_READDIR_MAX_BYTES: usize = 32 * 1024;
 
 /// A unit of work for the recursive remover.
 pub(super) enum RmTask {
@@ -588,7 +593,12 @@ impl NfsVecFs {
                         let child_changed = scans.changed_parents.remove(&dir.fh);
                         let changed =
                             files_removed || children_removed || child_changed || pass_changed;
-                        match next_rm_scan(cookie, changed) {
+                        // If the initial page reached EOF, no changing cookie
+                        // could have skipped a name. The final REMOVE checks
+                        // emptiness atomically. Kept roots lack that check,
+                        // and multi-page passes must still verify from zero.
+                        let verify = changed && (dir.parent.is_none() || !seen_cookies.is_empty());
+                        match next_rm_scan(cookie, verify) {
                             Some((cookie, pass_changed)) => stack.push(RmTask::Enter {
                                 dir,
                                 cookie,
@@ -710,20 +720,80 @@ impl NfsVecFs {
         }
     }
 
-    /// Enumerate a directory with `FATTR4_TYPE`, so directories can be
-    /// descended into without an extra lookup while files are removed directly.
-    fn readdir_typed(
+    /// Batch initial READDIRs for adjacent siblings. The work stack holds
+    /// the already resolved handles in reverse visitation order. Never batch
+    /// across roots or continuations, or defer a transport failure.
+    fn removal_page(
         &mut self,
-        fh: &NfsFh,
+        dir: &RemoveDir,
         cookie: DirCookie,
+        stack: &[RmTask],
+        scans: &mut RemovalScans,
+        options: RemoveOptions,
     ) -> VfResult<crate::client::ReaddirPage> {
-        const REMOVE_READDIR_MAX_BYTES: usize = 32 * 1024;
+        // Consume a prefetched slot even if this directory fails. Inject
+        // faults in traversal order, not while planning later siblings.
+        let prefetched = if scans
+            .sibling_pages
+            .front()
+            .is_some_and(|(index, _)| *index == stack.len())
+        {
+            scans.sibling_pages.pop_front()
+        } else {
+            None
+        };
         #[cfg(feature = "test-faults")]
         self.inject_open_fault(OpenFaultPoint::BeforeRemovePage {
             cookie: cookie.value,
         })?;
+        if let Some((_, page)) = prefetched {
+            return page;
+        }
+        let limit = options
+            .parallelism()
+            .map_or(8, |n| n.get().min(8))
+            .min(options.batch_size().map_or(8, |n| n.get()));
+        if !dir.is_root && cookie.value == 0 && scans.sibling_pages.is_empty() && limit > 1 {
+            let siblings = stack.iter().rev().take(limit - 1).map_while(|task| {
+                let RmTask::Enter {
+                    dir: child, cookie, ..
+                } = task
+                else {
+                    return None;
+                };
+                (child.root == dir.root && child.parent == dir.parent && cookie.value == 0)
+                    .then(|| (child.fh.clone(), *cookie))
+            });
+            let mut ops = Vec::new();
+            for sibling in siblings {
+                if ops.is_empty() {
+                    ops.push((dir.fh.clone(), cookie));
+                }
+                ops.push(sibling);
+            }
+            if !ops.is_empty() {
+                let pages = self.nfs.readdir_pages_bounded(
+                    &ops,
+                    &[FATTR4_TYPE],
+                    REMOVE_READDIR_MAX_BYTES,
+                )?;
+                if pages.len() != ops.len() {
+                    return Err(vfsi_core::internal::errors::invalid_reply(
+                        "invalid removal READDIR count",
+                    ));
+                }
+                for (offset, page) in pages.into_iter().enumerate() {
+                    let page = match page {
+                        Err(error) if fatal_remove_error(&error) => return Err(error.into_cause()),
+                        result => result.map_err(vfsi_core::OpError::into_cause),
+                    };
+                    scans.sibling_pages.push_back((stack.len() - offset, page));
+                }
+                return scans.sibling_pages.pop_front().unwrap().1;
+            }
+        }
         self.nfs
-            .readdir_bounded(fh, cookie, &[FATTR4_TYPE], REMOVE_READDIR_MAX_BYTES)
+            .readdir_bounded(&dir.fh, cookie, &[FATTR4_TYPE], REMOVE_READDIR_MAX_BYTES)
             .map_err(vfsi_core::internal::errors::from_rpc)
     }
 
@@ -742,7 +812,7 @@ impl NfsVecFs {
         options: RemoveOptions,
     ) -> RemoveRun<()> {
         roots[dir.root].touch();
-        let (entries, next_cookie) = match self.readdir_typed(&dir.fh, cookie) {
+        let (entries, next_cookie) = match self.removal_page(&dir, cookie, stack, scans, options) {
             Ok(entries) => entries,
             Err(error)
                 if cookie.value != 0

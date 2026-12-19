@@ -7763,3 +7763,51 @@ fn directory_walk_follows_only_selected_links_and_prunes_loops() {
     );
     fs.remove_tree(root).unwrap();
 }
+
+#[path = "support/removal.rs"]
+mod removal;
+
+#[test]
+fn recursive_remove_public_parity() {
+    let root = setup_dir("remove-parity");
+    let fs = file_helper_client();
+    removal::check(&fs, Path::new(&root));
+    fs.remove_tree(&root).unwrap();
+}
+
+#[test]
+fn recursive_remove_batches_sibling_listings_without_losing_nested_work() {
+    use std::num::NonZeroUsize;
+    use vnfs::directory::RemoveOptions;
+    let root = setup_dir("remove-batch");
+    let metrics = vnfs::nfs::Telemetry::default();
+    let minor = std::env::var("VNFS_TEST_MINOR")
+        .ok()
+        .map(|s| s.parse().unwrap());
+    let fs = Nfs::builder(test_host())
+        .version(vnfs::nfs::NfsVersion::try_from(minor).unwrap())
+        .telemetry(metrics.clone())
+        .connect()
+        .unwrap();
+    let run = |width| {
+        let tree = format!("{root}/tree");
+        for i in 0..12 {
+            let path = format!("{tree}/{i}/nested");
+            fs.create_dir_all(&path).unwrap();
+            fs.write(format!("{path}/file-{i}"), b"x").unwrap();
+        }
+        let before = metrics.snapshot().calls;
+        fs.remove_tree_with_options(
+            &tree,
+            RemoveOptions::new().with_parallelism(NonZeroUsize::new(width).unwrap()),
+        )
+        .unwrap();
+        let calls = metrics.snapshot().calls - before;
+        assert!(fs.list(&root).unwrap().is_empty());
+        calls
+    };
+    let serial = run(1);
+    let grouped = run(4);
+    assert!(grouped < serial, "grouped {grouped}, serial {serial}");
+    fs.remove_tree(root).unwrap();
+}

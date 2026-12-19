@@ -107,7 +107,8 @@ Use [`helpers::copy_items`] to copy a mix of files and directories into one dire
 `remove` deletes a file, a symlink or an empty directory. For a nonempty
 directory, [`remove_tree`](VfsiExt::remove_tree) deletes the whole tree and
 [`empty_tree`](VfsiExt::empty_tree) deletes all descendants but keeps the root.
-Both require directory roots. For mixed inputs pass [`directory::RemoveMode::EntryOrTree`]
+Both require directory roots. Use [`ensure_empty_tree`](VfsiExt::ensure_empty_tree)
+to create the directory if missing or empty it if present. For mixed inputs pass [`directory::RemoveMode::EntryOrTree`]
 to [`VfsiExt::remove_paths_with_options`]. This unlinks a final symlink without
 descending into its target.
 

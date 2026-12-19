@@ -323,22 +323,13 @@ fn custom_targets_are_prepared_once_on_mounted_and_auto() {
 }
 
 #[test]
-fn path_contents_removal_works_without_retained_directory_handles() {
+fn path_contents_removal_and_retained_directory_handles() {
     fn check(fs: &impl Vfsi) {
         use vnfs::directory::RemoveOptions;
         fs.create_dir("/dir").unwrap();
         fs.write("/dir/keep", b"keep").unwrap();
         assert!(fs.vopen_dirs(&[] as &[&str]).unwrap().is_empty());
-        assert_eq!(
-            fs.vopen_dirs(&["/dir"])
-                .unwrap()
-                .remove(0)
-                .err()
-                .unwrap()
-                .cause()
-                .kind(),
-            vnfs::error::ErrorKind::Unsupported
-        );
+        let handle = fs.vopen_dirs(&["/dir"]).unwrap().remove(0).unwrap();
         assert!(fs.vempty_trees(&[], Default::default()).unwrap().is_empty());
         assert_eq!(fs.read("/dir/keep").unwrap(), b"keep");
 
@@ -367,7 +358,9 @@ fn path_contents_removal_works_without_retained_directory_handles() {
         fs.empty_tree("/dir").unwrap();
         assert!(fs.list("/dir").unwrap().is_empty());
         assert_eq!(fs.read("/moved/file").unwrap(), b"original");
-        fs.empty_tree_with_options("/moved", RemoveOptions::default())
+        fs.vempty_trees(&[&handle], RemoveOptions::default())
+            .unwrap()
+            .remove(0)
             .unwrap();
         assert!(fs.attrs("/moved").unwrap().is_dir());
         assert!(fs.list("/moved").unwrap().is_empty());
@@ -471,4 +464,35 @@ fn close_outcomes_on_posix_and_mounted_routing() {
             );
         }
     }
+}
+
+#[path = "support/removal.rs"]
+mod removal;
+
+#[test]
+fn recursive_remove_parity() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = vnfs::posix::Posix::new(root.path()).unwrap();
+    fs.write("/keep", b"x").unwrap();
+    assert!(fs.ensure_empty_tree("").is_err());
+    assert!(fs.vopen_dirs(&[""]).unwrap().remove(0).is_err());
+    assert_eq!(fs.read("/keep").unwrap(), b"x");
+    removal::check(&fs, std::path::Path::new("/"));
+}
+
+#[test]
+fn recursive_remove_special_entries_and_readonly_files() {
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt, net::UnixListener};
+    let root = tempfile::tempdir().unwrap();
+    let fs = vnfs::posix::Posix::new(root.path()).unwrap();
+    fs.create_dir("/dir").unwrap();
+    let dir = root.path().join("dir");
+    let _socket = UnixListener::bind(dir.join("socket")).unwrap();
+    let name = dir.join(std::ffi::OsStr::from_bytes(b"readonly-\xff"));
+    std::fs::write(&name, b"keep").unwrap();
+    std::fs::set_permissions(&name, std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::fs::hard_link(&name, root.path().join("saved")).unwrap();
+    fs.remove_tree("/dir").unwrap();
+    assert!(!dir.exists());
+    assert_eq!(fs.read("/saved").unwrap(), b"keep");
 }

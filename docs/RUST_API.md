@@ -662,8 +662,15 @@ The existing singular `sync_data` and `sync_all` conveniences delegate to
 that vector engine.
 
 
-Use `remove_tree_with_options` and `empty_tree_with_options`
-to set a batch size, retry limit or continuation policy for one directory.
+Use `ensure_empty_tree` to create a missing directory or recursively empty
+an existing one. Its parent must exist. Files and final symlinks are rejected.
+
+Use `remove_tree_with_options` and `empty_tree_with_options` to customize
+removal. `RemoveOptions::with_parallelism` sets an upper bound on concurrent
+POSIX workers (default one, maximum 32) or sibling READDIRs in an NFS compound
+(default and maximum eight). Passing one disables sibling read-ahead.
+NFS also supports a batch size, retry limit and continuation policy.
+See the [NFS comparison](../benchmarks/remove-tree/README.md).
 By default, an entry error stops further work within that root once submitted
 work finishes. Independent roots can still succeed. Backends using the generic
 remover reject non-default options.
@@ -672,7 +679,7 @@ Path calls resolve the current name. Use trusted ancestors because a rename
 can redirect removal even after a type check. To empty previously opened
 directories, pass handles from `Vfsi::vopen_dirs` to
 `Vfsi::vempty_trees`. Each directory has its own outcome.
-These operations require genuine directory handles. A path-only backend
+POSIX and NFS retain the opened directory across renames. A path-only backend
 can return `Unsupported`.
 
 The NFS path remover holds resolved directory filehandles for the call;

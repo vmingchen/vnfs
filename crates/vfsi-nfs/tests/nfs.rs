@@ -4403,3 +4403,57 @@ fn raw_io_preserves_directory_intent() {
             .unwrap();
     }
 }
+
+#[cfg(feature = "test-faults")]
+#[test]
+fn recursive_remove_page_failure_preserves_earlier_sibling_progress() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vfsi_core::internal::faults::FaultInjector;
+
+    struct FailSecondChild(AtomicUsize);
+    impl FaultInjector for FailSecondChild {
+        fn check(&self, point: &OpenFaultPoint) -> vfsi_core::VfResult<()> {
+            if matches!(point, OpenFaultPoint::BeforeRemovePage { .. })
+                && self.0.fetch_add(1, Ordering::Relaxed) == 2
+            {
+                return Err(vfsi_core::internal::errors::from_status(
+                    vfsi_core::StatusCode::Nfs(nfsv41_sys::nfsstat4_NFS4ERR_ACCESS),
+                ));
+            }
+            Ok(())
+        }
+    }
+    let Some(mut fs) = connect() else { return };
+    let root = format!("/vfsi-remove-siblings-{}", std::process::id());
+    fs.ensure_dir_impl(Path::new(&root), 0o755).unwrap();
+    let paths = ["a", "b"].map(|name| {
+        let dir = Path::new(&root).join(name);
+        fs.ensure_dir_impl(&dir, 0o755).unwrap();
+        let file = dir.join("file");
+        let handle = fs
+            .open_raw_impl(&file, libc::O_CREAT | libc::O_WRONLY, 0o600)
+            .unwrap();
+        fs.close_impl(&handle).unwrap();
+        file
+    });
+    fs.set_fault_injector(Arc::new(FailSecondChild(AtomicUsize::new(0))));
+    let result = fs
+        .remove_paths_with_options_impl(
+            &[Path::new(&root)],
+            vfsi_core::api::RemoveMode::Tree,
+            Default::default(),
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap_err();
+    assert_eq!(result.cause().kind(), std::io::ErrorKind::PermissionDenied);
+    // READDIR order is server-dependent. Exactly one child was processed.
+    assert_eq!(
+        paths
+            .iter()
+            .filter(|path| fs.exists_impl(path).unwrap())
+            .count(),
+        1
+    );
+    fs.remove_impl(Path::new(&root), true).unwrap();
+}

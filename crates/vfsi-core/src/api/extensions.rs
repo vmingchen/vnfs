@@ -221,6 +221,7 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | [`remove_tree`](Self::remove_tree) | Recursively delete a directory and its descendants. |
 /// | [`remove_tree_with_options`](Self::remove_tree_with_options) | Delete a directory tree with custom batching, retries, or error handling. |
 /// | [`remove_trees`](Self::remove_trees) | Delete multiple directory trees, including their roots. |
+/// | [`ensure_empty_tree`](Self::ensure_empty_tree) | Create a missing directory or recursively empty an existing one. |
 /// | [`empty_tree`](Self::empty_tree) | Delete all descendants while keeping the root directory. |
 /// | [`empty_tree_with_options`](Self::empty_tree_with_options) | Empty a directory with custom batching, retries, or error handling. |
 /// | [`empty_trees`](Self::empty_trees) | Empty multiple directory trees, keeping their roots. |
@@ -2019,6 +2020,37 @@ pub trait VfsiExt: Vfsi {
     /// `RemoveMode::Tree` for per-root outcomes.
     fn remove_trees(&self, paths: &[impl AsRef<Path>]) -> BatchResult<()> {
         self.remove_paths_with_options(paths, crate::api::RemoveMode::Tree)
+    }
+
+    /// Create a missing directory or recursively empty an existing one.
+    ///
+    /// The parent must exist. Existing files and final symlinks are rejected.
+    /// An existing directory keeps its identity and permissions. As with
+    /// [`Self::empty_tree`], concurrent changes can affect the result and
+    /// failures may leave a partially emptied tree.
+    fn ensure_empty_tree(&self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        if path.as_os_str().is_empty() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        // Preserve the operation state until we know it is safe to start
+        // deletion. A batch rejection or unknown mkdir outcome is terminal.
+        let [outcome] = self
+            .vmkdir(&[CreateDirOp::new(path, 0o777)])?
+            .try_into()
+            .map_err(|_: Vec<_>| {
+                crate::internal::errors::invalid_reply("invalid mkdir result count")
+            })?;
+        match outcome {
+            Err(error)
+                if error.state() == crate::FailureState::Failed
+                    && error.cause().kind() == std::io::ErrorKind::AlreadyExists
+                    && crate::transport_kind(error.cause()).is_none() =>
+            {
+                self.empty_tree(path)
+            }
+            result => result.map_err(crate::OpError::into_cause),
+        }
     }
 
     /// Delete all descendants while keeping the root directory.

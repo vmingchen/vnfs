@@ -382,16 +382,7 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
             )
             .is_err()
     );
-    assert_eq!(
-        client
-            .vopen_dirs(&["/sub"])
-            .unwrap()
-            .remove(0)
-            .unwrap_err()
-            .cause()
-            .kind(),
-        vnfs::error::ErrorKind::Unsupported
-    );
+    assert!(client.vopen_dirs(&["/sub"]).unwrap().remove(0).is_ok());
     client
         .remove_paths(&["/copies/a", "/copies/b", "/copies/hard"])
         .unwrap();

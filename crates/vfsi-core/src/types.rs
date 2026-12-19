@@ -1109,6 +1109,7 @@ pub struct RemoveOptions {
     /// Maximum batch size for vectorized removals; `None` lets the backend learn
     /// a safe size from useful work, starting at a conservative default.
     batch: Option<std::num::NonZeroUsize>,
+    parallelism: Option<std::num::NonZeroUsize>,
     /// Bounded retries for retryable per-entry statuses.
     retries: u32,
 }
@@ -1119,6 +1120,7 @@ impl Default for RemoveOptions {
             mode: crate::api::RemoveMode::Entry,
             flags: RemoveFlags::new(),
             batch: None,
+            parallelism: None,
             retries: 4,
         }
     }
@@ -1140,6 +1142,22 @@ impl RemoveOptions {
     /// Scope requested for path removal.
     pub const fn mode(self) -> crate::api::RemoveMode {
         self.mode
+    }
+
+    /// Limit concurrent sibling work during recursive removal.
+    ///
+    /// POSIX uses up to 32 workers for immediate children (default one).
+    /// NFS groups up to eight sibling directory reads per compound by default.
+    /// One disables read-ahead. Use [`Self::with_batch_size`] separately to
+    /// limit the number of NFS mutations in a compound.
+    pub fn with_parallelism(mut self, limit: std::num::NonZeroUsize) -> Self {
+        self.parallelism = Some(limit);
+        self
+    }
+
+    /// Explicit sibling limit, or `None` for the backend default.
+    pub const fn parallelism(self) -> Option<std::num::NonZeroUsize> {
+        self.parallelism
     }
 
     /// Configured batch size; `None` allows backend adaptation.
