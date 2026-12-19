@@ -84,7 +84,11 @@ impl Vfsi for Counted {
         self.calls.borrow_mut().copies.push(p.len());
         self.fs.vcopy(p, o)
     }
-    fn vremove(&self, p: &[impl AsRef<Path>], o: RemoveOptions) -> vfsi_core::VecResult<()> {
+    fn vremove(
+        &self,
+        p: &[impl AsRef<Path>],
+        o: impl Into<RemoveOptions>,
+    ) -> vfsi_core::VecResult<()> {
         self.fs.vremove(p, o)
     }
     fn vrename(

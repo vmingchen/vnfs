@@ -67,6 +67,74 @@ fn strict_walk_only_needs_search_permission_on_the_parent() {
 }
 
 #[test]
+fn field_masks_preserve_collector_scope_and_walk_options() {
+    use vnfs::directory::{Attributes, WalkOptions};
+    let root = tempfile::tempdir().unwrap();
+    let fs = Posix::new(root.path()).unwrap();
+    fs.create_dir_all("/dir/sub").unwrap();
+    fs.write("/dir/sub/file", b"test").unwrap();
+    let mask = Attributes::SIZE;
+    assert_eq!(fs.list_with_options("/dir", mask).unwrap().len(), 1);
+    assert_eq!(fs.list_dirs_with_options(&["/dir"], mask).unwrap().len(), 1);
+    let tree = fs.tree_with_options("/dir", mask).unwrap();
+    assert_eq!(tree.len(), 2);
+    assert_eq!(tree[1].entries[0].attrs().len(), Some(4));
+    assert_eq!(
+        fs.tree_dirs_with_options(&["/dir"], mask).unwrap()[0].len(),
+        2
+    );
+    let each = fs.list_dirs_each(&["/missing", "/dir/sub"], mask).unwrap();
+    assert!(each[0].is_err());
+    assert_eq!(each[1].as_ref().unwrap().entries[0].attrs().len(), Some(4));
+    let opts = WalkOptions::tree()
+        .with_fields(mask)
+        .require_all()
+        .with_max_entries(4)
+        .with_max_path_bytes(128)
+        .with_allow_symlink_components(false);
+    assert_eq!(
+        WalkOptions::shallow().with_recursive(true),
+        WalkOptions::tree()
+    );
+    for recursive in [true, false] {
+        let mut names = Vec::new();
+        fs.walk("/dir", opts.with_recursive(recursive), |event| {
+            names.push(event.entry.path().to_owned());
+            Ok(WalkControl::Continue)
+        })
+        .unwrap();
+        assert_eq!(names.len(), if recursive { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn cursor_fallback_can_reject_a_child_replaced_by_a_symlink() {
+    use vnfs::directory::Attributes;
+
+    let root = tempfile::tempdir().unwrap();
+    let fs = Posix::new(root.path()).unwrap();
+    fs.create_dir_all("/data/child").unwrap();
+    fs.create_dir("/other").unwrap();
+    fs.write("/other/file", b"other").unwrap();
+
+    // Discard any retained cursor to exercise a path-only child lookup.
+    let entries = fs
+        .list_from_cursor("/data", None, Attributes::MODE)
+        .unwrap()
+        .into_entries();
+    let child = &entries[0];
+    assert!(child.attrs().is_dir());
+    fs.remove_dir(child.path()).unwrap();
+    fs.symlink("/other", child.path()).unwrap();
+
+    let options = ListDirOptions::new().with_fields(Attributes::SIZE);
+    let followed = fs.list_from_cursor(child.path(), None, options).unwrap();
+    assert_eq!(followed.entries[0].attrs().len(), Some(5));
+    let strict = options.with_allow_symlink_components(false);
+    assert!(fs.list_from_cursor(child.path(), None, strict).is_err());
+}
+
+#[test]
 fn collect_with_cursors_resumes_and_charges_all_pages() {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path()).unwrap();
@@ -76,7 +144,8 @@ fn collect_with_cursors_resumes_and_charges_all_pages() {
         fs.write(format!("/tree/f{i}"), b"x").unwrap();
     }
     let options = ListDirOptions::new().with_allow_symlink_components(false);
-    let (entries, mut children) = fs.list_with_cursors("/tree", None, options).unwrap();
+    let mut listing = fs.list_from_cursor("/tree", None, options).unwrap();
+    let entries = &listing.entries;
     assert_eq!(entries.len(), 131);
     let bytes: usize = entries.iter().map(|e| e.path().as_os_str().len()).sum();
     let exact = options
@@ -94,15 +163,21 @@ fn collect_with_cursors_resumes_and_charges_all_pages() {
         .remove(0)
         .unwrap();
     let next = first.continuation.unwrap();
-    let (rest, _) = fs.list_with_cursors("/tree", Some(next), options).unwrap();
+    let rest = fs
+        .list_from_cursor("/tree", Some(next), options)
+        .unwrap()
+        .into_entries();
     assert_eq!(rest.len(), 130);
     assert!(
         rest.iter()
             .all(|e| e.path() != first.listing.entries[0].path())
     );
     // POSIX may omit seeds. The caller then opens the child by path.
-    let child = children.remove(Path::new("/tree/child"));
-    let (files, _) = fs.list_with_cursors("/tree/child", child, options).unwrap();
+    let child = listing.take_cursor("/tree/child");
+    let files = fs
+        .list_from_cursor("/tree/child", child, options)
+        .unwrap()
+        .into_entries();
     assert_eq!(files[0].path(), Path::new("/tree/child/data"));
     let error = fs
         .list_with_cursors("/tree", None, options.with_max_entries(130))

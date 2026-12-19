@@ -421,18 +421,25 @@ fn removal_modes_preserve_roots_symlinks_and_vector_indices() {
     );
     assert!(!root.path().join("second").exists());
     assert!(root.path().join("outside/file").exists());
-    fs.remove_paths_with_options(&["/link"], RemoveOptions::new().with_mode(RemoveMode::Tree))
-        .unwrap();
+    fs.remove_paths_with_options(
+        &["/link"],
+        RemoveOptions::new().with_mode(RemoveMode::EntryOrTree),
+    )
+    .unwrap();
     assert!(root.path().join("outside/file").exists());
     fs.remove_paths_with_options(
         &["/outside"],
-        RemoveOptions::new().with_mode(RemoveMode::Tree),
+        RemoveOptions::new().with_mode(RemoveMode::EntryOrTree),
     )
     .unwrap();
     assert!(!root.path().join("outside").exists());
     fs.remove_paths(&["/tree"]).unwrap();
 
-    for mode in [RemoveMode::Entry, RemoveMode::Tree, RemoveMode::Contents] {
+    for mode in [
+        RemoveMode::Entry,
+        RemoveMode::EntryOrTree,
+        RemoveMode::Contents,
+    ] {
         fs.vremove(&[] as &[&str], RemoveOptions::new().with_mode(mode))
             .unwrap();
     }

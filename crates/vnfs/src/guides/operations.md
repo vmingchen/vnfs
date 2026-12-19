@@ -143,7 +143,7 @@ owned pages, including empty directories. Both accept `ControlFlow` to
 continue or stop. Page visitors can also return `ListDirControl::Prune`
 to skip selected children.
 
-Use `walk` to visit entries. With `WalkOptions::recursive().with_enter_leave(true)`
+Use `walk` to visit entries. With `WalkOptions::tree().with_enter_leave(true)`
 you receive `Enter`, `Entry`, and `Leave` events in depth-first order.
 Return `SkipSubtree` on `Enter` to prune a directory. Sorting and depth-first
 events require bounded directory buffers. Plain entry traversal can use

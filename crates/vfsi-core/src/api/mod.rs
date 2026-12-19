@@ -46,7 +46,7 @@ pub use vfsi::Vfsi;
 mod extensions;
 pub use extensions::VfsiExt;
 mod metadata;
-pub use metadata::{AttrsOptions, SetAttrsOp};
+pub use metadata::{AttrsOptions, SetAttrs, SetAttrsOp};
 mod mkdir;
 pub use mkdir::CreateDirOp;
 mod read;
@@ -66,7 +66,7 @@ pub use support::{
 };
 pub use support::{ReadIntoResult, WriteOutput};
 mod paging;
-pub use paging::{DirectoryCursor, DirectoryPage};
+pub use paging::{CursorListing, DirectoryCursor, DirectoryPage};
 mod listdir;
 mod traversal;
 #[doc(hidden)]
@@ -78,7 +78,10 @@ pub use traversal::{WalkControl, WalkEvent, WalkEventKind};
 #[doc = include_str!("option_contracts.md")]
 mod option_contracts {}
 
-/// Choose what [`VfsiExt::remove_paths_with_options`] or [`Vfsi::vremove`] removes at each path.
+/// Choose which entries to remove. The default is nonrecursive.
+///
+/// Pass the mode to [`VfsiExt::remove_with_options`], [`VfsiExt::remove_paths_with_options`]
+/// or [`Vfsi::vremove`]. Use [`RemoveOptions::with_mode`] to also tune error handling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RemoveMode {
     /// Remove a file, symlink or empty directory without descending into it.
@@ -89,9 +92,9 @@ pub enum RemoveMode {
     /// Remove an empty directory. Reject a final symlink.
     Directory,
     /// Recursively remove a directory. Reject files and symlinks at the root.
-    DirectoryTree,
-    /// Remove a file, symlink or whole directory tree. Symlink targets are left intact.
     Tree,
+    /// Remove a file, symlink or whole directory tree. Symlink targets are left intact.
+    EntryOrTree,
     /// Remove descendants while retaining the directory root. Final symlinks
     /// are not followed at admission. Path-based backends can resolve names
     /// again while removing entries.

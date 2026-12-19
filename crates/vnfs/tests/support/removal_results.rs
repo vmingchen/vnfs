@@ -2,17 +2,22 @@ use vnfs::directory::{RemoveMode, RemoveOptions};
 use vnfs::files::{Vfsi, VfsiExt};
 
 pub fn check(fs: &impl Vfsi, base: &str) {
+    mixed_and_directory_roots(fs, base);
     remove_one_entry(fs, base);
     terminal_components(fs, base);
     assert!(
         fs.vremove(
             &[] as &[&str],
-            RemoveOptions::default().with_mode(RemoveMode::Tree)
+            RemoveOptions::default().with_mode(RemoveMode::EntryOrTree)
         )
         .unwrap()
         .is_empty()
     );
-    for mode in [RemoveMode::Entry, RemoveMode::Tree, RemoveMode::Contents] {
+    for mode in [
+        RemoveMode::Entry,
+        RemoveMode::EntryOrTree,
+        RemoveMode::Contents,
+    ] {
         let dir = format!("{base}/{mode:?}");
         fs.create_dir_all(&dir).unwrap();
         let roots = [
@@ -80,6 +85,39 @@ pub fn check(fs: &impl Vfsi, base: &str) {
     fs.remove_file(&link).unwrap();
     fs.remove_tree(&outside).unwrap();
     fs.remove_dir(&healthy).unwrap();
+}
+
+fn mixed_and_directory_roots(fs: &impl Vfsi, base: &str) {
+    use vnfs::directory::SetAttrs;
+    let file = format!("{base}/file");
+    let link = format!("{base}/alias");
+    let tree = format!("{base}/tree");
+    let keep = format!("{base}/keep");
+    fs.create_dir(&keep).unwrap();
+    fs.symlink("keep", &link).unwrap();
+    fs.write(&file, b"file").unwrap();
+    fs.set_attrs(&file, SetAttrs::new().len(2)).unwrap();
+    fs.create_dir_all(format!("{tree}/sub")).unwrap();
+    let attrs = fs.attrs_nofollow_paths(&[&link, &file]).unwrap();
+    assert!(attrs[0].is_symlink());
+    assert_eq!(attrs[1].len(), Some(2));
+    for path in [&file, &link] {
+        assert!(fs.remove_with_options(path, RemoveMode::Tree).is_err());
+    }
+    assert!(fs.attrs_nofollow(&link).unwrap().is_symlink());
+    assert_eq!(fs.read(&file).unwrap(), b"fi");
+    fs.remove_paths_with_options(&[&file, &link, &tree], RemoveMode::EntryOrTree)
+        .unwrap();
+    for path in [&file, &link, &tree] {
+        assert_eq!(
+            fs.attrs_nofollow(path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+    assert!(fs.attrs(&keep).unwrap().is_dir());
+    fs.remove_with_options(&keep, RemoveOptions::new().with_mode(RemoveMode::Tree))
+        .unwrap();
+    assert!(fs.vremove(&[&keep], RemoveMode::Directory).unwrap()[0].is_err());
 }
 
 fn remove_one_entry(fs: &impl Vfsi, base: &str) {
@@ -244,7 +282,10 @@ fn terminal_components(fs: &impl Vfsi, base: &str) {
     assert!(fs.attrs(p("moved")).unwrap().is_dir());
     assert!(fs.attrs(p("bad")).is_err());
 
-    for (mode, sibling) in [(RemoveMode::Entry, "moved/"), (RemoveMode::Tree, "renamed")] {
+    for (mode, sibling) in [
+        (RemoveMode::Entry, "moved/"),
+        (RemoveMode::EntryOrTree, "renamed"),
+    ] {
         let removals = fs
             .vremove(
                 &[

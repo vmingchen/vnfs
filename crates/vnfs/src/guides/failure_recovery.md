@@ -119,8 +119,9 @@ Both reject a symlink at the root and remove child symlinks without
 following their targets.
 
 [`remove_paths`](crate::VfsiExt::remove_paths) removes files, symlinks and
-empty directories. For recursive removal, set [`RemoveOptions::with_mode`](crate::directory::RemoveOptions::with_mode).
-Pass the options to [`remove_paths_with_options`](crate::VfsiExt::remove_paths_with_options)
+empty directories. Pass a [`RemoveMode`](crate::directory::RemoveMode) directly to
+[`remove_with_options`](crate::VfsiExt::remove_with_options) for one path,
+or to [`remove_paths_with_options`](crate::VfsiExt::remove_paths_with_options)
 for the first error in input order or [`vremove`](crate::Vfsi::vremove) for each outcome.
 
 | Mode | What gets removed |
@@ -128,8 +129,8 @@ for the first error in input order or [`vremove`](crate::Vfsi::vremove) for each
 | `Entry` | A file, symlink or empty directory |
 | `File` | A non-directory entry, including a symlink |
 | `Directory` | An empty directory |
-| `DirectoryTree` | A directory and all descendants, as in [`remove_trees`](crate::VfsiExt::remove_trees) |
-| `Tree` | A file, symlink or directory with all its descendants |
+| `Tree` | A directory and all descendants, as in [`remove_trees`](crate::VfsiExt::remove_trees) |
+| `EntryOrTree` | A file, symlink or directory with all its descendants |
 | `Contents` | Everything inside a directory, keeping the directory itself |
 
 Use [`empty_trees`](crate::VfsiExt::empty_trees) to keep every directory root.

@@ -1207,7 +1207,7 @@ impl VectorBackend for NfsVecFs {
                 }
             }
         }
-        if !matches!(mode, RemoveMode::Entry | RemoveMode::Tree) {
+        if !matches!(mode, RemoveMode::Entry | RemoveMode::EntryOrTree) {
             // NFS REMOVE accepts both files and directories. Check typed roots
             // in one no-follow vector. Only Contents can work entirely by handle.
             let files: Vec<_> = objs
@@ -1264,7 +1264,7 @@ impl VectorBackend for NfsVecFs {
                         parent,
                         name: name.into_boxed_slice(),
                         root,
-                        expand: matches!(mode, RemoveMode::Tree | RemoveMode::DirectoryTree),
+                        expand: matches!(mode, RemoveMode::EntryOrTree | RemoveMode::Tree),
                     }),
                     Err(cause) => {
                         let fatal = vfsi_core::transport_kind(&(cause)).is_some();

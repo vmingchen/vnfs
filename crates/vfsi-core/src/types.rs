@@ -1138,6 +1138,12 @@ impl Default for RemoveOptions {
     }
 }
 
+impl From<crate::api::RemoveMode> for RemoveOptions {
+    fn from(mode: crate::api::RemoveMode) -> Self {
+        Self::new().with_mode(mode)
+    }
+}
+
 impl RemoveOptions {
     /// Choose which entries to remove for each path.
     pub fn with_mode(mut self, mode: crate::api::RemoveMode) -> Self {

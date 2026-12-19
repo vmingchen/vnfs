@@ -197,8 +197,9 @@ macro_rules! __vfsi_client_methods {
             <$client>::$copy($receiver(self), pairs, options)
         }
         fn vremove(
-            &self, paths: &[impl AsRef<Path>], options: $crate::RemoveOptions,
+            &self, paths: &[impl AsRef<Path>], options: impl Into<$crate::RemoveOptions>,
         ) -> vfsi_core::VecResult<()> {
+            let options = options.into();
             // The backend accepts the scope separately from retry policy.
             let policy = options.with_mode(vfsi_core::api::RemoveMode::Entry);
             <$client>::vremove_impl($receiver(self), paths, options.mode(), policy)

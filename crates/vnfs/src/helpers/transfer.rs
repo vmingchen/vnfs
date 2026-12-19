@@ -2128,7 +2128,7 @@ fn move_run<P: AsRef<Path>>(
             let paths: Vec<_> = complete.iter().map(|task| &task.source).collect();
             fs.remove_paths_with_options(
                 &paths,
-                crate::RemoveOptions::new().with_mode(crate::RemoveMode::Tree),
+                crate::RemoveOptions::new().with_mode(crate::RemoveMode::EntryOrTree),
             )
             .map_err(|error| mapped(error, &complete))?;
             for task in &complete {

@@ -437,7 +437,11 @@ impl Vfsi for Harness {
         }
         Ok(results)
     }
-    fn vremove(&self, p: &[impl AsRef<Path>], o: RemoveOptions) -> vfsi_core::VecResult<()> {
+    fn vremove(
+        &self,
+        p: &[impl AsRef<Path>],
+        o: impl Into<RemoveOptions>,
+    ) -> vfsi_core::VecResult<()> {
         self.calls.borrow_mut().removes += 1;
         self.fs.vremove(p, o)
     }

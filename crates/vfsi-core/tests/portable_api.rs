@@ -295,8 +295,9 @@ impl Vfsi for PortableFs {
     fn vremove(
         &self,
         paths: &[impl AsRef<Path>],
-        options: RemoveOptions,
+        options: impl Into<RemoveOptions>,
     ) -> vfsi_core::VecResult<()> {
+        let options = options.into();
         self.removals.borrow_mut().push((
             paths.iter().map(|path| path.as_ref().to_owned()).collect(),
             options.mode(),
@@ -552,6 +553,54 @@ fn tree_fs() -> PortableFs {
 }
 
 #[test]
+fn combined_metadata_preserves_all_fields_in_one_vector() {
+    let fs = PortableFs::default();
+    let file = TestFile;
+    let mode = Permissions::from_mode(0o640);
+    let changes = SetAttrs::new()
+        .permissions(mode)
+        .len(0)
+        .uid(42)
+        .gid(7)
+        .accessed(std::time::UNIX_EPOCH)
+        .modified(std::time::UNIX_EPOCH)
+        .with_follow_final_symlink(false);
+    let targets = [Target::Path(Path::new("a")), Target::file(&file)];
+    fs.set_attrs_targets(&targets[..0], changes).unwrap();
+    fs.set_attrs_targets(&targets, changes).unwrap();
+    fs.set_attrs("one", changes).unwrap();
+    fs.set_attrs_targets(&["1", "2", "3", "4", "5"], changes)
+        .unwrap();
+    let batches = fs.updates.take();
+    assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1, 5]);
+    for update in batches.iter().flatten() {
+        assert_eq!(update.requested_permissions(), Some(mode));
+        assert_eq!(update.requested_len(), Some(0));
+        assert_eq!(update.requested_uid(), Some(42));
+        assert_eq!(update.requested_gid(), Some(7));
+        assert_eq!(update.requested_accessed(), Some(std::time::UNIX_EPOCH));
+        assert_eq!(update.requested_modified(), Some(std::time::UNIX_EPOCH));
+        assert!(!update.follow_final_symlink());
+    }
+    fs.set_attrs_batch(&[
+        changes.with_target("one"),
+        changes.len(1).with_target("two"),
+    ])
+    .unwrap();
+    assert_eq!(fs.updates.borrow()[0][1].requested_len(), Some(1));
+}
+
+#[test]
+fn batch_nofollow_uses_one_metadata_request() {
+    let fs = tree_fs();
+    assert_eq!(
+        fs.attrs_nofollow_paths(&["/tree", "/other"]).unwrap().len(),
+        2
+    );
+    assert_eq!(fs.metadata.get(), 1);
+}
+
+#[test]
 fn uniform_metadata_changes_use_one_vector_per_call() {
     let fs = PortableFs::default();
     let file = TestFile;
@@ -657,13 +706,18 @@ fn single_path_batches_do_not_allocate_request_vectors() {
 #[test]
 fn small_metadata_batches_allocate_like_direct_requests() {
     let fs = PortableFs::default();
-    fs.updates.borrow_mut().reserve(8);
+    fs.updates.borrow_mut().reserve(12);
     let paths = ["a", "b", "c", "d"];
     let ops = paths.map(|path| SetAttrsOp::new(path).len(0));
     for n in 1..=4 {
         let (_, direct, _) = allocation::measure(|| fs.set_attrs_batch(&ops[..n]).unwrap());
         let (_, batch, _) = allocation::measure(|| fs.truncate_targets(&paths[..n], 0).unwrap());
+        let (_, combined, _) = allocation::measure(|| {
+            fs.set_attrs_targets(&paths[..n], SetAttrs::new().len(0).gid(7))
+                .unwrap()
+        });
         assert_eq!(direct, batch);
+        assert_eq!(direct, combined);
     }
 }
 
@@ -1653,6 +1707,25 @@ fn listing_verbs_override_only_recursion() {
         assert_eq!(actual.fields(), options.fields());
         assert_eq!(actual.max_entries(), Some(12));
     }
+}
+
+#[test]
+fn consuming_a_cursor_listing_does_not_allocate_per_entry() {
+    let mut listing = CursorListing::default();
+    listing.entries = (0..256)
+        .map(|i| tree_entry(&PathBuf::from(format!("/child-{i}")), true))
+        .collect();
+    let (count, allocations, bytes) = allocation::measure(|| {
+        listing
+            .into_entries_with_cursors()
+            .rev()
+            .fold(0, |n, (entry, cursor)| {
+                assert!(entry.attrs().is_dir());
+                assert!(cursor.is_none());
+                n + 1
+            })
+    });
+    assert_eq!((count, allocations, bytes), (256, 0, 0));
 }
 
 #[test]

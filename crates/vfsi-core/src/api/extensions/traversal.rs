@@ -20,7 +20,10 @@ pub(super) fn walk_ordered(
     budget.charge(root)?;
     let mut pending = vec![(root.to_path_buf(), 0usize, None)];
     while let Some((path, depth, cursor)) = pending.pop() {
-        let (mut entries, mut seeds) = fs.list_with_cursors(
+        let crate::api::CursorListing {
+            mut entries,
+            children: mut seeds,
+        } = fs.list_from_cursor(
             &path,
             cursor,
             budget.remaining_options(

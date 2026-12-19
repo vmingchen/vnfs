@@ -2165,7 +2165,7 @@ fn live_tree_remove_rejects_auto_root_below_nfs_export() {
     let results = client
         .vremove(
             &["/", "/remove"],
-            RemoveOptions::default().with_mode(RemoveMode::Tree),
+            RemoveOptions::default().with_mode(RemoveMode::EntryOrTree),
         )
         .unwrap();
     let root = results[0].as_ref().unwrap_err();

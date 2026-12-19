@@ -669,11 +669,13 @@ pub trait Vfsi {
 
     /// Remove entries, trees, or directory contents by path.
     ///
-    /// [`RemoveOptions::with_mode`](crate::api::RemoveOptions::with_mode) selects
-    /// the scope. The default removes entries without recursing.
-    /// Check typed roots without following final symlinks. `File` rejects directories.
-    /// `Directory`, `DirectoryTree` and `Contents` require directories. Only `Contents`
-    /// keeps the root. Path-based backends can resolve names again during removal.
+    /// Pass a [`RemoveMode`](crate::api::RemoveMode) directly or use
+    /// [`RemoveOptions`](crate::api::RemoveOptions) for custom retry and error policies.
+    /// `Entry` removes files, symlinks and empty directories. `EntryOrTree` also
+    /// removes nonempty trees. `File` rejects directories. `Directory`, `Tree`
+    /// and `Contents` require directory roots. Only `Contents` keeps the root.
+    /// Final symlinks are never followed during type checks. Path-based
+    /// backends can resolve names again during removal.
     /// When directory identity must remain stable, use
     /// [`Self::vempty_trees`] on a backend that supports retained handles.
     ///
@@ -683,10 +685,10 @@ pub trait Vfsi {
     /// errors may leave later roots untouched.
     ///
     /// ```no_run
-    /// use vfsi_core::api::{RemoveMode, RemoveOptions, Vfsi};
+    /// use vfsi_core::api::{RemoveMode, Vfsi};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
     /// let paths = ["/scratch-1", "/scratch-2"];
-    /// let outcomes = fs.vremove(&paths, RemoveOptions::new().with_mode(RemoveMode::Contents))?;
+    /// let outcomes = fs.vremove(&paths, RemoveMode::Contents)?;
     /// for (path, outcome) in paths.iter().zip(outcomes) {
     ///     if let Err(error) = outcome {
     ///         eprintln!("{path}: {error}");
@@ -698,7 +700,7 @@ pub trait Vfsi {
     fn vremove(
         &self,
         paths: &[impl AsRef<Path>],
-        options: crate::api::RemoveOptions,
+        options: impl Into<crate::api::RemoveOptions>,
     ) -> crate::VecResult<()>;
 
     /// Empty open directories recursively while keeping the directories themselves.

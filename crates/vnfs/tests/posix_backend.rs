@@ -1732,7 +1732,7 @@ fn recursive_removal_rejects_the_root_before_deleting_descendants() {
     let results = fs
         .vremove(
             &["/", "/omitted/..", ".", "/valid"],
-            RemoveOptions::default().with_mode(RemoveMode::Tree),
+            RemoveOptions::default().with_mode(RemoveMode::EntryOrTree),
         )
         .unwrap();
     assert_eq!(results.len(), 4);

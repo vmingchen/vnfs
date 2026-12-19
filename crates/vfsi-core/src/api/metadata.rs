@@ -91,6 +91,70 @@ impl AttrsOptions {
     }
 }
 
+/// Metadata changes shared by one or more paths or open files.
+///
+/// Only selected fields are changed. Paths follow the final symlink by default.
+/// Use [`VfsiExt::set_attrs_targets`](super::VfsiExt::set_attrs_targets) to
+/// submit the same changes together, or bind different changes to each target
+/// with [`with_target`](Self::with_target).
+#[derive(Clone, Copy, Debug)]
+#[must_use = "pass the changes to set_attrs or set_attrs_targets"]
+pub struct SetAttrs(SetAttrsOp<()>);
+
+impl Default for SetAttrs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SetAttrs {
+    /// Start with no fields selected.
+    pub fn new() -> Self {
+        Self(SetAttrsOp::new(()))
+    }
+
+    /// Follow the final path symlink when true, or modify the link itself when
+    /// false. Opened objects retain their identity regardless of this setting.
+    pub fn with_follow_final_symlink(self, follow: bool) -> Self {
+        Self(self.0.with_follow_final_symlink(follow))
+    }
+
+    /// Change permissions, leaving other unspecified attributes unchanged.
+    pub fn permissions(self, permissions: crate::Permissions) -> Self {
+        Self(self.0.permissions(permissions))
+    }
+
+    /// Change the owner. `u32::MAX` is reserved and rejected before dispatch.
+    pub fn uid(self, uid: u32) -> Self {
+        Self(self.0.uid(uid))
+    }
+
+    /// Change the group. `u32::MAX` is reserved and rejected before dispatch.
+    pub fn gid(self, gid: u32) -> Self {
+        Self(self.0.gid(gid))
+    }
+
+    /// Truncate or extend the file. Zero explicitly truncates it to an empty file.
+    pub fn len(self, len: u64) -> Self {
+        Self(self.0.len(len))
+    }
+
+    /// Set the access timestamp.
+    pub fn accessed(self, accessed: std::time::SystemTime) -> Self {
+        Self(self.0.accessed(accessed))
+    }
+
+    /// Set the modification timestamp.
+    pub fn modified(self, modified: std::time::SystemTime) -> Self {
+        Self(self.0.modified(modified))
+    }
+
+    /// Bind these changes to a target for a heterogeneous update batch.
+    pub fn with_target<T>(&self, target: T) -> SetAttrsOp<T> {
+        self.0.with_target(target)
+    }
+}
+
 /// One attribute update for a path or opened object.
 ///
 /// Paths can be supplied directly. Use [`super::Target`] for handles

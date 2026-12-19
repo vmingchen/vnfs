@@ -1,11 +1,11 @@
-use super::{AsTarget, Attrs, BatchResult, FileHandle, Result, SetAttrsOp, Vfsi, VfsiExt};
+use super::{AsTarget, Attrs, BatchResult, FileHandle, Result, SetAttrs, Vfsi, VfsiExt};
 
 // Scalar callers pass a fixed-size slice. Fold away the other batch sizes.
 #[inline(always)]
 pub(super) fn update_targets<C: Vfsi + ?Sized>(
     client: &C,
     targets: &[impl AsTarget<C::File>],
-    change: SetAttrsOp<()>,
+    change: SetAttrs,
 ) -> BatchResult<()> {
     // Keep small batches on the stack without splitting a vector request.
     let update = |target| change.with_target(AsTarget::as_target(target));

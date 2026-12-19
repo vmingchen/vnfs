@@ -757,7 +757,10 @@ fn native_removal_modes_forward_policy_across_roots() {
         }
     }
     client
-        .remove_paths_with_options(&[&dir], RemoveOptions::new().with_mode(RemoveMode::Tree))
+        .remove_paths_with_options(
+            &[&dir],
+            RemoveOptions::new().with_mode(RemoveMode::EntryOrTree),
+        )
         .unwrap();
 }
 
@@ -1862,7 +1865,7 @@ fn recursive_remove_finishes_each_root_before_starting_the_next() {
     let results = backend
         .remove_paths_with_options_impl(
             &paths.each_ref().map(Path::new),
-            RemoveMode::DirectoryTree,
+            RemoveMode::Tree,
             RemoveOptions::default(),
         )
         .unwrap();
@@ -3560,7 +3563,7 @@ fn typed_remove_aborts_the_batch_on_type_lookup_transport_failure() {
         RemoveMode::File,
         RemoveMode::Directory,
         RemoveMode::Contents,
-        RemoveMode::DirectoryTree,
+        RemoveMode::Tree,
     ] {
         let paths = [format!("{dir}/a"), format!("{dir}/b")];
         if mode == RemoveMode::File {
@@ -3569,7 +3572,7 @@ fn typed_remove_aborts_the_batch_on_type_lookup_transport_failure() {
         } else {
             fs.create_dirs(&paths).unwrap();
         }
-        let recursive = matches!(mode, RemoveMode::DirectoryTree | RemoveMode::Contents);
+        let recursive = matches!(mode, RemoveMode::Tree | RemoveMode::Contents);
         if recursive {
             for path in &paths {
                 fs.write(format!("{path}/kept"), b"keep").unwrap();
@@ -4924,7 +4927,7 @@ fn rm_strict_collection_does_not_suppress_independent_roots() {
         let results = c
             .remove_paths_with_options_impl(
                 roots,
-                vfsi_core::api::RemoveMode::Tree,
+                vfsi_core::api::RemoveMode::EntryOrTree,
                 vfsi_sync::RemoveOptions::new().with_continue_on_error(continue_on_error),
             )
             .unwrap();
@@ -4953,7 +4956,7 @@ fn rm_with_options_honors_batch_size() {
             vfsi_core::internal::collect_vec_result(
                 c.remove_paths_with_options_impl(
                     remove_roots,
-                    vfsi_core::api::RemoveMode::Tree,
+                    vfsi_core::api::RemoveMode::EntryOrTree,
                     vfsi_sync::RemoveOptions::new()
                         .with_batch_size(std::num::NonZeroUsize::new(batch)),
                 ),
@@ -5014,7 +5017,7 @@ fn recursive_rm_learns_larger_batches_from_useful_compounds() {
         vfsi_core::internal::collect_vec_result(
             c.remove_paths_with_options_impl(
                 remove_roots,
-                vfsi_core::api::RemoveMode::Tree,
+                vfsi_core::api::RemoveMode::EntryOrTree,
                 vfsi_sync::RemoveOptions::new().with_batch_size(std::num::NonZeroUsize::new(24)),
             ),
             remove_roots.len(),

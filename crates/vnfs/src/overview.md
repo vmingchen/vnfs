@@ -46,6 +46,7 @@ including `/src` itself. Use `walk` to process entries as you go.
 | Write directly to files | [`write`](VfsiExt::write) | [`write_files`](VfsiExt::write_files) |
 | Publish each file by atomic rename | [`replace`](VfsiExt::replace) | [`replace_files`](VfsiExt::replace_files) |
 | Read file attributes (`stat(2)`) | [`attrs`](VfsiExt::attrs) | [`attrs_targets`](VfsiExt::attrs_targets) |
+| Inspect final symlinks without following them | [`attrs_nofollow`](VfsiExt::attrs_nofollow) | [`attrs_nofollow_paths`](VfsiExt::attrs_nofollow_paths) |
 | Collect immediate children | [`list`](VfsiExt::list) | [`list_dirs`](VfsiExt::list_dirs) |
 | Collect directory listings recursively | [`tree`](VfsiExt::tree) | [`tree_dirs`](VfsiExt::tree_dirs) |
 | [Process directory entries or pages incrementally](directory/index.html#runnable-example) | [`walk`](VfsiExt::walk) | [`walk_entries`](VfsiExt::walk_entries), [`walk_pages`](VfsiExt::walk_pages) |
@@ -58,6 +59,7 @@ including `/src` itself. Use `walk` to process entries as you go.
 | Delete directory trees | [`remove_tree`](VfsiExt::remove_tree) | [`remove_trees`](VfsiExt::remove_trees) |
 | Empty directories recursively | [`empty_tree`](VfsiExt::empty_tree) | [`empty_trees`](VfsiExt::empty_trees) |
 | [Remove files or directories](nfs/index.html#recursive-removal-and-races) | [`remove`](VfsiExt::remove) | [`remove_paths`](VfsiExt::remove_paths) |
+| Apply several metadata changes | [`set_attrs`](VfsiExt::set_attrs) | [`set_attrs_targets`](VfsiExt::set_attrs_targets) |
 | Set modification time to now | [`touch`](VfsiExt::touch) | [`touch_targets`](VfsiExt::touch_targets) |
 | Set file length | [`truncate`](VfsiExt::truncate) | [`truncate_targets`](VfsiExt::truncate_targets) |
 | Change permissions | [`chmod`](VfsiExt::chmod) | [`chmod_targets`](VfsiExt::chmod_targets) |
@@ -67,6 +69,17 @@ including `/src` itself. Use `walk` to process entries as you go.
 | Create hard links | [`hard_link`](VfsiExt::hard_link) | [`hard_links`](VfsiExt::hard_links) |
 | Query filesystem capacity and limits | [`filesystem_stats`](VfsiExt::filesystem_stats) | [`filesystem_stats_targets`](VfsiExt::filesystem_stats_targets) |
 
+### Reading method names
+
+| Pattern | Meaning | Example |
+| --- | --- | --- |
+| Verb alone | One input | `read` |
+| `_files`, `_dirs`, `_paths` | Several files, directories, or paths | `read_files`, `list_dirs`, `remove_paths` |
+| `_targets` | Paths, open files, or a mix of both | `set_attrs_targets` |
+| `_batch` | A separate operation descriptor for each input | `open_batch` |
+| `_with_options` | A shared policy for the call | `copy_files_with_options` |
+| `_each` | Keep a result for every input | `list_dirs_each` |
+
 Use [`files::OpenOptions`] with [`VfsiExt::open_with_options`] for one path or
 [`VfsiExt::open_files_with_options`] for several paths with shared flags.
 
@@ -74,15 +87,12 @@ Use [`files::OpenOptions`] with [`VfsiExt::open_with_options`] for one path or
 [`attrs_nofollow`](VfsiExt::attrs_nofollow) to inspect the link itself,
 even when its target is missing.
 
-Pass a field mask to [`VfsiExt::attrs_with_options`] or
-[`VfsiExt::attrs_targets_with_options`] to request selected attributes.
-Use [`directory::AttrsOptions`] when you also need a symlink or required-field policy.
-
-A target can be a path or an open file. Use [`files::Target`] to mix both
-in any `_targets` call. Metadata updates such as [`VfsiExt::chmod_targets`]
-apply the same change to every target. Use [`VfsiExt::set_attrs_batch`] for
-different changes per target. Methods ending in `_batch`
-take operation descriptors, such as [`files::OpenOp`] for [`VfsiExt::open_batch`].
+Pass a field mask to [`VfsiExt::attrs_with_options`], [`VfsiExt::list_with_options`]
+or [`VfsiExt::tree_with_options`] to select metadata. For example,
+`fs.tree_with_options("/src", Attributes::SIZE)` requests sizes as part of the
+listing. Use [`directory::SetAttrs`] to combine changes and [`files::Target`]
+to mix paths and handles. Use [`VfsiExt::set_attrs_batch`] when the changes
+differ by target.
 
 Use [`VfsiExt::rename_with_options`] with [`directory::RenameMode::NoReplace`]
 to avoid overwriting an existing destination.
@@ -94,7 +104,11 @@ Use [`helpers::copy_items`] to copy a mix of files and directories into one dire
 `remove` deletes a file, a symlink or an empty directory. For a nonempty
 directory, [`remove_tree`](VfsiExt::remove_tree) deletes the whole tree and
 [`empty_tree`](VfsiExt::empty_tree) deletes all descendants but keeps the root.
+Both require directory roots. For mixed inputs pass [`directory::RemoveMode::EntryOrTree`]
+to [`VfsiExt::remove_paths_with_options`]. This unlinks a final symlink without
+descending into its target.
 
+Start a recursive event walk with [`directory::WalkOptions::tree`].
 Use [`VfsiExt::walk_ordered`] to sort each directory before descending.
 For metadata queries and directory listings, call `require_all()` after
 selecting fields if a missing field should fail the operation.

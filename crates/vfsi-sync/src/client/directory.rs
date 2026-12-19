@@ -234,7 +234,7 @@ impl<F: VectorBackend> FsClient<F> {
         self.vremove_impl(
             paths,
             if recursive {
-                vfsi_core::api::RemoveMode::Tree
+                vfsi_core::api::RemoveMode::EntryOrTree
             } else {
                 vfsi_core::api::RemoveMode::Entry
             },

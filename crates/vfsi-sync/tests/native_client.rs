@@ -8037,7 +8037,11 @@ fn removal_results_validate_shapes_and_preserve_siblings_in_one_dispatch() {
         FailureState,
         api::{RemoveMode, RemoveOptions},
     };
-    for mode in [RemoveMode::Entry, RemoveMode::Tree, RemoveMode::Contents] {
+    for mode in [
+        RemoveMode::Entry,
+        RemoveMode::EntryOrTree,
+        RemoveMode::Contents,
+    ] {
         for shape in 0..5 {
             let backend = NamespaceProbe {
                 shape,
@@ -8136,7 +8140,10 @@ fn removal_projects_each_path_once_before_backend_locking() {
     };
     let paths = [path("/first"), path("/bad"), path("/last")];
     let results = fs
-        .vremove(&paths, RemoveOptions::default().with_mode(RemoveMode::Tree))
+        .vremove(
+            &paths,
+            RemoveOptions::default().with_mode(RemoveMode::EntryOrTree),
+        )
         .unwrap();
     assert!(results[0].is_ok() && results[2].is_ok());
     assert!(results[1].is_err());

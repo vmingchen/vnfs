@@ -5,6 +5,17 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Rename the old mixed `RemoveMode::Tree` to `EntryOrTree` and the directory-only
+  `DirectoryTree` to `Tree`. Pass a mode directly to `remove_with_options`,
+  `remove_paths_with_options` or `vremove`. Backend implementations of `vremove`
+  now take `impl Into<RemoveOptions>`.
+- Combine metadata changes with `SetAttrs`, `set_attrs` and `set_attrs_targets`.
+  Inspect multiple links with `attrs_nofollow_paths`.
+- Pass field masks to listing and tree helpers. Use `WalkOptions::tree()` in
+  place of `WalkOptions::recursive()` and `walk_ordered` in place of the
+  deprecated `walk_tree_ordered`. Use `list_from_cursor` for a named
+  `CursorListing` with optional child cursors.
+
 ## 2026-12-18 — vnfs 0.0.50, VFSI 0.7.0, vfsi-c 0.3.34 and nfsv41-sys 0.1.22
 
 The VFSI crates move to 0.7 because the Rust API removes methods and adds

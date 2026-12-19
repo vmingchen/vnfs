@@ -33,7 +33,11 @@ struct VisitFlags {
     _reserved: u8,
 }
 
-/// Shared directory traversal policy for collection and paged visiting.
+/// Metadata and limits for collecting directories or visiting pages.
+///
+/// Pass an [`Attributes`] mask directly to the `VfsiExt` listing and tree
+/// helpers when only the selected fields differ from the defaults.
+/// Use [`WalkOptions::tree`] for recursive event walks.
 /// `VfsiExt` list helpers always return immediate children. Tree helpers and
 /// `walk_ordered` always recurse. Other walks default to immediate children.
 /// Collection retains native batching. Page callbacks receive one owned page at a time.
@@ -50,6 +54,12 @@ pub struct ListDirOptions {
     depth: Option<DepthLimit>,
     fields: Option<Attributes>,
     required: Attributes,
+}
+
+impl From<Attributes> for ListDirOptions {
+    fn from(fields: Attributes) -> Self {
+        Self::new().with_fields(fields)
+    }
 }
 
 impl ListDirOptions {
@@ -251,15 +261,16 @@ impl ListDirOptions {
     }
 }
 
-/// Event-walk presentation policy, separate from native directory-page options.
+/// Choose [`Self::shallow`] for immediate children or [`Self::tree`] for descendants.
+/// Use [`Self::new`] to reuse an existing listing policy.
 /// Sorting and lifecycle events buffer complete bounded directory listings.
 /// Pass these options to [`super::VfsiExt::walk`]. For paged listings with
 /// [`super::Vfsi::vlistdirs`], pass [`ListDirOptions`] directly.
 ///
 /// ```
-/// use vfsi_core::api::{ListDirOptions, WalkOptions};
+/// use vfsi_core::api::{Attributes, WalkOptions};
 ///
-/// let options = WalkOptions::new(ListDirOptions::tree()).with_sort_by_name(true);
+/// let options = WalkOptions::tree().with_fields(Attributes::SIZE).with_sort_by_name(true);
 /// assert!(options.sort_by_name());
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -272,8 +283,49 @@ pub struct WalkOptions {
 impl WalkOptions {
     /// Walk descendants using client budgets. The default presentation
     /// emits entries in backend order without buffering for sorting.
-    pub const fn recursive() -> Self {
+    pub const fn tree() -> Self {
         Self::new(ListDirOptions::tree())
+    }
+
+    /// Visit immediate children only, using client budgets.
+    pub const fn shallow() -> Self {
+        Self::new(ListDirOptions::new())
+    }
+
+    /// Choose whether to descend into child directories.
+    pub const fn with_recursive(mut self, recursive: bool) -> Self {
+        self.listing = self.listing.with_recursive(recursive);
+        self
+    }
+
+    /// Choose whether directory opens may follow symlink components.
+    pub const fn with_allow_symlink_components(mut self, allow: bool) -> Self {
+        self.listing = self.listing.with_allow_symlink_components(allow);
+        self
+    }
+
+    /// Require these fields on every delivered entry.
+    pub const fn with_required_fields(mut self, fields: Attributes) -> Self {
+        self.listing = self.listing.with_required_fields(fields);
+        self
+    }
+
+    /// Require all fields selected so far.
+    pub fn require_all(mut self) -> Self {
+        self.listing = self.listing.require_all();
+        self
+    }
+
+    /// Override the client's entry budget.
+    pub const fn with_max_entries(mut self, entries: usize) -> Self {
+        self.listing = self.listing.with_max_entries(entries);
+        self
+    }
+
+    /// Override the client's path byte budget.
+    pub const fn with_max_path_bytes(mut self, bytes: usize) -> Self {
+        self.listing = self.listing.with_max_path_bytes(bytes);
+        self
     }
 
     /// Select the metadata requested for each entry.

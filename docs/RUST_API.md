@@ -81,6 +81,17 @@ Raw `Vfsi` operations request the union and leave checks to `Attrs::require`.
 Use `options.remaining_after(fs.limits(), pending_entries, pending_bytes)`
 to reserve space for a traversal stack. Pass the original options each time.
 
+Use `attrs_nofollow_paths` to inspect final symlinks in a batch. Combine
+changes with `SetAttrs::new().permissions(mode).gid(group)` and pass them to
+`set_attrs` or `set_attrs_targets`. Use `set_attrs_batch` when changes differ.
+
+`list_from_cursor(path, cursor, options)` returns a `CursorListing`. Pass
+`None` to start. Use `take_cursor(path)` for a child, `into_entries()` to
+release the cursors, or `into_entries_with_cursors()` to move each entry
+and its optional cursor together, even after sorting.
+If a child has no cursor, a fresh lookup can follow a replacement symlink.
+Use `ListDirOptions::new().with_allow_symlink_components(false)` to reject it.
+
 The hidden strict batch aliases have been removed. Use `attrs_targets` for
 `getattrs_all` and `copy_files_with_options` for `copies_all`. Use `walk`, `walk_with_errors`, `walk_pages` and
 `walk_entries` for the former `listdir`, `listdir_with_errors`,
@@ -108,7 +119,8 @@ rename and `rename_paths_with_options(pairs, mode)` to apply the same
 `RenameMode` to several pairs.
 
 Use `remove_paths(paths)` for nonrecursive removal. To choose a different
-scope, set `RemoveOptions::new().with_mode(mode)`. Pass those options to
+scope, pass a `RemoveMode` directly or use `RemoveOptions::new().with_mode(mode)`
+to configure retries too. Use `remove_with_options(path, options)` for one input,
 `remove_paths_with_options(paths, options)` for a single indexed error or
 `vremove(paths, options)` to keep each outcome.
 
@@ -117,15 +129,15 @@ scope, set `RemoveOptions::new().with_mode(mode)`. Pass those options to
 | File, symlink or empty directory | `remove` | `RemoveMode::Entry` |
 | File or symlink | `remove_file` | `RemoveMode::File` |
 | Empty directory | `remove_dir` | `RemoveMode::Directory` |
-| Directory and descendants | `remove_tree` | `RemoveMode::DirectoryTree` |
-| Mixed files, symlinks and trees | `remove_paths_with_options` | `RemoveMode::Tree` |
+| Directory and descendants | `remove_tree` | `RemoveMode::Tree` |
+| Mixed files, symlinks and trees | `remove_with_options` | `RemoveMode::EntryOrTree` |
 | Descendants only | `empty_tree` | `RemoveMode::Contents` |
 
 `remove(path)` submits one nonrecursive removal without a separate type check.
 Use `remove_file` to reject directories or `remove_dir` to require an empty
 directory. `remove_trees` and `empty_trees` require directory roots just like
 their single-path counterparts. For mixed batches,
-`Tree` also accepts files and symlinks. `Contents` rejects final symlinks.
+`EntryOrTree` also accepts files and symlinks. `Contents` rejects final symlinks.
 An error can follow partial removal.
 
 `Nfs`, `NfsFile`, `NfsDir`, and their borrowed vector requests are opaque
@@ -574,16 +586,14 @@ with the default depth limit. `tree_dirs(roots)` returns one group of listings
 per root in input order. Both `tree_with_options` and `tree_dirs_with_options`
 enable recursion automatically and preserve the other traversal settings.
 
-NFS multi-directory listing
-delivers each bounded READDIR page before requesting continuation pages, so
-early-stop callbacks can finish after one page. Applications
-needing to consume one directory incrementally can use `walk`
-with `ListDirOptions`; set `with_recursive(true)` to visit a recursive root. The
-options-aware helper respects the supplied traversal scope, metadata, and budgets.
-The callback receives `WalkEvent` and returns `WalkControl`.
-Use `WalkOptions::new(listing_options).with_enter_leave(true)` for lifecycle events
-and `WalkOptions::with_sort_by_name(true)` for sorted
-siblings; those modes retain bounded directory buffers. The default entry-only
+NFS multi-directory listing delivers each bounded READDIR page before requesting
+continuation pages, so early-stop callbacks can finish after one page.
+Use `walk` with `WalkOptions::shallow()` for immediate children or
+`WalkOptions::tree()` for descendants. The callback receives a `WalkEvent`
+and returns a `WalkControl`. To reuse an existing listing policy, pass
+`ListDirOptions` directly or wrap it in `WalkOptions::new(listing_options)`.
+Add `.with_enter_leave(true)` for lifecycle events or `.with_sort_by_name(true)`
+for sorted siblings. Both modes retain bounded directory buffers. The default entry-only
 mode stays paged and retains native anchored child cursors and batching. With
 lifecycle events enabled, `SkipSubtree` on Enter prevents descent.
 For pruning with native recursive sibling batching, return
@@ -596,9 +606,9 @@ in post-order without speculative reads of excluded directories. Ordinary
 `walk_ordered` enables recursion automatically, with a comparator for
 sibling order and a predicate for choosing which directories to visit.
 It delivers a complete listing per directory. For individual events, `walk`
-accepts `WalkOptions` to control sorting and enter/leave events. The
-page primitives and collecting helpers accept only `ListDirOptions`.
-All `list` helpers stay shallow, including `list_with_cursors`. The `tree`
+lets you stop or prune a subtree. Use `ListDirOptions` for raw pages. The collecting
+helpers also accept a bare `Attributes` mask. All `list` helpers stay shallow,
+including `list_from_cursor`. The `tree`
 helpers and `walk_ordered` always recurse within the configured limits.
 Other walks honor the recursion flag.
 `vgetattrs` accepts paths and retained handles through `AsTarget`, including
@@ -751,13 +761,15 @@ directories whose parents exist.
 | `options.open(path)` | `fs.open_with_options(path, options)` |
 | `options.vopen(paths)` or `options.open_files(paths)` | `fs.open_files_with_options(paths, options)`. Use `Vfsi::vopen(requests)` to keep individual outcomes. |
 | `MkDirOp::new(path, mode)` | `CreateDirOp::new(path, mode)` |
-| `read_dir_with_cursors` | `list_with_cursors` |
+| `read_dir_with_cursors` or `list_with_cursors` | `list_from_cursor` returns a `CursorListing`. Use `listing.entries` and `listing.take_cursor(path)` in place of the tuple. |
+| `WalkOptions::recursive()` | `WalkOptions::tree()` |
+| `walk_tree_ordered` | `walk_ordered` |
 | `visit_entries` | `walk_entries` |
 | `symlink_attrs(path)` | `attrs_nofollow(path)` |
 | `symlink_attrs_with(path, fields)` | `attrs_with_options(path, AttrsOptions::nofollow(fields))` |
 | `attrs_targets(targets, options)` | `attrs_targets_with_options(targets, options)` or `attrs_targets(targets)` for defaults |
 | `remove_paths(paths, mode, options)` | `remove_paths_with_options(paths, options.with_mode(mode))` or `remove_paths(paths)` for ordinary nonrecursive removal |
-| `vremove(paths, mode, options)` | `vremove(paths, options.with_mode(mode))`. Implementations read `options.mode()`. |
+| `vremove(paths, mode, options)` | `vremove(paths, mode)` or `vremove(paths, options.with_mode(mode))`. Implementations accept `impl Into<RemoveOptions>` and read `options.into().mode()`. |
 
 ### Multi-object method renames
 
@@ -819,6 +831,8 @@ when the type check matters.
 
 | Former name | Current name |
 | --- | --- |
+| `RemoveMode::DirectoryTree` | `RemoveMode::Tree` (requires a directory) |
+| `RemoveMode::Tree` | `RemoveMode::EntryOrTree` (also accepts files and symlinks) |
 | `remove_dir_all` | `remove_tree` |
 | `remove_dir_all_with_options` | `remove_tree_with_options` |
 | `remove_dir_contents` | `empty_tree` |

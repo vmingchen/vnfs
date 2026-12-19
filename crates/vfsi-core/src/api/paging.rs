@@ -5,6 +5,43 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Immediate children and any cursors the backend retained for them.
+///
+/// The entries may be sorted before consuming the listing. Cursors follow
+/// their child paths, independent of the order of the entries. Dropping this
+/// listing releases any unused cursors.
+#[derive(Debug, Default)]
+pub struct CursorListing {
+    /// The collected entries, in listing order unless reordered by the caller.
+    pub entries: Vec<super::DirEntry>,
+    pub(super) children: std::collections::HashMap<PathBuf, DirectoryCursor>,
+}
+
+impl CursorListing {
+    /// Take a child's cursor at most once. A missing cursor requires a fresh lookup.
+    pub fn take_cursor(&mut self, path: impl AsRef<Path>) -> Option<DirectoryCursor> {
+        self.children.remove(path.as_ref())
+    }
+
+    /// Keep only the entries, releasing all retained cursors.
+    pub fn into_entries(self) -> Vec<super::DirEntry> {
+        self.entries
+    }
+
+    /// Pair each entry with its optional cursor in the current entry order.
+    /// Reverse the iterator to push children onto a depth-first stack.
+    pub fn into_entries_with_cursors(
+        self,
+    ) -> impl DoubleEndedIterator<Item = (super::DirEntry, Option<DirectoryCursor>)> + ExactSizeIterator
+    {
+        let mut children = self.children;
+        self.entries.into_iter().map(move |entry| {
+            let cursor = children.remove(entry.path());
+            (entry, cursor)
+        })
+    }
+}
+
 /// Backend-owned continuation state for a paged directory visit.
 ///
 /// The state is dropped automatically when the caller stops or an error
@@ -528,6 +565,36 @@ mod tests {
                 ..Default::default()
             }),
         )
+    }
+
+    #[test]
+    fn child_cursors_follow_reordered_entries_and_are_consumed_once() {
+        let mut listing = CursorListing {
+            entries: vec![entry("/a"), entry("/b"), entry("/c")],
+            children: ["/a", "/b"]
+                .into_iter()
+                .map(|p| {
+                    (
+                        PathBuf::from(p),
+                        DirectoryCursor {
+                            path: p.into(),
+                            state: NativeDirectoryCursor::new(()),
+                            owner: Arc::new(()),
+                            fields: None,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        listing.entries.swap(1, 2);
+        assert_eq!(listing.take_cursor("/a").unwrap().path(), Path::new("/a"));
+        assert!(listing.take_cursor("/a").is_none());
+        let mut iter = listing.into_entries_with_cursors().rev();
+        let (child, cursor) = iter.next().unwrap();
+        assert_eq!(child.path(), Path::new("/b"));
+        assert_eq!(cursor.unwrap().path(), child.path());
+        assert_eq!(iter.len(), 2);
+        assert!(iter.all(|(_, cursor)| cursor.is_none()));
     }
 
     #[test]

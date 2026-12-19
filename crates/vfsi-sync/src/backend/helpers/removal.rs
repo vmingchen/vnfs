@@ -15,7 +15,7 @@ pub fn remove_paths_impl_default<F: VectorBackend + ?Sized>(
     backend.remove_paths_with_options_impl(
         objs,
         if recursive {
-            vfsi_core::api::RemoveMode::Tree
+            vfsi_core::api::RemoveMode::EntryOrTree
         } else {
             vfsi_core::api::RemoveMode::Entry
         },
@@ -127,7 +127,7 @@ pub fn remove_paths_with_options_impl_default<F: VectorBackend + ?Sized>(
     let mut attrs = Vec::new();
     let mut fatal: Option<std::sync::Arc<std::io::Error>> = None;
     for (index, file) in files.iter().enumerate() {
-        if matches!(mode, RemoveMode::Tree | RemoveMode::DirectoryTree)
+        if matches!(mode, RemoveMode::EntryOrTree | RemoveMode::Tree)
             && let Err(cause) = backend.remove_tree_preflight(objs[index])
         {
             output[index] = Some(Err(OpError::not_attempted(cause)));
@@ -173,7 +173,7 @@ pub fn remove_paths_with_options_impl_default<F: VectorBackend + ?Sized>(
             Ok(())
                 if matches!(
                     mode,
-                    RemoveMode::Directory | RemoveMode::DirectoryTree | RemoveMode::Contents
+                    RemoveMode::Directory | RemoveMode::Tree | RemoveMode::Contents
                 ) && attrs.ftype != VfType::Directory =>
             {
                 output[index] = Some(Err(OpError::not_attempted(

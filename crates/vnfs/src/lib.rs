@@ -100,8 +100,9 @@ pub mod files {
 /// For large trees, [`VfsiExt::walk`] visits entries and [`VfsiExt::walk_pages`]
 /// delivers pages from one or more roots.
 ///
-/// Request fields with [`directory::ListDirOptions::with_fields`] to get
-/// metadata with each entry and avoid a separate lookup.
+/// Pass an [`Attributes`] mask to [`VfsiExt::list_with_options`]
+/// or [`VfsiExt::tree_with_options`] to request metadata with each entry.
+/// Use [`directory::ListDirOptions`] to also set limits or require fields.
 #[cfg_attr(
     feature = "nfs",
     doc = "\n\n## Runnable example\n\nBatch directory metadata or visit a tree incrementally.\n"
@@ -110,9 +111,10 @@ pub mod files {
 pub mod directory {
     pub use std::ops::ControlFlow;
     pub use vfsi_core::api::{
-        AttrsOptions, CreateDirOp, DepthLimit, DirHandle, DirectoryCursor, DirectoryListing,
-        DirectoryPage, ListDirControl, ListDirOptions, RemoveMode, RemoveOptions, RenameMode,
-        SetAttrsOp, TraversalCompletion, WalkControl, WalkEvent, WalkEventKind, WalkOptions,
+        AttrsOptions, CreateDirOp, CursorListing, DepthLimit, DirHandle, DirectoryCursor,
+        DirectoryListing, DirectoryPage, ListDirControl, ListDirOptions, RemoveMode, RemoveOptions,
+        RenameMode, SetAttrs, SetAttrsOp, TraversalCompletion, WalkControl, WalkEvent,
+        WalkEventKind, WalkOptions,
     };
     pub use vfsi_core::{
         AttrMask as Attributes, Attrs, DirEntry, FsObjId, Permissions, VfType as FileType,

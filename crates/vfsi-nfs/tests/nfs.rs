@@ -316,7 +316,7 @@ fn recursive_remove_does_not_restart_each_page_after_a_persistent_entry_failure(
         vfsi_core::internal::collect_vec_result(
             fs.remove_paths_with_options_impl(
                 remove_roots,
-                vfsi_core::api::RemoveMode::Tree,
+                vfsi_core::api::RemoveMode::EntryOrTree,
                 vfsi_sync::RemoveOptions::new()
                     .with_batch_size(std::num::NonZeroUsize::new(1))
                     .with_continue_on_error(true),
@@ -421,7 +421,7 @@ fn recursive_remove_retries_a_transient_entry_only_when_configured() {
             vfsi_core::internal::collect_vec_result(
                 fs.remove_paths_with_options_impl(
                     remove_roots,
-                    vfsi_core::api::RemoveMode::Tree,
+                    vfsi_core::api::RemoveMode::EntryOrTree,
                     vfsi_sync::RemoveOptions::new()
                         .with_batch_size(std::num::NonZeroUsize::new(1))
                         .with_continue_on_error(true)
@@ -4266,7 +4266,7 @@ fn configured_namespace_root_is_not_a_mutation_entry() {
             assert_root_rejected(&outcomes, "remove");
             assert!(fs.stat_impl(Path::new(&good)).is_err());
             for mode in [
-                vfsi_core::api::RemoveMode::Tree,
+                vfsi_core::api::RemoveMode::EntryOrTree,
                 vfsi_core::api::RemoveMode::Entry,
             ] {
                 let good = format!("/policy-remove-{index}-{mode:?}");

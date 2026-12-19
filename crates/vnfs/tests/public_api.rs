@@ -1412,7 +1412,7 @@ fn directory_helpers_preserve_scope_and_symlink_policy() {
     let mut walked = Vec::new();
     fs.walk_with_errors(
         "/one",
-        WalkOptions::recursive().with_fields(fields),
+        WalkOptions::tree().with_fields(fields),
         |event| {
             walked.push(event.entry.path().to_owned());
             Ok(WalkControl::Continue)

@@ -57,6 +57,7 @@ can span several RPCs to respect the server's limits.
 | Write directly to files | `write` | `write_files` |
 | Publish each file by atomic rename | `replace` | `replace_files` |
 | Read file attributes (`stat(2)`) | `attrs` | `attrs_targets` |
+| Inspect final symlinks without following them | `attrs_nofollow` | `attrs_nofollow_paths` |
 | Collect immediate children | `list` | `list_dirs` |
 | Collect directory listings recursively | `tree` | `tree_dirs` |
 | Process directory entries or pages incrementally | `walk` | `walk_pages` |
@@ -67,6 +68,7 @@ can span several RPCs to respect the server's limits.
 | Copy file contents | `copy` | `copy_files` |
 | Move or rename entries | `rename` | `rename_paths` |
 | Remove files or directories | `remove` | `remove_paths` |
+| Apply several metadata changes | `set_attrs` | `set_attrs_targets` |
 | Set modification time to now | `touch` | `touch_targets` |
 | Set file length | `truncate` | `truncate_targets` |
 | Change permissions | `chmod` | `chmod_targets` |
@@ -76,11 +78,23 @@ can span several RPCs to respect the server's limits.
 | Create hard links | `hard_link` | `hard_links` |
 | Query filesystem capacity and limits | `filesystem_stats` | `filesystem_stats_targets` |
 
+### Reading method names
+
+| Pattern | Meaning | Example |
+| --- | --- | --- |
+| Verb alone | One input | `read` |
+| `_files`, `_dirs`, `_paths` | Several files, directories, or paths | `read_files`, `list_dirs`, `remove_paths` |
+| `_targets` | Paths, open files, or a mix of both | `set_attrs_targets` |
+| `_batch` | A separate operation descriptor for each input | `open_batch` |
+| `_with_options` | A shared policy for the call | `copy_files_with_options` |
+| `_each` | Keep a result for every input | `list_dirs_each` |
+
 - **Copying** — `copy_files` takes `(source, destination)` pairs.
   Use `helpers::copy_tree` for a directory tree or `helpers::copy_items`
   for a mix of files and directories going into one directory.
 - **Removal** — `remove` deletes a file, symlink or empty directory.
   Use `remove_tree` to delete a whole tree or `empty_tree` to keep its root.
+  For mixed inputs, use `remove_paths_with_options(&paths, RemoveMode::EntryOrTree)`.
 - **Per-file outcomes** — `vread` keeps successful reads available if another
   input fails. It also accepts a mix of whole files and ranges.
 - **Opening files** — pass a reusable `OpenOptions` value to `open_with_options`
