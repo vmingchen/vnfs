@@ -1189,8 +1189,14 @@ impl VectorBackend for NfsVecFs {
         let mut roots: Vec<_> = (0..objs.len()).map(|_| RemoveRoot::Pending).collect();
         // Check every root before the first lookup, including Contents,
         // which operates by handle and never enters the parent lookup loop.
-        #[cfg(feature = "test-faults")]
-        for root in 0..roots.len() {
+        for (root, path) in objs.iter().enumerate() {
+            if path.as_os_str().is_empty() {
+                roots[root] = RemoveRoot::Failed(OpError::not_attempted(
+                    std::io::ErrorKind::InvalidInput.into(),
+                ));
+                continue;
+            }
+            #[cfg(feature = "test-faults")]
             if let Err(cause) = self.before_remove_type(root) {
                 let fatal = vfsi_core::transport_kind(&cause).is_some();
                 roots[root] = RemoveRoot::Failed(OpError::not_attempted(cause));
@@ -1283,29 +1289,33 @@ impl VectorBackend for NfsVecFs {
             .map(|path| FileOperand::from_os_path(path))
             .collect();
         let refs: Vec<_> = files.iter().collect();
-        self.resolve_files_nfs(&refs, false).map(|results| {
-            results
-                .into_iter()
-                .map(|result| {
-                    result.and_then(|(fh, kind)| {
-                        if kind != nfs_ftype4_NF4DIR {
-                            return Err(OpError::failed(
-                                std::io::Error::from_raw_os_error((ERR_NOTDIR) as i32),
-                                None,
-                            ));
-                        }
-                        // Directory filehandles have no server-side OPEN state.
-                        // Registration failure drops only this acquired filehandle.
-                        let fd = vfsi_core::insert_fd(&mut self.next_fd, &mut self.open_dirs, fh)
-                            .map_err(|cause| OpError::failed(cause, None))?;
-                        Ok(VfDir::Descriptor {
-                            fd,
-                            owner: self.dir_owner,
-                        })
+        let results = self.resolve_checked_files(&refs, false, |_, index| {
+            if paths[index].as_os_str().is_empty() {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            Ok(())
+        })?;
+        Ok(results
+            .into_iter()
+            .map(|result| {
+                result.and_then(|(fh, kind)| {
+                    if kind != nfs_ftype4_NF4DIR {
+                        return Err(OpError::failed(
+                            std::io::Error::from_raw_os_error((ERR_NOTDIR) as i32),
+                            None,
+                        ));
+                    }
+                    // Directory filehandles have no server-side OPEN state.
+                    // Registration failure drops only this acquired filehandle.
+                    let fd = vfsi_core::insert_fd(&mut self.next_fd, &mut self.open_dirs, fh)
+                        .map_err(|cause| OpError::failed(cause, None))?;
+                    Ok(VfDir::Descriptor {
+                        fd,
+                        owner: self.dir_owner,
                     })
                 })
-                .collect()
-        })
+            })
+            .collect())
     }
 
     fn close_dir_impl(&mut self, dir: &VfDir) -> VfResult<()> {

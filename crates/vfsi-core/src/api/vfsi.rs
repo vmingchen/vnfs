@@ -678,6 +678,8 @@ pub trait Vfsi {
     /// `Entry` removes files, symlinks and empty directories. `EntryOrTree` also
     /// removes nonempty trees. `File` rejects directories. `Directory`, `Tree`
     /// and `Contents` require directory roots. Only `Contents` keeps the root.
+    /// Recursive modes reject an empty path. Use an explicit path such as
+    /// `.` to empty the working directory with `RemoveMode::Contents`.
     /// Final symlinks are never followed during type checks. Path-based
     /// backends can resolve names again during removal.
     /// When directory identity must remain stable, use
@@ -816,7 +818,7 @@ pub trait Vfsi {
     // Retain directories and synchronize files ------------------------------------
     // Retain directory identity or request durability for open files.
 
-    /// Open directory handles without following final symlinks.
+    /// Open directory handles without following final symlinks. Empty paths are invalid.
     ///
     /// Path-only backends report unsupported for valid directories and may report path
     /// validation errors for other inputs. Successful owned handles remain available across

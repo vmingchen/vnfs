@@ -5522,6 +5522,31 @@ fn metadata_vector_keeps_successes_around_an_item_failure_in_one_call() {
 }
 
 #[test]
+fn empty_directory_operands_never_reach_metadata_dispatch() {
+    use std::path::Path;
+    let mut backend = AttrsBackend {
+        mixed_remove: true,
+        ..Default::default()
+    };
+    let empty = Path::new("");
+    let dir = Path::new("/dir");
+    assert!(backend.open_dir_impl(empty).is_err());
+    assert!(backend.remove_dir_contents_path_impl(empty).is_err());
+    assert!(backend.metadata_calls.lock().unwrap().is_empty());
+    let results = backend.vopen_dirs_impl(&[empty, dir, empty]).unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(results[0].is_err() && results[2].is_err());
+    assert_eq!(
+        results[1].as_ref().unwrap(),
+        &vfsi_sync::VfDir::Path(dir.to_owned())
+    );
+    assert_eq!(
+        *backend.metadata_calls.lock().unwrap(),
+        [(false, vec![vfsi_core::FileOperand::from_os_path(dir)])]
+    );
+}
+
+#[test]
 fn native_directory_preflight_propagates_inner_metadata_failure() {
     let mut backend = AttrsBackend {
         metadata_failure: Some(0),

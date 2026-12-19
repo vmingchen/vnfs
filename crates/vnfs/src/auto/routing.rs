@@ -407,7 +407,10 @@ impl Auto {
     /// Recursive operations retain kernel routing if another mount appears
     /// underneath their root, rather than bypassing that mounted subtree.
     pub(super) fn resolve_tree(&self, path: &Path, mounts: &MountTable) -> Resolved {
-        if mounts.eligible.is_empty()
+        // Preserve an omitted operand for rejection before it can turn into
+        // a real export path during directory acquisition or removal.
+        if path.as_os_str().is_empty()
+            || mounts.eligible.is_empty()
             || self.host_path(path).is_some_and(|host| {
                 mounts
                     .mount_points

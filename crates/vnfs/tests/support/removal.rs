@@ -50,3 +50,25 @@ pub fn check(fs: &impl Vfsi, base: &Path) {
         assert_eq!(fs.read(outside.join("keep")).unwrap(), b"keep");
     }
 }
+
+pub fn check_empty_path(fs: &impl Vfsi) {
+    fs.write("/keep", b"data").unwrap();
+    fs.create_dir("/child").unwrap();
+    fs.write("/child/remove", b"x").unwrap();
+    let dirs = fs.vopen_dirs(&["", "/child", ""]).unwrap();
+    assert_eq!(dirs.len(), 3);
+    assert!(dirs[0].is_err() && dirs[1].is_ok() && dirs[2].is_err());
+    drop(dirs);
+    let results = fs
+        .vremove(&["", "/child", ""], vnfs::directory::RemoveMode::Contents)
+        .unwrap();
+    assert_eq!(results.len(), 3);
+    for index in [0, 2] {
+        let error = results[index].as_ref().unwrap_err();
+        assert_eq!(error.cause().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+    }
+    assert!(results[1].is_ok());
+    assert!(fs.list("/child").unwrap().is_empty());
+    assert_eq!(fs.read("/keep").unwrap(), b"data");
+}

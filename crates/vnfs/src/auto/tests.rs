@@ -2148,6 +2148,13 @@ fn live_tree_remove_rejects_auto_root_below_nfs_export() {
     let client = Auto::new(fixture.path()).unwrap();
     require_live_direct_route(&client, Path::new("/"));
 
+    assert!(client.vopen_dirs(&[""]).unwrap()[0].is_err());
+    assert_eq!(
+        client.empty_tree("").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(fs::read(fixture.path().join("keep")).unwrap(), b"keep");
+
     let reads = client
         .vread(
             ["/", "/keep", "/child/.."].map(crate::ReadOp::whole),

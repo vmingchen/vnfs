@@ -139,6 +139,13 @@ pub fn remove_paths_using<F: VectorBackend + ?Sized>(
     let mut attrs = Vec::new();
     let mut fatal: Option<std::sync::Arc<std::io::Error>> = None;
     for (index, file) in files.iter().enumerate() {
+        // An omitted path must never select the working directory.
+        if objs[index].as_os_str().is_empty() {
+            output[index] = Some(Err(OpError::not_attempted(
+                std::io::ErrorKind::InvalidInput.into(),
+            )));
+            continue;
+        }
         if matches!(mode, RemoveMode::EntryOrTree | RemoveMode::Tree)
             && let Err(cause) = backend.remove_tree_preflight(objs[index])
         {
@@ -171,6 +178,9 @@ pub fn remove_paths_using<F: VectorBackend + ?Sized>(
                 vfsi_core::internal::errors::from_shared(&cause),
             )));
         }
+        return Ok(output.into_iter().map(Option::unwrap).collect());
+    }
+    if attrs.is_empty() {
         return Ok(output.into_iter().map(Option::unwrap).collect());
     }
     let results = directory_stage_results(backend.vgetattrs_nofollow_impl(&mut attrs), attrs.len());
@@ -337,33 +347,42 @@ pub fn vopen_dirs_impl_default<F: VectorBackend + ?Sized>(
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let mut attrs: Vec<_> = paths
-        .iter()
-        .map(|path| VfAttrs {
-            file: FileOperand::from_os_path(path),
-            masks: AttrMask::default(),
-            ..Default::default()
+    let mut rejected = Vec::new();
+    let mut attrs = Vec::with_capacity(paths.len());
+    for (index, path) in paths.iter().enumerate() {
+        if path.as_os_str().is_empty() {
+            rejected.push((
+                index,
+                OpError::not_attempted(std::io::ErrorKind::InvalidInput.into()),
+            ));
+        } else {
+            attrs.push(VfAttrs {
+                file: FileOperand::from_os_path(path),
+                masks: AttrMask::default(),
+                ..Default::default()
+            });
+        }
+    }
+    let results = if attrs.is_empty() {
+        Vec::new()
+    } else {
+        directory_stage_results(backend.vgetattrs_nofollow_impl(&mut attrs), attrs.len())
+    };
+    let mut valid = paths.iter().filter(|path| !path.as_os_str().is_empty());
+    let opened = results.into_iter().zip(attrs).map(|(outcome, attrs)| {
+        let path = valid.next().expect("one path per lookup");
+        outcome.and_then(|()| {
+            if attrs.ftype == VfType::Directory {
+                Ok(VfDir::Path((*path).to_owned()))
+            } else {
+                Err(OpError::failed(
+                    std::io::Error::from_raw_os_error((ERR_NOTDIR) as i32),
+                    None,
+                ))
+            }
         })
-        .collect();
-    Ok(
-        directory_stage_results(backend.vgetattrs_nofollow_impl(&mut attrs), paths.len())
-            .into_iter()
-            .zip(attrs)
-            .zip(paths)
-            .map(|((outcome, attrs), path)| {
-                outcome.and_then(|()| {
-                    if attrs.ftype == VfType::Directory {
-                        Ok(VfDir::Path((*path).to_owned()))
-                    } else {
-                        Err(OpError::failed(
-                            std::io::Error::from_raw_os_error((ERR_NOTDIR) as i32),
-                            None,
-                        ))
-                    }
-                })
-            })
-            .collect(),
-    )
+    });
+    Ok(vfsi_core::internal::merge_rejected(opened, rejected))
 }
 
 pub fn open_dir_impl_default<F: VectorBackend + ?Sized>(

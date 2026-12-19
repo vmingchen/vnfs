@@ -470,6 +470,14 @@ fn close_outcomes_on_posix_and_mounted_routing() {
 mod removal;
 
 #[test]
+fn recursive_remove_rejects_empty_paths_without_emptying_the_working_directory() {
+    let root = tempfile::tempdir().unwrap();
+    removal::check_empty_path(&vnfs::posix::Posix::new(root.path()).unwrap());
+    let root = tempfile::tempdir().unwrap();
+    removal::check_empty_path(&vnfs::mounted::Auto::new(root.path()).unwrap());
+}
+
+#[test]
 fn recursive_remove_parity() {
     let root = tempfile::tempdir().unwrap();
     let fs = vnfs::posix::Posix::new(root.path()).unwrap();

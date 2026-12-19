@@ -816,6 +816,10 @@ fn unified_directory_visits_on_nfs() {
 }
 
 fn file_helper_client() -> Nfs {
+    file_helper_client_at("/")
+}
+
+fn file_helper_client_at(root: &str) -> Nfs {
     let version = vnfs::nfs::NfsVersion::try_from(
         std::env::var("VNFS_TEST_MINOR")
             .ok()
@@ -824,6 +828,7 @@ fn file_helper_client() -> Nfs {
     .unwrap();
     Nfs::builder(test_host())
         .version(version)
+        .root(root)
         .connect()
         .unwrap()
 }
@@ -7771,6 +7776,7 @@ mod removal;
 fn recursive_remove_public_parity() {
     let root = setup_dir("remove-parity");
     let fs = file_helper_client();
+    removal::check_empty_path(&file_helper_client_at(&root));
     removal::check(&fs, Path::new(&root));
     fs.remove_tree(&root).unwrap();
 }

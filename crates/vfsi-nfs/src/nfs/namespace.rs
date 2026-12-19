@@ -200,7 +200,7 @@ impl NfsVecFs {
         })
     }
 
-    fn resolve_checked_files(
+    pub(super) fn resolve_checked_files(
         &mut self,
         files: &[&FileOperand],
         follow: bool,
