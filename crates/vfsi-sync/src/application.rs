@@ -449,9 +449,10 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
                 };
                 if page.path != directory
                     || (page.entries.is_empty() && next.is_some())
-                    || page.entries.iter().any(|entry| {
-                        entry.file_name().is_none() || entry.path().parent() != Some(directory)
-                    })
+                    || page
+                        .entries
+                        .iter()
+                        .any(|entry| !vfsi_core::path::is_child_of(entry.path(), directory))
                 {
                     directory_error(
                         &mut completed[index],
@@ -468,9 +469,11 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
                         break;
                     }
                 }
-                for entry in page.entries.iter().filter(|entry| entry.attrs().is_dir()) {
-                    if let Some((_, observed)) = seeds_by_path.get_mut(entry.path()) {
-                        *observed = true;
+                if !seeds_by_path.is_empty() {
+                    for entry in page.entries.iter().filter(|entry| entry.attrs().is_dir()) {
+                        if let Some((_, observed)) = seeds_by_path.get_mut(entry.path()) {
+                            *observed = true;
+                        }
                     }
                 }
                 valid_seeds &= seeds_by_path.values().all(|(_, observed)| *observed);

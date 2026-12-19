@@ -63,6 +63,13 @@ pub(super) fn walk_ordered(
                 return Ok(crate::api::TraversalCompletion::Stopped);
             }
             crate::api::WalkControl::SkipSubtree => pending.truncate(start),
+            crate::api::WalkControl::SkipSiblings => {
+                pending.truncate(start);
+                while pending.last().is_some_and(|(_, level, _)| *level == depth) {
+                    pending.pop();
+                }
+                continue;
+            }
             crate::api::WalkControl::Continue => {}
         }
         if pending.len() == start {

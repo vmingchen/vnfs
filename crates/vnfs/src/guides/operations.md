@@ -143,7 +143,29 @@ owned pages, including empty directories. Both accept `ControlFlow` to
 continue or stop. Page visitors can also return `ListDirControl::Prune`
 to skip selected children.
 
-Use `walk` to visit entries. With `WalkOptions::tree().with_enter_leave(true)`
+Use [`walk`](crate::VfsiExt::walk) to visit entries. Return `SkipSubtree`
+to skip a directory before reading it, even in paged mode.
+
+```no_run
+use vnfs::directory::{WalkControl, WalkOptions};
+use vnfs::{Vfsi, VfsiExt};
+# fn example(fs: &impl Vfsi) -> vnfs::Result<()> {
+let options = WalkOptions::tree()
+    .with_include_root(true)
+    .with_sort_by_name(true)
+    .with_max_entry_depth(3);
+fs.walk("/project", options, |event| {
+    if event.is_hidden() {
+        return Ok(WalkControl::SkipSubtree);
+    }
+    println!("{}", event.relative_path().display());
+    Ok(WalkControl::Continue)
+})?;
+# Ok(())
+# }
+```
+
+Use `with_contents_first(true)` to report directories after their children. With `WalkOptions::tree().with_enter_leave(true)`
 you receive `Enter`, `Entry`, and `Leave` events in depth-first order.
 Return `SkipSubtree` on `Enter` to prune a directory. Sorting and depth-first
 events require bounded directory buffers. Plain entry traversal can use

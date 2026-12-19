@@ -57,32 +57,28 @@ impl<F: VectorBackend> FsClient<F> {
                     }
                     let mut seeds = Vec::new();
                     let mut seeded = HashSet::new();
-                    let entries = attrs
-                        .into_iter()
-                        .zip(children)
-                        .map(|(mut attrs, child)| {
-                            let entry_path =
-                                crate::backend::helpers::take_entry_path(&mut attrs)
-                                    .ok_or_else(|| malformed("directory entry has no path"))?;
-                            if entry_path.file_name().is_none()
-                                || entry_path.parent() != Some(*path)
+                    // The validated lengths give the exact result size even
+                    // though individual conversions can fail.
+                    let mut entries = Vec::with_capacity(attrs.len());
+                    for (mut attrs, child) in attrs.into_iter().zip(children) {
+                        let entry_path = crate::backend::helpers::take_entry_path(&mut attrs)
+                            .ok_or_else(|| malformed("directory entry has no path"))?;
+                        if !vfsi_core::path::is_child_of(&entry_path, path) {
+                            return Err(malformed("directory entry is outside its parent"));
+                        }
+                        if let Some(child) = child {
+                            if attrs.ftype != crate::VfType::Directory
+                                || !seeded.insert(entry_path.clone())
                             {
-                                return Err(malformed("directory entry is outside its parent"));
+                                return Err(malformed("invalid child directory seed"));
                             }
-                            if let Some(child) = child {
-                                if attrs.ftype != crate::VfType::Directory
-                                    || !seeded.insert(entry_path.clone())
-                                {
-                                    return Err(malformed("invalid child directory seed"));
-                                }
-                                seeds.push((entry_path.clone(), child));
-                            }
-                            Ok(DirEntry::new(
-                                entry_path,
-                                vfsi_core::metadata_from_attrs(attrs),
-                            ))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
+                            seeds.push((entry_path.clone(), child));
+                        }
+                        entries.push(DirEntry::new(
+                            entry_path,
+                            vfsi_core::metadata_from_attrs(attrs),
+                        ));
+                    }
                     Ok((
                         DirectoryListing {
                             path: path.to_path_buf(),

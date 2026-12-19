@@ -5,6 +5,11 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Extend `walk` with entry pruning, depth filters, postorder, optional link
+  following, loop detection, filesystem boundaries and a retained cursor cap.
+  Use `walk_by` for custom sibling ordering. Exhaustive matches must handle
+  `WalkControl::SkipSiblings` and `WalkEvent` literals must set `path_is_symlink`.
+
 - Pass arrays, vectors, or slices to `VfsiExt::write_batch` and `Vfsi::vwrite`.
   Implementers of `Vfsi` must update `vwrite` to accept
   `ops: impl AsRef<[WriteOp<'a, Self::File>]>` and use `ops.as_ref()` for the slice.

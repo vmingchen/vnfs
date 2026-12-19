@@ -334,7 +334,7 @@ impl VectorBackend for NfsVecFs {
         if state.buffered.is_empty() {
             let (page, next_cookie) = self
                 .nfs
-                .readdir(&state.fh, state.cookie, &ids)
+                .readdir_bounded_as::<BufferedEntry>(&state.fh, state.cookie, &ids, usize::MAX)
                 .map_err(vfsi_core::internal::errors::from_rpc)?;
             if page.is_empty() {
                 return Ok((Vec::new(), None));
@@ -352,15 +352,7 @@ impl VectorBackend for NfsVecFs {
             let Some(entry) = state.buffered.pop_front() else {
                 break;
             };
-            let path = dir.join(path_from_bytes(&entry.name));
-            let mut attrs = VfAttrs {
-                file: FileOperand::from_os_path(&path),
-                masks,
-                ..VfAttrs::default()
-            };
-            let values = parse_metadata_attrs(&entry.attrmask, &entry.attrs)?;
-            apply_attrs(&mut attrs, &values);
-            output.push(attrs);
+            output.push(entry.metadata(dir, masks)?);
         }
         let next = if !state.buffered.is_empty() || state.cookie.value != 0 {
             Some(DirPageCursor::new(state))

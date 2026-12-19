@@ -68,7 +68,7 @@ client's traversal limits unless you override them.
 | Recursive listings grouped by root | `tree_dirs(paths)` or `tree_dirs_with_options(paths, options)` |
 | One page per directory with explicit cursors | `Vfsi::vlistdir_pages` |
 | Bounded owned pages or borrowed entries | `walk_pages`, `walk_entries` |
-| Events for one root, with optional sorting or pruning | `walk`, `walk_with_errors` |
+| Events for one root, with optional sorting or pruning | `walk`, `walk_by`, `walk_with_errors` |
 | Complete directory listings in depth-first order with custom sorting | `walk_ordered` |
 
 `list_dirs_each` always returns shallow listings. Duplicate inputs get separate slots.
@@ -604,8 +604,21 @@ and returns a `WalkControl`. To reuse an existing listing policy, pass
 `ListDirOptions` directly or wrap it in `WalkOptions::new(listing_options)`.
 Add `.with_enter_leave(true)` for lifecycle events or `.with_sort_by_name(true)`
 for sorted siblings. Both modes retain bounded directory buffers. The default entry-only
-mode stays paged and retains native anchored child cursors and batching. With
-lifecycle events enabled, `SkipSubtree` on Enter prevents descent.
+mode stays paged and retains native anchored child cursors and batching.
+Return `SkipSubtree` on a directory entry or `Enter` to prevent descent.
+Use `with_include_root(true)` for root-inclusive depth-first order,
+`with_contents_first(true)` for postorder, and `walk_by` for a custom comparator.
+`with_min_depth` filters events and `with_max_entry_depth` stops descent at
+an inclusive boundary. Both use root depth zero. A separate `with_max_depth`
+budget can still fail the walk.
+
+Root and descendant links are independent opt-ins through
+`with_follow_root_links` and `with_follow_links`. Following links can leave
+the starting tree. The latter requires filesystem and file IDs for directories.
+`with_same_file_system(true)` prunes directories with a different filesystem
+ID. `with_max_open` bounds retained child cursors, so some paths may need
+reopening after rename. See [the walkdir comparison](../benchmarks/walk/README.md).
+
 For pruning with native recursive sibling batching, return
 `ListDirControl::Prune(paths)` from `Vfsi::vlistdirs`. Each path must be a
 directory entry in the current page; admission happens before descendant I/O.

@@ -476,6 +476,7 @@ pub(super) fn collect_directory<F: Vfsi + ?Sized>(
     path: &Path,
     cursor: Option<DirectoryCursor>,
     options: ListDirOptions,
+    max_children: usize,
 ) -> Result<(Vec<super::DirEntry>, Vec<DirectoryCursor>)> {
     let mut options = options.resolve(fs.limits());
     let mut cursor = cursor;
@@ -488,7 +489,7 @@ pub(super) fn collect_directory<F: Vfsi + ?Sized>(
             options,
             NonZeroUsize::new(128).expect("nonzero page size"),
         );
-        let page = checked_page(outcomes, options)?;
+        let mut page = checked_page(outcomes, options)?;
         if page.listing.path != path
             || (page.listing.entries.is_empty() && page.continuation.is_some())
             || page
@@ -530,6 +531,10 @@ pub(super) fn collect_directory<F: Vfsi + ?Sized>(
         options = options
             .with_max_entries(remaining_entries)
             .with_max_path_bytes(remaining_bytes);
+        // Release excess anchors before requesting another page. A wide
+        // directory can span many pages even when the walk retains one child.
+        page.children
+            .truncate(max_children.saturating_sub(children.len()));
         if entries.is_empty() {
             entries = page.listing.entries;
             children = page.children;

@@ -261,9 +261,24 @@ impl ListDirOptions {
     }
 }
 
+#[bitfields::bitfield(u8)]
+#[derive(PartialEq, Eq)]
+struct WalkFlags {
+    enter_leave: bool,
+    sort_by_name: bool,
+    include_root: bool,
+    contents_first: bool,
+    follow_links: bool,
+    follow_root_links: bool,
+    same_file_system: bool,
+    #[bits(1)]
+    _reserved: u8,
+}
+
 /// Choose [`Self::shallow`] for immediate children or [`Self::tree`] for descendants.
 /// Use [`Self::new`] to reuse an existing listing policy.
-/// Sorting and lifecycle events buffer complete bounded directory listings.
+/// Sorting, lifecycle events, and depth-first policies buffer one bounded
+/// listing per active directory. By default links are reported as links.
 /// Pass these options to [`super::VfsiExt::walk`]. For paged listings with
 /// [`super::Vfsi::vlistdirs`], pass [`ListDirOptions`] directly.
 ///
@@ -277,8 +292,10 @@ impl ListDirOptions {
 #[must_use = "configuration and requests have no effect until used"]
 pub struct WalkOptions {
     listing: ListDirOptions,
-    enter_leave: bool,
-    sort_by_name: bool,
+    flags: WalkFlags,
+    min_depth: usize,
+    max_entry_depth: Option<usize>,
+    max_open: Option<NonZeroUsize>,
 }
 impl WalkOptions {
     /// Walk descendants using client budgets. The default presentation
@@ -350,8 +367,10 @@ impl WalkOptions {
     pub const fn new(listing: ListDirOptions) -> Self {
         Self {
             listing,
-            enter_leave: false,
-            sort_by_name: false,
+            flags: WalkFlags::new(),
+            min_depth: 0,
+            max_entry_depth: None,
+            max_open: None,
         }
     }
     /// Replace shared listing policy without changing presentation settings.
@@ -364,19 +383,90 @@ impl WalkOptions {
     }
     /// Include directory Enter/Leave events, including the root.
     pub const fn with_enter_leave(mut self, value: bool) -> Self {
-        self.enter_leave = value;
+        self.flags.set_enter_leave(value);
         self
     }
     /// Buffer and sort each directory by filename before emitting its events.
     pub const fn with_sort_by_name(mut self, value: bool) -> Self {
-        self.sort_by_name = value;
+        self.flags.set_sort_by_name(value);
         self
     }
+    /// Emit the root at depth zero, including a file or link root.
+    pub const fn with_include_root(mut self, value: bool) -> Self {
+        self.flags.set_include_root(value);
+        self
+    }
+    pub const fn include_root(self) -> bool {
+        self.flags.include_root()
+    }
+    /// Emit one Entry per directory after its children. Lifecycle events take precedence.
+    pub const fn with_contents_first(mut self, value: bool) -> Self {
+        self.flags.set_contents_first(value);
+        self
+    }
+    pub const fn contents_first(self) -> bool {
+        self.flags.contents_first()
+    }
+    /// Follow descendant symlinks and detect ancestor loops by filesystem and file ID.
+    /// This allows traversal outside the starting directory. The root has its own policy.
+    pub const fn with_follow_links(mut self, value: bool) -> Self {
+        self.flags.set_follow_links(value);
+        self
+    }
+    pub const fn follow_links(self) -> bool {
+        self.flags.follow_links()
+    }
+    /// Follow a symlink supplied as the root. Descendant links have their own policy.
+    pub const fn with_follow_root_links(mut self, value: bool) -> Self {
+        self.flags.set_follow_root_links(value);
+        self
+    }
+    pub const fn follow_root_links(self) -> bool {
+        self.flags.follow_root_links()
+    }
+    /// Report mount points but prune directories with a different filesystem ID.
+    pub const fn with_same_file_system(mut self, value: bool) -> Self {
+        self.flags.set_same_file_system(value);
+        self
+    }
+    pub const fn same_file_system(self) -> bool {
+        self.flags.same_file_system()
+    }
+    /// Hide shallower events without pruning their descendants or waiving budgets.
+    pub const fn with_min_depth(mut self, depth: usize) -> Self {
+        self.min_depth = depth;
+        self
+    }
+    pub const fn min_depth(self) -> usize {
+        self.min_depth
+    }
+    /// Include entries through this depth and never list directories at the boundary.
+    /// Unlike the descent budget, zero visits only the root when enabled.
+    pub const fn with_max_entry_depth(mut self, depth: usize) -> Self {
+        self.max_entry_depth = Some(depth);
+        self
+    }
+    pub const fn max_entry_depth(self) -> Option<usize> {
+        self.max_entry_depth
+    }
+    /// Bound retained child cursors between directory pages. Excess paths are reopened
+    /// under the walk's symlink policy and may fail after a rename. Backends
+    /// manage their own transient descriptors while reading a directory.
+    pub const fn with_max_open(mut self, count: NonZeroUsize) -> Self {
+        self.max_open = Some(count);
+        self
+    }
+    pub const fn max_open(self) -> Option<NonZeroUsize> {
+        self.max_open
+    }
+    pub(super) fn buffered(self) -> bool {
+        self.flags != WalkFlags::new() || self.max_entry_depth.is_some() || self.max_open.is_some()
+    }
     pub const fn enter_leave(self) -> bool {
-        self.enter_leave
+        self.flags.enter_leave()
     }
     pub const fn sort_by_name(self) -> bool {
-        self.sort_by_name
+        self.flags.sort_by_name()
     }
 }
 impl From<ListDirOptions> for WalkOptions {

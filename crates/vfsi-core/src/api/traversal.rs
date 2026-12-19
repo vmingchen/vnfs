@@ -1,4 +1,4 @@
-//! Incremental, no-follow traversal shared by application adapters.
+//! Incremental traversal shared by application adapters.
 use crate::api::{DirEntry, ListDirOptions, TraversalCompletion};
 use crate::{VfResult, internal::TraversalBudget};
 use std::path::Path;
@@ -8,6 +8,8 @@ use std::path::Path;
 pub enum WalkControl {
     Continue,
     SkipSubtree,
+    /// Skip this subtree and the remaining siblings in a depth-first walk.
+    SkipSiblings,
     Stop,
 }
 /// Enter/Leave surround a directory, including a pruned directory.
@@ -17,12 +19,34 @@ pub enum WalkEventKind {
     Entry,
     Leave,
 }
-/// Root is depth zero. Symlinks are Entry events and are never followed.
+/// Root is depth zero. Followed links carry their target attributes.
 #[derive(Debug, Clone)]
 pub struct WalkEvent {
     pub kind: WalkEventKind,
     pub entry: DirEntry,
     pub depth: usize,
+    /// True for both followed and unfollowed symbolic links.
+    pub path_is_symlink: bool,
+}
+
+impl WalkEvent {
+    /// Path relative to the walk root, preserving followed link names.
+    /// The root itself has an empty relative path.
+    pub fn relative_path(&self) -> &Path {
+        let mut components = self.entry.path().components();
+        let prefix = components.clone().count().saturating_sub(self.depth);
+        if prefix > 0 {
+            components.nth(prefix - 1);
+        }
+        components.as_path()
+    }
+
+    /// Whether the final name starts with a dot, including non-UTF-8 names.
+    pub fn is_hidden(&self) -> bool {
+        self.entry
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+    }
 }
 
 /// Adapter hook; application callers should use their client's method.
@@ -51,6 +75,36 @@ pub(super) fn walk_events_with_errors(
     options: ListDirOptions,
     sort_by_name: bool,
     mut read_dir: impl FnMut(&Path, ListDirOptions) -> VfResult<Vec<DirEntry>>,
+    callback: impl FnMut(&WalkEvent) -> VfResult<WalkControl>,
+    on_error: impl FnMut(&Path, usize, std::io::Error) -> VfResult<std::ops::ControlFlow<()>>,
+) -> VfResult<TraversalCompletion> {
+    walk_configured(
+        root,
+        options,
+        sort_by_name,
+        |_| Ok(()),
+        |event, opts| read_dir(event.entry.path(), opts),
+        callback,
+        on_error,
+    )
+}
+
+fn recoverable(error: &std::io::Error) -> bool {
+    crate::transport_kind(error).is_none()
+        && (matches!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::NotADirectory
+        ) || crate::internal::errors::to_errno(error) == libc::ELOOP)
+}
+
+pub(super) fn walk_configured(
+    root: DirEntry,
+    options: ListDirOptions,
+    sort_by_name: bool,
+    mut prepare: impl FnMut(&mut WalkEvent) -> VfResult<()>,
+    mut read_dir: impl FnMut(&WalkEvent, ListDirOptions) -> VfResult<Vec<DirEntry>>,
     mut callback: impl FnMut(&WalkEvent) -> VfResult<WalkControl>,
     mut on_error: impl FnMut(&Path, usize, std::io::Error) -> VfResult<std::ops::ControlFlow<()>>,
 ) -> VfResult<TraversalCompletion> {
@@ -66,15 +120,36 @@ pub(super) fn walk_events_with_errors(
     };
     let mut pending = vec![WalkEvent {
         kind,
+        path_is_symlink: root.attrs().is_symlink(),
         entry: root,
         depth: 0,
     }];
     while let Some(mut event) = pending.pop() {
-        match callback(&event)? {
+        if event.kind != WalkEventKind::Leave
+            && let Err(error) = prepare(&mut event)
+        {
+            if event.depth == 0 || !recoverable(&error) {
+                return Err(error);
+            }
+            if on_error(event.entry.path(), event.depth, error)?.is_break() {
+                return Ok(TraversalCompletion::Stopped);
+            }
+            continue;
+        }
+        let decision = callback(&event)?;
+        if decision == WalkControl::SkipSiblings {
+            while pending.last().is_some_and(|next| next.depth == event.depth) {
+                pending.pop();
+            }
+        }
+        match decision {
             WalkControl::Stop => return Ok(TraversalCompletion::Stopped),
             decision if event.kind == WalkEventKind::Enter => {
                 event.kind = WalkEventKind::Leave;
-                if decision == WalkControl::SkipSubtree {
+                if matches!(
+                    decision,
+                    WalkControl::SkipSubtree | WalkControl::SkipSiblings
+                ) {
                     pending.push(event);
                     continue;
                 }
@@ -90,17 +165,9 @@ pub(super) fn walk_events_with_errors(
                     ));
                 }
                 let remaining = budget.remaining_options(ListDirOptions::new());
-                let mut entries = match read_dir(event.entry.path(), remaining) {
+                let mut entries = match read_dir(&event, remaining) {
                     Ok(entries) => entries,
-                    Err(error)
-                        if !crate::transport_kind(&(error)).is_some()
-                            && matches!(
-                                error.kind(),
-                                std::io::ErrorKind::PermissionDenied
-                                    | std::io::ErrorKind::NotFound
-                                    | std::io::ErrorKind::NotADirectory
-                            ) =>
-                    {
+                    Err(error) if recoverable(&error) => {
                         match on_error(event.entry.path(), event.depth, error)? {
                             std::ops::ControlFlow::Continue(()) => {
                                 pending.push(event);
@@ -131,6 +198,7 @@ pub(super) fn walk_events_with_errors(
                     };
                     pending.push(WalkEvent {
                         kind,
+                        path_is_symlink: entry.attrs().is_symlink(),
                         entry,
                         depth: child_depth,
                     });
@@ -163,6 +231,75 @@ mod tests {
             }),
         )
     }
+
+    #[test]
+    fn sibling_skip_balances_ancestors_and_keeps_the_next_parent() {
+        use WalkEventKind::{Enter, Entry, Leave};
+        let mut events = Vec::new();
+        walk_events(
+            entry("/", true),
+            ListDirOptions::tree(),
+            true,
+            |path, _| match path.to_str().unwrap() {
+                "/" => Ok(vec![entry("/a", true), entry("/z", false)]),
+                "/a" => Ok(vec![entry("/a/first", true), entry("/a/skip", true)]),
+                _ => panic!("unexpected read of {path:?}"),
+            },
+            |event| {
+                events.push((event.kind, event.relative_path().to_owned()));
+                Ok(if event.depth == 2 && event.kind == Enter {
+                    WalkControl::SkipSiblings
+                } else {
+                    WalkControl::Continue
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            events,
+            [
+                (Enter, ""),
+                (Enter, "a"),
+                (Enter, "a/first"),
+                (Leave, "a/first"),
+                (Leave, "a"),
+                (Entry, "z"),
+                (Leave, "")
+            ]
+            .map(|(kind, name)| (kind, PathBuf::from(name)))
+        );
+    }
+
+    #[test]
+    fn contextual_loop_error_can_be_skipped_without_losing_leave() {
+        let mut events = Vec::new();
+        let result = walk_events_with_errors(
+            entry("/r", true),
+            ListDirOptions::tree(),
+            false,
+            |path, _| {
+                Err(crate::internal::errors::with_context(
+                    std::io::Error::from_raw_os_error(libc::ELOOP),
+                    "open",
+                    path,
+                ))
+            },
+            |event| {
+                events.push(event.kind);
+                Ok(WalkControl::Continue)
+            },
+            |path, depth, error| {
+                assert_eq!(path, Path::new("/r"));
+                assert_eq!(depth, 0);
+                assert_eq!(crate::internal::errors::to_errno(&error), libc::ELOOP);
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )
+        .unwrap();
+        assert_eq!(result, TraversalCompletion::Complete);
+        assert_eq!(events, [WalkEventKind::Enter, WalkEventKind::Leave]);
+    }
+
     #[test]
     fn directory_error_continues_siblings_without_replaying_events() {
         let mut events = Vec::new();

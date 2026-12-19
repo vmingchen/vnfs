@@ -1021,28 +1021,16 @@ fn listdir_rejects_malformed_pages_and_preserves_unindexed_rejections_without_re
 }
 
 #[test]
-fn listdir_recursive_entry_pruning_requires_lifecycle_configuration() {
-    for sort in [false, true] {
-        let fs = tree_fs();
-        let error = fs
-            .walk(
-                "/tree",
-                vfsi_core::api::WalkOptions::new(ListDirOptions::new().with_recursive(true))
-                    .with_sort_by_name(sort),
-                |event| {
-                    assert_eq!(event.kind, WalkEventKind::Entry);
-                    Ok(if event.entry.attrs().is_dir() {
-                        WalkControl::SkipSubtree
-                    } else {
-                        WalkControl::Continue
-                    })
-                },
-            )
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("enter_leave(true)"));
-        assert_eq!(fs.waves.borrow().len(), 1);
-    }
+fn paged_walk_rejects_sibling_skips_without_depth_first_order() {
+    let fs = tree_fs();
+    let error = fs
+        .walk("/tree", ListDirOptions::tree(), |_| {
+            Ok(WalkControl::SkipSiblings)
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("enter_leave(true)"));
+    assert_eq!(fs.waves.borrow().len(), 1);
 }
 
 #[test]

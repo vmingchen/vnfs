@@ -112,7 +112,8 @@ to [`VfsiExt::remove_paths_with_options`]. This unlinks a final symlink without
 descending into its target.
 
 Start a recursive event walk with [`directory::WalkOptions::tree`].
-Use [`VfsiExt::walk_ordered`] to sort each directory before descending.
+Use [`VfsiExt::walk_by`] to order individual entries or
+[`VfsiExt::walk_ordered`] to receive a sorted listing per directory.
 For metadata queries and directory listings, call `require_all()` after
 selecting fields if a missing field should fail the operation.
 

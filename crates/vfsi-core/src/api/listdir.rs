@@ -1,7 +1,7 @@
 //! Execution policies for the scalar directory visitor; all I/O uses Vfsi vectors.
 use super::{
-    AttrsOptions, ControlFlow, DirEntry, Error, Result, TraversalCompletion, Vfsi, VfsiExt,
-    WalkControl, WalkEvent, WalkEventKind,
+    AttrsOptions, ControlFlow, DirEntry, Error, ListDirControl, Result, TraversalCompletion, Vfsi,
+    VfsiExt, WalkControl, WalkEvent, WalkEventKind,
 };
 use std::path::Path;
 
@@ -12,8 +12,10 @@ pub(super) fn listdir<F: Vfsi + ?Sized>(
     mut visitor: impl FnMut(&WalkEvent) -> Result<WalkControl>,
 ) -> Result<TraversalCompletion> {
     let options = presentation.listing_options();
-    if presentation.enter_leave() || presentation.sort_by_name() {
-        return buffered(fs, root, presentation, visitor, |_, _, error| Err(error));
+    if presentation.buffered() {
+        return buffered(fs, root, presentation, None, visitor, |_, _, error| {
+            Err(error)
+        });
     }
 
     // Keep the native paging engine, including anchored child cursors, linear
@@ -25,24 +27,34 @@ pub(super) fn listdir<F: Vfsi + ?Sized>(
                 crate::internal::errors::invalid_reply("invalid listdir page parent")
             })?;
             let depth = relative.components().count() + 1;
+            if depth < presentation.min_depth() {
+                return Ok(ListDirControl::Continue);
+            }
+            let mut prune = Vec::new();
             for entry in page.entries {
                 let event = WalkEvent {
                     kind: WalkEventKind::Entry,
+                    path_is_symlink: entry.attrs().is_symlink(),
                     entry,
                     depth,
                 };
                 let decision = visitor(&event)?;
                 match decision {
-                    WalkControl::Stop => return Ok(ControlFlow::Break(())),
+                    WalkControl::Stop => return Ok(ListDirControl::Stop),
+                    WalkControl::SkipSiblings => return Err(pruning_error(event.entry.path())),
                     WalkControl::SkipSubtree
                         if options.recursive() && event.entry.attrs().is_dir() =>
                     {
-                        return Err(pruning_error(event.entry.path()));
+                        prune.push(event.entry.into_parts().0);
                     }
                     _ => {}
                 }
             }
-            Ok(ControlFlow::Continue(()))
+            Ok(if prune.is_empty() {
+                ListDirControl::Continue
+            } else {
+                ListDirControl::Prune(prune)
+            })
         })
         .map_err(crate::IndexedError::into_cause)?;
     // walk_pages validates one completion per root and the visitor's stop decision.
@@ -52,7 +64,7 @@ pub(super) fn listdir<F: Vfsi + ?Sized>(
 fn pruning_error(path: &Path) -> Error {
     crate::internal::errors::with_context(
         std::io::Error::from(std::io::ErrorKind::InvalidInput),
-        "listdir: set enter_leave(true) for SkipSubtree",
+        "walk: SkipSiblings needs a depth-first walk, use with_enter_leave(true)",
         path,
     )
 }
@@ -72,7 +84,7 @@ pub(super) fn listdir_with_errors<F: Vfsi + ?Sized>(
     visitor: impl FnMut(&WalkEvent) -> Result<WalkControl>,
     on_error: impl FnMut(&Path, usize, Error) -> Result<ControlFlow<()>>,
 ) -> Result<TraversalCompletion> {
-    buffered(fs, root, presentation, visitor, on_error)
+    buffered(fs, root, presentation, None, visitor, on_error)
 }
 
 // A final-component lstat can still follow an ancestor. For a strict
@@ -146,23 +158,51 @@ fn scan_child_attrs<F: Vfsi + ?Sized>(
     found.ok_or_else(|| Error::from_raw_os_error(libc::ENOENT))
 }
 
-fn buffered<F: Vfsi + ?Sized>(
+pub(super) type Compare<'a> = dyn FnMut(&DirEntry, &DirEntry) -> std::cmp::Ordering + 'a;
+
+pub(super) fn buffered<F: Vfsi + ?Sized>(
     fs: &F,
     root: &Path,
     presentation: super::WalkOptions,
+    mut order: Option<&mut Compare<'_>>,
     mut visitor: impl FnMut(&WalkEvent) -> Result<WalkControl>,
     on_error: impl FnMut(&Path, usize, Error) -> Result<ControlFlow<()>>,
 ) -> Result<TraversalCompletion> {
     let options = presentation.listing_options();
-    let fields = options.fields();
     let lifecycle = presentation.enter_leave();
-    let attrs = if lifecycle && !options.allow_symlink_components() {
-        strict_root_attrs(fs, root, options)
+    let include_root = lifecycle || presentation.include_root();
+    let follow = presentation.follow_links();
+    if !options.allow_symlink_components() && (follow || presentation.follow_root_links()) {
+        return Err(Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "link following conflicts with strict directory opens",
+        ));
+    }
+    let mut fields = options.fields();
+    if follow || presentation.follow_root_links() {
+        fields |= crate::AttrMask::identity();
+    }
+    if presentation.same_file_system() {
+        fields |= crate::AttrMask::FS_ID;
+    }
+    let options = options.with_fields(fields);
+    let inspect_root = include_root
+        || presentation.max_entry_depth() == Some(0)
+        || follow
+        || presentation.follow_root_links()
+        || presentation.same_file_system();
+    let root_options = if include_root {
+        options
+    } else {
+        options.with_required_fields(crate::AttrMask::empty())
+    };
+    let attrs = if inspect_root && !options.allow_symlink_components() {
+        strict_root_attrs(fs, root, root_options)
             .map_err(|error| crate::internal::errors::with_context(error, "walk", root))?
-    } else if lifecycle {
+    } else if inspect_root {
         fs.attrs_with_options(
             root,
-            AttrsOptions::nofollow(fields).with_required_fields(options.required_fields()),
+            AttrsOptions::nofollow(fields).with_required_fields(root_options.required_fields()),
         )?
     } else if options.recursive() && options.allow_symlink_components() {
         // Descent needs the root type, but entry-only walks never deliver
@@ -178,7 +218,8 @@ fn buffered<F: Vfsi + ?Sized>(
             ..Default::default()
         })
     };
-    if !lifecycle && !attrs.is_dir() {
+    if !include_root && !attrs.is_dir() && !(attrs.is_symlink() && presentation.follow_root_links())
+    {
         return Err(crate::internal::errors::with_context(
             std::io::Error::from_raw_os_error(libc::ENOTDIR),
             "listdir",
@@ -189,7 +230,7 @@ fn buffered<F: Vfsi + ?Sized>(
     // The shared event walker charges the root. Entry-only listing excludes it
     // from the entry budget; shallow listing also excludes its retained path.
     let mut budget = walk;
-    if !lifecycle {
+    if !include_root {
         budget = budget.with_max_entries(
             walk.max_entries_or(crate::api::DEFAULT_DIRECTORY_MAX_ENTRIES)
                 .saturating_add(1),
@@ -211,14 +252,67 @@ fn buffered<F: Vfsi + ?Sized>(
         std::path::PathBuf,
         super::DirectoryCursor,
     >::new());
-    super::traversal::walk_events_with_errors(
+    let mut ancestors = Vec::new();
+    let mut followed_depth = None;
+    let root_fs = std::cell::Cell::new(None);
+    let sorted = order.is_none() && presentation.sort_by_name();
+    super::traversal::walk_configured(
         DirEntry::new(root.to_path_buf(), attrs),
         budget,
-        presentation.sort_by_name(),
-        |path, remaining| {
+        sorted,
+        |event| {
+            let is_root = event.depth == 0;
+            let resolve = if is_root {
+                presentation.follow_root_links()
+            } else {
+                follow
+            };
+            if event.path_is_symlink && resolve {
+                let path = event.entry.path();
+                let required = if is_root {
+                    root_options.required_fields()
+                } else {
+                    options.required_fields()
+                };
+                let attrs = fs.attrs_with_options(
+                    path,
+                    AttrsOptions::follow(fields).with_required_fields(required),
+                )?;
+                if attrs.is_dir() {
+                    event.kind = WalkEventKind::Enter;
+                } else if is_root && !include_root {
+                    return Err(Error::from_raw_os_error(libc::ENOTDIR));
+                }
+                event.entry = DirEntry::new(path.to_owned(), attrs);
+            }
+            if event.kind == WalkEventKind::Enter {
+                let attrs = event.entry.attrs();
+                if presentation.same_file_system() {
+                    attrs.require(crate::AttrMask::FS_ID)?;
+                    if is_root {
+                        root_fs.set(attrs.fs_id());
+                    }
+                }
+                if follow {
+                    let id = attrs.fs_obj_id().ok_or(std::io::ErrorKind::Unsupported)?;
+                    ancestors.truncate(event.depth);
+                    if ancestors.contains(&id) {
+                        return Err(crate::internal::errors::with_context(
+                            Error::from_raw_os_error(libc::ELOOP),
+                            "walk",
+                            event.entry.path(),
+                        ));
+                    }
+                    ancestors.push(id);
+                }
+            }
+            Ok(())
+        },
+        |event, remaining| {
+            let path = event.entry.path();
             // Match native recursive entry-mode accounting: child paths are
             // charged once as entries and again when retained for descent.
-            if !lifecycle && options.recursive() && path != root {
+            if !include_root && options.recursive() && path != root {
                 retained_bytes = retained_bytes
                     .checked_add(path.as_os_str().len())
                     .ok_or_else(|| limit_error(path))?;
@@ -228,21 +322,60 @@ fn buffered<F: Vfsi + ?Sized>(
                 .checked_sub(retained_bytes)
                 .ok_or_else(|| limit_error(path))?;
             let cursor = seeds.borrow_mut().remove(path);
-            let (entries, children) = super::paging::collect_directory(
-                fs,
-                path,
-                cursor,
-                remaining
-                    .with_recursive(false)
-                    .with_max_path_bytes(bytes)
-                    .with_fields(fields)
-                    .with_required_fields(options.required_fields())
-                    // Native seeds preserve observed parent identity. Path-only
-                    // fallback must reject swapped symlinks, including ancestors.
-                    .with_allow_symlink_components(
-                        options.allow_symlink_components() && !options.recursive() && !lifecycle,
-                    ),
-            )?;
+            // Only reopen through a symlink when the caller explicitly
+            // followed it. Never follow a swapped final directory component.
+            followed_depth = followed_depth.filter(|depth| *depth < event.depth);
+            if event.path_is_symlink && followed_depth.is_none() {
+                followed_depth = Some(event.depth);
+            }
+            let shallow = !options.recursive() && !inspect_root;
+            let mut query = remaining
+                .with_recursive(false)
+                .with_max_path_bytes(bytes)
+                .with_fields(fields)
+                .with_required_fields(options.required_fields())
+                .with_allow_symlink_components(
+                    followed_depth.is_some() || (shallow && options.allow_symlink_components()),
+                );
+            if !shallow && !event.path_is_symlink {
+                query = query.without_following_final_symlink();
+            }
+            // A link has no anchored child cursor. Check its observed target
+            // after the visitor and again before exposing the buffered listing.
+            // Also check path reopens below a followed link after cursor eviction.
+            let reopening = cursor.is_none();
+            let check_target = || -> Result<()> {
+                if followed_depth.is_none() || !reopening {
+                    return Ok(());
+                }
+                let expected = event
+                    .entry
+                    .attrs()
+                    .fs_obj_id()
+                    .ok_or(std::io::ErrorKind::Unsupported)?;
+                let current = fs.attrs_with_options(
+                    path,
+                    AttrsOptions::follow(crate::AttrMask::identity()).require_all(),
+                )?;
+                if current.fs_obj_id() != Some(expected) {
+                    return Err(crate::internal::errors::with_context(
+                        Error::from_raw_os_error(libc::ESTALE),
+                        "walk",
+                        path,
+                    ));
+                }
+                Ok(())
+            };
+            check_target()?;
+            let slots = presentation.max_open().map_or(usize::MAX, |limit| {
+                limit.get().saturating_sub(seeds.borrow().len())
+            });
+            let (mut entries, children) =
+                super::paging::collect_directory(fs, path, cursor, query, slots)?;
+            check_target()?;
+            if let Some(compare) = order.as_deref_mut() {
+                entries.sort_by(compare);
+            }
             let mut retained = seeds.borrow_mut();
             for child in children {
                 if retained.insert(child.path().to_path_buf(), child).is_some() {
@@ -254,47 +387,50 @@ fn buffered<F: Vfsi + ?Sized>(
             Ok(entries)
         },
         |event| {
-            if event.kind == WalkEventKind::Leave {
-                return if lifecycle && (options.recursive() || event.depth == 0) {
-                    visitor(event)
-                } else {
-                    Ok(WalkControl::Continue)
-                };
+            let dir = event.kind != WalkEventKind::Entry;
+            let leave = event.kind == WalkEventKind::Leave;
+            let visible =
+                event.depth >= presentation.min_depth() && (include_root || event.depth != 0);
+            let decision = if !visible {
+                WalkControl::Continue
+            } else if !dir || (lifecycle && (options.recursive() || event.depth == 0)) {
+                visitor(event)?
+            } else if leave == presentation.contents_first() {
+                visitor(&WalkEvent {
+                    kind: WalkEventKind::Entry,
+                    ..event.clone()
+                })?
+            } else {
+                WalkControl::Continue
+            };
+            if decision == WalkControl::SkipSiblings {
+                // Discard anchors belonging to the siblings the event stack drops.
+                let parent = event.entry.path().parent();
+                seeds.borrow_mut().retain(|path, _| path.parent() != parent);
             }
-            if event.depth == 0 && event.kind == WalkEventKind::Enter {
-                return if lifecycle {
-                    visitor(event)
-                } else {
-                    Ok(WalkControl::Continue)
-                };
-            }
-            let decision =
-                if (lifecycle && options.recursive()) || event.kind == WalkEventKind::Entry {
-                    visitor(event)?
-                } else {
-                    visitor(&WalkEvent {
-                        kind: WalkEventKind::Entry,
-                        ..event.clone()
-                    })?
-                };
-            if decision == WalkControl::Stop {
+            if decision == WalkControl::Stop || event.kind != WalkEventKind::Enter {
                 return Ok(decision);
             }
-            if event.kind == WalkEventKind::Enter {
-                if options.recursive() && !lifecycle && decision == WalkControl::SkipSubtree {
-                    return Err(pruning_error(event.entry.path()));
+            let boundary = presentation
+                .max_entry_depth()
+                .is_some_and(|end| event.depth >= end)
+                || (presentation.same_file_system()
+                    && event.entry.attrs().fs_id() != root_fs.get())
+                || (!options.recursive() && event.depth != 0);
+            if boundary || decision != WalkControl::Continue {
+                seeds.borrow_mut().remove(event.entry.path());
+                return Ok(if decision == WalkControl::SkipSiblings {
+                    decision
+                } else {
+                    WalkControl::SkipSubtree
+                });
+            }
+            if event.depth > walk.max_depth_or(Default::default()).get() {
+                if !walk.truncate_at_max_depth() {
+                    return Err(limit_error(event.entry.path()));
                 }
-                if !options.recursive() || decision == WalkControl::SkipSubtree {
-                    seeds.borrow_mut().remove(event.entry.path());
-                    return Ok(WalkControl::SkipSubtree);
-                }
-                if event.depth > walk.max_depth_or(Default::default()).get() {
-                    if !walk.truncate_at_max_depth() {
-                        return Err(limit_error(event.entry.path()));
-                    }
-                    seeds.borrow_mut().remove(event.entry.path());
-                    return Ok(WalkControl::SkipSubtree);
-                }
+                seeds.borrow_mut().remove(event.entry.path());
+                return Ok(WalkControl::SkipSubtree);
             }
             Ok(decision)
         },

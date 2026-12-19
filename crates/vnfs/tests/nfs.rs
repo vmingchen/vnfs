@@ -7712,3 +7712,54 @@ fn public_nfs_stream_outcomes_preserve_siblings_and_delivery_progress() {
     vfsi_sync::test_support::public_stream_results(&fs, &root);
     fs.remove_tree(&root).unwrap();
 }
+
+#[test]
+fn directory_walk_follows_only_selected_links_and_prunes_loops() {
+    use vnfs::directory::{WalkControl, WalkOptions};
+    let root = setup_dir("walk-links");
+    let fs = Nfs::builder(test_host())
+        .version(
+            vnfs::nfs::NfsVersion::try_from(
+                std::env::var("VNFS_TEST_MINOR")
+                    .ok()
+                    .map(|s| s.parse().unwrap()),
+            )
+            .unwrap(),
+        )
+        .connect()
+        .unwrap();
+    fs.create_dir_all(format!("{root}/tree/sub")).unwrap();
+    fs.write(format!("{root}/tree/sub/file"), b"ok").unwrap();
+    fs.symlink("tree", format!("{root}/alias")).unwrap();
+    fs.symlink("..", format!("{root}/tree/sub/up")).unwrap();
+    let options = WalkOptions::tree()
+        .with_same_file_system(true)
+        .with_include_root(true)
+        .with_follow_root_links(true)
+        .with_follow_links(true);
+    let alias = format!("{root}/alias");
+    let mut visited = Vec::new();
+    let error = fs
+        .walk(&alias, options.with_sort_by_name(true), |e| {
+            visited.push((
+                e.entry.path().strip_prefix(&alias).unwrap().to_owned(),
+                e.path_is_symlink,
+            ));
+            Ok(WalkControl::Continue)
+        })
+        .unwrap_err();
+    assert_eq!(
+        vfsi_core::internal::errors::to_errno(&error),
+        libc::ELOOP,
+        "{error:?} {visited:?}"
+    );
+    assert_eq!(
+        visited,
+        [
+            (PathBuf::new(), true),
+            ("sub".into(), false),
+            ("sub/file".into(), false)
+        ]
+    );
+    fs.remove_tree(root).unwrap();
+}

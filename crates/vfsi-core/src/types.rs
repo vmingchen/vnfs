@@ -263,28 +263,22 @@ impl FileOperand {
     /// Construct from arbitrary Unix path bytes.
     #[cfg(unix)]
     pub fn from_path_bytes(path: &[u8]) -> FileOperand {
-        let base = if path.starts_with(b"/") {
-            VfPathBase::Abs
-        } else {
-            VfPathBase::Cwd
-        };
-        FileOperand::Path {
-            base,
-            path: path_from_bytes(path),
-        }
+        Self::from_path_buf(path_from_bytes(path))
     }
 
     /// Construct from a native path, preserving its original spelling.
     pub fn from_os_path(path: &Path) -> FileOperand {
+        Self::from_path_buf(path.to_owned())
+    }
+
+    /// Take ownership of a native path without copying its bytes.
+    pub fn from_path_buf(path: PathBuf) -> FileOperand {
         let base = if path.as_os_str().as_encoded_bytes().starts_with(b"/") {
             VfPathBase::Abs
         } else {
             VfPathBase::Cwd
         };
-        FileOperand::Path {
-            base,
-            path: path.to_path_buf(),
-        }
+        FileOperand::Path { base, path }
     }
 
     pub fn from_fd(fd: Fd) -> FileOperand {
@@ -951,6 +945,7 @@ fn system_time(seconds: i64, nanos: u32) -> Option<std::time::SystemTime> {
 }
 
 /// Backend attribute conversion; absent fields remain absent.
+#[inline]
 pub fn metadata_from_attrs(attributes: VfAttrs) -> Attrs {
     let returned = attributes.returned;
     // Keep absent integer payloads canonical so derived equality preserves
@@ -1023,16 +1018,7 @@ impl DirEntry {
 
     /// Check the final name and parent with a single reverse component scan.
     pub(crate) fn is_child_of(&self, parent: &Path) -> bool {
-        let mut components = self.path.components();
-        if !matches!(
-            components.next_back(),
-            Some(std::path::Component::Normal(_))
-        ) {
-            return false;
-        }
-        let actual = components.as_path();
-        // Skip component normalization for byte-identical parents.
-        actual.as_os_str() == parent.as_os_str() || actual == parent
+        crate::path::is_child_of(&self.path, parent)
     }
 
     pub fn file_type(&self) -> VfType {

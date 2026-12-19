@@ -232,6 +232,7 @@ pub struct DirCookie {
 
 /// One visible page and its continuation position (zero at EOF).
 pub type ReaddirPage = (Vec<DirEntry>, DirCookie);
+type DecodedPage<E> = (Vec<E>, DirCookie);
 
 /// An entry returned by READDIR.
 #[derive(Clone, Debug)]
@@ -241,6 +242,23 @@ pub struct DirEntry {
     /// The fields actually present in attrs, in increasing attribute-ID order.
     pub attrmask: bitmap4,
     pub attrs: Vec<u8>,
+}
+
+// Project each entry while the decoded reply still owns the XDR buffers.
+// Only the public low-level API needs a cookie and two Vecs per entry.
+pub(crate) trait ReaddirEntry {
+    fn from_wire(name: &[u8], cookie: u64, attrmask: bitmap4, attrs: &[u8]) -> Self;
+}
+
+impl ReaddirEntry for DirEntry {
+    fn from_wire(name: &[u8], cookie: u64, attrmask: bitmap4, attrs: &[u8]) -> Self {
+        Self {
+            name: name.to_vec(),
+            cookie,
+            attrmask,
+            attrs: attrs.to_vec(),
+        }
+    }
 }
 
 /// A directory's listing (entries so far and the cookie to continue).
@@ -5299,7 +5317,7 @@ impl NfsClient {
         compound.readdir(0, &[0; 8], dircount.min(maxcount / 4).max(1), maxcount, &[]);
         let reply = self.call_compound(&mut compound)?;
         self.session.expect_all_ok(&reply)?;
-        let (entries, cookie) = Self::collect_readdir(reply.readdir(2 + count))?;
+        let (entries, cookie) = Self::collect_readdir::<DirEntry>(reply.readdir(2 + count))?;
         Ok(entries.is_empty() && cookie.value == 0)
     }
 
@@ -5325,6 +5343,16 @@ impl NfsClient {
         attrs: &[u32],
         max_response_bytes: usize,
     ) -> RpcResult<ReaddirPage> {
+        self.readdir_bounded_as(dir, cookie, attrs, max_response_bytes)
+    }
+
+    pub(crate) fn readdir_bounded_as<E: ReaddirEntry>(
+        &mut self,
+        dir: &NfsFh,
+        cookie: DirCookie,
+        attrs: &[u32],
+        max_response_bytes: usize,
+    ) -> RpcResult<DecodedPage<E>> {
         let page = self.readdir_wire_bounded(dir, cookie, attrs, max_response_bytes)?;
         self.finish_readdir_page(dir, cookie, page, attrs, max_response_bytes)
     }
@@ -5333,14 +5361,14 @@ impl NfsClient {
     // necessarily EOF. Bound this work before the caller's entry budgets and
     // callbacks can run, even if a broken server keeps advancing its cookies.
     // Ordinary pages require no extra RPC; allow at most 16 filtered wire pages.
-    fn finish_readdir_page(
+    fn finish_readdir_page<E: ReaddirEntry>(
         &mut self,
         dir: &NfsFh,
         requested: DirCookie,
-        mut page: ReaddirPage,
+        mut page: DecodedPage<E>,
         attrs: &[u32],
         max_response_bytes: usize,
-    ) -> RpcResult<ReaddirPage> {
+    ) -> RpcResult<DecodedPage<E>> {
         if !page.0.is_empty() || page.1.value == 0 {
             return Ok(page);
         }
@@ -5369,13 +5397,13 @@ impl NfsClient {
         Ok(page)
     }
 
-    fn readdir_wire_bounded(
+    fn readdir_wire_bounded<E: ReaddirEntry>(
         &mut self,
         dir: &NfsFh,
         cookie: DirCookie,
         attrs: &[u32],
         max_response_bytes: usize,
-    ) -> RpcResult<ReaddirPage> {
+    ) -> RpcResult<DecodedPage<E>> {
         let mut c = Compound::new();
         c.tag(b"readdir");
         c.putfh(&dir.as_nfs_fh());
@@ -5389,7 +5417,7 @@ impl NfsClient {
     }
 
     /// Extract the entries and the next cookie from a decoded READDIR reply.
-    fn collect_readdir(ok: &READDIR4resok) -> RpcResult<ReaddirPage> {
+    fn collect_readdir<E: ReaddirEntry>(ok: &READDIR4resok) -> RpcResult<DecodedPage<E>> {
         let mut out = Vec::new();
         let mut cookie = 0u64;
         let mut e = ok.reply.entries;
@@ -5416,7 +5444,7 @@ impl NfsClient {
             if name != b"." && name != b".." {
                 let attrs_len = ent.attrs.attr_vals.attrlist4_len as usize;
                 let attrs = if attrs_len == 0 {
-                    Vec::new()
+                    &[][..]
                 } else {
                     // SAFETY: the live decoded entry owns attrs_len initialized attribute
                     // bytes; the zero-length case was handled separately.
@@ -5426,14 +5454,8 @@ impl NfsClient {
                             attrs_len,
                         )
                     }
-                    .to_vec()
                 };
-                out.push(DirEntry {
-                    name: name.to_vec(),
-                    cookie: ent.cookie,
-                    attrmask: ent.attrs.attrmask,
-                    attrs,
-                });
+                out.push(E::from_wire(name, ent.cookie, ent.attrs.attrmask, attrs));
             }
             cookie = ent.cookie;
             e = ent.nextentry;
@@ -5471,6 +5493,22 @@ impl NfsClient {
         attrs: &[u32],
         max_page_bytes: usize,
     ) -> vfsi_core::VecResult<ChildListing> {
+        self.readdir_children_bounded_as(ops, attrs, max_page_bytes, |fh, entries, cookie| {
+            ChildListing {
+                fh,
+                entries,
+                cookie,
+            }
+        })
+    }
+
+    pub(crate) fn readdir_children_bounded_as<E: ReaddirEntry, T>(
+        &mut self,
+        ops: &[(NfsFh, Vec<u8>)],
+        attrs: &[u32],
+        max_page_bytes: usize,
+        finish: impl Fn(NfsFh, Vec<E>, DirCookie) -> T,
+    ) -> vfsi_core::VecResult<T> {
         let response_bytes = self.read_compound_bytes();
         let mut results = self.fixed_results::<4, _, _>(
             b"readdir_children",
@@ -5493,11 +5531,11 @@ impl NfsClient {
                             None,
                         )
                     })?;
-                Ok(ChildListing {
-                    fh: NfsFh::from_nfs_fh(reply.getfh(3 + 4 * local)),
+                Ok((
+                    NfsFh::from_nfs_fh(reply.getfh(3 + 4 * local)),
                     entries,
                     cookie,
-                })
+                ))
             },
         )?;
         let mut fatal = results
@@ -5508,9 +5546,9 @@ impl NfsClient {
         Ok(results
             .into_iter()
             .map(|result| {
-                result.and_then(|page| {
-                    if !(page.entries.is_empty() && page.cookie.value != 0) {
-                        return Ok(page);
+                result.and_then(|(fh, entries, cookie)| {
+                    if !(entries.is_empty() && cookie.value != 0) {
+                        return Ok(finish(fh, entries, cookie));
                     }
                     if let Some(cause) = &fatal {
                         return Err(vfsi_core::OpError::failed(
@@ -5520,9 +5558,9 @@ impl NfsClient {
                     }
                     let (entries, cookie) = self
                         .finish_readdir_page(
-                            &page.fh,
+                            &fh,
                             DirCookie::default(),
-                            (page.entries, page.cookie),
+                            (entries, cookie),
                             attrs,
                             max_page_bytes,
                         )
@@ -5536,11 +5574,7 @@ impl NfsClient {
                                 vfsi_core::OpError::failed(cause, None)
                             }
                         })?;
-                    Ok(ChildListing {
-                        fh: page.fh,
-                        entries,
-                        cookie,
-                    })
+                    Ok(finish(fh, entries, cookie))
                 })
             })
             .collect())
@@ -5563,6 +5597,15 @@ impl NfsClient {
         attrs: &[u32],
         max_page_bytes: usize,
     ) -> vfsi_core::VecResult<ReaddirPage> {
+        self.readdir_pages_bounded_as(ops, attrs, max_page_bytes)
+    }
+
+    pub(crate) fn readdir_pages_bounded_as<E: ReaddirEntry>(
+        &mut self,
+        ops: &[(NfsFh, DirCookie)],
+        attrs: &[u32],
+        max_page_bytes: usize,
+    ) -> vfsi_core::VecResult<DecodedPage<E>> {
         let response_bytes = self.read_compound_bytes();
         let mut results = self.fixed_results::<2, _, _>(
             b"readdir_pages",
@@ -6171,19 +6214,22 @@ mod tests {
         reply.reply.entries = &mut entry;
         reply.cookieverf = [5; 8];
         reply.reply.eof = 1;
-        let (entries, next) = super::NfsClient::collect_readdir(&reply).unwrap();
+        let (entries, next) = super::NfsClient::collect_readdir::<super::DirEntry>(&reply).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].cookie, 42);
         assert_eq!(next.value, 0);
         assert_eq!(next.verifier, [5; 8]);
         reply.reply.eof = 0;
         assert_eq!(
-            super::NfsClient::collect_readdir(&reply).unwrap().1.value,
+            super::NfsClient::collect_readdir::<super::DirEntry>(&reply)
+                .unwrap()
+                .1
+                .value,
             42
         );
         reply.reply.entries = std::ptr::null_mut();
         assert_eq!(
-            super::NfsClient::collect_readdir(&reply)
+            super::NfsClient::collect_readdir::<super::DirEntry>(&reply)
                 .unwrap_err()
                 .transport_kind,
             Some(vfsi_core::TransportKind::InvalidReply)
@@ -6218,7 +6264,8 @@ mod tests {
             reply.cookieverf = [3; 8];
             for eof in [false, true] {
                 reply.reply.eof = i32::from(eof);
-                let (visible, next) = super::NfsClient::collect_readdir(&reply).unwrap();
+                let (visible, next) =
+                    super::NfsClient::collect_readdir::<super::DirEntry>(&reply).unwrap();
                 if dot_only {
                     assert!(visible.is_empty());
                 } else {
@@ -6244,7 +6291,7 @@ mod tests {
             reply.reply.entries = &mut entry;
             reply.reply.eof = 1;
 
-            let error = super::NfsClient::collect_readdir(&reply).unwrap_err();
+            let error = super::NfsClient::collect_readdir::<super::DirEntry>(&reply).unwrap_err();
             assert_eq!(
                 error.transport_kind,
                 Some(vfsi_core::TransportKind::InvalidReply),
@@ -6264,7 +6311,7 @@ mod tests {
         reply.reply.entries = &mut entry;
         reply.reply.eof = 1;
 
-        let (entries, next) = super::NfsClient::collect_readdir(&reply).unwrap();
+        let (entries, next) = super::NfsClient::collect_readdir::<super::DirEntry>(&reply).unwrap();
         assert_eq!(entries[0].name, name);
         assert_eq!(next.value, 0);
     }

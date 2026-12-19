@@ -11,6 +11,40 @@ use std::{
     path::PathBuf,
 };
 
+/// Validate a direct child with the same component semantics as Path::parent
+/// and Path::file_name, without scanning the final component twice.
+#[doc(hidden)]
+#[inline]
+pub fn is_child_of(path: &Path, parent: &Path) -> bool {
+    // A listing normally appends one name to the exact parent spelling.
+    // Check that common case without normalizing either path. Unusual
+    // separators and dot components still use Path's comparison below.
+    #[cfg(unix)]
+    {
+        let dir = path_bytes(parent);
+        if let Some(suffix) = path_bytes(path).strip_prefix(dir) {
+            let name = if dir.is_empty() || dir.ends_with(b"/") {
+                suffix
+            } else {
+                suffix.strip_prefix(b"/").unwrap_or_default()
+            };
+            if !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') {
+                return true;
+            }
+        }
+    }
+    let mut components = path.components();
+    if !matches!(
+        components.next_back(),
+        Some(std::path::Component::Normal(_))
+    ) {
+        return false;
+    }
+    let actual = components.as_path();
+    // Skip component normalization for byte-identical parents.
+    actual.as_os_str() == parent.as_os_str() || actual == parent
+}
+
 /// View a native Unix path as its raw bytes.
 #[cfg(unix)]
 pub fn path_bytes(path: &Path) -> &[u8] {
@@ -141,6 +175,27 @@ fn trim_slashes(path: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_child_matches_component_semantics() {
+        let paths: &[&[u8]] = &[
+            b"", b"/", b"//", b".", b"..", b"./", b"../", b"a", b"a/", b"/a", b"/ab", b"a//",
+            b"a/.", b"a/..", b"./a", b"/a//b", b"a/./b", b"a/../b", b"a/b/", b"a/b/.", b"a/\xff",
+            b"\xff",
+        ];
+        for &parent in paths {
+            let parent = Path::new(std::ffi::OsStr::from_bytes(parent));
+            for &child in paths {
+                let path = Path::new(std::ffi::OsStr::from_bytes(child));
+                assert_eq!(
+                    is_child_of(path, parent),
+                    path.file_name().is_some() && path.parent() == Some(parent),
+                    "{path:?} under {parent:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn fixed_bytes_normalization_preserves_component_and_parent_rules() {

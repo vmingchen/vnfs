@@ -2,6 +2,7 @@
 
 use super::*;
 use std::collections::{HashMap, HashSet};
+use std::os::unix::ffi::OsStrExt;
 
 /// Reject an NFS server response that repeats any continuation cookie, which
 /// would otherwise let a multi-page cycle make READDIR loop forever. Cookie
@@ -20,12 +21,92 @@ pub(super) fn validate_readdir_progress(
     }
 }
 
+// Keep common names and metadata together in the page allocation. Larger
+// records retain their full byte strings. Attribute validation still happens
+// at delivery, so a malformed later page cannot suppress earlier results.
+const INLINE_BYTES: usize = 40;
+
+pub(super) struct BufferedEntry {
+    mask: nfsv41_sys::bitmap4,
+    data: EntryData,
+}
+
+enum EntryData {
+    Inline {
+        bytes: [u8; INLINE_BYTES],
+        name_len: u8,
+        len: u8,
+    },
+    Owned {
+        name: Box<[u8]>,
+        attrs: Box<[u8]>,
+    },
+}
+
+impl crate::client::ReaddirEntry for BufferedEntry {
+    fn from_wire(name: &[u8], _: u64, mask: nfsv41_sys::bitmap4, attrs: &[u8]) -> Self {
+        let len = name.len().saturating_add(attrs.len());
+        let data = if len <= INLINE_BYTES {
+            let mut bytes = [0; INLINE_BYTES];
+            bytes[..name.len()].copy_from_slice(name);
+            bytes[name.len()..len].copy_from_slice(attrs);
+            EntryData::Inline {
+                bytes,
+                name_len: name.len() as u8,
+                len: len as u8,
+            }
+        } else {
+            EntryData::Owned {
+                name: name.into(),
+                attrs: attrs.into(),
+            }
+        };
+        Self { mask, data }
+    }
+}
+
+impl BufferedEntry {
+    fn into_name(self) -> Box<[u8]> {
+        match self.data {
+            EntryData::Inline {
+                bytes, name_len, ..
+            } => bytes[..usize::from(name_len)].into(),
+            EntryData::Owned { name, .. } => name,
+        }
+    }
+    fn parts(&self) -> (&[u8], &[u8]) {
+        match &self.data {
+            EntryData::Inline {
+                bytes,
+                name_len,
+                len,
+            } => bytes[..usize::from(*len)].split_at(usize::from(*name_len)),
+            EntryData::Owned { name, attrs } => (name, attrs),
+        }
+    }
+
+    pub(super) fn metadata(&self, dir: &Path, masks: AttrMask) -> VfResult<VfAttrs> {
+        let (name, attrs) = self.parts();
+        let values = parse_metadata_attrs(&self.mask, attrs)?;
+        let mut path = PathBuf::with_capacity(dir.as_os_str().len() + 1 + name.len());
+        path.push(dir);
+        path.push(std::ffi::OsStr::from_bytes(name));
+        let mut out = VfAttrs {
+            file: FileOperand::from_path_buf(path),
+            masks,
+            ..Default::default()
+        };
+        apply_attrs(&mut out, &values);
+        Ok(out)
+    }
+}
+
 /// READDIR continuation retained across unlocked application callbacks.
 pub(super) struct NfsDirectoryCursor {
     pub(super) fh: NfsFh,
     pub(super) cookie: DirCookie,
     pub(super) seen_cookies: HashSet<u64>,
-    pub(super) buffered: VecDeque<crate::client::DirEntry>,
+    pub(super) buffered: VecDeque<BufferedEntry>,
 }
 
 /// A child resolved relative to the observed parent, never by its full path.
@@ -1270,7 +1351,12 @@ impl NfsVecFs {
         }
         let mut child_pages = self
             .nfs
-            .readdir_children_bounded(&children, &ids, 32 * 1024)
+            .readdir_children_bounded_as::<BufferedEntry, _>(
+                &children,
+                &ids,
+                32 * 1024,
+                |fh, entries, cookie| (fh, entries, cookie),
+            )
             .unwrap_or_else(|cause| {
                 vfsi_core::internal::errors::fanout(cause, child_indices.len())
                     .map(|cause| Err(OpError::not_attempted(cause)))
@@ -1282,15 +1368,15 @@ impl NfsVecFs {
             .find(|error| vfsi_core::transport_kind(error.cause()).is_some())
             .map(vfsi_core::internal::errors::share_op_cause);
         for (&index, result) in child_indices.iter().zip(child_pages) {
-            states[index] = Some(result.and_then(|page| {
+            states[index] = Some(result.and_then(|(fh, entries, cookie)| {
                 let mut seen_cookies = std::collections::HashSet::new();
-                validate_readdir_progress(0, page.cookie.value, &mut seen_cookies)
+                validate_readdir_progress(0, cookie.value, &mut seen_cookies)
                     .map_err(|cause| OpError::unknown(cause, None))?;
                 Ok(NfsDirectoryCursor {
-                    fh: page.fh,
-                    cookie: page.cookie,
+                    fh,
+                    cookie,
                     seen_cookies,
-                    buffered: page.entries.into(),
+                    buffered: entries.into(),
                 })
             }));
         }
@@ -1324,7 +1410,7 @@ impl NfsVecFs {
                     })
                     .collect();
                 self.nfs
-                    .readdir_pages_bounded(&operations, &ids, 32 * 1024)
+                    .readdir_pages_bounded_as::<BufferedEntry>(&operations, &ids, 32 * 1024)
                     .unwrap_or_else(|cause| {
                         vfsi_core::internal::errors::fanout(cause, active.len())
                             .map(|cause| Err(OpError::not_attempted(cause)))
@@ -1368,20 +1454,13 @@ impl NfsVecFs {
                         let mut output = Vec::with_capacity(count);
                         let mut seeds = Vec::with_capacity(count);
                         for entry in state.buffered.drain(..count) {
-                            let mut attrs = VfAttrs {
-                                file: FileOperand::from_os_path(
-                                    &dirs[index].join(path_from_bytes(&entry.name)),
-                                ),
-                                masks,
-                                ..Default::default()
-                            };
-                            let values = parse_metadata_attrs(&entry.attrmask, &entry.attrs)
+                            let attrs = entry
+                                .metadata(dirs[index], masks)
                                 .map_err(|cause| OpError::unknown(cause, None))?;
-                            apply_attrs(&mut attrs, &values);
                             seeds.push((attrs.ftype == VfType::Directory).then(|| {
                                 DirPageCursor::new(NfsChildDirectoryCursor {
                                     parent: state.fh.clone(),
-                                    name: entry.name.into_boxed_slice(),
+                                    name: entry.into_name(),
                                 })
                             }));
                             output.push(attrs);
@@ -1673,5 +1752,50 @@ mod verifier_tests {
             }
         }
         fs.shutdown().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod buffered_entry_tests {
+    use super::*;
+    use crate::client::ReaddirEntry;
+
+    fn type_mask() -> nfsv41_sys::bitmap4 {
+        nfsv41_sys::bitmap4 {
+            bitmap4_len: 1,
+            map: [2, 0, 0],
+        }
+    }
+
+    #[test]
+    fn buffered_entry_preserves_wire_bytes_across_inline_boundary() {
+        for (n, a) in [(1, 0), (24, 16), (25, 16), (255, 128), (4, 200)] {
+            let name = vec![0xff; n];
+            let attrs = vec![42; a];
+            let entry = BufferedEntry::from_wire(&name, 9, type_mask(), &attrs);
+            assert_eq!(
+                matches!(&entry.data, EntryData::Inline { .. }),
+                n + a <= INLINE_BYTES
+            );
+            assert_eq!(entry.parts(), (name.as_slice(), attrs.as_slice()));
+            assert_eq!(&*entry.into_name(), name.as_slice());
+        }
+    }
+
+    #[test]
+    fn buffered_entry_delivers_non_utf8_paths_and_rejects_truncated_attributes() {
+        for n in [1, 255] {
+            let name = vec![0xfe; n];
+            let dir = Path::new("/root");
+            let entry = BufferedEntry::from_wire(&name, 1, type_mask(), &1u32.to_be_bytes());
+            let attrs = entry.metadata(dir, AttrMask::empty()).unwrap();
+            assert_eq!(
+                attrs.file.path().unwrap(),
+                dir.join(std::ffi::OsStr::from_bytes(&name))
+            );
+            assert_eq!(attrs.ftype, VfType::Regular);
+            let bad = BufferedEntry::from_wire(&name, 2, type_mask(), &[0; 3]);
+            assert!(bad.metadata(dir, AttrMask::empty()).is_err());
+        }
     }
 }

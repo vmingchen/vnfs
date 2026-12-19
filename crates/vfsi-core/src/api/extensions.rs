@@ -147,6 +147,7 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | [`tree_dirs`](Self::tree_dirs) | Collect several trees recursively, grouping listings by root. |
 /// | [`tree_dirs_with_options`](Self::tree_dirs_with_options) | Collect several trees with selected metadata and shared traversal limits. |
 /// | [`walk`](Self::walk) | Visit entries or traversal events under one root, optionally recursively. |
+/// | [`walk_by`](Self::walk_by) | Walk depth first with a custom sibling order. |
 /// | [`walk_with_errors`](Self::walk_with_errors) | Decide which directory listing errors to skip during a walk. |
 /// | [`walk_entries`](Self::walk_entries) | Visit one entry at a time across multiple roots. |
 /// | [`walk_pages`](Self::walk_pages) | Visit one page of entries at a time across multiple roots. |
@@ -981,6 +982,7 @@ pub trait VfsiExt: Vfsi {
             path.as_ref(),
             cursor,
             options.with_recursive(false),
+            usize::MAX,
         )?;
         let mut seeds = std::collections::HashMap::with_capacity(children.len());
         for child in children {
@@ -1110,40 +1112,43 @@ pub trait VfsiExt: Vfsi {
     ///
     /// For independent roots and owned pages, prefer [`Vfsi::vlistdirs`].
     ///
-    /// By default, only child `Entry` events are delivered, with no extra root
-    /// attribute request or full-listing allocation on paging backends. Set
-    /// `with_recursive(true)` to descend without following entry symlinks. Entry-only
-    /// traversal retains native anchored child cursors and sibling batching;
-    /// its order is backend-defined.
+    /// The default visits immediate children. [`WalkOptions::tree`](crate::api::WalkOptions::tree)
+    /// visits descendants in backend order using native paging and sibling batches.
+    /// Return `SkipSubtree` on a directory to prune it before listing its children.
+    /// Return `Stop` to end delivery immediately. Callback errors propagate without replay.
     ///
-    /// `with_enter_leave(true)` includes the root and emits depth-first `Enter` and
-    /// `Leave` events for traversed directories, including pruned directories.
-    /// In shallow lifecycle mode, children are `Entry` events. Symlinks are
-    /// always `Entry` events. A non-directory lifecycle root produces one Entry.
-    /// Lifecycle traversal retains bounded directory buffers and native cursors,
-    /// preserving observed parent identity without reopening ancestor paths.
-    /// `with_sort_by_name(true)` also buffers a bounded directory before sorting.
-    /// Unsorted entry-only visiting remains paged. This is not a snapshot.
-    /// Native recursive/lifecycle visiting retains anchored directory identity.
-    /// Reopened paths reject symlinks, including ancestors. Backends unable to guarantee that
-    /// return Unsupported instead of checking and then following the path.
-    /// Ordinary shallow listing retains the backend's path resolution; use
-    /// `with_allow_symlink_components(false)` to require no-follow directory opens explicitly.
-    /// Strict lifecycle walks reject `..` components. POSIX and NFS look up a nested
-    /// root relative to its parent without listing siblings. Backends using the
-    /// portable fallback require a readable parent and exact entry spelling.
+    /// # Order and depth
     ///
-    /// The root is depth zero and its children have depth one. Directory depth
-    /// limits control descent; shallow mode ignores them. Lifecycle mode charges
-    /// the root against the entry/path budgets; recursive entry-only mode charges
-    /// retained directory paths. All unspecified budgets inherit client limits.
+    /// Use `with_include_root(true)` for depth-first entries starting at depth zero.
+    /// This also accepts a file as the root. Use `with_contents_first(true)` to
+    /// report each directory after its children, or `with_enter_leave(true)` for
+    /// paired directory events including the root. Pruning on `Enter` still emits
+    /// `Leave`. Stopping does not synthesize pending leaves. Shallow lifecycle walks
+    /// report children as entries. `SkipSiblings` requires depth-first traversal.
     ///
-    /// `SkipSubtree` on Enter prevents reading that directory's children;
-    /// it does nothing on files or Leave. Pruning a recursive directory Entry
-    /// without lifecycle events is rejected: enable `with_enter_leave(true)`.
-    /// `Stop` returns Stopped immediately,
-    /// without synthesizing pending Leave events. Callback errors propagate
-    /// without replay. Callbacks run outside backend locks and may reenter.
+    /// `with_min_depth` hides shallower events. `with_max_entry_depth` stops
+    /// before listing directories at the specified depth. The separate `with_max_depth`
+    /// budget limits recursive descent and can fail the walk. Hidden entries still
+    /// count against budgets. Depth-first traversal and filename sorting buffer
+    /// bounded listings. Use [`Self::walk_by`] for custom sibling order.
+    ///
+    /// # Links and concurrent changes
+    ///
+    /// Recursive walks report links as entries by default. `with_follow_root_links`
+    /// and `with_follow_links` opt into following root and descendant links separately.
+    /// Following links can leave the tree. Ancestor loops fail with `ELOOP`.
+    /// Reopening a followed directory requires filesystem and file IDs. A
+    /// changed target detected around listing fails with `ESTALE`. Concurrent
+    /// changes that are reversed between checks can go undetected.
+    /// `with_same_file_system(true)` emits mount points but skips descent when
+    /// the filesystem ID differs. These checks use observed metadata, not a snapshot.
+    ///
+    /// Native cursors retain parent identity when available. Without link following,
+    /// recursive path reopens reject substituted symlinks. Ordinary shallow listing
+    /// uses backend path resolution. Set `with_allow_symlink_components(false)` for
+    /// strict directory opens. Strict lifecycle walks reject `..` and require
+    /// parent search permission (also read permission on fallback backends).
+    /// Callbacks run outside backend locks and may reenter the client.
     ///
     /// ```no_run
     /// use vfsi_core::api::{ListDirOptions, Vfsi, VfsiExt, WalkControl};
@@ -1187,13 +1192,37 @@ pub trait VfsiExt: Vfsi {
         super::listdir::listdir(self, root.as_ref(), options.into(), visitor)
     }
 
+    /// Walk depth first with a custom sibling order.
+    ///
+    /// The comparator receives each directory's entries before link resolution.
+    /// It takes precedence over filename sorting. Use `left.file_name().cmp(&right.file_name())`
+    /// for ascending names, or compare keys computed from entry attributes.
+    fn walk_by(
+        &self,
+        root: impl AsRef<Path>,
+        options: impl Into<crate::api::WalkOptions>,
+        mut order: impl FnMut(&crate::api::DirEntry, &crate::api::DirEntry) -> std::cmp::Ordering,
+        visitor: impl FnMut(&crate::api::WalkEvent) -> Result<crate::api::WalkControl>,
+    ) -> Result<crate::api::TraversalCompletion> {
+        super::listdir::buffered(
+            self,
+            root.as_ref(),
+            options.into(),
+            Some(&mut order),
+            visitor,
+            |_, _, error| Err(error),
+        )
+    }
+
     /// Decide which directory listing errors to skip during a walk.
     ///
-    /// The error callback receives the directory path, root-relative depth, and
-    /// its error. Permission-denied, not-found and not-a-directory listing errors
+    /// The error callback receives the path, root-relative depth, and error for
+    /// a failed directory listing or descendant link lookup. Permission-denied,
+    /// not-found, symlink-loop, and not-a-directory errors
     /// may be reported and skipped with Continue, or stop with Break. The caller
-    /// records any desired failure exit status. Continued failures still produce
-    /// the directory's Leave event in lifecycle mode. Events are never replayed.
+    /// records any desired failure exit status. In lifecycle mode, a skipped
+    /// listing still produces a Leave after Enter. A failed link lookup produces
+    /// neither event. Events are never replayed.
     ///
     /// Root metadata failures, transport/invalid replies, quota failures, and
     /// visitor errors remain terminal. The default walk method still fails on

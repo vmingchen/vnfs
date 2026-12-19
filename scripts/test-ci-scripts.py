@@ -458,7 +458,7 @@ class RustRunnerTests(unittest.TestCase):
                    for i, arg in enumerate(args) if arg == "--test"]
         self.assertEqual(set(targets), {"posix_backend", "public_api", "application_boundary",
                          "tree_builder", "transfer_helpers", "canonical_examples", "readv",
-                         "client_vectors", "directory_pages", "port_helpers", "posix",
+                         "client_vectors", "directory_pages", "walk", "port_helpers", "posix",
                          "prr_rust20_round01", "prr_rust20_round14"})
         examples = {args[i + 1] for args in facade
                     for i, arg in enumerate(args) if arg == "--example"}
