@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "nfsv41-sys"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "bindgen",
  "cc",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bitfields",
  "bitflags",
@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-nfs"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bitfields",
  "libc",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-posix"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "libc",
  "vfsi-core",
@@ -1042,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-sync"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "libc",
  "vfsi-core",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-uring"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bitfields",
  "io-uring",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "vnfs"
-version = "0.0.50"
+version = "0.0.51"
 dependencies = [
  "bitfields",
  "libc",

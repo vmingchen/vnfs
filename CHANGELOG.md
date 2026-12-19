@@ -5,6 +5,10 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-19 — vnfs 0.0.51, VFSI 0.8.0, vfsi-c 0.3.35 and nfsv41-sys 0.1.23
+
+The VFSI crates move to 0.8 for the breaking removal and traversal API changes. The C ABI remains v3.
+
 - Rename the old mixed `RemoveMode::Tree` to `EntryOrTree` and the directory-only
   `DirectoryTree` to `Tree`. Pass a mode directly to `remove_with_options`,
   `remove_paths_with_options` or `vremove`. Backend implementations of `vremove`
