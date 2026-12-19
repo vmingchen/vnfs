@@ -253,7 +253,7 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
     assert_eq!(&b, b"ef");
     client
         .write_batch(
-            &[
+            [
                 vnfs::files::WriteOp::at(&files[0], 1, b"XY"),
                 vnfs::files::WriteOp::at(&files[1], 0, b"UV"),
             ],
@@ -308,7 +308,7 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
     assert!(
         foreign
             .write_batch(
-                &[vnfs::files::WriteOp::at(&file, 0, b"wrong")],
+                [vnfs::files::WriteOp::at(&file, 0, b"wrong")],
                 vnfs::files::WriteOptions::new().with_write_all(true)
             )
             .is_err()

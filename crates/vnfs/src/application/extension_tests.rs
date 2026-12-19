@@ -672,7 +672,7 @@ fn write_options_select_completion_without_replaying_ambiguous_errors() {
     let ops = [crate::WriteOp::at(&file, 0, b"abcdef")];
     assert!(!crate::WriteOptions::default().write_all());
     assert_eq!(
-        fs.write_batch(&ops, Default::default()).unwrap()[0].bytes_written,
+        fs.write_batch(ops, Default::default()).unwrap()[0].bytes_written,
         2
     );
     for options in [
@@ -681,20 +681,20 @@ fn write_options_select_completion_without_replaying_ambiguous_errors() {
             .with_write_all(true)
             .with_write_all(false),
     ] {
-        assert_eq!(fs.write_batch(&ops, options).unwrap()[0].bytes_written, 2);
+        assert_eq!(fs.write_batch(ops, options).unwrap()[0].bytes_written, 2);
     }
     assert_eq!(fs.partial_calls.get(), 3);
     assert_eq!(fs.complete_calls.get(), 0);
     assert_eq!(fs.read_files(&["/file"]).unwrap(), [b"ab".to_vec()]);
     let complete = crate::WriteOptions::new().with_write_all(true);
-    assert_eq!(fs.write_batch(&ops, complete).unwrap()[0].bytes_written, 6);
+    assert_eq!(fs.write_batch(ops, complete).unwrap()[0].bytes_written, 6);
     assert_eq!(fs.partial_calls.get(), 3);
     assert_eq!(fs.complete_calls.get(), 1);
     assert_eq!(fs.read_files(&["/file"]).unwrap(), [b"abcdef".to_vec()]);
 
     fs.lose_reply.set(true);
     let error = fs
-        .write_batch(&[crate::WriteOp::at(&file, 0, b"UVWXYZ")], complete)
+        .write_batch([crate::WriteOp::at(&file, 0, b"UVWXYZ")], complete)
         .unwrap_err();
     assert!(vfsi_core::transport_kind(error.cause()).is_some());
     assert_eq!(error.index(), Some(0));

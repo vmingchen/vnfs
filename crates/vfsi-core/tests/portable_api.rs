@@ -215,9 +215,10 @@ impl Vfsi for PortableFs {
     }
     fn vwrite<'a>(
         &self,
-        requests: &[WriteOp<'a, TestFile>],
+        ops: impl AsRef<[WriteOp<'a, TestFile>]>,
         _: WriteOptions,
     ) -> vfsi_core::VecResult<WriteOutput> {
+        let ops = ops.as_ref();
         self.writes.set(self.writes.get() + 1);
         let (offset, bytes_written) = match self.shape.get() {
             21 => return Ok(Vec::new()),
@@ -234,7 +235,7 @@ impl Vfsi for PortableFs {
             19 => (u64::MAX, 1),
             _ => panic!("unexpected write"),
         };
-        Ok(requests
+        Ok(ops
             .iter()
             .map(|request| {
                 Ok(WriteOutput {
@@ -1263,12 +1264,12 @@ fn strict_read_and_write_helpers_validate_backend_successes() {
     let file = TestFile;
     let writes = [WriteOp::at(&file, 0, b"ab")];
     fs.shape.set(17);
-    let short = fs.write_batch(&writes, WriteOptions::new()).unwrap();
+    let short = fs.write_batch(writes, WriteOptions::new()).unwrap();
     assert_eq!((short[0].offset, short[0].bytes_written), (5, 1));
     for shape in [17, 18, 19] {
         fs.shape.set(shape);
         let error = fs
-            .write_batch(&writes, WriteOptions::new().with_write_all(true))
+            .write_batch(writes, WriteOptions::new().with_write_all(true))
             .unwrap_err();
         assert_eq!(error.index(), Some(0));
         assert_eq!(
@@ -1276,6 +1277,21 @@ fn strict_read_and_write_helpers_validate_backend_successes() {
             Some(vfsi_core::TransportKind::InvalidReply)
         );
     }
+}
+
+#[test]
+fn text_batch_reuses_file_buffers_in_one_vector_read() {
+    let fs = PortableFs::default();
+    let paths = ["/file"; 128];
+    let (_, byte_allocations, _) = allocation::measure(|| fs.read_files(&paths).unwrap());
+    let (strings, text_allocations, _) =
+        allocation::measure(|| fs.read_to_strings(&paths).unwrap());
+    assert_eq!(fs.reads.get(), 2);
+    assert_eq!(strings.len(), paths.len());
+    for (index, text) in strings.iter().enumerate() {
+        assert_eq!(text.as_bytes(), &[index as u8]);
+    }
+    assert!(text_allocations <= byte_allocations);
 }
 
 #[test]
@@ -1606,12 +1622,19 @@ fn extensions_reject_malformed_results_and_do_not_replay_transport_failures() {
     for shape in 1..=6 {
         fs.shape.set(shape);
         let before = fs.reads.get();
-        let error = fs.read_files(&["/a", "/b"]).unwrap_err();
+        let paths = ["/a", "/b"];
+        let error = fs.read_files(&paths).unwrap_err();
+        let text_error = fs.read_to_strings(&paths).unwrap_err();
+        assert_eq!(text_error.index(), error.index());
+        assert_eq!(
+            vfsi_core::transport_kind(text_error.cause()),
+            vfsi_core::transport_kind(error.cause())
+        );
         assert!(
             vfsi_core::transport_kind(error.cause()).is_some(),
             "{error}"
         );
-        assert_eq!(fs.reads.get(), before + 1);
+        assert_eq!(fs.reads.get(), before + 2);
         if shape == 6 {
             assert_eq!(error.index(), None);
         }

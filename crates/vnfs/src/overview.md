@@ -3,6 +3,8 @@ network round trips by packing multiple filesystem operations into a single
 NFS COMPOUND RPC. This is especially useful for reading many small files
 or listing directories with metadata.
 
+[GitHub repository](https://github.com/vmingchen/vnfs)
+
 ## Start here
 
 Read two files from `/export/application` on an NFS server.
@@ -42,7 +44,8 @@ including `/src` itself. Use `walk` to process entries as you go.
 
 | Task | One path | Multiple paths |
 | --- | --- | --- |
-| [Read complete files](files/index.html#bulk-files) | [`read`](VfsiExt::read) | [`read_files`](VfsiExt::read_files) |
+| [Read bytes](files/index.html#bulk-files) | [`read`](VfsiExt::read) | [`read_files`](VfsiExt::read_files) |
+| Read UTF-8 text | [`read_to_string`](VfsiExt::read_to_string) | [`read_to_strings`](VfsiExt::read_to_strings) |
 | Write directly to files | [`write`](VfsiExt::write) | [`write_files`](VfsiExt::write_files) |
 | Publish each file by atomic rename | [`replace`](VfsiExt::replace) | [`replace_files`](VfsiExt::replace_files) |
 | Read file attributes (`stat(2)`) | [`attrs`](VfsiExt::attrs) | [`attrs_targets`](VfsiExt::attrs_targets) |
@@ -131,8 +134,8 @@ and options, [`directory`] for metadata and traversal, and [`error`] for errors.
 
 ## Working with batches
 
-- By default, [`VfsiExt::read_files`] and [`Vfsi::vread`] can
-  read up to 16 MiB per batch. [Set a different limit](nfs/index.html#bound-allocations)
+- By default, [`VfsiExt::read_files`], [`VfsiExt::read_to_strings`], and
+  [`Vfsi::vread`] can read up to 16 MiB per batch. [Set a different limit](nfs/index.html#bound-allocations)
   or [stream large files](nfs/index.html#large-files-and-parallelism).
 - A batch can succeed in part. [`VfsiExt::read_files`] returns
   one error if any read fails. [`Vfsi::vread`] keeps the successful results.

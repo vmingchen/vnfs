@@ -2,9 +2,9 @@
 
 ## Bound allocations
 
-A `read_files` or `vread` batch can return up to 16 MiB by default. Use
-`ReadOptions` to set a different limit for one call. For example, the
-following batch can read up to 32 MiB across both files.
+A `read_files`, `read_to_strings`, or `vread` batch can return up to 16 MiB
+by default. Use `ReadOptions` to set a different limit for one call.
+The following batch can read up to 32 MiB across both files.
 
 ```rust,no_run
 use std::num::NonZeroUsize;

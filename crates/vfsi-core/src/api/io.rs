@@ -130,7 +130,7 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
         // The backend applies append semantics before validating the range;
         // the requested cursor may be ignored by an append handle.
         let mut values = self.client.vwrite(
-            &[WriteOp::at(self.file, position, buffer)],
+            [WriteOp::at(self.file, position, buffer)],
             WriteOptions::new(),
         )?;
         if values.len() != 1 {

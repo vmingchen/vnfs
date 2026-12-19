@@ -1719,7 +1719,7 @@ pub fn public_write_outcomes<F: vfsi_core::Vfsi>(
     for complete in [false, true] {
         let results = fs
             .vwrite(
-                &[
+                [
                     WriteOp::at(&files[0], 1, b"AB"),
                     WriteOp::at(&closed, 0, b"closed"),
                     WriteOp::at(&files[1], 2, b"CD"),
@@ -1754,7 +1754,7 @@ pub fn public_write_outcomes<F: vfsi_core::Vfsi>(
         let _: &std::io::Error = error.cause();
         assert!(error.progress().is_none());
         assert!(
-            fs.vwrite(&[], WriteOptions::new().with_write_all(complete))
+            fs.vwrite([], WriteOptions::new().with_write_all(complete))
                 .unwrap()
                 .is_empty()
         );
@@ -1765,7 +1765,7 @@ pub fn public_write_outcomes<F: vfsi_core::Vfsi>(
     );
     let error = fs
         .write_batch(
-            &[
+            [
                 WriteOp::at(&files[0], 10, b"x"),
                 WriteOp::at(&readonly, 0, b"!"),
                 WriteOp::at(&files[1], 10, b"z"),

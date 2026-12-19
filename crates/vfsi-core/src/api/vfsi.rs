@@ -186,7 +186,8 @@ pub trait Vfsi {
     /// Use `ReadOp::whole` for a complete file, `ReadOp::range` to return bytes
     /// from an open file, or `ReadOp::into` to fill your own buffer. If you only
     /// need complete files and all must succeed, use
-    /// [`VfsiExt::read_files`](super::VfsiExt::read_files).
+    /// [`VfsiExt::read_files`](super::VfsiExt::read_files) for bytes or
+    /// [`VfsiExt::read_to_strings`](super::VfsiExt::read_to_strings) for UTF-8 text.
     ///
     /// An outer error rejects the batch before dispatch. Otherwise the results
     /// follow input order, even if the backend groups requests by read type.
@@ -252,6 +253,9 @@ pub trait Vfsi {
 
     /// Write ranges to open files and report progress for each request.
     ///
+    /// Pass an array, a vector, or a borrowed slice. To reuse a vector of
+    /// operations after the call, pass `ops.as_slice()`.
+    ///
     /// By default a successful write can be short. Check `bytes_written` or
     /// set `WriteOptions::new().with_write_all(true)` to keep writing from
     /// the next offset until each payload is complete or fails.
@@ -278,7 +282,7 @@ pub trait Vfsi {
     ///     WriteOp::at(file, 4096, b"world"),
     /// ];
     /// let options = WriteOptions::new().with_write_all(true);
-    /// let outcomes = fs.vwrite(&writes, options)?;
+    /// let outcomes = fs.vwrite(writes, options)?;
     /// for (index, outcome) in outcomes.into_iter().enumerate() {
     ///     match outcome {
     ///         Ok(write) => println!("{index}: {} bytes", write.bytes_written),
@@ -290,7 +294,7 @@ pub trait Vfsi {
     /// ```
     fn vwrite<'a>(
         &self,
-        requests: &[crate::api::WriteOp<'a, Self::File>],
+        ops: impl AsRef<[crate::api::WriteOp<'a, Self::File>]>,
         options: crate::api::WriteOptions,
     ) -> crate::VecResult<WriteOutput>;
 
@@ -491,7 +495,7 @@ pub trait Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vopen(&self, requests: &[OpenOp]) -> crate::VecResult<Self::File>;
+    fn vopen(&self, ops: &[OpenOp]) -> crate::VecResult<Self::File>;
 
     /// Close file handles in place and report each outcome.
     ///
@@ -603,7 +607,7 @@ pub trait Vfsi {
     /// Each [`CreateDirOp`] supplies a path and Unix permission bits; backends apply the
     /// requested mode rather than relying on the process umask. Unsupported
     /// permission semantics are reported by the backend.
-    fn vmkdir(&self, directories: &[CreateDirOp<impl AsRef<Path>>]) -> crate::VecResult<()>;
+    fn vmkdir(&self, ops: &[CreateDirOp<impl AsRef<Path>>]) -> crate::VecResult<()>;
 
     /// Copy file pairs with a separate outcome for each pair.
     ///
@@ -789,7 +793,7 @@ pub trait Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vsetattrs(&self, updates: &[SetAttrsOp<impl AsTarget<Self::File>>]) -> crate::VecResult<()>;
+    fn vsetattrs(&self, ops: &[SetAttrsOp<impl AsTarget<Self::File>>]) -> crate::VecResult<()>;
 
     /// Create symbolic links from `(target text, link path)` pairs.
     ///

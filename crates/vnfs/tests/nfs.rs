@@ -456,7 +456,7 @@ fn telemetry_is_client_scoped_counts_payloads_and_survives_reconnect() {
     let file = fs.create(format!("{dir}/data")).unwrap();
     let before_write = metrics.snapshot();
     fs.write_batch(
-        &[WriteOp::at(&file, 0, &vec![7; 128 * 1024])],
+        [WriteOp::at(&file, 0, &vec![7; 128 * 1024])],
         Default::default(),
     )
     .unwrap();
@@ -550,7 +550,7 @@ fn rust_native_client_workflow_on_nfs() {
         .unwrap();
     client
         .write_batch(
-            &[
+            [
                 vnfs::files::WriteOp::at(&files[0], 0, b"one"),
                 vnfs::files::WriteOp::at(&files[1], 0, b"two"),
             ],

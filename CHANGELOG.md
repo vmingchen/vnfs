@@ -5,6 +5,12 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Pass arrays, vectors, or slices to `VfsiExt::write_batch` and `Vfsi::vwrite`.
+  Implementers of `Vfsi` must update `vwrite` to accept
+  `ops: impl AsRef<[WriteOp<'a, Self::File>]>` and use `ops.as_ref()` for the slice.
+- Read multiple UTF-8 files in input order with `VfsiExt::read_to_strings` or
+  set a shared byte budget with `read_to_strings_with_options`.
+
 ## 2026-12-19 — vnfs 0.0.51, VFSI 0.8.0, vfsi-c 0.3.35 and nfsv41-sys 0.1.23
 
 The VFSI crates move to 0.8 for the breaking removal and traversal API changes. The C ABI remains v3.

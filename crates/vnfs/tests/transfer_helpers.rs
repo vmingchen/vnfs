@@ -376,11 +376,11 @@ impl Vfsi for Harness {
     }
     fn vwrite<'a>(
         &self,
-        r: &[WriteOp<'a, Self::File>],
+        ops: impl AsRef<[WriteOp<'a, Self::File>]>,
         o: WriteOptions,
     ) -> vnfs::VecResult<WriteOutput> {
         self.calls.borrow_mut().writes += 1;
-        let mut out = self.fs.vwrite(r, o)?;
+        let mut out = self.fs.vwrite(ops, o)?;
         if self.fault.get() == Fault::LostWrite {
             return Ok(out
                 .into_iter()

@@ -301,3 +301,44 @@ fn text_options_inherit_or_override_budgets_and_preserve_utf8_errors() {
         vnfs::error::ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn text_batches_share_a_byte_budget_and_preserve_order() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = Posix::new(root.path())
+        .unwrap()
+        .with_limits(ResourceLimits::new().with_max_read_bytes(2));
+    fs.write("/text", "é".as_bytes()).unwrap();
+    fs.write("/empty", b"").unwrap();
+    fs.write("/other", b"x").unwrap();
+    assert!(fs.read_to_strings(&[] as &[&str]).unwrap().is_empty());
+    let paths = ["/text", "/empty", "/other"];
+    let error = fs.read_to_strings(&paths).unwrap_err();
+    assert_eq!(error.index(), Some(2));
+    assert_eq!(error.cause().kind(), ErrorKind::FileTooLarge);
+    let options = ReadOptions::new().with_max_total_bytes(std::num::NonZeroUsize::new(3).unwrap());
+    assert_eq!(
+        fs.read_to_strings_with_options(&paths, options).unwrap(),
+        ["é", "", "x"]
+    );
+}
+
+#[test]
+fn text_batches_report_the_first_read_or_decoding_error() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = Posix::new(root.path()).unwrap();
+    fs.write("/valid", b"ok").unwrap();
+    fs.write("/invalid", &[0xff]).unwrap();
+    let error = fs
+        .read_to_strings(&["/valid", "/invalid", "/missing"])
+        .unwrap_err();
+    assert_eq!(error.index(), Some(1));
+    assert_eq!(error.cause().kind(), ErrorKind::InvalidData);
+    assert_eq!(
+        vfsi_core::internal::errors::path(error.cause()),
+        Some(std::path::Path::new("/invalid"))
+    );
+    let error = fs.read_to_strings(&["/missing", "/invalid"]).unwrap_err();
+    assert_eq!(error.index(), Some(0));
+    assert_eq!(error.cause().kind(), ErrorKind::NotFound);
+}

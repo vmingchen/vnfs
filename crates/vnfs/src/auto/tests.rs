@@ -760,7 +760,7 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
         .unwrap();
     client
         .write_batch(
-            &[
+            [
                 crate::WriteOp::at(&files[0], 0, b"one"),
                 crate::WriteOp::at(&files[1], 0, b"two"),
             ],
@@ -856,7 +856,7 @@ fn strict_write_all_collection_retains_healthy_effects_around_local_rejection() 
         }
         let error = client
             .write_batch(
-                &[
+                [
                     crate::WriteOp::at(&files[0], 0, b"changed"),
                     crate::WriteOp::at(
                         &files[1],
@@ -1588,7 +1588,7 @@ fn live_nfs_mount_uses_direct_connection() {
     assert_eq!(files[2].route(), AutoRoute::Posix);
     client
         .write_batch(
-            &[
+            [
                 crate::WriteOp::at(&files[0], 0, b"first"),
                 crate::WriteOp::at(&files[1], 0, b"second"),
                 crate::WriteOp::at(&files[2], 0, b"local"),
@@ -1645,7 +1645,7 @@ fn live_nfs_mount_uses_direct_connection() {
     assert_eq!(&buffers[2][..5], b"local");
     client
         .write_batch(
-            &[
+            [
                 crate::WriteOp::at(&files[0], 0, b"FIRST"),
                 crate::WriteOp::at(&files[1], 0, b"SECOND"),
                 crate::WriteOp::at(&files[2], 0, b"LOCAL"),
@@ -1854,7 +1854,7 @@ fn live_write_allv_isolates_invalid_later_requests_across_routes() {
             let payload: &[u8] = if invalid == 2 { b"" } else { b"XX" };
             let error = client
                 .write_batch(
-                    &[
+                    [
                         crate::WriteOp::at(&files[0], 0, b"changed"),
                         crate::WriteOp::at(
                             &files[1],
@@ -2941,7 +2941,7 @@ fn live_write_all_keeps_dependencies_across_route_boundaries() {
     assert_eq!(files[1].route(), AutoRoute::Posix);
     let result = client
         .vwrite(
-            &[
+            [
                 crate::WriteOp::at(&files[0], 0, b"first"),
                 crate::WriteOp::at(&files[1], 0, b"other"),
                 crate::WriteOp::at(&files[0], 0, b"later"),

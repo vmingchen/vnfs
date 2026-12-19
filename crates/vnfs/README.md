@@ -53,7 +53,8 @@ can span several RPCs to respect the server's limits.
 
 | Task | One path | Multiple paths |
 | --- | --- | --- |
-| Read complete files | `read` | `read_files` |
+| Read bytes | `read` | `read_files` |
+| Read UTF-8 text | `read_to_string` | `read_to_strings` |
 | Write directly to files | `write` | `write_files` |
 | Publish each file by atomic rename | `replace` | `replace_files` |
 | Read file attributes (`stat(2)`) | `attrs` | `attrs_targets` |

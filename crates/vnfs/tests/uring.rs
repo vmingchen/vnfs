@@ -22,7 +22,7 @@ fn opaque_facade_batches_and_retains_successes_around_foreign_handles() {
         .unwrap();
     let error = fs
         .write_batch(
-            &[
+            [
                 WriteOp::at(&files[0], 0, b"bad"),
                 WriteOp::at(&foreign[0], 0, b"bad"),
             ],

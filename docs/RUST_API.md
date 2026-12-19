@@ -218,8 +218,15 @@ I/O runs through `Vfsi` vectors. Use `fs.std_io(&file)` for an explicit
 type is private; use `Seek::stream_position` to query the cursor. Prepare
 vector requests without issuing I/O using
 `ReadOp::range(&file, offset, length)`, `ReadOp::into(&file, offset, &mut buffer)`,
-and `WriteOp::at(&file, offset, data)`. `read_files` retains opened file
-identities through EOF and batches OPEN, READ, and CLOSE across paths.
+and `WriteOp::at(&file, offset, data)`.
+
+Pass arrays or vectors directly to `read_batch`, `vread`, `write_batch`, and
+`vwrite`. Reads consume operations so they can fill borrowed mutable buffers
+and also accept iterators. Writes borrow the payloads and also accept slices.
+Pass `ops.as_slice()` to reuse a vector of write operations after the call.
+
+`read_files` and `read_to_strings` retain opened file identities through EOF
+and batch OPEN, READ, and CLOSE across paths.
 `write_files` batches OPEN, WRITE, and CLOSE. `read_files` inherits a 16 MiB
 aggregate allocation limit by default. `close_files` batches closes for
 an owned collection or a mutable borrow. For example, pass `&mut files`
@@ -536,14 +543,17 @@ the synchronous core does not depend on Tokio.
 
 ## Resource-bounded reads
 
-Use `VfsiExt::read_files` to read complete small files in input order. Use
+Use `VfsiExt::read_files` for bytes or `VfsiExt::read_to_strings` for UTF-8
+text. Both return complete files in input order. Invalid UTF-8 fails the
+text batch with `InvalidData`, the file index, and the path. Use
 `Vfsi::vread` with `ReadOp::whole` to keep per-file outcomes or combine
-whole files and ranges. Both methods use the same vectorized read path.
+whole files and ranges. All three use the same vectorized read path.
 
 These methods and `VfsiExt::read_to_string` inherit a 16 MiB client budget
 by default. To change the limit for one call, pass a `NonZeroUsize` to
 `ReadOptions::with_max_total_bytes`. Pass the resulting options to
-`vread`, `read_files_with_options`, or `read_to_string_with_options`.
+`vread`, `read_files_with_options`, `read_to_string_with_options`, or
+`read_to_strings_with_options`.
 
 Native backend whole-file collection uses
 the separate `ReadAllOptions` type on `VectorBackend::vread_all_with_options_impl`.

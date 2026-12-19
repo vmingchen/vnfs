@@ -64,11 +64,12 @@ impl Vfsi for Counted {
     }
     fn vwrite<'a>(
         &self,
-        p: &[WriteOp<'a, Self::File>],
+        ops: impl AsRef<[WriteOp<'a, Self::File>]>,
         o: WriteOptions,
     ) -> vnfs::VecResult<WriteOutput> {
-        self.calls.borrow_mut().writes.push(p.len());
-        self.fs.vwrite(p, o)
+        let ops = ops.as_ref();
+        self.calls.borrow_mut().writes.push(ops.len());
+        self.fs.vwrite(ops, o)
     }
     fn vclose(&self, p: &mut [Self::File]) -> vnfs::VecResult<()> {
         self.fs.vclose(p)

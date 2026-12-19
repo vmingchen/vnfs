@@ -381,7 +381,7 @@ fn opaque_requests_preserve_owner_preflight_and_error_sources() {
         .unwrap();
     let (request, allocations) = measured(|| vnfs::files::WriteOp::at(&file, 0, b"changed"));
     assert_eq!(allocations, (0, 0));
-    assert!(other.write_batch(&[request], Default::default()).is_err());
+    assert!(other.write_batch([request], Default::default()).is_err());
     assert_eq!(
         owner
             .read_batch(

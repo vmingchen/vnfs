@@ -83,7 +83,7 @@ mod tests {
             .unwrap();
         let written = fs
             .write_batch(
-                &[
+                [
                     WriteOp::at(&files[0], 0, b"alpha"),
                     WriteOp::at(&files[1], 0, b"beta"),
                 ],
@@ -132,7 +132,7 @@ mod tests {
             .unwrap();
         let results = fs
             .write_batch(
-                &[
+                [
                     WriteOp::at(&files[0], 0, b"1234"),
                     WriteOp::at(&files[1], 2, b"XY"),
                 ],

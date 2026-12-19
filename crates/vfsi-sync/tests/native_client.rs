@@ -4521,7 +4521,7 @@ fn complete_append_vectors_order_short_writes_and_never_replay_failures() {
         .unwrap();
     let results = client
         .write_batch(
-            &[
+            [
                 vfsi_core::api::WriteOp::at(&file, 0, b"AAAA"),
                 vfsi_core::api::WriteOp::at(&file, 100, b"BBBB"),
             ],
@@ -5339,7 +5339,7 @@ fn complete_append_ignores_overflowing_offsets_in_planning_and_short_repairs() {
                 .open_with_options("/same", OpenOptions::new().with_append(true))
                 .unwrap();
             let result = client.write_batch(
-                &[
+                [
                     PublicWrite::at(&first, offset, b"abcde"),
                     PublicWrite::at(&alias, offset, b"XY"),
                 ],
@@ -5381,7 +5381,7 @@ fn complete_append_ignores_overflowing_offsets_in_planning_and_short_repairs() {
         .unwrap();
     client
         .write_batch(
-            &[PublicWrite::at(&file, u64::MAX, b"abcde")],
+            [PublicWrite::at(&file, u64::MAX, b"abcde")],
             WriteOptions::new().with_write_all(true),
         )
         .unwrap();

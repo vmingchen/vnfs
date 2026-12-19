@@ -98,6 +98,8 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | [`read_files_with_options`](Self::read_files_with_options) | Read multiple complete files under a shared byte budget. |
 /// | [`read_to_string`](Self::read_to_string) | Read one complete file as UTF-8 text. |
 /// | [`read_to_string_with_options`](Self::read_to_string_with_options) | Read one UTF-8 file with a custom byte budget. |
+/// | [`read_to_strings`](Self::read_to_strings) | Read multiple complete files as UTF-8 text in input order. |
+/// | [`read_to_strings_with_options`](Self::read_to_strings_with_options) | Read multiple UTF-8 files under a shared byte budget. |
 /// | [`read_batch`](Self::read_batch) | Mix whole files, byte ranges, and reads into caller-provided buffers. |
 ///
 /// ## Write and replace files
@@ -384,22 +386,13 @@ pub trait VfsiExt: Vfsi {
         paths: &[impl AsRef<Path>],
         options: crate::api::ReadOptions,
     ) -> BatchResult<Vec<Vec<u8>>> {
-        let results = self.read_batch(
-            paths
-                .iter()
-                .map(|path| crate::api::ReadOp::whole(path.as_ref())),
-            options,
-        )?;
-        Ok(results
-            .into_iter()
-            .map(|result| result.into_data().expect("validated whole-file read"))
-            .collect())
+        reads::read_files(self, paths, options, |_, bytes| Ok(bytes))
     }
 
     /// Read one complete file as UTF-8 text.
     ///
     /// Invalid UTF-8 returns [`InvalidData`](std::io::ErrorKind::InvalidData).
-    /// For several files, use [`Self::read_files`] and decode each byte vector.
+    /// For several files, use [`Self::read_to_strings`].
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
@@ -416,8 +409,7 @@ pub trait VfsiExt: Vfsi {
     /// Read one UTF-8 file with a custom byte budget.
     ///
     /// [`ReadOptions::new`](crate::api::ReadOptions::new) inherits the client limit.
-    /// For several files, use [`Self::read_files_with_options`] and decode each
-    /// byte vector.
+    /// For several files, use [`Self::read_to_strings_with_options`].
     ///
     /// ```no_run
     /// use std::num::NonZeroUsize;
@@ -437,16 +429,60 @@ pub trait VfsiExt: Vfsi {
     ) -> Result<String> {
         let path = path.as_ref();
         let bytes = self.read_with_options(path, options)?;
-        String::from_utf8(bytes).map_err(|error| {
-            crate::internal::errors::with_context(
-                std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error()),
-                "read_to_string",
-                path,
-            )
+        reads::decode_utf8(bytes, "read_to_string", path)
+    }
+
+    /// Read multiple complete files as UTF-8 text in input order.
+    ///
+    /// The files share the same byte budget as [`Self::read_files`]. The first
+    /// read or decoding error in input order fails the batch. Invalid UTF-8
+    /// returns [`InvalidData`](std::io::ErrorKind::InvalidData) with the file's
+    /// index and path.
+    ///
+    /// ```no_run
+    /// use vfsi_core::api::{Vfsi, VfsiExt};
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// let configs = fs.read_to_strings(&["/defaults.toml", "/local.toml"])?;
+    /// for config in configs {
+    ///     println!("{config}");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn read_to_strings(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<String>> {
+        self.read_to_strings_with_options(paths, crate::api::ReadOptions::default())
+    }
+
+    /// Read multiple UTF-8 files under a shared byte budget.
+    ///
+    /// The limit counts bytes across all files, including every byte of a
+    /// multibyte character. Error handling matches [`Self::read_to_strings`].
+    ///
+    /// ```no_run
+    /// use std::num::NonZeroUsize;
+    /// use vfsi_core::api::{ReadOptions, Vfsi, VfsiExt};
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// let limit = NonZeroUsize::new(4096).unwrap();
+    /// let options = ReadOptions::new().with_max_total_bytes(limit);
+    /// let configs = fs.read_to_strings_with_options(&["/defaults", "/local"], options)?;
+    /// # let _ = configs;
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn read_to_strings_with_options(
+        &self,
+        paths: &[impl AsRef<Path>],
+        options: crate::api::ReadOptions,
+    ) -> BatchResult<Vec<String>> {
+        reads::read_files(self, paths, options, |index, bytes| {
+            reads::decode_utf8(bytes, "read_to_strings", &paths[index])
         })
     }
 
     /// Mix whole files, byte ranges, and reads into caller-provided buffers.
+    ///
+    /// Pass operations by value so each read can take exclusive access to
+    /// its destination buffer. Arrays, vectors, and iterators are accepted.
     ///
     /// Results follow request order. Range reads can return fewer bytes than
     /// requested. If any read fails, the batch returns the first error in
@@ -457,7 +493,7 @@ pub trait VfsiExt: Vfsi {
         ops: impl IntoIterator<Item = crate::api::ReadOp<'a, Self::File>>,
         options: crate::api::ReadOptions,
     ) -> BatchResult<Vec<crate::api::ReadOutput>> {
-        reads::read_batch(self, ops, options)
+        reads::read_batch(self, ops, options, |_, read| Ok(read))
     }
 
     // Write and replace files -----------------------------------------------------
@@ -493,7 +529,7 @@ pub trait VfsiExt: Vfsi {
         let writes = [crate::api::WriteOp::at(&file, 0, data)];
         let options = crate::api::WriteOptions::new().with_write_all(true);
         let result = scalar(collect_write_results(
-            self.vwrite(&writes, options),
+            self.vwrite(writes.as_slice(), options),
             &writes,
             options,
             true,
@@ -538,16 +574,30 @@ pub trait VfsiExt: Vfsi {
 
     /// Write byte ranges to open files and return results in request order.
     ///
+    /// Pass an array, a vector, or a borrowed slice of [`WriteOp`](crate::api::WriteOp)
+    /// values. Each operation borrows its file and payload.
+    ///
     /// A successful write can be short unless `with_write_all(true)` is set.
     /// If a write fails, this reports the first error in input order and
     /// discards the other results. Later writes may already have taken effect.
     /// Use [`Vfsi::vwrite`] to inspect progress before retrying.
+    ///
+    /// ```no_run
+    /// use vfsi_core::api::{Vfsi, VfsiExt, WriteOp, WriteOptions};
+    /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> vfsi_core::BatchResult<()> {
+    /// let ops = [WriteOp::at(file, 0, b"hello"), WriteOp::at(file, 5, b" world")];
+    /// let options = WriteOptions::new().with_write_all(true);
+    /// fs.write_batch(ops, options)?;
+    /// # Ok(())
+    /// # }
+    /// ```
     fn write_batch<'a>(
         &self,
-        requests: &[crate::api::WriteOp<'a, Self::File>],
+        ops: impl AsRef<[crate::api::WriteOp<'a, Self::File>]>,
         options: crate::api::WriteOptions,
     ) -> BatchResult<Vec<crate::api::WriteOutput>> {
-        collect_write_results(self.vwrite(requests, options), requests, options, false)
+        let ops = ops.as_ref();
+        collect_write_results(self.vwrite(ops, options), ops, options, false)
     }
 
     /// Publish one file atomically by renaming a temporary file.
@@ -1345,11 +1395,9 @@ pub trait VfsiExt: Vfsi {
     ///
     /// Files already created or truncated stay that way. Use [`Vfsi::vopen`]
     /// to keep each handle or error and decide how to proceed.
-    fn open_batch(&self, requests: &[OpenOp]) -> BatchResult<Vec<Self::File>> {
-        let outcomes = self
-            .vopen(requests)
-            .map_err(crate::IndexedError::unattributed)?;
-        let bad_count = outcomes.len() != requests.len();
+    fn open_batch(&self, ops: &[OpenOp]) -> BatchResult<Vec<Self::File>> {
+        let outcomes = self.vopen(ops).map_err(crate::IndexedError::unattributed)?;
+        let bad_count = outcomes.len() != ops.len();
         if !bad_count && outcomes.iter().all(|result| result.is_ok()) {
             return Ok(outcomes
                 .into_iter()
@@ -1393,7 +1441,7 @@ pub trait VfsiExt: Vfsi {
     ///     .map_err(vfsi_core::IndexedError::unattributed)?;
     /// let writes = [WriteOp::at(&file, 0, b"complete contents")];
     /// let options = WriteOptions::new().with_write_all(true);
-    /// let result = fs.write_batch(&writes, options);
+    /// let result = fs.write_batch(writes, options);
     /// let close = file.close().map_err(vfsi_core::IndexedError::unattributed);
     /// result?;
     /// close?;
@@ -1595,8 +1643,8 @@ pub trait VfsiExt: Vfsi {
     ///
     /// This calls [`Vfsi::vmkdir`] once and returns the first error in input order. Later
     /// directories may already exist after a failure. There is no retry or rollback.
-    fn create_dir_batch(&self, directories: &[CreateDirOp<impl AsRef<Path>>]) -> BatchResult<()> {
-        crate::internal::collect_unit(self.vmkdir(directories), directories.len())
+    fn create_dir_batch(&self, ops: &[CreateDirOp<impl AsRef<Path>>]) -> BatchResult<()> {
+        crate::internal::collect_unit(self.vmkdir(ops), ops.len())
     }
 
     /// Create a directory and any missing parents.
@@ -2145,11 +2193,8 @@ pub trait VfsiExt: Vfsi {
     ///
     /// This calls [`Vfsi::vsetattrs`] once and returns the first error in input order. Later
     /// changes may already have taken effect. Check the results before retrying.
-    fn set_attrs_batch(
-        &self,
-        updates: &[SetAttrsOp<impl AsTarget<Self::File>>],
-    ) -> BatchResult<()> {
-        crate::internal::collect_unit(self.vsetattrs(updates), updates.len())
+    fn set_attrs_batch(&self, ops: &[SetAttrsOp<impl AsTarget<Self::File>>]) -> BatchResult<()> {
+        crate::internal::collect_unit(self.vsetattrs(ops), ops.len())
     }
 
     // Work with links -------------------------------------------------------------

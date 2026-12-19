@@ -16,7 +16,7 @@ fn writes<C: Vfsi>(fs: &C) {
     assert_eq!(op.data().as_ptr(), payload.as_ptr());
     assert_eq!(op.offset(), 3);
     let results = fs
-        .write_batch(&[op, WriteOp::at(&files[1], 0, b"abc")], Default::default())
+        .write_batch([op, WriteOp::at(&files[1], 0, b"abc")], Default::default())
         .unwrap();
     assert_eq!(
         results
@@ -30,7 +30,7 @@ fn writes<C: Vfsi>(fs: &C) {
         0
     );
     fs.write_batch(
-        &[
+        [
             WriteOp::at(&files[1], 0, b"first"),
             WriteOp::at(&files[1], 2, b"XX"),
         ],
@@ -39,11 +39,37 @@ fn writes<C: Vfsi>(fs: &C) {
     .unwrap();
     assert_eq!(fs.read_files(&["/b"]).unwrap(), [b"fiXXt".to_vec()]);
     fs.write_batch(
-        &[WriteOp::at(&files[0], 0, b"")],
+        [WriteOp::at(&files[0], 0, b"")],
         vnfs::files::WriteOptions::new().with_write_all(true),
     )
     .unwrap();
     fs.close_files(files).unwrap();
+}
+
+#[test]
+fn write_batches_accept_owned_and_borrowed_operations() {
+    let root = tempfile::tempdir().unwrap();
+    let fs = vnfs::posix::Posix::new(root.path()).unwrap();
+    let file = fs.create("/output").unwrap();
+    let options = vnfs::files::WriteOptions::new().with_write_all(true);
+    let op = |offset| WriteOp::at(&file, offset, b"x");
+
+    fs.write_batch([op(0)], options).unwrap();
+    let writes = vec![op(1), op(2)];
+    fs.write_batch(&writes[..1], options).unwrap();
+    assert_eq!(fs.read("/output").unwrap(), b"xx");
+    fs.write_batch(writes, options).unwrap();
+
+    fs.vwrite([op(3)], options).unwrap()[0].as_ref().unwrap();
+    let writes = vec![op(4), op(5)];
+    fs.vwrite(&writes[..1], options).unwrap()[0]
+        .as_ref()
+        .unwrap();
+    assert_eq!(fs.read("/output").unwrap(), b"xxxxx");
+    for result in fs.vwrite(writes, options).unwrap() {
+        result.unwrap();
+    }
+    assert_eq!(fs.read("/output").unwrap(), b"xxxxxx");
 }
 
 #[test]
@@ -65,14 +91,14 @@ fn strict_complete_writes_preserve_healthy_effects_around_rejected_inputs() {
     let other = vnfs::posix::Posix::new(root.path()).unwrap();
     let file = fs.create("/a").unwrap();
     fs.write_batch(
-        &[WriteOp::at(&file, 0, b"keep")],
+        [WriteOp::at(&file, 0, b"keep")],
         vnfs::files::WriteOptions::new().with_write_all(true),
     )
     .unwrap();
     let foreign = other.create("/b").unwrap();
     let error = fs
         .write_batch(
-            &[
+            [
                 WriteOp::at(&file, 0, b"bad!"),
                 WriteOp::at(&foreign, 0, b""),
             ],
@@ -82,7 +108,7 @@ fn strict_complete_writes_preserve_healthy_effects_around_rejected_inputs() {
     assert_eq!(error.index(), Some(1));
     let error = fs
         .write_batch(
-            &[
+            [
                 WriteOp::at(&file, 0, b"bad!"),
                 WriteOp::at(&file, u64::MAX, b"xx"),
             ],
@@ -104,7 +130,7 @@ fn strict_complete_writes_preserve_healthy_effects_around_rejected_inputs() {
     closed.try_close().unwrap();
     assert_eq!(
         fs.write_batch(
-            &[WriteOp::at(&file, 0, b"bad!"), WriteOp::at(&closed, 0, b"")],
+            [WriteOp::at(&file, 0, b"bad!"), WriteOp::at(&closed, 0, b"")],
             vnfs::files::WriteOptions::new().with_write_all(true)
         )
         .unwrap_err()
@@ -221,7 +247,7 @@ fn stable_targets<C: Vfsi>(fs: &C, other: &C) {
     use vnfs::directory::SetAttrsOp;
     use vnfs::files::{FileHandle, Target};
     let file = fs.create("/original").unwrap();
-    fs.write_batch(&[WriteOp::at(&file, 0, b"original")], Default::default())
+    fs.write_batch([WriteOp::at(&file, 0, b"original")], Default::default())
         .unwrap();
     let foreign = other.create("/foreign").unwrap();
     let targets = [ChangingTarget::new(

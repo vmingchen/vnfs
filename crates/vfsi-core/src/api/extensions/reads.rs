@@ -1,10 +1,24 @@
-use super::{BatchResult, Vfsi};
+use super::{BatchResult, Path, Vfsi};
+use crate::api::{ReadOp, ReadOptions, ReadOutput};
 
-pub(super) fn read_batch<'a, F: Vfsi + ?Sized>(
+pub(super) fn read_files<F: Vfsi + ?Sized, T>(
     fs: &F,
-    ops: impl IntoIterator<Item = crate::api::ReadOp<'a, F::File>>,
-    options: crate::api::ReadOptions,
-) -> BatchResult<Vec<crate::api::ReadOutput>> {
+    paths: &[impl AsRef<Path>],
+    options: ReadOptions,
+    convert: impl Fn(usize, Vec<u8>) -> std::io::Result<T>,
+) -> BatchResult<Vec<T>> {
+    let ops = paths.iter().map(ReadOp::whole);
+    read_batch(fs, ops, options, |index, read| {
+        convert(index, read.into_data().expect("validated whole-file read"))
+    })
+}
+
+pub(super) fn read_batch<'a, F: Vfsi + ?Sized, T>(
+    fs: &F,
+    ops: impl IntoIterator<Item = ReadOp<'a, F::File>>,
+    options: ReadOptions,
+    convert: impl Fn(usize, ReadOutput) -> std::io::Result<T>,
+) -> BatchResult<Vec<T>> {
     use super::super::read::ReadBounds;
 
     let mut count = 0;
@@ -43,12 +57,14 @@ pub(super) fn read_batch<'a, F: Vfsi + ?Sized>(
         .into_iter()
         .chain(rest)
         .flat_map(|run| std::iter::repeat_n(run, run.run_len()));
-    let reads = crate::internal::collect_checked(Ok(outcomes), count, |_, read| {
+    // Convert each success before checking later outcomes to preserve error order.
+    let reads = crate::internal::collect_checked(Ok(outcomes), count, |index, read| {
         bounds
             .next()
             .expect("validated read outcome count")
             .check_success(read, &mut remaining)
             .map_err(crate::OpError::into_cause)
+            .and_then(|read| convert(index, read))
     })?;
     if requested.is_none_or(|bytes| bytes > budget) {
         return Err(crate::IndexedError::unattributed(
@@ -56,4 +72,18 @@ pub(super) fn read_batch<'a, F: Vfsi + ?Sized>(
         ));
     }
     Ok(reads)
+}
+
+pub(super) fn decode_utf8(
+    bytes: Vec<u8>,
+    operation: &'static str,
+    path: impl AsRef<Path>,
+) -> std::io::Result<String> {
+    String::from_utf8(bytes).map_err(|error| {
+        crate::internal::errors::with_context(
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error()),
+            operation,
+            path.as_ref(),
+        )
+    })
 }

@@ -172,13 +172,14 @@ macro_rules! __vfsi_client_methods {
         }
         fn vwrite<'a>(
             &self,
-            requests: &[vfsi_core::api::WriteOp<'a, Self::File>],
+            ops: impl AsRef<[vfsi_core::api::WriteOp<'a, Self::File>]>,
             options: vfsi_core::api::WriteOptions,
         ) -> vfsi_core::VecResult<WriteOutput> {
+            let ops = ops.as_ref();
             let result = if options.write_all() {
-                ($vwrite_all_native)($write_receiver(self), requests)
+                ($vwrite_all_native)($write_receiver(self), ops)
             } else {
-                ($vwrite_native)($write_receiver(self), requests)
+                ($vwrite_native)($write_receiver(self), ops)
             };
             $crate::application::public_write_results(result)
         }

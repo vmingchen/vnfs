@@ -108,10 +108,7 @@ fn buffered_writes_report_unstable_until_explicit_sync() {
             )])
             .unwrap();
         let results = fs
-            .write_batch(
-                &[WriteOp::at(&files[0], 0, b"payload")],
-                WriteOptions::new(),
-            )
+            .write_batch([WriteOp::at(&files[0], 0, b"payload")], WriteOptions::new())
             .unwrap();
         assert_eq!(results[0].bytes_written, 7);
         assert!(
@@ -310,7 +307,7 @@ fn indexed_cqe_failure_drains_other_requests_and_ring_remains_usable() {
     assert_eq!(std::fs::read(root.path().join("b")).unwrap(), b"old");
     assert_eq!(std::fs::read(root.path().join("c")).unwrap(), b"new");
     assert_eq!(
-        fs.write_batch(&[writes[0]], Default::default()).unwrap()[0].bytes_written,
+        fs.write_batch([writes[0]], Default::default()).unwrap()[0].bytes_written,
         3
     );
     fs.close_files(files).unwrap();
@@ -357,7 +354,7 @@ fn independent_writes_continue_across_errors_with_queue_and_byte_limits() {
         assert_eq!(stats.waves, if depth == 1 { 3 } else { 2 });
         assert!(stats.peak_bytes <= budget as u64);
         assert_eq!(
-            fs.write_batch(&[writes[0]], Default::default()).unwrap()[0].bytes_written,
+            fs.write_batch([writes[0]], Default::default()).unwrap()[0].bytes_written,
             3
         );
         fs.close_files(files).unwrap();
@@ -377,7 +374,7 @@ fn overlapping_alias_writes_keep_order_instead_of_racing() {
         ])
         .unwrap();
     fs.write_batch(
-        &[
+        [
             WriteOp::at(&files[0], 0, b"AAAA"),
             WriteOp::at(&files[1], 2, b"BBBB"),
         ],

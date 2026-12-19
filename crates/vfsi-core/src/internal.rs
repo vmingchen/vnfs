@@ -497,11 +497,11 @@ pub(crate) fn collect_unit(
     collect_vec_result(results, expected).map(drop)
 }
 
-pub(crate) fn collect_checked<T>(
+pub(crate) fn collect_checked<T, U>(
     results: crate::VecResult<T>,
     expected: usize,
-    mut validate: impl FnMut(usize, T) -> crate::VfResult<T>,
-) -> Result<Vec<T>, crate::IndexedError> {
+    mut validate: impl FnMut(usize, T) -> crate::VfResult<U>,
+) -> Result<Vec<U>, crate::IndexedError> {
     let results = results.map_err(crate::IndexedError::unattributed)?;
     if results.len() != expected {
         return Err(crate::IndexedError::unattributed(

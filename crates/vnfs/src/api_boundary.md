@@ -154,7 +154,7 @@ fn borrowed(fs: &impl Vfsi) {
     let file = fs.create("/output").unwrap();
     let ops = [WriteOp::at(&file, 0, b"hello")];
     drop(file);
-    let _ = fs.vwrite(&ops, Default::default());
+    let _ = fs.vwrite(ops, Default::default());
 }
 ```
 

@@ -1185,7 +1185,7 @@ fn native_client_covers_idiomatic_file_and_namespace_workflows() {
     assert_eq!(
         client
             .write_batch(
-                &[vnfs::files::WriteOp::at(&file, 1, b"a")],
+                [vnfs::files::WriteOp::at(&file, 1, b"a")],
                 Default::default()
             )
             .unwrap()[0]
