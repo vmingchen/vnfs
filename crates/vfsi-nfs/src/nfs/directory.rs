@@ -164,8 +164,8 @@ pub(super) enum RmTask {
         root: usize,
         expand: bool,
     },
-    /// Scan one READDIR page. After a mutating pass reaches EOF, verify from
-    /// cookie zero so entries skipped by changing directory cookies are found.
+    /// Scan one READDIR page. Continue decides whether to verify from cookie
+    /// zero or let the final REMOVE check that the directory is empty.
     Enter {
         dir: RemoveDir,
         cookie: DirCookie,

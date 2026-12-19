@@ -2149,6 +2149,12 @@ fn live_tree_remove_rejects_auto_root_below_nfs_export() {
     require_live_direct_route(&client, Path::new("/"));
 
     assert!(client.vopen_dirs(&[""]).unwrap()[0].is_err());
+    for (from, to) in [("", "/moved"), ("/remove", "")] {
+        assert_eq!(
+            client.rename(from, to).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
     assert_eq!(
         client.empty_tree("").unwrap_err().kind(),
         std::io::ErrorKind::InvalidInput

@@ -692,6 +692,8 @@ impl VectorBackend for SmbVecFs {
         let mut dependency_paths = Vec::with_capacity(pairs.len() * 2);
         for (index, (source, destination)) in pairs.iter().enumerate() {
             let request = (|| {
+                vfsi_core::path::validate_entry_operand(source)?;
+                vfsi_core::path::validate_entry_operand(destination)?;
                 let source_path = self.file_path(source)?;
                 let destination_path = self.file_path(destination)?;
                 let source = self.path_string(&source_path)?;
@@ -833,6 +835,7 @@ impl VectorBackend for SmbVecFs {
         let mut prepared = Vec::new();
         for (index, file) in files.iter().enumerate() {
             let request = (|| {
+                vfsi_core::path::validate_entry_operand(file)?;
                 let path = self.file_path(file)?;
                 let wire = self.path_string(&path)?;
                 let create = mutation_create_request(self.open_request(&wire, libc::O_RDONLY)?);

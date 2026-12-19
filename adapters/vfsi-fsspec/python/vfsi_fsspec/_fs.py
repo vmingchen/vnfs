@@ -9588,8 +9588,16 @@ class VfsiFileSystem(AbstractFileSystem):
         else:
             self._client.remove_many(paths)
 
+    def _mutation_path(self, path, index=None):
+        # An empty spelling normalizes to "/", which may select an entire
+        # configured prefix. Keep explicit "/" distinct.
+        path = _path_string(path)
+        if path == "":
+            raise _oserror(errno.EINVAL, path, index=index)
+        return self._checked_strip_protocol(path)
+
     def rmdir(self, path):
-        internal = self._checked_strip_protocol(path)
+        internal = self._mutation_path(path)
         # Use the same capability-aware metadata path as rm and makedirs:
         # NFS/local retain no-follow semantics; SMB has no LSTAT capability.
         stats, errors = self._client.lstat_many([self._native_path(internal)])
@@ -9609,9 +9617,9 @@ class VfsiFileSystem(AbstractFileSystem):
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
         if isinstance(path, (str, os.PathLike)):
-            paths = [self._checked_strip_protocol(path)]
+            paths = [self._mutation_path(path)]
         else:
-            paths = [self._checked_strip_protocol(p) for p in path]
+            paths = [self._mutation_path(p, i) for i, p in enumerate(path)]
         if recursive:
             for index, internal in enumerate(paths):
                 if posixpath.normpath(self._native_path(internal)) == "/":
@@ -9842,12 +9850,12 @@ class VfsiFileSystem(AbstractFileSystem):
             ):
                 raise ValueError("path1 and path2 must both be lists of equal length")
             pairs = [
-                (self._checked_strip_protocol(a), self._checked_strip_protocol(b))
-                for a, b in zip(path1, path2)
+                (self._mutation_path(a, i), self._mutation_path(b, i))
+                for i, (a, b) in enumerate(zip(path1, path2))
             ]
         else:
-            src = self._checked_strip_protocol(path1)
-            dst = self._checked_strip_protocol(path2)
+            src = self._mutation_path(path1)
+            dst = self._mutation_path(path2)
             # Same-path moves still reach rename so a missing source cannot
             # report success. Do not reinterpret that directory as its child.
             if src != dst and self.isdir(dst):

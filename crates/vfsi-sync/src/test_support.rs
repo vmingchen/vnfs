@@ -1015,6 +1015,22 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
     fs.chdir(Path::new(&sub)).expect("chdir");
     assert_eq!(fs.getcwd().file_name(), Some(Path::new("sub").as_os_str()));
 
+    // Empty names must not resolve to the current directory.
+    let empty = FileOperand::from_path("");
+    let sibling = FileOperand::from_path(&format!("{dir}/renamed-cwd"));
+    let renames = fs
+        .vrename_impl(&[(empty.clone(), sibling.clone()), (sibling, empty.clone())])
+        .unwrap();
+    assert_eq!(renames.len(), 2);
+    let removals = fs.vremove_impl(&[empty]).unwrap();
+    assert_eq!(removals.len(), 1);
+    for result in renames.into_iter().chain(removals) {
+        let error = result.unwrap_err();
+        assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+        assert_eq!(error.cause().kind(), std::io::ErrorKind::InvalidInput);
+    }
+    assert!(fs.exists_impl(Path::new(&sub)).unwrap());
+
     // Generic recursive removal requires no-follow metadata. Backends without
     // LSTAT must reject it without changing the tree.
     if capabilities.contains(Capabilities::LSTAT) {

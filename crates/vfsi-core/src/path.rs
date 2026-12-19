@@ -51,6 +51,21 @@ pub fn path_bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
 }
 
+/// Validate rename and removal operands before resolving relative paths.
+/// An empty spelling must not select the working directory.
+#[doc(hidden)]
+pub fn validate_entry_operand(file: &crate::FileOperand) -> std::io::Result<()> {
+    if let Some(path) = file.path() {
+        if path.as_os_str().is_empty() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        if terminal_dot(path) {
+            return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+        }
+    }
+    Ok(())
+}
+
 /// Check the original entry spelling before lexical normalization erases
 /// a final dot or resolves a parent component.
 #[doc(hidden)]

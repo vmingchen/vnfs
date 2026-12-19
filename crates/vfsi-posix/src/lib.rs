@@ -372,10 +372,9 @@ impl PosixBackend {
         Ok(files
             .iter()
             .map(|file| {
+                vfsi_core::path::validate_entry_operand(file).map_err(OpError::not_attempted)?;
                 let relative = self.vf_path(file).map_err(OpError::not_attempted)?;
-                if relative.as_os_str().is_empty()
-                    || file.path().is_some_and(vfsi_core::path::terminal_dot)
-                {
+                if relative.as_os_str().is_empty() {
                     return Err(OpError::not_attempted(std::io::Error::from_raw_os_error(
                         libc::EBUSY,
                     )));
@@ -3183,11 +3182,8 @@ impl VectorBackend for PosixBackend {
             .enumerate()
             .map(|(index, (src, dst))| {
                 let paths = (|| {
-                    if src.path().is_some_and(vfsi_core::path::terminal_dot)
-                        || dst.path().is_some_and(vfsi_core::path::terminal_dot)
-                    {
-                        return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
-                    }
+                    vfsi_core::path::validate_entry_operand(src)?;
+                    vfsi_core::path::validate_entry_operand(dst)?;
                     let source_path = self.vf_path(src)?;
                     let destination_path = self.vf_path(dst)?;
                     let mut source = self.no_follow_path(&self.root.join(&source_path))?;

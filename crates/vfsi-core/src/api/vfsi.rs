@@ -643,7 +643,7 @@ pub trait Vfsi {
     /// Rename path pairs using one replacement or exchange policy.
     ///
     /// Each pair uses the selected [`RenameMode`](crate::api::RenameMode). Both paths must be
-    /// in this client’s namespace. Backends reject unsupported atomic guarantees before
+    /// nonempty and in this client’s namespace. Backends reject unsupported atomic guarantees before
     /// mutation. They never emulate an atomic rename with a separate check.
     ///
     /// Results follow input order. Completed renames stand even if another pair fails. Renames
@@ -678,7 +678,7 @@ pub trait Vfsi {
     /// `Entry` removes files, symlinks and empty directories. `EntryOrTree` also
     /// removes nonempty trees. `File` rejects directories. `Directory`, `Tree`
     /// and `Contents` require directory roots. Only `Contents` keeps the root.
-    /// Recursive modes reject an empty path. Use an explicit path such as
+    /// All modes reject an empty path. Use an explicit path such as
     /// `.` to empty the working directory with `RemoveMode::Contents`.
     /// Final symlinks are never followed during type checks. Path-based
     /// backends can resolve names again during removal.

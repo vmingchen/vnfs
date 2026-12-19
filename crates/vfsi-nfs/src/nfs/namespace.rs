@@ -110,9 +110,7 @@ impl NfsVecFs {
     }
 
     fn server_vf_entry_path(&self, file: &FileOperand) -> VfResult<PathBuf> {
-        if file.path().is_some_and(vfsi_core::path::terminal_dot) {
-            return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
-        }
+        vfsi_core::path::validate_entry_operand(file)?;
         self.server_entry_path(self.server_vf_path(file)?)
     }
 

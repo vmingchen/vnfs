@@ -559,7 +559,10 @@ impl Auto {
         mounts: &MountTable,
     ) -> (Resolved, Resolved) {
         // Projection must preserve the original spelling of both operands.
-        if vfsi_core::path::requires_directory(from) || vfsi_core::path::requires_directory(to) {
+        if [from, to]
+            .iter()
+            .any(|path| path.as_os_str().is_empty() || vfsi_core::path::requires_directory(path))
+        {
             return (Resolved::posix(from), Resolved::posix(to));
         }
         let source = self.resolve_entry(from, mounts);

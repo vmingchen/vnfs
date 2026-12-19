@@ -727,6 +727,22 @@ def test_recursive_rm_can_delete_a_prefixed_presentation_root(tmp_path):
         root="folder",
         skip_instance_cache=True,
     ) as fs:
+        for operand in ("", ["/child", ""]):
+            with pytest.raises(OSError) as caught:
+                fs.rm(operand, recursive=True)
+            assert caught.value.errno == errno.EINVAL
+            if isinstance(operand, list):
+                assert caught.value.index == 1
+            assert (prefix / "child").read_bytes() == b"remove"
+        for action in (
+            fs.rmdir,
+            fs.rm_file,
+            lambda p: fs.mv(p, "/other"),
+            lambda p: fs.mv("/child", p),
+        ):
+            with pytest.raises(OSError) as caught:
+                action("")
+            assert caught.value.errno == errno.EINVAL
         fs.rm("/", recursive=True)
     assert not prefix.exists()
     assert (dummy_root / "keep").read_bytes() == b"preserve"

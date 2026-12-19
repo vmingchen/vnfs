@@ -661,7 +661,6 @@ inputs remain distinct; successful synchronization of another input is retained.
 The existing singular `sync_data` and `sync_all` conveniences delegate to
 that vector engine.
 
-
 Use `ensure_empty_tree` to create a missing directory or recursively empty
 an existing one. Its parent must exist. Files and final symlinks are rejected.
 
@@ -684,10 +683,11 @@ can return `Unsupported`.
 
 The NFS path remover holds resolved directory filehandles for the call;
 the scalar extension does not collect directory contents itself.
-The NFS remover processes
-one bounded READDIR reply at a time (32 KiB by default), advances through the
-current pass, and verifies from the beginning after a mutating pass. If a server
-invalidates a continuation cookie, it restarts the scan.
+Each NFS READDIR page is limited to 32 KiB. After removing entries, the
+client scans again from the beginning if it kept the directory root or used
+multiple pages. For a single-page directory scheduled for deletion, the final
+REMOVE checks that it is empty. If a server invalidates a continuation cookie
+after a mutation in the same pass, the client restarts the scan.
 
 The SMB backend exposes `SmbConnectOptions` through
 `SmbVecFs::connect_with_options`. Connect setup and ordinary requests have
