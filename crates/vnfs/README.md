@@ -12,6 +12,9 @@ or listing directories with metadata.
 
 Connect directly to the server from Rust without a kernel mount.
 
+The vector API builds on the FAST'17 paper
+[vNFS: Maximizing NFS Performance with Compounds and Vectorized I/O][fast].
+
 ## Try it
 
 ```toml
@@ -143,9 +146,6 @@ In async applications, run them on a bounded pool of blocking workers.
 - [Resource limits and mount routing][operations] covers the default 16 MiB
   read budget per batch and connecting through an existing Linux mount.
   Direct clients and the kernel maintain separate caches.
-
-The vector API builds on the FAST'17 paper
-[vNFS: Maximizing NFS Performance with Compounds and Vectorized I/O][fast].
 
 ## License
 
