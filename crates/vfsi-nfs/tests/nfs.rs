@@ -3266,6 +3266,33 @@ fn raw_open_outcome_fixture(label: &str) -> Option<(NfsClient, vfsi_nfs::client:
 
 #[cfg(feature = "test-faults")]
 #[test]
+fn lookup_many_preserves_valid_siblings_around_invalid_names() {
+    let Some((mut client, directory, name)) = raw_open_outcome_fixture("lookup") else {
+        return;
+    };
+    let root = raw_open_root(&mut client);
+    let invalid = (root.clone(), b"bad\0name".to_vec());
+    let valid = (root.clone(), name.as_bytes().to_vec());
+    let _ = vfsi_nfs::compound::thread_compound_stats();
+    let results = client
+        .lookup_many(&[valid.clone(), invalid.clone(), valid])
+        .unwrap();
+    assert_eq!(vfsi_nfs::compound::thread_compound_stats().0, 1);
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].as_ref().unwrap(), &directory);
+    assert_eq!(
+        results[1].as_ref().err(),
+        Some(&nfsv41_sys::nfsstat4_NFS4ERR_INVAL)
+    );
+    assert_eq!(results[2].as_ref().unwrap(), &directory);
+    let results = client.lookup_many(&[invalid]).unwrap();
+    assert!(results[0].is_err());
+    assert_eq!(vfsi_nfs::compound::thread_compound_stats().0, 0);
+    client.remove(&root, &name).unwrap();
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
 fn raw_open_outcomes_keep_successful_owners_around_a_failed_input_without_replay() {
     use vfsi_core::FailureState;
     let Some((mut client, directory, name)) = raw_open_outcome_fixture("siblings") else {

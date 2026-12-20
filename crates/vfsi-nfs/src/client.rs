@@ -18,7 +18,6 @@ use crate::planner::{
     recovery_action, resource_rejected_before_mutation,
 };
 use crate::session::Session;
-
 use vfsi_core::{RpcError, RpcResult};
 mod completion;
 pub(crate) use completion::finish_slots;
@@ -2038,6 +2037,10 @@ impl NfsClient {
             let mut c = Compound::new();
             c.tag(b"lookupv");
             for (caller, (dir, name)) in ops[cursor..end].iter().enumerate() {
+                if name.contains(&0) {
+                    out[cursor + caller] = Some(Err(nfsstat4_NFS4ERR_INVAL));
+                    continue;
+                }
                 map.begin(cursor + caller);
                 c.putfh(&dir.as_nfs_fh());
                 c.lookup(name);
@@ -2045,11 +2048,14 @@ impl NfsClient {
                 map.note_ops(3);
                 map.end();
             }
-            if !self.compound_request_fits(&c)? && end - cursor > 1 {
+            let Some(&(first, _, _)) = map.ranges.first() else {
+                cursor = end;
+                continue;
+            };
+            if !self.compound_request_fits(&c)? && map.ranges.len() > 1 {
                 max_items = (end - cursor) / 2;
                 continue;
             }
-            max_items = usize::MAX;
             let res = self.call_compound_with_safety(&mut c, RequestSafety::ReadOnly)?;
             let report = map.analyze(&res).map_err(|error| {
                 RpcError::transport_with_kind(
@@ -2062,11 +2068,12 @@ impl NfsClient {
                 if matches!(
                     status,
                     nfsstat4_NFS4ERR_TOO_MANY_OPS | nfsstat4_NFS4ERR_RESOURCE
-                ) && end - cursor > 1
+                ) && map.ranges.len() > 1
                 {
+                    max_items = (end - cursor) / 2;
                     continue;
                 }
-                return Err(RpcError::op(cursor, status));
+                return Err(RpcError::op(first, status));
             }
             for &(caller, start, _) in map.completed_ranges(&report) {
                 out[caller] = Some(Ok(NfsFh::from_nfs_fh(res.getfh(start + 2))));
@@ -2075,8 +2082,9 @@ impl NfsClient {
                 if matches!(
                     failure.status,
                     nfsstat4_NFS4ERR_TOO_MANY_OPS | nfsstat4_NFS4ERR_RESOURCE
-                ) && end - cursor > 1
+                ) && map.ranges.len() > 1
                 {
+                    max_items = (end - cursor) / 2;
                     cursor = failure.caller;
                     continue;
                 }
@@ -2085,6 +2093,7 @@ impl NfsClient {
             } else {
                 cursor = end;
             }
+            max_items = usize::MAX;
         }
         out.into_iter()
             .enumerate()

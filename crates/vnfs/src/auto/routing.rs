@@ -602,8 +602,7 @@ impl Auto {
         use vfsi_core::path::{normalize_bytes, path_bytes, path_from_bytes};
         use vfsi_posix::open_rooted_path;
 
-        let rooted = |path: &Path| path_from_bytes(&normalize_bytes(path_bytes(path)));
-        let mut path = rooted(path);
+        let mut path = path_from_bytes(&normalize_bytes(path_bytes(path)));
         for _ in 0..=40 {
             // Resolve ancestors with the same rooted kernel lookup as Local.
             // For a final link, mirror Local's absolute and relative rebasing
@@ -618,7 +617,8 @@ impl Auto {
                 }
                 let target = fs::read_link(entry).ok()?;
                 path = if target.is_absolute() {
-                    rooted(&target)
+                    // The kernel resolves symlinks before subsequent ".." components.
+                    target.strip_prefix("/").ok()?.to_path_buf()
                 } else {
                     parent.join(target)
                 };
@@ -971,6 +971,24 @@ pub(super) fn parse_mount(line: &[u8]) -> Option<MountSpec> {
         server: info.server.into_boxed_str(),
         minor: info.minor,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn rooted_copy_probe_preserves_intermediate_symlinks_in_absolute_targets() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path();
+    fs::create_dir_all(base.join("nested/dir")).unwrap();
+    fs::create_dir(base.join("nested/destination")).unwrap();
+    symlink("/nested/dir", base.join("alias")).unwrap();
+    symlink("/alias/../destination/new", base.join("link")).unwrap();
+    let client = Auto::new(base).unwrap();
+    let mount = path_mount_id(base).unwrap();
+    assert_eq!(client.rooted_mount_id(Path::new("link"), true), Some(mount));
+    symlink("/missing/../new", base.join("broken")).unwrap();
+    assert_eq!(client.rooted_mount_id(Path::new("broken"), true), None);
 }
 
 #[cfg(test)]
