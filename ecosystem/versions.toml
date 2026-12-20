@@ -33,7 +33,7 @@ vsmb = { version = "0.1.18", revision = "38db574dd4a16b5cde72966c3a8b460834ea6cb
 vsmbfs = { version = "0.1.17", revision = "38db574dd4a16b5cde72966c3a8b460834ea6cb7" }
 
 [ports]
-coreutils = "b59acf775d6d939090253031a1865d9064e53acd"
+coreutils = "523134ac7034212c648a40fcc3ea0b0cb3d0f5c4"
 findutils = "591662ee051a94ceb41f0f9a30fb71629ff978d8"
 git = "83eef91e4b7daa6f310b5956c6f0617e7d7847b7"
 rsync = "feaf952ecb48f272ba08a77ef3e8aaa7fc825bdc"
