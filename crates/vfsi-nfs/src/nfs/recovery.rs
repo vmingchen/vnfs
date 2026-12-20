@@ -127,7 +127,10 @@ impl NfsVecFs {
         Self::connect_with_timeouts(host, None, Duration::from_secs(10), Duration::from_secs(5))
     }
 
-    /// Connect using an explicit NFS minor version (2 enables server COPY).
+    /// Connect using an explicit NFS minor version.
+    ///
+    /// To attempt server-side COPY, select minor version 2 and enable the
+    /// `server-copy` Cargo feature. See [`Self::server_copy_enabled`].
     pub fn connect_minor(host: &str, minorversion: u32) -> VfResult<NfsVecFs> {
         Self::connect_with_timeouts(
             host,
