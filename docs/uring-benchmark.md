@@ -10,9 +10,9 @@ records the later retained-handle batching and read-planning changes.
 ## Summary and provenance
 
 The current executor defaults to ring I/O, a 256-entry queue, and a 2 MiB byte
-window. `cached_reads(true)` and `syscall_writes(true)` remain explicit opt-ins;
+window. `with_cached_reads(true)` and `with_syscall_writes(true)` remain explicit opt-ins;
 the adaptive measurements must not be advertised as ring-only results. Verify
-defaults in [`vfsi-uring::Options`](../crates/vfsi-uring/src/lib.rs) when tuning.
+defaults in [`vfsi_uring::Options`](../crates/vfsi-uring/src/lib.rs) when tuning.
 
 - The initial tables use caller-provided read buffers. The later
   [owned small-read experiment](#bounded-owned-small-read-fast-path) includes
@@ -220,10 +220,10 @@ and fsync. This measures buffered overwrites, not durable disk throughput.
 ## All-workload follow-up: opt-in adaptive execution
 
 The adaptive implementation landed with the ring-only default and two explicit switches:
-`cached_reads(true)` requires two full probe hits per cohort of 16 small reads
+`with_cached_reads(true)` requires two full probe hits per cohort of 16 small reads
 before using ordinary positional syscalls; the first miss sends the
 remaining reads through bounded ring waves. Large reads always use the ring.
-`syscall_writes(true)` uses the existing ordered write executor rather than
+`with_syscall_writes(true)` uses the existing ordered write executor rather than
 paying for worker scheduling and an extra scratch copy. This is a hybrid
 execution policy, **not a claim that pure io_uring beats POSIX at everything**.
 

@@ -37,7 +37,7 @@ for outcome in results {
 # }
 ```
 
-`vfsi-uring::connect` provides the same `Vfsi`/`VfsiExt` API as a standalone
+`vfsi_uring::connect` provides the same `Vfsi`/`VfsiExt` API as a standalone
 crate. `vnfs::uring::Uring` keeps backend handles opaque. Neither needs Tokio.
 
 Whole-file path reads (`ReadOp::whole`) retain open handles in queue-sized

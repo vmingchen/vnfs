@@ -472,6 +472,7 @@ uses private network and mount namespaces and runs the server unprivileged.
 ./scripts/test-vnfs-server.sh large
 ./scripts/test-vnfs-server.sh sparse
 ./scripts/test-vnfs-server.sh xattr
+./scripts/test-vnfs-server.sh posix-acl
 ./scripts/test-vnfs-server.sh offload
 ./scripts/test-vnfs-server.sh delegation
 ./scripts/test-vnfs-server.sh pnfs
@@ -487,8 +488,8 @@ The copy-clients mode requires server-side COPY through the C ABI and nfs4fs
 on NFSv4.2. It also checks ordered pipelined reads through nfs4fs. Like
 python-restart, it uses `VFSI_NFS_TEST_PYTHON` or the workspace's `.venv`.
 
-The first two modes exercise the Linux kernel and vNFS clients on both minor
-versions. The native-mount mode runs existing client regressions for mount
+The ro and rw modes exercise the Linux kernel and vNFS clients on NFSv4.1
+and NFSv4.2. The native-mount mode runs existing client regressions for mount
 discovery, subdirectory roots, reconnect, read-only enforcement, and no-follow
 SETATTR through separate writable and read-only mounts. It also verifies
 transfer safety across separately mounted NFS subtrees and bind aliases.
@@ -499,7 +500,7 @@ then reconnects and replays the same slot sequence. The checks verify the
 write verifier, file contents, and renamed inode. The restart mode reuses the
 same backing directory and verifies that the vNFS client reopens live file
 descriptors and preserves their read positions. The uncached mode checks
-lost CLOSE replies on both minor versions and lost COPY replies on NFSv4.2.
+lost CLOSE replies on NFSv4.1 and NFSv4.2 and lost COPY replies on NFSv4.2.
 The slots mode checks concurrent READs across connections and on a single
 connection, saturation and replay with eight and sixteen slots, and
 competing RENAME requests across slots. It also checks that SEQUENCE faults
@@ -511,7 +512,9 @@ The sparse mode checks hole punching, sparse seeks, short READ_PLUS replies,
 and DEALLOCATE fault injection. The xattr mode covers the four operations over
 raw RPC and a Linux mount, including pagination, read-only exports, and replay
 after SETXATTR reply loss. It checks FATTR4_NAMED_ATTR in GETATTR, READDIR,
-and VERIFY on NFSv4.1 and NFSv4.2. The offload mode checks COPY state IDs, replay, status,
+and VERIFY on NFSv4.1 and NFSv4.2. The posix-acl mode checks mode-only and
+unsupported ACL behavior, ACL mapping, writes, and creation on NFSv4.0,
+NFSv4.1, and NFSv4.2. The offload mode checks COPY state IDs, replay, status,
 cancellation, and immediate completion callback replay after reconnecting the
 backchannel. If the callback session is destroyed, the fixture can send an
 unacknowledged completion on another session for the same client.

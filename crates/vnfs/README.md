@@ -104,7 +104,7 @@ and call `read`. A single root can drive a whole traversal, so `tree`, `walk`,
   Use `remove_tree` to delete a whole tree or `empty_tree` to keep its root.
   For mixed inputs, use `vremove_with(&paths, RemoveMode::EntryOrTree)`.
 - **Per-file outcomes** — `vread_each` keeps successful reads available if another
-  input fails. It also accepts a mix of whole files and ranges.
+  input fails. Use `vread_ops_each` to mix whole files and ranges.
 - **Opening files** — pass a reusable `OpenOptions` value to `open_with`
   or `vopen_with`. Use `vopen_ops` for per-file flags.
 - **Repeated I/O** — open handles with `vopen_ops_each`, then use `ReadOp::range` or

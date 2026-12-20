@@ -359,7 +359,10 @@ class VfsiFileSystem(AbstractFileSystem):
         mode: str = "rb",
         block_size: Optional[int] = None,
         autocommit: bool = True,
+        cache_type: Optional[str] = None,
         cache_options: Optional[dict[str, Any]] = None,
+        write_buffering: Optional[bool] = None,
+        size: Optional[int] = None,
         **kwargs: Any,
     ) -> Union[VfsiFile, _DeferredWriteFile]: ...
     def open_many(

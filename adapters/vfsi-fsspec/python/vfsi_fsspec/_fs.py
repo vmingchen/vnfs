@@ -5655,7 +5655,8 @@ class VfsiFileSystem(AbstractFileSystem):
     max_paths: int or None
         Maximum number of directory paths retained by fsspec's ``DirCache``.
     read_all_max_total_bytes: int
-        Maximum aggregate bytes returned by one whole-file vector read.
+        Byte budget for a read, including whole files, ranges, and decoded data.
+        Batched reads share the budget across inputs.
     directory_max_entries: int
         Maximum entries materialized by one directory listing or tree walk.
     directory_max_path_bytes: int

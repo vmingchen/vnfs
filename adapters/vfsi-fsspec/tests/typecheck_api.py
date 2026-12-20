@@ -89,3 +89,8 @@ def file_opening(fs: VfsiFileSystem) -> None:
 def scalar_context_reads(fs: VfsiFileSystem) -> tuple[bytes, list[bytes]]:
     with fs.open("/a", "rb") as stream:
         return stream.read(), stream.readlines(None)
+
+
+def open_options(fs: VfsiFileSystem) -> None:
+    fs._open("/a", "rb", None, True, "none", {}, False, 4)
+    fs._open("/a", "rb", None, True, {})  # type: ignore[arg-type]

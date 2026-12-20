@@ -40,3 +40,7 @@ def invalid_close_shapes(wrapper: SmbClient, native: _native.NfsClient) -> None:
     wrapper.close(1)  # type: ignore[call-arg]
     native.close()  # type: ignore[call-arg]
     use_native_handles(wrapper)  # type: ignore[arg-type]
+
+
+def native_connection() -> _native.NfsClient:
+    return _native.NfsClient("host", backend="smb", share="data", auto_reconnect=False)

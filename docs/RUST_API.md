@@ -38,12 +38,12 @@ Connect directly to the destination NFS server/export to access a referred tree.
 
 ### Application traits
 
-`vfsi-core::api` owns `Vfsi`, `VfsiExt`, `ScalarExt`, `FileHandle`, and their portable
+`vfsi_core::api` owns `Vfsi`, `VfsiExt`, `ScalarExt`, `FileHandle`, and their portable
 requests, results, options, and traversal helpers. It depends on no backend,
 RPC library, or async runtime. `vnfs` re-exports these same types; its concrete
 NFS and mounted clients implement the core contract. `vfsi-sync` implements
 that contract for its generic backend client and owns optimized execution
-machinery. Application read/write types are under `vfsi-core::api`, separate
+machinery. Application read/write types are under `vfsi_core::api`, separate
 from the native backend operation types at the core crate root.
 
 The prelude exports `Vfsi` for primitives and `VfsiExt` for batches and
@@ -178,7 +178,7 @@ or delayed writes. Use `Posix` when kernel cache coordination is required.
 
 On Linux, `Nfs::from_mount(path)` constructs the same concrete `Nfs`
 from an existing NFS-mounted directory. `NfsBuilder::from_mount(path)` supports
-additional tuning. Shared discovery in `vfsi-nfs::mount` also serves nfs4fs's
+additional tuning. Shared discovery in `vfsi_nfs::mount` also serves nfs4fs's
 `mount=` constructor and the existing `Auto` router. It selects the actual
 covering mount ID, pins its TCP endpoint and root, verifies directory identity,
 and faithfully reproduces supported AUTH_SYS credentials. Read-only mounts
