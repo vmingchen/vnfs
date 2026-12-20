@@ -5,6 +5,11 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-20 — vnfs 0.0.52, VFSI 0.8.1, vfsi-c 0.3.36 and nfsv41-sys 0.1.24
+
+- Reject empty paths before removal, rename and directory acquisition to avoid
+  operating on the working directory. The C ABI remains v3.
+
 - Add `VfsiExt::ensure_empty_tree`, POSIX directory handles for anchored removal,
   and `RemoveOptions::with_parallelism`. Batch NFS sibling directory reads
   and avoid redundant single-page scans when deleting directory trees.

@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "vfsi-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bitfields",
  "bitflags",

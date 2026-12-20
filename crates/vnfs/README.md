@@ -16,7 +16,7 @@ Connect directly to the server from Rust without a kernel mount.
 
 ```toml
 [dependencies]
-vnfs = "0.0.51"
+vnfs = "0.0.52"
 ```
 
 On Ubuntu 24.04 or newer, install the Linux native build prerequisites:
