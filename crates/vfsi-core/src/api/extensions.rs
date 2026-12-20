@@ -103,8 +103,8 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | Method | Purpose |
 /// | --- | --- |
 /// | [`vread`](Self::vread) | Read multiple complete files as bytes in input order. |
-/// | [`vread_each`](Self::vread_each) | Keep one whole-file result per path. |
-/// | [`vread_with_each`](Self::vread_with_each) | Choose the shared read budget and keep each result. |
+/// | [`vread_each`](Self::vread_each) | Read whole files and keep each successful file alongside any errors. |
+/// | [`vread_with_each`](Self::vread_with_each) | Read whole files with one outcome per path under a shared byte limit. |
 /// | [`vread_with`](Self::vread_with) | Read multiple complete files under a shared byte budget. |
 /// | [`vread_to_string`](Self::vread_to_string) | Read multiple complete files as UTF-8 text in input order. |
 /// | [`vread_to_string_with`](Self::vread_to_string_with) | Read multiple UTF-8 files under a shared byte budget. |
@@ -117,7 +117,7 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | Method | Purpose |
 /// | --- | --- |
 /// | [`vwrite`](Self::vwrite) | Write several files directly from `(path, contents)` pairs. |
-/// | [`vwrite_each`](Self::vwrite_each) | Keep one result per whole-file write. |
+/// | [`vwrite_each`](Self::vwrite_each) | Write whole files and report each open, write, or close failure by input. |
 /// | [`vwrite_ops`](Self::vwrite_ops) | Write byte ranges to open files and return results in request order. |
 /// | [`vreplace`](Self::vreplace) | Publish multiple files with a separate atomic rename for each. |
 /// | [`vreplace_with`](Self::vreplace_with) | Share permissions, sync, and overwrite settings across file replacements. |
@@ -161,8 +161,8 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | Method | Purpose |
 /// | --- | --- |
 /// | [`vopen`](Self::vopen) | Open existing files for reading and return handles in input order. |
-/// | [`vopen_each`](Self::vopen_each) | Retain every successful read handle. |
-/// | [`vopen_with_each`](Self::vopen_with_each) | Use common flags and keep each handle or error. |
+/// | [`vopen_each`](Self::vopen_each) | Open files for reading and keep each successful handle even on partial failure. |
+/// | [`vopen_with_each`](Self::vopen_with_each) | Open files with common options and return one outcome per input. |
 /// | [`vopen_with`](Self::vopen_with) | Open several files with the same flags and creation permissions. |
 /// | [`vopen_ops`](Self::vopen_ops) | Open files with individual flags and permissions for each request. |
 /// | [`vcreate`](Self::vcreate) | Open several files for writing, creating or truncating each. |
@@ -184,7 +184,7 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | Method | Purpose |
 /// | --- | --- |
 /// | [`vmkdir`](Self::vmkdir) | Create multiple independent directories with default permissions. |
-/// | [`vmkdir_each`](Self::vmkdir_each) | Keep each directory creation outcome. |
+/// | [`vmkdir_each`](Self::vmkdir_each) | Create directories with default permissions and retain each outcome. |
 /// | [`vmkdir_ops`](Self::vmkdir_ops) | Create independent directories with a separate mode for each. |
 /// | [`create_dir_all`](Self::create_dir_all) | Create a directory and any missing parents. |
 ///
