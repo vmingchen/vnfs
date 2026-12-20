@@ -1,7 +1,9 @@
 //! Linux io_uring execution of independent descriptor reads, writes and fsyncs.
 //!
-//! [`connect`] returns a client implementing [`vfsi_core::Vfsi`] and
-//! [`vfsi_core::VfsiExt`]. The local backend retains namespace resolution,
+//! [`connect`] returns a client implementing [`Vfsi`] and [`VfsiExt`].
+//! The [`api`] module provides portable requests, options, results, and errors.
+//!
+//! The local backend retains namespace resolution,
 //! descriptor ownership, bounded directory paging and ordered dependent I/O.
 //! Open/close, path writes, append, overlapping writes, and namespace operations
 //! use ordinary syscalls. This is synchronous batching, not an async runtime,
@@ -17,6 +19,13 @@
 //! Ring setup failures (including sandbox/seccomp restrictions) are returned;
 //! there is no silent fallback to a different backend.
 #![cfg(target_os = "linux")]
+
+pub use vfsi_core::{Vfsi, VfsiExt, api, native_status, transport_kind};
+pub use vfsi_sync::FsClient;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
 
 mod engine;
 
@@ -92,12 +101,12 @@ impl Options {
 pub use engine::{Stats, Telemetry};
 
 /// Construct a VFSI client rooted at an existing directory.
-/// Configure [`vfsi_core::api::ResourceLimits`]
+/// Configure [`api::ResourceLimits`]
 /// on the returned client to change application allocation/traversal budgets.
 pub fn connect(
     root: impl AsRef<Path>,
     options: Options,
-) -> VfResult<vfsi_sync::FsClient<vfsi_posix::PosixBackend>> {
+) -> VfResult<FsClient<vfsi_posix::PosixBackend>> {
     connect_with_telemetry(root, options).map(|(fs, _)| fs)
 }
 
@@ -108,10 +117,10 @@ pub fn connect(
 pub fn connect_with_telemetry(
     root: impl AsRef<Path>,
     options: Options,
-) -> VfResult<(vfsi_sync::FsClient<vfsi_posix::PosixBackend>, Telemetry)> {
+) -> VfResult<(FsClient<vfsi_posix::PosixBackend>, Telemetry)> {
     let (engine, telemetry) = engine::Engine::new(options).map_err(|e| {
         vfsi_core::internal::errors::with_context(e, "io_uring_setup", root.as_ref())
     })?;
     let backend = vfsi_posix::PosixBackend::new(root.as_ref().to_path_buf(), engine)?;
-    Ok((vfsi_sync::FsClient::new(backend), telemetry))
+    Ok((FsClient::new(backend), telemetry))
 }

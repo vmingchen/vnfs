@@ -4,19 +4,20 @@
 `smb2` client. It combines related operations into SMB compound requests
 and can send independent requests concurrently within a batch.
 
+Import `Vfsi` and `VfsiExt` from `vfsi_smb` and portable types such as
+`ReadOptions` from `vfsi_smb::api`.
+
 [API documentation](https://docs.rs/vfsi-smb/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-smb)
 
 ## List a share
 
 ```toml
 [dependencies]
-vfsi-smb = "0.8.1"
-vfsi-sync = "0.8.1"
+vfsi-smb = "0.8.2"
 ```
 
 ```rust,no_run
-use vfsi_smb::SmbVecFs;
-use vfsi_sync::{FsClient, VfsiExt};
+use vfsi_smb::{FsClient, SmbVecFs, VfsiExt};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = SmbVecFs::connect(

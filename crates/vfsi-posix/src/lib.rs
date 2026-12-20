@@ -1,7 +1,8 @@
 //! Rooted local filesystem access through ordered POSIX syscalls.
 //!
-//! Use [`connect`] for a client implementing [`vfsi_core::Vfsi`] and
-//! [`vfsi_core::VfsiExt`], or [`backend()`] for the native backend.
+//! Use [`connect`] for a client implementing [`Vfsi`] and
+//! [`VfsiExt`], or [`backend()`] for the native backend.
+//! The [`api`] module provides portable requests, options, results, and errors.
 //! [`PosixBackend::new`] accepts a custom [`io::DescriptorIo`] executor.
 //! The `vfsi-uring` crate uses this interface for Linux io_uring.
 //!
@@ -21,6 +22,13 @@
 //! On Linux, containment is enforced with `openat2(RESOLVE_IN_ROOT)` and
 //! held directory descriptors, closing symlink-swap races as well as lexical
 //! escapes. This requires Linux 5.6 or newer and a mounted `/proc` filesystem.
+
+pub use vfsi_core::{Vfsi, VfsiExt, api, native_status, transport_kind};
+pub use vfsi_sync::FsClient;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};

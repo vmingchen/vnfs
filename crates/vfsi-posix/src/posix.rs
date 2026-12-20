@@ -1,5 +1,5 @@
 use crate::{
-    PosixBackend,
+    FsClient, PosixBackend,
     io::{DescriptorIo, OwnedRead, Read, Write},
 };
 use std::{fs::File, path::Path, sync::Arc};
@@ -53,7 +53,7 @@ pub fn backend(root: impl AsRef<Path>) -> VfResult<PosixBackend> {
 /// The client resolves absolute paths relative to the supplied root.
 ///
 /// ```
-/// use vfsi_core::VfsiExt;
+/// use vfsi_posix::VfsiExt;
 ///
 /// let root = tempfile::tempdir()?;
 /// std::fs::write(root.path().join("message"), "hello")?;
@@ -61,8 +61,8 @@ pub fn backend(root: impl AsRef<Path>) -> VfResult<PosixBackend> {
 /// assert_eq!(fs.read_to_string("/message")?, "hello");
 /// # Ok::<(), std::io::Error>(())
 /// ```
-pub fn connect(root: impl AsRef<Path>) -> VfResult<vfsi_sync::FsClient<PosixBackend>> {
-    backend(root).map(vfsi_sync::FsClient::new)
+pub fn connect(root: impl AsRef<Path>) -> VfResult<FsClient<PosixBackend>> {
+    backend(root).map(FsClient::new)
 }
 
 #[cfg(test)]

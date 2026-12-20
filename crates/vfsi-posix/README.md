@@ -4,18 +4,20 @@
 as an NFS or SMB share. It executes operations in order using POSIX system
 calls. Use it for local workloads or to test portable code without a server.
 
+Import `Vfsi` and `VfsiExt` from `vfsi_posix` and portable types such as
+`ReadOptions` from `vfsi_posix::api`.
+
 [API documentation](https://docs.rs/vfsi-posix/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-posix)
 
 ## Read two files from the current directory
 
 ```toml
 [dependencies]
-vfsi-posix = "0.8.1"
-vfsi-core = "0.8.1"
+vfsi-posix = "0.8.2"
 ```
 
 ```rust,no_run
-use vfsi_core::VfsiExt;
+use vfsi_posix::VfsiExt;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fs = vfsi_posix::connect(".")?;

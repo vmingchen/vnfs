@@ -5,19 +5,20 @@
 even when the kernel completes requests out of order. No async runtime is
 required.
 
+Import `Vfsi` and `VfsiExt` from `vfsi_uring` and portable types such as
+`ReadOptions` from `vfsi_uring::api`.
+
 [API documentation](https://docs.rs/vfsi-uring/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-uring)
 
 ## Read two local files and inspect ring usage
 
 ```toml
 [dependencies]
-vfsi-uring = "0.8.1"
-vfsi-core = "0.8.1"
+vfsi-uring = "0.8.2"
 ```
 
 ```rust,no_run
-use vfsi_core::VfsiExt;
-use vfsi_uring::{Options, connect_with_telemetry};
+use vfsi_uring::{Options, VfsiExt, connect_with_telemetry};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (fs, telemetry) = connect_with_telemetry(".", Options::default())?;

@@ -1,5 +1,8 @@
 //! SMB2/3 [`VectorBackend`] backend.
 //!
+//! Wrap a connected [`SmbVecFs`] in [`FsClient`] to use [`Vfsi`] and [`VfsiExt`].
+//! The [`api`] module provides portable requests, options, results, and errors.
+//!
 //! The backend talks to Samba (or any modern SMB server) with the pure-Rust
 //! `smb2` crate. Path-based stat, rename, delete, and small whole-file I/O use
 //! SMB related compounds. Large transfers use the server's negotiated I/O
@@ -23,6 +26,13 @@
 //! DFS namespaces/referrals are unsupported. Connection setup rejects DFS
 //! shares, and path referral responses return `Unsupported` without following
 //! them. Connect directly to the destination server/share instead.
+
+pub use vfsi_core::{Vfsi, VfsiExt, api, native_status, transport_kind};
+pub use vfsi_sync::FsClient;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

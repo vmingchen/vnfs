@@ -8,19 +8,20 @@ For most applications, start with [vnfs](https://docs.rs/vnfs/). Use
 `vfsi-nfs` directly to integrate the NFS backend with other VFSI backends
 or work with NFS sessions and RPCs.
 
+Import `Vfsi` and `VfsiExt` from `vfsi_nfs` and portable types such as
+`ReadOptions` from `vfsi_nfs::api`.
+
 [API documentation](https://docs.rs/vfsi-nfs/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-nfs)
 
 ## Read two files from an export
 
 ```toml
 [dependencies]
-vfsi-nfs = "0.8.1"
-vfsi-sync = "0.8.1"
+vfsi-nfs = "0.8.2"
 ```
 
 ```rust,no_run
-use vfsi_nfs::NfsVecFs;
-use vfsi_sync::{FsClient, VfsiExt};
+use vfsi_nfs::{FsClient, NfsVecFs, VfsiExt};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = NfsVecFs::builder("nfs.example.com")

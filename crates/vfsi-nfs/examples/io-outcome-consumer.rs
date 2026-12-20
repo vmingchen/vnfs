@@ -1,9 +1,10 @@
 //! Public Vfsi consumer for ci/nfs_outcome_fixture.py; no fault API in production.
 use std::io::{Read, Write};
-use vfsi_core::api::{OpenFlags, ReadOp, ReadOptions, Vfsi, VfsiExt, WriteOp, WriteOptions};
-use vfsi_core::{FailureState, IoProgress, StatusCode};
-use vfsi_nfs::NfsVecFs;
-use vfsi_sync::FsClient;
+use vfsi_nfs::api::{
+    FailureState, IoProgress, OpenFlags, OpenOptions, ReadOp, ReadOptions, StatusCode, WriteOp,
+    WriteOptions,
+};
+use vfsi_nfs::{FsClient, NfsVecFs, Vfsi, VfsiExt, native_status, transport_kind};
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
@@ -17,9 +18,7 @@ fn main() {
     let file = fs
         .open_with_options(
             &path,
-            vfsi_core::api::OpenOptions::from_flags(
-                OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE_NEW,
-            ),
+            OpenOptions::from_flags(OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE_NEW),
         )
         .unwrap();
     let mut retired = fs.open(&path).unwrap();
@@ -67,11 +66,11 @@ fn main() {
         );
         if mode.starts_with("uncached") || mode == "prefix" {
             assert_eq!(
-                vfsi_core::native_status(error.cause()),
+                native_status(error.cause()),
                 Some(StatusCode::Nfs(if mode == "prefix" { 28 } else { 10068 }))
             );
         } else {
-            assert!(vfsi_core::transport_kind(error.cause()).is_some());
+            assert!(transport_kind(error.cause()).is_some());
         }
     }
     if large {
@@ -81,7 +80,7 @@ fn main() {
         } else {
             let error = outcomes[1].as_ref().unwrap_err();
             assert_eq!(error.state(), FailureState::NotAttempted);
-            assert!(vfsi_core::transport_kind(error.cause()).is_some());
+            assert!(transport_kind(error.cause()).is_some());
             assert!(error.progress().is_none());
         }
     }

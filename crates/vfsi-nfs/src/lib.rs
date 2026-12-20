@@ -1,7 +1,14 @@
 //! NFSv4.1 and NFSv4.2 backend for VFSI.
 //!
-//! Shared requests and errors belong to `vfsi-core`; native backend contracts
-//! and helpers belong to `vfsi-sync`. This crate exposes NFS-specific APIs.
+//! Wrap a connected NFS backend in [`FsClient`] to use [`Vfsi`] and [`VfsiExt`].
+//! The [`api`] module provides portable requests, options, results, and errors.
+
+pub use vfsi_core::{Vfsi, VfsiExt, api, native_status, transport_kind};
+pub use vfsi_sync::FsClient;
+
+#[cfg(all(doctest, feature = "ffi"))]
+#[doc = include_str!("../README.md")]
+mod readme {}
 
 #[cfg(feature = "ffi")]
 pub mod client;
