@@ -110,8 +110,10 @@ impl NfsVecFs {
     }
 
     fn server_vf_entry_path(&self, file: &FileOperand) -> VfResult<PathBuf> {
+        // Preserve EBUSY for every alias of the configured namespace root.
+        let path = self.server_entry_path(self.server_vf_path(file)?)?;
         vfsi_core::path::validate_entry_operand(file)?;
-        self.server_entry_path(self.server_vf_path(file)?)
+        Ok(path)
     }
 
     // NFS REMOVE and RENAME take bare names. A trailing separator on

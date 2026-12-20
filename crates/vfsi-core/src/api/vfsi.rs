@@ -818,12 +818,13 @@ pub trait Vfsi {
     // Retain directories and synchronize files ------------------------------------
     // Retain directory identity or request durability for open files.
 
-    /// Open directory handles without following final symlinks. Empty paths are invalid.
+    /// Open directory handles without following final symlinks.
     ///
-    /// Path-only backends report unsupported for valid directories and may report path
-    /// validation errors for other inputs. Successful owned handles remain available across
-    /// sibling failures. Empty vectors perform no I/O. See [`Self::vempty_trees`] for an
-    /// example that requires all opens to succeed.
+    /// Empty paths are invalid. Path-only backends report unsupported for valid
+    /// directories and may report path validation errors for other inputs.
+    /// Successful handles remain available across sibling failures. Empty vectors
+    /// perform no I/O. See [`Self::vempty_trees`] for an example that requires
+    /// all opens to succeed.
     fn vopen_dirs(&self, paths: &[impl AsRef<Path>]) -> crate::VecResult<Self::Dir> {
         if paths.is_empty() {
             Ok(Vec::new())

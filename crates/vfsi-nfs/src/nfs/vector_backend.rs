@@ -1190,7 +1190,11 @@ impl VectorBackend for NfsVecFs {
         // Check every root before the first lookup, including Contents,
         // which operates by handle and never enters the parent lookup loop.
         for (root, path) in objs.iter().enumerate() {
-            if path.as_os_str().is_empty() {
+            // Entry and EntryOrTree go straight to remove_parent_handle,
+            // which also checks for aliases of the configured root.
+            if !matches!(mode, RemoveMode::Entry | RemoveMode::EntryOrTree)
+                && path.as_os_str().is_empty()
+            {
                 roots[root] = RemoveRoot::Failed(OpError::not_attempted(
                     std::io::ErrorKind::InvalidInput.into(),
                 ));
