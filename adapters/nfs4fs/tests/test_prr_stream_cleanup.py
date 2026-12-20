@@ -103,7 +103,7 @@ def test_pipelined_failed_close_preserves_primary_and_defers_cleanup(
             expected = cleanup if failure_at == "success" else primary
             with pytest.raises(type(expected)) as error:
                 fs.read_stream_pipelined(
-                    "/data", receive, workers=2, chunk_size=4, max_in_flight=1
+                    "/data", receive, workers=2, chunk_size=4, max_in_flight=2
                 )
             assert error.value is expected
             assert len(set(attempted)) == 2

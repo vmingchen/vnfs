@@ -99,6 +99,8 @@ def main() -> None:
     parser.add_argument("--bytes-per-file", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=5)
     args = parser.parse_args()
+    if ".." in Path(args.remote_root).parts:
+        parser.error("--remote-root must not contain '..' components")
     if any(
         value <= 0
         for value in (

@@ -1166,10 +1166,7 @@ impl SmbVecFs {
         if reads.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some(_index) = reads
-            .iter()
-            .position(|read| read.length > isize::MAX as usize)
-        {
+        if reads.iter().any(|read| read.length > isize::MAX as usize) {
             return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
         }
         let max_read = self

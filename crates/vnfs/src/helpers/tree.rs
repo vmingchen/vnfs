@@ -212,23 +212,19 @@ impl TreeBuilder {
         }
         // Map each planned path to its declaring entry. Infer every ancestor
         // once, checking collisions independently of declaration order.
-        let mut planned: BTreeMap<PathBuf, (bool, usize)> = BTreeMap::new();
+        let mut planned: BTreeMap<&Path, (bool, usize, PathBuf)> = BTreeMap::new();
         let mut bytes = self.entries.iter().try_fold(0usize, |bytes, entry| {
             bytes
                 .checked_add(entry.data.as_deref().map_or(0, <[u8]>::len))
                 .ok_or_else(|| error(None, libc::EFBIG, root))
         })?;
+        let mut paths = Vec::new();
         for (position, entry) in self.entries.iter().enumerate() {
             let index = entry.declaration_index;
-            let mut paths: Vec<_> = entry
-                .path
-                .ancestors()
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect();
-            paths.reverse();
-            for path in paths {
+            paths.extend(entry.path.ancestors().filter(|p| !p.as_os_str().is_empty()));
+            for path in paths.drain(..).rev() {
                 let file = path == entry.path && entry.data.is_some();
-                if let Some(&(existing_file, _)) = planned.get(path) {
+                if let Some(&(existing_file, _, _)) = planned.get(path) {
                     if existing_file || file {
                         return Err(error(index, libc::EINVAL, path));
                     }
@@ -237,23 +233,24 @@ impl TreeBuilder {
                 if planned.len() >= self.max_entries {
                     return Err(error(index, libc::EFBIG, path));
                 }
+                let full_path = root.join(path);
                 bytes = bytes
-                    .checked_add(root.join(path).as_os_str().len())
+                    .checked_add(full_path.as_os_str().len())
                     .filter(|n| *n <= self.max_total_bytes)
                     .ok_or_else(|| error(index, libc::EFBIG, path))?;
-                planned.insert(path.to_path_buf(), (file, position));
+                planned.insert(path, (file, position, full_path));
             }
         }
         let mut directories = BTreeMap::<usize, Vec<(PathBuf, usize)>>::new();
         let mut files = Vec::new();
-        for (path, (file, index)) in planned {
+        for (path, (file, index, full_path)) in planned {
             if file {
-                files.push((root.join(path), index));
+                files.push((full_path, index));
             } else {
                 directories
                     .entry(path.components().count())
                     .or_default()
-                    .push((root.join(path), index));
+                    .push((full_path, index));
             }
         }
         fs.mkdir(root).map_err(|e| {

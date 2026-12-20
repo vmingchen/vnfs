@@ -172,6 +172,7 @@ class Nfs4FileSystem(_VfsiFileSystem):
         Worker handles must pin the same filesystem object. In-place
         concurrent changes can still produce mixed data; this is not a content
         snapshot. Use stable files or check application-level version metadata.
+        Only workers with an in-flight slot open a descriptor.
         By default, use up to three sessions from ``connection_pool_size``.
         """
         if self.closed:
@@ -192,8 +193,8 @@ class Nfs4FileSystem(_VfsiFileSystem):
             raise ValueError(
                 f"chunk_size exceeds read_all_max_total_bytes ({self.read_all_max_total_bytes})"
             )
-        in_flight_limit = min(max_in_flight, workers)
-        if in_flight_limit * chunk_size > max_buffered_bytes:
+        workers = min(max_in_flight, workers)
+        if workers * chunk_size > max_buffered_bytes:
             raise ValueError("read-ahead exceeds max_buffered_bytes")
 
         internal = self._checked_strip_protocol(path)
@@ -362,7 +363,7 @@ class Nfs4FileSystem(_VfsiFileSystem):
                     # Consecutive chunks rotate over the readers. A window no
                     # larger than the reader count keeps each mutable descriptor
                     # exclusive to one task, including during reconnect.
-                    while next_offset < size and len(pending) < in_flight_limit:
+                    while next_offset < size and len(pending) < workers:
                         offset = next_offset
                         length = min(chunk_size, size - offset)
                         reader = readers[(offset // chunk_size) % workers]

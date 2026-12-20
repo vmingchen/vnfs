@@ -49,3 +49,15 @@ def test_reused_write_cannot_pass_with_stale_contents(tmp_path, payload):
         with pytest.raises(RuntimeError, match="file-0000"):
             driver["_check_writes"](tmp_path, 1, current)
         previous = current
+
+
+@pytest.mark.parametrize(
+    "driver", ["directories", "large_file", "small_files", "facade"]
+)
+def test_remote_root_cannot_escape_fixture(driver, monkeypatch, capsys):
+    main = runpy.run_path(str(BENCHMARKS / f"{driver}.py"))["main"]
+    monkeypatch.setattr("sys.argv", [driver, "--remote-root", "nested/../../other"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert "--remote-root must not contain" in capsys.readouterr().err

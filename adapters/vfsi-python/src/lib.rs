@@ -1477,6 +1477,17 @@ impl NfsClient {
         Ok(fs.take())
     }
 
+    fn set_one_attr(&self, py: Python<'_>, attr: VfAttrs, path: Option<PathBuf>) -> PyResult<()> {
+        self.with_fs(py, move |fs| {
+            vfsi_core::internal::collect_vec_result(
+                fs.vsetattrs_raw_impl(std::slice::from_ref(&attr)),
+                1,
+            )
+            .map(|_| ())
+            .map_err(|e| to_py_err(e.into_cause(), path.as_deref(), None))
+        })
+    }
+
     /// Run Rust-only client work without keeping the Python interpreter
     /// attached. This is required for blocking network I/O and also prevents
     /// deadlocks when another Python thread is waiting on the client mutex.
@@ -2359,14 +2370,7 @@ impl NfsClient {
             size,
             ..VfAttrs::default()
         };
-        self.with_fs(py, move |fs| {
-            vfsi_core::internal::collect_vec_result(
-                fs.vsetattrs_raw_impl(std::slice::from_ref(&a)),
-                1,
-            )
-            .map(|_| ())
-            .map_err(|e| to_py_err(e.into_cause(), Some(path.as_path()), None))
-        })
+        self.set_one_attr(py, a, Some(path))
     }
 
     /// Set the size of the object referenced by an open descriptor. Unlike
@@ -2379,14 +2383,7 @@ impl NfsClient {
             size,
             ..VfAttrs::default()
         };
-        self.with_fs(py, move |fs| {
-            vfsi_core::internal::collect_vec_result(
-                fs.vsetattrs_raw_impl(std::slice::from_ref(&a)),
-                1,
-            )
-            .map(|_| ())
-            .map_err(|e| to_py_err(e.into_cause(), None, None))
-        })
+        self.set_one_attr(py, a, None)
     }
 
     fn touch(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
@@ -2402,14 +2399,7 @@ impl NfsClient {
             mtime_nsec: now.subsec_nanos(),
             ..VfAttrs::default()
         };
-        self.with_fs(py, move |fs| {
-            vfsi_core::internal::collect_vec_result(
-                fs.vsetattrs_raw_impl(std::slice::from_ref(&a)),
-                1,
-            )
-            .map(|_| ())
-            .map_err(|e| to_py_err(e.into_cause(), Some(path.as_path()), None))
-        })
+        self.set_one_attr(py, a, Some(path))
     }
 
     fn chmod(&self, py: Python<'_>, path: PathBuf, mode: u32) -> PyResult<()> {
@@ -2419,14 +2409,7 @@ impl NfsClient {
             mode,
             ..VfAttrs::default()
         };
-        self.with_fs(py, move |fs| {
-            vfsi_core::internal::collect_vec_result(
-                fs.vsetattrs_raw_impl(std::slice::from_ref(&a)),
-                1,
-            )
-            .map(|_| ())
-            .map_err(|e| to_py_err(e.into_cause(), Some(path.as_path()), None))
-        })
+        self.set_one_attr(py, a, Some(path))
     }
 
     fn mkdir(&self, py: Python<'_>, path: PathBuf, mode: u32) -> PyResult<()> {

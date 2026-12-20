@@ -914,7 +914,7 @@ def test_pipelined_reader_rejects_replacement_file(fs):
 def test_pipelined_reader_tracks_identity_per_worker(tmp_path, monkeypatch):
     fs = _pooled_filesystem("dummy", tmp_path, size=2)
     try:
-        fs.pipe_file("/data", b"AAAABBBB")
+        fs.pipe_file("/data", b"AAAABBBBCCCC")
         original_open = fs._client.open_many_independent
         opened = []
 
@@ -929,8 +929,9 @@ def test_pipelined_reader_tracks_identity_per_worker(tmp_path, monkeypatch):
             chunks.append((offset, data))
             if offset == 0:
                 fs.mv("/data", "/version-a")
-                fs.pipe_file("/data", b"CCCCDDDD")
-                fs._client.reconnect_descriptor(opened[1])
+                fs.pipe_file("/data", b"DDDDEEEEFFFF")
+                # The first reader must reopen before its next turn at offset 8.
+                fs._client.reconnect_descriptor(opened[0])
 
         with pytest.raises(OSError) as error:
             fs.read_stream_pipelined(
@@ -938,11 +939,11 @@ def test_pipelined_reader_tracks_identity_per_worker(tmp_path, monkeypatch):
                 receive,
                 workers=2,
                 chunk_size=4,
-                max_in_flight=1,
-                max_buffered_bytes=4,
+                max_in_flight=2,
+                max_buffered_bytes=8,
             )
         assert error.value.errno == errno.ESTALE
-        assert chunks == [(0, b"AAAA")]
+        assert chunks == [(0, b"AAAA"), (4, b"BBBB")]
     finally:
         fs.close()
 

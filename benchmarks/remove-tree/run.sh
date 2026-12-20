@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -eu
+unset CDPATH
 here=$(cd "$(dirname "$0")" && pwd)
 other=${REMOVE_DIR_ALL_SRC:-$HOME/gh/remove_dir_all}
+other=$(cd -- "$other" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cat >"$tmp/Cargo.toml" <<TOML

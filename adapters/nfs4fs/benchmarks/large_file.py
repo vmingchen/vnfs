@@ -101,6 +101,8 @@ def main() -> None:
     )
     parser.add_argument("--in-flight", type=int, default=8)
     args = parser.parse_args()
+    if ".." in Path(args.remote_root).parts:
+        parser.error("--remote-root must not contain '..' components")
     if args.size_mib <= 0 or args.chunk_kib <= 0 or args.rounds <= 0:
         parser.error("--size-mib, --chunk-kib, and --rounds must be positive")
     if args.warmups < 0:
@@ -137,6 +139,7 @@ def main() -> None:
             host=args.host,
             minor_version=args.minor_version,
             root=args.remote_root,
+            read_all_max_total_bytes=max(16 << 20, chunk_bytes),
             auth="auth_sys",
             skip_instance_cache=True,
         )

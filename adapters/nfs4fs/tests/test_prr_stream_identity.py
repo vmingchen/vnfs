@@ -44,7 +44,7 @@ def test_pipelined_worker_opens_pin_the_same_object(fs, monkeypatch, replace_ino
             lambda offset, data: chunks.append((offset, data)),
             workers=2,
             chunk_size=4,
-            max_in_flight=1,
+            max_in_flight=2,
         )
 
     if replace_inode:

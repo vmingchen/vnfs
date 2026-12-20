@@ -11,6 +11,7 @@ import tomllib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "ecosystem" / "ports.toml"
 SHA = re.compile(r"[0-9a-f]{40}")
+VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 CANONICAL = "https://github.com/vmingchen/vnfs"
 ALLOWED_KINDS = {"application-port", "test-infrastructure"}
 ALLOWED_MATURITY = {"experimental", "validated", "maintained"}
@@ -96,6 +97,9 @@ def main() -> None:
     sdk = tomllib.loads((ROOT / 'bindings/c/Cargo.toml').read_text())['package']
 
     def check_version(name, published, source):
+        for value in (published, source):
+            if not isinstance(value, str) or not VERSION.fullmatch(value):
+                raise SystemExit(f'{name}: expected a numeric major.minor.patch version')
         if tuple(map(int, published.split('.'))) > tuple(map(int, source.split('.'))):
             raise SystemExit(f'{name}: baseline version exceeds source')
 

@@ -729,3 +729,26 @@ def test_pipeline_close_during_short_read_preserves_prefix(fs, monkeypatch):
     assert caught.value.read_prefix == b"ab"
     assert caught.value.read_offset == 0
     assert not fs._client._fds
+
+
+def test_pipeline_only_opens_readers_with_in_flight_slots(fs, monkeypatch):
+    fs.pipe_file("/data", b"abcdefghij")
+    opened = []
+    original = fs._client.open_many_independent
+
+    def record(*args, **kwargs):
+        descriptors = original(*args, **kwargs)
+        opened.extend(descriptors)
+        return descriptors
+
+    monkeypatch.setattr(fs._client, "open_many_independent", record)
+    chunks = []
+    fs.read_stream_pipelined(
+        "/data",
+        lambda _, data: chunks.append(data),
+        workers=3,
+        chunk_size=2,
+        max_in_flight=2,
+    )
+    assert len(opened) == 2
+    assert b"".join(chunks) == b"abcdefghij"

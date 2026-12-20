@@ -149,11 +149,14 @@ def main():
     parser.add_argument("--warmups", type=int, default=3)
     parser.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
     args = parser.parse_args()
+    if ".." in Path(args.remote_root).parts:
+        parser.error("--remote-root must not contain '..' components")
     if args.files < 1 or args.bytes < 2 or args.rounds < 1 or args.warmups < 0:
         parser.error("files and rounds must be positive, bytes >= 2, and warmups >= 0")
     if len(set(args.cases)) != len(args.cases):
         parser.error("cases must be distinct")
 
+    read_limit = max(16 << 20, args.files * args.bytes)
     with tempfile.TemporaryDirectory(prefix="nfs4fs-facade-") as temporary:
         scratch = Path(temporary)
         if args.host:
@@ -163,14 +166,21 @@ def main():
                 management.mkdir(root, create_parents=False)
                 try:
                     with nfs4fs.Nfs4FileSystem(
-                        host=args.host, root=root, auth="auth_sys", cache_type="none"
+                        host=args.host,
+                        root=root,
+                        auth="auth_sys",
+                        cache_type="none",
+                        read_all_max_total_bytes=read_limit,
                     ) as fs:
                         results = run(fs, scratch, args)
                 finally:
                     management.rm(root, recursive=True)
         else:
             with nfs4fs.Nfs4FileSystem(
-                backend="dummy", dummy_root=str(scratch / "files"), cache_type="none"
+                backend="dummy",
+                dummy_root=str(scratch / "files"),
+                cache_type="none",
+                read_all_max_total_bytes=read_limit,
             ) as fs:
                 results = run(fs, scratch, args)
 

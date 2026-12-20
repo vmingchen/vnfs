@@ -1551,6 +1551,18 @@ class EcosystemBaselineTests(unittest.TestCase):
     def test_current_baseline_validates(self):
         self.checker.main()
 
+    def test_baseline_versions_require_three_numeric_components(self):
+        import re
+        path = self.root / 'ecosystem/versions.toml'
+        original = path.read_text()
+        for value in ('"0"', '"0.0"', '"-1.0.0"', '"0.00.1"', 'true'):
+            with self.subTest(value=value):
+                path.write_text(re.sub(
+                    r'vnfs = \{ version = "[^"]+"', 'vnfs = { version = ' + value,
+                    original, count=1))
+                with self.assertRaisesRegex(SystemExit, 'vnfs: expected a numeric'):
+                    self.checker.main()
+
     def test_boolean_is_not_an_abi_number(self):
         import re
         registry = self.checker.REGISTRY

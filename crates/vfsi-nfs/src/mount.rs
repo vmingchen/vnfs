@@ -1,6 +1,5 @@
 //! Discover a direct NFSv4 connection from a directory in a Linux mount.
 
-use std::collections::HashSet;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -290,8 +289,16 @@ pub fn parse_mount(line: &[u8]) -> Option<MountInfo> {
     {
         return None;
     }
-    let flags: HashSet<_> = fields[5].split(|byte| *byte == b',').collect();
-    if flags.contains(b"ro".as_slice()) == flags.contains(b"rw".as_slice()) {
+    let mut read_only = false;
+    let mut read_write = false;
+    for flag in fields[5].split(|byte| *byte == b',') {
+        match flag {
+            b"ro" => read_only = true,
+            b"rw" => read_write = true,
+            _ => {}
+        }
+    }
+    if read_only == read_write {
         return None;
     }
     let options: Vec<_> = fields[separator + 3].split(|byte| *byte == b',').collect();
@@ -360,7 +367,7 @@ pub fn parse_mount(line: &[u8]) -> Option<MountInfo> {
         export,
         server: SocketAddr::new(address, port).to_string(),
         minor,
-        read_only: flags.contains(b"ro".as_slice()) || options.contains(&b"ro".as_slice()),
+        read_only: read_only || options.contains(&b"ro".as_slice()),
     })
 }
 

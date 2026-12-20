@@ -1,6 +1,6 @@
 use remove_dir_all::RemoverBuilder;
 use std::{fs, io, path::Path, time::Instant};
-use vnfs::VfsiExt;
+use vnfs::{ScalarExt, VfsiExt};
 
 fn populate(root: &Path, dirs: usize, files: usize) -> io::Result<()> {
     fs::create_dir(root)?;

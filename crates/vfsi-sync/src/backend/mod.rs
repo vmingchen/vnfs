@@ -71,6 +71,14 @@ impl From<bool> for DirectorySymlinkPolicy {
     }
 }
 
+fn unsupported_vector<T>(count: usize) -> vfsi_core::VecResult<T> {
+    if count == 0 {
+        Ok(Vec::new())
+    } else {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// Minimum contract for owned handles and descriptor lifecycle.
 /// This includes handle-level metadata/statistics and synchronization vectors,
 /// but does not require namespace operations, enumeration or read/write vectors.
@@ -107,11 +115,7 @@ pub trait HandleBackend {
     }
 
     fn vstatfs_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<FilesystemStats> {
-        if files.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
+        unsupported_vector(files.len())
     }
 
     /// Close temporary descriptors whose caller is relinquishing ownership.
@@ -346,11 +350,7 @@ pub trait VectorBackend: HandleBackend {
 
     // Path metadata and vector attribute engines.
     fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
-        if attrs.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
+        unsupported_vector(attrs.len())
     }
 
     /// Resolve the parent without following any symlinks and stat one child
@@ -367,27 +367,15 @@ pub trait VectorBackend: HandleBackend {
     }
 
     fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
-        if attrs.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
+        unsupported_vector(attrs.len())
     }
 
     fn vsetattrs_raw_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
-        if attrs.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
+        unsupported_vector(attrs.len())
     }
 
     fn vsetattrs_raw_nofollow_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
-        if attrs.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
+        unsupported_vector(attrs.len())
     }
 
     fn stat_impl(&mut self, path: &Path) -> VfResult<VfAttrs> {
@@ -663,11 +651,7 @@ pub trait VectorBackend: HandleBackend {
 
     // Namespace mutations and scalar adapters.
     fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::VecResult<()> {
-        if pairs.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
+        unsupported_vector(pairs.len())
     }
 
     /// Native atomic rename policy; never emulate no-replace with an existence check.
@@ -678,10 +662,8 @@ pub trait VectorBackend: HandleBackend {
     ) -> vfsi_core::VecResult<()> {
         if options == vfsi_core::api::RenameMode::Replace {
             self.vrename_impl(pairs)
-        } else if pairs.is_empty() {
-            Ok(Vec::new())
         } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+            unsupported_vector(pairs.len())
         }
     }
 
@@ -689,19 +671,11 @@ pub trait VectorBackend: HandleBackend {
     /// Result position identifies an input, never a completed prefix. Ordinary
     /// failure does not suppress independent siblings; ambiguous effects are not replayed.
     fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
-        if files.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
+        unsupported_vector(files.len())
     }
 
     fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
-        if dirs.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
+        unsupported_vector(dirs.len())
     }
 
     fn unlink_impl(&mut self, pathname: &Path) -> VfResult<()> {
@@ -741,19 +715,11 @@ pub trait VectorBackend: HandleBackend {
         if oldpaths.len() != newpaths.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
-        if oldpaths.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
+        unsupported_vector(oldpaths.len())
     }
 
     fn vreadlink_impl(&mut self, paths: &[&Path]) -> vfsi_core::VecResult<Vec<u8>> {
-        if paths.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
+        unsupported_vector(paths.len())
     }
 
     fn vhardlink_impl(
@@ -764,11 +730,7 @@ pub trait VectorBackend: HandleBackend {
         if oldpaths.len() != newpaths.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
-        if oldpaths.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
+        unsupported_vector(oldpaths.len())
     }
 
     fn symlink_raw_impl(&mut self, oldpath: &Path, newpath: &Path) -> VfResult<()> {
@@ -793,11 +755,7 @@ pub trait VectorBackend: HandleBackend {
 
     // Extent and tree copy.
     fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<()> {
-        if pairs.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-        }
+        unsupported_vector(pairs.len())
     }
 
     fn vcopy_impl(
