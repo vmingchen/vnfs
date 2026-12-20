@@ -945,12 +945,12 @@ impl PosixBackend {
             let target = std::fs::read_link(&no_follow)?;
             let directory_only = vfsi_core::path::requires_directory(&target);
             let target_path = if target.is_absolute() {
-                // Chroot semantics, matching the NFS backend: an absolute
-                // target resolves inside the root (leading "/" is the root,
-                // and ".." components are clamped), so it can never escape.
                 let stripped = target.strip_prefix("/").unwrap_or(&target);
-                self.root
-                    .join(OsStr::from_bytes(&normalize_bytes(path_bytes(stripped))))
+                // Linux openat2 clamps parents at the root and follows each
+                // intermediate symlink *before* processing a subsequent "..".
+                #[cfg(not(target_os = "linux"))]
+                let stripped = OsString::from_vec(normalize_bytes(path_bytes(stripped)));
+                self.root.join(stripped)
             } else {
                 p.parent().unwrap_or(Path::new("")).join(target)
             };
@@ -2624,6 +2624,11 @@ impl HandleBackend for PosixBackend {
             joined = self.cwd.join(path);
             &joined
         };
+        // abs_path is infallible. Preserve an invalid component so the
+        // syscall rejects the path even if ".." would remove that component.
+        if path_bytes(root_relative).contains(&0) {
+            return PathBuf::from("\0");
+        }
         OsString::from_vec(normalize_bytes(path_bytes(root_relative))).into()
     }
 
@@ -2636,6 +2641,9 @@ impl HandleBackend for PosixBackend {
     ) -> VfResult<FileOperand> {
         use libc::O_CREAT;
         self.check_mutating_open(flags)?;
+        if path_bytes(pathname).contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
         // `VfPathBase::Abs` treats the path as root-relative (like NFS);
         // `Cwd` resolves against the current directory.
         let resolved = match base {

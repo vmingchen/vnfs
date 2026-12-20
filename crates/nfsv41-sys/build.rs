@@ -97,6 +97,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/config.h");
 
     let mut bindgen = bindgen::Builder::default()
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .header(src_dir.join("wrapper.h").to_str().unwrap())
         .clang_arg(format!("-I{}", ntirpc_inc))
         .clang_arg(format!("-I{}", src_dir.display()));

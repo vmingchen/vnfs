@@ -37,6 +37,8 @@ impl SmbVecFs {
 
     /// Connect to an SMB share using NTLM credentials (or guest access when
     /// `username` and `password` are empty).
+    ///
+    /// In async applications, create, use and drop the [`SmbVecFs`] in a blocking worker.
     pub fn connect(
         server: &str,
         share: &str,
@@ -57,6 +59,8 @@ impl SmbVecFs {
     /// Connect with explicit setup and per-request deadlines.
     ///
     /// DFS shares are rejected with `Unsupported`; referral following is disabled.
+    ///
+    /// In async applications, create, use and drop the [`SmbVecFs`] in a blocking worker.
     pub fn connect_with_options(
         server: &str,
         share: &str,

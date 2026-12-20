@@ -3,7 +3,7 @@
 //! The backend talks to Samba (or any modern SMB server) with the pure-Rust
 //! `smb2` crate. Path-based stat, rename, delete, and small whole-file I/O use
 //! SMB related compounds. Large transfers use the server's negotiated I/O
-//! limits, and server-side copies use `FSCTL_SRV_COPYCHUNK` with an automatic
+//! limits. Enable `server-copy` to use `FSCTL_SRV_COPYCHUNK` with an automatic
 //! read/write fallback.
 //! Independent small path operations and positional descriptor reads in a
 //! vector call are multiplexed. Cursor-based I/O and dependent mutations stay
@@ -141,6 +141,10 @@ struct SmbOpen {
 ///
 /// `server` may be `host`, `host:port`, or `[ipv6]:port`; port 445 is added
 /// when no port is present. An empty username/password requests guest access.
+///
+/// This client owns a Tokio runtime. From async code, keep its entire
+/// lifetime inside a blocking worker (for example, `spawn_blocking`).
+/// Connecting, using, or dropping it inside an async task can panic.
 pub struct SmbVecFs {
     runtime: Runtime,
     client: SmbClient,

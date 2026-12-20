@@ -2044,7 +2044,7 @@ mod tests {
             b"inside"
         );
         // ".." components in an absolute target are clamped at the root.
-        fs.symlink_raw_impl(Path::new("/sub/../target"), Path::new("/dotdot-link"))
+        fs.symlink_raw_impl(Path::new("/../target"), Path::new("/dotdot-link"))
             .unwrap();
         assert_eq!(
             fs.read_raw_impl(&FileOperand::from_path("/dotdot-link"), 0, 6)
@@ -5704,5 +5704,41 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rooted_symlink_resolves_parent_after_intermediate_link() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path();
+    std::fs::create_dir_all(base.join("nested/dir")).unwrap();
+    symlink("/nested/dir", base.join("alias")).unwrap();
+    symlink("/alias/../data", base.join("link")).unwrap();
+    std::fs::write(base.join("data"), b"untouched").unwrap();
+    let fs = crate::connect(base).unwrap();
+    fs.write_files(&[("/link", b"created")]).unwrap();
+    assert_eq!(std::fs::read(base.join("data")).unwrap(), b"untouched");
+    assert_eq!(std::fs::read(base.join("nested/data")).unwrap(), b"created");
+    assert_eq!(fs.read("/link").unwrap(), b"created");
+    symlink("/missing/../data", base.join("broken")).unwrap();
+    assert_eq!(
+        fs.read("/broken").unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn rooted_invalid_component_cannot_disappear_before_mutation() {
+    let root = tempfile::tempdir().unwrap();
+    let victim = root.path().join("victim");
+    std::fs::write(&victim, b"original").unwrap();
+    let fs = crate::connect(root.path()).unwrap();
+    for path in ["bad\0/../victim", "/bad\0/../victim"] {
+        assert!(fs.write_files(&[(path, b"changed")]).is_err());
+        assert!(fs.remove_file(path).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
     }
 }

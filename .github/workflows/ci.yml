@@ -267,25 +267,39 @@ jobs:
         run: |
           rustup toolchain install 1.88.0 --profile minimal
           cargo +1.88.0 check -p vnfs --all-targets --all-features
-      - name: Verify vnfs has no SMB dependency
+      - name: Verify isolated backend dependencies
+        shell: bash
         run: |
-          if cargo tree -p vnfs --edges normal --prefix none | \
-              grep -Eq '^(vfsi-smb|smb2|tokio|futures-util) '; then
-            echo "SMB dependencies must live in the vfsi-smb package" >&2
-            exit 1
-          fi
-          # The default auto feature intentionally includes vfsi-posix as a
-          # mounted-path fallback; the NFS-only feature set must not.
-          if cargo tree -p vnfs --no-default-features --features nfs \
-              --edges normal --prefix none | grep -q '^vfsi-posix '; then
-            echo "the NFS-only feature set must not include local backends" >&2
-            exit 1
-          fi
-          if cargo tree -p vfsi-posix --edges normal --prefix none | \
-              grep -Eq '^(vfsi-uring|io-uring|vfsi-nfs|vfsi-smb|libntirpc-sys) '; then
-            echo "the POSIX backend must not include ring or network backends" >&2
-            exit 1
-          fi
+          # Capture the full tree first. A failed cargo command must fail CI,
+          # and grep exiting early must not hide a match behind SIGPIPE.
+          reject_dependencies() {
+            local forbidden="$1" tree
+            shift
+            tree=$(cargo tree --locked --edges normal,build --prefix none "$@")
+            if grep -E "^($forbidden) " <<<"$tree"; then
+              echo "Unexpected dependency for $*" >&2
+              exit 1
+            fi
+          }
+          nfs='vfsi-nfs|nfsv41-sys|libntirpc-sys'
+          smb='vfsi-smb|smb2|tokio|futures-util'
+          ring='vfsi-uring|io-uring'
+          reject_dependencies "$smb" -p vnfs
+          reject_dependencies "vfsi-posix|$ring" -p vnfs --no-default-features --features nfs
+          for package in vfsi-core vfsi-sync; do
+            reject_dependencies "vfsi-posix|$ring|$nfs|$smb" -p "$package"
+          done
+          reject_dependencies "$ring|$nfs|$smb" -p vfsi-posix
+          reject_dependencies "$nfs|$smb" -p vfsi-uring
+          reject_dependencies "$nfs" -p vfsi-smb
+          for backend in posix uring; do
+            reject_dependencies "$nfs|$smb" -p vnfs --no-default-features --features "$backend"
+          done
+      - name: Check Python binding tests with individual backends
+        run: |
+          for backend in "" dummy nfs nfs-rpcsec-gss smb; do
+            cargo check --locked --tests --manifest-path adapters/vfsi-python/Cargo.toml --features "$backend"
+          done
       - name: Verify checked-in C header and smoke test
         run: |
           # Ask Cargo for this build script's actual output directory; it can

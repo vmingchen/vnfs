@@ -323,7 +323,7 @@ pub(crate) use vfsi_core::api::{
     CreateDirOp, DepthLimit, RemoveMode, RemoveOptions, SetAttrsOp, StreamCompletion,
     StreamOptions, TraversalCompletion,
 };
-pub(crate) use vfsi_core::{Attrs, CopyOptions, OpenFlags, OpenOp, TransportKind};
+pub(crate) use vfsi_core::{Attrs, OpenFlags, OpenOp, TransportKind};
 #[cfg(all(feature = "auto", target_os = "linux"))]
 pub(crate) use vfsi_sync::ReadAllOptions;
 #[cfg(feature = "nfs")]

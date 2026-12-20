@@ -151,7 +151,7 @@ macro_rules! owned_client {
             pub(crate) fn vcopy_impl<P: AsRef<Path>, Q: AsRef<Path>>(
                 &self,
                 pairs: &[(P, Q)],
-                options: crate::CopyOptions,
+                options: crate::files::CopyOptions,
             ) -> vfsi_core::VecResult<()> {
                 self.inner.vcopy(pairs, options)
             }

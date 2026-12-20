@@ -26,6 +26,10 @@ vfsi-nfs = { path = "../../crates/vfsi-nfs", version = "0.8.1", optional = true 
 vfsi-sync = { path = "../../crates/vfsi-sync", version = "0.8.1" }
 vfsi-smb = { path = "../../crates/vfsi-smb", version = "0.8.1", optional = true }
 
+[dev-dependencies]
+# Fault fixtures use a local filesystem regardless of the selected protocol.
+vfsi-posix = { path = "../../crates/vfsi-posix", version = "0.8.1" }
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

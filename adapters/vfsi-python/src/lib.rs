@@ -31,7 +31,7 @@ use vfsi_nfs::RpcsecGssProtection;
 use vfsi_nfs::compound::{compound_stats, rpc_stats};
 #[cfg(feature = "nfs")]
 use vfsi_nfs::{NfsAuth, NfsClientBuilder};
-#[cfg(feature = "dummy")]
+#[cfg(any(test, feature = "dummy"))]
 use vfsi_posix::PosixBackend;
 #[cfg(feature = "smb")]
 use vfsi_smb::{SmbConnectOptions, SmbVecFs};
@@ -2012,7 +2012,7 @@ impl NfsClient {
         self.with_fs(py, |fs| Ok(fs.capabilities().bits()))
     }
 
-    /// Whether NFSv4.2 server COPY is currently enabled.
+    /// Whether the connected backend currently supports server-side copy.
     fn server_copy_enabled(&self, py: Python<'_>) -> PyResult<bool> {
         self.with_fs(py, |fs| {
             Ok(fs.capabilities().contains(Capabilities::SERVER_COPY))
@@ -3177,7 +3177,8 @@ impl NfsClient {
     }
 
     /// Copy whole files in bounded 16 MiB extents.
-    /// NFSv4.2 and SMB can use server-side copy, with client-copy fallback.
+    /// Backends with server copy enabled can offload transfers. The default
+    /// SMB build copies through the client.
     /// Returns `(copied_bytes, errors)`.
     fn copy_many(
         &self,
@@ -3637,7 +3638,7 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
         None
     }
 }
-#[cfg(feature = "dummy")]
+#[cfg(any(test, feature = "dummy"))]
 impl BindingBackend for PosixBackend {
     fn listdir_following_path(
         &mut self,
@@ -4885,24 +4886,24 @@ mod aggregate_listdir_error_tests {
     }
 }
 
-#[cfg(all(test, feature = "dummy"))]
+#[cfg(test)]
 mod prr_oct13_round13;
-#[cfg(all(test, feature = "dummy"))]
+#[cfg(test)]
 mod prr_test_support;
 
-#[cfg(all(test, feature = "dummy"))]
+#[cfg(test)]
 mod prr_oct13_round14;
 
-#[cfg(all(test, feature = "dummy"))]
+#[cfg(test)]
 mod prr_oct13_round16;
 
-#[cfg(all(test, feature = "dummy"))]
+#[cfg(test)]
 mod prr_oct14b_round10;
 
-#[cfg(all(test, feature = "dummy"))]
+#[cfg(test)]
 mod prr_oct14c_round07;
 
-#[cfg(all(test, feature = "dummy"))]
+#[cfg(test)]
 mod copy_identity_tests;
 
 #[cfg(all(test, feature = "smb"))]
