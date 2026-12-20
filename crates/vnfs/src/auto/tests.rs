@@ -2365,7 +2365,7 @@ fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_cop
         &connection,
         &client.connection(&connection.spec).unwrap()
     ));
-    assert!(Route::Nfs(connection.clone()).same_backend(&Route::Nfs(alias)));
+    assert!(Route::Nfs(connection).same_backend(&Route::Nfs(alias)));
     let fixture = tempfile::tempdir().unwrap();
     let source = mount.join(format!(".vfsi-route-identity-{}", std::process::id()));
     let destination = fixture.path().join("destination");

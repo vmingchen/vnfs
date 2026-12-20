@@ -441,7 +441,6 @@ mod mount_tests {
         let tuned = mount
             .builder()
             .unwrap()
-            .clone()
             .request_timeout(Duration::from_secs(2))
             .limits(limits);
         let session = tuned.connect_session().unwrap();
@@ -513,10 +512,7 @@ mod mount_tests {
         .unwrap();
         assert_eq!(
             fs.read_batch(
-                ["/file-1", "/file-2"]
-                    .iter()
-                    .map(crate::ReadOp::whole)
-                    .collect::<Vec<_>>(),
+                ["/file-1", "/file-2"].map(crate::ReadOp::whole),
                 crate::ReadOptions::default()
             )
             .unwrap()
@@ -562,10 +558,7 @@ mod mount_tests {
         }
         assert_eq!(
             fs.read_batch(
-                ["/marker"]
-                    .iter()
-                    .map(crate::ReadOp::whole)
-                    .collect::<Vec<_>>(),
+                ["/marker"].map(crate::ReadOp::whole),
                 crate::ReadOptions::default()
             )
             .unwrap()

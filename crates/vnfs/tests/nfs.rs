@@ -5154,7 +5154,7 @@ fn fseek_set_cur_end() {
     c.vwrite_impl(&borrow_writes(&[WriteOp::from_fd(
         tf.fd().unwrap(),
         VfOffset::At(0),
-        payload.clone(),
+        payload,
     )]))
     .map_err(vfsi_core::IndexedError::unattributed)
     .and_then(|outcomes| {

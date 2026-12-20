@@ -496,10 +496,7 @@ fn one_generic_application_uses_mounted_auto_or_direct_nfs_without_backend_types
         assert_eq!(
             client
                 .read_batch(
-                    paths
-                        .iter()
-                        .map(vnfs::files::ReadOp::whole)
-                        .collect::<Vec<_>>(),
+                    paths.iter().map(vnfs::files::ReadOp::whole),
                     vnfs::files::ReadOptions::default()
                 )
                 .map_err(vfsi_core::IndexedError::into_cause)?
