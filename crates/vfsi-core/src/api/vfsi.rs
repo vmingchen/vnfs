@@ -425,9 +425,10 @@ pub trait Vfsi {
     /// use vfsi_core::api::{Attributes, ListDirOptions, Vfsi};
     /// # fn example(fs: &impl Vfsi) -> Result<(), Box<dyn std::error::Error>> {
     /// let paths = ["/input", "/output"];
-    /// let options = ListDirOptions::new().with_fields(Attributes::SIZE);
-    /// let size = NonZeroUsize::new(64).unwrap();
-    /// let pages = fs.vlistdir_pages(&paths, vec![None, None], options, size)?;
+    /// let options = ListDirOptions::new()
+    ///     .with_fields(Attributes::SIZE)
+    ///     .with_page_size(NonZeroUsize::new(64).unwrap());
+    /// let pages = fs.vlistdir_pages(&paths, vec![None, None], options)?;
     /// for (path, outcome) in paths.iter().zip(pages) {
     ///     let page = outcome?;
     ///     for entry in &page.listing.entries {
@@ -452,7 +453,8 @@ pub trait Vfsi {
     /// options are rejected. A continuation may keep or narrow the requested
     /// fields from its previous page. Adding fields makes that input NotAttempted
     /// with InvalidInput. Child seeds start a new listing and can select any
-    /// fields. Page size is a hint, capped at 128 for native clients.
+    /// fields. You can change the [page-size hint](super::ListDirOptions::with_page_size)
+    /// between calls. Each call applies its own entry and path-byte budgets.
     ///
     /// Native implementations retain anchored identity across pages and child
     /// descent. The default supports path-only implementations by collecting a
@@ -464,7 +466,6 @@ pub trait Vfsi {
         paths: &[impl AsRef<Path>],
         cursors: Vec<Option<crate::api::DirectoryCursor>>,
         options: crate::api::ListDirOptions,
-        _page_size: std::num::NonZeroUsize,
     ) -> crate::VecResult<crate::api::DirectoryPage> {
         super::paging::fallback_pages(self, paths, cursors, options)
     }

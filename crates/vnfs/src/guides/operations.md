@@ -135,7 +135,13 @@ the visitor, predicate or limits prevent it.
 [`vlistdirs`](crate::Vfsi::vlistdirs) for a separate outcome per root.
 For manual pagination, [`vlistdir_pages`](crate::Vfsi::vlistdir_pages)
 fetches one page per directory. Check each outcome and pass its continuation
-cursor with the same path to fetch the next page.
+cursor with the same path to fetch the next page. Use
+[`ListDirOptions::with_page_size`](crate::directory::ListDirOptions::with_page_size)
+to tune individual requests, including those made by `walk_pages`. Native
+clients request at most 128 entries per page. `with_max_entries` limits
+the entire walk. For manual pagination, each call has its own budget.
+Use [`remaining_after`](crate::directory::ListDirOptions::remaining_after)
+to deduct entries and path bytes already collected.
 
 For multiple roots, [`walk_entries`](crate::VfsiExt::walk_entries) borrows
 one entry at a time. [`walk_pages`](crate::VfsiExt::walk_pages) delivers

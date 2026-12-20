@@ -267,7 +267,6 @@ impl<F: VectorBackend + 'static> FsClient<F> {
         paths: &[P],
         cursors: Vec<Option<vfsi_core::api::DirectoryCursor>>,
         options: vfsi_core::api::ListDirOptions,
-        page_size: std::num::NonZeroUsize,
     ) -> vfsi_core::VecResult<vfsi_core::api::DirectoryPage> {
         let options = options.resolve(self.limits());
         vfsi_core::api::internal::native_directory_pages_with_cursors(
@@ -275,7 +274,6 @@ impl<F: VectorBackend + 'static> FsClient<F> {
             paths,
             cursors,
             options,
-            page_size,
             |_| self.directory_page_batch_size(),
             |paths, states, size, probe| {
                 self.read_dir_pages_with_fields(

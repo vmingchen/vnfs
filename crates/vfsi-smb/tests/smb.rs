@@ -1977,8 +1977,9 @@ fn public_directory_pages_distinguish_preflight_rejections_from_server_errors() 
         .vlistdir_pages(
             &[root.as_path()],
             vec![None],
-            ListDirOptions::new().with_allow_symlink_components(false),
-            one,
+            ListDirOptions::new()
+                .with_allow_symlink_components(false)
+                .with_page_size(one),
         )
         .unwrap();
     let strict_error = strict[0].as_ref().expect_err("strict SMB open rejected");
@@ -1988,8 +1989,7 @@ fn public_directory_pages_distinguish_preflight_rejections_from_server_errors() 
         .vlistdir_pages(
             &[invalid, missing.as_path(), root.as_path()],
             vec![None, None, None],
-            ListDirOptions::new(),
-            one,
+            ListDirOptions::new().with_page_size(one),
         )
         .unwrap();
     assert_eq!(results.len(), 3);
@@ -2031,8 +2031,7 @@ fn public_directory_pages_preserve_relative_paths_across_continuations() {
                 .vlistdir_pages(
                     &[parent],
                     vec![next],
-                    ListDirOptions::new(),
-                    NonZeroUsize::new(1).unwrap(),
+                    ListDirOptions::new().with_page_size(NonZeroUsize::new(1).unwrap()),
                 )
                 .unwrap()
                 .pop()

@@ -1172,8 +1172,7 @@ fn live_stream_and_directory_cohorts_share_failed_reattachment() {
                 .vlistdir_pages(
                     &paths,
                     vec![None, None, None],
-                    ListDirOptions::new(),
-                    std::num::NonZeroUsize::MIN,
+                    ListDirOptions::new().with_page_size(std::num::NonZeroUsize::MIN),
                 )
                 .unwrap();
             assert_eq!(outcomes.len(), paths.len());

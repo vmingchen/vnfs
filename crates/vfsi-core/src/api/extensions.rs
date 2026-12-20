@@ -1265,6 +1265,7 @@ pub trait VfsiExt: Vfsi {
     /// `ListDirOptions::tree()` to descend into subdirectories.
     /// The callback receives the root's input index and an owned page.
     /// A directory can span several pages, and roots can interleave.
+    /// Tune the request size with [`ListDirOptions::with_page_size`](crate::api::ListDirOptions::with_page_size).
     /// Return `ControlFlow` to continue or stop, or [`crate::api::ListDirControl`]
     /// to prune selected children. For individual entries, use [`Self::walk_entries`].
     ///

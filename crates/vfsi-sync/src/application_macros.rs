@@ -50,9 +50,8 @@ macro_rules! __vfsi_client_methods {
             paths: &[impl AsRef<Path>],
             cursors: Vec<Option<vfsi_core::api::DirectoryCursor>>,
             options: vfsi_core::api::ListDirOptions,
-            page_size: std::num::NonZeroUsize,
         ) -> vfsi_core::VecResult<vfsi_core::api::DirectoryPage> {
-            <$client>::vlistdir_pages_impl($receiver(self), paths, cursors, options, page_size)
+            <$client>::vlistdir_pages_impl($receiver(self), paths, cursors, options)
         }
         fn vlistdirs<C: Into<vfsi_core::api::ListDirControl>>(
             &self,

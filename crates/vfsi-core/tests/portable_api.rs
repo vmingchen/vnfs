@@ -1827,8 +1827,7 @@ fn default_portable_paging_collects_complete_roots_without_backend_types() {
         .vlistdir_pages(
             &["/tree", "/empty"],
             vec![None, None],
-            ListDirOptions::new(),
-            std::num::NonZeroUsize::new(1).unwrap(),
+            ListDirOptions::new().with_page_size(std::num::NonZeroUsize::new(1).unwrap()),
         )
         .unwrap()
         .into_iter()
@@ -1848,8 +1847,9 @@ fn default_portable_paging_collects_complete_roots_without_backend_types() {
             fs.vlistdir_pages(
                 &["/tree"],
                 vec![None],
-                ListDirOptions::new().with_max_entries(1),
-                std::num::NonZeroUsize::new(1).unwrap()
+                ListDirOptions::new()
+                    .with_max_entries(1)
+                    .with_page_size(std::num::NonZeroUsize::new(1).unwrap())
             )
             .unwrap()
             .remove(0)
@@ -1907,8 +1907,7 @@ fn fallback_pages_quarantine_inconsistent_outcomes_without_losing_healthy_roots(
             .vlistdir_pages(
                 &["/bad", "/healthy"],
                 vec![None, None],
-                ListDirOptions::new(),
-                std::num::NonZeroUsize::new(1).unwrap(),
+                ListDirOptions::new().with_page_size(std::num::NonZeroUsize::new(1).unwrap()),
             )
             .unwrap()
             .into_iter();
@@ -2009,8 +2008,7 @@ fn fallback_pages_require_a_listing_even_for_an_empty_directory() {
         .vlistdir_pages(
             &["/missing-page", "/empty//"],
             vec![None, None],
-            ListDirOptions::new(),
-            std::num::NonZeroUsize::new(1).unwrap(),
+            ListDirOptions::new().with_page_size(std::num::NonZeroUsize::new(1).unwrap()),
         )
         .unwrap()
         .into_iter();
@@ -2037,8 +2035,7 @@ fn fallback_pages_keep_known_roots_when_completion_slots_are_missing() {
         .vlistdir_pages(
             &["/tree", "/empty"],
             vec![None, None],
-            ListDirOptions::new(),
-            std::num::NonZeroUsize::new(1).unwrap(),
+            ListDirOptions::new().with_page_size(std::num::NonZeroUsize::new(1).unwrap()),
         )
         .unwrap()
         .into_iter();

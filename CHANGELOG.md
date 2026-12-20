@@ -5,6 +5,10 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Move the final `Vfsi::vlistdir_pages` argument to
+  `ListDirOptions::with_page_size`. Omit the hint for default batching.
+  Native `walk_pages` and `vlistdirs` also honor it on continuation requests.
+
 ## 2026-12-20 — vnfs 0.0.53, VFSI 0.8.2, vfsi-c 0.3.37 and nfsv41-sys 0.1.25
 
 - Use each POSIX, io_uring, NFS or SMB backend as a single direct dependency.

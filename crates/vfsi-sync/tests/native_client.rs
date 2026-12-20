@@ -5461,8 +5461,7 @@ fn directory_projection_does_not_add_or_fabricate_unrequested_size() {
         .vlistdir_pages(
             &["/tree"],
             vec![None],
-            options,
-            std::num::NonZeroUsize::new(1).unwrap(),
+            options.with_page_size(std::num::NonZeroUsize::new(1).unwrap()),
         )
         .unwrap()
         .remove(0)

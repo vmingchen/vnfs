@@ -121,10 +121,8 @@ macro_rules! owned_client {
                 paths: &[P],
                 cursors: Vec<Option<vfsi_core::api::DirectoryCursor>>,
                 options: vfsi_core::api::ListDirOptions,
-                page_size: std::num::NonZeroUsize,
             ) -> vfsi_core::VecResult<vfsi_core::api::DirectoryPage> {
-                self.inner
-                    .vlistdir_pages_impl(paths, cursors, options, page_size)
+                self.inner.vlistdir_pages_impl(paths, cursors, options)
             }
             pub(crate) fn directory_page_batch_size(&self, _paths: &[&Path]) -> Result<usize> {
                 self.inner.directory_page_batch_size()

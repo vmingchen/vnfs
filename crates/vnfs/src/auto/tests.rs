@@ -59,10 +59,9 @@ fn auto_public_continuation_does_not_rediscover_mounts() {
     std::fs::write(root.path().join("first"), b"first").unwrap();
     std::fs::write(root.path().join("second"), b"second").unwrap();
     let client = Auto::new(root.path()).unwrap();
-    let options = ListDirOptions::new();
-    let size = std::num::NonZeroUsize::MIN;
+    let options = ListDirOptions::new().with_page_size(std::num::NonZeroUsize::MIN);
     let mut first = client
-        .vlistdir_pages(&["/"], vec![None], options, size)
+        .vlistdir_pages(&["/"], vec![None], options)
         .unwrap()
         .remove(0)
         .unwrap();
@@ -70,7 +69,7 @@ fn auto_public_continuation_does_not_rediscover_mounts() {
     let continuation = first.continuation.take().unwrap();
     let before = routing::MOUNT_INFO_READS.get();
     let second = client
-        .vlistdir_pages(&["/"], vec![Some(continuation)], options, size)
+        .vlistdir_pages(&["/"], vec![Some(continuation)], options)
         .unwrap()
         .remove(0)
         .unwrap();
@@ -2100,8 +2099,7 @@ fn live_remove_contents_respects_nested_mounts() {
             .vlistdir_pages(
                 &[parent],
                 vec![cursor],
-                ListDirOptions::new(),
-                std::num::NonZeroUsize::MIN,
+                ListDirOptions::new().with_page_size(std::num::NonZeroUsize::MIN),
             )
             .unwrap()
             .remove(0)
@@ -2990,10 +2988,9 @@ fn live_child_seed_never_reopens_a_replacement_after_root_rename() {
     let moved = fixture.path().join("moved");
     fs::create_dir_all(root.join("parent/child")).unwrap();
     let client = Auto::new(&root).unwrap();
-    let options = ListDirOptions::new();
-    let size = std::num::NonZeroUsize::MIN;
+    let options = ListDirOptions::new().with_page_size(std::num::NonZeroUsize::MIN);
     let mut page = client
-        .vlistdir_pages(&["/parent"], vec![None], options, size)
+        .vlistdir_pages(&["/parent"], vec![None], options)
         .unwrap()
         .remove(0)
         .unwrap();
@@ -3003,7 +3000,7 @@ fn live_child_seed_never_reopens_a_replacement_after_root_rename() {
     fs::create_dir_all(moved.join("parent/child")).unwrap();
     fs::write(moved.join("parent/child/wrong"), b"wrong").unwrap();
     let result = client
-        .vlistdir_pages(&["/parent/child"], vec![Some(seed)], options, size)
+        .vlistdir_pages(&["/parent/child"], vec![Some(seed)], options)
         .unwrap()
         .remove(0);
     let error = result.expect_err("must not reopen a replacement parent");

@@ -1,5 +1,5 @@
 use crate::api::{Attributes, DepthLimit, ResourceLimits};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU8, NonZeroUsize};
 
 /// Admission decision for a directory page, before recursive descent.
 /// Pruned paths must name directories in this page. They remain visible in
@@ -49,6 +49,7 @@ struct VisitFlags {
 #[must_use = "configuration and requests have no effect until used"]
 pub struct ListDirOptions {
     flags: VisitFlags,
+    page_size: Option<NonZeroU8>,
     entries: Option<NonZeroUsize>,
     bytes: Option<NonZeroUsize>,
     depth: Option<DepthLimit>,
@@ -71,6 +72,7 @@ impl ListDirOptions {
         flags.set_bytes_unlimited(true);
         Self {
             flags,
+            page_size: None,
             entries: None,
             bytes: None,
             depth: Some(DepthLimit::unlimited()),
@@ -81,6 +83,7 @@ impl ListDirOptions {
     pub const fn new() -> Self {
         Self {
             flags: VisitFlags::new(),
+            page_size: None,
             entries: None,
             bytes: None,
             depth: None,
@@ -109,7 +112,34 @@ impl ListDirOptions {
         self.flags.set_no_follow(!value);
         self
     }
-    /// Shared entry budget across every input root.
+    /// Hint how many entries to request per directory page (default and maximum 128).
+    ///
+    /// Native clients may return fewer entries, including a one-entry probe
+    /// at the start of a walk. The path-only fallback may return more.
+    /// Use [`Self::with_max_entries`] to limit the total across all roots.
+    pub const fn with_page_size(mut self, size: NonZeroUsize) -> Self {
+        // The default is also the cap. Store only smaller overrides.
+        self.page_size = if size.get() < Self::MAX_PAGE_SIZE {
+            NonZeroU8::new(size.get() as u8)
+        } else {
+            None
+        };
+        self
+    }
+
+    const MAX_PAGE_SIZE: usize = 128;
+
+    /// Effective page-size hint after applying the native cap.
+    pub const fn page_size(self) -> usize {
+        match self.page_size {
+            Some(size) => size.get() as usize,
+            None => Self::MAX_PAGE_SIZE,
+        }
+    }
+
+    /// Share one entry budget across all roots and pages in a single call.
+    /// Each manual `vlistdir_pages` call starts a new budget. Use
+    /// [`Self::remaining_after`] to account for previously collected entries.
     pub const fn with_max_entries(mut self, value: usize) -> Self {
         self.entries = match value.checked_add(1) {
             Some(encoded) => NonZeroUsize::new(encoded),
@@ -487,6 +517,14 @@ mod option_layout_tests {
         truncate: bool,
         fields: Option<Attributes>,
     }
+    #[test]
+    fn page_size_can_return_to_default_without_changing_the_budget() {
+        let defaults = ListDirOptions::new().with_max_entries(7);
+        let small = defaults.with_page_size(NonZeroUsize::MIN);
+        assert_eq!(small.page_size(), 1);
+        assert_eq!(small.with_page_size(NonZeroUsize::MAX), defaults);
+    }
+
     #[test]
     fn compact_traversal_options_preserve_zero_overrides_and_independent_bits() {
         assert_eq!(std::mem::size_of::<VisitFlags>(), 1);

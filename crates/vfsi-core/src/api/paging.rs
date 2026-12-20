@@ -1,6 +1,7 @@
 //! Owned, connection-scoped directory paging for application frontiers.
 use super::{Attributes, DirectoryListing, ListDirOptions, Result, TraversalCompletion, Vfsi};
 use crate::VfResult;
+#[cfg(test)]
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -126,7 +127,6 @@ pub fn native_directory_pages<P: AsRef<Path>>(
     paths: &[P],
     cursors: Vec<Option<DirectoryCursor>>,
     options: ListDirOptions,
-    page_size: NonZeroUsize,
     mut capacity: impl FnMut(&[&Path]) -> Result<usize>,
     fetch: impl FnMut(
         &[&Path],
@@ -140,7 +140,6 @@ pub fn native_directory_pages<P: AsRef<Path>>(
         paths,
         cursors,
         options,
-        page_size,
         |candidates| {
             let mut paths = [Path::new(""); MAX_OWNED_PAGE_INPUTS];
             for (path, (candidate, _)) in paths.iter_mut().zip(candidates) {
@@ -159,7 +158,6 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
     paths: &[P],
     cursors: Vec<Option<DirectoryCursor>>,
     options: ListDirOptions,
-    page_size: NonZeroUsize,
     mut capacity: impl FnMut(&[(&Path, Option<&NativeDirectoryCursor>)]) -> Result<usize>,
     mut fetch: impl FnMut(
         &[&Path],
@@ -228,10 +226,7 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
             *operand = paths[*index];
             states.push(state.take());
         }
-        let size = page_size
-            .get()
-            .min(128)
-            .min(remaining_entries.saturating_add(1));
+        let size = options.page_size().min(remaining_entries.saturating_add(1));
         let pages = vec_result_slots(
             fetch(
                 &operands[..width],
@@ -490,12 +485,7 @@ pub(super) fn collect_directory<F: Vfsi + ?Sized>(
     let mut entries = Vec::new();
     let mut children = Vec::new();
     loop {
-        let outcomes = fs.vlistdir_pages(
-            &[path],
-            vec![cursor],
-            options,
-            NonZeroUsize::new(128).expect("nonzero page size"),
-        );
+        let outcomes = fs.vlistdir_pages(&[path], vec![cursor], options);
         let mut page = checked_page(outcomes, options)?;
         if page.listing.path != path
             || (page.listing.entries.is_empty() && page.continuation.is_some())
@@ -662,7 +652,6 @@ mod tests {
             ListDirOptions::new()
                 .with_max_entries(0)
                 .with_max_path_bytes(0),
-            NonZeroUsize::new(128).unwrap(),
             |pending: &[&Path]| {
                 assert_eq!(pending.last(), Some(&Path::new("/e")));
                 Ok(2)
@@ -710,8 +699,7 @@ mod tests {
             &owner,
             &paths,
             cursors,
-            ListDirOptions::new(),
-            NonZeroUsize::MIN,
+            ListDirOptions::new().with_page_size(NonZeroUsize::MIN),
             |pending| {
                 if pending[0].0 == Path::new("/blocked") {
                     return Err(std::io::Error::from_raw_os_error(libc::EACCES));
@@ -749,7 +737,6 @@ mod tests {
             &paths,
             (0..paths.len()).map(|_| None).collect(),
             ListDirOptions::new(),
-            NonZeroUsize::new(128).unwrap(),
             |_| panic!("oversized cohort must fail before route discovery"),
             |_, _, _, _| panic!("oversized cohort must fail before I/O"),
         )
@@ -767,7 +754,6 @@ mod tests {
             &paths,
             (0..paths.len()).map(|_| None).collect(),
             ListDirOptions::new().with_max_entries(1),
-            NonZeroUsize::new(128).unwrap(),
             |_| Ok(1),
             |paths, _, size, _| {
                 fetched.push(paths[0].to_path_buf());
@@ -821,8 +807,7 @@ mod tests {
                 actual_owner,
                 &[Path::new("/missing"), Path::new(path)],
                 vec![None, Some(cursor)],
-                ListDirOptions::new(),
-                NonZeroUsize::new(1).unwrap(),
+                ListDirOptions::new().with_page_size(NonZeroUsize::new(1).unwrap()),
                 |candidates| {
                     let [(path, cursor)] = candidates else {
                         panic!("expected one candidate")
@@ -864,8 +849,9 @@ mod tests {
             &owner,
             &["/a", "/b"],
             vec![None, None],
-            ListDirOptions::new().with_fields(Attributes::SIZE),
-            page_size,
+            ListDirOptions::new()
+                .with_fields(Attributes::SIZE)
+                .with_page_size(page_size),
             |_| Ok(32),
             |_, _, _, _| {
                 Ok(vec![
@@ -896,8 +882,9 @@ mod tests {
             &owner,
             &["/a", "/a/child"],
             vec![a.continuation, a.children.into_iter().next()],
-            ListDirOptions::new().with_fields(Attributes::SIZE | Attributes::FILEID),
-            page_size,
+            ListDirOptions::new()
+                .with_fields(Attributes::SIZE | Attributes::FILEID)
+                .with_page_size(page_size),
             |candidates| {
                 let [(path, cursor)] = candidates else {
                     panic!("expected one candidate")
@@ -929,8 +916,9 @@ mod tests {
             &owner,
             &["/b"],
             vec![b.continuation],
-            ListDirOptions::new().with_fields(Attributes::MODE),
-            page_size,
+            ListDirOptions::new()
+                .with_fields(Attributes::MODE)
+                .with_page_size(page_size),
             |_| Ok(32),
             |_, _, _, _| {
                 Ok(vec![Ok((
@@ -956,7 +944,6 @@ mod tests {
             &[Path::new("/")],
             vec![None],
             ListDirOptions::new().with_max_entries(1),
-            NonZeroUsize::new(128).unwrap(),
             |_| Ok(32),
             |_, _, _, _| {
                 Ok(vec![Ok((
@@ -997,7 +984,6 @@ mod tests {
                 &[Path::new("/")],
                 vec![None],
                 ListDirOptions::new(),
-                NonZeroUsize::new(128).unwrap(),
                 |_| Ok(32),
                 |_, _, _, _| {
                     Ok(vec![Ok(match invalid {

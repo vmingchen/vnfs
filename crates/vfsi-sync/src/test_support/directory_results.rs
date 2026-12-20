@@ -5,8 +5,8 @@ use vfsi_core::{AttrMask, FailureState};
 
 /// Shared public contract; the caller owns and removes the fixture directory.
 pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, recursive: bool) {
-    let page_size = NonZeroUsize::new(1).unwrap();
     let options = ListDirOptions::new().with_fields(AttrMask::MODE);
+    let paged = options.with_page_size(NonZeroUsize::MIN);
     assert!(
         fs.vlistdirs::<std::ops::ControlFlow<()>>(&[] as &[&str], options, |_, _| panic!(
             "empty visitor does no work"
@@ -15,14 +15,9 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
             .is_empty()
     );
     assert!(
-        fs.vlistdir_pages(
-            &[] as &[&str],
-            vec![],
-            options.with_recursive(true),
-            page_size
-        )
-        .unwrap()
-        .is_empty()
+        fs.vlistdir_pages(&[] as &[&str], vec![], paged.with_recursive(true))
+            .unwrap()
+            .is_empty()
     );
     if let Err(error) = fs.create_dir(directory) {
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
@@ -40,12 +35,7 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
         }
     }
     let pages = fs
-        .vlistdir_pages(
-            &[&first, &missing, &last],
-            vec![None, None, None],
-            options,
-            page_size,
-        )
+        .vlistdir_pages(&[&first, &missing, &last], vec![None, None, None], paged)
         .unwrap();
     assert_eq!(pages.len(), 3);
     assert!(pages[0].is_ok() && pages[2].is_ok());
@@ -66,9 +56,7 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
     let last_cursor = last_page
         .continuation
         .expect("last directory has more entries");
-    let mut foreign = other
-        .vlistdir_pages(&[&last], vec![None], options, page_size)
-        .unwrap();
+    let mut foreign = other.vlistdir_pages(&[&last], vec![None], paged).unwrap();
     let foreign = foreign
         .remove(0)
         .unwrap()
@@ -83,8 +71,7 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
         .vlistdir_pages(
             &[&first, &last, &last],
             vec![Some(first_cursor), Some(foreign), Some(last_cursor)],
-            options,
-            page_size,
+            paged,
         )
         .unwrap();
     assert_eq!(pages.len(), 3);
@@ -181,8 +168,7 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
             .vlistdir_pages(
                 &[&moved, &empty],
                 vec![None, None],
-                options,
-                NonZeroUsize::new(4).unwrap(),
+                options.with_page_size(NonZeroUsize::new(4).unwrap()),
             )
             .unwrap();
         assert_eq!(pages.len(), 2);

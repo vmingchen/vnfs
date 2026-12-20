@@ -158,7 +158,11 @@ fn collect_with_cursors_resumes_and_charges_all_pages() {
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
     let first = fs
-        .vlistdir_pages(&["/tree"], vec![None], options, std::num::NonZeroUsize::MIN)
+        .vlistdir_pages(
+            &["/tree"],
+            vec![None],
+            options.with_page_size(std::num::NonZeroUsize::MIN),
+        )
         .unwrap()
         .remove(0)
         .unwrap();
@@ -299,7 +303,7 @@ fn shallow_pages_honor_input_symlink_policy_and_pin_the_followed_directory() {
     let nofollow = ListDirOptions::new().with_allow_symlink_components(false);
     let size = NonZeroUsize::new(1).unwrap();
     let outcomes = fs
-        .vlistdir_pages(&linked, vec![None, None], nofollow, size)
+        .vlistdir_pages(&linked, vec![None, None], nofollow.with_page_size(size))
         .unwrap();
     assert!(outcomes.iter().all(Result::is_err));
 
@@ -308,7 +312,7 @@ fn shallow_pages_honor_input_symlink_policy_and_pin_the_followed_directory() {
     let mut next = None;
     loop {
         let page = fs
-            .vlistdir_pages(&["/final"], vec![next], follow, size)
+            .vlistdir_pages(&["/final"], vec![next], follow.with_page_size(size))
             .unwrap()
             .remove(0)
             .unwrap();
@@ -867,6 +871,54 @@ fn recovering_lifecycle_walk_skips_a_vanished_directory_without_replay() {
 }
 
 #[test]
+fn page_size_hints_apply_to_manual_and_callback_pages_without_limiting_the_total() {
+    use std::num::NonZeroUsize;
+
+    let root = tempfile::tempdir().unwrap();
+    let fs = Posix::new(root.path()).unwrap();
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        fs.write(format!("/{name}"), b"").unwrap();
+    }
+    let defaults = ListDirOptions::new();
+    assert_eq!(defaults.page_size(), 128);
+    assert_eq!(defaults.with_page_size(NonZeroUsize::MAX).page_size(), 128);
+    let options = defaults.with_page_size(NonZeroUsize::new(2).unwrap());
+    let first = fs
+        .vlistdir_pages(&["/"], vec![None], options)
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(first.listing.entries.len(), 2);
+    assert!(first.continuation.is_some());
+    let second = fs
+        .vlistdir_pages(
+            &["/"],
+            vec![first.continuation],
+            options.with_page_size(NonZeroUsize::MIN),
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(second.listing.entries.len(), 1);
+    assert!(second.continuation.is_some());
+
+    let mut counts = Vec::new();
+    fs.walk_pages(&["/"], options, |_, page| {
+        counts.push(page.entries.len());
+        Ok(ControlFlow::Continue(()))
+    })
+    .unwrap();
+    assert_eq!(counts, [1, 2, 2, 1]);
+
+    let error = fs
+        .walk_pages(&["/"], options.with_max_entries(5), |_, _| {
+            Ok(ControlFlow::Continue(()))
+        })
+        .unwrap_err();
+    assert_eq!(error.cause().kind(), vnfs::error::ErrorKind::FileTooLarge);
+}
+
+#[test]
 fn portable_page_continuations_pin_identity_and_isolate_invalid_cursors() {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path()).unwrap();
@@ -874,10 +926,11 @@ fn portable_page_continuations_pin_identity_and_isolate_invalid_cursors() {
     for name in ["a", "b", "c"] {
         fs.write(format!("/original/{name}"), b"data").unwrap();
     }
-    let options = ListDirOptions::new().with_allow_symlink_components(false);
-    let size = std::num::NonZeroUsize::new(1).unwrap();
+    let options = ListDirOptions::new()
+        .with_allow_symlink_components(false)
+        .with_page_size(std::num::NonZeroUsize::MIN);
     let mut page = fs
-        .vlistdir_pages(&["/original"], vec![None], options, size)
+        .vlistdir_pages(&["/original"], vec![None], options)
         .unwrap()
         .remove(0)
         .unwrap();
@@ -897,7 +950,6 @@ fn portable_page_continuations_pin_identity_and_isolate_invalid_cursors() {
             &["/does-not-exist", "/original"],
             vec![None, Some(next)],
             options,
-            size,
         )
         .unwrap()
         .into_iter();
@@ -909,7 +961,7 @@ fn portable_page_continuations_pin_identity_and_isolate_invalid_cursors() {
     assert_eq!(test_native_code(foreign.cause()), libc::EBADF as u32);
 
     let page = fs
-        .vlistdir_pages(&["/original"], vec![None], options, size)
+        .vlistdir_pages(&["/original"], vec![None], options)
         .unwrap()
         .remove(0)
         .unwrap();
@@ -926,7 +978,7 @@ fn portable_page_continuations_pin_identity_and_isolate_invalid_cursors() {
     fs.write("/original/secret", b"replacement").unwrap();
     while next.is_some() {
         let page = fs
-            .vlistdir_pages(&["/original"], vec![next], options, size)
+            .vlistdir_pages(&["/original"], vec![next], options)
             .unwrap()
             .remove(0)
             .unwrap();
@@ -946,9 +998,8 @@ fn portable_page_continuations_pin_identity_and_isolate_invalid_cursors() {
 fn portable_page_quota_and_preflight_errors_do_not_start_a_path_lookup() {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path()).unwrap();
-    let size = std::num::NonZeroUsize::new(1).unwrap();
     assert!(
-        fs.vlistdir_pages(&[] as &[&str], vec![], ListDirOptions::new(), size)
+        fs.vlistdir_pages(&[] as &[&str], vec![], ListDirOptions::new())
             .unwrap()
             .is_empty()
     );
@@ -962,7 +1013,7 @@ fn portable_page_quota_and_preflight_errors_do_not_start_a_path_lookup() {
             vec![]
         };
         let error = fs
-            .vlistdir_pages(&["/does-not-exist"], cursors, options, size)
+            .vlistdir_pages(&["/does-not-exist"], cursors, options)
             .unwrap_err();
         assert_eq!(test_native_code(&error), libc::EINVAL as u32);
     }
@@ -971,7 +1022,7 @@ fn portable_page_quota_and_preflight_errors_do_not_start_a_path_lookup() {
         .with_max_entries(0)
         .with_max_path_bytes(0);
     assert!(
-        fs.vlistdir_pages(&["/empty"], vec![None], options, size)
+        fs.vlistdir_pages(&["/empty"], vec![None], options)
             .unwrap()
             .remove(0)
             .unwrap()
@@ -982,7 +1033,7 @@ fn portable_page_quota_and_preflight_errors_do_not_start_a_path_lookup() {
     fs.write("/empty/file", b"").unwrap();
     assert_eq!(
         test_native_code(
-            fs.vlistdir_pages(&["/empty"], vec![None], options, size)
+            fs.vlistdir_pages(&["/empty"], vec![None], options)
                 .unwrap()
                 .remove(0)
                 .unwrap_err()

@@ -620,7 +620,13 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
             let requested = budget.remaining_entries().saturating_add(1);
             let follow = traversal_symlink_policy(policy, continuations[0].0.2);
             let pages = vec_result_slots(
-                fetch(&paths, cursors, requested.min(128), requested, follow),
+                fetch(
+                    &paths,
+                    cursors,
+                    requested.min(policy.page_size()),
+                    requested,
+                    follow,
+                ),
                 continuations.len(),
             );
             wave = continuations
