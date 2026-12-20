@@ -5,6 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
+use vfsi_core::ScalarExt;
 
 use vfsi_core::{AttrMask, FsObjId, VfResult, api::AttrsOptions};
 use vfsi_sync::{FsClient, OpenFile, OpenFlags, OpenOp, StreamCompletion, VfsiExt};
@@ -838,7 +839,7 @@ fn worker_main(
                             if worker == 0 {
                                 fields |= AttrMask::SIZE;
                             }
-                            let attrs = client.attrs_with_options(
+                            let attrs = client.attrs_with(
                                 vfsi_core::Target::file(file),
                                 AttrsOptions::new().with_fields(fields),
                             )?;
@@ -943,7 +944,7 @@ fn read_range(
             .checked_add(filled as u64)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
         let results = client
-            .read_batch(
+            .vread_ops(
                 [vfsi_core::api::ReadOp::into(
                     file,
                     current_offset,

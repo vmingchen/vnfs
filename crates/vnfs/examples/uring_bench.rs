@@ -109,7 +109,7 @@ fn run(config: support::Config) -> Result<(), Box<dyn std::error::Error>> {
         let files = if whole {
             Vec::new()
         } else {
-            fs.open_files_with_options(
+            fs.vopen_with(
                 paths,
                 vnfs::files::OpenOptions::new()
                     .with_read(true)
@@ -207,7 +207,7 @@ fn run(config: support::Config) -> Result<(), Box<dyn std::error::Error>> {
                     .enumerate()
                     .map(|(i, (offset, data))| WriteOp::at(&files[i % file_count], *offset, data))
                     .collect();
-                let results = fs.write_batch(&ops, WriteOptions::new().with_write_all(true))?;
+                let results = fs.vwrite_ops(&ops, WriteOptions::new().with_write_all(true))?;
                 assert_eq!(results.len(), offsets.len());
                 assert!(
                     results
@@ -217,9 +217,9 @@ fn run(config: support::Config) -> Result<(), Box<dyn std::error::Error>> {
                 );
             } else if owned {
                 let results = if whole {
-                    fs.read_batch(paths.iter().map(ReadOp::whole), budget)?
+                    fs.vread_ops(paths.iter().map(ReadOp::whole), budget)?
                 } else {
-                    fs.read_batch(
+                    fs.vread_ops(
                         offsets.iter().enumerate().map(|(i, offset)| {
                             ReadOp::range(&files[i % file_count], *offset, lengths[i])
                         }),
@@ -246,7 +246,7 @@ fn run(config: support::Config) -> Result<(), Box<dyn std::error::Error>> {
                         ReadOp::into(&files[i % file_count], *offset, buffer)
                     })
                     .collect();
-                let results = fs.read_batch(ops, budget)?;
+                let results = fs.vread_ops(ops, budget)?;
                 assert_eq!(results.len(), offsets.len());
                 assert!(
                     results
@@ -274,7 +274,7 @@ fn run(config: support::Config) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         verify_buffers(&buffers, offsets, file_count, generation)?;
-        fs.close_files(files)?;
+        fs.vclose(files)?;
         report.record(backend, case, (samples, cpu), (before, after));
         Ok(())
     }
@@ -315,7 +315,7 @@ fn run(config: support::Config) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let cpu_start = support::cpu_seconds()?;
                     let start = Instant::now();
-                    let listings = fs.list_dirs(&case.paths)?;
+                    let listings = fs.vlist(&case.paths)?;
                     let elapsed = start.elapsed().as_nanos() as u64;
                     let used_cpu = support::cpu_seconds()? - cpu_start;
                     assert_eq!(listings.len(), case.paths.len());

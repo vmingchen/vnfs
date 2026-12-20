@@ -1,6 +1,7 @@
 //! Vector dispatch and per-input mapping across backend route cohorts.
 
 use super::*;
+use crate::ScalarExt;
 
 // Project caller-owned operands once before routing. Fallback and error
 // reporting must use the same names as the initial resolution.
@@ -129,12 +130,12 @@ impl Auto {
             let end = cohort_end(resolved, start);
             let batch: Vec<_> = resolved[start..end].iter().map(|r| &r.path).collect();
             let result = match &resolved[start].route {
-                Route::Posix => self.mounted.vopen_dirs(&batch).map(|dirs| {
+                Route::Posix => self.mounted.vopen_dirs_each(&batch).map(|dirs| {
                     dirs.into_iter()
                         .map(|result| result.map(AutoDirInner::Posix))
                         .collect()
                 }),
-                Route::Nfs(connection) => connection.client.vopen_dirs(&batch).map(|dirs| {
+                Route::Nfs(connection) => connection.client.vopen_dirs_each(&batch).map(|dirs| {
                     dirs.into_iter()
                         .map(|result| result.map(AutoDirInner::Nfs))
                         .collect()
@@ -202,8 +203,10 @@ impl Auto {
                 Ok(Vec::new())
             } else {
                 match &cohort[0].route {
-                    Route::Posix => self.mounted.vempty_trees(&batch!(Posix), options),
-                    Route::Nfs(connection) => connection.client.vempty_trees(&batch!(Nfs), options),
+                    Route::Posix => self.mounted.vempty_open_dirs_each(&batch!(Posix), options),
+                    Route::Nfs(connection) => connection
+                        .client
+                        .vempty_open_dirs_each(&batch!(Nfs), options),
                 }
             };
             for (index, result) in indices
@@ -234,7 +237,7 @@ impl Auto {
         &self,
         pairs: &[(P, Q)],
     ) -> vfsi_core::VecResult<()> {
-        self.mounted.vsymlink(pairs)
+        self.mounted.vsymlink_each(pairs)
     }
 
     /// Read link text through the mounted namespace without following links.
@@ -242,7 +245,7 @@ impl Auto {
         &self,
         paths: &[P],
     ) -> vfsi_core::VecResult<std::path::PathBuf> {
-        self.mounted.vreadlink(paths)
+        self.mounted.vread_link_each(paths)
     }
 
     /// Batch same-backend hard links. Cross-route requests retain their own
@@ -274,8 +277,8 @@ impl Auto {
                 Ok(Vec::new())
             } else {
                 match &sources[start].route {
-                    Route::Posix => self.mounted.vhardlink(&batch),
-                    Route::Nfs(connection) => connection.client.vhardlink(&batch),
+                    Route::Posix => self.mounted.vhard_link_each(&batch),
+                    Route::Nfs(connection) => connection.client.vhard_link_each(&batch),
                 }
             };
             let mut outcomes = route_results(result, batch.len()).into_iter();
@@ -301,8 +304,8 @@ impl Auto {
         self.query_targets(
             inputs,
             "vstatfs",
-            |batch| self.mounted.vstatfs(batch),
-            |client, batch| client.vstatfs(batch),
+            |batch| self.mounted.vfilesystem_stats_each(batch),
+            |client, batch| client.vfilesystem_stats_each(batch),
         )
     }
 
@@ -374,8 +377,8 @@ impl Auto {
                 }};
             }
             let result = match &resolved[start].route {
-                Route::Posix => self.mounted.vsetattrs(&batch!(Posix)),
-                Route::Nfs(connection) => connection.client.vsetattrs(&batch!(Nfs)),
+                Route::Posix => self.mounted.vset_attrs_ops_each(&batch!(Posix)),
+                Route::Nfs(connection) => connection.client.vset_attrs_ops_each(&batch!(Nfs)),
             };
             for ((index, op), result) in admitted[start..end]
                 .iter()
@@ -422,8 +425,8 @@ impl Auto {
         self.query_targets(
             inputs,
             "vgetattrs",
-            |batch| self.mounted.vgetattrs(batch, options),
-            |client, batch| client.vgetattrs(batch, options),
+            |batch| self.mounted.vattrs_each(batch, options),
+            |client, batch| client.vattrs_each(batch, options),
         )
     }
 
@@ -578,11 +581,11 @@ impl Auto {
             let result = match route {
                 Route::Posix => {
                     let batch = batch!(Posix);
-                    self.mounted.vfsync(&batch, mode)
+                    self.mounted.vfsync_each(&batch, mode)
                 }
                 Route::Nfs(connection) => {
                     let batch = batch!(Nfs);
-                    connection.client.vfsync(&batch, mode)
+                    connection.client.vfsync_each(&batch, mode)
                 }
             };
             let count = output[start..end]
@@ -647,8 +650,8 @@ impl Auto {
                 Ok(Vec::new())
             } else {
                 match &resolved[start].route {
-                    Route::Posix => self.mounted.vmkdir(&batch),
-                    Route::Nfs(connection) => connection.client.vmkdir(&batch),
+                    Route::Posix => self.mounted.vmkdir_ops_each(&batch),
+                    Route::Nfs(connection) => connection.client.vmkdir_ops_each(&batch),
                 }
             };
             let mut outcomes = route_results(result, batch.len()).into_iter();
@@ -812,8 +815,8 @@ impl Auto {
             &targets,
             slots,
             |route, batch| match route {
-                Route::Posix => self.mounted.vcopy(batch, options),
-                Route::Nfs(connection) => connection.client.vcopy(batch, options),
+                Route::Posix => self.mounted.vcopy_each(batch, options),
+                Route::Nfs(connection) => connection.client.vcopy_each(batch, options),
             },
             |index, error| error.with_context("vcopy", pairs[index].1),
         )
@@ -937,7 +940,7 @@ impl Auto {
                 }
                 Err(cause) => {
                     output[index] = Some(Err(
-                        OpError::not_attempted(cause).with_context("vlistdir_pages", path)
+                        OpError::not_attempted(cause).with_context("vlist_pages_each", path)
                     ))
                 }
             }
@@ -1055,7 +1058,7 @@ impl Auto {
                                 .collect::<Result<Vec<_>, vfsi_core::OpError>>()?;
                             Ok((listing, next, children))
                         })
-                        .map_err(|error| error.with_context("vlistdir_pages", paths[index])),
+                        .map_err(|error| error.with_context("vlist_pages_each", paths[index])),
                 );
             }
             start = end;
@@ -1156,7 +1159,7 @@ impl Auto {
                 .collect();
             macro_rules! route {
                 ($client:expr, $variant:ident) => {
-                    route_results($client.vopen(&batch), batch.len())
+                    route_results($client.vopen_ops_each(&batch), batch.len())
                         .into_iter()
                         .enumerate()
                         .map(|(relative, outcome)| {
@@ -1566,8 +1569,8 @@ impl Auto {
                 continue;
             }
             let result = match &route {
-                Route::Posix => self.mounted.vclose(batch!(Posix)),
-                Route::Nfs(connection) => connection.client.vclose(batch!(Nfs)),
+                Route::Posix => self.mounted.vclose_native(batch!(Posix)),
+                Route::Nfs(connection) => connection.client.vclose_native(batch!(Nfs)),
             };
             let mut outcomes = route_results(result, count).into_iter();
             for (index, slot) in output[start..end].iter_mut().enumerate() {
@@ -1628,8 +1631,8 @@ impl Auto {
             &targets,
             slots,
             |route, batch| match route {
-                Route::Posix => self.mounted.vrename(batch, options),
-                Route::Nfs(connection) => connection.client.vrename(batch, options),
+                Route::Posix => self.mounted.vrename_each(batch, options),
+                Route::Nfs(connection) => connection.client.vrename_each(batch, options),
             },
             |index, error| error.with_context("vrename", pairs[index].0),
         )

@@ -86,8 +86,8 @@ fn borrowed(file: vnfs::nfs::NfsFile) {
 use vnfs::files::Vfsi;
 fn consumed(client: &vnfs::nfs::NfsClient, file: &vnfs::nfs::NfsFile) {
     let ops = [vnfs::files::ReadOp::range(file, 0, 1)];
-    let _ = client.vread(ops, Default::default());
-    let _ = client.vread(ops, Default::default());
+    let _ = client.vread_ops_each(ops, Default::default());
+    let _ = client.vread_ops_each(ops, Default::default());
 }
 ```
 
@@ -114,15 +114,12 @@ let _ = client.into_inner();
 ## Core versus extension methods
 
 `Vfsi` contains vectorized filesystem operations and policy inspection.
-Import `VfsiExt` to use scalar operations and convenience workflows. Its blanket
-implementation applies to every `Vfsi`: generic code still needs only an `Vfsi` bound.
-
-Single-target helpers use conventional names; prefer their vector counterparts for cohorts.
-
-Conventional scalar names are extensions requiring only an `Vfsi` bound:
+Import `VfsiExt` for batch helpers and traversal. Import `ScalarExt`
+explicitly for individual operations such as `open`, `write`, and `list`.
+Both extensions work with a single `Vfsi` bound.
 
 ```no_run
-use vnfs::files::{FileHandle, Vfsi, VfsiExt};
+use vnfs::files::{FileHandle, ScalarExt, Vfsi};
 fn scalar_workflow(fs: &impl Vfsi) -> vnfs::Result<()> {
     fs.write("/file", b"data")?;
     let mut file = fs.open("/file")?;
@@ -134,14 +131,14 @@ fn scalar_workflow(fs: &impl Vfsi) -> vnfs::Result<()> {
 ```compile_fail
 use vnfs::files::Vfsi;
 fn missing_extension(fs: &impl Vfsi) {
-    let _ = fs.read_files(&["/file-1"]);
+    let _ = fs.vread(&["/file-1"]);
 }
 ```
 
 ```no_run
 use vnfs::files::{Vfsi, VfsiExt};
 fn convenience(fs: &impl Vfsi) -> vnfs::BatchResult<Vec<Vec<u8>>> {
-    fs.read_files(&["/file-1", "/file-2"])
+    fs.vread(&["/file-1", "/file-2"])
 }
 ```
 
@@ -149,12 +146,12 @@ Portable writes retain their handle/payload borrows and do not expose backend
 request types or a write-request associated type.
 
 ```compile_fail,E0505
-use vnfs::files::{Vfsi, VfsiExt, WriteOp};
+use vnfs::files::{ScalarExt, Vfsi, WriteOp};
 fn borrowed(fs: &impl Vfsi) {
     let file = fs.create("/output").unwrap();
     let ops = [WriteOp::at(&file, 0, b"hello")];
     drop(file);
-    let _ = fs.vwrite(ops, Default::default());
+    let _ = fs.vwrite_ops_each(ops, Default::default());
 }
 ```
 
@@ -164,13 +161,13 @@ use vnfs::MountedWrite;
 use vnfs::AutoWrite;
 ```
 
-Each single-target execution method belongs to `VfsiExt`, not `Vfsi`.
+Single-file methods such as `open_with` require `ScalarExt`.
 
 ```compile_fail,E0599
 use vnfs::files::Vfsi;
-fn open_with_options(fs: &impl Vfsi) {
+fn open_with(fs: &impl Vfsi) {
     let options = vnfs::files::OpenOptions::new().with_read(true);
-    let _ = fs.open_with_options("/file", options);
+    let _ = fs.open_with("/file", options);
 }
 ```
 
@@ -248,8 +245,8 @@ fn listdir(fs: &impl Vfsi) {
 
 ```compile_fail,E0599
 use vnfs::files::Vfsi;
-fn stream_with_options(fs: &impl Vfsi) {
-    let _ = fs.stream_with_options("/file", vnfs::files::StreamOptions::new(), |_, _| Ok(std::ops::ControlFlow::Continue(())));
+fn stream_with(fs: &impl Vfsi) {
+    let _ = fs.stream_with("/file", vnfs::files::StreamOptions::new(), |_, _| Ok(std::ops::ControlFlow::Continue(())));
 }
 ```
 
@@ -258,7 +255,7 @@ Vector-only generic code needs no extension trait:
 ```no_run
 use vnfs::files::{Vfsi, ReadOp, ReadOptions};
 fn vector_only(fs: &impl Vfsi) -> vnfs::VecResult<vnfs::files::ReadOutput> {
-    fs.vread([ReadOp::whole("/file-1"), ReadOp::whole("/file-2")], ReadOptions::new())
+    fs.vread_ops_each([ReadOp::whole("/file-1"), ReadOp::whole("/file-2")], ReadOptions::new())
 }
 ```
 
@@ -280,7 +277,7 @@ Filesystem operations require the portable traits; internal dispatch is private.
 
 ```compile_fail
 fn read_without_trait(fs: &vnfs::nfs::NfsClient) {
-    fs.vread([vnfs::files::ReadOp::path("/file")], vnfs::files::ReadOptions::new());
+    fs.vread_ops_each([vnfs::files::ReadOp::path("/file")], vnfs::files::ReadOptions::new());
 }
 ```
 
@@ -290,7 +287,7 @@ fn internal_dispatch(fs: &vnfs::nfs::NfsClient) {
 }
 ```
 
-Removal dispatch stays private; applications use `Vfsi::vremove`.
+Removal dispatch stays private; applications use `Vfsi::vremove_each`.
 
 ```compile_fail
 use vnfs::files::Vfsi;
@@ -416,7 +413,7 @@ use vnfs::helpers::MountSession;
 Streaming callbacks use the same control type as directory visitors:
 
 ```compile_fail,E0308
-use vnfs::files::{Vfsi, VfsiExt};
+use vnfs::files::{ScalarExt, Vfsi};
 fn bool_callback(fs: &impl Vfsi) { let _ = fs.stream("/file", |_, _| Ok(false)); }
 ```
 

@@ -2,7 +2,7 @@ use std::path::Path;
 
 /// One directory creation with explicit Unix permission bits.
 /// Construction performs no I/O and can borrow the path without allocating.
-/// Parents must exist; submit independent siblings together with [`super::Vfsi::vmkdir`].
+/// Parents must exist; submit independent siblings together with [`super::Vfsi::vmkdir_ops_each`].
 #[derive(Clone, Copy, Debug)]
 #[must_use = "configuration and requests have no effect until used"]
 pub struct CreateDirOp<P> {

@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 use std::num::{NonZeroU32, NonZeroUsize};
+use vfsi_core::ScalarExt;
 use vfsi_core::api::{ReadOp, ReadOptions, SyncMode, WriteOp, WriteOptions};
 use vfsi_core::{OpenFlags, OpenOp, Vfsi, VfsiExt};
 use vfsi_uring::{Options, connect, connect_with_telemetry};
@@ -19,7 +20,7 @@ fn whole_file_chunks_grow_after_short_siblings_finish() {
             }
             let (fs, telemetry) = connect_with_telemetry(root.path(), Options::default()).unwrap();
             let results = fs
-                .read_batch(
+                .vread_ops(
                     paths.iter().map(ReadOp::whole),
                     ReadOptions::new().with_max_total_bytes(
                         NonZeroUsize::new(large.len() + 255 * small.len()).unwrap(),
@@ -69,7 +70,7 @@ fn whole_file_paths_share_the_budget_and_submit_bounded_read_vectors() {
         )
         .unwrap();
         let results = fs
-            .read_batch(
+            .vread_ops(
                 paths.iter().map(ReadOp::whole),
                 ReadOptions::new().with_max_total_bytes(NonZeroUsize::new(32768).unwrap()),
             )
@@ -102,13 +103,13 @@ fn buffered_writes_report_unstable_until_explicit_sync() {
             connect_with_telemetry(root.path(), Options::default().with_syscall_writes(hybrid))
                 .unwrap();
         let files = fs
-            .open_batch(&[OpenOp::new(
+            .vopen_ops(&[OpenOp::new(
                 "/file",
                 OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE,
             )])
             .unwrap();
         let results = fs
-            .write_batch([WriteOp::at(&files[0], 0, b"payload")], WriteOptions::new())
+            .vwrite_ops([WriteOp::at(&files[0], 0, b"payload")], WriteOptions::new())
             .unwrap();
         assert_eq!(results[0].bytes_written, 7);
         assert!(
@@ -123,14 +124,14 @@ fn buffered_writes_report_unstable_until_explicit_sync() {
         assert_eq!(std::fs::read(root.path().join("file")).unwrap(), b"payload");
         for mode in [SyncMode::Data, SyncMode::All] {
             let before = telemetry.snapshot().submissions;
-            fs.sync_files(&[&files[0]], mode).unwrap();
+            fs.vfsync(&[&files[0]], mode).unwrap();
             assert_eq!(telemetry.snapshot().submissions, before + 1);
         }
         assert!(
             !results[0].stable,
             "later sync does not change the write's guarantee"
         );
-        fs.close_files(files).unwrap();
+        fs.vclose(files).unwrap();
         assert_eq!(
             telemetry.snapshot().submissions,
             telemetry.snapshot().completions
@@ -157,16 +158,16 @@ fn read_write_sync_vectors_are_bounded_and_match_local() {
             .iter()
             .map(|p| OpenOp::new(p, OpenFlags::READ | OpenFlags::WRITE))
             .collect();
-        let files = fs.open_batch(&opens).unwrap();
-        let oracle = local.open_batch(&opens).unwrap();
+        let files = fs.vopen_ops(&opens).unwrap();
+        let oracle = local.vopen_ops(&opens).unwrap();
         let actual = fs
-            .read_batch(
+            .vread_ops(
                 files.iter().map(|file| ReadOp::range(file, 3, 200)),
                 ReadOptions::new(),
             )
             .unwrap();
         let expected = local
-            .read_batch(
+            .vread_ops(
                 oracle.iter().map(|file| ReadOp::range(file, 3, 200)),
                 ReadOptions::new(),
             )
@@ -179,17 +180,17 @@ fn read_write_sync_vectors_are_bounded_and_match_local() {
             .map(|(f, b)| WriteOp::at(f, 0, b))
             .collect();
         assert!(
-            fs.write_batch(&writes, WriteOptions::new().with_write_all(true))
+            fs.vwrite_ops(&writes, WriteOptions::new().with_write_all(true))
                 .unwrap()
                 .iter()
                 .all(|r| r.bytes_written == 133)
         );
-        fs.sync_files(&files.iter().collect::<Vec<_>>(), SyncMode::Data)
+        fs.vfsync(&files.iter().collect::<Vec<_>>(), SyncMode::Data)
             .unwrap();
-        fs.sync_files(&files.iter().collect::<Vec<_>>(), SyncMode::All)
+        fs.vfsync(&files.iter().collect::<Vec<_>>(), SyncMode::All)
             .unwrap();
         let actual = fs
-            .read_batch(
+            .vread_ops(
                 files.iter().map(|file| ReadOp::range(file, 0, 200)),
                 ReadOptions::new(),
             )
@@ -197,8 +198,8 @@ fn read_write_sync_vectors_are_bounded_and_match_local() {
         for (result, data) in actual.iter().zip(&data) {
             assert_eq!(result.data(), Some(data.as_slice()));
         }
-        fs.close_files(files).unwrap();
-        local.close_files(oracle).unwrap();
+        fs.vclose(files).unwrap();
+        local.vclose(oracle).unwrap();
         let stats = telemetry.snapshot();
         assert_eq!(stats.submissions, stats.completions);
         assert!(stats.peak_bytes <= 80);
@@ -213,11 +214,11 @@ fn single_file_ranges_and_caller_buffers_are_batched_without_gaps() {
     std::fs::write(root.path().join("file"), &bytes).unwrap();
     let (fs, telemetry) = connect_with_telemetry(root.path(), Options::default()).unwrap();
     let files = fs
-        .open_batch(&[OpenOp::new("/file", OpenFlags::READ)])
+        .vopen_ops(&[OpenOp::new("/file", OpenFlags::READ)])
         .unwrap();
     let mut buffers = vec![vec![0; 256]; 16];
     let results = fs
-        .read_batch(
+        .vread_ops(
             buffers
                 .iter_mut()
                 .enumerate()
@@ -235,7 +236,7 @@ fn single_file_ranges_and_caller_buffers_are_batched_without_gaps() {
     assert_eq!(telemetry.snapshot().submissions, 16);
     assert_eq!(telemetry.snapshot().copied_read_bytes, 4096);
     let owned = fs
-        .read_batch([ReadOp::range(&files[0], 0, 4096)], ReadOptions::new())
+        .vread_ops([ReadOp::range(&files[0], 0, 4096)], ReadOptions::new())
         .unwrap();
     assert_eq!(owned[0].data(), Some(bytes.as_slice()));
     assert_eq!(
@@ -244,7 +245,7 @@ fn single_file_ranges_and_caller_buffers_are_batched_without_gaps() {
         "bounded owned reads must not copy through scratch"
     );
     let results = fs
-        .read_batch(
+        .vread_ops(
             [
                 ReadOp::range(&files[0], 4096, 10),
                 ReadOp::range(&files[0], 0, 0),
@@ -257,7 +258,7 @@ fn single_file_ranges_and_caller_buffers_are_batched_without_gaps() {
     assert_eq!(results[1].bytes_read(), 0);
     let mut caller = [99; 4];
     let mixed = fs
-        .read_batch(
+        .vread_ops(
             [
                 ReadOp::range(&files[0], 0, 4),
                 ReadOp::into(&files[0], 4, &mut caller),
@@ -275,7 +276,7 @@ fn single_file_ranges_and_caller_buffers_are_batched_without_gaps() {
         4100,
         "only the borrowed destination copies"
     );
-    fs.close_files(files).unwrap();
+    fs.vclose(files).unwrap();
 }
 
 #[test]
@@ -286,7 +287,7 @@ fn indexed_cqe_failure_drains_other_requests_and_ring_remains_usable() {
     }
     let (fs, telemetry) = connect_with_telemetry(root.path(), Options::default()).unwrap();
     let files = fs
-        .open_batch(&[
+        .vopen_ops(&[
             OpenOp::new("/a", OpenFlags::WRITE),
             OpenOp::new("/b", OpenFlags::READ),
             OpenOp::new("/c", OpenFlags::WRITE),
@@ -297,7 +298,7 @@ fn indexed_cqe_failure_drains_other_requests_and_ring_remains_usable() {
         .map(|file| WriteOp::at(file, 0, b"new"))
         .collect();
     let error = fs
-        .write_batch(&writes, WriteOptions::new().with_write_all(true))
+        .vwrite_ops(&writes, WriteOptions::new().with_write_all(true))
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     let stats = telemetry.snapshot();
@@ -307,10 +308,10 @@ fn indexed_cqe_failure_drains_other_requests_and_ring_remains_usable() {
     assert_eq!(std::fs::read(root.path().join("b")).unwrap(), b"old");
     assert_eq!(std::fs::read(root.path().join("c")).unwrap(), b"new");
     assert_eq!(
-        fs.write_batch([writes[0]], Default::default()).unwrap()[0].bytes_written,
+        fs.vwrite_ops([writes[0]], Default::default()).unwrap()[0].bytes_written,
         3
     );
-    fs.close_files(files).unwrap();
+    fs.vclose(files).unwrap();
 }
 
 #[test]
@@ -328,7 +329,7 @@ fn independent_writes_continue_across_errors_with_queue_and_byte_limits() {
         )
         .unwrap();
         let files = fs
-            .open_batch(&[
+            .vopen_ops(&[
                 OpenOp::new("/a", OpenFlags::WRITE),
                 OpenOp::new("/b", OpenFlags::READ),
                 OpenOp::new("/c", OpenFlags::WRITE),
@@ -339,7 +340,7 @@ fn independent_writes_continue_across_errors_with_queue_and_byte_limits() {
             .map(|file| WriteOp::at(file, 0, b"new"))
             .collect();
         let error = fs
-            .write_batch(&writes, WriteOptions::new().with_write_all(true))
+            .vwrite_ops(&writes, WriteOptions::new().with_write_all(true))
             .unwrap_err();
         assert_eq!(error.index(), Some(1));
         assert_eq!(std::fs::read(root.path().join("a")).unwrap(), b"new");
@@ -354,10 +355,10 @@ fn independent_writes_continue_across_errors_with_queue_and_byte_limits() {
         assert_eq!(stats.waves, if depth == 1 { 3 } else { 2 });
         assert!(stats.peak_bytes <= budget as u64);
         assert_eq!(
-            fs.write_batch([writes[0]], Default::default()).unwrap()[0].bytes_written,
+            fs.vwrite_ops([writes[0]], Default::default()).unwrap()[0].bytes_written,
             3
         );
-        fs.close_files(files).unwrap();
+        fs.vclose(files).unwrap();
     }
 }
 
@@ -368,12 +369,12 @@ fn overlapping_alias_writes_keep_order_instead_of_racing() {
     std::fs::hard_link(root.path().join("a"), root.path().join("alias")).unwrap();
     let (fs, telemetry) = connect_with_telemetry(root.path(), Default::default()).unwrap();
     let files = fs
-        .open_batch(&[
+        .vopen_ops(&[
             OpenOp::new("/a", OpenFlags::WRITE),
             OpenOp::new("/alias", OpenFlags::WRITE),
         ])
         .unwrap();
-    fs.write_batch(
+    fs.vwrite_ops(
         [
             WriteOp::at(&files[0], 0, b"AAAA"),
             WriteOp::at(&files[1], 2, b"BBBB"),
@@ -387,17 +388,17 @@ fn overlapping_alias_writes_keep_order_instead_of_racing() {
         0,
         "dependent writes use ordered fallback"
     );
-    fs.close_files(files).unwrap();
+    fs.vclose(files).unwrap();
 }
 
 #[test]
 fn namespace_fallback_and_whole_file_limits_preserve_contracts() {
     let root = tempfile::tempdir().unwrap();
     let fs = connect(root.path(), Default::default()).unwrap();
-    fs.write_files(&[("/a", b"hello".as_slice()), ("/b", b"world".as_slice())])
+    fs.vwrite(&[("/a", b"hello".as_slice()), ("/b", b"world".as_slice())])
         .unwrap();
     let results = fs
-        .read_batch(
+        .vread_ops(
             [ReadOp::whole("/a"), ReadOp::whole("/b")],
             Default::default(),
         )
@@ -405,10 +406,10 @@ fn namespace_fallback_and_whole_file_limits_preserve_contracts() {
     assert_eq!(results[0].data(), Some(b"hello".as_slice()));
     assert_eq!(results[1].data(), Some(b"world".as_slice()));
     let budget = ReadOptions::new().with_max_total_bytes(NonZeroUsize::new(4).unwrap());
-    assert!(fs.read_batch([ReadOp::whole("/a")], budget).is_err());
+    assert!(fs.vread_ops([ReadOp::whole("/a")], budget).is_err());
     assert_eq!(fs.list("/").unwrap().len(), 2);
     let outcomes = fs
-        .vrename(
+        .vrename_each(
             &[
                 ("/a", "/renamed"),
                 ("/missing", "/ignored"),
@@ -427,8 +428,8 @@ fn namespace_fallback_and_whole_file_limits_preserve_contracts() {
         outcomes[1].as_ref().unwrap_err().cause().kind(),
         std::io::ErrorKind::NotFound
     );
-    assert_eq!(fs.read_files(&["/renamed"]).unwrap()[0], b"hello");
-    assert_eq!(fs.read_files(&["/later"]).unwrap()[0], b"world");
+    assert_eq!(fs.vread(&["/renamed"]).unwrap()[0], b"hello");
+    assert_eq!(fs.vread(&["/later"]).unwrap()[0], b"world");
 }
 
 #[test]
@@ -458,7 +459,7 @@ fn queue_depth_partitions_vectors_into_exact_submission_waves() {
     )
     .unwrap();
     let files = fs
-        .open_batch(
+        .vopen_ops(
             &paths
                 .iter()
                 .map(|path| OpenOp::new(path, OpenFlags::READ))
@@ -466,7 +467,7 @@ fn queue_depth_partitions_vectors_into_exact_submission_waves() {
         )
         .unwrap();
     let results = fs
-        .read_batch(
+        .vread_ops(
             files.iter().map(|file| ReadOp::range(file, 0, 32)),
             Default::default(),
         )
@@ -481,7 +482,7 @@ fn queue_depth_partitions_vectors_into_exact_submission_waves() {
         (stats.waves, stats.submissions, stats.completions),
         (3, 7, 7)
     );
-    fs.close_files(files).unwrap();
+    fs.vclose(files).unwrap();
 }
 
 #[test]
@@ -490,7 +491,7 @@ fn disjoint_writes_to_one_file_are_batched_at_their_actual_offsets() {
     std::fs::write(root.path().join("file"), vec![0; 256]).unwrap();
     let (fs, telemetry) = connect_with_telemetry(root.path(), Default::default()).unwrap();
     let files = fs
-        .open_batch(&[OpenOp::new("/file", OpenFlags::WRITE)])
+        .vopen_ops(&[OpenOp::new("/file", OpenFlags::WRITE)])
         .unwrap();
     let blocks: Vec<_> = (1..=4).map(|value| vec![value; 64]).collect();
     let ops: Vec<_> = blocks
@@ -498,7 +499,7 @@ fn disjoint_writes_to_one_file_are_batched_at_their_actual_offsets() {
         .enumerate()
         .map(|(i, bytes)| WriteOp::at(&files[0], (i * 64) as u64, bytes))
         .collect();
-    let results = fs.write_batch(&ops, Default::default()).unwrap();
+    let results = fs.vwrite_ops(&ops, Default::default()).unwrap();
     assert!(
         results
             .iter()
@@ -515,7 +516,7 @@ fn disjoint_writes_to_one_file_are_batched_at_their_actual_offsets() {
         (1, 1, 1),
         "adjacent writes to one descriptor must share one kernel transfer"
     );
-    fs.close_files(files).unwrap();
+    fs.vclose(files).unwrap();
 }
 
 #[test]
@@ -541,7 +542,7 @@ fn write_coalescing_respects_gaps_order_descriptors_and_wave_limits() {
         .unwrap();
         // Two opens of the same inode must not be merged across descriptors.
         let files = fs
-            .open_batch(&[
+            .vopen_ops(&[
                 OpenOp::new("/file", OpenFlags::WRITE),
                 OpenOp::new("/file", OpenFlags::WRITE),
             ])
@@ -550,7 +551,7 @@ fn write_coalescing_respects_gaps_order_descriptors_and_wave_limits() {
         let writes: Vec<_> = (0..3)
             .map(|i| WriteOp::at(&files[owners[i]], offsets[i], &blocks[i]))
             .collect();
-        let results = fs.write_batch(&writes, Default::default()).unwrap();
+        let results = fs.vwrite_ops(&writes, Default::default()).unwrap();
         let mut expected = [0; 16];
         for i in 0..3 {
             assert_eq!(
@@ -567,7 +568,7 @@ fn write_coalescing_respects_gaps_order_descriptors_and_wave_limits() {
             (waves, submissions, submissions)
         );
         assert!(stats.peak_bytes <= budget as u64);
-        fs.close_files(files).unwrap();
+        fs.vclose(files).unwrap();
     }
 }
 

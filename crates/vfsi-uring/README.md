@@ -6,15 +6,18 @@ even when the kernel completes requests out of order. No async runtime is
 required.
 
 Import `Vfsi` and `VfsiExt` from `vfsi_uring` and portable types such as
-`ReadOptions` from `vfsi_uring::api`.
+`ReadOptions` from `vfsi_uring::api`. Import `vfsi_uring::ScalarExt` explicitly
+for single-file calls such as `read`.
 
 [API documentation](https://docs.rs/vfsi-uring/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-uring)
 
 ## Read two local files and inspect ring usage
 
+The examples use the unreleased vector API. Adjust the path to your checkout.
+
 ```toml
 [dependencies]
-vfsi-uring = "0.8.2"
+vfsi-uring = { path = "../vnfs/crates/vfsi-uring" }
 ```
 
 ```rust,no_run
@@ -22,7 +25,7 @@ use vfsi_uring::{Options, VfsiExt, connect_with_telemetry};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (fs, telemetry) = connect_with_telemetry(".", Options::default())?;
-    let files = fs.read_files(&["/Cargo.toml", "/README.md"])?;
+    let files = fs.vread(&["/Cargo.toml", "/README.md"])?;
     let stats = telemetry.snapshot();
     println!("{} files, {} submissions", files.len(), stats.submissions);
     Ok(())

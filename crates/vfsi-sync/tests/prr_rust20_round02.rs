@@ -5,6 +5,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use vfsi_core::ScalarExt;
 use vfsi_sync::api::{ReadOp as AppReadOp, ReadOptions};
 use vfsi_sync::backend::{HandleBackend, VectorBackend};
 use vfsi_sync::{
@@ -166,7 +167,7 @@ fn owned_reads_isolate_closed_slots_including_zero_length() {
                     )
                 })
                 .collect();
-            let outcomes = client.vread(requests, ReadOptions::new()).unwrap();
+            let outcomes = client.vread_ops_each(requests, ReadOptions::new()).unwrap();
             assert_eq!(outcomes.len(), 3);
             for (index, result) in outcomes.into_iter().enumerate() {
                 if index == closed_index {
@@ -211,7 +212,7 @@ fn buffered_reads_leave_closed_storage_untouched_and_fill_valid_siblings() {
                     )
                 })
                 .collect();
-            let outcomes = client.vread(requests, ReadOptions::new()).unwrap();
+            let outcomes = client.vread_ops_each(requests, ReadOptions::new()).unwrap();
             assert_eq!(outcomes.len(), 3);
             for (index, result) in outcomes.into_iter().enumerate() {
                 if index == closed_index {
@@ -249,7 +250,7 @@ fn mixed_whole_and_range_failure_retains_original_slot_without_blocking_phases()
     let mut closed = client.open("/closed").unwrap();
     closed.try_close().unwrap();
     let error = client
-        .read_batch(
+        .vread_ops(
             [
                 AppReadOp::whole("/whole"),
                 AppReadOp::range(&valid, 0, 1),
@@ -275,7 +276,7 @@ fn mixed_buffer_failure_keeps_valid_buffer_effects_and_original_error_slot() {
     let mut first = [0xcc];
     let mut second = [0xdd];
     let error = client
-        .read_batch(
+        .vread_ops(
             [
                 AppReadOp::range(&valid, 0, 1),
                 AppReadOp::into(&valid, 0, &mut first),
@@ -299,7 +300,7 @@ fn successful_range_and_buffer_batches_keep_one_dispatch_each() {
     let (client, dispatches) = fixture();
     let valid = client.open("/valid").unwrap();
     let results = client
-        .read_batch(
+        .vread_ops(
             [
                 AppReadOp::range(&valid, 0, 2),
                 AppReadOp::range(&valid, 2, 2),
@@ -313,7 +314,7 @@ fn successful_range_and_buffer_batches_keep_one_dispatch_each() {
     let mut first = [0xcc; 2];
     let mut second = [0xdd; 2];
     let results = client
-        .read_batch(
+        .vread_ops(
             [
                 AppReadOp::into(&valid, 0, &mut first),
                 AppReadOp::into(&valid, 4, &mut second),
@@ -338,7 +339,7 @@ fn singleton_closed_read_controls_keep_index_zero() {
     closed.try_close().unwrap();
     assert_selected_closed(
         client
-            .read_batch([AppReadOp::range(&closed, 0, 1)], ReadOptions::new())
+            .vread_ops([AppReadOp::range(&closed, 0, 1)], ReadOptions::new())
             .unwrap_err(),
         0,
         "vread_native",
@@ -346,7 +347,7 @@ fn singleton_closed_read_controls_keep_index_zero() {
     let mut buffer = [0xcc];
     assert_selected_closed(
         client
-            .read_batch(
+            .vread_ops(
                 [AppReadOp::into(&closed, 0, &mut buffer)],
                 ReadOptions::new(),
             )

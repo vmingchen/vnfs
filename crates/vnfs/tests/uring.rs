@@ -1,5 +1,5 @@
 #![cfg(all(feature = "uring", target_os = "linux"))]
-use vnfs::files::{OpenFlags, OpenOp, ReadOp, VfsiExt, WriteOp};
+use vnfs::files::{OpenFlags, OpenOp, ReadOp, ScalarExt, VfsiExt, WriteOp};
 use vnfs::uring::Uring;
 // This target runs with only the uring feature, so NFS cannot hide its guide.
 #[allow(unused_imports)]
@@ -12,16 +12,16 @@ fn opaque_facade_batches_and_retains_successes_around_foreign_handles() {
     let (fs, telemetry) = Uring::with_telemetry(root.path(), Default::default()).unwrap();
     let other = Uring::new(root.path()).unwrap();
     let mut files = fs
-        .open_batch(&[
+        .vopen_ops(&[
             OpenOp::new("/a", OpenFlags::READ | OpenFlags::WRITE),
             OpenOp::new("/b", OpenFlags::READ | OpenFlags::WRITE),
         ])
         .unwrap();
     let foreign = other
-        .open_batch(&[OpenOp::new("/a", OpenFlags::READ | OpenFlags::WRITE)])
+        .vopen_ops(&[OpenOp::new("/a", OpenFlags::READ | OpenFlags::WRITE)])
         .unwrap();
     let error = fs
-        .write_batch(
+        .vwrite_ops(
             [
                 WriteOp::at(&files[0], 0, b"bad"),
                 WriteOp::at(&foreign[0], 0, b"bad"),
@@ -32,7 +32,7 @@ fn opaque_facade_batches_and_retains_successes_around_foreign_handles() {
     assert_eq!(error.index(), Some(1));
     assert_eq!(telemetry.snapshot().submissions, 1);
     let results = fs
-        .read_batch(
+        .vread_ops(
             files.iter().map(|f| ReadOp::range(f, 0, 5)),
             Default::default(),
         )
@@ -41,13 +41,13 @@ fn opaque_facade_batches_and_retains_successes_around_foreign_handles() {
     assert_eq!(results[1].data(), Some(b"hello".as_slice()));
     assert_eq!(telemetry.snapshot().waves, 2);
     assert_eq!(telemetry.snapshot().completions, 3);
-    fs.close_files(&mut files).unwrap();
+    fs.vclose(&mut files).unwrap();
     assert!(files.iter().all(|f| f.is_closed()));
     assert!(
-        fs.read_batch([ReadOp::range(&files[0], 0, 1)], Default::default())
+        fs.vread_ops([ReadOp::range(&files[0], 0, 1)], Default::default())
             .is_err()
     );
-    other.close_files(foreign).unwrap();
+    other.vclose(foreign).unwrap();
 }
 
 #[path = "support/read_results.rs"]
@@ -94,7 +94,7 @@ fn public_uring_write_outcomes_preserve_siblings() {
     let root = tempfile::tempdir().unwrap();
     let fs = Uring::new(root.path()).unwrap();
     let other = Uring::new(root.path()).unwrap();
-    fs.create_dir("/writes").unwrap();
+    fs.mkdir("/writes").unwrap();
     write_results::check(&fs, &other, "/writes", vfsi_core::FailureState::Failed);
 }
 
@@ -115,7 +115,7 @@ mod removal_results;
 fn public_removal_results_preserve_independent_roots() {
     let root = tempfile::tempdir().unwrap();
     let fs = Uring::new(root.path()).unwrap();
-    fs.create_dir("/removal").unwrap();
+    fs.mkdir("/removal").unwrap();
     removal_results::check(&fs, "/removal");
 }
 

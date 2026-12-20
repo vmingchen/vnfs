@@ -13,7 +13,7 @@ pub(crate) fn write_open_files<F: Vfsi + ?Sized, P, B: AsRef<[u8]>>(
     });
     let writes = storage.as_slice();
     let policy = crate::api::WriteOptions::new().with_write_all(true);
-    collect_write_results(fs.vwrite(writes, policy), writes, policy, true).map(|_| ())
+    collect_write_results(fs.vwrite_ops_each(writes, policy), writes, policy, true).map(|_| ())
 }
 
 pub(super) fn collect_write_results<H>(
@@ -24,31 +24,35 @@ pub(super) fn collect_write_results<H>(
 ) -> std::result::Result<Vec<crate::api::WriteOutput>, crate::IndexedError> {
     crate::internal::collect_checked(result, requests.len(), |index, write| {
         let request = &requests[index];
-        if write.bytes_written > request.data().len()
-            || (options.write_all() && write.bytes_written != request.data().len())
-            || (require_requested_offset
-                && !request.data().is_empty()
-                && write.offset != request.offset())
-            || write
-                .offset
-                .checked_add(write.bytes_written as u64)
-                .is_none()
-        {
-            return Err(crate::internal::errors::invalid_reply(
-                "invalid write byte count or offset",
-            ));
-        }
+        validate_write(request, write, options, require_requested_offset)?;
         Ok(write)
     })
 }
 
-pub(super) fn write_files(
-    fs: &(impl Vfsi + ?Sized),
-    entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
-) -> BatchResult<()> {
-    if entries.is_empty() {
-        return Ok(());
+fn validate_write<H>(
+    request: &crate::api::WriteOp<'_, H>,
+    write: crate::api::WriteOutput,
+    options: crate::api::WriteOptions,
+    require_requested_offset: bool,
+) -> std::io::Result<()> {
+    if write.bytes_written > request.data().len()
+        || (options.write_all() && write.bytes_written != request.data().len())
+        || (require_requested_offset
+            && !request.data().is_empty()
+            && write.offset != request.offset())
+        || write
+            .offset
+            .checked_add(write.bytes_written as u64)
+            .is_none()
+    {
+        return Err(crate::internal::errors::invalid_reply(
+            "invalid write byte count or offset",
+        ));
     }
+    Ok(())
+}
+
+fn write_requests<P: AsRef<Path>, B>(entries: &[(P, B)]) -> BatchResult<Scratch<OpenOp<'_>>> {
     let requests = Scratch::new(entries.len(), |i| {
         OpenOp::for_positioned_io(
             entries[i].0.as_ref(),
@@ -66,17 +70,98 @@ pub(super) fn write_files(
                     index,
                     crate::internal::errors::with_context(
                         std::io::ErrorKind::InvalidInput.into(),
-                        "write_files",
+                        "vwrite",
                         path,
                     ),
                 ));
             }
         }
     }
-    let files = fs.open_batch(requests.as_slice())?;
+    Ok(requests)
+}
+
+pub(super) fn write_files(
+    fs: &(impl Vfsi + ?Sized),
+    entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
+) -> BatchResult<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let requests = write_requests(entries)?;
+    let files = fs.vopen_ops(requests.as_slice())?;
     drop(requests);
     let result = write_open_files(fs, &files, entries);
-    let close_result = fs.close_files(files);
+    let close_result = fs.vclose(files);
     result?;
     close_result
+}
+
+pub(super) fn write_each(
+    fs: &(impl Vfsi + ?Sized),
+    entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
+) -> crate::VecResult<()> {
+    use crate::{FailureState, IoProgress, OpError, internal::vec_result_slots};
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let requests = write_requests(entries).map_err(crate::IndexedError::into_cause)?;
+    let opened = super::open_each(fs, requests.as_slice())?;
+    drop(requests);
+    let mut files = Vec::with_capacity(opened.len());
+    let mut indices = Vec::with_capacity(opened.len());
+    let mut results: Vec<_> = opened
+        .into_iter()
+        .enumerate()
+        .map(|(index, result)| {
+            result.map(|file| {
+                indices.push((index, 0));
+                files.push(file);
+            })
+        })
+        .collect();
+    if files.is_empty() {
+        return Ok(results);
+    }
+
+    // An open may have truncated the file. All subsequent failures belong
+    // to that input, even if the write or close batch was rejected outright.
+    let options = crate::api::WriteOptions::new().with_write_all(true);
+    let writes = Scratch::new(files.len(), |i| {
+        crate::api::WriteOp::at(&files[i], 0, entries[indices[i].0].1.as_ref())
+    });
+    let ops = writes.as_slice();
+    let outcomes = vec_result_slots(fs.vwrite_ops_each(ops, options), files.len());
+    for (((index, bytes), request), outcome) in indices.iter_mut().zip(ops).zip(outcomes) {
+        let index = *index;
+        *bytes = request.data().len();
+        results[index] = match outcome {
+            Ok(write) => validate_write(request, write, options, true)
+                .map_err(|error| OpError::unknown(error, None)),
+            Err(error) if !error.valid_write_progress(request.data().len()) => {
+                Err(OpError::unknown(
+                    crate::internal::errors::invalid_reply("invalid write failure progress"),
+                    None,
+                ))
+            }
+            Err(error) if error.state() == FailureState::NotAttempted => {
+                Err(OpError::failed(error.into_cause(), None))
+            }
+            Err(error) => Err(error),
+        };
+    }
+    drop(writes);
+    let closes = vec_result_slots(fs.vclose_each(&mut files), files.len());
+    for ((index, bytes_written), close) in indices.into_iter().zip(closes) {
+        if let Err(error) = close
+            && results[index].is_ok()
+        {
+            let progress = Some(IoProgress::Write { bytes_written });
+            results[index] = Err(if error.state() == FailureState::Unknown {
+                OpError::unknown(error.into_cause(), progress)
+            } else {
+                OpError::failed(error.into_cause(), progress)
+            });
+        }
+    }
+    Ok(results)
 }

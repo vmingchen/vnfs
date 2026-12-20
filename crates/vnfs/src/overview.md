@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connect()?;
 
     let paths = ["/config.toml", "/defaults.toml"];
-    let files = fs.read_files(&paths)?;
+    let files = fs.vread(&paths)?;
     for (path, contents) in paths.iter().zip(files) {
         println!("{path}: {} bytes", contents.len());
     }
@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`read_files` returns the contents in the same order as the paths. Passing
+`vread` returns the contents in the same order as the paths. Passing
 both paths together lets the client batch work across files. Larger batches
 can span several RPCs to respect the server's limits.
 
@@ -37,70 +37,69 @@ for build prerequisites.
 
 ## Choose the API by task
 
-Start with [`VfsiExt`]. Choose a verb based on how much data you want to keep.
-`fs.list("/src")` returns the immediate children of `/src`, while
-`fs.tree("/src")` returns a listing for every directory in the tree,
-including `/src` itself. Use `walk` to process entries as you go.
+Use `vnfs::prelude::*` for vector calls and traversal. Pass several paths to
+`vread` when you need every file, or use `vread_each` to keep successful reads
+when another file is missing. For one file, import `vnfs::ScalarExt` explicitly
+and call `read`. A single root can drive a whole traversal, so `tree`, `walk`,
+`remove_tree`, and `empty_tree` are available through the prelude.
 
-| Task | One path | Multiple paths |
+| Task | Multiple paths | One path |
 | --- | --- | --- |
-| [Read bytes](files/index.html#bulk-files) | [`read`](VfsiExt::read) | [`read_files`](VfsiExt::read_files) |
-| Read UTF-8 text | [`read_to_string`](VfsiExt::read_to_string) | [`read_to_strings`](VfsiExt::read_to_strings) |
-| Write directly to files | [`write`](VfsiExt::write) | [`write_files`](VfsiExt::write_files) |
-| Publish each file by atomic rename | [`replace`](VfsiExt::replace) | [`replace_files`](VfsiExt::replace_files) |
-| Read file attributes (`stat(2)`) | [`attrs`](VfsiExt::attrs) | [`attrs_targets`](VfsiExt::attrs_targets) |
-| Inspect final symlinks without following them | [`attrs_nofollow`](VfsiExt::attrs_nofollow) | [`attrs_nofollow_paths`](VfsiExt::attrs_nofollow_paths) |
-| Collect immediate children | [`list`](VfsiExt::list) | [`list_dirs`](VfsiExt::list_dirs) |
-| Collect directory listings recursively | [`tree`](VfsiExt::tree) | [`tree_dirs`](VfsiExt::tree_dirs) |
-| [Process directory entries or pages incrementally](directory/index.html#runnable-example) | [`walk`](VfsiExt::walk) | [`walk_entries`](VfsiExt::walk_entries), [`walk_pages`](VfsiExt::walk_pages) |
-| Open files for reading | [`open`](VfsiExt::open) | [`open_files`](VfsiExt::open_files) |
-| Create or truncate files for writing | [`create`](VfsiExt::create) | [`create_files`](VfsiExt::create_files) |
-| [Process file contents in chunks](files/index.html#bounded-streaming) | [`stream`](VfsiExt::stream) | [`stream_files`](VfsiExt::stream_files) |
-| Create directories | [`create_dir`](VfsiExt::create_dir) | [`create_dirs`](VfsiExt::create_dirs) |
-| Copy file contents | [`copy`](VfsiExt::copy) | [`copy_files`](VfsiExt::copy_files) |
-| Move or rename entries | [`rename`](VfsiExt::rename) | [`rename_paths`](VfsiExt::rename_paths) |
-| Delete directory trees | [`remove_tree`](VfsiExt::remove_tree) | [`remove_trees`](VfsiExt::remove_trees) |
-| Empty directories recursively | [`empty_tree`](VfsiExt::empty_tree) | [`empty_trees`](VfsiExt::empty_trees) |
-| [Remove files or directories](nfs/index.html#recursive-removal-and-races) | [`remove`](VfsiExt::remove) | [`remove_paths`](VfsiExt::remove_paths) |
-| Apply several metadata changes | [`set_attrs`](VfsiExt::set_attrs) | [`set_attrs_targets`](VfsiExt::set_attrs_targets) |
-| Set modification time to now | [`touch`](VfsiExt::touch) | [`touch_targets`](VfsiExt::touch_targets) |
-| Set file length | [`truncate`](VfsiExt::truncate) | [`truncate_targets`](VfsiExt::truncate_targets) |
-| Change permissions | [`chmod`](VfsiExt::chmod) | [`chmod_targets`](VfsiExt::chmod_targets) |
-| Change owner or group | [`chown`](VfsiExt::chown) | [`chown_targets`](VfsiExt::chown_targets) |
-| Create symbolic links | [`symlink`](VfsiExt::symlink) | [`symlinks`](VfsiExt::symlinks) |
-| Read symbolic link targets | [`read_link`](VfsiExt::read_link) | [`read_links`](VfsiExt::read_links) |
-| Create hard links | [`hard_link`](VfsiExt::hard_link) | [`hard_links`](VfsiExt::hard_links) |
-| Query filesystem capacity and limits | [`filesystem_stats`](VfsiExt::filesystem_stats) | [`filesystem_stats_targets`](VfsiExt::filesystem_stats_targets) |
+| [Read bytes](files/index.html#bulk-files) | [`vread`](VfsiExt::vread) | [`read`](ScalarExt::read) |
+| Read UTF-8 text | [`vread_to_string`](VfsiExt::vread_to_string) | [`read_to_string`](ScalarExt::read_to_string) |
+| Write directly to files | [`vwrite`](VfsiExt::vwrite) | [`write`](ScalarExt::write) |
+| Publish each file by atomic rename | [`vreplace`](VfsiExt::vreplace) | [`replace`](ScalarExt::replace) |
+| Read file attributes (`stat(2)`) | [`vattrs`](VfsiExt::vattrs) | [`attrs`](ScalarExt::attrs) |
+| Inspect final symlinks without following them | [`vattrs_nofollow`](VfsiExt::vattrs_nofollow) | [`attrs_nofollow`](ScalarExt::attrs_nofollow) |
+| Collect immediate children | [`vlist`](VfsiExt::vlist) | [`list`](ScalarExt::list) |
+| Collect directory listings recursively | [`vtree`](VfsiExt::vtree) | [`tree`](VfsiExt::tree) |
+| [Process directory entries or pages incrementally](directory/index.html#runnable-example) | [`walk_entries`](VfsiExt::walk_entries), [`walk_pages`](VfsiExt::walk_pages) | [`walk`](VfsiExt::walk) |
+| Open files for reading | [`vopen`](VfsiExt::vopen) | [`open`](ScalarExt::open) |
+| Create or truncate files for writing | [`vcreate`](VfsiExt::vcreate) | [`create`](ScalarExt::create) |
+| [Process file contents in chunks](files/index.html#bounded-streaming) | [`vstream`](VfsiExt::vstream) | [`stream`](ScalarExt::stream) |
+| Create directories | [`vmkdir`](VfsiExt::vmkdir) | [`mkdir`](ScalarExt::mkdir) |
+| Copy file contents | [`vcopy`](VfsiExt::vcopy) | [`copy`](ScalarExt::copy) |
+| Move or rename entries | [`vrename`](VfsiExt::vrename) | [`rename`](ScalarExt::rename) |
+| Delete directory trees | [`vremove_tree`](VfsiExt::vremove_tree) | [`remove_tree`](VfsiExt::remove_tree) |
+| Empty directories recursively | [`vempty_tree`](VfsiExt::vempty_tree) | [`empty_tree`](VfsiExt::empty_tree) |
+| [Remove files or directories](nfs/index.html#recursive-removal-and-races) | [`vremove`](VfsiExt::vremove) | [`remove`](ScalarExt::remove) |
+| Apply several metadata changes | [`vset_attrs`](VfsiExt::vset_attrs) | [`set_attrs`](ScalarExt::set_attrs) |
+| Set modification time to now | [`vtouch`](VfsiExt::vtouch) | [`touch`](ScalarExt::touch) |
+| Set file length | [`vtruncate`](VfsiExt::vtruncate) | [`truncate`](ScalarExt::truncate) |
+| Change permissions | [`vchmod`](VfsiExt::vchmod) | [`chmod`](ScalarExt::chmod) |
+| Change owner or group | [`vchown`](VfsiExt::vchown) | [`chown`](ScalarExt::chown) |
+| Create symbolic links | [`vsymlink`](VfsiExt::vsymlink) | [`symlink`](ScalarExt::symlink) |
+| Read symbolic link targets | [`vread_link`](VfsiExt::vread_link) | [`read_link`](ScalarExt::read_link) |
+| Create hard links | [`vhard_link`](VfsiExt::vhard_link) | [`hard_link`](ScalarExt::hard_link) |
+| Query filesystem capacity and limits | [`vfilesystem_stats`](VfsiExt::vfilesystem_stats) | [`filesystem_stats`](ScalarExt::filesystem_stats) |
 
 ### Reading method names
 
 | Pattern | Meaning | Example |
 | --- | --- | --- |
-| Verb alone | One input | `read` |
-| `_files`, `_dirs`, `_paths` | Several files, directories, or paths | `read_files`, `list_dirs`, `remove_paths` |
-| `_targets` | Paths, open files, or a mix of both | `set_attrs_targets` |
-| `_batch` | A separate operation descriptor for each input | `open_batch` |
-| `_with_options` | A shared policy for the call | `copy_files_with_options` |
-| `_each` | Keep a result for every input | `list_dirs_each` |
+| `v` prefix | Submit several inputs together | `vread`, `vlist`, `vremove` |
+| `_ops` | Supply individual operation descriptors | `vopen_ops` |
+| `_with` | Choose shared options | `vcopy_with` |
+| `_each` | Keep a result for every input | `vread_each`, `vread_ops_each` |
 
-Use [`files::OpenOptions`] with [`VfsiExt::open_with_options`] for one path or
-[`VfsiExt::open_files_with_options`] for several paths with shared flags.
+Use [`files::OpenOptions`] with [`ScalarExt::open_with`] for one path or
+[`VfsiExt::vopen_with`] for several paths with shared flags.
 
-[`attrs`](VfsiExt::attrs) follows the final symlink. Use
-[`attrs_nofollow`](VfsiExt::attrs_nofollow) to inspect the link itself,
+[`attrs`](ScalarExt::attrs) follows the final symlink. Use
+[`attrs_nofollow`](ScalarExt::attrs_nofollow) to inspect the link itself,
 even when its target is missing.
 
-Pass a field mask to [`VfsiExt::attrs_with_options`], [`VfsiExt::list_with_options`]
-or [`VfsiExt::tree_with_options`] to select metadata. For example,
-`fs.tree_with_options("/src", Attributes::SIZE)` requests sizes as part of the
+Pass a field mask to [`ScalarExt::attrs_with`], [`ScalarExt::list_with`]
+or [`VfsiExt::tree_with`] to select metadata. For example,
+`fs.tree_with("/src", Attributes::SIZE)` requests sizes as part of the
 listing. Use [`directory::SetAttrs`] to combine changes and [`files::Target`]
-to mix paths and handles. Use [`VfsiExt::set_attrs_batch`] when the changes
+to mix paths and handles. Use [`VfsiExt::vset_attrs_ops`] when the changes
 differ by target.
 
-Use [`VfsiExt::rename_with_options`] with [`directory::RenameMode::NoReplace`]
+Use [`ScalarExt::rename_with`] with [`directory::RenameMode::NoReplace`]
 to avoid overwriting an existing destination.
 
-`copy_files` takes `(source, destination)` pairs. For a directory, use
+`vcopy` takes `(source, destination)` pairs. For a directory, use
 [`helpers::copy_tree`] to copy the whole tree to an exact destination path.
 Use [`helpers::copy_items`] to copy a mix of files and directories into one directory.
 
@@ -109,7 +108,7 @@ directory, [`remove_tree`](VfsiExt::remove_tree) deletes the whole tree and
 [`empty_tree`](VfsiExt::empty_tree) deletes all descendants but keeps the root.
 Both require directory roots. Use [`ensure_empty_tree`](VfsiExt::ensure_empty_tree)
 to create the directory if missing or empty it if present. For mixed inputs pass [`directory::RemoveMode::EntryOrTree`]
-to [`VfsiExt::remove_paths_with_options`]. This unlinks a final symlink without
+to [`VfsiExt::vremove_with`]. This unlinks a final symlink without
 descending into its target.
 
 Start a recursive event walk with [`directory::WalkOptions::tree`].
@@ -120,12 +119,12 @@ selecting fields if a missing field should fail the operation.
 
 Single-item helpers return [`Result`]. A [`BatchResult`] reports one error
 and can identify the failed input. Use [`Vfsi`] and [`VecResult`] when you need a separate result for every input, even if some
-operations fail. For example, [`vread`](Vfsi::vread) keeps [per-file read
-results](nfs/index.html#keep-per-file-read-results), and [`vstream`](Vfsi::vstream)
+operations fail. For example, [`vread_each`](VfsiExt::vread_each) keeps [per-file read
+results](nfs/index.html#keep-per-file-read-results), and [`vstream_each`](Vfsi::vstream_each)
 tracks [streaming progress per file](nfs/index.html#large-files-and-parallelism).
 
 For [ranges on open handles](files/index.html#open-handles), use
-[`VfsiExt::read_batch`] and [`VfsiExt::write_batch`]. To create a new
+[`VfsiExt::vread_ops`] and [`VfsiExt::vwrite_ops`]. To create a new
 directory tree, use [`helpers::TreeBuilder`](helpers/index.html#treebuilder).
 To connect through a Linux NFS mount, use
 [`Nfs::from_mount`](nfs/index.html#existing-mounts).
@@ -136,11 +135,11 @@ and options, [`directory`] for metadata and traversal, and [`error`] for errors.
 
 ## Working with batches
 
-- By default, [`VfsiExt::read_files`], [`VfsiExt::read_to_strings`], and
-  [`Vfsi::vread`] can read up to 16 MiB per batch. [Set a different limit](nfs/index.html#bound-allocations)
+- By default, [`VfsiExt::vread`], [`VfsiExt::vread_to_string`], and
+  [`Vfsi::vread_ops_each`] can read up to 16 MiB per batch. [Set a different limit](nfs/index.html#bound-allocations)
   or [stream large files](nfs/index.html#large-files-and-parallelism).
-- A batch can succeed in part. [`VfsiExt::read_files`] returns
-  one error if any read fails. [`Vfsi::vread`] keeps the successful results.
+- A batch can succeed in part. [`VfsiExt::vread`] returns
+  one error if any read fails. [`VfsiExt::vread_each`] keeps the successful results.
   See [handling partial failures](nfs/index.html#failure-partial-progress-and-recovery)
   before retrying a write.
 - Clones share a session. For parallel work, use

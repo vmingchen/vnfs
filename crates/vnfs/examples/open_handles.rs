@@ -4,7 +4,7 @@ use vnfs::nfs::Nfs;
 // Read one bounded range per handle and keep the bytes actually read.
 pub fn run(fs: &impl Vfsi, paths: &[String]) -> vnfs::Result<Vec<Vec<u8>>> {
     let files = fs
-        .open_files(paths)
+        .vopen(paths)
         .map_err(vnfs::error::IndexedError::into_cause)?;
     let mut buffers = vec![[0_u8; 4096]; files.len()];
     let result = {
@@ -13,10 +13,10 @@ pub fn run(fs: &impl Vfsi, paths: &[String]) -> vnfs::Result<Vec<Vec<u8>>> {
             .zip(&mut buffers)
             .map(|(file, buffer)| vnfs::files::ReadOp::into(file, 0, buffer))
             .collect();
-        fs.read_batch(reads, Default::default())
+        fs.vread_ops(reads, Default::default())
     };
     // Explicit close surfaces errors; dropping handles is best-effort only.
-    let close = fs.close_files(files);
+    let close = fs.vclose(files);
     let results = result.map_err(vnfs::error::IndexedError::into_cause)?;
     close.map_err(vnfs::error::IndexedError::into_cause)?;
     Ok(buffers

@@ -1,5 +1,6 @@
 use std::path::Path;
 use vfsi_sync::test_support::test_native_code;
+use vnfs::ScalarExt;
 use vnfs::directory::{Attributes, AttrsOptions};
 use vnfs::error::FailureState;
 use vnfs::files::{FileHandle, OpenFlags, OpenOp, Target, Vfsi, VfsiExt};
@@ -9,11 +10,11 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     let two = format!("{directory}/two");
     let missing = format!("{directory}/missing");
     let link = format!("{directory}/link");
-    fs.write_files(&[(&one, b"one".as_slice()), (&two, b"second")])
+    fs.vwrite(&[(&one, b"one".as_slice()), (&two, b"second")])
         .unwrap();
     let options = AttrsOptions::new().with_fields(Attributes::SIZE);
     let paths = [&one, &missing, &two];
-    let results = fs.vgetattrs(&paths, options).unwrap();
+    let results = fs.vattrs_each(&paths, options).unwrap();
     assert_eq!(results.len(), 3);
     assert_eq!(results[0].as_ref().unwrap().len(), Some(3));
     assert_eq!(results[2].as_ref().unwrap().len(), Some(6));
@@ -26,15 +27,13 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     );
 
     assert_eq!(
-        fs.attrs_targets_with_options(&paths, options)
-            .unwrap_err()
-            .index(),
+        fs.vattrs_with(&paths, options).unwrap_err().index(),
         Some(1)
     );
 
     fs.symlink("one", &link).unwrap();
     let results = fs
-        .vgetattrs(
+        .vattrs_each(
             &[&link, &missing, &one],
             options.with_follow_final_symlink(false),
         )
@@ -42,19 +41,19 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     assert!(results[0].as_ref().unwrap().is_symlink());
     assert!(results[1].is_err());
     assert_eq!(results[2].as_ref().unwrap().len(), Some(3));
-    let results = fs.vgetattrs(&[&link, &missing, &two], options).unwrap();
+    let results = fs.vattrs_each(&[&link, &missing, &two], options).unwrap();
     assert_eq!(results[0].as_ref().unwrap().len(), Some(3));
     assert_eq!(results[2].as_ref().unwrap().len(), Some(6));
 
     let mut files = fs
-        .open_batch(&[
+        .vopen_ops(&[
             OpenOp::new(&one, OpenFlags::READ),
             OpenOp::new(&two, OpenFlags::READ),
         ])
         .unwrap();
     fs.rename(&one, format!("{directory}/moved")).unwrap();
     let results = fs
-        .vgetattrs(
+        .vattrs_each(
             &[
                 Target::File(&files[0]),
                 Target::Path(Path::new(&missing)),
@@ -68,9 +67,9 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     assert!(results[1].is_err());
 
     let foreign = other.open(&two).unwrap();
-    fs.close_files(&mut files[..1]).unwrap();
+    fs.vclose(&mut files[..1]).unwrap();
     let results = fs
-        .vgetattrs(
+        .vattrs_each(
             &[
                 Target::File(&files[0]),
                 Target::File(&files[1]),
@@ -92,7 +91,7 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     }
     assert_eq!(results[1].as_ref().unwrap().len(), Some(6));
     assert_eq!(results[2].as_ref().unwrap().len(), Some(6));
-    fs.close_files(&mut files[1..]).unwrap();
+    fs.vclose(&mut files[1..]).unwrap();
     foreign.close().unwrap();
-    assert!(fs.vgetattrs(&[] as &[&str], options).unwrap().is_empty());
+    assert!(fs.vattrs_each(&[] as &[&str], options).unwrap().is_empty());
 }

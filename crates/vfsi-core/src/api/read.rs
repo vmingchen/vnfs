@@ -4,7 +4,7 @@ use crate::{FailureState, IoProgress, OpError, OpResult, VecResult};
 use std::path::Path;
 
 /// One consuming read operation. Construction performs no I/O or allocation.
-/// Caller buffers are borrowed only until `Vfsi::vread` returns, including on errors.
+/// Caller buffers are borrowed only until `Vfsi::vread_ops_each` returns, including on errors.
 #[must_use = "configuration and requests have no effect until used"]
 pub struct ReadOp<'a, H: crate::api::FileHandle + 'a> {
     source: OpSource<'a, H>,

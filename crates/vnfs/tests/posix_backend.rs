@@ -166,17 +166,17 @@ fn one_shot_file_vectors_roundtrip_and_bound_returned_bytes() {
     let (_root, backend) = dummy();
     let client = FsClient::new(backend);
     client
-        .write_files(&[
+        .vwrite(&[
             ("/file-1", b"hello".as_slice()),
             ("/file-2", b"world".as_slice()),
         ])
         .unwrap();
     assert_eq!(
-        client.read_files(&["/file-1", "/file-2"]).unwrap(),
+        client.vread(&["/file-1", "/file-2"]).unwrap(),
         vec![b"hello".to_vec(), b"world".to_vec()]
     );
     let error = client
-        .read_files_with_options(
+        .vread_with(
             &["/file-1", "/file-2"],
             ReadOptions::new().with_max_total_bytes(std::num::NonZeroUsize::new(9).unwrap()),
         )
@@ -187,10 +187,7 @@ fn one_shot_file_vectors_roundtrip_and_bound_returned_bytes() {
         Some(Path::new("/file-2"))
     );
     // The failed bounded read leaves the client usable.
-    assert_eq!(
-        client.read_files(&["/file-1"]).unwrap(),
-        vec![b"hello".to_vec()]
-    );
+    assert_eq!(client.vread(&["/file-1"]).unwrap(), vec![b"hello".to_vec()]);
 }
 
 #[test]
@@ -210,7 +207,7 @@ fn write_files_opens_the_destinations_it_validated() {
     let client = FsClient::new(backend);
     client.write("/other", b"keep").unwrap();
     client
-        .write_files(&[
+        .vwrite(&[
             (Destination("/a", false.into()), b"A"),
             (Destination("/b", false.into()), b"B"),
         ])
@@ -226,16 +223,14 @@ fn one_shot_file_vectors_handle_empty_batches_and_replace_files() {
 
     let (_root, backend) = dummy();
     let client = FsClient::new(backend);
-    client.write_files(&[] as &[(&str, &[u8])]).unwrap();
-    assert!(client.read_files(&[] as &[&str]).unwrap().is_empty());
-    client
-        .write_files(&[("/file", b"longer".as_slice())])
-        .unwrap();
-    client.write_files(&[("/file", b"x".as_slice())]).unwrap();
-    assert_eq!(client.read_files(&["/file"]).unwrap(), vec![b"x".to_vec()]);
+    client.vwrite(&[] as &[(&str, &[u8])]).unwrap();
+    assert!(client.vread(&[] as &[&str]).unwrap().is_empty());
+    client.vwrite(&[("/file", b"longer".as_slice())]).unwrap();
+    client.vwrite(&[("/file", b"x".as_slice())]).unwrap();
+    assert_eq!(client.vread(&["/file"]).unwrap(), vec![b"x".to_vec()]);
 
     let error = client
-        .write_files(&[
+        .vwrite(&[
             ("/file", b"first".as_slice()),
             ("/file", b"second".as_slice()),
         ])
@@ -245,7 +240,7 @@ fn one_shot_file_vectors_handle_empty_batches_and_replace_files() {
         vfsi_core::internal::errors::path(error.cause()),
         Some(Path::new("/file"))
     );
-    assert_eq!(client.read_files(&["/file"]).unwrap(), vec![b"x".to_vec()]);
+    assert_eq!(client.vread(&["/file"]).unwrap(), vec![b"x".to_vec()]);
 }
 
 #[test]
@@ -255,14 +250,14 @@ fn application_directory_vectors_preserve_fields_and_limits() {
 
     let (_root, backend) = dummy();
     let client = FsClient::new(backend);
-    client.create_dir("/a").unwrap();
-    client.create_dir("/b").unwrap();
+    client.mkdir("/a").unwrap();
+    client.mkdir("/b").unwrap();
     client.write("/a/one", b"1").unwrap();
     client.write("/b/two", b"22").unwrap();
 
     let fields = Attributes::MODE | Attributes::SIZE | Attributes::BLOCKS;
     let listed = client
-        .list_dirs_with_options(&["/a", "/b"], ListDirOptions::new().with_fields(fields))
+        .vlist_with(&["/a", "/b"], ListDirOptions::new().with_fields(fields))
         .unwrap();
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].path, Path::new("/a"));
@@ -273,7 +268,7 @@ fn application_directory_vectors_preserve_fields_and_limits() {
     assert_eq!(listed[0].entries[0].attrs().device_id(), None);
 
     let error = client
-        .list_dirs_with_options(
+        .vlist_with(
             &["/a", "/b"],
             ListDirOptions::new()
                 .with_fields(fields)
@@ -282,12 +277,12 @@ fn application_directory_vectors_preserve_fields_and_limits() {
         .unwrap_err();
     assert_eq!(test_native_code(error.cause()), libc::EFBIG as u32);
     let repeated = client
-        .list_dirs_with_options(&["/a", "/a"], ListDirOptions::new().with_fields(fields))
+        .vlist_with(&["/a", "/a"], ListDirOptions::new().with_fields(fields))
         .unwrap();
     assert_eq!(repeated.len(), 2);
     assert_eq!(repeated[0], repeated[1]);
     let error = client
-        .list_dirs_with_options(
+        .vlist_with(
             &["/a", "/a"],
             ListDirOptions::new()
                 .with_fields(fields)
@@ -297,7 +292,7 @@ fn application_directory_vectors_preserve_fields_and_limits() {
     assert_eq!(error.index(), Some(1));
 
     let tree = client
-        .tree_with_options("/", ListDirOptions::new().with_fields(fields))
+        .tree_with("/", ListDirOptions::new().with_fields(fields))
         .unwrap();
     assert!(
         tree.iter()
@@ -308,7 +303,7 @@ fn application_directory_vectors_preserve_fields_and_limits() {
             .any(|directory| directory.path == Path::new("/b"))
     );
     let error = client
-        .tree_with_options(
+        .tree_with(
             "/",
             ListDirOptions::new()
                 .with_max_entries(1)
@@ -329,7 +324,7 @@ fn application_metadata_and_batch_mutations() {
     client.write("/source-2", b"defg").unwrap();
     client.symlink("/source-1", "/link").unwrap();
     let metadata = client
-        .attrs_with_options(
+        .attrs_with(
             "/link",
             vnfs::directory::AttrsOptions::new()
                 .with_fields(Attributes::MODE | Attributes::BLOCKS)
@@ -341,15 +336,15 @@ fn application_metadata_and_batch_mutations() {
     assert_eq!(metadata.device_id(), None);
 
     client
-        .copy_files(&[("/source-1", "/copy-1"), ("/source-2", "/copy-2")])
+        .vcopy(&[("/source-1", "/copy-1"), ("/source-2", "/copy-2")])
         .unwrap();
     assert_eq!(client.read("/copy-1").unwrap(), b"abc");
     assert_eq!(client.read("/copy-2").unwrap(), b"defg");
-    client.copy_files(&[("/link", "/followed")]).unwrap();
+    client.vcopy(&[("/link", "/followed")]).unwrap();
     assert_eq!(client.read("/followed").unwrap(), b"abc");
     assert!(!client.attrs_nofollow("/followed").unwrap().is_symlink());
     client
-        .copy_files_with_options(
+        .vcopy_with(
             &[("/link", "/preserved")],
             vnfs::files::CopyOptions::new().with_follow_source_symlinks(false),
         )
@@ -359,7 +354,7 @@ fn application_metadata_and_batch_mutations() {
         Path::new("/source-1")
     );
     client
-        .copy_with_options(
+        .copy_with(
             "/link",
             "/link-copy",
             vnfs::files::CopyOptions::new().with_follow_source_symlinks(false),
@@ -370,7 +365,7 @@ fn application_metadata_and_batch_mutations() {
         Path::new("/source-1")
     );
     assert!(client.attrs_nofollow("/link-copy").unwrap().is_symlink());
-    client.remove_paths(&["/copy-1", "/copy-2"]).unwrap();
+    client.vremove(&["/copy-1", "/copy-2"]).unwrap();
     assert!(client.read("/copy-1").is_err());
 }
 
@@ -384,17 +379,17 @@ fn application_directory_cohorts_preserve_global_error_index() {
     let mut paths = Vec::new();
     for index in 0..32 {
         let path = format!("/d{index}");
-        client.create_dir(&path).unwrap();
+        client.mkdir(&path).unwrap();
         paths.push(path);
     }
     paths.push(paths[0].clone());
     let listings = client
-        .list_dirs_with_options(&paths, ListDirOptions::new().with_fields(Attributes::MODE))
+        .vlist_with(&paths, ListDirOptions::new().with_fields(Attributes::MODE))
         .unwrap();
     assert_eq!(listings[0], listings[32]);
     paths.push("/missing".to_string());
     let error = client
-        .list_dirs_with_options(&paths, ListDirOptions::new().with_fields(Attributes::MODE))
+        .vlist_with(&paths, ListDirOptions::new().with_fields(Attributes::MODE))
         .unwrap_err();
     assert_eq!(error.index(), Some(33));
 }
@@ -429,7 +424,7 @@ fn stream_files_inherits_client_limits_and_accepts_a_per_call_override() {
     let paths = ["/a", "/empty", "/b"];
     let mut contents = [Vec::new(), Vec::new(), Vec::new()];
     let completions = client
-        .stream_files(&paths, |index, offset, data| {
+        .vstream(&paths, |index, offset, data| {
             assert_eq!(offset as usize, contents[index].len());
             assert!((1..=3).contains(&data.len()));
             contents[index].extend_from_slice(data);
@@ -442,7 +437,7 @@ fn stream_files_inherits_client_limits_and_accepts_a_per_call_override() {
     let options = StreamOptions::new().with_chunk_size(NonZeroUsize::new(5).unwrap());
     let mut calls = 0;
     let stopped = client
-        .stream_files_with_options(&paths, options, |index, offset, data| {
+        .vstream_with(&paths, options, |index, offset, data| {
             calls += 1;
             assert_eq!((index, offset, data), (0, 0, &b"abcde"[..]));
             Ok(ControlFlow::Break(()))
@@ -478,7 +473,7 @@ fn single_file_stream_is_bounded_ordered_and_cancellable() {
     let mut actual = Vec::new();
     let mut next_offset = 0u64;
     client
-        .stream_with_options(
+        .stream_with(
             "/stream",
             StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(64 * 1024).unwrap()),
             |offset, chunk| {
@@ -506,7 +501,7 @@ fn single_file_stream_is_bounded_ordered_and_cancellable() {
 
     let mut seen = 0usize;
     client
-        .stream_with_options(
+        .stream_with(
             "/stream",
             StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(1234).unwrap()),
             |_, chunk| {
@@ -873,16 +868,16 @@ fn owned_directory_handle_survives_rename_and_rejects_unsupported_options() {
 
     let (_root, backend) = dummy();
     let client = FsClient::new(backend);
-    client.create_dir("/d").unwrap();
+    client.mkdir("/d").unwrap();
     client.write("/d/keep", b"x").unwrap();
-    let dir = client.vopen_dirs(&["/d"]).unwrap().remove(0).unwrap();
+    let dir = client.vopen_dirs_each(&["/d"]).unwrap().remove(0).unwrap();
     client.rename("/d", "/moved").unwrap();
-    client.create_dir("/d").unwrap();
+    client.mkdir("/d").unwrap();
     client.write("/d/keep", b"x").unwrap();
     for _ in 0..2 {
         client.write("/moved/file", b"x").unwrap();
         client
-            .vempty_trees(&[&dir], RemoveOptions::default())
+            .vempty_open_dirs_each(&[&dir], RemoveOptions::default())
             .unwrap()
             .remove(0)
             .unwrap();
@@ -891,8 +886,8 @@ fn owned_directory_handle_survives_rename_and_rejects_unsupported_options() {
     }
 
     let options = RemoveOptions::new().with_continue_on_error(true);
-    assert!(VfsiExt::empty_tree_with_options(&client, "/d", options).is_err());
-    assert!(VfsiExt::remove_tree_with_options(&client, "/d", options).is_err());
+    assert!(VfsiExt::empty_tree_with(&client, "/d", options).is_err());
+    assert!(VfsiExt::remove_tree_with(&client, "/d", options).is_err());
     assert!(
         {
             let remove_roots: &[&std::path::Path] = &[std::path::Path::new("/d/keep")];
@@ -905,7 +900,7 @@ fn owned_directory_handle_survives_rename_and_rejects_unsupported_options() {
         .is_err()
     );
     assert_eq!(client.read("/d/keep").unwrap(), b"x");
-    VfsiExt::remove_tree_with_options(&client, "/d", RemoveOptions::default()).unwrap();
+    VfsiExt::remove_tree_with(&client, "/d", RemoveOptions::default()).unwrap();
 }
 
 #[test]
@@ -968,7 +963,7 @@ fn standard_io_adapter_borrows_an_owned_raii_handle() {
     let client = FsClient::new(backend);
     {
         let file = client
-            .open_with_options(
+            .open_with(
                 "/standard-io",
                 vnfs::files::OpenOptions::new()
                     .with_read(true)
@@ -998,7 +993,7 @@ fn closed_handle_rejects_standard_io() {
     let (_root, backend) = dummy();
     let client = FsClient::new(backend);
     let mut file = client
-        .open_with_options(
+        .open_with(
             "/try-close",
             vnfs::files::OpenOptions::new()
                 .with_read(true)
@@ -1026,14 +1021,14 @@ fn standard_open_options_validate_access_modes() {
     let client = FsClient::new(backend);
     assert_eq!(
         client
-            .open_with_options("/invalid", vnfs::files::OpenOptions::new())
+            .open_with("/invalid", vnfs::files::OpenOptions::new())
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::InvalidInput
     );
     assert_eq!(
         client
-            .open_with_options(
+            .open_with(
                 "/invalid",
                 vnfs::files::OpenOptions::new()
                     .with_read(true)
@@ -1045,7 +1040,7 @@ fn standard_open_options_validate_access_modes() {
     );
     assert_eq!(
         client
-            .open_with_options("/missing", vnfs::files::OpenOptions::new().with_read(true))
+            .open_with("/missing", vnfs::files::OpenOptions::new().with_read(true))
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::NotFound
@@ -1062,8 +1057,8 @@ fn owned_client_supports_multiple_live_files_and_typed_requests() {
     let client = FsClient::new(backend);
     let flags = OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
     let options = OpenOptions::from_flags(flags);
-    let first = client.open_with_options("/first", options).unwrap();
-    let second = client.open_with_options("/second", options).unwrap();
+    let first = client.open_with("/first", options).unwrap();
+    let second = client.open_with("/second", options).unwrap();
 
     client
         .vwrite_native(&[
@@ -1186,7 +1181,7 @@ fn native_client_covers_idiomatic_file_and_namespace_workflows() {
     assert_eq!(entries[0].file_type(), VfType::Regular);
 
     let file = client
-        .open_with_options(
+        .open_with(
             "/tree/nested/file",
             vnfs::files::OpenOptions::new()
                 .with_read(true)
@@ -1195,7 +1190,7 @@ fn native_client_covers_idiomatic_file_and_namespace_workflows() {
         .unwrap();
     assert_eq!(
         client
-            .write_batch(
+            .vwrite_ops(
                 [vnfs::files::WriteOp::at(&file, 1, b"a")],
                 Default::default()
             )
@@ -1206,7 +1201,7 @@ fn native_client_covers_idiomatic_file_and_namespace_workflows() {
     let mut bytes = [0; 5];
     assert_eq!(
         client
-            .read_batch(
+            .vread_ops(
                 [vnfs::files::ReadOp::into(&file, 0, &mut bytes)],
                 Default::default()
             )
@@ -1235,7 +1230,7 @@ fn native_client_covers_idiomatic_file_and_namespace_workflows() {
     assert_eq!(metadata.permissions().unwrap().mode(), 0o600);
     file.close().unwrap();
     client
-        .set_attrs_batch(&[vnfs::directory::SetAttrsOp::new("/tree/nested/file")
+        .vset_attrs_ops(&[vnfs::directory::SetAttrsOp::new("/tree/nested/file")
             .permissions(vnfs::directory::Permissions::from_mode(0o400))
             .len(4)])
         .unwrap();
@@ -1283,7 +1278,7 @@ fn native_vector_operations_are_composable() {
     let (_root, backend) = dummy();
     let client = FsClient::new(backend);
     let files = client
-        .open_files_with_options(
+        .vopen_with(
             &["/one", "/two"],
             vnfs::files::OpenOptions::new()
                 .with_read(true)
@@ -1325,7 +1320,7 @@ fn native_vector_operations_are_composable() {
 
     client.write("/present", b"ok").unwrap();
     let error = client
-        .open_files_with_options(
+        .vopen_with(
             &["/present", "/missing", "/later"],
             vnfs::files::OpenOptions::new().with_read(true),
         )
@@ -1642,12 +1637,12 @@ fn allocating_directory_apis_enforce_entry_path_and_depth_limits() {
 
     let client = FsClient::new(fs);
     let error = client
-        .list_with_options("/tree", ListDirOptions::new().with_max_entries(1))
+        .list_with("/tree", ListDirOptions::new().with_max_entries(1))
         .unwrap_err();
     assert_eq!(test_native_code(&(error)), libc::EFBIG as u32);
 
     let error = client
-        .list_with_options("/tree", ListDirOptions::new().with_max_path_bytes(1))
+        .list_with("/tree", ListDirOptions::new().with_max_path_bytes(1))
         .unwrap_err();
     assert_eq!(test_native_code(&(error)), libc::EFBIG as u32);
 
@@ -1667,7 +1662,7 @@ fn directory_visitor_callback_can_reenter_client_and_drop_a_file() {
 
     let (_root, backend) = dummy();
     let client = FsClient::new(backend);
-    client.create_dir("/tree").unwrap();
+    client.mkdir("/tree").unwrap();
     // First page, one full continuation, and a final partial page.
     for index in 0..130 {
         client
@@ -1741,7 +1736,7 @@ fn recursive_removal_rejects_the_root_before_deleting_descendants() {
     std::fs::write(root.path().join("valid/child"), b"remove").unwrap();
 
     let results = fs
-        .vremove(
+        .vremove_each(
             &["/", "/omitted/..", ".", "/valid"],
             RemoveOptions::default().with_mode(RemoveMode::EntryOrTree),
         )
@@ -1773,23 +1768,23 @@ fn replace_validates_paths_and_cleans_up_after_errors() {
     use vnfs::files::{ReplaceOptions, VfsiExt};
     let root = TempDir::new().unwrap();
     let fs = vnfs::posix::Posix::new(root.path()).unwrap();
-    fs.replace_files(&[] as &[(&str, &[u8])]).unwrap();
+    fs.vreplace(&[] as &[(&str, &[u8])]).unwrap();
     let options = ReplaceOptions::new()
         .with_overwrite(false)
         .with_permissions(vnfs::directory::Permissions::from_mode(0o640));
-    fs.replace_with_options("/file", b"old", options).unwrap();
+    fs.replace_with("/file", b"old", options).unwrap();
     let file = root.path().join("file");
     let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode & !0o640, 0);
     assert_eq!(mode & 0o600, 0o600);
     assert_eq!(
-        fs.replace_with_options("/file", b"bad", options)
+        fs.replace_with("/file", b"bad", options)
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::AlreadyExists
     );
     let err = fs
-        .replace_files(&[("/file", b"a"), ("/file", b"b")])
+        .vreplace(&[("/file", b"a"), ("/file", b"b")])
         .unwrap_err();
     assert_eq!(err.index(), Some(1));
     for path in ["", "/", "/file/", "/file/.", "/file/..", "/bad\0name"] {
@@ -1799,14 +1794,12 @@ fn replace_validates_paths_and_cleans_up_after_errors() {
         );
     }
     assert!(
-        fs.replace_files(&[("/file", b"a"), ("/absent/b", b"b")])
+        fs.vreplace(&[("/file", b"a"), ("/absent/b", b"b")])
             .is_err()
     );
     assert_eq!(std::fs::read(file).unwrap(), b"old");
-    fs.create_dir("/dir").unwrap();
-    let err = fs
-        .replace_files(&[("/file", b"a"), ("/dir", b"b")])
-        .unwrap_err();
+    fs.mkdir("/dir").unwrap();
+    let err = fs.vreplace(&[("/file", b"a"), ("/dir", b"b")]).unwrap_err();
     assert_eq!(err.index(), Some(1));
     assert_eq!(fs.read("/file").unwrap(), b"a");
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
@@ -1814,7 +1807,6 @@ fn replace_validates_paths_and_cleans_up_after_errors() {
 
 #[test]
 fn concurrent_replacements_publish_only_complete_versions() {
-    use vnfs::files::VfsiExt;
     let root = TempDir::new().unwrap();
     let path = root.path().join("file");
     let len = 128 * 1024;

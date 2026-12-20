@@ -1,5 +1,6 @@
 #![cfg(feature = "nfs")]
 use std::path::Path;
+use vnfs::ScalarExt;
 use vnfs::directory::{Attributes, ListDirOptions, WalkControl, WalkEventKind, WalkOptions};
 use vnfs::files::VfsiExt;
 use vnfs::nfs::{Nfs, NfsVersion, Telemetry};
@@ -137,7 +138,7 @@ fn ordered_traversal_uses_fewer_rpcs_than_reopening_directory_paths() {
         let mut pending = vec![std::path::PathBuf::from(&root)];
         let mut baseline = Vec::new();
         while let Some(path) = pending.pop() {
-            let entries = fs.list_with_options(&path, options).unwrap();
+            let entries = fs.list_with(&path, options).unwrap();
             for entry in entries {
                 if entry.attrs().is_dir() {
                     pending.push(entry.path().to_path_buf());

@@ -644,10 +644,10 @@ fn rust_native_file_workflow_on_smb() {
     let client = vfsi_sync::FsClient::new(fs);
     let root = PathBuf::from(format!("/vfsi-smb-native-{}", std::process::id()));
     cleanup_test_tree(&root);
-    client.create_dir(&root).unwrap();
+    client.mkdir(&root).unwrap();
     let paths = [root.join("one"), root.join("two")];
     let files = client
-        .open_files_with_options(
+        .vopen_with(
             &paths,
             vfsi_core::api::OpenOptions::new()
                 .with_read(true)
@@ -876,8 +876,8 @@ fn owned_partial_close_drains_live_and_already_closed_handles() {
         .iter()
         .map(|path| OpenOp::new(path, OpenFlags::WRITE | OpenFlags::CREATE_NEW))
         .collect();
-    let mut files = client.open_batch(&requests).unwrap();
-    let error = client.close_files(&mut files).unwrap_err();
+    let mut files = client.vopen_ops(&requests).unwrap();
+    let error = client.vclose(&mut files).unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert!(script.is_consumed());
     drop(files);
@@ -1490,7 +1490,7 @@ fn listing_walk_and_tree_copy_do_not_follow_directory_reparse_points() {
         .expect_err("requested symlink preservation must not be ignored");
     assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
 
-    // Isolate a regular-file link: ignoring `symlinks=true` would silently
+    // Isolate a regular-file link: ignoring `vsymlink=true` would silently
     // create a regular destination file containing the link target's bytes.
     let file_source = root.join("file-source");
     let local_file_source = local_root.join("file-source");
@@ -1974,7 +1974,7 @@ fn public_directory_pages_distinguish_preflight_rejections_from_server_errors() 
     let fs = FsClient::new(backend);
     let one = NonZeroUsize::MIN;
     let strict = fs
-        .vlistdir_pages(
+        .vlist_pages_each(
             &[root.as_path()],
             vec![None],
             ListDirOptions::new()
@@ -1986,7 +1986,7 @@ fn public_directory_pages_distinguish_preflight_rejections_from_server_errors() 
     let invalid = Path::new(std::ffi::OsStr::from_bytes(b"/invalid-\xff"));
     let missing = root.join("missing");
     let results = fs
-        .vlistdir_pages(
+        .vlist_pages_each(
             &[invalid, missing.as_path(), root.as_path()],
             vec![None, None, None],
             ListDirOptions::new().with_page_size(one),
@@ -2012,7 +2012,7 @@ fn public_directory_pages_distinguish_preflight_rejections_from_server_errors() 
 #[test]
 fn public_directory_pages_preserve_relative_paths_across_continuations() {
     use std::num::NonZeroUsize;
-    use vfsi_core::api::{ListDirOptions, Vfsi, VfsiExt};
+    use vfsi_core::api::{ListDirOptions, Vfsi};
 
     let Some(mut backend) = connect() else { return };
     let root = PathBuf::from(format!("/vfsi-smb-relative-pages-{}", std::process::id()));
@@ -2028,7 +2028,7 @@ fn public_directory_pages_preserve_relative_paths_across_continuations() {
         let mut next = None;
         loop {
             let page = fs
-                .vlistdir_pages(
+                .vlist_pages_each(
                     &[parent],
                     vec![next],
                     ListDirOptions::new().with_page_size(NonZeroUsize::new(1).unwrap()),
@@ -2326,12 +2326,12 @@ fn metadata_outcomes_preserve_independent_siblings_and_no_follow_rejection() {
     );
     let fs = FsClient::new(backend);
     let options = vfsi_core::api::AttrsOptions::new().with_fields(AttrMask::SIZE);
-    let outcomes = fs.vgetattrs(&[&one, &missing, &two], options).unwrap();
+    let outcomes = fs.vattrs_each(&[&one, &missing, &two], options).unwrap();
     assert_eq!(outcomes[0].as_ref().unwrap().len(), Some(3));
     assert_eq!(outcomes[2].as_ref().unwrap().len(), Some(6));
     assert!(outcomes[1].is_err());
     let outcomes = fs
-        .vgetattrs(&[&one, &two], options.with_follow_final_symlink(false))
+        .vattrs_each(&[&one, &two], options.with_follow_final_symlink(false))
         .unwrap();
     for outcome in outcomes {
         let error = outcome.unwrap_err();
@@ -2350,7 +2350,7 @@ fn public_mixed_read_outcomes_preserve_smb_siblings() {
     let other = FsClient::new(second);
     let root = PathBuf::from(format!("/vfsi-public-reads-{}", std::process::id()));
     cleanup_test_tree(&root);
-    client.create_dir(&root).unwrap();
+    client.mkdir(&root).unwrap();
     common::public_read_outcomes(&client, &other, root.to_str().unwrap());
     cleanup_test_tree(&root);
 }
@@ -2363,7 +2363,7 @@ fn public_sync_outcomes_preserve_smb_siblings() {
     let other = FsClient::new(second);
     let root = PathBuf::from(format!("/vfsi-public-sync-{}", std::process::id()));
     cleanup_test_tree(&root);
-    client.create_dir(&root).unwrap();
+    client.mkdir(&root).unwrap();
     common::public_sync_outcomes(&client, &other, root.to_str().unwrap());
     cleanup_test_tree(&root);
 }
@@ -2376,7 +2376,7 @@ fn public_close_outcomes_preserve_smb_siblings() {
     let other = FsClient::new(second);
     let root = PathBuf::from(format!("/vfsi-public-close-{}", std::process::id()));
     cleanup_test_tree(&root);
-    client.create_dir(&root).unwrap();
+    client.mkdir(&root).unwrap();
     common::public_close_outcomes(&client, &other, root.to_str().unwrap());
     cleanup_test_tree(&root);
 }
@@ -2401,7 +2401,7 @@ fn public_write_outcomes_preserve_smb_siblings() {
     let other = FsClient::new(second);
     let root = PathBuf::from(format!("/vfsi-public-writes-{}", std::process::id()));
     cleanup_test_tree(&root);
-    fs.create_dir(&root).unwrap();
+    fs.mkdir(&root).unwrap();
     common::public_write_outcomes(
         &fs,
         &other,

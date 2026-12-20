@@ -263,7 +263,7 @@ fn ordered_walk_preserves_sorting_prunes_before_io_and_callbacks_are_unlocked() 
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path()).unwrap();
     for p in ["/a", "/b", "/b/skipped", "/prune", "/empty"] {
-        fs.create_dir(p).unwrap();
+        fs.mkdir(p).unwrap();
     }
     fs.write("/a/file", b"x").unwrap();
     fs.symlink("/a", "/link").unwrap();
@@ -304,7 +304,7 @@ fn ordered_walk_preserves_sorting_prunes_before_io_and_callbacks_are_unlocked() 
 fn ordered_walk_stop_skip_and_limits_are_not_silent_truncation() {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path()).unwrap();
-    fs.create_dir("/child").unwrap();
+    fs.mkdir("/child").unwrap();
     fs.write("/child/file", b"x").unwrap();
     fs.symlink("/child", "/link").unwrap();
     assert!(
@@ -348,7 +348,7 @@ fn ordered_walk_stop_skip_and_limits_are_not_silent_truncation() {
                 TraversalCompletion::Complete
             }
         );
-        fs.create_dir("/child").unwrap();
+        fs.mkdir("/child").unwrap();
     }
     let mut calls = 0;
     assert_eq!(
@@ -421,7 +421,7 @@ fn ordered_walk_depth_zero_delivers_root_and_limits_descent_only() {
         assert_eq!(listings[0].2[0].path(), Path::new("/file"));
     }
 
-    fs.create_dir("/child").unwrap();
+    fs.mkdir("/child").unwrap();
     let mut strict_listings = Vec::new();
     let error = fs
         .walk_ordered(

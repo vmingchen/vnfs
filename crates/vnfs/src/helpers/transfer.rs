@@ -1,3 +1,4 @@
+use crate::ScalarExt;
 use crate::{
     Attributes, Attrs, AttrsOptions, ControlFlow, DepthLimit, Error, ListDirOptions, OpenFlags,
     OpenOp, ReadOp, ReadOptions, SetAttrsOp, Vfsi, VfsiExt, WriteOp, WriteOptions,
@@ -437,7 +438,7 @@ fn prepare_transfer<P: AsRef<Path>>(
     for batch in tasks.chunks_mut(options.batch_size) {
         let paths: Vec<_> = batch.iter().map(|t| &t.source).collect();
         let metadata = fs
-            .attrs_targets_with_options(
+            .vattrs_with(
                 &paths,
                 AttrsOptions::new()
                     .with_fields(fields())
@@ -738,7 +739,7 @@ impl TransferAncestry {
         if let Some(attrs) = self.attrs.get(path) {
             return Ok(attrs.clone());
         }
-        let attrs = match fs.attrs_with_options(path, transfer_ancestry_options(false)) {
+        let attrs = match fs.attrs_with(path, transfer_ancestry_options(false)) {
             Ok(attrs) => Some(attrs),
             Err(error)
                 if matches!(
@@ -933,7 +934,7 @@ fn read_transfer_ancestry<'a>(
             break;
         }
         let targets: Vec<_> = inputs.iter().map(|&(_, path)| path).collect();
-        let results = fs.vgetattrs(&targets, options).map_err(|error| {
+        let results = fs.vattrs_each(&targets, options).map_err(|error| {
             IndexedError::unattributed(error).with_context("transfer ancestry", targets[0])
         })?;
         if results.len() != inputs.len() {
@@ -1035,7 +1036,9 @@ fn ensure_dirs(
         .iter()
         .map(|task| crate::CreateDirOp::new(&task.destination, 0o777))
         .collect();
-    let outcomes = fs.vmkdir(&paths).map_err(IndexedError::unattributed)?;
+    let outcomes = fs
+        .vmkdir_ops_each(&paths)
+        .map_err(IndexedError::unattributed)?;
     if outcomes.len() != tasks.len() {
         return Err(contract("invalid directory creation outcome count"));
     }
@@ -1524,12 +1527,10 @@ fn copy_batch(
             })
             .collect();
         let handles = fs
-            .open_batch(&requests)
+            .vopen_ops(&requests)
             .map_err(|e| destination_error(e, tasks))?;
         let valid = handles.len() == tasks.len();
-        let close = fs
-            .close_files(handles)
-            .map_err(|e| destination_error(e, tasks));
+        let close = fs.vclose(handles).map_err(|e| destination_error(e, tasks));
         if !valid {
             return Err(contract(
                 "transfer: invalid native COPY reservation cardinality",
@@ -1537,8 +1538,7 @@ fn copy_batch(
         }
         close?;
         let pairs: Vec<_> = tasks.iter().map(|t| (&t.source, &t.destination)).collect();
-        fs.copy_files(&pairs)
-            .map_err(|e| destination_error(e, tasks))?;
+        fs.vcopy(&pairs).map_err(|e| destination_error(e, tasks))?;
 
         if state.verify_native_copies {
             verify_move_destinations(fs, tasks)?;
@@ -1566,7 +1566,7 @@ fn copy_batch(
         .iter()
         .map(|t| OpenOp::for_positioned_io(&t.source, OpenFlags::READ))
         .collect();
-    let sources = fs.open_batch(&requests).map_err(|e| mapped(e, tasks))?;
+    let sources = fs.vopen_ops(&requests).map_err(|e| mapped(e, tasks))?;
     let mut destinations = Vec::new();
     let mut selected = Vec::new();
     let operation = (|| {
@@ -1580,11 +1580,13 @@ fn copy_batch(
                 let request =
                     OpenOp::new(&task.destination, OpenFlags::WRITE | OpenFlags::CREATE_NEW)
                         .mode(0o600);
-                let outcomes = fs.vopen(&[request]).map_err(IndexedError::unattributed)?;
+                let outcomes = fs
+                    .vopen_ops_each(&[request])
+                    .map_err(IndexedError::unattributed)?;
                 let [outcome] = <[_; 1]>::try_from(outcomes).map_err(|outcomes| {
                     let mut files: Vec<_> = outcomes.into_iter().flatten().collect();
                     if !files.is_empty() {
-                        let _ = fs.vclose(&mut files);
+                        let _ = fs.vclose_each(&mut files);
                     }
                     contract("transfer: invalid destination OPEN cardinality")
                 })?;
@@ -1619,7 +1621,7 @@ fn copy_batch(
                 .map(|t| OpenOp::new(&t.destination, flags).mode(0o600))
                 .collect();
             destinations = fs
-                .open_batch(&requests)
+                .vopen_ops(&requests)
                 .map_err(|e| destination_error(e, tasks))?;
             if destinations.len() != tasks.len() {
                 return Err(contract("transfer: invalid destination OPEN cardinality"));
@@ -1648,7 +1650,7 @@ fn copy_batch(
                     ReadOp::into(&sources[selected[i]], offsets[i], &mut buffer[..length])
                 });
             let read = fs
-                .read_batch(reads, ReadOptions::new())
+                .vread_ops(reads, ReadOptions::new())
                 .map_err(|e| active_error(e, &active, &selected, tasks, |t| &t.source))?;
             if read.len() != active.len() {
                 return Err(contract("transfer: invalid READ cardinality"));
@@ -1690,7 +1692,7 @@ fn copy_batch(
                 })
                 .collect();
             let written = fs
-                .write_batch(&writes, WriteOptions::new().with_write_all(true))
+                .vwrite_ops(&writes, WriteOptions::new().with_write_all(true))
                 .map_err(|e| active_error(e, &active, &selected, tasks, |t| &t.destination))?;
             if written.len() != read.len() {
                 return Err(contract("transfer: invalid WRITE cardinality"));
@@ -1755,13 +1757,13 @@ fn copy_batch(
                     )
                 })
                 .unzip();
-            fs.set_attrs_batch(&updates)
+            fs.vset_attrs_ops(&updates)
                 .map_err(|e| destination_error(e, &completed))?;
         }
         Ok(())
     })();
-    let close_sources = fs.close_files(sources).map_err(|e| mapped(e, tasks));
-    let close_destinations = fs.close_files(destinations).map_err(|e| {
+    let close_sources = fs.vclose(sources).map_err(|e| mapped(e, tasks));
+    let close_destinations = fs.vclose(destinations).map_err(|e| {
         if let Some(task) = e
             .index()
             .and_then(|i| selected.get(i))
@@ -1787,7 +1789,7 @@ fn verify_move_destinations(fs: &impl Vfsi, tasks: &[Task]) -> Result<()> {
     };
     let paths: Vec<_> = tasks.iter().map(|task| &task.destination).collect();
     let destinations = fs
-        .attrs_targets_with_options(
+        .vattrs_with(
             &paths,
             AttrsOptions::new()
                 .with_fields(Attributes::MODE | Attributes::SIZE)
@@ -1895,7 +1897,7 @@ fn prepare_replace(
         return Ok(());
     }
     let outcomes = fs
-        .vgetattrs(
+        .vattrs_each(
             &paths,
             AttrsOptions::new()
                 .with_fields(Attributes::stat())
@@ -1970,7 +1972,7 @@ fn prepare_replace(
     }
     if !existing.is_empty() {
         let paths: Vec<_> = existing.iter().map(|t| &t.destination).collect();
-        fs.remove_paths(&paths)
+        fs.vremove(&paths)
             .map_err(|e| destination_error(e, &existing))?;
     }
     Ok(())
@@ -2059,7 +2061,7 @@ fn move_run<P: AsRef<Path>>(
                 .iter()
                 .map(|task| (&task.source, &task.destination))
                 .collect();
-            let outcomes = match fs.vrename(&pairs, crate::RenameMode::NoReplace) {
+            let outcomes = match fs.vrename_each(&pairs, crate::RenameMode::NoReplace) {
                 Ok(outcomes) => outcomes,
                 Err(cause) => vfsi_core::internal::errors::fanout(cause, renames.len())
                     .map(|cause| Err(vfsi_core::OpError::not_attempted(cause)))
@@ -2126,7 +2128,7 @@ fn move_run<P: AsRef<Path>>(
             .collect();
         if !complete.is_empty() {
             let paths: Vec<_> = complete.iter().map(|task| &task.source).collect();
-            fs.remove_paths_with_options(
+            fs.vremove_with(
                 &paths,
                 crate::RemoveOptions::new().with_mode(crate::RemoveMode::EntryOrTree),
             )

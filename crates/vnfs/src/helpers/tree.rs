@@ -1,3 +1,4 @@
+use crate::ScalarExt;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -44,7 +45,7 @@ struct Entry {
 /// symlinks in the root's ancestors are not sandboxed by this helper.
 ///
 /// ```no_run
-/// use vnfs::files::{Vfsi, VfsiExt};
+/// use vnfs::files::{Vfsi, ScalarExt, VfsiExt};
 /// use vnfs::helpers::TreeBuilder;
 /// # fn example(fs: &impl Vfsi) -> Result<(), Box<dyn std::error::Error>> {
 /// let tree = TreeBuilder::new()
@@ -255,7 +256,7 @@ impl TreeBuilder {
                     .push((root.join(path), index));
             }
         }
-        fs.create_dir(root).map_err(|e| {
+        fs.mkdir(root).map_err(|e| {
             IndexedError::unattributed(vfsi_core::internal::errors::with_context(
                 e,
                 "create_tree",
@@ -268,7 +269,7 @@ impl TreeBuilder {
                     .iter()
                     .map(|(path, _)| crate::CreateDirOp::new(path, 0o777))
                     .collect();
-                fs.create_dir_batch(&paths)
+                fs.vmkdir_ops(&paths)
                     .map_err(|e| entry_error(e, batch, &self.entries))?;
             }
         }
@@ -278,7 +279,7 @@ impl TreeBuilder {
                 .map(|(path, _)| OpenOp::new(path, OpenFlags::WRITE | OpenFlags::CREATE_NEW))
                 .collect();
             let handles = fs
-                .open_batch(&requests)
+                .vopen_ops(&requests)
                 .map_err(|e| entry_error(e, batch, &self.entries))?;
             let writes: Vec<_> = handles
                 .iter()
@@ -288,7 +289,7 @@ impl TreeBuilder {
                 })
                 .collect();
             let write = fs
-                .write_batch(&writes, crate::WriteOptions::new().with_write_all(true))
+                .vwrite_ops(&writes, crate::WriteOptions::new().with_write_all(true))
                 .and_then(|outputs| {
                     // These handles are exclusively created, never append-mode.
                     // A complete byte count at another offset is still a bad write.
@@ -306,7 +307,7 @@ impl TreeBuilder {
                 .map_err(|e| entry_error(e, batch, &self.entries));
             drop(writes);
             let close = fs
-                .close_files(handles)
+                .vclose(handles)
                 .map_err(|e| entry_error(e, batch, &self.entries));
             write?;
             close?;

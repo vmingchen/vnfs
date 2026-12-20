@@ -1,20 +1,21 @@
+use vnfs::ScalarExt;
 use vnfs::files::{Vfsi, VfsiExt};
 use vnfs::nfs::Nfs;
 
 // The parent directory must exist.
 pub fn run(fs: &impl Vfsi, fresh_root: &str) -> vnfs::Result<Vec<Vec<u8>>> {
     // Only clean up a directory we created ourselves.
-    fs.create_dir(fresh_root)?;
+    fs.mkdir(fresh_root)?;
     let result = (|| {
         let paths = [
             format!("{fresh_root}/file-1"),
             format!("{fresh_root}/file-2"),
         ];
-        fs.write_files(&[
+        fs.vwrite(&[
             (&paths[0], b"hello".as_slice()),
             (&paths[1], b"world".as_slice()),
         ])?;
-        fs.read_files(&paths)
+        fs.vread(&paths)
     })();
     let cleanup = fs.remove_tree(fresh_root);
     // Preserve an operation error, but report cleanup failure after successful I/O.

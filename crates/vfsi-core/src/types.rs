@@ -693,10 +693,10 @@ impl Permissions {
 /// Request both components before comparing underlying objects:
 ///
 /// ```
-/// use vfsi_core::{api::AttrsOptions, AttrMask, FsObjId, VfResult, Vfsi, VfsiExt};
+/// use vfsi_core::{api::AttrsOptions, AttrMask, FsObjId, VfResult, Vfsi, ScalarExt, VfsiExt};
 ///
 /// fn object_id<C: Vfsi>(fs: &C) -> VfResult<Option<FsObjId>> {
-///     let attrs = fs.attrs_with_options(
+///     let attrs = fs.attrs_with(
 ///         "/file",
 ///         AttrsOptions::new().with_fields(AttrMask::identity()),
 ///     )?;
@@ -1092,7 +1092,7 @@ struct RemoveFlags {
 ///
 /// Path removal defaults to [`Entry`](crate::api::RemoveMode::Entry).
 /// Operations whose names specify the scope (`remove_tree`, `empty_tree`
-/// and `vempty_trees`) always use that scope regardless of the selected mode.
+/// and `vempty_open_dirs_each`) always use that scope regardless of the selected mode.
 ///
 /// The `continue_on_error`/`retries` behavior was previously hardcoded in the
 /// NFS backend; exposing it lets callers choose GNU `rm -r` semantics (delete
@@ -1550,7 +1550,7 @@ struct CopyFlags {
     _reserved: u8,
 }
 
-/// Options for whole-file copies through [`crate::api::Vfsi::vcopy`].
+/// Options for whole-file copies through [`crate::api::Vfsi::vcopy_each`].
 /// Source final symlinks are followed by default; ancestor symlinks use normal
 /// namespace resolution. This is not a snapshot. When preserving a source
 /// symlink, its link text is copied and an existing destination is not replaced.

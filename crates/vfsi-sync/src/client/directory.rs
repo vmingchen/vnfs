@@ -38,7 +38,7 @@ impl<F: VectorBackend> FsClient<F> {
                 symlinks,
             ),
             paths,
-            "vlistdir_pages",
+            "vlist_pages_each",
         )?;
         Ok(pages
             .into_iter()
@@ -47,7 +47,7 @@ impl<F: VectorBackend> FsClient<F> {
                 result.and_then(|(attrs, next, children)| {
                     let malformed = |message| {
                         OpError::unknown(vfsi_core::internal::errors::invalid_reply(message), None)
-                            .with_context("vlistdir_pages", path)
+                            .with_context("vlist_pages_each", path)
                     };
                     if children.len() != attrs.len()
                         || attrs.len() > page_size

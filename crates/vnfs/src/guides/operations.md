@@ -2,7 +2,7 @@
 
 ## Bound allocations
 
-A `read_files`, `read_to_strings`, or `vread` batch can return up to 16 MiB
+A `vread`, `vread_to_string`, or `vread_ops_each` batch can return up to 16 MiB
 by default. Use `ReadOptions` to set a different limit for one call.
 The following batch can read up to 32 MiB across both files.
 
@@ -14,7 +14,7 @@ use vnfs::VfsiExt;
 # fn example(fs: &vnfs::nfs::Nfs) -> vnfs::BatchResult<()> {
 let limit = NonZeroUsize::new(32 * 1024 * 1024).unwrap();
 let options = ReadOptions::new().with_max_total_bytes(limit);
-let files = fs.read_files_with_options(&["/file-1", "/file-2"], options)?;
+let files = fs.vread_with(&["/file-1", "/file-2"], options)?;
 println!("read {} files", files.len());
 # Ok(())
 # }
@@ -36,14 +36,14 @@ getters return `None` when a field was not returned.
 
 ## Large files and parallelism
 
-Use `stream` for one file and `stream_files` for several. Both use the
+Use `stream` for one file and `vstream` for several. Both use the
 client's chunk size, which defaults to 1 MiB. To change it for one call,
-pass `StreamOptions` to `stream_with_options` or `stream_files_with_options`.
+pass `StreamOptions` to `stream_with` or `vstream_with`.
 The server's negotiated limits and short reads can produce smaller chunks.
 Process each chunk as it arrives to keep memory bounded. The callback
 can call the client again.
 
-Use `vstream` to keep each file's outcome, including failures. The example
+Use `vstream_each` to keep each file's outcome, including failures. The example
 below counts bytes separately for each input. The `?` handles
 errors that prevent the call from returning individual outcomes. Check each
 outcome to see which files finished successfully.
@@ -60,7 +60,7 @@ let mut totals = [0_u64; 2];
 let size = NonZeroUsize::new(256 * 1024).unwrap();
 let options = StreamOptions::new().with_chunk_size(size);
 
-let outcomes = fs.vstream(&paths, options, |index, _, chunk| {
+let outcomes = fs.vstream_each(&paths, options, |index, _, chunk| {
     totals[index] += chunk.len() as u64;
     Ok(ControlFlow::Continue(()))
 })?;
@@ -79,7 +79,7 @@ for (index, outcome) in outcomes.into_iter().enumerate() {
 A callback error affects its file. Returning `Ok(ControlFlow::Break(()))` stops
 delivery for the whole call. Errors retain the offset accepted by successful
 callbacks, though a failing callback may have consumed additional bytes.
-`stream_files` and `stream_files_with_options` report the first error in input order.
+`vstream` and `vstream_with` report the first error in input order.
 Streaming does not provide a snapshot.
 
 ### Parallel reads
@@ -123,17 +123,17 @@ compares single-session and pooled reads and reports setup separately.
 ## Directory callbacks
 
 Use `walk_pages` to process a directory or a tree one page at a time.
-To collect immediate children, use `list` for one directory or `list_dirs`
-for several. Use `list_dirs_each` to keep a separate result for each directory.
-To collect recursive listings, use `tree` for one root or `tree_dirs` for
+To collect immediate children, use `list` for one directory or `vlist`
+for several. Use `vlist_each` to keep a separate result for each directory.
+To collect recursive listings, use `tree` for one root or `vtree` for
 several. Both include the starting directory of each tree. Listing and tree
 helpers override the recursion flag and preserve the other settings, including
 metadata selection and resource limits. `walk_ordered` always descends unless
 the visitor, predicate or limits prevent it.
 
 `walk_pages` reports the first error in input order. Use
-[`vlistdirs`](crate::Vfsi::vlistdirs) for a separate outcome per root.
-For manual pagination, [`vlistdir_pages`](crate::Vfsi::vlistdir_pages)
+[`vwalk_pages_each`](crate::Vfsi::vwalk_pages_each) for a separate outcome per root.
+For manual pagination, [`vlist_pages_each`](crate::Vfsi::vlist_pages_each)
 fetches one page per directory. Check each outcome and pass its continuation
 cursor with the same path to fetch the next page. Use
 [`ListDirOptions::with_page_size`](crate::directory::ListDirOptions::with_page_size)
@@ -261,7 +261,7 @@ let telemetry = Telemetry::default();
 let fs = Nfs::builder("nfs.example.com")
     .telemetry(telemetry.clone())
     .connect()?;
-let _files = fs.read_files(&["/config.toml", "/defaults.toml"])?;
+let _files = fs.vread(&["/config.toml", "/defaults.toml"])?;
 println!("{:?}", telemetry.snapshot());
 # Ok(())
 # }

@@ -17,9 +17,11 @@ The vector API builds on the FAST'17 paper
 
 ## Try it
 
+The examples use the unreleased vector API. Adjust the path to your checkout.
+
 ```toml
 [dependencies]
-vnfs = "0.0.53"
+vnfs = { path = "../vnfs/crates/vnfs" }
 ```
 
 On Ubuntu 24.04 or newer, install the Linux native build prerequisites:
@@ -40,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connect()?;
 
     let paths = ["/config.toml", "/defaults.toml"];
-    let files = fs.read_files(&paths)?;
+    let files = fs.vread(&paths)?;
     for (path, contents) in paths.iter().zip(files) {
         println!("{path}: {} bytes", contents.len());
     }
@@ -48,67 +50,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`read_files` returns the contents in the same order as the paths. Passing
+`vread` returns the contents in the same order as the paths. Passing
 both paths together lets the client batch work across files. Larger batches
 can span several RPCs to respect the server's limits.
 
 ## Choose your workflow
 
-| Task | One path | Multiple paths |
+Use `vnfs::prelude::*` for vector calls and traversal. Pass several paths to
+`vread` when you need every file, or use `vread_each` to keep successful reads
+when another file is missing. For one file, import `vnfs::ScalarExt` explicitly
+and call `read`. A single root can drive a whole traversal, so `tree`, `walk`,
+`remove_tree`, and `empty_tree` are available through the prelude.
+
+| Task | Multiple paths | One path |
 | --- | --- | --- |
-| Read bytes | `read` | `read_files` |
-| Read UTF-8 text | `read_to_string` | `read_to_strings` |
-| Write directly to files | `write` | `write_files` |
-| Publish each file by atomic rename | `replace` | `replace_files` |
-| Read file attributes (`stat(2)`) | `attrs` | `attrs_targets` |
-| Inspect final symlinks without following them | `attrs_nofollow` | `attrs_nofollow_paths` |
-| Collect immediate children | `list` | `list_dirs` |
-| Collect directory listings recursively | `tree` | `tree_dirs` |
-| Process directory entries or pages incrementally | `walk` | `walk_pages` |
-| Open files for reading | `open` | `open_files` |
-| Create or truncate files for writing | `create` | `create_files` |
-| Process file contents in chunks | `stream` | `stream_files` |
-| Create directories | `create_dir` | `create_dirs` |
-| Copy file contents | `copy` | `copy_files` |
-| Move or rename entries | `rename` | `rename_paths` |
-| Remove files or directories | `remove` | `remove_paths` |
-| Apply several metadata changes | `set_attrs` | `set_attrs_targets` |
-| Set modification time to now | `touch` | `touch_targets` |
-| Set file length | `truncate` | `truncate_targets` |
-| Change permissions | `chmod` | `chmod_targets` |
-| Change owner or group | `chown` | `chown_targets` |
-| Create symbolic links | `symlink` | `symlinks` |
-| Read symbolic link targets | `read_link` | `read_links` |
-| Create hard links | `hard_link` | `hard_links` |
-| Query filesystem capacity and limits | `filesystem_stats` | `filesystem_stats_targets` |
+| Read bytes | `vread` | `read` |
+| Read UTF-8 text | `vread_to_string` | `read_to_string` |
+| Write directly to files | `vwrite` | `write` |
+| Publish each file by atomic rename | `vreplace` | `replace` |
+| Read file attributes (`stat(2)`) | `vattrs` | `attrs` |
+| Inspect final symlinks without following them | `vattrs_nofollow` | `attrs_nofollow` |
+| Collect immediate children | `vlist` | `list` |
+| Collect directory listings recursively | `vtree` | `tree` |
+| Process directory entries or pages incrementally | `walk_pages` | `walk` |
+| Open files for reading | `vopen` | `open` |
+| Create or truncate files for writing | `vcreate` | `create` |
+| Process file contents in chunks | `vstream` | `stream` |
+| Create directories | `vmkdir` | `mkdir` |
+| Copy file contents | `vcopy` | `copy` |
+| Move or rename entries | `vrename` | `rename` |
+| Remove files or directories | `vremove` | `remove` |
+| Apply several metadata changes | `vset_attrs` | `set_attrs` |
+| Set modification time to now | `vtouch` | `touch` |
+| Set file length | `vtruncate` | `truncate` |
+| Change permissions | `vchmod` | `chmod` |
+| Change owner or group | `vchown` | `chown` |
+| Create symbolic links | `vsymlink` | `symlink` |
+| Read symbolic link targets | `vread_link` | `read_link` |
+| Create hard links | `vhard_link` | `hard_link` |
+| Query filesystem capacity and limits | `vfilesystem_stats` | `filesystem_stats` |
 
 ### Reading method names
 
 | Pattern | Meaning | Example |
 | --- | --- | --- |
-| Verb alone | One input | `read` |
-| `_files`, `_dirs`, `_paths` | Several files, directories, or paths | `read_files`, `list_dirs`, `remove_paths` |
-| `_targets` | Paths, open files, or a mix of both | `set_attrs_targets` |
-| `_batch` | A separate operation descriptor for each input | `open_batch` |
-| `_with_options` | A shared policy for the call | `copy_files_with_options` |
-| `_each` | Keep a result for every input | `list_dirs_each` |
+| `v` prefix | Submit several inputs together | `vread`, `vlist`, `vremove` |
+| `_ops` | Supply individual operation descriptors | `vopen_ops` |
+| `_with` | Choose shared options | `vcopy_with` |
+| `_each` | Keep a result for every input | `vread_each`, `vread_ops_each` |
 
-- **Copying** — `copy_files` takes `(source, destination)` pairs.
+- **Copying** — `vcopy` takes `(source, destination)` pairs.
   Use `helpers::copy_tree` for a directory tree or `helpers::copy_items`
   for a mix of files and directories going into one directory.
 - **Removal** — `remove` deletes a file, symlink or empty directory.
   Use `remove_tree` to delete a whole tree or `empty_tree` to keep its root.
-  For mixed inputs, use `remove_paths_with_options(&paths, RemoveMode::EntryOrTree)`.
-- **Per-file outcomes** — `vread` keeps successful reads available if another
+  For mixed inputs, use `vremove_with(&paths, RemoveMode::EntryOrTree)`.
+- **Per-file outcomes** — `vread_each` keeps successful reads available if another
   input fails. It also accepts a mix of whole files and ranges.
-- **Opening files** — pass a reusable `OpenOptions` value to `open_with_options`
-  or `open_files_with_options`. Use `open_batch` for per-file flags.
-- **Repeated I/O** — open handles with `vopen`, then use `ReadOp::range` or
-  `ReadOp::into` with `vread` and `WriteOp::at` with `vwrite`.
+- **Opening files** — pass a reusable `OpenOptions` value to `open_with`
+  or `vopen_with`. Use `vopen_ops` for per-file flags.
+- **Repeated I/O** — open handles with `vopen_ops_each`, then use `ReadOp::range` or
+  `ReadOp::into` with `vread_ops_each` and `WriteOp::at` with `vwrite_ops_each`.
 - **Large files** — see [streaming and resource limits][operations] for
   pipelined reads.
 
-Import `vnfs::VfsiExt` for helpers such as `read_files` and `vnfs::Vfsi` for
+Import `vnfs::VfsiExt` for helpers such as `vread` and `vnfs::Vfsi` for
 the underlying vector operations. Both are in `vnfs::prelude::*`. See the
 [compiled examples][examples] and [API overview][api].
 

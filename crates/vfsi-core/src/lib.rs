@@ -1,7 +1,7 @@
 //! Protocol-neutral vectorized filesystem contracts for the VFSI workspace.
 //!
-//! [`Vfsi`] provides native vector execution; [`VfsiExt`] adds blanket scalar
-//! conveniences and composed workflows without replacing batching with loops.
+//! [`Vfsi`] provides native vector execution. [`VfsiExt`] adds batch helpers
+//! and traversal. Import [`ScalarExt`] explicitly for single-file operations.
 //! Portable requests, results, options, and imports live in [`api`].
 //! No filesystem backend, RPC library, or async runtime is required.
 //! The `vnfs` crate supplies NFS clients and re-exports these same contracts.
@@ -9,7 +9,7 @@
 //! ```no_run
 //! use vfsi_core::{Vfsi, VfsiExt};
 //! fn load_parts(fs: &impl Vfsi) -> vfsi_core::BatchResult<Vec<Vec<u8>>> {
-//!     fs.read_files(&["/file-1", "/file-2"])
+//!     fs.vread(&["/file-1", "/file-2"])
 //! }
 //! ```
 //!
@@ -41,5 +41,6 @@ pub use types::*;
 /// Portable application contracts, operations, options, and extension workflows.
 pub mod api;
 pub use api::{
-    AsTarget, CreateDirOp, DirHandle, FileHandle, SetAttrs, SetAttrsOp, Target, Vfsi, VfsiExt,
+    AsTarget, CreateDirOp, DirHandle, FileHandle, ScalarExt, SetAttrs, SetAttrsOp, Target, Vfsi,
+    VfsiExt,
 };

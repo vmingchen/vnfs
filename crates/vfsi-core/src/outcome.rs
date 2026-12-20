@@ -22,7 +22,7 @@ pub enum FailureState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IoProgress {
     /// Confirmed read prefix for recovery and native I/O consumers.
-    /// [`Vfsi::vread`](crate::api::Vfsi::vread) discards it on failure.
+    /// [`Vfsi::vread_ops_each`](crate::api::Vfsi::vread_ops_each) discards it on failure.
     Read(crate::api::ReadOutput),
     /// Contiguous acknowledged prefix of this input's write payload.
     /// Unknown completion can still mean additional bytes were written.
@@ -77,9 +77,18 @@ impl OpError {
         self.state
     }
     /// Confirmed progress, when the operation reports it.
-    /// Application-facing [`Vfsi::vread`](crate::api::Vfsi::vread) errors return `None`.
+    /// Application-facing [`Vfsi::vread_ops_each`](crate::api::Vfsi::vread_ops_each) errors return `None`.
     pub fn progress(&self) -> Option<&IoProgress> {
         self.progress.as_deref()
+    }
+    pub(crate) fn valid_write_progress(&self, requested: usize) -> bool {
+        match self.progress() {
+            None => true,
+            Some(IoProgress::Write { bytes_written }) => {
+                self.state != FailureState::NotAttempted && *bytes_written <= requested
+            }
+            Some(IoProgress::Read(_) | IoProgress::Stream { .. }) => false,
+        }
     }
     pub(crate) fn discard_read_progress(&mut self) {
         if matches!(self.progress(), Some(IoProgress::Read(read)) if read.bytes_read() != 0)

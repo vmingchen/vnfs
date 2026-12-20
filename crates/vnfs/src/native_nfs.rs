@@ -387,6 +387,7 @@ impl NfsBuilder {
 #[cfg(all(test, target_os = "linux"))]
 mod mount_tests {
     use super::*;
+    use crate::ScalarExt;
     use crate::Vfsi;
 
     #[test]
@@ -505,13 +506,13 @@ mod mount_tests {
             Path::new("/file-1")
         );
         let fs = session.fs();
-        fs.write_files(&[
+        fs.vwrite(&[
             ("/file-1", b"hello".as_slice()),
             ("/file-2", b"world".as_slice()),
         ])
         .unwrap();
         assert_eq!(
-            fs.read_batch(
+            fs.vread_ops(
                 ["/file-1", "/file-2"].map(crate::ReadOp::whole),
                 crate::ReadOptions::default()
             )
@@ -542,9 +543,9 @@ mod mount_tests {
         assert!(fs.attrs("/").unwrap().is_dir());
         let results = [
             fs.create("/.mount-forbidden").map(|_| ()),
-            fs.write_files(&[("/.mount-forbidden", b"forbidden")])
+            fs.vwrite(&[("/.mount-forbidden", b"forbidden")])
                 .map_err(vfsi_core::IndexedError::into_cause),
-            fs.create_dir("/.mount-forbidden"),
+            fs.mkdir("/.mount-forbidden"),
             fs.remove("/marker"),
             fs.remove_file("/marker"),
             fs.remove_tree("/child"),
@@ -557,7 +558,7 @@ mod mount_tests {
             );
         }
         assert_eq!(
-            fs.read_batch(
+            fs.vread_ops(
                 ["/marker"].map(crate::ReadOp::whole),
                 crate::ReadOptions::default()
             )

@@ -97,7 +97,7 @@ impl ListDirOptions {
     }
 
     /// Control recursion for `walk`, `walk_with_errors`, `walk_entries`,
-    /// `walk_pages` and `vlistdirs`. Descent never follows entry symlinks.
+    /// `walk_pages` and `vwalk_pages_each`. Descent never follows entry symlinks.
     pub const fn with_recursive(mut self, value: bool) -> Self {
         self.flags.set_recursive(value);
         self
@@ -138,7 +138,7 @@ impl ListDirOptions {
     }
 
     /// Share one entry budget across all roots and pages in a single call.
-    /// Each manual `vlistdir_pages` call starts a new budget. Use
+    /// Each manual `vlist_pages_each` call starts a new budget. Use
     /// [`Self::remaining_after`] to account for previously collected entries.
     pub const fn with_max_entries(mut self, value: usize) -> Self {
         self.entries = match value.checked_add(1) {
@@ -310,7 +310,7 @@ struct WalkFlags {
 /// Sorting, lifecycle events, and depth-first policies buffer one bounded
 /// listing per active directory. By default links are reported as links.
 /// Pass these options to [`super::VfsiExt::walk`]. For paged listings with
-/// [`super::Vfsi::vlistdirs`], pass [`ListDirOptions`] directly.
+/// [`super::Vfsi::vwalk_pages_each`], pass [`ListDirOptions`] directly.
 ///
 /// ```
 /// use vfsi_core::api::{Attributes, WalkOptions};

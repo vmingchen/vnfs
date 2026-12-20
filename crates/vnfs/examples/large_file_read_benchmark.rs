@@ -4,6 +4,7 @@
 //! keeps memory use bounded and measures the normal decode/callback path, not
 //! a zero-copy experiment.
 
+use vnfs::ScalarExt;
 mod benchmark;
 
 use benchmark::median;
@@ -11,7 +12,7 @@ use std::error::Error;
 use std::io;
 use std::time::{Duration, Instant};
 
-use vnfs::files::{StreamOptions, VfsiExt};
+use vnfs::files::StreamOptions;
 use vnfs::nfs::{Nfs, NfsReadPool, NfsReadPoolOptions};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -145,7 +146,7 @@ fn read_once(
     let mut bytes = 0u64;
     let mut chunks = 0u64;
     let started = Instant::now();
-    client.stream_with_options(
+    client.stream_with(
         path,
         StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(chunk_size).unwrap()),
         |_, data| {

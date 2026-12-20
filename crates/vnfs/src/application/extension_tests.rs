@@ -1,4 +1,5 @@
 use super::*;
+use crate::ScalarExt;
 use crate::VfsiExt;
 use std::cell::Cell;
 use vfsi_sync::application::visit_directory_pages;
@@ -184,15 +185,15 @@ fn listings_and_trees_keep_grouping_limits_and_generic_metadata_paths() {
         shape: Cell::new(0),
     };
     fs.create_dir_all("/a/sub").unwrap();
-    fs.create_dir("/b").unwrap();
+    fs.mkdir("/b").unwrap();
     fs.write("/a/sub/f", b"payload").unwrap();
     fs.write("/b/f", b"x").unwrap();
     let shallow = ListDirOptions::new().with_fields(Attributes::SIZE);
-    let listed = fs.list_dirs_with_options(&["/a", "/b"], shallow).unwrap();
+    let listed = fs.vlist_with(&["/a", "/b"], shallow).unwrap();
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].path, Path::new("/a"));
     assert_eq!(listed[1].entries[0].attrs().len().unwrap(), 1);
-    let trees = fs.tree_dirs_with_options(&["/a", "/b"], shallow).unwrap();
+    let trees = fs.vtree_with(&["/a", "/b"], shallow).unwrap();
     assert_eq!(trees[0].len(), 2);
     assert_eq!(trees[1].len(), 1);
     assert!(
@@ -203,24 +204,20 @@ fn listings_and_trees_keep_grouping_limits_and_generic_metadata_paths() {
                 && entry.attrs().len().unwrap() == 7)
     );
     assert_eq!(
-        fs.list_dirs_with_options(&["/a", "/a"], shallow.with_max_entries(1))
+        fs.vlist_with(&["/a", "/a"], shallow.with_max_entries(1))
             .unwrap_err()
             .index(),
         Some(1)
     );
     assert_eq!(
-        fs.list_dirs_with_options(&["/a", "/missing"], shallow)
+        fs.vlist_with(&["/a", "/missing"], shallow)
             .unwrap_err()
             .index(),
         Some(1)
     );
-    assert!(
-        fs.list_dirs_with_options(&[] as &[&str], shallow)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(fs.vlist_with(&[] as &[&str], shallow).unwrap().is_empty());
     let truncated = fs
-        .tree_with_options(
+        .tree_with(
             "/a",
             shallow
                 .with_max_depth(vfsi_core::api::DepthLimit::new(0).expect("finite depth"))
@@ -231,7 +228,7 @@ fn listings_and_trees_keep_grouping_limits_and_generic_metadata_paths() {
     std::os::unix::fs::symlink(root.path().join("a"), root.path().join("link")).unwrap();
     let paths = vec![String::from("/link"), String::from("/b")];
     let metadata = fs
-        .attrs_targets_with_options(
+        .vattrs_with(
             &paths,
             crate::AttrsOptions::new().with_follow_final_symlink(false),
         )
@@ -239,7 +236,7 @@ fn listings_and_trees_keep_grouping_limits_and_generic_metadata_paths() {
     assert!(metadata[0].is_symlink());
     assert!(metadata[1].is_dir());
     assert!(
-        fs.attrs_targets_with_options(
+        fs.vattrs_with(
             &[std::path::PathBuf::from("/link")],
             crate::AttrsOptions::new().with_follow_final_symlink(false)
         )
@@ -247,7 +244,7 @@ fn listings_and_trees_keep_grouping_limits_and_generic_metadata_paths() {
             .is_symlink()
     );
     assert!(
-        fs.attrs_targets_with_options(
+        fs.vattrs_with(
             &["/link"],
             crate::AttrsOptions::new().with_follow_final_symlink(false)
         )
@@ -255,7 +252,7 @@ fn listings_and_trees_keep_grouping_limits_and_generic_metadata_paths() {
             .is_symlink()
     );
     assert!(
-        fs.attrs_targets_with_options(
+        fs.vattrs_with(
             &[] as &[String],
             crate::AttrsOptions::new().with_follow_final_symlink(false)
         )
@@ -376,9 +373,9 @@ fn removal_modes_preserve_roots_symlinks_and_vector_indices() {
     // Probe has no inherent removal methods: these calls exercise Vfsi/VfsiExt.
     std::fs::create_dir_all(root.path().join("tree/nested")).unwrap();
     std::fs::write(root.path().join("tree/nested/file"), b"keep").unwrap();
-    assert!(fs.remove_paths(&["/tree"]).is_err());
+    assert!(fs.vremove(&["/tree"]).is_err());
     assert!(root.path().join("tree/nested/file").exists());
-    fs.remove_paths_with_options(
+    fs.vremove_with(
         &["/tree"],
         RemoveOptions::new().with_mode(RemoveMode::Contents),
     )
@@ -395,7 +392,7 @@ fn removal_modes_preserve_roots_symlinks_and_vector_indices() {
     std::fs::write(root.path().join("outside/file"), b"safe").unwrap();
     symlink(root.path().join("outside"), root.path().join("link")).unwrap();
     let error = fs
-        .remove_paths_with_options(
+        .vremove_with(
             &["/tree", "/link"],
             RemoveOptions::new().with_mode(RemoveMode::Contents),
         )
@@ -409,38 +406,38 @@ fn removal_modes_preserve_roots_symlinks_and_vector_indices() {
     assert!(fs.empty_tree("/link").is_err());
     assert!(fs.remove_dir("/outside/file").is_err());
     assert_eq!(
-        fs.empty_trees(&["/tree", "/link"]).unwrap_err().index(),
+        fs.vempty_tree(&["/tree", "/link"]).unwrap_err().index(),
         Some(1)
     );
-    fs.create_dir("/second").unwrap();
+    fs.mkdir("/second").unwrap();
     assert_eq!(
-        fs.remove_trees(&["/outside/file", "/second"])
+        fs.vremove_tree(&["/outside/file", "/second"])
             .unwrap_err()
             .index(),
         Some(0)
     );
     assert!(!root.path().join("second").exists());
     assert!(root.path().join("outside/file").exists());
-    fs.remove_paths_with_options(
+    fs.vremove_with(
         &["/link"],
         RemoveOptions::new().with_mode(RemoveMode::EntryOrTree),
     )
     .unwrap();
     assert!(root.path().join("outside/file").exists());
-    fs.remove_paths_with_options(
+    fs.vremove_with(
         &["/outside"],
         RemoveOptions::new().with_mode(RemoveMode::EntryOrTree),
     )
     .unwrap();
     assert!(!root.path().join("outside").exists());
-    fs.remove_paths(&["/tree"]).unwrap();
+    fs.vremove(&["/tree"]).unwrap();
 
     for mode in [
         RemoveMode::Entry,
         RemoveMode::EntryOrTree,
         RemoveMode::Contents,
     ] {
-        fs.vremove(&[] as &[&str], RemoveOptions::new().with_mode(mode))
+        fs.vremove_each(&[] as &[&str], RemoveOptions::new().with_mode(mode))
             .unwrap();
     }
     std::fs::create_dir(root.path().join("policy")).unwrap();
@@ -448,7 +445,7 @@ fn removal_modes_preserve_roots_symlinks_and_vector_indices() {
     // The mounted generic remover rejects unsupported custom policy. Contents
     // must forward it rather than silently falling back to default options.
     assert!(
-        fs.remove_paths_with_options(
+        fs.vremove_with(
             &["/policy"],
             RemoveOptions::new()
                 .with_retries(0)
@@ -480,7 +477,7 @@ impl Probe {
             // Cohort streams use descriptor ranges. Keep whole-file fault
             // injection scoped to read_files rather than corrupting streams.
             assert_eq!(self.shape.get(), 0);
-            return self.mounted.vread(ops, options);
+            return self.mounted.vread_ops_each(ops, options);
         }
         if self.shape.get() == 6 {
             return Err(vfsi_core::internal::errors::transport(
@@ -488,7 +485,7 @@ impl Probe {
                 "lost reply",
             ));
         }
-        let mut results = self.mounted.vread(ops, options)?;
+        let mut results = self.mounted.vread_ops_each(ops, options)?;
         match self.shape.get() {
             1 => {
                 results.pop();
@@ -534,10 +531,10 @@ fn blanket_helpers_preserve_order_empty_files_limits_and_error_indices() {
         calls: Cell::new(0),
         shape: Cell::new(0),
     };
-    fs.write_files(&[("/a", b"abc".as_slice()), ("/b", b"de"), ("/empty", b"")])
+    fs.vwrite(&[("/a", b"abc".as_slice()), ("/b", b"de"), ("/empty", b"")])
         .unwrap();
     assert_eq!(
-        fs.read_files(&["/b", "/empty", "/a"]).unwrap(),
+        fs.vread(&["/b", "/empty", "/a"]).unwrap(),
         [b"de".to_vec(), vec![], b"abc".to_vec()]
     );
     assert_eq!(
@@ -545,16 +542,13 @@ fn blanket_helpers_preserve_order_empty_files_limits_and_error_indices() {
         1,
         "one vector dispatch, not a scalar read loop"
     );
-    assert!(fs.read_files(&[] as &[&str]).unwrap().is_empty());
+    assert!(fs.vread(&[] as &[&str]).unwrap().is_empty());
     assert_eq!(
-        fs.read_files(&["/a", "/b", "/a"])
-            .unwrap_err()
-            .cause()
-            .kind(),
+        fs.vread(&["/a", "/b", "/a"]).unwrap_err().cause().kind(),
         crate::ErrorKind::FileTooLarge
     );
     assert_eq!(
-        fs.read_files_with_options(
+        fs.vread_with(
             &["/a", "/b", "/a"],
             crate::ReadOptions::new().with_max_total_bytes(std::num::NonZeroUsize::new(8).unwrap())
         )
@@ -562,10 +556,7 @@ fn blanket_helpers_preserve_order_empty_files_limits_and_error_indices() {
         .len(),
         3
     );
-    assert_eq!(
-        fs.read_files(&["/a", "/missing"]).unwrap_err().index(),
-        Some(1)
-    );
+    assert_eq!(fs.vread(&["/a", "/missing"]).unwrap_err().index(), Some(1));
     fs.write("/a", b"z").unwrap();
     assert_eq!(fs.read_to_string("/a").unwrap(), "z");
     fs.write("/a", &[0xff]).unwrap();
@@ -574,23 +565,23 @@ fn blanket_helpers_preserve_order_empty_files_limits_and_error_indices() {
         crate::ErrorKind::InvalidData
     );
     assert_eq!(
-        fs.write_files(&[("/a", b"bad"), ("/a", b"bad")])
+        fs.vwrite(&[("/a", b"bad"), ("/a", b"bad")])
             .unwrap_err()
             .index(),
         Some(1)
     );
     assert_eq!(
-        fs.read_files(&["/a"]).unwrap(),
+        fs.vread(&["/a"]).unwrap(),
         [vec![0xff]],
         "duplicate writes rejected before truncate"
     );
     fs.copy("/b", "/copy").unwrap();
-    assert_eq!(fs.read_files(&["/copy"]).unwrap(), [b"de".to_vec()]);
+    assert_eq!(fs.vread(&["/copy"]).unwrap(), [b"de".to_vec()]);
     let mut file = fs.create("/created").unwrap();
     assert!(!file.is_closed());
-    fs.close_files(std::slice::from_mut(&mut file)).unwrap();
+    fs.vclose(std::slice::from_mut(&mut file)).unwrap();
     assert!(file.is_closed());
-    fs.close_files(vec![file]).unwrap();
+    fs.vclose(vec![file]).unwrap();
 }
 
 // Dispatch spy: model a backend accepting at most two bytes per request,
@@ -618,7 +609,7 @@ impl WritePolicyProbe {
                 crate::WriteOp::at(op.file(), op.offset(), &op.data()[..op.data().len().min(2)])
             })
             .collect();
-        self.mounted.vwrite(&short, Default::default())
+        self.mounted.vwrite_ops_each(&short, Default::default())
     }
     fn complete(
         &self,
@@ -641,7 +632,7 @@ impl WritePolicyProbe {
                 .collect());
         }
         self.mounted
-            .vwrite(ops, crate::WriteOptions::new().with_write_all(true))
+            .vwrite_ops_each(ops, crate::WriteOptions::new().with_write_all(true))
     }
 }
 impl Vfsi for WritePolicyProbe {
@@ -672,7 +663,7 @@ fn write_options_select_completion_without_replaying_ambiguous_errors() {
     let ops = [crate::WriteOp::at(&file, 0, b"abcdef")];
     assert!(!crate::WriteOptions::default().write_all());
     assert_eq!(
-        fs.write_batch(ops, Default::default()).unwrap()[0].bytes_written,
+        fs.vwrite_ops(ops, Default::default()).unwrap()[0].bytes_written,
         2
     );
     for options in [
@@ -681,20 +672,20 @@ fn write_options_select_completion_without_replaying_ambiguous_errors() {
             .with_write_all(true)
             .with_write_all(false),
     ] {
-        assert_eq!(fs.write_batch(ops, options).unwrap()[0].bytes_written, 2);
+        assert_eq!(fs.vwrite_ops(ops, options).unwrap()[0].bytes_written, 2);
     }
     assert_eq!(fs.partial_calls.get(), 3);
     assert_eq!(fs.complete_calls.get(), 0);
-    assert_eq!(fs.read_files(&["/file"]).unwrap(), [b"ab".to_vec()]);
+    assert_eq!(fs.vread(&["/file"]).unwrap(), [b"ab".to_vec()]);
     let complete = crate::WriteOptions::new().with_write_all(true);
-    assert_eq!(fs.write_batch(ops, complete).unwrap()[0].bytes_written, 6);
+    assert_eq!(fs.vwrite_ops(ops, complete).unwrap()[0].bytes_written, 6);
     assert_eq!(fs.partial_calls.get(), 3);
     assert_eq!(fs.complete_calls.get(), 1);
-    assert_eq!(fs.read_files(&["/file"]).unwrap(), [b"abcdef".to_vec()]);
+    assert_eq!(fs.vread(&["/file"]).unwrap(), [b"abcdef".to_vec()]);
 
     fs.lose_reply.set(true);
     let error = fs
-        .write_batch([crate::WriteOp::at(&file, 0, b"UVWXYZ")], complete)
+        .vwrite_ops([crate::WriteOp::at(&file, 0, b"UVWXYZ")], complete)
         .unwrap_err();
     assert!(vfsi_core::transport_kind(error.cause()).is_some());
     assert_eq!(error.index(), Some(0));
@@ -704,7 +695,7 @@ fn write_options_select_completion_without_replaying_ambiguous_errors() {
         2,
         "never replay an ambiguous failure"
     );
-    assert_eq!(fs.read_files(&["/file"]).unwrap(), [b"UVcdef".to_vec()]);
+    assert_eq!(fs.vread(&["/file"]).unwrap(), [b"UVcdef".to_vec()]);
     file.close().unwrap();
 }
 
@@ -721,7 +712,7 @@ fn read_files_rejects_malformed_replies_and_never_replays_transport_errors() {
     for shape in [1, 2, 4, 5, 6, 7] {
         fs.shape.set(shape);
         let before = fs.calls.get();
-        let error = fs.read_files(&["/a"]).unwrap_err();
+        let error = fs.vread(&["/a"]).unwrap_err();
         assert!(
             vfsi_core::transport_kind(error.cause()).is_some(),
             "shape {shape}: {error}"
@@ -745,12 +736,12 @@ fn default_listing_and_stream_helpers_respect_client_limits_and_reentry() {
         calls: Cell::new(0),
         shape: Cell::new(0),
     };
-    fs.create_dir("/dir").unwrap();
-    fs.write_files(&[("/dir/a", b"abc"), ("/dir/b", b"def")])
+    fs.mkdir("/dir").unwrap();
+    fs.vwrite(&[("/dir/a", b"abc"), ("/dir/b", b"def")])
         .unwrap();
     assert!(fs.list("/dir").is_err());
     assert!(
-        fs.tree_with_options(
+        fs.tree_with(
             "/dir",
             crate::ListDirOptions::new().with_fields(crate::Attributes::stat())
         )
@@ -781,7 +772,7 @@ fn vector_walk_budgets_count_entries_not_listing_containers() {
         calls: Cell::new(0),
         shape: Cell::new(0),
     };
-    fs.vmkdir(&[
+    fs.vmkdir_ops_each(&[
         crate::CreateDirOp::new("/a", 0o777),
         crate::CreateDirOp::new("/b", 0o777),
     ])
@@ -792,12 +783,12 @@ fn vector_walk_budgets_count_entries_not_listing_containers() {
             .map_err(vfsi_core::IndexedError::into_cause)
     })
     .unwrap();
-    fs.write_files(&[("/a/f", b"x"), ("/b/f", b"y")]).unwrap();
+    fs.vwrite(&[("/a/f", b"x"), ("/b/f", b"y")]).unwrap();
     let options = crate::ListDirOptions::new()
         .with_recursive(true)
         .with_max_entries(2);
     let trees = fs
-        .tree_dirs_with_options(&["/a", "/b"], options.with_fields(crate::Attributes::MODE))
+        .vtree_with(&["/a", "/b"], options.with_fields(crate::Attributes::MODE))
         .unwrap();
     assert_eq!(
         trees
@@ -808,7 +799,7 @@ fn vector_walk_budgets_count_entries_not_listing_containers() {
         2
     );
     assert_eq!(
-        fs.tree_dirs_with_options(
+        fs.vtree_with(
             &["/a", "/b"],
             options
                 .with_max_entries(1)
@@ -821,7 +812,7 @@ fn vector_walk_budgets_count_entries_not_listing_containers() {
     fs.remove_file("/a/f").unwrap();
     fs.remove_file("/b/f").unwrap();
     assert!(
-        fs.tree_dirs_with_options(
+        fs.vtree_with(
             &["/a", "/b"],
             options
                 .with_max_entries(0)
@@ -830,7 +821,7 @@ fn vector_walk_budgets_count_entries_not_listing_containers() {
         .is_ok()
     );
     assert_eq!(
-        fs.tree_dirs_with_options(
+        fs.vtree_with(
             &["/a", "/b"],
             options
                 .with_max_path_bytes(3)
@@ -850,7 +841,7 @@ fn vector_walk_visitors_charge_root_paths_once_and_honor_cancellation() {
         calls: Cell::new(0),
         shape: Cell::new(0),
     };
-    fs.vmkdir(&[
+    fs.vmkdir_ops_each(&[
         crate::CreateDirOp::new("/a", 0o777),
         crate::CreateDirOp::new("/b", 0o777),
     ])
@@ -880,7 +871,7 @@ fn vector_walk_visitors_charge_root_paths_once_and_honor_cancellation() {
         .index(),
         Some(1)
     );
-    fs.write_files(&[("/a/f", b"x"), ("/b/f", b"y")]).unwrap();
+    fs.vwrite(&[("/a/f", b"x"), ("/b/f", b"y")]).unwrap();
     let options = options.with_max_entries(2).with_max_path_bytes(12);
     let mut seen = Vec::new();
     fs.walk_entries(&["/a", "/b"], options, |index, entry| {
@@ -931,13 +922,13 @@ fn singleton_walk_reports_the_root_index_not_an_entry_index() {
     // not leak the backend's per-entry index.
     assert_eq!(
         fs.mounted
-            .tree_dirs_with_options(&["/a"], options.with_fields(crate::Attributes::MODE))
+            .vtree_with(&["/a"], options.with_fields(crate::Attributes::MODE))
             .unwrap_err()
             .index(),
         Some(0)
     );
     assert_eq!(
-        fs.tree_dirs_with_options(&["/a"], options.with_fields(crate::Attributes::MODE))
+        fs.vtree_with(&["/a"], options.with_fields(crate::Attributes::MODE))
             .unwrap_err()
             .index(),
         Some(0)
@@ -961,17 +952,17 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
         fs.rename("/one/a", "/one/renamed").unwrap();
     }
     scalar(&fs);
-    fs.rename_paths(&[("/one/renamed", "/one/a"), ("/two/b", "/two/c")])
+    fs.vrename(&[("/one/renamed", "/one/a"), ("/two/b", "/two/c")])
         .unwrap();
     let error = fs
-        .rename_paths(&[("/one/a", "/one/moved"), ("/absent", "/two/moved")])
+        .vrename(&[("/one/a", "/one/moved"), ("/absent", "/two/moved")])
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert!(root.path().join("one/moved").exists());
 
     let roots = ["/one", "/two"];
     let trees = fs
-        .tree_dirs_with_options(
+        .vtree_with(
             &roots,
             crate::ListDirOptions::new().with_fields(crate::Attributes::MODE),
         )
@@ -983,10 +974,10 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
             .with_recursive(true)
             .with_max_entries(limit);
         assert_eq!(
-            fs.tree_with_options("/two", options.with_fields(crate::Attributes::MODE))
+            fs.tree_with("/two", options.with_fields(crate::Attributes::MODE))
                 .is_ok(),
             fs.mounted
-                .tree_with_options("/two", options.with_fields(crate::Attributes::MODE))
+                .tree_with("/two", options.with_fields(crate::Attributes::MODE))
                 .is_ok()
         );
     }
@@ -1032,7 +1023,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert!(
-        fs.tree_dirs_with_options(
+        fs.vtree_with(
             &["/two", "/two"],
             crate::ListDirOptions::new()
                 .with_max_entries(1)
@@ -1043,7 +1034,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
 
     let mut seen = Vec::new();
     let completion = fs
-        .vstream(
+        .vstream_each(
             &["/one/moved", "/absent"],
             crate::StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(2).unwrap()),
             |index, offset, data| {
@@ -1064,7 +1055,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
     assert_eq!(error.cause().kind(), std::io::ErrorKind::NotFound);
     assert_eq!(seen, [0]);
     let error = fs
-        .stream_files_with_options(
+        .vstream_with(
             &["/one/moved", "/absent"],
             crate::StreamOptions::new(),
             |_, _, _| Ok(std::ops::ControlFlow::Continue(())),
@@ -1073,7 +1064,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
     assert_eq!(error.index(), Some(1));
     assert!(fs.remove_file("/one").is_err());
     assert!(fs.remove_dir("/one/moved").is_err());
-    fs.remove_paths_with_options(
+    fs.vremove_with(
         &roots,
         crate::RemoveOptions::new().with_mode(crate::RemoveMode::Contents),
     )

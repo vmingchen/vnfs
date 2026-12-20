@@ -61,7 +61,8 @@ impl AttrsOptions {
         self.fields = fields;
         self
     }
-    /// Require these fields on each successful VfsiExt query. Raw vgetattrs
+    /// Require these fields on each successful attribute query. The primitive
+    /// [`crate::Vfsi::vattrs_each`]
     /// requests the combined mask and leaves validation to its caller.
     pub fn with_required_fields(mut self, fields: crate::api::Attributes) -> Self {
         self.required = fields;
@@ -94,7 +95,7 @@ impl AttrsOptions {
 /// Metadata changes shared by one or more paths or open files.
 ///
 /// Only selected fields are changed. Paths follow the final symlink by default.
-/// Use [`VfsiExt::set_attrs_targets`](super::VfsiExt::set_attrs_targets) to
+/// Use [`VfsiExt::vset_attrs`](super::VfsiExt::vset_attrs) to
 /// submit the same changes together, or bind different changes to each target
 /// with [`with_target`](Self::with_target).
 #[derive(Clone, Copy, Debug)]
@@ -310,7 +311,7 @@ impl<'a, F> SetAttrsOp<super::Target<'a, F>> {
     /// ```no_run
     /// use vfsi_core::api::{SetAttrsOp, Vfsi, VfsiExt};
     /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> std::result::Result<(), vfsi_core::IndexedError> {
-    /// fs.set_attrs_batch(&[SetAttrsOp::file(file).len(1024)])?;
+    /// fs.vset_attrs_ops(&[SetAttrsOp::file(file).len(1024)])?;
     /// # Ok(())
     /// # }
     /// ```

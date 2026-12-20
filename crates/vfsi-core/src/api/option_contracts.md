@@ -35,7 +35,7 @@ ListDirOptions::new().with_sort_by_name(true);
 ```compile_fail
 use vfsi_core::api::{Vfsi, WalkOptions, ListDirOptions};
 fn invalid(fs: &impl Vfsi) {
-    fs.vlistdirs(&["/"], WalkOptions::new(ListDirOptions::new()), |_, _| {
+    fs.vwalk_pages_each(&["/"], WalkOptions::new(ListDirOptions::new()), |_, _| {
         Ok(std::ops::ControlFlow::Continue(()))
     }).unwrap();
 }

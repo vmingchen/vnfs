@@ -5,8 +5,8 @@ macro_rules! owned_client {
     ($client:ident, $file:ident, $dir:ident, $backend:ty) => {
         /// A filesystem client for reading, writing, and traversing files.
         ///
-        /// Import [`vnfs::VfsiExt`](crate::VfsiExt) for methods such as `read_files` and
-        /// `write_files`. Use [`vnfs::Vfsi`](crate::Vfsi) for per-input results.
+        /// Import [`vnfs::VfsiExt`](crate::VfsiExt) for methods such as `vread` and
+        /// `vwrite`. Use [`vnfs::Vfsi`](crate::Vfsi) for per-input results.
         /// Clones share the same underlying client and lock.
         #[derive(Debug, Clone)]
         pub struct $client {
@@ -63,21 +63,21 @@ macro_rules! owned_client {
                 &self,
                 pairs: &[(P, Q)],
             ) -> vfsi_core::VecResult<()> {
-                self.inner.vsymlink(pairs)
+                self.inner.vsymlink_each(pairs)
             }
             /// Read symlink targets in input order.
             pub(crate) fn vreadlink_impl<P: AsRef<Path>>(
                 &self,
                 paths: &[P],
             ) -> vfsi_core::VecResult<std::path::PathBuf> {
-                self.inner.vreadlink(paths)
+                self.inner.vread_link_each(paths)
             }
             /// Create hard links in native backend batches.
             pub(crate) fn vhardlink_impl<P: AsRef<Path>, Q: AsRef<Path>>(
                 &self,
                 pairs: &[(P, Q)],
             ) -> vfsi_core::VecResult<()> {
-                self.inner.vhardlink(pairs)
+                self.inner.vhard_link_each(pairs)
             }
             /// Return this client's allocation and traversal limits.
             pub(crate) fn limits_impl(&self) -> ResourceLimits {
@@ -106,7 +106,7 @@ macro_rules! owned_client {
                 pairs: &[(P, Q)],
                 options: RenameMode,
             ) -> vfsi_core::VecResult<()> {
-                self.inner.vrename(pairs, options)
+                self.inner.vrename_each(pairs, options)
             }
             /// Create directories in vector phases; parents must exist.
             /// An error can follow partially completed mutations.
@@ -114,7 +114,7 @@ macro_rules! owned_client {
                 &self,
                 paths: &[CreateDirOp<P>],
             ) -> vfsi_core::VecResult<()> {
-                self.inner.vmkdir(paths)
+                self.inner.vmkdir_ops_each(paths)
             }
             pub(crate) fn vlistdir_pages_impl<P: AsRef<Path>>(
                 &self,
@@ -151,7 +151,7 @@ macro_rules! owned_client {
                 pairs: &[(P, Q)],
                 options: crate::files::CopyOptions,
             ) -> vfsi_core::VecResult<()> {
-                self.inner.vcopy(pairs, options)
+                self.inner.vcopy_each(pairs, options)
             }
             /// Remove paths with explicit error, batching, and retry policy.
             pub(crate) fn vremove_impl<P: AsRef<Path>>(
@@ -164,7 +164,7 @@ macro_rules! owned_client {
             }
             /// Acquire each successful input's owned handle independently.
             pub(crate) fn vopen_impl(&self, requests: &[OpenOp]) -> vfsi_core::VecResult<$file> {
-                self.inner.vopen(requests).map(|outcomes| {
+                self.inner.vopen_ops_each(requests).map(|outcomes| {
                     outcomes
                         .into_iter()
                         .map(|result| result.map(|inner| $file { inner }))
@@ -175,7 +175,7 @@ macro_rules! owned_client {
                 &self,
                 paths: &[P],
             ) -> vfsi_core::VecResult<$dir> {
-                self.inner.vopen_dirs(paths).map(|dirs| {
+                self.inner.vopen_dirs_each(paths).map(|dirs| {
                     dirs.into_iter()
                         .map(|result| result.map(|inner| $dir { inner }))
                         .collect()
@@ -187,7 +187,7 @@ macro_rules! owned_client {
                 options: RemoveOptions,
             ) -> vfsi_core::VecResult<()> {
                 let dirs: Vec<_> = dirs.iter().map(|dir| &dir.inner).collect();
-                self.inner.vempty_trees(&dirs, options)
+                self.inner.vempty_open_dirs_each(&dirs, options)
             }
             /// Close one native batch, retiring each confirmed success and
             /// retaining cleanup ownership for unsuccessful inputs.
@@ -196,9 +196,9 @@ macro_rules! owned_client {
                 files: impl IntoIterator<Item = &'a mut $file>,
             ) -> vfsi_core::VecResult<()> {
                 self.inner
-                    .vclose(files.into_iter().map(|file| &mut file.inner))
+                    .vclose_native(files.into_iter().map(|file| &mut file.inner))
             }
-            /// Read with an explicit aggregate byte budget. See [`Vfsi::vread`].
+            /// Read with an explicit aggregate byte budget. See [`Vfsi::vread_ops_each`].
             pub(crate) fn vread_impl<'a>(
                 &self,
                 ops: impl IntoIterator<Item = ReadOp<'a, $file>>,

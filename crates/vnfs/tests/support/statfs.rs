@@ -1,4 +1,5 @@
 use vfsi_sync::test_support::test_native_code;
+use vnfs::ScalarExt;
 use vnfs::files::{FilesystemStats, Target, Vfsi, VfsiExt};
 
 fn check_stats(stats: &FilesystemStats) {
@@ -11,26 +12,24 @@ fn check_stats(stats: &FilesystemStats) {
 }
 
 pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
-    assert!(
-        fs.filesystem_stats_targets(&[] as &[&str])
-            .unwrap()
-            .is_empty()
-    );
+    assert!(fs.vfilesystem_stats(&[] as &[&str]).unwrap().is_empty());
     let paths: Vec<_> = (0..64).map(|i| format!("{directory}/stats-{i}")).collect();
-    fs.write_files(
+    fs.vwrite(
         &paths
             .iter()
             .map(|p| (p, b"data".as_slice()))
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    let stats = fs.filesystem_stats_targets(&paths).unwrap();
+    let stats = fs.vfilesystem_stats(&paths).unwrap();
     assert_eq!(stats.len(), paths.len());
     for value in &stats {
         check_stats(value);
     }
     let missing = format!("{directory}/missing-statfs-input");
-    let outcomes = fs.vstatfs(&[&paths[0], &missing, &paths[1]]).unwrap();
+    let outcomes = fs
+        .vfilesystem_stats_each(&[&paths[0], &missing, &paths[1]])
+        .unwrap();
     assert_eq!(outcomes.len(), 3);
     check_stats(outcomes[0].as_ref().unwrap());
     check_stats(outcomes[2].as_ref().unwrap());
@@ -44,35 +43,33 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
         .iter()
         .map(|p| vnfs::files::OpenOp::new(p, vnfs::files::OpenFlags::READ))
         .collect();
-    let mut files = fs.open_batch(&requests).unwrap();
+    let mut files = fs.vopen_ops(&requests).unwrap();
     let renamed = format!("{directory}/renamed");
     fs.rename(&paths[0], &renamed).unwrap();
     let mixed = [
         Target::File(&files[0]),
         Target::Path(std::path::Path::new(&paths[1])),
     ];
-    let stats = fs.filesystem_stats_targets(&mixed).unwrap();
+    let stats = fs.vfilesystem_stats(&mixed).unwrap();
     assert_eq!(stats[0].total_bytes(), stats[1].total_bytes());
     // A renamed handle must not reopen its missing original name.
     check_stats(&fs.filesystem_stats(Target::File(&files[0])).unwrap());
-    let error = fs
-        .filesystem_stats_targets(&[&paths[1], &paths[0]])
-        .unwrap_err();
+    let error = fs.vfilesystem_stats(&[&paths[1], &paths[0]]).unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(test_native_code(error.cause()), libc::ENOENT as u32);
     let error = other
-        .filesystem_stats_targets(&[Target::File(&files[1])])
+        .vfilesystem_stats(&[Target::File(&files[1])])
         .unwrap_err();
     assert_eq!(error.index(), Some(0));
     assert_eq!(error.cause().kind(), std::io::ErrorKind::InvalidInput);
-    fs.close_files(&mut files[..1]).unwrap();
+    fs.vclose(&mut files[..1]).unwrap();
     let error = fs
-        .filesystem_stats_targets(&[Target::File(&files[1]), Target::File(&files[0])])
+        .vfilesystem_stats(&[Target::File(&files[1]), Target::File(&files[0])])
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(test_native_code(error.cause()), libc::EBADF as u32);
     let outcomes = fs
-        .vstatfs(&[
+        .vfilesystem_stats_each(&[
             Target::File(&files[1]),
             Target::File(&files[0]),
             Target::File(&files[2]),
@@ -85,5 +82,5 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     assert_eq!(error.state(), vnfs::error::FailureState::NotAttempted);
 
     assert_eq!(test_native_code(error.cause()), libc::EBADF as u32);
-    fs.close_files(&mut files[1..]).unwrap();
+    fs.vclose(&mut files[1..]).unwrap();
 }

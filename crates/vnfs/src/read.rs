@@ -7,6 +7,7 @@ pub(crate) use vfsi_core::api::internal::{ReadRequest, read_batch};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ScalarExt;
     use vfsi_core::{FailureState, OpError};
     fn failure<T>(mut outcomes: Vec<vfsi_core::OpResult<T>>) -> OpError {
         assert_eq!(outcomes.len(), 1);
@@ -15,7 +16,7 @@ mod tests {
     #[cfg(all(feature = "auto", target_os = "linux"))]
     #[test]
     fn consuming_dispatch_rejects_bad_reply_shapes_and_does_not_replay() {
-        use crate::{ReadOp, VfsiExt};
+        use crate::ReadOp;
         for count in [0, 2] {
             let error = failure(
                 consume_ops::<crate::PosixFile, (), ()>(

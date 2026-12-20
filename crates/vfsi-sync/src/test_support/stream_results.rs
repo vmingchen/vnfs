@@ -1,16 +1,17 @@
-use crate::api::{StreamCompletion, StreamOptions, Vfsi, VfsiExt};
+use crate::api::{StreamCompletion, StreamOptions, Vfsi};
 use std::{num::NonZeroUsize, ops::ControlFlow};
+use vfsi_core::ScalarExt;
 use vfsi_core::{FailureState, IoProgress};
 
 /// Shared public contract; the caller owns and removes the fixture directory.
 pub fn public_stream_results(fs: &impl Vfsi, directory: &str) {
     let options = StreamOptions::new().with_chunk_size(NonZeroUsize::new(2).unwrap());
     assert!(
-        fs.vstream(&[] as &[&str], options, |_, _, _| panic!("empty stream"))
+        fs.vstream_each(&[] as &[&str], options, |_, _, _| panic!("empty stream"))
             .unwrap()
             .is_empty()
     );
-    if let Err(error) = fs.create_dir(directory) {
+    if let Err(error) = fs.mkdir(directory) {
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
     }
     let first = format!("{directory}/first");
@@ -21,7 +22,7 @@ pub fn public_stream_results(fs: &impl Vfsi, directory: &str) {
     let paths = [&first, &missing, &last];
     let mut bytes = [Vec::new(), Vec::new(), Vec::new()];
     let outcomes = fs
-        .vstream(&paths, options, |index, offset, data| {
+        .vstream_each(&paths, options, |index, offset, data| {
             assert_eq!(offset, bytes[index].len() as u64);
             assert!(data.len() <= 2);
             // Callbacks must not hold the backend lock.
@@ -42,7 +43,7 @@ pub fn public_stream_results(fs: &impl Vfsi, directory: &str) {
 
     let mut calls = [0; 2];
     let outcomes = fs
-        .vstream(&[&first, &last], options, |index, offset, _| {
+        .vstream_each(&[&first, &last], options, |index, offset, _| {
             calls[index] += 1;
             if index == 0 && offset == 2 {
                 Err(std::io::Error::from_raw_os_error(libc::EACCES))
@@ -71,7 +72,7 @@ pub fn public_stream_results(fs: &impl Vfsi, directory: &str) {
 
     let mut calls = 0;
     let outcomes = fs
-        .vstream(&paths, options, |index, offset, _| {
+        .vstream_each(&paths, options, |index, offset, _| {
             calls += 1;
             assert_eq!((index, offset), (0, 0));
             Ok(ControlFlow::Break(()))
@@ -95,7 +96,7 @@ pub fn public_stream_results(fs: &impl Vfsi, directory: &str) {
         .collect();
     let mut received = [0; 40];
     let outcomes = fs
-        .vstream(&paths, options, |index, offset, data| {
+        .vstream_each(&paths, options, |index, offset, data| {
             assert_eq!(offset, received[index]);
             received[index] += data.len() as u64;
             Ok(ControlFlow::Continue(()))

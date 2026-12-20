@@ -11,11 +11,11 @@ pub(super) fn update_targets<C: Vfsi + ?Sized>(
     let update = |target| change.with_target(AsTarget::as_target(target));
     match targets {
         [] => Ok(()),
-        [a] => client.set_attrs_batch(&[update(a)]),
-        [a, b] => client.set_attrs_batch(&[update(a), update(b)]),
-        [a, b, c] => client.set_attrs_batch(&[update(a), update(b), update(c)]),
-        [a, b, c, d] => client.set_attrs_batch(&[update(a), update(b), update(c), update(d)]),
-        _ => client.set_attrs_batch(&targets.iter().map(update).collect::<Vec<_>>()),
+        [a] => client.vset_attrs_ops(&[update(a)]),
+        [a, b] => client.vset_attrs_ops(&[update(a), update(b)]),
+        [a, b, c] => client.vset_attrs_ops(&[update(a), update(b), update(c)]),
+        [a, b, c, d] => client.vset_attrs_ops(&[update(a), update(b), update(c), update(d)]),
+        _ => client.vset_attrs_ops(&targets.iter().map(update).collect::<Vec<_>>()),
     }
 }
 
@@ -31,7 +31,7 @@ pub(super) fn attrs_query<C: Vfsi + ?Sized>(
         crate::Target::File(file) => file.path(),
     };
     let result =
-        crate::internal::collect_one(client.vgetattrs(&[target], options)).and_then(|attrs| {
+        crate::internal::collect_one(client.vattrs_each(&[target], options)).and_then(|attrs| {
             if !options.required_fields().is_empty() {
                 attrs.require(options.required_fields())?;
             }

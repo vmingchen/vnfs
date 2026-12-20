@@ -1,3 +1,4 @@
+use vnfs::ScalarExt;
 use vnfs::directory::{RemoveMode, RemoveOptions};
 use vnfs::files::{Vfsi, VfsiExt};
 
@@ -6,7 +7,7 @@ pub fn check(fs: &impl Vfsi, base: &str) {
     remove_one_entry(fs, base);
     terminal_components(fs, base);
     assert!(
-        fs.vremove(
+        fs.vremove_each(
             &[] as &[&str],
             RemoveOptions::default().with_mode(RemoveMode::EntryOrTree)
         )
@@ -34,7 +35,7 @@ pub fn check(fs: &impl Vfsi, base: &str) {
             }
         }
         let results = fs
-            .vremove(&roots, RemoveOptions::default().with_mode(mode))
+            .vremove_each(&roots, RemoveOptions::default().with_mode(mode))
             .unwrap();
         assert_eq!(results.len(), roots.len());
         assert!(results[0].is_ok(), "{mode:?}: {:?}", results[0]);
@@ -66,7 +67,7 @@ pub fn check(fs: &impl Vfsi, base: &str) {
     fs.create_dir_all(&healthy).unwrap();
     fs.write(format!("{healthy}/file"), b"remove").unwrap();
     let outcomes = fs
-        .vremove(
+        .vremove_each(
             &[&link, &healthy],
             RemoveOptions::default().with_mode(RemoveMode::Contents),
         )
@@ -93,20 +94,20 @@ fn mixed_and_directory_roots(fs: &impl Vfsi, base: &str) {
     let link = format!("{base}/alias");
     let tree = format!("{base}/tree");
     let keep = format!("{base}/keep");
-    fs.create_dir(&keep).unwrap();
+    fs.mkdir(&keep).unwrap();
     fs.symlink("keep", &link).unwrap();
     fs.write(&file, b"file").unwrap();
     fs.set_attrs(&file, SetAttrs::new().len(2)).unwrap();
     fs.create_dir_all(format!("{tree}/sub")).unwrap();
-    let attrs = fs.attrs_nofollow_paths(&[&link, &file]).unwrap();
+    let attrs = fs.vattrs_nofollow(&[&link, &file]).unwrap();
     assert!(attrs[0].is_symlink());
     assert_eq!(attrs[1].len(), Some(2));
     for path in [&file, &link] {
-        assert!(fs.remove_with_options(path, RemoveMode::Tree).is_err());
+        assert!(fs.remove_with(path, RemoveMode::Tree).is_err());
     }
     assert!(fs.attrs_nofollow(&link).unwrap().is_symlink());
     assert_eq!(fs.read(&file).unwrap(), b"fi");
-    fs.remove_paths_with_options(&[&file, &link, &tree], RemoveMode::EntryOrTree)
+    fs.vremove_with(&[&file, &link, &tree], RemoveMode::EntryOrTree)
         .unwrap();
     for path in [&file, &link, &tree] {
         assert_eq!(
@@ -115,16 +116,16 @@ fn mixed_and_directory_roots(fs: &impl Vfsi, base: &str) {
         );
     }
     assert!(fs.attrs(&keep).unwrap().is_dir());
-    fs.remove_with_options(&keep, RemoveOptions::new().with_mode(RemoveMode::Tree))
+    fs.remove_with(&keep, RemoveOptions::new().with_mode(RemoveMode::Tree))
         .unwrap();
-    assert!(fs.vremove(&[&keep], RemoveMode::Directory).unwrap()[0].is_err());
+    assert!(fs.vremove_each(&[&keep], RemoveMode::Directory).unwrap()[0].is_err());
 }
 
 fn remove_one_entry(fs: &impl Vfsi, base: &str) {
     let dir = format!("{base}/single");
     let file = format!("{dir}/data");
     let link = format!("{base}/single-link");
-    fs.create_dir(&dir).unwrap();
+    fs.mkdir(&dir).unwrap();
     fs.write(&file, b"keep").unwrap();
     fs.symlink("single", &link).unwrap();
 
@@ -159,7 +160,7 @@ fn terminal_components(fs: &impl Vfsi, base: &str) {
     fs.write(p("file"), b"keep").unwrap();
     let file = p("file");
     let reads = fs
-        .vread(
+        .vread_ops_each(
             ["/", file.as_str(), "/child/..", &p("file/.")].map(vnfs::files::ReadOp::whole),
             Default::default(),
         )
@@ -191,7 +192,7 @@ fn terminal_components(fs: &impl Vfsi, base: &str) {
     }
     let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
     let opens = fs
-        .vopen(&[
+        .vopen_ops_each(&[
             OpenOp::new(&p("file/"), flags),
             OpenOp::new(&p("missing/."), flags),
             OpenOp::new(&p("sibling"), flags),
@@ -203,7 +204,7 @@ fn terminal_components(fs: &impl Vfsi, base: &str) {
     assert!(fs.attrs(p("missing")).is_err());
     assert_eq!(fs.read(p("file")).unwrap(), b"keep");
 
-    assert!(fs.create_dir(p("missing/.")).is_err());
+    assert!(fs.mkdir(p("missing/.")).is_err());
     assert!(fs.attrs(p("missing")).is_err());
     assert!(fs.hard_link(p("file"), p("bad/")).is_err());
     assert!(fs.symlink("target", p("bad/.")).is_err());
@@ -218,7 +219,7 @@ fn terminal_components(fs: &impl Vfsi, base: &str) {
         assert_eq!(fs.read(p("file")).unwrap(), b"keep");
     }
     let copies = fs
-        .vcopy(
+        .vcopy_each(
             &[
                 (p("file/"), p("bad")),
                 (p("file"), p("copied")),
@@ -237,9 +238,9 @@ fn terminal_components(fs: &impl Vfsi, base: &str) {
     assert_eq!(fs.read_link(p("literal")).unwrap().as_os_str(), "target/");
     assert!(fs.read_link(p("literal/")).is_err());
     fs.remove_file(p("literal")).unwrap();
-    fs.create_dir(p("dir/")).unwrap();
+    fs.mkdir(p("dir/")).unwrap();
     let stats = fs
-        .vstatfs(&[p("file/"), p("file"), p("file/."), p("dir/")])
+        .vfilesystem_stats_each(&[p("file/"), p("file"), p("file/."), p("dir/")])
         .unwrap();
     assert_eq!(stats.len(), 4);
     for index in [0, 2] {
@@ -252,7 +253,7 @@ fn terminal_components(fs: &impl Vfsi, base: &str) {
     assert!(stats[1].is_ok() && stats[3].is_ok());
     assert!(fs.attrs(p("dir/.")).unwrap().is_dir());
     assert!(fs.attrs_nofollow(p("dir/")).unwrap().is_dir());
-    fs.create_dir(p("protected")).unwrap();
+    fs.mkdir(p("protected")).unwrap();
     fs.write(p("protected/child"), b"preserved").unwrap();
     fs.symlink("protected", p("link")).unwrap();
     for (from, to) in [
@@ -266,7 +267,7 @@ fn terminal_components(fs: &impl Vfsi, base: &str) {
         assert!(fs.rename(p(from), p(to)).is_err(), "{from} -> {to}");
     }
     let renames = fs
-        .vrename(
+        .vrename_each(
             &[
                 (p("file/"), p("bad")),
                 (p("sibling"), p("renamed")),
@@ -287,7 +288,7 @@ fn terminal_components(fs: &impl Vfsi, base: &str) {
         (RemoveMode::EntryOrTree, "renamed"),
     ] {
         let removals = fs
-            .vremove(
+            .vremove_each(
                 &[
                     p("file/"),
                     p("file/."),

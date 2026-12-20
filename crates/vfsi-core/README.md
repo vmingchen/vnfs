@@ -8,16 +8,18 @@ depending on a particular backend or runtime.
 
 ## Read files from any VFSI client
 
+The examples use the unreleased vector API. Adjust the path to your checkout.
+
 ```toml
 [dependencies]
-vfsi-core = "0.8.2"
+vfsi-core = { path = "../vnfs/crates/vfsi-core" }
 ```
 
 ```rust,no_run
 use vfsi_core::{BatchResult, Vfsi, VfsiExt};
 
 pub fn load_parts(fs: &impl Vfsi) -> BatchResult<Vec<Vec<u8>>> {
-    fs.read_files(&["/part-1", "/part-2"])
+    fs.vread(&["/part-1", "/part-2"])
 }
 ```
 
@@ -27,10 +29,12 @@ paths together and can batch the work.
 
 ## Choosing an interface
 
-- `VfsiExt` provides helpers such as `read_files`. On success you get the
+- `VfsiExt` provides helpers such as `vread`. On success you get the
   contents in input order. On failure, `IndexedError::index()` identifies
   the failed input when known. A batch-wide error can have no index.
   Other operations may already have succeeded.
+- Use `VfsiExt::vread_each` to keep successful reads alongside individual errors.
+- Import `vfsi_core::ScalarExt` explicitly for single-file calls such as `read`.
 - `Vfsi` exposes the underlying vector operations. Use methods returning
   `VecResult` when you need each input's outcome, including successful
   results alongside failures. The outer error covers the batch as a whole.

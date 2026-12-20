@@ -47,10 +47,10 @@ cache policy can all change the results.
 
 | remove_dir_all operation | vNFS |
 |---|---|
-| Delete a directory tree | `remove_tree`, `remove_tree_with_options`, or `remove_trees` |
-| Remove contents by path | `empty_tree` or `empty_trees` |
+| Delete a directory tree | `remove_tree`, `remove_tree_with`, or `vremove_tree` |
+| Remove contents by path | `empty_tree` or `vempty_tree` |
 | Create a missing directory or clear it | `ensure_empty_tree` |
-| Empty an open directory | `Vfsi::vopen_dirs` and `Vfsi::vempty_trees` on POSIX and NFS |
+| Empty an open directory | `Vfsi::vopen_dirs_each` and `Vfsi::vempty_open_dirs_each` on POSIX and NFS |
 | Serial or parallel deletion | `RemoveOptions::with_parallelism` limits POSIX workers or NFS sibling reads. NFS batches mutations separately. |
 
 vNFS rejects a final symlink as a tree root and unlinks child symlinks

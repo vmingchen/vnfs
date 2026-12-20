@@ -31,7 +31,7 @@ pub fn copy_to_writer(
 /// Scheduling for [copy_to_writers]; ordered streaming is the default.
 ///
 /// Existing [StreamOptions] values convert to ordered writer copies.
-/// This helper-specific policy does not change [Vfsi::vstream].
+/// This helper-specific policy does not change [Vfsi::vstream_each].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[must_use = "configuration must be passed to copy_to_writers"]
 pub struct WriterCopyOptions {
@@ -156,7 +156,7 @@ fn copy_to_writers_ordered<W: Write>(
         written[index] = next;
         Ok(())
     };
-    let completion = source.stream_files_with_options(paths, options, |index, offset, data| {
+    let completion = source.vstream_with(paths, options, |index, offset, data| {
         match deliver(index, offset, data) {
             Ok(()) => Ok(std::ops::ControlFlow::Continue(())),
             Err(error) => {
@@ -212,7 +212,7 @@ fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
             .iter()
             .map(|path| OpenOp::for_positioned_io(path.as_ref(), OpenFlags::READ))
             .collect();
-        let mut files = source.open_batch(&opens).map_err(|error| {
+        let mut files = source.vopen_ops(&opens).map_err(|error| {
             writer_stream_error(error, base, |i| (i < paths.len()).then_some(i))
         })?;
         let operation = (|| {
@@ -223,7 +223,7 @@ fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
                 let requests = active
                     .iter()
                     .map(|&i| ReadOp::range(&files[i], written[base + i], chunk));
-                let results = source.read_batch(requests, reads).map_err(|error| {
+                let results = source.vread_ops(requests, reads).map_err(|error| {
                     writer_stream_error(error, base, |i| active.get(i).copied())
                 })?;
                 for (&local, result) in active.iter().zip(results) {
@@ -282,7 +282,7 @@ fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
         // failures. Preserve the operation error when cleanup also fails.
         let count = files.len();
         let close = source
-            .close_files(&mut files)
+            .vclose(&mut files)
             .map_err(|error| writer_stream_error(error, base, |i| (i < count).then_some(i)));
         operation?;
         close?;

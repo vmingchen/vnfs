@@ -1,6 +1,7 @@
 use crate::api::{ListDirOptions, TraversalCompletion, Vfsi, VfsiExt};
 use std::num::NonZeroUsize;
 use std::path::Path;
+use vfsi_core::ScalarExt;
 use vfsi_core::{AttrMask, FailureState};
 
 /// Shared public contract; the caller owns and removes the fixture directory.
@@ -8,18 +9,18 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
     let options = ListDirOptions::new().with_fields(AttrMask::MODE);
     let paged = options.with_page_size(NonZeroUsize::MIN);
     assert!(
-        fs.vlistdirs::<std::ops::ControlFlow<()>>(&[] as &[&str], options, |_, _| panic!(
+        fs.vwalk_pages_each::<std::ops::ControlFlow<()>>(&[] as &[&str], options, |_, _| panic!(
             "empty visitor does no work"
         ),)
             .unwrap()
             .is_empty()
     );
     assert!(
-        fs.vlistdir_pages(&[] as &[&str], vec![], paged.with_recursive(true))
+        fs.vlist_pages_each(&[] as &[&str], vec![], paged.with_recursive(true))
             .unwrap()
             .is_empty()
     );
-    if let Err(error) = fs.create_dir(directory) {
+    if let Err(error) = fs.mkdir(directory) {
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
     }
     let first = format!("{directory}/first");
@@ -27,7 +28,7 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
     let missing = format!("{directory}/missing");
     let empty = format!("{directory}/empty");
     for root in [&first, &last, &empty] {
-        fs.create_dir(root).unwrap();
+        fs.mkdir(root).unwrap();
     }
     for root in [&first, &last] {
         for index in 0..2 {
@@ -35,7 +36,7 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
         }
     }
     let pages = fs
-        .vlistdir_pages(&[&first, &missing, &last], vec![None, None, None], paged)
+        .vlist_pages_each(&[&first, &missing, &last], vec![None, None, None], paged)
         .unwrap();
     assert_eq!(pages.len(), 3);
     assert!(pages[0].is_ok() && pages[2].is_ok());
@@ -56,7 +57,7 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
     let last_cursor = last_page
         .continuation
         .expect("last directory has more entries");
-    let mut foreign = other.vlistdir_pages(&[&last], vec![None], paged).unwrap();
+    let mut foreign = other.vlist_pages_each(&[&last], vec![None], paged).unwrap();
     let foreign = foreign
         .remove(0)
         .unwrap()
@@ -65,10 +66,10 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
 
     let moved = format!("{directory}/moved");
     fs.rename(&first, &moved).unwrap();
-    fs.create_dir(&first).unwrap();
+    fs.mkdir(&first).unwrap();
     fs.write(format!("{first}/keep"), b"replacement").unwrap();
     let pages = fs
-        .vlistdir_pages(
+        .vlist_pages_each(
             &[&first, &last, &last],
             vec![Some(first_cursor), Some(foreign), Some(last_cursor)],
             paged,
@@ -98,7 +99,7 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
         std::collections::HashSet::new(),
     ];
     let result = fs
-        .vlistdirs(&[&moved, &missing, &last], options, |index, page| {
+        .vwalk_pages_each(&[&moved, &missing, &last], options, |index, page| {
             visits[index] += 1;
             for entry in page.entries {
                 assert!(
@@ -122,7 +123,7 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
 
     let mut visits = [0usize; 2];
     let result = fs
-        .vlistdirs(&[&moved, &last], options, |index, _| {
+        .vwalk_pages_each(&[&moved, &last], options, |index, _| {
             visits[index] += 1;
             if index == 0 {
                 Err(std::io::Error::from_raw_os_error(libc::EACCES))
@@ -149,7 +150,7 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
 
     let mut seen = Vec::new();
     let result = fs
-        .vlistdirs(&[&moved, &last], options, |index, _| {
+        .vwalk_pages_each(&[&moved, &last], options, |index, _| {
             seen.push(index);
             Ok(std::ops::ControlFlow::Break(()))
         })
@@ -165,7 +166,7 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
 
     for options in [options.with_max_entries(1), options.with_max_path_bytes(0)] {
         let pages = fs
-            .vlistdir_pages(
+            .vlist_pages_each(
                 &[&moved, &empty],
                 vec![None, None],
                 options.with_page_size(NonZeroUsize::new(4).unwrap()),
@@ -184,7 +185,7 @@ pub fn public_directory_results<C: Vfsi>(fs: &C, other: &C, directory: &str, rec
             .unwrap();
         let mut seen = Vec::new();
         let result = fs
-            .vlistdirs(
+            .vwalk_pages_each(
                 &[&moved, &missing, &last],
                 options.with_recursive(true),
                 |index, page| {

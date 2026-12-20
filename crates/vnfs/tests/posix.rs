@@ -1,4 +1,5 @@
 #![cfg(all(feature = "posix", unix))]
+use vnfs::ScalarExt;
 use vnfs::files::{ReadOp, VfsiExt};
 use vnfs::posix::Posix;
 
@@ -9,7 +10,7 @@ fn standalone_posix_facade_is_rooted_and_rejects_missing_roots() {
     std::fs::write(root.path().join("a"), b"alpha").unwrap();
     let fs = Posix::new(root.path()).unwrap();
     let results = fs
-        .read_batch([ReadOp::whole("/a")], Default::default())
+        .vread_ops([ReadOp::whole("/a")], Default::default())
         .unwrap();
     assert_eq!(results[0].data(), Some(b"alpha".as_slice()));
     assert_eq!(fs.read("/a").unwrap(), b"alpha");
@@ -33,7 +34,7 @@ fn owned_range_allocation_failure_returns_an_error() {
     let length = isize::MAX as usize;
     let options = ReadOptions::new().with_max_total_bytes(NonZeroUsize::new(length + 1).unwrap());
     let error = fs
-        .vread([ReadOp::range(&file, 0, length)], options)
+        .vread_ops_each([ReadOp::range(&file, 0, length)], options)
         .unwrap()
         .remove(0)
         .unwrap_err();
@@ -41,7 +42,7 @@ fn owned_range_allocation_failure_returns_an_error() {
     assert_eq!(error.cause().kind(), ErrorKind::OutOfMemory);
 
     let results = fs
-        .vread(
+        .vread_ops_each(
             [ReadOp::range(&file, 0, length), ReadOp::range(&file, 1, 1)],
             options,
         )
@@ -54,7 +55,7 @@ fn owned_range_allocation_failure_returns_an_error() {
 
     let mut buffer = [0; 1];
     let results = fs
-        .vread(
+        .vread_ops_each(
             [
                 ReadOp::range(&file, 0, length),
                 ReadOp::into(&file, 0, &mut buffer),
@@ -94,7 +95,7 @@ fn streams_and_writer_helpers_remain_ready_with_a_fifo() {
     fn check_stream(fs: &impl Vfsi) {
         let mut data = Vec::new();
         let result = fs
-            .vstream(
+            .vstream_each(
                 &["/pipe", "/file"],
                 StreamOptions::new(),
                 |index, _, bytes| {
@@ -131,7 +132,7 @@ fn streams_and_writer_helpers_remain_ready_with_a_fifo() {
             Some(StatusCode::Errno(libc::ENXIO as u32))
         );
         let error = fs
-            .write_files(&[("/pipe", b"x".as_slice()), ("/sink", b"y".as_slice())])
+            .vwrite(&[("/pipe", b"x".as_slice()), ("/sink", b"y".as_slice())])
             .unwrap_err();
         assert_eq!(error.index(), Some(0));
         assert_eq!(

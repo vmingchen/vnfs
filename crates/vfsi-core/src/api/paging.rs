@@ -186,7 +186,7 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
                 output[index] = Some(Err(OpError::not_attempted(
                     std::io::Error::from_raw_os_error(libc::EBADF),
                 )
-                .with_context("vlistdir_pages", path)));
+                .with_context("vlist_pages_each", path)));
             }
             Some(cursor)
                 if cursor
@@ -196,7 +196,7 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
                 output[index] = Some(Err(OpError::not_attempted(
                     std::io::Error::from_raw_os_error(libc::EINVAL),
                 )
-                .with_context("vlistdir_pages", path)));
+                .with_context("vlist_pages_each", path)));
             }
             cursor => pending.push_back((index, cursor.map(|cursor| cursor.state))),
         }
@@ -214,9 +214,9 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
                 // Capacity is a preflight policy query. Reject its first input
                 // without blocking a different route behind that input.
                 let (index, _) = pending.pop_front().unwrap();
-                output[index] = Some(Err(
-                    OpError::not_attempted(cause).with_context("vlistdir_pages", paths[index])
-                ));
+                output[index] =
+                    Some(Err(OpError::not_attempted(cause)
+                        .with_context("vlist_pages_each", paths[index])));
                 continue;
             }
         };
@@ -310,7 +310,7 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
                         listing,
                     })
                 })
-                .map_err(|error| error.with_context("vlistdir_pages", path));
+                .map_err(|error| error.with_context("vlist_pages_each", path));
             output[index] = Some(result);
         }
     }
@@ -344,7 +344,7 @@ pub(super) fn fallback_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
             output[index] = Some(Err(OpError::not_attempted(
                 std::io::Error::from_raw_os_error(libc::EBADF),
             )
-            .with_context("vlistdir_pages", paths[index])));
+            .with_context("vlist_pages_each", paths[index])));
         } else {
             indices.push(index);
         }
@@ -360,7 +360,7 @@ pub(super) fn fallback_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
     let mut remaining_entries = options.max_entries().expect("resolved");
     let mut remaining_bytes = options.max_path_bytes().expect("resolved");
     let mut delivered = false;
-    let result = fs.vlistdirs(&pending, options, |index, mut listing| {
+    let result = fs.vwalk_pages_each(&pending, options, |index, mut listing| {
         delivered = true;
         let Some(page) = pages.get_mut(index) else {
             invalid_index = true;
@@ -453,7 +453,7 @@ pub(super) fn fallback_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
             })
         };
         output[index] =
-            Some(result.map_err(|error| error.with_context("vlistdir_pages", paths[index])));
+            Some(result.map_err(|error| error.with_context("vlist_pages_each", paths[index])));
     }
     Ok(output.into_iter().map(Option::unwrap).collect())
 }
@@ -485,7 +485,7 @@ pub(super) fn collect_directory<F: Vfsi + ?Sized>(
     let mut entries = Vec::new();
     let mut children = Vec::new();
     loop {
-        let outcomes = fs.vlistdir_pages(&[path], vec![cursor], options);
+        let outcomes = fs.vlist_pages_each(&[path], vec![cursor], options);
         let mut page = checked_page(outcomes, options)?;
         if page.listing.path != path
             || (page.listing.entries.is_empty() && page.continuation.is_some())

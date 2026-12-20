@@ -1,6 +1,7 @@
 #![cfg(all(feature = "posix", target_os = "linux"))]
 
 use std::{num::NonZeroUsize, ops::ControlFlow, path::Path};
+use vnfs::ScalarExt;
 use vnfs::{
     VfsiExt,
     directory::{WalkControl, WalkEventKind, WalkOptions},

@@ -1,3 +1,4 @@
+use crate::ScalarExt;
 use crate::{Attributes, AttrsOptions, FileType, ListDirOptions, Result, Vfsi, VfsiExt};
 use std::path::Path;
 
@@ -46,7 +47,7 @@ pub fn tree_stats(
 ) -> Result<TreeStats> {
     let root = root.as_ref();
     let fields = Attributes::MODE | Attributes::SIZE;
-    let metadata = fs.attrs_with_options(
+    let metadata = fs.attrs_with(
         root,
         AttrsOptions::new()
             .with_fields(fields)

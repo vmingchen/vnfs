@@ -56,12 +56,12 @@ pub mod posix {
 
 /// Read, write, and stream files on any supported filesystem.
 ///
-/// Use [`VfsiExt`] for [whole files](crate::VfsiExt::read_files) or
-/// [ranges on open handles](crate::VfsiExt::read_batch). Use [`Vfsi`] for
-/// [individual read results](crate::Vfsi::vread) or to
-/// [stream several files](crate::Vfsi::vstream).
+/// Use [`VfsiExt`] for [whole files](crate::VfsiExt::vread) or
+/// [ranges on open handles](crate::VfsiExt::vread_ops). Use [`Vfsi`] for
+/// [individual read results](crate::Vfsi::vread_ops_each) or to
+/// [stream several files](crate::Vfsi::vstream_each).
 ///
-/// [`VfsiExt::replace`] publishes a complete file with one atomic rename.
+/// [`ScalarExt::replace`] publishes a complete file with one atomic rename.
 /// Use [`files::ReplaceOptions`] to request a file sync before publication,
 /// set creation permissions or require an absent destination.
 ///
@@ -89,19 +89,19 @@ pub mod files {
     };
     pub use vfsi_core::{
         AsTarget, Capabilities, CopyOptions, FileHandle, FilesystemStats, OpenFlags, OpenOp,
-        Target, Vfsi, VfsiExt,
+        ScalarExt, Target, Vfsi, VfsiExt,
     };
 }
 
 /// List directories, select metadata, and walk trees.
 ///
-/// Use [`VfsiExt::list`] or [`VfsiExt::list_dirs`] for immediate children.
-/// Use [`VfsiExt::tree`] or [`VfsiExt::tree_dirs`] to collect recursive listings.
+/// Use [`ScalarExt::list`] or [`VfsiExt::vlist`] for immediate children.
+/// Use [`VfsiExt::tree`] or [`VfsiExt::vtree`] to collect recursive listings.
 /// For large trees, [`VfsiExt::walk`] visits entries and [`VfsiExt::walk_pages`]
 /// delivers pages from one or more roots.
 ///
-/// Pass an [`Attributes`] mask to [`VfsiExt::list_with_options`]
-/// or [`VfsiExt::tree_with_options`] to request metadata with each entry.
+/// Pass an [`Attributes`] mask to [`ScalarExt::list_with`]
+/// or [`VfsiExt::tree_with`] to request metadata with each entry.
 /// Use [`directory::ListDirOptions`] to also set limits or require fields.
 #[cfg_attr(
     feature = "nfs",
@@ -125,9 +125,9 @@ pub mod directory {
 ///
 /// - Calls on one file usually return [`std::io::Error`]. Check `kind()`
 ///   for a portable error category.
-/// - Batch helpers such as [`VfsiExt::read_files`] return [`BatchResult`].
+/// - Batch helpers such as [`VfsiExt::vread`] return [`BatchResult`].
 ///   On failure, [`error::IndexedError`] identifies the input when known.
-/// - Vector methods such as [`Vfsi::vread`] return a [`VecResult`].
+/// - Vector methods such as [`Vfsi::vread_ops_each`] return a [`VecResult`].
 ///   Check the outer result first, then inspect each [`error::OpError`]
 ///   for the cause, failure state, and any confirmed I/O progress.
 ///
@@ -170,7 +170,7 @@ pub(crate) use vfsi_core::{
     Capabilities, DirHandle, FileHandle, FilesystemStats, Target,
     api::{DirectoryListing, ReadOutput, ResourceLimits, SyncMode, WriteOutput},
 };
-pub use vfsi_core::{Vfsi, VfsiExt};
+pub use vfsi_core::{ScalarExt, Vfsi, VfsiExt};
 #[cfg(any(
     feature = "nfs",
     all(feature = "posix", unix),
@@ -302,7 +302,17 @@ mod auto;
 #[cfg(all(feature = "auto", target_os = "linux"))]
 pub(crate) use auto::{Auto, AutoDir, AutoFile};
 
-/// Import the filesystem traits and common result types with `use vnfs::prelude::*;`.
+/// Import vector calls, traversal, and common results with `use vnfs::prelude::*;`.
+///
+/// Add `use vnfs::ScalarExt;` for individual operations such as [`ScalarExt::read`].
+/// Recursive helpers such as [`VfsiExt::tree`] already batch work from one root.
+///
+/// ```compile_fail,E0599
+/// use vnfs::prelude::*;
+/// fn missing_import(fs: &impl Vfsi) {
+///     let _ = fs.read("config.toml");
+/// }
+/// ```
 ///
 /// Import request types from [`files`] or [`directory`] and choose a client
 /// such as `vnfs::nfs::Nfs` separately.

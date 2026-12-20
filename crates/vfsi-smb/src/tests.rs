@@ -1155,7 +1155,7 @@ fn live_stream_and_directory_cohorts_share_failed_reattachment() {
         if streaming {
             let paths = ["/not-needed"; 65];
             let outcomes = client
-                .vstream(&paths, StreamOptions::new(), |_, _, _| {
+                .vstream_each(&paths, StreamOptions::new(), |_, _, _| {
                     panic!("cannot deliver a stream from a missing share")
                 })
                 .unwrap();
@@ -1169,7 +1169,7 @@ fn live_stream_and_directory_cohorts_share_failed_reattachment() {
         } else {
             let paths = ["/not-needed"; 3];
             let outcomes = client
-                .vlistdir_pages(
+                .vlist_pages_each(
                     &paths,
                     vec![None, None, None],
                     ListDirOptions::new().with_page_size(std::num::NonZeroUsize::MIN),

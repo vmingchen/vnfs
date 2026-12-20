@@ -5,15 +5,18 @@
 and can send independent requests concurrently within a batch.
 
 Import `Vfsi` and `VfsiExt` from `vfsi_smb` and portable types such as
-`ReadOptions` from `vfsi_smb::api`.
+`ReadOptions` from `vfsi_smb::api`. Import `vfsi_smb::ScalarExt` explicitly
+for single-file calls such as `read`.
 
 [API documentation](https://docs.rs/vfsi-smb/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-smb)
 
 ## List a share
 
+The examples use the unreleased vector API. Adjust the path to your checkout.
+
 ```toml
 [dependencies]
-vfsi-smb = "0.8.2"
+vfsi-smb = { path = "../vnfs/crates/vfsi-smb" }
 ```
 
 ```rust,no_run
@@ -28,7 +31,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "",
     )?;
     let fs = FsClient::new(backend);
-    println!("{} entries", fs.list("/")?.len());
+    for listing in fs.vlist(&["/"])? {
+        println!("{} entries", listing.entries.len());
+    }
     Ok(())
 }
 ```

@@ -13,11 +13,11 @@ use super::{DirHandle, FileHandle};
 /// operation can have partial effects and does not roll back successful ones.
 ///
 /// In `&[impl AsRef<Path>]`, each path has the same concrete type.
-/// For pairs such as those in [`Self::vrename`], Rust infers the source
+/// For pairs such as those in [`Self::vrename_each`], Rust infers the source
 /// and destination types independently.
 ///
-/// For complete small files, start with [`VfsiExt::read_files`](super::VfsiExt::read_files)
-/// or [`VfsiExt::write_files`](super::VfsiExt::write_files). Use the vector
+/// For complete small files, start with [`VfsiExt::vread`](super::VfsiExt::vread)
+/// or [`VfsiExt::vwrite`](super::VfsiExt::vwrite). Use the vector
 /// methods below for per-input outcomes or individual byte ranges.
 ///
 /// # Methods by task
@@ -32,8 +32,8 @@ use super::{DirHandle, FileHandle};
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`vread`](Self::vread) | Read whole files and byte ranges with a separate result for each request. |
-/// | [`vwrite`](Self::vwrite) | Write ranges to open files and report progress for each request. |
+/// | [`vread_ops_each`](Self::vread_ops_each) | Read whole files and byte ranges with a separate result for each request. |
+/// | [`vwrite_ops_each`](Self::vwrite_ops_each) | Write ranges to open files and report progress for each request. |
 ///
 /// ## Query metadata
 ///
@@ -41,8 +41,8 @@ use super::{DirHandle, FileHandle};
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`vgetattrs`](Self::vgetattrs) | Read selected metadata for each path or open file. |
-/// | [`vstatfs`](Self::vstatfs) | Query the containing filesystem for each path or open file. |
+/// | [`vattrs_each`](Self::vattrs_each) | Read selected metadata for each path or open file. |
+/// | [`vfilesystem_stats_each`](Self::vfilesystem_stats_each) | Query the containing filesystem for each path or open file. |
 ///
 /// ## List and traverse directories
 ///
@@ -50,8 +50,8 @@ use super::{DirHandle, FileHandle};
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`vlistdirs`](Self::vlistdirs) | Visit pages of entries across roots, optionally descending into subdirectories. |
-/// | [`vlistdir_pages`](Self::vlistdir_pages) | Fetch one page per directory and return cursors for further pages. |
+/// | [`vwalk_pages_each`](Self::vwalk_pages_each) | Visit pages of entries across roots, optionally descending into subdirectories. |
+/// | [`vlist_pages_each`](Self::vlist_pages_each) | Fetch one page per directory and return cursors for further pages. |
 ///
 /// ## File handles and streaming
 ///
@@ -59,9 +59,9 @@ use super::{DirHandle, FileHandle};
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`vopen`](Self::vopen) | Open files with individual options and keep every successful handle. |
-/// | [`vclose`](Self::vclose) | Close file handles in place and report each outcome. |
-/// | [`vstream`](Self::vstream) | Deliver bounded chunks by callback and track progress for each file. |
+/// | [`vopen_ops_each`](Self::vopen_ops_each) | Open files with individual options and keep every successful handle. |
+/// | [`vclose_each`](Self::vclose_each) | Close file handles in place and report each outcome. |
+/// | [`vstream_each`](Self::vstream_each) | Deliver bounded chunks by callback and track progress for each file. |
 ///
 /// ## Create and move entries
 ///
@@ -69,9 +69,9 @@ use super::{DirHandle, FileHandle};
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`vmkdir`](Self::vmkdir) | Create independent directories with per-path permissions and outcomes. |
-/// | [`vcopy`](Self::vcopy) | Copy file pairs with a separate outcome for each pair. |
-/// | [`vrename`](Self::vrename) | Rename path pairs using one replacement or exchange policy. |
+/// | [`vmkdir_ops_each`](Self::vmkdir_ops_each) | Create independent directories with per-path permissions and outcomes. |
+/// | [`vcopy_each`](Self::vcopy_each) | Copy file pairs with a separate outcome for each pair. |
+/// | [`vrename_each`](Self::vrename_each) | Rename path pairs using one replacement or exchange policy. |
 ///
 /// ## Remove entries and empty directories
 ///
@@ -79,8 +79,8 @@ use super::{DirHandle, FileHandle};
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`vremove`](Self::vremove) | Remove entries, trees, or directory contents by path. |
-/// | [`vempty_trees`](Self::vempty_trees) | Empty open directories recursively while keeping the directories themselves. |
+/// | [`vremove_each`](Self::vremove_each) | Remove entries, trees, or directory contents by path. |
+/// | [`vempty_open_dirs_each`](Self::vempty_open_dirs_each) | Empty open directories recursively while keeping the directories themselves. |
 ///
 /// ## Modify metadata and work with links
 ///
@@ -88,10 +88,10 @@ use super::{DirHandle, FileHandle};
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`vsetattrs`](Self::vsetattrs) | Apply selected changes to each path or open handle. |
-/// | [`vsymlink`](Self::vsymlink) | Create symbolic links from `(target text, link path)` pairs. |
-/// | [`vreadlink`](Self::vreadlink) | Read the target of each symbolic link without following it. |
-/// | [`vhardlink`](Self::vhardlink) | Create hard links from `(existing source, new link path)` pairs. |
+/// | [`vset_attrs_ops_each`](Self::vset_attrs_ops_each) | Apply selected changes to each path or open handle. |
+/// | [`vsymlink_each`](Self::vsymlink_each) | Create symbolic links from `(target text, link path)` pairs. |
+/// | [`vread_link_each`](Self::vread_link_each) | Read the target of each symbolic link without following it. |
+/// | [`vhard_link_each`](Self::vhard_link_each) | Create hard links from `(existing source, new link path)` pairs. |
 ///
 /// ## Retain directories and synchronize files
 ///
@@ -99,8 +99,8 @@ use super::{DirHandle, FileHandle};
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`vopen_dirs`](Self::vopen_dirs) | Open directory handles without following final symlinks. |
-/// | [`vfsync`](Self::vfsync) | Synchronize open files and report the outcome for each handle. |
+/// | [`vopen_dirs_each`](Self::vopen_dirs_each) | Open directory handles without following final symlinks. |
+/// | [`vfsync_each`](Self::vfsync_each) | Synchronize open files and report the outcome for each handle. |
 ///
 /// ## Inspect the client
 ///
@@ -114,9 +114,9 @@ use super::{DirHandle, FileHandle};
 ///
 /// # Using the trait
 ///
-/// To stream data, use [`VfsiExt::stream`](super::VfsiExt::stream) for one file
-/// or [`VfsiExt::stream_files`](super::VfsiExt::stream_files) for several.
-/// [`vstream`](Self::vstream) keeps each file's progress.
+/// To stream data, use [`ScalarExt::stream`](super::ScalarExt::stream) for one file
+/// or [`VfsiExt::vstream`](super::VfsiExt::vstream) for several.
+/// [`vstream_each`](Self::vstream_each) keeps each file's progress.
 ///
 /// Use `&impl Vfsi` or a generic type parameter. The generic methods rule out
 /// `dyn Vfsi`. Import [`VfsiExt`](super::VfsiExt) to call convenience methods
@@ -127,7 +127,7 @@ use super::{DirHandle, FileHandle};
 /// use vfsi_core::IndexedError;
 ///
 /// fn load_parts(fs: &impl Vfsi) -> Result<Vec<Vec<u8>>, IndexedError> {
-///     fs.read_files(&["/file-1", "/file-2"])
+///     fs.vread(&["/file-1", "/file-2"])
 /// }
 /// ```
 ///
@@ -153,7 +153,7 @@ use super::{DirHandle, FileHandle};
 /// Per-call options override the defaults in [`Self::limits`]. These limits
 /// apply to the operation and do not cap total process memory.
 ///
-/// To request durability, call [`Self::vfsync`] before closing. Close handles
+/// To request durability, call [`Self::vfsync_each`] before closing. Close handles
 /// explicitly to observe errors. Dropping a handle attempts cleanup but
 /// cannot report failures.
 pub trait Vfsi {
@@ -186,8 +186,8 @@ pub trait Vfsi {
     /// Use `ReadOp::whole` for a complete file, `ReadOp::range` to return bytes
     /// from an open file, or `ReadOp::into` to fill your own buffer. If you only
     /// need complete files and all must succeed, use
-    /// [`VfsiExt::read_files`](super::VfsiExt::read_files) for bytes or
-    /// [`VfsiExt::read_to_strings`](super::VfsiExt::read_to_strings) for UTF-8 text.
+    /// [`VfsiExt::vread`](super::VfsiExt::vread) for bytes or
+    /// [`VfsiExt::vread_to_string`](super::VfsiExt::vread_to_string) for UTF-8 text.
     ///
     /// An outer error rejects the batch before dispatch. Otherwise the results
     /// follow input order, even if the backend groups requests by read type.
@@ -200,13 +200,13 @@ pub trait Vfsi {
     ///
     /// The requested range and buffer lengths must fit the batch budget before
     /// dispatch. Whole files share the budget remaining after the actual range
-    /// reads. Use `ReadOptions` to override [`Self::limits`] or [`Self::vstream`]
+    /// reads. Use `ReadOptions` to override [`Self::limits`] or [`Self::vstream_each`]
     /// for large files. Reads do not provide a snapshot.
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ReadOp, ReadOptions};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
-    /// let outcomes = fs.vread(
+    /// let outcomes = fs.vread_ops_each(
     ///     [ReadOp::whole("/config"), ReadOp::whole("/optional")],
     ///     ReadOptions::new(),
     /// )?;
@@ -221,7 +221,7 @@ pub trait Vfsi {
     /// ```
     ///
     /// ```no_run
-    /// use vfsi_core::api::{Vfsi, VfsiExt, FileHandle, ReadOp};
+    /// use vfsi_core::api::{Vfsi, ScalarExt, VfsiExt, FileHandle, ReadOp};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
     /// let file = fs.open("/large")?;
     /// let mut buffer = [0_u8; 4096];
@@ -230,7 +230,7 @@ pub trait Vfsi {
     ///     ReadOp::range(&file, 1024, 4096),
     ///     ReadOp::into(&file, 8192, &mut buffer),
     /// ];
-    /// let result = fs.vread(requests, Default::default());
+    /// let result = fs.vread_ops_each(requests, Default::default());
     /// let close = file.close();
     /// let outcomes = result?;
     /// close?;
@@ -245,7 +245,7 @@ pub trait Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vread<'a>(
+    fn vread_ops_each<'a>(
         &self,
         ops: impl IntoIterator<Item = crate::api::ReadOp<'a, Self::File>>,
         options: crate::api::ReadOptions,
@@ -263,7 +263,7 @@ pub trait Vfsi {
     /// An outer error rejects the batch before dispatch. Each input otherwise
     /// has its own result. A failed write can report confirmed progress while
     /// other writes succeed. Check uncertain outcomes before retrying. Use
-    /// [`Self::vfsync`] to request durability.
+    /// [`Self::vfsync_each`] to request durability.
     ///
     /// When completing short writes, the backend orders writes it knows target
     /// the same file within one route. A write with uncertain effects leaves
@@ -282,7 +282,7 @@ pub trait Vfsi {
     ///     WriteOp::at(file, 4096, b"world"),
     /// ];
     /// let options = WriteOptions::new().with_write_all(true);
-    /// let outcomes = fs.vwrite(writes, options)?;
+    /// let outcomes = fs.vwrite_ops_each(writes, options)?;
     /// for (index, outcome) in outcomes.into_iter().enumerate() {
     ///     match outcome {
     ///         Ok(write) => println!("{index}: {} bytes", write.bytes_written),
@@ -292,7 +292,7 @@ pub trait Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vwrite<'a>(
+    fn vwrite_ops_each<'a>(
         &self,
         ops: impl AsRef<[crate::api::WriteOp<'a, Self::File>]>,
         options: crate::api::WriteOptions,
@@ -317,7 +317,7 @@ pub trait Vfsi {
     /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
     /// let options = AttrsOptions::nofollow(Attributes::MODE | Attributes::SIZE);
     /// let paths = ["/file-1", "/link"];
-    /// for (path, result) in paths.iter().zip(fs.vgetattrs(&paths, options)?) {
+    /// for (path, result) in paths.iter().zip(fs.vattrs_each(&paths, options)?) {
     ///     match result {
     ///         Ok(attrs) => println!("{path} size {:?}", attrs.len()),
     ///         Err(error) => eprintln!("{path} {error}"),
@@ -326,7 +326,7 @@ pub trait Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vgetattrs(
+    fn vattrs_each(
         &self,
         paths: &[impl AsTarget<Self::File>],
         options: crate::api::AttrsOptions,
@@ -339,8 +339,8 @@ pub trait Vfsi {
     ///
     /// Outcomes follow input order even if execution does not. Outer errors reject the call
     /// before dispatch. One failed query leaves independent results available. Use
-    /// [`filesystem_stats_targets`](super::VfsiExt::filesystem_stats_targets) if every query must succeed.
-    fn vstatfs(
+    /// [`vfilesystem_stats`](super::VfsiExt::vfilesystem_stats) if every query must succeed.
+    fn vfilesystem_stats_each(
         &self,
         targets: &[impl AsTarget<Self::File>],
     ) -> crate::VecResult<crate::FilesystemStats>;
@@ -388,7 +388,7 @@ pub trait Vfsi {
     /// let roots = ["/tree-1", "/tree-2"];
     /// let depth = DepthLimit::new(8).expect("finite depth");
     /// let options = ListDirOptions::tree().with_max_depth(depth);
-    /// let outcomes = fs.vlistdirs(&roots, options, |index, page| {
+    /// let outcomes = fs.vwalk_pages_each(&roots, options, |index, page| {
     ///     let count = page.entries.len();
     ///     println!("{index}: {} ({count} entries)", page.path.display());
     ///     Ok(ControlFlow::Continue(()))
@@ -402,7 +402,7 @@ pub trait Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vlistdirs<C: Into<crate::api::ListDirControl>>(
+    fn vwalk_pages_each<C: Into<crate::api::ListDirControl>>(
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::ListDirOptions,
@@ -428,7 +428,7 @@ pub trait Vfsi {
     /// let options = ListDirOptions::new()
     ///     .with_fields(Attributes::SIZE)
     ///     .with_page_size(NonZeroUsize::new(64).unwrap());
-    /// let pages = fs.vlistdir_pages(&paths, vec![None, None], options)?;
+    /// let pages = fs.vlist_pages_each(&paths, vec![None, None], options)?;
     /// for (path, outcome) in paths.iter().zip(pages) {
     ///     let page = outcome?;
     ///     for entry in &page.listing.entries {
@@ -461,7 +461,7 @@ pub trait Vfsi {
     /// complete bounded listing with no cursors; it may exceed the page-size hint.
     /// Descendant path-only opens should disable symlink components. These pages
     /// do not provide snapshots or kernel/direct-client cache coherence.
-    fn vlistdir_pages(
+    fn vlist_pages_each(
         &self,
         paths: &[impl AsRef<Path>],
         cursors: Vec<Option<crate::api::DirectoryCursor>>,
@@ -478,12 +478,12 @@ pub trait Vfsi {
     /// Each successful handle belongs to the caller even if another open fails. A failed open
     /// may already have created or truncated a file. There is no rollback or execution order
     /// guarantee. Single requests use the same engine and symlink rules. Use
-    /// [`VfsiExt::open_batch`](super::VfsiExt::open_batch) when all opens must succeed.
+    /// [`VfsiExt::vopen_ops`](super::VfsiExt::vopen_ops) when all opens must succeed.
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, FileHandle, OpenFlags, OpenOp};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
-    /// let outcomes = fs.vopen(&[
+    /// let outcomes = fs.vopen_ops_each(&[
     ///     OpenOp::new("/file-1", OpenFlags::READ),
     ///     OpenOp::new("/file-2", OpenFlags::READ),
     /// ])?;
@@ -496,7 +496,7 @@ pub trait Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vopen(&self, ops: &[OpenOp]) -> crate::VecResult<Self::File>;
+    fn vopen_ops_each(&self, ops: &[OpenOp]) -> crate::VecResult<Self::File>;
 
     /// Close file handles in place and report each outcome.
     ///
@@ -504,7 +504,7 @@ pub trait Vfsi {
     /// succeed without I/O. A failed handle retains cleanup ownership. After a lost reply, the
     /// remote file may already be closed.
     ///
-    /// Unlike [`close_files`](super::VfsiExt::close_files), this borrows the handles. After an error,
+    /// Unlike [`vclose`](super::VfsiExt::vclose), this borrows the handles. After an error,
     /// `is_closed()` reports local cleanup ownership only; reconcile/close the
     /// retained handles rather than resuming ordinary I/O as if nothing happened.
     /// A successful retry can retire a local handle after cleanup has already
@@ -513,7 +513,7 @@ pub trait Vfsi {
     /// ```no_run
     /// use vfsi_core::api::{FileHandle, Vfsi};
     /// # fn example<F: Vfsi>(fs: &F, files: &mut [F::File]) -> std::io::Result<()> {
-    /// let outcomes = fs.vclose(files)?;
+    /// let outcomes = fs.vclose_each(files)?;
     /// for (file, outcome) in files.iter().zip(outcomes) {
     ///     if let Err(error) = outcome {
     ///         eprintln!("close failed ({error}), cleanup retained = {}", !file.is_closed());
@@ -522,7 +522,7 @@ pub trait Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vclose(&self, files: &mut [Self::File]) -> crate::VecResult<()>;
+    fn vclose_each(&self, files: &mut [Self::File]) -> crate::VecResult<()>;
 
     /// Deliver bounded chunks by callback and track progress for each file.
     ///
@@ -531,8 +531,8 @@ pub trait Vfsi {
     /// Deliver nonempty, contiguous chunks starting at offset zero for each
     /// file. Chunks from different files can be interleaved.
     /// A read or callback error affects that file. Other files can still succeed.
-    /// Use [`VfsiExt::stream`](super::VfsiExt::stream) for one file or
-    /// [`VfsiExt::stream_files`](super::VfsiExt::stream_files) if you only need
+    /// Use [`ScalarExt::stream`](super::ScalarExt::stream) for one file or
+    /// [`VfsiExt::vstream`](super::VfsiExt::vstream) if you only need
     /// the first error in input order.
     ///
     /// ```no_run
@@ -545,7 +545,7 @@ pub trait Vfsi {
     /// let options = StreamOptions::new().with_chunk_size(size);
     /// let paths = ["/large-1", "/large-2"];
     ///
-    /// let outcomes = fs.vstream(&paths, options, |index, offset, chunk| {
+    /// let outcomes = fs.vstream_each(&paths, options, |index, offset, chunk| {
     ///     println!("{} at {offset}: {} bytes", paths[index], chunk.len());
     ///     Ok(ControlFlow::Continue(()))
     /// })?;
@@ -570,7 +570,7 @@ pub trait Vfsi {
     /// Each group fits the client's aggregate read budget, which also caps the
     /// chunk size. A zero budget rejects nonempty calls before dispatch.
     /// Streaming does not provide a snapshot.
-    fn vstream(
+    fn vstream_each(
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::StreamOptions,
@@ -597,7 +597,7 @@ pub trait Vfsi {
     ///     CreateDirOp::new("/workspace/input", 0o750),
     ///     CreateDirOp::new("/workspace/output", 0o700),
     /// ];
-    /// for (dir, result) in dirs.iter().zip(fs.vmkdir(&dirs)?) {
+    /// for (dir, result) in dirs.iter().zip(fs.vmkdir_ops_each(&dirs)?) {
     ///     if let Err(error) = result {
     ///         eprintln!("{} {error}", dir.path().display());
     ///     }
@@ -608,7 +608,7 @@ pub trait Vfsi {
     /// Each [`CreateDirOp`] supplies a path and Unix permission bits; backends apply the
     /// requested mode rather than relying on the process umask. Unsupported
     /// permission semantics are reported by the backend.
-    fn vmkdir(&self, ops: &[CreateDirOp<impl AsRef<Path>>]) -> crate::VecResult<()>;
+    fn vmkdir_ops_each(&self, ops: &[CreateDirOp<impl AsRef<Path>>]) -> crate::VecResult<()>;
 
     /// Copy file pairs with a separate outcome for each pair.
     ///
@@ -627,7 +627,7 @@ pub trait Vfsi {
     /// use vfsi_core::api::{CopyOptions, Vfsi};
     /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
     /// let pairs = [("/input/file-1", "/output/file-1"), ("/input/file-2", "/output/file-2")];
-    /// for ((source, _), result) in pairs.iter().zip(fs.vcopy(&pairs, CopyOptions::default())?) {
+    /// for ((source, _), result) in pairs.iter().zip(fs.vcopy_each(&pairs, CopyOptions::default())?) {
     ///     if let Err(error) = result {
     ///         eprintln!("{source}: {}", error.cause());
     ///     }
@@ -635,7 +635,7 @@ pub trait Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vcopy(
+    fn vcopy_each(
         &self,
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: CopyOptions,
@@ -654,7 +654,7 @@ pub trait Vfsi {
     /// use vfsi_core::api::{RenameMode, Vfsi};
     /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
     /// let pairs = [("/old-1", "/new-1"), ("/old-2", "/new-2")];
-    /// let results = fs.vrename(&pairs, RenameMode::Replace)?;
+    /// let results = fs.vrename_each(&pairs, RenameMode::Replace)?;
     /// for ((from, to), result) in pairs.iter().zip(results) {
     ///     if let Err(error) = result {
     ///         eprintln!("{from} -> {to} failed ({:?})", error.state());
@@ -663,7 +663,7 @@ pub trait Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vrename(
+    fn vrename_each(
         &self,
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: crate::api::RenameMode,
@@ -684,7 +684,7 @@ pub trait Vfsi {
     /// Final symlinks are never followed during type checks. Path-based
     /// backends can resolve names again during removal.
     /// When directory identity must remain stable, use
-    /// [`Self::vempty_trees`] on a backend that supports retained handles.
+    /// [`Self::vempty_open_dirs_each`] on a backend that supports retained handles.
     ///
     /// Failures may follow partial mutations, without rollback. Each root retains
     /// its own outcome. Ordinary failures do not suppress independent roots.
@@ -695,7 +695,7 @@ pub trait Vfsi {
     /// use vfsi_core::api::{RemoveMode, Vfsi};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
     /// let paths = ["/scratch-1", "/scratch-2"];
-    /// let outcomes = fs.vremove(&paths, RemoveMode::Contents)?;
+    /// let outcomes = fs.vremove_each(&paths, RemoveMode::Contents)?;
     /// for (path, outcome) in paths.iter().zip(outcomes) {
     ///     if let Err(error) = outcome {
     ///         eprintln!("{path}: {error}");
@@ -704,7 +704,7 @@ pub trait Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vremove(
+    fn vremove_each(
         &self,
         paths: &[impl AsRef<Path>],
         options: impl Into<crate::api::RemoveOptions>,
@@ -712,7 +712,7 @@ pub trait Vfsi {
 
     /// Empty open directories recursively while keeping the directories themselves.
     ///
-    /// Borrow handles from [`Self::vopen_dirs`]. Each handle continues to
+    /// Borrow handles from [`Self::vopen_dirs_each`]. Each handle continues to
     /// refer to the same directory after a move. The operation never reopens
     /// the original path.
     ///
@@ -724,17 +724,17 @@ pub trait Vfsi {
     /// use vfsi_core::api::{RemoveOptions, Vfsi};
     /// # fn example(fs: &impl Vfsi) -> Result<(), Box<dyn std::error::Error>> {
     /// // Check every open before emptying any directory.
-    /// let dirs = fs.vopen_dirs(&["/scratch", "/cache"])?
+    /// let dirs = fs.vopen_dirs_each(&["/scratch", "/cache"])?
     ///     .into_iter()
     ///     .collect::<Result<Vec<_>, _>>()?;
     /// let handles: Vec<_> = dirs.iter().collect();
-    /// for outcome in fs.vempty_trees(&handles, RemoveOptions::new())? {
+    /// for outcome in fs.vempty_open_dirs_each(&handles, RemoveOptions::new())? {
     ///     outcome?;
     /// }
     /// # Ok(())
     /// # }
     /// ```
-    fn vempty_trees(
+    fn vempty_open_dirs_each(
         &self,
         dirs: &[&Self::Dir],
         options: crate::RemoveOptions,
@@ -762,13 +762,13 @@ pub trait Vfsi {
     ///
     /// Results follow input order. A failed update can leave some attributes changed. `Unknown`
     /// means the effects could not be confirmed. There is no rollback or automatic replay. Use
-    /// [`VfsiExt::set_attrs_batch`](super::VfsiExt::set_attrs_batch) to select the first error
+    /// [`VfsiExt::vset_attrs_ops`](super::VfsiExt::vset_attrs_ops) to select the first error
     /// after execution.
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, Permissions, SetAttrsOp};
     /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
-    /// let results = fs.vsetattrs(&[
+    /// let results = fs.vset_attrs_ops_each(&[
     ///     SetAttrsOp::new("/file-1")
     ///         .permissions(Permissions::from_mode(0o640))
     ///         .len(1024),
@@ -785,7 +785,7 @@ pub trait Vfsi {
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, Target, SetAttrsOp};
     /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> std::io::Result<()> {
-    /// let results = fs.vsetattrs(&[
+    /// let results = fs.vset_attrs_ops_each(&[
     ///     SetAttrsOp::file(file).len(1024),
     ///     SetAttrsOp::new(Target::Path(std::path::Path::new("/other"))).len(0)
     ///         .with_follow_final_symlink(false),
@@ -796,25 +796,32 @@ pub trait Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vsetattrs(&self, ops: &[SetAttrsOp<impl AsTarget<Self::File>>]) -> crate::VecResult<()>;
+    fn vset_attrs_ops_each(
+        &self,
+        ops: &[SetAttrsOp<impl AsTarget<Self::File>>],
+    ) -> crate::VecResult<()>;
 
     /// Create symbolic links from `(target text, link path)` pairs.
     ///
     /// Targets are stored verbatim, including relative or dangling targets. Parents must exist.
     /// Each request has its own outcome. Failures do not undo successful links.
-    fn vsymlink(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> crate::VecResult<()>;
+    fn vsymlink_each(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)])
+    -> crate::VecResult<()>;
 
     /// Read the target of each symbolic link without following it.
     ///
     /// Each result preserves the original path bytes, including non-UTF-8 names on Unix. Failed
     /// inputs leave other results available.
-    fn vreadlink(&self, paths: &[impl AsRef<Path>]) -> crate::VecResult<std::path::PathBuf>;
+    fn vread_link_each(&self, paths: &[impl AsRef<Path>]) -> crate::VecResult<std::path::PathBuf>;
 
     /// Create hard links from `(existing source, new link path)` pairs.
     ///
     /// A final source symlink is linked directly. Cross-filesystem links can fail independently
     /// without undoing successful links.
-    fn vhardlink(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> crate::VecResult<()>;
+    fn vhard_link_each(
+        &self,
+        pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
+    ) -> crate::VecResult<()>;
 
     // Retain directories and synchronize files ------------------------------------
     // Retain directory identity or request durability for open files.
@@ -824,9 +831,9 @@ pub trait Vfsi {
     /// Empty paths are invalid. Path-only backends report unsupported for valid
     /// directories and may report path validation errors for other inputs.
     /// Successful handles remain available across sibling failures. Empty vectors
-    /// perform no I/O. See [`Self::vempty_trees`] for an example that requires
+    /// perform no I/O. See [`Self::vempty_open_dirs_each`] for an example that requires
     /// all opens to succeed.
-    fn vopen_dirs(&self, paths: &[impl AsRef<Path>]) -> crate::VecResult<Self::Dir> {
+    fn vopen_dirs_each(&self, paths: &[impl AsRef<Path>]) -> crate::VecResult<Self::Dir> {
         if paths.is_empty() {
             Ok(Vec::new())
         } else {
@@ -839,7 +846,11 @@ pub trait Vfsi {
     /// Closed or foreign handles report `NotAttempted`. Valid handles can still be
     /// synchronized. Outcomes follow input order. Empty batches perform no I/O. Ambiguous
     /// failures are never replayed automatically.
-    fn vfsync(&self, files: &[&Self::File], mode: crate::api::SyncMode) -> crate::VecResult<()>;
+    fn vfsync_each(
+        &self,
+        files: &[&Self::File],
+        mode: crate::api::SyncMode,
+    ) -> crate::VecResult<()>;
 
     // Inspect the client ----------------------------------------------------------
     // Check supported operations, resource limits, and object ID scope.

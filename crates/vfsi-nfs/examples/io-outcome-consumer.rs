@@ -4,7 +4,7 @@ use vfsi_nfs::api::{
     FailureState, IoProgress, OpenFlags, OpenOptions, ReadOp, ReadOptions, StatusCode, WriteOp,
     WriteOptions,
 };
-use vfsi_nfs::{FsClient, NfsVecFs, Vfsi, VfsiExt, native_status, transport_kind};
+use vfsi_nfs::{FsClient, NfsVecFs, ScalarExt, Vfsi, native_status, transport_kind};
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
@@ -16,13 +16,13 @@ fn main() {
     let path = format!("/vfsi-rust-outcomes-{}", std::process::id());
     let fs = FsClient::new(NfsVecFs::connect_minor(&args[1], minor).unwrap());
     let file = fs
-        .open_with_options(
+        .open_with(
             &path,
             OpenOptions::from_flags(OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE_NEW),
         )
         .unwrap();
     let mut retired = fs.open(&path).unwrap();
-    fs.vclose(std::slice::from_mut(&mut retired))
+    fs.vclose_each(std::slice::from_mut(&mut retired))
         .unwrap()
         .pop()
         .unwrap()
@@ -42,7 +42,7 @@ fn main() {
     let mut go = [0];
     std::io::stdin().read_exact(&mut go).unwrap();
     assert_eq!(go, [b'\n']);
-    let outcomes = fs.vwrite(&requests, WriteOptions::new()).unwrap();
+    let outcomes = fs.vwrite_ops_each(&requests, WriteOptions::new()).unwrap();
     assert_eq!(outcomes.len(), requests.len());
     if mode == "short" {
         assert_eq!(outcomes[0].as_ref().unwrap().bytes_written, 16);
@@ -119,7 +119,7 @@ fn main() {
     );
     let mut reader = fresh.open(&path).unwrap();
     let result = fresh
-        .vread([ReadOp::range(&reader, 0, 32)], ReadOptions::new())
+        .vread_ops_each([ReadOp::range(&reader, 0, 32)], ReadOptions::new())
         .unwrap()
         .pop()
         .unwrap()
@@ -134,7 +134,7 @@ fn main() {
     assert_eq!(result.data().unwrap(), expected);
     if independent {
         let result = fresh
-            .vread(
+            .vread_ops_each(
                 [ReadOp::range(&reader, 32 * 1024 * 1024, 1)],
                 ReadOptions::new(),
             )
@@ -145,7 +145,7 @@ fn main() {
         assert_eq!(result.data().unwrap(), b"b");
     }
     fresh
-        .vclose(std::slice::from_mut(&mut reader))
+        .vclose_each(std::slice::from_mut(&mut reader))
         .unwrap()
         .pop()
         .unwrap()

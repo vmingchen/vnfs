@@ -6,7 +6,7 @@ impl<F: VectorBackend> FsClient<F> {
     /// Rename independent source/destination pairs in one vector phase.
     /// Requested atomic destination semantics are applied per pair; the vector
     /// is not transactional. Unsupported semantics are never emulated.
-    pub(crate) fn vrename<P: AsRef<Path>, Q: AsRef<Path>>(
+    pub(crate) fn vrename_native<P: AsRef<Path>, Q: AsRef<Path>>(
         &self,
         pairs: &[(P, Q)],
         options: vfsi_core::api::RenameMode,
@@ -35,7 +35,7 @@ impl<F: VectorBackend> FsClient<F> {
     }
 
     /// Create independent directories, isolating duplicate-input rejections.
-    pub(crate) fn vmkdir<P: AsRef<Path>>(
+    pub(crate) fn vmkdir_native<P: AsRef<Path>>(
         &self,
         directories: &[vfsi_core::CreateDirOp<P>],
     ) -> vfsi_core::VecResult<()> {
@@ -71,7 +71,7 @@ impl<F: VectorBackend> FsClient<F> {
     }
 
     /// Create independent symbolic links in one native vector phase.
-    pub(crate) fn vsymlink<P: AsRef<Path>, Q: AsRef<Path>>(
+    pub(crate) fn vsymlink_native<P: AsRef<Path>, Q: AsRef<Path>>(
         &self,
         pairs: &[(P, Q)],
     ) -> vfsi_core::VecResult<()> {
@@ -88,7 +88,10 @@ impl<F: VectorBackend> FsClient<F> {
     }
 
     /// Read independent targets without converting Unix path bytes through UTF-8.
-    pub(crate) fn vreadlink<P: AsRef<Path>>(&self, paths: &[P]) -> vfsi_core::VecResult<PathBuf> {
+    pub(crate) fn vreadlink_native<P: AsRef<Path>>(
+        &self,
+        paths: &[P],
+    ) -> vfsi_core::VecResult<PathBuf> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -102,7 +105,7 @@ impl<F: VectorBackend> FsClient<F> {
     }
 
     /// Create independent hard links in one native vector phase.
-    pub(crate) fn vhardlink<P: AsRef<Path>, Q: AsRef<Path>>(
+    pub(crate) fn vhardlink_native<P: AsRef<Path>, Q: AsRef<Path>>(
         &self,
         pairs: &[(P, Q)],
     ) -> vfsi_core::VecResult<()> {
@@ -122,7 +125,7 @@ impl<F: VectorBackend> FsClient<F> {
 impl<F: VectorBackend> FsClient<F> {
     /// Copy independent whole-file pairs, retaining one outcome per input.
     /// Sibling copies may succeed around failures; this operation is not atomic.
-    pub(crate) fn vcopy<P: AsRef<Path>, Q: AsRef<Path>>(
+    pub(crate) fn vcopy_native<P: AsRef<Path>, Q: AsRef<Path>>(
         &self,
         pairs: &[(P, Q)],
         options: vfsi_core::api::CopyOptions,

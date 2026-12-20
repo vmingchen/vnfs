@@ -6,6 +6,7 @@
 #![cfg(target_os = "linux")]
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use vnfs::ScalarExt;
 use vnfs::files::VfsiExt;
 use vnfs::files::{OpenFlags, OpenOp};
 use vnfs::posix::Posix;
@@ -68,7 +69,7 @@ fn cancelled_traversal_does_not_copy_pending_root_paths() {
             .with_max_path_bytes(1);
         let mut calls = 0;
         let (outcomes, allocations) = measured(|| {
-            fs.vlistdirs(&roots, options, |index, page| {
+            fs.vwalk_pages_each(&roots, options, |index, page| {
                 calls += 1;
                 assert_eq!(index, 0);
                 assert!(page.entries.is_empty());
@@ -212,13 +213,11 @@ fn auto_range_only_reads_keep_the_legacy_routing_allocation_cost() {
     let root = tempfile::tempdir().unwrap();
     let auto = vnfs::mounted::Auto::new(root.path()).unwrap();
     let mounted = Posix::new(root.path()).unwrap();
-    mounted
-        .write_files(&[("/a", b"abc"), ("/b", b"def")])
-        .unwrap();
+    mounted.vwrite(&[("/a", b"abc"), ("/b", b"def")]).unwrap();
     let paths = ["/a", "/b"];
     let options = vnfs::files::OpenOptions::new().with_read(true);
-    let auto_files = auto.open_files_with_options(&paths, options).unwrap();
-    let files = mounted.open_files_with_options(&paths, options).unwrap();
+    let auto_files = auto.vopen_with(&paths, options).unwrap();
+    let files = mounted.vopen_with(&paths, options).unwrap();
     let auto_reads: Vec<_> = auto_files
         .iter()
         .map(|file| vnfs::files::ReadOp::range(file, 0, 3))
@@ -227,8 +226,8 @@ fn auto_range_only_reads_keep_the_legacy_routing_allocation_cost() {
         .iter()
         .map(|file| vnfs::files::ReadOp::range(file, 0, 3))
         .collect();
-    let (actual, cost) = measured(|| auto.read_batch(auto_reads, Default::default()).unwrap());
-    let (expected, baseline) = measured(|| mounted.read_batch(reads, Default::default()).unwrap());
+    let (actual, cost) = measured(|| auto.vread_ops(auto_reads, Default::default()).unwrap());
+    let (expected, baseline) = measured(|| mounted.vread_ops(reads, Default::default()).unwrap());
     assert_eq!(actual, expected);
     // Auto needs only its rich outcome vector and one backend request vector
     // beyond Posix. Measure the required outcome type rather than its smaller
@@ -260,7 +259,7 @@ fn unified_operation_construction_does_not_allocate() {
         ]
     });
     assert_eq!(cost, (0, 0));
-    let results = fs.read_batch(ops, Default::default()).unwrap();
+    let results = fs.vread_ops(ops, Default::default()).unwrap();
     assert_eq!(results[2].data(), None);
     assert_eq!(&buffer, b"a");
 }
@@ -273,14 +272,13 @@ fn opaque_adapters_preserve_batch_allocations_and_borrowed_storage() {
     let raw = FsClient::new(vfsi_posix::backend(root.path()).unwrap());
     let paths = ["/a", "/b", "/c"];
     mounted
-        .write_files(&paths.map(|path| (path, b"payload")))
+        .vwrite(&paths.map(|path| (path, b"payload")))
         .unwrap();
     // Both clients must have warmed descriptor maps before comparing OPEN.
-    raw.write_files(&paths.map(|path| (path, b"payload")))
-        .unwrap();
+    raw.vwrite(&paths.map(|path| (path, b"payload"))).unwrap();
     let requests = paths.map(|path| OpenOp::new(path, OpenFlags::READ | OpenFlags::WRITE));
-    let (mut files, open_cost) = measured(|| mounted.open_batch(&requests).unwrap());
-    let (mut raw_files, raw_open_cost) = measured(|| raw.open_batch(&requests).unwrap());
+    let (mut files, open_cost) = measured(|| mounted.vopen_ops(&requests).unwrap());
+    let (mut raw_files, raw_open_cost) = measured(|| raw.vopen_ops(&requests).unwrap());
     assert_eq!(
         open_cost, raw_open_cost,
         "opaque OPEN must reuse the result allocation"
@@ -293,9 +291,9 @@ fn opaque_adapters_preserve_batch_allocations_and_borrowed_storage() {
         .iter()
         .map(|f| vnfs::files::ReadOp::range(f, 0, 7))
         .collect();
-    let (results, cost) = measured(|| mounted.read_batch(reads, Default::default()).unwrap());
+    let (results, cost) = measured(|| mounted.vread_ops(reads, Default::default()).unwrap());
     let (expected, raw_cost) =
-        measured(|| vnfs::files::VfsiExt::read_batch(&raw, raw_reads, Default::default()).unwrap());
+        measured(|| vnfs::files::VfsiExt::vread_ops(&raw, raw_reads, Default::default()).unwrap());
     assert_eq!(results, expected);
     assert_eq!(
         cost, raw_cost,
@@ -311,14 +309,14 @@ fn opaque_adapters_preserve_batch_allocations_and_borrowed_storage() {
         .collect();
     let (results, cost) = measured(|| {
         mounted
-            .write_batch(
+            .vwrite_ops(
                 &writes,
                 vnfs::files::WriteOptions::new().with_write_all(true),
             )
             .unwrap()
     });
     let (expected, raw_cost) = measured(|| {
-        raw.write_batch(
+        raw.vwrite_ops(
             &raw_writes,
             vnfs::files::WriteOptions::new().with_write_all(true),
         )
@@ -332,14 +330,14 @@ fn opaque_adapters_preserve_batch_allocations_and_borrowed_storage() {
     drop(writes);
     drop(raw_writes);
 
-    let ((), cost) = measured(|| mounted.close_files(&mut files).unwrap());
-    let ((), raw_cost) = measured(|| raw.close_files(&mut raw_files).unwrap());
+    let ((), cost) = measured(|| mounted.vclose(&mut files).unwrap());
+    let ((), raw_cost) = measured(|| raw.vclose(&mut raw_files).unwrap());
     assert_eq!(cost, raw_cost);
     assert!(files.iter().all(|file| file.is_closed()));
     let mut buffers = [[0; 7]; 3];
     let mut raw_buffers = [[0; 7]; 3];
-    let reopened = mounted.open_batch(&requests).unwrap();
-    let raw_reopened = raw.open_batch(&requests).unwrap();
+    let reopened = mounted.vopen_ops(&requests).unwrap();
+    let raw_reopened = raw.vopen_ops(&requests).unwrap();
     let requests: Vec<_> = reopened
         .iter()
         .zip(&mut buffers)
@@ -350,9 +348,9 @@ fn opaque_adapters_preserve_batch_allocations_and_borrowed_storage() {
         .zip(&mut raw_buffers)
         .map(|(file, buffer)| vnfs::files::ReadOp::into(file, 0, buffer))
         .collect();
-    let (results, cost) = measured(|| mounted.read_batch(requests, Default::default()).unwrap());
+    let (results, cost) = measured(|| mounted.vread_ops(requests, Default::default()).unwrap());
     let (expected, raw_cost) = measured(|| {
-        vnfs::files::VfsiExt::read_batch(&raw, raw_requests, Default::default()).unwrap()
+        vnfs::files::VfsiExt::vread_ops(&raw, raw_requests, Default::default()).unwrap()
     });
     assert_eq!(results, expected);
     assert_eq!(
@@ -360,9 +358,9 @@ fn opaque_adapters_preserve_batch_allocations_and_borrowed_storage() {
         "READ_INTO projection must not allocate another request vector"
     );
     assert!(buffers.iter().all(|buffer| buffer == b"payload"));
-    mounted.close_files(reopened).unwrap();
+    mounted.vclose(reopened).unwrap();
     raw.vclose_owned(raw_reopened).unwrap();
-    mounted.remove_paths(&paths).unwrap();
+    mounted.vremove(&paths).unwrap();
 }
 
 #[test]
@@ -372,7 +370,7 @@ fn opaque_requests_preserve_owner_preflight_and_error_sources() {
     let other = Posix::new(root.path()).unwrap();
     owner.write("/a", b"original").unwrap();
     let mut file = owner
-        .open_with_options(
+        .open_with(
             "/a",
             vnfs::files::OpenOptions::new()
                 .with_read(true)
@@ -381,10 +379,10 @@ fn opaque_requests_preserve_owner_preflight_and_error_sources() {
         .unwrap();
     let (request, allocations) = measured(|| vnfs::files::WriteOp::at(&file, 0, b"changed"));
     assert_eq!(allocations, (0, 0));
-    assert!(other.write_batch([request], Default::default()).is_err());
+    assert!(other.vwrite_ops([request], Default::default()).is_err());
     assert_eq!(
         owner
-            .read_batch(
+            .vread_ops(
                 [vnfs::files::ReadOp::whole("/a")],
                 vnfs::files::ReadOptions::default()
             )
@@ -393,9 +391,9 @@ fn opaque_requests_preserve_owner_preflight_and_error_sources() {
             .unwrap(),
         b"original"
     );
-    assert!(other.close_files(std::slice::from_mut(&mut file)).is_err());
+    assert!(other.vclose(std::slice::from_mut(&mut file)).is_err());
     assert!(!file.is_closed());
-    owner.close_files(std::slice::from_mut(&mut file)).unwrap();
+    owner.vclose(std::slice::from_mut(&mut file)).unwrap();
     assert!(file.is_closed());
     let error = std::io::Read::read(&mut owner.std_io(&file), &mut [0; 1]).unwrap_err();
     assert_eq!(
@@ -422,7 +420,7 @@ fn handles_remain_send_sync_and_clients_remain_cheaply_cloneable() {
     assert_eq!(allocations, (0, 0), "client clone must share its backend");
     client.write("/shared", b"data").unwrap();
     let mut file = client.open("/shared").unwrap();
-    clone.close_files(std::slice::from_mut(&mut file)).unwrap();
+    clone.vclose(std::slice::from_mut(&mut file)).unwrap();
     assert!(
         file.is_closed(),
         "clones must retain the same ownership identity"

@@ -174,7 +174,7 @@ impl<F: HandleBackend> FsClient<F> {
 
 impl<F: VectorBackend> FsClient<F> {
     /// Acquire one independent owned handle per successful input.
-    pub(crate) fn vopen(&self, requests: &[OpenOp]) -> vfsi_core::VecResult<OpenFile<F>> {
+    pub(crate) fn vopen_native(&self, requests: &[OpenOp]) -> vfsi_core::VecResult<OpenFile<F>> {
         use vfsi_core::OpError;
         vfsi_core::internal::validate_open_requests(requests)?;
         if requests.is_empty() {
@@ -294,7 +294,7 @@ impl<F: VectorBackend> FsClient<F> {
 
     /// Close one native batch, preserving cleanup ownership per outcome.
     #[doc(hidden)]
-    pub fn vclose<'a>(
+    pub fn vclose_native<'a>(
         &self,
         files: impl IntoIterator<Item = &'a mut OpenFile<F>>,
     ) -> vfsi_core::VecResult<()>
@@ -346,7 +346,8 @@ impl<F: VectorBackend> FsClient<F> {
     #[doc(hidden)]
     pub fn vclose_owned(&self, mut files: Vec<OpenFile<F>>) -> Result<(), vfsi_core::IndexedError> {
         let expected = files.len();
-        vfsi_core::internal::collect_vec_result(self.vclose(&mut files), expected).map(|_| ())
+        vfsi_core::internal::collect_vec_result(self.vclose_native(&mut files), expected)
+            .map(|_| ())
     }
 }
 

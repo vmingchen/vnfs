@@ -1,5 +1,6 @@
 #![cfg(all(feature = "nfs", feature = "auto", target_os = "linux"))]
 
+use vnfs::ScalarExt;
 #[allow(dead_code)]
 #[path = "../examples/bulk_files.rs"]
 mod bulk_files;
@@ -38,11 +39,11 @@ fn bulk_roundtrip_cleanup_and_existing_directory_protection() -> Result<()> {
         [b"hello".to_vec(), b"world".to_vec()]
     );
     assert!(!root.path().join("fresh").exists());
-    fs.create_dir("/existing")?;
+    fs.mkdir("/existing")?;
     fs.write("/existing/precious", b"keep")?;
     assert!(bulk_files::run(&fs, "/existing").is_err());
     assert_eq!(
-        fs.read_batch(
+        fs.vread_ops(
             [vnfs::files::ReadOp::whole("/existing/precious")],
             vnfs::files::ReadOptions::default()
         )
@@ -62,7 +63,7 @@ fn bulk_roundtrip_cleanup_and_existing_directory_protection() -> Result<()> {
 fn handle_ranges_preserve_order_for_empty_short_and_large_files() -> Result<()> {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path())?;
-    fs.write_files(&[
+    fs.vwrite(&[
         ("/empty", &[][..]),
         ("/short", b"hello"),
         ("/large", &vec![42; 9000]),
@@ -96,7 +97,7 @@ fn directory_batches_and_no_follow_walk() -> Result<()> {
     let fs = Posix::new(root.path())?;
     fs.create_dir_all("/tree/sub")?;
     fs.write("/tree/sub/file", b"data")?;
-    fs.create_dir("/outside")?;
+    fs.mkdir("/outside")?;
     fs.write("/outside/hidden", b"outside")?;
     std::os::unix::fs::symlink(root.path().join("outside"), root.path().join("tree/link")).unwrap();
     assert_eq!(
@@ -110,7 +111,7 @@ fn directory_batches_and_no_follow_walk() -> Result<()> {
 fn directory_example_propagates_cohort_and_tree_failures() -> Result<()> {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path())?;
-    fs.create_dir("/tree")?;
+    fs.mkdir("/tree")?;
     fs.write("/tree/file", b"keep")?;
     for (paths, tree) in [
         (vec!["/missing".to_owned()], "/tree"),
@@ -172,7 +173,7 @@ fn canonical_workflows_on_nfsv41_and_nfsv42() -> Result<()> {
             let file = fs.open(&paths[0])?;
             let mut buffer = [0; 4];
             let mixed = fs
-                .read_batch(
+                .vread_ops(
                     [
                         vnfs::files::ReadOp::whole(&paths[2]),
                         vnfs::files::ReadOp::range(&file, 10, 3),

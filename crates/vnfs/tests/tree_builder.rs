@@ -1,5 +1,6 @@
 #![cfg(all(feature = "auto", target_os = "linux"))]
 
+use vnfs::ScalarExt;
 use vnfs::error::ErrorKind;
 use vnfs::files::Vfsi;
 use vnfs::files::VfsiExt;
@@ -28,7 +29,7 @@ fn duplicate_directories_do_not_consume_planned_entry_slots() {
         .unwrap();
     assert_eq!(
         client
-            .read_batch(
+            .vread_ops(
                 [vnfs::files::ReadOp::whole("/with-file/a/file")],
                 vnfs::files::ReadOptions::default()
             )
@@ -104,7 +105,7 @@ fn builds_nested_binary_empty_and_directory_entries_without_implicit_cleanup() {
     assert_eq!(tree.root(), std::path::Path::new("/fixture"));
     assert_eq!(
         client
-            .read_batch(
+            .vread_ops(
                 [vnfs::files::ReadOp::whole("/fixture/config/app.conf")],
                 vnfs::files::ReadOptions::default()
             )
@@ -116,7 +117,7 @@ fn builds_nested_binary_empty_and_directory_entries_without_implicit_cleanup() {
     );
     assert_eq!(
         client
-            .read_batch(
+            .vread_ops(
                 [vnfs::files::ReadOp::whole("/fixture/data/blob")],
                 vnfs::files::ReadOptions::default()
             )
@@ -128,7 +129,7 @@ fn builds_nested_binary_empty_and_directory_entries_without_implicit_cleanup() {
     );
     assert!(
         client
-            .read_batch(
+            .vread_ops(
                 [vnfs::files::ReadOp::whole("/fixture/logs/app.log")],
                 vnfs::files::ReadOptions::default()
             )
@@ -211,7 +212,7 @@ fn budgets_include_implicit_directories_payloads_and_planned_path_bytes() {
         .unwrap();
     assert_eq!(
         client
-            .read_batch(
+            .vread_ops(
                 [vnfs::files::ReadOp::whole("/fixture/f")],
                 vnfs::files::ReadOptions::default()
             )
@@ -228,7 +229,7 @@ fn existing_root_is_not_overwritten_or_cleaned_up_even_if_it_is_a_symlink() {
     use std::os::unix::fs::symlink;
     let temp = tempfile::tempdir().unwrap();
     let client = Posix::new(temp.path()).unwrap();
-    client.create_dir("/existing").unwrap();
+    client.mkdir("/existing").unwrap();
     client.write("/existing/keep", b"original").unwrap();
     symlink("existing", temp.path().join("link")).unwrap();
     for root in ["/existing", "/link"] {
@@ -240,7 +241,7 @@ fn existing_root_is_not_overwritten_or_cleaned_up_even_if_it_is_a_symlink() {
         );
         assert_eq!(
             client
-                .read_batch(
+                .vread_ops(
                     [vnfs::files::ReadOp::whole("/existing/keep")],
                     vnfs::files::ReadOptions::default()
                 )
@@ -271,9 +272,9 @@ fn empty_tree_and_missing_root_parent_have_explicit_semantics() {
 fn bulk_directory_creation_preserves_error_context_and_independent_successes() {
     let temp = tempfile::tempdir().unwrap();
     let client = Posix::new(temp.path()).unwrap();
-    client.create_dir("/taken").unwrap();
+    client.mkdir("/taken").unwrap();
     let error = client
-        .vmkdir(&[
+        .vmkdir_ops_each(&[
             vnfs::directory::CreateDirOp::new("/first", 0o777),
             vnfs::directory::CreateDirOp::new("/taken", 0o777),
             vnfs::directory::CreateDirOp::new("/last", 0o777),
@@ -294,7 +295,7 @@ fn bulk_directory_creation_preserves_error_context_and_independent_successes() {
     assert!(temp.path().join("last").is_dir());
     assert!(
         client
-            .vmkdir(&[
+            .vmkdir_ops_each(&[
                 vnfs::directory::CreateDirOp::new("/duplicate", 0o777),
                 vnfs::directory::CreateDirOp::new("/duplicate", 0o777)
             ])
@@ -310,7 +311,7 @@ fn bulk_directory_creation_preserves_error_context_and_independent_successes() {
         "only the duplicate input is rejected"
     );
     client
-        .vmkdir(&[] as &[vfsi_core::CreateDirOp<&str>])
+        .vmkdir_ops_each(&[] as &[vfsi_core::CreateDirOp<&str>])
         .unwrap();
 }
 
@@ -325,7 +326,7 @@ fn routed_client_supports_the_same_builder_and_directory_preflight() {
         .unwrap();
     assert_eq!(
         client
-            .read_batch(
+            .vread_ops(
                 [
                     vnfs::files::ReadOp::whole("/fixture/a/file"),
                     vnfs::files::ReadOp::whole("/fixture/b/file")
@@ -340,7 +341,7 @@ fn routed_client_supports_the_same_builder_and_directory_preflight() {
     );
     assert!(
         client
-            .vmkdir(&[
+            .vmkdir_ops_each(&[
                 vnfs::directory::CreateDirOp::new("/duplicate", 0o777),
                 vnfs::directory::CreateDirOp::new("/duplicate", 0o777)
             ])
@@ -356,7 +357,7 @@ fn routed_client_supports_the_same_builder_and_directory_preflight() {
         "only the duplicate input is rejected"
     );
     client
-        .vmkdir(&[] as &[vfsi_core::CreateDirOp<&str>])
+        .vmkdir_ops_each(&[] as &[vfsi_core::CreateDirOp<&str>])
         .unwrap();
     client.remove_tree(tree.root()).unwrap();
 }

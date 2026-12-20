@@ -1,5 +1,6 @@
 use std::ops::ControlFlow;
-use vnfs::files::{Vfsi, VfsiExt};
+use vnfs::ScalarExt;
+use vnfs::files::Vfsi;
 use vnfs::nfs::Nfs;
 
 pub fn run(fs: &impl Vfsi, path: &str) -> vnfs::Result<u64> {

@@ -9,7 +9,7 @@
 //! A positive short read is progress, not proof of EOF. Local reads report EOF
 //! only after a nonempty request returns no bytes, without extra metadata probes.
 //! Writes are buffered and report `stable = false`; request durability explicitly
-//! with `Vfsi::vfsync`.
+//! with `Vfsi::vfsync_each`.
 //!
 //! Absolute paths start at the configured root. Lexical normalization
 //! clamps `..` at that root. On Linux, an absolute symlink target such as
@@ -23,7 +23,7 @@
 //! held directory descriptors, closing symlink-swap races as well as lexical
 //! escapes. This requires Linux 5.6 or newer and a mounted `/proc` filesystem.
 
-pub use vfsi_core::{Vfsi, VfsiExt, api, native_status, transport_kind};
+pub use vfsi_core::{ScalarExt, Vfsi, VfsiExt, api, native_status, transport_kind};
 pub use vfsi_sync::FsClient;
 
 #[cfg(doctest)]

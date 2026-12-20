@@ -1077,16 +1077,16 @@ pub fn run_pruning_suite(
 ) {
     use crate::api::{CreateDirOp, DepthLimit, ListDirControl};
     use std::collections::HashSet;
-    fixture_fs.create_dir(base).unwrap();
+    fixture_fs.mkdir(base).unwrap();
     let roots = [format!("{base}/a"), format!("{base}/b")];
     for root in &roots {
-        fixture_fs.create_dir(root).unwrap();
+        fixture_fs.mkdir(root).unwrap();
     }
     let children: Vec<_> = (0..270)
         .map(|i| PathBuf::from(format!("{}/d{i:03}", roots[0])))
         .collect();
     fixture_fs
-        .vmkdir(
+        .vmkdir_ops_each(
             &children
                 .iter()
                 .map(|path| CreateDirOp::new(path, 0o777))
@@ -1377,7 +1377,7 @@ pub fn public_read_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &s
     let one = format!("{directory}/one");
     let two = format!("{directory}/two");
     let missing = format!("{directory}/missing");
-    fs.write_files(&[(&one, b"abcd".as_slice()), (&two, b"efgh")])
+    fs.vwrite(&[(&one, b"abcd".as_slice()), (&two, b"efgh")])
         .unwrap();
     let live = fs.open(&one).unwrap();
     let mut closed = fs.open(&two).unwrap();
@@ -1386,7 +1386,7 @@ pub fn public_read_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &s
     let mut rejected = [99; 2];
     let mut valid = [99; 2];
     let outcomes = fs
-        .vread(
+        .vread_ops_each(
             [
                 ReadOp::whole(&one),
                 ReadOp::into(&closed, 0, &mut rejected),
@@ -1424,7 +1424,7 @@ pub fn public_read_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &s
     let _: &std::io::Error = missing_error.cause();
     let mut rejected = [99; 2];
     let error = fs
-        .read_batch(
+        .vread_ops(
             [
                 ReadOp::whole(&missing),
                 ReadOp::into(&foreign, 0, &mut rejected),
@@ -1441,7 +1441,7 @@ pub fn public_read_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &s
     assert_eq!(rejected, [99; 2]);
     let mut untouched = [99; 2];
     let error = fs
-        .vread(
+        .vread_ops_each(
             [
                 ReadOp::whole(&one),
                 ReadOp::into(&live, 0, &mut untouched),
@@ -1453,7 +1453,11 @@ pub fn public_read_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &s
     assert_eq!(vfsi_core::internal::errors::to_errno(&(error)), libc::EFBIG);
     let _: &std::io::Error = &error;
     assert_eq!(untouched, [99; 2]);
-    assert!(fs.vread([], ReadOptions::new()).unwrap().is_empty());
+    assert!(
+        fs.vread_ops_each([], ReadOptions::new())
+            .unwrap()
+            .is_empty()
+    );
     live.close().unwrap();
     foreign.close().unwrap();
 }
@@ -1469,10 +1473,10 @@ pub fn public_sync_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &s
         format!("{directory}/sync-one"),
         format!("{directory}/sync-two"),
     ];
-    fs.write_files(&[(&paths[0], b"one".as_slice()), (&paths[1], b"two")])
+    fs.vwrite(&[(&paths[0], b"one".as_slice()), (&paths[1], b"two")])
         .unwrap();
     let files = fs
-        .open_files_with_options(
+        .vopen_with(
             &paths,
             vfsi_core::api::OpenOptions::new()
                 .with_read(true)
@@ -1482,7 +1486,7 @@ pub fn public_sync_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &s
     let mut closed = fs.open(&paths[0]).unwrap();
     closed.try_close().unwrap();
     let foreign = other
-        .open_with_options(
+        .open_with(
             &paths[1],
             vfsi_core::api::OpenOptions::new()
                 .with_read(true)
@@ -1491,7 +1495,7 @@ pub fn public_sync_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &s
         .unwrap();
     for mode in [SyncMode::Data, SyncMode::All] {
         let outcomes = fs
-            .vfsync(&[&files[0], &closed, &files[1], &foreign], mode)
+            .vfsync_each(&[&files[0], &closed, &files[1], &foreign], mode)
             .unwrap();
         assert_eq!(outcomes.len(), 4);
         assert!(outcomes[0].is_ok() && outcomes[2].is_ok());
@@ -1501,11 +1505,11 @@ pub fn public_sync_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &s
             let _: &std::io::Error = error.cause();
             assert!(error.progress().is_none());
         }
-        let error = fs.sync_files(&[&foreign, &files[0]], mode).unwrap_err();
+        let error = fs.vfsync(&[&foreign, &files[0]], mode).unwrap_err();
         assert_eq!(error.index(), Some(0));
-        assert!(fs.vfsync(&[], mode).unwrap().is_empty());
+        assert!(fs.vfsync_each(&[], mode).unwrap().is_empty());
     }
-    fs.close_files(files).unwrap();
+    fs.vclose(files).unwrap();
     foreign.close().unwrap();
 }
 
@@ -1525,7 +1529,7 @@ pub fn public_close_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &
         closed,
         fs.open(&path).unwrap(),
     ];
-    let outcomes = fs.vclose(&mut files).unwrap();
+    let outcomes = fs.vclose_each(&mut files).unwrap();
     assert_eq!(outcomes.len(), 4);
     assert!(outcomes[0].is_ok() && outcomes[2].is_ok() && outcomes[3].is_ok());
     let error = outcomes[1].as_ref().unwrap_err();
@@ -1539,18 +1543,23 @@ pub fn public_close_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &
             .collect::<Vec<_>>(),
         [true, false, true, true]
     );
-    let error = fs.close_files(&mut files).unwrap_err();
+    let error = fs.vclose(&mut files).unwrap_err();
     assert_eq!(error.index(), Some(1));
     files[1].try_close().unwrap();
     // Closed foreign handles still fail ownership validation.
-    let outcomes = fs.vclose(&mut files).unwrap();
+    let outcomes = fs.vclose_each(&mut files).unwrap();
     assert!(outcomes[0].is_ok() && outcomes[2].is_ok() && outcomes[3].is_ok());
     assert_eq!(
         outcomes[1].as_ref().unwrap_err().state(),
         FailureState::NotAttempted
     );
-    assert!(other.vclose(std::slice::from_mut(&mut files[1])).unwrap()[0].is_ok());
-    assert!(fs.vclose(&mut []).unwrap().is_empty());
+    assert!(
+        other
+            .vclose_each(std::slice::from_mut(&mut files[1]))
+            .unwrap()[0]
+            .is_ok()
+    );
+    assert!(fs.vclose_each(&mut []).unwrap().is_empty());
 }
 
 fn public_owned_open_outcomes<F: vfsi_core::Vfsi>(fs: &F, directory: &str) {
@@ -1563,13 +1572,13 @@ fn public_owned_open_outcomes<F: vfsi_core::Vfsi>(fs: &F, directory: &str) {
         format!("{directory}/absent/entry"),
         format!("{directory}/open-last"),
     ];
-    fs.write_files(&[(&paths[0], b"first".as_slice()), (&paths[2], b"last")])
+    fs.vwrite(&[(&paths[0], b"first".as_slice()), (&paths[2], b"last")])
         .unwrap();
     let requests: Vec<_> = paths
         .iter()
         .map(|path| OpenOp::new(path, OpenFlags::READ))
         .collect();
-    let outcomes = fs.vopen(&requests).unwrap();
+    let outcomes = fs.vopen_ops_each(&requests).unwrap();
     assert_eq!(outcomes.len(), 3);
     assert!(outcomes[0].is_ok() && outcomes[2].is_ok());
     let error = outcomes[1].as_ref().err().expect("missing input fails");
@@ -1583,20 +1592,20 @@ fn public_owned_open_outcomes<F: vfsi_core::Vfsi>(fs: &F, directory: &str) {
     assert_eq!(files[0].path(), std::path::Path::new(&paths[0]));
     assert_eq!(files[1].path(), std::path::Path::new(&paths[2]));
     let reads = fs
-        .read_batch(
+        .vread_ops(
             files.iter().map(|file| ReadOp::range(file, 0, 5)),
             ReadOptions::new(),
         )
         .unwrap();
     assert_eq!(reads[0].data().unwrap(), b"first");
     assert_eq!(reads[1].data().unwrap(), b"last");
-    fs.close_files(files).unwrap();
+    fs.vclose(files).unwrap();
     let error = fs
-        .open_batch(&requests)
+        .vopen_ops(&requests)
         .err()
         .expect("strict open must fail");
     assert_eq!(error.index(), Some(1));
-    assert!(fs.vopen(&[]).unwrap().is_empty());
+    assert!(fs.vopen_ops_each(&[]).unwrap().is_empty());
 }
 
 /// Direct native WRITE outcomes: path errors, rejected descriptors, actual
@@ -1716,14 +1725,14 @@ pub fn public_write_outcomes<F: vfsi_core::Vfsi>(
     let one = format!("{directory}/one");
     let two = format!("{directory}/two");
     let protected = format!("{directory}/readonly");
-    fs.write_files(&[
+    fs.vwrite(&[
         (&one, b"abcd".as_slice()),
         (&two, b"efgh"),
         (&protected, b"safe"),
     ])
     .unwrap();
     let files = fs
-        .open_batch(&[
+        .vopen_ops(&[
             OpenOp::new(&one, OpenFlags::READ | OpenFlags::WRITE),
             OpenOp::new(&two, OpenFlags::READ | OpenFlags::WRITE),
         ])
@@ -1734,7 +1743,7 @@ pub fn public_write_outcomes<F: vfsi_core::Vfsi>(
     let foreign = other.open(&two).unwrap();
     for complete in [false, true] {
         let results = fs
-            .vwrite(
+            .vwrite_ops_each(
                 [
                     WriteOp::at(&files[0], 1, b"AB"),
                     WriteOp::at(&closed, 0, b"closed"),
@@ -1770,17 +1779,17 @@ pub fn public_write_outcomes<F: vfsi_core::Vfsi>(
         let _: &std::io::Error = error.cause();
         assert!(error.progress().is_none());
         assert!(
-            fs.vwrite([], WriteOptions::new().with_write_all(complete))
+            fs.vwrite_ops_each([], WriteOptions::new().with_write_all(complete))
                 .unwrap()
                 .is_empty()
         );
     }
     assert_eq!(
-        fs.read_files(&[&one, &two, &protected]).unwrap(),
+        fs.vread(&[&one, &two, &protected]).unwrap(),
         [b"aABd".to_vec(), b"efCDEF".to_vec(), b"safe".to_vec()]
     );
     let error = fs
-        .write_batch(
+        .vwrite_ops(
             [
                 WriteOp::at(&files[0], 10, b"x"),
                 WriteOp::at(&readonly, 0, b"!"),
@@ -1790,7 +1799,7 @@ pub fn public_write_outcomes<F: vfsi_core::Vfsi>(
         )
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
-    let data = fs.read_files(&[&one, &two]).unwrap();
+    let data = fs.vread(&[&one, &two]).unwrap();
     assert_eq!(
         data[0][10], b'x',
         "strict collection does not undo healthy inputs"
@@ -1800,7 +1809,7 @@ pub fn public_write_outcomes<F: vfsi_core::Vfsi>(
         "strict collection does not suppress a later healthy input"
     );
     assert_eq!(fs.read(&protected).unwrap(), b"safe");
-    fs.close_files(files).unwrap();
+    fs.vclose(files).unwrap();
     readonly.close().unwrap();
     foreign.close().unwrap();
 }

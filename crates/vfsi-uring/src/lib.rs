@@ -20,7 +20,7 @@
 //! there is no silent fallback to a different backend.
 #![cfg(target_os = "linux")]
 
-pub use vfsi_core::{Vfsi, VfsiExt, api, native_status, transport_kind};
+pub use vfsi_core::{ScalarExt, Vfsi, VfsiExt, api, native_status, transport_kind};
 pub use vfsi_sync::FsClient;
 
 #[cfg(doctest)]

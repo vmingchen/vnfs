@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
-/// Creation, synchronization and publication policy for [`VfsiExt::replace_with_options`].
+/// Creation, synchronization and publication policy for [`ScalarExt::replace_with`](crate::ScalarExt::replace_with).
 ///
 /// By default the new file requests mode `0o600`, skips explicit sync and
 /// replaces an existing destination. The old file's metadata is not copied.
@@ -94,7 +94,7 @@ fn temp_prefix() -> String {
 
 fn cleanup(fs: &(impl Vfsi + ?Sized), paths: &[&Path]) {
     if !paths.is_empty() {
-        let _ = fs.vremove(paths, RemoveOptions::new());
+        let _ = fs.vremove_each(paths, RemoveOptions::new());
     }
 }
 
@@ -147,12 +147,12 @@ pub(super) fn replace_files<F: Vfsi + ?Sized, P: AsRef<Path>, B: AsRef<[u8]>>(
             .mode(options.permissions.mode())
     });
     let opened = fs
-        .vopen(requests.as_slice())
+        .vopen_ops_each(requests.as_slice())
         .map_err(IndexedError::unattributed)?;
     drop(requests);
     if opened.len() != entries.len() {
         // A malformed reply cannot establish which names we own.
-        let _ = fs.close_files(opened.into_iter().flatten().collect::<Vec<_>>());
+        let _ = fs.vclose(opened.into_iter().flatten().collect::<Vec<_>>());
         return Err(IndexedError::unattributed(
             crate::internal::errors::invalid_reply("invalid replacement open count"),
         ));
@@ -179,14 +179,14 @@ pub(super) fn replace_files<F: Vfsi + ?Sized, P: AsRef<Path>, B: AsRef<[u8]>>(
         None => {
             super::extensions::write_open_files(fs, &files, entries).and_then(|()| {
                 match options.sync {
-                    Some(mode) => fs.sync_files(&files.iter().collect::<Vec<_>>(), mode),
+                    Some(mode) => fs.vfsync(&files.iter().collect::<Vec<_>>(), mode),
                     None => Ok(()),
                 }
             })
         }
     };
     // Always close before publishing or attempting cleanup.
-    let closed = fs.close_files(files);
+    let closed = fs.vclose(files);
     if let Err(error) = prepared.and(closed) {
         cleanup(fs, &owned);
         return Err(context(error));
@@ -198,7 +198,7 @@ pub(super) fn replace_files<F: Vfsi + ?Sized, P: AsRef<Path>, B: AsRef<[u8]>>(
     } else {
         RenameMode::NoReplace
     };
-    let results = fs.vrename(pairs, mode);
+    let results = fs.vrename_each(pairs, mode);
     match &results {
         Err(_) => cleanup(fs, &owned), // rejected before dispatch
         Ok(outcomes) if outcomes.len() == pairs.len() => {

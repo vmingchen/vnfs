@@ -12,8 +12,8 @@ pub const DEFAULT_READ_ALLV_MAX_TOTAL_BYTES: usize = DEFAULT_READ_MAX_BYTES;
 
 /// Limit the size of each chunk delivered by a streaming read.
 ///
-/// Use the same options for one file with [`VfsiExt::stream_with_options`]
-/// or several files with [`VfsiExt::stream_files_with_options`] or [`Vfsi::vstream`].
+/// Use the same options for one file with [`ScalarExt::stream_with`]
+/// or several files with [`VfsiExt::vstream_with`] or [`Vfsi::vstream_each`].
 /// The limit applies to each callback, so a stream can deliver a file larger
 /// than the chunk size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,7 +168,7 @@ pub struct ResourceLimits {
     /// Not a process-memory cap. Collecting reads through `VfsiExt::std_io`
     /// enforce this budget; explicit caller buffers remain caller-managed.
     max_read_bytes: usize,
-    /// Default chunk size for `stream` and `stream_files`.
+    /// Default chunk size for `stream` and `vstream`.
     stream_chunk_bytes: std::num::NonZeroUsize,
     /// Aggregate entries delivered/collected by a directory call or tree walk.
     max_directory_entries: usize,

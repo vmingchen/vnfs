@@ -2,6 +2,7 @@ use super::routing::{MountSpec, parse_mount};
 use super::*;
 use crate::ListDirOptions;
 use crate::Vfsi;
+use crate::{ScalarExt, VfsiExt};
 use std::io::Read;
 use vfsi_nfs::mount::decode_mount_field;
 use vfsi_sync::DEFAULT_READ_ALLV_MAX_TOTAL_BYTES;
@@ -43,10 +44,10 @@ fn auto_empty_batches_do_not_read_mounts() {
     let client = Auto::new(root.path()).unwrap();
     let reads = &routing::MOUNT_INFO_READS;
     let before = reads.get();
-    assert!(client.vopen(&[]).unwrap().is_empty());
+    assert!(client.vopen_ops_each(&[]).unwrap().is_empty());
     assert!(
         client
-            .vcopy(&[] as &[(&str, &str)], vfsi_core::api::CopyOptions::new())
+            .vcopy_each(&[] as &[(&str, &str)], vfsi_core::api::CopyOptions::new())
             .unwrap()
             .is_empty()
     );
@@ -61,7 +62,7 @@ fn auto_public_continuation_does_not_rediscover_mounts() {
     let client = Auto::new(root.path()).unwrap();
     let options = ListDirOptions::new().with_page_size(std::num::NonZeroUsize::MIN);
     let mut first = client
-        .vlistdir_pages(&["/"], vec![None], options)
+        .vlist_pages_each(&["/"], vec![None], options)
         .unwrap()
         .remove(0)
         .unwrap();
@@ -69,7 +70,7 @@ fn auto_public_continuation_does_not_rediscover_mounts() {
     let continuation = first.continuation.take().unwrap();
     let before = routing::MOUNT_INFO_READS.get();
     let second = client
-        .vlistdir_pages(&["/"], vec![Some(continuation)], options)
+        .vlist_pages_each(&["/"], vec![Some(continuation)], options)
         .unwrap()
         .remove(0)
         .unwrap();
@@ -80,13 +81,13 @@ fn auto_public_continuation_does_not_rediscover_mounts() {
 
 #[test]
 fn auto_metadata_routes_only_admitted_path_operands() {
-    use crate::{AttrsOptions, SetAttrsOp, Target, VfsiExt};
+    use crate::{AttrsOptions, SetAttrsOp, Target};
     use vfsi_core::FailureState;
     let root = tempfile::tempdir().unwrap();
     let client = Auto::new(root.path()).unwrap();
     client.write("/file", b"contents").unwrap();
     let file = client
-        .open_with_options(
+        .open_with(
             "/file",
             crate::files::OpenOptions::from_flags(crate::files::OpenFlags::WRITE),
         )
@@ -95,20 +96,22 @@ fn auto_metadata_routes_only_admitted_path_operands() {
     let before = reads.get();
 
     client
-        .vgetattrs(&[Target::file(&file)], AttrsOptions::new())
+        .vattrs_each(&[Target::file(&file)], AttrsOptions::new())
         .unwrap()[0]
         .as_ref()
         .unwrap();
-    client.vstatfs(&[Target::file(&file)]).unwrap()[0]
+    client
+        .vfilesystem_stats_each(&[Target::file(&file)])
+        .unwrap()[0]
         .as_ref()
         .unwrap();
     client
-        .vsetattrs(&[SetAttrsOp::new(Target::file(&file)).len(5)])
+        .vset_attrs_ops_each(&[SetAttrsOp::new(Target::file(&file)).len(5)])
         .unwrap()[0]
         .as_ref()
         .unwrap();
     let invalid = SetAttrsOp::new(Target::path(&"/invalid")).uid(u32::MAX);
-    let result = client.vsetattrs(&[invalid]).unwrap();
+    let result = client.vset_attrs_ops_each(&[invalid]).unwrap();
     let error = result[0].as_ref().unwrap_err();
     assert_eq!(error.state(), FailureState::NotAttempted);
     assert_eq!(error.cause().kind(), std::io::ErrorKind::InvalidInput);
@@ -119,7 +122,7 @@ fn auto_metadata_routes_only_admitted_path_operands() {
     assert_eq!(reads.get(), before);
 
     let results = client
-        .vsetattrs(&[
+        .vset_attrs_ops_each(&[
             SetAttrsOp::new(Target::path(&"/file")).len(3),
             invalid,
             SetAttrsOp::new(Target::file(&file)).len(2),
@@ -183,10 +186,10 @@ fn require_live_direct_route(client: &Auto, path: &Path) {
 
 #[test]
 fn child_seeds_recheck_routing_and_keep_owner_validation() {
-    use crate::{Attributes, VfsiExt};
+    use crate::Attributes;
     let root = tempfile::tempdir().unwrap();
     let client = Auto::new(root.path()).unwrap();
-    client.create_dir("/dir").unwrap();
+    client.mkdir("/dir").unwrap();
     client.write("/dir/a", b"x").unwrap();
     client.write("/dir/b", b"x").unwrap();
     for reroute in [false, true] {
@@ -314,7 +317,7 @@ fn live_retained_directory_cursor_rechecks_filesystem_credentials() {
         .as_nanos();
     let path = PathBuf::from(format!("/auto-cursor-auth-{}-{nonce}", std::process::id()));
     remote
-        .vmkdir(&[crate::CreateDirOp::new(&path, 0o700)])
+        .vmkdir_ops_each(&[crate::CreateDirOp::new(&path, 0o700)])
         .and_then(|outcomes| {
             let count = outcomes.len();
             vfsi_core::internal::collect_vec_result(Ok(outcomes), count)
@@ -474,20 +477,20 @@ fn routed_pages_enforce_public_budgets_and_pin_cursor_ownership() {
     use crate::{Attributes, ListDirOptions, VfsiExt};
     let root = tempfile::tempdir().unwrap();
     let client = Auto::new(root.path()).unwrap();
-    client.create_dir("/dir").unwrap();
-    client.create_dir("/other").unwrap();
+    client.mkdir("/dir").unwrap();
+    client.mkdir("/other").unwrap();
     client.write("/dir/a", b"x").unwrap();
     client.write("/dir/b", b"x").unwrap();
     assert_eq!(
         client
-            .list_dirs_with_options(&["/dir"], ListDirOptions::new().with_max_path_bytes(12))
+            .vlist_with(&["/dir"], ListDirOptions::new().with_max_path_bytes(12))
             .unwrap()[0]
             .entries
             .len(),
         2
     );
     let error = client
-        .list_dirs_with_options(&["/dir"], ListDirOptions::new().with_max_path_bytes(11))
+        .vlist_with(&["/dir"], ListDirOptions::new().with_max_path_bytes(11))
         .unwrap_err();
     assert_eq!(error.cause().kind(), crate::ErrorKind::FileTooLarge);
     assert_eq!(error.index(), Some(0));
@@ -746,7 +749,7 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
     let client = Auto::new(&root).unwrap();
     assert_eq!(client.route_for("/file"), AutoRoute::Posix);
     let files = client
-        .open_batch(&[
+        .vopen_ops(&[
             OpenOp::new(
                 "/one",
                 OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE,
@@ -758,7 +761,7 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
         ])
         .unwrap();
     client
-        .write_batch(
+        .vwrite_ops(
             [
                 crate::WriteOp::at(&files[0], 0, b"one"),
                 crate::WriteOp::at(&files[1], 0, b"two"),
@@ -767,7 +770,7 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
         )
         .unwrap();
     let reads = client
-        .read_batch(
+        .vread_ops(
             [
                 crate::ReadOp::range(&files[0], 0, 3),
                 crate::ReadOp::range(&files[1], 0, 3),
@@ -780,7 +783,7 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
     std::os::unix::fs::symlink("one", root.join("link")).unwrap();
     let metadata = client
         .mounted
-        .attrs_targets_with_options(
+        .vattrs_with(
             &[Path::new("/one"), Path::new("/link")],
             crate::AttrsOptions::new().with_follow_final_symlink(false),
         )
@@ -789,7 +792,7 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
     assert_eq!(metadata[1].file_type(), crate::FileType::Symlink);
     let error = client
         .mounted
-        .attrs_targets_with_options(
+        .vattrs_with(
             &[Path::new("/one"), Path::new("/missing")],
             crate::AttrsOptions::new().with_follow_final_symlink(false),
         )
@@ -800,14 +803,14 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
         .with_limits(ResourceLimits::new().with_max_read_bytes(5));
     let tiny_file = tiny.open("/one").unwrap();
     let error = tiny
-        .read_batch(
+        .vread_ops(
             [crate::ReadOp::range(&tiny_file, 0, 6)],
             crate::ReadOptions::default(),
         )
         .unwrap_err();
     assert_eq!(crate::test_native_code(error.cause()), libc::EFBIG as u32);
     assert_eq!(
-        tiny.read_batch(
+        tiny.vread_ops(
             [crate::ReadOp::range(&tiny_file, 0, 3)],
             crate::ReadOptions::default()
         )
@@ -818,7 +821,7 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
     );
     tiny_file.close().unwrap();
     let error = client
-        .read_batch(
+        .vread_ops(
             [crate::ReadOp::range(
                 &files[0],
                 0,
@@ -828,7 +831,7 @@ fn local_paths_stay_mounted_and_open_file_roundtrips() {
         )
         .unwrap_err();
     assert_eq!(crate::test_native_code(error.cause()), libc::EFBIG as u32);
-    client.close_files(files).unwrap();
+    client.vclose(files).unwrap();
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -845,7 +848,7 @@ fn strict_write_all_collection_retains_healthy_effects_around_local_rejection() 
         client.write("/first", b"original").unwrap();
         client.write("/second", b"original").unwrap();
         let mut files = client
-            .open_batch(
+            .vopen_ops(
                 &["/first", "/second"]
                     .map(|path| OpenOp::new(path, OpenFlags::READ | OpenFlags::WRITE)),
             )
@@ -854,7 +857,7 @@ fn strict_write_all_collection_retains_healthy_effects_around_local_rejection() 
             files[1].try_close().unwrap();
         }
         let error = client
-            .write_batch(
+            .vwrite_ops(
                 [
                     crate::WriteOp::at(&files[0], 0, b"changed"),
                     crate::WriteOp::at(
@@ -867,7 +870,7 @@ fn strict_write_all_collection_retains_healthy_effects_around_local_rejection() 
             )
             .unwrap_err();
         let first = client.read("/first").unwrap();
-        client.close_files(&mut files).unwrap();
+        client.vclose(&mut files).unwrap();
         assert_eq!(first, b"changedl");
         assert_eq!(error.index(), Some(1));
         assert_eq!(
@@ -935,7 +938,7 @@ fn live_dangling_symlink_keeps_kernel_routing() {
 
     let preserve_link = crate::files::CopyOptions::new().with_follow_source_symlinks(false);
     client
-        .vcopy(&[("link", "copied-link")], preserve_link)
+        .vcopy_each(&[("link", "copied-link")], preserve_link)
         .unwrap()
         .remove(0)
         .unwrap();
@@ -952,7 +955,7 @@ fn live_dangling_symlink_keeps_kernel_routing() {
     fs::write(fixture.path().join("file"), b"payload").unwrap();
     require_live_direct_route(&client, Path::new("file"));
     client
-        .vcopy(&[("file", "link")], Default::default())
+        .vcopy_each(&[("file", "link")], Default::default())
         .unwrap()
         .remove(0)
         .unwrap();
@@ -964,7 +967,7 @@ fn live_dangling_symlink_keeps_kernel_routing() {
     fs::write(fixture.path().join("file"), b"second!").unwrap();
     for pair in [("file", "link"), ("link", "copied-target")] {
         client
-            .vcopy(&[pair], Default::default())
+            .vcopy_each(&[pair], Default::default())
             .unwrap()
             .remove(0)
             .unwrap();
@@ -988,7 +991,7 @@ fn live_dangling_symlink_keeps_kernel_routing() {
     fs::create_dir_all(rooted_target.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&host_target, fixture.path().join("rooted-link")).unwrap();
     client
-        .vcopy(&[("file", "rooted-link")], Default::default())
+        .vcopy_each(&[("file", "rooted-link")], Default::default())
         .unwrap()
         .remove(0)
         .unwrap();
@@ -1016,7 +1019,7 @@ fn live_dangling_symlink_keeps_kernel_routing() {
         "root-parent-link",
     ] {
         client
-            .vcopy(&[("file", target)], Default::default())
+            .vcopy_each(&[("file", target)], Default::default())
             .unwrap()
             .remove(0)
             .unwrap();
@@ -1046,7 +1049,7 @@ fn live_dangling_symlink_keeps_kernel_routing() {
         ("file", "via-ancestor"),
     ] {
         client
-            .vcopy(&[(from, to)], Default::default())
+            .vcopy_each(&[(from, to)], Default::default())
             .unwrap()
             .remove(0)
             .unwrap();
@@ -1059,7 +1062,7 @@ fn live_dangling_symlink_keeps_kernel_routing() {
     );
     std::os::unix::fs::symlink("destination", real.join("source-link")).unwrap();
     client
-        .vcopy(&[("alias/source-link", "preserved-link")], preserve_link)
+        .vcopy_each(&[("alias/source-link", "preserved-link")], preserve_link)
         .unwrap()
         .remove(0)
         .unwrap();
@@ -1077,14 +1080,14 @@ fn live_dangling_symlink_keeps_kernel_routing() {
     assert!(!host_client.mounted_path_on_route(&off_mount, true, &mount_table, &source.route));
     let source_link = fixture.path().join("preserved-link");
     let existing = host_client
-        .vcopy(&[(&source_link, &off_mount)], preserve_link)
+        .vcopy_each(&[(&source_link, &off_mount)], preserve_link)
         .unwrap()
         .remove(0)
         .unwrap_err();
     assert_eq!(existing.state(), vfsi_core::FailureState::NotAttempted);
     assert_eq!(existing.cause().kind(), io::ErrorKind::AlreadyExists);
     let cross_mount = host_client
-        .vcopy(&[(&fixture.path().join("file"), &off_mount)], preserve_link)
+        .vcopy_each(&[(&fixture.path().join("file"), &off_mount)], preserve_link)
         .unwrap()
         .remove(0)
         .unwrap_err();
@@ -1098,7 +1101,7 @@ fn live_dangling_symlink_keeps_kernel_routing() {
     let outside = off_mount_ancestor.join("missing");
     let origin = fixture.path().join("file");
     let result = host_client
-        .vcopy(&[(&origin, &outside)], Default::default())
+        .vcopy_each(&[(&origin, &outside)], Default::default())
         .unwrap()
         .remove(0)
         .unwrap_err();
@@ -1345,7 +1348,7 @@ fn live_transfer_identity_queries_batch_existing_direct_paths() {
         require_live_direct_route(&client, path);
     }
     let attrs = client
-        .attrs_targets_with_options(
+        .vattrs_with(
             &paths,
             crate::AttrsOptions::new().with_fields(crate::Attributes::identity()),
         )
@@ -1481,7 +1484,7 @@ fn live_recursive_paging_follows_nfs_ancestors_only() {
     let mut visited = Vec::new();
     let results = connection
         .client
-        .vlistdirs(&paths, recursive, |index, page| {
+        .vwalk_pages_each(&paths, recursive, |index, page| {
             assert_eq!(index, 0);
             assert_eq!(page.path, paths[0]);
             visited.extend(page.entries.into_iter().map(|entry| entry.into_parts().0));
@@ -1581,12 +1584,12 @@ fn live_nfs_mount_uses_direct_connection() {
             OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE_NEW,
         )
     });
-    let files = client.open_batch(&requests).unwrap();
+    let files = client.vopen_ops(&requests).unwrap();
     assert!(matches!(files[0].route(), AutoRoute::DirectNfs { .. }));
     assert!(matches!(files[1].route(), AutoRoute::DirectNfs { .. }));
     assert_eq!(files[2].route(), AutoRoute::Posix);
     client
-        .write_batch(
+        .vwrite_ops(
             [
                 crate::WriteOp::at(&files[0], 0, b"first"),
                 crate::WriteOp::at(&files[1], 0, b"second"),
@@ -1596,7 +1599,7 @@ fn live_nfs_mount_uses_direct_connection() {
         )
         .unwrap();
     let reads = client
-        .read_batch(
+        .vread_ops(
             [
                 crate::ReadOp::range(&files[0], 0, 5),
                 crate::ReadOp::range(&files[1], 0, 6),
@@ -1611,7 +1614,7 @@ fn live_nfs_mount_uses_direct_connection() {
     let mut buffers = [[0_u8; 8]; 3];
     let [first_buffer, second_buffer, local_buffer] = &mut buffers;
     let reads = client
-        .read_batch(
+        .vread_ops(
             [
                 crate::ReadOp::into(&files[0], 0, first_buffer),
                 crate::ReadOp::into(&files[1], 0, second_buffer),
@@ -1632,7 +1635,7 @@ fn live_nfs_mount_uses_direct_connection() {
     // only a subsequent zero-byte read proves the local file is exhausted.
     assert!(!reads[2].eof());
     let probe = client
-        .read_batch(
+        .vread_ops(
             [crate::ReadOp::into(&files[2], 5, local_buffer)],
             Default::default(),
         )
@@ -1643,7 +1646,7 @@ fn live_nfs_mount_uses_direct_connection() {
     assert_eq!(&buffers[1][..6], b"second");
     assert_eq!(&buffers[2][..5], b"local");
     client
-        .write_batch(
+        .vwrite_ops(
             [
                 crate::WriteOp::at(&files[0], 0, b"FIRST"),
                 crate::WriteOp::at(&files[1], 0, b"SECOND"),
@@ -1653,17 +1656,17 @@ fn live_nfs_mount_uses_direct_connection() {
         )
         .unwrap();
     let mut files = files;
-    client.close_files(&mut files).unwrap();
-    client.close_files(&mut files).unwrap();
+    client.vclose(&mut files).unwrap();
+    client.vclose(&mut files).unwrap();
     assert!(files.iter().all(AutoFile::is_closed));
     let paths = [first.as_path(), second.as_path(), local.as_path()];
     assert_eq!(
-        client.read_files(&paths).unwrap(),
+        client.vread(&paths).unwrap(),
         [b"FIRST".to_vec(), b"SECOND".to_vec(), b"LOCAL".to_vec()]
     );
     assert!(
         client
-            .read_files_with_options(
+            .vread_with(
                 &paths,
                 crate::ReadOptions::new()
                     .with_max_total_bytes(std::num::NonZeroUsize::new(15).unwrap())
@@ -1671,7 +1674,7 @@ fn live_nfs_mount_uses_direct_connection() {
             .is_err()
     );
     let existing = client
-        .open_batch(&[
+        .vopen_ops(&[
             OpenOp::new(
                 &first,
                 OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE,
@@ -1687,10 +1690,10 @@ fn live_nfs_mount_uses_direct_connection() {
             .iter()
             .all(|file| matches!(file.route(), AutoRoute::DirectNfs { .. }))
     );
-    client.close_files(existing).unwrap();
+    client.vclose(existing).unwrap();
     let missing = std::env::temp_dir().join(format!("{unique}-missing"));
     let error = client
-        .open_batch(&[
+        .vopen_ops(&[
             OpenOp::new(&first, OpenFlags::READ),
             OpenOp::new(&second, OpenFlags::READ),
             OpenOp::new(&missing, OpenFlags::READ),
@@ -1765,7 +1768,7 @@ fn live_changed_auto_limits_apply_to_cached_connections_and_open_handles() {
         let mut buffer = [0; 6];
         outcomes.push(
             client
-                .read_batch(
+                .vread_ops(
                     [crate::ReadOp::into(&file, 0, &mut buffer)],
                     Default::default(),
                 )
@@ -1778,7 +1781,7 @@ fn live_changed_auto_limits_apply_to_cached_connections_and_open_handles() {
         buffer.fill(0xff);
         assert_eq!(
             client
-                .read_batch(
+                .vread_ops(
                     [crate::ReadOp::into(&file, 0, &mut buffer)],
                     Default::default()
                 )
@@ -1835,9 +1838,7 @@ fn live_write_allv_isolates_invalid_later_requests_across_routes() {
                 [&local, &remote]
             };
             let mut files = client
-                .open_batch(
-                    &paths.map(|path| OpenOp::new(path, OpenFlags::READ | OpenFlags::WRITE)),
-                )
+                .vopen_ops(&paths.map(|path| OpenOp::new(path, OpenFlags::READ | OpenFlags::WRITE)))
                 .unwrap();
             assert_eq!(
                 matches!(files[0].route(), AutoRoute::DirectNfs { .. }),
@@ -1852,7 +1853,7 @@ fn live_write_allv_isolates_invalid_later_requests_across_routes() {
             }
             let payload: &[u8] = if invalid == 2 { b"" } else { b"XX" };
             let error = client
-                .write_batch(
+                .vwrite_ops(
                     [
                         crate::WriteOp::at(&files[0], 0, b"changed"),
                         crate::WriteOp::at(
@@ -1878,7 +1879,7 @@ fn live_write_allv_isolates_invalid_later_requests_across_routes() {
                 second,
                 paths[1].to_path_buf(),
             ));
-            client.close_files(&mut files).unwrap();
+            client.vclose(&mut files).unwrap();
             fs::remove_file(&remote).unwrap();
             fs::remove_file(&local).unwrap();
         }
@@ -1930,7 +1931,7 @@ fn live_auto_traversal_charges_public_path_bytes() {
     };
     let listings = connection
         .client
-        .tree_with_options(
+        .tree_with(
             &route.path,
             crate::ListDirOptions::unlimited().with_fields(crate::Attributes::stat()),
         )
@@ -1957,7 +1958,7 @@ fn live_auto_traversal_charges_public_path_bytes() {
         .sum();
     let public_total = public_entries + root.as_os_str().len();
     assert!(public_entries > backend_entries && public_total > backend_total);
-    let walk = client.tree_with_options(
+    let walk = client.tree_with(
         &root,
         crate::ListDirOptions::new()
             .with_max_path_bytes(backend_total)
@@ -1986,7 +1987,7 @@ fn live_auto_traversal_charges_public_path_bytes() {
     // Exact public budgets remain usable, including both callbacks.
     assert!(
         client
-            .tree_with_options(
+            .tree_with(
                 &root,
                 crate::ListDirOptions::new()
                     .with_max_path_bytes(public_total)
@@ -2042,7 +2043,7 @@ fn live_directory_open_errors_report_application_operands() {
     for path in [&first, &missing, &file] {
         require_live_direct_route(&fs, path);
     }
-    let outcomes = fs.vopen_dirs(&[&first, &missing]).unwrap();
+    let outcomes = fs.vopen_dirs_each(&[&first, &missing]).unwrap();
     assert!(outcomes[0].is_ok());
     let error = outcomes[1].as_ref().unwrap_err();
     assert_eq!(
@@ -2057,7 +2058,7 @@ fn live_directory_open_errors_report_application_operands() {
     drop(outcomes);
     fs.drain_cleanup().unwrap();
 
-    let error = fs.vopen_dirs(&[&file]).unwrap().remove(0).unwrap_err();
+    let error = fs.vopen_dirs_each(&[&file]).unwrap().remove(0).unwrap_err();
     assert_eq!(
         vfsi_core::internal::errors::path(error.cause()),
         Some(file.as_path())
@@ -2068,7 +2069,7 @@ fn live_directory_open_errors_report_application_operands() {
     );
     assert_eq!(error.cause().kind(), crate::ErrorKind::NotADirectory);
     assert_eq!(std::fs::read(&file).unwrap(), b"keep");
-    fs.vopen_dirs(&[&first])
+    fs.vopen_dirs_each(&[&first])
         .unwrap()
         .remove(0)
         .unwrap()
@@ -2096,7 +2097,7 @@ fn live_remove_contents_respects_nested_mounts() {
     let mut cursor = None;
     loop {
         let page = client
-            .vlistdir_pages(
+            .vlist_pages_each(
                 &[parent],
                 vec![cursor],
                 ListDirOptions::new().with_page_size(std::num::NonZeroUsize::MIN),
@@ -2146,7 +2147,7 @@ fn live_tree_remove_rejects_auto_root_below_nfs_export() {
     let client = Auto::new(fixture.path()).unwrap();
     require_live_direct_route(&client, Path::new("/"));
 
-    assert!(client.vopen_dirs(&[""]).unwrap()[0].is_err());
+    assert!(client.vopen_dirs_each(&[""]).unwrap()[0].is_err());
     for (from, to) in [("", "/moved"), ("/remove", "")] {
         assert_eq!(
             client.rename(from, to).unwrap_err().kind(),
@@ -2160,7 +2161,7 @@ fn live_tree_remove_rejects_auto_root_below_nfs_export() {
     assert_eq!(fs::read(fixture.path().join("keep")).unwrap(), b"keep");
 
     let reads = client
-        .vread(
+        .vread_ops_each(
             ["/", "/keep", "/child/.."].map(crate::ReadOp::whole),
             Default::default(),
         )
@@ -2174,7 +2175,7 @@ fn live_tree_remove_rejects_auto_root_below_nfs_export() {
     assert_eq!(reads[1].as_ref().unwrap().data(), Some(&b"keep"[..]));
 
     let results = client
-        .vremove(
+        .vremove_each(
             &["/", "/remove"],
             RemoveOptions::default().with_mode(RemoveMode::EntryOrTree),
         )
@@ -2251,7 +2252,7 @@ fn live_entry_mutations_keep_final_symlinks_on_their_parent_route() {
     let _cleanup = Cleanup(remote, base.clone());
 
     let outcomes = client
-        .vhardlink(&[
+        .vhard_link_each(&[
             (root.join("link"), root.join("linked")),
             (root.join("regular"), root.join("regular-linked")),
         ])
@@ -2274,7 +2275,7 @@ fn live_entry_mutations_keep_final_symlinks_on_their_parent_route() {
     );
 
     let outcomes = client
-        .vrename(
+        .vrename_each(
             &[
                 (root.join("link"), root.join("moved")),
                 (root.join("regular"), root.join("replace-link")),
@@ -2314,7 +2315,7 @@ fn live_entry_mutations_share_kernel_route_for_a_symlinked_parent() {
     require_live_direct_route(&client, Path::new("real/source"));
 
     let outcomes = client
-        .vhardlink(&[
+        .vhard_link_each(&[
             ("alias/source", "real/link-a"),
             ("real/source", "alias/link-b"),
         ])
@@ -2322,7 +2323,7 @@ fn live_entry_mutations_share_kernel_route_for_a_symlinked_parent() {
     assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
 
     let outcomes = client
-        .vrename(
+        .vrename_each(
             &[
                 ("alias/link-a", "real/moved-a"),
                 ("real/link-b", "alias/moved-b"),
@@ -2370,7 +2371,7 @@ fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_cop
     client.write(&source, b"original").unwrap();
     assert!(
         client
-            .copy_files(&[(&source, &destination)])
+            .vcopy(&[(&source, &destination)])
             .unwrap_err()
             .cause()
             .kind()
@@ -2380,7 +2381,7 @@ fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_cop
     assert_eq!(
         crate::test_native_code(
             client
-                .hard_links(&[(&source, &destination)])
+                .vhard_link(&[(&source, &destination)])
                 .unwrap_err()
                 .cause()
         ),
@@ -2389,7 +2390,7 @@ fn live_mount_alias_clients_share_identity_and_cross_routes_never_use_kernel_cop
     assert_eq!(
         crate::test_native_code(
             client
-                .rename_paths(&[(&source, &destination)])
+                .vrename(&[(&source, &destination)])
                 .unwrap_err()
                 .cause()
         ),
@@ -2478,7 +2479,7 @@ fn live_vector_open_retains_each_mount_alias_route() {
         }
     }
     let reads = client
-        .read_batch(
+        .vread_ops(
             files.iter().map(|file| crate::ReadOp::range(file, 0, 5)),
             Default::default(),
         )
@@ -2488,7 +2489,7 @@ fn live_vector_open_retains_each_mount_alias_route() {
             .iter()
             .all(|read| read.data() == Some(b"route".as_slice()))
     );
-    client.close_files(files).unwrap();
+    client.vclose(files).unwrap();
     client.remove_file(&remote).unwrap();
 }
 
@@ -2511,7 +2512,7 @@ fn live_remove_continues_after_errors_across_routes() {
         let last = remote.path().join("last");
         fs::write(&last, b"last").unwrap();
         let outcomes = client
-            .vremove(
+            .vremove_each(
                 &[&blocked, &local_file, &last],
                 crate::RemoveOptions::new().with_continue_on_error(continue_on_error),
             )
@@ -2586,7 +2587,7 @@ fn live_remove_keeps_each_route_error_without_replay() {
     fs::write(&local_file, b"keep").unwrap();
     fs::write(&remote_file, b"keep").unwrap();
     let outcomes = client
-        .vremove(
+        .vremove_each(
             &[&local_file, &remote_file],
             crate::RemoveOptions::new().with_continue_on_error(true),
         )
@@ -2771,7 +2772,7 @@ fn live_directory_open_results_keep_siblings_across_route_cohorts() {
         .unwrap();
     let local = tempfile::tempdir().unwrap();
     let client = Auto::new(local.path()).unwrap();
-    client.create_dir("/local").unwrap();
+    client.mkdir("/local").unwrap();
     client.write("/local/file", b"local").unwrap();
     let base = PathBuf::from(format!("/routed-directory-open-{}", std::process::id()));
     let first = base.join("first");
@@ -2872,10 +2873,10 @@ fn live_directory_open_results_keep_siblings_across_route_cohorts() {
         }
     }
     remote.rename(&first, base.join("moved")).unwrap();
-    remote.create_dir(&first).unwrap();
+    remote.mkdir(&first).unwrap();
     remote.write(first.join("keep"), b"replacement").unwrap();
     let results = client
-        .vempty_trees(&dirs.iter().collect::<Vec<_>>(), Default::default())
+        .vempty_open_dirs_each(&dirs.iter().collect::<Vec<_>>(), Default::default())
         .unwrap();
     assert!(results.iter().all(Result::is_ok));
     assert!(remote.list(base.join("moved")).unwrap().is_empty());
@@ -2906,10 +2907,10 @@ fn live_auto_root_replacement_keeps_original_directory() {
     assert_eq!(client.route_for("/file"), AutoRoute::Posix);
     assert_eq!(client.read("/file").unwrap(), b"original");
     let mut files = client
-        .open_batch(&[OpenOp::new("/file", OpenFlags::READ)])
+        .vopen_ops(&[OpenOp::new("/file", OpenFlags::READ)])
         .unwrap();
     assert!(matches!(files[0].route, Route::Posix));
-    client.close_files(&mut files).unwrap();
+    client.vclose(&mut files).unwrap();
     client.write("/file", b"changed").unwrap();
     assert_eq!(fs::read(old.join("file")).unwrap(), b"changed");
     assert_eq!(fs::read(root.join("file")).unwrap(), b"replacement");
@@ -2950,12 +2951,12 @@ fn live_write_all_keeps_dependencies_across_route_boundaries() {
         }),
     );
     let mut files = client
-        .open_batch(&[&path, &other].map(|p| OpenOp::new(p, OpenFlags::WRITE)))
+        .vopen_ops(&[&path, &other].map(|p| OpenOp::new(p, OpenFlags::WRITE)))
         .unwrap();
     assert!(matches!(files[0].route(), AutoRoute::DirectNfs { .. }));
     assert_eq!(files[1].route(), AutoRoute::Posix);
     let result = client
-        .vwrite(
+        .vwrite_ops_each(
             [
                 crate::WriteOp::at(&files[0], 0, b"first"),
                 crate::WriteOp::at(&files[1], 0, b"other"),
@@ -2964,7 +2965,7 @@ fn live_write_all_keeps_dependencies_across_route_boundaries() {
             crate::WriteOptions::new().with_write_all(true),
         )
         .unwrap();
-    client.close_files(&mut files).unwrap();
+    client.vclose(&mut files).unwrap();
     assert!(fault.is_consumed());
     assert_eq!(
         result[0].as_ref().unwrap_err().state(),
@@ -2990,7 +2991,7 @@ fn live_child_seed_never_reopens_a_replacement_after_root_rename() {
     let client = Auto::new(&root).unwrap();
     let options = ListDirOptions::new().with_page_size(std::num::NonZeroUsize::MIN);
     let mut page = client
-        .vlistdir_pages(&["/parent"], vec![None], options)
+        .vlist_pages_each(&["/parent"], vec![None], options)
         .unwrap()
         .remove(0)
         .unwrap();
@@ -3000,7 +3001,7 @@ fn live_child_seed_never_reopens_a_replacement_after_root_rename() {
     fs::create_dir_all(moved.join("parent/child")).unwrap();
     fs::write(moved.join("parent/child/wrong"), b"wrong").unwrap();
     let result = client
-        .vlistdir_pages(&["/parent/child"], vec![Some(seed)], options)
+        .vlist_pages_each(&["/parent/child"], vec![Some(seed)], options)
         .unwrap()
         .remove(0);
     let error = result.expect_err("must not reopen a replacement parent");

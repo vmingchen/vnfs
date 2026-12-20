@@ -1,10 +1,11 @@
 use std::{num::NonZeroUsize, path::Path};
+use vnfs::ScalarExt;
 use vnfs::{Vfsi, VfsiExt, directory::RemoveOptions};
 
 pub fn check(fs: &impl Vfsi, base: &Path) {
     let root = base.join("tree");
     let outside = base.join("outside");
-    fs.create_dir(&outside).unwrap();
+    fs.mkdir(&outside).unwrap();
     fs.write(outside.join("keep"), b"keep").unwrap();
     assert!(fs.ensure_empty_tree(root.join("no-parent")).is_err());
     assert!(fs.empty_tree(&root).is_err());
@@ -42,7 +43,7 @@ pub fn check(fs: &impl Vfsi, base: &Path) {
         fs.symlink("../outside", root.join("external")).unwrap();
         fs.symlink(".", root.join("cycle")).unwrap();
         fs.symlink("missing", root.join("dangling")).unwrap();
-        fs.remove_tree_with_options(&root, opts).unwrap();
+        fs.remove_tree_with(&root, opts).unwrap();
         assert_eq!(
             fs.attrs_nofollow(&root).unwrap_err().kind(),
             std::io::ErrorKind::NotFound
@@ -53,14 +54,14 @@ pub fn check(fs: &impl Vfsi, base: &Path) {
 
 pub fn check_empty_path(fs: &impl Vfsi) {
     fs.write("/keep", b"data").unwrap();
-    fs.create_dir("/child").unwrap();
+    fs.mkdir("/child").unwrap();
     fs.write("/child/remove", b"x").unwrap();
-    let dirs = fs.vopen_dirs(&["", "/child", ""]).unwrap();
+    let dirs = fs.vopen_dirs_each(&["", "/child", ""]).unwrap();
     assert_eq!(dirs.len(), 3);
     assert!(dirs[0].is_err() && dirs[1].is_ok() && dirs[2].is_err());
     drop(dirs);
     let results = fs
-        .vremove(&["", "/child", ""], vnfs::directory::RemoveMode::Contents)
+        .vremove_each(&["", "/child", ""], vnfs::directory::RemoveMode::Contents)
         .unwrap();
     assert_eq!(results.len(), 3);
     for index in [0, 2] {

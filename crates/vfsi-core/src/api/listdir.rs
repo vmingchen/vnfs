@@ -1,7 +1,7 @@
 //! Execution policies for the scalar directory visitor; all I/O uses Vfsi vectors.
 use super::{
-    AttrsOptions, ControlFlow, DirEntry, Error, ListDirControl, Result, TraversalCompletion, Vfsi,
-    VfsiExt, WalkControl, WalkEvent, WalkEventKind,
+    AttrsOptions, ControlFlow, DirEntry, Error, ListDirControl, Result, ScalarExt,
+    TraversalCompletion, Vfsi, VfsiExt, WalkControl, WalkEvent, WalkEventKind,
 };
 use std::path::Path;
 
@@ -108,7 +108,7 @@ fn strict_root_attrs<F: Vfsi + ?Sized>(
                 .any(|c| matches!(c, std::path::Component::Normal(_)))
     }) else {
         // No named ancestor can redirect a final-component lstat.
-        return fs.attrs_with_options(
+        return fs.attrs_with(
             root,
             AttrsOptions::nofollow(options.fields())
                 .with_required_fields(options.required_fields()),
@@ -200,14 +200,14 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
         strict_root_attrs(fs, root, root_options)
             .map_err(|error| crate::internal::errors::with_context(error, "walk", root))?
     } else if inspect_root {
-        fs.attrs_with_options(
+        fs.attrs_with(
             root,
             AttrsOptions::nofollow(fields).with_required_fields(root_options.required_fields()),
         )?
     } else if options.recursive() && options.allow_symlink_components() {
         // Descent needs the root type, but entry-only walks never deliver
         // the root and must not require the caller's other fields on it.
-        fs.attrs_with_options(root, AttrsOptions::nofollow(crate::AttrMask::MODE))?
+        fs.attrs_with(root, AttrsOptions::nofollow(crate::AttrMask::MODE))?
     } else {
         // The entry-only root is never exposed. READDIR validates its type;
         // avoid an unnecessary stat and a no-follow requirement on SMB.
@@ -274,7 +274,7 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
                 } else {
                     options.required_fields()
                 };
-                let attrs = fs.attrs_with_options(
+                let attrs = fs.attrs_with(
                     path,
                     AttrsOptions::follow(fields).with_required_fields(required),
                 )?;
@@ -353,7 +353,7 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
                     .attrs()
                     .fs_obj_id()
                     .ok_or(std::io::ErrorKind::Unsupported)?;
-                let current = fs.attrs_with_options(
+                let current = fs.attrs_with(
                     path,
                     AttrsOptions::follow(crate::AttrMask::identity()).require_all(),
                 )?;

@@ -11,7 +11,7 @@ use std::{
     time::Instant,
 };
 use vfsi_core::{
-    FailureState, OpError, StatusCode,
+    FailureState, OpError, ScalarExt, StatusCode,
     api::{OpenFlags, OpenOp, ReadOp, ReadOptions, SyncMode, Vfsi, VfsiExt},
 };
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
@@ -223,10 +223,10 @@ fn run(
 ) -> serde_json::Value {
     let paths: Vec<_> = (0..64).map(|i| root.join(format!("file-{i}"))).collect();
     if scenario == "prepare" {
-        fs.create_dir(root).unwrap();
+        fs.mkdir(root).unwrap();
         let payloads: Vec<_> = (0..64).map(|i| vec![i as u8; 4096]).collect();
         let entries: Vec<_> = paths.iter().zip(&payloads).collect();
-        fs.write_files(&entries).unwrap();
+        fs.vwrite(&entries).unwrap();
         return json!({"prepared":64});
     }
     let failed = if scenario == "all" {
@@ -254,7 +254,7 @@ fn run(
         })
         .collect();
     let mut handles: Vec<_> = fs
-        .vopen(&requests)
+        .vopen_ops_each(&requests)
         .unwrap()
         .into_iter()
         .map(Result::unwrap)
@@ -264,7 +264,7 @@ fn run(
     let mut selected_error = None;
     let mut work = || {
         if scenario == "void" {
-            let r = fs.vfsync(&refs, SyncMode::All).unwrap();
+            let r = fs.vfsync_each(&refs, SyncMode::All).unwrap();
             assert_eq!(r.len(), 64);
             assert!(r.into_iter().all(|r| r.is_ok()));
             return 64;
@@ -277,7 +277,7 @@ fn run(
             }
         });
         if scenario == "lossy" {
-            let error = fs.read_batch(ops, ReadOptions::new()).unwrap_err();
+            let error = fs.vread_ops(ops, ReadOptions::new()).unwrap_err();
             #[cfg(feature = "standard-error")]
             let cause = error.cause();
             #[cfg(not(feature = "standard-error"))]
@@ -299,7 +299,7 @@ fn run(
 
             return 63 * 4096;
         }
-        let results = fs.vread(ops, ReadOptions::new()).unwrap();
+        let results = fs.vread_ops_each(ops, ReadOptions::new()).unwrap();
         assert_eq!(results.len(), 64);
         let mut errors = [None; 64];
         let mut bytes = 0;
@@ -356,7 +356,7 @@ fn run(
     row["successes_per_iteration"] = json!(64 - failed);
     row["failures_per_iteration"] = json!(failed);
     drop(refs);
-    let outcomes = fs.vclose(&mut handles).unwrap();
+    let outcomes = fs.vclose_each(&mut handles).unwrap();
     assert!(outcomes.into_iter().all(|r| r.is_ok()));
     row["closed_handles"] = json!(64);
     row

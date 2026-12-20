@@ -45,7 +45,7 @@ fn tree_creation_batches_compounds_on_nfsv41_and_nfsv42() {
         let paths: Vec<_> = (0..16).map(|i| format!("{root}/dir-{i}/file")).collect();
         let requests: Vec<_> = paths.iter().map(vnfs::files::ReadOp::whole).collect();
         let contents = client
-            .read_batch(requests, Default::default())
+            .vread_ops(requests, Default::default())
             .map(|results| {
                 results
                     .into_iter()

@@ -41,6 +41,19 @@ COMPOUND. The batch takes one network round trip after connection setup.
 See the [nfs4fs guide](adapters/nfs4fs/) and [vsmbfs guide](adapters/vsmbfs/)
 for installation and configuration.
 
+In the [Rust API on main](crates/vnfs/README.md), pass known paths together
+to let the client batch whole-file reads. Use `vread_each` to keep successful
+reads when another file is missing. Import `vnfs::ScalarExt` explicitly for
+single-file calls such as `read`.
+
+```rust
+use vnfs::prelude::*;
+
+fn load_config(fs: &impl Vfsi) -> vnfs::BatchResult<Vec<Vec<u8>>> {
+    fs.vread(&["/.bashrc", "/.bash_profile", "/.bash_login"])
+}
+```
+
 The [uutils `du` port](docs/du-benchmark-0.0.43.md) produced identical totals
 on an NFS tree with 1,555 directories and 12,440 files. With 1 ms added
 round-trip latency, it used **81 vs. 4,668 RPCs** and took **157 ms vs. 5.75 s**

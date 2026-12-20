@@ -1,7 +1,7 @@
 //! Explicit standard-I/O interoperability through the portable vector API.
 use super::{
-    Attributes, AttrsOptions, Error, ReadOp, ReadOptions, Target, Vfsi, VfsiExt, WriteOp,
-    WriteOptions,
+    Attributes, AttrsOptions, Error, ReadOp, ReadOptions, ScalarExt, Target, Vfsi, VfsiExt,
+    WriteOp, WriteOptions,
 };
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
@@ -80,7 +80,7 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
         position
             .checked_add(length as u64)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-        let values = self.client.vread(
+        let values = self.client.vread_ops_each(
             [ReadOp::into(self.file, position, &mut buffer[..length])],
             ReadOptions::new().with_max_total_bytes(std::num::NonZeroUsize::new(budget).unwrap()),
         )?;
@@ -129,7 +129,7 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
         let position = self.known_position()?;
         // The backend applies append semantics before validating the range;
         // the requested cursor may be ignored by an append handle.
-        let mut values = self.client.vwrite(
+        let mut values = self.client.vwrite_ops_each(
             [WriteOp::at(self.file, position, buffer)],
             WriteOptions::new(),
         )?;
@@ -139,15 +139,7 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
         let value = match values.pop().expect("one write outcome") {
             Ok(value) => value,
             Err(error) => {
-                let valid = match error.progress() {
-                    None => true,
-                    Some(crate::IoProgress::Write { bytes_written }) => {
-                        error.state() != crate::FailureState::NotAttempted
-                            && *bytes_written <= buffer.len()
-                    }
-                    Some(crate::IoProgress::Read(_) | crate::IoProgress::Stream { .. }) => false,
-                };
-                if !valid {
+                if !error.valid_write_progress(buffer.len()) {
                     return Err(self.invalid_write_reply("invalid write failure progress"));
                 }
                 // The standard write_all implementation retries Interrupted.
@@ -297,7 +289,7 @@ impl<C: Vfsi + ?Sized> Seek for StdIo<'_, C> {
             SeekFrom::End(offset) => {
                 let values = self
                     .client
-                    .attrs_targets_with_options(
+                    .vattrs_with(
                         &[Target::file(self.file)],
                         AttrsOptions::new().with_fields(Attributes::SIZE),
                     )

@@ -53,7 +53,7 @@ pub fn backend(root: impl AsRef<Path>) -> VfResult<PosixBackend> {
 /// The client resolves absolute paths relative to the supplied root.
 ///
 /// ```
-/// use vfsi_posix::VfsiExt;
+/// use vfsi_posix::{ScalarExt, VfsiExt};
 ///
 /// let root = tempfile::tempdir()?;
 /// std::fs::write(root.path().join("message"), "hello")?;
@@ -76,13 +76,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let fs = connect(root.path()).unwrap();
         let files = fs
-            .open_batch(&[
+            .vopen_ops(&[
                 OpenOp::new("/a", OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE),
                 OpenOp::new("/b", OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE),
             ])
             .unwrap();
         let written = fs
-            .write_batch(
+            .vwrite_ops(
                 [
                     WriteOp::at(&files[0], 0, b"alpha"),
                     WriteOp::at(&files[1], 0, b"beta"),
@@ -97,7 +97,7 @@ mod tests {
         assert!(written.iter().all(|r| !r.stable));
         let mut a = [0; 5];
         let results = fs
-            .read_batch(
+            .vread_ops(
                 [
                     ReadOp::into(&files[0], 0, &mut a),
                     ReadOp::range(&files[1], 0, 10),
@@ -113,25 +113,25 @@ mod tests {
             "positive short progress is not proof of EOF"
         );
         let eof = fs
-            .read_batch([ReadOp::range(&files[1], 4, 1)], Default::default())
+            .vread_ops([ReadOp::range(&files[1], 4, 1)], Default::default())
             .unwrap();
         assert_eq!(eof[0].bytes_read(), 0);
         assert!(eof[0].eof());
-        fs.sync_files(&files.iter().collect::<Vec<_>>(), SyncMode::Data)
+        fs.vfsync(&files.iter().collect::<Vec<_>>(), SyncMode::Data)
             .unwrap();
-        fs.sync_files(&files.iter().collect::<Vec<_>>(), SyncMode::All)
+        fs.vfsync(&files.iter().collect::<Vec<_>>(), SyncMode::All)
             .unwrap();
-        fs.close_files(files).unwrap();
+        fs.vclose(files).unwrap();
         assert_eq!(std::fs::read(root.path().join("a")).unwrap(), b"alpha");
         std::fs::hard_link(root.path().join("a"), root.path().join("alias")).unwrap();
         let files = fs
-            .open_batch(&[
+            .vopen_ops(&[
                 OpenOp::new("/a", OpenFlags::WRITE),
                 OpenOp::new("/alias", OpenFlags::WRITE),
             ])
             .unwrap();
         let results = fs
-            .write_batch(
+            .vwrite_ops(
                 [
                     WriteOp::at(&files[0], 0, b"1234"),
                     WriteOp::at(&files[1], 2, b"XY"),
@@ -144,7 +144,7 @@ mod tests {
             [4, 2]
         );
         assert_eq!(std::fs::read(root.path().join("a")).unwrap(), b"12XYa");
-        fs.close_files(files).unwrap();
+        fs.vclose(files).unwrap();
     }
 
     #[test]

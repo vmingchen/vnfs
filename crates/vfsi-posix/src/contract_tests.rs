@@ -391,7 +391,7 @@ mod tests {
         std::fs::write(root.0.join("left"), b"left").unwrap();
         std::fs::write(root.0.join("right"), b"right").unwrap();
         let error = client
-            .rename_paths_with_options(
+            .vrename_with(
                 &[
                     ("/existing", "/existing"),
                     ("/missing", "/missing"),
@@ -427,7 +427,7 @@ mod tests {
         let client = FsClient::new(backend);
         for follow in [true, false] {
             let error = client
-                .set_attrs_batch(&[
+                .vset_attrs_ops(&[
                     vfsi_core::SetAttrsOp::new("/fifo")
                         .len(0)
                         .with_follow_final_symlink(follow),
@@ -486,7 +486,7 @@ mod tests {
                     .len(i as u64)
             })
             .collect();
-        vfsi_core::Vfsi::vsetattrs(&client, &updates).unwrap();
+        vfsi_core::Vfsi::vset_attrs_ops_each(&client, &updates).unwrap();
         use std::os::unix::fs::MetadataExt;
         for (i, path) in paths.iter().enumerate() {
             let metadata = std::fs::metadata(root.0.join(path.trim_start_matches('/'))).unwrap();
@@ -501,7 +501,7 @@ mod tests {
         let client = FsClient::new(backend);
         std::fs::write(root.0.join("file"), b"original").unwrap();
         let file = client
-            .open_with_options(
+            .open_with(
                 "/file",
                 vfsi_core::api::OpenOptions::new()
                     .with_read(true)
@@ -512,14 +512,14 @@ mod tests {
         std::fs::write(root.0.join("file"), b"replacement").unwrap();
         let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_001);
         client
-            .set_attrs_batch(&[vfsi_core::SetAttrsOp::new(vfsi_core::Target::File(&file))
+            .vset_attrs_ops(&[vfsi_core::SetAttrsOp::new(vfsi_core::Target::File(&file))
                 .len(3)
                 .permissions(Permissions::from_mode(0o640))
                 .modified(modified)
                 .with_follow_final_symlink(false)])
             .unwrap();
         let attrs = client
-            .attrs_with_options(
+            .attrs_with(
                 vfsi_core::Target::file(&file),
                 vfsi_core::api::AttrsOptions::new().with_fields(
                     vfsi_core::AttrMask::MODE
@@ -5719,7 +5719,7 @@ fn rooted_symlink_resolves_parent_after_intermediate_link() {
     symlink("/alias/../data", base.join("link")).unwrap();
     std::fs::write(base.join("data"), b"untouched").unwrap();
     let fs = crate::connect(base).unwrap();
-    fs.write_files(&[("/link", b"created")]).unwrap();
+    fs.vwrite(&[("/link", b"created")]).unwrap();
     assert_eq!(std::fs::read(base.join("data")).unwrap(), b"untouched");
     assert_eq!(std::fs::read(base.join("nested/data")).unwrap(), b"created");
     assert_eq!(fs.read("/link").unwrap(), b"created");
@@ -5742,7 +5742,7 @@ fn rooted_invalid_component_cannot_disappear_before_mutation() {
     assert!(backend.ensure_dir_impl(invalid, 0o755).is_err());
     assert!(!root.path().join("parent").exists());
     for path in ["bad\0/../victim", "/bad\0/../victim"] {
-        assert!(fs.write_files(&[(path, b"changed")]).is_err());
+        assert!(fs.vwrite(&[(path, b"changed")]).is_err());
         assert!(fs.remove_file(path).is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"original");
     }

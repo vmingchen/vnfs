@@ -17,14 +17,14 @@ use vnfs::files::{Vfsi, VfsiExt, OpenOp, OpenFlags, ReadOp};
 
 # fn main() -> vnfs::Result<()> {
 let fs = Uring::new("/data")?;
-let files = fs.open_batch(&[
+let files = fs.vopen_ops(&[
     OpenOp::new("/file-1", OpenFlags::READ),
     OpenOp::new("/file-2", OpenFlags::READ),
 ])
 .map_err(vnfs::error::IndexedError::into_cause)?;
 let reads = files.iter().map(|file| ReadOp::range(file, 0, 4096));
-let result = fs.vread(reads, Default::default());
-let close = fs.close_files(files);
+let result = fs.vread_ops_each(reads, Default::default());
+let close = fs.vclose(files);
 let results = result?;
 close.map_err(vnfs::error::IndexedError::into_cause)?;
 for outcome in results {
@@ -102,7 +102,7 @@ contiguous chunks; short writes complete their remaining suffix, never skip gaps
 
 Open/close, metadata, directories, namespace changes, append and dependent writes
 retain the existing local kernel implementation. This is deliberately **not**
-an all-opcode backend. `write_files` still batches its descriptor-write phase.
+an all-opcode backend. `vwrite` still batches its descriptor-write phase.
 Repeated cursor reads and overlapping writes, including hard-link aliases,
 preserve ordering rather than racing. Nothing promises batch atomicity.
 
@@ -132,7 +132,7 @@ asynchronous API: buffered reads still copy from the kernel page cache.
 `ReadOp::into` caller buffers avoid application-owned output vectors but still
 pass through bounded kernel-facing scratch to preserve failure safety.
 Writes alone do not imply
-durability; call `vfsync` when required.
+durability; call `vfsync_each` when required.
 
 `Uring::with_telemetry` returns counters for waves, actual submissions,
 completions, peak in-flight transfer bytes, ring entries, arena growths, and

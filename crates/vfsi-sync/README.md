@@ -8,10 +8,12 @@ and batched I/O across local and remote filesystems.
 
 ## Wrap a local backend
 
+The examples use the unreleased vector API. Adjust the path to your checkout.
+
 ```toml
 [dependencies]
-vfsi-sync = "0.8.2"
-vfsi-posix = "0.8.2"
+vfsi-sync = { path = "../vnfs/crates/vfsi-sync" }
+vfsi-posix = { path = "../vnfs/crates/vfsi-posix" }
 ```
 
 ```rust,no_run
@@ -20,7 +22,9 @@ use vfsi_sync::{FsClient, VfsiExt};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = vfsi_posix::backend(".")?;
     let fs = FsClient::new(backend);
-    println!("{} entries", fs.list("/")?.len());
+    for listing in fs.vlist(&["/"])? {
+        println!("{} entries", listing.entries.len());
+    }
     Ok(())
 }
 ```

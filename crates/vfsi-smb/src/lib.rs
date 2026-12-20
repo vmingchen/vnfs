@@ -27,7 +27,7 @@
 //! shares, and path referral responses return `Unsupported` without following
 //! them. Connect directly to the destination server/share instead.
 
-pub use vfsi_core::{Vfsi, VfsiExt, api, native_status, transport_kind};
+pub use vfsi_core::{ScalarExt, Vfsi, VfsiExt, api, native_status, transport_kind};
 pub use vfsi_sync::FsClient;
 
 #[cfg(doctest)]

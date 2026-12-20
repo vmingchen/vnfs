@@ -121,7 +121,7 @@ pub fn stream_cohorts<F: Vfsi, P: AsRef<Path>>(
             .iter()
             .map(|path| OpenOp::for_positioned_io(path, OpenFlags::READ))
             .collect();
-        let opened = vec_result_slots(fs.vopen(&requests), paths.len());
+        let opened = vec_result_slots(fs.vopen_ops_each(&requests), paths.len());
         let mut files = Vec::with_capacity(opened.len());
         let mut indices = Vec::with_capacity(opened.len());
         for (local, outcome) in opened.into_iter().enumerate() {
@@ -256,7 +256,7 @@ pub fn stream_cohorts<F: Vfsi, P: AsRef<Path>>(
         // Close every acquired file, including unvisited speculative siblings.
         // Failed/ambiguous closes retain each handle's RAII cleanup ownership.
         if !files.is_empty() {
-            let closes = vec_result_slots(fs.vclose(&mut files), files.len());
+            let closes = vec_result_slots(fs.vclose_each(&mut files), files.len());
             for ((index, offset), result) in indices.into_iter().zip(offsets).zip(closes) {
                 if let Err(error) = result {
                     let error = if error.progress().is_some() {

@@ -455,7 +455,7 @@ fn telemetry_is_client_scoped_counts_payloads_and_survives_reconnect() {
     );
     let file = fs.create(format!("{dir}/data")).unwrap();
     let before_write = metrics.snapshot();
-    fs.write_batch(
+    fs.vwrite_ops(
         [WriteOp::at(&file, 0, &vec![7; 128 * 1024])],
         Default::default(),
     )
@@ -539,7 +539,7 @@ fn rust_native_client_workflow_on_nfs() {
     client.create_dir_all(&nested).unwrap();
     let paths = [format!("{nested}/one"), format!("{nested}/two")];
     let files = client
-        .open_files_with_options(
+        .vopen_with(
             &paths,
             vnfs::files::OpenOptions::new()
                 .with_read(true)
@@ -549,7 +549,7 @@ fn rust_native_client_workflow_on_nfs() {
         )
         .unwrap();
     client
-        .write_batch(
+        .vwrite_ops(
             [
                 vnfs::files::WriteOp::at(&files[0], 0, b"one"),
                 vnfs::files::WriteOp::at(&files[1], 0, b"two"),
@@ -558,7 +558,7 @@ fn rust_native_client_workflow_on_nfs() {
         )
         .unwrap();
     let values = client
-        .read_batch(
+        .vread_ops(
             [
                 vnfs::files::ReadOp::range(&files[0], 0, 3),
                 vnfs::files::ReadOp::range(&files[1], 0, 3),
@@ -572,7 +572,7 @@ fn rust_native_client_workflow_on_nfs() {
     let mut second = [0u8; 8];
     let _ = vfsi_nfs::compound::thread_compound_stats();
     let lengths = client
-        .read_batch(
+        .vread_ops(
             [
                 vnfs::files::ReadOp::into(&files[0], 0, &mut first),
                 vnfs::files::ReadOp::into(&files[1], 0, &mut second),
@@ -619,18 +619,18 @@ fn rust_native_client_workflow_on_nfs() {
     let read = client.std_io(&files[0]).read(&mut large_buffer).unwrap();
     assert_eq!(read, large.len());
     assert_eq!(&large_buffer[..read], large);
-    client.close_files(files).unwrap();
+    client.vclose(files).unwrap();
 
     // The short application API must work through the same native NFS backend.
     client
-        .write_files(&[
+        .vwrite(&[
             (paths[0].as_str(), b"first".as_slice()),
             (paths[1].as_str(), b"second".as_slice()),
         ])
         .unwrap();
     let _ = vfsi_nfs::compound::thread_compound_stats();
     assert_eq!(
-        client.read_files(&paths).unwrap(),
+        client.vread(&paths).unwrap(),
         vec![b"first".to_vec(), b"second".to_vec()]
     );
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
@@ -642,7 +642,7 @@ fn rust_native_client_workflow_on_nfs() {
     for follow in [true, false] {
         let _ = vfsi_nfs::compound::thread_compound_stats();
         let attrs = client
-            .attrs_targets_with_options(
+            .vattrs_with(
                 &paths,
                 vnfs::directory::AttrsOptions::new()
                     .with_fields(
@@ -675,7 +675,7 @@ fn rust_native_client_workflow_on_nfs() {
     assert!(client.attrs_nofollow(&dangling).unwrap().is_symlink());
     assert_eq!(
         client
-            .attrs_targets_with_options(
+            .vattrs_with(
                 &[paths[0].as_str(), dangling.as_str()],
                 vnfs::directory::AttrsOptions::new()
             )
@@ -688,7 +688,7 @@ fn rust_native_client_workflow_on_nfs() {
         format!("{nested}/renamed-two"),
     ];
     let _ = vfsi_nfs::compound::thread_compound_stats();
-    vnfs::files::Vfsi::vrename(
+    vnfs::files::Vfsi::vrename_each(
         &client,
         &[(&paths[0], &renamed[0]), (&paths[1], &renamed[1])],
         vnfs::directory::RenameMode::Replace,
@@ -700,7 +700,7 @@ fn rust_native_client_workflow_on_nfs() {
         "the new rename vector must not become a scalar loop"
     );
     assert_eq!(
-        client.read_files(&renamed).unwrap(),
+        client.vread(&renamed).unwrap(),
         [b"first".to_vec(), b"second".to_vec()]
     );
     client.remove_tree(&dir).unwrap();
@@ -727,7 +727,7 @@ fn native_removal_modes_forward_policy_across_roots() {
     for continue_on_error in [false, true] {
         client.write(&file, b"payload").unwrap();
         let outcomes = client
-            .vremove(
+            .vremove_each(
                 &roots,
                 RemoveOptions::new()
                     .with_continue_on_error(continue_on_error)
@@ -746,7 +746,7 @@ fn native_removal_modes_forward_policy_across_roots() {
         for options in [RemoveOptions::new(), RemoveOptions::new().with_retries(0)] {
             client.create_dir_all(&file).unwrap();
             let results = client
-                .vremove(&[&file, &keep], options.with_mode(mode))
+                .vremove_each(&[&file, &keep], options.with_mode(mode))
                 .unwrap();
             assert_eq!(results.len(), 2);
             assert!(results.iter().all(Result::is_ok), "{mode:?}: {results:?}");
@@ -757,7 +757,7 @@ fn native_removal_modes_forward_policy_across_roots() {
         }
     }
     client
-        .remove_paths_with_options(
+        .vremove_with(
             &[&dir],
             RemoveOptions::new().with_mode(RemoveMode::EntryOrTree),
         )
@@ -842,7 +842,7 @@ fn create_dir_all_skips_existing_ancestors() {
     fs.create_dir_all(&parent).unwrap();
     fs.create_dir_all(&parent).unwrap();
     let _ = thread_compound_stats();
-    fs.create_dir(format!("{parent}/baseline")).unwrap();
+    fs.mkdir(format!("{parent}/baseline")).unwrap();
     let baseline = thread_compound_stats().0;
     fs.create_dir_all(format!("{parent}/new")).unwrap();
     let actual = thread_compound_stats().0;
@@ -887,23 +887,48 @@ fn plural_file_helpers_preserve_native_batching() {
             .map(|path| OpenOp::new(path, flags))
             .collect();
         let _ = thread_compound_stats();
-        let files = fs.open_batch(&requests).unwrap();
+        let files = fs.vopen_ops(&requests).unwrap();
         let expected = thread_compound_stats().0;
-        fs.close_files(files).unwrap();
+        fs.vclose(files).unwrap();
         let _ = thread_compound_stats();
         let files = if create {
-            fs.create_files(&paths)
+            fs.vcreate(&paths)
         } else {
-            fs.open_files(&paths)
+            fs.vopen(&paths)
         }
         .unwrap();
         let actual = thread_compound_stats().0;
-        fs.close_files(files).unwrap();
+        fs.vclose(files).unwrap();
         assert!(
             actual > 0 && actual <= expected,
             "create={create}, helper={actual}, open_batch={expected}"
         );
     }
+    let entries: Vec<_> = paths.iter().map(|p| (p, b"data")).collect();
+    let _ = thread_compound_stats();
+    fs.vwrite(&entries).unwrap();
+    let write_count = thread_compound_stats().0;
+    let writes = fs.vwrite_each(&entries).unwrap();
+    assert!(writes.iter().all(Result::is_ok));
+    let each_count = thread_compound_stats().0;
+    assert!(each_count > 0 && each_count <= write_count);
+    let expected = fs.vread(&paths).unwrap();
+    let read_count = thread_compound_stats().0;
+    let actual = fs
+        .vread_each(&paths)
+        .unwrap()
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(actual, expected);
+    let each_count = thread_compound_stats().0;
+    assert!(each_count > 0 && each_count <= read_count);
+    let mixed = fs
+        .vread_each(&[&paths[0], &format!("{dir}/absent"), &paths[1]])
+        .unwrap();
+    assert_eq!(mixed[0].as_deref().unwrap(), b"data");
+    assert!(mixed[1].is_err());
+    assert_eq!(mixed[2].as_deref().unwrap(), b"data");
     fs.remove_tree(dir).unwrap();
 }
 
@@ -920,16 +945,16 @@ fn application_collection_preserves_native_batching_and_root_groups() {
         .connect()
         .unwrap();
     let roots: Vec<_> = (0..10).map(|index| format!("{dir}/d{index}")).collect();
-    client.create_dirs(&roots).unwrap();
+    client.vmkdir(&roots).unwrap();
     let files: Vec<_> = roots
         .iter()
         .map(|root| (format!("{root}/file"), b"data"))
         .collect();
-    client.write_files(&files).unwrap();
+    client.vwrite(&files).unwrap();
     let fields = Attributes::MODE | Attributes::SIZE;
     let _ = vfsi_nfs::compound::thread_compound_stats();
     let listings = client
-        .list_dirs_with_options(&roots, ListDirOptions::new().with_fields(fields))
+        .vlist_with(&roots, ListDirOptions::new().with_fields(fields))
         .unwrap();
     let count = vfsi_nfs::compound::thread_compound_stats().0;
     assert!(
@@ -942,7 +967,7 @@ fn application_collection_preserves_native_batching_and_root_groups() {
         assert_eq!(listing.entries[0].attrs().len().unwrap(), 4);
     }
     let error = client
-        .list_dirs_with_options(
+        .vlist_with(
             &roots,
             ListDirOptions::new()
                 .with_fields(fields)
@@ -952,7 +977,7 @@ fn application_collection_preserves_native_batching_and_root_groups() {
     assert_eq!(test_native_code(error.cause()), libc::EFBIG as u32);
     let _ = vfsi_nfs::compound::thread_compound_stats();
     let tree = client
-        .tree_with_options(&dir, ListDirOptions::new().with_fields(fields))
+        .tree_with(&dir, ListDirOptions::new().with_fields(fields))
         .unwrap();
     let count = vfsi_nfs::compound::thread_compound_stats().0;
     assert_eq!(tree.len(), 11);
@@ -983,7 +1008,7 @@ fn whole_file_readv_honors_the_client_budget() {
     client.write(&path, &data).unwrap();
     assert_eq!(
         client
-            .read_batch(
+            .vread_ops(
                 [vnfs::files::ReadOp::whole(&path)],
                 vnfs::files::ReadOptions::default()
             )
@@ -994,7 +1019,7 @@ fn whole_file_readv_honors_the_client_budget() {
     );
     assert_eq!(
         client
-            .read_batch(
+            .vread_ops(
                 [vnfs::files::ReadOp::whole(&path)],
                 vnfs::files::ReadOptions::new()
                     .with_max_total_bytes(std::num::NonZeroUsize::new(BYTES - 1).unwrap())
@@ -1029,7 +1054,7 @@ fn rust_native_client_pool_uses_independent_sessions() {
     let paths: Vec<_> = (0..2).map(|index| format!("{dir}/file-{index}")).collect();
     for path in &paths {
         let file = first
-            .open_with_options(
+            .open_with(
                 path,
                 vnfs::files::OpenOptions::new()
                     .with_write(true)
@@ -1145,7 +1170,7 @@ fn public_stream_cohorts_reduce_compounds_without_regressing_single_file_streams
             .map(|index| format!("{dir}/{count}-{size}-{chunk}-{index}"))
             .collect();
         let payload = vec![42; size];
-        fs.write_files(
+        fs.vwrite(
             &paths
                 .iter()
                 .map(|path| (path, payload.as_slice()))
@@ -1169,7 +1194,7 @@ fn public_stream_cohorts_reduce_compounds_without_regressing_single_file_streams
                 let mut lengths = vec![0; count];
                 if vector {
                     let completions = fs
-                        .stream_files_with_options(&paths, options, |index, offset, data| {
+                        .vstream_with(&paths, options, |index, offset, data| {
                             assert_eq!(offset, lengths[index] as u64);
                             assert!(data.iter().all(|&value| value == 42));
                             lengths[index] += data.len();
@@ -1179,7 +1204,7 @@ fn public_stream_cohorts_reduce_compounds_without_regressing_single_file_streams
                     assert_eq!(completions, vec![StreamCompletion::Complete; count]);
                 } else {
                     for (index, path) in paths.iter().enumerate() {
-                        fs.stream_with_options(path, options, |offset, data| {
+                        fs.stream_with(path, options, |offset, data| {
                             assert_eq!(offset, lengths[index] as u64);
                             assert!(data.iter().all(|&value| value == 42));
                             lengths[index] += data.len();
@@ -1289,8 +1314,8 @@ fn public_stream_cohorts_follow_file_and_parent_symlinks() {
         )
         .connect()
         .unwrap();
-    fs.create_dir("/real").unwrap();
-    fs.write_files(&[
+    fs.mkdir("/real").unwrap();
+    fs.vwrite(&[
         ("/real/a", b"first-payload".as_slice()),
         ("/real/b", b"second".as_slice()),
     ])
@@ -1318,7 +1343,7 @@ fn public_stream_cohorts_follow_file_and_parent_symlinks() {
             for path in &paths {
                 let mut bytes = Vec::new();
                 let completion = fs
-                    .stream_with_options(path, options, |_, data| {
+                    .stream_with(path, options, |_, data| {
                         bytes.extend_from_slice(data);
                         Ok(std::ops::ControlFlow::Continue(()))
                     })
@@ -1337,7 +1362,7 @@ fn public_stream_cohorts_follow_file_and_parent_symlinks() {
             let mut actual = vec![Vec::new(); paths.len()];
             let mut last = 0;
             let completions = fs
-                .stream_files_with_options(&paths, options, |index, offset, data| {
+                .vstream_with(&paths, options, |index, offset, data| {
                     assert!(index >= last, "callbacks must retain input order");
                     last = index;
                     assert_eq!(offset, actual[index].len() as u64);
@@ -1379,14 +1404,14 @@ fn public_stream_cohorts_preserve_symlink_errors_and_early_stop() {
     let options = StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(4).unwrap());
     for bad in ["/dangling", "/loop"] {
         let expected = fs
-            .stream_with_options(bad, options, |_, _| panic!("invalid target"))
+            .stream_with(bad, options, |_, _| panic!("invalid target"))
             .unwrap_err();
         for failing_index in [0, 1, 4] {
             let mut paths = vec!["/regular"; failing_index + 2];
             paths[failing_index] = bad;
             let mut actual = vec![Vec::new(); paths.len()];
             let outcomes = fs
-                .vstream(&paths, options, |index, offset, bytes| {
+                .vstream_each(&paths, options, |index, offset, bytes| {
                     assert_ne!(index, failing_index);
                     assert_eq!(offset, actual[index].len() as u64);
                     actual[index].extend_from_slice(bytes);
@@ -1414,7 +1439,7 @@ fn public_stream_cohorts_preserve_symlink_errors_and_early_stop() {
         }
         let mut calls = 0;
         let result = fs
-            .vstream(
+            .vstream_each(
                 &["/regular", bad, "/regular"],
                 options,
                 |index, offset, bytes| {
@@ -1854,7 +1879,7 @@ fn recursive_remove_finishes_each_root_before_starting_the_next() {
     let dir = setup_dir("remove_root_order");
     let fs = file_helper_client();
     let paths = [format!("{dir}/first"), format!("{dir}/second")];
-    fs.create_dirs(&paths).unwrap();
+    fs.vmkdir(&paths).unwrap();
     fs.write(format!("{}/child", paths[0]), b"payload").unwrap();
     let mut backend = client();
     let script = Arc::new(FaultScript::one(
@@ -1932,7 +1957,7 @@ fn remove_aborts_before_mutation_on_trailing_slash_lookup_loss() {
     let dir = setup_dir("remove_slash_loss");
     let fs = file_helper_client();
     let paths = [format!("{dir}/first"), format!("{dir}/second/")];
-    fs.create_dirs(&paths).unwrap();
+    fs.vmkdir(&paths).unwrap();
     let mut backend = client();
     let script = Arc::new(FaultScript::one(
         OpenFaultPoint::AfterLookupChunkReply { first: 0 },
@@ -2998,9 +3023,9 @@ fn scalar_write_follows_final_symlink_chains_and_creates_dangling_targets() {
         .unwrap();
 
     fs.write(&chain, b"new").unwrap();
-    assert_eq!(fs.read_files(&[&target]).unwrap(), [b"new".to_vec()]);
+    assert_eq!(fs.vread(&[&target]).unwrap(), [b"new".to_vec()]);
     fs.write(&dangling, b"created").unwrap();
-    assert_eq!(fs.read_files(&[&missing]).unwrap(), [b"created".to_vec()]);
+    assert_eq!(fs.vread(&[&missing]).unwrap(), [b"created".to_vec()]);
     fs.write(&link, b"").unwrap();
     assert_eq!(fs.attrs(&target).unwrap().len().unwrap(), 0);
     for path in [&link, &chain, &dangling] {
@@ -3572,10 +3597,9 @@ fn typed_remove_aborts_the_batch_on_type_lookup_transport_failure() {
     ] {
         let paths = [format!("{dir}/a"), format!("{dir}/b")];
         if mode == RemoveMode::File {
-            fs.write_files(&[(&paths[0], b"a"), (&paths[1], b"b")])
-                .unwrap();
+            fs.vwrite(&[(&paths[0], b"a"), (&paths[1], b"b")]).unwrap();
         } else {
-            fs.create_dirs(&paths).unwrap();
+            fs.vmkdir(&paths).unwrap();
         }
         let recursive = matches!(mode, RemoveMode::Tree | RemoveMode::Contents);
         if recursive {
@@ -3610,9 +3634,9 @@ fn typed_remove_aborts_the_batch_on_type_lookup_transport_failure() {
             }
         }
         if recursive {
-            fs.remove_trees(&paths).unwrap();
+            fs.vremove_tree(&paths).unwrap();
         } else {
-            fs.remove_paths(&paths).unwrap();
+            fs.vremove(&paths).unwrap();
         }
     }
     fs.remove_dir(dir).unwrap();
@@ -4189,7 +4213,7 @@ fn native_read_dirs_batches_and_reports_bounded_errors() {
     let directories: Vec<String> = (0..10).map(|i| format!("{dir}/d{i}")).collect();
     let _ = vfsi_nfs::compound::thread_compound_stats();
     let listings = client
-        .list_dirs_with_options(
+        .vlist_with(
             &directories,
             ListDirOptions::new()
                 .with_fields(Attributes::MODE | Attributes::SIZE | Attributes::BLOCKS),
@@ -4209,7 +4233,7 @@ fn native_read_dirs_batches_and_reports_bounded_errors() {
     );
 
     let error = client
-        .list_dirs_with_options(
+        .vlist_with(
             &directories,
             ListDirOptions::new()
                 .with_fields(Attributes::MODE)
@@ -4220,7 +4244,7 @@ fn native_read_dirs_batches_and_reports_bounded_errors() {
 
     let missing = [directories[0].clone(), format!("{dir}/missing")];
     let error = client
-        .list_dirs_with_options(
+        .vlist_with(
             &missing,
             ListDirOptions::new().with_fields(Attributes::MODE),
         )
@@ -4633,7 +4657,7 @@ fn remove_typed_files_batches_the_check_and_the_delete() {
         fs.write(path, b"data").unwrap();
     }
     let _ = thread_compound_stats();
-    fs.remove_paths_with_options(&paths, RemoveOptions::new().with_mode(RemoveMode::File))
+    fs.vremove_with(&paths, RemoveOptions::new().with_mode(RemoveMode::File))
         .unwrap();
     assert_eq!(
         thread_compound_stats().0,
@@ -4650,7 +4674,7 @@ fn remove_typed_roots_preserves_mismatches_and_processes_independent_roots() {
     let tree = format!("{dir}/tree");
     let link = format!("{dir}/link");
     let file = format!("{dir}/file");
-    fs.create_dir(&tree).unwrap();
+    fs.mkdir(&tree).unwrap();
     fs.write(&file, b"keep").unwrap();
     fs.symlink("tree", &link).unwrap();
     assert!(fs.remove_file(&tree).is_err());
@@ -4658,13 +4682,13 @@ fn remove_typed_roots_preserves_mismatches_and_processes_independent_roots() {
     assert!(fs.remove_dir(&link).is_err());
     fs.write(format!("{tree}/child"), b"x").unwrap();
     assert_eq!(
-        fs.empty_trees(&[&link, &tree]).unwrap_err().index(),
+        fs.vempty_tree(&[&link, &tree]).unwrap_err().index(),
         Some(0)
     );
     assert!(fs.list(&tree).unwrap().is_empty());
     fs.write(format!("{tree}/child"), b"x").unwrap();
     assert_eq!(
-        fs.remove_trees(&[&tree, &link, &file]).unwrap_err().index(),
+        fs.vremove_tree(&[&tree, &link, &file]).unwrap_err().index(),
         Some(1)
     );
     assert!(fs.attrs_nofollow(&tree).is_err());
@@ -4856,13 +4880,13 @@ fn retained_directory_vector_survives_rename_and_exposes_options() {
     let moved = format!("{root}/moved");
     let file = format!("{moved}/file");
     let c = FsClient::new(client());
-    c.create_dir(&original).unwrap();
+    c.mkdir(&original).unwrap();
     c.write(format!("{original}/file"), b"data").unwrap();
 
-    let handle = c.vopen_dirs(&[&original]).unwrap().remove(0).unwrap();
+    let handle = c.vopen_dirs_each(&[&original]).unwrap().remove(0).unwrap();
     c.rename(&original, &moved).unwrap();
     let outcomes = c
-        .vempty_trees(
+        .vempty_open_dirs_each(
             &[&handle],
             RemoveOptions::new().with_batch_size(std::num::NonZeroUsize::new(2)),
         )
@@ -4888,7 +4912,7 @@ fn retained_directory_vector_survives_rename_and_exposes_options() {
     }
     .unwrap();
     assert!(c.attrs(&extra).is_err());
-    c.remove_tree_with_options(
+    c.remove_tree_with(
         &moved,
         RemoveOptions::new().with_batch_size(std::num::NonZeroUsize::new(2)),
     )
@@ -4908,10 +4932,10 @@ fn empty_tree_with_options_drains_large_directory_and_nested_children() {
     }
     for index in 0..24 {
         let child = format!("{root}/dir-{index:03}");
-        c.create_dir(&child).unwrap();
+        c.mkdir(&child).unwrap();
         c.write(format!("{child}/file"), b"x").unwrap();
     }
-    c.empty_tree_with_options(
+    c.empty_tree_with(
         &root,
         RemoveOptions::new().with_batch_size(std::num::NonZeroUsize::new(32)),
     )
@@ -6016,7 +6040,7 @@ fn directory_page_collection_preserves_batching_empty_roots_and_ordered_cancella
         .connect()
         .unwrap();
     let roots: Vec<_> = (0..40).map(|i| format!("{dir}/d{i}")).collect();
-    fs.vmkdir(
+    fs.vmkdir_ops_each(
         &roots
             .iter()
             .map(|path| vnfs::directory::CreateDirOp::new(path, 0o777))
@@ -6034,11 +6058,9 @@ fn directory_page_collection_preserves_batching_empty_roots_and_ordered_cancella
         .filter(|(i, _)| i % 2 == 0)
         .map(|(_, path)| (format!("{path}/file"), b"x"))
         .collect();
-    fs.write_files(&files).unwrap();
+    fs.vwrite(&files).unwrap();
     let _ = vfsi_nfs::compound::thread_compound_stats();
-    let listings = fs
-        .list_dirs_with_options(&roots, ListDirOptions::new())
-        .unwrap();
+    let listings = fs.vlist_with(&roots, ListDirOptions::new()).unwrap();
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
     assert!(
         compounds < 20,
@@ -6052,7 +6074,7 @@ fn directory_page_collection_preserves_batching_empty_roots_and_ordered_cancella
     let missing = format!("{dir}/missing");
     let mut callbacks = 0;
     let mut outcomes = fs
-        .vlistdirs(
+        .vwalk_pages_each(
             &[roots[1].as_str(), missing.as_str()],
             ListDirOptions::new(),
             |index, page| {
@@ -6078,7 +6100,7 @@ fn directory_page_collection_preserves_batching_empty_roots_and_ordered_cancella
         "stop prevents later delivery without hiding a known failure"
     );
     assert_eq!(
-        fs.list_dirs_with_options(
+        fs.vlist_with(
             &[roots[1].as_str(), missing.as_str()],
             ListDirOptions::new()
         )
@@ -6088,7 +6110,7 @@ fn directory_page_collection_preserves_batching_empty_roots_and_ordered_cancella
     );
     let large = &roots[0];
     let names: Vec<_> = (0..300).map(|i| (format!("{large}/f{i}"), b"x")).collect();
-    fs.write_files(&names).unwrap();
+    fs.vwrite(&names).unwrap();
     let mut counts = Vec::new();
     fs.walk_pages(&[large], ListDirOptions::new(), |_, page| {
         counts.push(page.entries.len());
@@ -6174,7 +6196,7 @@ fn directory_replacement_is_not_followed(mode: DirectoryVisit, replacement: Repl
     let child = format!("{tree}/child");
     let saved = format!("{dir}/saved");
     let target = format!("{dir}/outside");
-    fs.vmkdir(&[
+    fs.vmkdir_ops_each(&[
         vnfs::directory::CreateDirOp::new(&tree, 0o777),
         vnfs::directory::CreateDirOp::new(&target, 0o777),
     ])
@@ -6184,7 +6206,7 @@ fn directory_replacement_is_not_followed(mode: DirectoryVisit, replacement: Repl
         vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
     })
     .unwrap();
-    fs.vmkdir(&[vnfs::directory::CreateDirOp::new(&child, 0o777)])
+    fs.vmkdir_ops_each(&[vnfs::directory::CreateDirOp::new(&child, 0o777)])
         .map_err(vfsi_core::IndexedError::unattributed)
         .and_then(|outcomes| {
             let count = outcomes.len();
@@ -6195,7 +6217,7 @@ fn directory_replacement_is_not_followed(mode: DirectoryVisit, replacement: Repl
     fs.write(&retained_path, b"original directory").unwrap();
     let target = if matches!(replacement, ReplacedDirectory::Ancestor) {
         let target_child = format!("{target}/child");
-        fs.vmkdir(&[vnfs::directory::CreateDirOp::new(&target_child, 0o777)])
+        fs.vmkdir_ops_each(&[vnfs::directory::CreateDirOp::new(&target_child, 0o777)])
             .map_err(vfsi_core::IndexedError::unattributed)
             .and_then(|outcomes| {
                 let count = outcomes.len();
@@ -6217,7 +6239,7 @@ fn directory_replacement_is_not_followed(mode: DirectoryVisit, replacement: Repl
     };
     let mut on_entry = |entry: &vnfs::directory::DirEntry| -> vnfs::Result<()> {
         if entry.path() == Path::new(&child) && !changed {
-            fs.rename_paths(&[(victim, &saved)])
+            fs.vrename(&[(victim, &saved)])
                 .map_err(vfsi_core::IndexedError::into_cause)?;
             fs.symlink(link_target, victim)?;
             changed = true;
@@ -6329,14 +6351,9 @@ fn directory_path_resolution_preserves_shallow_symlinks_and_rejects_strict_alias
             .is_err()
     );
     for path in [&link, &linked_child] {
-        assert_eq!(
-            fs.list_with_options(path, ListDirOptions::new())
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(fs.list_with(path, ListDirOptions::new()).unwrap().len(), 1);
         assert!(
-            fs.list_with_options(
+            fs.list_with(
                 path,
                 ListDirOptions::new().with_allow_symlink_components(false)
             )
@@ -6367,7 +6384,7 @@ fn recursive_directory_pages_keep_linear_deep_tree_compound_counts() {
     }
     // Parents exist before children are created.
     for path in &paths {
-        fs.vmkdir(&[vnfs::directory::CreateDirOp::new(path, 0o777)])
+        fs.vmkdir_ops_each(&[vnfs::directory::CreateDirOp::new(path, 0o777)])
             .map_err(vfsi_core::IndexedError::unattributed)
             .and_then(|outcomes| {
                 let count = outcomes.len();
@@ -6429,14 +6446,14 @@ fn recursive_directory_pages_retain_the_parent_handle_after_rename() {
     let tree = format!("{dir}/tree");
     let moved = format!("{dir}/moved");
     let children: Vec<_> = (0..4).map(|i| format!("{tree}/child{i}")).collect();
-    fs.vmkdir(&[vnfs::directory::CreateDirOp::new(&tree, 0o777)])
+    fs.vmkdir_ops_each(&[vnfs::directory::CreateDirOp::new(&tree, 0o777)])
         .map_err(vfsi_core::IndexedError::unattributed)
         .and_then(|outcomes| {
             let count = outcomes.len();
             vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
         })
         .unwrap();
-    fs.vmkdir(
+    fs.vmkdir_ops_each(
         &children
             .iter()
             .map(|path| vnfs::directory::CreateDirOp::new(path, 0o777))
@@ -6448,7 +6465,7 @@ fn recursive_directory_pages_retain_the_parent_handle_after_rename() {
         vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
     })
     .unwrap();
-    fs.write_files(
+    fs.vwrite(
         &children
             .iter()
             .map(|child| (format!("{child}/data"), b"x"))
@@ -6462,7 +6479,7 @@ fn recursive_directory_pages_retain_the_parent_handle_after_rename() {
         ListDirOptions::new().with_recursive(true),
         |_, page| {
             if page.path == Path::new(&tree) && !renamed {
-                fs.rename_paths(&[(&tree, &moved)])
+                fs.vrename(&[(&tree, &moved)])
                     .map_err(vfsi_core::IndexedError::into_cause)?;
                 renamed = true;
             }
@@ -6560,7 +6577,7 @@ fn vsetattrs_many_nfs_files() {
         .iter()
         .map(|path| OpenOp::new(path, OpenFlags::WRITE))
         .collect();
-    let mut files = fs.open_batch(&requests).unwrap();
+    let mut files = fs.vopen_ops(&requests).unwrap();
     let updates: Vec<_> = files
         .iter()
         .map(|file| {
@@ -6571,13 +6588,13 @@ fn vsetattrs_many_nfs_files() {
         })
         .collect();
     let _ = vfsi_nfs::compound::thread_compound_stats();
-    fs.set_attrs_batch(&updates).unwrap();
+    fs.vset_attrs_ops(&updates).unwrap();
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
     assert!(
         compounds < 16,
         "64 handle updates should be batched; got {compounds} compounds"
     );
-    fs.close_files(&mut files).unwrap();
+    fs.vclose(&mut files).unwrap();
     fs.remove_tree(&directory).unwrap();
 }
 
@@ -6604,7 +6621,7 @@ fn nfs_setattrs_size_requires_a_writable_handle() {
     fs.write(other.as_str(), b"sibling").unwrap();
     let read_only = fs.open(path.as_str()).unwrap();
     let writable = fs
-        .open_with_options(
+        .open_with(
             &other,
             vnfs::files::OpenOptions::from_flags(OpenFlags::WRITE),
         )
@@ -6620,7 +6637,7 @@ fn nfs_setattrs_size_requires_a_writable_handle() {
             }
         };
         let results = fs
-            .vsetattrs(&[change(&read_only, 1), change(&writable, 2)])
+            .vset_attrs_ops_each(&[change(&read_only, 1), change(&writable, 2)])
             .unwrap();
         let error = results[0].as_ref().unwrap_err();
         assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
@@ -6644,7 +6661,7 @@ fn nfs_setattrs_size_requires_a_writable_handle() {
             & 0o7777,
         0o640
     );
-    fs.close_files(vec![read_only, writable]).unwrap();
+    fs.vclose(vec![read_only, writable]).unwrap();
     fs.remove_tree(&directory).unwrap();
 }
 
@@ -6973,10 +6990,10 @@ fn filesystem_stats_nfs_vectors() {
         .unwrap();
     statfs_support::check(&fs, &other, &directory);
     let paths: Vec<_> = (1..64).map(|i| format!("{directory}/stats-{i}")).collect();
-    let mut files = fs.open_files(&paths).unwrap();
+    let mut files = fs.vopen(&paths).unwrap();
     let targets: Vec<_> = files.iter().map(vnfs::files::Target::File).collect();
     let _ = vfsi_nfs::compound::thread_compound_stats();
-    let stats = fs.filesystem_stats_targets(&targets).unwrap();
+    let stats = fs.vfilesystem_stats(&targets).unwrap();
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
     assert!(
         compounds < 16,
@@ -6985,7 +7002,7 @@ fn filesystem_stats_nfs_vectors() {
     assert!(stats[0].max_file_size().unwrap() > 0);
     assert!(stats[0].block_size().is_none());
     assert!(stats[0].read_only().is_none());
-    fs.close_files(&mut files).unwrap();
+    fs.vclose(&mut files).unwrap();
     fs.remove_tree(directory).unwrap();
 }
 
@@ -7183,10 +7200,10 @@ fn recursive_admission_batches_anchored_children_without_repeated_path_resolutio
     let root = workdir("recursive-admission");
     fs.create_dir_all(&root).unwrap();
     for i in 0..64 {
-        fs.create_dir(format!("{root}/d{i:02}")).unwrap();
+        fs.mkdir(format!("{root}/d{i:02}")).unwrap();
     }
     let excluded = format!("{root}/excluded");
-    fs.create_dir(&excluded).unwrap();
+    fs.mkdir(&excluded).unwrap();
     let before = telemetry.snapshot();
     let mut visited = std::collections::HashSet::new();
     let result = fs.walk_pages(
@@ -7803,7 +7820,7 @@ fn recursive_remove_batches_sibling_listings_without_losing_nested_work() {
             fs.write(format!("{path}/file-{i}"), b"x").unwrap();
         }
         let before = metrics.snapshot().calls;
-        fs.remove_tree_with_options(
+        fs.remove_tree_with(
             &tree,
             RemoveOptions::new().with_parallelism(NonZeroUsize::new(width).unwrap()),
         )

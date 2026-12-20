@@ -1,6 +1,6 @@
 # Standard Rust I/O and handle lifecycle
 
-Use `fs.read_files` or `fs.write_files` for whole files. When a library
+Use `fs.vread` or `fs.vwrite` for whole files. When a library
 expects a standard Rust reader or writer, open the file and pass it
 `fs.std_io(&file)`. Import `vnfs::VfsiExt` to use these methods.
 
@@ -12,7 +12,7 @@ preserve your position between calls.
 
 ```rust,no_run
 use std::io::{Read, Seek};
-use vnfs::VfsiExt;
+use vnfs::{ScalarExt, VfsiExt};
 use vnfs::nfs::Nfs;
 
 fn main() -> std::io::Result<()> {
@@ -50,33 +50,33 @@ or `fs.sync_all(&file)` explicitly when durability errors matter.
 ## Opening and closing
 
 Use `fs.open` to read an existing file or `fs.create` to create or truncate
-one. For several paths, use `open_files` or `create_files`. To choose access
+one. For several paths, use `vopen` or `vcreate`. To choose access
 flags, pass the same [`OpenOptions`](crate::files::OpenOptions) value to
-`open_with_options` or `open_files_with_options`.
+`open_with` or `vopen_with`.
 
 ```no_run
-use vnfs::files::{FileHandle, OpenOptions, Vfsi, VfsiExt};
+use vnfs::files::{FileHandle, OpenOptions, Vfsi, ScalarExt, VfsiExt};
 # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
 let options = OpenOptions::new().with_read(true).with_write(true);
-let file = fs.open_with_options("/config", options)?;
+let file = fs.open_with("/config", options)?;
 file.close()?;
 
-let files = fs.open_files_with_options(&["/a", "/b"], options)
+let files = fs.vopen_with(&["/a", "/b"], options)
     .map_err(vnfs::error::IndexedError::into_cause)?;
-fs.close_files(files).map_err(vnfs::error::IndexedError::into_cause)
+fs.vclose(files).map_err(vnfs::error::IndexedError::into_cause)
 # }
 ```
 
 `OpenOptions::new()` starts with no access flags. Enable read, write or append
-before opening a file. Use `open_batch` for a mix of flags in one call.
+before opening a file. Use `vopen_ops` for a mix of flags in one call.
 
 Call `file.close()` when you need to check for close errors. Dropping the
 handle attempts cleanup but cannot report an error. For durability, call
 `fs.sync_data(&file)` or `fs.sync_all(&file)` before closing.
 
 If you need to keep the handle when closing fails, call `file.try_close()`.
-For a group, `fs.close_files(&mut files)` keeps failed handles available for cleanup.
-Use `fs.vclose(&mut files)` for per-file outcomes or `fs.close_files(files)` to
+For a group, `fs.vclose(&mut files)` keeps failed handles available for cleanup.
+Use `fs.vclose_each(&mut files)` for per-file outcomes or `fs.vclose(files)` to
 consume the group. A retained handle does not prove
 the file is still open on the server.
 

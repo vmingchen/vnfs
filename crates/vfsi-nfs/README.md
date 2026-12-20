@@ -9,15 +9,18 @@ For most applications, start with [vnfs](https://docs.rs/vnfs/). Use
 or work with NFS sessions and RPCs.
 
 Import `Vfsi` and `VfsiExt` from `vfsi_nfs` and portable types such as
-`ReadOptions` from `vfsi_nfs::api`.
+`ReadOptions` from `vfsi_nfs::api`. Import `vfsi_nfs::ScalarExt` explicitly
+for single-file calls such as `read`.
 
 [API documentation](https://docs.rs/vfsi-nfs/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-nfs)
 
 ## Read two files from an export
 
+The examples use the unreleased vector API. Adjust the path to your checkout.
+
 ```toml
 [dependencies]
-vfsi-nfs = "0.8.2"
+vfsi-nfs = { path = "../vnfs/crates/vfsi-nfs" }
 ```
 
 ```rust,no_run
@@ -28,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .root("/export/application")
         .connect()?;
     let fs = FsClient::new(backend);
-    let files = fs.read_files(&["/config.toml", "/defaults.toml"])?;
+    let files = fs.vread(&["/config.toml", "/defaults.toml"])?;
     println!("{} config bytes", files[0].len());
     Ok(())
 }

@@ -50,7 +50,7 @@ impl BenchmarkFs {
         match self {
             Self::Public(fs) => {
                 let entries: Vec<_> = paths.iter().map(|path| (path, payload)).collect();
-                fs.write_files(&entries)?;
+                fs.vwrite(&entries)?;
             }
             Self::Backend(fs) => {
                 let files: Vec<_> = paths
@@ -84,7 +84,7 @@ impl BenchmarkFs {
     fn read(&mut self, paths: &[String], length: usize) -> Result<Vec<Vec<u8>>> {
         Ok(match self {
             Self::Public(fs) => fs
-                .read_batch(
+                .vread_ops(
                     paths.iter().map(vnfs::files::ReadOp::whole),
                     ReadOptions::new().with_max_total_bytes(fixture_bytes(paths.len(), length)?),
                 )?

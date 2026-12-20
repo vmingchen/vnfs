@@ -4,7 +4,7 @@ Describe the files and directories first, then call `create` to build them
 under a new root. Its parent must already exist.
 
 ```rust,no_run
-use vnfs::files::VfsiExt;
+use vnfs::files::{ScalarExt, VfsiExt};
 use vnfs::nfs::Nfs;
 use vnfs::helpers::TreeBuilder;
 
@@ -102,7 +102,7 @@ cancellation, or skipped entries retain sources that have not already been
 renamed or removed; completed work is not rolled back. A failed copy can leave
 two copies. No ambiguous write or rename is replayed by these helpers.
 
-`Vfsi::vrename` accepts `RenameMode::NoReplace` for an atomic
+`Vfsi::vrename_each` accepts `RenameMode::NoReplace` for an atomic
 absent-destination check and `RenameMode::Exchange` to exchange two existing
 names atomically. The Linux local backends use `renameat2`; direct NFS and SMB
 backends return `Unsupported` for these modes because their exposed rename
@@ -129,7 +129,7 @@ kernel/direct-client cache-coherence mechanism. Keep mount configuration stable
 for the session's lifetime.
 
 Use `map_many` to stop on the first invalid path. For independent fallback,
-`mapper.map_each(paths, policy).dispatch(|valid| fs.list_dirs_each(valid, options))`
+`mapper.map_each(paths, policy).dispatch(|valid| fs.vlist_each(valid, options))`
 submits only mapped paths and restores input order, including duplicates and
 local failures. `OperandPaths::new(typed, backend_root).render(entry.path())`
 restores the operand spelling for display without a filesystem lookup.
@@ -152,12 +152,12 @@ Use one session to inspect the mount and query metadata for a mapped path.
 use vnfs::directory::{Attributes, AttrsOptions};
 use vnfs::helpers::ResolvePath;
 use vnfs::nfs::mount::NfsMountSession;
-use vnfs::VfsiExt;
+use vnfs::{ScalarExt, VfsiExt};
 
 let session = NfsMountSession::from_mount("/mnt/nfs/project")?;
 let path = session.map("/mnt/nfs/project/README", ResolvePath::Follow)?;
 let options = AttrsOptions::follow(Attributes::MODE | Attributes::SIZE);
-let attrs = session.fs().attrs_with_options(path, options)?;
+let attrs = session.fs().attrs_with(path, options)?;
 println!("size: {:?}", attrs.len());
 println!("NFS server: {}", session.mount().host());
 # Ok::<(), Box<dyn std::error::Error>>(())
@@ -171,8 +171,8 @@ entries. The client enforces entry, path, and depth limits. Use `walk`
 with `WalkOptions::tree().with_enter_leave(true)` for events before
 and after visiting each directory.
 
-Use `Vfsi::vlistdirs` for independent directories. To manage the traversal
-yourself, use `Vfsi::vlistdir_pages`. It returns owned pages and optional
+Use `Vfsi::vwalk_pages_each` for independent directories. To manage the traversal
+yourself, use `Vfsi::vlist_pages_each`. It returns owned pages and optional
 cursors, processing up to 32 inputs at a time within backend limits.
 A continuation keeps its directory open. A child cursor resolves the name
 relative to the observed parent when you use it, so the child may have

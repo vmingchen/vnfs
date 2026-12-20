@@ -5,30 +5,28 @@
 If one operation fails, others in the same batch may already have succeeded.
 The client cannot roll them back. Choose how much information to keep.
 
-- Use helpers such as `read_files` or `walk_pages` if one error is
+- Use helpers such as `vread` or `walk_pages` if one error is
   enough. Their [`BatchResult`](crate::BatchResult) reports one error. An
   `IndexedError` identifies the affected input when possible.
-- Use vector methods such as `vread` or `vwrite` to keep every result.
+- Use vector methods such as `vread_ops_each` or `vwrite_ops_each` to keep every result.
   First check whether the call itself failed. Then check each input's
   outcome, in the order you supplied the inputs.
 
 ### Keep per-file read results
 
-Use `read_files` when all files are required. If a missing file should leave
-the other results available, submit `ReadOp::whole` requests with `vread`.
+Use `vread` when all files are required. If a missing file should leave
+the other results available, pass the same paths to `vread_each`.
 
 ```rust,no_run
-use vnfs::files::{ReadOp, ReadOptions};
-use vnfs::Vfsi;
+use vnfs::VfsiExt;
 
 # fn example(fs: &vnfs::nfs::Nfs) -> vnfs::Result<()> {
 let paths = ["/config", "/optional"];
-let reads = paths.iter().map(ReadOp::whole);
-let outcomes = fs.vread(reads, ReadOptions::new())?;
+let outcomes = fs.vread_each(&paths)?;
 
 for (path, outcome) in paths.iter().zip(outcomes) {
     match outcome {
-        Ok(read) => println!("{path}: {} bytes", read.bytes_read()),
+        Ok(read) => println!("{path}: {} bytes", read.len()),
         Err(error) => eprintln!("{path}: {error}"),
     }
 }
@@ -63,16 +61,16 @@ completes successful short writes; it does not replay failed or ambiguous
 writes or guarantee durability.
 Positional I/O preserves the handle cursor.
 
-`ReadOp::into` borrows caller buffers only during `vread`. A success reports
+`ReadOp::into` borrows caller buffers only during `vread_ops_each`. A success reports
 offset, byte count, and EOF; `data()` is `None` because the bytes are in the
 caller buffer. On error that buffer's contents are unspecified. Failed reads
 return their cause and failure state without a partial result.
 
-`vclose(&mut files)` returns one outcome per input and disarms every
+`vclose_each(&mut files)` returns one outcome per input and disarms every
 confirmed success, even when a sibling fails. Failed or uncertain inputs
 retain cleanup ownership; already closed inputs succeed without dispatch.
-`close_files(&mut files)` keeps the handles and reports the first error in
-input order. Passing `close_files(files)` consumes them and lets drop attempt
+`vclose(&mut files)` keeps the handles and reports the first error in
+input order. Passing `vclose(files)` consumes them and lets drop attempt
 any remaining cleanup.
 Retained ownership does not establish remote open state.
 
@@ -85,8 +83,8 @@ Configure `Nfs::builder(host).auto_reconnect(false)` before connecting to disabl
 automatic recovery. Once a native pathname read has confirmed bytes, the
 client stops if completing that range would require reconnecting. Looking up
 the pathname again could select a different file. The native layer tracks
-the confirmed prefix internally. Public `vread` reports the error and failure
-state without exposing that prefix. Use `vstream` to track progress through
+the confirmed prefix internally. Public `vread_ops_each` reports the error and failure
+state without exposing that prefix. Use `vstream_each` to track progress through
 successful callbacks.
 
 Recovery reopens retained NFS objects with batched `OPEN(CLAIM_FH)`, preserving
@@ -108,9 +106,9 @@ checkpoint. Reads and traversal are not snapshots of changing filesystems.
 
 ## Recursive removal and races
 
-[`remove`](crate::VfsiExt::remove) deletes a single file, symlink or empty
-directory. Use [`remove_file`](crate::VfsiExt::remove_file) to reject
-directories or [`remove_dir`](crate::VfsiExt::remove_dir) to require one.
+[`remove`](crate::ScalarExt::remove) deletes a single file, symlink or empty
+directory. Use [`remove_file`](crate::ScalarExt::remove_file) to reject
+directories or [`remove_dir`](crate::ScalarExt::remove_dir) to require one.
 
 [`remove_tree`](crate::VfsiExt::remove_tree) and
 [`empty_tree`](crate::VfsiExt::empty_tree) both remove all descendants.
@@ -118,22 +116,22 @@ directories or [`remove_dir`](crate::VfsiExt::remove_dir) to require one.
 Both reject a symlink at the root and remove child symlinks without
 following their targets.
 
-[`remove_paths`](crate::VfsiExt::remove_paths) removes files, symlinks and
+[`vremove`](crate::VfsiExt::vremove) removes files, symlinks and
 empty directories. Pass a [`RemoveMode`](crate::directory::RemoveMode) directly to
-[`remove_with_options`](crate::VfsiExt::remove_with_options) for one path,
-or to [`remove_paths_with_options`](crate::VfsiExt::remove_paths_with_options)
-for the first error in input order or [`vremove`](crate::Vfsi::vremove) for each outcome.
+[`remove_with`](crate::ScalarExt::remove_with) for one path,
+or to [`vremove_with`](crate::VfsiExt::vremove_with)
+for the first error in input order or [`vremove_each`](crate::Vfsi::vremove_each) for each outcome.
 
 | Mode | What gets removed |
 | --- | --- |
 | `Entry` | A file, symlink or empty directory |
 | `File` | A non-directory entry, including a symlink |
 | `Directory` | An empty directory |
-| `Tree` | A directory and all descendants, as in [`remove_trees`](crate::VfsiExt::remove_trees) |
+| `Tree` | A directory and all descendants, as in [`vremove_tree`](crate::VfsiExt::vremove_tree) |
 | `EntryOrTree` | A file, symlink or directory with all its descendants |
 | `Contents` | Everything inside a directory, keeping the directory itself |
 
-Use [`empty_trees`](crate::VfsiExt::empty_trees) to keep every directory root.
+Use [`vempty_tree`](crate::VfsiExt::vempty_tree) to keep every directory root.
 POSIX enforces `File` and `Directory` at deletion. NFS checks the type before
 REMOVE, so a concurrent rename can replace the checked name.
 
@@ -148,7 +146,7 @@ use vnfs::directory::RemoveOptions;
 use vnfs::VfsiExt;
 # fn example(fs: &vnfs::nfs::Nfs) -> vnfs::Result<()> {
 let options = RemoveOptions::new().with_batch_size(NonZeroUsize::new(32));
-fs.empty_tree_with_options("/scratch", options)?;
+fs.empty_tree_with("/scratch", options)?;
 # Ok(())
 # }
 ```
@@ -158,7 +156,7 @@ concurrent rename can redirect a removal even after a type check. The NFS
 client retains the resolved directory handle for the duration of the call.
 
 If a directory might move between calls, use
-[`vopen_dirs`](crate::Vfsi::vopen_dirs). Check each open result before passing
-the handles to [`vempty_trees`](crate::Vfsi::vempty_trees).
+[`vopen_dirs_each`](crate::Vfsi::vopen_dirs_each). Check each open result before passing
+the handles to [`vempty_open_dirs_each`](crate::Vfsi::vempty_open_dirs_each).
 Check the returned outcome for each directory, even when the call succeeds.
 These operations require a backend that supports retained directory handles.

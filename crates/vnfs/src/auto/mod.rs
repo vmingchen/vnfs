@@ -3,7 +3,6 @@
 //! the kernel-mounted path.
 
 use crate::Vfsi as _;
-use crate::VfsiExt as _;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;

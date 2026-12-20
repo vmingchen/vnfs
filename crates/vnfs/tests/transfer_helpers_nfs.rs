@@ -39,11 +39,11 @@ fn transfers_and_statistics_on_nfsv41_and_nfsv42() {
                 .map_err(vfsi_core::IndexedError::into_cause)?;
             let destination = format!("{root}/no-replace");
             let error = fs
-                .rename_paths_with_options(&[(&src, &destination)], RenameMode::NoReplace)
+                .vrename_with(&[(&src, &destination)], RenameMode::NoReplace)
                 .unwrap_err();
             assert_eq!(error.cause().kind(), std::io::ErrorKind::Unsupported);
             let error = fs
-                .rename_with_options(&src, &destination, RenameMode::NoReplace)
+                .rename_with(&src, &destination, RenameMode::NoReplace)
                 .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
             // Default conflict-safe copying uses bounded descriptor vectors.
@@ -61,7 +61,7 @@ fn transfers_and_statistics_on_nfsv41_and_nfsv42() {
             assert_eq!((s.files, s.directories, s.file_bytes), (2, 3, 103));
             let path = format!("{root}/descriptor/nested/files/a");
             let data = fs
-                .read_batch([ReadOp::whole(&path)], ReadOptions::new())
+                .vread_ops([ReadOp::whole(&path)], ReadOptions::new())
                 .map_err(vfsi_core::IndexedError::into_cause)?;
             assert_eq!(data[0].data().unwrap(), vec![19; 97]);
             // Replace selects the server COPY path on v4.2, with v4.1 fallback.
@@ -82,7 +82,7 @@ fn transfers_and_statistics_on_nfsv41_and_nfsv42() {
             )?;
             let path = format!("{root}/native/nested/files/b");
             let data = fs
-                .read_batch([ReadOp::whole(&path)], ReadOptions::new())
+                .vread_ops([ReadOp::whole(&path)], ReadOptions::new())
                 .map_err(vfsi_core::IndexedError::into_cause)?;
             assert_eq!(data[0].data().unwrap(), b"second");
             let s = move_items(
@@ -247,7 +247,7 @@ fn mounted_nfs_transfer_recognizes_the_same_server_subtrees() {
     check(&Posix::new(&root).unwrap(), "disjoint-posix");
     let auto = Auto::new(&root).unwrap();
     check(&auto, "disjoint-auto");
-    auto.create_dir("/bound/disjoint-auto/fresh").unwrap();
+    auto.mkdir("/bound/disjoint-auto/fresh").unwrap();
     let created = "/bound/disjoint-auto/fresh/file";
     auto.write(created, b"ordinary create").unwrap();
     assert_eq!(auto.read(created).unwrap(), b"ordinary create");

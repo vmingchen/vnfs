@@ -5,9 +5,14 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
-- Move the final `Vfsi::vlistdir_pages` argument to
-  `ListDirOptions::with_page_size`. Omit the hint for default batching.
-  Native `walk_pages` and `vlistdirs` also honor it on continuation requests.
+- **Breaking Rust API change.** Use `vread` for batches, `vread_each` for
+  individual outcomes, and `vread_ops_each` for descriptor outcomes.
+  Import `ScalarExt` explicitly for single-file operations. See the
+  [migration guide](docs/RUST_API.md#migrating-existing-applications).
+- Move the former `vlistdir_pages` page size argument to
+  `ListDirOptions::with_page_size` for `vlist_pages_each`. Omit the hint for
+  default batching. Native `walk_pages` and `vwalk_pages_each` also honor it
+  on continuation requests.
 
 ## 2026-12-20 — vnfs 0.0.53, VFSI 0.8.2, vfsi-c 0.3.37 and nfsv41-sys 0.1.25
 

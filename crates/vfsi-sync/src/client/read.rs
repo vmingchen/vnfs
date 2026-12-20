@@ -215,7 +215,7 @@ impl<F: VectorBackend> FsClient<F> {
 impl<F: VectorBackend> FsClient<F> {
     /// Native bounded whole-file reads for backend adapters.
     ///
-    /// Applications should use [`VfsiExt::read_files_with_options`].
+    /// Applications should use [`VfsiExt::vread_with`].
     #[doc(hidden)]
     pub fn read_files_native<P: AsRef<Path>>(
         &self,

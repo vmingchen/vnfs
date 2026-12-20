@@ -965,6 +965,7 @@ impl DescriptorIo for Engine {
 
 #[cfg(test)]
 mod tests {
+    use vfsi_core::ScalarExt;
     use vfsi_sync::test_support::test_native_code;
 
     use super::*;
@@ -2168,7 +2169,7 @@ mod tests {
         let mut bytes = Vec::new();
         let mut offsets = Vec::new();
         let completion = fs
-            .stream_files_with_options(
+            .vstream_with(
                 &["/file"],
                 StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(10).unwrap()),
                 |index, offset, chunk| {
@@ -2186,7 +2187,7 @@ mod tests {
         assert_eq!(offsets, [0, 2, 4, 6, 8]);
         assert_eq!(completion, [StreamCompletion::Complete]);
         let whole = fs
-            .read_batch([AppReadOp::whole("/file")], Default::default())
+            .vread_ops([AppReadOp::whole("/file")], Default::default())
             .unwrap();
         assert_eq!(whole[0].data(), Some(b"abcdefghij".as_slice()));
         assert!(whole[0].eof());
@@ -2461,7 +2462,7 @@ mod tests {
         let error = client.write("/file", b"new").unwrap_err();
         assert_eq!(vfsi_core::internal::errors::to_errno(&error), libc::EIO);
         let error = client
-            .write_files(&[("/new-file", b"new"), ("/file", b"new")])
+            .vwrite(&[("/new-file", b"new"), ("/file", b"new")])
             .unwrap_err();
         assert_eq!(
             vfsi_core::internal::errors::to_errno(&error.into_cause()),
@@ -2475,7 +2476,7 @@ mod tests {
     #[test]
     fn poisoned_executor_rejects_copies_and_resizes_before_side_effects() {
         use std::os::unix::fs::PermissionsExt;
-        use vfsi_core::api::{CopyOptions, SetAttrsOp, Vfsi, VfsiExt};
+        use vfsi_core::api::{CopyOptions, SetAttrsOp, Vfsi};
 
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("file");
@@ -2504,7 +2505,7 @@ mod tests {
         };
         for follow in [true, false] {
             let copies = client
-                .vcopy(
+                .vcopy_each(
                     &[("/file", "/existing"), ("/file", "/new-copy")],
                     CopyOptions::new().with_follow_source_symlinks(follow),
                 )
@@ -2512,7 +2513,7 @@ mod tests {
             assert_unattempted(&copies[0]);
             assert_unattempted(&copies[1]);
             let attributes = client
-                .vsetattrs(&[
+                .vset_attrs_ops_each(&[
                     SetAttrsOp::new("/file")
                         .with_follow_final_symlink(follow)
                         .len(1),
@@ -2527,7 +2528,7 @@ mod tests {
         assert_eq!(vfsi_core::internal::errors::to_errno(&error), libc::EIO);
         assert!(
             client
-                .vcopy(
+                .vcopy_each(
                     &[("/link", "/copied-link")],
                     CopyOptions::new().with_follow_source_symlinks(false),
                 )

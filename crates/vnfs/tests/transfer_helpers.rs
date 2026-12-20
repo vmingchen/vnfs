@@ -106,7 +106,7 @@ impl Vfsi for Harness {
     fn capabilities(&self) -> Result<Capabilities> {
         self.fs.capabilities()
     }
-    fn vsetattrs(
+    fn vset_attrs_ops_each(
         &self,
         targets: &[SetAttrsOp<impl AsTarget<Self::File>>],
     ) -> vfsi_core::VecResult<()> {
@@ -116,30 +116,36 @@ impl Vfsi for Harness {
                 .all(|op| matches!(op.target().as_target(), Target::File(_)))
         );
         self.calls.borrow_mut().attrs.push(targets.len());
-        self.fs.vsetattrs(targets)
+        self.fs.vset_attrs_ops_each(targets)
     }
-    fn vfsync(&self, files: &[&Self::File], mode: SyncMode) -> vnfs::VecResult<()> {
+    fn vfsync_each(&self, files: &[&Self::File], mode: SyncMode) -> vnfs::VecResult<()> {
         self.calls.borrow_mut().syncs.push((mode, files.len()));
-        self.fs.vfsync(files, mode)
+        self.fs.vfsync_each(files, mode)
     }
-    fn vstatfs(
+    fn vfilesystem_stats_each(
         &self,
         targets: &[impl AsTarget<Self::File>],
     ) -> vfsi_core::VecResult<FilesystemStats> {
-        self.fs.vstatfs(targets)
+        self.fs.vfilesystem_stats_each(targets)
     }
-    fn vsymlink(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> vfsi_core::VecResult<()> {
-        self.fs.vsymlink(pairs)
-    }
-    fn vreadlink(&self, paths: &[impl AsRef<Path>]) -> vfsi_core::VecResult<std::path::PathBuf> {
-        self.calls.borrow_mut().readlinks += paths.len();
-        self.fs.vreadlink(paths)
-    }
-    fn vhardlink(
+    fn vsymlink_each(
         &self,
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
     ) -> vfsi_core::VecResult<()> {
-        self.fs.vhardlink(pairs)
+        self.fs.vsymlink_each(pairs)
+    }
+    fn vread_link_each(
+        &self,
+        paths: &[impl AsRef<Path>],
+    ) -> vfsi_core::VecResult<std::path::PathBuf> {
+        self.calls.borrow_mut().readlinks += paths.len();
+        self.fs.vread_link_each(paths)
+    }
+    fn vhard_link_each(
+        &self,
+        pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
+    ) -> vfsi_core::VecResult<()> {
+        self.fs.vhard_link_each(pairs)
     }
     fn limits(&self) -> ResourceLimits {
         self.fs.limits()
@@ -156,7 +162,7 @@ impl Vfsi for Harness {
         self.fs.compare_routed_objects(pairs)
     }
 
-    fn vgetattrs(
+    fn vattrs_each(
         &self,
         p: &[impl AsTarget<Self::File>],
         o: AttrsOptions,
@@ -194,7 +200,7 @@ impl Vfsi for Harness {
                 .destination_probes
                 .push(destinations.clone());
         }
-        let mut results = self.fs.vgetattrs(p, o)?;
+        let mut results = self.fs.vattrs_each(p, o)?;
         if self.fault.get() == Fault::AliasAncestryDenied && !o.follow_final_symlink() {
             for (target, result) in p.iter().zip(&mut results) {
                 if matches!(target.as_target(), Target::Path(path) if path == Path::new("/step")) {
@@ -241,7 +247,7 @@ impl Vfsi for Harness {
         }
         Ok(results)
     }
-    fn vopen(&self, r: &[OpenOp]) -> vnfs::VecResult<Self::File> {
+    fn vopen_ops_each(&self, r: &[OpenOp]) -> vnfs::VecResult<Self::File> {
         self.calls.borrow_mut().opens += 1;
         self.calls.borrow_mut().open_batches.push(r.len());
         if r.len() == 1 && r[0].flags().contains(OpenFlags::CREATE_NEW) {
@@ -254,7 +260,7 @@ impl Vfsi for Harness {
                 _ => {}
             }
         }
-        let mut files = self.fs.vopen(r)?;
+        let mut files = self.fs.vopen_ops_each(r)?;
         if self.fault.get() == Fault::ExtraOpenOutcome {
             files.push(Ok(self.fs.open(r[0].path())?));
         }
@@ -263,7 +269,7 @@ impl Vfsi for Harness {
         }
         Ok(files)
     }
-    fn vread<'a>(
+    fn vread_ops_each<'a>(
         &self,
         r: impl IntoIterator<Item = ReadOp<'a, Self::File>>,
         o: ReadOptions,
@@ -301,7 +307,7 @@ impl Vfsi for Harness {
             assert!(failed < r.len());
             // A known rejected input has its own slot; healthy siblings still
             // execute. Keep the existing outer-rejection fixture above for std_io.
-            let mut outcomes = self.fs.vread(
+            let mut outcomes = self.fs.vread_ops_each(
                 r.into_iter()
                     .enumerate()
                     .filter_map(|(index, request)| (index != failed).then_some(request)),
@@ -315,7 +321,7 @@ impl Vfsi for Harness {
             );
             return Ok(outcomes);
         }
-        let mut out = self.fs.vread(r, o)?;
+        let mut out = self.fs.vread_ops_each(r, o)?;
         let mut c = self.calls.borrow_mut();
         c.reads += 1;
         c.max_files = c.max_files.max(out.len());
@@ -374,13 +380,13 @@ impl Vfsi for Harness {
         }
         Ok(out)
     }
-    fn vwrite<'a>(
+    fn vwrite_ops_each<'a>(
         &self,
         ops: impl AsRef<[WriteOp<'a, Self::File>]>,
         o: WriteOptions,
     ) -> vnfs::VecResult<WriteOutput> {
         self.calls.borrow_mut().writes += 1;
-        let mut out = self.fs.vwrite(ops, o)?;
+        let mut out = self.fs.vwrite_ops_each(ops, o)?;
         if self.fault.get() == Fault::LostWrite {
             return Ok(out
                 .into_iter()
@@ -403,9 +409,9 @@ impl Vfsi for Harness {
         }
         Ok(out)
     }
-    fn vclose(&self, f: &mut [Self::File]) -> vnfs::VecResult<()> {
+    fn vclose_each(&self, f: &mut [Self::File]) -> vnfs::VecResult<()> {
         self.calls.borrow_mut().closes += f.len();
-        let mut outcomes = self.fs.vclose(f)?;
+        let mut outcomes = self.fs.vclose_each(f)?;
         if self.fault.get() == Fault::ExtraCloseOutcome {
             outcomes.push(Ok(()));
         }
@@ -417,16 +423,16 @@ impl Vfsi for Harness {
         }
         Ok(outcomes)
     }
-    fn vmkdir(&self, p: &[CreateDirOp<impl AsRef<Path>>]) -> vfsi_core::VecResult<()> {
-        self.fs.vmkdir(p)
+    fn vmkdir_ops_each(&self, p: &[CreateDirOp<impl AsRef<Path>>]) -> vfsi_core::VecResult<()> {
+        self.fs.vmkdir_ops_each(p)
     }
-    fn vcopy(
+    fn vcopy_each(
         &self,
         p: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: vnfs::files::CopyOptions,
     ) -> vfsi_core::VecResult<()> {
         self.calls.borrow_mut().copies += 1;
-        let results = self.fs.vcopy(p, options)?;
+        let results = self.fs.vcopy_each(p, options)?;
         if self.fault.get() == Fault::ShortNativeCopy {
             for ((source, destination), result) in p.iter().zip(&results) {
                 if result.is_ok() && source.as_ref() == Path::new("/src/nested/b") {
@@ -437,15 +443,15 @@ impl Vfsi for Harness {
         }
         Ok(results)
     }
-    fn vremove(
+    fn vremove_each(
         &self,
         p: &[impl AsRef<Path>],
         o: impl Into<RemoveOptions>,
     ) -> vfsi_core::VecResult<()> {
         self.calls.borrow_mut().removes += 1;
-        self.fs.vremove(p, o)
+        self.fs.vremove_each(p, o)
     }
-    fn vrename(
+    fn vrename_each(
         &self,
         p: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: RenameMode,
@@ -455,7 +461,7 @@ impl Vfsi for Harness {
         match self.fault.get() {
             Fault::PartialCrossDevice => {
                 self.fs
-                    .rename_paths_with_options(&[(p[0].0.as_ref(), p[0].1.as_ref())], options)
+                    .vrename_with(&[(p[0].0.as_ref(), p[0].1.as_ref())], options)
                     .map_err(vfsi_core::IndexedError::into_cause)?;
                 Ok((0..p.len())
                     .map(|index| {
@@ -471,7 +477,7 @@ impl Vfsi for Harness {
             }
             Fault::NonprefixCrossDevice => {
                 self.fs
-                    .rename_paths_with_options(
+                    .vrename_with(
                         &[
                             (p[0].0.as_ref(), p[0].1.as_ref()),
                             (p[2].0.as_ref(), p[2].1.as_ref()),
@@ -518,7 +524,7 @@ impl Vfsi for Harness {
             }
             Fault::LostRename => {
                 self.fs
-                    .rename_paths_with_options(p, options)
+                    .vrename_with(p, options)
                     .map_err(vfsi_core::IndexedError::into_cause)?;
                 Ok(p.iter()
                     .map(|_| {
@@ -550,10 +556,10 @@ impl Vfsi for Harness {
                     ))
                 })
                 .collect()),
-            _ => self.fs.vrename(p, options),
+            _ => self.fs.vrename_each(p, options),
         }
     }
-    fn vlistdirs<C: Into<vfsi_core::api::ListDirControl>>(
+    fn vwalk_pages_each<C: Into<vfsi_core::api::ListDirControl>>(
         &self,
         p: &[impl AsRef<Path>],
         o: ListDirOptions,
@@ -614,18 +620,20 @@ impl Vfsi for Harness {
                         None,
                     ));
                 } else {
-                    let mut result = self
-                        .fs
-                        .vlistdirs(&[p[index].as_ref()], o, |_, page| callback(index, page))?;
+                    let mut result =
+                        self.fs
+                            .vwalk_pages_each(&[p[index].as_ref()], o, |_, page| {
+                                callback(index, page)
+                            })?;
                     assert_eq!(result.len(), 1);
                     outcomes[index] = result.pop().unwrap();
                 }
             }
             return Ok(outcomes);
         }
-        self.fs.vlistdirs(p, o, c)
+        self.fs.vwalk_pages_each(p, o, c)
     }
-    fn vstream(
+    fn vstream_each(
         &self,
         p: &[impl AsRef<Path>],
         o: StreamOptions,
@@ -659,7 +667,7 @@ impl Vfsi for Harness {
             }
             return Ok(vec![Ok(StreamCompletion::Complete)]);
         }
-        self.fs.vstream(p, o, c)
+        self.fs.vstream_each(p, o, c)
     }
 }
 fn fixture() -> (tempfile::TempDir, Harness) {
@@ -1420,7 +1428,7 @@ fn ancestry_preflight_batches_distinct_prefixes() {
 fn transfer_preserves_source_directory_qualifiers_before_mutation() {
     let root = tempfile::tempdir().unwrap();
     let fs = Harness::new(root.path());
-    fs.create_dir("/src").unwrap();
+    fs.mkdir("/src").unwrap();
     fs.write("/src/first", b"first").unwrap();
     fs.write("/src/file", b"second").unwrap();
 
@@ -2076,10 +2084,10 @@ fn bulk_move_renames_independent_roots_in_one_vector() {
 fn rename_paths_replaces_existing_destinations_by_default() {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path()).unwrap();
-    fs.write_files(&[("/source", b"new"), ("/existing", b"old")])
+    fs.vwrite(&[("/source", b"new"), ("/existing", b"old")])
         .unwrap();
-    fs.create_dir("/dir").unwrap();
-    fs.rename_paths(&[("/source", "/existing"), ("/dir", "/moved")])
+    fs.mkdir("/dir").unwrap();
+    fs.vrename(&[("/source", "/existing"), ("/dir", "/moved")])
         .unwrap();
     assert_eq!(fs.read("/existing").unwrap(), b"new");
     assert!(root.path().join("moved").is_dir());
@@ -2094,16 +2102,16 @@ fn no_replace_is_atomic_and_reports_existing_destination() {
     std::fs::write(t.path().join("source"), b"source").unwrap();
     std::fs::write(t.path().join("exists"), b"existing").unwrap();
     let error = fs
-        .rename_paths_with_options(&[("/source", "/exists")], RenameMode::NoReplace)
+        .vrename_with(&[("/source", "/exists")], RenameMode::NoReplace)
         .unwrap_err();
     assert_eq!(error.cause().kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read(t.path().join("source")).unwrap(), b"source");
     assert_eq!(std::fs::read(t.path().join("exists")).unwrap(), b"existing");
     let error = fs
-        .rename_with_options("/source", "/exists", RenameMode::NoReplace)
+        .rename_with("/source", "/exists", RenameMode::NoReplace)
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-    fs.rename_with_options("/source", "/new", RenameMode::NoReplace)
+    fs.rename_with("/source", "/new", RenameMode::NoReplace)
         .unwrap();
     assert_eq!(std::fs::read(t.path().join("new")).unwrap(), b"source");
 }
@@ -2115,7 +2123,7 @@ fn exchange_swaps_names_atomically() {
     std::fs::write(root.path().join("left"), b"left data").unwrap();
     std::fs::write(root.path().join("right"), b"right data").unwrap();
 
-    fs.rename_paths_with_options(&[("/left", "/right")], RenameMode::Exchange)
+    fs.vrename_with(&[("/left", "/right")], RenameMode::Exchange)
         .unwrap();
 
     assert_eq!(
@@ -2135,7 +2143,7 @@ fn exchange_requires_both_names_to_exist() {
     std::fs::write(root.path().join("source"), b"source data").unwrap();
 
     let error = fs
-        .rename_paths_with_options(&[("/source", "/missing")], RenameMode::Exchange)
+        .vrename_with(&[("/source", "/missing")], RenameMode::Exchange)
         .unwrap_err();
 
     assert_eq!(error.cause().kind(), std::io::ErrorKind::NotFound);
@@ -2155,7 +2163,7 @@ fn strict_no_replace_selects_the_error_without_suppressing_later_success() {
     std::fs::write(t.path().join("c"), b"c").unwrap();
     std::fs::write(t.path().join("exists"), b"old").unwrap();
     let error = fs
-        .rename_paths_with_options(
+        .vrename_with(
             &[("/a", "/x"), ("/b", "/exists"), ("/c", "/y")],
             RenameMode::NoReplace,
         )
@@ -2268,7 +2276,7 @@ fn standard_io_adapter_uses_vectors_and_has_an_independent_retained_cursor() {
     let fs = Harness::new(root.path());
     fs.fs.write("/io", b"abcdef").unwrap();
     let file = fs
-        .open_with_options("/io", OpenOptions::new().with_read(true).with_write(true))
+        .open_with("/io", OpenOptions::new().with_read(true).with_write(true))
         .unwrap();
     let mut io = fs.std_io(&file);
     let mut prefix = [0; 2];
@@ -2329,7 +2337,7 @@ fn standard_io_requires_a_seek_after_an_uncertain_write_without_progress() {
     let fs = Harness::new(root.path());
     fs.fs.write("/io", b"before").unwrap();
     let file = fs
-        .open_with_options("/io", OpenOptions::new().with_append(true))
+        .open_with("/io", OpenOptions::new().with_append(true))
         .unwrap();
     let mut writer = fs.std_io(&file);
 
@@ -2464,15 +2472,13 @@ fn shared_open_options_dispatch_scalar_and_batch_opens_through_vfsi() {
         .with_read(true)
         .with_write(true)
         .with_create_new(true);
-    let first = fs.open_with_options("/one", options).unwrap();
+    let first = fs.open_with("/one", options).unwrap();
     assert_eq!(fs.calls.borrow().opens, 1);
-    let rest = fs
-        .open_files_with_options(&["/two", "/three"], options)
-        .unwrap();
+    let rest = fs.vopen_with(&["/two", "/three"], options).unwrap();
     assert_eq!(rest.len(), 2);
     assert_eq!(fs.calls.borrow().opens, 2);
     first.close().unwrap();
-    fs.close_files(rest).unwrap();
+    fs.vclose(rest).unwrap();
 }
 
 #[path = "support/writer_copies.rs"]
@@ -2813,7 +2819,7 @@ fn replacement_preflight_skips_new_directory_destinations() {
 fn alias_parent_step_preserves_metadata_failure() {
     let root = tempfile::tempdir().unwrap();
     let fs = Harness::new(root.path());
-    fs.fs.create_dir("/step").unwrap();
+    fs.fs.mkdir("/step").unwrap();
     fs.fs.create_dir_all("/target/tree").unwrap();
     fs.fs.write("/target/tree/child", b"tree").unwrap();
     fs.fs.symlink("step/../target", "/alias").unwrap();
@@ -2862,7 +2868,7 @@ fn shared_ancestor_alias_reads_each_link_once() {
 fn overlapping_bind_aliases_preserve_directory_and_regular_sources() {
     let path = std::env::var_os("VFSI_TRANSFER_BIND_ROOT").expect("bind fixture root");
     let fs = Posix::new(Path::new(&path)).unwrap();
-    fs.create_dir("/s").unwrap();
+    fs.mkdir("/s").unwrap();
     let copied = copy_tree(
         &fs,
         "/s",
@@ -3064,7 +3070,7 @@ fn delayed_destination_close_error_retains_local_move_source() {
 fn atomic_directory_move_keeps_uninspected_links_intact() {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path()).unwrap();
-    fs.create_dir("/src").unwrap();
+    fs.mkdir("/src").unwrap();
     fs.symlink("target", "/src/link").unwrap();
     let options = TransferOptions::new()
         .with_existing(Existing::Replace)

@@ -1,7 +1,7 @@
 //! Portable synchronous vectorized filesystem API.
 //!
-//! Implement [`Vfsi`] for native vector execution; [`VfsiExt`] is blanket
-//! implemented and composes scalar conveniences and workflows from those vectors.
+//! Implement [`Vfsi`] for native vector execution. Every implementation gets
+//! [`VfsiExt`] for batches and traversal and [`ScalarExt`] for individual operations.
 //! This module has no backend, native RPC, or runtime dependencies.
 //!
 //! Portable I/O requests borrow application handles. Native requests use backend operands.
@@ -20,7 +20,7 @@ pub use crate::{
 pub use crate::{
     BatchResult, FailureState, IndexedError, IoProgress, OpError, OpResult, VecResult,
 };
-/// Per-pair rename semantics requested by [`Vfsi::vrename`].
+/// Per-pair rename semantics requested by [`Vfsi::vrename_each`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RenameMode {
     /// Replace a destination according to ordinary filesystem rename semantics.
@@ -44,7 +44,7 @@ pub use handles::{DirHandle, FileHandle};
 mod vfsi;
 pub use vfsi::Vfsi;
 mod extensions;
-pub use extensions::VfsiExt;
+pub use extensions::{ScalarExt, VfsiExt};
 mod metadata;
 pub use metadata::{AttrsOptions, SetAttrs, SetAttrsOp};
 mod mkdir;
@@ -80,8 +80,8 @@ mod option_contracts {}
 
 /// Choose which entries to remove. The default is nonrecursive.
 ///
-/// Pass the mode to [`VfsiExt::remove_with_options`], [`VfsiExt::remove_paths_with_options`]
-/// or [`Vfsi::vremove`]. Use [`RemoveOptions::with_mode`] to also tune error handling.
+/// Pass the mode to [`ScalarExt::remove_with`], [`VfsiExt::vremove_with`]
+/// or [`Vfsi::vremove_each`]. Use [`RemoveOptions::with_mode`] to also tune error handling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RemoveMode {
     /// Remove a file, symlink or empty directory without descending into it.

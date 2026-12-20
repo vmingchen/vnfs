@@ -3,8 +3,8 @@ use std::path::Path;
 
 /// Reusable access flags and creation permissions for one or more files.
 ///
-/// Use [`VfsiExt::open_with_options`](super::VfsiExt::open_with_options) for one
-/// path or [`VfsiExt::open_files_with_options`](super::VfsiExt::open_files_with_options)
+/// Use [`ScalarExt::open_with`](super::ScalarExt::open_with) for one
+/// path or [`VfsiExt::vopen_with`](super::VfsiExt::vopen_with)
 /// to apply the same settings to several paths. Each `with_` method returns a
 /// copy, so options can be reused across calls and clients.
 ///

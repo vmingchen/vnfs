@@ -28,8 +28,8 @@ macro_rules! __vfsi_client_methods {
         $crate::__vfsi_client_methods!(
             $client, $receiver, $vread_native, $read_receiver, $vwrite_native,
             $vwrite_all_native, $metadata, $write_receiver, $page_capacity;
-            vrename, vsymlink, vreadlink, vhardlink, vstatfs, vsetattrs,
-            limits, vopen, vclose, vmkdir, vcopy, capabilities
+            vrename_native, vsymlink_native, vreadlink_native, vhardlink_native, vstatfs_native, vsetattrs_native,
+            limits, vopen_native, vclose_native, vmkdir_native, vcopy_native, capabilities
         );
     };
     ($client:ty, $receiver:path, $vread_native:expr, $read_receiver:path,
@@ -38,14 +38,14 @@ macro_rules! __vfsi_client_methods {
      $rename:ident, $symlink:ident, $readlink:ident, $hardlink:ident,
      $statfs:ident, $setattrs:ident, $limits:ident, $open:ident,
      $close:ident, $mkdir:ident, $copy:ident, $capabilities:ident) => {
-        fn vrename(
+        fn vrename_each(
             &self,
             pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
             options: vfsi_core::api::RenameMode,
         ) -> vfsi_core::VecResult<()> {
             <$client>::$rename($receiver(self), pairs, options)
         }
-        fn vlistdir_pages(
+        fn vlist_pages_each(
             &self,
             paths: &[impl AsRef<Path>],
             cursors: Vec<Option<vfsi_core::api::DirectoryCursor>>,
@@ -53,7 +53,7 @@ macro_rules! __vfsi_client_methods {
         ) -> vfsi_core::VecResult<vfsi_core::api::DirectoryPage> {
             <$client>::vlistdir_pages_impl($receiver(self), paths, cursors, options)
         }
-        fn vlistdirs<C: Into<vfsi_core::api::ListDirControl>>(
+        fn vwalk_pages_each<C: Into<vfsi_core::api::ListDirControl>>(
             &self,
             paths: &[impl AsRef<Path>],
             options: vfsi_core::api::ListDirOptions,
@@ -66,7 +66,7 @@ macro_rules! __vfsi_client_methods {
                 |paths| ($page_capacity)($receiver(self), paths),
                 |path| {
                     let mut metadata = vfsi_core::internal::vec_result_slots(
-                        vfsi_core::api::Vfsi::vgetattrs(self, &[path],
+                        vfsi_core::api::Vfsi::vattrs_each(self, &[path],
                             vfsi_core::api::AttrsOptions::new()
                                 .with_fields(vfsi_core::api::Attributes::MODE)
                                 .with_follow_final_symlink(false)),
@@ -93,7 +93,7 @@ macro_rules! __vfsi_client_methods {
                 callback,
             )
         }
-        fn vstream(
+        fn vstream_each(
             &self,
             paths: &[impl AsRef<Path>],
             options: $crate::StreamOptions,
@@ -116,31 +116,31 @@ macro_rules! __vfsi_client_methods {
         fn capabilities(&self) -> Result<vfsi_core::Capabilities> {
             <$client>::$capabilities($receiver(self))
         }
-        fn vsymlink(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> vfsi_core::VecResult<()> {
+        fn vsymlink_each(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> vfsi_core::VecResult<()> {
             <$client>::$symlink($receiver(self), pairs)
         }
-        fn vreadlink(&self, paths: &[impl AsRef<Path>]) -> vfsi_core::VecResult<std::path::PathBuf> {
+        fn vread_link_each(&self, paths: &[impl AsRef<Path>]) -> vfsi_core::VecResult<std::path::PathBuf> {
             <$client>::$readlink($receiver(self), paths)
         }
-        fn vhardlink(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> vfsi_core::VecResult<()> {
+        fn vhard_link_each(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> vfsi_core::VecResult<()> {
             <$client>::$hardlink($receiver(self), pairs)
         }
-        fn vstatfs(
+        fn vfilesystem_stats_each(
             &self,
             targets: &[impl vfsi_core::AsTarget<Self::File>],
         ) -> vfsi_core::VecResult<vfsi_core::FilesystemStats> {
             <$client>::$statfs($receiver(self), targets)
         }
-        fn vsetattrs(
+        fn vset_attrs_ops_each(
             &self,
             updates: &[vfsi_core::SetAttrsOp<impl vfsi_core::AsTarget<Self::File>>],
         ) -> vfsi_core::VecResult<()> {
             <$client>::$setattrs($receiver(self), updates)
         }
-        fn vfsync(&self, files: &[&Self::File], mode: vfsi_core::api::SyncMode) -> vfsi_core::VecResult<()> {
+        fn vfsync_each(&self, files: &[&Self::File], mode: vfsi_core::api::SyncMode) -> vfsi_core::VecResult<()> {
             <$client>::vfsync_impl($receiver(self), files, mode)
         }
-        fn vgetattrs(
+        fn vattrs_each(
             &self,
             paths: &[impl vfsi_core::AsTarget<Self::File>],
             options: vfsi_core::api::AttrsOptions,
@@ -151,16 +151,16 @@ macro_rules! __vfsi_client_methods {
             <$client>::$limits($receiver(self))
         }
 
-        fn vopen_dirs(&self, paths: &[impl AsRef<Path>]) -> vfsi_core::VecResult<Self::Dir> {
+        fn vopen_dirs_each(&self, paths: &[impl AsRef<Path>]) -> vfsi_core::VecResult<Self::Dir> {
             <$client>::vopen_dirs_impl($receiver(self), paths)
         }
-        fn vempty_trees(&self, dirs: &[&Self::Dir], options: $crate::RemoveOptions) -> vfsi_core::VecResult<()> {
+        fn vempty_open_dirs_each(&self, dirs: &[&Self::Dir], options: $crate::RemoveOptions) -> vfsi_core::VecResult<()> {
             <$client>::vempty_trees_impl($receiver(self), dirs, options.with_mode(vfsi_core::api::RemoveMode::Entry))
         }
-        fn vopen(&self, requests: &[OpenOp]) -> vfsi_core::VecResult<Self::File> {
+        fn vopen_ops_each(&self, requests: &[OpenOp]) -> vfsi_core::VecResult<Self::File> {
             <$client>::$open($receiver(self), requests)
         }
-        fn vread<'a>(
+        fn vread_ops_each<'a>(
             &self,
             ops: impl IntoIterator<Item = vfsi_core::api::ReadOp<'a, Self::File>>,
             options: vfsi_core::api::ReadOptions,
@@ -169,7 +169,7 @@ macro_rules! __vfsi_client_methods {
                 ($vread_native)($read_receiver(self), ops, options),
             )
         }
-        fn vwrite<'a>(
+        fn vwrite_ops_each<'a>(
             &self,
             ops: impl AsRef<[vfsi_core::api::WriteOp<'a, Self::File>]>,
             options: vfsi_core::api::WriteOptions,
@@ -182,21 +182,21 @@ macro_rules! __vfsi_client_methods {
             };
             $crate::application::public_write_results(result)
         }
-        fn vclose(&self, files: &mut [Self::File]) -> vfsi_core::VecResult<()> {
+        fn vclose_each(&self, files: &mut [Self::File]) -> vfsi_core::VecResult<()> {
             <$client>::$close($receiver(self), files)
         }
-        fn vmkdir(&self, paths: &[vfsi_core::CreateDirOp<impl AsRef<Path>>]) -> vfsi_core::VecResult<()> {
+        fn vmkdir_ops_each(&self, paths: &[vfsi_core::CreateDirOp<impl AsRef<Path>>]) -> vfsi_core::VecResult<()> {
             <$client>::$mkdir($receiver(self), paths)
         }
 
-        fn vcopy(
+        fn vcopy_each(
             &self,
             pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
             options: vfsi_core::api::CopyOptions,
         ) -> vfsi_core::VecResult<()> {
             <$client>::$copy($receiver(self), pairs, options)
         }
-        fn vremove(
+        fn vremove_each(
             &self, paths: &[impl AsRef<Path>], options: impl Into<$crate::RemoveOptions>,
         ) -> vfsi_core::VecResult<()> {
             let options = options.into();

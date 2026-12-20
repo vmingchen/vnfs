@@ -42,7 +42,7 @@ pub(super) fn checked_pages<
         callback(index, page)
     };
     let mut stopped = false;
-    let mut outcomes = fs.vlistdirs(paths, options, |index, page| {
+    let mut outcomes = fs.vwalk_pages_each(paths, options, |index, page| {
         delivered = true;
         // A callback can stop the whole traversal or fail just its own root.
         // Never reenter caller code after either decision for that input.

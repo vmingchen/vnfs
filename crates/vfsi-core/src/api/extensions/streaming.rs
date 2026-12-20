@@ -13,7 +13,7 @@ pub(super) fn stream_files_with_options(
     let offsets = history.states();
     let mut stopped_by = None;
     let mut invalid_index = false;
-    let mut result = fs.vstream(paths, options, |index, offset, data| {
+    let mut result = fs.vstream_each(paths, options, |index, offset, data| {
         if invalid_index || index >= paths.len() {
             invalid_index = true;
             return Err(crate::internal::errors::invalid_reply(

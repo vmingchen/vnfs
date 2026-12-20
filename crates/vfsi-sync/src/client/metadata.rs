@@ -67,7 +67,7 @@ impl<F: HandleBackend> FsClient<F> {
     }
 
     /// Query filesystems using one native vector of paths and retained handles.
-    pub(crate) fn vstatfs<P: vfsi_core::AsTarget<OpenFile<F>>>(
+    pub(crate) fn vstatfs_native<P: vfsi_core::AsTarget<OpenFile<F>>>(
         &self,
         targets: &[P],
     ) -> vfsi_core::VecResult<crate::FilesystemStats> {
@@ -141,7 +141,7 @@ impl<F: HandleBackend> FsClient<F> {
     }
 
     /// Update paths and open objects with one native attribute vector.
-    pub(crate) fn vsetattrs<P: vfsi_core::AsTarget<OpenFile<F>>>(
+    pub(crate) fn vsetattrs_native<P: vfsi_core::AsTarget<OpenFile<F>>>(
         &self,
         updates: &[vfsi_core::SetAttrsOp<P>],
     ) -> vfsi_core::VecResult<()> {

@@ -2,12 +2,12 @@
 //! Run via scripts/benchmark-write-scheduler.py for paired release comparisons.
 
 use std::{hint::black_box, io, path::Path, time::Instant};
-use vfsi_sync::VfsiExt;
 use vfsi_sync::backend::{HandleBackend, VectorBackend};
 use vfsi_sync::{
     FileOperand, FsClient, OpenFlags, OpenOp, ReadOp, ReadOutput, SetAttrsOp, Target, VfAttrs,
     VfOffset, VfPathBase, VfResult, WriteOp, WriteOutput,
 };
+use vnfs::ScalarExt;
 
 struct Sink {
     ends: Vec<u64>,
@@ -246,7 +246,7 @@ fn measure<F: VectorBackend + 'static>(
         .iter()
         .map(|path| {
             client
-                .open_with_options(path, vnfs::files::OpenOptions::from_flags(flags))
+                .open_with(path, vnfs::files::OpenOptions::from_flags(flags))
                 .expect("open benchmark file")
         })
         .collect();

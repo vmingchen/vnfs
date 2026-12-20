@@ -41,7 +41,7 @@ pub(super) fn read_batch<'a, F: Vfsi + ?Sized, T>(
                 rest.push(bounds);
             }
         });
-        let result = fs.vread(&mut ops, options);
+        let result = fs.vread_ops_each(&mut ops, options);
         let unconsumed = result.is_ok() && ops.next().is_some();
         (result, unconsumed)
     };
@@ -86,4 +86,44 @@ pub(super) fn decode_utf8(
             path.as_ref(),
         )
     })
+}
+
+pub(super) fn read_each<F: Vfsi + ?Sized>(
+    fs: &F,
+    paths: &[impl AsRef<Path>],
+    options: ReadOptions,
+) -> crate::VecResult<Vec<u8>> {
+    use super::super::read::ReadBounds;
+    let mut ops = paths.iter().map(ReadOp::whole);
+    let outcomes = fs.vread_ops_each(&mut ops, options)?;
+    let consumed = paths.len() - ops.len();
+    let mut remaining = options.max_total_bytes_or(fs.limits().max_read_bytes());
+    Ok(crate::internal::vec_result_slots(Ok(outcomes), paths.len())
+        .into_iter()
+        .enumerate()
+        .map(|(index, outcome)| {
+            let read = outcome.map_err(|error| {
+                if error.progress().is_some() {
+                    crate::OpError::unknown(
+                        crate::internal::errors::invalid_reply(
+                            "unexpected progress on failed read",
+                        ),
+                        None,
+                    )
+                } else {
+                    error
+                }
+            })?;
+            if index >= consumed {
+                return Err(crate::OpError::unknown(
+                    crate::internal::errors::invalid_reply(
+                        "successful read for an unconsumed request",
+                    ),
+                    None,
+                ));
+            }
+            let read = ReadBounds::Whole(1).check_success(read, &mut remaining)?;
+            Ok(read.into_data().expect("validated whole-file read"))
+        })
+        .collect())
 }

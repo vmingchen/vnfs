@@ -1,6 +1,7 @@
 //! Mount eligibility, connection identities, and path routing.
 
 use super::*;
+use crate::ScalarExt;
 use std::ffi::OsStr;
 use std::os::fd::AsRawFd;
 use vfsi_core::FsObjId;
@@ -189,7 +190,7 @@ impl Auto {
             let options = crate::AttrsOptions::new()
                 .with_fields(crate::Attributes::identity())
                 .with_follow_final_symlink(false);
-            let error = match connection.client.vgetattrs(&native, options) {
+            let error = match connection.client.vattrs_each(&native, options) {
                 Ok(results) if results.len() == paths.len() => {
                     observed.extend(paths.into_iter().zip(results.into_iter().map(|result| {
                         result
@@ -893,7 +894,7 @@ fn native_parents_are_directories(client: &NfsClient, path: &Path, missing: usiz
     let options = crate::AttrsOptions::new()
         .with_fields(crate::Attributes::MODE)
         .with_follow_final_symlink(false);
-    client.vgetattrs(&paths, options).is_ok_and(|outcomes| {
+    client.vattrs_each(&paths, options).is_ok_and(|outcomes| {
         outcomes.len() == missing
             && outcomes
                 .iter()
