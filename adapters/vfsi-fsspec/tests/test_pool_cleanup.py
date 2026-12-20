@@ -10,6 +10,43 @@ from vfsi_fsspec import _fs
 from vfsi_fsspec._fs import _ClientPool
 
 
+def test_reconnect_survives_dead_session_but_explicit_shutdown_reports_errors():
+    class Native:
+        def shutdown(self):
+            raise ConnectionError("connection lost during cleanup")
+
+        def open(self, path, mode):
+            return 17
+
+    pool = _ClientPool(SimpleNamespace(NfsClient=Native), (), size=1)
+    old = pool.open("/file", "rb")
+    pool.reconnect()
+    assert not pool.descriptor_valid(old)
+    assert pool.open("/file", "rb") != old
+    with pytest.raises(ConnectionError, match="connection lost"):
+        pool.shutdown()
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("kind", [None, "auth", "invalid_reply"])
+def test_reconnect_reports_nonrecoverable_cleanup_errors(kind):
+    failure = OSError(errno.ENOSPC, "delayed write failed")
+    if kind is not None:
+        failure = ConnectionError("protocol error")
+        failure.transport_kind = kind
+
+    class Native:
+        def shutdown(self):
+            raise failure
+
+    pool = _ClientPool(SimpleNamespace(NfsClient=Native), (), size=1)
+    with pytest.raises(OSError) as error:
+        pool.reconnect()
+    assert error.value is failure
+    with pytest.raises(OSError):
+        pool.shutdown()
+
+
 def test_shutdown_retries_session_retirement_interrupted_by_reconnect():
     natives = []
     cancellation = KeyboardInterrupt("interrupted retiring previous session")

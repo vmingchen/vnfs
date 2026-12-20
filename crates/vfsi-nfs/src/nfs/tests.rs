@@ -123,6 +123,17 @@ fn removal_scan_continues_cookies_and_verifies_changed_passes_once() {
 }
 
 #[test]
+fn invalid_export_root_fails_before_connecting() {
+    let result = NfsVecFs::builder("invalid.invalid")
+        .root("/bad\0/../export")
+        .connect();
+    assert_eq!(
+        result.err().unwrap().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
 fn abs_path_is_namespace_relative_and_server_path_prepends_the_export_root() {
     let root = Path::new("/export/data");
     // Absolute application paths are relative to the export namespace,

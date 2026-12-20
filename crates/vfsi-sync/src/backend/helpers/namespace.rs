@@ -47,6 +47,9 @@ pub fn ensure_dir_impl_default<F: VectorBackend + ?Sized>(
     mode: u32,
 ) -> VfResult<()> {
     use std::path::Component;
+    if dir.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     let target = Path::new("/").join(backend.abs_path(dir));
     let mut so_far = PathBuf::from("/");
     for comp in target.components() {

@@ -1861,6 +1861,16 @@ pub fn raw_file_path_intent(fs: &mut impl VectorBackend, root: &Path) {
         fs.write_raw_impl(&fd, 0, bytes).unwrap();
         fs.close_impl(&fd).unwrap();
     }
+    let invalid = root.join("bad\0/../raw-victim");
+    assert!(
+        fs.open_raw_impl(&invalid, libc::O_WRONLY | libc::O_TRUNC, 0)
+            .is_err()
+    );
+    assert_eq!(
+        fs.read_raw_impl(&FileOperand::from_os_path(&victim), 0, 4)
+            .unwrap(),
+        b"keep"
+    );
     let mut attrs = [victim.join("."), root.join(""), source.clone()].map(|path| VfAttrs {
         file: FileOperand::from_os_path(&path),
         masks: AttrMask::SIZE,

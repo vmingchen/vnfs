@@ -1958,12 +1958,15 @@ impl NfsClient {
     }
 
     /// Release all descriptors and the network session without holding the
-    /// Python interpreter lock.
+    /// Python interpreter lock. A cleanup error is reported once. The client
+    /// is closed even if shutdown fails.
     fn shutdown(&self, py: Python<'_>) -> PyResult<()> {
         self.check_process()?;
         py.detach(|| {
-            let fs = self.take_backend()?;
-            drop(fs);
+            if let Some(fs) = self.take_backend()? {
+                fs.shutdown_backend()
+                    .map_err(|error| to_py_err(error, None, None))?;
+            }
             Ok(())
         })
     }
@@ -3574,6 +3577,10 @@ pub fn register(m: &Bound<'_, PyModule>, version: &str) -> PyResult<()> {
 
 // Protocol inspection belongs to the bindings, outside the native operation contracts.
 trait BindingBackend: vfsi_sync::backend::VectorBackend {
+    fn shutdown_backend(self: Box<Self>) -> std::io::Result<()> {
+        Ok(())
+    }
+
     fn listdir_following_path(
         &mut self,
         path: &Path,
@@ -3666,6 +3673,10 @@ impl BindingBackend for PosixBackend {
 }
 #[cfg(feature = "nfs")]
 impl BindingBackend for vfsi_nfs::NfsVecFs {
+    fn shutdown_backend(self: Box<Self>) -> std::io::Result<()> {
+        (*self).shutdown()
+    }
+
     fn directory_is_empty(&mut self, path: &Path) -> std::io::Result<bool> {
         self.directory_is_empty(path)
     }
@@ -3700,6 +3711,10 @@ impl BindingBackend for vfsi_nfs::NfsVecFs {
 }
 #[cfg(feature = "smb")]
 impl BindingBackend for SmbVecFs {
+    fn shutdown_backend(self: Box<Self>) -> std::io::Result<()> {
+        (*self).shutdown()
+    }
+
     fn smb_dialect(&self) -> Option<u16> {
         Some(self.dialect() as u16)
     }

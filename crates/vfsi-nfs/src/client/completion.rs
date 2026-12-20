@@ -167,6 +167,20 @@ impl super::NfsClient {
                     continue;
                 }
                 Ok(true) => {}
+                Err(error) if error.status == nfsv41_sys::nfsstat4_NFS4ERR_INVAL => {
+                    // Preflight identified a malformed name. Repack only the
+                    // valid prefix, then reject the bad input without sending it.
+                    let prefix = error.op_index / OPS;
+                    if prefix == 0 {
+                        out.push(Err(OpError::not_attempted(
+                            std::io::ErrorKind::InvalidInput.into(),
+                        )));
+                        max_items = usize::MAX;
+                    } else {
+                        max_items = prefix;
+                    }
+                    continue;
+                }
                 Err(error) => {
                     let cause = vfsi_core::internal::errors::from_rpc(error);
                     if !dispatched {

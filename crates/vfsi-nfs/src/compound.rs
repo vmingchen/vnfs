@@ -133,6 +133,7 @@ pub struct Compound {
     // the pointers installed in the wire operations.
     keep: Vec<Box<[u8]>>,
     tag_index: Option<usize>,
+    invalid_name: Option<usize>,
     named_open: bool,
     opens: bool,
     // Reuse a builder's final XDR preflight at dispatch, but never after a
@@ -163,6 +164,7 @@ impl Compound {
             ops: Vec::new(),
             keep: Vec::new(),
             tag_index: None,
+            invalid_name: None,
             named_open: false,
             opens: false,
             size_check: Cell::new(None),
@@ -176,6 +178,7 @@ impl Compound {
 
     fn insert0(&mut self, op: nfs_argop4) {
         self.size_check.set(None);
+        self.invalid_name = self.invalid_name.map(|index| index + 1);
         self.ops.insert(0, op);
     }
 
@@ -242,6 +245,7 @@ impl Compound {
     /// `None` means the XDR representation cannot fit `limit` bytes. The
     /// caller accounts separately for the RPC/authentication envelope.
     pub(crate) fn encoded_len_up_to(&self, limit: usize) -> RpcResult<Option<usize>> {
+        self.validate_names()?;
         if let Some((checked_limit, result)) = self.size_check.get()
             && checked_limit == limit
         {
@@ -317,6 +321,21 @@ impl Compound {
         Ok(result)
     }
 
+    // Only pathname fields forbid NUL. Owner IDs and file data are opaque.
+    fn keep_name(&mut self, bytes: &[u8]) -> (*mut c_char, u32) {
+        if bytes.contains(&0) {
+            self.invalid_name.get_or_insert(self.ops.len());
+        }
+        self.keep(bytes)
+    }
+
+    fn validate_names(&self) -> RpcResult<()> {
+        match self.invalid_name {
+            Some(index) => Err(RpcError::op(index, nfsstat4_NFS4ERR_INVAL)),
+            None => Ok(()),
+        }
+    }
+
     fn keep(&mut self, bytes: &[u8]) -> (*mut c_char, u32) {
         self.size_check.set(None);
         let buf = Box::<[u8]>::from(bytes);
@@ -381,7 +400,7 @@ impl Compound {
     }
 
     pub fn lookup(&mut self, name: &[u8]) {
-        let (ptr, len) = self.keep(name);
+        let (ptr, len) = self.keep_name(name);
         let op = nfs_argop4 {
             argop: nfs_opnum4_NFS4_OP_LOOKUP,
             nfs_argop4_u: nfs_argop4__bindgen_ty_1 {
@@ -446,7 +465,7 @@ impl Compound {
         claim_file: &[u8],
     ) {
         let (own_ptr, own_len) = self.keep(owner_name);
-        let (file_ptr, file_len) = self.keep(claim_file);
+        let (file_ptr, file_len) = self.keep_name(claim_file);
         self.open(OPEN4args {
             seqid,
             share_access,
@@ -712,10 +731,10 @@ impl Compound {
             attributes.attr_vals.attrlist4_len = len;
             attributes.attr_vals.attrlist4_val = ptr;
         }
-        let (nptr, nlen) = self.keep(name);
+        let (nptr, nlen) = self.keep_name(name);
         let objtype = match linkdata {
             Some(target) => {
-                let (tptr, tlen) = self.keep(target);
+                let (tptr, tlen) = self.keep_name(target);
                 createtype4 {
                     type_: nfs_ftype4_NF4LNK,
                     createtype4_u: createtype4__bindgen_ty_1 {
@@ -946,7 +965,7 @@ impl Compound {
 
     /// REMOVE `name` from the current directory.
     pub fn remove(&mut self, name: &[u8]) {
-        let (ptr, len) = self.keep(name);
+        let (ptr, len) = self.keep_name(name);
         let op = nfs_argop4 {
             argop: nfs_opnum4_NFS4_OP_REMOVE,
             nfs_argop4_u: nfs_argop4__bindgen_ty_1 {
@@ -963,8 +982,8 @@ impl Compound {
 
     /// RENAME `oldname` to `newname` within the current directory.
     pub fn rename(&mut self, oldname: &[u8], newname: &[u8]) {
-        let (optr, olen) = self.keep(oldname);
-        let (nptr, nlen) = self.keep(newname);
+        let (optr, olen) = self.keep_name(oldname);
+        let (nptr, nlen) = self.keep_name(newname);
         let op = nfs_argop4 {
             argop: nfs_opnum4_NFS4_OP_RENAME,
             nfs_argop4_u: nfs_argop4__bindgen_ty_1 {
@@ -1006,7 +1025,7 @@ impl Compound {
 
     /// LINK the saved filehandle into the current directory under `newname`.
     pub fn link(&mut self, newname: &[u8]) {
-        let (ptr, len) = self.keep(newname);
+        let (ptr, len) = self.keep_name(newname);
         let op = nfs_argop4 {
             argop: nfs_opnum4_NFS4_OP_LINK,
             nfs_argop4_u: nfs_argop4__bindgen_ty_1 {
@@ -1061,6 +1080,7 @@ impl Compound {
 
     /// Encode and send the compound; returns the decoded reply.
     pub(crate) fn call(&mut self, rpc: &RpcClient) -> RpcResult<CompoundRes> {
+        self.validate_names()?;
         self.args.argarray.argarray_len = self.ops.len() as u_int;
         self.args.argarray.argarray_val = self.ops.as_mut_ptr();
         let mut res = empty_response(nfsstat4_NFS4_OK);
@@ -2291,6 +2311,18 @@ mod request_size_tests {
         let retained = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len as usize) };
         assert_eq!(retained, expected);
         assert_eq!(compound.keep(&[]).1, 0);
+    }
+
+    #[test]
+    fn invalid_names_fail_before_dispatch_but_opaque_bytes_are_allowed() {
+        let mut compound = Compound::new();
+        compound.tag(b"opaque\0tag");
+        compound.putrootfh();
+        assert!(compound.encoded_len_up_to(4096).unwrap().is_some());
+        compound.rename(b"old", b"new\0name");
+        let error = compound.encoded_len_up_to(4096).unwrap_err();
+        assert_eq!(error.op_index, 1);
+        assert_eq!(error.status, nfsstat4_NFS4ERR_INVAL);
     }
 
     #[test]

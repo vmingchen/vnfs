@@ -43,6 +43,24 @@ def test_client_forces_smb_backend(monkeypatch):
     assert calls[1] == "shutdown"
 
 
+def test_context_manager_preserves_body_failure_on_shutdown_error(monkeypatch):
+    class NativeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def shutdown(self):
+            raise ConnectionError("shutdown failed")
+
+    monkeypatch.setattr(vsmb._native, "NfsClient", NativeClient)
+    with pytest.raises(ValueError, match="body failed") as error:
+        with vsmb.SmbClient("server", "share"):
+            raise ValueError("body failed")
+    assert isinstance(error.value.__cause__, ConnectionError)
+    with pytest.raises(ConnectionError, match="shutdown failed"):
+        with vsmb.SmbClient("server", "share"):
+            pass
+
+
 def test_live_vector_client_round_trip():
     server = os.environ.get("VFSI_SMB_SERVER")
     share = os.environ.get("VFSI_SMB_SHARE")

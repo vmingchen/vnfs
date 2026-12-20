@@ -5736,6 +5736,11 @@ fn rooted_invalid_component_cannot_disappear_before_mutation() {
     let victim = root.path().join("victim");
     std::fs::write(&victim, b"original").unwrap();
     let fs = crate::connect(root.path()).unwrap();
+    let invalid = Path::new("parent/bad\0/../child");
+    assert!(fs.create_dir_all(invalid).is_err());
+    let mut backend = crate::backend(root.path()).unwrap();
+    assert!(backend.ensure_dir_impl(invalid, 0o755).is_err());
+    assert!(!root.path().join("parent").exists());
     for path in ["bad\0/../victim", "/bad\0/../victim"] {
         assert!(fs.write_files(&[(path, b"changed")]).is_err());
         assert!(fs.remove_file(path).is_err());

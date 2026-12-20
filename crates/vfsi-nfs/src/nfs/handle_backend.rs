@@ -321,6 +321,9 @@ impl HandleBackend for NfsVecFs {
         if open_flags_mutate(flags) {
             self.ensure_writable(1)?;
         }
+        if path_bytes(pathname).contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
         let full = match base {
             VfPathBase::Abs => self.server_path(&Path::new("/").join(pathname)),
             VfPathBase::Cwd => self.server_path(pathname),

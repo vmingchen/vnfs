@@ -2397,6 +2397,29 @@ fn reconnect_restores_independent_opens_after_rename() {
 }
 
 #[test]
+fn invalid_link_names_do_not_skip_healthy_siblings() {
+    let Some(mut backend) = connect_open_fixture() else {
+        return;
+    };
+    let root = PathBuf::from(format!("/link-names-{}", std::process::id()));
+    backend.ensure_dir_impl(&root, 0o755).unwrap();
+    let paths = ["first", "bad-target", "bad\0name", "last"].map(|name| root.join(name));
+    let targets = ["target", "bad\0target", "target", "target"].map(Path::new);
+    let results = backend
+        .vsymlink_impl(&targets, &paths.each_ref().map(PathBuf::as_path))
+        .unwrap();
+    for (index, result) in results.into_iter().enumerate() {
+        if index == 1 || index == 2 {
+            assert_eq!(result.unwrap_err().state(), FailureState::NotAttempted);
+        } else {
+            result.unwrap();
+        }
+    }
+    assert!(!backend.exists_impl(&paths[1]).unwrap());
+    FsClient::new(backend).remove_tree(&root).unwrap();
+}
+
+#[test]
 fn shared_pruning_contract_on_nfs() {
     if vfsi_sync::test_support::supervise_with_deadline("shared_pruning_contract_on_nfs") {
         return;
@@ -4122,19 +4145,20 @@ fn merged_write_outcomes_isolate_local_rejections_without_splitting_healthy_batc
         make(paths[0].clone(), 0),
         make(b"/".to_vec(), 0),
         make(paths[1].clone(), u64::MAX),
+        make(b"bad\0name".to_vec(), 0),
         make(paths[2].clone(), 0),
     ];
     let _ = vfsi_nfs::compound::thread_compound_stats();
     let outcome = client.writev_path_compound(&ops, false).unwrap();
     assert_eq!(vfsi_nfs::compound::thread_compound_stats().0, 1);
-    assert_eq!(outcome.results.len(), 4);
-    for index in [0, 3] {
+    assert_eq!(outcome.results.len(), 5);
+    for index in [0, 4] {
         assert_eq!(
             *outcome.results[index].as_ref().unwrap(),
             (3, nfsv41_sys::stable_how4_FILE_SYNC4)
         );
     }
-    for (index, errno) in [(1, libc::EISDIR), (2, libc::EOVERFLOW)] {
+    for (index, errno) in [(1, libc::EISDIR), (2, libc::EOVERFLOW), (3, libc::EINVAL)] {
         let error = outcome.results[index].as_ref().unwrap_err();
         assert_eq!(error.state(), FailureState::NotAttempted);
         assert_eq!(vfsi_core::internal::errors::to_errno(error.cause()), errno);

@@ -304,6 +304,9 @@ impl SmbVecFs {
     }
 
     pub(super) fn path_string(&self, path: &Path) -> VfResult<String> {
+        if path_bytes(path).contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
         std::str::from_utf8(path_bytes(path))
             .map(str::to_owned)
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EILSEQ))

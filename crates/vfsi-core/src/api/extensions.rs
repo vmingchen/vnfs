@@ -1693,7 +1693,9 @@ pub trait VfsiExt: Vfsi {
     fn create_dir_all(&self, path: impl AsRef<Path>) -> Result<()> {
         use std::path::Component;
         let path = path.as_ref().components().as_path();
-        if matches!(path.components().next(), Some(Component::Prefix(_))) {
+        if path.as_os_str().as_encoded_bytes().contains(&0)
+            || matches!(path.components().next(), Some(Component::Prefix(_)))
+        {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
 

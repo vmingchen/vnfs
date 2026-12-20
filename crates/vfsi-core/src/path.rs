@@ -56,7 +56,7 @@ pub fn path_bytes(path: &Path) -> &[u8] {
 #[doc(hidden)]
 pub fn validate_entry_operand(file: &crate::FileOperand) -> std::io::Result<()> {
     if let Some(path) = file.path() {
-        if path.as_os_str().is_empty() {
+        if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         if terminal_dot(path) {
@@ -125,6 +125,9 @@ pub fn join_path_bytes(dir: &[u8], name: &[u8]) -> Vec<u8> {
 }
 
 /// Lexically normalize a root-relative byte path.
+///
+/// A component containing NUL remains invalid even when followed by
+/// `..`. Preserve it so backends reject the path before dispatch.
 pub fn normalize_bytes(path: &[u8]) -> Vec<u8> {
     let parts = || {
         let mut parents = 0usize;
@@ -137,7 +140,7 @@ pub fn normalize_bytes(path: &[u8]) -> Vec<u8> {
                 }
                 _ if parents != 0 => {
                     parents -= 1;
-                    false
+                    part.contains(&0)
                 }
                 _ => true,
             })
@@ -223,6 +226,8 @@ mod tests {
             (b"a/b/../../c/..", b""),
             (b"a/\xff/../\xfe", b"a/\xfe"),
             (b"a/\x00/b", b"a/\x00/b"),
+            (b"bad\0/../file", b"bad\0/file"),
+            (b"/a/bad\0/../../file", b"bad\0/file"),
         ];
         for &(input, expected) in cases {
             assert_eq!(normalize_bytes(input), expected, "input={input:?}");

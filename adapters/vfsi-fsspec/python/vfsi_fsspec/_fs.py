@@ -1805,9 +1805,12 @@ class _ResilientClient:
                 session.native._abandon_after_fork()
             else:
                 session.native.shutdown()
-        except Exception:
+        except Exception as error:
             self._retiring = None
-            raise
+            # Ignore a lost connection only when retiring a replaced session.
+            # Explicit shutdown and delayed storage errors still reach callers.
+            if self._native is None or not _can_reconnect(error):
+                raise
         self._retiring = None
 
     def reconnect(self):

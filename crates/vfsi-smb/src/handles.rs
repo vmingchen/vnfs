@@ -2,6 +2,15 @@ use super::*;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 
+// abs_path cannot return an error. Keep invalid UTF-8 visible to path_string
+// even when a later parent component would erase it.
+fn normalize_smb_path(path: &Path) -> PathBuf {
+    if path.to_str().is_none() {
+        return OsString::from_vec(vec![0xff]).into();
+    }
+    OsString::from_vec(normalize_bytes(path_bytes(path))).into()
+}
+
 impl SmbVecFs {
     fn close_results<T>(
         &mut self,
@@ -187,7 +196,7 @@ impl HandleBackend for SmbVecFs {
         } else {
             self.cwd.join(path)
         };
-        OsString::from_vec(normalize_bytes(path_bytes(&root_relative))).into()
+        normalize_smb_path(&root_relative)
     }
 
     fn open_path_impl(
@@ -199,7 +208,7 @@ impl HandleBackend for SmbVecFs {
     ) -> VfResult<FileOperand> {
         validate_create_mode(flags, mode)?;
         let path = match base {
-            VfPathBase::Abs => OsString::from_vec(normalize_bytes(path_bytes(pathname))).into(),
+            VfPathBase::Abs => normalize_smb_path(pathname),
             VfPathBase::Cwd => self.abs_path(pathname),
         };
         let path_string = self.path_string(&path)?;

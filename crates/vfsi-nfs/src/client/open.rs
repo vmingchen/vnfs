@@ -35,7 +35,7 @@ impl NfsClient {
         let mut slots: Vec<Option<OpResult<(NfsFh, stateid4)>>> =
             (0..ops.len()).map(|_| None).collect();
         for (index, op) in ops.iter().enumerate() {
-            if split_path_bytes(&op.path).is_err() {
+            if split_nfs_path(&op.path).is_err() {
                 slots[index] = Some(Err(OpError::not_attempted(
                     vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
                         nfsstat4_NFS4ERR_INVAL,

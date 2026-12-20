@@ -59,8 +59,13 @@ class SmbClient:
     def __enter__(self) -> "SmbClient":
         return self
 
-    def __exit__(self, *args: object) -> None:
-        self.close()
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        try:
+            self.close()
+        except Exception as cleanup:
+            if exc is not None:
+                raise exc from cleanup
+            raise
 
 
 Client = SmbClient

@@ -158,6 +158,9 @@ impl NfsVecFs {
     /// Connect using explicit protocol, timeout, and authentication options.
     pub fn connect_with_options(host: &str, options: NfsConnectOptions) -> VfResult<NfsVecFs> {
         options.validate_client_owner(host)?;
+        if path_bytes(&options.root).contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
         let root = OsString::from_vec(normalize_bytes(path_bytes(&options.root))).into();
         let connection = ConnectionConfig {
             telemetry: None,

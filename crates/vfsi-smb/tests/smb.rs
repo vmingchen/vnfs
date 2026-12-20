@@ -98,6 +98,26 @@ fn connect_with_test_options(options: SmbConnectOptions) -> Option<SmbVecFs> {
 }
 
 #[test]
+fn invalid_path_components_do_not_disappear_before_open() {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(mut fs) = connect() else { return };
+    for (raw, kind) in [
+        (
+            b"bad\0/../file".as_slice(),
+            std::io::ErrorKind::InvalidInput,
+        ),
+        (
+            b"bad\xff/../file".as_slice(),
+            std::io::Error::from_raw_os_error(libc::EILSEQ).kind(),
+        ),
+    ] {
+        let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+        let err = fs.open_raw_impl(path, libc::O_RDONLY, 0).unwrap_err();
+        assert_eq!(err.kind(), kind);
+    }
+}
+
+#[test]
 fn concurrent_clients_keep_independent_io_and_shutdown() {
     let Some(first) = connect() else {
         return;

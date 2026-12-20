@@ -80,6 +80,12 @@ impl NfsVecFs {
     /// Server-path equivalent of [`HandleBackend::vf_path`]. Descriptors and the
     /// saved/cwd sentinels have no path.
     pub(super) fn server_vf_path(&self, file: &FileOperand) -> VfResult<PathBuf> {
+        if file
+            .path()
+            .is_some_and(|path| path_bytes(path).contains(&0))
+        {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
         match file {
             FileOperand::Path {
                 base: VfPathBase::Abs,

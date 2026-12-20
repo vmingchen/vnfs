@@ -2,6 +2,30 @@ use super::*;
 use vfsi_sync::backend::HandleBackend;
 
 #[test]
+fn explicit_shutdown_reports_cleanup_failure_once() {
+    Python::initialize();
+    Python::attach(|py| {
+        let root = prr_test_support::TestRoot::new();
+        let mut backend = prr_test_support::FaultBackend::new(&root.0, None);
+        backend.shutdown_error = Some(std::io::Error::from_raw_os_error(libc::EIO));
+        let client = prr_test_support::client(backend);
+        let error = client.shutdown(py).unwrap_err();
+        assert!(error.is_instance_of::<PyOSError>(py));
+        assert_eq!(
+            error
+                .value(py)
+                .getattr("errno")
+                .unwrap()
+                .extract::<i32>()
+                .unwrap(),
+            libc::EIO
+        );
+        client.shutdown(py).unwrap();
+        assert!(client.take_backend().unwrap().is_none());
+    });
+}
+
+#[test]
 fn bulk_failures_preserve_native_status_and_original_request_positions() {
     Python::initialize();
     Python::attach(|py| {

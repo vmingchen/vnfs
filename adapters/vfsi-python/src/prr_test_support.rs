@@ -79,6 +79,7 @@ pub(crate) struct FaultBackend {
     pub(crate) write_calls: Arc<Mutex<Vec<Vec<PathBuf>>>>,
     pub(crate) close_item_errors: Vec<(usize, vfsi_core::OpError)>,
     pub(crate) rename_item_errors: Vec<(usize, vfsi_core::OpError)>,
+    pub(crate) shutdown_error: Option<std::io::Error>,
     pub(crate) consumed_close_error: Option<std::io::Error>,
     deferred_closes: Vec<FileOperand>,
 }
@@ -120,6 +121,7 @@ impl FaultBackend {
             write_calls: Arc::default(),
             close_item_errors: Vec::new(),
             rename_item_errors: Vec::new(),
+            shutdown_error: None,
             consumed_close_error: None,
             deferred_closes: Vec::new(),
         }
@@ -519,6 +521,10 @@ impl VectorBackend for FaultBackend {
     }
 }
 impl BindingBackend for FaultBackend {
+    fn shutdown_backend(mut self: Box<Self>) -> std::io::Result<()> {
+        self.shutdown_error.take().map_or(Ok(()), Err)
+    }
+
     fn copy_extents_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
         self.extent_calls
             .lock()

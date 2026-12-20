@@ -18,7 +18,7 @@ use crate::planner::{
     recovery_action, resource_rejected_before_mutation,
 };
 use crate::session::Session;
-use vfsi_core::path::split_path_bytes;
+
 use vfsi_core::{RpcError, RpcResult};
 mod completion;
 pub(crate) use completion::finish_slots;
@@ -904,6 +904,15 @@ struct CfhCursor {
     at_saved: bool,
 }
 
+// Reject invalid components before appending any operations to a compound.
+// This keeps independent valid inputs eligible for the same request.
+fn split_nfs_path(path: &[u8]) -> Result<(&[u8], &[u8]), ()> {
+    if path.contains(&0) {
+        return Err(());
+    }
+    vfsi_core::path::split_path_bytes(path)
+}
+
 impl CfhCursor {
     /// Make the current fh the parent of `path` and leave it in the saved-fh
     /// slot. When a directory is already saved, the walk is relative to it
@@ -912,7 +921,7 @@ impl CfhCursor {
     /// never re-walked. Returns the leaf component and the number of ops
     /// appended, or None if the path is malformed.
     fn set_parent<'p>(&mut self, c: &mut Compound, path: &'p [u8]) -> Option<(&'p [u8], usize)> {
-        let (dir, leaf) = split_path_bytes(path).ok()?;
+        let (dir, leaf) = split_nfs_path(path).ok()?;
         let changed = self.saved_dir.as_deref() != Some(dir);
         let mut ops = self.walk_parent(c, dir);
         if changed {
@@ -931,7 +940,7 @@ impl CfhCursor {
         c: &mut Compound,
         path: &'p [u8],
     ) -> Option<(&'p [u8], usize)> {
-        let (dir, leaf) = split_path_bytes(path).ok()?;
+        let (dir, leaf) = split_nfs_path(path).ok()?;
         Some((leaf, self.walk_parent(c, dir)))
     }
 
@@ -3191,7 +3200,10 @@ impl NfsClient {
         let reject = |op: &PathWriteOp<'_>| {
             if op.offset.checked_add(op.data.len() as u64).is_none() {
                 Some(std::io::Error::from_raw_os_error(libc::EOVERFLOW))
-            } else if matches!(&op.file, FileRef::Path(path) if split_path_bytes(path).is_err()) {
+            } else if matches!(&op.file, FileRef::Path(path) if path.contains(&0)) {
+                Some(std::io::Error::from_raw_os_error(libc::EINVAL))
+            } else if matches!(&op.file, FileRef::Path(path) if vfsi_core::path::split_path_bytes(path).is_err())
+            {
                 Some(std::io::Error::from_raw_os_error(libc::EISDIR))
             } else {
                 None
@@ -4026,7 +4038,7 @@ impl NfsClient {
                     // preceding OPEN. Invalid inputs must not affect repacking.
                     let rejection = if op.offset.checked_add(op.count as u64).is_none() {
                         Some(std::io::Error::from_raw_os_error(libc::EOVERFLOW))
-                    } else if matches!(&op.file, FileRef::Path(path) if split_path_bytes(path).is_err())
+                    } else if matches!(&op.file, FileRef::Path(path) if split_nfs_path(path).is_err())
                     {
                         Some(vfsi_core::internal::errors::from_status(
                             vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_INVAL),
@@ -4823,19 +4835,12 @@ impl NfsClient {
             paths.len(),
             repair_ancestors,
             |compound, cursor, index| {
-                if paths[index].contains(&0) {
-                    return Err(vfsi_core::internal::errors::from_status(
-                        vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_INVAL),
-                    ));
-                }
-                split_path_bytes(&paths[index]).map_err(|_| {
-                    vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
-                        nfsstat4_NFS4ERR_INVAL,
-                    ))
-                })?;
-                let (name, count) = cursor
-                    .set_parent(compound, &paths[index])
-                    .expect("validated REMOVE path");
+                let (name, count) =
+                    cursor.set_parent(compound, &paths[index]).ok_or_else(|| {
+                        vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
+                            nfsstat4_NFS4ERR_INVAL,
+                        ))
+                    })?;
                 compound.remove(name);
                 Ok(count + 1)
             },
@@ -4876,12 +4881,12 @@ impl NfsClient {
                 let pair = &pairs[index];
                 // Validate BOTH names before either directory walk appends operations.
                 // A rejected destination must not leave orphaned source operations.
-                split_path_bytes(&pair.src).map_err(|_| {
+                split_nfs_path(&pair.src).map_err(|_| {
                     vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
                         nfsstat4_NFS4ERR_INVAL,
                     ))
                 })?;
-                split_path_bytes(&pair.dst).map_err(|_| {
+                split_nfs_path(&pair.dst).map_err(|_| {
                     vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
                         nfsstat4_NFS4ERR_INVAL,
                     ))
@@ -6069,7 +6074,7 @@ mod tests {
             ] {
                 for at_saved in [false, true] {
                     for save in [false, true] {
-                        let (dir, expected_leaf) = super::split_path_bytes(path).unwrap();
+                        let (dir, expected_leaf) = super::split_nfs_path(path).unwrap();
                         let components: Vec<_> = super::path_components(dir).collect();
                         let walk = match saved {
                             Some(saved) if saved == dir => usize::from(!at_saved),

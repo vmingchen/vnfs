@@ -352,7 +352,9 @@ impl NfsVecFs {
     }
 
     pub(super) fn open_path_rejection(&self, path: &Path) -> Option<i32> {
-        if path.as_os_str().is_empty() {
+        if path_bytes(path).contains(&0) {
+            Some(libc::EINVAL)
+        } else if path.as_os_str().is_empty() {
             // An empty operand designates the current directory.
             Some(libc::EISDIR)
         } else if vfsi_core::path::requires_directory(path) {
