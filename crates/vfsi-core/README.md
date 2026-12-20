@@ -10,7 +10,7 @@ depending on a particular backend or runtime.
 
 ```toml
 [dependencies]
-vfsi-core = "0.8.1"
+vfsi-core = "0.8.2"
 ```
 
 ```rust,no_run

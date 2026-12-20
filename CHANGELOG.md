@@ -5,6 +5,15 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-20 — vnfs 0.0.53, VFSI 0.8.2, vfsi-c 0.3.37 and nfsv41-sys 0.1.25
+
+- Use each POSIX, io_uring, NFS or SMB backend as a single direct dependency.
+  Each re-exports `Vfsi`, `VfsiExt`, `FsClient` and the portable `api` module.
+- Preserve the original input index for failed NFS lookups and keep valid
+  lookups batched. Reduce temporary allocations when paging directories.
+- Improve local path handling and report malformed paths per input.
+  The C ABI remains v3.
+
 ## 2026-12-20 — vnfs 0.0.52, VFSI 0.8.1, vfsi-c 0.3.36 and nfsv41-sys 0.1.24
 
 - Reject empty paths before removal, rename and directory acquisition to avoid

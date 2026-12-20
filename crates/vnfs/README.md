@@ -19,7 +19,7 @@ The vector API builds on the FAST'17 paper
 
 ```toml
 [dependencies]
-vnfs = "0.0.52"
+vnfs = "0.0.53"
 ```
 
 On Ubuntu 24.04 or newer, install the Linux native build prerequisites:

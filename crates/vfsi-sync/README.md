@@ -10,8 +10,8 @@ and batched I/O across local and remote filesystems.
 
 ```toml
 [dependencies]
-vfsi-sync = "0.8.1"
-vfsi-posix = "0.8.1"
+vfsi-sync = "0.8.2"
+vfsi-posix = "0.8.2"
 ```
 
 ```rust,no_run

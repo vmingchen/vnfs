@@ -6,7 +6,7 @@ backend, disable the default features and enable `uring`.
 
 ```toml
 [dependencies]
-vnfs = { version = "0.0.52", default-features = false, features = ["uring"] }
+vnfs = { version = "0.0.53", default-features = false, features = ["uring"] }
 ```
 
 The following example reads the first 4 KiB of two files under `/data`.
