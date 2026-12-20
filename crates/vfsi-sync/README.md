@@ -8,12 +8,10 @@ and batched I/O across local and remote filesystems.
 
 ## Wrap a local backend
 
-The examples use the unreleased vector API. Adjust the path to your checkout.
-
 ```toml
 [dependencies]
-vfsi-sync = { path = "../vnfs/crates/vfsi-sync" }
-vfsi-posix = { path = "../vnfs/crates/vfsi-posix" }
+vfsi-sync = "0.8.3"
+vfsi-posix = "0.8.3"
 ```
 
 ```rust,no_run

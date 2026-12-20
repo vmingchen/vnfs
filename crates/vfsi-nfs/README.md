@@ -16,11 +16,9 @@ for single-file calls such as `read`.
 
 ## Read two files from an export
 
-The examples use the unreleased vector API. Adjust the path to your checkout.
-
 ```toml
 [dependencies]
-vfsi-nfs = { path = "../vnfs/crates/vfsi-nfs" }
+vfsi-nfs = "0.8.3"
 ```
 
 ```rust,no_run

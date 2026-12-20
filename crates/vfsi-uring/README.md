@@ -13,11 +13,9 @@ for single-file calls such as `read`.
 
 ## Read two local files and inspect ring usage
 
-The examples use the unreleased vector API. Adjust the path to your checkout.
-
 ```toml
 [dependencies]
-vfsi-uring = { path = "../vnfs/crates/vfsi-uring" }
+vfsi-uring = "0.8.3"
 ```
 
 ```rust,no_run

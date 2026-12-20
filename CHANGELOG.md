@@ -5,6 +5,8 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-20 — vnfs 0.0.54, VFSI 0.8.3, vfsi-c 0.3.38 and nfsv41-sys 0.1.26
+
 - **Breaking Rust API change.** Use `vread` for batches, `vread_each` for
   individual outcomes, and `vread_ops_each` for descriptor outcomes.
   Import `ScalarExt` explicitly for single-file operations. See the

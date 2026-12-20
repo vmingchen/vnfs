@@ -12,11 +12,9 @@ for single-file calls such as `read`.
 
 ## Read two files from the current directory
 
-The examples use the unreleased vector API. Adjust the path to your checkout.
-
 ```toml
 [dependencies]
-vfsi-posix = { path = "../vnfs/crates/vfsi-posix" }
+vfsi-posix = "0.8.3"
 ```
 
 ```rust,no_run

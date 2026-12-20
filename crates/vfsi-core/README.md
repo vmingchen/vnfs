@@ -8,11 +8,9 @@ depending on a particular backend or runtime.
 
 ## Read files from any VFSI client
 
-The examples use the unreleased vector API. Adjust the path to your checkout.
-
 ```toml
 [dependencies]
-vfsi-core = { path = "../vnfs/crates/vfsi-core" }
+vfsi-core = "0.8.3"
 ```
 
 ```rust,no_run

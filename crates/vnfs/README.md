@@ -17,11 +17,9 @@ The vector API builds on the FAST'17 paper
 
 ## Try it
 
-The examples use the unreleased vector API. Adjust the path to your checkout.
-
 ```toml
 [dependencies]
-vnfs = { path = "../vnfs/crates/vnfs" }
+vnfs = "0.0.54"
 ```
 
 On Ubuntu 24.04 or newer, install the Linux native build prerequisites:

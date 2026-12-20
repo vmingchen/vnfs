@@ -12,11 +12,9 @@ for single-file calls such as `read`.
 
 ## List a share
 
-The examples use the unreleased vector API. Adjust the path to your checkout.
-
 ```toml
 [dependencies]
-vfsi-smb = { path = "../vnfs/crates/vfsi-smb" }
+vfsi-smb = "0.8.3"
 ```
 
 ```rust,no_run
