@@ -735,8 +735,8 @@ mod compact_read_tests {
         assert_ne!(owned, BUFFERED);
         assert!(!owned.is_buffered());
         assert!(BUFFERED.is_buffered());
-        assert_eq!(owned.clone().into_data(), Some(Vec::new()));
-        assert_eq!(BUFFERED.clone().into_data(), None);
+        assert_eq!(owned.into_data(), Some(Vec::new()));
+        assert_eq!(BUFFERED.into_data(), None);
         let data = vec![1, 2, 3];
         let pointer = data.as_ptr();
         let result = ReadOutput::owned(9, data, false);

@@ -26,9 +26,10 @@ case "$host" in
         ;;
 esac
 
-if ! tc qdisc show dev "$interface" | grep -Eq '^qdisc noqueue .* root'; then
+qdiscs=$(tc qdisc show dev "$interface")
+if ! grep -Eq '^qdisc noqueue .* root' <<<"$qdiscs"; then
     echo "refusing to replace an existing root qdisc on $interface" >&2
-    tc qdisc show dev "$interface" >&2
+    printf '%s\n' "$qdiscs" >&2
     exit 1
 fi
 

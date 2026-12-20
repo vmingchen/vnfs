@@ -181,7 +181,7 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
     let fields = options.fields();
     let paths: Vec<_> = paths.iter().map(AsRef::as_ref).collect();
     let mut output: Vec<_> = (0..paths.len()).map(|_| None).collect();
-    let mut pending = std::collections::VecDeque::new();
+    let mut pending = std::collections::VecDeque::with_capacity(paths.len());
     for (index, (path, cursor)) in paths.iter().zip(cursors).enumerate() {
         match cursor {
             Some(cursor) if cursor.path != *path || !Arc::ptr_eq(&cursor.owner, owner) => {
@@ -206,11 +206,11 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
     let mut remaining_entries = options.max_entries_or(super::DEFAULT_DIRECTORY_MAX_ENTRIES);
     let mut remaining_bytes = options.max_path_bytes_or(super::DEFAULT_DIRECTORY_MAX_PATH_BYTES);
     while !pending.is_empty() {
-        let candidates: Vec<_> = pending
-            .iter()
-            .map(|(index, state)| (paths[*index], state.as_ref()))
-            .collect();
-        let width = match capacity(&candidates) {
+        let mut candidates = [(Path::new(""), None); MAX_OWNED_PAGE_INPUTS];
+        for (candidate, (index, state)) in candidates.iter_mut().zip(&pending) {
+            *candidate = (paths[*index], state.as_ref());
+        }
+        let width = match capacity(&candidates[..pending.len()]) {
             Ok(width) => width.clamp(1, MAX_OWNED_PAGE_INPUTS).min(pending.len()),
             Err(cause) => {
                 // Capacity is a preflight policy query. Reject its first input
@@ -222,19 +222,26 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
                 continue;
             }
         };
-        let batch: Vec<_> = pending.drain(..width).collect();
-        let operands: Vec<_> = batch.iter().map(|(index, _)| paths[*index]).collect();
-        let indices: Vec<_> = batch.iter().map(|(index, _)| *index).collect();
-        let states = batch.into_iter().map(|(_, state)| state).collect();
+        let mut operands = [Path::new(""); MAX_OWNED_PAGE_INPUTS];
+        let mut states = Vec::with_capacity(width);
+        for (operand, (index, state)) in operands[..width].iter_mut().zip(&mut pending) {
+            *operand = paths[*index];
+            states.push(state.take());
+        }
         let size = page_size
             .get()
             .min(128)
             .min(remaining_entries.saturating_add(1));
         let pages = vec_result_slots(
-            fetch(&operands, states, size, remaining_entries.saturating_add(1)),
+            fetch(
+                &operands[..width],
+                states,
+                size,
+                remaining_entries.saturating_add(1),
+            ),
             width,
         );
-        for (index, result) in indices.into_iter().zip(pages) {
+        for ((index, _), result) in pending.drain(..width).zip(pages) {
             let path = paths[index];
             let result = result
                 .map_err(|error| {
@@ -325,7 +332,7 @@ pub(super) fn fallback_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
     options: ListDirOptions,
 ) -> crate::VecResult<DirectoryPage> {
     use crate::{OpError, internal::vec_result_slots};
-    if paths.len() > 32 || paths.len() != cursors.len() {
+    if paths.len() > MAX_OWNED_PAGE_INPUTS || paths.len() != cursors.len() {
         return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
     }
     if paths.is_empty() {
@@ -682,6 +689,55 @@ mod tests {
         .unwrap();
         assert_eq!(waves, [2, 2, 1]);
         assert_eq!(pages.len(), 5);
+    }
+
+    #[test]
+    fn capacity_failure_preserves_later_cursor_and_result_slots() {
+        let owner = Arc::new(());
+        let paths = ["/a", "/blocked", "/c"];
+        let cursors = paths
+            .iter()
+            .map(|&path| {
+                Some(DirectoryCursor {
+                    path: path.into(),
+                    state: NativeDirectoryCursor::new(path),
+                    owner: owner.clone(),
+                    fields: None,
+                })
+            })
+            .collect();
+        let pages = native_directory_pages_with_cursors(
+            &owner,
+            &paths,
+            cursors,
+            ListDirOptions::new(),
+            NonZeroUsize::MIN,
+            |pending| {
+                if pending[0].0 == Path::new("/blocked") {
+                    return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+                }
+                Ok(1)
+            },
+            |paths, states, _, _| {
+                assert_eq!(paths.len(), 1);
+                let state = states[0].as_ref().unwrap().state::<&str>().unwrap();
+                assert_eq!(paths[0], Path::new(state));
+                Ok(vec![Ok((
+                    DirectoryListing {
+                        path: paths[0].to_owned(),
+                        entries: vec![],
+                    },
+                    None,
+                    vec![],
+                ))])
+            },
+        )
+        .unwrap();
+        assert!(pages[0].is_ok());
+        let error = pages[1].as_ref().unwrap_err();
+        assert_eq!(error.state(), crate::FailureState::NotAttempted);
+        assert_eq!(error.cause().kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(pages[2].is_ok());
     }
 
     #[test]

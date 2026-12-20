@@ -237,6 +237,7 @@ class LatencyHelperTests(unittest.TestCase):
     def test_existing_qdisc_is_refused_before_mutation(self):
         result, calls = self.run_helper(existing=True)
         self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(sum("qdisc show" in call for call in calls), 1)
         self.assertFalse(any("qdisc add" in call or "qdisc del" in call for call in calls), calls)
         self.assertNotIn("benchmark", calls)
 

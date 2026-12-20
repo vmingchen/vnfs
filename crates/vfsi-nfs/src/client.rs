@@ -2528,13 +2528,7 @@ impl NfsClient {
                 let timestamp = current_timestamp();
                 let update = verifier_cleanup_setattr(&fh, attrs, post_create_mode, timestamp);
                 if let Err(error) = collect_rpc_results(self.setattr_many(&[update]), 1) {
-                    self.close_open_cleanup(
-                        vec![CloseOp {
-                            fh: fh.clone(),
-                            stateid,
-                        }],
-                        slot,
-                    );
+                    self.close_open_cleanup(vec![CloseOp { fh, stateid }], slot);
                     return Err(error);
                 }
             }

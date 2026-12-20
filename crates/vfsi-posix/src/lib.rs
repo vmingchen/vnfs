@@ -248,11 +248,8 @@ fn open_rooted_path_with_flags(root: &File, path: &Path, flags: i32) -> VfResult
 /// A local-filesystem [`VectorBackend`]. `"/"` is the `root` directory.
 pub struct PosixBackend {
     io: Box<dyn io::DescriptorIo>,
+    /// Canonical host path of the backend root.
     root: PathBuf,
-    /// Canonical form of `root`, used for containment checks on platforms
-    /// without Linux's dirfd-relative `openat2` resolution.
-    #[cfg(any(not(target_os = "linux"), test))]
-    root_canon: PathBuf,
     root_dir: Arc<File>,
     cwd: PathBuf,
     next_fd: i32,
@@ -595,9 +592,7 @@ impl PosixBackend {
             .map_err(root_error)?;
         Ok(PosixBackend {
             io: Box::new(engine),
-            root: root_canon.clone(),
-            #[cfg(any(not(target_os = "linux"), test))]
-            root_canon,
+            root: root_canon,
             root_dir: Arc::new(root_dir),
             cwd: PathBuf::new(),
             next_fd: 0,
@@ -718,7 +713,7 @@ impl PosixBackend {
         };
         let canonical = std::fs::canonicalize(parent_path)?;
         let canonical_relative = canonical
-            .strip_prefix(&self.root_canon)
+            .strip_prefix(&self.root)
             .map_err(|_| std::io::Error::from_raw_os_error((ERR_ACCES) as i32))?;
 
         // Walk the canonical in-root parent from the held root descriptor.
@@ -983,7 +978,7 @@ impl PosixBackend {
         #[cfg(not(target_os = "linux"))]
         {
             if let Ok(canonical) = std::fs::canonicalize(p) {
-                if canonical.starts_with(&self.root_canon) {
+                if canonical.starts_with(&self.root) {
                     return Ok(AnchoredPath {
                         path: canonical,
                         anchor: None,
