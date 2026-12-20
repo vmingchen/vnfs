@@ -66,7 +66,19 @@ def main():
         ),
         flush=True,
     )
-    client.shutdown()
+    if mode in ("lost", "later"):
+        # A lost WRITE reply poisons the session. Closing the outstanding
+        # handle must surface that failure, and shutdown consumes the client.
+        try:
+            client.shutdown()
+        except ConnectionError as error:
+            assert error.transport_kind == "other", error
+            assert "ambiguous transport failure" in str(error), error
+        else:
+            raise AssertionError("shutdown hid the unusable NFS session")
+        client.shutdown()
+    else:
+        client.shutdown()
 
     fresh = NfsClient(
         os.environ["VFSI_OUTCOME_VERIFY_SERVER"], minor_version=minor, auth="auth_sys"
