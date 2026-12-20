@@ -1,4 +1,11 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
+    // docs.rs builds API documentation without the native ntirpc installation.
+    // Header generation and runtime staging are only needed for the C SDK.
+    if std::env::var_os("DOCS_RS").is_some() {
+        return;
+    }
+
     let crate_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let config_path = std::path::PathBuf::from(&crate_dir).join("cbindgen.toml");
     let config = cbindgen::Config::from_file(config_path).expect("read cbindgen.toml");

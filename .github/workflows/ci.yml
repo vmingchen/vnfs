@@ -131,6 +131,10 @@ jobs:
           grep -q 'id="execution-and-limits"' target/doc/vnfs/uring/index.html
           grep -q 'id="reproduce-the-comparison"' target/doc/vnfs/uring/index.html
           test -f target/doc/vfsi_nfs/nfs/struct.NfsVecFs.html
+      - name: Verify standalone C binding documentation on docs.rs
+        run: |
+          DOCS_RS=1 RUSTDOCFLAGS="-D warnings" cargo doc -p vfsi-c --locked --no-deps
+          test -f target/doc/vfsi_c/index.html
       - name: Check benchmark measurement contracts
         run: |
           python3 -m unittest discover -s benchmarks/du
