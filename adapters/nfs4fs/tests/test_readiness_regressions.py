@@ -375,9 +375,14 @@ def test_recovery_policy_controls_native_rpc_reconnects(nfs_fs, reconnect, opera
                         calls[operation]()
                     assert len(accepted) == 1
                 assert nfs_fs.cat_file("/recovery") == b"data"
+                if not reconnect:
+                    # The dead session cannot acknowledge shutdown. Report the
+                    # cleanup failure once, then let context exit close again.
+                    with pytest.raises((TimeoutError, ConnectionError)):
+                        filesystem.close()
+                    assert filesystem.closed
+                    assert len(accepted) == 1
             finally:
-                # The deliberately dead session cannot acknowledge CLOSE.
-                # Filesystem shutdown owns cleanup after this test failure.
                 if reader is not None and reconnect:
                     reader.close()
 
