@@ -2052,11 +2052,30 @@ impl NfsClient {
                 cursor = end;
                 continue;
             };
-            if !self.compound_request_fits(&c)? && map.ranges.len() > 1 {
-                max_items = (end - cursor) / 2;
+            if !self.compound_request_fits(&c)? {
+                if map.ranges.len() > 1 {
+                    max_items = (end - cursor) / 2;
+                } else {
+                    out[first] = Some(Err(nfsstat4_NFS4ERR_REQ_TOO_BIG));
+                    cursor = end;
+                    max_items = usize::MAX;
+                }
                 continue;
             }
-            let res = self.call_compound_with_safety(&mut c, RequestSafety::ReadOnly)?;
+            let res = self
+                .call_compound_with_safety(&mut c, RequestSafety::ReadOnly)
+                .map_err(|error| {
+                    if error.is_transport() {
+                        return error;
+                    }
+                    // SEQUENCE occupies slot zero. Each remaining triple
+                    // belongs to a submitted input, excluding local rejects.
+                    let caller = map
+                        .ranges
+                        .get(error.op_index.saturating_sub(1) / 3)
+                        .map_or(first, |range| range.0);
+                    error.with_op_index(caller)
+                })?;
             let report = map.analyze(&res).map_err(|error| {
                 RpcError::transport_with_kind(
                     vfsi_core::TransportKind::InvalidReply,

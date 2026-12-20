@@ -3285,8 +3285,20 @@ fn lookup_many_preserves_valid_siblings_around_invalid_names() {
         Some(&nfsv41_sys::nfsstat4_NFS4ERR_INVAL)
     );
     assert_eq!(results[2].as_ref().unwrap(), &directory);
-    let results = client.lookup_many(&[invalid]).unwrap();
-    assert!(results[0].is_err());
+    assert_eq!(
+        client.lookup_many(std::slice::from_ref(&invalid)).unwrap(),
+        [Err(nfsv41_sys::nfsstat4_NFS4ERR_INVAL)]
+    );
+    client.set_max_compound_bytes(4096);
+    let oversized = (root.clone(), vec![b'x'; 8192]);
+    let results = client.lookup_many(&[invalid, oversized]).unwrap();
+    assert_eq!(
+        results,
+        [
+            Err(nfsv41_sys::nfsstat4_NFS4ERR_INVAL),
+            Err(nfsv41_sys::nfsstat4_NFS4ERR_REQ_TOO_BIG),
+        ]
+    );
     assert_eq!(vfsi_nfs::compound::thread_compound_stats().0, 0);
     client.remove(&root, &name).unwrap();
 }
