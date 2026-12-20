@@ -1031,7 +1031,7 @@ mod tests {
         let path = root.0.join("a");
         std::fs::write(&path, b"original").unwrap();
         let mut backend = PosixBackend::new(
-            root.0.clone(),
+            root.0,
             PathReadExecutor {
                 batch_size: None,
                 calls: Default::default(),
@@ -1070,7 +1070,7 @@ mod tests {
         std::fs::create_dir(&root.0).unwrap();
         std::fs::write(root.0.join("a"), b"content").unwrap();
         let mut backend = PosixBackend::new(
-            root.0.clone(),
+            root.0,
             PathReadExecutor {
                 batch_size: std::num::NonZeroUsize::new(2),
                 calls: Default::default(),

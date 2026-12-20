@@ -4106,11 +4106,11 @@ mod tests {
             .is_err()
         );
 
-        let second = ReadOp::at(FileOperand::from_fd(8), 0, 1);
+        let second = ReadOp::at(FileOperand::from_fd(8), 11, 3);
         let swapped = [
             ReadOutput {
                 file: second.file.clone(),
-                offset: 0,
+                offset: 11,
                 data: vec![2],
                 eof: false,
             },
@@ -4122,6 +4122,7 @@ mod tests {
             },
         ];
         assert!(validate_read_completion("read_many", 0, &op, &swapped[0]).is_err());
+        assert!(validate_read_completion("read_many", 1, &second, &swapped[1]).is_err());
         assert!(
             one_read_result(
                 "pread",
