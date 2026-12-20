@@ -293,3 +293,32 @@ def test_metadata_reload_failure_during_close_releases_mapping_and_handle(
 
     dummy_fs.info("/a")
     assert not dummy_fs._client._fds
+
+
+def test_partial_cache_setup_closes_by_identity(dummy_fs, tmp_path, monkeypatch):
+    for path in ("/a", "/b"):
+        dummy_fs.pipe_file(path, b"content")
+    cached = cached_fs(dummy_fs, tmp_path)
+    constructor = _blockcache._Nfs4MMapCache
+    mappings = []
+    primary = OSError(errno.ENOSPC, "second mapping failed")
+
+    def fail_second_mapping(*args, **kwargs):
+        if mappings:
+            reader = args[1].__self__
+
+            def unexpected_comparison(*args):
+                raise AssertionError("reader equality can require a metadata lookup")
+
+            monkeypatch.setattr(type(reader), "__eq__", unexpected_comparison)
+            raise primary
+        cache = constructor(*args, **kwargs)
+        mappings.append(cache.cache)
+        return cache
+
+    monkeypatch.setattr(_blockcache, "_Nfs4MMapCache", fail_second_mapping)
+    with pytest.raises(OSError) as error:
+        cached.open_many([OpenFile(cached, "/a"), OpenFile(cached, "/b")])
+    assert error.value is primary
+    assert mappings[0].closed
+    assert not dummy_fs._client._fds

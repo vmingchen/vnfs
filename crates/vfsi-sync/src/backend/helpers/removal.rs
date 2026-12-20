@@ -29,32 +29,7 @@ fn directory_stage_results(
     count: usize,
 ) -> Vec<vfsi_core::OpResult<()>> {
     use vfsi_core::OpError;
-    let mut results = match result {
-        Ok(results) if results.len() <= count => results,
-        Ok(_) => {
-            return (0..count)
-                .map(|_| {
-                    Err(OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply(
-                            "excess directory stage outcomes",
-                        ),
-                        None,
-                    ))
-                })
-                .collect();
-        }
-        Err(cause) => {
-            return vfsi_core::internal::errors::fanout(cause, count)
-                .map(|cause| Err(OpError::not_attempted(cause)))
-                .collect();
-        }
-    };
-    results.resize_with(count, || {
-        Err(OpError::unknown(
-            vfsi_core::internal::errors::invalid_reply("missing directory stage outcome"),
-            None,
-        ))
-    });
+    let mut results = vfsi_core::internal::vec_result_slots(result, count);
     for result in &mut results {
         if result
             .as_ref()

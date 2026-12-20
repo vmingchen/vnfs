@@ -1438,6 +1438,12 @@ if kind != "missing" or pair == 0:
                     self.assertIn('structured workload changed between pairs', result.stderr)
                     self.assertFalse(report.exists())
 
+    def test_non_object_report_is_rejected(self):
+        report = self.root / 'invalid.json'
+        report.write_text('[]')
+        with self.assertRaisesRegex(RuntimeError, 'unsupported structured report'):
+            self.paired.evidence(report)
+
     def test_structured_comparisons_require_matching_objects_and_geometry(self):
         case = {'backend': 'uring', 'case': 'read', 'rounds': 20, 'bytes_per_call': 8,
                 'requests_per_call': 2, 'request_bytes': 4, 'files': 2, 'cache': 'warm',
@@ -1460,9 +1466,10 @@ if kind != "missing" or pair == 0:
                                         dict(case, backend='a', case='b/c')])
         with self.assertRaisesRegex(RuntimeError, 'ambiguous'):
             self.paired.metrics(ambiguous, ambiguous)
-        after['cases'][0]['rounds'] = 19
-        with self.assertRaisesRegex(RuntimeError, 'geometry'):
-            self.paired.metrics(before, after)
+        for value in (20.0, 19):
+            after['cases'][0]['rounds'] = value
+            with self.assertRaisesRegex(RuntimeError, 'geometry'):
+                self.paired.metrics(before, after)
         after = json.loads(json.dumps(before))
         after['environment']['fixture_objects'] = [2]
         with self.assertRaisesRegex(RuntimeError, 'objects differ'):

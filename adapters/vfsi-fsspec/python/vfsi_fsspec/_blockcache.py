@@ -1417,7 +1417,10 @@ def _open_many_with_cache(cache_fs, open_files):
             return _CachedReadGroup(results, chains, cache_fs, remote_files)
         return _OpenFileChains(results, chains) if chains else results
     except BaseException as primary:
-        for file in [*results, *(file for file in remote_files if file not in results)]:
+        # Reader equality can issue a stat and mask the original setup error.
+        readers = {id(file): file for file in results}
+        readers.update((id(file), file) for file in remote_files)
+        for file in readers.values():
             if file is not None:
                 try:
                     _close_reader_on_exit(

@@ -205,13 +205,14 @@ impl Pending {
 
     pub fn start(self) {
         let job = Arc::clone(&self.job);
+        let id = self.stateid;
         if std::thread::Builder::new()
             .name("nfs-copy".into())
             .spawn(move || self.run())
             .is_err()
         {
             *job.completion.lock().unwrap() = Some(nfsstat4_NFS4ERR_RESOURCE);
-            job.worker_done.store(true, Ordering::Release);
+            worker_finished(id);
         }
     }
 
@@ -259,9 +260,20 @@ impl Pending {
                 });
             }
         }
-        self.job.worker_done.store(true, Ordering::Release);
-        if self.job.canceled.load(Ordering::Acquire) {
-            acknowledge(self.stateid);
+        worker_finished(self.stateid);
+    }
+}
+
+// Serialize the final cancellation check with cancel and expire_clients.
+// Whichever runs last must reclaim the canceled job's slot.
+fn worker_finished(id: stateid4) {
+    let mut jobs = jobs().lock().unwrap();
+    let key = key(id);
+    if let Some(job) = jobs.entries.get(&key) {
+        if job.canceled.load(Ordering::Acquire) {
+            jobs.entries.remove(&key);
+        } else {
+            job.worker_done.store(true, Ordering::Release);
         }
     }
 }
@@ -337,4 +349,46 @@ pub fn expire_clients(clients: &[u64]) {
             true
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canceled_jobs_release_capacity_in_either_completion_order() {
+        let client = u64::MAX;
+        let destination = [0; crate::export::WIRE_HANDLE_SIZE];
+        let id = stateid4 {
+            seqid: 1,
+            other: [0; 12],
+        };
+        for finish_first in [false, true] {
+            for expire in [false, true] {
+                let job = Arc::new(Job {
+                    client,
+                    destination,
+                    canceled: AtomicBool::new(false),
+                    worker_done: AtomicBool::new(false),
+                    copied: AtomicU64::new(0),
+                    completion: Mutex::new(None),
+                });
+                jobs().lock().unwrap().entries.insert(key(id), job);
+                if finish_first {
+                    worker_finished(id);
+                    assert!(awaiting_acknowledgement(id));
+                }
+                if expire {
+                    expire_clients(&[client]);
+                } else {
+                    cancel(client, &destination, id).unwrap();
+                }
+                if !finish_first {
+                    assert!(jobs().lock().unwrap().entries.contains_key(&key(id)));
+                    worker_finished(id);
+                }
+                assert!(!jobs().lock().unwrap().entries.contains_key(&key(id)));
+            }
+        }
+    }
 }

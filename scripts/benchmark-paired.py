@@ -3,6 +3,7 @@
 import argparse
 import fcntl
 import hashlib
+from itertools import chain
 import json
 import math
 import os
@@ -93,7 +94,7 @@ def fixture_objects(root):
         raise NotADirectoryError(root)
     objects = [('.', metadata.st_dev, metadata.st_ino)]
     for parent, directories, files in os.walk(root, onerror=raise_walk_error, followlinks=False):
-        for name in (*directories, *files):
+        for name in chain(directories, files):
             path = Path(parent) / name
             metadata = path.lstat()
             objects.append((str(path.relative_to(root)), metadata.st_dev, metadata.st_ino))
@@ -105,7 +106,7 @@ def evidence(path):
     if not path.exists():
         return None
     value = json.loads(path.read_text())
-    if not isinstance(value.get('cases'), list):
+    if not isinstance(value, dict) or not isinstance(value.get('cases'), list):
         raise RuntimeError(f'unsupported structured report: {path}')
     return value
 
@@ -132,9 +133,11 @@ def metrics(before, after):
                        'directory_entries_per_call', 'path_open_close_timing')
 
     def shape(case):
-        return tuple(case[field] for field in fields) + tuple(
+        values = tuple(case[field] for field in fields) + tuple(
             case.get(field) for field in optional_fields
         )
+        # JSON true, 1 and 1.0 compare equal in Python, even across pairs.
+        return tuple((type(value), value) for value in values)
 
     for key in a:
         geometry[key] = shape(a[key])

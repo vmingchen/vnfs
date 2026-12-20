@@ -193,27 +193,7 @@ pub fn vsetattrs_typed_default<F: VectorBackend + ?Sized>(
             } else {
                 backend.vsetattrs_raw_nofollow_impl(&attrs)
             };
-            let mut results = match result {
-                Ok(results) if results.len() <= attrs.len() => results,
-                Ok(_) => attrs
-                    .iter()
-                    .map(|_| {
-                        Err(OpError::unknown(
-                            vfsi_core::internal::errors::invalid_reply("too many SETATTR outcomes"),
-                            None,
-                        ))
-                    })
-                    .collect(),
-                Err(cause) => vfsi_core::internal::errors::fanout(cause, attrs.len())
-                    .map(|cause| Err(OpError::not_attempted(cause)))
-                    .collect(),
-            };
-            results.resize_with(attrs.len(), || {
-                Err(OpError::unknown(
-                    vfsi_core::internal::errors::invalid_reply("missing SETATTR outcome"),
-                    None,
-                ))
-            });
+            let results = vfsi_core::internal::vec_result_slots(result, attrs.len());
             for (index, result) in indices.into_iter().zip(results) {
                 slots[index] = Some(result);
             }
