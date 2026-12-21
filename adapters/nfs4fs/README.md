@@ -49,15 +49,14 @@ fs = fsspec.filesystem(
 fs.pipe({"/file-1": b"hello", "/file-2": b"world"})
 files = fs.cat(["/file-1", "/file-2"])
 
-with fsspec.open(
-    "nfs4://nfs.example/exports/project/file-1", "rb", auth="auth_sys"
-) as file:
-    print(file.read())
+with fsspec.open_files("nfs4://nfs.example/exports/project/file-*") as handles:
+    for f in handles:
+        print(f.read())
 ```
 
 For IPv6, pass the address as `host` when constructing the filesystem.
 Bracketed IPv6 URLs work on that instance. Use expanded IPv6 addresses in
-`fsspec.open()` URLs because fsspec treats `::` as a protocol chain separator.
+`fsspec.open_files()` URLs because fsspec treats `::` as a protocol chain separator.
 
 The `pipe()` call gives both writes to VFSI at once. For these two small files,
 it encodes both independent write chains in one NFSv4 COMPOUND and completes
