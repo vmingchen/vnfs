@@ -19,7 +19,7 @@ The vector API builds on the FAST'17 paper
 
 ```toml
 [dependencies]
-vnfs = "0.0.54"
+vnfs = "0.0.55"
 ```
 
 On Ubuntu 24.04 or newer, install the Linux native build prerequisites:
@@ -90,7 +90,7 @@ and call `read`. A single root can drive a whole traversal, so `tree`, `walk`,
 
 ### Choosing a result type
 
-The prelude on `main` exports three result aliases. Use `IoResult<T>` for a
+The prelude exports three result aliases. Use `IoResult<T>` for a
 standard I/O result, `VResult<T>` for a batch that reports one error, and `EachResult<T>` to keep
 each input’s outcome. For example, `vwrite` returns `VResult<()>` and
 `vwrite_each` returns `EachResult<()>`. A failed batch can still change files.

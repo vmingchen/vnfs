@@ -10,7 +10,7 @@ and can send independent requests concurrently within a batch.
 
 ```toml
 [dependencies]
-vfsi-smb = "0.8.3"
+vfsi-smb = "0.8.4"
 ```
 
 ```rust,no_run

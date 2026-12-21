@@ -7,11 +7,8 @@ Call the functions directly with the same paths you would pass to `std::fs`.
 
 ## Read two files from the current directory
 
-These examples use the development API. From your project directory,
-point Cargo at the crate in your checkout.
-
 ```sh
-cargo add --path /path/to/vnfs/crates/vfsi-posix
+cargo add vfsi-posix@0.8.4
 ```
 
 ```rust,no_run

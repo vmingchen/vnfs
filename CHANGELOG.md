@@ -5,6 +5,12 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-21 — vnfs 0.0.55, VFSI 0.8.4, vfsi-c 0.3.39 and nfsv41-sys 0.1.27
+
+- **Breaking Rust API change.** Callbacks for `stream`, `vstream`, and
+  `vstream_each` now receive a `StreamChunk`. Use its `offset`, `data`, and
+  `eof` fields to process each file and detect its final chunk.
+
 - **Breaking Rust API change.** Use standalone functions such as
   `vfsi_posix::vread` or `vfsi_posix::local()` for process paths. Create a
   reusable Linux ring with `vfsi_uring::new()`, `Options::build()` or

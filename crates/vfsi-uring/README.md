@@ -9,11 +9,8 @@ required.
 
 ## Read two local files
 
-These examples use the development API. From your project directory,
-point Cargo at the crate in your checkout.
-
 ```sh
-cargo add --path /path/to/vnfs/crates/vfsi-uring
+cargo add vfsi-uring@0.8.4
 ```
 
 ```rust,no_run

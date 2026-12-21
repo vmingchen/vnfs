@@ -11,7 +11,7 @@ or a remote filesystem without depending on either implementation.
 
 ```toml
 [dependencies]
-vfsi-core = "0.8.3"
+vfsi-core = "0.8.4"
 ```
 
 ```rust,no_run
@@ -26,7 +26,7 @@ Pass a client from [vfsi-posix](https://docs.rs/vfsi-posix/) or
 [vnfs](https://docs.rs/vnfs/) to `load_parts`. The backend sees both
 paths together and can batch the work.
 
-On `main`, `VResult<T>` is shorthand for `Result<T, IndexedError>`.
+`VResult<T>` is shorthand for `Result<T, IndexedError>`.
 Version 0.8.3 calls this type `BatchResult<T>` and uses `VecResult<T>`
 for what is now `EachResult<T>`.
 

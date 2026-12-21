@@ -11,8 +11,8 @@ backend or use an existing one.
 
 ```toml
 [dependencies]
-vfsi-sync = "0.8.3"
-vfsi-posix = "0.8.3"
+vfsi-sync = "0.8.4"
+vfsi-posix = "0.8.4"
 ```
 
 ```rust,no_run
