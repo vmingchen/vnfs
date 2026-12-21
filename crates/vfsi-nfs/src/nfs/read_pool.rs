@@ -316,7 +316,10 @@ impl NfsReadPool {
         let stream_id = self.next_stream_id;
         self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
 
-        let mut active_workers = Vec::new();
+        // One slot per worker makes membership and duplicate checks constant
+        // time. Reuse the slots for cleanup after all start replies arrive.
+        let mut awaiting = vec![false; self.effective_workers];
+        let mut remaining = 0;
         let mut primary_error = None;
         for (worker, command) in self.commands.iter().enumerate() {
             if command
@@ -326,7 +329,8 @@ impl NfsReadPool {
                 })
                 .is_ok()
             {
-                active_workers.push(worker);
+                awaiting[worker] = true;
+                remaining += 1;
             } else {
                 self.worker_alive[worker] = false;
                 primary_error.get_or_insert_with(|| {
@@ -338,24 +342,18 @@ impl NfsReadPool {
             }
         }
 
-        let mut started = 0;
-        let mut started_workers = vec![false; self.effective_workers];
         let mut file_size = None;
         let mut identity = None;
         let mut all_identities = true;
-        while started < active_workers.len() {
+        while remaining != 0 {
             match self.events.recv() {
                 Ok(WorkerEvent::Started {
                     stream_id: result_stream,
                     worker,
                     result,
-                }) if result_stream == stream_id
-                    && worker < self.effective_workers
-                    && active_workers.contains(&worker)
-                    && !started_workers[worker] =>
-                {
-                    started += 1;
-                    started_workers[worker] = true;
+                }) if result_stream == stream_id && awaiting.get(worker) == Some(&true) => {
+                    remaining -= 1;
+                    awaiting[worker] = false;
                     match result {
                         Ok(file) => {
                             match (worker, file.size) {
@@ -392,13 +390,9 @@ impl NfsReadPool {
                         }
                     }
                 }
-                Ok(WorkerEvent::Stopped { worker })
-                    if worker < self.effective_workers
-                        && active_workers.contains(&worker)
-                        && !started_workers[worker] =>
-                {
-                    started += 1;
-                    started_workers[worker] = true;
+                Ok(WorkerEvent::Stopped { worker }) if awaiting.get(worker) == Some(&true) => {
+                    remaining -= 1;
+                    awaiting[worker] = false;
                     self.worker_alive[worker] = false;
                     primary_error.get_or_insert_with(|| {
                         vfsi_core::internal::errors::transport(
@@ -657,7 +651,7 @@ impl NfsReadPool {
             }
         }
 
-        let close_error = self.finish_stream(stream_id, &active_workers);
+        let close_error = self.finish_stream(stream_id, &mut awaiting);
         if let Some(payload) = callback_panic {
             std::panic::resume_unwind(payload);
         }
@@ -677,10 +671,12 @@ impl NfsReadPool {
         close_error.map(|()| StreamCompletion::Complete)
     }
 
-    fn finish_stream(&mut self, stream_id: u64, active_workers: &[usize]) -> IoResult<()> {
+    fn finish_stream(&mut self, stream_id: u64, awaiting: &mut [bool]) -> IoResult<()> {
         let mut error = None;
-        let mut awaiting = Vec::new();
-        for &worker in active_workers {
+        let mut remaining = 0;
+        // A failed Start send or a stopped worker already cleared worker_alive.
+        for (worker, slot) in awaiting.iter_mut().enumerate() {
+            *slot = false;
             if !self.worker_alive[worker] {
                 continue;
             }
@@ -696,35 +692,26 @@ impl NfsReadPool {
                     )
                 });
             } else {
-                awaiting.push(worker);
+                *slot = true;
+                remaining += 1;
             }
         }
-        let mut finished = 0;
-        let mut finished_workers = vec![false; self.effective_workers];
-        while finished < awaiting.len() {
+        while remaining != 0 {
             match self.events.recv() {
                 Ok(WorkerEvent::Finished {
                     stream_id: result_stream,
                     worker,
                     result,
-                }) if result_stream == stream_id
-                    && worker < self.effective_workers
-                    && awaiting.contains(&worker)
-                    && !finished_workers[worker] =>
-                {
-                    finished += 1;
-                    finished_workers[worker] = true;
+                }) if result_stream == stream_id && awaiting.get(worker) == Some(&true) => {
+                    remaining -= 1;
+                    awaiting[worker] = false;
                     if let Err(close_error) = result {
                         error.get_or_insert(close_error);
                     }
                 }
-                Ok(WorkerEvent::Stopped { worker })
-                    if worker < self.effective_workers
-                        && awaiting.contains(&worker)
-                        && !finished_workers[worker] =>
-                {
-                    finished += 1;
-                    finished_workers[worker] = true;
+                Ok(WorkerEvent::Stopped { worker }) if awaiting.get(worker) == Some(&true) => {
+                    remaining -= 1;
+                    awaiting[worker] = false;
                     self.worker_alive[worker] = false;
                     error.get_or_insert_with(|| {
                         vfsi_core::internal::errors::transport(
@@ -1217,6 +1204,57 @@ mod tests {
                 pool.events.try_recv().is_err(),
                 "all submitted work drained"
             );
+        }
+    }
+
+    #[test]
+    fn duplicate_replies_cannot_complete_another_workers_start_or_finish() {
+        use super::{NfsReadPool, StreamFile};
+
+        for duplicate_start in [true, false] {
+            let (first, _first_requests) = mpsc::channel();
+            let (second, _second_requests) = mpsc::channel();
+            let (send, events) = mpsc::channel();
+            for worker in [0, 0, 1].into_iter().skip(usize::from(!duplicate_start)) {
+                send.send(WorkerEvent::Started {
+                    stream_id: 1,
+                    worker,
+                    result: Ok(StreamFile {
+                        identity: None,
+                        size: (worker == 0).then_some(0),
+                    }),
+                })
+                .unwrap();
+            }
+            for worker in [1, 1, 0].into_iter().skip(usize::from(duplicate_start)) {
+                send.send(WorkerEvent::Finished {
+                    stream_id: 1,
+                    worker,
+                    result: Ok(()),
+                })
+                .unwrap();
+            }
+            drop(send);
+            let mut pool = NfsReadPool {
+                commands: vec![first, second],
+                events,
+                threads: Vec::new(),
+                options: NfsReadPoolOptions::new(),
+                effective_workers: 2,
+                effective_in_flight: 2,
+                worker_alive: vec![true; 2],
+                next_stream_id: 1,
+            };
+            let error = pool
+                .read_stream("/empty", |_, _| unreachable!())
+                .unwrap_err();
+            let phase = if duplicate_start { "stream" } else { "cleanup" };
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unexpected {phase} response"))
+            );
+            assert!(pool.events.try_recv().is_err(), "all replies drained");
         }
     }
 

@@ -97,17 +97,19 @@ impl ListDirOptions {
     }
 
     /// Control recursion for `walk`, `walk_with_errors`, `walk_entries`,
-    /// `walk_pages` and `vwalk_pages_each`. Descent never follows entry symlinks.
+    /// `walk_pages` and `vwalk_pages_each`. Page walks and tree listings
+    /// never descend through entry symlinks. For event walks, see
+    /// [`WalkOptions::with_follow_links`].
     pub const fn with_recursive(mut self, value: bool) -> Self {
         self.flags.set_recursive(value);
         self
     }
     /// Whether resolving an input directory path may follow symlinks (default:
     /// true). False requires no-follow resolution, including parent components.
-    /// Backends unable to guarantee it return Unsupported. Local and NFS allow
-    /// symlinks only in the ancestors of a recursive root. Recursive entry
-    /// symlinks are never traversed. Buffered recursive and lifecycle `walk`
-    /// enforce false when reopening directories.
+    /// Backends unable to guarantee it return `Unsupported`. For recursive
+    /// page walks and tree listings, local and NFS backends allow symlinks
+    /// only in ancestors of the root. Event walks have separate options for
+    /// following the root and descendant symlinks.
     pub const fn with_allow_symlink_components(mut self, value: bool) -> Self {
         self.flags.set_no_follow(!value);
         self
@@ -346,6 +348,9 @@ impl WalkOptions {
     }
 
     /// Choose whether directory opens may follow symlink components.
+    ///
+    /// Setting this to `false` while enabling [`Self::with_follow_links`] or
+    /// [`Self::with_follow_root_links`] makes the walk return `InvalidInput`.
     pub const fn with_allow_symlink_components(mut self, allow: bool) -> Self {
         self.listing = self.listing.with_allow_symlink_components(allow);
         self

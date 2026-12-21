@@ -13,7 +13,13 @@ so the backend can schedule independent I/O in batches.
 ```python
 paths = ["/incoming/a.csv", "/incoming/b.csv"]
 contents = fs.cat(paths)  # Complete files, keyed by path.
-headers = fs.cat_ranges(paths, [0, 0], [128, 128])  # First 128 bytes of each.
+```
+
+If you only need the first 128 bytes of each file, request the same
+range for every path. Results follow input order.
+
+```python
+headers = fs.cat_ranges(paths, 0, 128, on_error="raise")
 ```
 
 ## Read limits and transactions

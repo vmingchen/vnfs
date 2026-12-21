@@ -21,15 +21,16 @@ use vfsi_sync::{FsClient, VfsiExt};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = vfsi_posix::backend(".")?;
     let fs = FsClient::new(backend);
-    for listing in fs.vlist(&["/"])? {
-        println!("{} entries", listing.entries.len());
+    for listing in fs.vlist(&["/src", "/tests"])? {
+        println!("{} has {} entries", listing.path.display(), listing.entries.len());
     }
     Ok(())
 }
 ```
 
-Here `/` refers to the directory held by the backend. For ordinary process
-paths, use the standalone functions in [vfsi-posix](https://docs.rs/vfsi-posix/).
+Run this from a project containing `src` and `tests`. The backend holds
+the project directory as `/`, so one call lists both directories in input
+order. For ordinary process paths, use the standalone functions in [vfsi-posix](https://docs.rs/vfsi-posix/).
 
 ## Implementing a backend
 
