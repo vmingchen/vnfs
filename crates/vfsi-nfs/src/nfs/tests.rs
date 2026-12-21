@@ -3665,3 +3665,39 @@ fn live_path_write_uncertainty_stops_later_aliased_truncate() {
         fs.remove_impl(&root, true).unwrap();
     }
 }
+
+#[test]
+fn ordered_outcomes_preserve_preparation_errors_and_distinguish_missing_replies() {
+    use std::io::ErrorKind;
+    use vfsi_core::{FailureState, OpError};
+    let merge = |results: vfsi_core::EachResult<u8>| {
+        let rejected = OpError::not_attempted(ErrorKind::InvalidInput.into());
+        vector_backend::ordered_outcomes(
+            vec![None, Some(Err(rejected)), None],
+            vec![0, 2],
+            results,
+            "missing outcome",
+        )
+    };
+    let [first, rejected, missing] = merge(Ok(vec![Ok(7)])).try_into().unwrap();
+    assert_eq!(first.unwrap(), 7);
+    assert_eq!(
+        rejected.unwrap_err().cause().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(missing.unwrap_err().state(), FailureState::Unknown);
+
+    let results = merge(Err(ErrorKind::PermissionDenied.into()));
+    for (index, result) in results.into_iter().enumerate() {
+        let error = result.unwrap_err();
+        assert_eq!(error.state(), FailureState::NotAttempted);
+        assert_eq!(
+            error.cause().kind(),
+            if index == 1 {
+                ErrorKind::InvalidInput
+            } else {
+                ErrorKind::PermissionDenied
+            }
+        );
+    }
+}

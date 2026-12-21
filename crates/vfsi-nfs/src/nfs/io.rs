@@ -378,12 +378,24 @@ impl NfsVecFs {
                 })
             })
             .collect();
-        for (read, outcome) in reads.iter().zip(&outcomes) {
+        self.advance_read_cursors(reads, &outcomes, |result| {
+            (result.offset, result.data.len())
+        });
+        Ok(outcomes)
+    }
+
+    fn advance_read_cursors<T>(
+        &mut self,
+        reads: &[ReadOp],
+        outcomes: &[OpResult<T>],
+        completed: impl Fn(&T) -> (u64, usize),
+    ) {
+        for (read, outcome) in reads.iter().zip(outcomes) {
             if read.offset != VfOffset::Cur {
                 continue;
             }
             let progress = match outcome {
-                Ok(result) => Some((result.offset, result.data.len())),
+                Ok(result) => Some(completed(result)),
                 Err(error) => match error.progress() {
                     Some(IoProgress::Read(prefix)) => Some((prefix.offset(), prefix.bytes_read())),
                     _ => None,
@@ -393,7 +405,6 @@ impl NfsVecFs {
                 self.advance_offset(&read.file, offset + count as u64);
             }
         }
-        Ok(outcomes)
     }
 
     pub(super) fn read_unrecovered(&mut self, reads: &[ReadOp]) -> EachResult<ReadOutput> {
@@ -621,8 +632,6 @@ impl NfsVecFs {
             .collect())
     }
 
-    /// Batched readv for open (descriptor) ops: one compound per chunk of
-    /// files, each carrying `[PUTFH, READ]` for every op.
     /// Fill a confirmed short READ at its actual continuation offset. This
     /// slow path adds no RPCs when the original wire chunk was complete.
     fn complete_read_chunk(
@@ -1069,21 +1078,9 @@ impl NfsVecFs {
                 })
             })
             .collect();
-        for (read, result) in reads.iter().zip(&outcomes) {
-            if read.offset != VfOffset::Cur {
-                continue;
-            }
-            let progress = match result {
-                Ok(result) => Some((result.offset, result.bytes_read)),
-                Err(error) => match error.progress() {
-                    Some(IoProgress::Read(prefix)) => Some((prefix.offset(), prefix.bytes_read())),
-                    _ => None,
-                },
-            };
-            if let Some((offset, count)) = progress {
-                self.advance_offset(&read.file, offset + count as u64);
-            }
-        }
+        self.advance_read_cursors(reads, &outcomes, |result| {
+            (result.offset, result.bytes_read)
+        });
         Ok(outcomes)
     }
 

@@ -2,6 +2,36 @@
 
 use super::*;
 
+/// Restore input order while retaining errors from request preparation.
+/// A batch rejection applies only to inputs that reached dispatch.
+pub(super) fn ordered_outcomes<T>(
+    mut slots: Vec<Option<vfsi_core::OpResult<T>>>,
+    indices: Vec<usize>,
+    results: vfsi_core::EachResult<T>,
+    missing: &'static str,
+) -> Vec<vfsi_core::OpResult<T>> {
+    use vfsi_core::{OpError, internal::errors};
+    match results {
+        Ok(outcomes) => {
+            for (index, outcome) in indices.into_iter().zip(outcomes) {
+                slots[index] = Some(outcome);
+            }
+        }
+        Err(cause) => {
+            let causes = errors::fanout(cause, indices.len());
+            for (index, cause) in indices.into_iter().zip(causes) {
+                slots[index] = Some(Err(OpError::not_attempted(cause)));
+            }
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.unwrap_or_else(|| Err(OpError::unknown(errors::invalid_reply(missing), None)))
+        })
+        .collect()
+}
+
 // Strict listing collection selects a cause after independent execution.
 // Its optional index is relative to this wave, including transport failures.
 pub(super) fn remap_listing_error(
@@ -813,26 +843,12 @@ impl VectorBackend for NfsVecFs {
                 Err(error) => slots[index] = Some(Err(OpError::not_attempted(error.into_cause()))),
             }
         }
-        let outcomes = match self.nfs.create_many(&requests) {
-            Ok(outcomes) => outcomes,
-            Err(cause) => vfsi_core::internal::errors::fanout(cause, requests.len())
-                .map(|cause| Err(OpError::not_attempted(cause)))
-                .collect(),
-        };
-        for (index, outcome) in active.into_iter().zip(outcomes) {
-            slots[index] = Some(outcome);
-        }
-        Ok(slots
-            .into_iter()
-            .map(|slot| {
-                slot.unwrap_or_else(|| {
-                    Err(OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply("missing mkdir outcome"),
-                        None,
-                    ))
-                })
-            })
-            .collect())
+        Ok(ordered_outcomes(
+            slots,
+            active,
+            self.nfs.create_many(&requests),
+            "missing mkdir outcome",
+        ))
     }
 
     fn vsymlink_impl(
@@ -864,30 +880,15 @@ impl VectorBackend for NfsVecFs {
                 Err(error) => slots[index] = Some(Err(OpError::not_attempted(error.into_cause()))),
             }
         }
-        let outcomes = match self.nfs.create_many(&ops) {
-            Ok(outcomes) => outcomes,
-            Err(cause) => vfsi_core::internal::errors::fanout(cause, ops.len())
-                .map(|cause| Err(OpError::not_attempted(cause)))
-                .collect(),
-        };
-        for (index, result) in indices.into_iter().zip(outcomes) {
-            slots[index] = Some(result);
-        }
-        Ok(slots
-            .into_iter()
-            .map(|slot| {
-                slot.unwrap_or_else(|| {
-                    Err(OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply("missing symlink outcome"),
-                        None,
-                    ))
-                })
-            })
-            .collect())
+        Ok(ordered_outcomes(
+            slots,
+            indices,
+            self.nfs.create_many(&ops),
+            "missing symlink outcome",
+        ))
     }
 
     fn vreadlink_impl(&mut self, paths: &[&Path]) -> vfsi_core::EachResult<Vec<u8>> {
-        use vfsi_core::OpError;
         if paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -916,26 +917,12 @@ impl VectorBackend for NfsVecFs {
                 Err(error) => slots[index] = Some(Err(error)),
             }
         }
-        let outcomes = match self.nfs.readlink_many(&ops) {
-            Ok(outcomes) => outcomes,
-            Err(error) => vfsi_core::internal::errors::fanout(error, ops.len())
-                .map(|error| Err(OpError::not_attempted(error)))
-                .collect(),
-        };
-        for (index, result) in indices.into_iter().zip(outcomes) {
-            slots[index] = Some(result);
-        }
-        Ok(slots
-            .into_iter()
-            .map(|slot| {
-                slot.unwrap_or_else(|| {
-                    Err(OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply("missing NFS readlink outcome"),
-                        None,
-                    ))
-                })
-            })
-            .collect())
+        Ok(ordered_outcomes(
+            slots,
+            indices,
+            self.nfs.readlink_many(&ops),
+            "missing NFS readlink outcome",
+        ))
     }
 
     fn vhardlink_impl(
@@ -977,26 +964,12 @@ impl VectorBackend for NfsVecFs {
                 Err(error) => slots[index] = Some(Err(OpError::not_attempted(error.into_cause()))),
             }
         }
-        let outcomes = match self.nfs.link_many(&ops) {
-            Ok(outcomes) => outcomes,
-            Err(cause) => vfsi_core::internal::errors::fanout(cause, ops.len())
-                .map(|cause| Err(OpError::not_attempted(cause)))
-                .collect(),
-        };
-        for (index, result) in indices.into_iter().zip(outcomes) {
-            slots[index] = Some(result);
-        }
-        Ok(slots
-            .into_iter()
-            .map(|slot| {
-                slot.unwrap_or_else(|| {
-                    Err(OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply("missing hard-link outcome"),
-                        None,
-                    ))
-                })
-            })
-            .collect())
+        Ok(ordered_outcomes(
+            slots,
+            indices,
+            self.nfs.link_many(&ops),
+            "missing hard-link outcome",
+        ))
     }
 
     fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::EachResult<()> {

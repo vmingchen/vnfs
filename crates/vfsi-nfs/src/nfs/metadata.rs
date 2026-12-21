@@ -661,33 +661,16 @@ impl NfsVecFs {
                 Err(error) => slots[index] = Some(Err(OpError::not_attempted(error.into_cause()))),
             }
         }
-        let results = match self.nfs.setattr_many(&ops) {
-            Ok(results) => results,
-            Err(cause) => vfsi_core::internal::errors::fanout(cause, ops.len())
-                .map(|cause| Err(OpError::not_attempted(cause)))
-                .collect(),
-        };
-        for (index, result) in indices.into_iter().zip(results) {
-            slots[index] = Some(result);
-        }
-        Ok(slots
-            .into_iter()
-            .map(|slot| {
-                slot.unwrap_or_else(|| {
-                    Err(OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply(
-                            "missing phased SETATTR outcome",
-                        ),
-                        None,
-                    ))
-                })
-            })
-            .collect())
+        Ok(super::vector_backend::ordered_outcomes(
+            slots,
+            indices,
+            self.nfs.setattr_many(&ops),
+            "missing phased SETATTR outcome",
+        ))
     }
 
-    /// The merged (single-compound) getattrsv: resolve each parent once,
-    /// then LOOKUP + GETATTR per file. Final-component symlinks (follow
-    /// semantics) are resolved individually afterwards.
+    /// Retry selected GETATTR inputs, copying successful retries back to
+    /// their original slots without replacing successful first-pass results.
     pub(super) fn getattr_with_recovery(
         &mut self,
         attrs: &mut [VfAttrs],

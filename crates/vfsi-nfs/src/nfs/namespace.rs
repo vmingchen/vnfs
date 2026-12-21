@@ -848,26 +848,12 @@ impl NfsVecFs {
                 Err(cause) => slots[index] = Some(Err(OpError::not_attempted(cause))),
             }
         }
-        let results = match self.nfs.rename_many(&ops) {
-            Ok(results) => results,
-            Err(cause) => vfsi_core::internal::errors::fanout(cause, ops.len())
-                .map(|cause| Err(OpError::not_attempted(cause)))
-                .collect(),
-        };
-        for (index, result) in indices.into_iter().zip(results) {
-            slots[index] = Some(result);
-        }
-        Ok(slots
-            .into_iter()
-            .map(|slot| {
-                slot.unwrap_or_else(|| {
-                    Err(OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply("missing phased rename outcome"),
-                        None,
-                    ))
-                })
-            })
-            .collect())
+        Ok(super::vector_backend::ordered_outcomes(
+            slots,
+            indices,
+            self.nfs.rename_many(&ops),
+            "missing phased rename outcome",
+        ))
     }
 
     pub(super) fn vremove_nfs(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
