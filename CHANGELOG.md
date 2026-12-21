@@ -5,6 +5,13 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- **Breaking Rust API change.** Use standalone functions such as
+  `vfsi_posix::vread` or `vfsi_posix::local()` for process paths. Create a
+  reusable Linux ring with `vfsi_uring::new()`, `Options::build()` or
+  `Options::build_with_telemetry()`. These replace the local `connect`
+  functions. For the previous rooted behavior, use `vnfs::posix::Posix::new(root)`
+  or `vnfs::uring::Uring::new(root)`.
+
 - **Breaking Rust API change.** Rename `BatchResult` to `VResult` and `VecResult`
   to `EachResult`. Use `IoResult<T>` for `vnfs::Result<T>` and `VfResult<T>`,
   and `IoResult<()>` for `VfRes`. The prelude exports all three aliases.

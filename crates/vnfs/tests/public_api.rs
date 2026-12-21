@@ -1112,7 +1112,7 @@ fn canonical_open_descriptors_and_operands_preserve_ownership() {
 
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("file"), b"retained").unwrap();
-    let fs = vfsi_posix::connect(root.path()).unwrap();
+    let fs = vfsi_posix::rooted_client(root.path()).unwrap();
     let mut file: vfsi_sync::OpenFile<_> = fs.open("/file").unwrap();
 
     // Canonical import paths expose the same borrowed descriptor contract.

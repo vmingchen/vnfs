@@ -36,7 +36,7 @@ impl Auto {
         let root = fs::canonicalize(requested)
             .map_err(|e| vfsi_core::internal::errors::with_context(e, "connect", requested))?;
         let backend = vfsi_posix::backend(&root)?;
-        let root_anchor = backend.root_anchor();
+        let root_anchor = backend.root_anchor().expect("rooted POSIX backend");
         Ok(Self {
             root_identity: vfsi_nfs::mount::MountAnchor::from_file(&root_anchor),
             root_anchor,

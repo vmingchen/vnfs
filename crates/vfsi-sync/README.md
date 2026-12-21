@@ -1,8 +1,9 @@
 # vfsi-sync
 
-`vfsi-sync` turns a filesystem backend into a synchronous client. Wrap a
-backend in `FsClient` to use the same file handles, directory operations,
-and batched I/O across local and remote filesystems.
+Use `vfsi-sync` to give a filesystem backend a synchronous Rust API.
+Wrap the backend in `FsClient` to manage open handles, list directories,
+and read or write multiple files in one call. You can supply your own
+backend or use an existing one.
 
 [API documentation](https://docs.rs/vfsi-sync/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-sync)
 
@@ -27,9 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Here `/` refers to the current directory. If you only need a local client,
-[vfsi_posix::connect](https://docs.rs/vfsi-posix/latest/vfsi_posix/fn.connect.html)
-combines the two setup calls.
+Here `/` refers to the directory held by the backend. For ordinary process
+paths, use the standalone functions in [vfsi-posix](https://docs.rs/vfsi-posix/).
 
 ## Implementing a backend
 

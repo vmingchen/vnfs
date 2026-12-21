@@ -372,14 +372,14 @@ fn main() {
     } else {
         match backend.as_str() {
             "posix" => run(
-                vfsi_posix::connect(root).unwrap(),
+                vfsi_posix::rooted_client(root).unwrap(),
                 Path::new("/"),
                 scenario,
                 count,
                 None,
             ),
             "uring" => {
-                let (fs, t) = vfsi_uring::connect_with_telemetry(root, Default::default()).unwrap();
+                let (fs, t) = vfsi_uring::rooted_client(root, Default::default()).unwrap();
                 run(fs, Path::new("/"), scenario, count, Some(t))
             }
             "nfs41" | "nfs42" => {

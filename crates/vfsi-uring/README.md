@@ -5,33 +5,47 @@
 even when the kernel completes requests out of order. No async runtime is
 required.
 
-Import `Vfsi` and `VfsiExt` from `vfsi_uring` and portable types such as
-`ReadOptions` from `vfsi_uring::api`. Import `vfsi_uring::ScalarExt` explicitly
-for single-file calls such as `read`.
-
 [API documentation](https://docs.rs/vfsi-uring/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-uring)
 
-## Read two local files and inspect ring usage
+## Read two local files
 
-```toml
-[dependencies]
-vfsi-uring = "0.8.3"
+These examples use the development API. From your project directory,
+point Cargo at the crate in your checkout.
+
+```sh
+cargo add --path /path/to/vnfs/crates/vfsi-uring
 ```
 
 ```rust,no_run
-use vfsi_uring::{Options, VfsiExt, connect_with_telemetry};
+use vfsi_uring::VfsiExt;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (fs, telemetry) = connect_with_telemetry(".", Options::default())?;
-    let files = fs.vread(&["/Cargo.toml", "/README.md"])?;
-    let stats = telemetry.snapshot();
-    println!("{} files, {} submissions", files.len(), stats.submissions);
+    let fs = vfsi_uring::new()?;
+    let files = fs.vread(&["Cargo.toml", "README.md"])?;
+    println!("{} files", files.len());
     Ok(())
 }
 ```
 
-Run this from a directory containing both files. Use `connect` instead of
-`connect_with_telemetry` if you only need the client.
+Reuse the ring across calls. Relative paths use the process working directory
+at lookup time, even if it changed after ring creation. Absolute paths start
+at the system root. Avoid changing the working directory during a batch.
+
+Use `Options::build()` to customize the ring or `build_with_telemetry()` to
+measure submissions and completions.
+
+```rust,no_run
+use std::num::NonZeroU32;
+use vfsi_uring::{Options, VfsiExt};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let depth = NonZeroU32::new(32).unwrap();
+    let (fs, counters) = Options::default().with_queue_depth(depth).build_with_telemetry()?;
+    fs.vread(&["Cargo.toml", "README.md"])?;
+    println!("{} submissions", counters.snapshot().submissions);
+    Ok(())
+}
+```
 
 ## When to use it
 
@@ -44,4 +58,4 @@ with `Options::with_queue_depth` and `Options::with_max_batch_bytes`.
 The backend shares [vfsi-posix](https://docs.rs/vfsi-posix/) path handling
 and requires Linux 5.6 or newer, a mounted `/proc`, and permission to create
 an `io_uring` instance. If a container or system policy blocks ring setup,
-`connect` returns an error. Choose `vfsi-posix` for those environments.
+`new()` and `build()` return an error. Choose `vfsi-posix` for those environments.

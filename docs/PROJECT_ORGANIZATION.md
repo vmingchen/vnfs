@@ -164,9 +164,10 @@ Protocol-specific keywords remain on their owning packages: for example,
 `vfsi-smb`, `vsmb`, and `vsmbfs`. Third-party packages keep their upstream
 metadata.
 
-`vfsi-posix` owns rooted path resolution, descriptor/cursor ownership,
+`vfsi-posix` owns process and rooted path resolution, descriptor/cursor ownership,
 validation, namespace operations, traversal and ordered dependent-I/O helpers.
-`vfsi_posix::connect` and `vfsi_posix::backend` select ordered POSIX syscalls.
+Standalone POSIX functions and `vfsi_uring::new()` resolve process paths.
+The vnfs facades, Auto router and bindings retain explicit directory roots.
 `PosixBackend::new` accepts any `DescriptorIo` executor. On Linux, `vfsi-uring`
 uses bounded ring batches for independent descriptor I/O and shared syscall
 helpers for ordered operations such as appends. Application operations and

@@ -4,7 +4,7 @@ version = "0.8.3"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Portable vectorized filesystem API, shared types, errors, and capabilities for VFSI"
+description = "Portable Rust traits and types for batched file and directory operations"
 repository = "https://github.com/vmingchen/vnfs"
 keywords = ["filesystem", "vectorized", "vfsi"]
 

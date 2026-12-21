@@ -4447,7 +4447,7 @@ mod tests {
 
     #[cfg(feature = "test-faults")]
     #[test]
-    fn nofollow_setattr_keeps_combined_updates_on_the_same_file() {
+    fn setattr_keeps_combined_updates_on_the_same_file() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         use std::sync::Arc;
         use vfsi_core::internal::faults::{FaultInjector, OpenFaultPoint};
@@ -4469,20 +4469,32 @@ mod tests {
             }
         }
 
-        for (mask, point, expected_data) in [
+        for (process, mask, point, expected_data) in [
             (
+                false,
                 AttrMask::SIZE,
                 OpenFaultPoint::BeforeSetPermissions { index: 0 },
                 b"or".as_slice(),
             ),
             #[cfg(target_os = "linux")]
             (
+                false,
+                AttrMask::empty(),
+                OpenFaultPoint::AfterSetPermissions { index: 0 },
+                b"original".as_slice(),
+            ),
+            #[cfg(target_os = "linux")]
+            (
+                true,
                 AttrMask::empty(),
                 OpenFaultPoint::AfterSetPermissions { index: 0 },
                 b"original".as_slice(),
             ),
         ] {
             let (root, mut backend) = fs("setattr-keep-file-identity");
+            if process {
+                backend = PosixBackend::process(crate::PosixIo);
+            }
             let path = root.0.join("file");
             let saved = root.0.join("saved");
             std::fs::write(&path, b"original").unwrap();
@@ -4494,14 +4506,23 @@ mod tests {
             }));
             let mtime = 1_650_000_000;
             let attrs = [VfAttrs {
-                file: FileOperand::from_path("/file"),
+                file: if process {
+                    FileOperand::from_os_path(&path)
+                } else {
+                    FileOperand::from_path("/file")
+                },
                 masks: mask | AttrMask::MODE | AttrMask::MTIME,
                 size: 2,
                 mode: 0o600,
                 mtime_sec: mtime,
                 ..VfAttrs::default()
             }];
-            assert!(backend.vsetattrs_raw_nofollow_impl(&attrs).unwrap()[0].is_ok());
+            let results = if process {
+                backend.vsetattrs_raw_impl(&attrs)
+            } else {
+                backend.vsetattrs_raw_nofollow_impl(&attrs)
+            };
+            assert!(results.unwrap()[0].is_ok());
 
             assert_eq!(std::fs::read(&saved).unwrap(), expected_data);
             let original = std::fs::metadata(&saved).unwrap();
@@ -5718,7 +5739,7 @@ fn rooted_symlink_resolves_parent_after_intermediate_link() {
     symlink("/nested/dir", base.join("alias")).unwrap();
     symlink("/alias/../data", base.join("link")).unwrap();
     std::fs::write(base.join("data"), b"untouched").unwrap();
-    let fs = crate::connect(base).unwrap();
+    let fs = crate::rooted_client(base).unwrap();
     fs.vwrite(&[("/link", b"created")]).unwrap();
     assert_eq!(std::fs::read(base.join("data")).unwrap(), b"untouched");
     assert_eq!(std::fs::read(base.join("nested/data")).unwrap(), b"created");
@@ -5735,7 +5756,7 @@ fn rooted_invalid_component_cannot_disappear_before_mutation() {
     let root = tempfile::tempdir().unwrap();
     let victim = root.path().join("victim");
     std::fs::write(&victim, b"original").unwrap();
-    let fs = crate::connect(root.path()).unwrap();
+    let fs = crate::rooted_client(root.path()).unwrap();
     let invalid = Path::new("parent/bad\0/../child");
     assert!(fs.create_dir_all(invalid).is_err());
     let mut backend = crate::backend(root.path()).unwrap();

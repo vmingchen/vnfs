@@ -4,7 +4,7 @@ version = "0.8.3"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Synchronous scalar and vectorized filesystem interfaces for VFSI"
+description = "Build synchronous filesystem clients with batched I/O and managed file handles"
 repository = "https://github.com/vmingchen/vnfs"
 keywords = ["filesystem", "vectorized", "batch", "vfsi"]
 

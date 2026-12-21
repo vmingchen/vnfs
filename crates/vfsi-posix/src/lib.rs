@@ -1,27 +1,18 @@
-//! Rooted local filesystem access through ordered POSIX syscalls.
+//! Batch local filesystem operations using ordered POSIX syscalls.
 //!
-//! Use [`connect`] for a client implementing [`Vfsi`] and
-//! [`VfsiExt`], or [`backend()`] for the native backend.
-//! The [`api`] module provides portable requests, options, results, and errors.
-//! [`PosixBackend::new`] accepts a custom [`io::DescriptorIo`] executor.
-//! The `vfsi-uring` crate uses this interface for Linux io_uring.
+//! Call [`vread`], [`vwrite`] or [`vlist`] directly. Relative paths use the
+//! process working directory. Absolute paths start at the system root.
+//! The OS resolves symlinks and parent components in traversal order.
+//!
+//! For generic [`Vfsi`] code, retained handles or custom limits, use
+//! [`local()`]. The [`api`] module provides request and result types.
+//! Backend implementers can use [`backend()`] for a rooted namespace.
 //!
 //! A positive short read is progress, not proof of EOF. Local reads report EOF
 //! only after a nonempty request returns no bytes, without extra metadata probes.
 //! Writes are buffered and report `stable = false`; request durability explicitly
 //! with `Vfsi::vfsync_each`.
 //!
-//! Absolute paths start at the configured root. Lexical normalization
-//! clamps `..` at that root. On Linux, an absolute symlink target such as
-//! `/data` also resolves inside the root. If the target is missing there,
-//! opening it for reading returns a not-found error.
-//! Unlink, readlink, and lstat operate on the final symlink itself.
-//! Shallow paging follows input path symlinks when allowed and reports
-//! symlink entries without following them.
-//!
-//! On Linux, containment is enforced with `openat2(RESOLVE_IN_ROOT)` and
-//! held directory descriptors, closing symlink-swap races as well as lexical
-//! escapes. This requires Linux 5.6 or newer and a mounted `/proc` filesystem.
 
 pub use vfsi_core::{ScalarExt, Vfsi, VfsiExt, api, native_status, transport_kind};
 pub use vfsi_sync::FsClient;
@@ -57,7 +48,11 @@ std::thread_local! {
 pub mod io;
 mod posix;
 mod removal;
-pub use posix::{PosixIo, backend, connect};
+pub use posix::{PosixIo, backend};
+mod standalone;
+#[doc(hidden)]
+pub use posix::rooted_client;
+pub use standalone::*;
 
 fn checked_offset(base: u64, delta: u64, _index: usize) -> IoResult<u64> {
     base.checked_add(delta)
@@ -158,8 +153,7 @@ struct LocalDirectoryCursor {
     _anchor: AnchoredPath,
 }
 
-/// A path whose parent directory is held open, preventing a concurrent
-/// symlink rename from redirecting a no-follow operation after validation.
+/// A syscall path, optionally backed by a held object or parent descriptor.
 struct AnchoredPath {
     path: PathBuf,
     #[allow(dead_code)]
@@ -253,12 +247,12 @@ fn open_rooted_path_with_flags(root: &File, path: &Path, flags: i32) -> IoResult
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-/// A local-filesystem [`VectorBackend`]. `"/"` is the `root` directory.
+/// Local filesystem backend with process paths or an explicit resolution root.
 pub struct PosixBackend {
     io: Box<dyn io::DescriptorIo>,
-    /// Canonical host path of the backend root.
+    /// Empty for native process paths, canonical host path for rooted clients.
     root: PathBuf,
-    root_dir: Arc<File>,
+    root_dir: Option<Arc<File>>,
     cwd: PathBuf,
     next_fd: i32,
     open_files: HashMap<i32, LocalOpen>,
@@ -437,14 +431,20 @@ impl PosixBackend {
             let how = OpenHow {
                 flags: (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
                 mode: 0,
-                resolve: 0x10 | 0x04, // RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS
+                resolve: if self.root_dir.is_some() {
+                    0x10 | 0x04
+                } else {
+                    0x04
+                }, // NO_SYMLINKS, optionally IN_ROOT
             };
             // SAFETY: the CString and repr(C) OpenHow remain live for synchronous
             // openat2; root_dir owns the borrowed descriptor.
             let fd = unsafe {
                 libc::syscall(
                     libc::SYS_openat2,
-                    self.root_dir.as_raw_fd(),
+                    self.root_dir
+                        .as_ref()
+                        .map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd()),
                     path.as_ptr(),
                     &how as *const OpenHow,
                     std::mem::size_of::<OpenHow>(),
@@ -549,6 +549,7 @@ impl PosixBackend {
     fn statfs_one_impl(&self, file: &FileOperand, index: usize) -> IoResult<FilesystemStats> {
         use std::os::fd::AsRawFd;
         let anchored;
+        let process_file;
         let fd = if let FileOperand::Fd(fd) = file {
             self.open_files
                 .get(fd)
@@ -560,10 +561,15 @@ impl PosixBackend {
             if anchored.nofollow_on_open {
                 return Err(std::io::Error::from_raw_os_error((ERR_NOENT) as i32));
             }
-            let target = anchored
-                .anchor
-                .as_ref()
-                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Unsupported))?;
+            let target = if let Some(target) = &anchored.anchor {
+                target
+            } else {
+                process_file = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_PATH)
+                    .open(&anchored)?;
+                &process_file
+            };
             if file.path().is_some_and(vfsi_core::path::requires_directory)
                 && !target.metadata()?.is_dir()
             {
@@ -577,8 +583,8 @@ impl PosixBackend {
     /// Share the pinned resolution anchor with the Linux mount router.
     #[cfg(target_os = "linux")]
     #[doc(hidden)]
-    pub fn root_anchor(&self) -> Arc<File> {
-        Arc::clone(&self.root_dir)
+    pub fn root_anchor(&self) -> Option<Arc<File>> {
+        self.root_dir.clone()
     }
 
     /// Open an existing directory with an explicit synchronous executor.
@@ -598,10 +604,28 @@ impl PosixBackend {
             .custom_flags(root_flags)
             .open(&root_canon)
             .map_err(root_error)?;
-        Ok(PosixBackend {
+        Ok(Self::with_namespace(
+            engine,
+            root_canon,
+            Some(Arc::new(root_dir)),
+        ))
+    }
+
+    /// Use process paths with a custom descriptor executor.
+    #[doc(hidden)]
+    pub fn process(engine: impl io::DescriptorIo + 'static) -> Self {
+        Self::with_namespace(engine, PathBuf::new(), None)
+    }
+
+    fn with_namespace(
+        engine: impl io::DescriptorIo + 'static,
+        root: PathBuf,
+        root_dir: Option<Arc<File>>,
+    ) -> Self {
+        Self {
             io: Box::new(engine),
-            root: root_canon,
-            root_dir: Arc::new(root_dir),
+            root,
+            root_dir,
             cwd: PathBuf::new(),
             next_fd: 0,
             open_files: HashMap::new(),
@@ -612,7 +636,7 @@ impl PosixBackend {
             directory_page_sizes: Vec::new(),
             #[cfg(feature = "test-faults")]
             fault_injector: None,
-        })
+        }
     }
 
     #[cfg(feature = "test-faults")]
@@ -679,17 +703,21 @@ impl PosixBackend {
     }
 
     /// Map a (possibly cwd-relative) path onto the real filesystem.
-    /// The result is lexically normalized and cannot escape `root` via `..`.
+    /// Only rooted clients lexically clamp parent components.
     fn resolve(&self, path: &Path) -> PathBuf {
         self.root.join(self.abs_path(path))
     }
 
-    /// Resolve `p` (already mapped under the root) to a real path that is
-    /// guaranteed to stay under the root, following symlinks for existing
-    /// objects and verifying the parent for paths that do not exist yet.
-    /// Dangling symlinks are resolved one level at a time so an external
-    /// target is refused even when it does not exist.
+    /// Let ordinary syscalls follow process paths. For a rooted client,
+    /// resolve existing targets and pin the parent of a missing leaf.
     fn real_path(&self, p: &Path) -> IoResult<AnchoredPath> {
+        if self.root_dir.is_none() {
+            return Ok(AnchoredPath {
+                path: p.to_owned(),
+                anchor: None,
+                nofollow_on_open: false,
+            });
+        }
         self.real_path_depth(p, 0)
     }
 
@@ -698,6 +726,38 @@ impl PosixBackend {
     /// final symlink is operated on, while a symlink in a parent directory
     /// can never redirect the operation outside the configured root.
     fn no_follow_path(&self, p: &Path) -> IoResult<AnchoredPath> {
+        if self.root_dir.is_none() {
+            // Keep the last named component separate even for "link/.".
+            // Opening the whole path as a directory would follow the link.
+            // For ".", ".." and "/" there is no leaf name to append.
+            if p.as_os_str().is_empty() {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            let name = p.file_name();
+            let parent = if name.is_some() {
+                p.parent().unwrap_or(p)
+            } else {
+                p
+            };
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            let flags = libc::O_DIRECTORY;
+            #[cfg(target_os = "linux")]
+            let flags = flags | libc::O_PATH;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(parent)?;
+            let mut held = AnchoredPath::directory(file);
+            if let Some(name) = name {
+                held.path.push(name);
+            }
+            held.nofollow_on_open = true;
+            return Ok(held);
+        }
         #[cfg(target_os = "linux")]
         {
             self.no_follow_path_linux(p)
@@ -727,7 +787,7 @@ impl PosixBackend {
         // Walk the canonical in-root parent from the held root descriptor.
         // Each component is opened without following symlinks, so a later
         // rename or symlink swap cannot redirect the final path.
-        let mut anchor = self.root_dir.try_clone()?;
+        let mut anchor = self.root_dir.as_ref().unwrap().try_clone()?;
         for component in canonical_relative.components() {
             let std::path::Component::Normal(name) = component else {
                 continue;
@@ -815,6 +875,21 @@ impl PosixBackend {
     /// Pin a directory for enumeration and entry metadata. Parents may
     /// resolve within the root, with an explicit final-component policy.
     fn open_listing_directory(&self, p: &Path, follow_final: bool) -> IoResult<AnchoredPath> {
+        if self.root_dir.is_none() {
+            // A trailing slash or "/." would make a symlink an intermediate
+            // component, bypassing O_NOFOLLOW. Preserve every parent lookup.
+            let p = if follow_final {
+                p
+            } else {
+                p.components().as_path()
+            };
+            let flags = libc::O_DIRECTORY | if follow_final { 0 } else { libc::O_NOFOLLOW };
+            return OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(p)
+                .map(AnchoredPath::directory);
+        }
         #[cfg(target_os = "linux")]
         let fd = {
             #[repr(C)]
@@ -847,7 +922,7 @@ impl PosixBackend {
             let fd = unsafe {
                 libc::syscall(
                     libc::SYS_openat2,
-                    self.root_dir.as_raw_fd(),
+                    self.root_dir.as_ref().unwrap().as_raw_fd(),
                     c_path.as_ptr(),
                     &how as *const OpenHow,
                     std::mem::size_of::<OpenHow>(),
@@ -917,7 +992,7 @@ impl PosixBackend {
             .map_err(|_| std::io::Error::from_raw_os_error((ERR_ACCES) as i32))?;
         let parent = relative.parent().unwrap_or(Path::new(""));
         let name = relative.file_name();
-        let anchor = open_rooted_path(&self.root_dir, parent, true)?;
+        let anchor = open_rooted_path(self.root_dir.as_ref().unwrap(), parent, true)?;
         let mut path = PathBuf::from(format!("/proc/self/fd/{}", anchor.as_raw_fd()));
         if let Some(name) = name {
             path.push(name);
@@ -971,7 +1046,7 @@ impl PosixBackend {
             let relative = p
                 .strip_prefix(&self.root)
                 .map_err(|_| std::io::Error::from_raw_os_error((ERR_ACCES) as i32))?;
-            match open_rooted_path(&self.root_dir, relative, false) {
+            match open_rooted_path(self.root_dir.as_ref().unwrap(), relative, false) {
                 Ok(anchor) => Ok(AnchoredPath {
                     path: PathBuf::from(format!("/proc/self/fd/{}", anchor.as_raw_fd())),
                     anchor: Some(anchor),
@@ -1409,13 +1484,13 @@ impl PosixBackend {
     }
 
     #[cfg(target_os = "linux")]
-    fn pin_setattr_leaf(path: &AnchoredPath) -> IoResult<AnchoredPath> {
+    fn pin_setattr_leaf(path: &AnchoredPath, follow: bool) -> IoResult<AnchoredPath> {
         // O_PATH needs no read access and never waits for a FIFO peer.
         let anchor = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_PATH | if follow { 0 } else { libc::O_NOFOLLOW })
             .open(path)?;
-        if anchor.metadata()?.file_type().is_symlink() {
+        if !follow && anchor.metadata()?.file_type().is_symlink() {
             return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
         }
         Ok(AnchoredPath {
@@ -1429,7 +1504,7 @@ impl PosixBackend {
     fn set_times_path(a: &VfAttrs, path: &AnchoredPath, index: usize) -> IoResult<()> {
         let leaf = path
             .nofollow_on_open
-            .then(|| Self::pin_setattr_leaf(path))
+            .then(|| Self::pin_setattr_leaf(path, false))
             .transpose()?;
         let path = leaf.as_ref().unwrap_or(path).as_ref();
         let name = cstring_from_bytes(path_bytes(path))
@@ -1493,14 +1568,16 @@ impl PosixBackend {
                 Ok(())
             });
         }
-        // A no-follow lookup pins the parent. Resolve the leaf once so all
-        // metadata syscalls address the same object through its procfs link.
-        // Ownership-only updates to a symlink take the lchown path instead.
+        // Pin the leaf for no-follow updates and multi-field process-path
+        // updates. A concurrent rename must not split metadata changes
+        // across two objects. Rooted following lookups already pin the leaf.
         #[cfg(target_os = "linux")]
         let leaf;
         #[cfg(target_os = "linux")]
-        let (path, follow) = if !follow && !a.masks.is_empty() {
-            leaf = Self::pin_setattr_leaf(path)?;
+        let (path, follow) = if (!follow && !a.masks.is_empty())
+            || (path.anchor.is_none() && a.masks.bits().count_ones() > 1)
+        {
+            leaf = Self::pin_setattr_leaf(path, follow)?;
             (&leaf, true)
         } else {
             (path, follow)
@@ -1582,7 +1659,12 @@ impl PosixBackend {
         let path = self
             .regular_io_path(file)
             .map_err(vfsi_core::OpError::not_attempted)?;
-        self.open_path_impl(VfPathBase::Abs, &path, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+        let base = if self.root_dir.is_some() {
+            VfPathBase::Abs
+        } else {
+            VfPathBase::Cwd
+        };
+        self.open_path_impl(base, &path, libc::O_RDONLY | libc::O_NONBLOCK, 0)
             .map_err(|error| vfsi_core::OpError::failed(error, None))
     }
 
@@ -2542,7 +2624,7 @@ impl HandleBackend for PosixBackend {
         roots: &[vfsi_core::internal::TransferRoot<'_>],
         max_path_bytes: usize,
     ) -> vfsi_core::VResult<()> {
-        transfer_mounts::check(&self.root_dir, roots, max_path_bytes)
+        transfer_mounts::check(self.root_dir.as_deref(), roots, max_path_bytes)
     }
 
     fn open_object_ref(
@@ -2618,6 +2700,9 @@ impl HandleBackend for PosixBackend {
     }
 
     fn abs_path(&self, path: &Path) -> PathBuf {
+        if self.root_dir.is_none() {
+            return self.cwd.join(path);
+        }
         let joined;
         let root_relative = if path.is_absolute() {
             path.strip_prefix("/").unwrap_or(path)
@@ -2650,6 +2735,7 @@ impl HandleBackend for PosixBackend {
         // `VfPathBase::Abs` treats the path as root-relative (like NFS);
         // `Cwd` resolves against the current directory.
         let resolved = match base {
+            VfPathBase::Abs if self.root_dir.is_none() => Path::new("/").join(pathname),
             VfPathBase::Abs => self
                 .root
                 .join(OsStr::from_bytes(&normalize_bytes(path_bytes(pathname)))),
@@ -2751,11 +2837,18 @@ impl HandleBackend for PosixBackend {
         // Looking up "." requires search access to the directory itself,
         // without requiring permission to read its entries.
         p.join(".").metadata()?;
-        self.cwd = self.abs_path(path);
+        self.cwd = if self.root_dir.is_none() {
+            std::fs::canonicalize(&p)?
+        } else {
+            self.abs_path(path)
+        };
         Ok(())
     }
 
     fn getcwd(&self) -> PathBuf {
+        if self.root_dir.is_none() && self.cwd.as_os_str().is_empty() {
+            return std::env::current_dir().unwrap_or_default();
+        }
         Path::new("/").join(&self.cwd)
     }
 
@@ -3314,7 +3407,10 @@ impl VectorBackend for PosixBackend {
                 let fd = self
                     .removal_fd(dir)
                     .map_err(vfsi_core::OpError::not_attempted)?;
-                removal::empty(&self.open_dirs[&fd], workers)
+                let directory = &self.open_dirs[&fd];
+                self.check_removal_dir(directory)
+                    .map_err(vfsi_core::OpError::not_attempted)?;
+                removal::empty(directory, workers)
                     .map_err(|err| vfsi_core::OpError::failed(err, None))
             })
             .collect())
@@ -3358,6 +3454,17 @@ impl VectorBackend for PosixBackend {
 
     fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         self.remove_entries(files, None)
+    }
+
+    fn ensure_dir_impl(&mut self, dir: &Path, mode: u32) -> IoResult<()> {
+        if self.root_dir.is_some() {
+            return vfsi_sync::backend::helpers::ensure_dir_impl_default(self, dir, mode);
+        }
+        // The rooted helper prefixes "/" and skips parent components.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(mode)
+            .create(self.resolve(dir))
     }
 
     fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
@@ -3541,7 +3648,10 @@ impl VectorBackend for PosixBackend {
         )
     }
     fn remove_tree_preflight(&self, path: &Path) -> IoResult<()> {
-        if self.abs_path(path).as_os_str().is_empty() || vfsi_core::path::terminal_dot(path) {
+        if self.abs_path(path).as_os_str().is_empty()
+            || path == Path::new("/")
+            || vfsi_core::path::terminal_dot(path)
+        {
             Err(std::io::Error::from_raw_os_error(libc::EBUSY))
         } else {
             Ok(())

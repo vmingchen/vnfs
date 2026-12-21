@@ -361,7 +361,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .prefix("write-schedule-")
                 .tempdir_in(&args[6])?;
             let (elapsed, _) = measure(
-                vfsi_posix::connect(root.path())?,
+                vfsi_posix::rooted_client(root.path())?,
                 &plan,
                 iterations,
                 warmups,

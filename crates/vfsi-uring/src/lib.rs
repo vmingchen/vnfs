@@ -1,6 +1,8 @@
 //! Linux io_uring execution of independent descriptor reads, writes and fsyncs.
 //!
-//! [`connect`] returns a client implementing [`Vfsi`] and [`VfsiExt`].
+//! [`new()`] returns a client implementing [`Vfsi`] and [`VfsiExt`].
+//! Relative paths use the process working directory at lookup time.
+//! Absolute paths start at the system root. Use [`Options::build`] to tune batching.
 //! The [`api`] module provides portable requests, options, results, and errors.
 //!
 //! The local backend retains namespace resolution,
@@ -83,7 +85,7 @@ impl Options {
         self
     }
     /// Maximum submissions in a wave (1..=4096). Oversized values fail at
-    /// connection rather than allocating an arbitrarily large kernel ring.
+    /// build time rather than allocating an arbitrarily large kernel ring.
     pub fn with_queue_depth(mut self, depth: NonZeroU32) -> Self {
         self.queue_depth = depth;
         self
@@ -96,28 +98,35 @@ impl Options {
         self.max_batch_bytes = bytes;
         self
     }
+
+    /// Create a reusable ring with these settings.
+    pub fn build(self) -> IoResult<Client> {
+        self.build_with_telemetry().map(|(client, _)| client)
+    }
+
+    /// Create a ring and retain counters for submissions, completions,
+    /// waves, scratch growth and direct I/O syscalls.
+    pub fn build_with_telemetry(self) -> IoResult<(Client, Telemetry)> {
+        let (engine, telemetry) = engine::Engine::new(self)?;
+        Ok((
+            FsClient::new(vfsi_posix::PosixBackend::process(engine)),
+            telemetry,
+        ))
+    }
 }
 
 pub use engine::{Stats, Telemetry};
 
-/// Construct a VFSI client rooted at an existing directory.
-/// Configure [`api::ResourceLimits`]
-/// on the returned client to change application allocation/traversal budgets.
-pub fn connect(
-    root: impl AsRef<Path>,
-    options: Options,
-) -> IoResult<FsClient<vfsi_posix::PosixBackend>> {
-    connect_with_telemetry(root, options).map(|(fs, _)| fs)
+/// Reusable synchronous client owning one ring and its open handles.
+pub type Client = FsClient<vfsi_posix::PosixBackend>;
+
+/// Create a ring with default limits. Setup failures are returned directly.
+pub fn new() -> IoResult<Client> {
+    Options::default().build()
 }
 
-/// Like [`connect`], retaining low-cost counters for actual submissions,
-/// completions, waves, scratch arena growths and peak planned wave bytes.
-/// Direct read and write syscalls have separate counters. Namespace and
-/// dependency fallbacks are excluded from these counts.
-pub fn connect_with_telemetry(
-    root: impl AsRef<Path>,
-    options: Options,
-) -> IoResult<(FsClient<vfsi_posix::PosixBackend>, Telemetry)> {
+#[doc(hidden)]
+pub fn rooted_client(root: impl AsRef<Path>, options: Options) -> IoResult<(Client, Telemetry)> {
     let (engine, telemetry) = engine::Engine::new(options).map_err(|e| {
         vfsi_core::internal::errors::with_context(e, "io_uring_setup", root.as_ref())
     })?;

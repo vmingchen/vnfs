@@ -1,8 +1,9 @@
 # vfsi-core
 
-`vfsi-core` defines the vectorized filesystem interface (VFSI). Use it to
-write functions that work across local filesystems, NFS, and SMB without
-depending on a particular backend or runtime.
+Use `vfsi-core` to write Rust libraries that operate on batches of files.
+Your library accepts a filesystem through the `Vfsi` trait. The caller
+chooses the implementation, so your library can work with a local directory
+or a remote filesystem without depending on either implementation.
 
 [API documentation](https://docs.rs/vfsi-core/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-core)
 

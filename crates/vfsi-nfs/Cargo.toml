@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 build = "build.rs"
 license = "MIT OR Apache-2.0"
-description = "NFSv4 backend for VFSI"
+description = "Access NFSv4.1 and NFSv4.2 exports directly with batched COMPOUND requests"
 repository = "https://github.com/vmingchen/vnfs"
 keywords = ["nfs", "nfs4", "filesystem", "vectorized", "vfsi"]
 

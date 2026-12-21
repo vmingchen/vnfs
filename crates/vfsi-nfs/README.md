@@ -4,14 +4,6 @@
 kernel mount. It packs filesystem operations into NFS COMPOUND requests
 to reduce network round trips.
 
-For most applications, start with [vnfs](https://docs.rs/vnfs/). Use
-`vfsi-nfs` directly to integrate the NFS backend with other VFSI backends
-or work with NFS sessions and RPCs.
-
-Import `Vfsi` and `VfsiExt` from `vfsi_nfs` and portable types such as
-`ReadOptions` from `vfsi_nfs::api`. Import `vfsi_nfs::ScalarExt` explicitly
-for single-file calls such as `read`.
-
 [API documentation](https://docs.rs/vfsi-nfs/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-nfs)
 
 ## Read two files from an export
@@ -36,7 +28,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Replace the host and export with your server's values. Both file paths
-start at the configured export root.
+start at the configured export root. `FsClient` and `VfsiExt` come with
+`vfsi-nfs`. Use `vread_each` if you want to keep the contents of one file
+when the other is missing.
 
 ## Build requirements
 
@@ -50,3 +44,9 @@ sudo apt-get install build-essential cmake clang libclang-dev pkg-config liburcu
 
 Enable `server-copy` for NFSv4.2 COPY support or `rpcsec-gss` for
 RPCSEC_GSS authentication. On Ubuntu, install `libkrb5-dev` for `rpcsec-gss`.
+
+## Related APIs
+
+Use the `client` module for low-level NFS sessions and RPCs. For an application
+that also needs automatic routing through Linux mounts, see
+[vnfs](https://docs.rs/vnfs/).

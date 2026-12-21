@@ -4,7 +4,7 @@ version = "0.8.3"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
-description = "SMB2/3 backend for VFSI vectorized filesystem interfaces"
+description = "Access SMB2 and SMB3 shares directly with batched file and directory operations"
 repository = "https://github.com/vmingchen/vnfs"
 keywords = ["smb", "smb2", "smb3", "filesystem", "vfsi"]
 

@@ -4,10 +4,6 @@
 `smb2` client. It combines related operations into SMB compound requests
 and can send independent requests concurrently within a batch.
 
-Import `Vfsi` and `VfsiExt` from `vfsi_smb` and portable types such as
-`ReadOptions` from `vfsi_smb::api`. Import `vfsi_smb::ScalarExt` explicitly
-for single-file calls such as `read`.
-
 [API documentation](https://docs.rs/vfsi-smb/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-smb)
 
 ## List a share
@@ -39,6 +35,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Replace the server and share names and set `SMB_USER` and `SMB_PASSWORD`.
 The last argument is the domain. Connect directly to the destination share
 because DFS referrals are unsupported.
+
+The example lists the share root. Pass several directory paths to `vlist`
+to get one listing per path in input order. Import `vfsi_smb::ScalarExt` for
+single-path operations such as `list` and `read`.
 
 This synchronous client owns a Tokio runtime. In an async application,
 create, use, and drop the client inside a blocking worker such as

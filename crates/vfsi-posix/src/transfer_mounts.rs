@@ -50,12 +50,15 @@ impl Extent<'_> {
 }
 
 pub(super) fn check(
-    anchor: &File,
+    anchor: Option<&File>,
     roots: &[TransferRoot<'_>],
     max_path_bytes: usize,
 ) -> vfsi_core::VResult<()> {
     let mounts = read_mounts().map_err(IndexedError::unattributed)?;
-    let namespace = fs::read_link(fd_path(anchor)).map_err(IndexedError::unattributed)?;
+    let namespace = match anchor {
+        Some(anchor) => fs::read_link(fd_path(anchor)).map_err(IndexedError::unattributed)?,
+        None => PathBuf::from("/"),
+    };
     let mut namespaces = HashSet::new();
     let aliases: HashSet<_> = mounts
         .iter()
@@ -152,7 +155,7 @@ pub(super) fn check(
 }
 
 struct View<'a> {
-    anchor: &'a File,
+    anchor: Option<&'a File>,
     namespace: &'a Path,
     mounts: &'a [Mount],
     aliases: &'a HashSet<MountNamespace>,
@@ -173,7 +176,8 @@ impl<'a> View<'a> {
             let path = host
                 .strip_prefix(self.namespace)
                 .map_err(|_| io::Error::other("transfer overlap is outside the held namespace"))?;
-            let (file, _) = self.open_or_parent(path)?;
+            let (file, _) =
+                self.open_or_parent(if self.anchor.is_some() { path } else { &host })?;
             if mount_id(&file)? != extent.mount.id {
                 return Ok(false);
             }
@@ -232,7 +236,14 @@ impl<'a> View<'a> {
             let Ok(path) = nested.point.strip_prefix(self.namespace) else {
                 continue;
             };
-            let file = match open_rooted_path_with_flags(self.anchor, path, libc::O_NOFOLLOW) {
+            let file = match self.open(
+                if self.anchor.is_some() {
+                    path
+                } else {
+                    &nested.point
+                },
+                libc::O_NOFOLLOW,
+            ) {
                 Ok(file) => file,
                 Err(error)
                     if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
@@ -257,6 +268,23 @@ impl<'a> View<'a> {
         Ok(())
     }
 
+    fn open(&self, path: &Path, flags: i32) -> IoResult<File> {
+        if let Some(anchor) = self.anchor {
+            open_rooted_path_with_flags(anchor, path, flags)
+        } else {
+            use std::os::unix::fs::OpenOptionsExt;
+            let name = if path.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                path
+            };
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | flags)
+                .open(name)
+        }
+    }
+
     fn open_or_parent<'p>(&self, path: &'p Path) -> IoResult<(File, &'p Path)> {
         for (depth, ancestor) in path.ancestors().enumerate() {
             // The operand's final entry is never followed by transfer.
@@ -266,7 +294,8 @@ impl<'a> View<'a> {
             } else {
                 libc::O_DIRECTORY
             };
-            match open_rooted_path_with_flags(self.anchor, ancestor, flags) {
+            let opened = self.open(ancestor, flags);
+            match opened {
                 Ok(file) => return Ok((file, ancestor)),
                 Err(error)
                     if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}

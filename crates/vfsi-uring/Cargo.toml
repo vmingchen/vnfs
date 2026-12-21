@@ -4,7 +4,7 @@ version = "0.8.3"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Batched Linux io_uring filesystem backend for VFSI"
+description = "Batch local reads, writes, and file syncs with Linux io_uring from synchronous Rust"
 repository = "https://github.com/vmingchen/vnfs"
 keywords = ["filesystem", "vectorized", "io-uring", "vfsi"]
 

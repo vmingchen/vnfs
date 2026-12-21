@@ -1,0 +1,68 @@
+use std::{env, fs, os::unix::fs::symlink, path::Path};
+use vfsi_posix::{self as posix, Vfsi, VfsiExt};
+
+// Keep this in its own test process because chdir affects all threads.
+#[test]
+fn process_paths_follow_cwd_and_kernel_component_order() -> Result<(), Box<dyn std::error::Error>> {
+    let original = env::current_dir()?;
+    let root = tempfile::tempdir()?;
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    let absolute = first.join("data");
+    let client = posix::local();
+    posix::vmkdir(&[&first, &second])?;
+    env::set_current_dir(&first)?;
+    posix::vwrite(&[("data", "first"), ("../second/data", "second")])?;
+    let handles = client.vopen(&["data"])?;
+    env::set_current_dir(&second)?;
+    posix::vmkdir(&["nested"])?;
+    symlink(second.join("nested"), first.join("link"))?;
+    symlink(&absolute, "absolute")?;
+    let dirs = client.vopen_dirs_each(&["../first/link", "../first/link/", "../first/link/."])?;
+    assert!(dirs.iter().all(Result::is_err));
+    assert!(posix::vattrs_nofollow(&["../first/link/."]).is_err());
+    let update = posix::api::SetAttrsOp::new("../first/link/.")
+        .with_follow_final_symlink(false)
+        .permissions(posix::api::Permissions::from_mode(0o700));
+    assert!(posix::vset_attrs_ops(&[update]).is_err());
+    fs::write("nested/protected", b"keep")?;
+    assert!(posix::vempty_tree(&["../first/link/."]).is_err());
+    assert_eq!(fs::read("nested/protected")?, b"keep");
+    let paths = [
+        Path::new("data"),
+        &absolute,
+        Path::new("../first/link/../data"),
+        Path::new("absolute"),
+    ];
+    let expected = ["second", "first", "second", "first"];
+    assert_eq!(posix::vread_to_string(&paths)?, expected);
+    assert_eq!(client.vread_to_string(&paths)?, expected);
+    assert_eq!(
+        client.vattrs(&[posix::api::Target::File(&handles[0])])?[0].len(),
+        Some(5)
+    );
+    client.vclose(handles)?;
+    assert_eq!(posix::vattrs(&paths)?.len(), 4);
+    assert_eq!(
+        posix::vread_link(&["absolute"])?,
+        std::slice::from_ref(&absolute)
+    );
+    assert_eq!(posix::vlist(&[".", "../first"])?.len(), 2);
+    assert_eq!(posix::vtree(&["."])?.len(), 1);
+    #[cfg(target_os = "linux")]
+    assert_eq!(posix::vfilesystem_stats(&paths)?.len(), 4);
+    let outcomes = posix::vread_each(&["missing", "data"])?;
+    assert!(outcomes[0].is_err());
+    assert_eq!(outcomes[1].as_ref().unwrap(), b"second");
+    posix::vreplace(&[("data", "updated")])?;
+    posix::vcopy(&[("data", "nested/copy")])?;
+    posix::vrename(&[("nested/copy", "nested/moved")])?;
+    assert_eq!(fs::read("nested/moved")?, b"updated");
+    posix::vremove(&["absolute"])?;
+    assert_eq!(fs::read(&absolute)?, b"first");
+    assert!(posix::vremove_tree(&["nested/.."]).is_err());
+    posix::vremove_tree(&["nested"])?;
+    assert!(!second.join("nested").exists());
+    env::set_current_dir(original)?;
+    Ok(())
+}

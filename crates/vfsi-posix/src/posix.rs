@@ -43,25 +43,14 @@ impl DescriptorIo for PosixIo {
 }
 
 /// Construct the native backend rooted at an existing directory.
-/// Applications normally use [`connect`] or `vnfs::posix::Posix` instead.
+/// Absolute paths and (on Linux) absolute symlinks start at this root.
+/// Parent components are clamped there. Linux requires openat2 and procfs.
 pub fn backend(root: impl AsRef<Path>) -> IoResult<PosixBackend> {
     PosixBackend::new(root.as_ref().to_path_buf(), PosixIo)
 }
 
-/// Connect to an existing directory using ordered POSIX syscalls.
-///
-/// The client resolves absolute paths relative to the supplied root.
-///
-/// ```
-/// use vfsi_posix::{ScalarExt, VfsiExt};
-///
-/// let root = tempfile::tempdir()?;
-/// std::fs::write(root.path().join("message"), "hello")?;
-/// let fs = vfsi_posix::connect(root.path())?;
-/// assert_eq!(fs.read_to_string("/message")?, "hello");
-/// # Ok::<(), std::io::Error>(())
-/// ```
-pub fn connect(root: impl AsRef<Path>) -> IoResult<FsClient<PosixBackend>> {
+#[doc(hidden)]
+pub fn rooted_client(root: impl AsRef<Path>) -> IoResult<FsClient<PosixBackend>> {
     backend(root).map(FsClient::new)
 }
 
@@ -72,9 +61,9 @@ mod tests {
     use vfsi_core::{OpenFlags, OpenOp, VfsiExt};
 
     #[test]
-    fn standalone_backend_roundtrips_vectors_buffers_and_sync() {
+    fn rooted_backend_roundtrips_vectors_buffers_and_sync() {
         let root = tempfile::tempdir().unwrap();
-        let fs = connect(root.path()).unwrap();
+        let fs = rooted_client(root.path()).unwrap();
         let files = fs
             .vopen_ops(&[
                 OpenOp::new("/a", OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE),

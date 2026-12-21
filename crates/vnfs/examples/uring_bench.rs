@@ -293,14 +293,14 @@ fn run(config: support::Config) -> Result<(), Box<dyn std::error::Error>> {
             // inherited from an earlier workload. Setup stays outside timing.
             let fs = if backend == "posix" {
                 report.telemetry = None;
-                vfsi_posix::connect(root)?
+                vfsi_posix::rooted_client(root)?
             } else {
                 let options = vfsi_uring::Options::default()
                     .with_cached_reads(config.execution != "ring")
                     .with_syscall_writes(config.execution == "adaptive")
                     .with_queue_depth(std::num::NonZeroU32::new(config.depth).unwrap())
                     .with_max_batch_bytes(NonZeroUsize::new(config.window).unwrap());
-                let (fs, telemetry) = vfsi_uring::connect_with_telemetry(root, options)?;
+                let (fs, telemetry) = vfsi_uring::rooted_client(root, options)?;
                 report.telemetry = Some(telemetry);
                 fs
             };

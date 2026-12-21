@@ -309,7 +309,7 @@ mod posix {
         /// Access this existing host directory through kernel filesystem operations.
         /// Namespace rooting is not a security sandbox.
         pub fn new(root: impl AsRef<Path>) -> IoResult<Self> {
-            vfsi_posix::connect(root).map(|inner| Self { inner })
+            vfsi_posix::rooted_client(root).map(|inner| Self { inner })
         }
     }
 }
@@ -332,7 +332,7 @@ mod uring {
             root: impl AsRef<Path>,
             options: vfsi_uring::Options,
         ) -> IoResult<Self> {
-            vfsi_uring::connect(root, options).map(|inner| Self { inner })
+            Self::with_telemetry(root, options).map(|(client, _)| client)
         }
 
         /// Return actual ring submission counters alongside the opaque client.
@@ -340,7 +340,7 @@ mod uring {
             root: impl AsRef<Path>,
             options: vfsi_uring::Options,
         ) -> IoResult<(Self, vfsi_uring::Telemetry)> {
-            vfsi_uring::connect_with_telemetry(root, options)
+            vfsi_uring::rooted_client(root, options)
                 .map(|(inner, telemetry)| (Self { inner }, telemetry))
         }
     }

@@ -3,7 +3,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use vfsi_core::ScalarExt;
 use vfsi_core::api::{ReadOp, ReadOptions, SyncMode, WriteOp, WriteOptions};
 use vfsi_core::{OpenFlags, OpenOp, Vfsi, VfsiExt};
-use vfsi_uring::{Options, connect, connect_with_telemetry};
+use vfsi_uring::{Options, rooted_client};
 
 #[test]
 fn whole_file_chunks_grow_after_short_siblings_finish() {
@@ -18,7 +18,7 @@ fn whole_file_chunks_grow_after_short_siblings_finish() {
                 let data = if index == large_index { &large } else { &small };
                 std::fs::write(root.path().join(&path[1..]), data).unwrap();
             }
-            let (fs, telemetry) = connect_with_telemetry(root.path(), Options::default()).unwrap();
+            let (fs, telemetry) = rooted_client(root.path(), Options::default()).unwrap();
             let results = fs
                 .vread_ops(
                     paths.iter().map(ReadOp::whole),
@@ -61,7 +61,7 @@ fn whole_file_paths_share_the_budget_and_submit_bounded_read_vectors() {
         for (i, path) in paths.iter().enumerate() {
             std::fs::write(root.path().join(&path[1..]), vec![i as u8; 4096]).unwrap();
         }
-        let (fs, telemetry) = connect_with_telemetry(
+        let (fs, telemetry) = rooted_client(
             root.path(),
             Options::default()
                 .with_queue_depth(NonZeroU32::new(4).unwrap())
@@ -100,8 +100,7 @@ fn buffered_writes_report_unstable_until_explicit_sync() {
     for hybrid in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let (fs, telemetry) =
-            connect_with_telemetry(root.path(), Options::default().with_syscall_writes(hybrid))
-                .unwrap();
+            rooted_client(root.path(), Options::default().with_syscall_writes(hybrid)).unwrap();
         let files = fs
             .vopen_ops(&[OpenOp::new(
                 "/file",
@@ -152,8 +151,8 @@ fn read_write_sync_vectors_are_bounded_and_match_local() {
             .with_syscall_writes(adaptive)
             .with_queue_depth(NonZeroU32::new(3).unwrap())
             .with_max_batch_bytes(NonZeroUsize::new(80).unwrap());
-        let (fs, telemetry) = connect_with_telemetry(root.path(), options).unwrap();
-        let local = vfsi_posix::connect(root.path()).unwrap();
+        let (fs, telemetry) = rooted_client(root.path(), options).unwrap();
+        let local = vfsi_posix::rooted_client(root.path()).unwrap();
         let opens: Vec<_> = paths
             .iter()
             .map(|p| OpenOp::new(p, OpenFlags::READ | OpenFlags::WRITE))
@@ -212,7 +211,7 @@ fn single_file_ranges_and_caller_buffers_are_batched_without_gaps() {
     let root = tempfile::tempdir().unwrap();
     let bytes: Vec<_> = (0..4096).map(|i| (i % 251) as u8).collect();
     std::fs::write(root.path().join("file"), &bytes).unwrap();
-    let (fs, telemetry) = connect_with_telemetry(root.path(), Options::default()).unwrap();
+    let (fs, telemetry) = rooted_client(root.path(), Options::default()).unwrap();
     let files = fs
         .vopen_ops(&[OpenOp::new("/file", OpenFlags::READ)])
         .unwrap();
@@ -285,7 +284,7 @@ fn indexed_cqe_failure_drains_other_requests_and_ring_remains_usable() {
     for name in ["a", "b", "c"] {
         std::fs::write(root.path().join(name), b"old").unwrap();
     }
-    let (fs, telemetry) = connect_with_telemetry(root.path(), Options::default()).unwrap();
+    let (fs, telemetry) = rooted_client(root.path(), Options::default()).unwrap();
     let files = fs
         .vopen_ops(&[
             OpenOp::new("/a", OpenFlags::WRITE),
@@ -321,7 +320,7 @@ fn independent_writes_continue_across_errors_with_queue_and_byte_limits() {
         for name in ["a", "b", "c"] {
             std::fs::write(root.path().join(name), b"old").unwrap();
         }
-        let (fs, telemetry) = connect_with_telemetry(
+        let (fs, telemetry) = rooted_client(
             root.path(),
             Options::default()
                 .with_queue_depth(NonZeroU32::new(depth).unwrap())
@@ -367,7 +366,7 @@ fn overlapping_alias_writes_keep_order_instead_of_racing() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("a"), b"000000").unwrap();
     std::fs::hard_link(root.path().join("a"), root.path().join("alias")).unwrap();
-    let (fs, telemetry) = connect_with_telemetry(root.path(), Default::default()).unwrap();
+    let (fs, telemetry) = rooted_client(root.path(), Default::default()).unwrap();
     let files = fs
         .vopen_ops(&[
             OpenOp::new("/a", OpenFlags::WRITE),
@@ -394,7 +393,7 @@ fn overlapping_alias_writes_keep_order_instead_of_racing() {
 #[test]
 fn namespace_fallback_and_whole_file_limits_preserve_contracts() {
     let root = tempfile::tempdir().unwrap();
-    let fs = connect(root.path(), Default::default()).unwrap();
+    let (fs, _) = rooted_client(root.path(), Default::default()).unwrap();
     fs.vwrite(&[("/a", b"hello".as_slice()), ("/b", b"world".as_slice())])
         .unwrap();
     let results = fs
@@ -437,7 +436,7 @@ fn invalid_queue_depth_is_rejected_before_creating_root() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("not-created");
     assert!(
-        connect(
+        rooted_client(
             &path,
             Options::default().with_queue_depth(NonZeroU32::new(4097).unwrap())
         )
@@ -453,7 +452,7 @@ fn queue_depth_partitions_vectors_into_exact_submission_waves() {
     for path in &paths {
         std::fs::write(root.path().join(&path[1..]), vec![42; 32]).unwrap();
     }
-    let (fs, telemetry) = connect_with_telemetry(
+    let (fs, telemetry) = rooted_client(
         root.path(),
         Options::default().with_queue_depth(NonZeroU32::new(3).unwrap()),
     )
@@ -489,7 +488,7 @@ fn queue_depth_partitions_vectors_into_exact_submission_waves() {
 fn disjoint_writes_to_one_file_are_batched_at_their_actual_offsets() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("file"), vec![0; 256]).unwrap();
-    let (fs, telemetry) = connect_with_telemetry(root.path(), Default::default()).unwrap();
+    let (fs, telemetry) = rooted_client(root.path(), Default::default()).unwrap();
     let files = fs
         .vopen_ops(&[OpenOp::new("/file", OpenFlags::WRITE)])
         .unwrap();
@@ -533,7 +532,7 @@ fn write_coalescing_respects_gaps_order_descriptors_and_wave_limits() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("file");
         std::fs::write(&path, [0; 16]).unwrap();
-        let (fs, telemetry) = connect_with_telemetry(
+        let (fs, telemetry) = rooted_client(
             root.path(),
             Options::default()
                 .with_queue_depth(NonZeroU32::new(depth).unwrap())
@@ -575,7 +574,7 @@ fn write_coalescing_respects_gaps_order_descriptors_and_wave_limits() {
 #[test]
 fn native_write_hook_retains_later_waves_after_a_failed_completion() {
     let root = tempfile::tempdir().unwrap();
-    let (client, telemetry) = connect_with_telemetry(
+    let (client, telemetry) = rooted_client(
         root.path(),
         Options::default().with_queue_depth(NonZeroU32::new(2).unwrap()),
     )

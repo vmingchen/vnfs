@@ -2968,7 +2968,7 @@ fn overlapping_bind_aliases_preserve_directory_and_regular_sources() {
     }
 
     check_nested_alias(&fs, replace);
-    let native = vfsi_posix::connect(Path::new(&path)).unwrap();
+    let native = vfsi_posix::rooted_client(Path::new(&path)).unwrap();
     check_nested_alias(&native, replace);
 
     let error = copy_items(

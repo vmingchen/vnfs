@@ -74,6 +74,18 @@ fn remove_children(directory: &AnchoredPath, workers: usize) -> IoResult<()> {
 }
 
 impl PosixBackend {
+    // Check the pinned object so aliases of the process root are covered too.
+    pub(super) fn check_removal_dir(&self, dir: &AnchoredPath) -> IoResult<()> {
+        if self.root_dir.is_none() {
+            let root = std::fs::metadata("/")?;
+            let held = dir.anchor.as_ref().expect("held directory").metadata()?;
+            if (held.dev(), held.ino()) == (root.dev(), root.ino()) {
+                return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn open_removal_dir(&mut self, path: &Path) -> IoResult<VfDir> {
         if path.as_os_str().is_empty() {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -112,6 +124,7 @@ impl PosixBackend {
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
                 .open(&named)?;
             let directory = AnchoredPath::directory(file);
+            self.check_removal_dir(&directory)?;
             if keep {
                 return empty(&directory, workers);
             }
@@ -132,6 +145,18 @@ mod tests {
     use super::*;
     use std::fs;
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn process_root_is_protected_by_identity() {
+        let backend = PosixBackend::process(PosixIo);
+        let dir = backend
+            .open_listing_directory(Path::new("/.."), false)
+            .unwrap();
+        assert_eq!(
+            backend.check_removal_dir(&dir).unwrap_err().raw_os_error(),
+            Some(libc::EBUSY)
+        );
+    }
 
     #[test]
     fn closed_and_foreign_directory_ids_never_select_a_live_sibling() {

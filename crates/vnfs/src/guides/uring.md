@@ -37,8 +37,10 @@ for outcome in results {
 # }
 ```
 
-`vfsi_uring::connect` provides the same `Vfsi`/`VfsiExt` API as a standalone
-crate. `vnfs::uring::Uring` keeps backend handles opaque. Neither needs Tokio.
+The standalone `vfsi_uring::new()` uses process paths. Relative paths follow
+the current working directory and absolute paths start at the system root.
+`vnfs::uring::Uring::new(root)` keeps paths rooted at the selected directory
+and backend handles opaque. Both provide `Vfsi` and `VfsiExt` without Tokio.
 
 Whole-file path reads (`ReadOp::whole`) retain open handles in queue-sized
 cohorts and read their contents through the configured executor. Sharing the

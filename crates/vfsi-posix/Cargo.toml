@@ -4,7 +4,7 @@ version = "0.8.3"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Rooted POSIX filesystem and shared local executor interface for VFSI"
+description = "Batch local file and directory operations with POSIX system calls"
 repository = "https://github.com/vmingchen/vnfs"
 keywords = ["filesystem", "vectorized", "posix", "local", "vfsi"]
 

@@ -1,39 +1,66 @@
 # vfsi-posix
 
-`vfsi-posix` gives a local directory the same vectorized filesystem API
-as an NFS or SMB share. It executes operations in order using POSIX system
-calls. Use it for local workloads or to test portable code without a server.
-
-Import `Vfsi` and `VfsiExt` from `vfsi_posix` and portable types such as
-`ReadOptions` from `vfsi_posix::api`. Import `vfsi_posix::ScalarExt` explicitly
-for single-file calls such as `read`.
+Use `vfsi-posix` to read, write, and list local files in batches on Unix.
+Call the functions directly with the same paths you would pass to `std::fs`.
 
 [API documentation](https://docs.rs/vfsi-posix/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-posix)
 
 ## Read two files from the current directory
 
-```toml
-[dependencies]
-vfsi-posix = "0.8.3"
+These examples use the development API. From your project directory,
+point Cargo at the crate in your checkout.
+
+```sh
+cargo add --path /path/to/vnfs/crates/vfsi-posix
 ```
 
 ```rust,no_run
-use vfsi_posix::VfsiExt;
+use vfsi_posix as fs;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let fs = vfsi_posix::connect(".")?;
-    let files = fs.vread(&["/Cargo.toml", "/README.md"])?;
-    println!("{} manifest bytes", files[0].len());
+    let paths = ["Cargo.toml", "README.md"];
+    let contents = fs::vread(&paths)?;
+    for (path, bytes) in paths.iter().zip(contents) {
+        println!("{path}: {} bytes", bytes.len());
+    }
     Ok(())
 }
 ```
 
-Run this in a directory containing both files. Absolute paths start at the
-directory passed to `connect`. A `..` at that root stays there.
+Run the example in a directory containing both files.
+Results follow input order. Use `fs::vread_each` to keep successful reads
+when another file is missing.
 
-On Linux, absolute symlink targets also resolve inside the configured root.
-This requires Linux 5.6 or newer for `openat2` and a mounted `/proc`.
+## Paths and handles
 
-Writes are buffered. Use `Vfsi::vfsync_each` when you need durable writes.
-For concurrent descriptor I/O on Linux, see
-[vfsi-uring](https://docs.rs/vfsi-uring/).
+Relative paths start at the process working directory at lookup time.
+Absolute paths start at the system root. Symlinks and `..` follow operating
+system rules. Changing the working directory affects other threads too.
+Use absolute paths if the working directory can change during a batch.
+
+Use `local()` for generic code, custom limits or operations on open files.
+Keep the same client for the lifetime of its handles. For example, open two
+files and request their metadata even if another process renames them.
+
+```rust,no_run
+use vfsi_posix::{VfsiExt, api::Target};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let fs = vfsi_posix::local();
+    let files = fs.vopen(&["Cargo.toml", "README.md"])?;
+    let targets = files.iter().map(Target::file).collect::<Vec<_>>();
+    for attrs in fs.vattrs(&targets)? {
+        if let Some(bytes) = attrs.len() {
+            println!("{bytes} bytes");
+        }
+    }
+    fs.vclose(files)?;
+    Ok(())
+}
+```
+
+Writes are buffered. Use `VfsiExt::vfsync` on open files for durability.
+Directory traversal uses held descriptors. On Linux, descriptor paths
+require procfs and strict symlink checks use `openat2` (Linux 5.6+).
+
+For concurrent file I/O on Linux, see [vfsi-uring](https://docs.rs/vfsi-uring/).
