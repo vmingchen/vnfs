@@ -9,6 +9,7 @@ protocol-neutral ``vfsi`` alias with fsspec:
     fs = fsspec.filesystem(
         "nfs4", host="127.0.0.1", root="git/some/tree", auth="auth_sys"
     )
+    files = fs.cat(["/Cargo.toml", "/README.md"])
 """
 
 import fsspec

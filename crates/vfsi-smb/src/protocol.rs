@@ -1,6 +1,29 @@
 use super::*;
 use vfsi_core::{FailureState, IoProgress, OpError, OpResult};
 
+fn related_create(tree_id: TreeId, create: &CreateRequest) -> CompoundOp<'_> {
+    CompoundOp {
+        command: Command::Create,
+        body: create,
+        tree_id: Some(tree_id),
+        credit_charge: CreditCharge(1),
+    }
+}
+
+fn related_close(tree_id: TreeId) -> CompoundOp<'static> {
+    // The sentinel refers to the CREATE in this compound.
+    const CLOSE: CloseRequest = CloseRequest {
+        flags: 0,
+        file_id: FileId::SENTINEL,
+    };
+    CompoundOp {
+        command: Command::Close,
+        body: &CLOSE,
+        tree_id: Some(tree_id),
+        credit_charge: CreditCharge(1),
+    }
+}
+
 pub(super) struct CompoundOutcome<T, E = std::io::Error> {
     pub(super) result: Result<T, E>,
     pub(super) deferred_close: Option<CloseState>,
@@ -155,29 +178,15 @@ async fn set_info_on_connection(
             file_id: FileId::SENTINEL,
             buffer,
         };
-        let close = CloseRequest {
-            flags: 0,
-            file_id: FileId::SENTINEL,
-        };
         let operations = [
-            CompoundOp {
-                command: Command::Create,
-                body: &create,
-                tree_id: Some(tree_id),
-                credit_charge: CreditCharge(1),
-            },
+            related_create(tree_id, &create),
             CompoundOp {
                 command: Command::SetInfo,
                 body: &set_info,
                 tree_id: Some(tree_id),
                 credit_charge: CreditCharge(1),
             },
-            CompoundOp {
-                command: Command::Close,
-                body: &close,
-                tree_id: Some(tree_id),
-                credit_charge: CreditCharge(1),
-            },
+            related_close(tree_id),
         ];
         let responses = connection
             .execute_compound(&operations)
@@ -239,24 +248,7 @@ pub(super) async fn open_close_on_connection(
 ) -> CompoundOutcome<bool, OpError> {
     let tree_id = tree.tree_id;
     let mut deferred_close = None;
-    let close = CloseRequest {
-        flags: 0,
-        file_id: FileId::SENTINEL,
-    };
-    let operations = [
-        CompoundOp {
-            command: Command::Create,
-            body: &create,
-            tree_id: Some(tree_id),
-            credit_charge: CreditCharge(1),
-        },
-        CompoundOp {
-            command: Command::Close,
-            body: &close,
-            tree_id: Some(tree_id),
-            credit_charge: CreditCharge(1),
-        },
-    ];
+    let operations = [related_create(tree_id, &create), related_close(tree_id)];
     let result = async {
         let responses = connection
             .execute_compound(&operations)
@@ -331,29 +323,15 @@ async fn concurrent_file_identity_inner(
         file_id: FileId::SENTINEL,
         input_buffer: Vec::new(),
     };
-    let close = CloseRequest {
-        flags: 0,
-        file_id: FileId::SENTINEL,
-    };
     let operations = [
-        CompoundOp {
-            command: Command::Create,
-            body: &create,
-            tree_id: Some(tree_id),
-            credit_charge: CreditCharge(1),
-        },
+        related_create(tree_id, &create),
         CompoundOp {
             command: Command::QueryInfo,
             body: &query,
             tree_id: Some(tree_id),
             credit_charge: CreditCharge(1),
         },
-        CompoundOp {
-            command: Command::Close,
-            body: &close,
-            tree_id: Some(tree_id),
-            credit_charge: CreditCharge(1),
-        },
+        related_close(tree_id),
     ];
     let responses = connection
         .execute_compound(&operations)
@@ -661,29 +639,15 @@ pub(super) async fn concurrent_compound_read_inner(
         remaining_bytes: 0,
         read_channel_info: Vec::new(),
     };
-    let close = CloseRequest {
-        flags: 0,
-        file_id: FileId::SENTINEL,
-    };
     let operations = [
-        CompoundOp {
-            command: Command::Create,
-            body: &create,
-            tree_id: Some(tree_id),
-            credit_charge: CreditCharge(1),
-        },
+        related_create(tree_id, &create),
         CompoundOp {
             command: Command::Read,
             body: &read,
             tree_id: Some(tree_id),
             credit_charge: CreditCharge(credit_charge(length)),
         },
-        CompoundOp {
-            command: Command::Close,
-            body: &close,
-            tree_id: Some(tree_id),
-            credit_charge: CreditCharge(1),
-        },
+        related_close(tree_id),
     ];
     let responses = connection
         .execute_compound(&operations)
@@ -810,17 +774,8 @@ pub(super) async fn concurrent_compound_write_inner(
     let flush = FlushRequest {
         file_id: FileId::SENTINEL,
     };
-    let close = CloseRequest {
-        flags: 0,
-        file_id: FileId::SENTINEL,
-    };
     let operations = [
-        CompoundOp {
-            command: Command::Create,
-            body: &create,
-            tree_id: Some(tree_id),
-            credit_charge: CreditCharge(1),
-        },
+        related_create(tree_id, &create),
         CompoundOp {
             command: Command::Write,
             body: &write,
@@ -833,12 +788,7 @@ pub(super) async fn concurrent_compound_write_inner(
             tree_id: Some(tree_id),
             credit_charge: CreditCharge(1),
         },
-        CompoundOp {
-            command: Command::Close,
-            body: &close,
-            tree_id: Some(tree_id),
-            credit_charge: CreditCharge(1),
-        },
+        related_close(tree_id),
     ];
     let responses = connection
         .execute_compound(&operations)

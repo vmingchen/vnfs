@@ -18,6 +18,16 @@ fn process_paths_follow_cwd_and_kernel_component_order() -> Result<(), Box<dyn s
     posix::vmkdir(&["nested"])?;
     symlink(second.join("nested"), first.join("link"))?;
     symlink(&absolute, "absolute")?;
+    #[cfg(target_os = "linux")]
+    {
+        let strict = posix::api::ListDirOptions::new().with_allow_symlink_components(false);
+        assert!(posix::vlist_with(&[""], strict).is_err());
+        assert_eq!(posix::vlist_with(&["."], strict)?.len(), 1);
+        assert_eq!(
+            posix::vread(&["/"]).unwrap_err().into_cause().kind(),
+            std::io::ErrorKind::IsADirectory
+        );
+    }
     let dirs = client.vopen_dirs_each(&["../first/link", "../first/link/", "../first/link/."])?;
     assert!(dirs.iter().all(Result::is_err));
     assert!(posix::vattrs_nofollow(&["../first/link/."]).is_err());

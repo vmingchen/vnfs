@@ -6,7 +6,7 @@ and can send independent requests concurrently within a batch.
 
 [API documentation](https://docs.rs/vfsi-smb/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-smb)
 
-## List a share
+## List two directories in a share
 
 ```toml
 [dependencies]
@@ -25,8 +25,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "",
     )?;
     let fs = FsClient::new(backend);
-    for listing in fs.vlist(&["/"])? {
-        println!("{} entries", listing.entries.len());
+    for listing in fs.vlist(&["/reports", "/archive"])? {
+        println!("{} has {} entries", listing.path.display(), listing.entries.len());
     }
     Ok(())
 }
@@ -36,8 +36,8 @@ Replace the server and share names and set `SMB_USER` and `SMB_PASSWORD`.
 The last argument is the domain. Connect directly to the destination share
 because DFS referrals are unsupported.
 
-The example lists the share root. Pass several directory paths to `vlist`
-to get one listing per path in input order. Import `vfsi_smb::ScalarExt` for
+Replace the sample paths with directories in your share. A single `vlist`
+call returns one listing per directory in input order. Import `vfsi_smb::ScalarExt` for
 single-path operations such as `list` and `read`.
 
 This synchronous client owns a Tokio runtime. In an async application,

@@ -116,8 +116,13 @@ def metrics(before, after):
         raise RuntimeError('only one command produced a structured operation report')
     if before is None:
         return {}, None
-    fixture = before['environment']['fixture_objects']
-    if fixture != after['environment']['fixture_objects']:
+    # Preserve JSON types even in nested identities. Python considers True,
+    # 1 and 1.0 equal, while object key order is irrelevant.
+    def identity(report):
+        return json.dumps(report['environment']['fixture_objects'], sort_keys=True, allow_nan=False)
+
+    fixture = identity(before)
+    if fixture != identity(after):
         raise RuntimeError('benchmark fixture objects differ between commands')
     keyed = lambda report: {(c['backend'], c['case']): c for c in report['cases']}
     a, b = keyed(before), keyed(after)

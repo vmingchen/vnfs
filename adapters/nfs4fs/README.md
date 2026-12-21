@@ -49,10 +49,16 @@ fs = fsspec.filesystem(
 fs.pipe({"/file-1": b"hello", "/file-2": b"world"})
 files = fs.cat(["/file-1", "/file-2"])
 
-with fsspec.open_files("nfs4://nfs.example/exports/project/file-*") as handles:
+pattern = "nfs4://nfs.example/exports/project/file-*"
+with fsspec.open_files(pattern, auth="auth_sys") as handles:
     for f in handles:
-        print(f.read())
+        print(f.read(5))
 ```
+
+Use `fs.cat(paths)` to read whole files into memory. For file objects, pass a
+glob or a list of URLs to `fsspec.open_files()` and enter the group together.
+The example reads up to five bytes per match. The URL creates its own
+filesystem, so pass authentication options again.
 
 For IPv6, pass the address as `host` when constructing the filesystem.
 Bracketed IPv6 URLs work on that instance. Use expanded IPv6 addresses in

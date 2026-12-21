@@ -49,14 +49,15 @@ int main(int argc, char **argv)
 
     bool smb = (argc == 4 || argc == 7) && strcmp(argv[1], "--smb") == 0;
     bool nfs = argc == 4 && strcmp(argv[1], "--nfs") == 0;
-    unsigned long nfs_minor = nfs ? strtoul(argv[3], NULL, 10) : 0;
-    if ((argc != 2 && !smb && !nfs) || (nfs && nfs_minor != 1 && nfs_minor != 2)) {
+    if ((argc != 2 && !smb && !nfs) ||
+        (nfs && strcmp(argv[3], "1") && strcmp(argv[3], "2"))) {
         fprintf(stderr, "usage: smoke <root>\n"
                         "       smoke --nfs <server> <minor-version>\n"
                         "       smoke --smb <server> <share> [username password domain]\n");
         return 2;
     }
 
+    uint32_t nfs_minor = nfs ? (uint32_t)(argv[3][0] - '0') : 0;
     if (vfsi_abi_version() != VFSI_ABI_VERSION) {
         fprintf(stderr, "vfsi ABI mismatch: library=%u header=%u\n",
                 vfsi_abi_version(), VFSI_ABI_VERSION);
@@ -72,7 +73,7 @@ int main(int argc, char **argv)
                            argc == 7 ? argv[5] : "", argc == 7 ? argv[6] : "", &fs);
     } else if (nfs) {
         backend = "NFS";
-        rc = vfsi_nfs_open_minor(argv[2], (uint32_t)nfs_minor, &fs);
+        rc = vfsi_nfs_open_minor(argv[2], nfs_minor, &fs);
     } else {
         backend = "dummy";
         /* Backends require an existing root; create this test's fixture explicitly. */

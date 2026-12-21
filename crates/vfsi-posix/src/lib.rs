@@ -421,7 +421,7 @@ impl PosixBackend {
             let relative = resolved
                 .strip_prefix(&self.root)
                 .map_err(|_| std::io::Error::from_raw_os_error((ERR_ACCES) as i32))?;
-            let relative = if relative.as_os_str().is_empty() {
+            let relative = if self.root_dir.is_some() && relative.as_os_str().is_empty() {
                 Path::new(".")
             } else {
                 relative
@@ -1645,7 +1645,7 @@ impl PosixBackend {
     fn regular_io_path(&self, file: &FileOperand) -> IoResult<PathBuf> {
         let path = self.vf_path(file)?;
         if file.path().is_some_and(vfsi_core::path::requires_directory) {
-            let errno = if path.as_os_str().is_empty() {
+            let errno = if path.as_os_str().is_empty() || path == Path::new("/") {
                 libc::EISDIR
             } else {
                 libc::ENOTDIR
@@ -2746,7 +2746,10 @@ impl HandleBackend for PosixBackend {
         let flags =
             if pathname.as_os_str().is_empty() || vfsi_core::path::requires_directory(pathname) {
                 if flags & O_CREAT != 0 {
-                    let errno = if resolved == self.root || pathname.as_os_str().is_empty() {
+                    let errno = if resolved == self.root
+                        || resolved == Path::new("/")
+                        || pathname.as_os_str().is_empty()
+                    {
                         libc::EISDIR
                     } else {
                         libc::ENOTDIR

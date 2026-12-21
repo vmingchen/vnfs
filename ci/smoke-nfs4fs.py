@@ -41,8 +41,17 @@ def main():
         with fsspec.filesystem(
             protocol, backend="dummy", dummy_root=root, skip_instance_cache=True
         ) as fs:
-            fs.pipe_file("/smoke", b"wheel-ok")
-            assert fs.cat_file("/smoke") == b"wheel-ok"
+            payloads = {"/smoke-1": b"wheel", "/smoke-2": b"ok"}
+            fs.pipe(payloads)
+            assert fs.cat(list(payloads)) == payloads
+            assert fs.cat_file("/smoke-1") == b"wheel"
+        with fsspec.open_files(
+            f"{protocol}:///smoke-*",
+            backend="dummy",
+            dummy_root=root,
+            skip_instance_cache=True,
+        ) as handles:
+            assert [file.read() for file in handles] == list(payloads.values())
     print(f"nfs4fs {nfs4fs.__version__}: {protocol} entry point OK")
 
 

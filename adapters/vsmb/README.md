@@ -21,7 +21,13 @@ with SmbClient(
     username="user",
     password="secret",
 ) as client:
-    results, errors = client.stat_many(["/a", "/b", "/c"])
+    paths = ["/reports/january.csv", "/reports/february.csv"]
+    results, errors = client.stat_many(paths)
+    for index, path in enumerate(paths):
+        if index in errors:
+            print(path, errors[index])
+        else:
+            print(path, results[index]["size"])
 ```
 
 Use `client.close_many([fd])` to release a descriptor returned by `client.open()`.

@@ -7,6 +7,8 @@ python -m pip install vsmbfs
 ```
 
 ```python
+import os
+
 import fsspec
 import vsmbfs
 
@@ -14,14 +16,18 @@ fs = fsspec.filesystem(
     "vsmbfs",
     host="files.example",
     share="data",
-    username="user",
-    password="secret",
+    username=os.environ["SMB_USER"],
+    password=os.environ["SMB_PASSWORD"],
 )
-print(fs.ls("/"))
+files = fs.cat(["/reports/january.csv", "/reports/february.csv"])
+for path, data in files.items():
+    print(path, len(data))
 ```
 
-Bulk fsspec operations and coordinated `open_files` buffering use VFSI vector
-operations so independent SMB requests can be issued in bounded batches.
+Set `SMB_USER` and `SMB_PASSWORD` and substitute your server, share and paths.
+Give `cat` the whole list so the client can batch independent SMB requests.
+For larger files, use `fs.cat_ranges(paths, starts, ends)` to fetch only
+the byte ranges you need.
 
 Transactional writes are currently unsupported: the SMB backend cannot enforce
 private creation permissions or preserve POSIX modes. They raise

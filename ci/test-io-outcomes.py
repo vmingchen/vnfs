@@ -39,7 +39,6 @@ def main():
                 os.environ,
                 VFSI_OUTCOME_FAULT=mode,
                 VFSI_OUTCOME_VERIFY_SERVER=args.server,
-                VFSI_OUTCOME_MINOR=args.minor,
             )
             with tempfile.TemporaryFile(mode="w+") as errors:
                 command = (

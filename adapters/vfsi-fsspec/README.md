@@ -5,6 +5,19 @@ and transaction engine shared by the `nfs4fs` and `vsmbfs` distributions. Most
 users should install one of those protocol packages rather than this package
 directly.
 
+## Batching files
+
+With a configured `nfs4fs` or `vsmbfs` filesystem, pass the paths together
+so the backend can schedule independent I/O in batches.
+
+```python
+paths = ["/incoming/a.csv", "/incoming/b.csv"]
+contents = fs.cat(paths)  # Complete files, keyed by path.
+headers = fs.cat_ranges(paths, [0, 0], [128, 128])  # First 128 bytes of each.
+```
+
+## Read limits and transactions
+
 The shared engine requires a native extension with bounded `read_all_many`
 support. It checks this requirement before connecting.
 
@@ -21,8 +34,7 @@ with POSIX permission support. Unsupported backends, including current SMB,
 reject transactional writes before allocating a spool or creating staging files;
 ordinary I/O remains supported. A method signature alone is not a capability.
 
-
-### Independent native I/O outcomes
+## Independent native I/O outcomes
 
 Native modules with independent I/O outcomes provide `preadv`, `pwritev`, `appendv` and
 `read_allv`. These return one success value or exception per input. Exceptions

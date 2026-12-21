@@ -426,8 +426,8 @@ Published Python patches: nfs4fs 0.3.13, vfsi-fsspec 0.1.13, vsmb/vsmbfs 0.1.7.
 
 ## vnfs 0.0.31 (2026-11-08)
 
-Supporting Rust release: `vfsi-core 0.1.20`. The matching C SDK is
-`vfsi-c 0.3.15` (ABI v3).
+The matching C SDK, `vfsi-c 0.3.15`, updated its locked backend dependencies
+to include `vfsi-core 0.1.20`. The public C API and ABI v3 remained unchanged.
 
 - Add `helpers::copy_to_writers` to stream multiple sources into caller-owned
   writers, with ordered delivery by default and opt-in round-robin reads.
@@ -435,6 +435,12 @@ Supporting Rust release: `vfsi-core 0.1.20`. The matching C SDK is
   open sources, retaining indexed errors and cleanup after partial failures.
 - Reject singleton read replies that report more bytes than requested, including
   caller-provided buffers with spare aggregate read budget.
+
+## vfsi-c 0.3.14 (2026-11-07)
+
+The SDK bundled retained directory cursors, inline listing identities,
+validated mount discovery, the optional-symbol loader, native POSIX field
+projection, and the SDK installer. Existing ABI-v3 clients remained compatible.
 
 ## vnfs 0.0.29 (2026-11-07)
 

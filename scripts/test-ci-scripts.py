@@ -1420,9 +1420,11 @@ if kind != "missing" or pair == 0:
             case.update(min_request_bytes=3, max_request_bytes=5)
         elif kind == "fixture":
             fixture = [2]
+        elif kind == "fixture-type":
+            fixture = [True]
     path.write_text(json.dumps({"environment": {"fixture_objects": fixture}, "cases": [case]}))
 """)
-        for kind in ('stable', 'missing', 'cases', 'geometry', 'request-bounds', 'fixture'):
+        for kind in ('stable', 'missing', 'cases', 'geometry', 'request-bounds', 'fixture', 'fixture-type'):
             with self.subTest(kind=kind):
                 self.output = self.root / kind
                 self.base[self.base.index('--output') + 1] = str(self.output)
@@ -1471,9 +1473,10 @@ if kind != "missing" or pair == 0:
             with self.assertRaisesRegex(RuntimeError, 'geometry'):
                 self.paired.metrics(before, after)
         after = json.loads(json.dumps(before))
-        after['environment']['fixture_objects'] = [2]
-        with self.assertRaisesRegex(RuntimeError, 'objects differ'):
-            self.paired.metrics(before, after)
+        for fixture in ([2], [True], [1.0]):
+            after['environment']['fixture_objects'] = fixture
+            with self.subTest(fixture=fixture), self.assertRaisesRegex(RuntimeError, 'objects differ'):
+                self.paired.metrics(before, after)
         with self.assertRaisesRegex(RuntimeError, 'only one'):
             self.paired.metrics(before, None)
         self.assertEqual(self.paired.comparison([2, 2, 2])['bootstrap_95_percent_interval'], [2, 2])

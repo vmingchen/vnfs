@@ -3,7 +3,6 @@
 `vfsi-c` is a C API for the vectorized filesystem interface (`vfsi`). The
 functions expose the byte-oriented Unix path API to C consumers (e.g. `git`)
 using the Rust `vfsi-sync` contracts and NFS, SMB, and local backend crates.
-It shares portable application workflows with `vnfs` where needed.
 
 The public header is checked in at `include/vfsi.h`. A build generates the
 same header under Cargo's `OUT_DIR`; it never modifies the source tree. Build
@@ -33,9 +32,42 @@ should require a `vfsi-c` version that packages it.
 On Linux, link applications that use this loader with `-ldl`; this is required
 on glibc versions before 2.34, where `dlsym` is provided by a separate library.
 
+## Query multiple paths
+
+Given an open filesystem handle, pass both paths to `vfsi_statv` in one call.
+Check each result before reading its attributes, even if the batch failed.
+
+```c
+#include <stdio.h>
+#include <vfsi.h>
+
+vfsi_result report_sizes(struct vfsi_fs *fs)
+{
+    vfsi_stat_op files[] = {{.path = "/a"}, {.path = "/b"}};
+    vfsi_result items[2];
+    vfsi_result batch = vfsi_statv(fs, files, 2, items);
+    for (size_t i = 0; i < 2; ++i) {
+        if (items[i].category == VFSI_ERROR_NONE)
+            printf("%s: %llu bytes\n", files[i].path,
+                   (unsigned long long)files[i].attrs.size);
+        else
+            fprintf(stderr, "%s: error %u\n", files[i].path, (unsigned)items[i].err_no);
+    }
+    return batch;
+}
+```
+
+## ABI compatibility and batch results
+
 Consumers that load the library dynamically must call `vfsi_abi_version()`
 and require `VFSI_ABI_VERSION` before resolving or invoking the rest of the
 API. Attribute structures also carry their size and ABI version.
+
+Older ABI-v3 libraries may lack optional symbols declared in newer headers.
+Check each optional function pointer for `NULL` before calling it, even
+after the ABI check succeeds. The SDK depends directly on the VFSI backend
+crates. Updating an application's separate `vnfs` dependency does not
+change the symbols exported by the C library.
 
 ABI v3 retains every ABI-v2 symbol and adds genuinely vectorized `vfsi_openv`,
 `vfsi_closev`, `vfsi_statv`, `vfsi_setattrv`, `vfsi_preadv`, `vfsi_pwritev`,
@@ -117,11 +149,18 @@ ABI-v3 libraries remain compatible; Git falls back to ordinary stat/read paths
 when scoped identity is absent or invalid. Build Git against the
 SDK header from `vfsi-c` 0.3.11 or newer when using these exports.
 
-For large repositories, `vfsi_read_streamv()` reads several paths in bounded
-chunks. `chunk_size` limits each read and `memory_limit` bounds the aggregate
-bytes requested per backend batch. Returning `false` from its callback stops
-successfully, providing cancellation and backpressure without buffering whole
-files. Callbacks run outside backend locks and may query the same filesystem handle.
+## Streaming reads
+
+`vfsi_read_streamv()` reads multiple paths in bounded chunks. `chunk_size`
+limits each read and `memory_limit` bounds the aggregate bytes requested per
+batch. Each wave completes before callbacks run outside backend locks.
+Callbacks can query the same handle and return `false` to stop successfully
+before the next wave. Callbacks identify each file by its input index.
+On success, the result's `index` counts files whose EOF was delivered,
+including an EOF callback that stopped the stream. Keep the handle and
+inputs live for the entire call.
+
+## Connecting to NFS and SMB
 
 For an NFS mount whose source is `server:/exports/repos` and whose local
 mountpoint is `/mnt/repos`, use:
@@ -187,23 +226,7 @@ overrides; deploy that directory only if your override requires it.
 Static-library consumers must link the remaining platform dependencies.
 Use `cargo rustc -p vfsi-c --lib -- --print native-static-libs` to inspect them.
 
-### SDK 0.3.15
-
-This patch refreshes the locked backend dependency baseline to include
-`vfsi-core 0.1.20`, matching the vnfs 0.0.31 Rust release. Public C interfaces
-and ABI v3 are unchanged.
-
-### SDK 0.3.14
-
-This release packages retained directory cursors, inline listing identities,
-validated mount discovery, the optional-symbol loader, native POSIX field
-projection, and the SDK installer together. The C ABI remains version 3;
-existing ABI-v3 clients remain compatible. Applications using the new headers
-must continue checking optional function pointers when loading older libraries.
-The SDK depends directly on the VFSI backend crates; changing a port's separate
-vnfs dependency does not change the C wrapper's exported symbols.
-
-### Building an SDK
+## Building an SDK
 
 The current SDK build requires Rust 1.90 or later.
 
@@ -243,14 +266,7 @@ quotas match the cursor-only API. Ordinary cursor listings allocate no identity
 storage. If the symbol pair is absent, retain the application's existing
 path-based or POSIX fallback.
 
-Streaming callbacks from `vfsi_read_streamv` also run outside backend locks.
-Each bounded native read wave completes before delivery; callbacks may query
-the same handle and can stop before the next wave. EOF-completion counts and
-input-index association are unchanged. Keep the handle and inputs live for the
-full streaming call.
-
-
-### Independent I/O outcomes (optional symbols)
+## Independent I/O outcomes (optional symbols)
 
 `vfsi_preadv_ex` and `vfsi_pwritev_ex` preserve ABI v3 and leave the legacy
 symbols unchanged. Resolve them before dispatch with `vfsi_dynamic_load`.

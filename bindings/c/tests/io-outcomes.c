@@ -183,7 +183,7 @@ static void extended(vfsi_dynamic_api *api, struct operations *ops,
 
 /* The external proxy arms at this boundary, after all OPEN traffic. */
 static void fault(vfsi_dynamic_api *api, struct operations *ops,
-                  struct vfsi_fs *fs, const char *path, const char *mode)
+                  struct vfsi_fs *fs, const char *path, const char *mode, uint32_t minor)
 {
     int fd = ops->open(fs, path, O_CREAT | O_EXCL | O_RDWR, 0600);
     assert(fd >= 0);
@@ -250,10 +250,9 @@ static void fault(vfsi_dynamic_api *api, struct operations *ops,
      * The old session owns cleanup of uncertain remote state. */
     api->free(fs);
     const char *server = getenv("VFSI_OUTCOME_VERIFY_SERVER");
-    const char *minor_text = getenv("VFSI_OUTCOME_MINOR");
-    assert(server && minor_text);
+    assert(server);
     struct vfsi_fs *fresh = NULL;
-    assert(ops->nfs_open_minor(server, (uint32_t)strtoul(minor_text, NULL, 10), &fresh) == 0);
+    assert(ops->nfs_open_minor(server, minor, &fresh) == 0);
     int reader = ops->open(fresh, path, O_RDONLY, 0);
     assert(reader >= 0);
     char bytes[32] = {0};
@@ -284,6 +283,12 @@ int main(int argc, char **argv)
                         "       %s LIB nfs HOST MINOR\n", argv[0], argv[0]);
         return 2;
     }
+    int nfs = strcmp(argv[2], "nfs") == 0;
+    if (nfs && (argc != 5 || (strcmp(argv[4], "1") && strcmp(argv[4], "2")))) {
+        fprintf(stderr, "NFS minor version must be 1 or 2\n");
+        return 2;
+    }
+    uint32_t minor = nfs ? (uint32_t)(argv[4][0] - '0') : 0;
     void *handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         if (strcmp(argv[2], "posix") == 0 && argc == 4) {
@@ -302,7 +307,6 @@ int main(int argc, char **argv)
     int available = api.preadv_ex != NULL && api.pwritev_ex != NULL;
     int old = strcmp(argv[2], "legacy") == 0;
     int native = strcmp(argv[2], "posix") == 0;
-    int nfs = strcmp(argv[2], "nfs") == 0;
     assert(available == !(old || native));
     char path[128];
     assert(snprintf(path, sizeof(path), "/vfsi-outcomes-%ld", (long)getpid()) < (int)sizeof(path));
@@ -314,9 +318,6 @@ int main(int argc, char **argv)
         RESOLVE(close); RESOLVE(remove); RESOLVE(preadv); RESOLVE(pwritev);
         struct vfsi_fs *fs = NULL;
         if (nfs) {
-            assert(argc == 5);
-            unsigned minor = (unsigned)strtoul(argv[4], NULL, 10);
-            assert(minor == 1 || minor == 2);
             assert(ops.nfs_open_minor(argv[3], minor, &fs) == 0);
         } else {
             assert(argc == 4 && (old || strcmp(argv[2], "local") == 0));
@@ -326,7 +327,7 @@ int main(int argc, char **argv)
         const char *mode = getenv("VFSI_OUTCOME_FAULT");
         if (mode) {
             assert(nfs && available);
-            fault(&api, &ops, fs, path, mode);
+            fault(&api, &ops, fs, path, mode, minor);
         } else {
             if (available) extended(&api, &ops, fs, path);
             else legacy(&ops, fs, path);

@@ -168,7 +168,11 @@ pub struct TransferProgress<'a> {
 type Progress<'a> = Option<&'a mut dyn FnMut(TransferProgress<'_>) -> IoResult<ControlFlow<()>>>;
 
 /// Copy mixed files/directories into a destination directory. Parents must exist.
-/// Relative paths are interpreted from the client's root; `..` is rejected.
+///
+/// Transfer helpers resolve relative paths from `/` and reject `..`. With
+/// `vfsi_posix::local()` or `vfsi_uring::new()`, use absolute host paths.
+/// For example, `data` means `/data` even if the working directory is `/tmp`.
+///
 /// A source ending in `/` or `/.` must name a directory under no-follow lookup.
 /// Rejects lexical overlap among sources and destinations. Ancestor aliases,
 /// concurrent renames and symlink swaps are not sandboxed: use trusted, stable
@@ -186,6 +190,8 @@ pub fn copy_items<P: AsRef<Path>>(
 ) -> VResult<TransferSummary> {
     run(fs, sources, destination.as_ref(), options, false, None)
 }
+
+/// Like [`copy_items`] with progress reporting. Paths start at `/`.
 pub fn copy_items_with_progress<P: AsRef<Path>>(
     fs: &impl Vfsi,
     sources: &[P],
@@ -203,7 +209,7 @@ pub fn copy_items_with_progress<P: AsRef<Path>>(
     )
 }
 /// Copy one source tree to an exact destination root (not destination/basename).
-/// The source must be a directory. Other semantics match `copy_items`.
+/// The source must be a directory. Paths start at `/` as in [`copy_items`].
 pub fn copy_tree(
     fs: &impl Vfsi,
     source: impl AsRef<Path>,
@@ -212,6 +218,8 @@ pub fn copy_tree(
 ) -> IoResult<TransferSummary> {
     run(fs, &[source], destination.as_ref(), options, true, None).map_err(IndexedError::into_cause)
 }
+
+/// Like [`copy_tree`] with progress reporting. Paths start at `/`.
 pub fn copy_tree_with_progress(
     fs: &impl Vfsi,
     source: impl AsRef<Path>,
@@ -1976,7 +1984,12 @@ fn prepare_replace(
     Ok(())
 }
 
-/// Move roots within the client's namespace. Rename is attempted only for
+/// Move roots within the client's namespace.
+///
+/// Paths start at `/` as in [`copy_items`]. On standalone local clients,
+/// use absolute host paths to avoid moving files outside the working directory.
+///
+/// Rename is attempted only for
 /// Container+Replace without progress or a depth override, using an atomic
 /// absent-destination check. A renamed directory retains every descendant,
 /// including links and special files, without applying child filters.
@@ -1996,6 +2009,8 @@ pub fn move_items<P: AsRef<Path>>(
 ) -> VResult<TransferSummary> {
     move_run(fs, sources, destination.as_ref(), options, None)
 }
+
+/// Like [`move_items`] with progress reporting. Paths start at `/`.
 pub fn move_items_with_progress<P: AsRef<Path>>(
     fs: &impl Vfsi,
     sources: &[P],
