@@ -1,4 +1,5 @@
 use std::ffi::CStr;
+use std::io::Result as IoResult;
 use std::io::{self, Cursor, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -218,7 +219,7 @@ impl Channel {
         }
     }
 
-    fn call(&self, endpoint: Endpoint, procedure: u32, arguments: &[u8]) -> io::Result<Vec<u8>> {
+    fn call(&self, endpoint: Endpoint, procedure: u32, arguments: &[u8]) -> IoResult<Vec<u8>> {
         let mut stream = TcpStream::connect_timeout(&endpoint.address, TIMEOUT)?;
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
@@ -277,13 +278,13 @@ fn invalid_reply() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid NFSv4.0 callback reply")
 }
 
-fn word(input: &mut impl Read) -> io::Result<u32> {
+fn word(input: &mut impl Read) -> IoResult<u32> {
     let mut bytes = [0; 4];
     input.read_exact(&mut bytes)?;
     Ok(u32::from_be_bytes(bytes))
 }
 
-fn skip_opaque(reply: &mut Cursor<&[u8]>) -> io::Result<()> {
+fn skip_opaque(reply: &mut Cursor<&[u8]>) -> IoResult<()> {
     let length = u64::from(word(reply)?).next_multiple_of(4);
     let end = reply.position() + length;
     if end > reply.get_ref().len() as u64 {
@@ -301,7 +302,7 @@ fn compound_header(endpoint: Endpoint, operation: nfs_cb_opnum4) -> Words {
     body
 }
 
-fn operation_reply(body: &[u8], operation: nfs_cb_opnum4) -> io::Result<(nfsstat4, Cursor<&[u8]>)> {
+fn operation_reply(body: &[u8], operation: nfs_cb_opnum4) -> IoResult<(nfsstat4, Cursor<&[u8]>)> {
     let mut reply = Cursor::new(body);
     let status = word(&mut reply)?;
     skip_opaque(&mut reply)?;
@@ -311,7 +312,7 @@ fn operation_reply(body: &[u8], operation: nfs_cb_opnum4) -> io::Result<(nfsstat
     Ok((status, reply))
 }
 
-fn callback_status(body: &[u8]) -> io::Result<nfsstat4> {
+fn callback_status(body: &[u8]) -> IoResult<nfsstat4> {
     let (status, reply) = operation_reply(body, nfs_cb_opnum4_NFS4_OP_CB_RECALL)?;
     if reply.position() as usize != body.len() {
         return Err(invalid_reply());
@@ -319,7 +320,7 @@ fn callback_status(body: &[u8]) -> io::Result<nfsstat4> {
     Ok(status)
 }
 
-fn decode_getattr(body: &[u8]) -> io::Result<Option<GetattrValues>> {
+fn decode_getattr(body: &[u8]) -> IoResult<Option<GetattrValues>> {
     let (status, mut reply) = operation_reply(body, nfs_cb_opnum4_NFS4_OP_CB_GETATTR)?;
     if status != nfsstat4_NFS4_OK {
         if reply.position() as usize != body.len() {

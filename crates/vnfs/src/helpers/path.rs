@@ -1,6 +1,6 @@
 //! Backend-independent mapping from local paths into a rooted client namespace.
 
-use crate::{Error, Result};
+use crate::{Error, IoResult};
 use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ impl ResolvePath {
     /// Choose a canonical client root and backend operand for an existing
     /// path. Directories start at their own mount, files at their parent.
     /// NoFollow keeps a final symlink on its parent's mount.
-    pub fn split_operand(self, path: impl AsRef<Path>) -> Result<(PathBuf, PathBuf)> {
+    pub fn split_operand(self, path: impl AsRef<Path>) -> IoResult<(PathBuf, PathBuf)> {
         let path = path.as_ref();
         let canonical = |p: &Path| std::fs::canonicalize(p).map_err(|error| io_error(p, error));
         if self == Self::NoFollow {
@@ -50,7 +50,7 @@ impl ResolvePath {
     }
 }
 
-fn terminal(path: &Path) -> Result<(&Path, &OsStr)> {
+fn terminal(path: &Path) -> IoResult<(&Path, &OsStr)> {
     // Check the original spelling before components erase a trailing slash or dot.
     if vfsi_core::path::requires_directory(path) {
         return Err(std::io::ErrorKind::InvalidInput.into());
@@ -79,7 +79,7 @@ pub struct PathMapper {
     local_root: PathBuf,
 }
 impl PathMapper {
-    pub fn new(local_root: impl AsRef<Path>) -> Result<Self> {
+    pub fn new(local_root: impl AsRef<Path>) -> IoResult<Self> {
         let requested = local_root.as_ref();
         let local_root =
             std::fs::canonicalize(requested).map_err(|error| io_error(requested, error))?;
@@ -101,7 +101,7 @@ impl PathMapper {
     }
     /// Translate a local operand without UTF-8 conversion. Relative operands
     /// use the process working directory; backend paths are always root-relative.
-    pub fn map(&self, path: impl AsRef<Path>, policy: ResolvePath) -> Result<PathBuf> {
+    pub fn map(&self, path: impl AsRef<Path>, policy: ResolvePath) -> IoResult<PathBuf> {
         let path = path.as_ref();
         match policy {
             ResolvePath::Follow => {
@@ -118,13 +118,13 @@ impl PathMapper {
         }
     }
 
-    fn suffix<'p>(&self, absolute: &'p Path) -> Result<&'p Path> {
+    fn suffix<'p>(&self, absolute: &'p Path) -> IoResult<&'p Path> {
         absolute
             .strip_prefix(&self.local_root)
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EXDEV))
     }
 
-    fn map_terminal(&self, resolved: &Path, name: &OsStr) -> Result<PathBuf> {
+    fn map_terminal(&self, resolved: &Path, name: &OsStr) -> IoResult<PathBuf> {
         // A no-follow operand naming the root itself has a parent outside it.
         if self.local_root.file_name() == Some(name) && self.local_root.parent() == Some(resolved) {
             return Ok(PathBuf::from("/"));
@@ -144,7 +144,7 @@ impl PathMapper {
         &self,
         paths: &[P],
         policy: ResolvePath,
-    ) -> std::result::Result<Vec<PathBuf>, IndexedError> {
+    ) -> crate::VResult<Vec<PathBuf>> {
         self.mapped(paths, policy)
             .enumerate()
             .map(|(i, item)| item.map_err(|error| IndexedError::at(i, error)))
@@ -169,7 +169,7 @@ impl PathMapper {
         &'a self,
         paths: &'a [P],
         policy: ResolvePath,
-    ) -> impl Iterator<Item = Result<PathBuf>> + 'a {
+    ) -> impl Iterator<Item = IoResult<PathBuf>> + 'a {
         // A cohort of siblings needs one canonical parent and no hash table.
         // Keep a mapped prefix for in-root parents. Outside parents still need
         // the per-name root check in map_terminal.
@@ -214,7 +214,7 @@ impl PathMapper {
     }
 
     /// Restore the absolute local spelling of a backend path. Does not stat it.
-    pub fn local_path(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
+    pub fn local_path(&self, path: impl AsRef<Path>) -> IoResult<PathBuf> {
         let path = path.as_ref();
         if path.as_os_str().as_encoded_bytes().contains(&0)
             || path
@@ -253,8 +253,8 @@ impl MappedPaths {
     /// global. Local errors are NotAttempted. Empty cohorts skip dispatch.
     pub fn dispatch<T>(
         self,
-        submit: impl FnOnce(&[PathBuf]) -> crate::VecResult<T>,
-    ) -> crate::VecResult<T> {
+        submit: impl FnOnce(&[PathBuf]) -> crate::EachResult<T>,
+    ) -> crate::EachResult<T> {
         let results = if self.valid.is_empty() {
             Vec::new()
         } else {
@@ -290,7 +290,7 @@ impl<'a> OperandPaths<'a> {
     }
 
     /// Preserve the exact operand for the root, including redundant separators.
-    pub fn render(&self, path: &Path) -> Result<PathBuf> {
+    pub fn render(&self, path: &Path) -> IoResult<PathBuf> {
         let suffix = path
             .strip_prefix(self.root)
             .map_err(|_| Error::from_raw_os_error(libc::EINVAL))?;

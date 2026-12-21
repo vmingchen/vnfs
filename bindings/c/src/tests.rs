@@ -415,7 +415,7 @@ impl vfsi_sync::backend::HandleBackend for ListingBackend {
         &mut self,
         files: &[FileOperand],
         _mode: vfsi_sync::api::SyncMode,
-    ) -> vfsi_sync::VecResult<()> {
+    ) -> vfsi_sync::EachResult<()> {
         Ok(files
             .iter()
             .map(|file| {
@@ -424,13 +424,13 @@ impl vfsi_sync::backend::HandleBackend for ListingBackend {
             })
             .collect())
     }
-    fn sync_data(&mut self, _: &FileOperand) -> vfsi_sync::VfResult<()> {
+    fn sync_data(&mut self, _: &FileOperand) -> vfsi_sync::IoResult<()> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
-    fn open_impl(&mut self, _: &vfsi_sync::OpenOp) -> vfsi_sync::VfResult<FileOperand> {
+    fn open_impl(&mut self, _: &vfsi_sync::OpenOp) -> vfsi_sync::IoResult<FileOperand> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
-    fn vclose_impl(&mut self, files: &[vfsi_sync::FileOperand]) -> vfsi_sync::VecResult<()> {
+    fn vclose_impl(&mut self, files: &[vfsi_sync::FileOperand]) -> vfsi_sync::EachResult<()> {
         Ok(files
             .iter()
             .map(|file| {
@@ -440,7 +440,7 @@ impl vfsi_sync::backend::HandleBackend for ListingBackend {
             .collect())
     }
 
-    fn close_impl(&mut self, file: &FileOperand) -> vfsi_sync::VfResult<()> {
+    fn close_impl(&mut self, file: &FileOperand) -> vfsi_sync::IoResult<()> {
         if let Some(attempts) = &self.close_attempts {
             attempts.lock().unwrap().push(file.fd().unwrap_or(-1));
         }
@@ -453,42 +453,42 @@ impl vfsi_sync::backend::HandleBackend for ListingBackend {
             Ok(())
         }
     }
-    fn read_impl(&mut self, _: &ReadOp) -> vfsi_sync::VfResult<vfsi_sync::ReadOutput> {
+    fn read_impl(&mut self, _: &ReadOp) -> vfsi_sync::IoResult<vfsi_sync::ReadOutput> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
     fn write_impl(
         &mut self,
         _: vfsi_sync::WriteOp<&FileOperand, &[u8]>,
-    ) -> vfsi_sync::VfResult<vfsi_sync::WriteOutput> {
+    ) -> vfsi_sync::IoResult<vfsi_sync::WriteOutput> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
-    fn seek_impl(&mut self, _: &FileOperand, _: std::io::SeekFrom) -> vfsi_sync::VfResult<u64> {
+    fn seek_impl(&mut self, _: &FileOperand, _: std::io::SeekFrom) -> vfsi_sync::IoResult<u64> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
     fn metadata_impl(
         &mut self,
         _: vfsi_sync::Target<'_, FileOperand>,
         _: vfsi_sync::api::AttrsOptions,
-    ) -> vfsi_sync::VfResult<VfAttrs> {
+    ) -> vfsi_sync::IoResult<VfAttrs> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
     fn set_attributes_impl(
         &mut self,
         _: &vfsi_sync::SetAttrsOp<vfsi_sync::Target<'_, FileOperand>>,
-    ) -> vfsi_sync::VfResult<()> {
+    ) -> vfsi_sync::IoResult<()> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 }
 
 impl vfsi_sync::backend::VectorBackend for ListingBackend {
-    fn vremove_impl(&mut self, _: &[FileOperand]) -> vfsi_sync::VecResult<()> {
+    fn vremove_impl(&mut self, _: &[FileOperand]) -> vfsi_sync::EachResult<()> {
         if self.malformed_reply == Some(MalformedReply::RemovePanic) {
             panic!("injected batch remove panic");
         }
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 
-    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_sync::VecResult<()> {
+    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_sync::EachResult<()> {
         if self.malformed_reply == Some(MalformedReply::StatReject) {
             return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
         }
@@ -513,7 +513,7 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
         Ok((0..requested).map(|_| Ok(())).collect())
     }
 
-    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_sync::VecResult<()> {
+    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_sync::EachResult<()> {
         let count = attrs.len();
         let outcomes = self.vgetattrs_impl(attrs)?;
         for attrs in attrs.iter_mut() {
@@ -530,7 +530,7 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
         masks: AttrMask,
         max_count: usize,
         recursive: bool,
-    ) -> vfsi_sync::VfResult<Vec<VfAttrs>> {
+    ) -> vfsi_sync::IoResult<Vec<VfAttrs>> {
         if recursive {
             return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
         }
@@ -573,7 +573,7 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
         _: &[&Path],
         _: &[i32],
         _: &[u32],
-    ) -> vfsi_sync::VecResult<FileOperand> {
+    ) -> vfsi_sync::EachResult<FileOperand> {
         let count = self
             .open_result_count
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Unsupported))?;
@@ -596,7 +596,12 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
         Ok(results.into_iter().map(Ok).collect())
     }
 
-    fn vopen_preflight_impl(&mut self, _: &[&Path], _: &[i32], _: &[u32]) -> vfsi_sync::VfRes {
+    fn vopen_preflight_impl(
+        &mut self,
+        _: &[&Path],
+        _: &[i32],
+        _: &[u32],
+    ) -> vfsi_sync::IoResult<()> {
         if self.open_preflight_error {
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
         } else {
@@ -608,7 +613,7 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
         &mut self,
         files: &[FileOperand],
         options: vfsi_sync::ReadAllOptions,
-    ) -> vfsi_sync::VecResult<Vec<u8>> {
+    ) -> vfsi_sync::EachResult<Vec<u8>> {
         if self.malformed_reply == Some(MalformedReply::ReadIgnoreBudget) {
             return Ok(files
                 .iter()
@@ -624,12 +629,12 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
         vfsi_sync::backend::helpers::vread_all_with_options_impl_default(self, files, options)
     }
 
-    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
+    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_sync::EachResult<vfsi_sync::ReadOutput> {
         if self.malformed_reply == Some(MalformedReply::ReadPanic) {
             panic!("injected backend panic");
         }
 
-        let result: vfsi_sync::VfResult<Vec<vfsi_sync::ReadOutput>> = {
+        let result: vfsi_sync::IoResult<Vec<vfsi_sync::ReadOutput>> = {
             let Some(size) = self.read_size else {
                 return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
             };
@@ -693,7 +698,7 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
     fn vwrite_impl(
         &mut self,
         writes: &[WriteOp<&FileOperand, &[u8]>],
-    ) -> vfsi_sync::VecResult<vfsi_sync::WriteOutput> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::WriteOutput> {
         let calls = self
             .write_calls
             .as_ref()
@@ -754,7 +759,7 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
         fields: AttrMask,
         budget: &mut vfsi_core::internal::TraversalBudget,
         budget_operation: Option<&'static str>,
-    ) -> vfsi_sync::VfResult<Vec<VfAttrs>> {
+    ) -> vfsi_sync::IoResult<Vec<VfAttrs>> {
         let result = vfsi_sync::backend::helpers::collect_streamed_directory_entries(
             self,
             path,
@@ -771,7 +776,7 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
         path: &Path,
         fields: AttrMask,
         budget: &mut vfsi_core::internal::TraversalBudget,
-    ) -> vfsi_sync::VfResult<Vec<VfAttrs>> {
+    ) -> vfsi_sync::IoResult<Vec<VfAttrs>> {
         self.listdir_budgeted_impl(path, fields, budget, None)
     }
 
@@ -781,7 +786,7 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
         fields: AttrMask,
         max_entries: usize,
         visit: &mut dyn FnMut(&VfAttrs) -> bool,
-    ) -> vfsi_sync::VfResult<()> {
+    ) -> vfsi_sync::IoResult<()> {
         // The scalar fixture injects its fault after delivering a private
         // entry. The C caller must see no entries when the collection fails.
         let injected = self.fail_call.take();
@@ -804,7 +809,7 @@ impl vfsi_sync::backend::VectorBackend for ListingBackend {
         max_entries: usize,
         recursive: bool,
         cb: &mut dyn FnMut(&VfAttrs, &Path) -> bool,
-    ) -> Result<(), vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         assert!(!recursive);
         let call = {
             let mut calls = self.calls.lock().unwrap();
@@ -2306,7 +2311,7 @@ fn live_nfs_c_walk_rejects_a_replaced_directory() {
     struct Context {
         fs: *mut vfsi_fs,
         root: PathBuf,
-        changed: Option<std::io::Result<()>>,
+        changed: Option<IoResult<()>>,
         entries: usize,
     }
     unsafe extern "C" fn replace_on_enter(

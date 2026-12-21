@@ -33,7 +33,7 @@ use std::{
     num::{NonZeroU32, NonZeroUsize},
     path::Path,
 };
-use vfsi_core::VfResult;
+use vfsi_core::IoResult;
 
 #[bitfields::bitfield(u8)]
 struct Flags {
@@ -106,7 +106,7 @@ pub use engine::{Stats, Telemetry};
 pub fn connect(
     root: impl AsRef<Path>,
     options: Options,
-) -> VfResult<FsClient<vfsi_posix::PosixBackend>> {
+) -> IoResult<FsClient<vfsi_posix::PosixBackend>> {
     connect_with_telemetry(root, options).map(|(fs, _)| fs)
 }
 
@@ -117,7 +117,7 @@ pub fn connect(
 pub fn connect_with_telemetry(
     root: impl AsRef<Path>,
     options: Options,
-) -> VfResult<(FsClient<vfsi_posix::PosixBackend>, Telemetry)> {
+) -> IoResult<(FsClient<vfsi_posix::PosixBackend>, Telemetry)> {
     let (engine, telemetry) = engine::Engine::new(options).map_err(|e| {
         vfsi_core::internal::errors::with_context(e, "io_uring_setup", root.as_ref())
     })?;

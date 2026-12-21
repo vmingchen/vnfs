@@ -2,6 +2,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
+use std::io::Result as IoResult;
 use std::io::{self, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -130,7 +131,7 @@ fn backing_range(range: Range, unlock: bool) -> libc::flock {
     }
 }
 
-fn backing_fcntl(file: &File, command: libc::c_int, range: &mut libc::flock) -> io::Result<()> {
+fn backing_fcntl(file: &File, command: libc::c_int, range: &mut libc::flock) -> IoResult<()> {
     loop {
         // SAFETY: The descriptor and initialized flock are live. Both OFD
         // commands take a pointer to flock as the third argument.
@@ -144,11 +145,11 @@ fn backing_fcntl(file: &File, command: libc::c_int, range: &mut libc::flock) -> 
     }
 }
 
-pub(crate) fn set_backing_lock(file: &File, range: Range, unlock: bool) -> io::Result<()> {
+pub(crate) fn set_backing_lock(file: &File, range: Range, unlock: bool) -> IoResult<()> {
     backing_fcntl(file, libc::F_OFD_SETLK, &mut backing_range(range, unlock))
 }
 
-pub(crate) fn query_backing_lock(file: &File, range: Range) -> io::Result<Option<Range>> {
+pub(crate) fn query_backing_lock(file: &File, range: Range) -> IoResult<Option<Range>> {
     let mut held = backing_range(range, false);
     backing_fcntl(file, libc::F_OFD_GETLK, &mut held)?;
     if libc::c_int::from(held.l_type) == libc::F_UNLCK {
@@ -179,7 +180,7 @@ pub(crate) fn backing_conflict(file: &File, range: Range) -> Range {
 
 static LOCK_NOTIFIER: OnceLock<Thread> = OnceLock::new();
 
-pub(crate) fn start_lock_notifier() -> io::Result<()> {
+pub(crate) fn start_lock_notifier() -> IoResult<()> {
     let worker = thread::Builder::new()
         .name("nfs-lock-notifier".into())
         .spawn(|| {
@@ -309,7 +310,7 @@ impl Recovery {
         root: &[u8],
         lease_seconds: u32,
         grace_seconds: u32,
-    ) -> io::Result<Self> {
+    ) -> IoResult<Self> {
         let metadata = fs::symlink_metadata(directory)?;
         if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
             return Err(io::Error::other(
@@ -420,7 +421,7 @@ impl Recovery {
         mut grants: Vec<Grant>,
         mut delegations: Vec<DelegationGrant>,
         mut layouts: Vec<LayoutGrant>,
-    ) -> io::Result<()> {
+    ) -> IoResult<()> {
         let in_grace = self.in_grace();
         if in_grace {
             grants.extend(
@@ -450,7 +451,7 @@ impl Recovery {
         delegations: Vec<DelegationGrant>,
         layouts: Vec<LayoutGrant>,
         lease_seconds: u32,
-    ) -> io::Result<()> {
+    ) -> IoResult<()> {
         let contents = serde_json::to_vec(&Ledger {
             version: 1,
             root: self.root.clone(),

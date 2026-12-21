@@ -44,7 +44,7 @@ fn page_faults_do_not_replay_transport_failures_and_reject_malformed_shapes() {
                             ))]),
                         }
                     },
-                    |_, _| -> Result<ControlFlow<()>> {
+                    |_, _| -> IoResult<ControlFlow<()>> {
                         panic!("invalid pages must not be delivered")
                     },
                 ),
@@ -137,7 +137,7 @@ fn directory_continuations_run_in_vector_waves_and_cancellation_marks_unfinished
                             Vec::new(),
                         ))
                     })
-                    .map(|result: Result<_>| {
+                    .map(|result: IoResult<_>| {
                         result.map_err(|cause| vfsi_core::OpError::failed(cause, None))
                     })
                     .collect())
@@ -470,7 +470,7 @@ impl Probe {
         &self,
         ops: impl IntoIterator<Item = crate::ReadOp<'a, crate::PosixFile>>,
         options: crate::ReadOptions,
-    ) -> vfsi_core::VecResult<crate::ReadOutput> {
+    ) -> vfsi_core::EachResult<crate::ReadOutput> {
         self.calls.set(self.calls.get() + 1);
         let ops: Vec<_> = ops.into_iter().collect();
         if !ops.iter().all(|op| op.whole_file_path().is_some()) {
@@ -601,7 +601,7 @@ impl WritePolicyProbe {
     fn partial(
         &self,
         ops: &[crate::WriteOp<'_, crate::PosixFile>],
-    ) -> vfsi_core::VecResult<WriteOutput> {
+    ) -> vfsi_core::EachResult<WriteOutput> {
         self.partial_calls.set(self.partial_calls.get() + 1);
         let short: Vec<_> = ops
             .iter()
@@ -614,7 +614,7 @@ impl WritePolicyProbe {
     fn complete(
         &self,
         ops: &[crate::WriteOp<'_, crate::PosixFile>],
-    ) -> vfsi_core::VecResult<WriteOutput> {
+    ) -> vfsi_core::EachResult<WriteOutput> {
         self.complete_calls.set(self.complete_calls.get() + 1);
         if self.lose_reply.get() {
             self.partial(ops)?; // The server mutated data before the reply was lost.

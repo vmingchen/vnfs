@@ -11,8 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::{
-    DirEntry, Nfs, OpenFlags, OpenOp, OwnedReadResult as ReadOutput, ReadIntoResult,
-    ResourceLimits, Result as VfResult, WriteOutput,
+    DirEntry, IoResult, Nfs, OpenFlags, OpenOp, OwnedReadResult as ReadOutput, ReadIntoResult,
+    ResourceLimits, WriteOutput,
 };
 use vfsi_posix::PosixBackend;
 use vfsi_sync::{FsClient, OpenFile};
@@ -24,14 +24,14 @@ impl Auto {
         &self,
         roots: &[vfsi_core::internal::TransferRoot<'_>],
         max_path_bytes: usize,
-    ) -> std::result::Result<(), vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         self.mounted.check_transfer_mounts(roots, max_path_bytes)
     }
 
     /// Root all application paths at this existing host directory. For example,
     /// root `/work` plus application `/a` addresses host `/work/a`.
     /// The root is a namespace convention, not a security sandbox.
-    pub fn new(root: impl AsRef<Path>) -> VfResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> IoResult<Self> {
         let requested = root.as_ref();
         let root = fs::canonicalize(requested)
             .map_err(|e| vfsi_core::internal::errors::with_context(e, "connect", requested))?;

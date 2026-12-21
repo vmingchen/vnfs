@@ -30,7 +30,7 @@ pub(super) fn attrs_from_metadata(metadata: &vfsi_sync::Attrs) -> vfsi_attrs {
     }
 }
 
-fn stat_impl(fs: &vfsi_fs, path: &std::path::Path) -> Result<VfAttrs, std::io::Error> {
+fn stat_impl(fs: &vfsi_fs, path: &std::path::Path) -> IoResult<VfAttrs> {
     let vpath = vpath_for(fs, path)?;
     let mut attrs = VfAttrs {
         file: FileOperand::from_os_path(&vpath),

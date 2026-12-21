@@ -71,7 +71,7 @@ impl From<bool> for DirectorySymlinkPolicy {
     }
 }
 
-fn unsupported_vector<T>(count: usize) -> vfsi_core::VecResult<T> {
+fn unsupported_vector<T>(count: usize) -> vfsi_core::EachResult<T> {
     if count == 0 {
         Ok(Vec::new())
     } else {
@@ -94,7 +94,7 @@ pub trait HandleBackend {
         &self,
         _roots: &[vfsi_core::internal::TransferRoot<'_>],
         _max_path_bytes: usize,
-    ) -> std::result::Result<(), vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         Ok(())
     }
 
@@ -103,25 +103,25 @@ pub trait HandleBackend {
     /// References returned for the batch must use a consistent, canonical
     /// representation. Return `None` when potentially aliased objects cannot
     /// be compared safely; unequal noncanonical filehandles are insufficient.
-    fn prepare_object_refs(&mut self, _files: &[&FileOperand]) -> VfResult<()> {
+    fn prepare_object_refs(&mut self, _files: &[&FileOperand]) -> IoResult<()> {
         Ok(())
     }
 
     /// Reference to the object pinned by a live File Descriptor, if available.
     /// Completion scheduling conservatively assumes aliasing when unknown.
     /// Saved paths and OPEN stateids must never be used as object references.
-    fn open_object_ref(&self, _file: &FileOperand) -> VfResult<Option<OpenObjectRef<'_>>> {
+    fn open_object_ref(&self, _file: &FileOperand) -> IoResult<Option<OpenObjectRef<'_>>> {
         Ok(None)
     }
 
-    fn vstatfs_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<FilesystemStats> {
+    fn vstatfs_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<FilesystemStats> {
         unsupported_vector(files.len())
     }
 
     /// Close temporary descriptors whose caller is relinquishing ownership.
     /// Preserve backend cleanup ownership for every unconfirmed CLOSE.
     #[doc(hidden)]
-    fn vclose_owned_impl(&mut self, files: Vec<FileOperand>) -> vfsi_core::VecResult<()> {
+    fn vclose_owned_impl(&mut self, files: Vec<FileOperand>) -> vfsi_core::EachResult<()> {
         Ok(files
             .iter()
             .map(|file| {
@@ -131,7 +131,7 @@ pub trait HandleBackend {
             .collect())
     }
 
-    fn close_deferred(&mut self, file: &FileOperand) -> VfResult<()> {
+    fn close_deferred(&mut self, file: &FileOperand) -> IoResult<()> {
         self.close_impl(file)
     }
 
@@ -153,7 +153,7 @@ pub trait HandleBackend {
         _pathname: &Path,
         _flags: i32,
         _mode: u32,
-    ) -> VfResult<FileOperand> {
+    ) -> IoResult<FileOperand> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 
@@ -163,9 +163,9 @@ pub trait HandleBackend {
         &mut self,
         files: &[FileOperand],
         mode: vfsi_core::api::SyncMode,
-    ) -> vfsi_core::VecResult<()>;
+    ) -> vfsi_core::EachResult<()>;
 
-    fn sync_data(&mut self, file: &FileOperand) -> VfResult<()> {
+    fn sync_data(&mut self, file: &FileOperand) -> IoResult<()> {
         vfsi_core::internal::collect_vec_result(
             self.vfsync_impl(std::slice::from_ref(file), vfsi_core::api::SyncMode::Data),
             1,
@@ -174,7 +174,7 @@ pub trait HandleBackend {
         .map(|_| ())
     }
 
-    fn sync_all(&mut self, file: &FileOperand) -> VfResult<()> {
+    fn sync_all(&mut self, file: &FileOperand) -> IoResult<()> {
         vfsi_core::internal::collect_vec_result(
             self.vfsync_impl(std::slice::from_ref(file), vfsi_core::api::SyncMode::All),
             1,
@@ -183,7 +183,7 @@ pub trait HandleBackend {
         .map(|_| ())
     }
 
-    fn chdir(&mut self, _path: &Path) -> VfResult<()> {
+    fn chdir(&mut self, _path: &Path) -> IoResult<()> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 
@@ -196,15 +196,15 @@ pub trait HandleBackend {
         _tcf: &FileOperand,
         _offset: i64,
         _whence: SeekFrom,
-    ) -> VfResult<i64> {
+    ) -> IoResult<i64> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 
-    fn vf_path(&self, file: &FileOperand) -> VfResult<PathBuf> {
+    fn vf_path(&self, file: &FileOperand) -> IoResult<PathBuf> {
         crate::backend::helpers::vf_path_default(self, file)
     }
 
-    fn open_raw_impl(&mut self, pathname: &Path, flags: i32, mode: u32) -> VfResult<FileOperand> {
+    fn open_raw_impl(&mut self, pathname: &Path, flags: i32, mode: u32) -> IoResult<FileOperand> {
         crate::backend::helpers::open_raw_impl_default(self, pathname, flags, mode)
     }
 
@@ -213,35 +213,35 @@ pub trait HandleBackend {
         file: &FileOperand,
         offset: u64,
         length: usize,
-    ) -> VfResult<Vec<u8>> {
+    ) -> IoResult<Vec<u8>> {
         crate::backend::helpers::read_raw_impl_default(self, file, offset, length)
     }
 
-    fn write_raw_impl(&mut self, file: &FileOperand, offset: u64, data: &[u8]) -> VfResult<usize> {
+    fn write_raw_impl(&mut self, file: &FileOperand, offset: u64, data: &[u8]) -> IoResult<usize> {
         crate::backend::helpers::write_raw_impl_default(self, file, offset, data)
     }
 
-    fn read_file_impl(&mut self, file: &FileOperand, max_bytes: usize) -> VfResult<Vec<u8>> {
+    fn read_file_impl(&mut self, file: &FileOperand, max_bytes: usize) -> IoResult<Vec<u8>> {
         crate::backend::helpers::read_file_impl_default(self, file, max_bytes)
     }
 
-    fn open_impl(&mut self, request: &OpenOp) -> VfResult<FileOperand>;
+    fn open_impl(&mut self, request: &OpenOp) -> IoResult<FileOperand>;
 
     /// Close independent descriptors, retiring confirmed successes and acknowledged cleanup handoffs.
     /// Failure retains the backend's cleanup ownership.
-    fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()>;
+    fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()>;
 
-    fn close_impl(&mut self, file: &FileOperand) -> VfResult<()>;
+    fn close_impl(&mut self, file: &FileOperand) -> IoResult<()>;
 
-    fn read_impl(&mut self, request: &ReadOp) -> VfResult<ReadOutput>;
+    fn read_impl(&mut self, request: &ReadOp) -> IoResult<ReadOutput>;
 
-    fn read_into_impl(&mut self, request: &ReadOp, buffer: &mut [u8]) -> VfResult<ReadIntoResult> {
+    fn read_into_impl(&mut self, request: &ReadOp, buffer: &mut [u8]) -> IoResult<ReadIntoResult> {
         crate::backend::helpers::read_into_impl_default(self, request, buffer)
     }
 
-    fn write_impl(&mut self, request: WriteOp<&FileOperand, &[u8]>) -> VfResult<WriteOutput>;
+    fn write_impl(&mut self, request: WriteOp<&FileOperand, &[u8]>) -> IoResult<WriteOutput>;
 
-    fn seek_impl(&mut self, file: &FileOperand, position: std::io::SeekFrom) -> VfResult<u64>;
+    fn seek_impl(&mut self, file: &FileOperand, position: std::io::SeekFrom) -> IoResult<u64>;
 
     /// Query a raw backend target with the same field/symlink options used by
     /// the application interface. Returned attributes retain target identity.
@@ -249,12 +249,12 @@ pub trait HandleBackend {
         &mut self,
         target: Target<'_, FileOperand>,
         options: vfsi_core::api::AttrsOptions,
-    ) -> VfResult<VfAttrs>;
+    ) -> IoResult<VfAttrs>;
 
     /// Apply one shared attribute operation. Raw timestamps and masks are
     /// converted by the backend, not exposed through a second mutation type.
     fn set_attributes_impl(&mut self, update: &SetAttrsOp<Target<'_, FileOperand>>)
-    -> VfResult<()>;
+    -> IoResult<()>;
 
     /// Borrow an attribute vector without transferring request ownership.
     /// Preserve one independent outcome per input. Each operation carries its
@@ -263,7 +263,7 @@ pub trait HandleBackend {
     fn vsetattrs_impl(
         &mut self,
         updates: &[SetAttrsOp<Target<'_, FileOperand>>],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         crate::backend::helpers::vsetattrs_impl_default(self, updates)
     }
 }
@@ -280,13 +280,13 @@ pub trait HandleBackend {
 /// synthesizes a complete backend from scalar methods.
 pub trait VectorBackend: HandleBackend {
     // Vector I/O and strict opens.
-    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_core::VecResult<ReadOutput>;
+    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_core::EachResult<ReadOutput>;
 
     fn vread_into_impl(
         &mut self,
         reads: &[ReadOp],
         buffers: &mut [&mut [u8]],
-    ) -> vfsi_core::VecResult<ReadIntoResult> {
+    ) -> vfsi_core::EachResult<ReadIntoResult> {
         crate::backend::helpers::vread_into_impl_default(self, reads, buffers)
     }
     /// Execute independent borrowed WRITE requests. One outcome corresponds to
@@ -298,7 +298,7 @@ pub trait VectorBackend: HandleBackend {
     fn vwrite_impl(
         &mut self,
         writes: &[WriteOp<&FileOperand, &[u8]>],
-    ) -> vfsi_core::VecResult<WriteOutput> {
+    ) -> vfsi_core::EachResult<WriteOutput> {
         let _ = writes;
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
@@ -307,7 +307,12 @@ pub trait VectorBackend: HandleBackend {
     /// that no operation in the batch has been attempted; FFI adapters use
     /// this to preserve NOT_ATTEMPTED results for the remaining requests.
     #[doc(hidden)]
-    fn vopen_preflight_impl(&mut self, paths: &[&Path], flags: &[i32], modes: &[u32]) -> VfRes {
+    fn vopen_preflight_impl(
+        &mut self,
+        paths: &[&Path],
+        flags: &[i32],
+        modes: &[u32],
+    ) -> IoResult<()> {
         if paths.len() != flags.len() || paths.len() != modes.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -320,9 +325,9 @@ pub trait VectorBackend: HandleBackend {
         paths: &[&Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_core::VecResult<FileOperand>;
+    ) -> vfsi_core::EachResult<FileOperand>;
 
-    fn before_open_cleanup(&mut self, _index: usize, _file: &FileOperand) -> VfResult<()> {
+    fn before_open_cleanup(&mut self, _index: usize, _file: &FileOperand) -> IoResult<()> {
         crate::backend::helpers::before_open_cleanup_default(self, _index, _file)
     }
 
@@ -331,14 +336,14 @@ pub trait VectorBackend: HandleBackend {
         paths: &[&Path],
         flags: i32,
         mode: u32,
-    ) -> VfResult<Vec<FileOperand>> {
+    ) -> IoResult<Vec<FileOperand>> {
         crate::backend::helpers::vopen_raw_simple_impl_default(self, paths, flags, mode)
     }
 
     /// Acquire independent typed OPEN results. Each success transfers one
     /// descriptor owner; the backend retains cleanup for resources not returned.
     /// Creation and truncation effects are not rolled back.
-    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::VecResult<FileOperand> {
+    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::EachResult<FileOperand> {
         crate::backend::helpers::vopen_typed_default(self, requests)
     }
 
@@ -349,7 +354,7 @@ pub trait VectorBackend: HandleBackend {
     }
 
     // Path metadata and vector attribute engines.
-    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::EachResult<()> {
         unsupported_vector(attrs.len())
     }
 
@@ -362,47 +367,47 @@ pub trait VectorBackend: HandleBackend {
         _parent: &Path,
         _name: &std::ffi::OsStr,
         _fields: AttrMask,
-    ) -> VfResult<Option<VfAttrs>> {
+    ) -> IoResult<Option<VfAttrs>> {
         Ok(None)
     }
 
-    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::EachResult<()> {
         unsupported_vector(attrs.len())
     }
 
-    fn vsetattrs_raw_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vsetattrs_raw_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         unsupported_vector(attrs.len())
     }
 
-    fn vsetattrs_raw_nofollow_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vsetattrs_raw_nofollow_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         unsupported_vector(attrs.len())
     }
 
-    fn stat_impl(&mut self, path: &Path) -> VfResult<VfAttrs> {
+    fn stat_impl(&mut self, path: &Path) -> IoResult<VfAttrs> {
         crate::backend::helpers::stat_impl_default(self, path)
     }
 
-    fn lstat_impl(&mut self, path: &Path) -> VfResult<VfAttrs> {
+    fn lstat_impl(&mut self, path: &Path) -> IoResult<VfAttrs> {
         crate::backend::helpers::lstat_impl_default(self, path)
     }
 
-    fn fstat_impl(&mut self, tcf: &FileOperand) -> VfResult<VfAttrs> {
+    fn fstat_impl(&mut self, tcf: &FileOperand) -> IoResult<VfAttrs> {
         crate::backend::helpers::fstat_impl_default(self, tcf)
     }
 
-    fn exists_impl(&mut self, path: &Path) -> VfResult<bool> {
+    fn exists_impl(&mut self, path: &Path) -> IoResult<bool> {
         crate::backend::helpers::exists_impl_default(self, path)
     }
 
-    fn file_type_impl(&mut self, path: &Path) -> VfResult<VfType> {
+    fn file_type_impl(&mut self, path: &Path) -> IoResult<VfType> {
         crate::backend::helpers::file_type_impl_default(self, path)
     }
 
-    fn metadata_path_impl(&mut self, path: &std::path::Path, follow: bool) -> VfResult<Attrs> {
+    fn metadata_path_impl(&mut self, path: &std::path::Path, follow: bool) -> IoResult<Attrs> {
         crate::backend::helpers::native_metadata_path_impl_default(self, path, follow)
     }
 
-    fn set_metadata_path_impl(&mut self, op: &SetAttrsOp<&std::path::Path>) -> VfResult<()> {
+    fn set_metadata_path_impl(&mut self, op: &SetAttrsOp<&std::path::Path>) -> IoResult<()> {
         crate::backend::helpers::native_set_metadata_path_impl_default(self, op)
     }
 
@@ -413,7 +418,7 @@ pub trait VectorBackend: HandleBackend {
         masks: AttrMask,
         max_count: usize,
         recursive: bool,
-    ) -> VfResult<Vec<VfAttrs>> {
+    ) -> IoResult<Vec<VfAttrs>> {
         let _ = (dir, masks, max_count, recursive);
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
@@ -429,7 +434,7 @@ pub trait VectorBackend: HandleBackend {
         page_size: usize,
         max_entries: usize,
         follow_symlinks: bool,
-    ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         crate::backend::helpers::listdir_page_impl_default(
             self,
             dir,
@@ -456,7 +461,7 @@ pub trait VectorBackend: HandleBackend {
         page_size: usize,
         max_entries: usize,
         follow_symlinks: bool,
-    ) -> vfsi_core::VecResult<BackendDirectoryPage> {
+    ) -> vfsi_core::EachResult<BackendDirectoryPage> {
         crate::backend::helpers::vlistdir_pages_impl_default(
             self,
             dirs,
@@ -480,7 +485,7 @@ pub trait VectorBackend: HandleBackend {
         page_size: usize,
         max_entries: usize,
         symlinks: DirectorySymlinkPolicy,
-    ) -> vfsi_core::VecResult<BackendDirectoryPage> {
+    ) -> vfsi_core::EachResult<BackendDirectoryPage> {
         self.vlistdir_pages_impl(
             dirs,
             masks,
@@ -491,7 +496,7 @@ pub trait VectorBackend: HandleBackend {
         )
     }
 
-    fn create_dir_impl(&mut self, path: &std::path::Path, mode: u32) -> VfResult<()> {
+    fn create_dir_impl(&mut self, path: &std::path::Path, mode: u32) -> IoResult<()> {
         crate::backend::helpers::native_create_dir_impl_default(self, path, mode)
     }
 
@@ -499,7 +504,7 @@ pub trait VectorBackend: HandleBackend {
         &mut self,
         path: &std::path::Path,
         options: ListDirOptions,
-    ) -> VfResult<Vec<DirEntry>> {
+    ) -> IoResult<Vec<DirEntry>> {
         crate::backend::helpers::native_read_dir_impl_default(self, path, options)
     }
 
@@ -510,7 +515,7 @@ pub trait VectorBackend: HandleBackend {
         cursor: Option<DirPageCursor>,
         page_size: usize,
         max_entries: usize,
-    ) -> VfResult<(Vec<DirEntry>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<DirEntry>, Option<DirPageCursor>)> {
         crate::backend::helpers::native_read_dir_page_impl_default(
             self,
             path,
@@ -530,7 +535,7 @@ pub trait VectorBackend: HandleBackend {
         cursor: Option<DirPageCursor>,
         page_size: usize,
         max_entries: usize,
-    ) -> VfResult<(Vec<DirEntry>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<DirEntry>, Option<DirPageCursor>)> {
         crate::backend::helpers::native_read_dir_page_with_fields_impl_default(
             self,
             path,
@@ -547,7 +552,7 @@ pub trait VectorBackend: HandleBackend {
         root: &Path,
         masks: AttrMask,
         sort: &mut dyn FnMut(&Path, &mut Vec<VfAttrs>),
-    ) -> VfResult<Vec<WalkEntry>> {
+    ) -> IoResult<Vec<WalkEntry>> {
         crate::backend::helpers::walk_impl_default(self, root, masks, sort)
     }
 
@@ -557,7 +562,7 @@ pub trait VectorBackend: HandleBackend {
         masks: AttrMask,
         options: ListDirOptions,
         sort: &mut dyn FnMut(&Path, &mut Vec<VfAttrs>),
-    ) -> VfResult<Vec<WalkEntry>> {
+    ) -> IoResult<Vec<WalkEntry>> {
         crate::backend::helpers::walk_with_options_impl_default(self, root, masks, options, sort)
     }
 
@@ -568,7 +573,7 @@ pub trait VectorBackend: HandleBackend {
         max_entries: usize,
         recursive: bool,
         cb: &mut dyn FnMut(&VfAttrs, &Path) -> bool,
-    ) -> Result<(), vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         crate::backend::helpers::vlistdirs_impl_default(
             self,
             dirs,
@@ -590,7 +595,7 @@ pub trait VectorBackend: HandleBackend {
         masks: AttrMask,
         budget: &mut vfsi_core::internal::TraversalBudget,
         budget_operation: Option<&'static str>,
-    ) -> VfResult<Vec<VfAttrs>> {
+    ) -> IoResult<Vec<VfAttrs>> {
         crate::backend::helpers::collect_directory_entries_default(
             self,
             dir,
@@ -606,7 +611,7 @@ pub trait VectorBackend: HandleBackend {
         dir: &Path,
         masks: AttrMask,
         budget: &mut vfsi_core::internal::TraversalBudget,
-    ) -> VfResult<Vec<VfAttrs>> {
+    ) -> IoResult<Vec<VfAttrs>> {
         crate::backend::helpers::collect_streamed_directory_entries_with(
             dir,
             budget,
@@ -645,12 +650,12 @@ pub trait VectorBackend: HandleBackend {
         masks: AttrMask,
         max_entries: usize,
         cb: &mut dyn FnMut(&VfAttrs) -> bool,
-    ) -> VfRes {
+    ) -> IoResult<()> {
         crate::backend::helpers::visit_dir_impl_default(self, dir, masks, max_entries, cb)
     }
 
     // Namespace mutations and scalar adapters.
-    fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::VecResult<()> {
+    fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::EachResult<()> {
         unsupported_vector(pairs.len())
     }
 
@@ -659,7 +664,7 @@ pub trait VectorBackend: HandleBackend {
         &mut self,
         pairs: &[(FileOperand, FileOperand)],
         options: vfsi_core::api::RenameMode,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if options == vfsi_core::api::RenameMode::Replace {
             self.vrename_impl(pairs)
         } else {
@@ -670,39 +675,39 @@ pub trait VectorBackend: HandleBackend {
     /// Remove independent entries, including empty directories, without recursion.
     /// Result position identifies an input, never a completed prefix. Ordinary
     /// failure does not suppress independent siblings; ambiguous effects are not replayed.
-    fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
+    fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         unsupported_vector(files.len())
     }
 
-    fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         unsupported_vector(dirs.len())
     }
 
-    fn unlink_impl(&mut self, pathname: &Path) -> VfResult<()> {
+    fn unlink_impl(&mut self, pathname: &Path) -> IoResult<()> {
         crate::backend::helpers::unlink_impl_default(self, pathname)
     }
 
-    fn vunlink_impl(&mut self, pathnames: &[&Path]) -> VfRes {
+    fn vunlink_impl(&mut self, pathnames: &[&Path]) -> IoResult<()> {
         crate::backend::helpers::vunlink_impl_default(self, pathnames)
     }
 
-    fn mkdir_raw_impl(&mut self, path: &Path, mode: u32) -> VfResult<()> {
+    fn mkdir_raw_impl(&mut self, path: &Path, mode: u32) -> IoResult<()> {
         crate::backend::helpers::mkdir_raw_impl_default(self, path, mode)
     }
 
-    fn ensure_dir_impl(&mut self, dir: &Path, mode: u32) -> VfResult<()> {
+    fn ensure_dir_impl(&mut self, dir: &Path, mode: u32) -> IoResult<()> {
         crate::backend::helpers::ensure_dir_impl_default(self, dir, mode)
     }
 
-    fn remove_impl(&mut self, path: &std::path::Path, recursive: bool) -> VfResult<()> {
+    fn remove_impl(&mut self, path: &std::path::Path, recursive: bool) -> IoResult<()> {
         crate::backend::helpers::native_remove_impl_default(self, path, recursive)
     }
 
-    fn remove_dir_contents_impl(&mut self, path: &std::path::Path) -> VfResult<()> {
+    fn remove_dir_contents_impl(&mut self, path: &std::path::Path) -> IoResult<()> {
         crate::backend::helpers::native_remove_dir_contents_impl_default(self, path)
     }
 
-    fn rename_impl(&mut self, from: &std::path::Path, to: &std::path::Path) -> VfResult<()> {
+    fn rename_impl(&mut self, from: &std::path::Path, to: &std::path::Path) -> IoResult<()> {
         crate::backend::helpers::native_rename_impl_default(self, from, to)
     }
 
@@ -711,14 +716,14 @@ pub trait VectorBackend: HandleBackend {
         &mut self,
         oldpaths: &[&Path],
         newpaths: &[&Path],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if oldpaths.len() != newpaths.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
         unsupported_vector(oldpaths.len())
     }
 
-    fn vreadlink_impl(&mut self, paths: &[&Path]) -> vfsi_core::VecResult<Vec<u8>> {
+    fn vreadlink_impl(&mut self, paths: &[&Path]) -> vfsi_core::EachResult<Vec<u8>> {
         unsupported_vector(paths.len())
     }
 
@@ -726,35 +731,35 @@ pub trait VectorBackend: HandleBackend {
         &mut self,
         oldpaths: &[&Path],
         newpaths: &[&Path],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if oldpaths.len() != newpaths.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
         unsupported_vector(oldpaths.len())
     }
 
-    fn symlink_raw_impl(&mut self, oldpath: &Path, newpath: &Path) -> VfResult<()> {
+    fn symlink_raw_impl(&mut self, oldpath: &Path, newpath: &Path) -> IoResult<()> {
         crate::backend::helpers::symlink_raw_impl_default(self, oldpath, newpath)
     }
 
-    fn readlink_raw_impl(&mut self, path: &Path) -> VfResult<Vec<u8>> {
+    fn readlink_raw_impl(&mut self, path: &Path) -> IoResult<Vec<u8>> {
         crate::backend::helpers::readlink_raw_impl_default(self, path)
     }
 
-    fn symlink_impl(&mut self, target: &std::path::Path, link: &std::path::Path) -> VfResult<()> {
+    fn symlink_impl(&mut self, target: &std::path::Path, link: &std::path::Path) -> IoResult<()> {
         crate::backend::helpers::native_symlink_impl_default(self, target, link)
     }
 
-    fn hard_link_impl(&mut self, source: &std::path::Path, link: &std::path::Path) -> VfResult<()> {
+    fn hard_link_impl(&mut self, source: &std::path::Path, link: &std::path::Path) -> IoResult<()> {
         crate::backend::helpers::native_hard_link_impl_default(self, source, link)
     }
 
-    fn read_link_impl(&mut self, path: &std::path::Path) -> VfResult<std::path::PathBuf> {
+    fn read_link_impl(&mut self, path: &std::path::Path) -> IoResult<std::path::PathBuf> {
         crate::backend::helpers::native_read_link_impl_default(self, path)
     }
 
     // Extent and tree copy.
-    fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<()> {
+    fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::EachResult<()> {
         unsupported_vector(pairs.len())
     }
 
@@ -762,7 +767,7 @@ pub trait VectorBackend: HandleBackend {
         &mut self,
         pairs: &[ExtentPair],
         options: CopyOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         crate::backend::helpers::vcopy_impl_default(self, pairs, options)
     }
 
@@ -772,13 +777,13 @@ pub trait VectorBackend: HandleBackend {
         dst: &Path,
         symlinks: bool,
         use_server_side_copy: bool,
-    ) -> VfRes {
+    ) -> IoResult<()> {
         let _ = (src_dir, dst, symlinks, use_server_side_copy);
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 
     // Bounded whole-file reads and streams.
-    fn vread_all_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<Vec<u8>> {
+    fn vread_all_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<Vec<u8>> {
         crate::backend::helpers::vread_all_impl_default(self, files)
     }
 
@@ -786,7 +791,7 @@ pub trait VectorBackend: HandleBackend {
         &mut self,
         files: &[FileOperand],
         options: ReadAllOptions,
-    ) -> vfsi_core::VecResult<Vec<u8>> {
+    ) -> vfsi_core::EachResult<Vec<u8>> {
         crate::backend::helpers::vread_all_with_options_impl_default(self, files, options)
     }
 
@@ -796,22 +801,22 @@ pub trait VectorBackend: HandleBackend {
         chunk_size: usize,
         memory_limit: usize,
         cb: &mut ReadStreamCallback<'_>,
-    ) -> Result<(), vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         crate::backend::helpers::vstream_impl_default(self, files, |_| chunk_size, memory_limit, cb)
     }
 
     // Recursive removal and retained directory lifecycle.
 
     /// Reject a tree root that cannot be removed before scanning its contents.
-    fn remove_tree_preflight(&self, _path: &Path) -> VfResult<()> {
+    fn remove_tree_preflight(&self, _path: &Path) -> IoResult<()> {
         Ok(())
     }
 
-    fn before_remove_type(&mut self, _index: usize) -> VfResult<()> {
+    fn before_remove_type(&mut self, _index: usize) -> IoResult<()> {
         crate::backend::helpers::before_remove_type_default(self, _index)
     }
 
-    fn remove_paths_impl(&mut self, objs: &[&Path], recursive: bool) -> vfsi_core::VecResult<()> {
+    fn remove_paths_impl(&mut self, objs: &[&Path], recursive: bool) -> vfsi_core::EachResult<()> {
         crate::backend::helpers::remove_paths_impl_default(self, objs, recursive)
     }
 
@@ -820,16 +825,16 @@ pub trait VectorBackend: HandleBackend {
         objs: &[&Path],
         mode: vfsi_core::api::RemoveMode,
         options: RemoveOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         crate::backend::helpers::remove_paths_with_options_impl_default(self, objs, mode, options)
     }
 
     /// Acquire independent directory objects in one native vector.
-    fn vopen_dirs_impl(&mut self, paths: &[&Path]) -> vfsi_core::VecResult<VfDir> {
+    fn vopen_dirs_impl(&mut self, paths: &[&Path]) -> vfsi_core::EachResult<VfDir> {
         crate::backend::helpers::vopen_dirs_impl_default(self, paths)
     }
 
-    fn open_dir_impl(&mut self, path: &Path) -> VfResult<VfDir> {
+    fn open_dir_impl(&mut self, path: &Path) -> IoResult<VfDir> {
         crate::backend::helpers::open_dir_impl_default(self, path)
     }
 
@@ -837,13 +842,13 @@ pub trait VectorBackend: HandleBackend {
         &mut self,
         dirs: &[&VfDir],
         options: RemoveOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         crate::backend::helpers::remove_dir_contents_handles_with_options_impl_default(
             self, dirs, options,
         )
     }
 
-    fn remove_dir_contents_handle_impl(&mut self, dir: &VfDir) -> VfRes {
+    fn remove_dir_contents_handle_impl(&mut self, dir: &VfDir) -> IoResult<()> {
         crate::backend::helpers::remove_dir_contents_handle_impl_default(self, dir)
     }
 
@@ -851,17 +856,17 @@ pub trait VectorBackend: HandleBackend {
         &mut self,
         dir: &VfDir,
         options: RemoveOptions,
-    ) -> VfRes {
+    ) -> IoResult<()> {
         crate::backend::helpers::remove_dir_contents_handle_with_options_impl_default(
             self, dir, options,
         )
     }
 
-    fn close_dir_impl(&mut self, _dir: &VfDir) -> VfResult<()> {
+    fn close_dir_impl(&mut self, _dir: &VfDir) -> IoResult<()> {
         crate::backend::helpers::close_dir_impl_default(self, _dir)
     }
 
-    fn remove_dir_contents_path_impl(&mut self, dir: &Path) -> VfRes {
+    fn remove_dir_contents_path_impl(&mut self, dir: &Path) -> IoResult<()> {
         crate::backend::helpers::remove_dir_contents_path_impl_default(self, dir)
     }
 
@@ -869,18 +874,18 @@ pub trait VectorBackend: HandleBackend {
         &mut self,
         dir: &Path,
         options: RemoveOptions,
-    ) -> VfRes {
+    ) -> IoResult<()> {
         crate::backend::helpers::remove_dir_contents_path_with_options_impl_default(
             self, dir, options,
         )
     }
 
-    fn ensure_empty_dir_impl(&mut self, dir: &Path) -> VfRes {
+    fn ensure_empty_dir_impl(&mut self, dir: &Path) -> IoResult<()> {
         crate::backend::helpers::ensure_empty_dir_impl_default(self, dir)
     }
 
     // Optional application-data-block writes.
-    fn vwrite_adb_impl(&mut self, patterns: &[Adb]) -> VfResult<Vec<usize>> {
+    fn vwrite_adb_impl(&mut self, patterns: &[Adb]) -> IoResult<Vec<usize>> {
         let _ = (patterns,);
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
@@ -908,7 +913,7 @@ pub(crate) fn bytes_to_path(bytes: Vec<u8>) -> PathBuf {
 pub(crate) fn bytes_to_path(bytes: Vec<u8>) -> PathBuf {
     String::from_utf8_lossy(&bytes).into_owned().into()
 }
-pub(crate) fn translate_open_flags(requests: &[OpenOp]) -> VfResult<Vec<i32>> {
+pub(crate) fn translate_open_flags(requests: &[OpenOp]) -> IoResult<Vec<i32>> {
     requests
         .iter()
         .map(|request| vfsi_core::open_flags_to_libc(request.flags()))

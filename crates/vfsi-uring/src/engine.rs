@@ -9,6 +9,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+use vfsi_core::IoResult;
 use vfsi_core::{FailureState, IoProgress, OpError, OpResult};
 use vfsi_posix::io::{DescriptorIo, OwnedRead, Read, Write};
 
@@ -147,7 +148,7 @@ struct Pending {
 }
 
 impl Engine {
-    pub(crate) fn new(options: Options) -> io::Result<(Self, Telemetry)> {
+    pub(crate) fn new(options: Options) -> IoResult<(Self, Telemetry)> {
         if options.queue_depth.get() > 4096 {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
@@ -204,7 +205,7 @@ impl Engine {
         ))
     }
 
-    fn cached_read(&self, op: &mut Read<'_>, offset: libc::off_t) -> io::Result<usize> {
+    fn cached_read(&self, op: &mut Read<'_>, offset: libc::off_t) -> IoResult<usize> {
         #[cfg(test)]
         {
             let calls = self.cache_read_calls.get();
@@ -241,7 +242,7 @@ impl Engine {
         }
     }
 
-    fn wave(&mut self, mut pending: Vec<Pending>) -> io::Result<Vec<Pending>> {
+    fn wave(&mut self, mut pending: Vec<Pending>) -> IoResult<Vec<Pending>> {
         let Some(ring) = self.ring.as_mut() else {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         };
@@ -688,7 +689,7 @@ impl Engine {
 }
 
 impl DescriptorIo for Engine {
-    fn check_write_admission(&self) -> std::io::Result<()> {
+    fn check_write_admission(&self) -> IoResult<()> {
         if self.ring.is_none() {
             return Err(std::io::Error::from_raw_os_error(libc::EIO));
         }

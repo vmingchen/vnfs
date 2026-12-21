@@ -15,7 +15,7 @@ The following example reads the first 4 KiB of two files under `/data`.
 use vnfs::uring::Uring;
 use vnfs::files::{Vfsi, VfsiExt, OpenOp, OpenFlags, ReadOp};
 
-# fn main() -> vnfs::Result<()> {
+# fn main() -> vnfs::IoResult<()> {
 let fs = Uring::new("/data")?;
 let files = fs.vopen_ops(&[
     OpenOp::new("/file-1", OpenFlags::READ),
@@ -61,7 +61,7 @@ the adaptive prototype explicitly:
 
 ```no_run
 use vnfs::uring::{Options, Uring};
-# fn main() -> vnfs::Result<()> {
+# fn main() -> vnfs::IoResult<()> {
 let options = Options::default().with_cached_reads(true).with_syscall_writes(true);
 let (fs, telemetry) = Uring::with_telemetry("/data", options)?;
 # let _ = (fs, telemetry);

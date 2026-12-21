@@ -14,8 +14,8 @@ use vfsi_core::api::{
 use crate::backend::{HandleBackend, VectorBackend};
 use crate::contracts::{validate_read_into_results, validate_read_results, validate_write_results};
 use crate::{
-    AttrMask, Attrs, Capabilities, DirEntry, FileOperand, OpenFlags, OpenOp, ReadAllOptions,
-    ReadOp, ReadOutput, RemoveOptions, VfDir, VfOffset, VfResult, WriteOp, WriteOutput,
+    AttrMask, Attrs, Capabilities, DirEntry, FileOperand, IoResult, OpenFlags, OpenOp,
+    ReadAllOptions, ReadOp, ReadOutput, RemoveOptions, VfDir, VfOffset, WriteOp, WriteOutput,
 };
 
 fn validate_close_result(result: vfsi_core::OpResult<()>) -> vfsi_core::OpResult<()> {
@@ -101,7 +101,7 @@ impl<F: HandleBackend> FsClient<F> {
         &self,
         roots: &[vfsi_core::internal::TransferRoot<'_>],
         max_path_bytes: usize,
-    ) -> std::result::Result<(), vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         self.inner
             .lock_without_cleanup()
             .map_err(|_| vfsi_core::IndexedError::unattributed(poisoned()))?
@@ -112,7 +112,7 @@ impl<F: HandleBackend> FsClient<F> {
         self.limits
     }
 
-    fn validate_owner(&self, file: &OpenFile<F>, _index: usize) -> VfResult<()> {
+    fn validate_owner(&self, file: &OpenFile<F>, _index: usize) -> IoResult<()> {
         if Arc::ptr_eq(&self.inner, &file.inner) {
             Ok(())
         } else {
@@ -120,7 +120,7 @@ impl<F: HandleBackend> FsClient<F> {
         }
     }
 
-    fn lock(&self) -> VfResult<BackendGuard<'_, F>> {
+    fn lock(&self) -> IoResult<BackendGuard<'_, F>> {
         self.inner.lock().map_err(|_| poisoned())
     }
 
@@ -141,7 +141,7 @@ impl<F: HandleBackend> FsClient<F> {
     /// Attempt queued cleanup in queue order, retaining each unsuccessful target.
     /// Completion states are conservative because scalar cleanup hooks expose no
     /// finer submission knowledge. Ordinary file operations are never replayed.
-    pub fn drain_cleanup_outcomes(&self) -> vfsi_core::VecResult<()> {
+    pub fn drain_cleanup_outcomes(&self) -> vfsi_core::EachResult<()> {
         Ok(self
             .inner
             .lock_without_cleanup()
@@ -158,7 +158,7 @@ impl<F: HandleBackend> FsClient<F> {
 
     /// Drain queued Drop cleanup and report the first failure. Failed targets
     /// remain owned for later cleanup. No new file operation is replayed.
-    pub fn drain_cleanup(&self) -> VfResult<()> {
+    pub fn drain_cleanup(&self) -> IoResult<()> {
         self.inner
             .lock_without_cleanup()
             .map_err(|_| poisoned())?
@@ -167,14 +167,14 @@ impl<F: HandleBackend> FsClient<F> {
 }
 
 impl<F: HandleBackend> FsClient<F> {
-    pub(crate) fn capabilities(&self) -> VfResult<Capabilities> {
+    pub(crate) fn capabilities(&self) -> IoResult<Capabilities> {
         Ok(self.lock()?.capabilities())
     }
 }
 
 impl<F: VectorBackend> FsClient<F> {
     /// Acquire one independent owned handle per successful input.
-    pub(crate) fn vopen_native(&self, requests: &[OpenOp]) -> vfsi_core::VecResult<OpenFile<F>> {
+    pub(crate) fn vopen_native(&self, requests: &[OpenOp]) -> vfsi_core::EachResult<OpenFile<F>> {
         use vfsi_core::OpError;
         vfsi_core::internal::validate_open_requests(requests)?;
         if requests.is_empty() {
@@ -297,7 +297,7 @@ impl<F: VectorBackend> FsClient<F> {
     pub fn vclose_native<'a>(
         &self,
         files: impl IntoIterator<Item = &'a mut OpenFile<F>>,
-    ) -> vfsi_core::VecResult<()>
+    ) -> vfsi_core::EachResult<()>
     where
         F: 'a,
     {
@@ -344,7 +344,7 @@ impl<F: VectorBackend> FsClient<F> {
 
     /// Consume handles after selecting the first error in input order.
     #[doc(hidden)]
-    pub fn vclose_owned(&self, mut files: Vec<OpenFile<F>>) -> Result<(), vfsi_core::IndexedError> {
+    pub fn vclose_owned(&self, mut files: Vec<OpenFile<F>>) -> vfsi_core::VResult<()> {
         let expected = files.len();
         vfsi_core::internal::collect_vec_result(self.vclose_native(&mut files), expected)
             .map(|_| ())

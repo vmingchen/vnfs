@@ -6,7 +6,7 @@
 
 pub use crate::write::WriteRequest;
 
-use crate::VfResult;
+use crate::IoResult;
 
 /// A pathname and its observed metadata for comparing filesystem identities.
 pub type ObservedObject<'a> = (&'a std::path::Path, &'a crate::Attrs);
@@ -24,7 +24,7 @@ pub struct TransferRoot<'a> {
 
 /// Reserve owned read storage without aborting if the caller's configured
 /// byte limit permits a request the allocator cannot satisfy.
-pub fn reserve_read_buffer(length: usize) -> VfResult<Vec<u8>> {
+pub fn reserve_read_buffer(length: usize) -> IoResult<Vec<u8>> {
     let mut data = Vec::new();
     data.try_reserve_exact(length)
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
@@ -32,7 +32,7 @@ pub fn reserve_read_buffer(length: usize) -> VfResult<Vec<u8>> {
 }
 
 /// Allocate initialized storage for backends reading into a mutable slice.
-pub fn zeroed_read_buffer(length: usize) -> VfResult<Vec<u8>> {
+pub fn zeroed_read_buffer(length: usize) -> IoResult<Vec<u8>> {
     let mut data = reserve_read_buffer(length)?;
     data.resize(length, 0);
     Ok(data)
@@ -40,7 +40,7 @@ pub fn zeroed_read_buffer(length: usize) -> VfResult<Vec<u8>> {
 
 /// Reject malformed open flags for the entire batch before routing or I/O.
 /// The native flag translator remains the single source of flag semantics.
-pub fn validate_open_requests(requests: &[crate::OpenOp]) -> VfResult<()> {
+pub fn validate_open_requests(requests: &[crate::OpenOp]) -> IoResult<()> {
     for request in requests {
         crate::open_flags_to_libc(request.flags()).map_err(|error| {
             crate::internal::errors::with_context(error, "vopen", request.path())
@@ -51,7 +51,7 @@ pub fn validate_open_requests(requests: &[crate::OpenOp]) -> VfResult<()> {
 
 /// Validate update values before any I/O and normalize access/modify timestamps.
 /// The returned values let backend conversion reuse the checked timestamps.
-pub fn validate_setattrs<P>(op: &crate::SetAttrsOp<P>) -> VfResult<[Option<(i64, u32)>; 2]> {
+pub fn validate_setattrs<P>(op: &crate::SetAttrsOp<P>) -> IoResult<[Option<(i64, u32)>; 2]> {
     if op.requested_uid() == Some(u32::MAX) || op.requested_gid() == Some(u32::MAX) {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
@@ -62,7 +62,7 @@ pub fn validate_setattrs<P>(op: &crate::SetAttrsOp<P>) -> VfResult<[Option<(i64,
 }
 
 /// Normalize a timestamp to signed seconds and nonnegative nanoseconds.
-pub fn system_time_parts(time: std::time::SystemTime) -> VfResult<(i64, u32)> {
+pub fn system_time_parts(time: std::time::SystemTime) -> IoResult<(i64, u32)> {
     match time.duration_since(std::time::UNIX_EPOCH) {
         Ok(duration) => Ok((
             i64::try_from(duration.as_secs())
@@ -84,7 +84,7 @@ pub fn system_time_parts(time: std::time::SystemTime) -> VfResult<(i64, u32)> {
     }
 }
 /// Legacy strict collection and cleanup for independent native results.
-/// Canonical execution hooks return VecResult; this adapter deliberately
+/// Canonical execution hooks return EachResult; this adapter deliberately
 /// selects one error after execution and does not restore prefix semantics.
 ///
 /// Entry `n` always corresponds to request `n`. The vector may be shorter
@@ -92,7 +92,7 @@ pub fn system_time_parts(time: std::time::SystemTime) -> VfResult<(i64, u32)> {
 #[derive(Debug)]
 pub struct ManyResults<T> {
     requested: usize,
-    results: Vec<Result<T, std::io::Error>>,
+    results: Vec<IoResult<T>>,
 }
 
 impl<T> ManyResults<T> {
@@ -101,7 +101,7 @@ impl<T> ManyResults<T> {
     /// Backends may report a contiguous prefix. Invalid cardinality is kept
     /// so strict collection can report a structured contract error instead
     /// of panicking inside an application process.
-    pub fn new(requested: usize, results: Vec<Result<T, std::io::Error>>) -> Self {
+    pub fn new(requested: usize, results: Vec<IoResult<T>>) -> Self {
         Self { requested, results }
     }
 
@@ -122,11 +122,11 @@ impl<T> ManyResults<T> {
         self.results.len() == self.requested
     }
 
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &Result<T, std::io::Error>> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &IoResult<T>> {
         self.results.iter()
     }
 
-    pub fn into_results(self) -> Vec<Result<T, std::io::Error>> {
+    pub fn into_results(self) -> Vec<IoResult<T>> {
         self.results
     }
 
@@ -134,7 +134,7 @@ impl<T> ManyResults<T> {
     ///
     /// The vector position is authoritative and is attached to the returned
     /// error, regardless of any backend-local index it previously carried.
-    pub fn try_collect(self) -> Result<Vec<T>, crate::IndexedError> {
+    pub fn try_collect(self) -> crate::VResult<Vec<T>> {
         let requested = self.requested;
         let reported = self.results.len();
         if reported > requested {
@@ -159,8 +159,8 @@ impl<T> ManyResults<T> {
     pub fn try_collect_with_cleanup(
         self,
         expected: usize,
-        mut cleanup: impl FnMut(usize, &T) -> VfResult<()>,
-    ) -> Result<Vec<T>, crate::IndexedError> {
+        mut cleanup: impl FnMut(usize, &T) -> IoResult<()>,
+    ) -> crate::VResult<Vec<T>> {
         let declared = self.requested;
         let reported = self.results.len();
         let mut values = Vec::with_capacity(expected.min(reported));
@@ -205,7 +205,7 @@ fn result_count_error(reported: usize, requested: usize) -> crate::IndexedError 
 }
 
 impl<T> IntoIterator for ManyResults<T> {
-    type Item = Result<T, std::io::Error>;
+    type Item = IoResult<T>;
     type IntoIter = std::vec::IntoIter<Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -220,7 +220,7 @@ pub mod faults {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
-    use crate::VfResult;
+    use crate::IoResult;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum OpenFaultPoint {
@@ -396,7 +396,7 @@ pub mod faults {
     }
 
     pub trait FaultInjector: Send + Sync {
-        fn check(&self, point: &OpenFaultPoint) -> VfResult<()>;
+        fn check(&self, point: &OpenFaultPoint) -> IoResult<()>;
     }
 
     /// An ordered, one-shot fault script. A configured fault fires only when
@@ -442,7 +442,7 @@ pub mod faults {
     }
 
     impl FaultInjector for FaultScript {
-        fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+        fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
             self.visited
                 .lock()
                 .expect("fault script poisoned")
@@ -471,14 +471,14 @@ pub use budget::TraversalBudget;
 /// Lossy all-success convenience policy. This never schedules or retries I/O.
 /// Error selection is by input position, not execution/completion order.
 pub fn collect_vec_result<T>(
-    results: crate::VecResult<T>,
+    results: crate::EachResult<T>,
     expected: usize,
-) -> Result<Vec<T>, crate::IndexedError> {
+) -> crate::VResult<Vec<T>> {
     collect_checked(results, expected, |_, value| Ok(value))
 }
 
 /// Extract a single outcome without collecting a second vector.
-pub fn collect_one<T>(results: crate::VecResult<T>) -> crate::VfResult<T> {
+pub fn collect_one<T>(results: crate::EachResult<T>) -> crate::IoResult<T> {
     let mut results = results?;
     if results.len() != 1 {
         return Err(errors::invalid_reply("invalid vector outcome count"));
@@ -490,18 +490,15 @@ pub fn collect_one<T>(results: crate::VecResult<T>) -> crate::VfResult<T> {
 }
 
 /// Check unit-valued replies with the same count and index rules as value batches.
-pub(crate) fn collect_unit(
-    results: crate::VecResult<()>,
-    expected: usize,
-) -> crate::BatchResult<()> {
+pub(crate) fn collect_unit(results: crate::EachResult<()>, expected: usize) -> crate::VResult<()> {
     collect_vec_result(results, expected).map(drop)
 }
 
 pub(crate) fn collect_checked<T, U>(
-    results: crate::VecResult<T>,
+    results: crate::EachResult<T>,
     expected: usize,
-    mut validate: impl FnMut(usize, T) -> crate::VfResult<U>,
-) -> Result<Vec<U>, crate::IndexedError> {
+    mut validate: impl FnMut(usize, T) -> crate::IoResult<U>,
+) -> crate::VResult<Vec<U>> {
     let results = results.map_err(crate::IndexedError::unattributed)?;
     if results.len() != expected {
         return Err(crate::IndexedError::unattributed(
@@ -523,7 +520,7 @@ pub(crate) fn collect_checked<T, U>(
 /// slots, quarantine ambiguous excess output, and classify an outer rejection
 /// as unattempted work. Whole-call structural rejection stays with the caller.
 pub fn vec_result_slots<T>(
-    result: crate::VecResult<T>,
+    result: crate::EachResult<T>,
     expected: usize,
 ) -> Vec<crate::OpResult<T>> {
     use crate::OpError;
@@ -554,7 +551,7 @@ pub fn vec_result_slots<T>(
 /// Normalize synchronization outcomes and restore handles rejected before
 /// dispatch. Rejections must be in input order with distinct original indices.
 pub fn sync_result_slots(
-    outcomes: crate::VecResult<()>,
+    outcomes: crate::EachResult<()>,
     submitted: usize,
     rejected: Vec<(usize, crate::OpError)>,
     mut context: impl FnMut(usize, crate::OpError) -> crate::OpError,
@@ -622,8 +619,11 @@ pub fn valid_write_prefix(offset: crate::VfOffset, length: usize, written: usize
 /// are isolated before dispatch, so they do not suppress valid sibling reads.
 pub fn read_with_owned_buffers(
     reads: &[crate::ReadOp],
-    dispatch: impl FnOnce(&[crate::ReadOp], &mut [&mut [u8]]) -> crate::VecResult<crate::ReadIntoResult>,
-) -> crate::VecResult<crate::ReadOutput> {
+    dispatch: impl FnOnce(
+        &[crate::ReadOp],
+        &mut [&mut [u8]],
+    ) -> crate::EachResult<crate::ReadIntoResult>,
+) -> crate::EachResult<crate::ReadOutput> {
     use crate::{IoProgress, OpError, ReadOutput, VfOffset};
     let mut storage = Vec::with_capacity(reads.len());
     let mut admitted = Vec::new();
@@ -852,7 +852,7 @@ pub fn validate_copy_paths(pair: &crate::ExtentPair) -> crate::OpResult<()> {
 }
 
 /// Validate directory-only syntax against the type returned by GETATTR.
-pub fn validate_attr_path(attr: &crate::VfAttrs) -> std::io::Result<()> {
+pub fn validate_attr_path(attr: &crate::VfAttrs) -> IoResult<()> {
     if attr.ftype != crate::VfType::Directory
         && attr
             .file

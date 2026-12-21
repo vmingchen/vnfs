@@ -249,7 +249,7 @@ unsafe fn cursor_snapshot<const IDS: bool>(
         // separately only when the caller requested scoped identities.
         let mut identities = IDS.then(Vec::new);
         let mut names = ListingNames::default();
-        let snapshot = (|| -> Result<Vec<Row>, std::io::Error> {
+        let snapshot = (|| -> IoResult<Vec<Row>> {
             let mut backend = lock_or_io(&fs.fs)?;
             let width = backend
                 .directory_page_batch_size()

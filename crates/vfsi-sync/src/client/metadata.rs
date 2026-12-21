@@ -8,7 +8,7 @@ impl<F: HandleBackend> FsClient<F> {
         &self,
         files: &[&OpenFile<F>],
         mode: vfsi_core::api::SyncMode,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.vfsync_projected_native(files, mode, |file| *file)
     }
 
@@ -20,7 +20,7 @@ impl<F: HandleBackend> FsClient<F> {
         files: &'a [P],
         mode: vfsi_core::api::SyncMode,
         project: impl Fn(&'a P) -> &'a OpenFile<F>,
-    ) -> vfsi_core::VecResult<()>
+    ) -> vfsi_core::EachResult<()>
     where
         F: 'a,
     {
@@ -70,7 +70,7 @@ impl<F: HandleBackend> FsClient<F> {
     pub(crate) fn vstatfs_native<P: vfsi_core::AsTarget<OpenFile<F>>>(
         &self,
         targets: &[P],
-    ) -> vfsi_core::VecResult<crate::FilesystemStats> {
+    ) -> vfsi_core::EachResult<crate::FilesystemStats> {
         self.vstatfs_projected_native(targets, |target| target.as_target())
     }
 
@@ -80,7 +80,7 @@ impl<F: HandleBackend> FsClient<F> {
         &self,
         targets: &'a [P],
         project: impl Fn(&'a P) -> vfsi_core::Target<'a, OpenFile<F>>,
-    ) -> vfsi_core::VecResult<crate::FilesystemStats>
+    ) -> vfsi_core::EachResult<crate::FilesystemStats>
     where
         F: 'a,
     {
@@ -144,7 +144,7 @@ impl<F: HandleBackend> FsClient<F> {
     pub(crate) fn vsetattrs_native<P: vfsi_core::AsTarget<OpenFile<F>>>(
         &self,
         updates: &[vfsi_core::SetAttrsOp<P>],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.vsetattrs_projected_native(updates, |target| target.as_target())
     }
 
@@ -154,7 +154,7 @@ impl<F: HandleBackend> FsClient<F> {
         &self,
         updates: &'a [vfsi_core::SetAttrsOp<P>],
         project: impl Fn(&'a P) -> vfsi_core::Target<'a, OpenFile<F>>,
-    ) -> vfsi_core::VecResult<()>
+    ) -> vfsi_core::EachResult<()>
     where
         F: 'a,
     {
@@ -238,7 +238,7 @@ impl<F: VectorBackend> FsClient<F> {
         parent: &Path,
         name: &std::ffi::OsStr,
         fields: AttrMask,
-    ) -> VfResult<Option<Attrs>> {
+    ) -> IoResult<Option<Attrs>> {
         if Path::new(name).file_name() != Some(name) {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
@@ -255,7 +255,7 @@ impl<F: VectorBackend> FsClient<F> {
         targets: &[P],
         fields: AttrMask,
         follow: bool,
-    ) -> vfsi_core::VecResult<Attrs> {
+    ) -> vfsi_core::EachResult<Attrs> {
         self.vgetattrs_projected_native(targets, fields, follow, |target| target.as_target())
     }
 
@@ -267,7 +267,7 @@ impl<F: VectorBackend> FsClient<F> {
         fields: AttrMask,
         follow: bool,
         project: impl Fn(&'a P) -> vfsi_core::Target<'a, OpenFile<F>>,
-    ) -> vfsi_core::VecResult<Attrs>
+    ) -> vfsi_core::EachResult<Attrs>
     where
         F: 'a,
     {

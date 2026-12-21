@@ -16,7 +16,7 @@ pub(super) struct PathReadRecovery {
 }
 
 impl PathReadRecovery {
-    pub(super) fn reattach(&mut self, backend: &mut SmbVecFs) -> VfRes {
+    pub(super) fn reattach(&mut self, backend: &mut SmbVecFs) -> IoResult<()> {
         if let Some(cause) = &self.failed_reattachment {
             return Err(from_shared(cause));
         }
@@ -45,7 +45,7 @@ impl SmbVecFs {
         username: &str,
         password: &str,
         domain: &str,
-    ) -> VfResult<Self> {
+    ) -> IoResult<Self> {
         Self::connect_with_options(
             server,
             share,
@@ -68,7 +68,7 @@ impl SmbVecFs {
         password: &str,
         domain: &str,
         options: SmbConnectOptions,
-    ) -> VfResult<Self> {
+    ) -> IoResult<Self> {
         if server.is_empty() || share.is_empty() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -169,7 +169,7 @@ impl SmbVecFs {
             )
     }
 
-    pub(super) fn reconnect_share(&mut self) -> VfRes {
+    pub(super) fn reconnect_share(&mut self) -> IoResult<()> {
         // The SDK cools down failed session revival. Successful revival
         // followed by failed TREE_CONNECT needs the same protection across
         // separate OPEN cohorts and directory pages on this backend.
@@ -220,11 +220,11 @@ impl SmbVecFs {
     ///
     /// `Drop` performs the same cleanup on a best-effort basis when callers do
     /// not need the result.
-    pub fn shutdown(mut self) -> VfResult<()> {
+    pub fn shutdown(mut self) -> IoResult<()> {
         self.shutdown_inner()
     }
 
-    pub(super) fn shutdown_inner(&mut self) -> VfResult<()> {
+    pub(super) fn shutdown_inner(&mut self) -> IoResult<()> {
         if self.disconnected {
             return Ok(());
         }
@@ -289,7 +289,7 @@ impl SmbVecFs {
     }
 
     #[cfg(feature = "test-faults")]
-    pub(super) fn inject_open_fault(&self, point: OpenFaultPoint) -> VfResult<()> {
+    pub(super) fn inject_open_fault(&self, point: OpenFaultPoint) -> IoResult<()> {
         self.fault_injector
             .as_ref()
             .map_or(Ok(()), |injector| injector.check(&point))
@@ -303,7 +303,7 @@ impl SmbVecFs {
             .dialect
     }
 
-    pub(super) fn path_string(&self, path: &Path) -> VfResult<String> {
+    pub(super) fn path_string(&self, path: &Path) -> IoResult<String> {
         if path_bytes(path).contains(&0) {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
@@ -312,7 +312,7 @@ impl SmbVecFs {
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EILSEQ))
     }
 
-    pub(super) fn live_file(&self, fd: Fd) -> VfResult<&SmbOpen> {
+    pub(super) fn live_file(&self, fd: Fd) -> IoResult<&SmbOpen> {
         let open = self
             .open_files
             .get(&fd)
@@ -326,7 +326,7 @@ impl SmbVecFs {
         Ok(open)
     }
 
-    pub(super) fn file_path(&self, file: &FileOperand) -> VfResult<PathBuf> {
+    pub(super) fn file_path(&self, file: &FileOperand) -> IoResult<PathBuf> {
         match file {
             // A retained handle has no namespace path. Handle operations use
             // live_file to address the original object.
@@ -342,11 +342,11 @@ impl SmbVecFs {
         }
     }
 
-    pub(super) fn local_path_string(&self, path: &Path) -> VfResult<String> {
+    pub(super) fn local_path_string(&self, path: &Path) -> IoResult<String> {
         self.path_string(&self.abs_path(path))
     }
 
-    pub(super) fn insert_open_file(&mut self, open: SmbOpen) -> VfResult<Fd> {
+    pub(super) fn insert_open_file(&mut self, open: SmbOpen) -> IoResult<Fd> {
         vfsi_core::insert_fd_unreserved(&mut self.next_fd, &mut self.open_files, open, |fd| {
             self.close_receipts.contains(&fd)
         })
@@ -363,7 +363,7 @@ impl SmbVecFs {
         pending
     }
 
-    pub(super) fn drain_deferred_closes(&mut self) -> VfResult<()> {
+    pub(super) fn drain_deferred_closes(&mut self) -> IoResult<()> {
         let pending = self.take_cleanup_owners();
         let mut first = None;
         for mut owner in pending {
@@ -391,7 +391,7 @@ impl SmbVecFs {
         }
     }
 
-    pub(super) fn open_request(&self, path: &str, flags: i32) -> VfResult<CreateRequest> {
+    pub(super) fn open_request(&self, path: &str, flags: i32) -> IoResult<CreateRequest> {
         let access_mode = flags & libc::O_ACCMODE;
         let readable = access_mode != libc::O_WRONLY;
         let writable = access_mode != libc::O_RDONLY;
@@ -437,7 +437,7 @@ impl SmbVecFs {
         })
     }
 
-    pub(super) fn raw_open(&mut self, path: &str, flags: i32) -> VfResult<(FileId, u64)> {
+    pub(super) fn raw_open(&mut self, path: &str, flags: i32) -> IoResult<(FileId, u64)> {
         let response = self
             .open_response_outcome(path, flags)
             .map_err(OpError::into_cause)?;
@@ -469,7 +469,7 @@ impl SmbVecFs {
         &self,
         frame: &smb2::client::Frame,
         _index: usize,
-    ) -> VfResult<CreateResponse> {
+    ) -> IoResult<CreateResponse> {
         protocol::decode_standalone_create(frame, |body| {
             #[cfg(feature = "test-faults")]
             if self
@@ -490,13 +490,13 @@ impl SmbVecFs {
     }
 
     #[cfg(all(test, feature = "test-faults"))]
-    pub(super) fn raw_close(&mut self, file_id: FileId) -> VfResult<()> {
+    pub(super) fn raw_close(&mut self, file_id: FileId) -> IoResult<()> {
         self.runtime
             .block_on(self.tree.close_file(file_id))
             .map_err(vfsi_core::OpError::into_cause)
     }
 
-    pub(super) fn close_temporary_handle(&mut self, file_id: FileId) -> VfResult<()> {
+    pub(super) fn close_temporary_handle(&mut self, file_id: FileId) -> IoResult<()> {
         self.close_temporary_handle_outcome(file_id)
             .map_err(vfsi_core::OpError::into_cause)
     }

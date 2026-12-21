@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::Result as IoResult;
 use std::net::SocketAddr;
 use std::os::fd::IntoRawFd;
 use std::path::PathBuf;
@@ -1350,7 +1351,7 @@ unsafe extern "C" fn accept(xprt: *mut SVCXPRT) -> xprt_stat {
     xprt_stat_XPRT_IDLE
 }
 
-fn reserve_descriptors() -> std::io::Result<()> {
+fn reserve_descriptors() -> IoResult<()> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -1386,7 +1387,7 @@ impl Drop for RpcbindRegistration {
     }
 }
 
-fn termination_signals() -> std::io::Result<libc::sigset_t> {
+fn termination_signals() -> IoResult<libc::sigset_t> {
     // SAFETY: sigemptyset initializes the set and these calls use it only on
     // this thread, before any NTIRPC workers inherit its signal mask.
     unsafe {

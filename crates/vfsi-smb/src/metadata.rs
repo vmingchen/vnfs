@@ -49,7 +49,7 @@ impl SmbVecFs {
     pub(super) fn query_handle_info(
         &mut self,
         file_id: FileId,
-    ) -> VfResult<smb2::client::FileInfo> {
+    ) -> IoResult<smb2::client::FileInfo> {
         let requests =
             [(FILE_BASIC_INFORMATION, 40), (5, 24)].map(|(class, length)| QueryInfoRequest {
                 info_type: smb2::msg::query_info::InfoType::File,
@@ -81,7 +81,7 @@ impl SmbVecFs {
         handle_info(&basic.output_buffer, &standard.output_buffer)
     }
 
-    pub(super) fn file_end_of_file(size: u64) -> VfResult<i64> {
+    pub(super) fn file_end_of_file(size: u64) -> IoResult<i64> {
         // MS-FSCC FILE_END_OF_FILE_INFORMATION accepts only nonnegative signed offsets.
         i64::try_from(size).map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))
     }
@@ -107,7 +107,7 @@ impl SmbVecFs {
         Ok(())
     }
 
-    pub(super) fn filetime_value(seconds: i64, nanoseconds: u32) -> VfResult<u64> {
+    pub(super) fn filetime_value(seconds: i64, nanoseconds: u32) -> IoResult<u64> {
         if nanoseconds >= 1_000_000_000 {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -229,7 +229,7 @@ impl SmbVecFs {
         }
     }
 
-    pub(super) fn client_stat(&mut self, path: &str) -> VfResult<smb2::client::FileInfo> {
+    pub(super) fn client_stat(&mut self, path: &str) -> IoResult<smb2::client::FileInfo> {
         self.client_stat_with_recovery(path, &mut connection::PathReadRecovery::default())
     }
 
@@ -237,7 +237,7 @@ impl SmbVecFs {
         &mut self,
         path: &str,
         recovery: &mut connection::PathReadRecovery,
-    ) -> VfResult<smb2::client::FileInfo> {
+    ) -> IoResult<smb2::client::FileInfo> {
         let mut connection = self.client.connection().clone();
         let info = match self.runtime.block_on(self.tree.stat(&mut connection, path)) {
             Err(error) if self.can_recover_path_read(&error) => {
@@ -254,7 +254,7 @@ impl SmbVecFs {
         &mut self,
         path: &str,
         info: smb2::client::FileInfo,
-    ) -> VfResult<smb2::client::FileInfo> {
+    ) -> IoResult<smb2::client::FileInfo> {
         if info.attributes.0 & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
             return Ok(info);
         }

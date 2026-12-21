@@ -217,5 +217,3 @@ pub use standard::{native_status, transport_kind};
 
 mod indexed;
 pub use indexed::IndexedError;
-pub type VfResult<T> = std::io::Result<T>;
-pub type VfRes = VfResult<()>;

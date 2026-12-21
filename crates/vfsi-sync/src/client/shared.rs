@@ -22,7 +22,7 @@ pub(super) enum CleanupTarget {
 }
 struct PendingClose<F> {
     target: CleanupTarget,
-    close: fn(&mut F, &CleanupTarget) -> VfResult<()>,
+    close: fn(&mut F, &CleanupTarget) -> IoResult<()>,
 }
 
 /// The cleanup queue has a separate short-held lock: handle Drop never waits
@@ -47,7 +47,7 @@ impl<F: HandleBackend> SharedBackend<F> {
     pub(super) fn defer(
         &self,
         target: CleanupTarget,
-        close: fn(&mut F, &CleanupTarget) -> VfResult<()>,
+        close: fn(&mut F, &CleanupTarget) -> IoResult<()>,
     ) {
         self.pending
             .lock()
@@ -171,7 +171,7 @@ impl<F: HandleBackend> std::ops::DerefMut for BackendGuard<'_, F> {
     }
 }
 impl<F: HandleBackend> BackendGuard<'_, F> {
-    pub(super) fn drain_cleanup(&mut self) -> VfResult<()> {
+    pub(super) fn drain_cleanup(&mut self) -> IoResult<()> {
         let outcomes = self.drain_cleanup_outcomes();
         let count = outcomes.len();
         vfsi_core::internal::collect_vec_result(Ok(outcomes), count)

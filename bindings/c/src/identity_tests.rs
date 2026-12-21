@@ -111,7 +111,7 @@ impl HandleBackend for IdentityBackend {
         &mut self,
         files: &[FileOperand],
         _mode: vfsi_sync::api::SyncMode,
-    ) -> vfsi_sync::VecResult<()> {
+    ) -> vfsi_sync::EachResult<()> {
         Ok(files
             .iter()
             .map(|file| {
@@ -120,13 +120,13 @@ impl HandleBackend for IdentityBackend {
             })
             .collect())
     }
-    fn sync_data(&mut self, _: &FileOperand) -> Result<(), std::io::Error> {
+    fn sync_data(&mut self, _: &FileOperand) -> IoResult<()> {
         unreachable!()
     }
-    fn open_impl(&mut self, _: &vfsi_sync::OpenOp) -> Result<FileOperand, std::io::Error> {
+    fn open_impl(&mut self, _: &vfsi_sync::OpenOp) -> IoResult<FileOperand> {
         unreachable!()
     }
-    fn vclose_impl(&mut self, files: &[vfsi_sync::FileOperand]) -> vfsi_sync::VecResult<()> {
+    fn vclose_impl(&mut self, files: &[vfsi_sync::FileOperand]) -> vfsi_sync::EachResult<()> {
         Ok(files
             .iter()
             .map(|file| {
@@ -136,32 +136,29 @@ impl HandleBackend for IdentityBackend {
             .collect())
     }
 
-    fn close_impl(&mut self, _: &FileOperand) -> Result<(), std::io::Error> {
+    fn close_impl(&mut self, _: &FileOperand) -> IoResult<()> {
         Ok(())
     }
-    fn read_impl(&mut self, _: &ReadOp) -> Result<vfsi_sync::ReadOutput, std::io::Error> {
+    fn read_impl(&mut self, _: &ReadOp) -> IoResult<vfsi_sync::ReadOutput> {
         unreachable!()
     }
-    fn write_impl(
-        &mut self,
-        _: WriteOp<&FileOperand, &[u8]>,
-    ) -> Result<vfsi_sync::WriteOutput, std::io::Error> {
+    fn write_impl(&mut self, _: WriteOp<&FileOperand, &[u8]>) -> IoResult<vfsi_sync::WriteOutput> {
         unreachable!()
     }
-    fn seek_impl(&mut self, _: &FileOperand, _: std::io::SeekFrom) -> Result<u64, std::io::Error> {
+    fn seek_impl(&mut self, _: &FileOperand, _: std::io::SeekFrom) -> IoResult<u64> {
         unreachable!()
     }
     fn metadata_impl(
         &mut self,
         _: vfsi_sync::Target<'_, FileOperand>,
         _: vfsi_sync::api::AttrsOptions,
-    ) -> Result<VfAttrs, std::io::Error> {
+    ) -> IoResult<VfAttrs> {
         unreachable!()
     }
     fn set_attributes_impl(
         &mut self,
         _: &vfsi_sync::SetAttrsOp<vfsi_sync::Target<'_, FileOperand>>,
-    ) -> Result<(), std::io::Error> {
+    ) -> IoResult<()> {
         unreachable!()
     }
 }
@@ -171,7 +168,7 @@ impl VectorBackend for IdentityBackend {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         if paths.len() != flags.len() || paths.len() != modes.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -191,10 +188,10 @@ impl VectorBackend for IdentityBackend {
             .collect())
     }
 
-    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
+    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::EachResult<vfsi_sync::ReadOutput> {
         unreachable!()
     }
-    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_sync::VecResult<()> {
+    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_sync::EachResult<()> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         if self.failure {
             return Err(vfsi_core::internal::errors::transport(
@@ -243,7 +240,7 @@ impl VectorBackend for IdentityBackend {
         fields: AttrMask,
         max: usize,
         recursive: bool,
-    ) -> Result<Vec<VfAttrs>, std::io::Error> {
+    ) -> IoResult<Vec<VfAttrs>> {
         let mut rows = Vec::new();
         self.vlistdirs_impl(&[dir], fields, max, recursive, &mut |attrs, _| {
             rows.push(attrs.clone());
@@ -259,7 +256,7 @@ impl VectorBackend for IdentityBackend {
         _: usize,
         _: bool,
         cb: &mut dyn FnMut(&VfAttrs, &Path) -> bool,
-    ) -> Result<(), vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         for dir in dirs {
             let attrs = VfAttrs {
@@ -276,7 +273,7 @@ impl VectorBackend for IdentityBackend {
         }
         Ok(())
     }
-    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_sync::VecResult<()> {
+    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_sync::EachResult<()> {
         self.vgetattrs_impl(attrs)
     }
 }

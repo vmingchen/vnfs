@@ -1,5 +1,5 @@
 use super::{Delivery, DeliveryHistory, DirectoryListing, Path, Vfsi};
-use crate::api::Result;
+use crate::api::IoResult;
 
 pub(super) fn checked_pages<
     F: Vfsi + ?Sized,
@@ -9,8 +9,8 @@ pub(super) fn checked_pages<
     fs: &F,
     paths: &[P],
     options: crate::api::ListDirOptions,
-    mut callback: impl FnMut(usize, DirectoryListing) -> Result<C>,
-) -> (bool, crate::VecResult<crate::api::TraversalCompletion>) {
+    mut callback: impl FnMut(usize, DirectoryListing) -> IoResult<C>,
+) -> (bool, crate::EachResult<crate::api::TraversalCompletion>) {
     if paths.is_empty() {
         return (false, Ok(Vec::new()));
     }
@@ -83,7 +83,7 @@ pub(super) fn checked_pages<
 pub(super) struct ShallowListings {
     pub(super) pages: Vec<Option<DirectoryListing>>,
     pub(super) delivered: bool,
-    pub(super) outcomes: crate::VecResult<crate::api::TraversalCompletion>,
+    pub(super) outcomes: crate::EachResult<crate::api::TraversalCompletion>,
 }
 
 pub(super) fn shallow_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
@@ -120,7 +120,7 @@ pub(super) fn shallow_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
 pub(super) fn complete_listing(
     completion: crate::api::TraversalCompletion,
     page: Option<DirectoryListing>,
-) -> Result<DirectoryListing> {
+) -> IoResult<DirectoryListing> {
     page.filter(|_| completion == crate::api::TraversalCompletion::Complete)
         .ok_or_else(|| {
             crate::internal::errors::invalid_reply("incomplete collected directory traversal")
@@ -131,7 +131,7 @@ pub(super) fn collect_shallow<F: Vfsi + ?Sized, P: AsRef<Path>>(
     fs: &F,
     paths: &[P],
     options: crate::api::ListDirOptions,
-) -> std::result::Result<Vec<DirectoryListing>, crate::IndexedError> {
+) -> crate::VResult<Vec<DirectoryListing>> {
     // Strict helpers select backend errors before checking for missing pages.
     let ShallowListings {
         pages, outcomes, ..
@@ -162,7 +162,7 @@ pub(super) fn collect_trees(
     paths: &[impl AsRef<Path>],
     options: crate::api::ListDirOptions,
     trees: &mut [Vec<DirectoryListing>],
-) -> crate::BatchResult<()> {
+) -> crate::VResult<()> {
     use crate::VfsiExt;
     let options = options.walk_options(fs.limits());
     let mut budget = crate::internal::TraversalBudget::new(

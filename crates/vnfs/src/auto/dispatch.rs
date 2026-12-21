@@ -21,14 +21,14 @@ impl Auto {
     /// handles retained after their mount disappears. This also retires cached
     /// sessions for removed mounts and may wait for their teardown RPCs.
     /// No new connections are created; failed targets retain cleanup ownership.
-    pub fn drain_cleanup(&self) -> VfResult<()> {
+    pub fn drain_cleanup(&self) -> IoResult<()> {
         self.drain_cleanup_with_mounts(|| routing::read_mount_table(false, false))
     }
 
     pub(super) fn drain_cleanup_with_mounts(
         &self,
-        snapshot: impl FnOnce() -> VfResult<MountTable>,
-    ) -> VfResult<()> {
+        snapshot: impl FnOnce() -> IoResult<MountTable>,
+    ) -> IoResult<()> {
         let (routes, obsolete) = {
             let active = self
                 .connections
@@ -106,7 +106,7 @@ impl Auto {
     pub(crate) fn vopen_dirs_impl<P: AsRef<Path>>(
         &self,
         paths: &[P],
-    ) -> vfsi_core::VecResult<AutoDir> {
+    ) -> vfsi_core::EachResult<AutoDir> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -123,7 +123,7 @@ impl Auto {
         &self,
         paths: &[&Path],
         resolved: &[Resolved],
-    ) -> vfsi_core::VecResult<AutoDir> {
+    ) -> vfsi_core::EachResult<AutoDir> {
         let mut output = Vec::with_capacity(paths.len());
         let mut start = 0;
         while start < paths.len() {
@@ -162,7 +162,7 @@ impl Auto {
         &self,
         dirs: &[&AutoDir],
         options: crate::RemoveOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         if dirs.is_empty() {
             return Ok(Vec::new());
@@ -225,7 +225,7 @@ impl Auto {
 
     /// Common routed capabilities. Server-copy acceleration is route-specific
     /// and is not advertised as a guarantee for the whole namespace.
-    pub(crate) fn capabilities_impl(&self) -> VfResult<crate::Capabilities> {
+    pub(crate) fn capabilities_impl(&self) -> IoResult<crate::Capabilities> {
         self.mounted.capabilities().map(|caps| {
             caps & !(crate::Capabilities::RENAME_NOREPLACE | crate::Capabilities::RENAME_EXCHANGE)
         })
@@ -236,7 +236,7 @@ impl Auto {
     pub(crate) fn vsymlink_impl<P: AsRef<Path>, Q: AsRef<Path>>(
         &self,
         pairs: &[(P, Q)],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.mounted.vsymlink_each(pairs)
     }
 
@@ -244,7 +244,7 @@ impl Auto {
     pub(crate) fn vreadlink_impl<P: AsRef<Path>>(
         &self,
         paths: &[P],
-    ) -> vfsi_core::VecResult<std::path::PathBuf> {
+    ) -> vfsi_core::EachResult<std::path::PathBuf> {
         self.mounted.vread_link_each(paths)
     }
 
@@ -253,7 +253,7 @@ impl Auto {
     pub(crate) fn vhardlink_impl<P: AsRef<Path>, Q: AsRef<Path>>(
         &self,
         pairs: &[(P, Q)],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         if pairs.is_empty() {
             return Ok(Vec::new());
@@ -300,7 +300,7 @@ impl Auto {
     pub(crate) fn vstatfs_impl<P: vfsi_core::AsTarget<AutoFile>>(
         &self,
         inputs: &[P],
-    ) -> vfsi_core::VecResult<crate::FilesystemStats> {
+    ) -> vfsi_core::EachResult<crate::FilesystemStats> {
         self.query_targets(
             inputs,
             "vstatfs",
@@ -313,7 +313,7 @@ impl Auto {
     pub(crate) fn vsetattrs_impl<P: vfsi_core::AsTarget<AutoFile>>(
         &self,
         updates: &[crate::SetAttrsOp<P>],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::{OpError, Target};
         if updates.is_empty() {
             return Ok(Vec::new());
@@ -403,7 +403,7 @@ impl Auto {
         parent: &Path,
         name: &std::ffi::OsStr,
         fields: vfsi_core::api::Attributes,
-    ) -> Option<VfResult<crate::Attrs>> {
+    ) -> Option<IoResult<crate::Attrs>> {
         let resolved = self.resolve_directory_page(parent, &self.routing_mounts(true), None);
         match resolved.route {
             Route::Posix => self
@@ -421,7 +421,7 @@ impl Auto {
         &self,
         inputs: &[P],
         options: crate::AttrsOptions,
-    ) -> vfsi_core::VecResult<crate::Attrs> {
+    ) -> vfsi_core::EachResult<crate::Attrs> {
         self.query_targets(
             inputs,
             "vgetattrs",
@@ -436,9 +436,9 @@ impl Auto {
         &self,
         inputs: &[P],
         operation: &'static str,
-        local: impl Fn(&[vfsi_core::Target<'_, OpenFile<PosixBackend>>]) -> vfsi_core::VecResult<T>,
-        direct: impl Fn(&NfsClient, &[vfsi_core::Target<'_, NfsFile>]) -> vfsi_core::VecResult<T>,
-    ) -> vfsi_core::VecResult<T> {
+        local: impl Fn(&[vfsi_core::Target<'_, OpenFile<PosixBackend>>]) -> vfsi_core::EachResult<T>,
+        direct: impl Fn(&NfsClient, &[vfsi_core::Target<'_, NfsFile>]) -> vfsi_core::EachResult<T>,
+    ) -> vfsi_core::EachResult<T> {
         use vfsi_core::{OpError, Target};
         let mut output: Vec<Option<vfsi_core::OpResult<T>>> =
             (0..inputs.len()).map(|_| None).collect();
@@ -538,7 +538,7 @@ impl Auto {
         &self,
         files: &[&AutoFile],
         mode: crate::SyncMode,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         let mut output: Vec<_> = files
             .iter()
@@ -616,7 +616,7 @@ impl Auto {
     pub(crate) fn vmkdir_impl<P: AsRef<Path>>(
         &self,
         paths: &[crate::CreateDirOp<P>],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         if paths.is_empty() {
             return Ok(Vec::new());
@@ -680,7 +680,7 @@ impl Auto {
         paths: &[P],
         mode: vfsi_core::api::RemoveMode,
         options: crate::RemoveOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -737,7 +737,7 @@ impl Auto {
         &self,
         pairs: &[(P, Q)],
         options: vfsi_core::api::CopyOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
@@ -822,14 +822,14 @@ impl Auto {
         )
     }
 
-    pub(crate) fn directory_page_batch_size(&self, paths: &[&Path]) -> VfResult<usize> {
+    pub(crate) fn directory_page_batch_size(&self, paths: &[&Path]) -> IoResult<usize> {
         self.directory_page_capacity(paths.iter().map(|&path| (path, None)))
     }
 
     fn directory_page_capacity<'a>(
         &self,
         mut candidates: impl Iterator<Item = (&'a Path, Option<&'a vfsi_sync::DirPageCursor>)>,
-    ) -> VfResult<usize> {
+    ) -> IoResult<usize> {
         let Some((path, cursor)) = candidates.next() else {
             return Ok(1);
         };
@@ -868,7 +868,7 @@ impl Auto {
         page_size: usize,
         max_entries: usize,
         symlinks: impl Into<vfsi_sync::backend::DirectorySymlinkPolicy>,
-    ) -> vfsi_core::VecResult<vfsi_sync::DirectoryPage> {
+    ) -> vfsi_core::EachResult<vfsi_sync::DirectoryPage> {
         use vfsi_core::OpError;
         let symlinks = symlinks.into();
         if paths.len() != cursors.len() || page_size == 0 {
@@ -1073,7 +1073,7 @@ impl Auto {
         &self,
         paths: &[P],
         options: crate::ReadAllOptions,
-    ) -> vfsi_core::VecResult<Vec<u8>> {
+    ) -> vfsi_core::EachResult<Vec<u8>> {
         let paths: Vec<_> = paths.iter().map(AsRef::as_ref).collect();
         let mounts = self.routing_mounts(false);
         let resolved: Vec<_> = paths
@@ -1132,7 +1132,7 @@ impl Auto {
         Ok(output)
     }
 
-    pub(crate) fn vopen_impl(&self, requests: &[OpenOp]) -> vfsi_core::VecResult<AutoFile> {
+    pub(crate) fn vopen_impl(&self, requests: &[OpenOp]) -> vfsi_core::EachResult<AutoFile> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
@@ -1146,7 +1146,7 @@ impl Auto {
         &self,
         requests: &[OpenOp],
         resolved: &[Resolved],
-    ) -> vfsi_core::VecResult<AutoFile> {
+    ) -> vfsi_core::EachResult<AutoFile> {
         let mut output = Vec::with_capacity(requests.len());
         let mut start = 0;
         while start < requests.len() {
@@ -1188,7 +1188,7 @@ impl Auto {
         Ok(output)
     }
 
-    fn check_owner(&self, file: &AutoFile, _index: usize) -> VfResult<()> {
+    fn check_owner(&self, file: &AutoFile, _index: usize) -> IoResult<()> {
         if !Arc::ptr_eq(&self.owner, &file.owner) {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -1200,7 +1200,7 @@ impl Auto {
         &self,
         ops: impl IntoIterator<Item = crate::ReadOp<'a, AutoFile>>,
         options: crate::ReadOptions,
-    ) -> vfsi_core::VecResult<crate::ReadOutput> {
+    ) -> vfsi_core::EachResult<crate::ReadOutput> {
         crate::read::consume_ops(
             ops,
             options.max_total_bytes_or(self.limits.max_read_bytes()),
@@ -1222,7 +1222,7 @@ impl Auto {
         &self,
         requests: &[crate::ReadRequest<'_, AutoRead<'_>>],
         budget: usize,
-    ) -> vfsi_core::VecResult<ReadOutput> {
+    ) -> vfsi_core::EachResult<ReadOutput> {
         if requests.iter().all(|request| request.range_ref().is_some()) {
             return self.vread_with_limit_projected_native(requests, budget, |request| {
                 request.range_ref().expect("checked range requests")
@@ -1248,7 +1248,7 @@ impl Auto {
         requests: &[T],
         max_bytes: usize,
         project: impl for<'r> Fn(&'r T) -> &'r AutoRead<'a>,
-    ) -> vfsi_core::VecResult<ReadOutput> {
+    ) -> vfsi_core::EachResult<ReadOutput> {
         use vfsi_core::OpError;
         let mut requested = 0usize;
         let mut output: Vec<_> = (0..requests.len()).map(|_| None).collect();
@@ -1334,7 +1334,7 @@ impl Auto {
         &self,
         requests: &mut [AutoReadInto<'_>],
         max_bytes: usize,
-    ) -> vfsi_core::VecResult<ReadIntoResult> {
+    ) -> vfsi_core::EachResult<ReadIntoResult> {
         use vfsi_core::OpError;
         let mut requested = 0usize;
         let mut output: Vec<_> = (0..requests.len()).map(|_| None).collect();
@@ -1425,14 +1425,14 @@ impl Auto {
     pub(crate) fn write_partial_native(
         &self,
         requests: &[crate::WriteOp<'_, AutoFile>],
-    ) -> vfsi_core::VecResult<WriteOutput> {
+    ) -> vfsi_core::EachResult<WriteOutput> {
         self.write_vector(requests, false)
     }
 
     pub(crate) fn write_complete(
         &self,
         requests: &[crate::WriteOp<'_, AutoFile>],
-    ) -> vfsi_core::VecResult<WriteOutput> {
+    ) -> vfsi_core::EachResult<WriteOutput> {
         self.write_vector(requests, true)
     }
 
@@ -1440,7 +1440,7 @@ impl Auto {
         &self,
         requests: &[crate::WriteOp<'a, AutoFile>],
         complete: bool,
-    ) -> vfsi_core::VecResult<WriteOutput> {
+    ) -> vfsi_core::EachResult<WriteOutput> {
         use vfsi_core::OpError;
         let mut output: Vec<_> = requests
             .iter()
@@ -1522,7 +1522,7 @@ impl Auto {
     }
 
     /// Close independent cohorts, retaining every per-input outcome.
-    pub(crate) fn vclose_impl(&self, files: &mut [AutoFile]) -> vfsi_core::VecResult<()> {
+    pub(crate) fn vclose_impl(&self, files: &mut [AutoFile]) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         let mut output: Vec<_> = files
             .iter()
@@ -1599,7 +1599,7 @@ impl Auto {
         &self,
         pairs: &[(P, Q)],
         options: crate::RenameMode,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         if pairs.is_empty() {
             return Ok(Vec::new());
@@ -1643,7 +1643,7 @@ pub(super) fn project_nfs_child(
     backend_root: &Path,
     public_root: &Path,
     child: &Path,
-) -> VfResult<PathBuf> {
+) -> IoResult<PathBuf> {
     let name = child
         .file_name()
         .filter(|_| child.parent() == Some(backend_root))
@@ -1659,9 +1659,9 @@ fn dispatch_pairs(
     sources: &[Resolved],
     targets: &[Resolved],
     mut slots: Vec<Option<vfsi_core::OpResult<()>>>,
-    mut dispatch: impl FnMut(&Route, &[(&Path, &Path)]) -> vfsi_core::VecResult<()>,
+    mut dispatch: impl FnMut(&Route, &[(&Path, &Path)]) -> vfsi_core::EachResult<()>,
     context: impl Fn(usize, vfsi_core::OpError) -> vfsi_core::OpError,
-) -> vfsi_core::VecResult<()> {
+) -> vfsi_core::EachResult<()> {
     let mut start = 0;
     let mut batch = Vec::new();
     while start < sources.len() {
@@ -1704,7 +1704,7 @@ impl super::Auto {
         paths: &[P],
         cursors: Vec<Option<vfsi_core::api::DirectoryCursor>>,
         options: vfsi_core::api::ListDirOptions,
-    ) -> vfsi_core::VecResult<vfsi_core::api::DirectoryPage> {
+    ) -> vfsi_core::EachResult<vfsi_core::api::DirectoryPage> {
         let options = options.resolve(self.limits);
         vfsi_core::api::internal::native_directory_pages_with_cursors(
             &self.owner,
@@ -1726,6 +1726,6 @@ impl super::Auto {
     }
 }
 
-fn route_results<T>(result: vfsi_core::VecResult<T>, count: usize) -> Vec<vfsi_core::OpResult<T>> {
+fn route_results<T>(result: vfsi_core::EachResult<T>, count: usize) -> Vec<vfsi_core::OpResult<T>> {
     vfsi_core::internal::vec_result_slots(result, count)
 }

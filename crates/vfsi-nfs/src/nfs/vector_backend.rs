@@ -25,7 +25,7 @@ fn open_adb_path(
     mut open: impl FnMut(
         crate::client::OpenCreate,
     ) -> vfsi_core::RpcResult<(NfsFh, nfsv41_sys::stateid4)>,
-) -> VfResult<(NfsFh, nfsv41_sys::stateid4)> {
+) -> IoResult<(NfsFh, nfsv41_sys::stateid4)> {
     match open(crate::client::OpenCreate::NoCreate) {
         Ok(opened) => Ok(opened),
         Err(error) if error.status == nfsstat4_NFS4ERR_NOENT => {
@@ -51,7 +51,7 @@ impl NfsVecFs {
         budget: &mut vfsi_core::internal::TraversalBudget,
         budget_operation: Option<&'static str>,
         follow_symlinks: bool,
-    ) -> VfResult<Vec<VfAttrs>> {
+    ) -> IoResult<Vec<VfAttrs>> {
         let mut collect = |client: &mut Self| {
             // This collector has no public callback until it has the whole
             // directory. A retried attempt must start with the same budget.
@@ -82,7 +82,7 @@ impl NfsVecFs {
         max_entries: usize,
         follow_symlinks: bool,
         cb: &mut dyn FnMut(&VfAttrs) -> bool,
-    ) -> VfRes {
+    ) -> IoResult<()> {
         if !self.recovery_in_progress {
             // Retry a failed read only before the first callback: replaying
             // after an entry was delivered would duplicate application work.
@@ -144,7 +144,7 @@ impl NfsVecFs {
 }
 
 impl VectorBackend for NfsVecFs {
-    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::VecResult<FileOperand> {
+    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::EachResult<FileOperand> {
         use vfsi_sync::backend::helpers::vopen_typed_default;
         if self.recovery_in_progress
             || !self.auto_reconnect
@@ -182,7 +182,7 @@ impl VectorBackend for NfsVecFs {
         paths: &[&Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_core::VecResult<FileOperand> {
+    ) -> vfsi_core::EachResult<FileOperand> {
         if paths.len() != flags.len() || paths.len() != modes.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -233,13 +233,13 @@ impl VectorBackend for NfsVecFs {
         Ok(results)
     }
 
-    fn before_open_cleanup(&mut self, _index: usize, _file: &FileOperand) -> VfResult<()> {
+    fn before_open_cleanup(&mut self, _index: usize, _file: &FileOperand) -> IoResult<()> {
         #[cfg(feature = "test-faults")]
         self.inject_open_fault(OpenFaultPoint::BeforeCleanup { index: _index })?;
         Ok(())
     }
 
-    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_core::VecResult<ReadOutput> {
+    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_core::EachResult<ReadOutput> {
         self.read_results(reads)
     }
 
@@ -247,18 +247,18 @@ impl VectorBackend for NfsVecFs {
         &mut self,
         reads: &[ReadOp],
         buffers: &mut [&mut [u8]],
-    ) -> vfsi_core::VecResult<ReadIntoResult> {
+    ) -> vfsi_core::EachResult<ReadIntoResult> {
         self.read_into_results(reads, buffers)
     }
 
     fn vwrite_impl(
         &mut self,
         writes: &[WriteOp<&FileOperand, &[u8]>],
-    ) -> vfsi_core::VecResult<WriteOutput> {
+    ) -> vfsi_core::EachResult<WriteOutput> {
         self.write_results(writes)
     }
 
-    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::EachResult<()> {
         self.getattr_with_recovery(attrs, true)
     }
 
@@ -267,21 +267,21 @@ impl VectorBackend for NfsVecFs {
         parent: &Path,
         name: &std::ffi::OsStr,
         fields: AttrMask,
-    ) -> VfResult<Option<VfAttrs>> {
+    ) -> IoResult<Option<VfAttrs>> {
         let path = parent.join(name);
         self.read_with_recovery(|client| client.strict_path_attrs(&path, fields))
             .map(Some)
     }
 
-    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::EachResult<()> {
         self.getattr_with_recovery(attrs, false)
     }
 
-    fn vsetattrs_raw_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vsetattrs_raw_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         self.vsetattrs_nfs(attrs, true)
     }
 
-    fn vsetattrs_raw_nofollow_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vsetattrs_raw_nofollow_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         self.vsetattrs_nfs(attrs, false)
     }
 
@@ -291,7 +291,7 @@ impl VectorBackend for NfsVecFs {
         masks: AttrMask,
         max_count: usize,
         recursive: bool,
-    ) -> VfResult<Vec<VfAttrs>> {
+    ) -> IoResult<Vec<VfAttrs>> {
         if !self.recovery_in_progress {
             return self.read_with_recovery(|client| {
                 client.listdir_impl(dir, masks, max_count, recursive)
@@ -310,7 +310,7 @@ impl VectorBackend for NfsVecFs {
         page_size: usize,
         _max_entries: usize,
         follow_symlinks: bool,
-    ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         if page_size == 0 {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -378,7 +378,7 @@ impl VectorBackend for NfsVecFs {
         page_size: usize,
         _max_entries: usize,
         follow_symlinks: bool,
-    ) -> vfsi_core::VecResult<vfsi_sync::BackendDirectoryPage> {
+    ) -> vfsi_core::EachResult<vfsi_sync::BackendDirectoryPage> {
         self.vlistdir_pages_nfs(dirs, masks, cursors, page_size, follow_symlinks.into())
     }
 
@@ -390,7 +390,7 @@ impl VectorBackend for NfsVecFs {
         page_size: usize,
         _max_entries: usize,
         symlinks: vfsi_sync::backend::DirectorySymlinkPolicy,
-    ) -> vfsi_core::VecResult<vfsi_sync::BackendDirectoryPage> {
+    ) -> vfsi_core::EachResult<vfsi_sync::BackendDirectoryPage> {
         self.vlistdir_pages_nfs(dirs, masks, cursors, page_size, symlinks)
     }
 
@@ -400,7 +400,7 @@ impl VectorBackend for NfsVecFs {
         masks: AttrMask,
         budget: &mut vfsi_core::internal::TraversalBudget,
         budget_operation: Option<&'static str>,
-    ) -> VfResult<Vec<VfAttrs>> {
+    ) -> IoResult<Vec<VfAttrs>> {
         self.listdir_budgeted_nfs(dir, masks, budget, budget_operation, true)
     }
 
@@ -409,7 +409,7 @@ impl VectorBackend for NfsVecFs {
         dir: &Path,
         masks: AttrMask,
         budget: &mut vfsi_core::internal::TraversalBudget,
-    ) -> VfResult<Vec<VfAttrs>> {
+    ) -> IoResult<Vec<VfAttrs>> {
         self.listdir_budgeted_nfs(dir, masks, budget, None, false)
     }
 
@@ -419,7 +419,7 @@ impl VectorBackend for NfsVecFs {
         masks: AttrMask,
         max_entries: usize,
         cb: &mut dyn FnMut(&VfAttrs) -> bool,
-    ) -> VfRes {
+    ) -> IoResult<()> {
         self.visit_dir_nfs(dir, masks, max_entries, true, cb)
     }
 
@@ -434,7 +434,7 @@ impl VectorBackend for NfsVecFs {
         max_entries: usize,
         recursive: bool,
         cb: &mut dyn FnMut(&VfAttrs, &Path) -> bool,
-    ) -> Result<(), vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         use vfsi_core::IndexedError;
         if dirs.is_empty() {
             return Ok(());
@@ -493,7 +493,7 @@ impl VectorBackend for NfsVecFs {
             let mut next_level: Vec<PathBuf> = Vec::new();
             let mut next_owners: Vec<usize> = Vec::new();
             let mut emit_page =
-                |idx: usize, entries: Vec<crate::client::DirEntry>| -> Result<bool, IndexedError> {
+                |idx: usize, entries: Vec<crate::client::DirEntry>| -> vfsi_core::VResult<bool> {
                     let dir = &level[idx].1;
                     let owner = level[idx].2;
                     for e in entries {
@@ -583,7 +583,7 @@ impl VectorBackend for NfsVecFs {
         masks: AttrMask,
         options: ListDirOptions,
         sort: &mut dyn FnMut(&Path, &mut Vec<VfAttrs>),
-    ) -> VfResult<Vec<WalkEntry>> {
+    ) -> IoResult<Vec<WalkEntry>> {
         let root_fh = self.resolve_path(&self.server_path(root), true)?;
         let ids = request_mask_to_attr_list(&masks);
         let mut collected: std::collections::HashMap<PathBuf, Vec<VfAttrs>> =
@@ -759,15 +759,15 @@ impl VectorBackend for NfsVecFs {
         Ok(out)
     }
 
-    fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::VecResult<()> {
+    fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::EachResult<()> {
         self.vrename_nfs(pairs)
     }
 
-    fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
+    fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         self.vremove_nfs(files)
     }
 
-    fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         self.ensure_writable(dirs.len())?;
         let mut slots = (0..dirs.len()).map(|_| None).collect::<Vec<_>>();
@@ -839,7 +839,7 @@ impl VectorBackend for NfsVecFs {
         &mut self,
         oldpaths: &[&Path],
         newpaths: &[&Path],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         if oldpaths.len() != newpaths.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
@@ -886,7 +886,7 @@ impl VectorBackend for NfsVecFs {
             .collect())
     }
 
-    fn vreadlink_impl(&mut self, paths: &[&Path]) -> vfsi_core::VecResult<Vec<u8>> {
+    fn vreadlink_impl(&mut self, paths: &[&Path]) -> vfsi_core::EachResult<Vec<u8>> {
         use vfsi_core::OpError;
         if paths.is_empty() {
             return Ok(Vec::new());
@@ -942,7 +942,7 @@ impl VectorBackend for NfsVecFs {
         &mut self,
         oldpaths: &[&Path],
         newpaths: &[&Path],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         if oldpaths.len() != newpaths.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
@@ -999,7 +999,7 @@ impl VectorBackend for NfsVecFs {
             .collect())
     }
 
-    fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<()> {
+    fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::EachResult<()> {
         self.copy_data_client_side(pairs, false, super::copy::CopyAliasPolicy::AllowSafeExtents)
             .map(|results| {
                 results
@@ -1013,7 +1013,7 @@ impl VectorBackend for NfsVecFs {
         &mut self,
         pairs: &[ExtentPair],
         options: CopyOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.ensure_writable(pairs.len())?;
         if pairs.is_empty() {
             return Ok(Vec::new());
@@ -1102,7 +1102,7 @@ impl VectorBackend for NfsVecFs {
         dst: &Path,
         symlinks: bool,
         use_server_side_copy: bool,
-    ) -> VfRes {
+    ) -> IoResult<()> {
         self.ensure_writable(1)?;
         vfsi_sync::backend::helpers::copy_tree_batches_with(
             self,
@@ -1134,7 +1134,7 @@ impl VectorBackend for NfsVecFs {
         &mut self,
         files: &[FileOperand],
         options: ReadAllOptions,
-    ) -> vfsi_core::VecResult<Vec<u8>> {
+    ) -> vfsi_core::EachResult<Vec<u8>> {
         let per = self.nfs.read_per_op_bytes();
         let compound_budget = if self.nfs.max_response_bytes > 0 {
             self.nfs.read_compound_bytes().saturating_sub(128)
@@ -1155,7 +1155,7 @@ impl VectorBackend for NfsVecFs {
     }
 
     #[cfg(feature = "test-faults")]
-    fn before_remove_type(&mut self, index: usize) -> VfResult<()> {
+    fn before_remove_type(&mut self, index: usize) -> IoResult<()> {
         self.inject_open_fault(OpenFaultPoint::BeforeRemoveType { index })
     }
 
@@ -1164,7 +1164,7 @@ impl VectorBackend for NfsVecFs {
         objs: &[&Path],
         mode: vfsi_core::api::RemoveMode,
         options: RemoveOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::{OpError, api::RemoveMode};
         self.ensure_writable(objs.len())?;
         if objs.is_empty() {
@@ -1283,7 +1283,7 @@ impl VectorBackend for NfsVecFs {
         Ok(self.run_rm_tasks(stack, roots, options))
     }
 
-    fn vopen_dirs_impl(&mut self, paths: &[&Path]) -> vfsi_core::VecResult<VfDir> {
+    fn vopen_dirs_impl(&mut self, paths: &[&Path]) -> vfsi_core::EachResult<VfDir> {
         use vfsi_core::OpError;
         if paths.is_empty() {
             return Ok(Vec::new());
@@ -1322,7 +1322,7 @@ impl VectorBackend for NfsVecFs {
             .collect())
     }
 
-    fn close_dir_impl(&mut self, dir: &VfDir) -> VfResult<()> {
+    fn close_dir_impl(&mut self, dir: &VfDir) -> IoResult<()> {
         match dir {
             VfDir::Descriptor { fd, owner } if *owner == self.dir_owner => {
                 if !self.open_dirs.contains_key(fd) {
@@ -1339,7 +1339,7 @@ impl VectorBackend for NfsVecFs {
         &mut self,
         dirs: &[&VfDir],
         options: RemoveOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         self.ensure_writable(dirs.len())?;
         let mut roots: Vec<_> = (0..dirs.len()).map(|_| RemoveRoot::Pending).collect();
@@ -1376,7 +1376,7 @@ impl VectorBackend for NfsVecFs {
         Ok(self.run_rm_tasks(stack, roots, options))
     }
 
-    fn vwrite_adb_impl(&mut self, patterns: &[Adb]) -> VfResult<Vec<usize>> {
+    fn vwrite_adb_impl(&mut self, patterns: &[Adb]) -> IoResult<Vec<usize>> {
         self.ensure_writable(patterns.len())?;
         let mut counts = Vec::with_capacity(patterns.len());
         for p in patterns {

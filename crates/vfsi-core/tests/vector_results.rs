@@ -1,9 +1,20 @@
-use vfsi_core::api::ReadOutput;
-use vfsi_core::{FailureState, IoProgress, OpError, OpResult, VecResult};
+use vfsi_core::api::prelude::*;
+use vfsi_core::{FailureState, IoProgress, OpError, OpResult};
 
 #[test]
-fn independent_results_keep_successes_on_both_sides_of_failure() -> Result<(), std::io::Error> {
-    let results: VecResult<u32> = Ok(vec![
+fn portable_prelude_leaves_the_standard_result_in_scope() {
+    let scalar: IoResult<u8> = Ok(1);
+    let batch: VResult<u8> = Ok(2);
+    let each: EachResult<u8> = Ok(vec![Ok(3)]);
+
+    let _: Result<u8, std::io::Error> = scalar;
+    let _: Result<u8, vfsi_core::IndexedError> = batch;
+    let _: IoResult<Vec<vfsi_core::OpResult<u8>>> = each;
+}
+
+#[test]
+fn independent_results_keep_successes_on_both_sides_of_failure() -> IoResult<()> {
+    let results: EachResult<u32> = Ok(vec![
         Ok(10),
         Err(OpError::failed(
             std::io::Error::from_raw_os_error(libc::ENOENT),
@@ -87,7 +98,7 @@ fn outcome_storage_is_bounded_and_successes_need_no_error_allocation() {
     use std::mem::size_of;
     assert!(size_of::<OpError>() <= size_of::<std::io::Error>() + 2 * size_of::<usize>());
     assert!(size_of::<OpResult<usize>>() <= size_of::<OpError>() + size_of::<usize>());
-    let empty: VecResult<()> = Ok(Vec::new());
+    let empty: EachResult<()> = Ok(Vec::new());
     assert!(matches!(empty, Ok(values) if values.is_empty()));
 }
 

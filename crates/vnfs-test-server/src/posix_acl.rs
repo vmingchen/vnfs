@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::fs::{File, Metadata};
 use std::io;
+use std::io::Result as IoResult;
 use std::os::unix::fs::MetadataExt;
 
 use nfsv41_sys::*;
@@ -24,7 +25,7 @@ struct Entry {
     id: u32,
 }
 
-fn read_xattr(path: &CStr, name: &CStr) -> io::Result<Option<Vec<Entry>>> {
+fn read_xattr(path: &CStr, name: &CStr) -> IoResult<Option<Vec<Entry>>> {
     let mut bytes = vec![0; 256];
     let size = loop {
         // SAFETY: Both paths are valid C strings and bytes is writable for its length.
@@ -186,7 +187,7 @@ pub fn read_requested(
     metadata: &Metadata,
     requested: bitmap4,
     map_posix: bool,
-) -> io::Result<Option<Vec<u8>>> {
+) -> IoResult<Option<Vec<u8>>> {
     if !requests(requested, FATTR4_ACL) {
         return Ok(None);
     }
@@ -332,7 +333,7 @@ impl Acl {
         bytes
     }
 
-    pub fn apply(&self, file: &File, changed: &mut bool) -> io::Result<()> {
+    pub fn apply(&self, file: &File, changed: &mut bool) -> IoResult<()> {
         if self.0.is_empty() {
             return Ok(());
         }

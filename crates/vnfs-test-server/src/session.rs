@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Result as IoResult;
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::os::fd::RawFd;
@@ -144,7 +145,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn new(fd: RawFd) -> io::Result<Self> {
+    pub fn new(fd: RawFd) -> IoResult<Self> {
         let mut cookie = 0u64;
         let mut len = size_of::<u64>() as libc::socklen_t;
         // SAFETY: The length and socket cookie point to initialized writable
@@ -212,7 +213,7 @@ pub struct Sessions {
 }
 
 impl Sessions {
-    pub fn new(max_slots: u32, address: SocketAddr) -> std::io::Result<Self> {
+    pub fn new(max_slots: u32, address: SocketAddr) -> IoResult<Self> {
         let mut boot = [0; 4];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut boot)?;
         Ok(Self {

@@ -123,11 +123,11 @@ pub mod directory {
 
 /// Find out what failed and which inputs were affected.
 ///
-/// - Calls on one file usually return [`std::io::Error`]. Check `kind()`
+/// - Single-file calls usually return [`IoResult`]. Check the error’s `kind()`
 ///   for a portable error category.
-/// - Batch helpers such as [`VfsiExt::vread`] return [`BatchResult`].
+/// - Batch helpers such as [`VfsiExt::vread`] return [`VResult`].
 ///   On failure, [`error::IndexedError`] identifies the input when known.
-/// - Vector methods such as [`Vfsi::vread_ops_each`] return a [`VecResult`].
+/// - Vector methods such as [`Vfsi::vread_ops_each`] return an [`EachResult`].
 ///   Check the outer result first, then inspect each [`error::OpError`]
 ///   for the cause, failure state, and any confirmed I/O progress.
 ///
@@ -136,20 +136,17 @@ pub mod directory {
 /// Use [`error::native_status`] for protocol details and
 /// [`error::transport_kind`] to classify connection errors.
 pub mod error {
-    pub use crate::{Error, Result};
+    pub use crate::{Error, IoResult};
     pub use vfsi_core::api::ErrorKind;
     pub use vfsi_core::{
-        BatchResult, FailureState, IndexedError, IoProgress, OpError, OpResult, StatusCode,
-        TransportKind, VecResult, native_status, transport_kind,
+        EachResult, FailureState, IndexedError, IoProgress, OpError, OpResult, StatusCode,
+        TransportKind, VResult, native_status, transport_kind,
     };
 }
 
-/// A filesystem result with a standard I/O error.
-pub type Result<T> = vfsi_core::VfResult<T>;
-
 /// The standard I/O error returned by filesystem operations.
 pub type Error = std::io::Error;
-pub use vfsi_core::{BatchResult, OpResult, VecResult};
+pub use vfsi_core::{EachResult, IoResult, OpResult, VResult};
 
 #[cfg(any(
     feature = "nfs",
@@ -317,7 +314,7 @@ pub(crate) use auto::{Auto, AutoDir, AutoFile};
 /// Import request types from [`files`] or [`directory`] and choose a client
 /// such as `vnfs::nfs::Nfs` separately.
 pub mod prelude {
-    pub use crate::{BatchResult, Error, Result, VecResult, Vfsi, VfsiExt};
+    pub use crate::{EachResult, Error, IoResult, VResult, Vfsi, VfsiExt};
 }
 
 // Internal compatibility imports for implementation modules only. These are

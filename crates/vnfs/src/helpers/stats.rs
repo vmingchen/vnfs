@@ -1,5 +1,5 @@
 use crate::ScalarExt;
-use crate::{Attributes, AttrsOptions, FileType, ListDirOptions, Result, Vfsi, VfsiExt};
+use crate::{Attributes, AttrsOptions, FileType, IoResult, ListDirOptions, Vfsi, VfsiExt};
 use std::path::Path;
 
 /// Logical sizes, not allocated disk space. Symlink targets are never followed.
@@ -13,7 +13,7 @@ pub struct TreeStats {
     pub file_bytes: u64,
 }
 impl TreeStats {
-    fn add(&mut self, metadata: &crate::Attrs) -> Result<()> {
+    fn add(&mut self, metadata: &crate::Attrs) -> IoResult<()> {
         let count =
             match metadata.file_type() {
                 FileType::Regular => {
@@ -44,7 +44,7 @@ pub fn tree_stats(
     fs: &impl Vfsi,
     root: impl AsRef<Path>,
     options: ListDirOptions,
-) -> Result<TreeStats> {
+) -> IoResult<TreeStats> {
     let root = root.as_ref();
     let fields = Attributes::MODE | Attributes::SIZE;
     let metadata = fs.attrs_with(

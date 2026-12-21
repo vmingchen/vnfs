@@ -1392,7 +1392,7 @@ fn live_descriptor_write_results_keep_prefixes_and_never_replay_uncertain_chunks
         uncached: bool,
     }
     impl FaultInjector for LoseSecondReply {
-        fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+        fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
             if matches!(point, OpenFaultPoint::BeforeWriteCompound { .. }) {
                 self.calls.fetch_add(1, Ordering::Relaxed);
             }
@@ -1982,7 +1982,7 @@ fn live_setattr_guard_repair_preserves_alias_order_and_ancestor_following() {
     struct LoseRepairReply(AtomicUsize);
 
     impl FaultInjector for LoseRepairReply {
-        fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+        fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
             if matches!(point, OpenFaultPoint::AfterSetattrCompoundReply { .. })
                 && self.0.fetch_add(1, Ordering::Relaxed) == 1
             {
@@ -2245,7 +2245,7 @@ fn live_rename_ancestor_repair_precedes_later_alias_mutations() {
     struct LoseRepairReply(AtomicUsize);
 
     impl FaultInjector for LoseRepairReply {
-        fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+        fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
             if matches!(point, OpenFaultPoint::AfterRenameCompoundReply { .. })
                 && self.0.fetch_add(1, Ordering::Relaxed) == 1
             {
@@ -2681,7 +2681,7 @@ fn live_nofollow_copy_rejects_source_replaced_by_symlink_after_stat() {
         source: PathBuf,
     }
     impl FaultInjector for ReplaceSource {
-        fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+        fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
             if matches!(
                 point,
                 OpenFaultPoint::AfterNoFollowCopySourceCheck { index: 0 }
@@ -2758,7 +2758,7 @@ fn live_nofollow_copy_rejects_symlink_to_pinned_source_at_open() {
         moved: AtomicBool,
     }
     impl FaultInjector for MoveSource {
-        fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+        fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
             if matches!(point, OpenFaultPoint::BeforeDispatch { chunk: 0 })
                 && !self.moved.swap(true, Ordering::Relaxed)
             {

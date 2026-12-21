@@ -54,7 +54,7 @@ fn ordered_visitors_retain_the_observed_parent_after_rename_and_replacement() {
                 .unwrap();
             let mut changed = false;
             let mut observed = Vec::new();
-            let mut swap = || -> vnfs::Result<()> {
+            let mut swap = || -> vnfs::IoResult<()> {
                 if !changed {
                     fs.rename(&root, &moved)?;
                     changed = true;

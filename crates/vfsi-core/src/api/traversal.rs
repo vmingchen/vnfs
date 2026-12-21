@@ -1,6 +1,6 @@
 //! Incremental traversal shared by application adapters.
 use crate::api::{DirEntry, ListDirOptions, TraversalCompletion};
-use crate::{VfResult, internal::TraversalBudget};
+use crate::{IoResult, internal::TraversalBudget};
 use std::path::Path;
 
 /// Callback decision. Pruning never reads the directory's contents.
@@ -57,9 +57,9 @@ pub fn walk_events(
     root: DirEntry,
     options: ListDirOptions,
     sort_by_name: bool,
-    read_dir: impl FnMut(&Path, ListDirOptions) -> VfResult<Vec<DirEntry>>,
-    callback: impl FnMut(&WalkEvent) -> VfResult<WalkControl>,
-) -> VfResult<TraversalCompletion> {
+    read_dir: impl FnMut(&Path, ListDirOptions) -> IoResult<Vec<DirEntry>>,
+    callback: impl FnMut(&WalkEvent) -> IoResult<WalkControl>,
+) -> IoResult<TraversalCompletion> {
     walk_events_with_errors(
         root,
         options,
@@ -74,10 +74,10 @@ pub(super) fn walk_events_with_errors(
     root: DirEntry,
     options: ListDirOptions,
     sort_by_name: bool,
-    mut read_dir: impl FnMut(&Path, ListDirOptions) -> VfResult<Vec<DirEntry>>,
-    callback: impl FnMut(&WalkEvent) -> VfResult<WalkControl>,
-    on_error: impl FnMut(&Path, usize, std::io::Error) -> VfResult<std::ops::ControlFlow<()>>,
-) -> VfResult<TraversalCompletion> {
+    mut read_dir: impl FnMut(&Path, ListDirOptions) -> IoResult<Vec<DirEntry>>,
+    callback: impl FnMut(&WalkEvent) -> IoResult<WalkControl>,
+    on_error: impl FnMut(&Path, usize, std::io::Error) -> IoResult<std::ops::ControlFlow<()>>,
+) -> IoResult<TraversalCompletion> {
     walk_configured(
         root,
         options,
@@ -103,11 +103,11 @@ pub(super) fn walk_configured(
     root: DirEntry,
     options: ListDirOptions,
     sort_by_name: bool,
-    mut prepare: impl FnMut(&mut WalkEvent) -> VfResult<()>,
-    mut read_dir: impl FnMut(&WalkEvent, ListDirOptions) -> VfResult<Vec<DirEntry>>,
-    mut callback: impl FnMut(&WalkEvent) -> VfResult<WalkControl>,
-    mut on_error: impl FnMut(&Path, usize, std::io::Error) -> VfResult<std::ops::ControlFlow<()>>,
-) -> VfResult<TraversalCompletion> {
+    mut prepare: impl FnMut(&mut WalkEvent) -> IoResult<()>,
+    mut read_dir: impl FnMut(&WalkEvent, ListDirOptions) -> IoResult<Vec<DirEntry>>,
+    mut callback: impl FnMut(&WalkEvent) -> IoResult<WalkControl>,
+    mut on_error: impl FnMut(&Path, usize, std::io::Error) -> IoResult<std::ops::ControlFlow<()>>,
+) -> IoResult<TraversalCompletion> {
     let mut budget = TraversalBudget::new(
         options.max_entries_or(crate::api::DEFAULT_DIRECTORY_MAX_ENTRIES),
         options.max_path_bytes_or(crate::api::DEFAULT_DIRECTORY_MAX_PATH_BYTES),

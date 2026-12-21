@@ -1,6 +1,6 @@
 //! Execution policies for the scalar directory visitor; all I/O uses Vfsi vectors.
 use super::{
-    AttrsOptions, ControlFlow, DirEntry, Error, ListDirControl, Result, ScalarExt,
+    AttrsOptions, ControlFlow, DirEntry, Error, IoResult, ListDirControl, ScalarExt,
     TraversalCompletion, Vfsi, VfsiExt, WalkControl, WalkEvent, WalkEventKind,
 };
 use std::path::Path;
@@ -9,8 +9,8 @@ pub(super) fn listdir<F: Vfsi + ?Sized>(
     fs: &F,
     root: &Path,
     presentation: super::WalkOptions,
-    mut visitor: impl FnMut(&WalkEvent) -> Result<WalkControl>,
-) -> Result<TraversalCompletion> {
+    mut visitor: impl FnMut(&WalkEvent) -> IoResult<WalkControl>,
+) -> IoResult<TraversalCompletion> {
     let options = presentation.listing_options();
     if presentation.buffered() {
         return buffered(fs, root, presentation, None, visitor, |_, _, error| {
@@ -81,9 +81,9 @@ pub(super) fn listdir_with_errors<F: Vfsi + ?Sized>(
     fs: &F,
     root: &Path,
     presentation: super::WalkOptions,
-    visitor: impl FnMut(&WalkEvent) -> Result<WalkControl>,
-    on_error: impl FnMut(&Path, usize, Error) -> Result<ControlFlow<()>>,
-) -> Result<TraversalCompletion> {
+    visitor: impl FnMut(&WalkEvent) -> IoResult<WalkControl>,
+    on_error: impl FnMut(&Path, usize, Error) -> IoResult<ControlFlow<()>>,
+) -> IoResult<TraversalCompletion> {
     buffered(fs, root, presentation, None, visitor, on_error)
 }
 
@@ -94,7 +94,7 @@ fn strict_root_attrs<F: Vfsi + ?Sized>(
     fs: &F,
     root: &Path,
     options: super::ListDirOptions,
-) -> Result<crate::Attrs> {
+) -> IoResult<crate::Attrs> {
     if root
         .components()
         .any(|c| c == std::path::Component::ParentDir)
@@ -136,7 +136,7 @@ fn scan_child_attrs<F: Vfsi + ?Sized>(
     parent: &Path,
     name: &std::ffi::OsStr,
     options: super::ListDirOptions,
-) -> Result<crate::Attrs> {
+) -> IoResult<crate::Attrs> {
     // Stream the parent one page at a time. Unrelated sibling names
     // are not walk entries; the event walker charges the selected root.
     let query = super::ListDirOptions::unlimited()
@@ -165,9 +165,9 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
     root: &Path,
     presentation: super::WalkOptions,
     mut order: Option<&mut Compare<'_>>,
-    mut visitor: impl FnMut(&WalkEvent) -> Result<WalkControl>,
-    on_error: impl FnMut(&Path, usize, Error) -> Result<ControlFlow<()>>,
-) -> Result<TraversalCompletion> {
+    mut visitor: impl FnMut(&WalkEvent) -> IoResult<WalkControl>,
+    on_error: impl FnMut(&Path, usize, Error) -> IoResult<ControlFlow<()>>,
+) -> IoResult<TraversalCompletion> {
     let options = presentation.listing_options();
     let lifecycle = presentation.enter_leave();
     let include_root = lifecycle || presentation.include_root();
@@ -344,7 +344,7 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
             // after the visitor and again before exposing the buffered listing.
             // Also check path reopens below a followed link after cursor eviction.
             let reopening = cursor.is_none();
-            let check_target = || -> Result<()> {
+            let check_target = || -> IoResult<()> {
                 if followed_depth.is_none() || !reopening {
                     return Ok(());
                 }

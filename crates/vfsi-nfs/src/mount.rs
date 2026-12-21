@@ -7,7 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use vfsi_sync::backend::VectorBackend;
 
-use vfsi_core::{AttrMask, FileOperand, VfAttrs, VfResult};
+use vfsi_core::{AttrMask, FileOperand, IoResult, VfAttrs};
 
 use crate::{NfsAuth, NfsVecFs};
 
@@ -38,7 +38,7 @@ pub struct NfsMount {
 }
 
 impl NfsMount {
-    pub fn discover(path: impl AsRef<Path>) -> VfResult<Self> {
+    pub fn discover(path: impl AsRef<Path>) -> IoResult<Self> {
         let requested = path.as_ref();
         if !requested.is_absolute() {
             return Err(vfsi_core::internal::errors::with_context(
@@ -97,7 +97,7 @@ impl NfsMount {
     /// Expand a discovered directory to its mount root. Discovery at the
     /// wider scope also rejects nested mounts outside the original subtree.
     /// A snapshot already rooted there needs no additional lookup.
-    pub fn into_mount_root(self) -> VfResult<Self> {
+    pub fn into_mount_root(self) -> IoResult<Self> {
         if self.local_path == self.info.mount_point {
             return Ok(self);
         }
@@ -141,7 +141,7 @@ impl NfsMount {
         self.local_path = PathBuf::from("/vnfs-nonexistent-discovery-path");
     }
 
-    pub(crate) fn check_for_connect(&self) -> VfResult<()> {
+    pub(crate) fn check_for_connect(&self) -> IoResult<()> {
         if self.resolved_root.is_some() {
             self.check_credentials()
         } else {
@@ -149,7 +149,7 @@ impl NfsMount {
         }
     }
 
-    pub(crate) fn check_credentials(&self) -> VfResult<()> {
+    pub(crate) fn check_credentials(&self) -> IoResult<()> {
         if AuthSysIdentity::current().as_ref() != Some(&self.credentials) {
             return Err(std::io::Error::from_raw_os_error(libc::EACCES));
         }
@@ -159,7 +159,7 @@ impl NfsMount {
     pub(crate) fn remote_identity(
         &self,
         filesystem: &mut NfsVecFs,
-    ) -> VfResult<vfsi_core::FsObjId> {
+    ) -> IoResult<vfsi_core::FsObjId> {
         let mut attrs = [VfAttrs {
             file: FileOperand::from_os_path(Path::new("/")),
             masks: AttrMask::identity(),
@@ -172,7 +172,7 @@ impl NfsMount {
             .ok_or_else(|| self.stale())
     }
 
-    pub(crate) fn check_local(&self) -> VfResult<()> {
+    pub(crate) fn check_local(&self) -> IoResult<()> {
         let metadata = fs::metadata(&self.local_path).map_err(|_| self.stale())?;
         if path_mount_id(&self.local_path) != Some(self.info.id)
             || metadata.dev() != self.device
@@ -192,7 +192,7 @@ impl NfsMount {
         &self,
         host: &str,
         options: &crate::NfsConnectOptions,
-    ) -> VfResult<()> {
+    ) -> IoResult<()> {
         if host != self.host()
             || options.root != self.root
             || options.minorversion != Some(self.minor_version())
@@ -211,7 +211,7 @@ impl NfsMount {
         }
     }
 
-    pub(crate) fn verify(&self, filesystem: &mut NfsVecFs) -> VfResult<vfsi_core::FsObjId> {
+    pub(crate) fn verify(&self, filesystem: &mut NfsVecFs) -> IoResult<vfsi_core::FsObjId> {
         self.check_credentials()?;
         let identity = self.remote_identity(filesystem)?;
         if let Some(original) = self.resolved_root {
@@ -225,7 +225,7 @@ impl NfsMount {
         Ok(identity)
     }
 
-    fn verify_file_id(&self, file_id: u64) -> VfResult<()> {
+    fn verify_file_id(&self, file_id: u64) -> IoResult<()> {
         if file_id != self.inode {
             Err(self.stale())
         } else {
@@ -250,7 +250,7 @@ fn unsupported(path: &Path) -> std::io::Error {
     )
 }
 
-fn find_mount(table: &[u8], id: u64, path: &Path) -> VfResult<MountInfo> {
+fn find_mount(table: &[u8], id: u64, path: &Path) -> IoResult<MountInfo> {
     let mut selected = None;
     for line in table.split(|byte| *byte == b'\n') {
         let fields: Vec<_> = line.split(|byte| *byte == b' ').collect();

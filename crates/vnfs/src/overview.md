@@ -117,9 +117,15 @@ Use [`VfsiExt::walk_by`] to order individual entries or
 For metadata queries and directory listings, call `require_all()` after
 selecting fields if a missing field should fail the operation.
 
-Single-item helpers return [`Result`]. A [`BatchResult`] reports one error
-and can identify the failed input. Use [`Vfsi`] and [`VecResult`] when you need a separate result for every input, even if some
-operations fail. For example, [`vread_each`](VfsiExt::vread_each) keeps [per-file read
+The prelude exports three result types.
+
+| Return type | Example | What you get |
+| --- | --- | --- |
+| [`IoResult<T>`](IoResult) | `read` | A value or a standard I/O error. |
+| [`VResult<T>`](VResult) | `vread` | The combined result or one error with the input index when known. |
+| [`EachResult<T>`](EachResult) | `vread_each` | One outcome per input, or an I/O error if the call was rejected before dispatch. |
+
+A batch can partially succeed. For example, [`vread_each`](VfsiExt::vread_each) keeps [per-file read
 results](nfs/index.html#keep-per-file-read-results), and [`vstream_each`](Vfsi::vstream_each)
 tracks [streaming progress per file](nfs/index.html#large-files-and-parallelism).
 

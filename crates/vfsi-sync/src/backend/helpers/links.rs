@@ -4,7 +4,7 @@ pub fn symlink_raw_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     oldpath: &Path,
     newpath: &Path,
-) -> VfResult<()> {
+) -> IoResult<()> {
     vfsi_core::internal::collect_vec_result(
         backend.vsymlink_impl(
             std::slice::from_ref(&oldpath),
@@ -19,7 +19,7 @@ pub fn symlink_raw_impl_default<F: VectorBackend + ?Sized>(
 pub fn readlink_raw_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     path: &Path,
-) -> VfResult<Vec<u8>> {
+) -> IoResult<Vec<u8>> {
     take_single_result(
         "readlink_raw_impl",
         vfsi_core::internal::collect_vec_result(
@@ -34,7 +34,7 @@ pub fn native_symlink_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     target: &std::path::Path,
     link: &std::path::Path,
-) -> VfResult<()> {
+) -> IoResult<()> {
     backend
         .symlink_raw_impl(target, link)
         .map_err(|error| vfsi_core::internal::errors::with_context(error, "symlink", link))
@@ -44,7 +44,7 @@ pub fn native_hard_link_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     source: &std::path::Path,
     link: &std::path::Path,
-) -> VfResult<()> {
+) -> IoResult<()> {
     backend
         .vhardlink_impl(&[source], &[link])
         .and_then(|results| {
@@ -58,7 +58,7 @@ pub fn native_hard_link_impl_default<F: VectorBackend + ?Sized>(
 pub fn native_read_link_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     path: &std::path::Path,
-) -> VfResult<std::path::PathBuf> {
+) -> IoResult<std::path::PathBuf> {
     backend
         .readlink_raw_impl(path)
         .map(bytes_to_path)

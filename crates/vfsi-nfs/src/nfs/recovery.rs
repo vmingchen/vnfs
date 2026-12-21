@@ -6,8 +6,8 @@ fn retry_reconnect(
     policy: NfsRecoveryPolicy,
     elapsed: impl Fn() -> Duration,
     mut sleep: impl FnMut(Duration),
-    mut attempt: impl FnMut() -> VfResult<()>,
-) -> VfResult<()> {
+    mut attempt: impl FnMut() -> IoResult<()>,
+) -> IoResult<()> {
     let mut remaining_attempts = policy.reconnect_attempts();
     let mut backoff = policy.initial_backoff;
     loop {
@@ -53,7 +53,7 @@ impl Drop for NfsVecFs {
 impl NfsVecFs {
     /// Close all descriptors and explicitly tear down NFS session state.
     /// `Drop` remains a best-effort fallback when this result is not needed.
-    pub fn shutdown(mut self) -> VfResult<()> {
+    pub fn shutdown(mut self) -> IoResult<()> {
         self.deliver_queued_notifications();
         let close_result = self.close_open_descriptors();
         let shutdown_result = self
@@ -85,7 +85,7 @@ impl NfsVecFs {
         }
     }
 
-    fn close_open_descriptors(&mut self) -> VfResult<()> {
+    fn close_open_descriptors(&mut self) -> IoResult<()> {
         if self.open_files.is_empty() && self.deferred_descriptor_closes.is_empty() {
             return Ok(());
         }
@@ -123,7 +123,7 @@ impl NfsVecFs {
     }
 
     /// Connect to the NFS server at `host` and resolve the export root.
-    pub fn connect(host: &str) -> VfResult<NfsVecFs> {
+    pub fn connect(host: &str) -> IoResult<NfsVecFs> {
         Self::connect_with_timeouts(host, None, Duration::from_secs(10), Duration::from_secs(5))
     }
 
@@ -131,7 +131,7 @@ impl NfsVecFs {
     ///
     /// To attempt server-side COPY, select minor version 2 and enable the
     /// `server-copy` Cargo feature. See [`Self::server_copy_enabled`].
-    pub fn connect_minor(host: &str, minorversion: u32) -> VfResult<NfsVecFs> {
+    pub fn connect_minor(host: &str, minorversion: u32) -> IoResult<NfsVecFs> {
         Self::connect_with_timeouts(
             host,
             Some(minorversion),
@@ -146,7 +146,7 @@ impl NfsVecFs {
         minorversion: Option<u32>,
         connect_timeout: Duration,
         request_timeout: Duration,
-    ) -> VfResult<NfsVecFs> {
+    ) -> IoResult<NfsVecFs> {
         Self::connect_with_options(
             host,
             NfsConnectOptions {
@@ -159,7 +159,7 @@ impl NfsVecFs {
     }
 
     /// Connect using explicit protocol, timeout, and authentication options.
-    pub fn connect_with_options(host: &str, options: NfsConnectOptions) -> VfResult<NfsVecFs> {
+    pub fn connect_with_options(host: &str, options: NfsConnectOptions) -> IoResult<NfsVecFs> {
         options.validate_client_owner(host)?;
         if path_bytes(&options.root).contains(&0) {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -202,7 +202,7 @@ impl NfsVecFs {
         self.mount_source.clone()
     }
 
-    fn connect_client(connection: &ConnectionConfig) -> VfResult<NfsClient> {
+    fn connect_client(connection: &ConnectionConfig) -> IoResult<NfsClient> {
         let mut client = match connection.minorversion {
             Some(version) => NfsClient::connect_minor_with_identity(
                 &connection.host,
@@ -286,7 +286,7 @@ impl NfsVecFs {
         )
     }
 
-    fn reconnect_once(&mut self) -> VfResult<()> {
+    fn reconnect_once(&mut self) -> IoResult<()> {
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount_source {
             mount.check_credentials()?;
@@ -305,7 +305,7 @@ impl NfsVecFs {
                         )
                     })
             })
-            .collect::<VfResult<_>>()?;
+            .collect::<IoResult<_>>()?;
         let mut connection = self.connection.clone();
         if self.nfs.needs_fresh_identity() {
             // Reusing an explicit stable owner would keep an unaddressable
@@ -425,7 +425,7 @@ impl NfsVecFs {
     /// a replacement pathname. Stale/expired object references fail closed.
     /// An identity with an unaddressable OPEN is retired, even when a stable
     /// client owner was configured, so recovery cannot renew leaked OPEN state.
-    pub fn reconnect(&mut self) -> VfResult<()> {
+    pub fn reconnect(&mut self) -> IoResult<()> {
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount_source {
             mount.check_credentials()?;
@@ -458,8 +458,8 @@ impl NfsVecFs {
     pub(super) fn vector_read_with_recovery<T>(
         &mut self,
         should_retry: impl Fn(usize, &vfsi_core::OpError) -> bool,
-        mut operation: impl FnMut(&mut Self, Option<&[usize]>) -> vfsi_core::VecResult<T>,
-    ) -> vfsi_core::VecResult<T> {
+        mut operation: impl FnMut(&mut Self, Option<&[usize]>) -> vfsi_core::EachResult<T>,
+    ) -> vfsi_core::EachResult<T> {
         let mut retained: Option<Vec<vfsi_core::OpResult<T>>> = None;
         let result = self.read_with_recovery(|client| {
             if let Some(previous) = retained.as_mut() {
@@ -557,8 +557,8 @@ impl NfsVecFs {
 
     pub(super) fn read_with_recovery<T>(
         &mut self,
-        mut operation: impl FnMut(&mut Self) -> VfResult<T>,
-    ) -> VfResult<T> {
+        mut operation: impl FnMut(&mut Self) -> IoResult<T>,
+    ) -> IoResult<T> {
         debug_assert!(!self.recovery_in_progress);
         self.recovery_in_progress = true;
         let first = operation(self);

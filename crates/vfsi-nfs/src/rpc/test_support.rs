@@ -1,8 +1,9 @@
 //! Bounded real-TCP RPC framing for protocol regression tests.
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use vfsi_core::IoResult;
 
-pub(crate) fn read_record(socket: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_record(socket: &mut TcpStream) -> IoResult<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let mut marker = [0; 4];

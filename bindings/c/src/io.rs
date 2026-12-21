@@ -4,7 +4,7 @@ use super::*;
 pub(super) fn validate_c_read_results(
     reads: &[ReadOp],
     results: &[vfsi_sync::ReadOutput],
-) -> Result<(), std::io::Error> {
+) -> IoResult<()> {
     if results.len() != reads.len() {
         return Err(invalid_backend_result_count(
             "vread_impl",
@@ -59,7 +59,7 @@ pub(super) fn validate_c_read_results(
 pub(super) fn validate_c_write_results(
     writes: &[WriteOp<&FileOperand, &[u8]>],
     results: &[vfsi_sync::WriteOutput],
-) -> Result<(), std::io::Error> {
+) -> IoResult<()> {
     if results.len() != writes.len() {
         return Err(invalid_backend_result_count(
             "vwrite_impl",
@@ -101,12 +101,7 @@ pub(super) fn validate_c_write_results(
     Ok(())
 }
 
-fn pread_impl(
-    fs: &vfsi_fs,
-    fd: i32,
-    buffer: &mut [u8],
-    offset: u64,
-) -> Result<usize, std::io::Error> {
+fn pread_impl(fs: &vfsi_fs, fd: i32, buffer: &mut [u8], offset: u64) -> IoResult<usize> {
     let file = lock_or_io(&fs.files)?
         .get(&fd)
         .map(|file| file.file.clone())
@@ -156,7 +151,7 @@ pub unsafe extern "C" fn vfsi_pread(
     })
 }
 
-fn pwrite_impl(fs: &vfsi_fs, fd: i32, data: &[u8], offset: u64) -> Result<usize, std::io::Error> {
+fn pwrite_impl(fs: &vfsi_fs, fd: i32, data: &[u8], offset: u64) -> IoResult<usize> {
     let file = lock_or_io(&fs.files)?
         .get(&fd)
         .cloned()
@@ -462,7 +457,7 @@ pub unsafe extern "C" fn vfsi_pwritev(
     })
 }
 
-fn callback_file_operand(fs: &vfsi_fs, path: &CStr) -> Result<FileOperand, std::io::Error> {
+fn callback_file_operand(fs: &vfsi_fs, path: &CStr) -> IoResult<FileOperand> {
     let path = Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()));
     file_vpath_for(fs, path).map(|path| FileOperand::from_os_path(&path))
 }
@@ -478,7 +473,7 @@ impl CallbackStreamFiles<'_> {
         &mut self,
         indices: &[usize],
         reads: &mut [ReadOp],
-    ) -> Result<Vec<vfsi_sync::ReadOutput>, vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<Vec<vfsi_sync::ReadOutput>> {
         use vfsi_core::{internal::collect_vec_result, IndexedError};
         use vfsi_sync::{OpenFlags, OpenOp};
 
@@ -589,7 +584,7 @@ impl CallbackStreamFiles<'_> {
         }
     }
 
-    fn close(&mut self) -> Result<(), vfsi_core::IndexedError> {
+    fn close(&mut self) -> vfsi_core::VResult<()> {
         let fs = self.fs;
         if self.opened.iter().any(Option::is_some) {
             match lock_or_io(&fs.fs) {

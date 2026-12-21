@@ -65,7 +65,7 @@ pub(super) fn request_mask_to_attr_list(masks: &AttrMask) -> Vec<u32> {
 }
 
 /// Decode the fields actually returned by the server, without a heap allocation.
-pub(super) fn parse_returned_attrs(bitmap: &bitmap4, list: &[u8]) -> VfResult<AttrValues> {
+pub(super) fn parse_returned_attrs(bitmap: &bitmap4, list: &[u8]) -> IoResult<AttrValues> {
     if bitmap.bitmap4_len as usize > bitmap.map.len() {
         return Err(attr_decode_error());
     }
@@ -87,7 +87,7 @@ pub(super) fn parse_returned_attrs(bitmap: &bitmap4, list: &[u8]) -> VfResult<At
     parse_attr_list(&ids[..count], list)
 }
 
-pub(super) fn parse_metadata_attrs(bitmap: &bitmap4, list: &[u8]) -> VfResult<AttrValues> {
+pub(super) fn parse_metadata_attrs(bitmap: &bitmap4, list: &[u8]) -> IoResult<AttrValues> {
     let values = parse_returned_attrs(bitmap, list)?;
     if values.ftype.is_none() {
         return Err(attr_decode_error());
@@ -96,7 +96,7 @@ pub(super) fn parse_metadata_attrs(bitmap: &bitmap4, list: &[u8]) -> VfResult<At
 }
 
 /// Parse a raw GETATTR attribute list encoded for the given ids (in id order).
-pub(super) fn parse_attr_list(ids: &[u32], list: &[u8]) -> VfResult<AttrValues> {
+pub(super) fn parse_attr_list(ids: &[u32], list: &[u8]) -> IoResult<AttrValues> {
     let mut v = AttrValues::default();
     let mut off = 0usize;
     for id in ids {
@@ -184,7 +184,7 @@ pub(super) fn parse_attr_list(ids: &[u32], list: &[u8]) -> VfResult<AttrValues> 
 }
 
 #[cfg(feature = "fuzzing")]
-pub(crate) fn validate_attr_list(ids: &[u32], list: &[u8]) -> VfResult<()> {
+pub(crate) fn validate_attr_list(ids: &[u32], list: &[u8]) -> IoResult<()> {
     parse_attr_list(ids, list).map(|_| ())
 }
 
@@ -237,7 +237,7 @@ pub(super) fn apply_attrs(a: &mut VfAttrs, v: &AttrValues) {
     copy!(NAMED_ATTR, has_named_attr);
 }
 
-fn read_u32(buf: &[u8], off: &mut usize) -> VfResult<u32> {
+fn read_u32(buf: &[u8], off: &mut usize) -> IoResult<u32> {
     let end = off.checked_add(4).ok_or_else(attr_decode_error)?;
     let bytes = buf.get(*off..end).ok_or_else(attr_decode_error)?;
     let v = u32::from_be_bytes(bytes.try_into().expect("four-byte slice"));
@@ -245,7 +245,7 @@ fn read_u32(buf: &[u8], off: &mut usize) -> VfResult<u32> {
     Ok(v)
 }
 
-fn read_u64(buf: &[u8], off: &mut usize) -> VfResult<u64> {
+fn read_u64(buf: &[u8], off: &mut usize) -> IoResult<u64> {
     let end = off.checked_add(8).ok_or_else(attr_decode_error)?;
     let bytes = buf.get(*off..end).ok_or_else(attr_decode_error)?;
     let v = u64::from_be_bytes(bytes.try_into().expect("eight-byte slice"));
@@ -258,7 +258,7 @@ fn attr_decode_error() -> std::io::Error {
 }
 
 /// Read an XDR `nfstime4`: `int64 seconds; uint32 nseconds` (12 bytes).
-fn read_nfstime(buf: &[u8], off: &mut usize) -> VfResult<(i64, u32)> {
+fn read_nfstime(buf: &[u8], off: &mut usize) -> IoResult<(i64, u32)> {
     let end = off.checked_add(12).ok_or_else(attr_decode_error)?;
     let bytes = buf.get(*off..end).ok_or_else(attr_decode_error)?;
     let secs = i64::from_be_bytes(bytes[..8].try_into().expect("eight-byte slice"));
@@ -271,7 +271,7 @@ fn read_nfstime(buf: &[u8], off: &mut usize) -> VfResult<(i64, u32)> {
 }
 
 /// Read an XDR `utf8string`: length + padded bytes.
-fn read_str<'a>(buf: &'a [u8], off: &mut usize) -> VfResult<&'a [u8]> {
+fn read_str<'a>(buf: &'a [u8], off: &mut usize) -> IoResult<&'a [u8]> {
     let len = read_u32(buf, off)? as usize;
     let padded = len.checked_add(3).ok_or_else(attr_decode_error)? & !3;
     let end = off.checked_add(padded).ok_or_else(attr_decode_error)?;
@@ -298,7 +298,7 @@ pub(super) fn filesystem_attributes() -> Vec<u32> {
     ]
 }
 
-pub(super) fn decode_filesystem_stats(bitmap: bitmap4, bytes: &[u8]) -> VfResult<FilesystemStats> {
+pub(super) fn decode_filesystem_stats(bitmap: bitmap4, bytes: &[u8]) -> IoResult<FilesystemStats> {
     let words = bitmap
         .map
         .get(..bitmap.bitmap4_len as usize)
@@ -365,7 +365,7 @@ const SETTABLE: AttrMask = AttrMask::MODE
     .union(AttrMask::GID);
 
 impl NfsVecFs {
-    fn setattr_handle(&self, fd: i32, masks: AttrMask) -> VfResult<&NfsOpenState> {
+    fn setattr_handle(&self, fd: i32, masks: AttrMask) -> IoResult<&NfsOpenState> {
         let open = self
             .open_files
             .get(&fd)
@@ -383,7 +383,7 @@ impl NfsVecFs {
         Ok(open)
     }
 
-    fn prepare_setattr_target(&self, attr: &VfAttrs) -> VfResult<crate::client::FileRef> {
+    fn prepare_setattr_target(&self, attr: &VfAttrs) -> IoResult<crate::client::FileRef> {
         if !attr.masks.difference(SETTABLE).is_empty() {
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
         } else if let Some(fd) = attr.file.fd() {
@@ -401,7 +401,7 @@ impl NfsVecFs {
         &mut self,
         attrs: &[VfAttrs],
         follow: bool,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.ensure_writable(attrs.len())?;
         // Directory-only spellings need the resolved type before SETATTR.
         let needs_resolution = |attr: &VfAttrs| {
@@ -464,7 +464,7 @@ impl NfsVecFs {
         &mut self,
         attrs: &[VfAttrs],
         follow: bool,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         let mut slots = (0..attrs.len()).map(|_| None).collect::<Vec<_>>();
         let mut ops = Vec::with_capacity(attrs.len());
@@ -593,7 +593,7 @@ impl NfsVecFs {
         &mut self,
         attrs: &[VfAttrs],
         follow: bool,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         let mut slots = (0..attrs.len()).map(|_| None).collect::<Vec<_>>();
         let mut candidates = Vec::with_capacity(attrs.len());
@@ -692,7 +692,7 @@ impl NfsVecFs {
         &mut self,
         attrs: &mut [VfAttrs],
         follow: bool,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if self.recovery_in_progress {
             return self.getattrsv_impl(attrs, follow);
         }
@@ -717,7 +717,7 @@ impl NfsVecFs {
 
     // Raw LOOKUPs reject symlink ancestors and leave a final symlink intact.
     // The ordinary getattr fallback would resolve symlinks in the parent.
-    pub(super) fn strict_path_attrs(&mut self, path: &Path, masks: AttrMask) -> VfResult<VfAttrs> {
+    pub(super) fn strict_path_attrs(&mut self, path: &Path, masks: AttrMask) -> IoResult<VfAttrs> {
         let server_path = self.server_path(path);
         let op = crate::client::PathGetattrOp {
             file: crate::client::FileRef::Path(vfsi_core::path::path_bytes(&server_path).to_vec()),
@@ -760,7 +760,7 @@ impl NfsVecFs {
         &mut self,
         attrs: &mut [VfAttrs],
         follow: bool,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         if attrs.is_empty() {
             return Ok(Vec::new());
@@ -878,7 +878,7 @@ impl NfsVecFs {
         &mut self,
         attrs: &mut [VfAttrs],
         follow: bool,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         let files: Vec<_> = attrs.iter().map(|a| &a.file).collect();
         let resolved = match self.resolve_files_nfs(&files, follow) {
@@ -938,7 +938,7 @@ impl NfsVecFs {
     }
 
     /// stat one path following final-component symlinks (phased).
-    fn stat_one_following(&mut self, a: &mut VfAttrs) -> VfResult<()> {
+    fn stat_one_following(&mut self, a: &mut VfAttrs) -> IoResult<()> {
         let path = self.server_vf_path(&a.file)?;
         let fh = self.resolve_follow(&path)?;
         let ids = request_mask_to_attr_list(&a.masks);
@@ -952,7 +952,7 @@ impl NfsVecFs {
     }
 
     /// The size in bytes of `fh`.
-    pub(super) fn file_size(&mut self, fh: &NfsFh) -> VfResult<u64> {
+    pub(super) fn file_size(&mut self, fh: &NfsFh) -> IoResult<u64> {
         let (bitmap, list) = self
             .nfs
             .getattr_with_bitmap(fh, &[FATTR4_SIZE])

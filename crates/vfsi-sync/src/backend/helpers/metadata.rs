@@ -5,7 +5,7 @@ fn query_attributes<F: VectorBackend + ?Sized>(
     file: FileOperand,
     masks: AttrMask,
     follow: bool,
-) -> VfResult<VfAttrs> {
+) -> IoResult<VfAttrs> {
     let mut attrs = VfAttrs {
         file,
         masks,
@@ -24,7 +24,7 @@ fn query_attributes<F: VectorBackend + ?Sized>(
 pub fn stat_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     path: &Path,
-) -> VfResult<VfAttrs> {
+) -> IoResult<VfAttrs> {
     query_attributes(
         backend,
         FileOperand::from_os_path(path),
@@ -36,7 +36,7 @@ pub fn stat_impl_default<F: VectorBackend + ?Sized>(
 pub fn lstat_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     path: &Path,
-) -> VfResult<VfAttrs> {
+) -> IoResult<VfAttrs> {
     query_attributes(
         backend,
         FileOperand::from_os_path(path),
@@ -48,14 +48,14 @@ pub fn lstat_impl_default<F: VectorBackend + ?Sized>(
 pub fn fstat_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     file: &FileOperand,
-) -> VfResult<VfAttrs> {
+) -> IoResult<VfAttrs> {
     query_attributes(backend, file.clone(), AttrMask::stat(), true)
 }
 
 pub fn exists_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     path: &Path,
-) -> VfResult<bool> {
+) -> IoResult<bool> {
     match backend.lstat_impl(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -66,7 +66,7 @@ pub fn exists_impl_default<F: VectorBackend + ?Sized>(
 pub fn file_type_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     path: &Path,
-) -> VfResult<VfType> {
+) -> IoResult<VfType> {
     Ok(backend.lstat_impl(path)?.ftype)
 }
 
@@ -74,7 +74,7 @@ pub fn native_metadata_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     target: Target<'_, FileOperand>,
     options: vfsi_core::api::AttrsOptions,
-) -> VfResult<VfAttrs> {
+) -> IoResult<VfAttrs> {
     let file = match target {
         Target::Path(path) => FileOperand::from_os_path(path),
         Target::File(file) => file.clone(),
@@ -99,7 +99,7 @@ pub fn native_metadata_path_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     path: &std::path::Path,
     follow: bool,
-) -> VfResult<Attrs> {
+) -> IoResult<Attrs> {
     native_metadata_impl_default(
         backend,
         Target::Path(path),
@@ -113,7 +113,7 @@ pub fn native_metadata_path_impl_default<F: VectorBackend + ?Sized>(
 pub fn native_set_metadata_path_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     op: &SetAttrsOp<&std::path::Path>,
-) -> VfResult<()> {
+) -> IoResult<()> {
     let path = *op.target();
     backend
         .set_attributes_impl(&op.with_target(Target::Path(path)))
@@ -122,7 +122,7 @@ pub fn native_set_metadata_path_impl_default<F: VectorBackend + ?Sized>(
 
 // Wire/raw masks and timestamp tuples are execution details, not a second
 // public mutation type. Validate each operation independently before dispatch.
-fn native_attrs_update(op: &SetAttrsOp<Target<'_, FileOperand>>) -> VfResult<VfAttrs> {
+fn native_attrs_update(op: &SetAttrsOp<Target<'_, FileOperand>>) -> IoResult<VfAttrs> {
     let [accessed, modified] = vfsi_core::internal::validate_setattrs(op)?;
     let mut attrs = VfAttrs {
         file: match op.target() {
@@ -161,7 +161,7 @@ fn native_attrs_update(op: &SetAttrsOp<Target<'_, FileOperand>>) -> VfResult<VfA
 pub fn vsetattrs_typed_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     updates: &[SetAttrsOp<Target<'_, FileOperand>>],
-) -> vfsi_core::VecResult<()> {
+) -> vfsi_core::EachResult<()> {
     use vfsi_core::OpError;
     let mut slots = (0..updates.len()).map(|_| None).collect::<Vec<_>>();
     // Final-symlink policy applies to paths, never to an already-open object.

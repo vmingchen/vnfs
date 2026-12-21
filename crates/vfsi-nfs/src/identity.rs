@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::sync::{Mutex, OnceLock};
+use vfsi_core::IoResult;
 
 const CACHE_CAPACITY: usize = 1024;
 const DEFAULT_NSS_BUFFER: usize = 16 * 1024;
@@ -88,7 +89,7 @@ fn initial_buffer_size(is_group: bool) -> usize {
     }
 }
 
-fn lookup(name: &str, is_group: bool) -> std::io::Result<Option<u32>> {
+fn lookup(name: &str, is_group: bool) -> IoResult<Option<u32>> {
     let name = CString::new(name)?;
     let mut size = initial_buffer_size(is_group);
     loop {

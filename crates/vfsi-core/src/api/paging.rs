@@ -1,6 +1,5 @@
 //! Owned, connection-scoped directory paging for application frontiers.
-use super::{Attributes, DirectoryListing, ListDirOptions, Result, TraversalCompletion, Vfsi};
-use crate::VfResult;
+use super::{Attributes, DirectoryListing, IoResult, ListDirOptions, TraversalCompletion, Vfsi};
 #[cfg(test)]
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -63,7 +62,7 @@ impl NativeDirectoryCursor {
         self.0.downcast_ref()
     }
 
-    pub fn into_state<T: std::any::Any + Send>(self) -> VfResult<T> {
+    pub fn into_state<T: std::any::Any + Send>(self) -> IoResult<T> {
         self.0
             .downcast::<T>()
             .map(|state| *state)
@@ -127,14 +126,14 @@ pub fn native_directory_pages<P: AsRef<Path>>(
     paths: &[P],
     cursors: Vec<Option<DirectoryCursor>>,
     options: ListDirOptions,
-    mut capacity: impl FnMut(&[&Path]) -> Result<usize>,
+    mut capacity: impl FnMut(&[&Path]) -> IoResult<usize>,
     fetch: impl FnMut(
         &[&Path],
         Vec<Option<NativeDirectoryCursor>>,
         usize,
         usize,
-    ) -> crate::VecResult<NativeDirectoryPage>,
-) -> crate::VecResult<DirectoryPage> {
+    ) -> crate::EachResult<NativeDirectoryPage>,
+) -> crate::EachResult<DirectoryPage> {
     native_directory_pages_with_cursors(
         owner,
         paths,
@@ -158,14 +157,14 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
     paths: &[P],
     cursors: Vec<Option<DirectoryCursor>>,
     options: ListDirOptions,
-    mut capacity: impl FnMut(&[(&Path, Option<&NativeDirectoryCursor>)]) -> Result<usize>,
+    mut capacity: impl FnMut(&[(&Path, Option<&NativeDirectoryCursor>)]) -> IoResult<usize>,
     mut fetch: impl FnMut(
         &[&Path],
         Vec<Option<NativeDirectoryCursor>>,
         usize,
         usize,
-    ) -> crate::VecResult<NativeDirectoryPage>,
-) -> crate::VecResult<DirectoryPage> {
+    ) -> crate::EachResult<NativeDirectoryPage>,
+) -> crate::EachResult<DirectoryPage> {
     use crate::{OpError, internal::vec_result_slots};
     if paths.len() > MAX_OWNED_PAGE_INPUTS || paths.len() != cursors.len() {
         return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
@@ -325,7 +324,7 @@ pub(super) fn fallback_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
     paths: &[P],
     cursors: Vec<Option<DirectoryCursor>>,
     options: ListDirOptions,
-) -> crate::VecResult<DirectoryPage> {
+) -> crate::EachResult<DirectoryPage> {
     use crate::{OpError, internal::vec_result_slots};
     if paths.len() > MAX_OWNED_PAGE_INPUTS || paths.len() != cursors.len() {
         return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
@@ -368,7 +367,7 @@ pub(super) fn fallback_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
                 "invalid directory page index",
             ));
         };
-        let valid = (|| -> Result<usize> {
+        let valid = (|| -> IoResult<usize> {
             if pending[index] != listing.path
                 || listing
                     .entries
@@ -461,9 +460,9 @@ pub(super) fn fallback_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
 // The collector requests exactly one directory at a time. Check the reply
 // before accepting entries or using a continuation cursor.
 fn checked_page(
-    outcomes: crate::VecResult<DirectoryPage>,
+    outcomes: crate::EachResult<DirectoryPage>,
     options: ListDirOptions,
-) -> Result<DirectoryPage> {
+) -> IoResult<DirectoryPage> {
     let [outcome]: [_; 1] = outcomes?
         .try_into()
         .map_err(|_| crate::internal::errors::invalid_reply("invalid vector outcome count"))?;
@@ -479,7 +478,7 @@ pub(super) fn collect_directory<F: Vfsi + ?Sized>(
     cursor: Option<DirectoryCursor>,
     options: ListDirOptions,
     max_children: usize,
-) -> Result<(Vec<super::DirEntry>, Vec<DirectoryCursor>)> {
+) -> IoResult<(Vec<super::DirEntry>, Vec<DirectoryCursor>)> {
     let mut options = options.resolve(fs.limits());
     let mut cursor = cursor;
     let mut entries = Vec::new();

@@ -5,7 +5,7 @@ use super::*;
 impl<F: VectorBackend> FsClient<F> {
     /// Maximum safe cohort size for incremental directory paging.
     #[doc(hidden)]
-    pub fn directory_page_batch_size(&self) -> VfResult<usize> {
+    pub fn directory_page_batch_size(&self) -> IoResult<usize> {
         Ok(self.lock()?.directory_page_batch_size().clamp(1, 32))
     }
 
@@ -19,7 +19,7 @@ impl<F: VectorBackend> FsClient<F> {
         page_size: usize,
         max_entries: usize,
         symlinks: impl Into<crate::backend::DirectorySymlinkPolicy>,
-    ) -> vfsi_core::VecResult<crate::DirectoryPage> {
+    ) -> vfsi_core::EachResult<crate::DirectoryPage> {
         use vfsi_core::OpError;
         if paths.len() != cursors.len() || page_size == 0 {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
@@ -96,7 +96,7 @@ impl<F: VectorBackend> FsClient<F> {
 impl<F: VectorBackend> FsClient<F> {
     /// Create `path` if missing, otherwise empty it. Errors if it exists and is
     /// not a directory (a symlink to a directory is not a directory here).
-    pub fn ensure_empty_dir(&self, path: impl AsRef<Path>) -> VfResult<()> {
+    pub fn ensure_empty_dir(&self, path: impl AsRef<Path>) -> IoResult<()> {
         let path = path.as_ref();
         self.lock()?.ensure_empty_dir_impl(path)
     }
@@ -104,7 +104,7 @@ impl<F: VectorBackend> FsClient<F> {
     pub(crate) fn vopen_dirs_impl<P: AsRef<Path>>(
         &self,
         paths: &[P],
-    ) -> vfsi_core::VecResult<FsDir<F>> {
+    ) -> vfsi_core::EachResult<FsDir<F>> {
         use vfsi_core::OpError;
         if paths.is_empty() {
             return Ok(Vec::new());
@@ -191,7 +191,7 @@ impl<F: VectorBackend> FsClient<F> {
         &self,
         dirs: &[&FsDir<F>],
         options: RemoveOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         if dirs.is_empty() {
             return Ok(Vec::new());
@@ -226,7 +226,7 @@ impl<F: VectorBackend> FsClient<F> {
         &self,
         paths: &[P],
         recursive: bool,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.vremove_impl(
             paths,
             if recursive {
@@ -245,7 +245,7 @@ impl<F: VectorBackend> FsClient<F> {
         paths: &[P],
         mode: vfsi_core::api::RemoveMode,
         options: RemoveOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -267,7 +267,7 @@ impl<F: VectorBackend + 'static> FsClient<F> {
         paths: &[P],
         cursors: Vec<Option<vfsi_core::api::DirectoryCursor>>,
         options: vfsi_core::api::ListDirOptions,
-    ) -> vfsi_core::VecResult<vfsi_core::api::DirectoryPage> {
+    ) -> vfsi_core::EachResult<vfsi_core::api::DirectoryPage> {
         let options = options.resolve(self.limits());
         vfsi_core::api::internal::native_directory_pages_with_cursors(
             &self.inner.cursor_owner,

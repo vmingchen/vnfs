@@ -5,6 +5,10 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- **Breaking Rust API change.** Rename `BatchResult` to `VResult` and `VecResult`
+  to `EachResult`. Use `IoResult<T>` for `vnfs::Result<T>` and `VfResult<T>`,
+  and `IoResult<()>` for `VfRes`. The prelude exports all three aliases.
+
 ## 2026-12-20 — vnfs 0.0.54, VFSI 0.8.3, vfsi-c 0.3.38 and nfsv41-sys 0.1.26
 
 - **Breaking Rust API change.** Use `vread` for batches, `vread_each` for

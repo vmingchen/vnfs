@@ -189,13 +189,13 @@ fn chained_copy_does_not_propagate_a_failed_destination() {
         atomic::{AtomicUsize, Ordering},
     };
     use vfsi_core::{
-        FailureState,
+        FailureState, IoResult,
         internal::faults::{FaultInjector, OpenFaultPoint},
     };
 
     struct FailSecond(OpenFaultPoint, AtomicUsize);
     impl FaultInjector for FailSecond {
-        fn check(&self, point: &OpenFaultPoint) -> std::io::Result<()> {
+        fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
             if *point == self.0 && self.1.fetch_add(1, Ordering::Relaxed) == 1 {
                 return Err(std::io::Error::from_raw_os_error(libc::EIO));
             }

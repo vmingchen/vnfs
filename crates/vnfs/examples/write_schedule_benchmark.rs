@@ -4,8 +4,8 @@
 use std::{hint::black_box, io, path::Path, time::Instant};
 use vfsi_sync::backend::{HandleBackend, VectorBackend};
 use vfsi_sync::{
-    FileOperand, FsClient, OpenFlags, OpenOp, ReadOp, ReadOutput, SetAttrsOp, Target, VfAttrs,
-    VfOffset, VfPathBase, VfResult, WriteOp, WriteOutput,
+    FileOperand, FsClient, IoResult, OpenFlags, OpenOp, ReadOp, ReadOutput, SetAttrsOp, Target,
+    VfAttrs, VfOffset, VfPathBase, WriteOp, WriteOutput,
 };
 use vnfs::ScalarExt;
 
@@ -28,20 +28,20 @@ impl HandleBackend for Sink {
     fn open_object_ref(
         &self,
         file: &FileOperand,
-    ) -> VfResult<Option<vfsi_sync::backend::OpenObjectRef<'_>>> {
+    ) -> IoResult<Option<vfsi_sync::backend::OpenObjectRef<'_>>> {
         Ok(Some(vfsi_sync::backend::OpenObjectRef::Id(
             vfsi_sync::FsObjId::new(0, file.fd().expect("sink descriptor") as u64),
         )))
     }
     // END OBJECT REFERENCE HOOK
 
-    fn open_impl(&mut self, _: &OpenOp) -> VfResult<FileOperand> {
+    fn open_impl(&mut self, _: &OpenOp) -> IoResult<FileOperand> {
         Ok(self.open())
     }
-    fn open_path_impl(&mut self, _: VfPathBase, _: &Path, _: i32, _: u32) -> VfResult<FileOperand> {
+    fn open_path_impl(&mut self, _: VfPathBase, _: &Path, _: i32, _: u32) -> IoResult<FileOperand> {
         Ok(self.open())
     }
-    fn vclose_impl(&mut self, files: &[vfsi_core::FileOperand]) -> vfsi_core::VecResult<()> {
+    fn vclose_impl(&mut self, files: &[vfsi_core::FileOperand]) -> vfsi_core::EachResult<()> {
         Ok(files
             .iter()
             .map(|file| {
@@ -51,14 +51,14 @@ impl HandleBackend for Sink {
             .collect())
     }
 
-    fn close_impl(&mut self, _: &FileOperand) -> VfResult<()> {
+    fn close_impl(&mut self, _: &FileOperand) -> IoResult<()> {
         Ok(())
     }
     fn vfsync_impl(
         &mut self,
         files: &[FileOperand],
         _mode: vfsi_sync::api::SyncMode,
-    ) -> vfsi_sync::VecResult<()> {
+    ) -> vfsi_sync::EachResult<()> {
         Ok(files
             .iter()
             .map(|file| {
@@ -67,30 +67,30 @@ impl HandleBackend for Sink {
             })
             .collect())
     }
-    fn sync_data(&mut self, _: &FileOperand) -> VfResult<()> {
+    fn sync_data(&mut self, _: &FileOperand) -> IoResult<()> {
         Ok(())
     }
-    fn read_impl(&mut self, _: &ReadOp) -> VfResult<ReadOutput> {
+    fn read_impl(&mut self, _: &ReadOp) -> IoResult<ReadOutput> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
-    fn write_impl(&mut self, request: WriteOp<&FileOperand, &[u8]>) -> VfResult<WriteOutput> {
+    fn write_impl(&mut self, request: WriteOp<&FileOperand, &[u8]>) -> IoResult<WriteOutput> {
         Ok(
             vfsi_sync::internal::collect_vec_result(self.vwrite_impl(&[request]), 1)
                 .map_err(vfsi_core::IndexedError::into_cause)?
                 .remove(0),
         )
     }
-    fn seek_impl(&mut self, _: &FileOperand, _: std::io::SeekFrom) -> VfResult<u64> {
+    fn seek_impl(&mut self, _: &FileOperand, _: std::io::SeekFrom) -> IoResult<u64> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
     fn metadata_impl(
         &mut self,
         _: Target<'_, FileOperand>,
         _: vfsi_core::api::AttrsOptions,
-    ) -> VfResult<VfAttrs> {
+    ) -> IoResult<VfAttrs> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
-    fn set_attributes_impl(&mut self, _: &SetAttrsOp<Target<'_, FileOperand>>) -> VfResult<()> {
+    fn set_attributes_impl(&mut self, _: &SetAttrsOp<Target<'_, FileOperand>>) -> IoResult<()> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 }
@@ -101,7 +101,7 @@ impl VectorBackend for Sink {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         if paths.len() != flags.len() || paths.len() != modes.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -121,15 +121,15 @@ impl VectorBackend for Sink {
             .collect())
     }
 
-    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
-        let result: VfResult<Vec<ReadOutput>> =
+    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::EachResult<vfsi_sync::ReadOutput> {
+        let result: IoResult<Vec<ReadOutput>> =
             { Err(std::io::Error::from(std::io::ErrorKind::Unsupported)) };
         result.map(|results| results.into_iter().map(Ok).collect())
     }
     fn vwrite_impl(
         &mut self,
         writes: &[WriteOp<&FileOperand, &[u8]>],
-    ) -> vfsi_sync::VecResult<WriteOutput> {
+    ) -> vfsi_sync::EachResult<WriteOutput> {
         self.dispatches += 1;
         Ok(writes
             .iter()
@@ -167,7 +167,7 @@ struct Plan {
     append: bool,
 }
 
-fn plan(scenario: &str, count: usize) -> io::Result<Plan> {
+fn plan(scenario: &str, count: usize) -> IoResult<Plan> {
     if count == 0 || count > i32::MAX as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -218,7 +218,7 @@ fn plan(scenario: &str, count: usize) -> io::Result<Plan> {
                 length,
             })
         })
-        .collect::<io::Result<_>>()?;
+        .collect::<IoResult<_>>()?;
     let files = items.iter().map(|item| item.file).max().unwrap() + 1;
     Ok(Plan {
         items,

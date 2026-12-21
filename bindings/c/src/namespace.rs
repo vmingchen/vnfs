@@ -21,7 +21,7 @@ pub unsafe extern "C" fn vfsi_mkdir(
         let (Some(fs), Some(path)) = (unsafe { fs.as_ref() }, unsafe { cstr_path(path) }) else {
             return libc::EINVAL;
         };
-        let result: Result<(), std::io::Error> = (|| {
+        let result: IoResult<()> = (|| {
             if create_parents != 0 {
                 let path = vpath_for(fs, &path)?;
                 lock_or_io(&fs.fs)?.ensure_dir_impl(&path, mode)
@@ -37,7 +37,7 @@ pub unsafe extern "C" fn vfsi_mkdir(
     })
 }
 
-fn entry_vpath_for(fs: &vfsi_fs, path: &Path) -> std::io::Result<PathBuf> {
+fn entry_vpath_for(fs: &vfsi_fs, path: &Path) -> IoResult<PathBuf> {
     let mapped = vpath_for(fs, path)?;
     // Mapping drops final dot components. An entry mutation must not
     // replace a request about "." with a mutation of its parent.
@@ -47,7 +47,7 @@ fn entry_vpath_for(fs: &vfsi_fs, path: &Path) -> std::io::Result<PathBuf> {
     Ok(mapped)
 }
 
-fn namespace_path(fs: &vfsi_fs, path: &Path) -> std::io::Result<PathBuf> {
+fn namespace_path(fs: &vfsi_fs, path: &Path) -> IoResult<PathBuf> {
     let mut mapped = entry_vpath_for(fs, path)?;
     if path_requires_directory(path) {
         if !lock_or_io(&fs.fs)?.supports_directory_qualified_mutations() {
@@ -58,7 +58,7 @@ fn namespace_path(fs: &vfsi_fs, path: &Path) -> std::io::Result<PathBuf> {
     Ok(mapped)
 }
 
-fn rename_paths(fs: &vfsi_fs, old: &Path, new: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+fn rename_paths(fs: &vfsi_fs, old: &Path, new: &Path) -> IoResult<(PathBuf, PathBuf)> {
     Ok((namespace_path(fs, old)?, namespace_path(fs, new)?))
 }
 
@@ -77,7 +77,7 @@ pub unsafe extern "C" fn vfsi_remove(fs: *mut vfsi_fs, path: *const c_char) -> c
         let (Some(fs), Some(path)) = (unsafe { fs.as_ref() }, unsafe { cstr_path(path) }) else {
             return libc::EINVAL;
         };
-        let result: Result<(), std::io::Error> = (|| {
+        let result: IoResult<()> = (|| {
             let path = namespace_path(fs, &path)?;
             lock_or_io(&fs.fs)?.unlink_impl(&path)
         })();
@@ -109,7 +109,7 @@ pub unsafe extern "C" fn vfsi_rename(
         else {
             return libc::EINVAL;
         };
-        let result: Result<(), std::io::Error> = (|| {
+        let result: IoResult<()> = (|| {
             let (old, new) = rename_paths(fs, &old, &new)?;
             lock_or_io(&fs.fs)?.rename_impl(&old, &new)
         })();

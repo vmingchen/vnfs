@@ -1542,7 +1542,7 @@ fn read_pool_streams_ordered_ranges_and_recovers_after_cancellation() {
     assert_eq!(callbacks, 1);
 
     let callback_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = pool.read_stream(&path, |_, _| -> vnfs::Result<std::ops::ControlFlow<()>> {
+        let _ = pool.read_stream(&path, |_, _| -> vnfs::IoResult<std::ops::ControlFlow<()>> {
             panic!("injected callback panic")
         });
     }));
@@ -3239,7 +3239,7 @@ fn openv_symlink_resume_keeps_prefix_and_cleans_up_suffix_transport_failures() {
         dispatches: std::sync::atomic::AtomicUsize,
     }
     impl FaultInjector for FailResumedBatch {
-        fn check(&self, point: &OpenFaultPoint) -> vfsi_core::VfResult<()> {
+        fn check(&self, point: &OpenFaultPoint) -> vfsi_core::IoResult<()> {
             if matches!(point, OpenFaultPoint::BeforeOpenChunk { .. }) {
                 self.dispatches.fetch_add(1, Ordering::SeqCst);
             }
@@ -6237,7 +6237,7 @@ fn directory_replacement_is_not_followed(mode: DirectoryVisit, replacement: Repl
         ReplacedDirectory::Child => (&child, "../outside"),
         ReplacedDirectory::Ancestor => (&tree, "outside"),
     };
-    let mut on_entry = |entry: &vnfs::directory::DirEntry| -> vnfs::Result<()> {
+    let mut on_entry = |entry: &vnfs::directory::DirEntry| -> vnfs::IoResult<()> {
         if entry.path() == Path::new(&child) && !changed {
             fs.vrename(&[(victim, &saved)])
                 .map_err(vfsi_core::IndexedError::into_cause)?;

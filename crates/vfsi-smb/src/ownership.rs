@@ -113,7 +113,7 @@ impl ShareSession {
     pub(super) async fn close_copy_source(
         &self,
         file_id: FileId,
-    ) -> (VfResult<vfsi_core::FsObjId>, OpResult<()>) {
+    ) -> (IoResult<vfsi_core::FsObjId>, OpResult<()>) {
         if !self.is_current() {
             // The source bytes are still valid, but the ended session's
             // handle cannot be used to obtain identity or sent in a CLOSE.
@@ -133,7 +133,7 @@ impl ShareSession {
         )
     }
 
-    pub(super) async fn disconnect(&self) -> VfRes {
+    pub(super) async fn disconnect(&self) -> IoResult<()> {
         if !self.is_current() {
             return Ok(());
         }

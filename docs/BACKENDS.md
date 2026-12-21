@@ -43,8 +43,8 @@ Protocol wire structs, method names, and compound tags retain their vocabulary.
 
 | Seam | Responsibility |
 |---|---|
-| `vopen_impl` | Typed OPEN returning `VecResult<FileOperand>`; transfer each successful descriptor owner independently. |
-| `vopen_raw_impl` | Required native raw-flags engine returning `VecResult<FileOperand>`; no singleton-loop default. |
+| `vopen_impl` | Typed OPEN returning `EachResult<FileOperand>`; transfer each successful descriptor owner independently. |
+| `vopen_raw_impl` | Required native raw-flags engine returning `EachResult<FileOperand>`; no singleton-loop default. |
 | `vread_impl`, `vread_into_impl` | Allocating and caller-buffer reads; validate result cardinality, operand/offset association, and progress bounds. |
 | `vread_all_with_options_impl`, `read_file_impl` | Bounded vector/scalar whole-file collection; scalar collection takes an explicit byte bound. |
 | `vwrite_impl` | Single borrowed write boundary; short progress is acknowledged progress, not permission to replay an ambiguous failure. |

@@ -613,7 +613,7 @@ mod tests {
         std::fs::create_dir(&root.0).unwrap();
         std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o300)).unwrap();
         // Restore permissions before inspecting any result, including setup failures.
-        let result = (|| -> std::io::Result<_> {
+        let result = (|| -> IoResult<_> {
             let mut backend = crate::backend(&root.0)?;
             let file = FileOperand::from_path("/known");
             backend
@@ -3258,7 +3258,7 @@ mod tests {
 
         struct ReplaceSource(PathBuf);
         impl FaultInjector for ReplaceSource {
-            fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+            fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
                 if matches!(point, OpenFaultPoint::AfterCopySourceAttrs { index: 0 }) {
                     std::fs::remove_file(&self.0)?;
                     std::os::unix::fs::symlink("target", &self.0)?;
@@ -3883,7 +3883,7 @@ mod tests {
 
     #[cfg(feature = "test-faults")]
     impl vfsi_core::internal::faults::FaultInjector for ReplaceLeafWithSymlink {
-        fn check(&self, point: &vfsi_core::internal::faults::OpenFaultPoint) -> VfResult<()> {
+        fn check(&self, point: &vfsi_core::internal::faults::OpenFaultPoint) -> IoResult<()> {
             if matches!(
                 point,
                 vfsi_core::internal::faults::OpenFaultPoint::BeforeSetPermissions { index: 0 }
@@ -3909,7 +3909,7 @@ mod tests {
 
     #[cfg(feature = "test-faults")]
     impl vfsi_core::internal::faults::FaultInjector for ReplaceLeafWithSymlinkAfterNoFollowCheck {
-        fn check(&self, point: &vfsi_core::internal::faults::OpenFaultPoint) -> VfResult<()> {
+        fn check(&self, point: &vfsi_core::internal::faults::OpenFaultPoint) -> IoResult<()> {
             if matches!(
                 point,
                 vfsi_core::internal::faults::OpenFaultPoint::AfterNoFollowSetattrTypeCheck {
@@ -4221,7 +4221,7 @@ mod tests {
 
     #[cfg(feature = "test-faults")]
     impl vfsi_core::internal::faults::FaultInjector for ReplaceLeafWithFifo {
-        fn check(&self, point: &vfsi_core::internal::faults::OpenFaultPoint) -> VfResult<()> {
+        fn check(&self, point: &vfsi_core::internal::faults::OpenFaultPoint) -> IoResult<()> {
             if matches!(
                 point,
                 vfsi_core::internal::faults::OpenFaultPoint::BeforeSetPermissions { index: 0 }
@@ -4459,7 +4459,7 @@ mod tests {
         }
 
         impl FaultInjector for ReplaceFile {
-            fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+            fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
                 if point == &self.point {
                     std::fs::rename(&self.path, &self.saved)?;
                     std::fs::write(&self.path, b"replacement")?;

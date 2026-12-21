@@ -193,7 +193,7 @@ impl ListDirOptions {
     pub const fn required_fields(self) -> Attributes {
         self.required
     }
-    pub(super) fn check_entries(self, listing: &super::DirectoryListing) -> crate::VfResult<()> {
+    pub(super) fn check_entries(self, listing: &super::DirectoryListing) -> crate::IoResult<()> {
         if !self.required.is_empty() {
             for entry in &listing.entries {
                 entry.attrs().require(self.required)?;

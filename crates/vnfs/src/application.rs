@@ -1,6 +1,6 @@
 //! Concrete client implementations of the portable VFSI contracts.
 use crate::{
-    Attrs, DirectoryListing, FileHandle, OpenOp, ResourceLimits, Result, Vfsi, WriteOutput,
+    Attrs, DirectoryListing, FileHandle, IoResult, OpenOp, ResourceLimits, Vfsi, WriteOutput,
 };
 use std::path::Path;
 macro_rules! forward_strict_child_attrs {
@@ -10,7 +10,7 @@ macro_rules! forward_strict_child_attrs {
             parent: &Path,
             name: &std::ffi::OsStr,
             fields: vfsi_core::api::Attributes,
-        ) -> Option<Result<Attrs>> {
+        ) -> Option<IoResult<Attrs>> {
             self.inner.strict_child_attrs(parent, name, fields)
         }
     };
@@ -84,7 +84,7 @@ impl Vfsi for crate::Uring {
         &self,
         roots: &[vfsi_core::internal::TransferRoot<'_>],
         max_path_bytes: usize,
-    ) -> std::result::Result<(), vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         self.inner.check_transfer_mounts(roots, max_path_bytes)
     }
 
@@ -106,7 +106,7 @@ mod routed {
             parent: &Path,
             name: &std::ffi::OsStr,
             fields: vfsi_core::api::Attributes,
-        ) -> Option<Result<Attrs>> {
+        ) -> Option<IoResult<Attrs>> {
             self.strict_child_attrs_impl(parent, name, fields)
         }
 
@@ -114,7 +114,7 @@ mod routed {
             &self,
             roots: &[vfsi_core::internal::TransferRoot<'_>],
             max_path_bytes: usize,
-        ) -> std::result::Result<(), vfsi_core::IndexedError> {
+        ) -> vfsi_core::VResult<()> {
             self.check_transfer_mounts_impl(roots, max_path_bytes)
         }
 
@@ -125,7 +125,7 @@ mod routed {
         fn compare_routed_objects(
             &self,
             pairs: &[(ObservedObject<'_>, ObservedObject<'_>)],
-        ) -> Vec<Result<Option<bool>>> {
+        ) -> Vec<IoResult<Option<bool>>> {
             self.compare_routed_objects_impl(pairs)
         }
 
@@ -147,7 +147,7 @@ impl Vfsi for crate::Posix {
         &self,
         roots: &[vfsi_core::internal::TransferRoot<'_>],
         max_path_bytes: usize,
-    ) -> std::result::Result<(), vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         self.inner.check_transfer_mounts(roots, max_path_bytes)
     }
 

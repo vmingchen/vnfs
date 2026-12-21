@@ -11,7 +11,7 @@ struct SelectedRemoveFault {
     names: Mutex<Vec<Vec<u8>>>,
 }
 impl FaultInjector for SelectedRemoveFault {
-    fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+    fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
         match point {
             OpenFaultPoint::BeforeRemoveChunk { first_name } => {
                 self.names.lock().unwrap().push(first_name.clone());

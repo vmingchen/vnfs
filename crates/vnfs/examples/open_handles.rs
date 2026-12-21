@@ -2,7 +2,7 @@ use vnfs::files::{Vfsi, VfsiExt};
 use vnfs::nfs::Nfs;
 
 // Read one bounded range per handle and keep the bytes actually read.
-pub fn run(fs: &impl Vfsi, paths: &[String]) -> vnfs::Result<Vec<Vec<u8>>> {
+pub fn run(fs: &impl Vfsi, paths: &[String]) -> vnfs::IoResult<Vec<Vec<u8>>> {
     let files = fs
         .vopen(paths)
         .map_err(vnfs::error::IndexedError::into_cause)?;
@@ -26,7 +26,7 @@ pub fn run(fs: &impl Vfsi, paths: &[String]) -> vnfs::Result<Vec<Vec<u8>>> {
         .collect())
 }
 
-fn main() -> vnfs::Result<()> {
+fn main() -> vnfs::IoResult<()> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() < 4 {
         eprintln!("usage: open_handles HOST EXPORT_ROOT FILE [FILE ...]");

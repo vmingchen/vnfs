@@ -103,13 +103,13 @@ impl Harness {
 impl Vfsi for Harness {
     type File = <Posix as Vfsi>::File;
     type Dir = <Posix as Vfsi>::Dir;
-    fn capabilities(&self) -> Result<Capabilities> {
+    fn capabilities(&self) -> IoResult<Capabilities> {
         self.fs.capabilities()
     }
     fn vset_attrs_ops_each(
         &self,
         targets: &[SetAttrsOp<impl AsTarget<Self::File>>],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         assert!(
             targets
                 .iter()
@@ -118,33 +118,33 @@ impl Vfsi for Harness {
         self.calls.borrow_mut().attrs.push(targets.len());
         self.fs.vset_attrs_ops_each(targets)
     }
-    fn vfsync_each(&self, files: &[&Self::File], mode: SyncMode) -> vnfs::VecResult<()> {
+    fn vfsync_each(&self, files: &[&Self::File], mode: SyncMode) -> vnfs::EachResult<()> {
         self.calls.borrow_mut().syncs.push((mode, files.len()));
         self.fs.vfsync_each(files, mode)
     }
     fn vfilesystem_stats_each(
         &self,
         targets: &[impl AsTarget<Self::File>],
-    ) -> vfsi_core::VecResult<FilesystemStats> {
+    ) -> vfsi_core::EachResult<FilesystemStats> {
         self.fs.vfilesystem_stats_each(targets)
     }
     fn vsymlink_each(
         &self,
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.fs.vsymlink_each(pairs)
     }
     fn vread_link_each(
         &self,
         paths: &[impl AsRef<Path>],
-    ) -> vfsi_core::VecResult<std::path::PathBuf> {
+    ) -> vfsi_core::EachResult<std::path::PathBuf> {
         self.calls.borrow_mut().readlinks += paths.len();
         self.fs.vread_link_each(paths)
     }
     fn vhard_link_each(
         &self,
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.fs.vhard_link_each(pairs)
     }
     fn limits(&self) -> ResourceLimits {
@@ -157,7 +157,7 @@ impl Vfsi for Harness {
             vfsi_core::internal::ObservedObject<'_>,
             vfsi_core::internal::ObservedObject<'_>,
         )],
-    ) -> Vec<Result<Option<bool>>> {
+    ) -> Vec<IoResult<Option<bool>>> {
         self.calls.borrow_mut().identity_pairs += pairs.len();
         self.fs.compare_routed_objects(pairs)
     }
@@ -166,7 +166,7 @@ impl Vfsi for Harness {
         &self,
         p: &[impl AsTarget<Self::File>],
         o: AttrsOptions,
-    ) -> vfsi_core::VecResult<Attrs> {
+    ) -> vfsi_core::EachResult<Attrs> {
         self.calls.borrow_mut().metadata.push(p.len());
         if self.fault.get() == Fault::MissingSize {
             return Ok(p
@@ -247,7 +247,7 @@ impl Vfsi for Harness {
         }
         Ok(results)
     }
-    fn vopen_ops_each(&self, r: &[OpenOp]) -> vnfs::VecResult<Self::File> {
+    fn vopen_ops_each(&self, r: &[OpenOp]) -> vnfs::EachResult<Self::File> {
         self.calls.borrow_mut().opens += 1;
         self.calls.borrow_mut().open_batches.push(r.len());
         if r.len() == 1 && r[0].flags().contains(OpenFlags::CREATE_NEW) {
@@ -273,7 +273,7 @@ impl Vfsi for Harness {
         &self,
         r: impl IntoIterator<Item = ReadOp<'a, Self::File>>,
         o: ReadOptions,
-    ) -> vnfs::VecResult<ReadOutput> {
+    ) -> vnfs::EachResult<ReadOutput> {
         let r: Vec<_> = r.into_iter().collect();
         let ranges: Vec<_> = r
             .iter()
@@ -384,7 +384,7 @@ impl Vfsi for Harness {
         &self,
         ops: impl AsRef<[WriteOp<'a, Self::File>]>,
         o: WriteOptions,
-    ) -> vnfs::VecResult<WriteOutput> {
+    ) -> vnfs::EachResult<WriteOutput> {
         self.calls.borrow_mut().writes += 1;
         let mut out = self.fs.vwrite_ops_each(ops, o)?;
         if self.fault.get() == Fault::LostWrite {
@@ -409,7 +409,7 @@ impl Vfsi for Harness {
         }
         Ok(out)
     }
-    fn vclose_each(&self, f: &mut [Self::File]) -> vnfs::VecResult<()> {
+    fn vclose_each(&self, f: &mut [Self::File]) -> vnfs::EachResult<()> {
         self.calls.borrow_mut().closes += f.len();
         let mut outcomes = self.fs.vclose_each(f)?;
         if self.fault.get() == Fault::ExtraCloseOutcome {
@@ -423,14 +423,14 @@ impl Vfsi for Harness {
         }
         Ok(outcomes)
     }
-    fn vmkdir_ops_each(&self, p: &[CreateDirOp<impl AsRef<Path>>]) -> vfsi_core::VecResult<()> {
+    fn vmkdir_ops_each(&self, p: &[CreateDirOp<impl AsRef<Path>>]) -> vfsi_core::EachResult<()> {
         self.fs.vmkdir_ops_each(p)
     }
     fn vcopy_each(
         &self,
         p: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: vnfs::files::CopyOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.calls.borrow_mut().copies += 1;
         let results = self.fs.vcopy_each(p, options)?;
         if self.fault.get() == Fault::ShortNativeCopy {
@@ -447,7 +447,7 @@ impl Vfsi for Harness {
         &self,
         p: &[impl AsRef<Path>],
         o: impl Into<RemoveOptions>,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.calls.borrow_mut().removes += 1;
         self.fs.vremove_each(p, o)
     }
@@ -455,7 +455,7 @@ impl Vfsi for Harness {
         &self,
         p: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: RenameMode,
-    ) -> vnfs::VecResult<()> {
+    ) -> vnfs::EachResult<()> {
         use vnfs::error::OpError;
         self.calls.borrow_mut().renames += 1;
         match self.fault.get() {
@@ -563,8 +563,8 @@ impl Vfsi for Harness {
         &self,
         p: &[impl AsRef<Path>],
         o: ListDirOptions,
-        c: impl FnMut(usize, DirectoryListing) -> Result<C>,
-    ) -> vfsi_core::VecResult<TraversalCompletion> {
+        c: impl FnMut(usize, DirectoryListing) -> IoResult<C>,
+    ) -> vfsi_core::EachResult<TraversalCompletion> {
         self.calls
             .borrow_mut()
             .directory_waves
@@ -637,8 +637,8 @@ impl Vfsi for Harness {
         &self,
         p: &[impl AsRef<Path>],
         o: StreamOptions,
-        c: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
-    ) -> vfsi_core::VecResult<StreamCompletion> {
+        c: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+    ) -> vfsi_core::EachResult<StreamCompletion> {
         self.calls.borrow_mut().stream_calls += 1;
         if self.fault.get() == Fault::InvalidStreamIndex {
             let mut callback = c;
@@ -3026,7 +3026,7 @@ fn delayed_destination_close_error_retains_local_move_source() {
     use vfsi_core::internal::faults::{FaultInjector, OpenFaultPoint};
     struct FailClose(AtomicUsize);
     impl FaultInjector for FailClose {
-        fn check(&self, point: &OpenFaultPoint) -> std::io::Result<()> {
+        fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
             if matches!(point, OpenFaultPoint::AfterCloseReply { index: 0 })
                 && self.0.fetch_sub(1, Ordering::Relaxed) == 1
             {
@@ -3132,7 +3132,7 @@ fn writers_reject_oversized_chunks_before_writing() {
 fn interrupted_writers_are_never_called_again_after_a_stop() {
     struct Interrupted(usize);
     impl std::io::Write for Interrupted {
-        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, _: &[u8]) -> IoResult<usize> {
             self.0 += 1;
             if self.0 == 1 {
                 Ok(1)
@@ -3140,7 +3140,7 @@ fn interrupted_writers_are_never_called_again_after_a_stop() {
                 Err(std::io::Error::other("writer stopped"))
             }
         }
-        fn flush(&mut self) -> std::io::Result<()> {
+        fn flush(&mut self) -> IoResult<()> {
             unreachable!()
         }
     }

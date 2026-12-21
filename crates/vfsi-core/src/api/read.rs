@@ -1,6 +1,6 @@
 use super::support::FsReadResult as OwnedReadResult;
 use crate::internal::vec_result_slots;
-use crate::{FailureState, IoProgress, OpError, OpResult, VecResult};
+use crate::{EachResult, FailureState, IoProgress, OpError, OpResult};
 use std::path::Path;
 
 /// One consuming read operation. Construction performs no I/O or allocation.
@@ -257,7 +257,7 @@ impl Default for ReadOptions {
     }
 }
 /// Discard native error data after read validation and budget accounting.
-pub fn public_read_results(mut result: VecResult<ReadOutput>) -> VecResult<ReadOutput> {
+pub fn public_read_results(mut result: EachResult<ReadOutput>) -> EachResult<ReadOutput> {
     if let Ok(outcomes) = &mut result {
         for outcome in outcomes {
             if let Err(error) = outcome {
@@ -273,9 +273,9 @@ pub fn consume_ops<'a, H: crate::api::FileHandle + 'a, R, B>(
     budget: usize,
     range: impl Fn(&'a H, u64, usize) -> R,
     into: impl Fn(&'a H, u64, &'a mut [u8]) -> B,
-    owned: impl FnOnce(&[ReadRequest<'a, R>], usize) -> VecResult<OwnedReadResult>,
-    buffers: impl FnOnce(&mut [B], usize) -> VecResult<crate::api::ReadIntoResult>,
-) -> VecResult<ReadOutput> {
+    owned: impl FnOnce(&[ReadRequest<'a, R>], usize) -> EachResult<OwnedReadResult>,
+    buffers: impl FnOnce(&mut [B], usize) -> EachResult<crate::api::ReadIntoResult>,
+) -> EachResult<ReadOutput> {
     let mut ops = ops.into_iter();
     let Some(first) = ops.next() else {
         return Ok(Vec::new());
@@ -601,9 +601,9 @@ impl<'a, R> From<R> for ReadRequest<'a, R> {
 pub fn read_batch<R>(
     requests: &[ReadRequest<'_, R>],
     budget: usize,
-    read_ranges: impl FnOnce(&[&R], usize) -> VecResult<OwnedReadResult>,
-    read_paths: impl FnOnce(&[&Path], usize) -> VecResult<Vec<u8>>,
-) -> VecResult<OwnedReadResult> {
+    read_ranges: impl FnOnce(&[&R], usize) -> EachResult<OwnedReadResult>,
+    read_paths: impl FnOnce(&[&Path], usize) -> EachResult<Vec<u8>>,
+) -> EachResult<OwnedReadResult> {
     if requests.is_empty() {
         return Ok(Vec::new());
     }

@@ -3,6 +3,7 @@
 //! Unix filenames are byte strings. `PathBuf`/`OsStr` store them losslessly,
 //! but NFS component operations and caches are easier with byte slices.
 
+use crate::IoResult;
 use std::path::Path;
 #[cfg(unix)]
 use std::{
@@ -54,7 +55,7 @@ pub fn path_bytes(path: &Path) -> &[u8] {
 /// Validate rename and removal operands before resolving relative paths.
 /// An empty spelling must not select the working directory.
 #[doc(hidden)]
-pub fn validate_entry_operand(file: &crate::FileOperand) -> std::io::Result<()> {
+pub fn validate_entry_operand(file: &crate::FileOperand) -> IoResult<()> {
     if let Some(path) = file.path() {
         if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
             return Err(std::io::ErrorKind::InvalidInput.into());

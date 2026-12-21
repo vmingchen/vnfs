@@ -6,7 +6,7 @@ impl<F: VectorBackend> FsClient<F> {
     /// Read independent inputs within the configured aggregate request limit (16 MiB by default).
     /// Outcomes retain input order; a failed input does not discard siblings.
     #[doc(hidden)]
-    pub fn vread_native(&self, requests: &[FsRead<'_, F>]) -> vfsi_core::VecResult<FsReadResult> {
+    pub fn vread_native(&self, requests: &[FsRead<'_, F>]) -> vfsi_core::EachResult<FsReadResult> {
         self.vread_with_limit_native(requests, self.limits.max_read_bytes())
     }
 
@@ -16,7 +16,7 @@ impl<F: VectorBackend> FsClient<F> {
         &self,
         requests: &[FsRead<'_, F>],
         max_total_bytes: usize,
-    ) -> vfsi_core::VecResult<FsReadResult> {
+    ) -> vfsi_core::EachResult<FsReadResult> {
         self.vread_with_limit_projected_native(requests, max_total_bytes, |request| request)
     }
 
@@ -28,7 +28,7 @@ impl<F: VectorBackend> FsClient<F> {
         requests: &[T],
         max_total_bytes: usize,
         project: impl for<'r> Fn(&'r T) -> &'r FsRead<'b, F>,
-    ) -> vfsi_core::VecResult<FsReadResult>
+    ) -> vfsi_core::EachResult<FsReadResult>
     where
         F: 'b,
     {
@@ -113,7 +113,7 @@ impl<F: VectorBackend> FsClient<F> {
     pub fn vread_into_native(
         &self,
         requests: &mut [FsReadInto<'_, F>],
-    ) -> vfsi_core::VecResult<FsReadIntoResult> {
+    ) -> vfsi_core::EachResult<FsReadIntoResult> {
         self.vread_into_with_limit_native(requests, self.limits.max_read_bytes())
     }
 
@@ -124,7 +124,7 @@ impl<F: VectorBackend> FsClient<F> {
         &self,
         requests: &mut [FsReadInto<'_, F>],
         max_bytes: usize,
-    ) -> vfsi_core::VecResult<FsReadIntoResult> {
+    ) -> vfsi_core::EachResult<FsReadIntoResult> {
         use vfsi_core::OpError;
         let mut requested = 0usize;
         let mut reads = Vec::with_capacity(requests.len());
@@ -221,7 +221,7 @@ impl<F: VectorBackend> FsClient<F> {
         &self,
         paths: &[P],
         options: ReadAllOptions,
-    ) -> vfsi_core::VecResult<Vec<u8>> {
+    ) -> vfsi_core::EachResult<Vec<u8>> {
         use vfsi_core::{IoProgress, OpError};
         if paths.is_empty() {
             return Ok(Vec::new());

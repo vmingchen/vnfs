@@ -10,7 +10,7 @@ impl<F: VectorBackend> FsClient<F> {
         &self,
         pairs: &[(P, Q)],
         options: vfsi_core::api::RenameMode,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
@@ -38,7 +38,7 @@ impl<F: VectorBackend> FsClient<F> {
     pub(crate) fn vmkdir_native<P: AsRef<Path>>(
         &self,
         directories: &[vfsi_core::CreateDirOp<P>],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         if directories.is_empty() {
             return Ok(Vec::new());
@@ -74,7 +74,7 @@ impl<F: VectorBackend> FsClient<F> {
     pub(crate) fn vsymlink_native<P: AsRef<Path>, Q: AsRef<Path>>(
         &self,
         pairs: &[(P, Q)],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
@@ -91,7 +91,7 @@ impl<F: VectorBackend> FsClient<F> {
     pub(crate) fn vreadlink_native<P: AsRef<Path>>(
         &self,
         paths: &[P],
-    ) -> vfsi_core::VecResult<PathBuf> {
+    ) -> vfsi_core::EachResult<PathBuf> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -108,7 +108,7 @@ impl<F: VectorBackend> FsClient<F> {
     pub(crate) fn vhardlink_native<P: AsRef<Path>, Q: AsRef<Path>>(
         &self,
         pairs: &[(P, Q)],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
@@ -129,7 +129,7 @@ impl<F: VectorBackend> FsClient<F> {
         &self,
         pairs: &[(P, Q)],
         options: vfsi_core::api::CopyOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
@@ -164,8 +164,8 @@ fn dispatch_namespace(
     paths: &[&Path],
     operation: &'static str,
     rejected: Vec<(usize, vfsi_core::OpError)>,
-    dispatch: impl FnOnce() -> vfsi_core::VecResult<()>,
-) -> vfsi_core::VecResult<()> {
+    dispatch: impl FnOnce() -> vfsi_core::EachResult<()>,
+) -> vfsi_core::EachResult<()> {
     if rejected.is_empty() {
         return namespace_results(dispatch(), paths, operation);
     }
@@ -177,8 +177,8 @@ pub(super) fn dispatch_namespace_slots(
     paths: &[&Path],
     operation: &'static str,
     rejected: Vec<(usize, vfsi_core::OpError)>,
-    dispatch: impl FnOnce() -> vfsi_core::VecResult<()>,
-) -> vfsi_core::VecResult<()> {
+    dispatch: impl FnOnce() -> vfsi_core::EachResult<()>,
+) -> vfsi_core::EachResult<()> {
     let results = if paths.is_empty() {
         Vec::new()
     } else {
@@ -198,10 +198,10 @@ pub(super) fn dispatch_namespace_slots(
 // COPY can confirm a written prefix. Other namespace and metadata operations
 // cannot report byte progress. Preserve validated siblings and caller paths.
 pub(super) fn namespace_results<T>(
-    result: vfsi_core::VecResult<T>,
+    result: vfsi_core::EachResult<T>,
     paths: &[&Path],
     operation: &'static str,
-) -> vfsi_core::VecResult<T> {
+) -> vfsi_core::EachResult<T> {
     use vfsi_core::OpError;
     let mut outcomes = result?;
     if outcomes.len() > paths.len() {

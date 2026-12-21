@@ -64,7 +64,7 @@ def main(argv=None):
         "schema": 1,
         "pairs": 0 if a.controls_only else a.pairs,
         "cpu": a.cpu,
-        "scope": "Actual Vfsi clients; equal VecResult semantics; native error boxing accepted, no sequential baseline.",
+        "scope": "Actual Vfsi clients; equal EachResult semantics; native error boxing accepted, no sequential baseline.",
         "rustc": checked(["rustc", "-Vv"]),
         "cargo": checked(["cargo", "-Vv"]),
         "uname": checked(["uname", "-a"]),

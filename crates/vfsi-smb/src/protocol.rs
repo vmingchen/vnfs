@@ -65,7 +65,7 @@ pub(super) fn paths_are_independent<'a>(
     true
 }
 
-pub(super) fn handle_info(basic: &[u8], standard: &[u8]) -> VfResult<smb2::client::FileInfo> {
+pub(super) fn handle_info(basic: &[u8], standard: &[u8]) -> IoResult<smb2::client::FileInfo> {
     if basic.len() < 40 || standard.len() < 24 {
         return Err(vfsi_core::internal::errors::invalid_reply(
             "short SMB handle metadata response",
@@ -900,7 +900,7 @@ pub(super) fn normalize_server(server: &str) -> String {
     }
 }
 
-pub(super) fn checked_read_data(data: Vec<u8>, requested: usize) -> VfResult<Vec<u8>> {
+pub(super) fn checked_read_data(data: Vec<u8>, requested: usize) -> IoResult<Vec<u8>> {
     if data.len() > requested {
         return Err(vfsi_core::internal::errors::transport(
             vfsi_core::TransportKind::InvalidReply,
@@ -916,7 +916,7 @@ pub(super) fn checked_read_data(data: Vec<u8>, requested: usize) -> VfResult<Vec
 pub(super) fn decode_read_response(
     frame: &smb2::client::Frame,
     requested: usize,
-) -> VfResult<Vec<u8>> {
+) -> IoResult<Vec<u8>> {
     require_command(frame, Command::Read)?;
     if frame.header.status == NtStatus::END_OF_FILE {
         return Ok(Vec::new());
@@ -931,7 +931,7 @@ pub(super) fn credit_charge(bytes: usize) -> u16 {
     u16::try_from(charge).unwrap_or(u16::MAX).max(1)
 }
 
-pub(super) fn require_command(frame: &smb2::client::Frame, command: Command) -> VfResult<()> {
+pub(super) fn require_command(frame: &smb2::client::Frame, command: Command) -> IoResult<()> {
     if frame.header.command != command {
         return Err(vfsi_core::internal::errors::invalid_reply(format!(
             "SMB response command {:?}, expected {command:?}",
@@ -941,7 +941,7 @@ pub(super) fn require_command(frame: &smb2::client::Frame, command: Command) -> 
     Ok(())
 }
 
-pub(super) fn require_status(frame: &smb2::client::Frame, command: Command) -> VfResult<()> {
+pub(super) fn require_status(frame: &smb2::client::Frame, command: Command) -> IoResult<()> {
     require_command(frame, command)?;
     if frame.header.status == NtStatus::SUCCESS {
         Ok(())
@@ -954,12 +954,12 @@ pub(super) fn require_status(frame: &smb2::client::Frame, command: Command) -> V
 }
 
 // The compound decoder validates the returned FileId before using it.
-fn compound_create(frame: &smb2::client::Frame) -> VfResult<CreateResponse> {
+fn compound_create(frame: &smb2::client::Frame) -> IoResult<CreateResponse> {
     require_status(frame, Command::Create)?;
     CreateResponse::unpack(&mut ReadCursor::new(&frame.body)).map_err(smb_error)
 }
 
-fn compound_file_id(frame: &smb2::client::Frame) -> VfResult<FileId> {
+fn compound_file_id(frame: &smb2::client::Frame) -> IoResult<FileId> {
     compound_create(frame).map(|opened| opened.file_id)
 }
 
@@ -972,7 +972,7 @@ pub(super) fn compound_close_status(frame: &smb2::client::Frame) -> OpResult<()>
 pub(super) fn decode_standalone_create(
     frame: &smb2::client::Frame,
     select_body: impl FnOnce(&[u8]) -> &[u8],
-) -> VfResult<CreateResponse> {
+) -> IoResult<CreateResponse> {
     require_status(frame, Command::Create)?;
     let response = CreateResponse::unpack(&mut ReadCursor::new(select_body(&frame.body)))
         .map_err(|error| vfsi_core::internal::errors::invalid_reply(error.to_string()))?;
@@ -980,7 +980,7 @@ pub(super) fn decode_standalone_create(
     Ok(response)
 }
 
-fn validate_create_file_id(file_id: FileId) -> VfResult<FileId> {
+fn validate_create_file_id(file_id: FileId) -> IoResult<FileId> {
     if file_id == FileId::SENTINEL {
         return Err(vfsi_core::internal::errors::invalid_reply(
             "SMB CREATE returned a related-operation FileId",
@@ -1004,11 +1004,11 @@ pub(super) struct OpenCompoundResponseState<T, E> {
 pub(super) fn decode_open_compound_responses<T, E>(
     responses: Vec<Result<T, E>>,
     expected: usize,
-    parse_create: impl FnOnce(&T) -> VfResult<FileId>,
+    parse_create: impl FnOnce(&T) -> IoResult<FileId>,
     close_result: impl Fn(&T) -> OpResult<()>,
     mut map_error: impl FnMut(E) -> std::io::Error,
     retire_untracked: impl FnOnce(),
-) -> VfResult<OpenCompoundResponseState<T, E>> {
+) -> IoResult<OpenCompoundResponseState<T, E>> {
     let response_count = responses.len();
     let mut responses = responses;
     if expected < 2 {
@@ -1088,7 +1088,7 @@ pub(super) fn response_succeeded<T, E>(
 pub(super) fn collect_compound(
     responses: Vec<Result<smb2::client::Frame, SmbError>>,
     expected: usize,
-) -> VfResult<Vec<smb2::client::Frame>> {
+) -> IoResult<Vec<smb2::client::Frame>> {
     if responses.len() != expected {
         return Err(compound_cardinality_error(responses.len(), expected));
     }
@@ -1137,7 +1137,7 @@ pub(super) fn smb_error(error: SmbError) -> std::io::Error {
     vfsi_core::internal::errors::transport(kind, error.to_string())
 }
 
-pub(super) fn validate_create_mode(flags: i32, mode: u32) -> VfResult<()> {
+pub(super) fn validate_create_mode(flags: i32, mode: u32) -> IoResult<()> {
     if flags & libc::O_CREAT != 0 && mode & 0o7777 != 0o666 {
         return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
     }
@@ -1145,14 +1145,14 @@ pub(super) fn validate_create_mode(flags: i32, mode: u32) -> VfResult<()> {
 }
 
 #[cfg(test)]
-pub(super) fn validate_open_modes(flags: &[i32], modes: &[u32]) -> VfRes {
+pub(super) fn validate_open_modes(flags: &[i32], modes: &[u32]) -> IoResult<()> {
     for (&flags, &mode) in flags.iter().zip(modes) {
         validate_create_mode(flags, mode)?;
     }
     Ok(())
 }
 
-pub(super) fn validate_mkdir_mode(attrs: &VfAttrs) -> VfRes {
+pub(super) fn validate_mkdir_mode(attrs: &VfAttrs) -> IoResult<()> {
     if attrs.masks.contains(AttrMask::MODE) && attrs.mode & 0o7777 != 0o777 {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     } else {
@@ -1161,7 +1161,7 @@ pub(super) fn validate_mkdir_mode(attrs: &VfAttrs) -> VfRes {
 }
 
 #[cfg(test)]
-pub(super) fn validate_mkdir_modes(dirs: &[VfAttrs]) -> VfRes {
+pub(super) fn validate_mkdir_modes(dirs: &[VfAttrs]) -> IoResult<()> {
     for dir in dirs.iter() {
         validate_mkdir_mode(dir)?;
     }

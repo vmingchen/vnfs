@@ -3,7 +3,7 @@ use crate::{
     io::{DescriptorIo, OwnedRead, Read, Write},
 };
 use std::{fs::File, path::Path, sync::Arc};
-use vfsi_core::VfResult;
+use vfsi_core::IoResult;
 
 /// Ordered syscall executor for backend implementers.
 #[derive(Default)]
@@ -44,7 +44,7 @@ impl DescriptorIo for PosixIo {
 
 /// Construct the native backend rooted at an existing directory.
 /// Applications normally use [`connect`] or `vnfs::posix::Posix` instead.
-pub fn backend(root: impl AsRef<Path>) -> VfResult<PosixBackend> {
+pub fn backend(root: impl AsRef<Path>) -> IoResult<PosixBackend> {
     PosixBackend::new(root.as_ref().to_path_buf(), PosixIo)
 }
 
@@ -61,7 +61,7 @@ pub fn backend(root: impl AsRef<Path>) -> VfResult<PosixBackend> {
 /// assert_eq!(fs.read_to_string("/message")?, "hello");
 /// # Ok::<(), std::io::Error>(())
 /// ```
-pub fn connect(root: impl AsRef<Path>) -> VfResult<FsClient<PosixBackend>> {
+pub fn connect(root: impl AsRef<Path>) -> IoResult<FsClient<PosixBackend>> {
     backend(root).map(FsClient::new)
 }
 

@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use vfsi_core::ScalarExt;
 
-use vfsi_core::{AttrMask, FsObjId, VfResult, api::AttrsOptions};
+use vfsi_core::{AttrMask, FsObjId, IoResult, api::AttrsOptions};
 use vfsi_sync::{FsClient, OpenFile, OpenFlags, OpenOp, StreamCompletion, VfsiExt};
 
 use super::{NfsClientBuilder, NfsVecFs};
@@ -95,7 +95,7 @@ impl NfsReadPoolOptions {
         self.max_buffered_bytes
     }
 
-    fn effective(self) -> VfResult<(usize, usize)> {
+    fn effective(self) -> IoResult<(usize, usize)> {
         if self.max_buffered_bytes < self.chunk_size {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -137,24 +137,24 @@ struct StreamFile {
 enum WorkerEvent {
     Ready {
         worker: usize,
-        result: VfResult<crate::session::ServerIdentity>,
+        result: IoResult<crate::session::ServerIdentity>,
     },
     Started {
         stream_id: u64,
         worker: usize,
-        result: VfResult<StreamFile>,
+        result: IoResult<StreamFile>,
     },
     Chunk {
         stream_id: u64,
         worker: usize,
         index: u64,
         offset: u64,
-        result: VfResult<Vec<u8>>,
+        result: IoResult<Vec<u8>>,
     },
     Finished {
         stream_id: u64,
         worker: usize,
-        result: VfResult<()>,
+        result: IoResult<()>,
     },
     Stopped {
         worker: usize,
@@ -193,7 +193,7 @@ impl NfsReadPool {
     pub(super) fn connect(
         builder: NfsClientBuilder,
         options: NfsReadPoolOptions,
-    ) -> VfResult<Self> {
+    ) -> IoResult<Self> {
         let (worker_count, in_flight) = options.effective()?;
         let (event_tx, events) = mpsc::channel();
         let ready_workers = reserve_worker_slots(worker_count)?;
@@ -236,7 +236,7 @@ impl NfsReadPool {
         Ok(pool)
     }
 
-    fn wait_for_startup(&mut self, mut ready_workers: Vec<bool>, host: &Path) -> VfResult<()> {
+    fn wait_for_startup(&mut self, mut ready_workers: Vec<bool>, host: &Path) -> IoResult<()> {
         let mut first_error = None;
         let mut server: Option<crate::session::ServerIdentity> = None;
         let worker_count = self.effective_workers;
@@ -310,8 +310,8 @@ impl NfsReadPool {
     pub fn read_stream(
         &mut self,
         path: impl AsRef<Path>,
-        mut callback: impl FnMut(u64, &[u8]) -> VfResult<std::ops::ControlFlow<()>>,
-    ) -> VfResult<StreamCompletion> {
+        mut callback: impl FnMut(u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+    ) -> IoResult<StreamCompletion> {
         let path = path.as_ref().to_path_buf();
         let stream_id = self.next_stream_id;
         self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
@@ -677,7 +677,7 @@ impl NfsReadPool {
         close_error.map(|()| StreamCompletion::Complete)
     }
 
-    fn finish_stream(&mut self, stream_id: u64, active_workers: &[usize]) -> VfResult<()> {
+    fn finish_stream(&mut self, stream_id: u64, active_workers: &[usize]) -> IoResult<()> {
         let mut error = None;
         let mut awaiting = Vec::new();
         for &worker in active_workers {
@@ -769,7 +769,7 @@ impl Drop for NfsReadPool {
     }
 }
 
-fn reserve_worker_slots<T>(count: usize) -> VfResult<Vec<T>> {
+fn reserve_worker_slots<T>(count: usize) -> IoResult<Vec<T>> {
     let mut slots = Vec::new();
     slots
         .try_reserve_exact(count)
@@ -781,7 +781,7 @@ fn spawn_worker_thread(
     worker: usize,
     events: mpsc::Sender<WorkerEvent>,
     run: impl FnOnce() + Send + 'static,
-) -> std::io::Result<JoinHandle<()>> {
+) -> IoResult<JoinHandle<()>> {
     thread::Builder::new()
         .name(format!("vnfs-read-pool-{worker}"))
         .spawn(move || {
@@ -917,10 +917,10 @@ fn worker_main(
 }
 
 fn open_stream_file<T, M>(
-    open: impl FnOnce() -> VfResult<T>,
-    measure: impl FnOnce(&T) -> VfResult<M>,
-    close: impl FnOnce(T) -> VfResult<()>,
-) -> VfResult<(T, M)> {
+    open: impl FnOnce() -> IoResult<T>,
+    measure: impl FnOnce(&T) -> IoResult<M>,
+    close: impl FnOnce(T) -> IoResult<()>,
+) -> IoResult<(T, M)> {
     let file = open()?;
     match measure(&file) {
         Ok(metadata) => Ok((file, metadata)),
@@ -936,7 +936,7 @@ fn read_range(
     file: &OpenFile<NfsVecFs>,
     offset: u64,
     length: usize,
-) -> VfResult<Vec<u8>> {
+) -> IoResult<Vec<u8>> {
     let mut data = vfsi_core::internal::zeroed_read_buffer(length)?;
     let mut filled = 0;
     while filled < length {

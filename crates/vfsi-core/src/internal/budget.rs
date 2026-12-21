@@ -1,4 +1,4 @@
-use crate::{VfResult, api::ListDirOptions};
+use crate::{IoResult, api::ListDirOptions};
 use std::path::Path;
 
 /// Remaining traversal allocation budget. Callers decide which roots and
@@ -22,10 +22,10 @@ impl TraversalBudget {
             .with_max_entries(self.entries)
             .with_max_path_bytes(self.bytes)
     }
-    pub fn charge(&mut self, path: &Path) -> VfResult<()> {
+    pub fn charge(&mut self, path: &Path) -> IoResult<()> {
         self.charge_paths([path])
     }
-    pub fn charge_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) -> VfResult<()> {
+    pub fn charge_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) -> IoResult<()> {
         if self.entries == 0 {
             return Err(limit_error());
         }
@@ -38,10 +38,10 @@ impl TraversalBudget {
         self.entries -= 1;
         Ok(())
     }
-    pub fn charge_path(&mut self, path: &Path) -> VfResult<()> {
+    pub fn charge_path(&mut self, path: &Path) -> IoResult<()> {
         self.charge_bytes(path.as_os_str().len())
     }
-    pub fn charge_bytes(&mut self, bytes: usize) -> VfResult<()> {
+    pub fn charge_bytes(&mut self, bytes: usize) -> IoResult<()> {
         self.bytes = self.bytes.checked_sub(bytes).ok_or_else(limit_error)?;
         Ok(())
     }

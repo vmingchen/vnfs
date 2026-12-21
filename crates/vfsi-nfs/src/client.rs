@@ -473,7 +473,7 @@ impl<'a> PendingCopyCommit<'a> {
 fn confirm_copy_commits(
     results: &mut [vfsi_core::OpResult<u64>],
     commits: &[PendingCopyCommit<'_>],
-    replies: vfsi_core::VecResult<verifier4>,
+    replies: vfsi_core::EachResult<verifier4>,
 ) {
     let replies = vfsi_core::internal::vec_result_slots(replies, commits.len());
     for (commit, reply) in commits.iter().zip(replies) {
@@ -490,7 +490,7 @@ fn confirm_copy_commits(
     }
 }
 
-fn scalar_copy_result(results: vfsi_core::VecResult<u64>) -> RpcResult<u64> {
+fn scalar_copy_result(results: vfsi_core::EachResult<u64>) -> RpcResult<u64> {
     if let Ok(items) = &results
         && let [Err(error)] = items.as_slice()
         && error.state() == vfsi_core::FailureState::Unknown
@@ -1055,7 +1055,7 @@ fn batch_resource_progress(
 }
 
 pub(crate) fn collect_rpc_results<T>(
-    result: vfsi_core::VecResult<T>,
+    result: vfsi_core::EachResult<T>,
     expected: usize,
 ) -> RpcResult<Vec<T>> {
     vfsi_core::internal::collect_vec_result(result, expected).map_err(|cause| {
@@ -1294,7 +1294,7 @@ impl NfsClient {
         &mut self,
         previous: &Self,
         pin_server_owner: bool,
-    ) -> vfsi_core::VfRes {
+    ) -> vfsi_core::IoResult<()> {
         if !self.session.shares_filehandle_scope(&previous.session)
             || (pin_server_owner
                 && !self
@@ -1612,7 +1612,7 @@ impl NfsClient {
 
     // If even SEQUENCE cannot fit, no input can be dispatched. This is a
     // batch configuration error, unlike one oversized path or payload.
-    pub(crate) fn ensure_sequence_fits(&self, count: usize) -> vfsi_core::VfResult<()> {
+    pub(crate) fn ensure_sequence_fits(&self, count: usize) -> vfsi_core::IoResult<()> {
         if count != 0 && self.max_request_arg_bytes() <= crate::compound::SEQUENCE_XDR_BYTES {
             return Err(vfsi_core::internal::errors::from_status(
                 vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_REQ_TOO_BIG),
@@ -1992,7 +1992,7 @@ impl NfsClient {
     pub fn lookup_getattr_many(
         &mut self,
         ops: &[(NfsFh, Vec<u8>)],
-    ) -> vfsi_core::VecResult<(NfsFh, u32)> {
+    ) -> vfsi_core::EachResult<(NfsFh, u32)> {
         self.fixed_results::<4, _, _>(
             b"lookup_typev",
             ops,
@@ -2217,7 +2217,7 @@ impl NfsClient {
     /// because it can return corrupt payloads for multiple READs.
     /// Returns the data and the server's EOF flag per request, in request
     /// order.
-    pub fn readv(&mut self, ops: &[ReadOp]) -> vfsi_core::VecResult<(Vec<u8>, bool)> {
+    pub fn readv(&mut self, ops: &[ReadOp]) -> vfsi_core::EachResult<(Vec<u8>, bool)> {
         self.readv_decode(ops, |_, data, eof| Ok((data.to_vec(), eof)))
     }
 
@@ -2235,7 +2235,7 @@ impl NfsClient {
         &mut self,
         ops: &[ReadOp],
         mut on_data: impl FnMut(usize, &[u8]) -> RpcResult<()>,
-    ) -> vfsi_core::VecResult<(usize, bool)> {
+    ) -> vfsi_core::EachResult<(usize, bool)> {
         self.readv_decode(ops, |index, data, eof| {
             on_data(index, data)?;
             Ok((data.len(), eof))
@@ -2273,7 +2273,7 @@ impl NfsClient {
         &mut self,
         ops: &[ReadOp],
         mut decode: impl FnMut(usize, &[u8], bool) -> RpcResult<R>,
-    ) -> vfsi_core::VecResult<R> {
+    ) -> vfsi_core::EachResult<R> {
         let byte_budget = self.read_compound_bytes().saturating_sub(128);
         // Reject an individually unrepresentable request before dispatching
         // any sibling. Aggregate response limits still pack independent waves.
@@ -2336,7 +2336,7 @@ impl NfsClient {
     /// WRITE independent `[PUTFH, WRITE]` pairs in bounded compounds.
     /// Preserve successful replies and resume only the proven unexecuted
     /// suffix after a status error. Lost submitted replies are never replayed.
-    pub fn writev(&mut self, ops: &[WriteOp<'_>]) -> vfsi_core::VecResult<(u32, u32)> {
+    pub fn writev(&mut self, ops: &[WriteOp<'_>]) -> vfsi_core::EachResult<(u32, u32)> {
         self.ensure_sequence_fits(ops.len())?;
         let byte_budget = self.max_request_arg_bytes().saturating_sub(128);
         let rejection = |op: &WriteOp<'_>| {
@@ -2403,7 +2403,7 @@ impl NfsClient {
     /// REMOVE sibling names in bounded compounds, preserving every item result.
     /// Consecutive REMOVEs share one PUTFH. Only a proven untouched suffix resumes
     /// after a status error; completed or ambiguous removals are never replayed.
-    pub fn remove_many(&mut self, dir: &NfsFh, names: &[Vec<u8>]) -> vfsi_core::VecResult<()> {
+    pub fn remove_many(&mut self, dir: &NfsFh, names: &[Vec<u8>]) -> vfsi_core::EachResult<()> {
         #[cfg(feature = "test-faults")]
         let injector = self.fault_injector.clone();
         self.path_mutation_results(
@@ -2709,7 +2709,7 @@ impl NfsClient {
     pub fn getattr_many_with_bitmap(
         &mut self,
         ops: &[GetattrOp],
-    ) -> vfsi_core::VecResult<ReturnedAttrs> {
+    ) -> vfsi_core::EachResult<ReturnedAttrs> {
         self.fixed_results::<2, _, _>(
             b"vstatfs_impl",
             ops,
@@ -2723,7 +2723,7 @@ impl NfsClient {
         )
     }
     /// SETATTR mode and/or size on several files in one compound.
-    pub fn setattr_many(&mut self, ops: &[SetattrOp]) -> vfsi_core::VecResult<()> {
+    pub fn setattr_many(&mut self, ops: &[SetattrOp]) -> vfsi_core::EachResult<()> {
         self.fixed_results::<2, _, _>(
             b"setattrv",
             ops,
@@ -2748,7 +2748,7 @@ impl NfsClient {
     }
 
     /// READLINK several files in as few compounds as possible.
-    pub fn readlink_many(&mut self, ops: &[ReadlinkOp]) -> vfsi_core::VecResult<Vec<u8>> {
+    pub fn readlink_many(&mut self, ops: &[ReadlinkOp]) -> vfsi_core::EachResult<Vec<u8>> {
         self.fixed_results::<2, _, _>(
             b"readlinkv",
             ops,
@@ -2764,7 +2764,7 @@ impl NfsClient {
 
     /// RENAME several pairs in as few compounds as possible. Each pair is
     /// `[PUTFH src, SAVEFH, PUTFH dst, RENAME]`.
-    pub fn rename_many(&mut self, ops: &[RenameOp]) -> vfsi_core::VecResult<()> {
+    pub fn rename_many(&mut self, ops: &[RenameOp]) -> vfsi_core::EachResult<()> {
         self.fixed_results::<4, _, _>(
             b"renamev",
             ops,
@@ -2783,7 +2783,7 @@ impl NfsClient {
     /// CREATE several objects (mkdir / symlink) in as few compounds as
     /// possible. CREATE changes the current filehandle, so each gets its own
     /// `[PUTFH dir, CREATE]`.
-    pub fn create_many(&mut self, ops: &[CreateOp]) -> vfsi_core::VecResult<()> {
+    pub fn create_many(&mut self, ops: &[CreateOp]) -> vfsi_core::EachResult<()> {
         self.fixed_results::<2, _, _>(
             b"createv",
             ops,
@@ -2801,7 +2801,7 @@ impl NfsClient {
 
     /// LINK independent sources without replaying completed mutations.
     /// Each input is PUTFH, SAVEFH, PUTFH, LINK.
-    pub fn link_many(&mut self, ops: &[LinkOp]) -> vfsi_core::VecResult<()> {
+    pub fn link_many(&mut self, ops: &[LinkOp]) -> vfsi_core::EachResult<()> {
         self.fixed_results::<4, _, _>(
             b"linkv",
             ops,
@@ -2939,7 +2939,7 @@ impl NfsClient {
 
     /// Independent descriptor CLOSE outcomes. Resume only the proven
     /// unexecuted suffix after a protocol failure; never replay a closed input.
-    pub(crate) fn close_descriptors(&mut self, ops: &[CloseOp]) -> vfsi_core::VecResult<()> {
+    pub(crate) fn close_descriptors(&mut self, ops: &[CloseOp]) -> vfsi_core::EachResult<()> {
         self.fixed_results::<2, _, _>(
             b"closev",
             ops,
@@ -3202,7 +3202,7 @@ impl NfsClient {
         &mut self,
         ops: &[PathWriteOp<'_>],
         close_in_compound: bool,
-    ) -> vfsi_core::VfResult<PathWriteOutcome> {
+    ) -> vfsi_core::IoResult<PathWriteOutcome> {
         self.writev_path_run(ops, close_in_compound, false)
             .map(|(outcome, _)| outcome)
     }
@@ -3215,7 +3215,7 @@ impl NfsClient {
         ops: &[PathWriteOp<'_>],
         mut close_in_compound: bool,
         recover_path_errors: bool,
-    ) -> vfsi_core::VfResult<(PathWriteOutcome, Option<PathWriteRepair>)> {
+    ) -> vfsi_core::IoResult<(PathWriteOutcome, Option<PathWriteRepair>)> {
         use vfsi_core::{FailureState, IoProgress, OpError};
         self.ensure_sequence_fits(ops.len())?;
         let n = ops.len();
@@ -3900,7 +3900,7 @@ impl NfsClient {
         &mut self,
         ops: &[PathReadOp],
         close_in_compound: bool,
-    ) -> vfsi_core::VfResult<PathReadOutcome> {
+    ) -> vfsi_core::IoResult<PathReadOutcome> {
         use vfsi_core::{FailureState, IoProgress, OpError};
         self.ensure_sequence_fits(ops.len())?;
         let mut results = Vec::with_capacity(ops.len());
@@ -4439,7 +4439,7 @@ impl NfsClient {
     pub fn getattr_path_compound(
         &mut self,
         ops: &[PathGetattrOp],
-    ) -> vfsi_core::VecResult<Vec<u8>> {
+    ) -> vfsi_core::EachResult<Vec<u8>> {
         self.getattr_path_with_bitmap(ops).map(|results| {
             results
                 .into_iter()
@@ -4451,7 +4451,7 @@ impl NfsClient {
     pub(crate) fn getattr_path_with_bitmap(
         &mut self,
         ops: &[PathGetattrOp],
-    ) -> vfsi_core::VecResult<ReturnedAttrs> {
+    ) -> vfsi_core::EachResult<ReturnedAttrs> {
         use vfsi_core::OpError;
         if !ops.is_empty() {
             self.ensure_usable()
@@ -4675,7 +4675,7 @@ impl NfsClient {
     pub fn setattr_path_compound(
         &mut self,
         ops: &[PathSetattrOp],
-    ) -> vfsi_core::VecResult<Option<u32>> {
+    ) -> vfsi_core::EachResult<Option<u32>> {
         self.setattr_path_compound_inner(ops, None)
             .map(|(results, _)| results)
     }
@@ -4686,7 +4686,7 @@ impl NfsClient {
         &mut self,
         ops: &[PathSetattrOp],
         guards: &[bool],
-    ) -> vfsi_core::VfResult<PathMutationRun<Option<u32>>> {
+    ) -> vfsi_core::IoResult<PathMutationRun<Option<u32>>> {
         if ops.len() != guards.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -4697,7 +4697,7 @@ impl NfsClient {
         &mut self,
         ops: &[PathSetattrOp],
         guards: Option<&[bool]>,
-    ) -> vfsi_core::VfResult<PathMutationRun<Option<u32>>> {
+    ) -> vfsi_core::IoResult<PathMutationRun<Option<u32>>> {
         use vfsi_core::OpError;
         self.path_mutation_results(
             b"setattrv1",
@@ -4841,7 +4841,7 @@ impl NfsClient {
 
     /// Batched path-based REMOVEs in one compound per chunk. REMOVE keeps
     /// the current fh on the parent, so same-directory removals chain.
-    pub fn removev_path_compound(&mut self, paths: &[Vec<u8>]) -> vfsi_core::VecResult<()> {
+    pub fn removev_path_compound(&mut self, paths: &[Vec<u8>]) -> vfsi_core::EachResult<()> {
         self.remove_path_results(paths, false)
             .map(|(results, _)| results)
     }
@@ -4850,7 +4850,7 @@ impl NfsClient {
         &mut self,
         paths: &[Vec<u8>],
         repair_ancestors: bool,
-    ) -> vfsi_core::VfResult<PathMutationRun<()>> {
+    ) -> vfsi_core::IoResult<PathMutationRun<()>> {
         self.path_mutation_results(
             b"removev1",
             3,
@@ -4884,7 +4884,7 @@ impl NfsClient {
     /// Batched path-based RENAMEs in one compound per chunk. Each pair is
     /// `[.. SAVEFH src-dir, .., RENAME]`; RENAME uses the saved fh as the
     /// source directory and the current fh as the destination directory.
-    pub fn renamev_path_compound(&mut self, pairs: &[PathRenamePair]) -> vfsi_core::VecResult<()> {
+    pub fn renamev_path_compound(&mut self, pairs: &[PathRenamePair]) -> vfsi_core::EachResult<()> {
         self.rename_path_results(pairs, false)
             .map(|(results, _)| results)
     }
@@ -4893,7 +4893,7 @@ impl NfsClient {
         &mut self,
         pairs: &[PathRenamePair],
         repair_ancestors: bool,
-    ) -> vfsi_core::VfResult<PathMutationRun<()>> {
+    ) -> vfsi_core::IoResult<PathMutationRun<()>> {
         self.path_mutation_results(
             b"renamev1",
             8,
@@ -5021,7 +5021,7 @@ impl NfsClient {
 
     /// Issue multiple COPY operations in as few compounds as the negotiated
     /// operation limit permits.
-    pub fn copy_many(&mut self, ops: &[CopyOp]) -> vfsi_core::VecResult<u64> {
+    pub fn copy_many(&mut self, ops: &[CopyOp]) -> vfsi_core::EachResult<u64> {
         use vfsi_core::OpError;
         let mut prepared = Vec::with_capacity(ops.len());
         let mut rejected = Vec::new();
@@ -5510,7 +5510,7 @@ impl NfsClient {
         &mut self,
         ops: &[(NfsFh, Vec<u8>)],
         attrs: &[u32],
-    ) -> vfsi_core::VecResult<ChildListing> {
+    ) -> vfsi_core::EachResult<ChildListing> {
         self.readdir_children_bounded(ops, attrs, usize::MAX)
     }
 
@@ -5519,7 +5519,7 @@ impl NfsClient {
         ops: &[(NfsFh, Vec<u8>)],
         attrs: &[u32],
         max_page_bytes: usize,
-    ) -> vfsi_core::VecResult<ChildListing> {
+    ) -> vfsi_core::EachResult<ChildListing> {
         self.readdir_children_bounded_as(ops, attrs, max_page_bytes, |fh, entries, cookie| {
             ChildListing {
                 fh,
@@ -5535,7 +5535,7 @@ impl NfsClient {
         attrs: &[u32],
         max_page_bytes: usize,
         finish: impl Fn(NfsFh, Vec<E>, DirCookie) -> T,
-    ) -> vfsi_core::VecResult<T> {
+    ) -> vfsi_core::EachResult<T> {
         let response_bytes = self.read_compound_bytes();
         let mut results = self.fixed_results::<4, _, _>(
             b"readdir_children",
@@ -5613,7 +5613,7 @@ impl NfsClient {
         &mut self,
         ops: &[(NfsFh, DirCookie)],
         attrs: &[u32],
-    ) -> vfsi_core::VecResult<ReaddirPage> {
+    ) -> vfsi_core::EachResult<ReaddirPage> {
         self.readdir_pages_bounded(ops, attrs, usize::MAX)
     }
 
@@ -5623,7 +5623,7 @@ impl NfsClient {
         ops: &[(NfsFh, DirCookie)],
         attrs: &[u32],
         max_page_bytes: usize,
-    ) -> vfsi_core::VecResult<ReaddirPage> {
+    ) -> vfsi_core::EachResult<ReaddirPage> {
         self.readdir_pages_bounded_as(ops, attrs, max_page_bytes)
     }
 
@@ -5632,7 +5632,7 @@ impl NfsClient {
         ops: &[(NfsFh, DirCookie)],
         attrs: &[u32],
         max_page_bytes: usize,
-    ) -> vfsi_core::VecResult<DecodedPage<E>> {
+    ) -> vfsi_core::EachResult<DecodedPage<E>> {
         let response_bytes = self.read_compound_bytes();
         let mut results = self.fixed_results::<2, _, _>(
             b"readdir_pages",

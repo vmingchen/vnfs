@@ -3,6 +3,7 @@ use super::{
     Attributes, AttrsOptions, Error, ReadOp, ReadOptions, ScalarExt, Target, Vfsi, VfsiExt,
     WriteOp, WriteOptions,
 };
+use crate::IoResult;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 /// Durability requested for every handle in a synchronization vector.
@@ -50,7 +51,7 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
         }
     }
 
-    fn report_pending_error(&mut self) -> io::Result<()> {
+    fn report_pending_error(&mut self) -> IoResult<()> {
         let error = match &mut self.cursor {
             Cursor::At(_) => return Ok(()),
             Cursor::Unresolved(pending) => pending,
@@ -58,7 +59,7 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
         error.take().map_or(Ok(()), Err)
     }
 
-    fn known_position(&self) -> io::Result<u64> {
+    fn known_position(&self) -> IoResult<u64> {
         match self.cursor {
             Cursor::At(position) => Ok(position),
             Cursor::Unresolved(_) => Err(io::Error::other(
@@ -67,7 +68,7 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
         }
     }
 
-    fn read_at(&mut self, buffer: &mut [u8], budget: usize) -> io::Result<(usize, bool)> {
+    fn read_at(&mut self, buffer: &mut [u8], budget: usize) -> IoResult<(usize, bool)> {
         if buffer.is_empty() {
             return Ok((0, false));
         }
@@ -107,11 +108,7 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
         self.cursor = Cursor::At(position + value.bytes_read() as u64);
         Ok((value.bytes_read(), value.eof()))
     }
-    fn read_uninterrupted(
-        &mut self,
-        buffer: &mut [u8],
-        budget: usize,
-    ) -> io::Result<(usize, bool)> {
+    fn read_uninterrupted(&mut self, buffer: &mut [u8], budget: usize) -> IoResult<(usize, bool)> {
         loop {
             match self.read_at(buffer, budget) {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -124,7 +121,7 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
         invalid(message)
     }
 
-    fn write_at(&mut self, buffer: &[u8]) -> io::Result<usize> {
+    fn write_at(&mut self, buffer: &[u8]) -> IoResult<usize> {
         self.report_pending_error()?;
         let position = self.known_position()?;
         // The backend applies append semantics before validating the range;
@@ -189,14 +186,14 @@ fn invalid(message: &'static str) -> Error {
     crate::internal::errors::transport(crate::TransportKind::InvalidReply, message)
 }
 impl<C: Vfsi + ?Sized> Read for StdIo<'_, C> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, buffer: &mut [u8]) -> IoResult<usize> {
         if buffer.is_empty() {
             return Ok(0);
         }
         self.read_at(buffer, self.client.limits().max_read_bytes())
             .map(|(count, _)| count)
     }
-    fn read_to_end(&mut self, output: &mut Vec<u8>) -> io::Result<usize> {
+    fn read_to_end(&mut self, output: &mut Vec<u8>) -> IoResult<usize> {
         self.report_pending_error()?;
         let budget = self.client.limits().max_read_bytes();
         let mut added = 0;
@@ -231,7 +228,7 @@ impl<C: Vfsi + ?Sized> Read for StdIo<'_, C> {
             }
         }
     }
-    fn read_to_string(&mut self, output: &mut String) -> io::Result<usize> {
+    fn read_to_string(&mut self, output: &mut String) -> IoResult<usize> {
         let mut bytes = Vec::new();
         let result = self.read_to_end(&mut bytes);
         match String::from_utf8(bytes) {
@@ -249,13 +246,13 @@ impl<C: Vfsi + ?Sized> Read for StdIo<'_, C> {
     }
 }
 impl<C: Vfsi + ?Sized> Write for StdIo<'_, C> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, buffer: &[u8]) -> IoResult<usize> {
         if buffer.is_empty() {
             return Ok(0);
         }
         self.write_at(buffer)
     }
-    fn write_all(&mut self, mut buffer: &[u8]) -> io::Result<()> {
+    fn write_all(&mut self, mut buffer: &[u8]) -> IoResult<()> {
         if buffer.is_empty() {
             return Ok(());
         }
@@ -272,13 +269,13 @@ impl<C: Vfsi + ?Sized> Write for StdIo<'_, C> {
         self.report_pending_error()
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> IoResult<()> {
         self.report_pending_error()?;
         self.client.sync_data(self.file)
     }
 }
 impl<C: Vfsi + ?Sized> Seek for StdIo<'_, C> {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+    fn seek(&mut self, position: SeekFrom) -> IoResult<u64> {
         self.report_pending_error()?;
         let (base, offset) = match position {
             SeekFrom::Start(position) => {

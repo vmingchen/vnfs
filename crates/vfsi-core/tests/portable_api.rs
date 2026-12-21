@@ -16,13 +16,13 @@ impl FileHandle for TestFile {
     fn path(&self) -> &Path {
         Path::new("/file")
     }
-    fn try_close(&mut self) -> Result<()> {
+    fn try_close(&mut self) -> IoResult<()> {
         Ok(())
     }
     fn is_closed(&self) -> bool {
         false
     }
-    fn close(self) -> Result<()> {
+    fn close(self) -> IoResult<()> {
         Ok(())
     }
 }
@@ -57,7 +57,7 @@ impl Vfsi for PortableFs {
         parent: &Path,
         name: &std::ffi::OsStr,
         _: Attributes,
-    ) -> Option<Result<Attrs>> {
+    ) -> Option<IoResult<Attrs>> {
         self.case_insensitive.then(|| {
             assert_eq!(parent, Path::new("/tree"));
             if name.eq_ignore_ascii_case("ReadMe") {
@@ -68,37 +68,37 @@ impl Vfsi for PortableFs {
         })
     }
 
-    fn capabilities(&self) -> Result<vfsi_core::Capabilities> {
+    fn capabilities(&self) -> IoResult<vfsi_core::Capabilities> {
         Ok(vfsi_core::Capabilities::empty())
     }
     fn vsymlink_each(
         &self,
         _: &[(impl AsRef<Path>, impl AsRef<Path>)],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         assert!(self.fail_second);
         Ok(mixed_units())
     }
-    fn vread_link_each(&self, _: &[impl AsRef<Path>]) -> vfsi_core::VecResult<std::path::PathBuf> {
+    fn vread_link_each(&self, _: &[impl AsRef<Path>]) -> vfsi_core::EachResult<std::path::PathBuf> {
         panic!("unexpected readlink")
     }
     fn vhard_link_each(
         &self,
         _: &[(impl AsRef<Path>, impl AsRef<Path>)],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         panic!("unexpected hardlink")
     }
 
     fn vfilesystem_stats_each(
         &self,
         targets: &[impl vfsi_core::AsTarget<Self::File>],
-    ) -> vfsi_core::VecResult<vfsi_core::FilesystemStats> {
+    ) -> vfsi_core::EachResult<vfsi_core::FilesystemStats> {
         if targets.is_empty() {
             Ok(Vec::new())
         } else {
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
         }
     }
-    fn vfsync_each(&self, files: &[&Self::File], _: SyncMode) -> vfsi_core::VecResult<()> {
+    fn vfsync_each(&self, files: &[&Self::File], _: SyncMode) -> vfsi_core::EachResult<()> {
         if self.fail_second {
             assert_eq!(files.len(), 2);
             return Ok(mixed_units());
@@ -111,7 +111,7 @@ impl Vfsi for PortableFs {
     fn vset_attrs_ops_each(
         &self,
         updates: &[vfsi_core::SetAttrsOp<impl vfsi_core::AsTarget<Self::File>>],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.updates
             .borrow_mut()
             .push(updates.iter().map(|op| op.with_target(())).collect());
@@ -127,7 +127,7 @@ impl Vfsi for PortableFs {
         &self,
         paths: &[impl AsTarget<Self::File>],
         options: AttrsOptions,
-    ) -> vfsi_core::VecResult<Attrs> {
+    ) -> vfsi_core::EachResult<Attrs> {
         assert!(self.tree.get(), "unexpected metadata");
         assert!(!options.follow_final_symlink());
         self.metadata.set(self.metadata.get() + 1);
@@ -147,7 +147,7 @@ impl Vfsi for PortableFs {
             .map(Ok)
             .collect())
     }
-    fn vopen_ops_each(&self, requests: &[OpenOp]) -> vfsi_core::VecResult<TestFile> {
+    fn vopen_ops_each(&self, requests: &[OpenOp]) -> vfsi_core::EachResult<TestFile> {
         self.opens.set(self.opens.get() + 1);
         if self.shape.get() == 59 {
             return Ok(vec![Ok(TestFile), Ok(TestFile)]);
@@ -181,7 +181,7 @@ impl Vfsi for PortableFs {
         &self,
         ops: impl IntoIterator<Item = ReadOp<'a, TestFile>>,
         _: ReadOptions,
-    ) -> vfsi_core::VecResult<ReadOutput> {
+    ) -> vfsi_core::EachResult<ReadOutput> {
         self.reads.set(self.reads.get() + 1);
         if self.shape.get() == 6 {
             return Err(vfsi_core::internal::errors::transport(
@@ -240,7 +240,7 @@ impl Vfsi for PortableFs {
         &self,
         ops: impl AsRef<[WriteOp<'a, TestFile>]>,
         _: WriteOptions,
-    ) -> vfsi_core::VecResult<WriteOutput> {
+    ) -> vfsi_core::EachResult<WriteOutput> {
         let ops = ops.as_ref();
         self.writes.set(self.writes.get() + 1);
         let (offset, bytes_written) = match self.shape.get() {
@@ -280,7 +280,7 @@ impl Vfsi for PortableFs {
             })
             .collect())
     }
-    fn vclose_each(&self, files: &mut [TestFile]) -> vfsi_core::VecResult<()> {
+    fn vclose_each(&self, files: &mut [TestFile]) -> vfsi_core::EachResult<()> {
         self.closed.set(self.closed.get() + files.len());
         if self.fail_second && files.len() == 2 {
             return Ok(mixed_units());
@@ -293,7 +293,7 @@ impl Vfsi for PortableFs {
     fn vmkdir_ops_each(
         &self,
         ops: &[vfsi_core::CreateDirOp<impl AsRef<Path>>],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.mkdirs.set(self.mkdirs.get() + 1);
         if let Some(error) = self.mkdir_error.take() {
             assert_eq!(ops.len(), 1);
@@ -306,14 +306,14 @@ impl Vfsi for PortableFs {
         &self,
         _pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         _: vfsi_core::api::CopyOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         panic!("unexpected copy")
     }
     fn vrename_each(
         &self,
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         _: RenameMode,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if self.shape.get() >= 60 {
             assert_eq!(
                 self.shape.get(),
@@ -337,7 +337,7 @@ impl Vfsi for PortableFs {
         &self,
         paths: &[impl AsRef<Path>],
         options: impl Into<RemoveOptions>,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         let options = options.into();
         self.removals.borrow_mut().push((
             paths.iter().map(|path| path.as_ref().to_owned()).collect(),
@@ -357,8 +357,8 @@ impl Vfsi for PortableFs {
         &self,
         paths: &[impl AsRef<Path>],
         _: StreamOptions,
-        mut callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
-    ) -> vfsi_core::VecResult<StreamCompletion> {
+        mut callback: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+    ) -> vfsi_core::EachResult<StreamCompletion> {
         if matches!(self.shape.get(), 30 | 31) {
             // Ignore a callback failure and incorrectly claim success.
             for _ in 0..2 {
@@ -420,8 +420,8 @@ impl Vfsi for PortableFs {
         &self,
         paths: &[impl AsRef<Path>],
         options: ListDirOptions,
-        mut callback: impl FnMut(usize, DirectoryListing) -> Result<C>,
-    ) -> vfsi_core::VecResult<TraversalCompletion> {
+        mut callback: impl FnMut(usize, DirectoryListing) -> IoResult<C>,
+    ) -> vfsi_core::EachResult<TraversalCompletion> {
         self.listings.set(self.listings.get() + 1);
         self.directory_options.borrow_mut().push(options);
         if self.tree.get() {
@@ -711,7 +711,7 @@ fn require_all_snapshots_the_effective_request() {
         ListDirOptions::new().fields()
     );
     let fs = tree_fs();
-    let result: vfsi_core::BatchResult<_> = fs.vlist_with(&["/tree"], listing.require_all());
+    let result: vfsi_core::VResult<_> = fs.vlist_with(&["/tree"], listing.require_all());
     assert!(result.is_err());
 }
 
@@ -1284,7 +1284,7 @@ fn directory_visitors_do_not_publish_malformed_entries() {
         .walk_pages(
             &["/tree"],
             ListDirOptions::new(),
-            |_, _| -> Result<ControlFlow<()>> {
+            |_, _| -> IoResult<ControlFlow<()>> {
                 panic!("malformed page must not reach the caller");
             },
         )
@@ -1704,13 +1704,13 @@ impl DirHandle for TestFile {
     fn path(&self) -> &Path {
         FileHandle::path(self)
     }
-    fn try_close(&mut self) -> Result<()> {
+    fn try_close(&mut self) -> IoResult<()> {
         FileHandle::try_close(self)
     }
     fn is_closed(&self) -> bool {
         FileHandle::is_closed(self)
     }
-    fn close(self) -> Result<()> {
+    fn close(self) -> IoResult<()> {
         FileHandle::close(self)
     }
 }

@@ -18,7 +18,7 @@ fn directory_target(target: &[u8]) -> bool {
     vfsi_core::path::requires_directory(Path::new(std::ffi::OsStr::from_bytes(target)))
 }
 
-fn decode_case_insensitive(bitmap: &bitmap4, attrs: &[u8]) -> VfResult<bool> {
+fn decode_case_insensitive(bitmap: &bitmap4, attrs: &[u8]) -> IoResult<bool> {
     const CASE_INSENSITIVE: u32 = 1 << FATTR4_CASE_INSENSITIVE;
     match (crate::compound::bitmap_words(bitmap), attrs) {
         (Some([]), []) => Err(std::io::Error::new(
@@ -36,8 +36,8 @@ fn decode_case_insensitive(bitmap: &bitmap4, attrs: &[u8]) -> VfResult<bool> {
 fn resolve_lookup_result<T>(
     result: (T, u32),
     follow: bool,
-    resolve_target: impl FnOnce() -> VfResult<(T, u32)>,
-) -> VfResult<(T, u32)> {
+    resolve_target: impl FnOnce() -> IoResult<(T, u32)>,
+) -> IoResult<(T, u32)> {
     if follow && result.1 == nfs_ftype4_NF4LNK {
         resolve_target()
     } else {
@@ -79,7 +79,7 @@ impl NfsVecFs {
 
     /// Server-path equivalent of [`HandleBackend::vf_path`]. Descriptors and the
     /// saved/cwd sentinels have no path.
-    pub(super) fn server_vf_path(&self, file: &FileOperand) -> VfResult<PathBuf> {
+    pub(super) fn server_vf_path(&self, file: &FileOperand) -> IoResult<PathBuf> {
         if file
             .path()
             .is_some_and(|path| path_bytes(path).contains(&0))
@@ -107,7 +107,7 @@ impl NfsVecFs {
     // A namespace root has no mutable parent/name entry inside that namespace.
     // Reject it before a server-prefix split can address the export itself or
     // mistake its basename for a child. Keep root lookup and metadata valid.
-    fn server_entry_path(&self, path: PathBuf) -> VfResult<PathBuf> {
+    fn server_entry_path(&self, path: PathBuf) -> IoResult<PathBuf> {
         if path == self.connection.root {
             Err(std::io::Error::from_raw_os_error(libc::EBUSY))
         } else {
@@ -115,7 +115,7 @@ impl NfsVecFs {
         }
     }
 
-    fn server_vf_entry_path(&self, file: &FileOperand) -> VfResult<PathBuf> {
+    fn server_vf_entry_path(&self, file: &FileOperand) -> IoResult<PathBuf> {
         // Preserve EBUSY for every alias of the configured namespace root.
         let path = self.server_entry_path(self.server_vf_path(file)?)?;
         vfsi_core::path::validate_entry_operand(file)?;
@@ -125,7 +125,7 @@ impl NfsVecFs {
     // NFS REMOVE and RENAME take bare names. A trailing separator on
     // either rename operand requires a directory source, including when
     // the destination does not yet exist. Never follow a final symlink.
-    fn require_directory_entry(&mut self, file: &FileOperand) -> VfResult<()> {
+    fn require_directory_entry(&mut self, file: &FileOperand) -> IoResult<()> {
         let (_, kind) = self
             .resolve_files_nfs(&[file], false)?
             .pop()
@@ -137,7 +137,7 @@ impl NfsVecFs {
         Ok(())
     }
 
-    pub(super) fn removal_entry_path(&mut self, file: &FileOperand) -> VfResult<PathBuf> {
+    pub(super) fn removal_entry_path(&mut self, file: &FileOperand) -> IoResult<PathBuf> {
         let path = self.server_vf_entry_path(file)?;
         if file
             .path()
@@ -152,7 +152,7 @@ impl NfsVecFs {
         &mut self,
         src: &FileOperand,
         dst: &FileOperand,
-    ) -> VfResult<(PathBuf, PathBuf)> {
+    ) -> IoResult<(PathBuf, PathBuf)> {
         let source = self.server_vf_entry_path(src)?;
         let destination = self.server_vf_entry_path(dst)?;
         if [src, dst].iter().any(|file| {
@@ -175,7 +175,7 @@ impl NfsVecFs {
         &mut self,
         files: &[&FileOperand],
         follow: bool,
-    ) -> vfsi_core::VecResult<(NfsFh, u32)> {
+    ) -> vfsi_core::EachResult<(NfsFh, u32)> {
         self.resolve_checked_files(files, follow, |_, _| Ok(()))
     }
 
@@ -185,7 +185,7 @@ impl NfsVecFs {
         &mut self,
         paths: &[&Path],
         destinations: Option<&[&Path]>,
-    ) -> vfsi_core::VecResult<(NfsFh, u32)> {
+    ) -> vfsi_core::EachResult<(NfsFh, u32)> {
         let files: Vec<_> = paths
             .iter()
             .map(|path| FileOperand::from_os_path(path))
@@ -210,8 +210,8 @@ impl NfsVecFs {
         &mut self,
         files: &[&FileOperand],
         follow: bool,
-        preflight: impl Fn(&Self, usize) -> VfResult<()>,
-    ) -> vfsi_core::VecResult<(NfsFh, u32)> {
+        preflight: impl Fn(&Self, usize) -> IoResult<()>,
+    ) -> vfsi_core::EachResult<(NfsFh, u32)> {
         use std::collections::BTreeMap;
         use vfsi_core::OpError;
         let mut groups: BTreeMap<Box<[u8]>, Vec<_>> = BTreeMap::new();
@@ -324,7 +324,7 @@ impl NfsVecFs {
     pub(super) fn resolve_link_parents(
         &mut self,
         paths: &[&Path],
-    ) -> vfsi_core::VecResult<(NfsFh, Vec<u8>)> {
+    ) -> vfsi_core::EachResult<(NfsFh, Vec<u8>)> {
         use vfsi_core::OpError;
         let mut slots = (0..paths.len()).map(|_| None).collect::<Vec<_>>();
         let mut files = Vec::with_capacity(paths.len());
@@ -404,7 +404,7 @@ impl NfsVecFs {
         &mut self,
         dir: &Path,
         symlinks: impl Into<vfsi_sync::backend::DirectorySymlinkPolicy>,
-    ) -> VfResult<NfsFh> {
+    ) -> IoResult<NfsFh> {
         use vfsi_sync::backend::DirectorySymlinkPolicy;
         let symlinks = symlinks.into();
         let path = self.server_path(dir);
@@ -419,7 +419,7 @@ impl NfsVecFs {
 
     /// Determine whether the server reports a directory as case-insensitive.
     #[doc(hidden)]
-    pub fn directory_ignores_case(&mut self, path: &Path) -> VfResult<bool> {
+    pub fn directory_ignores_case(&mut self, path: &Path) -> IoResult<bool> {
         let server_path = self.server_path(path);
         self.read_with_recovery(|client| {
             let fh = client.resolve_path(&server_path, true)?;
@@ -433,7 +433,7 @@ impl NfsVecFs {
 
     /// Probe a plain directory within the configured export and namespace.
     #[doc(hidden)]
-    pub fn directory_is_empty(&mut self, path: &Path) -> VfResult<bool> {
+    pub fn directory_is_empty(&mut self, path: &Path) -> IoResult<bool> {
         let normalized = normalize_bytes(path_bytes(&self.server_path(path)));
         self.read_with_recovery(|client| {
             client
@@ -451,7 +451,7 @@ impl NfsVecFs {
     /// reports `NFS4ERR_SYMLINK` mid-path, resolution falls back to a
     /// component-wise walk that follows each symlink with READLINK, splicing
     /// its target into the remaining path (hop-capped at 40).
-    pub(super) fn resolve_path(&mut self, root_rel: &Path, follow_final: bool) -> VfResult<NfsFh> {
+    pub(super) fn resolve_path(&mut self, root_rel: &Path, follow_final: bool) -> IoResult<NfsFh> {
         self.resolve_path_inner(root_rel, follow_final, false)
             .map(|(fh, _)| fh)
     }
@@ -462,7 +462,7 @@ impl NfsVecFs {
         &mut self,
         root_rel: &Path,
         follow_final: bool,
-    ) -> VfResult<(NfsFh, u32)> {
+    ) -> IoResult<(NfsFh, u32)> {
         self.resolve_path_inner(root_rel, follow_final, true)
     }
 
@@ -471,7 +471,7 @@ impl NfsVecFs {
         root_rel: &Path,
         follow_final: bool,
         need_type: bool,
-    ) -> VfResult<(NfsFh, u32)> {
+    ) -> IoResult<(NfsFh, u32)> {
         let mut path = normalize_bytes(path_bytes(root_rel));
         let mut directory_only = false;
         let checked = |handle, kind, required: bool| {
@@ -559,7 +559,7 @@ impl NfsVecFs {
         }
     }
 
-    pub(super) fn resolve_tcfile(&mut self, f: &FileOperand, follow: bool) -> VfResult<NfsFh> {
+    pub(super) fn resolve_tcfile(&mut self, f: &FileOperand, follow: bool) -> IoResult<NfsFh> {
         match f {
             FileOperand::Fd(fd) => self
                 .open_files
@@ -605,7 +605,7 @@ impl NfsVecFs {
         path_bytes(&self.connection.root.join(path_from_bytes(&relative))).to_vec()
     }
 
-    pub(super) fn follow_target_path(&mut self, root_rel: &Path) -> VfResult<PathBuf> {
+    pub(super) fn follow_target_path(&mut self, root_rel: &Path) -> IoResult<PathBuf> {
         let mut current = normalize_bytes(path_bytes(root_rel));
         let mut hops = 0usize;
         loop {
@@ -640,14 +640,14 @@ impl NfsVecFs {
         }
     }
 
-    pub(super) fn resolve_follow(&mut self, path: &Path) -> VfResult<NfsFh> {
+    pub(super) fn resolve_follow(&mut self, path: &Path) -> IoResult<NfsFh> {
         self.resolve_path(path, true)
     }
 
     // NOTDIR at the mutation itself may describe a real type mismatch.
     // Only repair a confirmed symlink parent. An inconclusive transport
     // failure must stop dispatch without changing the known failed slot.
-    fn has_symlink_parent(&mut self, paths: &[&[u8]]) -> VfResult<bool> {
+    fn has_symlink_parent(&mut self, paths: &[&[u8]]) -> IoResult<bool> {
         for path in paths {
             if let Ok((parent, _)) = split_path_bytes(path) {
                 match self.resolve_path_and_type(&path_from_bytes(parent), false) {
@@ -665,7 +665,7 @@ impl NfsVecFs {
     pub(super) fn vrename_nfs(
         &mut self,
         pairs: &[(FileOperand, FileOperand)],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         self.ensure_writable(pairs.len())?;
         let mut slots = (0..pairs.len()).map(|_| None).collect::<Vec<_>>();
@@ -784,7 +784,7 @@ impl NfsVecFs {
     pub(super) fn renamev_phased(
         &mut self,
         pairs: &[(FileOperand, FileOperand)],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         let mut cache = std::collections::HashMap::<
             Box<[u8]>,
@@ -797,7 +797,7 @@ impl NfsVecFs {
                 Result<NfsFh, std::sync::Arc<std::io::Error>>,
             >,
             path: &[u8],
-        ) -> VfResult<NfsFh> {
+        ) -> IoResult<NfsFh> {
             if let Some(result) = cache.get(path) {
                 return result
                     .as_ref()
@@ -870,7 +870,7 @@ impl NfsVecFs {
             .collect())
     }
 
-    pub(super) fn vremove_nfs(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
+    pub(super) fn vremove_nfs(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         self.ensure_writable(files.len())?;
         let mut slots = (0..files.len()).map(|_| None).collect::<Vec<_>>();
@@ -979,7 +979,7 @@ impl NfsVecFs {
     }
 
     /// Batch adjacent siblings without moving a parent ahead of its children.
-    pub(super) fn removev_phased(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
+    pub(super) fn removev_phased(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         let mut prepared = Vec::with_capacity(files.len());
         let mut slots = (0..files.len()).map(|_| None).collect::<Vec<_>>();

@@ -188,11 +188,7 @@ impl TreeBuilder {
     /// path; entry indices refer to the original declarations (inferred parents
     /// use the first declaration requiring them), not to vector batch positions.
     /// Root-creation errors identify the root, not an entry declaration.
-    pub fn create<C: Vfsi>(
-        self,
-        fs: &C,
-        root: impl AsRef<Path>,
-    ) -> std::result::Result<Tree, IndexedError> {
+    pub fn create<C: Vfsi>(self, fs: &C, root: impl AsRef<Path>) -> crate::VResult<Tree> {
         let root = root.as_ref();
         if let Some(error) = self.error {
             return Err(error);

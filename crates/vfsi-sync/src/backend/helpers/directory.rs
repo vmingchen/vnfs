@@ -16,7 +16,7 @@ pub fn listdir_page_impl_default<F: VectorBackend + ?Sized>(
     page_size: usize,
     max_entries: usize,
     follow_symlinks: bool,
-) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
     if !follow_symlinks && cursor.is_none() {
         // The legacy whole-listing hook has no atomic no-follow contract.
         return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
@@ -51,7 +51,7 @@ pub fn vlistdir_pages_impl_default<F: VectorBackend + ?Sized>(
     page_size: usize,
     max_entries: usize,
     follow_symlinks: bool,
-) -> vfsi_core::VecResult<BackendDirectoryPage> {
+) -> vfsi_core::EachResult<BackendDirectoryPage> {
     collect_directory_pages(dirs, cursors, page_size, |dir, cursor| {
         backend.listdir_page_impl(dir, masks, cursor, page_size, max_entries, follow_symlinks)
     })
@@ -64,8 +64,8 @@ pub fn collect_directory_pages(
     mut fetch: impl FnMut(
         &Path,
         Option<DirPageCursor>,
-    ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)>,
-) -> vfsi_core::VecResult<BackendDirectoryPage> {
+    ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)>,
+) -> vfsi_core::EachResult<BackendDirectoryPage> {
     use vfsi_core::OpError;
     collect_directory_page_outcomes(dirs, cursors, page_size, |dir, cursor| {
         fetch(dir, cursor).map_err(|cause| {
@@ -88,7 +88,7 @@ pub fn collect_directory_page_outcomes(
         &Path,
         Option<DirPageCursor>,
     ) -> vfsi_core::OpResult<(Vec<VfAttrs>, Option<DirPageCursor>)>,
-) -> vfsi_core::VecResult<BackendDirectoryPage> {
+) -> vfsi_core::EachResult<BackendDirectoryPage> {
     if dirs.len() != cursors.len() || page_size == 0 {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
@@ -125,7 +125,7 @@ pub fn walk_impl_default<F: VectorBackend + ?Sized>(
     root: &Path,
     masks: AttrMask,
     sort: &mut dyn FnMut(&Path, &mut Vec<VfAttrs>),
-) -> VfResult<Vec<WalkEntry>> {
+) -> IoResult<Vec<WalkEntry>> {
     backend.walk_with_options_impl(
         root,
         masks,
@@ -152,7 +152,7 @@ pub fn collect_directory_entries_default<F: VectorBackend + ?Sized>(
     masks: AttrMask,
     budget: &mut vfsi_core::internal::TraversalBudget,
     budget_operation: Option<&'static str>,
-) -> VfResult<Vec<VfAttrs>> {
+) -> IoResult<Vec<VfAttrs>> {
     let entries = backend.listdir_impl(
         dir,
         masks,
@@ -174,7 +174,7 @@ pub fn collect_streamed_directory_entries<F: VectorBackend + ?Sized>(
     masks: AttrMask,
     budget: &mut vfsi_core::internal::TraversalBudget,
     budget_operation: Option<&'static str>,
-) -> VfResult<Vec<VfAttrs>> {
+) -> IoResult<Vec<VfAttrs>> {
     collect_streamed_directory_entries_with(dir, budget, budget_operation, |limit, visit| {
         backend.visit_dir_impl(dir, masks, limit, visit)
     })
@@ -186,8 +186,8 @@ pub fn collect_streamed_directory_entries_with(
     dir: &Path,
     budget: &mut vfsi_core::internal::TraversalBudget,
     budget_operation: Option<&'static str>,
-    visit: impl FnOnce(usize, &mut dyn FnMut(&VfAttrs) -> bool) -> VfRes,
-) -> VfResult<Vec<VfAttrs>> {
+    visit: impl FnOnce(usize, &mut dyn FnMut(&VfAttrs) -> bool) -> IoResult<()>,
+) -> IoResult<Vec<VfAttrs>> {
     let mut entries = Vec::new();
     let mut overflow = None;
     visit(
@@ -215,7 +215,7 @@ pub fn walk_with_options_impl_default<F: VectorBackend + ?Sized>(
     masks: AttrMask,
     options: ListDirOptions,
     sort: &mut dyn FnMut(&Path, &mut Vec<VfAttrs>),
-) -> VfResult<Vec<WalkEntry>> {
+) -> IoResult<Vec<WalkEntry>> {
     // Explicit stack (pre-order, subdirectories visited in the order the
     // sort callback produced) so deep trees cannot overflow the call
     // stack.
@@ -254,7 +254,7 @@ pub fn vlistdirs_impl_default<F: VectorBackend + ?Sized>(
     max_entries: usize,
     recursive: bool,
     cb: &mut dyn FnMut(&VfAttrs, &Path) -> bool,
-) -> Result<(), vfsi_core::IndexedError> {
+) -> vfsi_core::VResult<()> {
     let mut count = 0usize;
     for (i, d) in dirs.iter().enumerate() {
         if max_entries != 0 && count >= max_entries {
@@ -305,7 +305,7 @@ pub fn visit_dir_impl_default<F: VectorBackend + ?Sized>(
     masks: AttrMask,
     max_entries: usize,
     cb: &mut dyn FnMut(&VfAttrs) -> bool,
-) -> VfRes {
+) -> IoResult<()> {
     let entries = backend.listdir_impl(dir, masks, max_entries, false)?;
     for entry in &entries {
         if !cb(entry) {
@@ -319,7 +319,7 @@ pub fn native_read_dir_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     path: &std::path::Path,
     options: ListDirOptions,
-) -> VfResult<Vec<DirEntry>> {
+) -> IoResult<Vec<DirEntry>> {
     if !options.allow_symlink_components() {
         // Whole-listing backends cannot guarantee atomic no-follow resolution.
         return Err(vfsi_core::internal::errors::with_context(
@@ -384,7 +384,7 @@ pub fn native_read_dir_page_impl_default<F: VectorBackend + ?Sized>(
     cursor: Option<DirPageCursor>,
     page_size: usize,
     max_entries: usize,
-) -> VfResult<(Vec<DirEntry>, Option<DirPageCursor>)> {
+) -> IoResult<(Vec<DirEntry>, Option<DirPageCursor>)> {
     backend.read_dir_page_with_fields_impl(path, metadata_mask(), cursor, page_size, max_entries)
 }
 
@@ -395,7 +395,7 @@ pub fn native_read_dir_page_with_fields_impl_default<F: VectorBackend + ?Sized>(
     cursor: Option<DirPageCursor>,
     page_size: usize,
     max_entries: usize,
-) -> VfResult<(Vec<DirEntry>, Option<DirPageCursor>)> {
+) -> IoResult<(Vec<DirEntry>, Option<DirPageCursor>)> {
     let (attributes, next) = backend
         .listdir_page_impl(
             path,
@@ -426,6 +426,6 @@ pub fn native_read_dir_page_with_fields_impl_default<F: VectorBackend + ?Sized>(
                 vfsi_core::metadata_from_attrs(attributes),
             ))
         })
-        .collect::<VfResult<Vec<_>>>()?;
+        .collect::<IoResult<Vec<_>>>()?;
     Ok((entries, next))
 }

@@ -13,6 +13,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use vfsi_sync::backend::VectorBackend;
+use vnfs::IoResult;
 
 use vfsi_nfs::NfsVecFs;
 use vfsi_sync::{ReadOp, VfOffset, WriteOp};
@@ -94,7 +95,7 @@ impl BenchmarkFs {
                         .into_data()
                         .ok_or_else(|| io::Error::other("missing owned read payload"))
                 })
-                .collect::<io::Result<_>>()?,
+                .collect::<IoResult<_>>()?,
             Self::Backend(fs) => {
                 let operations: Vec<_> = paths
                     .iter()
@@ -211,7 +212,7 @@ fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<Args> {
     Ok(parsed)
 }
 
-fn fixture_bytes(files: usize, bytes: usize) -> io::Result<NonZeroUsize> {
+fn fixture_bytes(files: usize, bytes: usize) -> IoResult<NonZeroUsize> {
     files
         .checked_mul(bytes)
         .and_then(NonZeroUsize::new)
@@ -269,7 +270,7 @@ fn measure_vnfs_read(fs: &mut BenchmarkFs, paths: &[String], payload: &[u8]) -> 
 
 fn measure_local_read(paths: &[PathBuf], payload: &[u8]) -> Result<f64> {
     measure_read(
-        || Ok(paths.iter().map(fs::read).collect::<io::Result<_>>()?),
+        || Ok(paths.iter().map(fs::read).collect::<IoResult<_>>()?),
         paths.len(),
         payload,
     )

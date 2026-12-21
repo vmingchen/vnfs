@@ -1813,7 +1813,7 @@ fn positioned_descriptor_io_preserves_cursor_and_cursor_io_advances() {
     let fd = fs
         .open_raw_impl(&path, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o666)
         .unwrap();
-    let operation = (|| -> VfResult<()> {
+    let operation = (|| -> IoResult<()> {
         fs.vwrite_impl(&[WriteOp::new(&fd, VfOffset::At(0), b"abcdef".as_slice())])
             .and_then(|outcomes| {
                 let count = outcomes.len();
@@ -1871,7 +1871,7 @@ fn ordinary_descriptor_writes_skip_size_queries_but_end_and_append_require_them(
     let fd = fs
         .open_raw_impl(&path, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o666)
         .unwrap();
-    let operation = (|| -> VfResult<()> {
+    let operation = (|| -> IoResult<()> {
         fs.vwrite_impl(&[WriteOp::new(&fd, VfOffset::At(0), b"abcdef".as_slice())])
             .and_then(|outcomes| {
                 let count = outcomes.len();

@@ -1,5 +1,5 @@
 use crate::api::{
-    AsTarget, Attrs, CopyOptions, CreateDirOp, DirectoryListing, OpenOp, ResourceLimits, Result,
+    AsTarget, Attrs, CopyOptions, CreateDirOp, DirectoryListing, IoResult, OpenOp, ResourceLimits,
     SetAttrsOp, WriteOutput,
 };
 use std::path::Path;
@@ -124,9 +124,9 @@ use super::{DirHandle, FileHandle};
 ///
 /// ```no_run
 /// use vfsi_core::api::{Vfsi, VfsiExt};
-/// use vfsi_core::IndexedError;
+/// use vfsi_core::VResult;
 ///
-/// fn load_parts(fs: &impl Vfsi) -> Result<Vec<Vec<u8>>, IndexedError> {
+/// fn load_parts(fs: &impl Vfsi) -> VResult<Vec<Vec<u8>>> {
 ///     fs.vread(&["/file-1", "/file-2"])
 /// }
 /// ```
@@ -174,7 +174,7 @@ pub trait Vfsi {
         _parent: &Path,
         _name: &std::ffi::OsStr,
         _fields: super::Attributes,
-    ) -> Option<Result<Attrs>> {
+    ) -> Option<IoResult<Attrs>> {
         None
     }
 
@@ -205,7 +205,7 @@ pub trait Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ReadOp, ReadOptions};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let outcomes = fs.vread_ops_each(
     ///     [ReadOp::whole("/config"), ReadOp::whole("/optional")],
     ///     ReadOptions::new(),
@@ -222,7 +222,7 @@ pub trait Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt, VfsiExt, FileHandle, ReadOp};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let file = fs.open("/large")?;
     /// let mut buffer = [0_u8; 4096];
     /// let requests = [
@@ -249,7 +249,7 @@ pub trait Vfsi {
         &self,
         ops: impl IntoIterator<Item = crate::api::ReadOp<'a, Self::File>>,
         options: crate::api::ReadOptions,
-    ) -> crate::VecResult<crate::api::ReadOutput>;
+    ) -> crate::EachResult<crate::api::ReadOutput>;
 
     /// Write ranges to open files and report progress for each request.
     ///
@@ -275,7 +275,7 @@ pub trait Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, WriteOp, WriteOptions};
-    /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> vfsi_core::api::Result<()> {
+    /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> vfsi_core::api::IoResult<()> {
     ///
     /// let writes = [
     ///     WriteOp::at(file, 0, b"hello"),
@@ -296,7 +296,7 @@ pub trait Vfsi {
         &self,
         ops: impl AsRef<[crate::api::WriteOp<'a, Self::File>]>,
         options: crate::api::WriteOptions,
-    ) -> crate::VecResult<WriteOutput>;
+    ) -> crate::EachResult<WriteOutput>;
 
     // Query metadata --------------------------------------------------------------
     // Query individual objects or their containing filesystems.
@@ -314,7 +314,7 @@ pub trait Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Attributes, AttrsOptions, Vfsi};
-    /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::IoResult<()> {
     /// let options = AttrsOptions::nofollow(Attributes::MODE | Attributes::SIZE);
     /// let paths = ["/file-1", "/link"];
     /// for (path, result) in paths.iter().zip(fs.vattrs_each(&paths, options)?) {
@@ -330,7 +330,7 @@ pub trait Vfsi {
         &self,
         paths: &[impl AsTarget<Self::File>],
         options: crate::api::AttrsOptions,
-    ) -> crate::VecResult<Attrs>;
+    ) -> crate::EachResult<Attrs>;
 
     /// Query the containing filesystem for each path or open file.
     ///
@@ -343,7 +343,7 @@ pub trait Vfsi {
     fn vfilesystem_stats_each(
         &self,
         targets: &[impl AsTarget<Self::File>],
-    ) -> crate::VecResult<crate::FilesystemStats>;
+    ) -> crate::EachResult<crate::FilesystemStats>;
 
     // List and traverse directories -----------------------------------------------
     // Choose callback delivery or manage page cursors yourself.
@@ -383,7 +383,7 @@ pub trait Vfsi {
     /// ```no_run
     /// use std::ops::ControlFlow;
     /// use vfsi_core::api::{DepthLimit, ListDirOptions, Vfsi};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     ///
     /// let roots = ["/tree-1", "/tree-2"];
     /// let depth = DepthLimit::new(8).expect("finite depth");
@@ -406,8 +406,8 @@ pub trait Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::ListDirOptions,
-        callback: impl FnMut(usize, DirectoryListing) -> Result<C>,
-    ) -> crate::VecResult<crate::api::TraversalCompletion>;
+        callback: impl FnMut(usize, DirectoryListing) -> IoResult<C>,
+    ) -> crate::EachResult<crate::api::TraversalCompletion>;
 
     /// Fetch one page per directory and return cursors for further pages.
     ///
@@ -466,7 +466,7 @@ pub trait Vfsi {
         paths: &[impl AsRef<Path>],
         cursors: Vec<Option<crate::api::DirectoryCursor>>,
         options: crate::api::ListDirOptions,
-    ) -> crate::VecResult<crate::api::DirectoryPage> {
+    ) -> crate::EachResult<crate::api::DirectoryPage> {
         super::paging::fallback_pages(self, paths, cursors, options)
     }
 
@@ -482,7 +482,7 @@ pub trait Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, FileHandle, OpenFlags, OpenOp};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let outcomes = fs.vopen_ops_each(&[
     ///     OpenOp::new("/file-1", OpenFlags::READ),
     ///     OpenOp::new("/file-2", OpenFlags::READ),
@@ -496,7 +496,7 @@ pub trait Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vopen_ops_each(&self, ops: &[OpenOp]) -> crate::VecResult<Self::File>;
+    fn vopen_ops_each(&self, ops: &[OpenOp]) -> crate::EachResult<Self::File>;
 
     /// Close file handles in place and report each outcome.
     ///
@@ -512,7 +512,7 @@ pub trait Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{FileHandle, Vfsi};
-    /// # fn example<F: Vfsi>(fs: &F, files: &mut [F::File]) -> std::io::Result<()> {
+    /// # fn example<F: Vfsi>(fs: &F, files: &mut [F::File]) -> vfsi_core::IoResult<()> {
     /// let outcomes = fs.vclose_each(files)?;
     /// for (file, outcome) in files.iter().zip(outcomes) {
     ///     if let Err(error) = outcome {
@@ -522,7 +522,7 @@ pub trait Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vclose_each(&self, files: &mut [Self::File]) -> crate::VecResult<()>;
+    fn vclose_each(&self, files: &mut [Self::File]) -> crate::EachResult<()>;
 
     /// Deliver bounded chunks by callback and track progress for each file.
     ///
@@ -539,7 +539,7 @@ pub trait Vfsi {
     /// use std::num::NonZeroUsize;
     /// use std::ops::ControlFlow;
     /// # use vfsi_core::api::{StreamOptions, Vfsi};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     ///
     /// let size = NonZeroUsize::new(256 * 1024).unwrap();
     /// let options = StreamOptions::new().with_chunk_size(size);
@@ -574,8 +574,8 @@ pub trait Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::StreamOptions,
-        callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
-    ) -> crate::VecResult<crate::api::StreamCompletion>;
+        callback: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+    ) -> crate::EachResult<crate::api::StreamCompletion>;
 
     // Create and move entries -----------------------------------------------------
     // Create independent directories, copy file contents, or move existing entries.
@@ -591,7 +591,7 @@ pub trait Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{CreateDirOp, Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::IoResult<()> {
     /// fs.create_dir_all("/workspace")?;
     /// let dirs = [
     ///     CreateDirOp::new("/workspace/input", 0o750),
@@ -608,7 +608,7 @@ pub trait Vfsi {
     /// Each [`CreateDirOp`] supplies a path and Unix permission bits; backends apply the
     /// requested mode rather than relying on the process umask. Unsupported
     /// permission semantics are reported by the backend.
-    fn vmkdir_ops_each(&self, ops: &[CreateDirOp<impl AsRef<Path>>]) -> crate::VecResult<()>;
+    fn vmkdir_ops_each(&self, ops: &[CreateDirOp<impl AsRef<Path>>]) -> crate::EachResult<()>;
 
     /// Copy file pairs with a separate outcome for each pair.
     ///
@@ -625,7 +625,7 @@ pub trait Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{CopyOptions, Vfsi};
-    /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::IoResult<()> {
     /// let pairs = [("/input/file-1", "/output/file-1"), ("/input/file-2", "/output/file-2")];
     /// for ((source, _), result) in pairs.iter().zip(fs.vcopy_each(&pairs, CopyOptions::default())?) {
     ///     if let Err(error) = result {
@@ -639,7 +639,7 @@ pub trait Vfsi {
         &self,
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: CopyOptions,
-    ) -> crate::VecResult<()>;
+    ) -> crate::EachResult<()>;
 
     /// Rename path pairs using one replacement or exchange policy.
     ///
@@ -652,7 +652,7 @@ pub trait Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{RenameMode, Vfsi};
-    /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::IoResult<()> {
     /// let pairs = [("/old-1", "/new-1"), ("/old-2", "/new-2")];
     /// let results = fs.vrename_each(&pairs, RenameMode::Replace)?;
     /// for ((from, to), result) in pairs.iter().zip(results) {
@@ -667,7 +667,7 @@ pub trait Vfsi {
         &self,
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: crate::api::RenameMode,
-    ) -> crate::VecResult<()>;
+    ) -> crate::EachResult<()>;
 
     // Remove entries and empty directories ----------------------------------------
     // Use paths for removal or retained handles to keep directory identity.
@@ -693,7 +693,7 @@ pub trait Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{RemoveMode, Vfsi};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let paths = ["/scratch-1", "/scratch-2"];
     /// let outcomes = fs.vremove_each(&paths, RemoveMode::Contents)?;
     /// for (path, outcome) in paths.iter().zip(outcomes) {
@@ -708,7 +708,7 @@ pub trait Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: impl Into<crate::api::RemoveOptions>,
-    ) -> crate::VecResult<()>;
+    ) -> crate::EachResult<()>;
 
     /// Empty open directories recursively while keeping the directories themselves.
     ///
@@ -738,7 +738,7 @@ pub trait Vfsi {
         &self,
         dirs: &[&Self::Dir],
         options: crate::RemoveOptions,
-    ) -> crate::VecResult<()> {
+    ) -> crate::EachResult<()> {
         let _ = options;
         if dirs.is_empty() {
             Ok(Vec::new())
@@ -767,7 +767,7 @@ pub trait Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, Permissions, SetAttrsOp};
-    /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::IoResult<()> {
     /// let results = fs.vset_attrs_ops_each(&[
     ///     SetAttrsOp::new("/file-1")
     ///         .permissions(Permissions::from_mode(0o640))
@@ -784,7 +784,7 @@ pub trait Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, Target, SetAttrsOp};
-    /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> std::io::Result<()> {
+    /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> vfsi_core::IoResult<()> {
     /// let results = fs.vset_attrs_ops_each(&[
     ///     SetAttrsOp::file(file).len(1024),
     ///     SetAttrsOp::new(Target::Path(std::path::Path::new("/other"))).len(0)
@@ -799,20 +799,22 @@ pub trait Vfsi {
     fn vset_attrs_ops_each(
         &self,
         ops: &[SetAttrsOp<impl AsTarget<Self::File>>],
-    ) -> crate::VecResult<()>;
+    ) -> crate::EachResult<()>;
 
     /// Create symbolic links from `(target text, link path)` pairs.
     ///
     /// Targets are stored verbatim, including relative or dangling targets. Parents must exist.
     /// Each request has its own outcome. Failures do not undo successful links.
-    fn vsymlink_each(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)])
-    -> crate::VecResult<()>;
+    fn vsymlink_each(
+        &self,
+        pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
+    ) -> crate::EachResult<()>;
 
     /// Read the target of each symbolic link without following it.
     ///
     /// Each result preserves the original path bytes, including non-UTF-8 names on Unix. Failed
     /// inputs leave other results available.
-    fn vread_link_each(&self, paths: &[impl AsRef<Path>]) -> crate::VecResult<std::path::PathBuf>;
+    fn vread_link_each(&self, paths: &[impl AsRef<Path>]) -> crate::EachResult<std::path::PathBuf>;
 
     /// Create hard links from `(existing source, new link path)` pairs.
     ///
@@ -821,7 +823,7 @@ pub trait Vfsi {
     fn vhard_link_each(
         &self,
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
-    ) -> crate::VecResult<()>;
+    ) -> crate::EachResult<()>;
 
     // Retain directories and synchronize files ------------------------------------
     // Retain directory identity or request durability for open files.
@@ -833,7 +835,7 @@ pub trait Vfsi {
     /// Successful handles remain available across sibling failures. Empty vectors
     /// perform no I/O. See [`Self::vempty_open_dirs_each`] for an example that requires
     /// all opens to succeed.
-    fn vopen_dirs_each(&self, paths: &[impl AsRef<Path>]) -> crate::VecResult<Self::Dir> {
+    fn vopen_dirs_each(&self, paths: &[impl AsRef<Path>]) -> crate::EachResult<Self::Dir> {
         if paths.is_empty() {
             Ok(Vec::new())
         } else {
@@ -850,7 +852,7 @@ pub trait Vfsi {
         &self,
         files: &[&Self::File],
         mode: crate::api::SyncMode,
-    ) -> crate::VecResult<()>;
+    ) -> crate::EachResult<()>;
 
     // Inspect the client ----------------------------------------------------------
     // Check supported operations, resource limits, and object ID scope.
@@ -859,7 +861,7 @@ pub trait Vfsi {
     ///
     /// Routed clients report operations common to their routes. Access to a particular path
     /// still depends on permissions.
-    fn capabilities(&self) -> Result<crate::api::Capabilities>;
+    fn capabilities(&self) -> IoResult<crate::api::Capabilities>;
 
     /// Return the client’s default resource limits for reads and traversal.
     ///
@@ -891,7 +893,7 @@ pub trait Vfsi {
         &self,
         _roots: &[crate::internal::TransferRoot<'_>],
         _max_path_bytes: usize,
-    ) -> std::result::Result<(), crate::IndexedError> {
+    ) -> crate::VResult<()> {
         Ok(())
     }
 
@@ -912,7 +914,7 @@ pub trait Vfsi {
             crate::internal::ObservedObject<'_>,
             crate::internal::ObservedObject<'_>,
         )],
-    ) -> Vec<crate::VfResult<Option<bool>>> {
+    ) -> Vec<crate::IoResult<Option<bool>>> {
         pairs.iter().map(|_| Ok(None)).collect()
     }
 

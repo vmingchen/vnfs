@@ -3,7 +3,7 @@ use super::*;
 pub fn unlink_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     pathname: &Path,
-) -> VfResult<()> {
+) -> IoResult<()> {
     vfsi_core::internal::collect_vec_result(
         backend.vremove_impl(&[FileOperand::from_os_path(pathname)]),
         1,
@@ -15,7 +15,7 @@ pub fn unlink_impl_default<F: VectorBackend + ?Sized>(
 pub fn vunlink_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     pathnames: &[&Path],
-) -> VfRes {
+) -> IoResult<()> {
     let files: Vec<_> = pathnames
         .iter()
         .map(|path| FileOperand::from_os_path(path))
@@ -29,7 +29,7 @@ pub fn mkdir_raw_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     path: &Path,
     mode: u32,
-) -> VfResult<()> {
+) -> IoResult<()> {
     let a = VfAttrs {
         file: FileOperand::from_os_path(path),
         masks: AttrMask::MODE,
@@ -45,7 +45,7 @@ pub fn ensure_dir_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     dir: &Path,
     mode: u32,
-) -> VfResult<()> {
+) -> IoResult<()> {
     use std::path::Component;
     if dir.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(std::io::ErrorKind::InvalidInput.into());
@@ -75,7 +75,7 @@ pub fn native_create_dir_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     path: &std::path::Path,
     mode: u32,
-) -> VfResult<()> {
+) -> IoResult<()> {
     backend
         .mkdir_raw_impl(path, mode)
         .map_err(|error| vfsi_core::internal::errors::with_context(error, "create_dir", path))
@@ -85,7 +85,7 @@ pub fn native_rename_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     from: &std::path::Path,
     to: &std::path::Path,
-) -> VfResult<()> {
+) -> IoResult<()> {
     vfsi_core::internal::collect_vec_result(
         backend.vrename_impl(&[(
             FileOperand::from_os_path(from),

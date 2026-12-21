@@ -6,9 +6,9 @@ If one operation fails, others in the same batch may already have succeeded.
 The client cannot roll them back. Choose how much information to keep.
 
 - Use helpers such as `vread` or `walk_pages` if one error is
-  enough. Their [`BatchResult`](crate::BatchResult) reports one error. An
+  enough. Their [`VResult`](crate::VResult) reports one error. An
   `IndexedError` identifies the affected input when possible.
-- Use vector methods such as `vread_ops_each` or `vwrite_ops_each` to keep every result.
+- Use [`EachResult`](crate::EachResult) methods such as `vread_each` or `vwrite_each` to keep every result.
   First check whether the call itself failed. Then check each input's
   outcome, in the order you supplied the inputs.
 
@@ -20,7 +20,7 @@ the other results available, pass the same paths to `vread_each`.
 ```rust,no_run
 use vnfs::VfsiExt;
 
-# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::Result<()> {
+# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::IoResult<()> {
 let paths = ["/config", "/optional"];
 let outcomes = fs.vread_each(&paths)?;
 
@@ -144,7 +144,7 @@ This example limits each batch to 32 entries while clearing a scratch directory.
 use std::num::NonZeroUsize;
 use vnfs::directory::RemoveOptions;
 use vnfs::VfsiExt;
-# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::Result<()> {
+# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::IoResult<()> {
 let options = RemoveOptions::new().with_batch_size(NonZeroUsize::new(32));
 fs.empty_tree_with("/scratch", options)?;
 # Ok(())

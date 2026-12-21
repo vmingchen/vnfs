@@ -9,11 +9,11 @@ impl NfsClient {
         per_file: usize,
         count: usize,
         repair_oversized: bool,
-        mut build: impl FnMut(&mut Compound, &mut CfhCursor, usize) -> vfsi_core::VfResult<usize>,
+        mut build: impl FnMut(&mut Compound, &mut CfhCursor, usize) -> vfsi_core::IoResult<usize>,
         mut decode: impl FnMut(&CompoundRes, usize, usize) -> vfsi_core::OpResult<T>,
         mut repairable: impl FnMut(u32, u32) -> bool,
-        mut readiness: impl FnMut(usize) -> vfsi_core::VfResult<()>,
-    ) -> vfsi_core::VfResult<PathMutationRun<T>> {
+        mut readiness: impl FnMut(usize) -> vfsi_core::IoResult<()>,
+    ) -> vfsi_core::IoResult<PathMutationRun<T>> {
         use vfsi_core::OpError;
         if count != 0 && self.max_ops < 3 {
             return Err(vfsi_core::internal::errors::from_status(
@@ -26,7 +26,7 @@ impl NfsClient {
         let mut submitted = Vec::new();
         let mut dispatched = false;
         let mut repair = None;
-        let operation = (|| -> vfsi_core::VfResult<()> {
+        let operation = (|| -> vfsi_core::IoResult<()> {
             let reserve = if tag == b"removev" { 0 } else { 16 };
             let mut global = 0;
             let mut max_items = usize::MAX;

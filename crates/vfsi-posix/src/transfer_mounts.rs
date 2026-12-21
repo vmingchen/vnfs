@@ -9,6 +9,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use vfsi_core::IndexedError;
+use vfsi_core::IoResult;
 use vfsi_core::internal::{TransferRoot, errors};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -52,7 +53,7 @@ pub(super) fn check(
     anchor: &File,
     roots: &[TransferRoot<'_>],
     max_path_bytes: usize,
-) -> Result<(), IndexedError> {
+) -> vfsi_core::VResult<()> {
     let mounts = read_mounts().map_err(IndexedError::unattributed)?;
     let namespace = fs::read_link(fd_path(anchor)).map_err(IndexedError::unattributed)?;
     let mut namespaces = HashSet::new();
@@ -158,7 +159,7 @@ struct View<'a> {
 }
 
 impl<'a> View<'a> {
-    fn overlaps_alias(&self, destination: &Extent<'_>, source: &Extent<'_>) -> io::Result<bool> {
+    fn overlaps_alias(&self, destination: &Extent<'_>, source: &Extent<'_>) -> IoResult<bool> {
         let Some(overlap) = destination.overlap_path(source) else {
             return Ok(false);
         };
@@ -188,7 +189,7 @@ impl<'a> View<'a> {
         bytes: &mut usize,
         max_path_bytes: usize,
         extents: &mut Vec<Extent<'a>>,
-    ) -> io::Result<()> {
+    ) -> IoResult<()> {
         let (file, existing) = self.open_or_parent(path)?;
         let suffix = path.strip_prefix(existing).expect("existing ancestor");
         // Exclusive creation protects an existing entry. A missing leaf can
@@ -256,7 +257,7 @@ impl<'a> View<'a> {
         Ok(())
     }
 
-    fn open_or_parent<'p>(&self, path: &'p Path) -> io::Result<(File, &'p Path)> {
+    fn open_or_parent<'p>(&self, path: &'p Path) -> IoResult<(File, &'p Path)> {
         for (depth, ancestor) in path.ancestors().enumerate() {
             // The operand's final entry is never followed by transfer.
             // Existing parents of an absent operand must resolve as directories.
@@ -281,7 +282,7 @@ fn record<'a>(
     bytes: &mut usize,
     max_path_bytes: usize,
     extent: Extent<'a>,
-) -> io::Result<()> {
+) -> IoResult<()> {
     *bytes = bytes.saturating_add(extent.path.as_os_str().len());
     if *bytes > max_path_bytes {
         return Err(io::Error::from_raw_os_error(libc::EFBIG));
@@ -301,7 +302,7 @@ fn fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-fn mount_id(file: &File) -> io::Result<u64> {
+fn mount_id(file: &File) -> IoResult<u64> {
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
     info.lines()
         .find_map(|line| line.strip_prefix("mnt_id:"))
@@ -309,7 +310,7 @@ fn mount_id(file: &File) -> io::Result<u64> {
         .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "mount ID unavailable"))
 }
 
-fn read_mounts() -> io::Result<Vec<Mount>> {
+fn read_mounts() -> IoResult<Vec<Mount>> {
     let text = fs::read("/proc/self/mountinfo")?;
     text.split(|&byte| byte == b'\n')
         .filter(|line| !line.is_empty())

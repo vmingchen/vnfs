@@ -17,7 +17,7 @@ mod small_files_benchmark;
 #[path = "../examples/stream_file.rs"]
 mod stream_file;
 
-use vnfs::Result;
+use vnfs::IoResult;
 use vnfs::files::VfsiExt;
 use vnfs::posix::Posix;
 
@@ -26,12 +26,12 @@ fn grouped_namespaces_use_the_same_application_types() {
     let _: vnfs::nfs::NfsBuilder = vnfs::nfs::Nfs::builder("server");
     let _: vnfs::files::ResourceLimits = vnfs::files::ResourceLimits::default();
     let _: vnfs::directory::ListDirOptions = vnfs::directory::ListDirOptions::new();
-    let _: vnfs::error::Result<()> = Ok::<(), vnfs::Error>(());
+    let _: vnfs::error::IoResult<()> = Ok::<(), vnfs::Error>(());
     let _: vnfs::mounted::AutoRoute = vnfs::mounted::AutoRoute::Posix;
 }
 
 #[test]
-fn bulk_roundtrip_cleanup_and_existing_directory_protection() -> Result<()> {
+fn bulk_roundtrip_cleanup_and_existing_directory_protection() -> IoResult<()> {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path())?;
     assert_eq!(
@@ -60,7 +60,7 @@ fn bulk_roundtrip_cleanup_and_existing_directory_protection() -> Result<()> {
 }
 
 #[test]
-fn handle_ranges_preserve_order_for_empty_short_and_large_files() -> Result<()> {
+fn handle_ranges_preserve_order_for_empty_short_and_large_files() -> IoResult<()> {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path())?;
     fs.vwrite(&[
@@ -79,7 +79,7 @@ fn handle_ranges_preserve_order_for_empty_short_and_large_files() -> Result<()> 
 }
 
 #[test]
-fn stream_multiple_chunks_and_empty_file() -> Result<()> {
+fn stream_multiple_chunks_and_empty_file() -> IoResult<()> {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path())?;
     let bytes = 2 * 1024 * 1024 + 7;
@@ -92,7 +92,7 @@ fn stream_multiple_chunks_and_empty_file() -> Result<()> {
 }
 
 #[test]
-fn directory_batches_and_no_follow_walk() -> Result<()> {
+fn directory_batches_and_no_follow_walk() -> IoResult<()> {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path())?;
     fs.create_dir_all("/tree/sub")?;
@@ -108,7 +108,7 @@ fn directory_batches_and_no_follow_walk() -> Result<()> {
 }
 
 #[test]
-fn directory_example_propagates_cohort_and_tree_failures() -> Result<()> {
+fn directory_example_propagates_cohort_and_tree_failures() -> IoResult<()> {
     let root = tempfile::tempdir().unwrap();
     let fs = Posix::new(root.path())?;
     fs.mkdir("/tree")?;
@@ -127,7 +127,7 @@ fn directory_example_propagates_cohort_and_tree_failures() -> Result<()> {
 
 #[test]
 #[ignore = "requires VFSI_NFS_SERVER and a writable VFSI_NFS_EXPORT"]
-fn canonical_workflows_on_nfsv41_and_nfsv42() -> Result<()> {
+fn canonical_workflows_on_nfsv41_and_nfsv42() -> IoResult<()> {
     use vnfs::helpers::TreeBuilder;
     use vnfs::nfs::{Nfs, NfsVersion};
     let host = std::env::var("VFSI_NFS_SERVER").expect("set VFSI_NFS_SERVER");
@@ -155,7 +155,7 @@ fn canonical_workflows_on_nfsv41_and_nfsv42() -> Result<()> {
             .add_file("sub/file", b"hello")
             .create(&fs, &root)
             .map_err(vfsi_core::IndexedError::into_cause)?;
-        let result = (|| -> Result<()> {
+        let result = (|| -> IoResult<()> {
             assert_eq!(
                 bulk_files::run(&fs, &format!("{root}/bulk"))?,
                 [b"hello".to_vec(), b"world".to_vec()]

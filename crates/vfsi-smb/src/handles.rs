@@ -18,7 +18,7 @@ impl SmbVecFs {
         retain_receipts: bool,
         close: impl AsyncFn(usize, Arc<ShareSession>, FileId) -> (Option<T>, vfsi_core::OpResult<()>),
         mut store_metadata: impl FnMut(usize, T),
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         #[cfg(feature = "test-faults")]
         self.inject_open_fault(OpenFaultPoint::BeforeCloseDispatch { index: 0 })?;
@@ -124,8 +124,8 @@ impl SmbVecFs {
         &mut self,
         files: Vec<FileOperand>,
         reads: &[vfsi_core::OpResult<Vec<u8>>],
-        store_identity: impl FnMut(usize, VfResult<vfsi_core::FsObjId>),
-    ) -> vfsi_core::VecResult<()> {
+        store_identity: impl FnMut(usize, IoResult<vfsi_core::FsObjId>),
+    ) -> vfsi_core::EachResult<()> {
         let outcomes = self.close_results(
             &files,
             false,
@@ -147,7 +147,7 @@ impl SmbVecFs {
         &mut self,
         files: &[FileOperand],
         retain_receipts: bool,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.close_results(
             files,
             retain_receipts,
@@ -158,17 +158,17 @@ impl SmbVecFs {
 }
 
 impl HandleBackend for SmbVecFs {
-    fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
+    fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         self.close_files(files, true)
     }
 
-    fn vclose_owned_impl(&mut self, files: Vec<FileOperand>) -> vfsi_core::VecResult<()> {
+    fn vclose_owned_impl(&mut self, files: Vec<FileOperand>) -> vfsi_core::EachResult<()> {
         let outcomes = self.close_files(&files, false);
         self.retain_unsent_closes(&files);
         outcomes
     }
 
-    fn close_deferred(&mut self, file: &FileOperand) -> VfResult<()> {
+    fn close_deferred(&mut self, file: &FileOperand) -> IoResult<()> {
         let fd = file
             .fd()
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
@@ -205,7 +205,7 @@ impl HandleBackend for SmbVecFs {
         pathname: &Path,
         flags: i32,
         mode: u32,
-    ) -> VfResult<FileOperand> {
+    ) -> IoResult<FileOperand> {
         validate_create_mode(flags, mode)?;
         let path = match base {
             VfPathBase::Abs => normalize_smb_path(pathname),
@@ -236,7 +236,7 @@ impl HandleBackend for SmbVecFs {
         }
     }
 
-    fn close_impl(&mut self, file: &FileOperand) -> VfResult<()> {
+    fn close_impl(&mut self, file: &FileOperand) -> IoResult<()> {
         let result = vfsi_core::internal::collect_vec_result(
             self.close_files(std::slice::from_ref(file), false),
             1,
@@ -255,7 +255,7 @@ impl HandleBackend for SmbVecFs {
         &mut self,
         files: &[FileOperand],
         _mode: vfsi_core::api::SyncMode,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         if files.is_empty() {
             return Ok(Vec::new());
@@ -310,7 +310,7 @@ impl HandleBackend for SmbVecFs {
             .collect())
     }
 
-    fn chdir(&mut self, path: &Path) -> VfResult<()> {
+    fn chdir(&mut self, path: &Path) -> IoResult<()> {
         let attrs = self.stat_impl(path)?;
         if attrs.ftype != VfType::Directory {
             return Err(std::io::Error::from_raw_os_error((ERR_NOTDIR) as i32));
@@ -328,7 +328,7 @@ impl HandleBackend for SmbVecFs {
         file: &FileOperand,
         offset: i64,
         whence: SeekFrom,
-    ) -> VfResult<i64> {
+    ) -> IoResult<i64> {
         let fd = file
             .fd()
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
@@ -348,41 +348,41 @@ impl HandleBackend for SmbVecFs {
             .cur_offset = new as u64;
         Ok(new)
     }
-    fn read_file_impl(&mut self, file: &FileOperand, max_bytes: usize) -> VfResult<Vec<u8>> {
+    fn read_file_impl(&mut self, file: &FileOperand, max_bytes: usize) -> IoResult<Vec<u8>> {
         vfsi_sync::backend::helpers::native_read_file_impl_default(self, file, max_bytes)
     }
-    fn open_impl(&mut self, request: &OpenOp) -> VfResult<FileOperand> {
+    fn open_impl(&mut self, request: &OpenOp) -> IoResult<FileOperand> {
         vfsi_sync::backend::helpers::native_open_impl_default(self, request)
     }
-    fn read_impl(&mut self, request: &ReadOp) -> VfResult<ReadOutput> {
+    fn read_impl(&mut self, request: &ReadOp) -> IoResult<ReadOutput> {
         vfsi_sync::backend::helpers::native_read_impl_default(self, request)
     }
-    fn read_into_impl(&mut self, request: &ReadOp, buffer: &mut [u8]) -> VfResult<ReadIntoResult> {
+    fn read_into_impl(&mut self, request: &ReadOp, buffer: &mut [u8]) -> IoResult<ReadIntoResult> {
         vfsi_sync::backend::helpers::native_read_into_impl_default(self, request, buffer)
     }
-    fn write_impl(&mut self, request: WriteOp<&FileOperand, &[u8]>) -> VfResult<WriteOutput> {
+    fn write_impl(&mut self, request: WriteOp<&FileOperand, &[u8]>) -> IoResult<WriteOutput> {
         vfsi_sync::backend::helpers::native_write_impl_default(self, request)
     }
-    fn seek_impl(&mut self, file: &FileOperand, position: std::io::SeekFrom) -> VfResult<u64> {
+    fn seek_impl(&mut self, file: &FileOperand, position: std::io::SeekFrom) -> IoResult<u64> {
         vfsi_sync::backend::helpers::native_seek_impl_default(self, file, position)
     }
     fn metadata_impl(
         &mut self,
         target: Target<'_, FileOperand>,
         options: vfsi_core::api::AttrsOptions,
-    ) -> VfResult<VfAttrs> {
+    ) -> IoResult<VfAttrs> {
         vfsi_sync::backend::helpers::native_metadata_impl_default(self, target, options)
     }
     fn set_attributes_impl(
         &mut self,
         update: &SetAttrsOp<Target<'_, FileOperand>>,
-    ) -> VfResult<()> {
+    ) -> IoResult<()> {
         vfsi_sync::backend::helpers::native_set_attributes_impl_default(self, update)
     }
     fn vsetattrs_impl(
         &mut self,
         updates: &[SetAttrsOp<Target<'_, FileOperand>>],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         vfsi_sync::backend::helpers::vsetattrs_typed_default(self, updates)
     }
 }

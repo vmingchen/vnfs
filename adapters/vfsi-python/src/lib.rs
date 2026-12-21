@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use vfsi_core::IoResult;
 
 #[cfg(test)]
 use pyo3::exceptions::PyFileNotFoundError;
@@ -122,7 +123,7 @@ fn error_codes(errors: &ErrorMap) -> HashMap<usize, u32> {
         .collect()
 }
 /// Per-index attribute results plus failures.
-type AttrsManyResult = Result<(Vec<Option<VfAttrs>>, ErrorMap), IndexedError>;
+type AttrsManyResult = vfsi_core::VResult<(Vec<Option<VfAttrs>>, ErrorMap)>;
 /// Per-index attribute dicts (None on failure) plus failures.
 type StatManyResult = (Vec<Option<Py<PyDict>>>, ErrorMap);
 /// Per-index byte reads (None on failure) plus failures.
@@ -173,7 +174,7 @@ fn validate_aggregate_listdir_prefix(
     paths: &[PathBuf],
     max_entries: usize,
     max_path_bytes: usize,
-) -> Result<(), IndexedError> {
+) -> vfsi_core::VResult<()> {
     let mut budget = vfsi_core::internal::TraversalBudget::new(max_entries, max_path_bytes);
     for (index, path) in paths.iter().enumerate() {
         let mut overflow = false;
@@ -202,7 +203,7 @@ fn aggregate_listdirs(
     paths: &[PathBuf],
     max_entries: usize,
     max_path_bytes: usize,
-) -> Result<Vec<Vec<VfAttrs>>, IndexedError> {
+) -> vfsi_core::VResult<Vec<Vec<VfAttrs>>> {
     let mut unique_paths = Vec::new();
     let mut unique_to_original = Vec::new();
     let mut unique_index_by_dir = HashMap::new();
@@ -425,7 +426,7 @@ fn map_err_with_path(error: IndexedError, paths: &[PathBuf]) -> PyErr {
 fn check_namespace_outcomes<'a>(
     operation: &str,
     paths: impl ExactSizeIterator<Item = &'a Path>,
-    result: vfsi_core::VecResult<()>,
+    result: vfsi_core::EachResult<()>,
 ) -> PyResult<()> {
     let outcomes = result.map_err(|cause| to_py_err(cause, None, None))?;
     if outcomes.len() != paths.len() {
@@ -508,7 +509,7 @@ fn contract_error(operation: &str, detail: impl std::fmt::Display) -> PyErr {
 fn one_read_result(
     operation: &str,
     op: &ReadOp,
-    outcomes: vfsi_core::VecResult<ReadOutput>,
+    outcomes: vfsi_core::EachResult<ReadOutput>,
 ) -> PyResult<ReadOutput> {
     let outcomes = outcomes.map_err(|cause| to_py_err(cause, None, None))?;
     let [outcome] = <[_; 1]>::try_from(outcomes).map_err(|outcomes| {
@@ -602,7 +603,7 @@ fn valid_read_failure(error: &vfsi_core::OpError, op: &ReadOp) -> bool {
 fn one_write_result(
     operation: &str,
     op: &WriteOp,
-    outcomes: vfsi_core::VecResult<WriteOutput>,
+    outcomes: vfsi_core::EachResult<WriteOutput>,
     append: bool,
 ) -> PyResult<WriteOutput> {
     let outcomes = outcomes.map_err(|cause| to_py_err(cause, None, None))?;
@@ -752,7 +753,7 @@ fn fs_obj_id(attrs: &VfAttrs) -> Option<vfsi_core::FsObjId> {
 fn check_copy_destination_identity(
     source: Option<vfsi_core::FsObjId>,
     destination: &VfAttrs,
-) -> std::io::Result<()> {
+) -> IoResult<()> {
     match (source, fs_obj_id(destination)) {
         (Some(source), Some(destination)) if source == destination => Err(same_file_error()),
         (Some(_), Some(_)) => Ok(()),
@@ -942,7 +943,7 @@ fn read_all_outcomes_impl(
     fs: &mut dyn BindingBackend,
     paths: &[PathBuf],
     max_total_bytes: usize,
-) -> vfsi_core::VecResult<Vec<u8>> {
+) -> vfsi_core::EachResult<Vec<u8>> {
     let files: Vec<_> = paths
         .iter()
         .map(|path| FileOperand::from_os_path(path))
@@ -1016,7 +1017,7 @@ fn read_allv_impl(
     fs: &mut dyn BindingBackend,
     paths: &[PathBuf],
     max_total_bytes: usize,
-) -> Result<ReadManyResult, IndexedError> {
+) -> vfsi_core::VResult<ReadManyResult> {
     let outcomes =
         read_all_outcomes_impl(fs, paths, max_total_bytes).map_err(IndexedError::unattributed)?;
     split_read_all_outcomes(outcomes)
@@ -1024,7 +1025,7 @@ fn read_allv_impl(
 
 fn split_read_all_outcomes(
     outcomes: Vec<vfsi_core::OpResult<Vec<u8>>>,
-) -> Result<ReadManyResult, IndexedError> {
+) -> vfsi_core::VResult<ReadManyResult> {
     let mut results = Vec::with_capacity(outcomes.len());
     let mut errors = ErrorMap::new();
     for (index, outcome) in outcomes.into_iter().enumerate() {
@@ -1055,7 +1056,7 @@ fn collect_directory_results(
     max_entries: usize,
     max_path_bytes: usize,
     follow_final: bool,
-) -> Result<Vec<VfAttrs>, std::io::Error> {
+) -> IoResult<Vec<VfAttrs>> {
     let mut budget = vfsi_core::internal::TraversalBudget::new(max_entries, max_path_bytes);
     if follow_final {
         fs.listdir_following_path(path, full_mask(), &mut budget)
@@ -3560,7 +3561,7 @@ pub fn register(m: &Bound<'_, PyModule>, version: &str) -> PyResult<()> {
 
 // Protocol inspection belongs to the bindings, outside the native operation contracts.
 trait BindingBackend: vfsi_sync::backend::VectorBackend {
-    fn shutdown_backend(self: Box<Self>) -> std::io::Result<()> {
+    fn shutdown_backend(self: Box<Self>) -> IoResult<()> {
         Ok(())
     }
 
@@ -3569,15 +3570,15 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
         path: &Path,
         masks: AttrMask,
         budget: &mut vfsi_core::internal::TraversalBudget,
-    ) -> vfsi_core::VfResult<Vec<VfAttrs>> {
+    ) -> vfsi_core::IoResult<Vec<VfAttrs>> {
         self.listdir_budgeted_impl(path, masks, budget, None)
     }
 
-    fn directory_ignores_case(&mut self, _path: &Path) -> std::io::Result<bool> {
+    fn directory_ignores_case(&mut self, _path: &Path) -> IoResult<bool> {
         Ok(false)
     }
 
-    fn directory_is_empty(&mut self, path: &Path) -> std::io::Result<bool> {
+    fn directory_is_empty(&mut self, path: &Path) -> IoResult<bool> {
         let mut empty = true;
         self.vlistdirs_impl(&[path], AttrMask::MODE, 1, false, &mut |_, _| {
             empty = false;
@@ -3590,10 +3591,10 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
         &mut self,
         _files: &[FileOperand],
         _directories: bool,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
-    fn copy_extents_with_counts(&mut self, _pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
+    fn copy_extents_with_counts(&mut self, _pairs: &[ExtentPair]) -> vfsi_core::EachResult<u64> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
     #[cfg(feature = "nfs")]
@@ -3601,7 +3602,7 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
         &mut self,
         _paths: &[&Path],
         _mask: AttrMask,
-    ) -> Result<(Vec<FileOperand>, Vec<VfAttrs>), IndexedError> {
+    ) -> vfsi_core::VResult<(Vec<FileOperand>, Vec<VfAttrs>)> {
         Err(IndexedError::unattributed(std::io::Error::from(
             std::io::ErrorKind::Unsupported,
         )))
@@ -3635,7 +3636,7 @@ impl BindingBackend for PosixBackend {
         path: &Path,
         masks: AttrMask,
         budget: &mut vfsi_core::internal::TraversalBudget,
-    ) -> vfsi_core::VfResult<Vec<VfAttrs>> {
+    ) -> vfsi_core::IoResult<Vec<VfAttrs>> {
         PosixBackend::listdir_following_path(self, path, masks, budget)
     }
 
@@ -3643,32 +3644,32 @@ impl BindingBackend for PosixBackend {
         &mut self,
         files: &[FileOperand],
         directories: bool,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.remove_entries(files, Some(directories))
     }
-    fn directory_ignores_case(&mut self, path: &Path) -> std::io::Result<bool> {
+    fn directory_ignores_case(&mut self, path: &Path) -> IoResult<bool> {
         PosixBackend::directory_ignores_case(self, path)
     }
 
-    fn copy_extents_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
+    fn copy_extents_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::EachResult<u64> {
         self.copy_data_with_counts(pairs)
     }
 }
 #[cfg(feature = "nfs")]
 impl BindingBackend for vfsi_nfs::NfsVecFs {
-    fn shutdown_backend(self: Box<Self>) -> std::io::Result<()> {
+    fn shutdown_backend(self: Box<Self>) -> IoResult<()> {
         (*self).shutdown()
     }
 
-    fn directory_is_empty(&mut self, path: &Path) -> std::io::Result<bool> {
+    fn directory_is_empty(&mut self, path: &Path) -> IoResult<bool> {
         self.directory_is_empty(path)
     }
 
-    fn directory_ignores_case(&mut self, path: &Path) -> std::io::Result<bool> {
+    fn directory_ignores_case(&mut self, path: &Path) -> IoResult<bool> {
         vfsi_nfs::NfsVecFs::directory_ignores_case(self, path)
     }
 
-    fn copy_extents_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
+    fn copy_extents_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::EachResult<u64> {
         self.copy_data_with_counts(pairs)
     }
 
@@ -3676,7 +3677,7 @@ impl BindingBackend for vfsi_nfs::NfsVecFs {
         &mut self,
         paths: &[&Path],
         mask: AttrMask,
-    ) -> Result<(Vec<FileOperand>, Vec<VfAttrs>), IndexedError> {
+    ) -> vfsi_core::VResult<(Vec<FileOperand>, Vec<VfAttrs>)> {
         vfsi_nfs::NfsVecFs::open_readers_with_attrs(self, paths, mask)
     }
 
@@ -3694,7 +3695,7 @@ impl BindingBackend for vfsi_nfs::NfsVecFs {
 }
 #[cfg(feature = "smb")]
 impl BindingBackend for SmbVecFs {
-    fn shutdown_backend(self: Box<Self>) -> std::io::Result<()> {
+    fn shutdown_backend(self: Box<Self>) -> IoResult<()> {
         (*self).shutdown()
     }
 
@@ -4542,7 +4543,7 @@ mod aggregate_listdir_error_tests {
             &mut self,
             files: &[FileOperand],
             _mode: vfsi_sync::api::SyncMode,
-        ) -> vfsi_sync::VecResult<()> {
+        ) -> vfsi_sync::EachResult<()> {
             Ok(files
                 .iter()
                 .map(|file| {
@@ -4551,13 +4552,13 @@ mod aggregate_listdir_error_tests {
                 })
                 .collect())
         }
-        fn sync_data(&mut self, _: &FileOperand) -> vfsi_core::VfResult<()> {
+        fn sync_data(&mut self, _: &FileOperand) -> vfsi_core::IoResult<()> {
             unreachable!()
         }
-        fn open_impl(&mut self, _: &vfsi_core::OpenOp) -> vfsi_core::VfResult<FileOperand> {
+        fn open_impl(&mut self, _: &vfsi_core::OpenOp) -> vfsi_core::IoResult<FileOperand> {
             unreachable!()
         }
-        fn vclose_impl(&mut self, files: &[vfsi_core::FileOperand]) -> vfsi_core::VecResult<()> {
+        fn vclose_impl(&mut self, files: &[vfsi_core::FileOperand]) -> vfsi_core::EachResult<()> {
             Ok(files
                 .iter()
                 .map(|file| {
@@ -4567,32 +4568,32 @@ mod aggregate_listdir_error_tests {
                 .collect())
         }
 
-        fn close_impl(&mut self, _: &FileOperand) -> vfsi_core::VfResult<()> {
+        fn close_impl(&mut self, _: &FileOperand) -> vfsi_core::IoResult<()> {
             unreachable!()
         }
-        fn read_impl(&mut self, _: &ReadOp) -> vfsi_core::VfResult<ReadOutput> {
+        fn read_impl(&mut self, _: &ReadOp) -> vfsi_core::IoResult<ReadOutput> {
             unreachable!()
         }
         fn write_impl(
             &mut self,
             _: WriteOp<&FileOperand, &[u8]>,
-        ) -> vfsi_core::VfResult<WriteOutput> {
+        ) -> vfsi_core::IoResult<WriteOutput> {
             unreachable!()
         }
-        fn seek_impl(&mut self, _: &FileOperand, _: std::io::SeekFrom) -> vfsi_core::VfResult<u64> {
+        fn seek_impl(&mut self, _: &FileOperand, _: std::io::SeekFrom) -> vfsi_core::IoResult<u64> {
             unreachable!()
         }
         fn metadata_impl(
             &mut self,
             _: vfsi_core::api::Target<'_, FileOperand>,
             _: vfsi_core::api::AttrsOptions,
-        ) -> vfsi_core::VfResult<VfAttrs> {
+        ) -> vfsi_core::IoResult<VfAttrs> {
             unreachable!()
         }
         fn set_attributes_impl(
             &mut self,
             _: &vfsi_core::api::SetAttrsOp<vfsi_core::api::Target<'_, FileOperand>>,
-        ) -> vfsi_core::VfResult<()> {
+        ) -> vfsi_core::IoResult<()> {
             unreachable!()
         }
     }
@@ -4603,7 +4604,7 @@ mod aggregate_listdir_error_tests {
             paths: &[&std::path::Path],
             flags: &[i32],
             modes: &[u32],
-        ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+        ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
             if paths.len() != flags.len() || paths.len() != modes.len() {
                 return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
             }
@@ -4623,7 +4624,7 @@ mod aggregate_listdir_error_tests {
                 .collect())
         }
 
-        fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
+        fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::EachResult<vfsi_sync::ReadOutput> {
             unreachable!()
         }
         fn vlistdirs_impl(
@@ -4633,7 +4634,7 @@ mod aggregate_listdir_error_tests {
             _: usize,
             _: bool,
             callback: &mut dyn FnMut(&VfAttrs, &Path) -> bool,
-        ) -> Result<(), IndexedError> {
+        ) -> vfsi_core::VResult<()> {
             assert_eq!(
                 dirs.iter().copied().collect::<HashSet<_>>().len(),
                 dirs.len()
@@ -4655,7 +4656,7 @@ mod aggregate_listdir_error_tests {
             masks: AttrMask,
             budget: &mut vfsi_core::internal::TraversalBudget,
             budget_operation: Option<&'static str>,
-        ) -> vfsi_core::VfResult<Vec<VfAttrs>> {
+        ) -> vfsi_core::IoResult<Vec<VfAttrs>> {
             vfsi_sync::backend::helpers::collect_streamed_directory_entries(
                 self,
                 dir,
@@ -4671,7 +4672,7 @@ mod aggregate_listdir_error_tests {
             _: AttrMask,
             _: usize,
             callback: &mut dyn FnMut(&VfAttrs) -> bool,
-        ) -> vfsi_core::VfResult<()> {
+        ) -> vfsi_core::IoResult<()> {
             self.visits.push(dir.to_path_buf());
             if !self.empty_visits {
                 for (_, entry) in self.pages.iter().filter(|(directory, _)| directory == dir) {

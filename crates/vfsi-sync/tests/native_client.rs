@@ -30,8 +30,8 @@ fn error_facts(error: &std::io::Error) -> ErrorFacts {
 
 use vfsi_sync::backend::{HandleBackend, VectorBackend};
 use vfsi_sync::{
-    Capabilities, DirEntry, DirPageCursor, FileOperand, FsClient, ListDirOptions, OpenFlags,
-    OpenOp, ReadIntoResult, ReadOp, ReadOutput, SetAttrsOp, Target, VfAttrs, VfOffset, VfResult,
+    Capabilities, DirEntry, DirPageCursor, FileOperand, FsClient, IoResult, ListDirOptions,
+    OpenFlags, OpenOp, ReadIntoResult, ReadOp, ReadOutput, SetAttrsOp, Target, VfAttrs, VfOffset,
     Vfsi, VfsiExt, WriteOp, WriteOutput,
 };
 
@@ -276,7 +276,7 @@ impl VectorBackend for ScalarOnly {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         if paths.len() != flags.len() || paths.len() != modes.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -297,7 +297,7 @@ impl VectorBackend for ScalarOnly {
             .collect())
     }
 
-    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::VecResult<FileOperand> {
+    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::EachResult<FileOperand> {
         if self.transport_failure {
             return Err(vfsi_core::internal::errors::transport(
                 vfsi_core::TransportKind::Other,
@@ -327,7 +327,7 @@ impl VectorBackend for ScalarOnly {
         page_size: usize,
         max_entries: usize,
         _follow_symlinks: bool,
-    ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         self.directory_fields.lock().unwrap().push(masks);
         self.directory_page_sizes.lock().unwrap().push(page_size);
         let start = cursor
@@ -353,8 +353,8 @@ impl VectorBackend for ScalarOnly {
         Ok((entries, (end < count).then(|| DirPageCursor::new(end))))
     }
 
-    fn vread_impl(&mut self, requests: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
-        let result: VfResult<Vec<ReadOutput>> = {
+    fn vread_impl(&mut self, requests: &[ReadOp]) -> vfsi_sync::EachResult<vfsi_sync::ReadOutput> {
+        let result: IoResult<Vec<ReadOutput>> = {
             let limit = self
                 .vector_result_limit
                 .lock()
@@ -364,7 +364,7 @@ impl VectorBackend for ScalarOnly {
                 .iter()
                 .take(limit)
                 .map(|request| self.read_impl(request))
-                .collect::<VfResult<_>>()?;
+                .collect::<IoResult<_>>()?;
             if let Some(result) = results.first_mut() {
                 if self.wrong_result_file {
                     result.file = FileOperand::from_fd(999);
@@ -391,7 +391,7 @@ impl VectorBackend for ScalarOnly {
         &mut self,
         files: &[FileOperand],
         options: vfsi_sync::ReadAllOptions,
-    ) -> vfsi_sync::VecResult<Vec<u8>> {
+    ) -> vfsi_sync::EachResult<Vec<u8>> {
         if !self.extra_io_failure {
             return vfsi_sync::backend::helpers::vread_all_with_options_impl_default(
                 self, files, options,
@@ -410,7 +410,7 @@ impl VectorBackend for ScalarOnly {
         &mut self,
         requests: &[ReadOp],
         buffers: &mut [&mut [u8]],
-    ) -> vfsi_sync::VecResult<ReadIntoResult> {
+    ) -> vfsi_sync::EachResult<ReadIntoResult> {
         if requests.len() != buffers.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -442,7 +442,7 @@ impl VectorBackend for ScalarOnly {
     fn vwrite_impl(
         &mut self,
         requests: &[WriteOp<&FileOperand, &[u8]>],
-    ) -> vfsi_sync::VecResult<WriteOutput> {
+    ) -> vfsi_sync::EachResult<WriteOutput> {
         let limit = self
             .vector_result_limit
             .lock()
@@ -480,15 +480,15 @@ impl VectorBackend for ScalarOnly {
         cursor: Option<DirPageCursor>,
         page_size: usize,
         max_entries: usize,
-    ) -> VfResult<(Vec<DirEntry>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<DirEntry>, Option<DirPageCursor>)> {
         self.directory_fields.lock().unwrap().push(fields);
         self.read_dir_page_impl(path, cursor, page_size, max_entries)
     }
-    fn create_dir_impl(&mut self, _: &std::path::Path, _: u32) -> VfResult<()> {
+    fn create_dir_impl(&mut self, _: &std::path::Path, _: u32) -> IoResult<()> {
         Ok(())
     }
 
-    fn read_dir_impl(&mut self, _: &std::path::Path, _: ListDirOptions) -> VfResult<Vec<DirEntry>> {
+    fn read_dir_impl(&mut self, _: &std::path::Path, _: ListDirOptions) -> IoResult<Vec<DirEntry>> {
         unreachable!("the visitor must use paged enumeration")
     }
 
@@ -498,7 +498,7 @@ impl VectorBackend for ScalarOnly {
         cursor: Option<DirPageCursor>,
         page_size: usize,
         max_entries: usize,
-    ) -> VfResult<(Vec<DirEntry>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<DirEntry>, Option<DirPageCursor>)> {
         self.directory_page_sizes.lock().unwrap().push(page_size);
         let start = cursor
             .map(|cursor| cursor.into_state::<usize>())
@@ -542,7 +542,7 @@ struct PagedBackend {
 macro_rules! handle_contract {
     (@close $close:item) => { $close };
     (@close) => {
-        fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
+        fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
             self.scalar.vclose_impl(files)
         }
     };
@@ -553,10 +553,10 @@ macro_rules! handle_contract {
             fn open_object_ref(
                 &self,
                 file: &FileOperand,
-            ) -> VfResult<Option<vfsi_sync::backend::OpenObjectRef<'_>>> {
+            ) -> IoResult<Option<vfsi_sync::backend::OpenObjectRef<'_>>> {
                 self.scalar.open_object_ref(file)
             }
-            fn open_impl(&mut self, request: &OpenOp) -> VfResult<FileOperand> {
+            fn open_impl(&mut self, request: &OpenOp) -> IoResult<FileOperand> {
                 self.scalar.open_impl(request)
             }
             fn open_path_impl(
@@ -565,49 +565,49 @@ macro_rules! handle_contract {
                 path: &std::path::Path,
                 flags: i32,
                 mode: u32,
-            ) -> VfResult<FileOperand> {
+            ) -> IoResult<FileOperand> {
                 let _ = (base, flags, mode);
                 self.open_impl(&OpenOp::new(path, OpenFlags::READ))
             }
-            fn close_impl(&mut self, file: &FileOperand) -> VfResult<()> {
+            fn close_impl(&mut self, file: &FileOperand) -> IoResult<()> {
                 self.scalar.close_impl(file)
             }
             fn vfsync_impl(
                 &mut self,
                 files: &[FileOperand],
                 mode: vfsi_core::api::SyncMode,
-            ) -> vfsi_sync::VecResult<()> {
+            ) -> vfsi_sync::EachResult<()> {
                 self.scalar.vfsync_impl(files, mode)
             }
-            fn sync_all(&mut self, file: &FileOperand) -> VfResult<()> {
+            fn sync_all(&mut self, file: &FileOperand) -> IoResult<()> {
                 self.scalar.sync_all(file)
             }
-            fn sync_data(&mut self, file: &FileOperand) -> VfResult<()> {
+            fn sync_data(&mut self, file: &FileOperand) -> IoResult<()> {
                 self.scalar.sync_data(file)
             }
-            fn read_impl(&mut self, request: &ReadOp) -> VfResult<ReadOutput> {
+            fn read_impl(&mut self, request: &ReadOp) -> IoResult<ReadOutput> {
                 self.scalar.read_impl(request)
             }
             fn write_impl(
                 &mut self,
                 request: WriteOp<&FileOperand, &[u8]>,
-            ) -> VfResult<WriteOutput> {
+            ) -> IoResult<WriteOutput> {
                 self.scalar.write_impl(request)
             }
-            fn seek_impl(&mut self, file: &FileOperand, position: SeekFrom) -> VfResult<u64> {
+            fn seek_impl(&mut self, file: &FileOperand, position: SeekFrom) -> IoResult<u64> {
                 self.scalar.seek_impl(file, position)
             }
             fn metadata_impl(
                 &mut self,
                 target: Target<'_, FileOperand>,
                 options: vfsi_core::api::AttrsOptions,
-            ) -> VfResult<VfAttrs> {
+            ) -> IoResult<VfAttrs> {
                 self.scalar.metadata_impl(target, options)
             }
             fn set_attributes_impl(
                 &mut self,
                 update: &SetAttrsOp<Target<'_, FileOperand>>,
-            ) -> VfResult<()> {
+            ) -> IoResult<()> {
                 self.scalar.set_attributes_impl(update)
             }
         }
@@ -631,11 +631,11 @@ impl VectorBackend for LegacyDirectoryBackend {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         self.scalar.vopen_raw_impl(paths, flags, modes)
     }
 
-    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
+    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::EachResult<vfsi_sync::ReadOutput> {
         panic!("unexpected read")
     }
     fn listdir_impl(
@@ -644,7 +644,7 @@ impl VectorBackend for LegacyDirectoryBackend {
         fields: vfsi_sync::AttrMask,
         _: usize,
         _: bool,
-    ) -> VfResult<Vec<VfAttrs>> {
+    ) -> IoResult<Vec<VfAttrs>> {
         self.calls += 1;
         self.last_fields = Some(fields);
         Ok(std::mem::take(&mut self.entries))
@@ -758,19 +758,19 @@ impl VectorBackend for WriteBoundaryProbe {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         self.scalar.vopen_raw_impl(paths, flags, modes)
     }
 
-    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
-        let result: VfResult<Vec<ReadOutput>> =
+    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::EachResult<vfsi_sync::ReadOutput> {
+        let result: IoResult<Vec<ReadOutput>> =
             { Err(std::io::Error::from(std::io::ErrorKind::Unsupported)) };
         result.map(|results| results.into_iter().map(Ok).collect())
     }
     fn vwrite_impl(
         &mut self,
         writes: &[WriteOp<&FileOperand, &[u8]>],
-    ) -> vfsi_sync::VecResult<WriteOutput> {
+    ) -> vfsi_sync::EachResult<WriteOutput> {
         self.calls.lock().unwrap().push(
             writes
                 .iter()
@@ -974,7 +974,7 @@ struct AttrsBackend {
 }
 handle_contract!(AttrsBackend);
 impl VectorBackend for AttrsBackend {
-    fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
+    fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         self.removals += files.len();
         if self.mixed_remove && files.len() == 2 {
             return Ok(vec![
@@ -1000,7 +1000,7 @@ impl VectorBackend for AttrsBackend {
         _: usize,
         _: bool,
         cb: &mut dyn FnMut(&VfAttrs, &std::path::Path) -> bool,
-    ) -> Result<(), IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         assert!(self.mixed_remove);
         assert_eq!(dirs, &[std::path::Path::new("/first")]);
         for name in ["a", "b"] {
@@ -1020,16 +1020,16 @@ impl VectorBackend for AttrsBackend {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         self.scalar.vopen_raw_impl(paths, flags, modes)
     }
 
-    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
-        let result: VfResult<Vec<ReadOutput>> =
+    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::EachResult<vfsi_sync::ReadOutput> {
+        let result: IoResult<Vec<ReadOutput>> =
             { Err(std::io::Error::from(std::io::ErrorKind::Unsupported)) };
         result.map(|results| results.into_iter().map(Ok).collect())
     }
-    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::EachResult<()> {
         let requested = attrs.len();
         self.metadata_calls
             .lock()
@@ -1050,7 +1050,7 @@ impl VectorBackend for AttrsBackend {
             })
             .collect())
     }
-    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::EachResult<()> {
         if self.mixed_remove {
             for attr in attrs.iter_mut() {
                 attr.ftype = vfsi_core::VfType::Directory;
@@ -1076,15 +1076,15 @@ impl VectorBackend for AttrsBackend {
             })
             .collect())
     }
-    fn vsetattrs_raw_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vsetattrs_raw_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         self.record_attrs(true, attrs)
     }
-    fn vsetattrs_raw_nofollow_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vsetattrs_raw_nofollow_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         self.record_attrs(false, attrs)
     }
 }
 impl AttrsBackend {
-    fn record_attrs(&mut self, follow: bool, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn record_attrs(&mut self, follow: bool, attrs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         self.calls.push((follow, attrs.to_vec()));
         if self
             .failure
@@ -1306,11 +1306,11 @@ impl VectorBackend for PagedBackend {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         self.scalar.vopen_raw_impl(paths, flags, modes)
     }
 
-    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
+    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::EachResult<vfsi_sync::ReadOutput> {
         panic!("directory paging must not issue reads")
     }
 
@@ -1322,7 +1322,7 @@ impl VectorBackend for PagedBackend {
         page_size: usize,
         max_entries: usize,
         follow_symlinks: bool,
-    ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         self.page_calls
             .lock()
             .unwrap()
@@ -1490,7 +1490,7 @@ fn default_directory_visitor_uses_native_pages_without_materializing_a_listing()
 
 #[derive(Default)]
 struct WorkflowOverride {
-    whole_results: Option<vfsi_sync::VecResult<Vec<u8>>>,
+    whole_results: Option<vfsi_sync::EachResult<Vec<u8>>>,
     scalar: ScalarOnly,
     calls: Vec<&'static str>,
 }
@@ -1502,11 +1502,11 @@ impl VectorBackend for WorkflowOverride {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         self.scalar.vopen_raw_impl(paths, flags, modes)
     }
 
-    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
+    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::EachResult<vfsi_sync::ReadOutput> {
         panic!("specialized workflows must not fall back to generic vector reads")
     }
 
@@ -1514,7 +1514,7 @@ impl VectorBackend for WorkflowOverride {
         &mut self,
         files: &[FileOperand],
         _: vfsi_sync::ReadAllOptions,
-    ) -> vfsi_sync::VecResult<Vec<u8>> {
+    ) -> vfsi_sync::EachResult<Vec<u8>> {
         self.calls.push("read_all");
         self.whole_results
             .take()
@@ -1528,7 +1528,7 @@ impl VectorBackend for WorkflowOverride {
         _: Option<DirPageCursor>,
         page_size: usize,
         max_entries: usize,
-    ) -> VfResult<(Vec<DirEntry>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<DirEntry>, Option<DirPageCursor>)> {
         assert!(fields.contains(vfsi_sync::AttrMask::MODE | vfsi_sync::AttrMask::SIZE));
         assert_eq!((page_size, max_entries), (1, 4));
         self.calls.push("directory");
@@ -1541,7 +1541,7 @@ impl VectorBackend for WorkflowOverride {
         _: usize,
         _: usize,
         callback: &mut vfsi_sync::ReadStreamCallback<'_>,
-    ) -> Result<(), IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         self.calls.push("stream");
         callback(0, 0, b"override", true);
         Ok(())
@@ -1553,7 +1553,7 @@ impl VectorBackend for WorkflowOverride {
         _: vfsi_sync::AttrMask,
         _: vfsi_sync::ListDirOptions,
         _: &mut dyn FnMut(&std::path::Path, &mut Vec<VfAttrs>),
-    ) -> VfResult<Vec<vfsi_sync::WalkEntry>> {
+    ) -> IoResult<Vec<vfsi_sync::WalkEntry>> {
         self.calls.push("walk");
         Ok(Vec::new())
     }
@@ -1563,7 +1563,7 @@ impl VectorBackend for WorkflowOverride {
         paths: &[&std::path::Path],
         _: vfsi_core::api::RemoveMode,
         _: vfsi_sync::RemoveOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.calls.push("remove");
         Ok(paths.iter().map(|_| Ok(())).collect())
     }
@@ -1572,7 +1572,7 @@ impl VectorBackend for WorkflowOverride {
         &mut self,
         pairs: &[vfsi_sync::ExtentPair],
         _: vfsi_sync::CopyOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.calls.push("copy");
         Ok(pairs.iter().map(|_| Ok(())).collect())
     }
@@ -1587,7 +1587,7 @@ struct ReplacingPathReader {
     closed: Vec<i32>,
 }
 handle_contract!(ReplacingPathReader;
-    fn vclose_owned_impl(&mut self, files: Vec<FileOperand>) -> vfsi_sync::VecResult<()> {
+    fn vclose_owned_impl(&mut self, files: Vec<FileOperand>) -> vfsi_sync::EachResult<()> {
         Ok(files
             .into_iter()
             .map(|file| {
@@ -1615,11 +1615,11 @@ impl VectorBackend for ReplacingPathReader {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<FileOperand> {
+    ) -> vfsi_sync::EachResult<FileOperand> {
         self.scalar.vopen_raw_impl(paths, flags, modes)
     }
 
-    fn vopen_impl(&mut self, requests: &[vfsi_sync::OpenOp]) -> vfsi_sync::VecResult<FileOperand> {
+    fn vopen_impl(&mut self, requests: &[vfsi_sync::OpenOp]) -> vfsi_sync::EachResult<FileOperand> {
         self.open_calls += 1;
         Ok(requests
             .iter()
@@ -1638,7 +1638,7 @@ impl VectorBackend for ReplacingPathReader {
             .collect())
     }
 
-    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
+    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_sync::EachResult<vfsi_sync::ReadOutput> {
         let results = reads
             .iter()
             .map(|read| {
@@ -1800,12 +1800,12 @@ impl VectorBackend for DefaultBackend {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         self.scalar.vopen_raw_impl(paths, flags, modes)
     }
 
-    fn vread_impl(&mut self, requests: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
-        let result: VfResult<Vec<ReadOutput>> = {
+    fn vread_impl(&mut self, requests: &[ReadOp]) -> vfsi_sync::EachResult<vfsi_sync::ReadOutput> {
+        let result: IoResult<Vec<ReadOutput>> = {
             self.vector_reads += 1;
             requests
                 .iter()
@@ -1969,7 +1969,7 @@ fn minimal_backend_defaults_are_object_safe_bounded_and_terminate() {
 }
 
 impl HandleBackend for ScalarOnly {
-    fn prepare_object_refs(&mut self, _: &[&FileOperand]) -> VfResult<()> {
+    fn prepare_object_refs(&mut self, _: &[&FileOperand]) -> IoResult<()> {
         if self.identity_preflight_failure {
             Err(std::io::Error::from_raw_os_error(libc::EACCES))
         } else {
@@ -1977,7 +1977,7 @@ impl HandleBackend for ScalarOnly {
         }
     }
 
-    fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
+    fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         Ok(files
             .iter()
             .map(|file| {
@@ -1990,7 +1990,7 @@ impl HandleBackend for ScalarOnly {
     fn open_object_ref(
         &self,
         file: &FileOperand,
-    ) -> VfResult<Option<vfsi_sync::backend::OpenObjectRef<'_>>> {
+    ) -> IoResult<Option<vfsi_sync::backend::OpenObjectRef<'_>>> {
         if self.identity_ref_failure {
             return Err(std::io::Error::from_raw_os_error(libc::EACCES));
         }
@@ -2009,7 +2009,7 @@ impl HandleBackend for ScalarOnly {
         &mut self,
         files: &[FileOperand],
         mode: vfsi_core::api::SyncMode,
-    ) -> vfsi_sync::VecResult<()> {
+    ) -> vfsi_sync::EachResult<()> {
         self.sync_calls.lock().unwrap().push((mode, files.to_vec()));
         let Some(error) = self.sync_failure.take() else {
             return Ok((0..self.sync_result_count.unwrap_or(files.len()))
@@ -2044,7 +2044,7 @@ impl HandleBackend for ScalarOnly {
     fn vsetattrs_impl(
         &mut self,
         updates: &[SetAttrsOp<Target<'_, FileOperand>>],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         let mut calls = self.attrs_calls.lock().unwrap();
         calls.push((
             updates[0].follow_final_symlink(),
@@ -2074,7 +2074,7 @@ impl HandleBackend for ScalarOnly {
     fn vstatfs_impl(
         &mut self,
         files: &[FileOperand],
-    ) -> vfsi_core::VecResult<vfsi_sync::FilesystemStats> {
+    ) -> vfsi_core::EachResult<vfsi_sync::FilesystemStats> {
         self.stats_calls.fetch_add(1, Ordering::SeqCst);
         let mut results: Vec<_> = (0..self.stats_result_count.unwrap_or(files.len()))
             .map(|_| Ok(vfsi_sync::FilesystemStats::default()))
@@ -2098,7 +2098,7 @@ impl HandleBackend for ScalarOnly {
     fn take_notifications(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
         std::mem::take(&mut *self.notifications.lock().unwrap())
     }
-    fn open_impl(&mut self, request: &OpenOp) -> VfResult<FileOperand> {
+    fn open_impl(&mut self, request: &OpenOp) -> IoResult<FileOperand> {
         self.open_requests
             .lock()
             .unwrap()
@@ -2118,7 +2118,7 @@ impl HandleBackend for ScalarOnly {
         Ok(FileOperand::from_fd(fd))
     }
 
-    fn close_impl(&mut self, _: &FileOperand) -> VfResult<()> {
+    fn close_impl(&mut self, _: &FileOperand) -> IoResult<()> {
         self.close_calls += 1;
         self.close_observed.fetch_add(1, Ordering::SeqCst);
         if let Some((entered, release)) = self.blocked_close.take() {
@@ -2135,14 +2135,14 @@ impl HandleBackend for ScalarOnly {
         self.open = false;
         Ok(())
     }
-    fn sync_data(&mut self, _: &FileOperand) -> VfResult<()> {
+    fn sync_data(&mut self, _: &FileOperand) -> IoResult<()> {
         Ok(())
     }
-    fn sync_all(&mut self, _: &FileOperand) -> VfResult<()> {
+    fn sync_all(&mut self, _: &FileOperand) -> IoResult<()> {
         Ok(())
     }
 
-    fn read_impl(&mut self, request: &ReadOp) -> VfResult<ReadOutput> {
+    fn read_impl(&mut self, request: &ReadOp) -> IoResult<ReadOutput> {
         if let Some((entered, release)) = self.blocked_read.take() {
             entered.wait();
             release.wait();
@@ -2181,7 +2181,7 @@ impl HandleBackend for ScalarOnly {
         })
     }
 
-    fn read_into_impl(&mut self, request: &ReadOp, buffer: &mut [u8]) -> VfResult<ReadIntoResult> {
+    fn read_into_impl(&mut self, request: &ReadOp, buffer: &mut [u8]) -> IoResult<ReadIntoResult> {
         if !self.direct_into_only {
             let result = self.read_impl(request)?;
             if result.data.len() > buffer.len() {
@@ -2220,7 +2220,7 @@ impl HandleBackend for ScalarOnly {
         })
     }
 
-    fn write_impl(&mut self, request: WriteOp<&FileOperand, &[u8]>) -> VfResult<WriteOutput> {
+    fn write_impl(&mut self, request: WriteOp<&FileOperand, &[u8]>) -> IoResult<WriteOutput> {
         let call = self.write_calls.fetch_add(1, Ordering::SeqCst);
         if self.interrupt_write_call == Some(call) {
             return Err(std::io::Error::from_raw_os_error(libc::EINTR));
@@ -2255,7 +2255,7 @@ impl HandleBackend for ScalarOnly {
         })
     }
 
-    fn seek_impl(&mut self, _: &FileOperand, position: SeekFrom) -> VfResult<u64> {
+    fn seek_impl(&mut self, _: &FileOperand, position: SeekFrom) -> IoResult<u64> {
         let next = match position {
             SeekFrom::Start(value) => value as i128,
             SeekFrom::Current(value) => self.cursor as i128 + value as i128,
@@ -2272,11 +2272,11 @@ impl HandleBackend for ScalarOnly {
         &mut self,
         _: Target<'_, FileOperand>,
         _: vfsi_core::api::AttrsOptions,
-    ) -> VfResult<vfsi_sync::VfAttrs> {
+    ) -> IoResult<vfsi_sync::VfAttrs> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 
-    fn set_attributes_impl(&mut self, _: &SetAttrsOp<Target<'_, FileOperand>>) -> VfResult<()> {
+    fn set_attributes_impl(&mut self, _: &SetAttrsOp<Target<'_, FileOperand>>) -> IoResult<()> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 }
@@ -3395,7 +3395,7 @@ struct StreamBackend {
 }
 handle_contract!(
     StreamBackend,
-    fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
+    fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         self.batches.push(("close", files.len()));
         if let Some(error) = self.close_error.take() {
             let (index, cause) = error.into_parts();
@@ -3431,10 +3431,10 @@ impl VectorBackend for StreamBackend {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         self.scalar.vopen_raw_impl(paths, flags, modes)
     }
-    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::VecResult<FileOperand> {
+    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::EachResult<FileOperand> {
         self.batches.push(("open", requests.len()));
         if let Some(error) = self.open_error.take() {
             let (index, cause) = error.into_parts();
@@ -3468,7 +3468,7 @@ impl VectorBackend for StreamBackend {
         }
         self.scalar.vopen_impl(requests)
     }
-    fn vread_impl(&mut self, requests: &[ReadOp]) -> vfsi_sync::VecResult<ReadOutput> {
+    fn vread_impl(&mut self, requests: &[ReadOp]) -> vfsi_sync::EachResult<ReadOutput> {
         self.batches.push(("read", requests.len()));
         let error = self.read_error.take();
         if error.as_ref().is_some_and(|error| error.index().is_none()) {
@@ -4579,17 +4579,17 @@ impl VectorBackend for DirectoryProbe {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         self.scalar.vopen_raw_impl(paths, flags, modes)
     }
 
-    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
+    fn vread_impl(&mut self, _: &[ReadOp]) -> vfsi_sync::EachResult<vfsi_sync::ReadOutput> {
         unreachable!("directory test must not issue file reads")
     }
     fn vopen_dirs_impl(
         &mut self,
         paths: &[&std::path::Path],
-    ) -> vfsi_sync::VecResult<vfsi_sync::VfDir> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::VfDir> {
         use vfsi_sync::{IoProgress, OpError, VfDir};
         self.opens.fetch_add(1, Ordering::SeqCst);
         if self.open_shape == 4 {
@@ -4627,7 +4627,7 @@ impl VectorBackend for DirectoryProbe {
         &mut self,
         dirs: &[&vfsi_sync::VfDir],
         _: vfsi_sync::RemoveOptions,
-    ) -> vfsi_sync::VecResult<()> {
+    ) -> vfsi_sync::EachResult<()> {
         if self.reject_removal {
             return Err(std::io::ErrorKind::Unsupported.into());
         }
@@ -4662,7 +4662,7 @@ impl VectorBackend for DirectoryProbe {
             })
             .collect())
     }
-    fn close_dir_impl(&mut self, dir: &vfsi_sync::VfDir) -> VfResult<()> {
+    fn close_dir_impl(&mut self, dir: &vfsi_sync::VfDir) -> IoResult<()> {
         let vfsi_sync::VfDir::Descriptor { fd, .. } = dir else {
             panic!("path fallback");
         };
@@ -5571,11 +5571,11 @@ impl VectorBackend for ReadOutcomes {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         self.scalar.vopen_raw_impl(paths, flags, modes)
     }
 
-    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_sync::VecResult<ReadOutput> {
+    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_sync::EachResult<ReadOutput> {
         self.calls += 1;
         self.lengths.push(reads.len());
         if let Some(error) = self.rejection.take() {
@@ -5924,11 +5924,11 @@ impl VectorBackend for WholeReadProbe {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         self.scalar.vopen_raw_impl(paths, flags, modes)
     }
 
-    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_sync::VecResult<ReadOutput> {
+    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_sync::EachResult<ReadOutput> {
         self.waves.push(
             reads
                 .iter()
@@ -6353,12 +6353,12 @@ fn synchronization_shapes_keep_known_slots_and_reject_ambiguous_extras() {
 #[derive(Default)]
 struct CloseProbe {
     scalar: ScalarOnly,
-    response: Option<vfsi_core::VecResult<()>>,
+    response: Option<vfsi_core::EachResult<()>>,
     batches: Arc<Mutex<Vec<Vec<FileOperand>>>>,
 }
 handle_contract!(
     CloseProbe,
-    fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
+    fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         self.batches.lock().unwrap().push(files.to_vec());
         let outcomes = self
             .response
@@ -6378,11 +6378,11 @@ impl VectorBackend for CloseProbe {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         self.scalar.vopen_raw_impl(paths, flags, modes)
     }
 
-    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_core::VecResult<ReadOutput> {
+    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_core::EachResult<ReadOutput> {
         self.scalar.vread_impl(reads)
     }
 }
@@ -6570,13 +6570,13 @@ fn close_validates_missing_extra_and_impossible_progress_without_losing_owners()
 #[derive(Default)]
 struct OwnedOpenProbe {
     scalar: ScalarOnly,
-    response: Option<vfsi_core::VecResult<FileOperand>>,
+    response: Option<vfsi_core::EachResult<FileOperand>>,
     opens: Arc<Mutex<Vec<usize>>>,
     closes: Arc<Mutex<Vec<usize>>>,
 }
 handle_contract!(
     OwnedOpenProbe,
-    fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
+    fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         self.closes.lock().unwrap().push(files.len());
         self.scalar.vclose_impl(files)
     }
@@ -6587,18 +6587,18 @@ impl VectorBackend for OwnedOpenProbe {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_core::VecResult<FileOperand> {
+    ) -> vfsi_core::EachResult<FileOperand> {
         self.response
             .take()
             .unwrap_or_else(|| self.scalar.vopen_raw_impl(paths, flags, modes))
     }
-    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::VecResult<FileOperand> {
+    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::EachResult<FileOperand> {
         self.opens.lock().unwrap().push(requests.len());
         self.response
             .take()
             .unwrap_or_else(|| self.scalar.vopen_impl(requests))
     }
-    fn vread_impl(&mut self, requests: &[ReadOp]) -> vfsi_core::VecResult<ReadOutput> {
+    fn vread_impl(&mut self, requests: &[ReadOp]) -> vfsi_core::EachResult<ReadOutput> {
         self.scalar.vread_impl(requests)
     }
 }
@@ -7324,7 +7324,7 @@ handle_contract!(
     fn vsetattrs_impl(
         &mut self,
         updates: &[SetAttrsOp<Target<'_, FileOperand>>],
-    ) -> vfsi_sync::VecResult<()> {
+    ) -> vfsi_sync::EachResult<()> {
         self.respond(updates.len(), || ())
     }
 );
@@ -7334,7 +7334,7 @@ impl VectorBackend for NamespaceProbe {
         paths: &[&std::path::Path],
         _: vfsi_core::api::RemoveMode,
         _: vfsi_sync::RemoveOptions,
-    ) -> vfsi_sync::VecResult<()> {
+    ) -> vfsi_sync::EachResult<()> {
         self.respond(paths.len(), || ())
     }
 
@@ -7342,7 +7342,7 @@ impl VectorBackend for NamespaceProbe {
         &mut self,
         pairs: &[vfsi_sync::ExtentPair],
         _: vfsi_core::CopyOptions,
-    ) -> vfsi_sync::VecResult<()> {
+    ) -> vfsi_sync::EachResult<()> {
         self.respond(pairs.len(), || ())
     }
 
@@ -7350,7 +7350,7 @@ impl VectorBackend for NamespaceProbe {
         &mut self,
         pairs: &[(FileOperand, FileOperand)],
         _: vfsi_core::api::RenameMode,
-    ) -> vfsi_sync::VecResult<()> {
+    ) -> vfsi_sync::EachResult<()> {
         self.respond(pairs.len(), || ())
     }
 
@@ -7359,23 +7359,23 @@ impl VectorBackend for NamespaceProbe {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<FileOperand> {
+    ) -> vfsi_sync::EachResult<FileOperand> {
         self.scalar.vopen_raw_impl(paths, flags, modes)
     }
-    fn vread_impl(&mut self, requests: &[ReadOp]) -> vfsi_sync::VecResult<ReadOutput> {
+    fn vread_impl(&mut self, requests: &[ReadOp]) -> vfsi_sync::EachResult<ReadOutput> {
         self.scalar.vread_impl(requests)
     }
-    fn vreadlink_impl(&mut self, paths: &[&std::path::Path]) -> vfsi_sync::VecResult<Vec<u8>> {
+    fn vreadlink_impl(&mut self, paths: &[&std::path::Path]) -> vfsi_sync::EachResult<Vec<u8>> {
         self.respond(paths.len(), || b"../raw-\xff".to_vec())
     }
-    fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> vfsi_sync::VecResult<()> {
+    fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> vfsi_sync::EachResult<()> {
         self.respond(dirs.len(), || ())
     }
     fn vsymlink_impl(
         &mut self,
         targets: &[&std::path::Path],
         paths: &[&std::path::Path],
-    ) -> vfsi_sync::VecResult<()> {
+    ) -> vfsi_sync::EachResult<()> {
         if targets.len() != paths.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -7385,7 +7385,7 @@ impl VectorBackend for NamespaceProbe {
         &mut self,
         sources: &[&std::path::Path],
         paths: &[&std::path::Path],
-    ) -> vfsi_sync::VecResult<()> {
+    ) -> vfsi_sync::EachResult<()> {
         if sources.len() != paths.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -7398,7 +7398,7 @@ impl NamespaceProbe {
         &mut self,
         count: usize,
         mut success: impl FnMut() -> T,
-    ) -> vfsi_sync::VecResult<T> {
+    ) -> vfsi_sync::EachResult<T> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.shape == 4 {
             return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));

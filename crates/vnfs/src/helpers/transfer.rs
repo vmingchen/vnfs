@@ -1,14 +1,13 @@
-use crate::ScalarExt;
 use crate::{
-    Attributes, Attrs, AttrsOptions, ControlFlow, DepthLimit, Error, ListDirOptions, OpenFlags,
-    OpenOp, ReadOp, ReadOptions, SetAttrsOp, Vfsi, VfsiExt, WriteOp, WriteOptions,
+    Attributes, Attrs, AttrsOptions, ControlFlow, DepthLimit, Error, IoResult, ListDirOptions,
+    OpenFlags, OpenOp, ReadOp, ReadOptions, ScalarExt, SetAttrsOp, VResult, Vfsi, VfsiExt, WriteOp,
+    WriteOptions,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use vfsi_core::IndexedError;
 use vfsi_core::internal::{ObservedObject, TraversalBudget};
 use vfsi_core::path::requires_directory;
-type Result<T> = std::result::Result<T, IndexedError>;
 
 /// Destination-file policy. Existing directories are merged, never replaced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -166,8 +165,7 @@ pub struct TransferProgress<'a> {
     pub file_size: u64,
     pub summary: TransferSummary,
 }
-type Progress<'a> =
-    Option<&'a mut dyn FnMut(TransferProgress<'_>) -> std::io::Result<ControlFlow<()>>>;
+type Progress<'a> = Option<&'a mut dyn FnMut(TransferProgress<'_>) -> IoResult<ControlFlow<()>>>;
 
 /// Copy mixed files/directories into a destination directory. Parents must exist.
 /// Relative paths are interpreted from the client's root; `..` is rejected.
@@ -185,7 +183,7 @@ pub fn copy_items<P: AsRef<Path>>(
     sources: &[P],
     destination: impl AsRef<Path>,
     options: TransferOptions,
-) -> Result<TransferSummary> {
+) -> VResult<TransferSummary> {
     run(fs, sources, destination.as_ref(), options, false, None)
 }
 pub fn copy_items_with_progress<P: AsRef<Path>>(
@@ -193,8 +191,8 @@ pub fn copy_items_with_progress<P: AsRef<Path>>(
     sources: &[P],
     destination: impl AsRef<Path>,
     options: TransferOptions,
-    mut progress: impl FnMut(TransferProgress<'_>) -> std::io::Result<ControlFlow<()>>,
-) -> Result<TransferSummary> {
+    mut progress: impl FnMut(TransferProgress<'_>) -> IoResult<ControlFlow<()>>,
+) -> VResult<TransferSummary> {
     run(
         fs,
         sources,
@@ -211,7 +209,7 @@ pub fn copy_tree(
     source: impl AsRef<Path>,
     destination: impl AsRef<Path>,
     options: TransferOptions,
-) -> std::io::Result<TransferSummary> {
+) -> IoResult<TransferSummary> {
     run(fs, &[source], destination.as_ref(), options, true, None).map_err(IndexedError::into_cause)
 }
 pub fn copy_tree_with_progress(
@@ -219,8 +217,8 @@ pub fn copy_tree_with_progress(
     source: impl AsRef<Path>,
     destination: impl AsRef<Path>,
     options: TransferOptions,
-    mut progress: impl FnMut(TransferProgress<'_>) -> std::io::Result<ControlFlow<()>>,
-) -> std::io::Result<TransferSummary> {
+    mut progress: impl FnMut(TransferProgress<'_>) -> IoResult<ControlFlow<()>>,
+) -> IoResult<TransferSummary> {
     run(
         fs,
         &[source],
@@ -297,7 +295,7 @@ fn limit(root: usize, path: &Path) -> IndexedError {
 fn contract(message: &'static str) -> IndexedError {
     IndexedError::unattributed(vfsi_core::internal::errors::invalid_reply(message))
 }
-fn normalize(path: &Path, max: usize) -> std::io::Result<PathBuf> {
+fn normalize(path: &Path, max: usize) -> IoResult<PathBuf> {
     if path.as_os_str().len() > max {
         return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
     }
@@ -370,7 +368,7 @@ fn prepare_transfer<P: AsRef<Path>>(
     destination: &Path,
     options: TransferOptions,
     kind: TransferKind,
-) -> Result<(Vec<Task>, TraversalBudget)> {
+) -> VResult<(Vec<Task>, TraversalBudget)> {
     let limits = fs.limits();
     let max_entries = options
         .max_entries
@@ -540,7 +538,7 @@ fn reject_aliased_overlap(
     tasks: &[Task],
     options: TransferOptions,
     max_path_bytes: usize,
-) -> Result<()> {
+) -> VResult<()> {
     let sources: Vec<_> = tasks
         .iter()
         .filter(|task| task.metadata.is_dir() || task.metadata.is_file())
@@ -735,7 +733,7 @@ impl TransferAncestry {
         fs: &impl Vfsi,
         path: &Path,
         max_path_bytes: usize,
-    ) -> std::io::Result<Option<Attrs>> {
+    ) -> IoResult<Option<Attrs>> {
         if let Some(attrs) = self.attrs.get(path) {
             return Ok(attrs.clone());
         }
@@ -769,7 +767,7 @@ impl TransferAncestry {
         fs: &impl Vfsi,
         link: &Path,
         max_path_bytes: usize,
-    ) -> std::io::Result<PathBuf> {
+    ) -> IoResult<PathBuf> {
         if let Some((_, target)) = self.links.iter().find(|(path, _)| path == link) {
             return Ok(target.clone());
         }
@@ -797,7 +795,7 @@ fn resolve_transfer_ancestor_alias(
     observed: &HashMap<&Path, Option<Attrs>>,
     max_path_bytes: usize,
     ancestry: &mut TransferAncestry,
-) -> Result<Option<PathBuf>> {
+) -> VResult<Option<PathBuf>> {
     let Some(first) = original
         .ancestors()
         .skip(1)
@@ -913,7 +911,7 @@ fn read_transfer_ancestry<'a>(
     follow_final: bool,
     batch_size: usize,
     mut observed: HashMap<&'a Path, Option<Attrs>>,
-) -> Result<HashMap<&'a Path, Option<Attrs>>> {
+) -> VResult<HashMap<&'a Path, Option<Attrs>>> {
     let mut paths = paths;
     let options = transfer_ancestry_options(follow_final);
     loop {
@@ -974,7 +972,7 @@ fn reject_identity_pairs<'a>(
     mut pairs: impl Iterator<Item = (ObservedObject<'a>, ObservedObject<'a>)>,
     batch_size: usize,
     overlap: Overlap,
-) -> Result<()> {
+) -> VResult<()> {
     loop {
         let wave: Vec<_> = pairs.by_ref().take(batch_size).collect();
         if wave.is_empty() {
@@ -994,7 +992,7 @@ fn reject_identity_pairs<'a>(
     }
 }
 
-fn same_replacement_parent(fs: &impl Vfsi, task: &Task, source: &Path) -> Result<bool> {
+fn same_replacement_parent(fs: &impl Vfsi, task: &Task, source: &Path) -> VResult<bool> {
     let (Some(left), Some(right)) = (source.parent(), task.destination.parent()) else {
         return Ok(true);
     };
@@ -1028,7 +1026,7 @@ fn ensure_dirs(
     tasks: &mut [Task],
     state: Option<&CopyState<'_>>,
     batch_size: usize,
-) -> Result<()> {
+) -> VResult<()> {
     if tasks.is_empty() {
         return Ok(());
     }
@@ -1094,7 +1092,7 @@ fn run<P: AsRef<Path>>(
     options: TransferOptions,
     exact: bool,
     mut progress: Progress<'_>,
-) -> Result<TransferSummary> {
+) -> VResult<TransferSummary> {
     let (roots, mut budget) = prepare_transfer(
         fs,
         sources,
@@ -1130,7 +1128,7 @@ fn copy_roots(
     summary: &mut TransferSummary,
     progress: &mut Progress<'_>,
     state: &mut CopyState<'_>,
-) -> Result<()> {
+) -> VResult<()> {
     if options.layout != CopyLayout::Contents || roots.len() < 2 {
         return copy_independent_roots(
             fs,
@@ -1191,7 +1189,7 @@ fn copy_independent_roots(
     summary: &mut TransferSummary,
     progress: &mut Progress<'_>,
     state: &mut CopyState<'_>,
-) -> Result<()> {
+) -> VResult<()> {
     let limits = fs.limits();
     let mut pending = Vec::new();
     while roots.len() != 0 {
@@ -1337,7 +1335,7 @@ fn dispatch(
     summary: &mut TransferSummary,
     progress: &mut Progress<'_>,
     state: &mut CopyState<'_>,
-) -> Result<()> {
+) -> VResult<()> {
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     let native_copy = progress.is_none()
@@ -1465,7 +1463,7 @@ fn skip_without_payload(
     batch_size: usize,
     summary: &mut TransferSummary,
     skipped: &mut HashSet<usize>,
-) -> Result<()> {
+) -> VResult<()> {
     // Without any read budget, an exclusive OPEN would leave an empty file
     // for a nonempty source. Only observe entries that can be skipped.
     let nonempty = || files.iter().filter(|task| task.size != 0);
@@ -1499,7 +1497,7 @@ fn copy_batch(
     summary: &mut TransferSummary,
     progress: &mut Progress<'_>,
     state: &mut CopyState<'_>,
-) -> Result<()> {
+) -> VResult<()> {
     if options.flags.preserve_permissions() {
         for task in tasks {
             if task.metadata.mode().is_none() {
@@ -1781,7 +1779,7 @@ fn copy_batch(
 }
 // Native COPY reports no byte count through Vfsi. Check each batch while
 // its discovery sizes and root indices are still available, including children.
-fn verify_move_destinations(fs: &impl Vfsi, tasks: &[Task]) -> Result<()> {
+fn verify_move_destinations(fs: &impl Vfsi, tasks: &[Task]) -> VResult<()> {
     use std::io::ErrorKind;
     let verification_error = |task: &Task, cause| {
         IndexedError::at(task.root, cause)
@@ -1815,7 +1813,7 @@ fn verify_move_destinations(fs: &impl Vfsi, tasks: &[Task]) -> Result<()> {
 fn allocate_transfer_buffers<'a>(
     tasks: impl Iterator<Item = &'a Task>,
     chunk: usize,
-) -> Result<Vec<Vec<u8>>> {
+) -> VResult<Vec<Vec<u8>>> {
     tasks
         .map(|task| {
             let length = chunk.min(usize::try_from(task.size).unwrap_or(usize::MAX));
@@ -1854,7 +1852,7 @@ fn same_file(
     destination_path: &Path,
     destination: &Attrs,
     root: usize,
-) -> Result<bool> {
+) -> VResult<bool> {
     if source_path == destination_path {
         // Comparing two snapshots of the same source detects replacement.
         return Ok(source.fs_obj_id().is_some() && source.fs_obj_id() == destination.fs_obj_id());
@@ -1870,9 +1868,9 @@ fn same_file(
 fn compared_object(
     fs: &impl Vfsi,
     ((left_path, left), (right_path, right)): (ObservedObject<'_>, ObservedObject<'_>),
-    result: std::io::Result<Option<bool>>,
+    result: IoResult<Option<bool>>,
     root: usize,
-) -> Result<bool> {
+) -> VResult<bool> {
     let routed = result.map_err(|cause| {
         IndexedError::at(root, cause).with_context("transfer identity", right_path)
     })?;
@@ -1887,7 +1885,7 @@ fn prepare_replace(
     tasks: &[Task],
     options: TransferOptions,
     state: &CopyState<'_>,
-) -> Result<()> {
+) -> VResult<()> {
     let paths: Vec<_> = tasks
         .iter()
         .filter(|task| !task.fresh_destination)
@@ -1995,7 +1993,7 @@ pub fn move_items<P: AsRef<Path>>(
     sources: &[P],
     destination: impl AsRef<Path>,
     options: TransferOptions,
-) -> Result<TransferSummary> {
+) -> VResult<TransferSummary> {
     move_run(fs, sources, destination.as_ref(), options, None)
 }
 pub fn move_items_with_progress<P: AsRef<Path>>(
@@ -2003,8 +2001,8 @@ pub fn move_items_with_progress<P: AsRef<Path>>(
     sources: &[P],
     destination: impl AsRef<Path>,
     options: TransferOptions,
-    mut progress: impl FnMut(TransferProgress<'_>) -> std::io::Result<ControlFlow<()>>,
-) -> Result<TransferSummary> {
+    mut progress: impl FnMut(TransferProgress<'_>) -> IoResult<ControlFlow<()>>,
+) -> VResult<TransferSummary> {
     move_run(
         fs,
         sources,
@@ -2019,7 +2017,7 @@ fn move_run<P: AsRef<Path>>(
     destination: &Path,
     options: TransferOptions,
     mut progress: Progress<'_>,
-) -> Result<TransferSummary> {
+) -> VResult<TransferSummary> {
     let (mut tasks, mut budget) =
         prepare_transfer(fs, sources, destination, options, TransferKind::MoveItems)?;
     let mut summary = TransferSummary::default();
@@ -2147,7 +2145,7 @@ fn prepare_rename_fallback(
     task: &Task,
     failure: Error,
     copies: &mut Vec<Task>,
-) -> Result<()> {
+) -> VResult<()> {
     let tasks = std::slice::from_ref(task);
     let source = match fs.attrs_nofollow(&task.source) {
         Ok(source) => source,

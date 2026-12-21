@@ -2599,7 +2599,7 @@ fn live_setattrs_size_and_times_use_one_retained_object() {
         saved: PathBuf,
     }
     impl FaultInjector for ReplacePath {
-        fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+        fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
             if *point == OpenFaultPoint::AfterSmbSetSize {
                 std::fs::rename(&self.source, &self.saved).unwrap();
                 std::fs::write(&self.source, b"replacement").unwrap();
@@ -3328,7 +3328,7 @@ fn live_server_copy_finalizes_retained_destination_after_path_replacement() {
         done: std::sync::Mutex<bool>,
     }
     impl FaultInjector for ReplaceDestination {
-        fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+        fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
             if *point == (OpenFaultPoint::AfterSmbCopyReply { copied: 0 }) {
                 let mut done = self.done.lock().unwrap();
                 assert!(!*done, "one admitted COPY request, never replay");
@@ -3907,7 +3907,7 @@ fn live_path_read_does_not_splice_a_replacement_after_losing_its_session() {
         fired: std::sync::atomic::AtomicBool,
     }
     impl FaultInjector for ReplaceAfterPrefix {
-        fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+        fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
             if *point == (OpenFaultPoint::BeforeReadChunk { chunk: 1 })
                 && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
             {

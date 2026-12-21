@@ -102,7 +102,7 @@ pub(super) fn replace_files<F: Vfsi + ?Sized, P: AsRef<Path>, B: AsRef<[u8]>>(
     fs: &F,
     entries: &[(P, B)],
     options: ReplaceOptions,
-) -> Result<(), IndexedError> {
+) -> crate::VResult<()> {
     if entries.is_empty() {
         return Ok(());
     }

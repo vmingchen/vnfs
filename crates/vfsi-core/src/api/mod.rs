@@ -11,14 +11,13 @@
 //! remain optional: `None` inherits the client's policy. Resolve inherited
 //! limits before interpreting them as effective execution budgets.
 
-pub type Result<T> = crate::VfResult<T>;
 pub type Error = std::io::Error;
 pub use crate::{
     AttrMask as Attributes, Attrs, Capabilities, CopyOptions, DirEntry, FilesystemStats, FsObjId,
     OpenFlags, OpenOp, Permissions, RemoveOptions, StatusCode, TransportKind, VfType as FileType,
 };
 pub use crate::{
-    BatchResult, FailureState, IndexedError, IoProgress, OpError, OpResult, VecResult,
+    EachResult, FailureState, IndexedError, IoProgress, IoResult, OpError, OpResult, VResult,
 };
 /// Per-pair rename semantics requested by [`Vfsi::vrename_each`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,10 +115,11 @@ pub mod internal {
 /// Common imports for backend-independent application code.
 pub mod prelude {
     pub use super::{
-        AsTarget, Attributes, AttrsOptions, BatchResult, ControlFlow, CopyOptions, CreateDirOp,
-        DirHandle, FileHandle, ListDirControl, ListDirOptions, OpenFlags, OpenOp, ReadOp,
-        ReadOptions, ReadOutput, RemoveMode, RemoveOptions, RenameMode, ResourceLimits, SetAttrsOp,
-        StreamOptions, SyncMode, Target, Vfsi, VfsiExt, WalkOptions, WriteOp, WriteOptions,
+        AsTarget, Attributes, AttrsOptions, ControlFlow, CopyOptions, CreateDirOp, DirHandle,
+        EachResult, FileHandle, IoResult, ListDirControl, ListDirOptions, OpenFlags, OpenOp,
+        ReadOp, ReadOptions, ReadOutput, RemoveMode, RemoveOptions, RenameMode, ResourceLimits,
+        SetAttrsOp, StreamOptions, SyncMode, Target, VResult, Vfsi, VfsiExt, WalkOptions, WriteOp,
+        WriteOptions,
     };
 }
 

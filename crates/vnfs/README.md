@@ -88,6 +88,16 @@ and call `read`. A single root can drive a whole traversal, so `tree`, `walk`,
 | Create hard links | `vhard_link` | `hard_link` |
 | Query filesystem capacity and limits | `vfilesystem_stats` | `filesystem_stats` |
 
+### Choosing a result type
+
+The prelude on `main` exports three result aliases. Use `IoResult<T>` for a
+standard I/O result, `VResult<T>` for a batch that reports one error, and `EachResult<T>` to keep
+each input’s outcome. For example, `vwrite` returns `VResult<()>` and
+`vwrite_each` returns `EachResult<()>`. A failed batch can still change files.
+
+In version 0.0.54, the corresponding names are `vnfs::Result`, `BatchResult`,
+and `VecResult`.
+
 ### Reading method names
 
 | Pattern | Meaning | Example |

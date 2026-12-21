@@ -1,12 +1,13 @@
-use super::{BatchResult, Path, Vfsi};
+use super::{Path, VResult, Vfsi};
+use crate::IoResult;
 use crate::api::{ReadOp, ReadOptions, ReadOutput};
 
 pub(super) fn read_files<F: Vfsi + ?Sized, T>(
     fs: &F,
     paths: &[impl AsRef<Path>],
     options: ReadOptions,
-    convert: impl Fn(usize, Vec<u8>) -> std::io::Result<T>,
-) -> BatchResult<Vec<T>> {
+    convert: impl Fn(usize, Vec<u8>) -> IoResult<T>,
+) -> VResult<Vec<T>> {
     let ops = paths.iter().map(ReadOp::whole);
     read_batch(fs, ops, options, |index, read| {
         convert(index, read.into_data().expect("validated whole-file read"))
@@ -17,8 +18,8 @@ pub(super) fn read_batch<'a, F: Vfsi + ?Sized, T>(
     fs: &F,
     ops: impl IntoIterator<Item = ReadOp<'a, F::File>>,
     options: ReadOptions,
-    convert: impl Fn(usize, ReadOutput) -> std::io::Result<T>,
-) -> BatchResult<Vec<T>> {
+    convert: impl Fn(usize, ReadOutput) -> IoResult<T>,
+) -> VResult<Vec<T>> {
     use super::super::read::ReadBounds;
 
     let mut count = 0;
@@ -78,7 +79,7 @@ pub(super) fn decode_utf8(
     bytes: Vec<u8>,
     operation: &'static str,
     path: impl AsRef<Path>,
-) -> std::io::Result<String> {
+) -> IoResult<String> {
     String::from_utf8(bytes).map_err(|error| {
         crate::internal::errors::with_context(
             std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error()),
@@ -92,7 +93,7 @@ pub(super) fn read_each<F: Vfsi + ?Sized>(
     fs: &F,
     paths: &[impl AsRef<Path>],
     options: ReadOptions,
-) -> crate::VecResult<Vec<u8>> {
+) -> crate::EachResult<Vec<u8>> {
     use super::super::read::ReadBounds;
     let mut ops = paths.iter().map(ReadOp::whole);
     let outcomes = fs.vread_ops_each(&mut ops, options)?;

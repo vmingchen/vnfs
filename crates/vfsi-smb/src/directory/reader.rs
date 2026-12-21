@@ -78,7 +78,7 @@ impl DirectoryReader {
         })
     }
 
-    pub(super) fn file_id(&self) -> VfResult<FileId> {
+    pub(super) fn file_id(&self) -> IoResult<FileId> {
         if !self.tree.is_current() {
             return Err(vfsi_core::internal::errors::transport(
                 vfsi_core::TransportKind::Other,
@@ -299,7 +299,7 @@ fn directory_query_reply(
     frame: &smb2::client::Frame,
     first_query: bool,
     class: FileInformationClass,
-) -> VfResult<DirectoryQueryReply> {
+) -> IoResult<DirectoryQueryReply> {
     require_command(frame, Command::QueryDirectory)?;
     match frame.header.status {
         NtStatus::NO_MORE_FILES => Ok(DirectoryQueryReply::Exhausted),
@@ -318,7 +318,7 @@ fn directory_query_reply(
     }
 }
 
-fn directory_name(bytes: &[u8]) -> VfResult<PathBuf> {
+fn directory_name(bytes: &[u8]) -> IoResult<PathBuf> {
     let invalid =
         || vfsi_core::internal::errors::invalid_reply("invalid SMB normalized directory name");
     let length = u32::from_le_bytes(

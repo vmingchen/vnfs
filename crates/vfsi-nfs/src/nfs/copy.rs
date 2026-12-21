@@ -80,7 +80,7 @@ fn pinned_source_handle(result: vfsi_core::OpResult<(NfsFh, u32)>) -> vfsi_core:
 }
 
 pub(super) fn copy_slots<T>(
-    results: vfsi_core::VecResult<T>,
+    results: vfsi_core::EachResult<T>,
     count: usize,
 ) -> Vec<vfsi_core::OpResult<T>> {
     use vfsi_core::OpError;
@@ -191,7 +191,7 @@ fn copy_rejection_allows_fallback(result: &vfsi_core::OpResult<u64>, copied: u64
     })
 }
 
-fn effective_copy_length(pair: &ExtentPair, source: &VfAttrs) -> VfResult<Option<u64>> {
+fn effective_copy_length(pair: &ExtentPair, source: &VfAttrs) -> IoResult<Option<u64>> {
     match pair.length {
         Some(requested) if requested > 0 => {
             if !source.returned.contains(AttrMask::SIZE) {
@@ -230,8 +230,8 @@ fn copy_pairs_alias<'a>(pairs: impl ExactSizeIterator<Item = (&'a NfsFh, &'a Nfs
 
 fn open_destination_with_create_fallback<C, T>(
     client: &mut C,
-    mut open: impl FnMut(&mut C, crate::client::OpenCreate) -> VfResult<T>,
-    close_source: impl FnOnce(&mut C) -> VfResult<()>,
+    mut open: impl FnMut(&mut C, crate::client::OpenCreate) -> IoResult<T>,
+    close_source: impl FnOnce(&mut C) -> IoResult<()>,
 ) -> vfsi_core::OpResult<T> {
     let destination = match open(client, crate::client::OpenCreate::NoCreate) {
         Ok(destination) => return Ok(destination),
@@ -260,8 +260,8 @@ fn copy_extent_data<C>(
     src_offset: u64,
     dst_offset: u64,
     length: Option<u64>,
-    mut read: impl FnMut(&mut C, u64, u32) -> VfResult<(Vec<u8>, bool)>,
-    mut write: impl FnMut(&mut C, u64, &[u8]) -> VfResult<usize>,
+    mut read: impl FnMut(&mut C, u64, u32) -> IoResult<(Vec<u8>, bool)>,
+    mut write: impl FnMut(&mut C, u64, &[u8]) -> IoResult<usize>,
 ) -> vfsi_core::OpResult<u64> {
     let mut so = src_offset;
     let mut doff = dst_offset;
@@ -447,7 +447,11 @@ impl NfsVecFs {
         finish_copy_cleanup(result, destination_close.map_err(copy_error))
     }
 
-    fn validate_copy_destination_range(&mut self, pair: &ExtentPair, source: &NfsFh) -> VfRes {
+    fn validate_copy_destination_range(
+        &mut self,
+        pair: &ExtentPair,
+        source: &NfsFh,
+    ) -> IoResult<()> {
         let available = self.file_size(source)?.saturating_sub(pair.src_offset);
         let length = pair.length.unwrap_or(available).min(available);
         pair.dst_offset
@@ -519,7 +523,7 @@ impl NfsVecFs {
         pairs: &[ExtentPair],
         no_follow_source: bool,
         alias_policy: CopyAliasPolicy,
-    ) -> vfsi_core::VecResult<u64> {
+    ) -> vfsi_core::EachResult<u64> {
         self.ensure_writable(pairs.len())?;
         let mut fatal: Option<std::sync::Arc<std::io::Error>> = None;
         Ok(pairs
@@ -890,7 +894,7 @@ impl NfsVecFs {
             self.inject_open_fault(OpenFaultPoint::BeforeCopySourceAttrs)
         };
         #[cfg(not(feature = "test-faults"))]
-        let readiness: VfResult<()> = Ok(());
+        let readiness: IoResult<()> = Ok(());
         let results = if attrs.is_empty() {
             Ok(Vec::new())
         } else {
@@ -1061,7 +1065,7 @@ impl NfsVecFs {
         }
     }
 
-    pub(super) fn vcopy_data_nfs(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<()> {
+    pub(super) fn vcopy_data_nfs(&mut self, pairs: &[ExtentPair]) -> vfsi_core::EachResult<()> {
         self.vcopy_data_nfs_with_follow(pairs, true)
     }
 
@@ -1069,7 +1073,7 @@ impl NfsVecFs {
         &mut self,
         pairs: &[ExtentPair],
         follow_source_symlinks: bool,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.copy_data_with_counts_mode(pairs, follow_source_symlinks)
             .map(|results| {
                 results
@@ -1081,7 +1085,7 @@ impl NfsVecFs {
 
     /// Copy extents with the acknowledged byte count, including EOF-short copies.
     #[doc(hidden)]
-    pub fn copy_data_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
+    pub fn copy_data_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::EachResult<u64> {
         self.copy_data_with_counts_mode(pairs, true)
     }
 
@@ -1089,7 +1093,7 @@ impl NfsVecFs {
         &mut self,
         pairs: &[ExtentPair],
         follow_source_symlinks: bool,
-    ) -> vfsi_core::VecResult<u64> {
+    ) -> vfsi_core::EachResult<u64> {
         self.ensure_writable(pairs.len())?;
         Ok(copy_extent_batches(pairs, |batch| {
             if self.server_copy_enabled {
@@ -1650,7 +1654,7 @@ mod copy_metadata_recovery_tests {
     }
 
     impl FaultInjector for RejectMetadataOnce {
-        fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+        fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
             if matches!(point, OpenFaultPoint::BeforeGetattrDispatch)
                 && self.calls.fetch_add(1, Ordering::Relaxed) == self.fail_on
             {

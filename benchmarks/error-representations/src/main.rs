@@ -1,6 +1,7 @@
 //! Isolated representation experiment, not a replacement vnfs backend.
 //! The standard candidate uses compact typed payloads, not strings or errno
 //! reinterpretation for protocol statuses. Timing builds omit allocation counts.
+use std::io::Result as IoResult;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     borrow::Cow,
@@ -431,7 +432,7 @@ struct RingReads {
     waves: u64,
 }
 impl RingReads {
-    fn new(root: &Path, mixed: bool) -> io::Result<Self> {
+    fn new(root: &Path, mixed: bool) -> IoResult<Self> {
         let files = open_files(root, mixed)?;
         let buffers = (0..N).map(|_| vec![0; LENGTH]).collect();
         let ring = io_uring::IoUring::new(256)?;
@@ -445,7 +446,7 @@ impl RingReads {
             waves: 0,
         })
     }
-    fn wave(&mut self) -> io::Result<Vec<i32>> {
+    fn wave(&mut self) -> IoResult<Vec<i32>> {
         self.poisoned = true;
         for i in 0..N {
             let sqe = io_uring::opcode::Read::new(
@@ -491,7 +492,7 @@ impl Drop for RingReads {
         }
     }
 }
-fn open_files(root: &Path, mixed: bool) -> io::Result<Vec<File>> {
+fn open_files(root: &Path, mixed: bool) -> IoResult<Vec<File>> {
     (0..N)
         .map(|i| {
             File::open(root.join(if mixed && i == N / 2 {

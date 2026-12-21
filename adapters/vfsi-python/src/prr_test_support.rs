@@ -4,6 +4,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use vfsi_core::IoResult;
 use vfsi_sync::backend::{HandleBackend, VectorBackend};
 
 static NEXT_ROOT: AtomicUsize = AtomicUsize::new(0);
@@ -126,7 +127,7 @@ impl FaultBackend {
             deferred_closes: Vec::new(),
         }
     }
-    fn attrs_results(&mut self, attrs: &mut [VfAttrs], follow: bool) -> vfsi_core::VecResult<()> {
+    fn attrs_results(&mut self, attrs: &mut [VfAttrs], follow: bool) -> vfsi_core::EachResult<()> {
         self.attrs_calls
             .lock()
             .unwrap()
@@ -183,16 +184,16 @@ impl HandleBackend for FaultBackend {
         &mut self,
         files: &[FileOperand],
         mode: vfsi_core::api::SyncMode,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.inner.vfsync_impl(files, mode)
     }
-    fn sync_data(&mut self, file: &FileOperand) -> vfsi_core::VfResult<()> {
+    fn sync_data(&mut self, file: &FileOperand) -> vfsi_core::IoResult<()> {
         self.inner.sync_data(file)
     }
-    fn open_impl(&mut self, op: &vfsi_core::OpenOp) -> vfsi_core::VfResult<FileOperand> {
+    fn open_impl(&mut self, op: &vfsi_core::OpenOp) -> vfsi_core::IoResult<FileOperand> {
         self.inner.open_impl(op)
     }
-    fn vclose_impl(&mut self, files: &[vfsi_core::FileOperand]) -> vfsi_core::VecResult<()> {
+    fn vclose_impl(&mut self, files: &[vfsi_core::FileOperand]) -> vfsi_core::EachResult<()> {
         let mut errors = std::mem::take(&mut self.close_item_errors);
         Ok(files
             .iter()
@@ -209,7 +210,7 @@ impl HandleBackend for FaultBackend {
             .collect())
     }
 
-    fn close_impl(&mut self, file: &FileOperand) -> vfsi_core::VfResult<()> {
+    fn close_impl(&mut self, file: &FileOperand) -> vfsi_core::IoResult<()> {
         self.inner.close_impl(file)?;
         if let Some(error) = self.consumed_close_error.take() {
             self.deferred_closes.push(file.clone());
@@ -218,7 +219,7 @@ impl HandleBackend for FaultBackend {
         Ok(())
     }
 
-    fn close_deferred(&mut self, file: &FileOperand) -> vfsi_core::VfResult<()> {
+    fn close_deferred(&mut self, file: &FileOperand) -> vfsi_core::IoResult<()> {
         if let Some(index) = self
             .deferred_closes
             .iter()
@@ -230,30 +231,30 @@ impl HandleBackend for FaultBackend {
             self.inner.close_impl(file)
         }
     }
-    fn read_impl(&mut self, op: &ReadOp) -> vfsi_core::VfResult<ReadOutput> {
+    fn read_impl(&mut self, op: &ReadOp) -> vfsi_core::IoResult<ReadOutput> {
         self.inner.read_impl(op)
     }
-    fn write_impl(&mut self, op: WriteOp<&FileOperand, &[u8]>) -> vfsi_core::VfResult<WriteOutput> {
+    fn write_impl(&mut self, op: WriteOp<&FileOperand, &[u8]>) -> vfsi_core::IoResult<WriteOutput> {
         self.inner.write_impl(op)
     }
     fn seek_impl(
         &mut self,
         file: &FileOperand,
         offset: std::io::SeekFrom,
-    ) -> vfsi_core::VfResult<u64> {
+    ) -> vfsi_core::IoResult<u64> {
         self.inner.seek_impl(file, offset)
     }
     fn metadata_impl(
         &mut self,
         target: vfsi_core::api::Target<'_, FileOperand>,
         options: vfsi_core::api::AttrsOptions,
-    ) -> vfsi_core::VfResult<VfAttrs> {
+    ) -> vfsi_core::IoResult<VfAttrs> {
         self.inner.metadata_impl(target, options)
     }
     fn set_attributes_impl(
         &mut self,
         op: &vfsi_core::api::SetAttrsOp<vfsi_core::api::Target<'_, FileOperand>>,
-    ) -> vfsi_core::VfResult<()> {
+    ) -> vfsi_core::IoResult<()> {
         self.inner.set_attributes_impl(op)
     }
 }
@@ -263,11 +264,11 @@ impl VectorBackend for FaultBackend {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         self.inner.vopen_raw_impl(paths, flags, modes)
     }
 
-    fn vread_impl(&mut self, ops: &[ReadOp]) -> vfsi_sync::VecResult<ReadOutput> {
+    fn vread_impl(&mut self, ops: &[ReadOp]) -> vfsi_sync::EachResult<ReadOutput> {
         self.read_calls
             .lock()
             .unwrap()
@@ -363,7 +364,7 @@ impl VectorBackend for FaultBackend {
         max_entries: usize,
         recursive: bool,
         cb: &mut dyn FnMut(&VfAttrs, &Path) -> bool,
-    ) -> Result<(), IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         let omission = self.listing_omission.as_deref();
         self.inner
             .vlistdirs_impl(dirs, masks, max_entries, recursive, &mut |attrs, parent| {
@@ -374,7 +375,7 @@ impl VectorBackend for FaultBackend {
     fn vwrite_impl(
         &mut self,
         ops: &[WriteOp<&FileOperand, &[u8]>],
-    ) -> vfsi_core::VecResult<WriteOutput> {
+    ) -> vfsi_core::EachResult<WriteOutput> {
         self.write_calls
             .lock()
             .unwrap()
@@ -449,13 +450,13 @@ impl VectorBackend for FaultBackend {
         }
         result
     }
-    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::EachResult<()> {
         self.attrs_results(attrs, true)
     }
-    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::EachResult<()> {
         self.attrs_results(attrs, false)
     }
-    fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::VecResult<()> {
+    fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::EachResult<()> {
         let mut outcomes = self.inner.vrename_impl(pairs)?;
         for (index, error) in std::mem::take(&mut self.rename_item_errors) {
             assert!(outcomes[index].is_ok());
@@ -467,7 +468,7 @@ impl VectorBackend for FaultBackend {
         &mut self,
         pairs: &[ExtentPair],
         options: vfsi_core::CopyOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if options.follow_source_symlinks() {
             self.copy_extents_with_counts(pairs).map(|results| {
                 results
@@ -483,7 +484,7 @@ impl VectorBackend for FaultBackend {
         &mut self,
         files: &[FileOperand],
         options: ReadAllOptions,
-    ) -> vfsi_core::VecResult<Vec<u8>> {
+    ) -> vfsi_core::EachResult<Vec<u8>> {
         self.read_all_calls
             .lock()
             .unwrap()
@@ -521,11 +522,11 @@ impl VectorBackend for FaultBackend {
     }
 }
 impl BindingBackend for FaultBackend {
-    fn shutdown_backend(mut self: Box<Self>) -> std::io::Result<()> {
+    fn shutdown_backend(mut self: Box<Self>) -> IoResult<()> {
         self.shutdown_error.take().map_or(Ok(()), Err)
     }
 
-    fn copy_extents_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
+    fn copy_extents_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::EachResult<u64> {
         self.extent_calls
             .lock()
             .unwrap()

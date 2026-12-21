@@ -1,4 +1,4 @@
-use super::{AsTarget, Attrs, BatchResult, FileHandle, Result, SetAttrs, Vfsi, VfsiExt};
+use super::{AsTarget, Attrs, FileHandle, IoResult, SetAttrs, VResult, Vfsi, VfsiExt};
 
 // Scalar callers pass a fixed-size slice. Fold away the other batch sizes.
 #[inline(always)]
@@ -6,7 +6,7 @@ pub(super) fn update_targets<C: Vfsi + ?Sized>(
     client: &C,
     targets: &[impl AsTarget<C::File>],
     change: SetAttrs,
-) -> BatchResult<()> {
+) -> VResult<()> {
     // Keep small batches on the stack without splitting a vector request.
     let update = |target| change.with_target(AsTarget::as_target(target));
     match targets {
@@ -24,7 +24,7 @@ pub(super) fn attrs_query<C: Vfsi + ?Sized>(
     target: impl AsTarget<C::File>,
     options: crate::api::AttrsOptions,
     operation: &'static str,
-) -> Result<Attrs> {
+) -> IoResult<Attrs> {
     let target = target.as_target();
     let path = match target {
         crate::Target::Path(path) => path,

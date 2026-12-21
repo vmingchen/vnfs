@@ -1,4 +1,5 @@
 //! Reproducible buffered-I/O comparison; only advisory per-file cache eviction.
+use vnfs::IoResult;
 #[cfg(target_os = "linux")]
 #[path = "uring_bench/support.rs"]
 mod support;
@@ -130,7 +131,7 @@ fn run(config: support::Config) -> Result<(), Box<dyn std::error::Error>> {
                     .write(true)
                     .open(root.join(&path[1..]))
             })
-            .collect::<std::io::Result<_>>()?;
+            .collect::<IoResult<_>>()?;
         // Reset both backends to identical, distinguishable contents. Source
         // preparation and validation never use the executor being measured.
         report.preparation_bytes = 0;

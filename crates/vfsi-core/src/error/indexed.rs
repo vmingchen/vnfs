@@ -2,7 +2,7 @@
 use std::{fmt, io, path::PathBuf};
 
 /// A helper-selected cause, without operation certainty or confirmed progress.
-/// Use VecResult to retain those details and independent sibling outcomes.
+/// Use EachResult to retain those details and independent sibling outcomes.
 /// None is unattributed and does not imply that no work was dispatched.
 #[derive(Debug)]
 pub struct IndexedError {

@@ -4,7 +4,7 @@ pub fn vread_into_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     reads: &[ReadOp],
     buffers: &mut [&mut [u8]],
-) -> vfsi_core::VecResult<ReadIntoResult> {
+) -> vfsi_core::EachResult<ReadIntoResult> {
     use vfsi_core::{FailureState, IoProgress, OpError};
     if reads.len() != buffers.len() {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
@@ -81,7 +81,7 @@ pub fn before_open_cleanup_default<F: VectorBackend + ?Sized>(
     _backend: &mut F,
     _index: usize,
     _file: &FileOperand,
-) -> VfResult<()> {
+) -> IoResult<()> {
     Ok(())
 }
 
@@ -92,7 +92,7 @@ pub fn open_raw_batch<F: VectorBackend + ?Sized>(
     paths: &[&Path],
     flags: &[i32],
     modes: &[u32],
-) -> Result<Vec<FileOperand>, vfsi_core::IndexedError> {
+) -> vfsi_core::VResult<Vec<FileOperand>> {
     let results = backend
         .vopen_raw_impl(paths, flags, modes)
         .map_err(vfsi_core::IndexedError::unattributed)?;
@@ -105,7 +105,7 @@ pub fn collect_raw_open_results<F: VectorBackend + ?Sized>(
     backend: &mut F,
     count: usize,
     results: Vec<vfsi_core::OpResult<FileOperand>>,
-) -> Result<Vec<FileOperand>, vfsi_core::IndexedError> {
+) -> vfsi_core::VResult<Vec<FileOperand>> {
     let mut previous = -1;
     let ordered = results
         .iter()
@@ -147,7 +147,7 @@ pub fn vopen_raw_simple_impl_default<F: VectorBackend + ?Sized>(
     paths: &[&Path],
     flags: i32,
     mode: u32,
-) -> VfResult<Vec<FileOperand>> {
+) -> IoResult<Vec<FileOperand>> {
     let flags_v = vec![flags; paths.len()];
     let modes_v = vec![mode; paths.len()];
     open_raw_batch(backend, paths, &flags_v, &modes_v).map_err(vfsi_core::IndexedError::into_cause)
@@ -156,7 +156,7 @@ pub fn vopen_raw_simple_impl_default<F: VectorBackend + ?Sized>(
 pub fn vopen_typed_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     requests: &[OpenOp],
-) -> vfsi_core::VecResult<FileOperand> {
+) -> vfsi_core::EachResult<FileOperand> {
     let paths: Vec<&std::path::Path> = requests.iter().map(|request| request.path()).collect();
     let mut flags = translate_open_flags(requests)?;
     let positioned = backend.positioned_io_open_flags();
@@ -177,7 +177,7 @@ pub fn vopen_typed_default<F: VectorBackend + ?Sized>(
 pub fn native_read_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     request: &ReadOp,
-) -> VfResult<ReadOutput> {
+) -> IoResult<ReadOutput> {
     let mut results = vfsi_core::internal::collect_vec_result(
         backend.vread_impl(std::slice::from_ref(request)),
         1,
@@ -192,7 +192,7 @@ pub fn native_read_into_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     request: &ReadOp,
     buffer: &mut [u8],
-) -> VfResult<ReadIntoResult> {
+) -> IoResult<ReadIntoResult> {
     let mut results = vfsi_core::internal::collect_vec_result(
         backend.vread_into_impl(std::slice::from_ref(request), &mut [buffer]),
         1,
@@ -206,7 +206,7 @@ pub fn native_read_into_impl_default<F: VectorBackend + ?Sized>(
 pub fn native_write_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     request: WriteOp<&FileOperand, &[u8]>,
-) -> VfResult<WriteOutput> {
+) -> IoResult<WriteOutput> {
     let mut results = vfsi_core::internal::collect_vec_result(
         backend.vwrite_impl(std::slice::from_ref(&request)),
         1,

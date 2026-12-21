@@ -194,7 +194,7 @@ impl<F: VectorBackend> FsClient<F> {
     pub fn vwrite_native(
         &self,
         requests: &[FsWrite<'_, F>],
-    ) -> vfsi_core::VecResult<FsWriteResult> {
+    ) -> vfsi_core::EachResult<FsWriteResult> {
         self.vwrite_mapped_native(requests, |request| *request)
     }
 
@@ -205,7 +205,7 @@ impl<F: VectorBackend> FsClient<F> {
         &self,
         requests: &[T],
         project: impl Fn(&T) -> FsWrite<'b, F>,
-    ) -> vfsi_core::VecResult<FsWriteResult>
+    ) -> vfsi_core::EachResult<FsWriteResult>
     where
         F: 'b,
     {
@@ -312,7 +312,7 @@ impl<F: VectorBackend> FsClient<F> {
     pub fn vwrite_all_native(
         &self,
         requests: &[FsWrite<'_, F>],
-    ) -> vfsi_core::VecResult<FsWriteResult> {
+    ) -> vfsi_core::EachResult<FsWriteResult> {
         self.vwrite_all_mapped_native(requests, |request| *request)
     }
 
@@ -324,7 +324,7 @@ impl<F: VectorBackend> FsClient<F> {
         &self,
         requests: &[T],
         project: impl Fn(&T) -> FsWrite<'b, F>,
-    ) -> vfsi_core::VecResult<FsWriteResult>
+    ) -> vfsi_core::EachResult<FsWriteResult>
     where
         F: 'b,
     {

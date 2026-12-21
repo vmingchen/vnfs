@@ -415,12 +415,12 @@ portable API or ABI guarantees.
 
 ### Per-operation metadata results
 
-Vfsi::vfilesystem_stats_each returns VecResult<FilesystemStats> and Vfsi::vattrs_each returns
-VecResult<Attrs>: an outer rejection before input dispatch, or exactly one
-OpResult per input in input order. Execution order is
-backend-defined. A missing path or invalid handle does not suppress independent
-siblings. OpError retains its native cause and distinguishes NotAttempted,
-Failed and Unknown completion; vector position identifies the input.
+`Vfsi::vfilesystem_stats_each` returns `EachResult<FilesystemStats>` and
+`Vfsi::vattrs_each` returns `EachResult<Attrs>`. The call can fail before
+dispatch. Once accepted, it returns one `OpResult` per input in input order.
+A missing path or invalid handle does not suppress independent siblings.
+Each `OpError` retains its cause and records whether the operation was
+`NotAttempted`, `Failed`, or had an `Unknown` outcome.
 
 `VfsiExt::vfilesystem_stats` and `VfsiExt::vattrs` collect all values or return the
 first error in input order after execution finishes. Use the vector methods
@@ -448,23 +448,23 @@ unsupported error for nonempty requests.
 
 ### Per-input outcomes and strict conveniences
 
-Methods ending in `_each` return `VecResult<T>`, equivalent to
-`std::io::Result<Vec<Result<T, OpError>>>`: one owned value or `OpError` per
+Methods ending in `_each` return `EachResult<T>`, equivalent to
+`IoResult<Vec<OpResult<T>>>`. You get one owned value or `OpError` per
 accepted input after dispatch. An outer standard error rejects the complete call
 before dispatch and carries no input index. Ordinary item failures do not
 suppress independent siblings. No operation promises atomicity or rollback.
 
-Aggregate helpers return `BatchResult` and select one error. For whole-file
+Aggregate helpers return `VResult` and select one error. For whole-file
 opens, use `vopen_each` to keep successful handles or `vopen` to require
 every open to succeed. The same choice applies to descriptors.
 
 ```rust,no_run
-use vnfs::{files::OpenOp, BatchResult, VecResult, Vfsi, VfsiExt};
+use vnfs::{files::OpenOp, prelude::*};
 
-fn open_group<C: Vfsi>(fs: &C, requests: &[OpenOp]) -> VecResult<C::File> {
+fn open_group<C: Vfsi>(fs: &C, requests: &[OpenOp]) -> EachResult<C::File> {
     fs.vopen_ops_each(requests)
 }
-fn open_all<C: Vfsi>(fs: &C, requests: &[OpenOp]) -> BatchResult<Vec<C::File>> {
+fn open_all<C: Vfsi>(fs: &C, requests: &[OpenOp]) -> VResult<Vec<C::File>> {
     fs.vopen_ops(requests)
 }
 ```
@@ -508,7 +508,7 @@ backend calls the corresponding `std::fs::File` synchronization method.
 
 A lost transport response leaves dispatched mutations indeterminate; they
 are not replayed automatically.
-`vnfs::Error` is `std::io::Error`; `vnfs::Result<T>` is the corresponding
+`vnfs::Error` is `std::io::Error`; `vnfs::IoResult<T>` is the corresponding
 standard result. Match `kind()` for portable categories. Use
 `vnfs::error::native_status(&error)` for an optional typed errno/NFS/SMB status
 and `transport_kind(&error)` for known transport provenance. A local timeout
@@ -528,7 +528,7 @@ numeric encodings.
 with `into_cause()` or move all fields with `into_parts()`. `IndexedError` has no
 implicit conversion to `std::io::Error`: deliberately discard helper attribution
 with `IndexedError::into_cause` only when the caller needs a scalar error.
-Applications needing all input outcomes or progress should keep `VecResult`.
+Applications needing all input outcomes or progress should keep `EachResult`.
 
 Prefer `try_close()` and `vclose_each(&mut files)` when cleanup errors matter.
 The vector returns one outcome per input and retires every confirmed success,
@@ -661,7 +661,7 @@ Directory visitors return `TraversalCompletion::Complete` on exhaustion and
 last entry. `ControlFlow::Continue(())` requests another entry; callback
 errors propagate. This replaces the previous boolean directory callbacks.
 
-Synchronization returns `VecResult<()>`. A rejected or closed handle does
+Synchronization returns `EachResult<()>`. A rejected or closed handle does
 not suppress valid siblings. Known failures, uncertain replies and unattempted
 inputs remain distinct; successful synchronization of another input is retained.
 `VfsiExt::vfsync` selects one error only after the vector finishes.
@@ -718,7 +718,7 @@ timeouts; this is not a cancellation mechanism.
 Lifecycle observers are delivered after the backend lock is released. They may
 reenter the client. Keep callbacks short and avoid strong observer/client cycles.
 
-`Vfsi::vread_ops_each` returns `VecResult<ReadOutput>`: an outer rejection before
+`Vfsi::vread_ops_each` returns `EachResult<ReadOutput>`: an outer rejection before
 input dispatch, or one independent outcome per input. Successful siblings remain
 available when another read fails. A read's slot identifies its input.
 The error carries its cause and failure state. A caller buffer is valid through
@@ -756,6 +756,16 @@ than inventing ownership, sizes or timestamps. Direct NFS and kernel accesses
 retain separate caches; session reuse and staging do not establish coherence.
 
 ## Migrating existing applications
+
+| Former result type | Current result type |
+| --- | --- |
+| `vnfs::Result<T>`, `vfsi_core::api::Result<T>`, `VfResult<T>` | `IoResult<T>` (an alias for `std::io::Result<T>`) |
+| `VfRes` | `IoResult<()>` |
+| `BatchResult<T>` | `VResult<T>` |
+| `VecResult<T>` | `EachResult<T>` |
+
+With `use vnfs::prelude::*;`, the unqualified name `Result<T, E>` now refers to
+Rust's standard result type. The error types and partial success behavior are unchanged.
 
 Import `vnfs::prelude::*` for vector calls and traversal. Add
 `use vnfs::ScalarExt;` only where you need single operations. Rename

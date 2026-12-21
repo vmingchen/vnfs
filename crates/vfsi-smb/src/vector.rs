@@ -11,8 +11,8 @@ impl SmbVecFs {
             Vec<FileOperand>,
             &[usize],
             &[vfsi_core::OpResult<Vec<u8>>],
-        ) -> vfsi_core::VecResult<()>,
-    ) -> vfsi_core::VecResult<Vec<u8>> {
+        ) -> vfsi_core::EachResult<()>,
+    ) -> vfsi_core::EachResult<Vec<u8>> {
         let memory = options
             .max_total_bytes()
             .clamp(1, DEFAULT_READ_ALLV_MAX_TOTAL_BYTES);
@@ -43,8 +43,8 @@ impl SmbVecFs {
         &mut self,
         files: &[FileOperand],
         options: ReadAllOptions,
-        identities: &mut [Option<VfResult<vfsi_core::FsObjId>>],
-    ) -> vfsi_core::VecResult<Vec<u8>> {
+        identities: &mut [Option<IoResult<vfsi_core::FsObjId>>],
+    ) -> vfsi_core::EachResult<Vec<u8>> {
         if files.len() != identities.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -104,7 +104,7 @@ impl SmbVecFs {
         &mut self,
         requests: &[OpenOp],
         recovery: &mut connection::PathReadRecovery,
-    ) -> vfsi_core::VecResult<FileOperand> {
+    ) -> vfsi_core::EachResult<FileOperand> {
         if !requests.is_empty()
             && self.client.is_disconnected()
             && self.can_recover_path_read(&SmbError::Disconnected)
@@ -120,7 +120,7 @@ impl SmbVecFs {
 }
 
 impl VectorBackend for SmbVecFs {
-    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::VecResult<FileOperand> {
+    fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::EachResult<FileOperand> {
         self.open_with_recovery(requests, &mut connection::PathReadRecovery::default())
     }
 
@@ -128,7 +128,7 @@ impl VectorBackend for SmbVecFs {
         &mut self,
         files: &[FileOperand],
         options: ReadAllOptions,
-    ) -> vfsi_core::VecResult<Vec<u8>> {
+    ) -> vfsi_core::EachResult<Vec<u8>> {
         self.read_whole_paths(files, options, |backend, _, handles, _, _| {
             backend.vclose_owned_impl(handles)
         })
@@ -139,7 +139,7 @@ impl VectorBackend for SmbVecFs {
         paths: &[&Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_core::VecResult<FileOperand> {
+    ) -> vfsi_core::EachResult<FileOperand> {
         self.vopen_preflight_impl(paths, flags, modes)?;
         if paths.is_empty() {
             return Ok(Vec::new());
@@ -342,24 +342,24 @@ impl VectorBackend for SmbVecFs {
         Ok(output)
     }
 
-    fn before_open_cleanup(&mut self, _index: usize, _file: &FileOperand) -> VfResult<()> {
+    fn before_open_cleanup(&mut self, _index: usize, _file: &FileOperand) -> IoResult<()> {
         #[cfg(feature = "test-faults")]
         self.inject_open_fault(OpenFaultPoint::BeforeCleanup { index: _index })?;
         Ok(())
     }
 
-    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_core::VecResult<ReadOutput> {
+    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_core::EachResult<ReadOutput> {
         self.read_results(reads)
     }
 
     fn vwrite_impl(
         &mut self,
         writes: &[WriteOp<&FileOperand, &[u8]>],
-    ) -> vfsi_core::VecResult<WriteOutput> {
+    ) -> vfsi_core::EachResult<WriteOutput> {
         self.write_results(writes)
     }
 
-    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         let classify = |error: std::io::Error| {
             if vfsi_core::transport_kind(&(error)).is_some() {
@@ -471,7 +471,7 @@ impl VectorBackend for SmbVecFs {
         Ok(outcomes)
     }
 
-    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::EachResult<()> {
         if attrs.is_empty() {
             Ok(Vec::new())
         } else {
@@ -481,7 +481,7 @@ impl VectorBackend for SmbVecFs {
         }
     }
 
-    fn exists_impl(&mut self, path: &Path) -> VfResult<bool> {
+    fn exists_impl(&mut self, path: &Path) -> IoResult<bool> {
         let path = self.local_path_string(path)?;
         match self.client_stat(&path) {
             Ok(_) => Ok(true),
@@ -490,7 +490,7 @@ impl VectorBackend for SmbVecFs {
         }
     }
 
-    fn file_type_impl(&mut self, path: &Path) -> VfResult<VfType> {
+    fn file_type_impl(&mut self, path: &Path) -> IoResult<VfType> {
         let path = self.local_path_string(path)?;
         let info = self.client_stat(&path)?;
         Ok(if info.is_directory {
@@ -500,7 +500,7 @@ impl VectorBackend for SmbVecFs {
         })
     }
 
-    fn vsetattrs_raw_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vsetattrs_raw_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         let mut unavailable: Option<Arc<std::io::Error>> = None;
         Ok(attrs
@@ -594,7 +594,7 @@ impl VectorBackend for SmbVecFs {
             .collect())
     }
 
-    fn vsetattrs_raw_nofollow_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vsetattrs_raw_nofollow_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         Ok(attrs
             .iter()
             .map(|attrs| {
@@ -615,7 +615,7 @@ impl VectorBackend for SmbVecFs {
         masks: AttrMask,
         max_count: usize,
         recursive: bool,
-    ) -> VfResult<Vec<VfAttrs>> {
+    ) -> IoResult<Vec<VfAttrs>> {
         let mut entries = Vec::new();
         self.visit_directory_entries(dir, masks, max_count, recursive, |entry| {
             entries.push(entry);
@@ -630,7 +630,7 @@ impl VectorBackend for SmbVecFs {
         masks: AttrMask,
         budget: &mut vfsi_core::internal::TraversalBudget,
         budget_operation: Option<&'static str>,
-    ) -> VfResult<Vec<VfAttrs>> {
+    ) -> IoResult<Vec<VfAttrs>> {
         vfsi_sync::backend::helpers::collect_streamed_directory_entries(
             self,
             dir,
@@ -646,7 +646,7 @@ impl VectorBackend for SmbVecFs {
         masks: AttrMask,
         max_entries: usize,
         visit: &mut dyn FnMut(&VfAttrs) -> bool,
-    ) -> VfResult<()> {
+    ) -> IoResult<()> {
         self.visit_directory_entries(dir, masks, max_entries, false, |entry| visit(&entry))
     }
 
@@ -658,7 +658,7 @@ impl VectorBackend for SmbVecFs {
         page_size: usize,
         _max_entries: usize,
         follow_symlinks: bool,
-    ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         self.listdir_page_outcome(dir, masks, cursor, page_size, follow_symlinks)
             .map_err(vfsi_core::OpError::into_cause)
     }
@@ -671,7 +671,7 @@ impl VectorBackend for SmbVecFs {
         page_size: usize,
         _max_entries: usize,
         follow_symlinks: bool,
-    ) -> vfsi_core::VecResult<BackendDirectoryPage> {
+    ) -> vfsi_core::EachResult<BackendDirectoryPage> {
         vfsi_sync::backend::helpers::collect_directory_page_outcomes(
             dirs,
             cursors,
@@ -680,7 +680,7 @@ impl VectorBackend for SmbVecFs {
         )
     }
 
-    fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::VecResult<()> {
+    fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         if pairs.is_empty() {
             return Ok(Vec::new());
@@ -829,7 +829,7 @@ impl VectorBackend for SmbVecFs {
             .collect())
     }
 
-    fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
+    fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         let mut slots = (0..files.len()).map(|_| None).collect::<Vec<_>>();
         let mut prepared = Vec::new();
@@ -946,7 +946,7 @@ impl VectorBackend for SmbVecFs {
             .collect())
     }
 
-    fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         let mut slots = (0..dirs.len()).map(|_| None).collect::<Vec<_>>();
         let mut prepared = Vec::with_capacity(dirs.len());
@@ -1021,7 +1021,7 @@ impl VectorBackend for SmbVecFs {
             .collect())
     }
 
-    fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<()> {
+    fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::EachResult<()> {
         Ok(self.copy_extent_results(pairs, false))
     }
 
@@ -1029,7 +1029,7 @@ impl VectorBackend for SmbVecFs {
         &mut self,
         pairs: &[ExtentPair],
         options: CopyOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
@@ -1045,7 +1045,7 @@ impl VectorBackend for SmbVecFs {
         destination: &Path,
         symlinks: bool,
         use_server_side_copy: bool,
-    ) -> VfRes {
+    ) -> IoResult<()> {
         vfsi_sync::backend::helpers::copy_tree_batches_with_pages(
             self,
             source,
@@ -1078,7 +1078,7 @@ impl VectorBackend for SmbVecFs {
             std::convert::identity,
         )
     }
-    fn vwrite_adb_impl(&mut self, patterns: &[Adb]) -> VfResult<Vec<usize>> {
+    fn vwrite_adb_impl(&mut self, patterns: &[Adb]) -> IoResult<Vec<usize>> {
         let mut counts = Vec::with_capacity(patterns.len());
         for pattern in patterns {
             let layout = vfsi_core::internal::adb_layout(pattern)?;
@@ -1161,7 +1161,7 @@ impl SmbVecFs {
             .block_on(stream::iter(jobs).buffered(concurrency).collect())
     }
 
-    pub(super) fn read_results(&mut self, reads: &[ReadOp]) -> vfsi_core::VecResult<ReadOutput> {
+    pub(super) fn read_results(&mut self, reads: &[ReadOp]) -> vfsi_core::EachResult<ReadOutput> {
         use vfsi_core::{OpError, OpResult};
         if reads.is_empty() {
             return Ok(Vec::new());
@@ -1207,7 +1207,7 @@ impl SmbVecFs {
         let mut jobs = Vec::with_capacity(reads.len());
         let mut indices = Vec::with_capacity(reads.len());
         for (index, read) in reads.iter().enumerate() {
-            let prepared = (|| -> VfResult<_> {
+            let prepared = (|| -> IoResult<_> {
                 let VfOffset::At(offset) = read.offset else {
                     unreachable!()
                 };
@@ -1283,7 +1283,7 @@ impl SmbVecFs {
     pub(super) fn write_results(
         &mut self,
         writes: &[WriteOp<&FileOperand, &[u8]>],
-    ) -> vfsi_core::VecResult<WriteOutput> {
+    ) -> vfsi_core::EachResult<WriteOutput> {
         use vfsi_core::{OpError, OpResult};
         #[cfg(feature = "test-faults")]
         {

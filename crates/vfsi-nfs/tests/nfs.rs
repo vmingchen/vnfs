@@ -267,7 +267,7 @@ fn recursive_remove_does_not_restart_each_page_after_a_persistent_entry_failure(
         cookies: Mutex<Vec<u64>>,
     }
     impl FaultInjector for PersistentFailure {
-        fn check(&self, point: &OpenFaultPoint) -> vfsi_core::VfResult<()> {
+        fn check(&self, point: &OpenFaultPoint) -> vfsi_core::IoResult<()> {
             match point {
                 OpenFaultPoint::BeforeRemovePage { cookie } => {
                     self.cookies.lock().unwrap().push(*cookie)
@@ -1555,7 +1555,7 @@ fn symlinked_directories_work_for_mkdir_and_batched_listdir() {
         .map(|_| ())
     };
 
-    let result: vfsi_core::VfResult<Vec<String>> = (|| {
+    let result: vfsi_core::IoResult<Vec<String>> = (|| {
         fs.vmkdir_impl(&[VfAttrs {
             file: FileOperand::from_path(&root),
             mode: 0o755,
@@ -2584,7 +2584,7 @@ fn file_review_mixed_descriptor_end_offsets(for_write: bool) {
             .open_raw_impl(&path, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600)
             .unwrap();
         let other = FileOperand::from_os_path(&other_path);
-        let operation = (|| -> vfsi_core::VfResult<()> {
+        let operation = (|| -> vfsi_core::IoResult<()> {
             fs.write_raw_impl(&fd, 0, b"abc")?;
             fs.vwrite_impl(&[
                 vfsi_sync::WriteOp::new(&other, VfOffset::At(0), b"xyz".as_slice()).with_creation(),
@@ -2922,7 +2922,7 @@ fn client_extent_copy_bounds_forward_aliases_by_original_eof() {
     let original_size = payload.len() as u64;
     #[cfg(feature = "test-faults")]
     let mut close_counts = Vec::new();
-    let outcomes: VfResult<Vec<_>> = (|| {
+    let outcomes: IoResult<Vec<_>> = (|| {
         let mut outcomes = Vec::new();
         for hardlink in [false, true] {
             if hardlink {
@@ -3992,7 +3992,7 @@ fn raw_write_resource_retry_setup_failure_keeps_per_input_results() {
     use vfsi_core::internal::faults::FaultInjector;
     struct RejectResend(AtomicUsize);
     impl FaultInjector for RejectResend {
-        fn check(&self, point: &OpenFaultPoint) -> vfsi_core::VfResult<()> {
+        fn check(&self, point: &OpenFaultPoint) -> vfsi_core::IoResult<()> {
             if matches!(point, OpenFaultPoint::BeforeWriteCompound { .. })
                 && self.0.fetch_add(1, Ordering::Relaxed) == 1
             {
@@ -4475,7 +4475,7 @@ fn recursive_remove_page_failure_preserves_earlier_sibling_progress() {
 
     struct FailSecondChild(AtomicUsize);
     impl FaultInjector for FailSecondChild {
-        fn check(&self, point: &OpenFaultPoint) -> vfsi_core::VfResult<()> {
+        fn check(&self, point: &OpenFaultPoint) -> vfsi_core::IoResult<()> {
             if matches!(point, OpenFaultPoint::BeforeRemovePage { .. })
                 && self.0.fetch_add(1, Ordering::Relaxed) == 2
             {

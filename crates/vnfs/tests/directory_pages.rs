@@ -427,7 +427,7 @@ fn listdir_modes_preserve_scope_limits_depth_and_callback_contracts() {
         }
         expected.sort();
         let collect =
-            |options: vnfs::directory::WalkOptions| -> vnfs::Result<Vec<std::path::PathBuf>> {
+            |options: vnfs::directory::WalkOptions| -> vnfs::IoResult<Vec<std::path::PathBuf>> {
                 let mut paths = Vec::new();
                 let completion = fs.walk("/tree", options, |event| {
                     assert_eq!(
@@ -736,7 +736,7 @@ fn recursive_paged_walk_rejects_swapped_ancestors() {
             .unwrap();
         let mut changed = false;
         let mut escaped = false;
-        let mut entry = |entry: &vnfs::directory::DirEntry| -> vnfs::Result<()> {
+        let mut entry = |entry: &vnfs::directory::DirEntry| -> vnfs::IoResult<()> {
             if entry.path() == Path::new("/tree/child") && !changed {
                 fs.rename("/tree", "/saved")?;
                 fs.symlink("outside", "/tree")?;

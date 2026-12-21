@@ -11,7 +11,7 @@ pub(super) fn validate_readdir_progress(
     requested_cookie: u64,
     next_cookie: u64,
     seen_cookies: &mut HashSet<u64>,
-) -> VfRes {
+) -> IoResult<()> {
     if next_cookie != 0 && (next_cookie == requested_cookie || !seen_cookies.insert(next_cookie)) {
         Err(vfsi_core::internal::errors::invalid_reply(
             "READDIR continuation cookie repeated",
@@ -85,7 +85,7 @@ impl BufferedEntry {
         }
     }
 
-    pub(super) fn metadata(&self, dir: &Path, masks: AttrMask) -> VfResult<VfAttrs> {
+    pub(super) fn metadata(&self, dir: &Path, masks: AttrMask) -> IoResult<VfAttrs> {
         let (name, attrs) = self.parts();
         let values = parse_metadata_attrs(&self.mask, attrs)?;
         let mut path = PathBuf::with_capacity(dir.as_os_str().len() + 1 + name.len());
@@ -138,7 +138,7 @@ pub(super) struct RemoveDir {
 struct RemovalScans {
     // The stack below the current task is stable during depth-first descent.
     // Retain at most one group of sibling pages, even in a deep tree.
-    sibling_pages: VecDeque<(usize, VfResult<crate::client::ReaddirPage>)>,
+    sibling_pages: VecDeque<(usize, IoResult<crate::client::ReaddirPage>)>,
     changed_parents: HashSet<NfsFh>,
     exhausted: HashMap<NfsFh, HashSet<Vec<u8>>>,
 }
@@ -206,7 +206,7 @@ fn remove_backoff(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_millis(10u64 << attempt.min(6))
 }
 
-fn one_remove_outcome(results: vfsi_core::VecResult<()>) -> vfsi_core::OpResult<()> {
+fn one_remove_outcome(results: vfsi_core::EachResult<()>) -> vfsi_core::OpResult<()> {
     use vfsi_core::OpError;
     match results {
         Ok(mut results) if results.len() == 1 => results.pop().unwrap(),
@@ -411,7 +411,7 @@ pub(super) fn append_bounded_walk_page(
     entry_count: &mut usize,
     budget: &mut vfsi_core::internal::TraversalBudget,
     out: &mut Vec<VfAttrs>,
-) -> VfResult<()> {
+) -> IoResult<()> {
     for entry in page {
         let path = dir.join(path_from_bytes(&entry.name));
         budget.charge(&path).map_err(|_| {
@@ -458,7 +458,7 @@ impl NfsVecFs {
         max_count: usize,
         recursive: bool,
         out: &mut Vec<VfAttrs>,
-    ) -> VfRes {
+    ) -> IoResult<()> {
         if max_count != 0 && out.len() >= max_count {
             return Ok(());
         }
@@ -509,7 +509,7 @@ impl NfsVecFs {
     }
 
     /// Resolve a path operand to its parent handle and final component name.
-    pub(super) fn remove_parent_handle(&mut self, path: &Path) -> VfResult<(NfsFh, Vec<u8>)> {
+    pub(super) fn remove_parent_handle(&mut self, path: &Path) -> IoResult<(NfsFh, Vec<u8>)> {
         let full = self.removal_entry_path(&FileOperand::from_os_path(path))?;
         let (dir, name) = split_path_bytes(path_bytes(&full))
             .map_err(|_| std::io::Error::from_raw_os_error((ERR_NOENT) as i32))?;
@@ -730,7 +730,7 @@ impl NfsVecFs {
         stack: &[RmTask],
         scans: &mut RemovalScans,
         options: RemoveOptions,
-    ) -> VfResult<crate::client::ReaddirPage> {
+    ) -> IoResult<crate::client::ReaddirPage> {
         // Consume a prefetched slot even if this directory fails. Inject
         // faults in traversal order, not while planning later siblings.
         let prefetched = if scans
@@ -1291,7 +1291,7 @@ impl NfsVecFs {
         cursors: Vec<Option<DirPageCursor>>,
         page_size: usize,
         symlinks: vfsi_sync::backend::DirectorySymlinkPolicy,
-    ) -> vfsi_core::VecResult<vfsi_sync::BackendDirectoryPage> {
+    ) -> vfsi_core::EachResult<vfsi_sync::BackendDirectoryPage> {
         use vfsi_core::OpError;
         use vfsi_sync::backend::DirectorySymlinkPolicy;
         if dirs.len() != cursors.len() || page_size == 0 {
@@ -1676,7 +1676,7 @@ mod verifier_tests {
         fs: &mut NfsVecFs,
         mode: &str,
         cursor: DirPageCursor,
-    ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         let masks = AttrMask::MODE | AttrMask::MTIME;
         if mode == "scalar" {
             fs.listdir_page_impl(Path::new("/"), masks, Some(cursor), 1, 10, true)

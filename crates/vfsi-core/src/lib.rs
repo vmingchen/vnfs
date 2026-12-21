@@ -8,7 +8,7 @@
 //!
 //! ```no_run
 //! use vfsi_core::{Vfsi, VfsiExt};
-//! fn load_parts(fs: &impl Vfsi) -> vfsi_core::BatchResult<Vec<Vec<u8>>> {
+//! fn load_parts(fs: &impl Vfsi) -> vfsi_core::VResult<Vec<Vec<u8>>> {
 //!     fs.vread(&["/file-1", "/file-2"])
 //! }
 //! ```
@@ -20,11 +20,14 @@
 
 mod error;
 mod outcome;
-/// A batch that returns all values on success or one [`IndexedError`] on failure.
-/// Other operations may have succeeded. Use [`VecResult`] for per-input outcomes.
-pub type BatchResult<T> = std::result::Result<T, IndexedError>;
+/// An I/O result for scalar calls and rejection before vector dispatch.
+pub type IoResult<T> = std::io::Result<T>;
 
-pub use outcome::{FailureState, IoProgress, OpError, OpResult, VecResult};
+/// A batch that returns all values on success or one [`IndexedError`] on failure.
+/// Other operations may have succeeded. Use [`EachResult`] for per-input outcomes.
+pub type VResult<T> = std::result::Result<T, IndexedError>;
+
+pub use outcome::{EachResult, FailureState, IoProgress, OpError, OpResult};
 #[doc(hidden)]
 pub mod internal;
 pub mod path;

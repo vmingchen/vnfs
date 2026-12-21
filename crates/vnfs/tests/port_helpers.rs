@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use vfsi_sync::test_support::test_native_code;
+use vnfs::IoResult;
 use vnfs::helpers::{PathMapper, ResolvePath};
 use vnfs::{directory::*, files::*, helpers::*, posix::*};
 
@@ -163,11 +164,11 @@ fn local_path_setup_errors_retain_the_original_io_source() {
 fn writer_bridge_preserves_custom_error_kind_and_source_without_replay() {
     struct Writer(io::ErrorKind, usize);
     impl Write for Writer {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        fn write(&mut self, _: &[u8]) -> IoResult<usize> {
             self.1 += 1;
             Err(io::Error::new(self.0, "writer-specific diagnostic"))
         }
-        fn flush(&mut self) -> io::Result<()> {
+        fn flush(&mut self) -> IoResult<()> {
             panic!("helper must not flush caller's writer")
         }
     }
@@ -209,7 +210,7 @@ fn writer_bridge_handles_short_writes_and_never_replays_failed_output() {
         calls: usize,
     }
     impl Write for Writer {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        fn write(&mut self, bytes: &[u8]) -> IoResult<usize> {
             self.calls += 1;
             if self.bytes.len() == self.fail_after {
                 return Err(io::Error::from_raw_os_error(libc::ENOSPC));
@@ -218,7 +219,7 @@ fn writer_bridge_handles_short_writes_and_never_replays_failed_output() {
             self.bytes.extend_from_slice(&bytes[..n]);
             Ok(n)
         }
-        fn flush(&mut self) -> io::Result<()> {
+        fn flush(&mut self) -> IoResult<()> {
             panic!("helper must not flush caller's writer")
         }
     }
@@ -680,7 +681,7 @@ fn multiple_writers_preserve_write_error_and_never_replay_partial_output() {
         remaining: usize,
     }
     impl Write for Limited {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        fn write(&mut self, data: &[u8]) -> IoResult<usize> {
             if self.remaining == 0 {
                 return Err(io::Error::from_raw_os_error(libc::ENOSPC));
             }
@@ -689,7 +690,7 @@ fn multiple_writers_preserve_write_error_and_never_replay_partial_output() {
             self.remaining -= count;
             Ok(count)
         }
-        fn flush(&mut self) -> io::Result<()> {
+        fn flush(&mut self) -> IoResult<()> {
             panic!("helper must not flush");
         }
     }

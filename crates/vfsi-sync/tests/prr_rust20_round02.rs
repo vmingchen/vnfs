@@ -9,8 +9,8 @@ use vfsi_core::ScalarExt;
 use vfsi_sync::api::{ReadOp as AppReadOp, ReadOptions};
 use vfsi_sync::backend::{HandleBackend, VectorBackend};
 use vfsi_sync::{
-    FileOperand, FsClient, OpenOp, ReadOp, ReadOutput, SetAttrsOp, Target, VfAttrs, VfOffset,
-    VfResult, Vfsi, VfsiExt, WriteOp, WriteOutput,
+    FileOperand, FsClient, IoResult, OpenOp, ReadOp, ReadOutput, SetAttrsOp, Target, VfAttrs,
+    VfOffset, Vfsi, VfsiExt, WriteOp, WriteOutput,
 };
 
 #[derive(Default)]
@@ -19,14 +19,14 @@ struct ReadBackend {
     dispatches: Arc<AtomicUsize>,
 }
 impl HandleBackend for ReadBackend {
-    fn open_impl(&mut self, request: &OpenOp) -> VfResult<FileOperand> {
+    fn open_impl(&mut self, request: &OpenOp) -> IoResult<FileOperand> {
         self.open_raw_impl(request.path(), 0, 0)
     }
-    fn open_raw_impl(&mut self, _: &Path, _: i32, _: u32) -> VfResult<FileOperand> {
+    fn open_raw_impl(&mut self, _: &Path, _: i32, _: u32) -> IoResult<FileOperand> {
         self.next_fd += 1;
         Ok(FileOperand::from_fd(self.next_fd))
     }
-    fn vclose_impl(&mut self, files: &[vfsi_core::FileOperand]) -> vfsi_core::VecResult<()> {
+    fn vclose_impl(&mut self, files: &[vfsi_core::FileOperand]) -> vfsi_core::EachResult<()> {
         Ok(files
             .iter()
             .map(|file| {
@@ -36,14 +36,14 @@ impl HandleBackend for ReadBackend {
             .collect())
     }
 
-    fn close_impl(&mut self, _: &FileOperand) -> VfResult<()> {
+    fn close_impl(&mut self, _: &FileOperand) -> IoResult<()> {
         Ok(())
     }
     fn vfsync_impl(
         &mut self,
         files: &[FileOperand],
         _mode: vfsi_sync::api::SyncMode,
-    ) -> vfsi_sync::VecResult<()> {
+    ) -> vfsi_sync::EachResult<()> {
         Ok(files
             .iter()
             .map(|file| {
@@ -52,10 +52,10 @@ impl HandleBackend for ReadBackend {
             })
             .collect())
     }
-    fn sync_data(&mut self, _: &FileOperand) -> VfResult<()> {
+    fn sync_data(&mut self, _: &FileOperand) -> IoResult<()> {
         Ok(())
     }
-    fn read_impl(&mut self, request: &ReadOp) -> VfResult<ReadOutput> {
+    fn read_impl(&mut self, request: &ReadOp) -> IoResult<ReadOutput> {
         let VfOffset::At(offset) = request.offset else {
             panic!("positional read expected")
         };
@@ -69,20 +69,20 @@ impl HandleBackend for ReadBackend {
             eof: end == data.len(),
         })
     }
-    fn write_impl(&mut self, _: WriteOp<&FileOperand, &[u8]>) -> VfResult<WriteOutput> {
+    fn write_impl(&mut self, _: WriteOp<&FileOperand, &[u8]>) -> IoResult<WriteOutput> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
-    fn seek_impl(&mut self, _: &FileOperand, _: SeekFrom) -> VfResult<u64> {
+    fn seek_impl(&mut self, _: &FileOperand, _: SeekFrom) -> IoResult<u64> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
     fn metadata_impl(
         &mut self,
         _: Target<'_, FileOperand>,
         _: vfsi_sync::api::AttrsOptions,
-    ) -> VfResult<VfAttrs> {
+    ) -> IoResult<VfAttrs> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
-    fn set_attributes_impl(&mut self, _: &SetAttrsOp<Target<'_, FileOperand>>) -> VfResult<()> {
+    fn set_attributes_impl(&mut self, _: &SetAttrsOp<Target<'_, FileOperand>>) -> IoResult<()> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 }
@@ -92,7 +92,7 @@ impl VectorBackend for ReadBackend {
         paths: &[&std::path::Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_sync::VecResult<vfsi_sync::FileOperand> {
+    ) -> vfsi_sync::EachResult<vfsi_sync::FileOperand> {
         if paths.len() != flags.len() || paths.len() != modes.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -112,8 +112,8 @@ impl VectorBackend for ReadBackend {
             .collect())
     }
 
-    fn vread_impl(&mut self, requests: &[ReadOp]) -> vfsi_sync::VecResult<vfsi_sync::ReadOutput> {
-        let result: VfResult<Vec<ReadOutput>> = {
+    fn vread_impl(&mut self, requests: &[ReadOp]) -> vfsi_sync::EachResult<vfsi_sync::ReadOutput> {
+        let result: IoResult<Vec<ReadOutput>> = {
             self.dispatches.fetch_add(1, Ordering::SeqCst);
             requests
                 .iter()

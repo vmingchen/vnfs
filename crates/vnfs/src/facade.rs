@@ -18,7 +18,7 @@ macro_rules! owned_client {
                 &self,
                 targets: &[P],
                 options: AttrsOptions,
-            ) -> vfsi_core::VecResult<Attrs> {
+            ) -> vfsi_core::EachResult<Attrs> {
                 self.inner.vgetattrs_projected_native(
                     targets,
                     options.fields(),
@@ -33,14 +33,14 @@ macro_rules! owned_client {
                 &self,
                 files: &[&$file],
                 mode: SyncMode,
-            ) -> vfsi_core::VecResult<()> {
+            ) -> vfsi_core::EachResult<()> {
                 self.inner
                     .vfsync_projected_native(files, mode, |file| &file.inner)
             }
             pub(crate) fn vstatfs_impl<P: vfsi_core::AsTarget<$file>>(
                 &self,
                 targets: &[P],
-            ) -> vfsi_core::VecResult<FilesystemStats> {
+            ) -> vfsi_core::EachResult<FilesystemStats> {
                 self.inner
                     .vstatfs_projected_native(targets, |target| match target.as_target() {
                         Target::Path(path) => Target::Path(path),
@@ -50,7 +50,7 @@ macro_rules! owned_client {
             pub(crate) fn vsetattrs_impl<P: vfsi_core::AsTarget<$file>>(
                 &self,
                 updates: &[SetAttrsOp<P>],
-            ) -> vfsi_core::VecResult<()> {
+            ) -> vfsi_core::EachResult<()> {
                 self.inner
                     .vsetattrs_projected_native(updates, |target| match target.as_target() {
                         Target::Path(path) => Target::Path(path),
@@ -62,21 +62,21 @@ macro_rules! owned_client {
             pub(crate) fn vsymlink_impl<P: AsRef<Path>, Q: AsRef<Path>>(
                 &self,
                 pairs: &[(P, Q)],
-            ) -> vfsi_core::VecResult<()> {
+            ) -> vfsi_core::EachResult<()> {
                 self.inner.vsymlink_each(pairs)
             }
             /// Read symlink targets in input order.
             pub(crate) fn vreadlink_impl<P: AsRef<Path>>(
                 &self,
                 paths: &[P],
-            ) -> vfsi_core::VecResult<std::path::PathBuf> {
+            ) -> vfsi_core::EachResult<std::path::PathBuf> {
                 self.inner.vread_link_each(paths)
             }
             /// Create hard links in native backend batches.
             pub(crate) fn vhardlink_impl<P: AsRef<Path>, Q: AsRef<Path>>(
                 &self,
                 pairs: &[(P, Q)],
-            ) -> vfsi_core::VecResult<()> {
+            ) -> vfsi_core::EachResult<()> {
                 self.inner.vhard_link_each(pairs)
             }
             /// Return this client's allocation and traversal limits.
@@ -86,7 +86,7 @@ macro_rules! owned_client {
             /// Drain file/directory cleanup queued by Drop. Failed targets
             /// remain owned; explicit file close avoids this deferred path.
             /// Last-owner backend teardown can still block on network timeouts.
-            pub fn drain_cleanup(&self) -> Result<()> {
+            pub fn drain_cleanup(&self) -> IoResult<()> {
                 self.inner.drain_cleanup()
             }
             /// Configure this client view and its future clones. Existing clones keep
@@ -97,7 +97,7 @@ macro_rules! owned_client {
                 }
             }
             /// Query the backend's supported operations.
-            pub(crate) fn capabilities_impl(&self) -> Result<Capabilities> {
+            pub(crate) fn capabilities_impl(&self) -> IoResult<Capabilities> {
                 self.inner.capabilities()
             }
             /// Rename source/destination pairs with per-pair atomic semantics.
@@ -105,7 +105,7 @@ macro_rules! owned_client {
                 &self,
                 pairs: &[(P, Q)],
                 options: RenameMode,
-            ) -> vfsi_core::VecResult<()> {
+            ) -> vfsi_core::EachResult<()> {
                 self.inner.vrename_each(pairs, options)
             }
             /// Create directories in vector phases; parents must exist.
@@ -113,7 +113,7 @@ macro_rules! owned_client {
             pub(crate) fn vmkdir_impl<P: AsRef<Path>>(
                 &self,
                 paths: &[CreateDirOp<P>],
-            ) -> vfsi_core::VecResult<()> {
+            ) -> vfsi_core::EachResult<()> {
                 self.inner.vmkdir_ops_each(paths)
             }
             pub(crate) fn vlistdir_pages_impl<P: AsRef<Path>>(
@@ -121,10 +121,10 @@ macro_rules! owned_client {
                 paths: &[P],
                 cursors: Vec<Option<vfsi_core::api::DirectoryCursor>>,
                 options: vfsi_core::api::ListDirOptions,
-            ) -> vfsi_core::VecResult<vfsi_core::api::DirectoryPage> {
+            ) -> vfsi_core::EachResult<vfsi_core::api::DirectoryPage> {
                 self.inner.vlistdir_pages_impl(paths, cursors, options)
             }
-            pub(crate) fn directory_page_batch_size(&self, _paths: &[&Path]) -> Result<usize> {
+            pub(crate) fn directory_page_batch_size(&self, _paths: &[&Path]) -> IoResult<usize> {
                 self.inner.directory_page_batch_size()
             }
             pub(crate) fn read_dir_pages_with_fields(
@@ -135,7 +135,7 @@ macro_rules! owned_client {
                 page_size: usize,
                 max_entries: usize,
                 symlinks: impl Into<vfsi_sync::backend::DirectorySymlinkPolicy>,
-            ) -> vfsi_core::VecResult<vfsi_sync::DirectoryPage> {
+            ) -> vfsi_core::EachResult<vfsi_sync::DirectoryPage> {
                 self.inner.read_dir_pages_with_fields(
                     paths,
                     fields,
@@ -150,7 +150,7 @@ macro_rules! owned_client {
                 &self,
                 pairs: &[(P, Q)],
                 options: crate::files::CopyOptions,
-            ) -> vfsi_core::VecResult<()> {
+            ) -> vfsi_core::EachResult<()> {
                 self.inner.vcopy_each(pairs, options)
             }
             /// Remove paths with explicit error, batching, and retry policy.
@@ -159,11 +159,11 @@ macro_rules! owned_client {
                 paths: &[P],
                 mode: vfsi_core::api::RemoveMode,
                 options: RemoveOptions,
-            ) -> vfsi_core::VecResult<()> {
+            ) -> vfsi_core::EachResult<()> {
                 self.inner.vremove_impl(paths, mode, options)
             }
             /// Acquire each successful input's owned handle independently.
-            pub(crate) fn vopen_impl(&self, requests: &[OpenOp]) -> vfsi_core::VecResult<$file> {
+            pub(crate) fn vopen_impl(&self, requests: &[OpenOp]) -> vfsi_core::EachResult<$file> {
                 self.inner.vopen_ops_each(requests).map(|outcomes| {
                     outcomes
                         .into_iter()
@@ -174,7 +174,7 @@ macro_rules! owned_client {
             pub(crate) fn vopen_dirs_impl<P: AsRef<Path>>(
                 &self,
                 paths: &[P],
-            ) -> vfsi_core::VecResult<$dir> {
+            ) -> vfsi_core::EachResult<$dir> {
                 self.inner.vopen_dirs_each(paths).map(|dirs| {
                     dirs.into_iter()
                         .map(|result| result.map(|inner| $dir { inner }))
@@ -185,7 +185,7 @@ macro_rules! owned_client {
                 &self,
                 dirs: &[&$dir],
                 options: RemoveOptions,
-            ) -> vfsi_core::VecResult<()> {
+            ) -> vfsi_core::EachResult<()> {
                 let dirs: Vec<_> = dirs.iter().map(|dir| &dir.inner).collect();
                 self.inner.vempty_open_dirs_each(&dirs, options)
             }
@@ -194,7 +194,7 @@ macro_rules! owned_client {
             pub(crate) fn vclose_impl<'a>(
                 &self,
                 files: impl IntoIterator<Item = &'a mut $file>,
-            ) -> vfsi_core::VecResult<()> {
+            ) -> vfsi_core::EachResult<()> {
                 self.inner
                     .vclose_native(files.into_iter().map(|file| &mut file.inner))
             }
@@ -203,7 +203,7 @@ macro_rules! owned_client {
                 &self,
                 ops: impl IntoIterator<Item = ReadOp<'a, $file>>,
                 options: ReadOptions,
-            ) -> vfsi_core::VecResult<ReadOutput> {
+            ) -> vfsi_core::EachResult<ReadOutput> {
                 crate::read::consume_ops(
                     ops,
                     options.max_total_bytes_or(self.limits().max_read_bytes()),
@@ -219,7 +219,7 @@ macro_rules! owned_client {
             pub(crate) fn write_partial_native(
                 &self,
                 requests: &[WriteOp<'_, $file>],
-            ) -> vfsi_core::VecResult<WriteOutput> {
+            ) -> vfsi_core::EachResult<WriteOutput> {
                 self.inner.vwrite_mapped_native(requests, |op| {
                     op.file().inner.write_request_at(op.offset(), op.data())
                 })
@@ -231,7 +231,7 @@ macro_rules! owned_client {
             pub(crate) fn write_complete(
                 &self,
                 requests: &[WriteOp<'_, $file>],
-            ) -> vfsi_core::VecResult<WriteOutput> {
+            ) -> vfsi_core::EachResult<WriteOutput> {
                 self.inner.vwrite_all_mapped_native(requests, |op| {
                     op.file().inner.write_request_at(op.offset(), op.data())
                 })
@@ -255,12 +255,12 @@ macro_rules! owned_client {
                 self.inner.path()
             }
             /// Try to close the handle and keep it available for cleanup on failure.
-            pub fn try_close(&mut self) -> Result<()> {
+            pub fn try_close(&mut self) -> IoResult<()> {
                 self.inner.try_close()
             }
             /// Consume and close the handle. On failure, `Drop` queues cleanup
             /// for a later operation or drain; use `try_close` to retain control.
-            pub fn close(self) -> Result<()> {
+            pub fn close(self) -> IoResult<()> {
                 self.inner.close()
             }
         }
@@ -279,12 +279,12 @@ macro_rules! owned_client {
                 self.inner.is_closed()
             }
             /// Try to close the handle and keep it available for cleanup on failure.
-            pub fn try_close(&mut self) -> Result<()> {
+            pub fn try_close(&mut self) -> IoResult<()> {
                 self.inner.try_close()
             }
             /// Consume and close the handle. On failure, `Drop` queues cleanup
             /// for a later operation or drain; use `try_close` to retain control.
-            pub fn close(mut self) -> Result<()> {
+            pub fn close(mut self) -> IoResult<()> {
                 self.try_close()
             }
         }
@@ -308,7 +308,7 @@ mod posix {
     impl Posix {
         /// Access this existing host directory through kernel filesystem operations.
         /// Namespace rooting is not a security sandbox.
-        pub fn new(root: impl AsRef<Path>) -> Result<Self> {
+        pub fn new(root: impl AsRef<Path>) -> IoResult<Self> {
             vfsi_posix::connect(root).map(|inner| Self { inner })
         }
     }
@@ -324,11 +324,14 @@ mod uring {
     impl Uring {
         /// Open a Linux local backend with bounded io_uring descriptor batches.
         /// Setup errors are reported; no implicit syscall-backend fallback.
-        pub fn new(root: impl AsRef<Path>) -> Result<Self> {
+        pub fn new(root: impl AsRef<Path>) -> IoResult<Self> {
             Self::with_options(root, vfsi_uring::Options::default())
         }
 
-        pub fn with_options(root: impl AsRef<Path>, options: vfsi_uring::Options) -> Result<Self> {
+        pub fn with_options(
+            root: impl AsRef<Path>,
+            options: vfsi_uring::Options,
+        ) -> IoResult<Self> {
             vfsi_uring::connect(root, options).map(|inner| Self { inner })
         }
 
@@ -336,7 +339,7 @@ mod uring {
         pub fn with_telemetry(
             root: impl AsRef<Path>,
             options: vfsi_uring::Options,
-        ) -> Result<(Self, vfsi_uring::Telemetry)> {
+        ) -> IoResult<(Self, vfsi_uring::Telemetry)> {
             vfsi_uring::connect_with_telemetry(root, options)
                 .map(|(inner, telemetry)| (Self { inner }, telemetry))
         }

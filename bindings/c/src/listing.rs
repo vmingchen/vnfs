@@ -72,11 +72,7 @@ impl<'a> ListingBudget<'a> {
             .saturating_sub(self.entries)
             .saturating_add(1)
     }
-    pub(super) fn charge(
-        &mut self,
-        path: Option<&Path>,
-        copies: usize,
-    ) -> Result<(), std::io::Error> {
+    pub(super) fn charge(&mut self, path: Option<&Path>, copies: usize) -> IoResult<()> {
         let entries = self.entries.checked_add(copies);
         let bytes = path
             .and_then(|p| p.as_os_str().len().checked_mul(copies))
@@ -92,10 +88,7 @@ impl<'a> ListingBudget<'a> {
     }
 }
 
-fn project_listing_entry(
-    attrs: &VfAttrs,
-    fields: AttrMask,
-) -> Result<(vfsi_attrs, &[u8]), std::io::Error> {
+fn project_listing_entry(attrs: &VfAttrs, fields: AttrMask) -> IoResult<(vfsi_attrs, &[u8])> {
     if !attrs.returned.contains(fields | AttrMask::MODE) {
         return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
     }
@@ -114,7 +107,7 @@ fn invalid_listing_name() -> std::io::Error {
 pub(super) fn prepare_listing_entry(
     attrs: &VfAttrs,
     fields: AttrMask,
-) -> Result<(vfsi_attrs, CString), std::io::Error> {
+) -> IoResult<(vfsi_attrs, CString)> {
     let (attrs, name) = project_listing_entry(attrs, fields)?;
     Ok((attrs, cstr_from_os(name).ok_or_else(invalid_listing_name)?))
 }
@@ -160,7 +153,7 @@ pub(super) fn retain_listing_entry(
     attrs: &VfAttrs,
     fields: AttrMask,
     names: &mut ListingNames,
-) -> Result<(vfsi_attrs, ListingName), std::io::Error> {
+) -> IoResult<(vfsi_attrs, ListingName)> {
     let (attrs, name) = project_listing_entry(attrs, fields)?;
     if name.contains(&0) {
         return Err(invalid_listing_name());
@@ -430,7 +423,7 @@ fn bounded_listdir(
     fields: AttrMask,
     max_entries: usize,
     max_path_bytes: usize,
-) -> Result<Vec<VfAttrs>, std::io::Error> {
+) -> IoResult<Vec<VfAttrs>> {
     let mut budget = vfsi_core::internal::TraversalBudget::new(max_entries, max_path_bytes);
     lock_or_io(&fs.fs)?.listdir_budgeted_impl(path, fields, &mut budget, None)
 }
@@ -478,7 +471,7 @@ pub unsafe extern "C" fn vfsi_walk(
             };
             depth
         };
-        let result = (|| -> Result<(), std::io::Error> {
+        let result = (|| -> IoResult<()> {
             let path = vpath_for(fs, &root)?;
             let mut root_attrs = VfAttrs {
                 file: FileOperand::from_os_path(&path),
@@ -675,7 +668,7 @@ pub unsafe extern "C" fn vfsi_listdirv(
             paths.push(path);
         }
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let vpaths: Result<Vec<PathBuf>, std::io::Error> = paths
+            let vpaths: IoResult<Vec<PathBuf>> = paths
                 .iter()
                 .map(|p| vpath_for(fs, Path::new(std::ffi::OsStr::from_bytes(p.to_bytes()))))
                 .collect();

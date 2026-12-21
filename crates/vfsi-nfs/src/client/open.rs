@@ -1,12 +1,12 @@
 //! Independent public OPEN owners, merged path execution, and finalization.
 use super::*;
-use vfsi_core::{OpError, OpResult, VecResult};
+use vfsi_core::{EachResult, OpError, OpResult};
 
 impl NfsClient {
     /// Open independent inputs in merged compounds. Each successful result
     /// transfers one OPEN owner to the caller; failures retain no caller handle.
     /// Transport loss affects only the submitted chunk, never earlier handles.
-    pub fn openv_path_compound(&mut self, ops: &[PathOpenOp]) -> VecResult<(NfsFh, stateid4)> {
+    pub fn openv_path_compound(&mut self, ops: &[PathOpenOp]) -> EachResult<(NfsFh, stateid4)> {
         self.openv_path_with_attrs(ops, &[], |_, _, _| {})
     }
 
@@ -15,7 +15,7 @@ impl NfsClient {
         ops: &[PathOpenOp],
         attr_ids: &[u32],
         mut capture: impl FnMut(usize, &CompoundRes, usize),
-    ) -> VecResult<(NfsFh, stateid4)> {
+    ) -> EachResult<(NfsFh, stateid4)> {
         let is_reader = |op: &PathOpenOp| {
             op.access == OPEN4_SHARE_ACCESS_READ
                 && op.create == OpenCreate::NoCreate

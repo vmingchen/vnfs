@@ -3,7 +3,7 @@ use super::*;
 pub fn before_remove_type_default<F: VectorBackend + ?Sized>(
     _backend: &mut F,
     _index: usize,
-) -> VfResult<()> {
+) -> IoResult<()> {
     Ok(())
 }
 
@@ -11,7 +11,7 @@ pub fn remove_paths_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     objs: &[&Path],
     recursive: bool,
-) -> vfsi_core::VecResult<()> {
+) -> vfsi_core::EachResult<()> {
     backend.remove_paths_with_options_impl(
         objs,
         if recursive {
@@ -25,7 +25,7 @@ pub fn remove_paths_impl_default<F: VectorBackend + ?Sized>(
 
 // Normalize one native unit stage before consuming any of its payloads.
 fn directory_stage_results(
-    result: vfsi_core::VecResult<()>,
+    result: vfsi_core::EachResult<()>,
     count: usize,
 ) -> Vec<vfsi_core::OpResult<()>> {
     use vfsi_core::OpError;
@@ -46,7 +46,7 @@ fn directory_stage_results(
     results
 }
 
-fn removal_stage(result: vfsi_core::VecResult<()>, count: usize) -> vfsi_core::OpResult<()> {
+fn removal_stage(result: vfsi_core::EachResult<()>, count: usize) -> vfsi_core::OpResult<()> {
     use vfsi_core::{FailureState, OpError};
     let mut failure: Option<OpError> = None;
     for result in directory_stage_results(result, count) {
@@ -81,7 +81,7 @@ pub fn remove_paths_with_options_impl_default<F: VectorBackend + ?Sized>(
     objs: &[&Path],
     mode: vfsi_core::api::RemoveMode,
     options: RemoveOptions,
-) -> vfsi_core::VecResult<()> {
+) -> vfsi_core::EachResult<()> {
     remove_paths_using(backend, objs, mode, options, remove_directory_root)
 }
 
@@ -93,7 +93,7 @@ pub fn remove_paths_using<F: VectorBackend + ?Sized>(
     mode: vfsi_core::api::RemoveMode,
     options: RemoveOptions,
     mut remove_directory_root: impl FnMut(&mut F, &Path, bool) -> vfsi_core::OpResult<()>,
-) -> vfsi_core::VecResult<()> {
+) -> vfsi_core::EachResult<()> {
     use vfsi_core::{FailureState, OpError, api::RemoveMode};
     if objs.is_empty() {
         return Ok(Vec::new());
@@ -317,7 +317,7 @@ fn remove_directory_root<F: VectorBackend + ?Sized>(
 pub fn vopen_dirs_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     paths: &[&Path],
-) -> vfsi_core::VecResult<VfDir> {
+) -> vfsi_core::EachResult<VfDir> {
     use vfsi_core::OpError;
     if paths.is_empty() {
         return Ok(Vec::new());
@@ -363,7 +363,7 @@ pub fn vopen_dirs_impl_default<F: VectorBackend + ?Sized>(
 pub fn open_dir_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     path: &Path,
-) -> VfResult<VfDir> {
+) -> IoResult<VfDir> {
     vfsi_core::internal::collect_vec_result(backend.vopen_dirs_impl(&[path]), 1)
         .map_err(vfsi_core::IndexedError::into_cause)
         .map(|mut dirs| dirs.remove(0))
@@ -372,7 +372,7 @@ pub fn open_dir_impl_default<F: VectorBackend + ?Sized>(
 pub fn remove_dir_contents_handle_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     dir: &VfDir,
-) -> VfRes {
+) -> IoResult<()> {
     backend.remove_dir_contents_handle_with_options_impl(dir, RemoveOptions::default())
 }
 
@@ -380,7 +380,7 @@ pub fn remove_dir_contents_handle_with_options_impl_default<F: VectorBackend + ?
     backend: &mut F,
     dir: &VfDir,
     options: RemoveOptions,
-) -> VfRes {
+) -> IoResult<()> {
     vfsi_core::internal::collect_vec_result(
         backend.remove_dir_contents_handles_with_options_impl(&[dir], options),
         1,
@@ -393,7 +393,7 @@ pub fn remove_dir_contents_handles_with_options_impl_default<F: VectorBackend + 
     backend: &mut F,
     dirs: &[&VfDir],
     options: RemoveOptions,
-) -> vfsi_core::VecResult<()> {
+) -> vfsi_core::EachResult<()> {
     use vfsi_core::OpError;
     if dirs.is_empty() {
         return Ok(Vec::new());
@@ -432,14 +432,14 @@ pub fn remove_dir_contents_handles_with_options_impl_default<F: VectorBackend + 
 pub fn close_dir_impl_default<F: VectorBackend + ?Sized>(
     _backend: &mut F,
     _dir: &VfDir,
-) -> VfResult<()> {
+) -> IoResult<()> {
     Ok(())
 }
 
 pub fn remove_dir_contents_path_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     dir: &Path,
-) -> VfRes {
+) -> IoResult<()> {
     backend.remove_dir_contents_path_with_options_impl(dir, RemoveOptions::default())
 }
 
@@ -447,7 +447,7 @@ pub fn remove_dir_contents_path_with_options_impl_default<F: VectorBackend + ?Si
     backend: &mut F,
     dir: &Path,
     options: RemoveOptions,
-) -> VfRes {
+) -> IoResult<()> {
     vfsi_core::internal::collect_vec_result(
         backend.remove_paths_with_options_impl(
             &[dir],
@@ -463,7 +463,7 @@ pub fn remove_dir_contents_path_with_options_impl_default<F: VectorBackend + ?Si
 pub fn ensure_empty_dir_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     dir: &Path,
-) -> VfRes {
+) -> IoResult<()> {
     match backend.mkdir_raw_impl(dir, 0o777) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -490,7 +490,7 @@ pub fn native_remove_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     path: &std::path::Path,
     recursive: bool,
-) -> VfResult<()> {
+) -> IoResult<()> {
     vfsi_core::internal::collect_vec_result(backend.remove_paths_impl(&[path], recursive), 1)
         .map_err(vfsi_core::IndexedError::into_cause)
         .map(|_| ())
@@ -500,7 +500,7 @@ pub fn native_remove_impl_default<F: VectorBackend + ?Sized>(
 pub fn native_remove_dir_contents_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     path: &std::path::Path,
-) -> VfResult<()> {
+) -> IoResult<()> {
     backend
         .remove_dir_contents_path_impl(path)
         .map_err(|error| {
@@ -508,7 +508,7 @@ pub fn native_remove_dir_contents_impl_default<F: VectorBackend + ?Sized>(
         })
 }
 
-pub fn remove_tree<F: VectorBackend + ?Sized>(backend: &mut F, path: &Path) -> VfResult<()> {
+pub fn remove_tree<F: VectorBackend + ?Sized>(backend: &mut F, path: &Path) -> IoResult<()> {
     vfsi_core::internal::collect_vec_result(backend.remove_paths_impl(&[path], true), 1)
         .map_err(vfsi_core::IndexedError::into_cause)
         .map(|_| ())

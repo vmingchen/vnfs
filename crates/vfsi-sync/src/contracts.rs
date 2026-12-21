@@ -68,7 +68,7 @@ fn contract_error(
     }
 }
 
-pub(crate) fn take_single_result<T>(operation: &str, mut results: Vec<T>) -> VfResult<T> {
+pub(crate) fn take_single_result<T>(operation: &str, mut results: Vec<T>) -> IoResult<T> {
     if results.len() != 1 {
         return Err(contract_error(
             operation,
@@ -84,7 +84,7 @@ pub(crate) fn validate_read_results(
     operation: &str,
     requests: &[ReadOp],
     results: &[ReadOutput],
-) -> Result<(), IndexedError> {
+) -> vfsi_core::VResult<()> {
     validate_reads(operation, requests, results, |r| {
         (&r.file, r.offset, r.data.len(), r.eof)
     })
@@ -94,13 +94,13 @@ pub(crate) fn validate_read_into_results(
     operation: &str,
     requests: &[ReadOp],
     results: &[ReadIntoResult],
-) -> Result<(), IndexedError> {
+) -> vfsi_core::VResult<()> {
     validate_reads(operation, requests, results, |r| {
         (&r.file, r.offset, r.bytes_read, r.eof)
     })
 }
 
-fn validate_count(operation: &str, requests: usize, results: usize) -> Result<(), IndexedError> {
+fn validate_count(operation: &str, requests: usize, results: usize) -> vfsi_core::VResult<()> {
     if results != requests {
         return Err(contract_error(
             operation,
@@ -116,7 +116,7 @@ fn validate_reads<T>(
     requests: &[ReadOp],
     results: &[T],
     fields: impl Fn(&T) -> (&FileOperand, u64, usize, bool),
-) -> Result<(), IndexedError> {
+) -> vfsi_core::VResult<()> {
     validate_count(operation, requests.len(), results.len())?;
     for (index, (request, result)) in requests.iter().zip(results).enumerate() {
         let (file, offset, bytes_read, eof) = fields(result);
@@ -175,7 +175,7 @@ pub(crate) fn validate_write_results(
     operation: &str,
     requests: &[WriteOp<&FileOperand, &[u8]>],
     results: &[WriteOutput],
-) -> Result<(), IndexedError> {
+) -> vfsi_core::VResult<()> {
     validate_count(operation, requests.len(), results.len())?;
     for (index, (request, result)) in requests.iter().zip(results).enumerate() {
         if result.file != *request.file() {

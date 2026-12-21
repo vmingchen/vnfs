@@ -59,7 +59,7 @@ mod posix;
 mod removal;
 pub use posix::{PosixIo, backend, connect};
 
-fn checked_offset(base: u64, delta: u64, _index: usize) -> VfResult<u64> {
+fn checked_offset(base: u64, delta: u64, _index: usize) -> IoResult<u64> {
     base.checked_add(delta)
         .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))
 }
@@ -139,7 +139,7 @@ struct LocalOpen {
 }
 
 impl LocalOpen {
-    fn identity(&self) -> std::io::Result<(u64, u64)> {
+    fn identity(&self) -> IoResult<(u64, u64)> {
         if let Some(identity) = self.identity.get() {
             return Ok(identity);
         }
@@ -201,12 +201,12 @@ impl std::ops::Deref for AnchoredPath {
 /// Open a Linux O_PATH handle within an already opened root directory.
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
-pub fn open_rooted_path(root: &File, path: &Path, directory: bool) -> VfResult<File> {
+pub fn open_rooted_path(root: &File, path: &Path, directory: bool) -> IoResult<File> {
     open_rooted_path_with_flags(root, path, if directory { libc::O_DIRECTORY } else { 0 })
 }
 
 #[cfg(target_os = "linux")]
-fn open_rooted_path_with_flags(root: &File, path: &Path, flags: i32) -> VfResult<File> {
+fn open_rooted_path_with_flags(root: &File, path: &Path, flags: i32) -> IoResult<File> {
     #[repr(C)]
     struct OpenHow {
         flags: u64,
@@ -285,7 +285,7 @@ impl PinnedStreamReads<'_> {
         &mut self,
         indices: &[usize],
         reads: &mut [ReadOp],
-    ) -> Result<Vec<ReadOutput>, vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<Vec<ReadOutput>> {
         use vfsi_core::{IndexedError, internal::collect_vec_result};
         for (slot, (&index, read)) in indices.iter().zip(reads.iter_mut()).enumerate() {
             let prepared = if !self.live[index] {
@@ -340,7 +340,7 @@ impl Drop for PinnedStreamReads<'_> {
 impl PosixBackend {
     /// Inspect the casefold flag on a rooted directory when Linux reports it.
     #[doc(hidden)]
-    pub fn directory_ignores_case(&self, path: &Path) -> VfResult<bool> {
+    pub fn directory_ignores_case(&self, path: &Path) -> IoResult<bool> {
         #[cfg(target_os = "linux")]
         {
             const FS_CASEFOLD_FL: libc::c_int = 0x40000000;
@@ -372,7 +372,7 @@ impl PosixBackend {
         &mut self,
         files: &[FileOperand],
         directories: Option<bool>,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         Ok(files
             .iter()
@@ -414,7 +414,7 @@ impl PosixBackend {
 
     /// Hold the entire directory, resolving every component in one no-symlink
     /// openat2. Reading through its procfs descriptor closes validation races.
-    fn strict_directory_path(&self, dir: &Path) -> VfResult<AnchoredPath> {
+    fn strict_directory_path(&self, dir: &Path) -> IoResult<AnchoredPath> {
         #[cfg(target_os = "linux")]
         {
             #[repr(C)]
@@ -477,7 +477,7 @@ impl PosixBackend {
         seconds: i64,
         nanoseconds: u32,
         _index: usize,
-    ) -> VfResult<std::time::SystemTime> {
+    ) -> IoResult<std::time::SystemTime> {
         if nanoseconds >= 1_000_000_000 {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -492,7 +492,7 @@ impl PosixBackend {
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
     }
 
-    fn getattr_one_impl(&mut self, a: &mut VfAttrs, _i: usize, follow: bool) -> VfRes {
+    fn getattr_one_impl(&mut self, a: &mut VfAttrs, _i: usize, follow: bool) -> IoResult<()> {
         if let FileOperand::Fd(fd) = &a.file {
             let open = self
                 .open_files
@@ -546,7 +546,7 @@ impl PosixBackend {
     }
 
     #[cfg(target_os = "linux")]
-    fn statfs_one_impl(&self, file: &FileOperand, index: usize) -> VfResult<FilesystemStats> {
+    fn statfs_one_impl(&self, file: &FileOperand, index: usize) -> IoResult<FilesystemStats> {
         use std::os::fd::AsRawFd;
         let anchored;
         let fd = if let FileOperand::Fd(fd) = file {
@@ -582,7 +582,7 @@ impl PosixBackend {
     }
 
     /// Open an existing directory with an explicit synchronous executor.
-    pub fn new(root: PathBuf, engine: impl io::DescriptorIo + 'static) -> VfResult<Self> {
+    pub fn new(root: PathBuf, engine: impl io::DescriptorIo + 'static) -> IoResult<Self> {
         let root_error = |error: std::io::Error| {
             vfsi_core::internal::errors::with_context(error, "connect", &root)
         };
@@ -628,19 +628,19 @@ impl PosixBackend {
     }
 
     #[cfg(feature = "test-faults")]
-    fn inject_open_fault(&self, point: OpenFaultPoint) -> VfResult<()> {
+    fn inject_open_fault(&self, point: OpenFaultPoint) -> IoResult<()> {
         self.fault_injector
             .as_ref()
             .map_or(Ok(()), |injector| injector.check(&point))
     }
 
-    fn insert_open_file(&mut self, open: LocalOpen) -> VfResult<Fd> {
+    fn insert_open_file(&mut self, open: LocalOpen) -> IoResult<Fd> {
         vfsi_core::insert_fd_unreserved(&mut self.next_fd, &mut self.open_files, open, |fd| {
             self.closed_after_error.contains(&fd)
         })
     }
 
-    fn close_file(file: File) -> VfResult<()> {
+    fn close_file(file: File) -> IoResult<()> {
         let fd = file.into_raw_fd();
         // SAFETY: into_raw_fd transferred sole ownership. Never retry close,
         // even on EINTR, since another thread can already have reused fd.
@@ -689,7 +689,7 @@ impl PosixBackend {
     /// objects and verifying the parent for paths that do not exist yet.
     /// Dangling symlinks are resolved one level at a time so an external
     /// target is refused even when it does not exist.
-    fn real_path(&self, p: &Path) -> VfResult<AnchoredPath> {
+    fn real_path(&self, p: &Path) -> IoResult<AnchoredPath> {
         self.real_path_depth(p, 0)
     }
 
@@ -697,7 +697,7 @@ impl PosixBackend {
     /// component untouched. This is used by lstat/unlink/readlink/rename so a
     /// final symlink is operated on, while a symlink in a parent directory
     /// can never redirect the operation outside the configured root.
-    fn no_follow_path(&self, p: &Path) -> VfResult<AnchoredPath> {
+    fn no_follow_path(&self, p: &Path) -> IoResult<AnchoredPath> {
         #[cfg(target_os = "linux")]
         {
             self.no_follow_path_linux(p)
@@ -709,7 +709,7 @@ impl PosixBackend {
     }
 
     #[cfg(any(not(target_os = "linux"), test))]
-    fn no_follow_path_fallback(&self, p: &Path) -> VfResult<AnchoredPath> {
+    fn no_follow_path_fallback(&self, p: &Path) -> IoResult<AnchoredPath> {
         let relative = p
             .strip_prefix(&self.root)
             .map_err(|_| std::io::Error::from_raw_os_error((ERR_ACCES) as i32))?;
@@ -770,7 +770,7 @@ impl PosixBackend {
         cursor: Option<DirPageCursor>,
         page_size: usize,
         symlinks: vfsi_sync::backend::DirectorySymlinkPolicy,
-    ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         #[cfg(test)]
         self.directory_page_sizes.push(page_size);
         if page_size == 0 {
@@ -814,7 +814,7 @@ impl PosixBackend {
 
     /// Pin a directory for enumeration and entry metadata. Parents may
     /// resolve within the root, with an explicit final-component policy.
-    fn open_listing_directory(&self, p: &Path, follow_final: bool) -> VfResult<AnchoredPath> {
+    fn open_listing_directory(&self, p: &Path, follow_final: bool) -> IoResult<AnchoredPath> {
         #[cfg(target_os = "linux")]
         let fd = {
             #[repr(C)]
@@ -911,7 +911,7 @@ impl PosixBackend {
     }
 
     #[cfg(target_os = "linux")]
-    fn no_follow_path_linux(&self, p: &Path) -> VfResult<AnchoredPath> {
+    fn no_follow_path_linux(&self, p: &Path) -> IoResult<AnchoredPath> {
         let relative = p
             .strip_prefix(&self.root)
             .map_err(|_| std::io::Error::from_raw_os_error((ERR_ACCES) as i32))?;
@@ -934,7 +934,7 @@ impl PosixBackend {
         })
     }
 
-    fn real_path_depth(&self, p: &Path, depth: usize) -> VfResult<AnchoredPath> {
+    fn real_path_depth(&self, p: &Path, depth: usize) -> IoResult<AnchoredPath> {
         if depth > 40 {
             return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
         }
@@ -1014,7 +1014,7 @@ impl PosixBackend {
         mode: u32,
         directory_only: bool,
         _index: usize,
-    ) -> VfResult<()> {
+    ) -> IoResult<()> {
         #[cfg(target_os = "linux")]
         {
             // O_PATH allows chmod of files that grant no read access. With
@@ -1129,7 +1129,7 @@ impl PosixBackend {
     }
 
     /// The real path a `FileOperand` refers to.
-    fn tcfile_path(&self, f: &FileOperand) -> VfResult<PathBuf> {
+    fn tcfile_path(&self, f: &FileOperand) -> IoResult<PathBuf> {
         match f {
             FileOperand::Fd(fd) => {
                 let open = self
@@ -1147,7 +1147,7 @@ impl PosixBackend {
         }
     }
 
-    fn resolve_offset(&self, file: &FileOperand, off: VfOffset, len: u64) -> VfResult<u64> {
+    fn resolve_offset(&self, file: &FileOperand, off: VfOffset, len: u64) -> IoResult<u64> {
         match off {
             VfOffset::At(offset) => Ok(offset),
             VfOffset::Cur => match file.fd() {
@@ -1167,7 +1167,7 @@ impl PosixBackend {
         }
     }
 
-    fn xattr_result(result: libc::ssize_t) -> VfResult<bool> {
+    fn xattr_result(result: libc::ssize_t) -> IoResult<bool> {
         #[cfg(test)]
         if let Some(errno) = XATTR_QUERY_ERROR.with(std::cell::Cell::take) {
             return Err(std::io::Error::from_raw_os_error(errno));
@@ -1180,7 +1180,7 @@ impl PosixBackend {
     }
 
     /// Whether the anchored object has at least one extended attribute.
-    fn has_xattr(path: &AnchoredPath) -> VfResult<bool> {
+    fn has_xattr(path: &AnchoredPath) -> IoResult<bool> {
         #[cfg(test)]
         XATTR_QUERY_COUNT.with(|count| count.set(count.get() + 1));
         let cpath = cstring_from_bytes(path_bytes(path.as_ref()))
@@ -1197,7 +1197,7 @@ impl PosixBackend {
         Self::xattr_result(result)
     }
 
-    fn has_xattr_fd(fd: std::os::fd::RawFd) -> VfResult<bool> {
+    fn has_xattr_fd(fd: std::os::fd::RawFd) -> IoResult<bool> {
         // SAFETY: the path/descriptor is live; a null buffer with size zero requests
         // the xattr list size without writing memory.
         let result = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0) };
@@ -1209,7 +1209,7 @@ impl PosixBackend {
         a: &mut VfAttrs,
         path: Option<&AnchoredPath>,
         md: &std::fs::Metadata,
-    ) -> VfResult<()> {
+    ) -> IoResult<()> {
         let ft = md.file_type();
         a.ftype = if ft.is_dir() {
             VfType::Directory
@@ -1296,7 +1296,7 @@ impl PosixBackend {
         path: &Path,
         name: &std::ffi::OsStr,
         masks: AttrMask,
-    ) -> VfResult<VfAttrs> {
+    ) -> IoResult<VfAttrs> {
         let real = AnchoredPath {
             path: parent.join(name),
             anchor: None, // the borrowed parent owns the live directory anchor
@@ -1312,7 +1312,7 @@ impl PosixBackend {
         Ok(attrs)
     }
 
-    fn ownership_ids(a: &VfAttrs, _index: usize) -> VfResult<(Option<u32>, Option<u32>)> {
+    fn ownership_ids(a: &VfAttrs, _index: usize) -> IoResult<(Option<u32>, Option<u32>)> {
         let uid = a.masks.contains(AttrMask::UID).then_some(a.uid);
         let gid = a.masks.contains(AttrMask::GID).then_some(a.gid);
         if uid == Some(u32::MAX) || gid == Some(u32::MAX) {
@@ -1321,7 +1321,7 @@ impl PosixBackend {
         Ok((uid, gid))
     }
 
-    fn chown_path(a: &VfAttrs, path: &AnchoredPath, follow: bool, index: usize) -> VfResult<()> {
+    fn chown_path(a: &VfAttrs, path: &AnchoredPath, follow: bool, index: usize) -> IoResult<()> {
         if !a.masks.intersects(AttrMask::UID | AttrMask::GID) {
             return Ok(());
         }
@@ -1343,8 +1343,8 @@ impl PosixBackend {
         file: &File,
         a: &VfAttrs,
         i: usize,
-        before_permissions: impl FnOnce() -> VfResult<()>,
-    ) -> VfResult<()> {
+        before_permissions: impl FnOnce() -> IoResult<()>,
+    ) -> IoResult<()> {
         if a.masks.contains(AttrMask::SIZE) {
             file.set_len(a.size)?;
         }
@@ -1389,7 +1389,7 @@ impl PosixBackend {
         Ok(())
     }
 
-    fn setattr_one(&mut self, a: &VfAttrs, i: usize) -> VfResult<()> {
+    fn setattr_one(&mut self, a: &VfAttrs, i: usize) -> IoResult<()> {
         if let FileOperand::Fd(fd) = &a.file {
             let open = self
                 .open_files
@@ -1409,7 +1409,7 @@ impl PosixBackend {
     }
 
     #[cfg(target_os = "linux")]
-    fn pin_setattr_leaf(path: &AnchoredPath) -> VfResult<AnchoredPath> {
+    fn pin_setattr_leaf(path: &AnchoredPath) -> IoResult<AnchoredPath> {
         // O_PATH needs no read access and never waits for a FIFO peer.
         let anchor = OpenOptions::new()
             .read(true)
@@ -1426,7 +1426,7 @@ impl PosixBackend {
     }
 
     #[cfg(target_os = "linux")]
-    fn set_times_path(a: &VfAttrs, path: &AnchoredPath, index: usize) -> VfResult<()> {
+    fn set_times_path(a: &VfAttrs, path: &AnchoredPath, index: usize) -> IoResult<()> {
         let leaf = path
             .nofollow_on_open
             .then(|| Self::pin_setattr_leaf(path))
@@ -1472,7 +1472,7 @@ impl PosixBackend {
         i: usize,
         path: &AnchoredPath,
         follow: bool,
-    ) -> VfResult<()> {
+    ) -> IoResult<()> {
         if a.masks.contains(AttrMask::SIZE) {
             let mut options = OpenOptions::new();
             // Metadata updates must not wait for a FIFO peer. Retain the
@@ -1565,7 +1565,7 @@ impl PosixBackend {
             .collect()
     }
 
-    fn regular_io_path(&self, file: &FileOperand) -> VfResult<PathBuf> {
+    fn regular_io_path(&self, file: &FileOperand) -> IoResult<PathBuf> {
         let path = self.vf_path(file)?;
         if file.path().is_some_and(vfsi_core::path::requires_directory) {
             let errno = if path.as_os_str().is_empty() {
@@ -1648,7 +1648,7 @@ impl PosixBackend {
     }
 
     /// Execute reads while retaining each input's outcome.
-    fn read_results(&mut self, reads: &[ReadOp]) -> vfsi_core::VecResult<ReadOutput> {
+    fn read_results(&mut self, reads: &[ReadOp]) -> vfsi_core::EachResult<ReadOutput> {
         use vfsi_core::{OpError, OpResult};
         if reads.is_empty() {
             return Ok(Vec::new());
@@ -1842,7 +1842,7 @@ impl PosixBackend {
         &mut self,
         reads: &[ReadOp],
         buffers: &mut [&mut [u8]],
-    ) -> vfsi_core::VecResult<ReadIntoResult> {
+    ) -> vfsi_core::EachResult<ReadIntoResult> {
         use vfsi_core::{OpError, OpResult};
         if reads.len() != buffers.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
@@ -1960,7 +1960,7 @@ impl PosixBackend {
         open_files: &'a HashMap<i32, LocalOpen>,
         op: &ReadOp,
         index: usize,
-    ) -> VfResult<(&'a Arc<File>, u64)> {
+    ) -> IoResult<(&'a Arc<File>, u64)> {
         let open = open_files
             .get(&op.file.fd().unwrap())
             .ok_or_else(|| std::io::Error::from_raw_os_error((ERR_EBADF) as i32))?;
@@ -1975,7 +1975,7 @@ impl PosixBackend {
         Ok((file, offset))
     }
 
-    fn readv_one_into(&mut self, op: &ReadOp, buffer: &mut [u8]) -> VfResult<ReadIntoResult> {
+    fn readv_one_into(&mut self, op: &ReadOp, buffer: &mut [u8]) -> IoResult<ReadIntoResult> {
         if op.length != buffer.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -2156,7 +2156,7 @@ impl PosixBackend {
     fn write_results(
         &mut self,
         writes: &[WriteOp<&FileOperand, &[u8]>],
-    ) -> vfsi_core::VecResult<WriteOutput> {
+    ) -> vfsi_core::EachResult<WriteOutput> {
         use vfsi_core::{IoProgress, OpError, OpResult};
         if writes.is_empty() {
             return Ok(Vec::new());
@@ -2264,7 +2264,7 @@ impl PosixBackend {
         Ok(writes.iter().map(|write| self.writev_one(*write)).collect())
     }
 
-    fn check_mutating_open(&self, flags: i32) -> VfResult<()> {
+    fn check_mutating_open(&self, flags: i32) -> IoResult<()> {
         let mutates = flags & (libc::O_CREAT | libc::O_TRUNC) != 0;
         #[cfg(target_os = "linux")]
         let mutates = mutates || flags & libc::O_TMPFILE == libc::O_TMPFILE;
@@ -2281,7 +2281,7 @@ impl PosixBackend {
         max_count: usize,
         recursive: bool,
         out: &mut Vec<VfAttrs>,
-    ) -> VfRes {
+    ) -> IoResult<()> {
         if max_count != 0 && out.len() >= max_count {
             return Ok(());
         }
@@ -2317,7 +2317,7 @@ impl PosixBackend {
         dir: &Path,
         masks: AttrMask,
         budget: &mut vfsi_core::internal::TraversalBudget,
-    ) -> VfResult<Vec<VfAttrs>> {
+    ) -> IoResult<Vec<VfAttrs>> {
         vfsi_sync::backend::helpers::collect_streamed_directory_entries_with(
             dir,
             budget,
@@ -2333,7 +2333,7 @@ impl PosixBackend {
         max_entries: usize,
         follow_final: bool,
         cb: &mut dyn FnMut(&VfAttrs) -> bool,
-    ) -> VfRes {
+    ) -> IoResult<()> {
         let p = self.open_listing_directory(&self.resolve(dir), follow_final)?;
         let entries = std::fs::read_dir(&p)?;
         let limit = if max_entries == 0 {
@@ -2355,7 +2355,7 @@ impl PosixBackend {
 
     /// Copy extents and retain the actual byte count for each file.
     #[doc(hidden)]
-    pub fn copy_data_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<u64> {
+    pub fn copy_data_with_counts(&mut self, pairs: &[ExtentPair]) -> vfsi_core::EachResult<u64> {
         Ok(pairs.iter().map(|pair| self.copy_extent(pair)).collect())
     }
 
@@ -2371,7 +2371,7 @@ impl PosixBackend {
         self.io
             .check_write_admission()
             .map_err(vfsi_core::OpError::not_attempted)?;
-        let (src, dst, length, _kernel_len) = (|| -> VfResult<_> {
+        let (src, dst, length, _kernel_len) = (|| -> IoResult<_> {
             let dp = self.real_path(&self.resolve(&p.dst_path))?;
             // A FIFO must not stall the whole copy vector waiting for a peer.
             let open_flags = |path: &AnchoredPath| {
@@ -2541,14 +2541,14 @@ impl HandleBackend for PosixBackend {
         &self,
         roots: &[vfsi_core::internal::TransferRoot<'_>],
         max_path_bytes: usize,
-    ) -> std::result::Result<(), vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         transfer_mounts::check(&self.root_dir, roots, max_path_bytes)
     }
 
     fn open_object_ref(
         &self,
         file: &FileOperand,
-    ) -> VfResult<Option<vfsi_sync::backend::OpenObjectRef<'_>>> {
+    ) -> IoResult<Option<vfsi_sync::backend::OpenObjectRef<'_>>> {
         let fd = file
             .fd()
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
@@ -2567,7 +2567,7 @@ impl HandleBackend for PosixBackend {
         &mut self,
         files: &[FileOperand],
         mode: vfsi_core::api::SyncMode,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         let mut prepared = Vec::with_capacity(files.len());
         let mut rejected = Vec::new();
@@ -2604,7 +2604,7 @@ impl HandleBackend for PosixBackend {
     }
 
     #[cfg(target_os = "linux")]
-    fn vstatfs_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<FilesystemStats> {
+    fn vstatfs_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<FilesystemStats> {
         Ok(self.statfs_results(files).collect())
     }
 
@@ -2641,7 +2641,7 @@ impl HandleBackend for PosixBackend {
         pathname: &Path,
         flags: i32,
         mode: u32,
-    ) -> VfResult<FileOperand> {
+    ) -> IoResult<FileOperand> {
         use libc::O_CREAT;
         self.check_mutating_open(flags)?;
         if path_bytes(pathname).contains(&0) {
@@ -2727,7 +2727,7 @@ impl HandleBackend for PosixBackend {
         Ok(FileOperand::from_fd(fd))
     }
 
-    fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
+    fn vclose_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         Ok(files
             .iter()
             .enumerate()
@@ -2735,18 +2735,18 @@ impl HandleBackend for PosixBackend {
             .collect())
     }
 
-    fn close_deferred(&mut self, file: &FileOperand) -> VfResult<()> {
+    fn close_deferred(&mut self, file: &FileOperand) -> IoResult<()> {
         // The shared cleanup queue retains failed requests for another drain.
         self.close_one(file, Some(0))
             .map_err(vfsi_core::OpError::into_cause)
     }
 
-    fn close_impl(&mut self, file: &FileOperand) -> VfResult<()> {
+    fn close_impl(&mut self, file: &FileOperand) -> IoResult<()> {
         self.close_one(file, None)
             .map_err(vfsi_core::OpError::into_cause)
     }
 
-    fn chdir(&mut self, path: &Path) -> VfResult<()> {
+    fn chdir(&mut self, path: &Path) -> IoResult<()> {
         let p = self.real_path(&self.resolve(path))?;
         // Looking up "." requires search access to the directory itself,
         // without requiring permission to read its entries.
@@ -2759,7 +2759,7 @@ impl HandleBackend for PosixBackend {
         Path::new("/").join(&self.cwd)
     }
 
-    fn seek_raw_impl(&mut self, tcf: &FileOperand, offset: i64, whence: SeekFrom) -> VfResult<i64> {
+    fn seek_raw_impl(&mut self, tcf: &FileOperand, offset: i64, whence: SeekFrom) -> IoResult<i64> {
         let fd = tcf
             .fd()
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
@@ -2777,41 +2777,41 @@ impl HandleBackend for PosixBackend {
         open.cur_offset = new as u64;
         Ok(new)
     }
-    fn read_file_impl(&mut self, file: &FileOperand, max_bytes: usize) -> VfResult<Vec<u8>> {
+    fn read_file_impl(&mut self, file: &FileOperand, max_bytes: usize) -> IoResult<Vec<u8>> {
         vfsi_sync::backend::helpers::native_read_file_impl_default(self, file, max_bytes)
     }
-    fn open_impl(&mut self, request: &OpenOp) -> VfResult<FileOperand> {
+    fn open_impl(&mut self, request: &OpenOp) -> IoResult<FileOperand> {
         vfsi_sync::backend::helpers::native_open_impl_default(self, request)
     }
-    fn read_impl(&mut self, request: &ReadOp) -> VfResult<ReadOutput> {
+    fn read_impl(&mut self, request: &ReadOp) -> IoResult<ReadOutput> {
         vfsi_sync::backend::helpers::native_read_impl_default(self, request)
     }
-    fn read_into_impl(&mut self, request: &ReadOp, buffer: &mut [u8]) -> VfResult<ReadIntoResult> {
+    fn read_into_impl(&mut self, request: &ReadOp, buffer: &mut [u8]) -> IoResult<ReadIntoResult> {
         vfsi_sync::backend::helpers::native_read_into_impl_default(self, request, buffer)
     }
-    fn write_impl(&mut self, request: WriteOp<&FileOperand, &[u8]>) -> VfResult<WriteOutput> {
+    fn write_impl(&mut self, request: WriteOp<&FileOperand, &[u8]>) -> IoResult<WriteOutput> {
         vfsi_sync::backend::helpers::native_write_impl_default(self, request)
     }
-    fn seek_impl(&mut self, file: &FileOperand, position: std::io::SeekFrom) -> VfResult<u64> {
+    fn seek_impl(&mut self, file: &FileOperand, position: std::io::SeekFrom) -> IoResult<u64> {
         vfsi_sync::backend::helpers::native_seek_impl_default(self, file, position)
     }
     fn metadata_impl(
         &mut self,
         target: Target<'_, FileOperand>,
         options: vfsi_core::api::AttrsOptions,
-    ) -> VfResult<VfAttrs> {
+    ) -> IoResult<VfAttrs> {
         vfsi_sync::backend::helpers::native_metadata_impl_default(self, target, options)
     }
     fn set_attributes_impl(
         &mut self,
         update: &SetAttrsOp<Target<'_, FileOperand>>,
-    ) -> VfResult<()> {
+    ) -> IoResult<()> {
         vfsi_sync::backend::helpers::native_set_attributes_impl_default(self, update)
     }
     fn vsetattrs_impl(
         &mut self,
         updates: &[SetAttrsOp<Target<'_, FileOperand>>],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         vfsi_sync::backend::helpers::vsetattrs_typed_default(self, updates)
     }
 }
@@ -2821,7 +2821,7 @@ impl VectorBackend for PosixBackend {
         libc::O_NONBLOCK
     }
 
-    fn before_open_cleanup(&mut self, _index: usize, _file: &FileOperand) -> VfResult<()> {
+    fn before_open_cleanup(&mut self, _index: usize, _file: &FileOperand) -> IoResult<()> {
         #[cfg(feature = "test-faults")]
         self.inject_open_fault(OpenFaultPoint::BeforeCleanup { index: _index })?;
         Ok(())
@@ -2832,7 +2832,7 @@ impl VectorBackend for PosixBackend {
         paths: &[&Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_core::VecResult<FileOperand> {
+    ) -> vfsi_core::EachResult<FileOperand> {
         use vfsi_core::OpError;
         if paths.len() != flags.len() || paths.len() != modes.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
@@ -2872,7 +2872,7 @@ impl VectorBackend for PosixBackend {
         chunk_size: usize,
         memory_limit: usize,
         cb: &mut ReadStreamCallback<'_>,
-    ) -> Result<(), vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         let batch = self.io.path_read_batch_size();
         let chunk = |pending: usize| match batch {
             Some(batch) => {
@@ -2927,7 +2927,7 @@ impl VectorBackend for PosixBackend {
         &mut self,
         files: &[FileOperand],
         options: ReadAllOptions,
-    ) -> vfsi_core::VecResult<Vec<u8>> {
+    ) -> vfsi_core::EachResult<Vec<u8>> {
         use vfsi_core::{FailureState, IoProgress, OpError};
         if !files.iter().any(Self::is_path_read) {
             return vfsi_sync::backend::helpers::vread_all_with_options_impl_default(
@@ -3005,7 +3005,7 @@ impl VectorBackend for PosixBackend {
         Ok(output)
     }
 
-    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_core::VecResult<ReadOutput> {
+    fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_core::EachResult<ReadOutput> {
         self.read_results(reads)
     }
 
@@ -3013,18 +3013,18 @@ impl VectorBackend for PosixBackend {
         &mut self,
         reads: &[ReadOp],
         buffers: &mut [&mut [u8]],
-    ) -> vfsi_core::VecResult<ReadIntoResult> {
+    ) -> vfsi_core::EachResult<ReadIntoResult> {
         self.read_into_results(reads, buffers)
     }
 
     fn vwrite_impl(
         &mut self,
         writes: &[WriteOp<&FileOperand, &[u8]>],
-    ) -> vfsi_core::VecResult<WriteOutput> {
+    ) -> vfsi_core::EachResult<WriteOutput> {
         self.write_results(writes)
     }
 
-    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::EachResult<()> {
         Ok(self.getattr_results(attrs, true).collect())
     }
 
@@ -3033,17 +3033,17 @@ impl VectorBackend for PosixBackend {
         parent: &Path,
         name: &std::ffi::OsStr,
         fields: AttrMask,
-    ) -> VfResult<Option<VfAttrs>> {
+    ) -> IoResult<Option<VfAttrs>> {
         let anchor = self.strict_directory_path(parent)?;
         self.directory_entry_attrs(&anchor, &parent.join(name), name, fields)
             .map(Some)
     }
 
-    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::EachResult<()> {
         Ok(self.getattr_results(attrs, false).collect())
     }
 
-    fn vsetattrs_raw_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vsetattrs_raw_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         Ok(attrs
             .iter()
             .enumerate()
@@ -3055,7 +3055,7 @@ impl VectorBackend for PosixBackend {
             .collect())
     }
 
-    fn vsetattrs_raw_nofollow_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vsetattrs_raw_nofollow_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         Ok(attrs
             .iter()
             .enumerate()
@@ -3113,7 +3113,7 @@ impl VectorBackend for PosixBackend {
         masks: AttrMask,
         max_count: usize,
         recursive: bool,
-    ) -> VfResult<Vec<VfAttrs>> {
+    ) -> IoResult<Vec<VfAttrs>> {
         let mut out = Vec::new();
         self.listdir_rec(dir, masks, max_count, recursive, &mut out)?;
         Ok(out)
@@ -3127,7 +3127,7 @@ impl VectorBackend for PosixBackend {
         page_size: usize,
         _max_entries: usize,
         follow_symlinks: bool,
-    ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         self.read_directory_page(dir, masks, cursor, page_size, follow_symlinks.into())
     }
 
@@ -3139,7 +3139,7 @@ impl VectorBackend for PosixBackend {
         page_size: usize,
         _max_entries: usize,
         symlinks: vfsi_sync::backend::DirectorySymlinkPolicy,
-    ) -> vfsi_core::VecResult<BackendDirectoryPage> {
+    ) -> vfsi_core::EachResult<BackendDirectoryPage> {
         vfsi_sync::backend::helpers::collect_directory_pages(
             dirs,
             cursors,
@@ -3154,7 +3154,7 @@ impl VectorBackend for PosixBackend {
         masks: AttrMask,
         budget: &mut vfsi_core::internal::TraversalBudget,
         budget_operation: Option<&'static str>,
-    ) -> VfResult<Vec<VfAttrs>> {
+    ) -> IoResult<Vec<VfAttrs>> {
         vfsi_sync::backend::helpers::collect_streamed_directory_entries(
             self,
             dir,
@@ -3170,11 +3170,11 @@ impl VectorBackend for PosixBackend {
         masks: AttrMask,
         max_entries: usize,
         cb: &mut dyn FnMut(&VfAttrs) -> bool,
-    ) -> VfRes {
+    ) -> IoResult<()> {
         self.visit_listing_directory(dir, masks, max_entries, false, cb)
     }
 
-    fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::VecResult<()> {
+    fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::EachResult<()> {
         self.vrename_with_options_impl(pairs, vfsi_core::api::RenameMode::Replace)
     }
 
@@ -3182,7 +3182,7 @@ impl VectorBackend for PosixBackend {
         &mut self,
         pairs: &[(FileOperand, FileOperand)],
         options: vfsi_core::api::RenameMode,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         #[cfg(not(target_os = "linux"))]
         if options != vfsi_core::api::RenameMode::Replace && !pairs.is_empty() {
@@ -3283,7 +3283,7 @@ impl VectorBackend for PosixBackend {
             .collect())
     }
 
-    fn vopen_dirs_impl(&mut self, paths: &[&Path]) -> vfsi_core::VecResult<VfDir> {
+    fn vopen_dirs_impl(&mut self, paths: &[&Path]) -> vfsi_core::EachResult<VfDir> {
         Ok(paths
             .iter()
             .map(|path| {
@@ -3293,7 +3293,7 @@ impl VectorBackend for PosixBackend {
             .collect())
     }
 
-    fn close_dir_impl(&mut self, dir: &VfDir) -> VfResult<()> {
+    fn close_dir_impl(&mut self, dir: &VfDir) -> IoResult<()> {
         let fd = self.removal_fd(dir)?;
         self.open_dirs.remove(&fd);
         Ok(())
@@ -3303,7 +3303,7 @@ impl VectorBackend for PosixBackend {
         &mut self,
         dirs: &[&VfDir],
         options: RemoveOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if dirs.is_empty() {
             return Ok(Vec::new());
         }
@@ -3325,7 +3325,7 @@ impl VectorBackend for PosixBackend {
         paths: &[&Path],
         mode: vfsi_core::api::RemoveMode,
         options: vfsi_core::RemoveOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::api::RemoveMode;
         if matches!(mode, RemoveMode::File | RemoveMode::Directory) && options == Default::default()
         {
@@ -3356,11 +3356,11 @@ impl VectorBackend for PosixBackend {
         )
     }
 
-    fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::VecResult<()> {
+    fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         self.remove_entries(files, None)
     }
 
-    fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> vfsi_core::VecResult<()> {
+    fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         Ok(dirs
             .iter()
@@ -3400,7 +3400,7 @@ impl VectorBackend for PosixBackend {
         &mut self,
         oldpaths: &[&Path],
         newpaths: &[&Path],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if oldpaths.len() != newpaths.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -3421,7 +3421,7 @@ impl VectorBackend for PosixBackend {
             .collect())
     }
 
-    fn vreadlink_impl(&mut self, paths: &[&Path]) -> vfsi_core::VecResult<Vec<u8>> {
+    fn vreadlink_impl(&mut self, paths: &[&Path]) -> vfsi_core::EachResult<Vec<u8>> {
         Ok(paths
             .iter()
             .map(|path| {
@@ -3444,7 +3444,7 @@ impl VectorBackend for PosixBackend {
         &mut self,
         oldpaths: &[&Path],
         newpaths: &[&Path],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if oldpaths.len() != newpaths.len() {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
@@ -3471,7 +3471,7 @@ impl VectorBackend for PosixBackend {
             .collect())
     }
 
-    fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VecResult<()> {
+    fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::EachResult<()> {
         self.copy_data_with_counts(pairs).map(|results| {
             results
                 .into_iter()
@@ -3484,7 +3484,7 @@ impl VectorBackend for PosixBackend {
         &mut self,
         pairs: &[ExtentPair],
         options: CopyOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if options.follow_source_symlinks() {
             return self.vcopy_data_impl(pairs);
         }
@@ -3525,7 +3525,7 @@ impl VectorBackend for PosixBackend {
         dst: &Path,
         symlinks: bool,
         _use_server_side_copy: bool,
-    ) -> VfRes {
+    ) -> IoResult<()> {
         vfsi_sync::backend::helpers::copy_tree_batches_with(
             self,
             src_dir,
@@ -3540,7 +3540,7 @@ impl VectorBackend for PosixBackend {
             |error| error,
         )
     }
-    fn remove_tree_preflight(&self, path: &Path) -> VfResult<()> {
+    fn remove_tree_preflight(&self, path: &Path) -> IoResult<()> {
         if self.abs_path(path).as_os_str().is_empty() || vfsi_core::path::terminal_dot(path) {
             Err(std::io::Error::from_raw_os_error(libc::EBUSY))
         } else {
@@ -3548,13 +3548,13 @@ impl VectorBackend for PosixBackend {
         }
     }
 
-    fn before_remove_type(&mut self, _index: usize) -> VfResult<()> {
+    fn before_remove_type(&mut self, _index: usize) -> IoResult<()> {
         #[cfg(feature = "test-faults")]
         self.inject_open_fault(OpenFaultPoint::BeforeRemoveType { index: _index })?;
         Ok(())
     }
 
-    fn vwrite_adb_impl(&mut self, patterns: &[Adb]) -> VfResult<Vec<usize>> {
+    fn vwrite_adb_impl(&mut self, patterns: &[Adb]) -> IoResult<Vec<usize>> {
         if !patterns.is_empty() {
             self.io.check_write_admission()?;
         }
@@ -3602,7 +3602,7 @@ impl VectorBackend for PosixBackend {
 mod contract_tests;
 
 #[cfg(target_os = "linux")]
-fn local_filesystem_stats(fd: std::os::fd::RawFd, _index: usize) -> VfResult<FilesystemStats> {
+fn local_filesystem_stats(fd: std::os::fd::RawFd, _index: usize) -> IoResult<FilesystemStats> {
     // SAFETY: this libc output structure contains C integer fields and is valid when
     // zero-initialized.
     let mut raw: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -3617,7 +3617,7 @@ fn local_filesystem_stats(fd: std::os::fd::RawFd, _index: usize) -> VfResult<Fil
             .map(Some)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))
     };
-    let conf = |name| -> VfResult<Option<u64>> {
+    let conf = |name| -> IoResult<Option<u64>> {
         // SAFETY: libc supplies the calling thread's live errno cell; no reference
         // escapes this operation.
         unsafe {

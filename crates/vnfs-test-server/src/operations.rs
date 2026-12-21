@@ -1,6 +1,7 @@
 use std::ffi::{CStr, CString};
 use std::fs::{File, Metadata};
 use std::io;
+use std::io::Result as IoResult;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::{Arc, RwLock, RwLockWriteGuard};
@@ -39,7 +40,7 @@ impl Words {
         self.0.resize(self.0.len().next_multiple_of(4), 0);
     }
 
-    fn read_data(&mut self, file: &File, offset: u64, size: u64, length: usize) -> io::Result<()> {
+    fn read_data(&mut self, file: &File, offset: u64, size: u64, length: usize) -> IoResult<()> {
         let header = self.0.len();
         self.0.reserve(8 + length.next_multiple_of(4));
         self.0.extend([0; 8]); // eof and opaque length

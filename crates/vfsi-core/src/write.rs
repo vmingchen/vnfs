@@ -128,7 +128,7 @@ impl<T, D, O: From<u64>, P: Default> WriteRequest<T, D, O, P> {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt, VfsiExt, WriteOp, WriteOptions};
-    /// # fn example(fs: &impl Vfsi) -> std::result::Result<(), vfsi_core::IndexedError> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let file = fs.create("/output").map_err(vfsi_core::IndexedError::unattributed)?;
     /// let result = fs.vwrite_ops([WriteOp::at(&file, 0, b"hello")], WriteOptions::new().with_write_all(true));
     /// let close = fs.vclose(vec![file]);

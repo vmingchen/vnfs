@@ -1,5 +1,5 @@
 //! Linux NFS mount discovery and local-to-remote path mapping.
-use crate::Result;
+use crate::IoResult;
 use crate::helpers::{PathMapper, ResolvePath};
 pub use crate::native_nfs::NfsMount;
 use std::path::{Path, PathBuf};
@@ -25,13 +25,13 @@ impl NfsMountSession {
     /// Discover and connect using an absolute directory on a supported NFSv4
     /// mount. Unsupported, ambiguous, stale, or insecurely configured mounts
     /// are errors; there is no AUTH_SYS downgrade or kernel fallback.
-    pub fn from_mount(directory: impl AsRef<Path>) -> Result<Self> {
+    pub fn from_mount(directory: impl AsRef<Path>) -> IoResult<Self> {
         super::NfsBuilder::from_mount(directory)?.connect_session()
     }
 
     /// Connect from pinned discovery information with default tuning.
     /// To customize, use `mount.builder()?.request_timeout(timeout).connect_session()`.
-    pub fn from_discovered(mount: NfsMount) -> Result<Self> {
+    pub fn from_discovered(mount: NfsMount) -> IoResult<Self> {
         super::NfsBuilder::from_mount_config(mount)?.connect_session()
     }
 
@@ -61,7 +61,7 @@ impl NfsMountSession {
     }
 
     /// Map a local operand into this client's root-relative namespace.
-    pub fn map(&self, path: impl AsRef<Path>, policy: ResolvePath) -> Result<PathBuf> {
+    pub fn map(&self, path: impl AsRef<Path>, policy: ResolvePath) -> IoResult<PathBuf> {
         self.paths.map(path, policy)
     }
 
@@ -70,12 +70,12 @@ impl NfsMountSession {
         &self,
         paths: &[P],
         policy: ResolvePath,
-    ) -> std::result::Result<Vec<PathBuf>, vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<Vec<PathBuf>> {
         self.paths.map_many(paths, policy)
     }
 
     /// Map a root-relative backend path back into the local namespace.
-    pub fn local_path(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
+    pub fn local_path(&self, path: impl AsRef<Path>) -> IoResult<PathBuf> {
         self.paths.local_path(path)
     }
 }

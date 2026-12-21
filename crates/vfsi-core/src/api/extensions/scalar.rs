@@ -8,7 +8,7 @@ use super::*;
 ///
 /// ```no_run
 /// use vfsi_core::{ScalarExt, Vfsi};
-/// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+/// # fn example(fs: &impl Vfsi) -> vfsi_core::IoResult<()> {
 /// let config = fs.read("config.toml")?;
 /// # Ok(())
 /// # }
@@ -25,7 +25,7 @@ pub trait ScalarExt: Vfsi {
     ///
     /// The file must fit the client's read budget. Use [`VfsiExt::vread`] for
     /// several small files or [`Self::stream`] for a large file.
-    fn read(&self, path: impl AsRef<Path>) -> Result<Vec<u8>> {
+    fn read(&self, path: impl AsRef<Path>) -> IoResult<Vec<u8>> {
         self.read_with(path, crate::api::ReadOptions::default())
     }
 
@@ -36,7 +36,7 @@ pub trait ScalarExt: Vfsi {
         &self,
         path: impl AsRef<Path>,
         options: crate::api::ReadOptions,
-    ) -> Result<Vec<u8>> {
+    ) -> IoResult<Vec<u8>> {
         let path = path.as_ref();
         single_path_result(self.vread_with(&[path], options), "read", path)
     }
@@ -48,13 +48,13 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let text = fs.read_to_string("/config")?;
     /// println!("{text}");
     /// # Ok(())
     /// # }
     /// ```
-    fn read_to_string(&self, path: impl AsRef<Path>) -> Result<String> {
+    fn read_to_string(&self, path: impl AsRef<Path>) -> IoResult<String> {
         self.read_to_string_with(path, crate::api::ReadOptions::default())
     }
 
@@ -66,7 +66,7 @@ pub trait ScalarExt: Vfsi {
     /// ```no_run
     /// use std::num::NonZeroUsize;
     /// use vfsi_core::api::{ReadOptions, Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let limit = NonZeroUsize::new(4096).unwrap();
     /// let options = ReadOptions::new().with_max_total_bytes(limit);
     /// let text = fs.read_to_string_with("/config", options)?;
@@ -78,7 +78,7 @@ pub trait ScalarExt: Vfsi {
         &self,
         path: impl AsRef<Path>,
         options: crate::api::ReadOptions,
-    ) -> Result<String> {
+    ) -> IoResult<String> {
         let path = path.as_ref();
         let bytes = self.read_with(path, options)?;
         reads::decode_utf8(bytes, "read_to_string", path)
@@ -94,12 +94,12 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// fs.write("/output", b"replacement contents")?;
     /// # Ok(())
     /// # }
     /// ```
-    fn write(&self, path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
+    fn write(&self, path: impl AsRef<Path>, data: &[u8]) -> IoResult<()> {
         // Scalar open preserves backend-specific final-symlink resolution.
         // Always attempt close, but retain the write error if both fail.
         let file = open_one(
@@ -143,14 +143,14 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::IoResult<()> {
     /// fs.replace("/config.toml", b"enabled = true")?;
     /// # Ok(())
     /// # }
     /// ```
     ///
     /// For multiple inputs, use [`VfsiExt::vreplace`].
-    fn replace(&self, path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
+    fn replace(&self, path: impl AsRef<Path>, data: &[u8]) -> IoResult<()> {
         self.replace_with(path, data, crate::api::ReplaceOptions::new())
     }
 
@@ -164,7 +164,7 @@ pub trait ScalarExt: Vfsi {
         path: impl AsRef<Path>,
         data: &[u8],
         options: crate::api::ReplaceOptions,
-    ) -> Result<()> {
+    ) -> IoResult<()> {
         scalar(self.vreplace_with(&[(path, data)], options))
     }
 
@@ -176,7 +176,7 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let attrs = fs.attrs("/file-1")?;
     /// println!("{:?} bytes; directory={}", attrs.len(), attrs.is_dir());
     /// # Ok(())
@@ -185,7 +185,7 @@ pub trait ScalarExt: Vfsi {
     #[doc(alias = "stat", alias = "fstat")]
     ///
     /// For multiple inputs, use [`VfsiExt::vattrs`].
-    fn attrs(&self, path: impl AsTarget<Self::File>) -> Result<Attrs> {
+    fn attrs(&self, path: impl AsTarget<Self::File>) -> IoResult<Attrs> {
         attrs_query(self, path, crate::api::AttrsOptions::new(), "attrs")
     }
 
@@ -200,7 +200,7 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let attrs = fs.attrs_nofollow("/link-or-file")?;
     /// println!("symlink={}", attrs.is_symlink());
     /// # Ok(())
@@ -209,7 +209,7 @@ pub trait ScalarExt: Vfsi {
     #[doc(alias = "lstat")]
     ///
     /// For multiple inputs, use [`VfsiExt::vattrs_nofollow`].
-    fn attrs_nofollow(&self, path: impl AsRef<Path>) -> Result<Attrs> {
+    fn attrs_nofollow(&self, path: impl AsRef<Path>) -> IoResult<Attrs> {
         attrs_query(
             self,
             path,
@@ -228,7 +228,7 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Attributes, AttrsOptions, Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let fields = Attributes::MODE | Attributes::BLOCKS;
     /// let attrs = fs.attrs_with("/file-1", fields)?;
     /// let link = fs.attrs_with("/link", AttrsOptions::nofollow(fields))?;
@@ -243,7 +243,7 @@ pub trait ScalarExt: Vfsi {
         &self,
         path: impl AsTarget<Self::File>,
         options: impl Into<crate::api::AttrsOptions>,
-    ) -> Result<Attrs> {
+    ) -> IoResult<Attrs> {
         attrs_query(self, path, options.into(), "attrs_with_options")
     }
 
@@ -255,14 +255,14 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// for entry in fs.list("/input")? {
     ///     println!("{}", entry.path().display());
     /// }
     /// # Ok(())
     /// # }
     /// ```
-    fn list(&self, path: impl AsRef<Path>) -> Result<Vec<crate::api::DirEntry>> {
+    fn list(&self, path: impl AsRef<Path>) -> IoResult<Vec<crate::api::DirEntry>> {
         self.list_with(path, crate::api::ListDirOptions::new())
     }
 
@@ -274,7 +274,7 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{ListDirOptions, Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let options = ListDirOptions::new().with_max_entries(100);
     /// let entries = fs.list_with("/input", options)?;
     /// println!("{} entries", entries.len());
@@ -285,7 +285,7 @@ pub trait ScalarExt: Vfsi {
         &self,
         path: impl AsRef<Path>,
         options: impl Into<crate::api::ListDirOptions>,
-    ) -> Result<Vec<crate::api::DirEntry>> {
+    ) -> IoResult<Vec<crate::api::DirEntry>> {
         let options = options.into();
         let path = path.as_ref();
         Ok(single_path_result(collect_shallow(self, &[path], options), "list", path)?.entries)
@@ -299,7 +299,7 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{FileHandle, ReadOp, Vfsi, ScalarExt, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let file = fs.open("/config").map_err(vfsi_core::IndexedError::unattributed)?;
     /// let mut header = [0_u8; 128];
     /// let reads = [ReadOp::into(&file, 0, &mut header)];
@@ -313,7 +313,7 @@ pub trait ScalarExt: Vfsi {
     /// ```
     ///
     /// For multiple inputs, use [`VfsiExt::vopen`].
-    fn open(&self, path: impl AsRef<Path>) -> Result<Self::File> {
+    fn open(&self, path: impl AsRef<Path>) -> IoResult<Self::File> {
         self.open_with(path, OpenOptions::new().with_read(true))
     }
 
@@ -323,7 +323,7 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{FileHandle, OpenOptions, Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::IoResult<()> {
     /// let options = OpenOptions::new()
     ///     .with_write(true)
     ///     .with_create_new(true)
@@ -333,7 +333,7 @@ pub trait ScalarExt: Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn open_with(&self, path: impl AsRef<Path>, options: OpenOptions) -> Result<Self::File> {
+    fn open_with(&self, path: impl AsRef<Path>, options: OpenOptions) -> IoResult<Self::File> {
         open_one(self, options.request(path.as_ref()))
     }
 
@@ -345,7 +345,7 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt, VfsiExt, FileHandle, WriteOp, WriteOptions};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let file = fs.create("/output")
     ///     .map_err(vfsi_core::IndexedError::unattributed)?;
     /// let writes = [WriteOp::at(&file, 0, b"complete contents")];
@@ -359,7 +359,7 @@ pub trait ScalarExt: Vfsi {
     /// ```
     ///
     /// For multiple inputs, use [`VfsiExt::vcreate`].
-    fn create(&self, path: impl AsRef<Path>) -> Result<Self::File> {
+    fn create(&self, path: impl AsRef<Path>) -> IoResult<Self::File> {
         self.open_with(path, OpenOptions::create_or_truncate())
     }
 
@@ -374,7 +374,7 @@ pub trait ScalarExt: Vfsi {
     /// ```no_run
     /// use std::ops::ControlFlow;
     /// use vfsi_core::api::{Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// fs.stream("/large", |offset, bytes| {
     ///     println!("{} bytes at {offset}", bytes.len());
     ///     Ok(ControlFlow::Continue(()))
@@ -385,8 +385,8 @@ pub trait ScalarExt: Vfsi {
     fn stream(
         &self,
         path: impl AsRef<Path>,
-        callback: impl FnMut(u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
-    ) -> Result<crate::api::StreamCompletion> {
+        callback: impl FnMut(u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+    ) -> IoResult<crate::api::StreamCompletion> {
         self.stream_with(path, self.limits().stream_options(), callback)
     }
 
@@ -410,7 +410,7 @@ pub trait ScalarExt: Vfsi {
     /// use std::num::NonZeroUsize;
     /// use std::ops::ControlFlow;
     /// use vfsi_core::api::{Vfsi, ScalarExt, StreamOptions, StreamCompletion};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let size = NonZeroUsize::new(256 * 1024).unwrap();
     /// let options = StreamOptions::new().with_chunk_size(size);
     /// let completion = fs.stream_with("/large", options, |_, chunk| {
@@ -430,8 +430,8 @@ pub trait ScalarExt: Vfsi {
         &self,
         path: impl AsRef<Path>,
         options: crate::api::StreamOptions,
-        callback: impl FnMut(u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
-    ) -> Result<crate::api::StreamCompletion> {
+        callback: impl FnMut(u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+    ) -> IoResult<crate::api::StreamCompletion> {
         let path = path.as_ref();
         let mut callback = callback;
         // A visitor error belongs to the visitor, including its path and operation.
@@ -449,21 +449,21 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// fs.mkdir("/fresh-directory")?;
     /// # Ok(())
     /// # }
     /// ```
     ///
     /// For multiple inputs, use [`VfsiExt::vmkdir`].
-    fn mkdir(&self, path: impl AsRef<Path>) -> Result<()> {
+    fn mkdir(&self, path: impl AsRef<Path>) -> IoResult<()> {
         self.mkdir_with_mode(path, 0o777)
     }
 
     /// Create one directory with explicit Unix permission bits.
     ///
     /// For multiple inputs, use [`VfsiExt::vmkdir_ops`].
-    fn mkdir_with_mode(&self, path: impl AsRef<Path>, mode: u32) -> Result<()> {
+    fn mkdir_with_mode(&self, path: impl AsRef<Path>, mode: u32) -> IoResult<()> {
         scalar(self.vmkdir_ops(&[CreateDirOp::new(path, mode)]))
     }
 
@@ -477,12 +477,12 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// fs.copy("/source", "/destination")?;
     /// # Ok(())
     /// # }
     /// ```
-    fn copy(&self, source: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
+    fn copy(&self, source: impl AsRef<Path>, destination: impl AsRef<Path>) -> IoResult<()> {
         self.copy_with(source, destination, CopyOptions::default())
     }
 
@@ -494,7 +494,7 @@ pub trait ScalarExt: Vfsi {
         source: impl AsRef<Path>,
         destination: impl AsRef<Path>,
         options: CopyOptions,
-    ) -> Result<()> {
+    ) -> IoResult<()> {
         scalar(self.vcopy_with(&[(source, destination)], options))
     }
 
@@ -507,12 +507,12 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// fs.rename("/old-name", "/new-name")?;
     /// # Ok(())
     /// # }
     /// ```
-    fn rename(&self, source: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
+    fn rename(&self, source: impl AsRef<Path>, destination: impl AsRef<Path>) -> IoResult<()> {
         self.rename_with(source, destination, crate::api::RenameMode::Replace)
     }
 
@@ -527,7 +527,7 @@ pub trait ScalarExt: Vfsi {
         source: impl AsRef<Path>,
         destination: impl AsRef<Path>,
         mode: crate::api::RenameMode,
-    ) -> Result<()> {
+    ) -> IoResult<()> {
         scalar(self.vrename_with(&[(source, destination)], mode))
     }
 
@@ -543,14 +543,14 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// fs.remove("/scratch/finished")?;
     /// # Ok(())
     /// # }
     /// ```
     ///
     /// For multiple inputs, use [`VfsiExt::vremove`].
-    fn remove(&self, path: impl AsRef<Path>) -> Result<()> {
+    fn remove(&self, path: impl AsRef<Path>) -> IoResult<()> {
         self.remove_with(path, crate::api::RemoveMode::Entry)
     }
 
@@ -561,7 +561,7 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{RemoveMode, Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::IoResult<()> {
     /// fs.remove_with("scratch", RemoveMode::EntryOrTree)?;
     /// # Ok(())
     /// # }
@@ -572,7 +572,7 @@ pub trait ScalarExt: Vfsi {
         &self,
         path: impl AsRef<Path>,
         options: impl Into<crate::RemoveOptions>,
-    ) -> Result<()> {
+    ) -> IoResult<()> {
         scalar(self.vremove_with(&[path], options))
     }
 
@@ -584,7 +584,7 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt, ErrorKind};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// match fs.remove_file("/temporary-file") {
     ///     Ok(()) => (),
     ///     Err(error) if error.kind() == ErrorKind::NotFound => (),
@@ -593,7 +593,7 @@ pub trait ScalarExt: Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn remove_file(&self, path: impl AsRef<Path>) -> Result<()> {
+    fn remove_file(&self, path: impl AsRef<Path>) -> IoResult<()> {
         self.remove_with(path, crate::api::RemoveMode::File)
     }
 
@@ -606,14 +606,14 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// fs.remove_dir("/empty-temporary-directory")?;
     /// # Ok(())
     /// # }
     /// ```
     ///
     /// For multiple inputs, use [`VfsiExt::vremove_with`].
-    fn remove_dir(&self, path: impl AsRef<Path>) -> Result<()> {
+    fn remove_dir(&self, path: impl AsRef<Path>) -> IoResult<()> {
         self.remove_with(path, crate::api::RemoveMode::Directory)
     }
 
@@ -625,21 +625,21 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::IoResult<()> {
     /// fs.touch("/report.csv")?;
     /// # Ok(())
     /// # }
     /// ```
     ///
     /// For multiple inputs, use [`VfsiExt::vtouch`].
-    fn touch(&self, target: impl AsTarget<Self::File>) -> Result<()> {
+    fn touch(&self, target: impl AsTarget<Self::File>) -> IoResult<()> {
         scalar(self.vtouch(&[target]))
     }
 
     /// Shrink or extend a file to the requested length.
     ///
     /// For multiple inputs, use [`VfsiExt::vtruncate`].
-    fn truncate(&self, target: impl AsTarget<Self::File>, len: u64) -> Result<()> {
+    fn truncate(&self, target: impl AsTarget<Self::File>, len: u64) -> IoResult<()> {
         scalar(self.vtruncate(&[target], len))
     }
 
@@ -650,7 +650,7 @@ pub trait ScalarExt: Vfsi {
         &self,
         target: impl AsTarget<Self::File>,
         permissions: crate::api::Permissions,
-    ) -> Result<()> {
+    ) -> IoResult<()> {
         scalar(self.vchmod(&[target], permissions))
     }
 
@@ -666,7 +666,7 @@ pub trait ScalarExt: Vfsi {
         target: impl AsTarget<Self::File>,
         uid: Option<u32>,
         gid: Option<u32>,
-    ) -> Result<()> {
+    ) -> IoResult<()> {
         scalar(self.vchown(&[target], uid, gid))
     }
 
@@ -676,42 +676,42 @@ pub trait ScalarExt: Vfsi {
     /// to submit them together, without guaranteeing atomicity.
     ///
     /// For multiple inputs, use [`VfsiExt::vset_attrs`].
-    fn set_attrs(&self, target: impl AsTarget<Self::File>, changes: SetAttrs) -> Result<()> {
+    fn set_attrs(&self, target: impl AsTarget<Self::File>, changes: SetAttrs) -> IoResult<()> {
         scalar(self.vset_attrs(&[target], changes))
     }
 
     /// Create one symbolic link to the supplied target.
     ///
     /// For multiple pairs, use [`VfsiExt::vsymlink`].
-    fn symlink(&self, target: impl AsRef<Path>, link: impl AsRef<Path>) -> Result<()> {
+    fn symlink(&self, target: impl AsRef<Path>, link: impl AsRef<Path>) -> IoResult<()> {
         scalar(self.vsymlink(&[(target, link)]))
     }
 
     /// Read the target stored in one symbolic link.
     ///
     /// For multiple paths, use [`VfsiExt::vread_link`].
-    fn read_link(&self, path: impl AsRef<Path>) -> Result<std::path::PathBuf> {
+    fn read_link(&self, path: impl AsRef<Path>) -> IoResult<std::path::PathBuf> {
         crate::internal::collect_one(self.vread_link_each(&[path]))
     }
 
     /// Create another name for an existing file.
     ///
     /// For multiple pairs, use [`VfsiExt::vhard_link`].
-    fn hard_link(&self, source: impl AsRef<Path>, link: impl AsRef<Path>) -> Result<()> {
+    fn hard_link(&self, source: impl AsRef<Path>, link: impl AsRef<Path>) -> IoResult<()> {
         scalar(self.vhard_link(&[(source, link)]))
     }
 
     /// Synchronize one open file’s data.
     ///
     /// For multiple inputs, use [`VfsiExt::vfsync`].
-    fn sync_data(&self, file: &Self::File) -> Result<()> {
+    fn sync_data(&self, file: &Self::File) -> IoResult<()> {
         scalar(self.vfsync(&[file], crate::api::SyncMode::Data))
     }
 
     /// Synchronize one open file’s data and metadata.
     ///
     /// For multiple inputs, use [`VfsiExt::vfsync`].
-    fn sync_all(&self, file: &Self::File) -> Result<()> {
+    fn sync_all(&self, file: &Self::File) -> IoResult<()> {
         scalar(self.vfsync(&[file], crate::api::SyncMode::All))
     }
 
@@ -723,7 +723,7 @@ pub trait ScalarExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let file = fs.attrs("/data/report.txt")?;
     /// let volume = fs.filesystem_stats("/data/report.txt")?;
     /// println!("File size: {:?} bytes", file.len());
@@ -737,7 +737,7 @@ pub trait ScalarExt: Vfsi {
     fn filesystem_stats(
         &self,
         target: impl AsTarget<Self::File>,
-    ) -> Result<crate::FilesystemStats> {
+    ) -> IoResult<crate::FilesystemStats> {
         crate::internal::collect_one(self.vfilesystem_stats_each(&[target]))
     }
 }

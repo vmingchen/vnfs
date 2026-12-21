@@ -9,7 +9,7 @@ mod reader;
 use reader::DirectoryReader;
 use std::collections::VecDeque;
 
-fn validate_entry_name(name: &str) -> VfRes {
+fn validate_entry_name(name: &str) -> IoResult<()> {
     if name.is_empty() || matches!(name, "." | "..") || name.bytes().any(|b| b == b'/' || b == 0) {
         return Err(vfsi_core::internal::errors::invalid_reply(
             "invalid SMB directory entry name",
@@ -25,7 +25,7 @@ struct SmbDirectoryCursor {
     probe_files: bool,
 }
 
-fn directory_attrs(directory: &Path, entry: DirectoryEntry, masks: AttrMask) -> VfResult<VfAttrs> {
+fn directory_attrs(directory: &Path, entry: DirectoryEntry, masks: AttrMask) -> IoResult<VfAttrs> {
     validate_entry_name(&entry.name)?;
     // Preserve advertised reparse flags. Some servers omit these for Unix
     // symlinks; the bounded fallback probe fills them before projection.
@@ -161,7 +161,7 @@ impl SmbVecFs {
         masks: AttrMask,
         cursor: Option<DirPageCursor>,
         page_size: usize,
-    ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         self.read_directory_page_with_policy(dir, masks, cursor, page_size, false)
     }
 
@@ -172,7 +172,7 @@ impl SmbVecFs {
         cursor: Option<DirPageCursor>,
         page_size: usize,
         probe_files: bool,
-    ) -> VfResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+    ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         self.read_directory_page_outcome(dir, masks, cursor, page_size, probe_files)
             .map_err(vfsi_core::OpError::into_cause)
     }
@@ -324,7 +324,7 @@ impl SmbVecFs {
                 // The public page is validated against the caller's parent.
                 directory_attrs(dir, entry, masks)
             })
-            .collect::<VfResult<Vec<_>>>()
+            .collect::<IoResult<Vec<_>>>()
             .map_err(wire)?;
         if complete {
             self.runtime
@@ -342,7 +342,7 @@ impl SmbVecFs {
         max_count: usize,
         recursive: bool,
         mut visit: impl FnMut(VfAttrs) -> bool,
-    ) -> VfResult<()> {
+    ) -> IoResult<()> {
         let mut remaining = if max_count == 0 {
             usize::MAX
         } else {

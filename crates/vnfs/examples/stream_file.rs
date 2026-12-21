@@ -3,7 +3,7 @@ use vnfs::ScalarExt;
 use vnfs::files::Vfsi;
 use vnfs::nfs::Nfs;
 
-pub fn run(fs: &impl Vfsi, path: &str) -> vnfs::Result<u64> {
+pub fn run(fs: &impl Vfsi, path: &str) -> vnfs::IoResult<u64> {
     let mut bytes = 0_u64;
     fs.stream(path, |offset, chunk| {
         // Process each borrowed chunk here to keep memory use bounded.
@@ -14,7 +14,7 @@ pub fn run(fs: &impl Vfsi, path: &str) -> vnfs::Result<u64> {
     Ok(bytes)
 }
 
-fn main() -> vnfs::Result<()> {
+fn main() -> vnfs::IoResult<()> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() != 4 {
         eprintln!("usage: stream_file HOST EXPORT_ROOT FILE");

@@ -3,7 +3,7 @@
 use super::*;
 
 impl Route {
-    pub(super) fn check_credentials(&self, path: &Path) -> VfResult<()> {
+    pub(super) fn check_credentials(&self, path: &Path) -> IoResult<()> {
         if let Route::Nfs(connection) = self
             && AuthSysIdentity::current().as_ref() != Some(&connection.credentials)
         {
@@ -49,7 +49,7 @@ impl AutoDir {
             AutoDirInner::Nfs(dir) => dir.is_closed(),
         }
     }
-    pub fn try_close(&mut self) -> VfResult<()> {
+    pub fn try_close(&mut self) -> IoResult<()> {
         if !self.is_closed() {
             self.route.check_credentials(&self.path)?;
         }
@@ -59,7 +59,7 @@ impl AutoDir {
         }
         .map_err(|error| vfsi_core::internal::errors::with_context(error, "close_dir", &self.path))
     }
-    pub fn close(mut self) -> VfResult<()> {
+    pub fn close(mut self) -> IoResult<()> {
         self.try_close()
     }
 }
@@ -111,7 +111,7 @@ impl AutoFile {
         self.route.public()
     }
 
-    pub fn try_close(&mut self) -> VfResult<()> {
+    pub fn try_close(&mut self) -> IoResult<()> {
         if !self.is_closed() {
             self.route.check_credentials(&self.path)?;
         }
@@ -121,7 +121,7 @@ impl AutoFile {
         }
         .map_err(|error| vfsi_core::internal::errors::with_context(error, "close", &self.path))
     }
-    pub fn close(mut self) -> VfResult<()> {
+    pub fn close(mut self) -> IoResult<()> {
         self.try_close()
     }
 }

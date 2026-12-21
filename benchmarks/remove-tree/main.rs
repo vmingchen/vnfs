@@ -1,8 +1,8 @@
 use remove_dir_all::RemoverBuilder;
 use std::{fs, io, path::Path, time::Instant};
-use vnfs::{ScalarExt, VfsiExt};
+use vnfs::{IoResult, ScalarExt, VfsiExt};
 
-fn populate(root: &Path, dirs: usize, files: usize) -> io::Result<()> {
+fn populate(root: &Path, dirs: usize, files: usize) -> IoResult<()> {
     fs::create_dir(root)?;
     for j in 0..dirs.max(1) {
         let mut dir = root.to_owned();

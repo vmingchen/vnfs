@@ -1,4 +1,4 @@
-use crate::{Adb, VfResult};
+use crate::{Adb, IoResult};
 
 type Block = (u64, Option<u64>, Option<u64>);
 
@@ -7,7 +7,7 @@ type Block = (u64, Option<u64>, Option<u64>);
 /// the earlier blocks and field ends fit. Execution borrows the payload.
 pub fn adb_layout(
     pattern: &Adb,
-) -> VfResult<impl ExactSizeIterator<Item = Block> + DoubleEndedIterator> {
+) -> IoResult<impl ExactSizeIterator<Item = Block> + DoubleEndedIterator> {
     if crate::path::requires_directory(&pattern.path) {
         return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
     }

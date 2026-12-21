@@ -26,7 +26,7 @@ fn insert_c_file(
     Err((std::io::Error::from_raw_os_error(libc::EMFILE), file))
 }
 
-fn open_path(fs: &vfsi_fs, path: &Path, mut flags: c_int) -> std::io::Result<(PathBuf, c_int)> {
+fn open_path(fs: &vfsi_fs, path: &Path, mut flags: c_int) -> IoResult<(PathBuf, c_int)> {
     let mapped = vpath_for(fs, path)?;
     if path_requires_directory(path) {
         let mut backend = lock_or_io(&fs.fs)?;
@@ -50,12 +50,7 @@ fn open_path(fs: &vfsi_fs, path: &Path, mut flags: c_int) -> std::io::Result<(Pa
     Ok((mapped, flags))
 }
 
-fn open_impl(
-    fs: &vfsi_fs,
-    path: &std::path::Path,
-    flags: c_int,
-    mode: u32,
-) -> Result<i32, std::io::Error> {
+fn open_impl(fs: &vfsi_fs, path: &std::path::Path, flags: c_int, mode: u32) -> IoResult<i32> {
     let (vpath, flags) = open_path(fs, path, flags)?;
     let file = CFile {
         file: lock_or_io(&fs.fs)?.open_raw_impl(&vpath, flags, mode)?,
@@ -101,7 +96,7 @@ pub unsafe extern "C" fn vfsi_open(
     })
 }
 
-fn close_impl(fs: &vfsi_fs, fd: i32) -> Result<(), std::io::Error> {
+fn close_impl(fs: &vfsi_fs, fd: i32) -> IoResult<()> {
     let file = lock_or_io(&fs.files)?
         .remove(&fd)
         .ok_or_else(|| std::io::Error::from_raw_os_error((ERR_EBADF) as i32))?;
@@ -221,7 +216,7 @@ pub unsafe extern "C" fn vfsi_openv(
             }
         };
         let mut registered = Vec::with_capacity(count);
-        let registration = (|| -> Result<(), vfsi_core::IndexedError> {
+        let registration = (|| -> vfsi_core::VResult<()> {
             let mut files = lock_or_io(&fs.files).map_err(vfsi_core::IndexedError::unattributed)?;
             for (index, file) in opened.iter().enumerate() {
                 let fd = insert_c_file(

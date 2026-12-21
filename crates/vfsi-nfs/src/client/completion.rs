@@ -1,5 +1,5 @@
 //! Independent completion decoding for fixed-width logical operations in NFS compounds.
-use vfsi_core::{OpError, OpResult};
+use vfsi_core::{IoResult, OpError, OpResult};
 
 /// Preserve every complete logical result before a failed protocol operation.
 /// A nonempty vector advances past both successes and the actual failed input.
@@ -10,7 +10,7 @@ pub(super) fn decode_fixed<const OPS: usize, T>(
     status: u32,
     mut op_status: impl FnMut(usize) -> u32,
     mut extract: impl FnMut(usize) -> OpResult<T>,
-) -> Result<Vec<OpResult<T>>, std::io::Error> {
+) -> IoResult<Vec<OpResult<T>>> {
     if nops == 0 {
         return Err(if status == 0 {
             vfsi_core::internal::errors::invalid_reply("missing compound SEQUENCE")
@@ -91,7 +91,7 @@ impl super::NfsClient {
         charge: impl Fn(&T) -> usize,
         mut add: impl FnMut(&mut super::Compound, &T, usize),
         mut extract: impl FnMut(&super::CompoundRes, usize, usize) -> OpResult<R>,
-    ) -> vfsi_core::VecResult<R> {
+    ) -> vfsi_core::EachResult<R> {
         let safety = if super::batch_is_read_only(tag) {
             super::RequestSafety::ReadOnly
         } else {

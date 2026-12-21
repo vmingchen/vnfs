@@ -1,4 +1,5 @@
-use super::{BatchResult, OpenOp, Path, Scratch, Vfsi, VfsiExt};
+use super::{OpenOp, Path, Scratch, VResult, Vfsi, VfsiExt};
+use crate::IoResult;
 
 // Both in-place writes and atomic replacements require complete writes at
 // offset zero, even when a backend reports an inconsistent success.
@@ -6,7 +7,7 @@ pub(crate) fn write_open_files<F: Vfsi + ?Sized, P, B: AsRef<[u8]>>(
     fs: &F,
     files: &[F::File],
     entries: &[(P, B)],
-) -> std::result::Result<(), crate::IndexedError> {
+) -> crate::VResult<()> {
     debug_assert_eq!(files.len(), entries.len());
     let storage = Scratch::new(files.len(), |i| {
         crate::api::WriteOp::at(&files[i], 0, entries[i].1.as_ref())
@@ -17,11 +18,11 @@ pub(crate) fn write_open_files<F: Vfsi + ?Sized, P, B: AsRef<[u8]>>(
 }
 
 pub(super) fn collect_write_results<H>(
-    result: crate::VecResult<crate::api::WriteOutput>,
+    result: crate::EachResult<crate::api::WriteOutput>,
     requests: &[crate::api::WriteOp<'_, H>],
     options: crate::api::WriteOptions,
     require_requested_offset: bool,
-) -> std::result::Result<Vec<crate::api::WriteOutput>, crate::IndexedError> {
+) -> crate::VResult<Vec<crate::api::WriteOutput>> {
     crate::internal::collect_checked(result, requests.len(), |index, write| {
         let request = &requests[index];
         validate_write(request, write, options, require_requested_offset)?;
@@ -34,7 +35,7 @@ fn validate_write<H>(
     write: crate::api::WriteOutput,
     options: crate::api::WriteOptions,
     require_requested_offset: bool,
-) -> std::io::Result<()> {
+) -> IoResult<()> {
     if write.bytes_written > request.data().len()
         || (options.write_all() && write.bytes_written != request.data().len())
         || (require_requested_offset
@@ -52,7 +53,7 @@ fn validate_write<H>(
     Ok(())
 }
 
-fn write_requests<P: AsRef<Path>, B>(entries: &[(P, B)]) -> BatchResult<Scratch<OpenOp<'_>>> {
+fn write_requests<P: AsRef<Path>, B>(entries: &[(P, B)]) -> VResult<Scratch<OpenOp<'_>>> {
     let requests = Scratch::new(entries.len(), |i| {
         OpenOp::for_positioned_io(
             entries[i].0.as_ref(),
@@ -83,7 +84,7 @@ fn write_requests<P: AsRef<Path>, B>(entries: &[(P, B)]) -> BatchResult<Scratch<
 pub(super) fn write_files(
     fs: &(impl Vfsi + ?Sized),
     entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
-) -> BatchResult<()> {
+) -> VResult<()> {
     if entries.is_empty() {
         return Ok(());
     }
@@ -99,7 +100,7 @@ pub(super) fn write_files(
 pub(super) fn write_each(
     fs: &(impl Vfsi + ?Sized),
     entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
-) -> crate::VecResult<()> {
+) -> crate::EachResult<()> {
     use crate::{FailureState, IoProgress, OpError, internal::vec_result_slots};
     if entries.is_empty() {
         return Ok(Vec::new());

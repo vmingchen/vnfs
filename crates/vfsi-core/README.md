@@ -14,9 +14,9 @@ vfsi-core = "0.8.3"
 ```
 
 ```rust,no_run
-use vfsi_core::{BatchResult, Vfsi, VfsiExt};
+use vfsi_core::{IndexedError, Vfsi, VfsiExt};
 
-pub fn load_parts(fs: &impl Vfsi) -> BatchResult<Vec<Vec<u8>>> {
+pub fn load_parts(fs: &impl Vfsi) -> Result<Vec<Vec<u8>>, IndexedError> {
     fs.vread(&["/part-1", "/part-2"])
 }
 ```
@@ -24,6 +24,10 @@ pub fn load_parts(fs: &impl Vfsi) -> BatchResult<Vec<Vec<u8>>> {
 Pass a client from [vfsi-posix](https://docs.rs/vfsi-posix/) or
 [vnfs](https://docs.rs/vnfs/) to `load_parts`. The backend sees both
 paths together and can batch the work.
+
+On `main`, `VResult<T>` is shorthand for `Result<T, IndexedError>`.
+Version 0.8.3 calls this type `BatchResult<T>` and uses `VecResult<T>`
+for what is now `EachResult<T>`.
 
 ## Choosing an interface
 
@@ -34,5 +38,5 @@ paths together and can batch the work.
 - Use `VfsiExt::vread_each` to keep successful reads alongside individual errors.
 - Import `vfsi_core::ScalarExt` explicitly for single-file calls such as `read`.
 - `Vfsi` exposes the underlying vector operations. Use methods returning
-  `VecResult` when you need each input's outcome, including successful
+  `EachResult` when you need each input's outcome, including successful
   results alongside failures. The outer error covers the batch as a whole.

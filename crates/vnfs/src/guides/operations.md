@@ -11,7 +11,7 @@ use std::num::NonZeroUsize;
 use vnfs::files::ReadOptions;
 use vnfs::VfsiExt;
 
-# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::BatchResult<()> {
+# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::VResult<()> {
 let limit = NonZeroUsize::new(32 * 1024 * 1024).unwrap();
 let options = ReadOptions::new().with_max_total_bytes(limit);
 let files = fs.vread_with(&["/file-1", "/file-2"], options)?;
@@ -54,7 +54,7 @@ use std::ops::ControlFlow;
 use vnfs::files::StreamOptions;
 use vnfs::Vfsi;
 
-# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::Result<()> {
+# fn example(fs: &vnfs::nfs::Nfs) -> vnfs::IoResult<()> {
 let paths = ["/dataset/images", "/dataset/labels"];
 let mut totals = [0_u64; 2];
 let size = NonZeroUsize::new(256 * 1024).unwrap();
@@ -96,7 +96,7 @@ use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use vnfs::nfs::{Nfs, NfsReadPoolOptions};
 
-# fn example() -> vnfs::Result<()> {
+# fn example() -> vnfs::IoResult<()> {
 let options = NfsReadPoolOptions::new()
     .with_worker_count(NonZeroUsize::new(2).unwrap());
 let mut pool = Nfs::builder("nfs.example.com").connect_read_pool(options)?;
@@ -155,7 +155,7 @@ to skip a directory before reading it, even in paged mode.
 ```no_run
 use vnfs::directory::{WalkControl, WalkOptions};
 use vnfs::{Vfsi, VfsiExt};
-# fn example(fs: &impl Vfsi) -> vnfs::Result<()> {
+# fn example(fs: &impl Vfsi) -> vnfs::IoResult<()> {
 let options = WalkOptions::tree()
     .with_include_root(true)
     .with_sort_by_name(true)

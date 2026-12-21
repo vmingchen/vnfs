@@ -2,7 +2,7 @@ use vnfs::directory::{Attributes, ControlFlow, ListDirOptions};
 use vnfs::files::{Vfsi, VfsiExt};
 use vnfs::nfs::Nfs;
 
-pub fn run(fs: &impl Vfsi, paths: &[String], tree: &str) -> vnfs::Result<usize> {
+pub fn run(fs: &impl Vfsi, paths: &[String], tree: &str) -> vnfs::IoResult<usize> {
     // Attributes arrive with the listings, avoiding a scalar stat per entry.
     // Bound each cohort; walk the tree once, not once per listing batch.
     for cohort in paths.chunks(64) {
@@ -29,7 +29,7 @@ pub fn run(fs: &impl Vfsi, paths: &[String], tree: &str) -> vnfs::Result<usize> 
     Ok(entries)
 }
 
-fn main() -> vnfs::Result<()> {
+fn main() -> vnfs::IoResult<()> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() < 4 {
         eprintln!("usage: directories HOST EXPORT_ROOT TREE [DIRECTORY ...]");

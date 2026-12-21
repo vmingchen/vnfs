@@ -3,7 +3,7 @@ use vnfs::files::{Vfsi, VfsiExt};
 use vnfs::nfs::Nfs;
 
 // The parent directory must exist.
-pub fn run(fs: &impl Vfsi, fresh_root: &str) -> vnfs::Result<Vec<Vec<u8>>> {
+pub fn run(fs: &impl Vfsi, fresh_root: &str) -> vnfs::IoResult<Vec<Vec<u8>>> {
     // Only clean up a directory we created ourselves.
     fs.mkdir(fresh_root)?;
     let result = (|| {
@@ -24,7 +24,7 @@ pub fn run(fs: &impl Vfsi, fresh_root: &str) -> vnfs::Result<Vec<Vec<u8>>> {
     Ok(contents)
 }
 
-fn main() -> vnfs::Result<()> {
+fn main() -> vnfs::IoResult<()> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() != 4 {
         eprintln!("usage: bulk_files HOST EXPORT_ROOT FRESH_DIRECTORY");

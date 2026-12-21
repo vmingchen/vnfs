@@ -4,6 +4,7 @@ use std::{
     num::NonZeroUsize,
 };
 use vfsi_sync::test_support::test_native_code;
+use vnfs::IoResult;
 
 fn options(chunk: usize, budget: usize) -> WriterCopyOptions {
     WriterCopyOptions::from(StreamOptions::new().with_chunk_size(NonZeroUsize::new(chunk).unwrap()))
@@ -26,7 +27,7 @@ struct TraceWriter<'a> {
     fail_close: bool,
 }
 impl Write for TraceWriter<'_> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, data: &[u8]) -> IoResult<usize> {
         self.fs.capabilities().unwrap(); // Writer code may reenter the client.
         if self.fail_close {
             self.fs.fault.set(Fault::Close);
@@ -35,7 +36,7 @@ impl Write for TraceWriter<'_> {
         self.bytes.extend_from_slice(data);
         Ok(data.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> IoResult<()> {
         panic!("copy helper must not flush caller-owned writers")
     }
 }
@@ -174,7 +175,7 @@ struct Limited<'a> {
     calls: usize,
 }
 impl Write for Limited<'_> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, data: &[u8]) -> IoResult<usize> {
         self.calls += 1;
         if self.remaining == 0 {
             self.fs.fault.set(Fault::Close); // Cleanup must not hide the writer failure.
@@ -185,7 +186,7 @@ impl Write for Limited<'_> {
         self.remaining -= count;
         Ok(count)
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> IoResult<()> {
         panic!("must not flush")
     }
 }
@@ -368,17 +369,17 @@ fn round_robin_empty_sources_and_eof_probes_never_call_writers() {
         calls: usize,
     }
     impl Write for NonemptyWrites {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        fn write(&mut self, data: &[u8]) -> IoResult<usize> {
             self.write_all(data)?;
             Ok(data.len())
         }
-        fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        fn write_all(&mut self, data: &[u8]) -> IoResult<()> {
             assert!(!data.is_empty(), "empty read is not a writer callback");
             self.calls += 1;
             self.bytes.extend_from_slice(data);
             Ok(())
         }
-        fn flush(&mut self) -> io::Result<()> {
+        fn flush(&mut self) -> IoResult<()> {
             panic!("must not flush")
         }
     }

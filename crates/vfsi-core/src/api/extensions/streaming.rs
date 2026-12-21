@@ -1,11 +1,11 @@
-use super::{BatchResult, DeliveryHistory, Path, Result, Vfsi};
+use super::{DeliveryHistory, IoResult, Path, VResult, Vfsi};
 
 pub(super) fn stream_files_with_options(
     fs: &(impl Vfsi + ?Sized),
     paths: &[impl AsRef<Path>],
     options: crate::api::StreamOptions,
-    mut callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
-) -> BatchResult<Vec<crate::api::StreamCompletion>> {
+    mut callback: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+) -> VResult<Vec<crate::api::StreamCompletion>> {
     use crate::api::StreamCompletion;
     // Track the next accepted offset per file. None prevents any further
     // delivery for a rejected file. Keep small streams allocation-free.

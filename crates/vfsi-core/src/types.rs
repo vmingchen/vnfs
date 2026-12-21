@@ -8,6 +8,7 @@
 //! `PathBuf`/`OsStr` preserve arbitrary filename bytes; UTF-8 conversion is a
 //! convenience for callers that need it.
 
+use crate::IoResult;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
@@ -41,7 +42,7 @@ pub const NF4FIFO: u32 = 7;
 // Result types
 // ---------------------------------------------------------------------------
 
-pub use crate::error::{StatusCode, VfRes, VfResult};
+pub use crate::error::StatusCode;
 
 /// Callback used by vectorized streaming reads.
 pub type ReadStreamCallback<'a> = dyn FnMut(usize, u64, &[u8], bool) -> bool + 'a;
@@ -67,7 +68,7 @@ bitflags::bitflags! {
 }
 
 /// Translate the typed flags for compatibility backends.
-pub fn open_flags_to_libc(flags: OpenFlags) -> VfResult<i32> {
+pub fn open_flags_to_libc(flags: OpenFlags) -> IoResult<i32> {
     if flags.bits() & !OpenFlags::all().bits() != 0 {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
@@ -180,7 +181,7 @@ pub fn insert_fd<T>(
     next_fd: &mut Fd,
     open_files: &mut std::collections::HashMap<Fd, T>,
     open: T,
-) -> VfResult<Fd> {
+) -> IoResult<Fd> {
     insert_fd_unreserved(next_fd, open_files, open, |_| false)
 }
 
@@ -191,7 +192,7 @@ pub fn insert_fd_unreserved<T>(
     open_files: &mut std::collections::HashMap<Fd, T>,
     open: T,
     is_reserved: impl Fn(Fd) -> bool,
-) -> VfResult<Fd> {
+) -> IoResult<Fd> {
     for _ in 0..i32::MAX {
         let candidate = next_fd.checked_add(1).unwrap_or(1);
         *next_fd = candidate;
@@ -693,9 +694,9 @@ impl Permissions {
 /// Request both components before comparing underlying objects:
 ///
 /// ```
-/// use vfsi_core::{api::AttrsOptions, AttrMask, FsObjId, VfResult, Vfsi, ScalarExt, VfsiExt};
+/// use vfsi_core::{api::AttrsOptions, AttrMask, FsObjId, IoResult, Vfsi, ScalarExt, VfsiExt};
 ///
-/// fn object_id<C: Vfsi>(fs: &C) -> VfResult<Option<FsObjId>> {
+/// fn object_id<C: Vfsi>(fs: &C) -> IoResult<Option<FsObjId>> {
 ///     let attrs = fs.attrs_with(
 ///         "/file",
 ///         AttrsOptions::new().with_fields(AttrMask::identity()),
@@ -778,7 +779,7 @@ impl Attrs {
     /// Validate fields before projecting sparse attributes into concrete values.
     /// Real zero values are valid. Missing or unrepresentable requested fields
     /// return Unsupported; this performs no I/O and never fabricates defaults.
-    pub fn require(&self, fields: AttrMask) -> crate::VfResult<&Self> {
+    pub fn require(&self, fields: AttrMask) -> crate::IoResult<&Self> {
         let invalid_time = [
             (AttrMask::ATIME, self.accessed()),
             (AttrMask::MTIME, self.modified()),

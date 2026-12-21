@@ -2,7 +2,9 @@
 
 /// Rejection before dispatch, or one outcome for every accepted input.
 /// After dispatch, infrastructure failures belong in the affected input slots.
-pub type VecResult<T> = Result<Vec<OpResult<T>>, std::io::Error>;
+pub type EachResult<T> = crate::IoResult<Vec<OpResult<T>>>;
+
+/// The outcome of one input in an [`EachResult`], identified by its position.
 pub type OpResult<T> = Result<T, OpError>;
 
 /// Knowledge about an unsuccessful logical operation, not retry permission.

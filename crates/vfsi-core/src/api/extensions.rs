@@ -1,6 +1,6 @@
 use crate::api::{
-    AsTarget, Attrs, BatchResult, CopyOptions, CreateDirOp, DirectoryListing, Error, OpenOp,
-    OpenOptions, Result, SetAttrs, SetAttrsOp,
+    AsTarget, Attrs, CopyOptions, CreateDirOp, DirectoryListing, Error, IoResult, OpenOp,
+    OpenOptions, SetAttrs, SetAttrsOp, VResult,
 };
 use std::path::Path;
 
@@ -12,7 +12,7 @@ mod streaming;
 mod traversal;
 mod writes;
 
-fn open_each<F: Vfsi + ?Sized>(fs: &F, requests: &[OpenOp<'_>]) -> crate::VecResult<F::File> {
+fn open_each<F: Vfsi + ?Sized>(fs: &F, requests: &[OpenOp<'_>]) -> crate::EachResult<F::File> {
     let results = fs.vopen_ops_each(requests)?;
     if results.len() > requests.len() {
         // Excess replies make the mapping ambiguous. No handles can be transferred.
@@ -85,8 +85,8 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | `_with` | Choose shared options. |
 /// | `_each` | Keep one outcome per input in input order. |
 ///
-/// [`BatchResult`] selects one error. Other operations may already have succeeded.
-/// [`crate::VecResult`] retains per-input failures unless the request itself fails.
+/// [`VResult`] selects one error. Other operations may already have succeeded.
+/// [`crate::EachResult`] retains per-input failures unless the request itself fails.
 ///
 /// # Methods by task
 ///
@@ -273,10 +273,10 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// type explicitly, as in `let paths: &[&str] = &[];`.
 ///
 /// ```no_run
-/// use vfsi_core::{BatchResult, Vfsi, VfsiExt};
+/// use vfsi_core::{VResult, Vfsi, VfsiExt};
 /// use std::path::Path;
 ///
-/// fn rename(fs: &impl Vfsi) -> BatchResult<()> {
+/// fn rename(fs: &impl Vfsi) -> VResult<()> {
 ///     fs.vrename(&[("draft", Path::new("final"))])
 /// }
 /// ```
@@ -315,7 +315,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let contents = fs.vread(&["/file-1", "/file-2"])?;
     /// for bytes in contents {
     ///     println!("{} bytes", bytes.len());
@@ -323,12 +323,12 @@ pub trait VfsiExt: Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vread(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<Vec<u8>>> {
+    fn vread(&self, paths: &[impl AsRef<Path>]) -> VResult<Vec<Vec<u8>>> {
         self.vread_with(paths, crate::api::ReadOptions::default())
     }
 
     /// Read whole files and keep each successful file alongside any errors.
-    fn vread_each(&self, paths: &[impl AsRef<Path>]) -> crate::VecResult<Vec<u8>> {
+    fn vread_each(&self, paths: &[impl AsRef<Path>]) -> crate::EachResult<Vec<u8>> {
         self.vread_with_each(paths, crate::api::ReadOptions::default())
     }
 
@@ -339,7 +339,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::ReadOptions,
-    ) -> crate::VecResult<Vec<u8>> {
+    ) -> crate::EachResult<Vec<u8>> {
         reads::read_each(self, paths, options)
     }
 
@@ -351,7 +351,7 @@ pub trait VfsiExt: Vfsi {
     /// ```no_run
     /// use std::num::NonZeroUsize;
     /// use vfsi_core::api::{Vfsi, VfsiExt, ReadOptions};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let limit = NonZeroUsize::new(1024 * 1024).unwrap();
     /// let options = ReadOptions::new().with_max_total_bytes(limit);
     /// let files = fs.vread_with(&["/config", "/defaults"], options)?;
@@ -363,7 +363,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::ReadOptions,
-    ) -> BatchResult<Vec<Vec<u8>>> {
+    ) -> VResult<Vec<Vec<u8>>> {
         reads::read_files(self, paths, options, |_, bytes| Ok(bytes))
     }
 
@@ -376,7 +376,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let configs = fs.vread_to_string(&["/defaults.toml", "/local.toml"])?;
     /// for config in configs {
     ///     println!("{config}");
@@ -384,7 +384,7 @@ pub trait VfsiExt: Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vread_to_string(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<String>> {
+    fn vread_to_string(&self, paths: &[impl AsRef<Path>]) -> VResult<Vec<String>> {
         self.vread_to_string_with(paths, crate::api::ReadOptions::default())
     }
 
@@ -396,7 +396,7 @@ pub trait VfsiExt: Vfsi {
     /// ```no_run
     /// use std::num::NonZeroUsize;
     /// use vfsi_core::api::{ReadOptions, Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let limit = NonZeroUsize::new(4096).unwrap();
     /// let options = ReadOptions::new().with_max_total_bytes(limit);
     /// let configs = fs.vread_to_string_with(&["/defaults", "/local"], options)?;
@@ -408,7 +408,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::ReadOptions,
-    ) -> BatchResult<Vec<String>> {
+    ) -> VResult<Vec<String>> {
         reads::read_files(self, paths, options, |index, bytes| {
             reads::decode_utf8(bytes, "vread_to_string", &paths[index])
         })
@@ -427,7 +427,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         ops: impl IntoIterator<Item = crate::api::ReadOp<'a, Self::File>>,
         options: crate::api::ReadOptions,
-    ) -> BatchResult<Vec<crate::api::ReadOutput>> {
+    ) -> VResult<Vec<crate::api::ReadOutput>> {
         reads::read_batch(self, ops, options, |_, read| Ok(read))
     }
 
@@ -455,7 +455,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// fs.vwrite(&[
     ///     ("/file-1", b"hello".as_slice()),
     ///     ("/file-2", b"world".as_slice()),
@@ -463,7 +463,7 @@ pub trait VfsiExt: Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vwrite(&self, entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)]) -> BatchResult<()> {
+    fn vwrite(&self, entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)]) -> VResult<()> {
         writes::write_files(self, entries)
     }
 
@@ -476,7 +476,7 @@ pub trait VfsiExt: Vfsi {
     fn vwrite_each(
         &self,
         entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
-    ) -> crate::VecResult<()> {
+    ) -> crate::EachResult<()> {
         writes::write_each(self, entries)
     }
 
@@ -492,7 +492,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt, WriteOp, WriteOptions};
-    /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> vfsi_core::BatchResult<()> {
+    /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> vfsi_core::VResult<()> {
     /// let ops = [WriteOp::at(file, 0, b"hello"), WriteOp::at(file, 5, b" world")];
     /// let options = WriteOptions::new().with_write_all(true);
     /// fs.vwrite_ops(ops, options)?;
@@ -503,7 +503,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         ops: impl AsRef<[crate::api::WriteOp<'a, Self::File>]>,
         options: crate::api::WriteOptions,
-    ) -> BatchResult<Vec<crate::api::WriteOutput>> {
+    ) -> VResult<Vec<crate::api::WriteOutput>> {
         let ops = ops.as_ref();
         collect_write_results(self.vwrite_ops_each(ops, options), ops, options, false)
     }
@@ -519,12 +519,12 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// fs.vreplace(&[("/a", b"one"), ("/b", b"two")])?;
     /// # Ok(())
     /// # }
     /// ```
-    fn vreplace(&self, entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)]) -> BatchResult<()> {
+    fn vreplace(&self, entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)]) -> VResult<()> {
         self.vreplace_with(entries, super::ReplaceOptions::new())
     }
 
@@ -540,7 +540,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
         options: super::ReplaceOptions,
-    ) -> BatchResult<()> {
+    ) -> VResult<()> {
         super::replace::replace_files(self, entries, options)
     }
 
@@ -551,7 +551,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// For custom fields, pass [`AttrsOptions::nofollow`](crate::api::AttrsOptions::nofollow)
     /// to [`Self::vattrs_with`].
-    fn vattrs_nofollow(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<Attrs>> {
+    fn vattrs_nofollow(&self, paths: &[impl AsRef<Path>]) -> VResult<Vec<Attrs>> {
         self.vattrs_with(
             paths,
             crate::api::AttrsOptions::nofollow(crate::api::Attributes::stat()),
@@ -561,7 +561,7 @@ pub trait VfsiExt: Vfsi {
     /// Read standard metadata for multiple paths or open files.
     ///
     /// Use [`Self::vattrs_with`] to select fields or symlink behavior.
-    fn vattrs(&self, targets: &[impl AsTarget<Self::File>]) -> BatchResult<Vec<Attrs>> {
+    fn vattrs(&self, targets: &[impl AsTarget<Self::File>]) -> VResult<Vec<Attrs>> {
         self.vattrs_with(targets, crate::api::AttrsOptions::new())
     }
 
@@ -575,7 +575,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         targets: &[impl AsTarget<Self::File>],
         options: impl Into<crate::api::AttrsOptions>,
-    ) -> BatchResult<Vec<Attrs>> {
+    ) -> VResult<Vec<Attrs>> {
         let options = options.into();
         let required = options.required_fields();
         crate::internal::collect_checked(
@@ -604,7 +604,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// for listing in fs.vlist(&["/input", "/output"])? {
     ///     for entry in listing.entries {
     ///         let size = entry.attrs().len();
@@ -614,7 +614,7 @@ pub trait VfsiExt: Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vlist(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<DirectoryListing>> {
+    fn vlist(&self, paths: &[impl AsRef<Path>]) -> VResult<Vec<DirectoryListing>> {
         self.vlist_with(paths, crate::api::ListDirOptions::new())
     }
 
@@ -627,7 +627,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: impl Into<crate::api::ListDirOptions>,
-    ) -> BatchResult<Vec<DirectoryListing>> {
+    ) -> VResult<Vec<DirectoryListing>> {
         let options = options.into();
         collect_shallow(self, paths, options)
     }
@@ -643,7 +643,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Attributes, ListDirOptions, Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let paths = ["/input", "/output"];
     /// let options = ListDirOptions::new().with_fields(Attributes::MODE);
     /// for (path, result) in paths.iter().zip(fs.vlist_each(&paths, options)?) {
@@ -659,7 +659,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: impl Into<crate::api::ListDirOptions>,
-    ) -> crate::VecResult<DirectoryListing> {
+    ) -> crate::EachResult<DirectoryListing> {
         let options = options.into();
         let ShallowListings {
             pages,
@@ -704,7 +704,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Attributes, ListDirOptions, Vfsi, ScalarExt, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::IoResult<()> {
     /// let listing = fs.list_from_cursor("/data", None, Attributes::MODE)?;
     /// let options = ListDirOptions::new()
     ///     .with_fields(Attributes::SIZE)
@@ -723,7 +723,7 @@ pub trait VfsiExt: Vfsi {
         path: impl AsRef<Path>,
         cursor: Option<crate::api::DirectoryCursor>,
         options: impl Into<crate::api::ListDirOptions>,
-    ) -> Result<crate::api::CursorListing> {
+    ) -> IoResult<crate::api::CursorListing> {
         let options = options.into();
         let (entries, children) = super::paging::collect_directory(
             self,
@@ -753,7 +753,7 @@ pub trait VfsiExt: Vfsi {
         path: impl AsRef<Path>,
         cursor: Option<crate::api::DirectoryCursor>,
         options: crate::api::ListDirOptions,
-    ) -> Result<(
+    ) -> IoResult<(
         Vec<crate::api::DirEntry>,
         std::collections::HashMap<std::path::PathBuf, crate::api::DirectoryCursor>,
     )> {
@@ -770,14 +770,14 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// for dir in fs.tree("/project")? {
     ///     println!("{}: {} entries", dir.path.display(), dir.entries.len());
     /// }
     /// # Ok(())
     /// # }
     /// ```
-    fn tree(&self, path: impl AsRef<Path>) -> Result<Vec<DirectoryListing>> {
+    fn tree(&self, path: impl AsRef<Path>) -> IoResult<Vec<DirectoryListing>> {
         self.tree_with(path, crate::api::ListDirOptions::new())
     }
 
@@ -790,7 +790,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         path: impl AsRef<Path>,
         options: impl Into<crate::api::ListDirOptions>,
-    ) -> Result<Vec<DirectoryListing>> {
+    ) -> IoResult<Vec<DirectoryListing>> {
         let options = options.into();
         let mut tree = Vec::new();
         scalar(listings::collect_trees(
@@ -810,7 +810,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let roots = ["/src", "/docs"];
     /// for (root, tree) in roots.iter().zip(fs.vtree(&roots)?) {
     ///     println!("{root}: {} directories", tree.len());
@@ -818,7 +818,7 @@ pub trait VfsiExt: Vfsi {
     /// # Ok(())
     /// # }
     /// ```
-    fn vtree(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<Vec<DirectoryListing>>> {
+    fn vtree(&self, paths: &[impl AsRef<Path>]) -> VResult<Vec<Vec<DirectoryListing>>> {
         self.vtree_with(paths, crate::api::ListDirOptions::new())
     }
 
@@ -830,7 +830,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt, Attributes, ListDirOptions};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let options = ListDirOptions::new()
     ///     .with_fields(Attributes::MODE)
     ///     .with_max_entries(10_000)
@@ -849,7 +849,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: impl Into<crate::api::ListDirOptions>,
-    ) -> BatchResult<Vec<Vec<DirectoryListing>>> {
+    ) -> VResult<Vec<Vec<DirectoryListing>>> {
         let options = options.into();
         let mut trees: Vec<Vec<DirectoryListing>> = (0..paths.len()).map(|_| Vec::new()).collect();
         listings::collect_trees(self, paths, options, &mut trees)?;
@@ -900,7 +900,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{ListDirOptions, Vfsi, VfsiExt, WalkControl};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// fs.walk("/input", ListDirOptions::new(), |event| {
     ///     println!("{}", event.entry.path().display());
     ///     Ok(WalkControl::Continue)
@@ -914,7 +914,7 @@ pub trait VfsiExt: Vfsi {
     /// ```no_run
     /// use std::ffi::OsStr;
     /// use vfsi_core::api::{Vfsi, VfsiExt, WalkControl, WalkEventKind, WalkOptions};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     ///
     /// let options = WalkOptions::tree()
     ///     .with_enter_leave(true)
@@ -935,8 +935,8 @@ pub trait VfsiExt: Vfsi {
         &self,
         root: impl AsRef<Path>,
         options: impl Into<crate::api::WalkOptions>,
-        visitor: impl FnMut(&crate::api::WalkEvent) -> Result<crate::api::WalkControl>,
-    ) -> Result<crate::api::TraversalCompletion> {
+        visitor: impl FnMut(&crate::api::WalkEvent) -> IoResult<crate::api::WalkControl>,
+    ) -> IoResult<crate::api::TraversalCompletion> {
         super::listdir::listdir(self, root.as_ref(), options.into(), visitor)
     }
 
@@ -950,8 +950,8 @@ pub trait VfsiExt: Vfsi {
         root: impl AsRef<Path>,
         options: impl Into<crate::api::WalkOptions>,
         mut order: impl FnMut(&crate::api::DirEntry, &crate::api::DirEntry) -> std::cmp::Ordering,
-        visitor: impl FnMut(&crate::api::WalkEvent) -> Result<crate::api::WalkControl>,
-    ) -> Result<crate::api::TraversalCompletion> {
+        visitor: impl FnMut(&crate::api::WalkEvent) -> IoResult<crate::api::WalkControl>,
+    ) -> IoResult<crate::api::TraversalCompletion> {
         super::listdir::buffered(
             self,
             root.as_ref(),
@@ -979,9 +979,9 @@ pub trait VfsiExt: Vfsi {
         &self,
         root: impl AsRef<Path>,
         options: impl Into<crate::api::WalkOptions>,
-        visitor: impl FnMut(&crate::api::WalkEvent) -> Result<crate::api::WalkControl>,
-        on_error: impl FnMut(&Path, usize, Error) -> Result<std::ops::ControlFlow<()>>,
-    ) -> Result<crate::api::TraversalCompletion> {
+        visitor: impl FnMut(&crate::api::WalkEvent) -> IoResult<crate::api::WalkControl>,
+        on_error: impl FnMut(&Path, usize, Error) -> IoResult<std::ops::ControlFlow<()>>,
+    ) -> IoResult<crate::api::TraversalCompletion> {
         super::listdir::listdir_with_errors(self, root.as_ref(), options.into(), visitor, on_error)
     }
 
@@ -993,8 +993,8 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: impl Into<crate::api::ListDirOptions>,
-        mut callback: impl FnMut(usize, &crate::api::DirEntry) -> Result<std::ops::ControlFlow<()>>,
-    ) -> BatchResult<Vec<crate::api::TraversalCompletion>> {
+        mut callback: impl FnMut(usize, &crate::api::DirEntry) -> IoResult<std::ops::ControlFlow<()>>,
+    ) -> VResult<Vec<crate::api::TraversalCompletion>> {
         let options = options.into();
         self.walk_pages(paths, options, |index, page| {
             for entry in &page.entries {
@@ -1022,8 +1022,8 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: impl Into<crate::api::ListDirOptions>,
-        callback: impl FnMut(usize, DirectoryListing) -> Result<C>,
-    ) -> BatchResult<Vec<crate::api::TraversalCompletion>> {
+        callback: impl FnMut(usize, DirectoryListing) -> IoResult<C>,
+    ) -> VResult<Vec<crate::api::TraversalCompletion>> {
         let options = options.into();
         traversal::walk_pages(self, paths, options, callback)
     }
@@ -1051,8 +1051,8 @@ pub trait VfsiExt: Vfsi {
     /// begins, switching backends and retrying can repeat callback effects.
     ///
     /// ```no_run
-    /// use vfsi_core::api::{Attributes, ListDirOptions, Result, Vfsi, VfsiExt, WalkControl};
-    /// # fn example(fs: &impl Vfsi) -> Result<()> {
+    /// use vfsi_core::api::{Attributes, ListDirOptions, IoResult, Vfsi, VfsiExt, WalkControl};
+    /// # fn example(fs: &impl Vfsi) -> IoResult<()> {
     /// let options = ListDirOptions::new().with_fields(Attributes::MODE);
     /// fs.walk_ordered(
     ///     "/input",
@@ -1075,8 +1075,8 @@ pub trait VfsiExt: Vfsi {
         options: impl Into<crate::api::ListDirOptions>,
         order: impl FnMut(&crate::api::DirEntry, &crate::api::DirEntry) -> std::cmp::Ordering,
         descend: impl FnMut(&crate::api::DirEntry) -> bool,
-        visitor: impl FnMut(DirectoryListing, usize) -> Result<crate::api::WalkControl>,
-    ) -> Result<crate::api::TraversalCompletion> {
+        visitor: impl FnMut(DirectoryListing, usize) -> IoResult<crate::api::WalkControl>,
+    ) -> IoResult<crate::api::TraversalCompletion> {
         let options = options.into();
         traversal::walk_ordered(self, root, options, order, descend, visitor)
     }
@@ -1089,7 +1089,7 @@ pub trait VfsiExt: Vfsi {
     /// Use [`Self::vopen_with`] for shared flags or
     /// [`Self::vopen_ops`] for different flags per file.
     /// Uses one [`Vfsi::vopen_ops_each`] call. See [`Self::vopen_ops`] for error handling.
-    fn vopen(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<Self::File>> {
+    fn vopen(&self, paths: &[impl AsRef<Path>]) -> VResult<Vec<Self::File>> {
         self.vopen_with(paths, OpenOptions::new().with_read(true))
     }
 
@@ -1097,7 +1097,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// The caller owns every successful handle. Use [`Vfsi::vopen_ops_each`]
     /// when each file needs different flags or permissions.
-    fn vopen_each(&self, paths: &[impl AsRef<Path>]) -> crate::VecResult<Self::File> {
+    fn vopen_each(&self, paths: &[impl AsRef<Path>]) -> crate::EachResult<Self::File> {
         self.vopen_with_each(paths, OpenOptions::new().with_read(true))
     }
 
@@ -1106,7 +1106,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: OpenOptions,
-    ) -> crate::VecResult<Self::File> {
+    ) -> crate::EachResult<Self::File> {
         let requests = Scratch::new(paths.len(), |i| options.request(paths[i].as_ref()));
         open_each(self, requests.as_slice())
     }
@@ -1119,7 +1119,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{OpenOptions, Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let options = OpenOptions::new().with_read(true).with_write(true);
     /// let files = fs.vopen_with(&["/a", "/b"], options)?;
     /// fs.vclose(files)?;
@@ -1130,7 +1130,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: OpenOptions,
-    ) -> BatchResult<Vec<Self::File>> {
+    ) -> VResult<Vec<Self::File>> {
         let requests = Scratch::new(paths.len(), |i| options.request(paths[i].as_ref()));
         self.vopen_ops(requests.as_slice())
     }
@@ -1143,7 +1143,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// Files already created or truncated stay that way. Use [`Vfsi::vopen_ops_each`]
     /// to keep each handle or error and decide how to proceed.
-    fn vopen_ops(&self, ops: &[OpenOp]) -> BatchResult<Vec<Self::File>> {
+    fn vopen_ops(&self, ops: &[OpenOp]) -> VResult<Vec<Self::File>> {
         let outcomes = self
             .vopen_ops_each(ops)
             .map_err(crate::IndexedError::unattributed)?;
@@ -1182,7 +1182,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// Parents must exist. If an open fails, other files may already have
     /// been created or truncated. Use [`Self::vwrite`] for complete contents.
-    fn vcreate(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<Self::File>> {
+    fn vcreate(&self, paths: &[impl AsRef<Path>]) -> VResult<Vec<Self::File>> {
         self.vopen_with(paths, OpenOptions::create_or_truncate())
     }
 
@@ -1196,13 +1196,13 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let files = fs.vopen(&["/config", "/manifest"])?;
     /// fs.vclose(files)?; // Report close errors.
     /// # Ok(())
     /// # }
     /// ```
-    fn vclose(&self, mut files: impl AsMut<[Self::File]>) -> BatchResult<()> {
+    fn vclose(&self, mut files: impl AsMut<[Self::File]>) -> VResult<()> {
         let files = files.as_mut();
         crate::internal::collect_unit(self.vclose_each(files), files.len())
     }
@@ -1223,7 +1223,7 @@ pub trait VfsiExt: Vfsi {
     /// ```no_run
     /// use std::ops::ControlFlow;
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let paths = ["/images", "/labels"];
     /// fs.vstream(&paths, |index, offset, chunk| {
     ///     println!("{} at {offset}: {} bytes", paths[index], chunk.len());
@@ -1235,8 +1235,8 @@ pub trait VfsiExt: Vfsi {
     fn vstream(
         &self,
         paths: &[impl AsRef<Path>],
-        callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
-    ) -> BatchResult<Vec<crate::api::StreamCompletion>> {
+        callback: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+    ) -> VResult<Vec<crate::api::StreamCompletion>> {
         self.vstream_with(paths, self.limits().stream_options(), callback)
     }
 
@@ -1249,8 +1249,8 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::StreamOptions,
-        callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
-    ) -> BatchResult<Vec<crate::api::StreamCompletion>> {
+        callback: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+    ) -> VResult<Vec<crate::api::StreamCompletion>> {
         streaming::stream_files_with_options(self, paths, options, callback)
     }
 
@@ -1260,13 +1260,13 @@ pub trait VfsiExt: Vfsi {
     /// Create multiple independent directories with default permissions.
     ///
     /// Each parent must already exist. Use [`Self::vmkdir_ops`] for per-path modes.
-    fn vmkdir(&self, paths: &[impl AsRef<Path>]) -> BatchResult<()> {
+    fn vmkdir(&self, paths: &[impl AsRef<Path>]) -> VResult<()> {
         let requests = Scratch::new(paths.len(), |i| CreateDirOp::new(&paths[i], 0o777));
         self.vmkdir_ops(requests.as_slice())
     }
 
     /// Create directories with default permissions and retain each outcome.
-    fn vmkdir_each(&self, paths: &[impl AsRef<Path>]) -> crate::VecResult<()> {
+    fn vmkdir_each(&self, paths: &[impl AsRef<Path>]) -> crate::EachResult<()> {
         let requests = Scratch::new(paths.len(), |i| CreateDirOp::new(&paths[i], 0o777));
         Ok(crate::internal::vec_result_slots(
             Ok(self.vmkdir_ops_each(requests.as_slice())?),
@@ -1278,7 +1278,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// This calls [`Vfsi::vmkdir_ops_each`] once and returns the first error in input order. Later
     /// directories may already exist after a failure. There is no retry or rollback.
-    fn vmkdir_ops(&self, ops: &[CreateDirOp<impl AsRef<Path>>]) -> BatchResult<()> {
+    fn vmkdir_ops(&self, ops: &[CreateDirOp<impl AsRef<Path>>]) -> VResult<()> {
         crate::internal::collect_unit(self.vmkdir_ops_each(ops), ops.len())
     }
 
@@ -1290,12 +1290,12 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// fs.create_dir_all("/workspace/results/2026")?;
     /// # Ok(())
     /// # }
     /// ```
-    fn create_dir_all(&self, path: impl AsRef<Path>) -> Result<()> {
+    fn create_dir_all(&self, path: impl AsRef<Path>) -> IoResult<()> {
         use std::path::Component;
         let path = path.as_ref().components().as_path();
         if path.as_os_str().as_encoded_bytes().contains(&0)
@@ -1358,12 +1358,12 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// fs.vcopy(&[("/in/a", "/out/a"), ("/in/b", "/out/b")])?;
     /// # Ok(())
     /// # }
     /// ```
-    fn vcopy(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> BatchResult<()> {
+    fn vcopy(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> VResult<()> {
         self.vcopy_with(pairs, CopyOptions::default())
     }
 
@@ -1375,7 +1375,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: CopyOptions,
-    ) -> BatchResult<()> {
+    ) -> VResult<()> {
         crate::internal::collect_unit(self.vcopy_each(pairs, options), pairs.len())
     }
 
@@ -1385,7 +1385,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// Returns the first error in input order. Other renames may have succeeded.
     /// Use [`Vfsi::vrename_each`] to keep each outcome.
-    fn vrename(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> BatchResult<()> {
+    fn vrename(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> VResult<()> {
         self.vrename_with(pairs, crate::api::RenameMode::Replace)
     }
 
@@ -1399,7 +1399,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: crate::api::RenameMode,
-    ) -> BatchResult<()> {
+    ) -> VResult<()> {
         crate::internal::collect_unit(self.vrename_each(pairs, options), pairs.len())
     }
 
@@ -1413,12 +1413,12 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// fs.vremove(&["/tmp/a", "/tmp/b"])?;
     /// # Ok(())
     /// # }
     /// ```
-    fn vremove(&self, paths: &[impl AsRef<Path>]) -> BatchResult<()> {
+    fn vremove(&self, paths: &[impl AsRef<Path>]) -> VResult<()> {
         self.vremove_with(paths, crate::api::RemoveMode::Entry)
     }
 
@@ -1433,7 +1433,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{RemoveMode, Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let paths = ["/scratch-1", "/scratch-2"];
     /// fs.vremove_with(&paths, RemoveMode::Contents)?;
     /// # Ok(())
@@ -1443,7 +1443,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: impl Into<crate::RemoveOptions>,
-    ) -> BatchResult<()> {
+    ) -> VResult<()> {
         crate::internal::collect_unit(self.vremove_each(paths, options), paths.len())
     }
 
@@ -1458,12 +1458,12 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// fs.remove_tree("/scratch/build")?;
     /// # Ok(())
     /// # }
     /// ```
-    fn remove_tree(&self, path: impl AsRef<Path>) -> Result<()> {
+    fn remove_tree(&self, path: impl AsRef<Path>) -> IoResult<()> {
         self.remove_with(path, crate::api::RemoveMode::Tree)
     }
 
@@ -1474,7 +1474,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         path: impl AsRef<Path>,
         options: crate::api::RemoveOptions,
-    ) -> Result<()> {
+    ) -> IoResult<()> {
         self.remove_with(path, options.with_mode(crate::api::RemoveMode::Tree))
     }
 
@@ -1483,7 +1483,7 @@ pub trait VfsiExt: Vfsi {
     /// Each root must be a directory. Files and symlinks at the root are
     /// rejected. Other roots can still succeed. Use [`Vfsi::vremove_each`] with
     /// `RemoveMode::Tree` for per-root outcomes.
-    fn vremove_tree(&self, paths: &[impl AsRef<Path>]) -> BatchResult<()> {
+    fn vremove_tree(&self, paths: &[impl AsRef<Path>]) -> VResult<()> {
         self.vremove_with(paths, crate::api::RemoveMode::Tree)
     }
 
@@ -1493,7 +1493,7 @@ pub trait VfsiExt: Vfsi {
     /// An existing directory keeps its identity and permissions. As with
     /// [`Self::empty_tree`], concurrent changes can affect the result and
     /// failures may leave a partially emptied tree.
-    fn ensure_empty_tree(&self, path: impl AsRef<Path>) -> Result<()> {
+    fn ensure_empty_tree(&self, path: impl AsRef<Path>) -> IoResult<()> {
         let path = path.as_ref();
         if path.as_os_str().is_empty() {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -1532,13 +1532,13 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::Result<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// fs.empty_tree("/owned-scratch-directory")?;
     /// // The scratch directory remains available for subsequent work.
     /// # Ok(())
     /// # }
     /// ```
-    fn empty_tree(&self, path: impl AsRef<Path>) -> Result<()> {
+    fn empty_tree(&self, path: impl AsRef<Path>) -> IoResult<()> {
         self.remove_with(path, crate::api::RemoveMode::Contents)
     }
 
@@ -1550,7 +1550,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         path: impl AsRef<Path>,
         options: crate::api::RemoveOptions,
-    ) -> Result<()> {
+    ) -> IoResult<()> {
         self.remove_with(path, options.with_mode(crate::api::RemoveMode::Contents))
     }
 
@@ -1559,7 +1559,7 @@ pub trait VfsiExt: Vfsi {
     /// Each root must be a directory. Files and symlinks at the root are
     /// rejected. Other roots can still succeed. Use [`Vfsi::vremove_each`] with
     /// `RemoveMode::Contents` for per-root outcomes.
-    fn vempty_tree(&self, paths: &[impl AsRef<Path>]) -> BatchResult<()> {
+    fn vempty_tree(&self, paths: &[impl AsRef<Path>]) -> VResult<()> {
         self.vremove_with(paths, crate::api::RemoveMode::Contents)
     }
 
@@ -1574,12 +1574,12 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// fs.vtouch(&["/a.csv", "/b.csv"])?;
     /// # Ok(())
     /// # }
     /// ```
-    fn vtouch(&self, targets: &[impl AsTarget<Self::File>]) -> BatchResult<()> {
+    fn vtouch(&self, targets: &[impl AsTarget<Self::File>]) -> VResult<()> {
         self.vset_attrs(
             targets,
             SetAttrs::new().modified(std::time::SystemTime::now()),
@@ -1592,7 +1592,7 @@ pub trait VfsiExt: Vfsi {
     /// Paths follow the final symlink.
     /// Returns the first error in input order. Later changes may have succeeded.
     /// Use [`Vfsi::vset_attrs_ops_each`] to inspect every outcome.
-    fn vtruncate(&self, targets: &[impl AsTarget<Self::File>], len: u64) -> BatchResult<()> {
+    fn vtruncate(&self, targets: &[impl AsTarget<Self::File>], len: u64) -> VResult<()> {
         self.vset_attrs(targets, SetAttrs::new().len(len))
     }
 
@@ -1604,7 +1604,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Permissions, Target, Vfsi, VfsiExt};
-    /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> vfsi_core::BatchResult<()> {
+    /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> vfsi_core::VResult<()> {
     /// let path = "/data/report.csv";
     /// let targets = [Target::path(&path), Target::file(file)];
     /// fs.vchmod(&targets, Permissions::from_mode(0o640))?;
@@ -1615,7 +1615,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         targets: &[impl AsTarget<Self::File>],
         permissions: crate::api::Permissions,
-    ) -> BatchResult<()> {
+    ) -> VResult<()> {
         self.vset_attrs(targets, SetAttrs::new().permissions(permissions))
     }
 
@@ -1630,7 +1630,7 @@ pub trait VfsiExt: Vfsi {
         targets: &[impl AsTarget<Self::File>],
         uid: Option<u32>,
         gid: Option<u32>,
-    ) -> BatchResult<()> {
+    ) -> VResult<()> {
         let mut op = SetAttrs::new();
         if let Some(uid) = uid {
             op = op.uid(uid);
@@ -1648,17 +1648,13 @@ pub trait VfsiExt: Vfsi {
     ///
     /// ```no_run
     /// use vfsi_core::api::{Permissions, SetAttrs, Vfsi, VfsiExt};
-    /// # fn example(fs: &impl Vfsi) -> vfsi_core::BatchResult<()> {
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let changes = SetAttrs::new().permissions(Permissions::from_mode(0o640)).gid(42);
     /// fs.vset_attrs(&["first", "second"], changes)?;
     /// # Ok(())
     /// # }
     /// ```
-    fn vset_attrs(
-        &self,
-        targets: &[impl AsTarget<Self::File>],
-        changes: SetAttrs,
-    ) -> BatchResult<()> {
+    fn vset_attrs(&self, targets: &[impl AsTarget<Self::File>], changes: SetAttrs) -> VResult<()> {
         update_targets(self, targets, changes)
     }
 
@@ -1666,7 +1662,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// This calls [`Vfsi::vset_attrs_ops_each`] once and returns the first error in input order. Later
     /// changes may already have taken effect. Check the results before retrying.
-    fn vset_attrs_ops(&self, ops: &[SetAttrsOp<impl AsTarget<Self::File>>]) -> BatchResult<()> {
+    fn vset_attrs_ops(&self, ops: &[SetAttrsOp<impl AsTarget<Self::File>>]) -> VResult<()> {
         crate::internal::collect_unit(self.vset_attrs_ops_each(ops), ops.len())
     }
 
@@ -1677,7 +1673,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// This returns the first error in input order. Later links may already exist. Use
     /// [`Vfsi::vsymlink_each`] to check each outcome before retrying.
-    fn vsymlink(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> BatchResult<()> {
+    fn vsymlink(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> VResult<()> {
         crate::internal::collect_unit(self.vsymlink_each(pairs), pairs.len())
     }
 
@@ -1685,7 +1681,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// This returns the first error in input order. Use [`Vfsi::vread_link_each`] to keep successful
     /// results alongside failures.
-    fn vread_link(&self, paths: &[impl AsRef<Path>]) -> BatchResult<Vec<std::path::PathBuf>> {
+    fn vread_link(&self, paths: &[impl AsRef<Path>]) -> VResult<Vec<std::path::PathBuf>> {
         crate::internal::collect_vec_result(self.vread_link_each(paths), paths.len())
     }
 
@@ -1693,7 +1689,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// This returns the first error in input order. Later links may already exist. Use
     /// [`Vfsi::vhard_link_each`] to check each outcome before retrying.
-    fn vhard_link(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> BatchResult<()> {
+    fn vhard_link(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> VResult<()> {
         crate::internal::collect_unit(self.vhard_link_each(pairs), pairs.len())
     }
 
@@ -1732,7 +1728,7 @@ pub trait VfsiExt: Vfsi {
     ///
     /// This returns the first error in input order. Flushes can finish in any order. Use
     /// [`Vfsi::vfsync_each`] to check each outcome before retrying.
-    fn vfsync(&self, files: &[&Self::File], mode: crate::api::SyncMode) -> BatchResult<()> {
+    fn vfsync(&self, files: &[&Self::File], mode: crate::api::SyncMode) -> VResult<()> {
         crate::internal::collect_unit(self.vfsync_each(files, mode), files.len())
     }
 
@@ -1746,7 +1742,7 @@ pub trait VfsiExt: Vfsi {
     fn vfilesystem_stats(
         &self,
         targets: &[impl AsTarget<Self::File>],
-    ) -> BatchResult<Vec<crate::FilesystemStats>> {
+    ) -> VResult<Vec<crate::FilesystemStats>> {
         crate::internal::collect_vec_result(self.vfilesystem_stats_each(targets), targets.len())
     }
 }
@@ -1757,26 +1753,26 @@ mod scalar;
 pub use scalar::ScalarExt;
 
 /// Execute a single request, including internal positioned I/O requests.
-pub fn open_one<F: Vfsi + ?Sized>(fs: &F, request: OpenOp) -> Result<F::File> {
+pub fn open_one<F: Vfsi + ?Sized>(fs: &F, request: OpenOp) -> IoResult<F::File> {
     let requests = [request];
     single_path_result(fs.vopen_ops(&requests), "open", requests[0].path())
 }
 
 #[inline]
-fn scalar<T>(result: BatchResult<T>) -> Result<T> {
+fn scalar<T>(result: VResult<T>) -> IoResult<T> {
     result.map_err(crate::IndexedError::into_cause)
 }
 
 fn single_path_result<T>(
-    result: BatchResult<Vec<T>>,
+    result: VResult<Vec<T>>,
     operation: &'static str,
     path: &Path,
-) -> Result<T> {
+) -> IoResult<T> {
     single_completion(result, operation)
         .map_err(|error| crate::internal::errors::with_context(error, operation, path))
 }
 
-fn single_completion<T>(result: BatchResult<Vec<T>>, operation: &'static str) -> Result<T> {
+fn single_completion<T>(result: VResult<Vec<T>>, operation: &'static str) -> IoResult<T> {
     let mut values = scalar(result)?;
     if values.len() != 1 {
         return Err(crate::internal::errors::invalid_reply(format!(
@@ -1786,7 +1782,7 @@ fn single_completion<T>(result: BatchResult<Vec<T>>, operation: &'static str) ->
     Ok(values.remove(0))
 }
 
-fn create_or_check_directory(fs: &(impl Vfsi + ?Sized), path: &Path) -> Result<()> {
+fn create_or_check_directory(fs: &(impl Vfsi + ?Sized), path: &Path) -> IoResult<()> {
     match fs.mkdir(path) {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             if fs
@@ -1840,7 +1836,7 @@ impl<T: Copy> DeliveryHistory<T> {
 }
 
 impl DeliveryHistory<Delivery> {
-    fn check<T>(&mut self, result: &mut crate::VecResult<T>) {
+    fn check<T>(&mut self, result: &mut crate::EachResult<T>) {
         let Ok(slots) = result else { return };
         // Missing or excess slots follow the caller's collection policy.
         for (state, slot) in self.states().iter().zip(slots) {

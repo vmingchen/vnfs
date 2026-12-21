@@ -14,7 +14,7 @@ fn tree() -> WalkOptions {
         .with_sort_by_name(true)
 }
 
-fn paths(fs: &Posix, root: &str, options: WalkOptions) -> vnfs::Result<Vec<String>> {
+fn paths(fs: &Posix, root: &str, options: WalkOptions) -> vnfs::IoResult<Vec<String>> {
     let mut names = vec![];
     fs.walk(root, options, |e| {
         assert_eq!(e.kind, WalkEventKind::Entry);

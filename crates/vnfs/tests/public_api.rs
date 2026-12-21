@@ -17,6 +17,33 @@ use vnfs::files::{ScalarExt, VfsiExt};
 #[cfg(feature = "nfs")]
 use vnfs::nfs::{Nfs, NfsAuth, NfsBuilder};
 
+#[cfg(all(feature = "posix", unix))]
+#[test]
+fn prelude_results_distinguish_aggregate_and_individual_failures() -> vnfs::IoResult<()> {
+    use vnfs::ScalarExt;
+    use vnfs::prelude::*;
+
+    let root = tempfile::tempdir()?;
+    let fs = vnfs::posix::Posix::new(root.path())?;
+    let write: VResult<()> = fs.vwrite(&[("/present", b"hello")]);
+    write.unwrap();
+
+    let read: IoResult<Vec<u8>> = fs.read("/present");
+    assert_eq!(read?, b"hello");
+    let paths = ["/present", "/missing"];
+    let batch: VResult<Vec<Vec<u8>>> = fs.vread(&paths);
+    assert_eq!(batch.unwrap_err().index(), Some(1));
+
+    let each: EachResult<Vec<u8>> = fs.vread_each(&paths);
+    let outcomes: Vec<Result<Vec<u8>, vnfs::error::OpError>> = each?;
+    assert_eq!(outcomes[0].as_deref().unwrap(), b"hello");
+    assert_eq!(
+        outcomes[1].as_ref().unwrap_err().cause().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    Ok(())
+}
+
 #[test]
 fn application_surface_is_small_and_typed() {
     #[cfg(feature = "nfs")]
@@ -36,17 +63,19 @@ fn application_surface_is_small_and_typed() {
             .max_total_bytes(),
         std::num::NonZeroUsize::new(42)
     );
-    let _: Option<vnfs::Result<()>> = None;
+    let _: Option<vnfs::IoResult<()>> = None;
 }
 
 #[cfg(all(feature = "auto", target_os = "linux"))]
 #[test]
 fn concrete_and_extension_directory_visitors_borrow_entries_consistently() {
-    fn callback(event: &vnfs::directory::WalkEvent) -> vnfs::Result<vnfs::directory::WalkControl> {
+    fn callback(
+        event: &vnfs::directory::WalkEvent,
+    ) -> vnfs::IoResult<vnfs::directory::WalkControl> {
         assert!(event.entry.path().ends_with("file"));
         Ok(vnfs::directory::WalkControl::Continue)
     }
-    fn direct(fs: &vnfs::nfs::NfsClient) -> vnfs::Result<vnfs::directory::TraversalCompletion> {
+    fn direct(fs: &vnfs::nfs::NfsClient) -> vnfs::IoResult<vnfs::directory::TraversalCompletion> {
         fs.walk("/dir", vnfs::directory::ListDirOptions::new(), callback)
     }
     let _ = direct; // Compile-check direct NFS without requiring a connection.
@@ -131,7 +160,7 @@ fn application_requests_results_and_errors_are_root_types() {
 #[cfg(feature = "nfs")]
 #[test]
 fn application_traversal_and_mutation_do_not_require_backend_imports() {
-    fn app(client: &vnfs::nfs::NfsClient) -> vnfs::Result<()> {
+    fn app(client: &vnfs::nfs::NfsClient) -> vnfs::IoResult<()> {
         let fields = vnfs::directory::Attributes::MODE
             | vnfs::directory::Attributes::BLOCKS
             | vnfs::directory::Attributes::NLINK;
@@ -163,7 +192,7 @@ fn application_traversal_and_mutation_do_not_require_backend_imports() {
             .vremove(&["/a/copy"])
             .map_err(vfsi_core::IndexedError::into_cause)
     }
-    let _ = app as fn(&vnfs::nfs::NfsClient) -> vnfs::Result<()>;
+    let _ = app as fn(&vnfs::nfs::NfsClient) -> vnfs::IoResult<()>;
 }
 
 #[test]
@@ -401,7 +430,7 @@ fn tempfile_root() -> std::path::PathBuf {
 #[test]
 fn one_generic_application_uses_mounted_auto_or_direct_nfs_without_backend_types() {
     use vnfs::files::{FileHandle, Vfsi, VfsiExt};
-    fn workflow<C: Vfsi>(client: &C, prefix: &str) -> vnfs::Result<()> {
+    fn workflow<C: Vfsi>(client: &C, prefix: &str) -> vnfs::IoResult<()> {
         client.create_dir_all(prefix)?;
         let paths = [format!("{prefix}/a"), format!("{prefix}/b")];
         let requests: Vec<_> = paths

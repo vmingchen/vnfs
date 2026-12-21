@@ -74,7 +74,7 @@ fn errno_translation_never_relabels_a_native_status() {
 #[test]
 fn status_only_results_keep_cold_diagnostics_out_of_line() {
     assert!(size_of::<std::io::Error>() <= 8);
-    assert!(size_of::<Result<Vec<u8>, std::io::Error>>() <= 32);
+    assert!(size_of::<vfsi_core::IoResult<Vec<u8>>>() <= 32);
 }
 
 #[test]

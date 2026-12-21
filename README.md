@@ -49,7 +49,7 @@ single-file calls such as `read`.
 ```rust
 use vnfs::prelude::*;
 
-fn load_config(fs: &impl Vfsi) -> vnfs::BatchResult<Vec<Vec<u8>>> {
+fn load_config(fs: &impl Vfsi) -> VResult<Vec<Vec<u8>>> {
     fs.vread(&["/.bashrc", "/.bash_profile", "/.bash_login"])
 }
 ```

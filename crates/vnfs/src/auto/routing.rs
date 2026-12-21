@@ -111,7 +111,7 @@ impl Auto {
     pub(crate) fn compare_routed_objects_impl(
         &self,
         pairs: &[(ObservedObject<'_>, ObservedObject<'_>)],
-    ) -> Vec<VfResult<Option<bool>>> {
+    ) -> Vec<IoResult<Option<bool>>> {
         if pairs.is_empty() {
             return Vec::new();
         }
@@ -216,7 +216,7 @@ impl Auto {
         routes: &HashMap<&Path, Resolved>,
         mounts: &MountTable,
         identities: &mut HashMap<&'a Path, FsObjId>,
-    ) -> VfResult<bool> {
+    ) -> IoResult<bool> {
         let left_route = &routes[left];
         let right_route = &routes[right];
         let mut observe = |path: &'a Path, attrs: &crate::Attrs| {
@@ -292,7 +292,7 @@ impl Auto {
             }
             return Ok(false);
         };
-        let native_id = |mount: &MountSpec, path: &Path| -> VfResult<_> {
+        let native_id = |mount: &MountSpec, path: &Path| -> IoResult<_> {
             let path = path
                 .strip_prefix(&mount.mount_point)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -908,7 +908,7 @@ fn native_parents_are_directories(client: &NfsClient, path: &Path, missing: usiz
     })
 }
 
-fn object_identity(attrs: &crate::Attrs) -> VfResult<FsObjId> {
+fn object_identity(attrs: &crate::Attrs) -> IoResult<FsObjId> {
     attrs
         .fs_obj_id()
         .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))
@@ -918,7 +918,7 @@ pub(super) fn read_mounts(include_covering_mounts: bool) -> MountTable {
     read_mount_table(include_covering_mounts, false).unwrap_or_default()
 }
 
-fn read_mounts_for_identity() -> VfResult<MountTable> {
+fn read_mounts_for_identity() -> IoResult<MountTable> {
     read_mount_table(false, true)
 }
 
@@ -927,7 +927,7 @@ std::thread_local! {
     pub(super) static MOUNT_INFO_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-pub(super) fn read_mount_table(covering_mounts: bool, nfs_mounts: bool) -> VfResult<MountTable> {
+pub(super) fn read_mount_table(covering_mounts: bool, nfs_mounts: bool) -> IoResult<MountTable> {
     #[cfg(test)]
     MOUNT_INFO_READS.set(MOUNT_INFO_READS.get() + 1);
     let contents = fs::read("/proc/self/mountinfo")?;

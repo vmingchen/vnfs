@@ -3,7 +3,7 @@ use super::*;
 pub fn vf_path_default<F: HandleBackend + ?Sized>(
     backend: &F,
     file: &FileOperand,
-) -> VfResult<PathBuf> {
+) -> IoResult<PathBuf> {
     match file {
         FileOperand::Path {
             base: VfPathBase::Abs,
@@ -27,7 +27,7 @@ pub fn open_raw_impl_default<F: HandleBackend + ?Sized>(
     pathname: &Path,
     flags: i32,
     mode: u32,
-) -> VfResult<FileOperand> {
+) -> IoResult<FileOperand> {
     backend.open_path_impl(VfPathBase::Cwd, pathname, flags, mode)
 }
 
@@ -36,7 +36,7 @@ pub fn read_raw_impl_default<F: HandleBackend + ?Sized>(
     file: &FileOperand,
     offset: u64,
     length: usize,
-) -> VfResult<Vec<u8>> {
+) -> IoResult<Vec<u8>> {
     let request = ReadOp::at(file.clone(), offset, length);
     let result = backend.read_impl(&request)?;
     validate_read_results(
@@ -53,7 +53,7 @@ pub fn write_raw_impl_default<F: HandleBackend + ?Sized>(
     file: &FileOperand,
     offset: u64,
     data: &[u8],
-) -> VfResult<usize> {
+) -> IoResult<usize> {
     let request = WriteOp::new(file, VfOffset::At(offset), data);
     let result = backend.write_impl(request)?;
     validate_write_results(
@@ -68,7 +68,7 @@ pub fn write_raw_impl_default<F: HandleBackend + ?Sized>(
 pub fn native_open_impl_default<F: HandleBackend + ?Sized>(
     backend: &mut F,
     request: &OpenOp,
-) -> VfResult<FileOperand> {
+) -> IoResult<FileOperand> {
     backend
         .open_raw_impl(
             request.path(),
@@ -79,7 +79,7 @@ pub fn native_open_impl_default<F: HandleBackend + ?Sized>(
 }
 
 /// Apply the signed displacement before narrowing an unsigned file size or cursor.
-pub fn checked_seek_offset(base: u64, offset: i64) -> VfResult<i64> {
+pub fn checked_seek_offset(base: u64, offset: i64) -> IoResult<i64> {
     let position = i128::from(base) + i128::from(offset);
     if position < 0 {
         return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
@@ -91,7 +91,7 @@ pub fn native_seek_impl_default<F: HandleBackend + ?Sized>(
     backend: &mut F,
     file: &FileOperand,
     position: std::io::SeekFrom,
-) -> VfResult<u64> {
+) -> IoResult<u64> {
     let (offset, whence) = match position {
         std::io::SeekFrom::Start(offset) => (
             i64::try_from(offset)
@@ -108,7 +108,7 @@ pub fn native_seek_impl_default<F: HandleBackend + ?Sized>(
 pub fn native_set_attributes_impl_default<F: HandleBackend + ?Sized>(
     backend: &mut F,
     update: &SetAttrsOp<Target<'_, FileOperand>>,
-) -> VfResult<()> {
+) -> IoResult<()> {
     let path = match update.target() {
         Target::Path(path) => Some(*path),
         Target::File(file) => file.path(),
@@ -129,7 +129,7 @@ pub fn read_file_impl_default<F: HandleBackend + ?Sized>(
     backend: &mut F,
     file: &FileOperand,
     max_bytes: usize,
-) -> VfResult<Vec<u8>> {
+) -> IoResult<Vec<u8>> {
     let mut output = Vec::new();
     loop {
         let remaining = max_bytes.saturating_sub(output.len());
@@ -162,7 +162,7 @@ pub fn read_into_impl_default<F: HandleBackend + ?Sized>(
     backend: &mut F,
     request: &ReadOp,
     buffer: &mut [u8],
-) -> VfResult<ReadIntoResult> {
+) -> IoResult<ReadIntoResult> {
     if request.length != buffer.len() {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
@@ -188,7 +188,7 @@ pub fn read_into_impl_default<F: HandleBackend + ?Sized>(
 pub fn vsetattrs_impl_default<F: HandleBackend + ?Sized>(
     backend: &mut F,
     updates: &[SetAttrsOp<Target<'_, FileOperand>>],
-) -> vfsi_core::VecResult<()> {
+) -> vfsi_core::EachResult<()> {
     match updates.len() {
         0 => Ok(Vec::new()),
         1 => Ok(vec![backend.set_attributes_impl(&updates[0]).map_err(

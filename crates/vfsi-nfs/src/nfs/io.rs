@@ -1,7 +1,7 @@
 //! Descriptor and path I/O planning, execution, and completion.
 
 use super::*;
-use vfsi_core::{FailureState, IoProgress, OpError, OpResult, VecResult};
+use vfsi_core::{EachResult, FailureState, IoProgress, OpError, OpResult};
 
 // A descriptor request can be rejected before dispatch even though the
 // logical path operation has already completed its temporary OPEN.
@@ -71,8 +71,8 @@ pub(super) fn write_all_at<C>(
     client: &mut C,
     offset: u64,
     data: &[u8],
-    mut write: impl FnMut(&mut C, u64, &[u8]) -> VfResult<usize>,
-) -> VfResult<()> {
+    mut write: impl FnMut(&mut C, u64, &[u8]) -> IoResult<usize>,
+) -> IoResult<()> {
     let data_len = u64::try_from(data.len())
         .map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
     offset
@@ -94,14 +94,14 @@ pub(super) fn write_all_at<C>(
     Ok(())
 }
 
-fn validate_read_lengths(reads: &[ReadOp]) -> VfResult<()> {
+fn validate_read_lengths(reads: &[ReadOp]) -> IoResult<()> {
     if reads.iter().any(|read| read.length > isize::MAX as usize) {
         return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
     }
     Ok(())
 }
 
-fn validate_read_buffers(reads: &[ReadOp], buffers: &[&mut [u8]]) -> VfResult<()> {
+fn validate_read_buffers(reads: &[ReadOp], buffers: &[&mut [u8]]) -> IoResult<()> {
     if reads.len() != buffers.len()
         || reads
             .iter()
@@ -232,7 +232,7 @@ fn merge_descriptor_failure(failure: &mut Option<OpError>, next: OpError) {
 impl NfsVecFs {
     /// Selective read recovery keeps successful siblings and resumes only an
     /// unsuccessful input's remaining range. Prefix storage moves on errors.
-    pub(super) fn read_results(&mut self, reads: &[ReadOp]) -> VecResult<ReadOutput> {
+    pub(super) fn read_results(&mut self, reads: &[ReadOp]) -> EachResult<ReadOutput> {
         validate_read_lengths(reads)?;
         let first_end = independent_read_prefix(reads);
         if first_end < reads.len() {
@@ -396,7 +396,7 @@ impl NfsVecFs {
         Ok(outcomes)
     }
 
-    pub(super) fn read_unrecovered(&mut self, reads: &[ReadOp]) -> VecResult<ReadOutput> {
+    pub(super) fn read_unrecovered(&mut self, reads: &[ReadOp]) -> EachResult<ReadOutput> {
         validate_read_lengths(reads)?;
         if reads.is_empty() {
             return Ok(Vec::new());
@@ -770,7 +770,7 @@ impl NfsVecFs {
         &mut self,
         reads: &[ReadOp],
         buffers: &mut [&mut [u8]],
-    ) -> VecResult<ReadIntoResult> {
+    ) -> EachResult<ReadIntoResult> {
         validate_read_buffers(reads, buffers)?;
         if reads.is_empty() {
             return Ok(Vec::new());
@@ -897,7 +897,7 @@ impl NfsVecFs {
         Ok(output)
     }
 
-    pub(super) fn descriptor_read_results(&mut self, reads: &[ReadOp]) -> VecResult<ReadOutput> {
+    pub(super) fn descriptor_read_results(&mut self, reads: &[ReadOp]) -> EachResult<ReadOutput> {
         validate_read_lengths(reads)?;
         self.nfs.ensure_sequence_fits(reads.len())?;
         vfsi_core::internal::read_with_owned_buffers(reads, |reads, buffers| {
@@ -909,7 +909,7 @@ impl NfsVecFs {
         &mut self,
         reads: &[ReadOp],
         buffers: &mut [&mut [u8]],
-    ) -> VecResult<ReadIntoResult> {
+    ) -> EachResult<ReadIntoResult> {
         validate_read_buffers(reads, buffers)?;
         validate_read_lengths(reads)?;
         let first_end = independent_read_prefix(reads);
@@ -1091,7 +1091,7 @@ impl NfsVecFs {
         &mut self,
         reads: &[ReadOp],
         buffers: &mut [&mut [u8]],
-    ) -> VecResult<ReadIntoResult> {
+    ) -> EachResult<ReadIntoResult> {
         if reads.iter().all(|read| read.file.is_fd()) {
             self.descriptor_read_into_results(reads, buffers)
         } else {
@@ -1114,7 +1114,7 @@ impl NfsVecFs {
     pub(super) fn vwrite_batch_nfs(
         &mut self,
         writes: &[WriteOp<&FileOperand, &[u8]>],
-    ) -> VecResult<WriteOutput> {
+    ) -> EachResult<WriteOutput> {
         self.nfs.ensure_sequence_fits(writes.len())?;
         // Bound plan storage even when the request limit only permits a
         // few payload bytes. The normal short-write loop sends each suffix.
@@ -1495,7 +1495,7 @@ impl NfsVecFs {
     }
 
     /// Read paths using separate resolve, probe, OPEN, READ, and CLOSE compounds.
-    pub(super) fn phased_read_results(&mut self, reads: &[ReadOp]) -> VecResult<ReadOutput> {
+    pub(super) fn phased_read_results(&mut self, reads: &[ReadOp]) -> EachResult<ReadOutput> {
         validate_read_lengths(reads)?;
         let mut output: Vec<Option<OpResult<ReadOutput>>> =
             (0..reads.len()).map(|_| None).collect();
@@ -1684,7 +1684,7 @@ impl NfsVecFs {
     pub(super) fn write_results(
         &mut self,
         writes: &[WriteOp<&FileOperand, &[u8]>],
-    ) -> VecResult<WriteOutput> {
+    ) -> EachResult<WriteOutput> {
         self.ensure_writable(writes.len())?;
         if writes.is_empty() {
             return Ok(Vec::new());
@@ -1847,7 +1847,7 @@ impl NfsVecFs {
 
     // The namespace root is always a directory. For other paths, check
     // the original spelling because the server path has lost its suffix.
-    fn regular_io_path(&self, file: &FileOperand) -> VfResult<PathBuf> {
+    fn regular_io_path(&self, file: &FileOperand) -> IoResult<PathBuf> {
         let path = self.server_vf_path(file)?;
         if path == self.connection.root {
             return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
@@ -1862,7 +1862,7 @@ impl NfsVecFs {
     fn prepare_phased_write(
         &self,
         write: &WriteOp<&FileOperand, &[u8]>,
-    ) -> VfResult<Option<PathBuf>> {
+    ) -> IoResult<Option<PathBuf>> {
         if let Some(fd) = write.file().fd() {
             let open = self
                 .open_files
@@ -1900,7 +1900,7 @@ impl NfsVecFs {
     pub(super) fn vwrite_path_fallback_nfs(
         &mut self,
         writes: &[WriteOp<&FileOperand, &[u8]>],
-    ) -> VecResult<WriteOutput> {
+    ) -> EachResult<WriteOutput> {
         let mut output: Vec<Option<OpResult<WriteOutput>>> =
             (0..writes.len()).map(|_| None).collect();
         let mut files = (0..writes.len()).map(|_| None).collect::<Vec<_>>();
@@ -2006,7 +2006,7 @@ impl NfsVecFs {
         path_ops: &[crate::client::PathWriteOp<'_>],
         offsets: &[u64],
         full: bool,
-    ) -> VecResult<WriteOutput> {
+    ) -> EachResult<WriteOutput> {
         let mut results = Vec::new();
         let mut first = 0;
         while first < writes.len() {
@@ -2879,7 +2879,7 @@ mod descriptor_outcome_tests {
             moved: AtomicBool,
         }
         impl FaultInjector for Replace {
-            fn check(&self, point: &OpenFaultPoint) -> VfResult<()> {
+            fn check(&self, point: &OpenFaultPoint) -> IoResult<()> {
                 if matches!(
                     point,
                     OpenFaultPoint::BeforeReadRepair { .. }
@@ -3408,7 +3408,7 @@ mod phased_write_tests {
                 .iter()
                 .map(|name| directory.join(name))
                 .collect();
-            let observed = (|| -> VfResult<_> {
+            let observed = (|| -> IoResult<_> {
                 for path in &paths[..3] {
                     let file = fs.open_raw_impl(
                         path,

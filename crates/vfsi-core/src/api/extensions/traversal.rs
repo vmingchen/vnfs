@@ -1,5 +1,5 @@
 use super::{
-    BatchResult, DeliveryHistory, DirectoryListing, Path, Result, Scratch, Vfsi, VfsiExt,
+    DeliveryHistory, DirectoryListing, IoResult, Path, Scratch, VResult, Vfsi, VfsiExt,
     listings::checked_pages,
 };
 
@@ -9,8 +9,8 @@ pub(super) fn walk_ordered(
     options: crate::api::ListDirOptions,
     mut order: impl FnMut(&crate::api::DirEntry, &crate::api::DirEntry) -> std::cmp::Ordering,
     mut descend: impl FnMut(&crate::api::DirEntry) -> bool,
-    mut visitor: impl FnMut(DirectoryListing, usize) -> Result<crate::api::WalkControl>,
-) -> Result<crate::api::TraversalCompletion> {
+    mut visitor: impl FnMut(DirectoryListing, usize) -> IoResult<crate::api::WalkControl>,
+) -> IoResult<crate::api::TraversalCompletion> {
     let options = options.walk_options(fs.limits());
     let root = root.as_ref();
     let mut budget = crate::internal::TraversalBudget::new(
@@ -95,8 +95,8 @@ pub(super) fn walk_pages<C: Into<crate::api::ListDirControl>>(
     fs: &(impl Vfsi + ?Sized),
     paths: &[impl AsRef<Path>],
     options: crate::api::ListDirOptions,
-    mut callback: impl FnMut(usize, DirectoryListing) -> Result<C>,
-) -> BatchResult<Vec<crate::api::TraversalCompletion>> {
+    mut callback: impl FnMut(usize, DirectoryListing) -> IoResult<C>,
+) -> VResult<Vec<crate::api::TraversalCompletion>> {
     // Keep the roots stable across backend dispatch and every callback.
     let storage = Scratch::new(paths.len(), |i| paths[i].as_ref());
     let roots = storage.as_slice();

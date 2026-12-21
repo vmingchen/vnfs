@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::{ResourceLimits, Result as VfResult, facade::Nfs};
+use crate::{IoResult, ResourceLimits, facade::Nfs};
 use vfsi_nfs::{
     NfsAuth, NfsClientBuilder, NfsObserver, NfsReadPool, NfsReadPoolOptions, NfsRecoveryPolicy,
 };
@@ -25,7 +25,7 @@ pub enum NfsVersion {
 
 impl TryFrom<Option<u32>> for NfsVersion {
     type Error = crate::Error;
-    fn try_from(value: Option<u32>) -> crate::Result<Self> {
+    fn try_from(value: Option<u32>) -> crate::IoResult<Self> {
         match value {
             None => Ok(Self::Auto),
             Some(1) => Ok(Self::V4_1),
@@ -75,7 +75,7 @@ impl Nfs {
     /// Inspect a supported Linux NFS mount without connecting. Applications
     /// can group operands and translate paths without parsing /proc themselves.
     #[cfg(target_os = "linux")]
-    pub fn discover_mount(path: impl AsRef<Path>) -> VfResult<NfsMount> {
+    pub fn discover_mount(path: impl AsRef<Path>) -> IoResult<NfsMount> {
         NfsMount::discover(path)
     }
     /// Connect directly using the configuration of a Linux NFS-mounted directory.
@@ -84,7 +84,7 @@ impl Nfs {
     /// For mount path `/mnt/nfs/project`, application `/a` names `project/a`
     /// remotely, not host `/a`. Do not mix direct and kernel access assuming
     /// cache coherence. This namespace root is not a security sandbox.
-    pub fn from_mount(path: impl AsRef<Path>) -> VfResult<Nfs> {
+    pub fn from_mount(path: impl AsRef<Path>) -> IoResult<Nfs> {
         NfsBuilder::from_mount(path)?.connect()
     }
 
@@ -102,7 +102,7 @@ impl Nfs {
     ///
     /// Use [`Self::builder`] to choose a different root, authentication mode,
     /// or timeout.
-    pub fn connect(host: impl Into<String>) -> VfResult<Nfs> {
+    pub fn connect(host: impl Into<String>) -> IoResult<Nfs> {
         Self::builder(host).connect()
     }
 }
@@ -116,7 +116,7 @@ pub struct NfsMount {
 #[cfg(target_os = "linux")]
 impl NfsMount {
     /// Inspect a supported absolute Linux NFS directory without connecting.
-    pub fn discover(directory: impl AsRef<Path>) -> VfResult<Self> {
+    pub fn discover(directory: impl AsRef<Path>) -> IoResult<Self> {
         Ok(Self {
             inner: vfsi_nfs::mount::NfsMount::discover(directory)?,
         })
@@ -127,7 +127,7 @@ impl NfsMount {
     pub fn discover_operand(
         path: impl AsRef<Path>,
         policy: crate::helpers::ResolvePath,
-    ) -> VfResult<(Self, PathBuf)> {
+    ) -> IoResult<(Self, PathBuf)> {
         let (base, operand) = policy.split_operand(path)?;
         let mount = Self::discover(&base)?;
         if mount.local_path() != base {
@@ -137,7 +137,7 @@ impl NfsMount {
     }
 
     /// Open this snapshot with default tuning and normal connect-time revalidation.
-    pub fn connect_session(&self) -> VfResult<crate::nfs::mount::NfsMountSession> {
+    pub fn connect_session(&self) -> IoResult<crate::nfs::mount::NfsMountSession> {
         self.builder()?.connect_session()
     }
 
@@ -164,7 +164,7 @@ impl NfsMount {
     /// Select the mount root for a group of operands. Expanding the scope
     /// repeats discovery there and rejects nested mounts and changed mounts.
     /// An existing root snapshot is returned unchanged.
-    pub fn into_mount_root(self) -> VfResult<Self> {
+    pub fn into_mount_root(self) -> IoResult<Self> {
         Ok(Self {
             inner: self.inner.into_mount_root()?,
         })
@@ -174,7 +174,7 @@ impl NfsMount {
     ///
     /// This avoids rediscovering the mount when an application first inspects
     /// it (for example, to group operands) and then opens a direct connection.
-    pub fn builder(&self) -> VfResult<NfsBuilder> {
+    pub fn builder(&self) -> IoResult<NfsBuilder> {
         NfsBuilder::from_mount_config(self.clone())
     }
 }
@@ -189,7 +189,7 @@ impl NfsMount {
 /// use std::time::Duration;
 /// use vnfs::nfs::Nfs;
 ///
-/// # fn example() -> vnfs::Result<()> {
+/// # fn example() -> vnfs::IoResult<()> {
 /// let fs = Nfs::builder("nfs.example.com")
 ///     .root("/export/application")
 ///     .request_timeout(Duration::from_secs(10))
@@ -210,7 +210,7 @@ pub struct NfsBuilder {
 
 impl NfsBuilder {
     /// Discover mount configuration, then customize timeouts and other tuning.
-    pub fn from_mount(path: impl AsRef<Path>) -> VfResult<Self> {
+    pub fn from_mount(path: impl AsRef<Path>) -> IoResult<Self> {
         #[cfg(target_os = "linux")]
         {
             Self::from_mount_config(NfsMount::discover(path)?)
@@ -230,7 +230,7 @@ impl NfsBuilder {
     /// The mount is revalidated when the client connects, so stale mount
     /// configuration fails rather than silently targeting a different export.
     #[cfg(target_os = "linux")]
-    pub(crate) fn from_mount_config(mount: NfsMount) -> VfResult<Self> {
+    pub(crate) fn from_mount_config(mount: NfsMount) -> IoResult<Self> {
         Ok(Self {
             inner: NfsClientBuilder::from_mount_config(mount.inner.clone())?,
             limits: ResourceLimits::default(),
@@ -324,7 +324,7 @@ impl NfsBuilder {
     }
 
     /// Open one connection using the configured settings.
-    pub fn connect(self) -> VfResult<Nfs> {
+    pub fn connect(self) -> IoResult<Nfs> {
         self.inner.connect().map(|backend| Nfs {
             inner: FsClient::new(backend).with_limits(self.limits),
         })
@@ -334,7 +334,7 @@ impl NfsBuilder {
     /// Configure through `NfsBuilder::from_mount` or `NfsMount::builder`.
     /// A direct-host builder has no mapping and fails before network I/O.
     #[cfg(target_os = "linux")]
-    pub fn connect_session(mut self) -> VfResult<crate::nfs::mount::NfsMountSession> {
+    pub fn connect_session(mut self) -> IoResult<crate::nfs::mount::NfsMountSession> {
         let mount = self.mount.take().ok_or_else(|| {
             vfsi_core::internal::errors::with_context(
                 std::io::Error::from(std::io::ErrorKind::InvalidInput),
@@ -361,7 +361,7 @@ impl NfsBuilder {
     /// Use [`NfsClientPool::next_client`] to distribute batches. Each batch
     /// stays on a single session. To read one large file in parallel, use
     /// [`Self::connect_read_pool`].
-    pub fn connect_pool(self, size: usize) -> VfResult<NfsClientPool> {
+    pub fn connect_pool(self, size: usize) -> IoResult<NfsClientPool> {
         let clients = self
             .inner
             .connect_pool(size)?
@@ -379,7 +379,7 @@ impl NfsBuilder {
     }
 
     /// Connect a reusable bounded pool for ordered pipelined large-file reads.
-    pub fn connect_read_pool(self, options: NfsReadPoolOptions) -> VfResult<NfsReadPool> {
+    pub fn connect_read_pool(self, options: NfsReadPoolOptions) -> IoResult<NfsReadPool> {
         self.inner.connect_read_pool(options)
     }
 }

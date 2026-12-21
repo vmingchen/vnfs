@@ -30,7 +30,7 @@ fn transfers_and_statistics_on_nfsv41_and_nfsv42() {
             .add_directory("source/nested")
             .create(&fs, &root)
             .unwrap();
-        let operation = (|| -> Result<()> {
+        let operation = (|| -> IoResult<()> {
             let src = format!("{root}/source");
             TreeBuilder::new()
                 .add_file("a", vec![19; 97])

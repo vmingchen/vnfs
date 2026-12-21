@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::{File, FileType, Metadata, OpenOptions};
+use std::io::Result as IoResult;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -51,7 +52,7 @@ pub struct CreationAttrs<'a> {
 }
 
 impl CreationAttrs<'_> {
-    fn apply(&self, file: &File, symlink: bool) -> io::Result<()> {
+    fn apply(&self, file: &File, symlink: bool) -> IoResult<()> {
         if let Some(size) = self.size {
             file.set_len(size)?;
         }
@@ -299,7 +300,7 @@ pub(crate) struct Dirent<'a> {
 pub struct DirectoryStream(NonNull<libc::DIR>);
 
 impl DirectoryStream {
-    pub fn open(directory: &File, offset: libc::off_t) -> io::Result<Self> {
+    pub fn open(directory: &File, offset: libc::off_t) -> IoResult<Self> {
         // Reopen the pinned directory itself, so reading names does not need
         // search permission on the directory. The new fd has its own position.
         let path = proc_fd_path(directory);
@@ -323,7 +324,7 @@ impl DirectoryStream {
         }
     }
 
-    pub(crate) fn next(&mut self) -> io::Result<Option<Dirent<'_>>> {
+    pub(crate) fn next(&mut self) -> IoResult<Option<Dirent<'_>>> {
         // SAFETY: We own the stream. readdir supplies a terminated name valid
         // until the next call, so the returned borrow is tied to &mut self.
         unsafe {
@@ -443,7 +444,7 @@ pub struct Export {
 }
 
 impl Export {
-    pub fn open(path: &Path, writable: bool) -> io::Result<Self> {
+    pub fn open(path: &Path, writable: bool) -> IoResult<Self> {
         let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: path is terminated. On success open returns a new owned
         // directory descriptor. The final component cannot be a symlink.
@@ -534,7 +535,7 @@ impl Export {
         })
     }
 
-    pub fn enable_recovery(&mut self, path: &Path, lease: u32, grace: u32) -> io::Result<()> {
+    pub fn enable_recovery(&mut self, path: &Path, lease: u32, grace: u32) -> IoResult<()> {
         let root = self.wire_handle(ROOT)?;
         if root[root.len() - 4..] == [0xff; 4] {
             return Err(io::Error::other(
@@ -672,7 +673,7 @@ impl Export {
         Ok(())
     }
 
-    pub fn save_recovery(&mut self) -> io::Result<()> {
+    pub fn save_recovery(&mut self) -> IoResult<()> {
         if self.recovery.is_none() {
             return Ok(());
         }
@@ -772,13 +773,13 @@ impl Export {
         Ok(std::mem::take(&mut grant.share))
     }
 
-    fn node(&self, handle: Handle) -> io::Result<&Node> {
+    fn node(&self, handle: Handle) -> IoResult<&Node> {
         self.nodes
             .get(&handle)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))
     }
 
-    pub fn file(&self, handle: Handle) -> io::Result<&File> {
+    pub fn file(&self, handle: Handle) -> IoResult<&File> {
         Ok(&self.node(handle)?.file)
     }
 
@@ -787,7 +788,7 @@ impl Export {
         client: u64,
         mode: Option<bool>,
         filesystem: Option<Handle>,
-    ) -> io::Result<()> {
+    ) -> IoResult<()> {
         let device: Option<[u8; 8]> = filesystem
             .map(|handle| {
                 self.node(handle)
@@ -805,7 +806,7 @@ impl Export {
         Ok(())
     }
 
-    pub fn directory_parent(&self, handle: Handle) -> io::Result<Handle> {
+    pub fn directory_parent(&self, handle: Handle) -> IoResult<Handle> {
         self.directory(handle)?;
         if handle == ROOT {
             return Err(io::Error::from_raw_os_error(libc::ENOENT));
@@ -842,18 +843,18 @@ impl Export {
         None
     }
 
-    pub fn check_same_filesystem(&self, source: Handle, target: Handle) -> io::Result<()> {
+    pub fn check_same_filesystem(&self, source: Handle, target: Handle) -> IoResult<()> {
         if self.node(source)?.identity[..8] != self.node(target)?.identity[..8] {
             return Err(io::Error::from_raw_os_error(libc::EXDEV));
         }
         Ok(())
     }
 
-    pub fn file_type(&self, handle: Handle) -> io::Result<FileType> {
+    pub fn file_type(&self, handle: Handle) -> IoResult<FileType> {
         Ok(self.node(handle)?.kind)
     }
 
-    pub fn directory(&self, handle: Handle) -> io::Result<&File> {
+    pub fn directory(&self, handle: Handle) -> IoResult<&File> {
         let node = self.node(handle)?;
         if node.kind.is_dir() {
             Ok(&node.file)
@@ -864,13 +865,13 @@ impl Export {
         }
     }
 
-    pub fn lookup(&mut self, parent: Handle, name: &[u8]) -> io::Result<Handle> {
+    pub fn lookup(&mut self, parent: Handle, name: &[u8]) -> IoResult<Handle> {
         let name = component(name)?;
         let file = open_component(self.directory(parent)?, &name)?;
         self.register_file(parent, file)
     }
 
-    fn register_file(&mut self, parent: Handle, file: File) -> io::Result<Handle> {
+    fn register_file(&mut self, parent: Handle, file: File) -> IoResult<Handle> {
         let observed = Instant::now();
         let metadata = file.metadata()?;
         let device = u64::from_be_bytes(self.node(parent)?.identity[..8].try_into().unwrap());
@@ -886,7 +887,7 @@ impl Export {
         observed: Instant,
         metadata: Metadata,
         identity: FileIdentity,
-    ) -> io::Result<Handle> {
+    ) -> IoResult<Handle> {
         let key = (metadata.dev(), metadata.ino());
         if metadata.nlink() == 0 {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
@@ -937,7 +938,7 @@ impl Export {
         parent_device: u64,
         file: &File,
         metadata: &Metadata,
-    ) -> io::Result<()> {
+    ) -> IoResult<()> {
         if metadata.dev() == parent_device
             || (self.cross_mounts && has_exportable_mount(file, metadata)?)
         {
@@ -947,7 +948,7 @@ impl Export {
         }
     }
 
-    pub fn attributes(&self, handle: Handle) -> io::Result<(&File, Metadata)> {
+    pub fn attributes(&self, handle: Handle) -> IoResult<(&File, Metadata)> {
         let node = self.node(handle)?;
         let mut last = node.cache.last_attrs.lock().unwrap();
         let metadata = node.file.metadata()?;
@@ -971,7 +972,7 @@ impl Export {
         self.nodes[&handle].reported_ctime(metadata)
     }
 
-    pub fn wire_handle(&self, handle: Handle) -> io::Result<WireHandle> {
+    pub fn wire_handle(&self, handle: Handle) -> IoResult<WireHandle> {
         Ok(self.encode_handle(&self.node(handle)?.identity))
     }
 
@@ -994,7 +995,7 @@ impl Export {
         requested: bitmap4,
         locate_referrals: bool,
         filesystem_attrs: bool,
-    ) -> io::Result<DirectoryEntry> {
+    ) -> IoResult<DirectoryEntry> {
         let file = open_component(self.directory(parent)?, &component(name)?)?;
         let observed = Instant::now();
         let metadata = file.metadata()?;
@@ -1051,7 +1052,7 @@ impl Export {
         false
     }
 
-    pub fn cached_handle(&self, wire: &WireHandle) -> io::Result<Option<Handle>> {
+    pub fn cached_handle(&self, wire: &WireHandle) -> IoResult<Option<Handle>> {
         let (root, object) = wire.split_at(ID_SIZE);
         if root != self.nodes[&ROOT].identity || (!self.cross_mounts && root[..8] != object[..8]) {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
@@ -1071,7 +1072,7 @@ impl Export {
         }
     }
 
-    pub fn resolve_handle(&mut self, wire: WireHandle) -> io::Result<Handle> {
+    pub fn resolve_handle(&mut self, wire: WireHandle) -> IoResult<Handle> {
         if let Some(handle) = self.cached_handle(&wire)? {
             return Ok(handle);
         }
@@ -1133,7 +1134,7 @@ impl Export {
         self.identities.remove(&(device, inode));
     }
 
-    fn find_handle(&mut self, device: u64, inode: u64, identity: &[u8]) -> io::Result<Handle> {
+    fn find_handle(&mut self, device: u64, inode: u64, identity: &[u8]) -> IoResult<Handle> {
         let root = self.directory(ROOT)?.try_clone()?;
         let root_metadata = root.metadata()?;
         let mut visited = HashSet::from([(root_metadata.dev(), root_metadata.ino())]);
@@ -1181,7 +1182,7 @@ impl Export {
         parent: Handle,
         name: &[u8],
         attrs: CreationAttrs<'_>,
-    ) -> io::Result<(Handle, File)> {
+    ) -> IoResult<(Handle, File)> {
         self.ensure_handle_capacity()?;
         let component = component(name)?;
         let directory = self.directory(parent)?.as_raw_fd();
@@ -1209,8 +1210,8 @@ impl Export {
         attrs: CreationAttrs<'_>,
         verifier: [u8; 8],
         requested: [u32; 3],
-    ) -> io::Result<(Handle, Option<File>, [u32; 3])> {
-        let existing = |export: &mut Self| -> io::Result<(Handle, Option<File>, [u32; 3])> {
+    ) -> IoResult<(Handle, Option<File>, [u32; 3])> {
+        let existing = |export: &mut Self| -> IoResult<(Handle, Option<File>, [u32; 3])> {
             let handle = export.lookup(parent, name)?;
             let node = export.node(handle)?;
             if node.kind.is_dir() {
@@ -1305,7 +1306,7 @@ impl Export {
         }
     }
 
-    pub fn validate_setattr_target(&mut self, handle: Handle) -> io::Result<()> {
+    pub fn validate_setattr_target(&mut self, handle: Handle) -> IoResult<()> {
         if self.file(handle)?.metadata()?.nlink() == 0 && !self.has_data_reference(handle) {
             self.evict_handle(handle);
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
@@ -1313,22 +1314,22 @@ impl Export {
         Ok(())
     }
 
-    pub fn truncate_anonymous(&mut self, handle: Handle, size: u64) -> io::Result<()> {
+    pub fn truncate_anonymous(&mut self, handle: Handle, size: u64) -> IoResult<()> {
         self.validate_setattr_target(handle)?;
         self.open_pinned_data(handle, false, true)?.set_len(size)?;
         self.remember_anonymous_data(handle);
         Ok(())
     }
 
-    pub fn set_owner(&self, handle: Handle, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
+    pub fn set_owner(&self, handle: Handle, uid: Option<u32>, gid: Option<u32>) -> IoResult<()> {
         set_pinned_owner(self.file(handle)?, uid, gid)
     }
 
-    pub fn set_times(&self, handle: Handle, times: [libc::timespec; 2]) -> io::Result<()> {
+    pub fn set_times(&self, handle: Handle, times: [libc::timespec; 2]) -> IoResult<()> {
         set_pinned_times(self.file(handle)?, times)
     }
 
-    pub fn set_mode(&self, handle: Handle, mode: u32) -> io::Result<()> {
+    pub fn set_mode(&self, handle: Handle, mode: u32) -> IoResult<()> {
         let file = self.file(handle)?;
         if file.metadata()?.is_symlink() {
             return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
@@ -1343,7 +1344,7 @@ impl Export {
         attrs: CreationAttrs<'_>,
         symlink: bool,
         remove_flags: libc::c_int,
-    ) -> io::Result<Handle> {
+    ) -> IoResult<Handle> {
         let file = open_component(self.directory(parent)?, name)?;
         let result = attrs
             .apply(&file, symlink)
@@ -1361,7 +1362,7 @@ impl Export {
         parent: Handle,
         name: &[u8],
         attrs: CreationAttrs<'_>,
-    ) -> io::Result<Handle> {
+    ) -> IoResult<Handle> {
         self.ensure_handle_capacity()?;
         let component = component(name)?;
         // SAFETY: The directory descriptor and terminated component remain live.
@@ -1383,7 +1384,7 @@ impl Export {
         kind: u32,
         device: libc::dev_t,
         attrs: CreationAttrs<'_>,
-    ) -> io::Result<Handle> {
+    ) -> IoResult<Handle> {
         self.ensure_handle_capacity()?;
         let component = component(name)?;
         // SAFETY: The directory descriptor and terminated component remain live.
@@ -1405,7 +1406,7 @@ impl Export {
         name: &[u8],
         target: &[u8],
         attrs: CreationAttrs<'_>,
-    ) -> io::Result<Handle> {
+    ) -> IoResult<Handle> {
         self.ensure_handle_capacity()?;
         let component = component(name)?;
         let target =
@@ -1432,7 +1433,7 @@ impl Export {
         }
     }
 
-    pub fn read_link(&mut self, handle: Handle) -> io::Result<&[u8]> {
+    pub fn read_link(&mut self, handle: Handle) -> IoResult<&[u8]> {
         let node = self
             .nodes
             .get_mut(&handle)
@@ -1446,7 +1447,7 @@ impl Export {
         Ok(node.link_target.as_deref().unwrap())
     }
 
-    pub fn link(&self, source: Handle, parent: Handle, name: &[u8]) -> io::Result<()> {
+    pub fn link(&self, source: Handle, parent: Handle, name: &[u8]) -> IoResult<()> {
         if !self.link_support {
             return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         }
@@ -1465,7 +1466,7 @@ impl Export {
         })
     }
 
-    pub fn remove(&mut self, parent: Handle, name: &[u8]) -> io::Result<()> {
+    pub fn remove(&mut self, parent: Handle, name: &[u8]) -> IoResult<()> {
         let name = component(name)?;
         let (cached, crosses_mount) = self.child_info(parent, &name)?;
         if crosses_mount {
@@ -1495,7 +1496,7 @@ impl Export {
         old: &[u8],
         destination: Handle,
         new: &[u8],
-    ) -> io::Result<()> {
+    ) -> IoResult<()> {
         let old_name = component(old)?;
         let new_name = component(new)?;
         let (moved, crosses_mount) = self.child_info(source, &old_name)?;
@@ -1542,7 +1543,7 @@ impl Export {
         &self,
         directory: Handle,
         name: &std::ffi::CStr,
-    ) -> io::Result<(Option<Handle>, bool)> {
+    ) -> IoResult<(Option<Handle>, bool)> {
         let parent_fd = self.directory(directory)?.as_raw_fd();
         let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: The directory is pinned, the name is terminated and fstatat initializes metadata.
@@ -1607,7 +1608,7 @@ impl Export {
         }
     }
 
-    pub(crate) fn file_cache(&self, handle: Handle) -> io::Result<Arc<FileCache>> {
+    pub(crate) fn file_cache(&self, handle: Handle) -> IoResult<Arc<FileCache>> {
         Ok(Arc::clone(&self.node(handle)?.cache))
     }
 
@@ -1615,14 +1616,14 @@ impl Export {
         self.nodes[&handle].cache.remember_anonymous_data();
     }
 
-    fn ensure_handle_capacity(&self) -> io::Result<()> {
+    fn ensure_handle_capacity(&self) -> IoResult<()> {
         if self.nodes.len() == MAX_HANDLES || self.next_handle == Handle::MAX {
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
         }
         Ok(())
     }
 
-    pub fn ensure_open_capacity(&self) -> io::Result<()> {
+    pub fn ensure_open_capacity(&self) -> IoResult<()> {
         if self.opens.len() >= MAX_HANDLES || self.open_counter == u32::MAX {
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
         }
@@ -1941,7 +1942,7 @@ impl Export {
         handle: Handle,
         owner: &[u8],
         range: Range,
-    ) -> io::Result<Option<Conflict<'_>>> {
+    ) -> IoResult<Option<Conflict<'_>>> {
         if let Some(conflict) = self.conflict(client, handle, owner, range) {
             return Ok(Some(conflict));
         }
@@ -2856,7 +2857,7 @@ impl Export {
         Ok(())
     }
 
-    pub fn commit(&mut self, handle: Handle) -> io::Result<()> {
+    pub fn commit(&mut self, handle: Handle) -> IoResult<()> {
         let file = self.open_data(handle, true, false).or_else(|error| {
             if error.kind() == io::ErrorKind::PermissionDenied {
                 self.open_data(handle, false, true)
@@ -2896,7 +2897,7 @@ impl Export {
         Ok(())
     }
 
-    pub fn open_data(&self, handle: Handle, read: bool, write: bool) -> io::Result<File> {
+    pub fn open_data(&self, handle: Handle, read: bool, write: bool) -> IoResult<File> {
         let file = self.open_pinned_data(handle, read, write)?;
         if file.metadata()?.nlink() == 0 && !self.node(handle)?.has_cached_data() {
             if !self.has_file_state(handle) {
@@ -2907,7 +2908,7 @@ impl Export {
         Ok(file)
     }
 
-    pub fn open_anonymous_data(&self, handle: Handle, write: bool) -> io::Result<File> {
+    pub fn open_anonymous_data(&self, handle: Handle, write: bool) -> IoResult<File> {
         let file = self.open_pinned_data(handle, !write, write)?;
         if file.metadata()?.nlink() == 0 && !self.has_data_reference(handle) {
             self.mark_stale(handle);
@@ -2921,7 +2922,7 @@ impl Export {
         handle: Handle,
         read: bool,
         write: bool,
-    ) -> io::Result<File> {
+    ) -> IoResult<File> {
         if write && !self.writable {
             return Err(io::Error::from_raw_os_error(libc::EROFS));
         }
@@ -2948,7 +2949,7 @@ fn is_unlinked(file: &File) -> bool {
     file.metadata().is_ok_and(|metadata| metadata.nlink() == 0)
 }
 
-fn read_link_target(file: &File) -> io::Result<Box<[u8]>> {
+fn read_link_target(file: &File) -> IoResult<Box<[u8]>> {
     let mut bytes = vec![0; 4096];
     // SAFETY: Linux accepts an empty path for a pinned O_PATH symlink.
     let length = unsafe {
@@ -2984,7 +2985,7 @@ fn discard_created(directory: &File, name: &CStr, file: &File, flags: libc::c_in
     }
 }
 
-fn set_pinned_owner(file: &File, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
+fn set_pinned_owner(file: &File, uid: Option<u32>, gid: Option<u32>) -> IoResult<()> {
     // SAFETY: The empty path selects the live descriptor, including a pinned symlink.
     checked(unsafe {
         libc::fchownat(
@@ -2997,7 +2998,7 @@ fn set_pinned_owner(file: &File, uid: Option<u32>, gid: Option<u32>) -> io::Resu
     })
 }
 
-fn set_pinned_times(file: &File, times: [libc::timespec; 2]) -> io::Result<()> {
+fn set_pinned_times(file: &File, times: [libc::timespec; 2]) -> IoResult<()> {
     // SAFETY: The empty path selects the live descriptor itself. Both times
     // remain initialized across the call.
     checked(unsafe {
@@ -3010,14 +3011,14 @@ fn set_pinned_times(file: &File, times: [libc::timespec; 2]) -> io::Result<()> {
     })
 }
 
-fn set_pinned_mode(file: &File, mode: u32) -> io::Result<()> {
+fn set_pinned_mode(file: &File, mode: u32) -> IoResult<()> {
     std::fs::set_permissions(
         format!("/proc/self/fd/{}", file.as_raw_fd()),
         std::fs::Permissions::from_mode(mode),
     )
 }
 
-fn open_component(directory: &File, name: &std::ffi::CStr) -> io::Result<File> {
+fn open_component(directory: &File, name: &std::ffi::CStr) -> IoResult<File> {
     // SAFETY: The name is a terminated single component and the parent is live.
     // O_NOFOLLOW pins links themselves and does not traverse their target.
     owned(unsafe {
@@ -3048,7 +3049,7 @@ fn sane_delegation_times(
     )
 }
 
-pub fn filesystem_info(file: &File) -> io::Result<libc::statvfs> {
+pub fn filesystem_info(file: &File) -> IoResult<libc::statvfs> {
     let mut stats = std::mem::MaybeUninit::uninit();
     // SAFETY: The descriptor is pinned and a successful fstatvfs initializes stats.
     unsafe {
@@ -3057,7 +3058,7 @@ pub fn filesystem_info(file: &File) -> io::Result<libc::statvfs> {
     }
 }
 
-fn has_exportable_mount(file: &File, metadata: &Metadata) -> io::Result<bool> {
+fn has_exportable_mount(file: &File, metadata: &Metadata) -> IoResult<bool> {
     if !metadata.is_dir() {
         return Ok(false);
     }
@@ -3102,7 +3103,7 @@ fn has_exportable_mount(file: &File, metadata: &Metadata) -> io::Result<bool> {
         && handle.handle_bytes != 0)
 }
 
-pub fn allows_access(file: &File, mode: libc::c_int) -> io::Result<bool> {
+pub fn allows_access(file: &File, mode: libc::c_int) -> IoResult<bool> {
     // SAFETY: The empty path refers to the live O_PATH descriptor.
     let result = unsafe {
         libc::faccessat(
@@ -3140,7 +3141,7 @@ fn file_identity(metadata: &Metadata, boot: [u8; 8]) -> FileIdentity {
     identity
 }
 
-fn owned(fd: i32) -> io::Result<File> {
+fn owned(fd: i32) -> IoResult<File> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -3148,21 +3149,21 @@ fn owned(fd: i32) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn component(name: &[u8]) -> io::Result<CString> {
+fn component(name: &[u8]) -> IoResult<CString> {
     if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
     CString::new(name).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
 }
 
-fn checked(result: libc::c_int) -> io::Result<()> {
+fn checked(result: libc::c_int) -> IoResult<()> {
     if result == -1 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-pub(crate) fn read_xattr_names<'a>(path: &CStr, buffer: &'a mut [u8]) -> io::Result<&'a [u8]> {
+pub(crate) fn read_xattr_names<'a>(path: &CStr, buffer: &'a mut [u8]) -> IoResult<&'a [u8]> {
     // SAFETY: The path is terminated and the buffer is writable for its length.
     let size = unsafe { libc::listxattr(path.as_ptr(), buffer.as_mut_ptr().cast(), buffer.len()) };
     if size < 0 {
@@ -3199,7 +3200,7 @@ pub(crate) fn proc_fd_path(file: &File) -> CString {
     CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap()
 }
 
-fn link_file(source: &File, target: libc::c_int, name: &std::ffi::CStr) -> io::Result<()> {
+fn link_file(source: &File, target: libc::c_int, name: &std::ffi::CStr) -> IoResult<()> {
     let path = proc_fd_path(source);
     // SAFETY: Both strings remain terminated and the descriptors stay open.
     checked(unsafe {

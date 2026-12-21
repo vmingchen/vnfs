@@ -1,10 +1,10 @@
 use super::*;
-use vfsi_core::{FailureState, IndexedError, IoProgress, OpError, OpResult, VecResult};
+use vfsi_core::{EachResult, FailureState, IndexedError, IoProgress, OpError, OpResult};
 
 pub fn vread_all_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     files: &[FileOperand],
-) -> VecResult<Vec<u8>> {
+) -> EachResult<Vec<u8>> {
     backend.vread_all_with_options_impl(files, ReadAllOptions::default())
 }
 
@@ -12,7 +12,7 @@ pub fn vread_all_with_options_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     files: &[FileOperand],
     options: ReadAllOptions,
-) -> VecResult<Vec<u8>> {
+) -> EachResult<Vec<u8>> {
     let memory = options
         .max_total_bytes()
         .clamp(1, DEFAULT_READ_ALLV_MAX_TOTAL_BYTES);
@@ -36,7 +36,7 @@ pub fn vread_all_owned_impl_default<F: VectorBackend + ?Sized>(
     files: &[FileOperand],
     options: ReadAllOptions,
     batch_size: std::num::NonZeroUsize,
-) -> VecResult<Vec<u8>> {
+) -> EachResult<Vec<u8>> {
     let memory = options
         .max_total_bytes()
         .clamp(1, DEFAULT_READ_ALLV_MAX_TOTAL_BYTES);
@@ -63,7 +63,7 @@ pub fn read_all_pinned_paths<F: VectorBackend + ?Sized>(
     files: &[FileOperand],
     options: ReadAllOptions,
     plan: impl Fn(usize, usize) -> (usize, usize),
-) -> VecResult<Vec<u8>> {
+) -> EachResult<Vec<u8>> {
     read_all_pinned_paths_with_close(
         backend,
         files,
@@ -81,8 +81,8 @@ pub fn read_all_pinned_paths_with_close<F: VectorBackend + ?Sized>(
     files: &[FileOperand],
     options: ReadAllOptions,
     plan: impl Fn(usize, usize) -> (usize, usize),
-    close: impl FnMut(&mut F, usize, Vec<FileOperand>, &[usize], &[OpResult<Vec<u8>>]) -> VecResult<()>,
-) -> VecResult<Vec<u8>> {
+    close: impl FnMut(&mut F, usize, Vec<FileOperand>, &[usize], &[OpResult<Vec<u8>>]) -> EachResult<()>,
+) -> EachResult<Vec<u8>> {
     read_all_pinned_paths_with_open_and_close(
         backend,
         files,
@@ -100,15 +100,15 @@ pub fn read_all_pinned_paths_with_open_and_close<F: VectorBackend + ?Sized>(
     files: &[FileOperand],
     options: ReadAllOptions,
     plan: impl Fn(usize, usize) -> (usize, usize),
-    mut open: impl FnMut(&mut F, &[OpenOp]) -> VecResult<FileOperand>,
+    mut open: impl FnMut(&mut F, &[OpenOp]) -> EachResult<FileOperand>,
     mut close: impl FnMut(
         &mut F,
         usize,
         Vec<FileOperand>,
         &[usize],
         &[OpResult<Vec<u8>>],
-    ) -> VecResult<()>,
-) -> VecResult<Vec<u8>> {
+    ) -> EachResult<()>,
+) -> EachResult<Vec<u8>> {
     let is_path = |file: &FileOperand| {
         matches!(
             file,
@@ -163,8 +163,8 @@ fn read_all_path_cohort<F: VectorBackend + ?Sized>(
     files: &[FileOperand],
     options: ReadAllOptions,
     plan: impl Fn(usize, usize) -> (usize, usize),
-    open: impl FnOnce(&mut F, &[OpenOp]) -> VecResult<FileOperand>,
-    close: impl FnOnce(&mut F, Vec<FileOperand>, &[usize], &[OpResult<Vec<u8>>]) -> VecResult<()>,
+    open: impl FnOnce(&mut F, &[OpenOp]) -> EachResult<FileOperand>,
+    close: impl FnOnce(&mut F, Vec<FileOperand>, &[usize], &[OpResult<Vec<u8>>]) -> EachResult<()>,
 ) -> Vec<OpResult<Vec<u8>>> {
     use std::{collections::HashSet, path::Path};
     use vfsi_core::internal::{errors::invalid_reply, vec_result_slots};
@@ -297,7 +297,7 @@ pub fn read_all_vectors<F: VectorBackend + ?Sized>(
     options: ReadAllOptions,
     plan: impl Fn(usize, usize) -> (usize, usize),
     adopt_small: bool,
-) -> VecResult<Vec<u8>> {
+) -> EachResult<Vec<u8>> {
     collect_whole_reads(
         files,
         options,
@@ -313,9 +313,9 @@ fn collect_whole_reads(
     options: ReadAllOptions,
     plan: impl Fn(usize, usize) -> (usize, usize),
     adopt_small: bool,
-    mut read: impl FnMut(&[ReadOp]) -> VecResult<ReadOutput>,
+    mut read: impl FnMut(&[ReadOp]) -> EachResult<ReadOutput>,
     mut reserve: impl FnMut(&mut Vec<u8>, usize) -> bool,
-) -> VecResult<Vec<u8>> {
+) -> EachResult<Vec<u8>> {
     use std::collections::VecDeque;
     let mut pending: VecDeque<_> = (0..files.len()).collect();
     let mut data: Vec<Vec<u8>> = (0..files.len()).map(|_| Vec::new()).collect();
@@ -479,7 +479,7 @@ pub fn vstream_impl_default<F: VectorBackend + ?Sized>(
     chunk_size: impl Fn(usize) -> usize,
     memory_limit: usize,
     cb: &mut ReadStreamCallback<'_>,
-) -> Result<(), IndexedError> {
+) -> vfsi_core::VResult<()> {
     stream_read_chunks(
         files,
         chunk_size,
@@ -497,9 +497,9 @@ pub fn stream_read_chunks(
     files: &[FileOperand],
     chunk_size: impl Fn(usize) -> usize,
     memory_limit: usize,
-    mut read: impl FnMut(&[ReadOp]) -> Result<Vec<ReadOutput>, IndexedError>,
+    mut read: impl FnMut(&[ReadOp]) -> vfsi_core::VResult<Vec<ReadOutput>>,
     cb: impl FnMut(usize, ReadOutput) -> bool,
-) -> Result<(), IndexedError> {
+) -> vfsi_core::VResult<()> {
     stream_read_chunks_indexed(files, chunk_size, memory_limit, |_, reads| read(reads), cb)
 }
 
@@ -510,9 +510,9 @@ pub fn stream_read_chunks_indexed(
     files: &[FileOperand],
     chunk_size: impl Fn(usize) -> usize,
     memory_limit: usize,
-    mut read: impl FnMut(&[usize], &mut [ReadOp]) -> Result<Vec<ReadOutput>, IndexedError>,
+    mut read: impl FnMut(&[usize], &mut [ReadOp]) -> vfsi_core::VResult<Vec<ReadOutput>>,
     mut cb: impl FnMut(usize, ReadOutput) -> bool,
-) -> Result<(), IndexedError> {
+) -> vfsi_core::VResult<()> {
     use std::collections::VecDeque;
 
     if memory_limit == 0 || chunk_size(files.len()) == 0 {
@@ -578,7 +578,7 @@ pub fn native_read_file_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     file: &FileOperand,
     max_bytes: usize,
-) -> VfResult<Vec<u8>> {
+) -> IoResult<Vec<u8>> {
     let mut results = vfsi_core::internal::collect_vec_result(
         backend.vread_all_with_options_impl(
             std::slice::from_ref(file),

@@ -41,7 +41,7 @@ impl vfsi_object_id {
             fileid: 0,
         }
     }
-    pub(super) fn from_attrs(namespace_id: u64, attrs: &VfAttrs) -> Result<Self, std::io::Error> {
+    pub(super) fn from_attrs(namespace_id: u64, attrs: &VfAttrs) -> IoResult<Self> {
         if !attrs.returned.contains(AttrMask::identity()) {
             return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
         }

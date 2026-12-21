@@ -44,13 +44,13 @@ impl FileHandle for File {
     fn path(&self) -> &Path {
         Path::new("/file")
     }
-    fn try_close(&mut self) -> Result<()> {
+    fn try_close(&mut self) -> IoResult<()> {
         Ok(())
     }
     fn is_closed(&self) -> bool {
         false
     }
-    fn close(self) -> Result<()> {
+    fn close(self) -> IoResult<()> {
         Ok(())
     }
 }

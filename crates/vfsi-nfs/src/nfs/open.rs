@@ -23,19 +23,13 @@ pub(super) fn open_flags_mutate(flags: i32) -> bool {
 
 #[cfg(test)]
 trait PathBatchTruncateClient {
-    fn setattr_many(
-        &mut self,
-        ops: &[crate::client::SetattrOp],
-    ) -> Result<(), vfsi_core::IndexedError>;
+    fn setattr_many(&mut self, ops: &[crate::client::SetattrOp]) -> vfsi_core::VResult<()>;
     fn close_many_path(&mut self, ops: &[crate::client::CloseOp]) -> vfsi_core::RpcResult<()>;
 }
 
 #[cfg(test)]
 impl PathBatchTruncateClient for crate::client::NfsClient {
-    fn setattr_many(
-        &mut self,
-        ops: &[crate::client::SetattrOp],
-    ) -> Result<(), vfsi_core::IndexedError> {
+    fn setattr_many(&mut self, ops: &[crate::client::SetattrOp]) -> vfsi_core::VResult<()> {
         vfsi_core::internal::collect_vec_result(
             crate::client::NfsClient::setattr_many(self, ops),
             ops.len(),
@@ -54,7 +48,7 @@ fn truncate_path_opens<C: PathBatchTruncateClient>(
     opened: &[(NfsFh, stateid4)],
     setattr_ops: &[crate::client::SetattrOp],
     subset: &[usize],
-) -> Result<(), vfsi_core::IndexedError> {
+) -> vfsi_core::VResult<()> {
     crate::client::prepare_path_opens(
         opened,
         client,
@@ -72,7 +66,7 @@ fn truncate_path_opens<C: PathBatchTruncateClient>(
 impl NfsVecFs {
     // -- private helpers ----------------------------------------------------
 
-    pub(super) fn insert_open_file(&mut self, open: NfsOpenState) -> VfResult<i32> {
+    pub(super) fn insert_open_file(&mut self, open: NfsOpenState) -> IoResult<i32> {
         let fd = vfsi_core::insert_fd(&mut self.next_fd, &mut self.open_files, open)?;
         self.open_object_ids.remove(&fd);
         Ok(fd)
@@ -83,7 +77,7 @@ impl NfsVecFs {
         self.open_files.remove(&fd)
     }
 
-    pub(super) fn drain_deferred_descriptor_closes(&mut self) -> VfResult<()> {
+    pub(super) fn drain_deferred_descriptor_closes(&mut self) -> IoResult<()> {
         if self.deferred_descriptor_closes.is_empty() {
             return Ok(());
         }
@@ -145,7 +139,7 @@ impl NfsVecFs {
         create: bool,
         excl: bool,
         mode: u32,
-    ) -> VfResult<(NfsFh, stateid4)> {
+    ) -> IoResult<(NfsFh, stateid4)> {
         let dirfh = self.resolve_path(dir, true)?;
         let create_mode = match (create, excl) {
             (false, _) => OpenCreate::NoCreate,
@@ -182,7 +176,7 @@ impl NfsVecFs {
         paths: &[&Path],
         flags: &[i32],
         modes: &[u32],
-    ) -> vfsi_core::VecResult<FileOperand> {
+    ) -> vfsi_core::EachResult<FileOperand> {
         self.openv_merged_with_attrs(paths, flags, modes, AttrMask::empty(), &mut [])
     }
 
@@ -193,7 +187,7 @@ impl NfsVecFs {
         modes: &[u32],
         mask: AttrMask,
         attrs: &mut [Option<VfAttrs>],
-    ) -> vfsi_core::VecResult<FileOperand> {
+    ) -> vfsi_core::EachResult<FileOperand> {
         use libc::{O_APPEND, O_CREAT, O_EXCL, O_TRUNC};
         let mut ops = Vec::with_capacity(paths.len());
         for (i, p) in paths.iter().enumerate() {
@@ -375,7 +369,7 @@ impl NfsVecFs {
         &mut self,
         paths: &[&Path],
         mask: AttrMask,
-    ) -> Result<(Vec<FileOperand>, Vec<VfAttrs>), vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<(Vec<FileOperand>, Vec<VfAttrs>)> {
         use vfsi_core::internal::collect_vec_result;
         use vfsi_sync::backend::helpers::collect_raw_open_results;
         self.drain_deferred_descriptor_closes()
@@ -430,7 +424,7 @@ impl NfsVecFs {
     pub(super) fn close_temporary_descriptors(
         &mut self,
         files: Vec<FileOperand>,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         if files.is_empty() {
             return Ok(Vec::new());
         }
@@ -773,7 +767,7 @@ mod tests {
     }
 
     impl PathBatchTruncateClient for FailingTruncateClient {
-        fn setattr_many(&mut self, ops: &[SetattrOp]) -> Result<(), vfsi_core::IndexedError> {
+        fn setattr_many(&mut self, ops: &[SetattrOp]) -> vfsi_core::VResult<()> {
             self.setattr_calls.set(self.setattr_calls.get() + 1);
             assert_eq!(ops.len(), 1);
             Err(vfsi_core::IndexedError::at(

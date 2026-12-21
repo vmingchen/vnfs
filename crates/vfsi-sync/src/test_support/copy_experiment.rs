@@ -17,7 +17,7 @@ pub fn copy_new_files_batched<F: VectorBackend + ?Sized>(
     pairs: &[ExtentPair],
     creation_mode: u32,
     durability: Option<vfsi_core::api::SyncMode>,
-) -> Result<(), IndexedError> {
+) -> vfsi_core::VResult<()> {
     for (chunk, pairs) in pairs.chunks(FILES).enumerate() {
         let base = chunk * FILES;
         let sources: Vec<_> = pairs.iter().map(|p| p.src_path.as_path()).collect();
@@ -95,7 +95,7 @@ fn copy_handles<F: VectorBackend + ?Sized>(
     pairs: &[ExtentPair],
     sources: &[FileOperand],
     destinations: &[FileOperand],
-) -> Result<Vec<u64>, IndexedError> {
+) -> vfsi_core::VResult<Vec<u64>> {
     if pairs.len() > FILES || pairs.len() != sources.len() || pairs.len() != destinations.len() {
         return Err(IndexedError::unattributed(std::io::Error::from(
             std::io::ErrorKind::InvalidInput,
@@ -119,7 +119,7 @@ fn copy_handles<F: VectorBackend + ?Sized>(
                     .min(chunk_size as u64) as usize;
                 Ok(ReadOp::at(sources[i].clone(), offset, count))
             })
-            .collect::<Result<_, IndexedError>>()?;
+            .collect::<vfsi_core::VResult<_>>()?;
         let data = crate::internal::collect_vec_result(backend.vread_impl(&reads), reads.len())
             .map_err(|e| remap(e, &active))?;
         validate_read_results("copy experiment", &reads, &data)
@@ -153,7 +153,7 @@ fn copy_handles<F: VectorBackend + ?Sized>(
                         &data[slot].data[sent..],
                     ))
                 })
-                .collect::<Result<_, IndexedError>>()?;
+                .collect::<vfsi_core::VResult<_>>()?;
             let written =
                 crate::internal::collect_vec_result(backend.vwrite_impl(&writes), writes.len())
                     .map_err(|e| remap(e, &owners))?;
@@ -203,7 +203,6 @@ fn copy_handles<F: VectorBackend + ?Sized>(
 mod tests {
     use super::*;
     use crate::backend::HandleBackend;
-    use vfsi_core::IndexedError;
 
     struct Memory {
         sources: Vec<Vec<u8>>,
@@ -228,7 +227,7 @@ mod tests {
                 read_widths: Vec::new(),
             }
         }
-        fn run(&mut self, pairs: &[ExtentPair]) -> Result<Vec<u64>, IndexedError> {
+        fn run(&mut self, pairs: &[ExtentPair]) -> vfsi_core::VResult<Vec<u64>> {
             let sources: Vec<_> = (0..pairs.len())
                 .map(|i| FileOperand::from_fd(i as i32))
                 .collect();
@@ -239,10 +238,10 @@ mod tests {
         }
     }
     impl HandleBackend for Memory {
-        fn open_impl(&mut self, _: &OpenOp) -> VfResult<FileOperand> {
+        fn open_impl(&mut self, _: &OpenOp) -> IoResult<FileOperand> {
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
         }
-        fn vclose_impl(&mut self, files: &[vfsi_core::FileOperand]) -> vfsi_core::VecResult<()> {
+        fn vclose_impl(&mut self, files: &[vfsi_core::FileOperand]) -> vfsi_core::EachResult<()> {
             Ok(files
                 .iter()
                 .map(|file| {
@@ -252,33 +251,33 @@ mod tests {
                 .collect())
         }
 
-        fn close_impl(&mut self, _: &FileOperand) -> VfResult<()> {
+        fn close_impl(&mut self, _: &FileOperand) -> IoResult<()> {
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
         }
-        fn read_impl(&mut self, _: &ReadOp) -> VfResult<ReadOutput> {
+        fn read_impl(&mut self, _: &ReadOp) -> IoResult<ReadOutput> {
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
         }
-        fn write_impl(&mut self, _: WriteOp<&FileOperand, &[u8]>) -> VfResult<WriteOutput> {
+        fn write_impl(&mut self, _: WriteOp<&FileOperand, &[u8]>) -> IoResult<WriteOutput> {
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
         }
-        fn seek_impl(&mut self, _: &FileOperand, _: std::io::SeekFrom) -> VfResult<u64> {
+        fn seek_impl(&mut self, _: &FileOperand, _: std::io::SeekFrom) -> IoResult<u64> {
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
         }
         fn metadata_impl(
             &mut self,
             _: Target<'_, FileOperand>,
             _: vfsi_core::api::AttrsOptions,
-        ) -> VfResult<VfAttrs> {
+        ) -> IoResult<VfAttrs> {
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
         }
-        fn set_attributes_impl(&mut self, _: &SetAttrsOp<Target<'_, FileOperand>>) -> VfRes {
+        fn set_attributes_impl(&mut self, _: &SetAttrsOp<Target<'_, FileOperand>>) -> IoResult<()> {
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
         }
         fn vfsync_impl(
             &mut self,
             files: &[FileOperand],
             _mode: crate::api::SyncMode,
-        ) -> crate::VecResult<()> {
+        ) -> crate::EachResult<()> {
             Ok(files
                 .iter()
                 .map(|file| {
@@ -287,7 +286,7 @@ mod tests {
                 })
                 .collect())
         }
-        fn sync_data(&mut self, _: &FileOperand) -> VfResult<()> {
+        fn sync_data(&mut self, _: &FileOperand) -> IoResult<()> {
             Ok(())
         }
     }
@@ -297,7 +296,7 @@ mod tests {
             paths: &[&std::path::Path],
             flags: &[i32],
             modes: &[u32],
-        ) -> crate::VecResult<crate::FileOperand> {
+        ) -> crate::EachResult<crate::FileOperand> {
             if paths.len() != flags.len() || paths.len() != modes.len() {
                 return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
             }
@@ -317,8 +316,8 @@ mod tests {
                 .collect())
         }
 
-        fn vread_impl(&mut self, reads: &[ReadOp]) -> crate::VecResult<ReadOutput> {
-            let result: VfResult<Vec<ReadOutput>> = {
+        fn vread_impl(&mut self, reads: &[ReadOp]) -> crate::EachResult<ReadOutput> {
+            let result: IoResult<Vec<ReadOutput>> = {
                 assert!(reads.iter().map(|r| r.length).sum::<usize>() <= BYTES);
                 self.read_widths.push(reads.len());
                 Ok(reads
@@ -348,7 +347,7 @@ mod tests {
         fn vwrite_impl(
             &mut self,
             writes: &[WriteOp<&FileOperand, &[u8]>],
-        ) -> crate::VecResult<WriteOutput> {
+        ) -> crate::EachResult<WriteOutput> {
             self.write_calls += 1;
             if self.write_failure {
                 // Simulate an acknowledged-unknown mutation before a lost reply.

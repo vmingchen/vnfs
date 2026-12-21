@@ -138,7 +138,7 @@ impl Default for NfsConnectOptions {
 }
 
 impl NfsConnectOptions {
-    fn validate_client_owner(&self, host: &str) -> VfResult<()> {
+    fn validate_client_owner(&self, host: &str) -> IoResult<()> {
         if self
             .client_owner
             .as_ref()
@@ -199,13 +199,13 @@ impl NfsClientBuilder {
 
     /// Discover and pin a direct connection from a Linux NFS-mounted directory.
     #[cfg(target_os = "linux")]
-    pub fn from_mount(path: impl AsRef<Path>) -> VfResult<Self> {
+    pub fn from_mount(path: impl AsRef<Path>) -> IoResult<Self> {
         Self::from_mount_config(crate::mount::NfsMount::discover(path)?)
     }
 
     /// Use a previously discovered mount for independent pooled connections.
     #[cfg(target_os = "linux")]
-    pub fn from_mount_config(mount: crate::mount::NfsMount) -> VfResult<Self> {
+    pub fn from_mount_config(mount: crate::mount::NfsMount) -> IoResult<Self> {
         mount.check_for_connect()?;
         let mut builder = Self::new(mount.host())
             .root(mount.root())
@@ -280,7 +280,7 @@ impl NfsClientBuilder {
     }
 
     /// Connect a reusable bounded pool for ordered pipelined large-file reads.
-    pub fn connect_read_pool(self, options: NfsReadPoolOptions) -> VfResult<NfsReadPool> {
+    pub fn connect_read_pool(self, options: NfsReadPoolOptions) -> IoResult<NfsReadPool> {
         self.validate()?;
         NfsReadPool::connect(self, options)
     }
@@ -288,7 +288,7 @@ impl NfsClientBuilder {
     /// Connect independent sessions for concurrent, caller-distributed workloads.
     /// Each member still serializes its own operations; a vector call is never
     /// split across members. At most 64 sessions may be requested.
-    pub fn connect_pool(self, size: usize) -> VfResult<Vec<NfsVecFs>> {
+    pub fn connect_pool(self, size: usize) -> IoResult<Vec<NfsVecFs>> {
         self.validate()?;
         if !(1..=64).contains(&size) {
             return Err(vfsi_core::internal::errors::with_context(
@@ -326,7 +326,7 @@ impl NfsClientBuilder {
         builder
     }
 
-    pub fn connect(self) -> VfResult<NfsVecFs> {
+    pub fn connect(self) -> IoResult<NfsVecFs> {
         self.validate()?;
         let mut filesystem = NfsVecFs::connect_with_options(&self.host, self.options)?;
         filesystem.connection.telemetry = self.telemetry;
@@ -348,7 +348,7 @@ impl NfsClientBuilder {
         Ok(filesystem)
     }
 
-    fn validate(&self) -> VfResult<()> {
+    fn validate(&self) -> IoResult<()> {
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount {
             mount.validate_options(&self.host, &self.options)?;
@@ -365,7 +365,7 @@ pub enum NfsEvent {
     ReconnectStarted,
     ReconnectSucceeded,
     ReconnectFailed { error: std::io::Error },
-    Shutdown { result: Result<(), std::io::Error> },
+    Shutdown { result: IoResult<()> },
 }
 
 /// Observer hook which does not impose a logging or metrics framework.
@@ -518,7 +518,7 @@ enum MergedIoMode {
     Off,
 }
 
-fn check_mount_write(read_only: bool, count: usize) -> VfResult<()> {
+fn check_mount_write(read_only: bool, count: usize) -> IoResult<()> {
     if read_only && count != 0 {
         Err(std::io::Error::from_raw_os_error(libc::EROFS))
     } else {
@@ -536,7 +536,7 @@ impl NfsVecFs {
         &self.connection.host
     }
 
-    fn ensure_writable(&self, count: usize) -> VfResult<()> {
+    fn ensure_writable(&self, count: usize) -> IoResult<()> {
         check_mount_write(self.read_only, count)
     }
 
@@ -609,7 +609,7 @@ impl NfsVecFs {
     }
 
     #[cfg(feature = "test-faults")]
-    fn inject_open_fault(&self, point: OpenFaultPoint) -> VfResult<()> {
+    fn inject_open_fault(&self, point: OpenFaultPoint) -> IoResult<()> {
         self.fault_injector
             .as_ref()
             .map_or(Ok(()), |injector| injector.check(&point))

@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::ptr;
+use vfsi_core::IoResult;
 
 pub(super) enum Method {
     Range,
@@ -39,12 +40,7 @@ impl Method {
     }
 
     // None switches the caller to positioned I/O for the rest of the extent.
-    pub(super) fn step(
-        &mut self,
-        src: &File,
-        dst: &File,
-        remaining: u64,
-    ) -> io::Result<Option<u64>> {
+    pub(super) fn step(&mut self, src: &File, dst: &File, remaining: u64) -> IoResult<Option<u64>> {
         let count = remaining.min(1 << 30) as usize;
         if count == 0 {
             return Ok(None);

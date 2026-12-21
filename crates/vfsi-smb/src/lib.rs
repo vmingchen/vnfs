@@ -121,7 +121,7 @@ impl SmbConnectOptions {
     }
 }
 
-fn check_share_routing(is_dfs: bool, share: &str) -> VfRes {
+fn check_share_routing(is_dfs: bool, share: &str) -> IoResult<()> {
     if is_dfs {
         return Err(vfsi_core::internal::errors::with_context(
             std::io::Error::from(std::io::ErrorKind::Unsupported),
@@ -132,7 +132,7 @@ fn check_share_routing(is_dfs: bool, share: &str) -> VfRes {
     Ok(())
 }
 
-fn checked_offset(base: u64, delta: u64) -> VfResult<u64> {
+fn checked_offset(base: u64, delta: u64) -> IoResult<u64> {
     base.checked_add(delta)
         .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))
 }
@@ -178,7 +178,7 @@ pub struct SmbVecFs {
 // Synchronous callers poll request futures themselves; one worker drives the
 // connection's background protocol tasks between calls. Retain per-connection
 // ownership so shutdown and Python's post-fork reconnect need no global reactor.
-fn smb_runtime() -> VfResult<Runtime> {
+fn smb_runtime() -> IoResult<Runtime> {
     Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()

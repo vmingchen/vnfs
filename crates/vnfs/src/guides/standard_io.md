@@ -15,7 +15,7 @@ use std::io::{Read, Seek};
 use vnfs::{ScalarExt, VfsiExt};
 use vnfs::nfs::Nfs;
 
-fn main() -> std::io::Result<()> {
+fn main() -> vnfs::IoResult<()> {
     let fs = Nfs::connect("nfs.example.com")?;
     let file = fs.open("/file-1")?;
     let mut contents = Vec::new();
@@ -56,7 +56,7 @@ flags, pass the same [`OpenOptions`](crate::files::OpenOptions) value to
 
 ```no_run
 use vnfs::files::{FileHandle, OpenOptions, Vfsi, ScalarExt, VfsiExt};
-# fn example(fs: &impl Vfsi) -> std::io::Result<()> {
+# fn example(fs: &impl Vfsi) -> vnfs::IoResult<()> {
 let options = OpenOptions::new().with_read(true).with_write(true);
 let file = fs.open_with("/config", options)?;
 file.close()?;

@@ -50,8 +50,8 @@ unsafe fn initialize_io_results<'a>(
 fn dispatch_io<T>(
     fs: &vfsi_fs,
     count: usize,
-    submit: impl FnOnce(&mut dyn BindingBackend) -> vfsi_sync::VecResult<T>,
-) -> std::io::Result<impl Iterator<Item = Result<T, OpError>>> {
+    submit: impl FnOnce(&mut dyn BindingBackend) -> vfsi_sync::EachResult<T>,
+) -> IoResult<impl Iterator<Item = Result<T, OpError>>> {
     let mut backend = lock_or_io(&fs.fs)?;
     // Move the guard inside the unwind boundary so a panic poisons the mutex.
     let dispatched =

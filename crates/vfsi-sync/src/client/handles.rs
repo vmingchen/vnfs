@@ -28,12 +28,12 @@ impl<F: VectorBackend> FsDir<F> {
         &self.path
     }
 
-    pub fn close(mut self) -> VfResult<()> {
+    pub fn close(mut self) -> IoResult<()> {
         self.try_close()
     }
 
     /// Keep cleanup ownership on failure so the caller can retry explicitly.
-    pub fn try_close(&mut self) -> VfResult<()> {
+    pub fn try_close(&mut self) -> IoResult<()> {
         let Some(dir) = self.dir.as_ref() else {
             return Ok(());
         };
@@ -96,7 +96,7 @@ impl<F: HandleBackend> OpenFile<F> {
     pub fn is_closed(&self) -> bool {
         self.file.is_none()
     }
-    pub(super) fn raw(&self) -> VfResult<&FileOperand> {
+    pub(super) fn raw(&self) -> IoResult<&FileOperand> {
         self.file
             .as_ref()
             .ok_or_else(|| std::io::Error::from_raw_os_error((crate::ERR_EBADF) as i32))
@@ -140,7 +140,7 @@ impl<F: HandleBackend> OpenFile<F> {
     /// not proof that the server still has the descriptor open.
     /// A successful retry can acknowledge backend-owned cleanup and retire the
     /// local handle while remote cleanup remains pending until session teardown.
-    pub fn try_close(&mut self) -> VfResult<()> {
+    pub fn try_close(&mut self) -> IoResult<()> {
         let Some(file) = self.file.as_ref() else {
             return Ok(());
         };
@@ -164,7 +164,7 @@ impl<F: HandleBackend> OpenFile<F> {
     /// Consume and close the handle. On failure, `Drop` queues cleanup for
     /// a later operation or explicit cleanup drain; use
     /// [`try_close`](Self::try_close) to retain control.
-    pub fn close(mut self) -> VfResult<()> {
+    pub fn close(mut self) -> IoResult<()> {
         self.try_close()
     }
 }

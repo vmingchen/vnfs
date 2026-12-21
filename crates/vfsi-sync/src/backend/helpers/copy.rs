@@ -4,7 +4,7 @@ pub fn vcopy_impl_default<F: VectorBackend + ?Sized>(
     backend: &mut F,
     pairs: &[ExtentPair],
     options: CopyOptions,
-) -> vfsi_core::VecResult<()> {
+) -> vfsi_core::EachResult<()> {
     if pairs.is_empty() {
         return Ok(Vec::new());
     }
@@ -21,9 +21,9 @@ pub fn copy_tree_with<F: VectorBackend + ?Sized>(
     destination: &Path,
     symlinks: bool,
     masks: AttrMask,
-    mut copy_file: impl FnMut(&mut F, &ExtentPair) -> VfRes,
+    mut copy_file: impl FnMut(&mut F, &ExtentPair) -> IoResult<()>,
     map_error: impl Fn(std::io::Error) -> std::io::Error,
-) -> VfRes {
+) -> IoResult<()> {
     copy_tree_batches_with(
         backend,
         source,
@@ -48,10 +48,10 @@ pub fn copy_tree_with_listdir<F: VectorBackend + ?Sized>(
     destination: &Path,
     symlinks: bool,
     masks: AttrMask,
-    mut list_directory: impl FnMut(&mut F, &Path, AttrMask) -> VfResult<Vec<VfAttrs>>,
-    mut copy_file: impl FnMut(&mut F, &ExtentPair) -> VfRes,
+    mut list_directory: impl FnMut(&mut F, &Path, AttrMask) -> IoResult<Vec<VfAttrs>>,
+    mut copy_file: impl FnMut(&mut F, &ExtentPair) -> IoResult<()>,
     map_error: impl Fn(std::io::Error) -> std::io::Error,
-) -> VfRes {
+) -> IoResult<()> {
     copy_tree_batches_with_pages(
         backend,
         source,
@@ -87,9 +87,9 @@ pub fn copy_tree_batches_with<F: VectorBackend + ?Sized>(
     destination: &Path,
     symlinks: bool,
     masks: AttrMask,
-    copy_files: impl FnMut(&mut F, &[ExtentPair]) -> VfRes,
+    copy_files: impl FnMut(&mut F, &[ExtentPair]) -> IoResult<()>,
     map_error: impl Fn(std::io::Error) -> std::io::Error,
-) -> VfRes {
+) -> IoResult<()> {
     copy_tree_batches_with_pages(
         backend,
         source,
@@ -118,7 +118,7 @@ fn directory_identity(attrs: &VfAttrs) -> Option<DirectoryIdentity> {
         .then_some((attrs.fs_id, attrs.fileid))
 }
 
-fn checked_tree_page(page: BackendDirectoryPage) -> VfResult<BackendDirectoryPage> {
+fn checked_tree_page(page: BackendDirectoryPage) -> IoResult<BackendDirectoryPage> {
     let (entries, next, seeds) = &page;
     if entries.len() > 256 || seeds.len() != entries.len() || (entries.is_empty() && next.is_some())
     {
@@ -129,7 +129,7 @@ fn checked_tree_page(page: BackendDirectoryPage) -> VfResult<BackendDirectoryPag
     Ok(page)
 }
 
-fn tree_entry_name(entry: &VfAttrs) -> VfResult<&std::ffi::OsStr> {
+fn tree_entry_name(entry: &VfAttrs) -> IoResult<&std::ffi::OsStr> {
     entry
         .file
         .path()
@@ -142,7 +142,7 @@ fn create_tree_child<F: VectorBackend + ?Sized>(
     path: &Path,
     mode: u32,
     source_root: Option<DirectoryIdentity>,
-) -> VfResult<Option<DirectoryIdentity>> {
+) -> IoResult<Option<DirectoryIdentity>> {
     match backend.mkdir_raw_impl(path, mode) {
         Ok(()) => return Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -180,8 +180,8 @@ fn source_contains_directory<F: VectorBackend + ?Sized>(
         &Path,
         AttrMask,
         Option<DirPageCursor>,
-    ) -> VfResult<BackendDirectoryPage>,
-) -> VfResult<bool> {
+    ) -> IoResult<BackendDirectoryPage>,
+) -> IoResult<bool> {
     let mut pending = vec![(source.to_path_buf(), None)];
     while let Some((directory, mut cursor)) = pending.pop() {
         loop {
@@ -218,10 +218,10 @@ pub fn copy_tree_batches_with_pages<F: VectorBackend + ?Sized>(
         &Path,
         AttrMask,
         Option<DirPageCursor>,
-    ) -> VfResult<BackendDirectoryPage>,
-    mut copy_files: impl FnMut(&mut F, &[ExtentPair]) -> VfRes,
+    ) -> IoResult<BackendDirectoryPage>,
+    mut copy_files: impl FnMut(&mut F, &[ExtentPair]) -> IoResult<()>,
     map_error: impl Fn(std::io::Error) -> std::io::Error,
-) -> VfRes {
+) -> IoResult<()> {
     let source_abs = backend.abs_path(source);
     let destination_abs = backend.abs_path(destination);
     // Copying into an ancestor merely merges this directory's children there.

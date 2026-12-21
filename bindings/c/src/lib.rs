@@ -20,6 +20,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use vfsi_core::IoResult;
 
 use vfsi_nfs::nfs::NfsVecFs;
 use vfsi_posix::PosixBackend;
@@ -494,7 +495,7 @@ fn dispatch_unit_results(
     fs: &vfsi_fs,
     operation: &'static str,
     results: &mut [vfsi_result],
-    submit: impl FnOnce(&mut dyn BindingBackend) -> vfsi_sync::VecResult<()>,
+    submit: impl FnOnce(&mut dyn BindingBackend) -> vfsi_sync::EachResult<()>,
 ) -> vfsi_result {
     let mut backend = match lock_or_io(&fs.fs) {
         Ok(backend) => backend,
@@ -509,7 +510,7 @@ fn dispatch_unit_results(
 fn unit_results(
     operation: &'static str,
     results: &mut [vfsi_result],
-    outcomes: vfsi_sync::VecResult<()>,
+    outcomes: vfsi_sync::EachResult<()>,
     mut retire: impl FnMut(usize),
 ) -> vfsi_result {
     use vfsi_sync::{FailureState, OpError};
@@ -712,7 +713,7 @@ fn vf_code(e: &std::io::Error) -> c_int {
     vfsi_core::internal::errors::to_errno(e)
 }
 
-fn lock_or_io<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, std::io::Error> {
+fn lock_or_io<T>(mutex: &Mutex<T>) -> IoResult<MutexGuard<'_, T>> {
     mutex
         .lock()
         .map_err(|_| std::io::Error::from_raw_os_error(libc::EIO))
@@ -776,7 +777,7 @@ fn path_for(fs: &vfsi_fs, path: &Path) -> Option<PathBuf> {
     Some(mapped)
 }
 
-fn vpath_for(fs: &vfsi_fs, path: &std::path::Path) -> Result<PathBuf, std::io::Error> {
+fn vpath_for(fs: &vfsi_fs, path: &std::path::Path) -> IoResult<PathBuf> {
     path_for(fs, path).ok_or_else(|| std::io::Error::from_raw_os_error((ERR_NOENT) as i32))
 }
 
@@ -792,7 +793,7 @@ fn path_requires_directory(path: &Path) -> bool {
     path.as_os_str().as_bytes().ends_with(b"/") || path_ends_in_dot(path)
 }
 
-fn file_vpath_for(fs: &vfsi_fs, path: &Path) -> std::io::Result<PathBuf> {
+fn file_vpath_for(fs: &vfsi_fs, path: &Path) -> IoResult<PathBuf> {
     let mapped = vpath_for(fs, path)?;
     if path_requires_directory(path) {
         return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
@@ -828,7 +829,7 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
         None
     }
     #[cfg(test)]
-    fn reconnect_for_test(&mut self) -> Result<(), std::io::Error> {
+    fn reconnect_for_test(&mut self) -> IoResult<()> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
     fn nfs_minorversion(&self) -> Option<u32> {
@@ -855,7 +856,7 @@ impl BindingBackend for NfsVecFs {
         Some(format!("nfs:{}", NfsVecFs::identity_namespace(self)).into())
     }
     #[cfg(test)]
-    fn reconnect_for_test(&mut self) -> Result<(), std::io::Error> {
+    fn reconnect_for_test(&mut self) -> IoResult<()> {
         self.reconnect()
     }
     fn nfs_minorversion(&self) -> Option<u32> {

@@ -169,7 +169,7 @@ mod live_shutdown_tests {
 
         struct FailSecondClose(AtomicUsize);
         impl FaultInjector for FailSecondClose {
-            fn check(&self, point: &OpenFaultPoint) -> vfsi_core::VfRes {
+            fn check(&self, point: &OpenFaultPoint) -> vfsi_core::IoResult<()> {
                 if matches!(point, OpenFaultPoint::BeforePathClose)
                     && self.0.fetch_add(1, Ordering::SeqCst) == 1
                 {

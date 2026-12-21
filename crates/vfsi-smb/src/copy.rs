@@ -36,7 +36,7 @@ fn copy_chunks(
     chunks
 }
 
-fn copy_acknowledged(chunks: &[CopyChunk], result: SrvCopychunkResponse) -> VfResult<u64> {
+fn copy_acknowledged(chunks: &[CopyChunk], result: SrvCopychunkResponse) -> IoResult<u64> {
     let requested: u64 = chunks.iter().map(|chunk| u64::from(chunk.length)).sum();
     // MS-SMB2 3.3.5.15.6: success acknowledges every range, with no
     // partial final write. Never continue from an impossible byte count.
@@ -53,7 +53,7 @@ fn copy_acknowledged(chunks: &[CopyChunk], result: SrvCopychunkResponse) -> VfRe
 
 // MS-SMB2 3.3.5.15.6.1 reports complete chunks and a possible
 // partial write of the next chunk. Verify that these describe one prefix.
-fn copy_failure_acknowledged(chunks: &[CopyChunk], result: SrvCopychunkResponse) -> VfResult<u64> {
+fn copy_failure_acknowledged(chunks: &[CopyChunk], result: SrvCopychunkResponse) -> IoResult<u64> {
     let invalid =
         || vfsi_core::internal::errors::invalid_reply("invalid SMB COPYCHUNK failure progress");
     let count = result.chunks_written as usize;
@@ -77,7 +77,7 @@ fn copy_failure_acknowledged(chunks: &[CopyChunk], result: SrvCopychunkResponse)
 fn smaller_copy_limits(
     current: ServerSideCopyLimits,
     advertised: ServerSideCopyLimits,
-) -> VfResult<ServerSideCopyLimits> {
+) -> IoResult<ServerSideCopyLimits> {
     if advertised.max_chunks == 0 || advertised.max_chunk_size == 0 || advertised.max_data_size == 0
     {
         return Err(vfsi_core::internal::errors::invalid_reply(
@@ -213,7 +213,7 @@ async fn copy_identity(
     connection: &Connection,
     tree: TreeId,
     file_id: FileId,
-) -> VfResult<FsObjId> {
+) -> IoResult<FsObjId> {
     // Related operations share a single handle on SMB servers.
     let requests = copy_identity_requests(file_id);
     let operations = requests
@@ -231,7 +231,7 @@ async fn copy_identity(
 fn decode_identity_replies(
     file: Result<Frame, SmbError>,
     volume: Result<Frame, SmbError>,
-) -> VfResult<FsObjId> {
+) -> IoResult<FsObjId> {
     // Preserve waiter errors before interpreting either server status.
     let file = file.map_err(smb_error)?;
     let volume = volume.map_err(smb_error)?;
@@ -248,7 +248,7 @@ pub(super) async fn copy_identity_and_close(
     connection: &Connection,
     tree: &ShareSession,
     file_id: FileId,
-) -> (VfResult<FsObjId>, OpResult<()>) {
+) -> (IoResult<FsObjId>, OpResult<()>) {
     let [file, volume] = copy_identity_requests(file_id);
     let close = CloseRequest { flags: 0, file_id };
     let requests = [
@@ -299,7 +299,7 @@ fn decode_copy_source_close(
     file: Result<Frame, SmbError>,
     volume: Result<Frame, SmbError>,
     close: Result<Frame, SmbError>,
-) -> (VfResult<FsObjId>, OpResult<()>) {
+) -> (IoResult<FsObjId>, OpResult<()>) {
     // A related CLOSE can inherit an explicit rejection from the preceding
     // QUERY_INFO. Only match explicit query rejections or buffer errors.
     let query_rejection = volume
@@ -337,7 +337,7 @@ fn decode_copy_source_close(
     (decode_identity_replies(file, volume), close)
 }
 
-fn decode_copy_identity(file_index: &[u8], volume: &[u8]) -> VfResult<FsObjId> {
+fn decode_copy_identity(file_index: &[u8], volume: &[u8]) -> IoResult<FsObjId> {
     let index = file_index
         .first_chunk()
         .copied()
@@ -470,7 +470,7 @@ fn copy_error(cause: std::io::Error) -> vfsi_core::OpError {
 }
 
 impl SmbVecFs {
-    fn copy_file_identity(&mut self, file_id: FileId) -> VfResult<FsObjId> {
+    fn copy_file_identity(&mut self, file_id: FileId) -> IoResult<FsObjId> {
         self.runtime.block_on(copy_identity(
             self.client.connection(),
             self.tree.tree_id,
@@ -479,7 +479,7 @@ impl SmbVecFs {
     }
 
     /// Compare retained objects, including aliases across different path spellings.
-    pub(super) fn copy_handles_alias(&mut self, files: [FileId; 2]) -> VfResult<bool> {
+    pub(super) fn copy_handles_alias(&mut self, files: [FileId; 2]) -> IoResult<bool> {
         Ok(self.copy_file_identity(files[0])? == self.copy_file_identity(files[1])?)
     }
 
@@ -498,8 +498,8 @@ impl SmbVecFs {
         &mut self,
         source: &Path,
         destination: &Path,
-        buffered: Option<(&[u8], VfResult<FsObjId>)>,
-    ) -> VfResult<Option<u64>> {
+        buffered: Option<(&[u8], IoResult<FsObjId>)>,
+    ) -> IoResult<Option<u64>> {
         self.copy_whole_file_with_progress(source, destination, buffered)
             .map_err(vfsi_core::OpError::into_cause)
     }
@@ -510,7 +510,7 @@ impl SmbVecFs {
         &mut self,
         source: &Path,
         destination: &Path,
-        buffered: Option<(&[u8], VfResult<FsObjId>)>,
+        buffered: Option<(&[u8], IoResult<FsObjId>)>,
     ) -> vfsi_core::OpResult<Option<u64>> {
         if let Some((data, identity)) = buffered {
             let mut collision = false;

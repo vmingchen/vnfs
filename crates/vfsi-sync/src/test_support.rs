@@ -1187,7 +1187,7 @@ pub fn run_pruning_suite(
             .walk_pages(
                 &roots,
                 options.with_recursive(true),
-                |_, _| -> VfResult<ListDirControl> {
+                |_, _| -> IoResult<ListDirControl> {
                     panic!("unsupported recursive safety contract must fail before callbacks");
                 },
             )

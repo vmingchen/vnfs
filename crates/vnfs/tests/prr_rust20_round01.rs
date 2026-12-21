@@ -18,7 +18,7 @@ struct Counted {
 impl Vfsi for Counted {
     type File = <Posix as Vfsi>::File;
     type Dir = <Posix as Vfsi>::Dir;
-    fn capabilities(&self) -> Result<Capabilities> {
+    fn capabilities(&self) -> IoResult<Capabilities> {
         self.fs.capabilities()
     }
     fn limits(&self) -> ResourceLimits {
@@ -27,41 +27,41 @@ impl Vfsi for Counted {
     fn vfilesystem_stats_each(
         &self,
         p: &[impl AsTarget<Self::File>],
-    ) -> vfsi_core::VecResult<FilesystemStats> {
+    ) -> vfsi_core::EachResult<FilesystemStats> {
         self.fs.vfilesystem_stats_each(p)
     }
     fn vattrs_each(
         &self,
         p: &[impl AsTarget<Self::File>],
         o: AttrsOptions,
-    ) -> vfsi_core::VecResult<Attrs> {
+    ) -> vfsi_core::EachResult<Attrs> {
         self.fs.vattrs_each(p, o)
     }
     fn vset_attrs_ops_each(
         &self,
         p: &[SetAttrsOp<impl AsTarget<Self::File>>],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.fs.vset_attrs_ops_each(p)
     }
-    fn vfsync_each(&self, p: &[&Self::File], o: SyncMode) -> vnfs::VecResult<()> {
+    fn vfsync_each(&self, p: &[&Self::File], o: SyncMode) -> vnfs::EachResult<()> {
         self.fs.vfsync_each(p, o)
     }
     fn vsymlink_each(
         &self,
         p: &[(impl AsRef<Path>, impl AsRef<Path>)],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.fs.vsymlink_each(p)
     }
-    fn vread_link_each(&self, p: &[impl AsRef<Path>]) -> vfsi_core::VecResult<std::path::PathBuf> {
+    fn vread_link_each(&self, p: &[impl AsRef<Path>]) -> vfsi_core::EachResult<std::path::PathBuf> {
         self.fs.vread_link_each(p)
     }
     fn vhard_link_each(
         &self,
         p: &[(impl AsRef<Path>, impl AsRef<Path>)],
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.fs.vhard_link_each(p)
     }
-    fn vopen_ops_each(&self, p: &[OpenOp]) -> vnfs::VecResult<Self::File> {
+    fn vopen_ops_each(&self, p: &[OpenOp]) -> vnfs::EachResult<Self::File> {
         self.calls.borrow_mut().opens.push(p.len());
         self.fs.vopen_ops_each(p)
     }
@@ -69,7 +69,7 @@ impl Vfsi for Counted {
         &self,
         p: impl IntoIterator<Item = ReadOp<'a, Self::File>>,
         o: ReadOptions,
-    ) -> vnfs::VecResult<ReadOutput> {
+    ) -> vnfs::EachResult<ReadOutput> {
         let p: Vec<_> = p.into_iter().collect();
         self.calls.borrow_mut().reads.push(p.len());
         self.fs.vread_ops_each(p, o)
@@ -78,22 +78,22 @@ impl Vfsi for Counted {
         &self,
         ops: impl AsRef<[WriteOp<'a, Self::File>]>,
         o: WriteOptions,
-    ) -> vnfs::VecResult<WriteOutput> {
+    ) -> vnfs::EachResult<WriteOutput> {
         let ops = ops.as_ref();
         self.calls.borrow_mut().writes.push(ops.len());
         self.fs.vwrite_ops_each(ops, o)
     }
-    fn vclose_each(&self, p: &mut [Self::File]) -> vnfs::VecResult<()> {
+    fn vclose_each(&self, p: &mut [Self::File]) -> vnfs::EachResult<()> {
         self.fs.vclose_each(p)
     }
-    fn vmkdir_ops_each(&self, p: &[CreateDirOp<impl AsRef<Path>>]) -> vfsi_core::VecResult<()> {
+    fn vmkdir_ops_each(&self, p: &[CreateDirOp<impl AsRef<Path>>]) -> vfsi_core::EachResult<()> {
         self.fs.vmkdir_ops_each(p)
     }
     fn vcopy_each(
         &self,
         p: &[(impl AsRef<Path>, impl AsRef<Path>)],
         o: CopyOptions,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.calls.borrow_mut().copies.push(p.len());
         self.fs.vcopy_each(p, o)
     }
@@ -101,30 +101,30 @@ impl Vfsi for Counted {
         &self,
         p: &[impl AsRef<Path>],
         o: impl Into<RemoveOptions>,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.fs.vremove_each(p, o)
     }
     fn vrename_each(
         &self,
         p: &[(impl AsRef<Path>, impl AsRef<Path>)],
         o: RenameMode,
-    ) -> vfsi_core::VecResult<()> {
+    ) -> vfsi_core::EachResult<()> {
         self.fs.vrename_each(p, o)
     }
     fn vwalk_pages_each<C: Into<vfsi_core::api::ListDirControl>>(
         &self,
         p: &[impl AsRef<Path>],
         o: ListDirOptions,
-        c: impl FnMut(usize, DirectoryListing) -> Result<C>,
-    ) -> vfsi_core::VecResult<TraversalCompletion> {
+        c: impl FnMut(usize, DirectoryListing) -> IoResult<C>,
+    ) -> vfsi_core::EachResult<TraversalCompletion> {
         self.fs.vwalk_pages_each(p, o, c)
     }
     fn vstream_each(
         &self,
         p: &[impl AsRef<Path>],
         o: StreamOptions,
-        c: impl FnMut(usize, u64, &[u8]) -> Result<ControlFlow<()>>,
-    ) -> vfsi_core::VecResult<StreamCompletion> {
+        c: impl FnMut(usize, u64, &[u8]) -> IoResult<ControlFlow<()>>,
+    ) -> vfsi_core::EachResult<StreamCompletion> {
         self.fs.vstream_each(p, o, c)
     }
 }

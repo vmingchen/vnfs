@@ -13,6 +13,7 @@ use std::{fs::File, io, sync::Arc};
 #[cfg(test)]
 use vfsi_core::FailureState;
 use vfsi_core::IoProgress;
+use vfsi_core::IoResult;
 use vfsi_core::{OpError, OpResult};
 
 pub struct Read<'a> {
@@ -63,7 +64,7 @@ pub trait DescriptorIo: Send {
     fn write(&mut self, operations: &[Write<'_>]) -> Vec<OpResult<usize>>;
     /// Reject filesystem operations that could write data or change file
     /// length while interrupted executor I/O may still be active.
-    fn check_write_admission(&self) -> io::Result<()> {
+    fn check_write_admission(&self) -> IoResult<()> {
         Ok(())
     }
     fn sync(&mut self, files: &[&Arc<File>], data_only: bool) -> Vec<OpResult<()>>;
@@ -136,7 +137,7 @@ pub fn read_ordered(operations: &mut [Read<'_>]) -> Vec<OpResult<usize>> {
 pub(super) fn write_complete(
     offset: u64,
     data: &[u8],
-    mut write: impl FnMut(&[u8], u64) -> io::Result<usize>,
+    mut write: impl FnMut(&[u8], u64) -> IoResult<usize>,
 ) -> OpResult<usize> {
     if (!data.is_empty() && i64::try_from(offset).is_err())
         || offset.checked_add(data.len() as u64).is_none()

@@ -1,6 +1,6 @@
 //! Data-only bridges leave creation, publication and metadata policy to callers.
 use crate::files::{OpenFlags, OpenOp, ReadOp, ReadOptions};
-use crate::{Result, StreamCompletion, StreamOptions, Vfsi, VfsiExt};
+use crate::{IoResult, StreamCompletion, StreamOptions, Vfsi, VfsiExt};
 use std::{io::Write, num::NonZeroUsize, path::Path};
 use vfsi_core::IndexedError;
 
@@ -14,7 +14,7 @@ pub fn copy_to_writer(
     path: impl AsRef<Path>,
     writer: &mut impl Write,
     options: StreamOptions,
-) -> Result<u64> {
+) -> IoResult<u64> {
     let mut written = [0];
     copy_to_writers_ordered(
         source,
@@ -85,7 +85,7 @@ impl From<StreamOptions> for WriterCopyOptions {
 /// ```no_run
 /// use vnfs::files::{StreamOptions, Vfsi};
 /// use vnfs::helpers::copy_to_writers;
-/// # fn example(fs: &impl Vfsi) -> Result<(), vnfs::error::IndexedError> {
+/// # fn example(fs: &impl Vfsi) -> vnfs::VResult<()> {
 /// let mut writers = [Vec::new(), Vec::new()];
 /// let sizes = copy_to_writers(fs, &["/first", "/second"], &mut writers,
 ///     StreamOptions::new())?;
@@ -99,7 +99,7 @@ impl From<StreamOptions> for WriterCopyOptions {
 /// ```no_run
 /// use std::num::NonZeroUsize;
 /// use vnfs::{Vfsi, helpers::{copy_to_writers, WriterCopyOptions}};
-/// # fn example(fs: &impl Vfsi) -> Result<(), vnfs::error::IndexedError> {
+/// # fn example(fs: &impl Vfsi) -> vnfs::VResult<()> {
 /// let mut writers = [Vec::new(), Vec::new()];
 /// let options = WriterCopyOptions::new()
 ///     .with_round_robin(NonZeroUsize::new(2 * 1024 * 1024).unwrap());
@@ -112,7 +112,7 @@ pub fn copy_to_writers<P: AsRef<Path>, W: Write>(
     paths: &[P],
     writers: &mut [W],
     options: impl Into<WriterCopyOptions>,
-) -> std::result::Result<Vec<u64>, IndexedError> {
+) -> crate::VResult<Vec<u64>> {
     if paths.len() != writers.len() {
         return Err(IndexedError::unattributed(
             std::io::Error::from_raw_os_error(libc::EINVAL),
@@ -145,7 +145,7 @@ fn copy_to_writers_ordered<W: Write>(
     written: &mut [u64],
     options: StreamOptions,
     operation: &'static str,
-) -> std::result::Result<(), IndexedError> {
+) -> crate::VResult<()> {
     let mut write_error = None;
     // stream_files_with_options checks indices and cardinality and stops delivery on Break.
     // Keep a writer failure ahead of any later source or cleanup error.
@@ -194,7 +194,7 @@ fn copy_to_writers_round_robin<P: AsRef<Path>, W: Write>(
     writers: &mut [W],
     options: StreamOptions,
     budget: NonZeroUsize,
-) -> std::result::Result<Vec<u64>, IndexedError> {
+) -> crate::VResult<Vec<u64>> {
     let budget = budget.get().min(source.limits().max_read_bytes());
     let Some(budget) = NonZeroUsize::new(budget) else {
         return Err(IndexedError::unattributed(
@@ -295,7 +295,7 @@ fn writer_chunk_end(
     offset: u64,
     length: usize,
     options: StreamOptions,
-) -> Result<u64> {
+) -> IoResult<u64> {
     if offset != written || length > options.chunk_size() {
         return Err(vfsi_core::internal::errors::invalid_reply(
             "invalid writer stream offset or chunk length",
@@ -312,7 +312,7 @@ fn write_chunk(
     index: usize,
     path: &Path,
     operation: &'static str,
-) -> std::result::Result<(), IndexedError> {
+) -> crate::VResult<()> {
     writer.write_all(data).map_err(|error| {
         IndexedError::at(
             index,

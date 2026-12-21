@@ -1,4 +1,4 @@
-use super::Result;
+use super::IoResult;
 use std::path::Path;
 
 /// Owned handle to one open file instance.
@@ -20,14 +20,14 @@ pub trait FileHandle {
     fn path(&self) -> &Path;
     /// Close without surrendering cleanup ownership on failure. After an
     /// ambiguous failure, reconcile/close rather than resume ordinary I/O.
-    fn try_close(&mut self) -> Result<()>;
+    fn try_close(&mut self) -> IoResult<()>;
     /// Local close ownership only, not proof of remote liveness after failure.
     fn is_closed(&self) -> bool;
     /// Consuming close: on failure the handle is lost and Drop queues cleanup
     /// best-effort. The backend retains uncertain ownership without assuming
     /// that another CLOSE submission is safe. Prefer `try_close` when
     /// cleanup failures need reconciliation.
-    fn close(self) -> Result<()>
+    fn close(self) -> IoResult<()>
     where
         Self: Sized;
 }
@@ -39,11 +39,11 @@ pub trait DirHandle {
     /// Diagnostic name captured at open, not current path or identity.
     fn path(&self) -> &Path;
     /// Close while retaining cleanup ownership on failure.
-    fn try_close(&mut self) -> Result<()>;
+    fn try_close(&mut self) -> IoResult<()>;
     /// Local close ownership, not proof of remote liveness after failure.
     fn is_closed(&self) -> bool;
     /// Consuming close; on failure Drop queues best-effort cleanup.
-    fn close(self) -> Result<()>
+    fn close(self) -> IoResult<()>
     where
         Self: Sized;
 }

@@ -96,9 +96,9 @@ pub fn stream_cohorts<F: Vfsi, P: AsRef<Path>>(
     fs: &F,
     paths: &[P],
     options: StreamOptions,
-    mut read_ranges: impl FnMut(&[F::File], u64, usize) -> vfsi_core::VecResult<ReadOutput>,
-    mut callback: impl FnMut(usize, u64, &[u8]) -> Result<std::ops::ControlFlow<()>>,
-) -> vfsi_core::VecResult<StreamCompletion> {
+    mut read_ranges: impl FnMut(&[F::File], u64, usize) -> vfsi_core::EachResult<ReadOutput>,
+    mut callback: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+) -> vfsi_core::EachResult<StreamCompletion> {
     use vfsi_core::{IoProgress, OpError, internal::vec_result_slots};
     if paths.is_empty() {
         return Ok(Vec::new());
@@ -315,7 +315,7 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
     roots: &[P],
     policy: vfsi_core::api::ListDirOptions,
     limits: ResourceLimits,
-    mut capacity: impl FnMut(&[&Path]) -> Result<usize>,
+    mut capacity: impl FnMut(&[&Path]) -> IoResult<usize>,
     mut validate_root: impl FnMut(&Path) -> vfsi_core::OpResult<()>,
     mut fetch: impl FnMut(
         &[&Path],
@@ -323,9 +323,9 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
         usize,
         usize,
         DirectorySymlinkPolicy,
-    ) -> vfsi_core::VecResult<crate::DirectoryPage>,
-    mut callback: impl FnMut(usize, DirectoryListing) -> Result<C>,
-) -> vfsi_core::VecResult<crate::TraversalCompletion> {
+    ) -> vfsi_core::EachResult<crate::DirectoryPage>,
+    mut callback: impl FnMut(usize, DirectoryListing) -> IoResult<C>,
+) -> vfsi_core::EachResult<crate::TraversalCompletion> {
     use vfsi_core::{FailureState, OpError, internal::vec_result_slots};
     let directory = policy.directory_options(limits);
     let walk = policy.walk_options(limits);
@@ -664,7 +664,7 @@ impl<F: crate::backend::VectorBackend + 'static> Vfsi for crate::FsClient<F> {
         parent: &Path,
         name: &std::ffi::OsStr,
         fields: vfsi_core::api::Attributes,
-    ) -> Option<Result<Attrs>> {
+    ) -> Option<IoResult<Attrs>> {
         self.strict_child_metadata(parent, name, fields).transpose()
     }
 
@@ -676,7 +676,7 @@ impl<F: crate::backend::VectorBackend + 'static> Vfsi for crate::FsClient<F> {
         &self,
         roots: &[vfsi_core::internal::TransferRoot<'_>],
         max_path_bytes: usize,
-    ) -> std::result::Result<(), vfsi_core::IndexedError> {
+    ) -> vfsi_core::VResult<()> {
         crate::FsClient::check_transfer_mounts(self, roots, max_path_bytes)
     }
 
@@ -701,7 +701,7 @@ pub fn read_backend_owned<F: crate::backend::VectorBackend + 'static>(
     client: &crate::FsClient<F>,
     requests: &[ReadRequest<'_, crate::FsRead<'_, F>>],
     budget: usize,
-) -> vfsi_core::VecResult<OwnedReadResult> {
+) -> vfsi_core::EachResult<OwnedReadResult> {
     if requests.iter().all(|request| request.range_ref().is_some()) {
         return client.vread_with_limit_projected_native(requests, budget, |request| {
             request.range_ref().expect("checked ranges")
@@ -723,7 +723,7 @@ pub(crate) fn read_backend<'a, F: crate::backend::VectorBackend + 'static>(
     client: &crate::FsClient<F>,
     ops: impl IntoIterator<Item = ReadOp<'a, crate::OpenFile<F>>>,
     options: ReadOptions,
-) -> vfsi_core::VecResult<ReadOutput> {
+) -> vfsi_core::EachResult<ReadOutput> {
     consume_ops(
         ops,
         options.max_total_bytes_or(client.limits().max_read_bytes()),
@@ -750,7 +750,7 @@ pub fn public_write_error(error: vfsi_core::api::Error) -> vfsi_core::api::Error
 
 /// Normalize public WRITE diagnostics without losing completion or progress.
 #[doc(hidden)]
-pub fn public_write_results<T>(result: vfsi_core::VecResult<T>) -> vfsi_core::VecResult<T> {
+pub fn public_write_results<T>(result: vfsi_core::EachResult<T>) -> vfsi_core::EachResult<T> {
     result.map_err(public_write_error).map(|outcomes| {
         outcomes
             .into_iter()
@@ -774,7 +774,7 @@ pub fn public_write_results<T>(result: vfsi_core::VecResult<T>) -> vfsi_core::Ve
 pub(crate) fn write_backend<'a, F>(
     client: &crate::FsClient<F>,
     ops: &[WriteOp<'a, crate::OpenFile<F>>],
-) -> vfsi_core::VecResult<vfsi_core::api::WriteOutput>
+) -> vfsi_core::EachResult<vfsi_core::api::WriteOutput>
 where
     F: crate::backend::VectorBackend + 'static,
 {
@@ -784,7 +784,7 @@ where
 pub(crate) fn write_backend_all<'a, F>(
     client: &crate::FsClient<F>,
     ops: &[WriteOp<'a, crate::OpenFile<F>>],
-) -> vfsi_core::VecResult<vfsi_core::api::WriteOutput>
+) -> vfsi_core::EachResult<vfsi_core::api::WriteOutput>
 where
     F: crate::backend::VectorBackend + 'static,
 {
@@ -795,7 +795,7 @@ pub(crate) fn metadata_backend<F, P: vfsi_core::AsTarget<crate::OpenFile<F>>>(
     client: &crate::FsClient<F>,
     paths: &[P],
     options: AttrsOptions,
-) -> vfsi_core::VecResult<crate::Attrs>
+) -> vfsi_core::EachResult<crate::Attrs>
 where
     F: crate::backend::VectorBackend + 'static,
 {
@@ -835,7 +835,7 @@ mod traversal_tests {
         usize,
         usize,
         DirectorySymlinkPolicy,
-    ) -> vfsi_core::VecResult<crate::DirectoryPage> {
+    ) -> vfsi_core::EachResult<crate::DirectoryPage> {
         move |paths, cursors, page_size, max_entries, _follow_symlinks| {
             let mut pages = Vec::with_capacity(paths.len());
             for (path, cursor) in paths.iter().zip(cursors) {
@@ -890,8 +890,8 @@ mod traversal_tests {
         live: Arc<AtomicUsize>,
         peak: Arc<AtomicUsize>,
         options: ListDirOptions,
-        callback: impl FnMut(usize, crate::DirectoryListing) -> Result<std::ops::ControlFlow<()>>,
-    ) -> std::result::Result<Vec<crate::TraversalCompletion>, vfsi_core::IndexedError> {
+        callback: impl FnMut(usize, crate::DirectoryListing) -> IoResult<std::ops::ControlFlow<()>>,
+    ) -> vfsi_core::VResult<Vec<crate::TraversalCompletion>> {
         {
             let visit_roots = &["/tree"];
             vfsi_core::internal::collect_vec_result(
@@ -1144,9 +1144,9 @@ mod admission_tests {
     }
     fn walk(
         depth: usize,
-        mut callback: impl FnMut(usize, DirectoryListing) -> Result<ListDirControl>,
+        mut callback: impl FnMut(usize, DirectoryListing) -> IoResult<ListDirControl>,
     ) -> (
-        std::result::Result<Vec<TraversalCompletion>, vfsi_core::IndexedError>,
+        vfsi_core::VResult<Vec<TraversalCompletion>>,
         Vec<Vec<PathBuf>>,
     ) {
         let waves = RefCell::new(Vec::new());
@@ -1214,7 +1214,7 @@ mod admission_tests {
                                     seeds,
                                 ))
                             })
-                            .map(|result: Result<_>| {
+                            .map(|result: IoResult<_>| {
                                 result.map_err(|cause| vfsi_core::OpError::failed(cause, None))
                             })
                             .collect())

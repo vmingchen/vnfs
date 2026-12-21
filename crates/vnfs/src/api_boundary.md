@@ -120,7 +120,7 @@ Both extensions work with a single `Vfsi` bound.
 
 ```no_run
 use vnfs::files::{FileHandle, ScalarExt, Vfsi};
-fn scalar_workflow(fs: &impl Vfsi) -> vnfs::Result<()> {
+fn scalar_workflow(fs: &impl Vfsi) -> vnfs::IoResult<()> {
     fs.write("/file", b"data")?;
     let mut file = fs.open("/file")?;
     let _ = fs.list("/")?;
@@ -137,7 +137,7 @@ fn missing_extension(fs: &impl Vfsi) {
 
 ```no_run
 use vnfs::files::{Vfsi, VfsiExt};
-fn convenience(fs: &impl Vfsi) -> vnfs::BatchResult<Vec<Vec<u8>>> {
+fn convenience(fs: &impl Vfsi) -> vnfs::VResult<Vec<Vec<u8>>> {
     fs.vread(&["/file-1", "/file-2"])
 }
 ```
@@ -254,7 +254,7 @@ Vector-only generic code needs no extension trait:
 
 ```no_run
 use vnfs::files::{Vfsi, ReadOp, ReadOptions};
-fn vector_only(fs: &impl Vfsi) -> vnfs::VecResult<vnfs::files::ReadOutput> {
+fn vector_only(fs: &impl Vfsi) -> vnfs::EachResult<vnfs::files::ReadOutput> {
     fs.vread_ops_each([ReadOp::whole("/file-1"), ReadOp::whole("/file-2")], ReadOptions::new())
 }
 ```

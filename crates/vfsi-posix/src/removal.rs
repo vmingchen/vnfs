@@ -11,7 +11,7 @@ pub(super) fn owner_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(super) fn workers(options: RemoveOptions) -> VfResult<usize> {
+pub(super) fn workers(options: RemoveOptions) -> IoResult<usize> {
     let supported = options
         .parallelism()
         .map_or_else(RemoveOptions::default, |limit| {
@@ -23,7 +23,7 @@ pub(super) fn workers(options: RemoveOptions) -> VfResult<usize> {
     Ok(options.parallelism().map_or(1, |count| count.get().min(32)))
 }
 
-fn remove_child(entry: std::fs::DirEntry) -> VfResult<()> {
+fn remove_child(entry: std::fs::DirEntry) -> IoResult<()> {
     if entry.file_type()?.is_dir() {
         std::fs::remove_dir_all(entry.path())
     } else {
@@ -31,7 +31,7 @@ fn remove_child(entry: std::fs::DirEntry) -> VfResult<()> {
     }
 }
 
-pub(super) fn empty(directory: &AnchoredPath, workers: usize) -> VfResult<()> {
+pub(super) fn empty(directory: &AnchoredPath, workers: usize) -> IoResult<()> {
     remove_children(directory, workers)?;
     // Unlike rmdir, emptying a retained directory has no final operation
     // that checks for entries skipped by a changing directory iterator.
@@ -41,7 +41,7 @@ pub(super) fn empty(directory: &AnchoredPath, workers: usize) -> VfResult<()> {
     Ok(())
 }
 
-fn remove_children(directory: &AnchoredPath, workers: usize) -> VfResult<()> {
+fn remove_children(directory: &AnchoredPath, workers: usize) -> IoResult<()> {
     let mut entries = std::fs::read_dir(directory)?;
     if workers == 1 {
         return entries.try_for_each(|item| remove_child(item?));
@@ -49,7 +49,7 @@ fn remove_children(directory: &AnchoredPath, workers: usize) -> VfResult<()> {
     // Share one iterator and stop assigning siblings on the first error.
     // Nested removals run inline so depth cannot multiply the thread count.
     let pending = Mutex::new((entries, None));
-    std::thread::scope(|scope| -> VfResult<()> {
+    std::thread::scope(|scope| -> IoResult<()> {
         for _ in 0..workers {
             std::thread::Builder::new().spawn_scoped(scope, || {
                 loop {
@@ -74,7 +74,7 @@ fn remove_children(directory: &AnchoredPath, workers: usize) -> VfResult<()> {
 }
 
 impl PosixBackend {
-    pub(super) fn open_removal_dir(&mut self, path: &Path) -> VfResult<VfDir> {
+    pub(super) fn open_removal_dir(&mut self, path: &Path) -> IoResult<VfDir> {
         if path.as_os_str().is_empty() {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
@@ -86,7 +86,7 @@ impl PosixBackend {
         })
     }
 
-    pub(super) fn removal_fd(&self, dir: &VfDir) -> VfResult<Fd> {
+    pub(super) fn removal_fd(&self, dir: &VfDir) -> IoResult<Fd> {
         match dir {
             VfDir::Descriptor { fd, owner }
                 if *owner == self.dir_owner && self.open_dirs.contains_key(fd) =>
@@ -103,7 +103,7 @@ impl PosixBackend {
         keep: bool,
         workers: usize,
     ) -> vfsi_core::OpResult<()> {
-        let result = (|| -> VfResult<()> {
+        let result = (|| -> IoResult<()> {
             let named = self.no_follow_path(&self.resolve(path))?;
             // Open the final component relative to the same parent used by
             // rmdir. O_NOFOLLOW rejects a substituted link before enumeration.

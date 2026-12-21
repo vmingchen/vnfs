@@ -476,7 +476,7 @@ impl SmbVecFs {
         })
     }
 
-    pub(super) fn writable_file(&self, fd: Fd) -> VfResult<&SmbOpen> {
+    pub(super) fn writable_file(&self, fd: Fd) -> IoResult<&SmbOpen> {
         let open = self.live_file(fd)?;
         if !open.writable {
             return Err(std::io::Error::from_raw_os_error(libc::EBADF));
@@ -488,7 +488,7 @@ impl SmbVecFs {
         &self,
         file: &FileOperand,
         offset: VfOffset,
-    ) -> VfResult<String> {
+    ) -> IoResult<String> {
         let path = self
             .file_path(file)
             .and_then(|path| self.path_string(&path))?;
@@ -591,7 +591,7 @@ impl SmbVecFs {
         fd: Option<Fd>,
         offset: VfOffset,
         size: u64,
-    ) -> VfResult<u64> {
+    ) -> IoResult<u64> {
         match offset {
             VfOffset::At(offset) => Ok(offset),
             VfOffset::End => Ok(size),

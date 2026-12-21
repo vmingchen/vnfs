@@ -17,7 +17,7 @@ process's default GSS credential cache, not a supplied password.
 
 ```rust,no_run
 # #[cfg(feature = "rpcsec-gss")]
-# fn main() -> vnfs::Result<()> {
+# fn main() -> vnfs::IoResult<()> {
 use vnfs::nfs::{Nfs, NfsAuth, RpcsecGssProtection};
 
 let fs = Nfs::builder("nfs.example.com")

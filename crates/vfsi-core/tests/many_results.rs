@@ -1,4 +1,5 @@
 use proptest::prelude::*;
+use vfsi_core::IoResult;
 use vfsi_core::internal::ManyResults;
 
 #[cfg(feature = "test-faults")]
@@ -205,7 +206,7 @@ proptest! {
         selector in any::<usize>(),
     ) {
         let failed = selector % requested;
-        let mut outcomes: Vec<Result<usize, std::io::Error>> =
+        let mut outcomes: Vec<IoResult<usize>> =
             (0..failed).map(Ok).collect();
         outcomes.push(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
         let mut closed = Vec::new();
