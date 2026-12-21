@@ -33,7 +33,7 @@ pub(super) fn attrs_from_metadata(metadata: &vfsi_sync::Attrs) -> vfsi_attrs {
 fn stat_impl(fs: &vfsi_fs, path: &std::path::Path) -> IoResult<VfAttrs> {
     let vpath = vpath_for(fs, path)?;
     let mut attrs = VfAttrs {
-        file: FileOperand::from_os_path(&vpath),
+        file: FileOperand::from_path_buf(vpath),
         masks: mask(),
         ..VfAttrs::default()
     };
@@ -135,7 +135,7 @@ pub unsafe extern "C" fn vfsi_statv(
                     fail_batch!(results, vfsi_result::from_cause(&error, Some(index)), false)
                 }
             };
-            let file = FileOperand::from_os_path(&path);
+            let file = FileOperand::from_path_buf(path);
             targets.push((file.clone(), directory_only));
             attrs.push(VfAttrs {
                 file,
@@ -279,7 +279,7 @@ pub unsafe extern "C" fn vfsi_setattrv(
                 );
             };
             let mut attr = VfAttrs {
-                file: FileOperand::from_os_path(&path),
+                file: FileOperand::from_path_buf(path),
                 masks,
                 ..VfAttrs::default()
             };

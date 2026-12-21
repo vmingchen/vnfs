@@ -264,6 +264,12 @@ fn aggregate_listdirs(
         ));
     }
 
+    // Without duplicates, insertion order and the callback budget already
+    // match the caller-visible groups.
+    if dirs.len() == paths.len() {
+        return Ok(unique_entries);
+    }
+
     // Complete unique listings are charged again in original request order,
     // including duplicates, while constructing the caller-visible groups.
     let mut budget = vfsi_core::internal::TraversalBudget::new(max_entries, max_path_bytes);
@@ -4738,6 +4744,19 @@ mod aggregate_listdir_error_tests {
         };
         assert_eq!(vfsi_core::internal::errors::to_errno(&error), libc::EFBIG);
         assert_eq!(backend.scalar_entries, 2);
+    }
+
+    #[test]
+    fn unique_listings_preserve_request_order_at_exact_budget() {
+        let paths = vec!["/b".into(), "/empty".into(), "/a".into()];
+        let mut backend = ListingBackend {
+            pages: pages(&["/a/1", "/b/1", "/a/2"]),
+            ..Default::default()
+        };
+        let groups = aggregate_listdirs(&mut backend, &paths, 3, 12).unwrap();
+        assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0, 2]);
+        assert_eq!(groups[0][0].file.path(), Some(Path::new("/b/1")));
+        assert!(backend.visits.is_empty());
     }
 
     #[test]

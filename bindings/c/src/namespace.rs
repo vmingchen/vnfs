@@ -226,7 +226,7 @@ pub unsafe extern "C" fn vfsi_mkdirv(
                 }
             };
             dirs.push(VfAttrs {
-                file: FileOperand::from_os_path(&path),
+                file: FileOperand::from_path_buf(path),
                 masks: AttrMask::MODE,
                 mode: op.mode,
                 ..VfAttrs::default()
@@ -282,7 +282,7 @@ pub unsafe extern "C" fn vfsi_removev(
                     fail_batch!(results, vfsi_result::from_cause(&error, Some(index)), false)
                 }
             };
-            files.push(FileOperand::from_os_path(&path));
+            files.push(FileOperand::from_path_buf(path));
         }
         dispatch_unit_results(fs, "remove", results, |backend| {
             backend.vremove_impl(&files)
@@ -343,8 +343,8 @@ pub unsafe extern "C" fn vfsi_renamev(
                 }
             };
             pairs.push((
-                FileOperand::from_os_path(&oldpath),
-                FileOperand::from_os_path(&newpath),
+                FileOperand::from_path_buf(oldpath),
+                FileOperand::from_path_buf(newpath),
             ));
         }
         dispatch_unit_results(fs, "rename", results, |backend| {

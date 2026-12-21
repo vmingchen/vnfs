@@ -2361,7 +2361,7 @@ mod tests {
         std::fs::create_dir_all(&outside.0).unwrap();
         std::fs::write(outside.0.join("new"), b"outside").unwrap();
 
-        let anchored = fs.real_path(&root.0.join("inside/new")).unwrap();
+        let anchored = fs.real_path(root.0.join("inside/new")).unwrap();
         std::fs::rename(root.0.join("inside"), root.0.join("moved")).unwrap();
         std::os::unix::fs::symlink(&outside.0, root.0.join("inside")).unwrap();
         let mut options = std::fs::OpenOptions::new();

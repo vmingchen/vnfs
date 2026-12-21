@@ -459,7 +459,7 @@ pub unsafe extern "C" fn vfsi_pwritev(
 
 fn callback_file_operand(fs: &vfsi_fs, path: &CStr) -> IoResult<FileOperand> {
     let path = Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()));
-    file_vpath_for(fs, path).map(|path| FileOperand::from_os_path(&path))
+    file_vpath_for(fs, path).map(FileOperand::from_path_buf)
 }
 
 struct CallbackStreamFiles<'a> {

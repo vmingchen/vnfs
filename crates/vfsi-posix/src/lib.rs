@@ -509,7 +509,7 @@ impl PosixBackend {
         }
         let lexical = self.tcfile_path(&a.file)?;
         if follow {
-            let p = self.real_path(&lexical)?;
+            let p = self.real_path(lexical)?;
             let md = std::fs::metadata(&p)?;
             self.fill_attrs(a, Some(&p), &md)?;
         } else {
@@ -557,7 +557,7 @@ impl PosixBackend {
                 .file
                 .as_raw_fd()
         } else {
-            anchored = self.real_path(&self.tcfile_path(file)?)?;
+            anchored = self.real_path(self.tcfile_path(file)?)?;
             if anchored.nofollow_on_open {
                 return Err(std::io::Error::from_raw_os_error((ERR_NOENT) as i32));
             }
@@ -705,20 +705,28 @@ impl PosixBackend {
     /// Map a (possibly cwd-relative) path onto the real filesystem.
     /// Only rooted clients lexically clamp parent components.
     fn resolve(&self, path: &Path) -> PathBuf {
-        self.root.join(self.abs_path(path))
+        self.map_to_root(self.abs_path(path))
+    }
+
+    fn map_to_root(&self, path: PathBuf) -> PathBuf {
+        if self.root_dir.is_some() {
+            self.root.join(path)
+        } else {
+            path
+        }
     }
 
     /// Let ordinary syscalls follow process paths. For a rooted client,
     /// resolve existing targets and pin the parent of a missing leaf.
-    fn real_path(&self, p: &Path) -> IoResult<AnchoredPath> {
+    fn real_path(&self, p: impl AsRef<Path> + Into<PathBuf>) -> IoResult<AnchoredPath> {
         if self.root_dir.is_none() {
             return Ok(AnchoredPath {
-                path: p.to_owned(),
+                path: p.into(),
                 anchor: None,
                 nofollow_on_open: false,
             });
         }
-        self.real_path_depth(p, 0)
+        self.real_path_depth(p.as_ref(), 0)
     }
 
     /// Resolve every parent component while deliberately leaving the final
@@ -1215,7 +1223,7 @@ impl PosixBackend {
             }
             FileOperand::Path { .. } | FileOperand::Cwd | FileOperand::CwdPath(_) => {
                 let path = self.vf_path(f)?;
-                Ok(self.root.join(path))
+                Ok(self.map_to_root(path))
             }
             FileOperand::Saved => Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
             _ => Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
@@ -1472,7 +1480,7 @@ impl PosixBackend {
                 .ok_or_else(|| std::io::Error::from_raw_os_error((ERR_EBADF) as i32))?;
             return Self::setattr_file(open.file.as_ref(), a, i, || Ok(()));
         }
-        let p = self.real_path(&self.tcfile_path(&a.file)?)?;
+        let p = self.real_path(self.tcfile_path(&a.file)?)?;
         if a.file
             .path()
             .is_some_and(vfsi_core::path::requires_directory)
@@ -2077,7 +2085,7 @@ impl PosixBackend {
                 (o.file.as_ref(), off, true)
             }
             FileOperand::Path { .. } | FileOperand::Cwd | FileOperand::CwdPath(_) => {
-                let p = self.real_path(&self.root.join(self.regular_io_path(&op.file)?))?;
+                let p = self.real_path(self.map_to_root(self.regular_io_path(&op.file)?))?;
                 // Implicit positional reads must never wait in OPEN for a
                 // FIFO writer. The positional syscall reports ESPIPE.
                 let flags = libc::O_NONBLOCK
@@ -2170,7 +2178,7 @@ impl PosixBackend {
                 }
                 let path = self
                     .regular_io_path(op.file())
-                    .and_then(|path| self.real_path(&self.root.join(path)))
+                    .and_then(|path| self.real_path(self.map_to_root(path)))
                     .map_err(OpError::not_attempted)?;
                 let mut options = OpenOptions::new();
                 options
@@ -2444,7 +2452,7 @@ impl PosixBackend {
     fn copy_extent(&self, p: &ExtentPair) -> vfsi_core::OpResult<u64> {
         vfsi_core::internal::validate_copy_paths(p)?;
         let source = self
-            .real_path(&self.resolve(&p.src_path))
+            .real_path(self.resolve(&p.src_path))
             .map_err(|cause| vfsi_core::OpError::failed(cause, None))?;
         self.copy_extent_from(&source, p)
     }
@@ -2454,7 +2462,7 @@ impl PosixBackend {
             .check_write_admission()
             .map_err(vfsi_core::OpError::not_attempted)?;
         let (src, dst, length, _kernel_len) = (|| -> IoResult<_> {
-            let dp = self.real_path(&self.resolve(&p.dst_path))?;
+            let dp = self.real_path(self.resolve(&p.dst_path))?;
             // A FIFO must not stall the whole copy vector waiting for a peer.
             let open_flags = |path: &AnchoredPath| {
                 libc::O_NONBLOCK
@@ -2766,7 +2774,7 @@ impl HandleBackend for PosixBackend {
                 // Resolving it to a procfs target first would erase a symlink.
                 self.no_follow_path(&resolved)?
             } else {
-                self.real_path(&resolved)?
+                self.real_path(resolved)?
             };
         let flags = flags
             | if p.nofollow_on_open {
@@ -2836,7 +2844,7 @@ impl HandleBackend for PosixBackend {
     }
 
     fn chdir(&mut self, path: &Path) -> IoResult<()> {
-        let p = self.real_path(&self.resolve(path))?;
+        let p = self.real_path(self.resolve(path))?;
         // Looking up "." requires search access to the directory itself,
         // without requiring permission to read its entries.
         p.join(".").metadata()?;
@@ -3685,7 +3693,7 @@ impl VectorBackend for PosixBackend {
                     return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
                 }
             }
-            let path = self.real_path(&self.resolve(&p.path))?;
+            let path = self.real_path(self.resolve(&p.path))?;
             let mut options = OpenOptions::new();
             options.write(true).create(true).truncate(false);
             Self::set_positioned_write_flags(&path, &mut options);

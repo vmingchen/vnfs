@@ -119,7 +119,7 @@ impl NfsVecFs {
             for entry in &page {
                 let path = dir.join(path_from_bytes(&entry.name));
                 let mut attrs = VfAttrs {
-                    file: FileOperand::from_os_path(&path),
+                    file: FileOperand::from_path_buf(path),
                     masks,
                     ..VfAttrs::default()
                 };
@@ -499,7 +499,6 @@ impl VectorBackend for NfsVecFs {
                     for e in entries {
                         let path = dir.join(path_from_bytes(&e.name));
                         let mut a = VfAttrs {
-                            file: FileOperand::from_os_path(&path),
                             masks,
                             ..VfAttrs::default()
                         };
@@ -507,9 +506,10 @@ impl VectorBackend for NfsVecFs {
                             .map_err(|cause| IndexedError::at(owner, cause))?;
                         apply_attrs(&mut a, &vals);
                         if recursive && a.ftype == VfType::Directory {
-                            next_level.push(path);
+                            next_level.push(path.clone());
                             next_owners.push(owner);
                         }
+                        a.file = FileOperand::from_path_buf(path);
                         if !cb(&a, dir) {
                             return Ok(false);
                         }

@@ -422,7 +422,6 @@ pub(super) fn append_bounded_walk_page(
             )
         })?;
         let mut attrs = VfAttrs {
-            file: FileOperand::from_os_path(&path),
             masks,
             ..VfAttrs::default()
         };
@@ -444,6 +443,7 @@ pub(super) fn append_bounded_walk_page(
                 ));
             }
         }
+        attrs.file = FileOperand::from_path_buf(path);
         out.push(attrs);
         *entry_count += 1;
     }
@@ -481,15 +481,15 @@ impl NfsVecFs {
                 for entry in &entries {
                     let path = current.join(path_from_bytes(&entry.name));
                     let mut attrs = VfAttrs {
-                        file: FileOperand::from_os_path(&path),
                         masks,
                         ..VfAttrs::default()
                     };
                     let values = parse_metadata_attrs(&entry.attrmask, &entry.attrs)?;
                     apply_attrs(&mut attrs, &values);
                     if recursive && attrs.ftype == VfType::Directory {
-                        children.push(path);
+                        children.push(path.clone());
                     }
+                    attrs.file = FileOperand::from_path_buf(path);
                     out.push(attrs);
                     if max_count != 0 && out.len() == max_count {
                         return Ok(());

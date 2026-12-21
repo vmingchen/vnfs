@@ -222,7 +222,7 @@ pub unsafe extern "C" fn vfsi_get_object_idv(
                         false
                     ),
                 };
-                (FileOperand::from_os_path(&path), directory_only)
+                (FileOperand::from_path_buf(path), directory_only)
             } else if op.path.is_null() && op.fd >= 0 && op.flags == 0 {
                 match table.get(&op.fd) {
                     Some(file) => (file.file.clone(), false),
