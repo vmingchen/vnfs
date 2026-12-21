@@ -291,6 +291,23 @@ impl<'a> OperandPaths<'a> {
 
     /// Preserve the exact operand for the root, including redundant separators.
     pub fn render(&self, path: &Path) -> IoResult<PathBuf> {
+        // Wide listings usually contain direct children. For an exact byte
+        // prefix and a single normal name, avoid two component iterators.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let root = self.root.as_os_str().as_bytes();
+            let prefix = root.strip_suffix(b"/").unwrap_or(root);
+            if !root.is_empty()
+                && let Some(rest) = path.as_os_str().as_bytes().strip_prefix(prefix)
+                && let Some(name) = rest.strip_prefix(b"/")
+                && !matches!(name, b"" | b"." | b"..")
+                && !name.contains(&b'/')
+                && !name.contains(&0)
+            {
+                return Ok(self.join_suffix(Path::new(OsStr::from_bytes(name))));
+            }
+        }
         let suffix = path
             .strip_prefix(self.root)
             .map_err(|_| Error::from_raw_os_error(libc::EINVAL))?;
@@ -304,11 +321,15 @@ impl<'a> OperandPaths<'a> {
         if suffix.as_os_str().is_empty() {
             return Ok(self.typed.to_owned());
         }
+        Ok(self.join_suffix(suffix))
+    }
+
+    fn join_suffix(&self, suffix: &Path) -> PathBuf {
         let mut result =
             PathBuf::with_capacity(self.typed.as_os_str().len() + 1 + suffix.as_os_str().len());
         result.push(self.typed);
         result.push(suffix);
-        Ok(result)
+        result
     }
 }
 

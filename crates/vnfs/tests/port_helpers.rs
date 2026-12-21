@@ -814,7 +814,14 @@ fn operand_paths_keep_raw_spelling_and_final_symlink_policy() {
             .as_os_str(),
         typed.join(raw).as_os_str()
     );
-    for path in ["/b", "/aa", "/a/../a", "/a/b\0"] {
+    for (root, child) in [("/", "/file"), ("/a/", "/a/file"), ("/a", "/a//file")] {
+        let paths = OperandPaths::new(typed, Path::new(root));
+        assert_eq!(
+            paths.render(Path::new(child)).unwrap().as_os_str(),
+            typed.join("file").as_os_str()
+        );
+    }
+    for path in ["/b", "/aa", "/aa/file", "/a/..", "/a/../a", "/a/b\0"] {
         assert!(paths.render(Path::new(path)).is_err());
     }
 }
