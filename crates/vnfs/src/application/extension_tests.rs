@@ -748,12 +748,12 @@ fn default_listing_and_stream_helpers_respect_client_limits_and_reentry() {
         .is_err()
     );
     let mut payload = Vec::new();
-    fs.stream("/dir/a", |offset, bytes| {
-        assert!(bytes.len() <= 2);
-        assert_eq!(offset as usize, payload.len());
+    fs.stream("/dir/a", |chunk| {
+        assert!(chunk.data.len() <= 2);
+        assert_eq!(chunk.offset as usize, payload.len());
         // Reenter the same client from its callback.
         assert_eq!(fs.attrs("/dir/a")?.len(), Some(3));
-        payload.extend_from_slice(bytes);
+        payload.extend_from_slice(chunk.data);
         Ok(std::ops::ControlFlow::Continue(()))
     })
     .unwrap();
@@ -1037,9 +1037,9 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
         .vstream_each(
             &["/one/moved", "/absent"],
             crate::StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(2).unwrap()),
-            |index, offset, data| {
-                assert_eq!((index, offset), (0, 0));
-                assert_eq!(data, b"ab");
+            |index, chunk| {
+                assert_eq!((index, chunk.offset), (0, 0));
+                assert_eq!(chunk.data, b"ab");
                 seen.push(index);
                 Ok(std::ops::ControlFlow::Break(()))
             },
@@ -1058,7 +1058,7 @@ fn blanket_scalar_helpers_and_new_vectors_preserve_limits_stop_and_indices() {
         .vstream_with(
             &["/one/moved", "/absent"],
             crate::StreamOptions::new(),
-            |_, _, _| Ok(std::ops::ControlFlow::Continue(())),
+            |_, _| Ok(std::ops::ControlFlow::Continue(())),
         )
         .unwrap_err();
     assert_eq!(error.index(), Some(1));

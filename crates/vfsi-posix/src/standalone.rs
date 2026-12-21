@@ -76,11 +76,11 @@ functions! {
     /// Walk a tree depth first, reporting entry and exit events.
     VfsiExt::walk(root: impl AsRef<Path>, options: impl Into<WalkOptions>, visitor: impl FnMut(&WalkEvent) -> IoResult<WalkControl>) -> IoResult<TraversalCompletion>;
     /// Stream multiple files with the default chunk size.
-    VfsiExt::vstream(paths: &[impl AsRef<Path>], callback: impl FnMut(usize, u64, &[u8]) -> IoResult<ControlFlow<()>>) -> VResult<Vec<StreamCompletion>>;
+    VfsiExt::vstream(paths: &[impl AsRef<Path>], callback: impl FnMut(usize, StreamChunk<'_>) -> IoResult<ControlFlow<()>>) -> VResult<Vec<StreamCompletion>>;
     /// Stream multiple files with the same maximum chunk size.
-    VfsiExt::vstream_with(paths: &[impl AsRef<Path>], options: StreamOptions, callback: impl FnMut(usize, u64, &[u8]) -> IoResult<ControlFlow<()>>) -> VResult<Vec<StreamCompletion>>;
+    VfsiExt::vstream_with(paths: &[impl AsRef<Path>], options: StreamOptions, callback: impl FnMut(usize, StreamChunk<'_>) -> IoResult<ControlFlow<()>>) -> VResult<Vec<StreamCompletion>>;
     /// Deliver bounded chunks by callback and track progress for each file.
-    Vfsi::vstream_each(paths: &[impl AsRef<Path>], options: StreamOptions, callback: impl FnMut(usize, u64, &[u8]) -> IoResult<ControlFlow<()>>) -> EachResult<StreamCompletion>;
+    Vfsi::vstream_each(paths: &[impl AsRef<Path>], options: StreamOptions, callback: impl FnMut(usize, StreamChunk<'_>) -> IoResult<ControlFlow<()>>) -> EachResult<StreamCompletion>;
     /// Create multiple independent directories with default permissions.
     VfsiExt::vmkdir(paths: &[impl AsRef<Path>]) -> VResult<()>;
     /// Create directories with default permissions and retain each outcome.

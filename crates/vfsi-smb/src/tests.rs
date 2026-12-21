@@ -1155,7 +1155,7 @@ fn live_stream_and_directory_cohorts_share_failed_reattachment() {
         if streaming {
             let paths = ["/not-needed"; 65];
             let outcomes = client
-                .vstream_each(&paths, StreamOptions::new(), |_, _, _| {
+                .vstream_each(&paths, StreamOptions::new(), |_, _| {
                     panic!("cannot deliver a stream from a missing share")
                 })
                 .unwrap();

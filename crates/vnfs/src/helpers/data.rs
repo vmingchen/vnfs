@@ -1,5 +1,5 @@
 //! Data-only bridges leave creation, publication and metadata policy to callers.
-use crate::files::{OpenFlags, OpenOp, ReadOp, ReadOptions};
+use crate::files::{OpenFlags, OpenOp, ReadOp, ReadOptions, StreamChunk};
 use crate::{IoResult, StreamCompletion, StreamOptions, Vfsi, VfsiExt};
 use std::{io::Write, num::NonZeroUsize, path::Path};
 use vfsi_core::IndexedError;
@@ -149,22 +149,24 @@ fn copy_to_writers_ordered<W: Write>(
     let mut write_error = None;
     // stream_files_with_options checks indices and cardinality and stops delivery on Break.
     // Keep a writer failure ahead of any later source or cleanup error.
-    let mut deliver = |index: usize, offset: u64, data: &[u8]| {
+    let mut deliver = |index: usize, chunk: StreamChunk| {
+        let StreamChunk { offset, data, .. } = chunk;
         let next = writer_chunk_end(written[index], offset, data.len(), options)
             .map_err(|error| IndexedError::at(index, error))?;
-        write_chunk(&mut writers[index], data, index, paths[index], operation)?;
+        if !data.is_empty() {
+            write_chunk(&mut writers[index], data, index, paths[index], operation)?;
+        }
         written[index] = next;
         Ok(())
     };
-    let completion = source.vstream_with(paths, options, |index, offset, data| {
-        match deliver(index, offset, data) {
+    let completion =
+        source.vstream_with(paths, options, |index, chunk| match deliver(index, chunk) {
             Ok(()) => Ok(std::ops::ControlFlow::Continue(())),
             Err(error) => {
                 write_error = Some(error);
                 Ok(std::ops::ControlFlow::Break(()))
             }
-        }
-    });
+        });
     if let Some(error) = write_error {
         return Err(error);
     }

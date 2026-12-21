@@ -27,8 +27,8 @@ pub use vfsi_core::api::{
     DEFAULT_READ_ALLV_MAX_TOTAL_BYTES, DEFAULT_READ_MAX_BYTES, DEFAULT_READ_STREAM_CHUNK_BYTES,
     DEFAULT_READV_MAX_TOTAL_BYTES, DEFAULT_WALK_MAX_DEPTH, DepthLimit, DirectoryListing,
     ListDirOptions, OpenOptions, ReadIntoResult as FsReadIntoResult, ReadOptions, ResourceLimits,
-    StreamCompletion, StreamOptions, TraversalCompletion, WalkControl, WalkEvent, WalkEventKind,
-    WriteOutput as FsWriteResult, walk_events,
+    StreamChunk, StreamCompletion, StreamOptions, TraversalCompletion, WalkControl, WalkEvent,
+    WalkEventKind, WriteOutput as FsWriteResult, walk_events,
 };
 
 #[doc(hidden)]

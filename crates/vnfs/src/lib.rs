@@ -84,7 +84,7 @@ pub mod posix {
 #[cfg_attr(feature = "nfs", doc = concat!("\n```no_run\n", include_str!("../examples/stream_file.rs"), "\n```\n"))]
 pub mod files {
     pub use vfsi_core::api::{
-        OpenOptions, ReadOp, ReadOptions, ReadOutput, ReplaceOptions, ResourceLimits,
+        OpenOptions, ReadOp, ReadOptions, ReadOutput, ReplaceOptions, ResourceLimits, StreamChunk,
         StreamCompletion, StreamOptions, SyncMode, WriteOp, WriteOptions, WriteOutput,
     };
     pub use vfsi_core::{

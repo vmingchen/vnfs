@@ -302,7 +302,7 @@ fn auto_supports_the_core_native_bulk_and_streaming_surface() {
     );
     assert_eq!(
         client
-            .stream("/sub/a", |_, _| Ok(std::ops::ControlFlow::Break(())))
+            .stream("/sub/a", |_| Ok(std::ops::ControlFlow::Break(())))
             .unwrap(),
         vnfs::files::StreamCompletion::Stopped { next_offset: 2 }
     );

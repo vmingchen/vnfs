@@ -1194,20 +1194,20 @@ fn public_stream_cohorts_reduce_compounds_without_regressing_single_file_streams
                 let mut lengths = vec![0; count];
                 if vector {
                     let completions = fs
-                        .vstream_with(&paths, options, |index, offset, data| {
-                            assert_eq!(offset, lengths[index] as u64);
-                            assert!(data.iter().all(|&value| value == 42));
-                            lengths[index] += data.len();
+                        .vstream_with(&paths, options, |index, chunk| {
+                            assert_eq!(chunk.offset, lengths[index] as u64);
+                            assert!(chunk.data.iter().all(|&value| value == 42));
+                            lengths[index] += chunk.data.len();
                             Ok(std::ops::ControlFlow::Continue(()))
                         })
                         .unwrap();
                     assert_eq!(completions, vec![StreamCompletion::Complete; count]);
                 } else {
                     for (index, path) in paths.iter().enumerate() {
-                        fs.stream_with(path, options, |offset, data| {
-                            assert_eq!(offset, lengths[index] as u64);
-                            assert!(data.iter().all(|&value| value == 42));
-                            lengths[index] += data.len();
+                        fs.stream_with(path, options, |chunk| {
+                            assert_eq!(chunk.offset, lengths[index] as u64);
+                            assert!(chunk.data.iter().all(|&value| value == 42));
+                            lengths[index] += chunk.data.len();
                             Ok(std::ops::ControlFlow::Continue(()))
                         })
                         .unwrap();
@@ -1343,8 +1343,8 @@ fn public_stream_cohorts_follow_file_and_parent_symlinks() {
             for path in &paths {
                 let mut bytes = Vec::new();
                 let completion = fs
-                    .stream_with(path, options, |_, data| {
-                        bytes.extend_from_slice(data);
+                    .stream_with(path, options, |chunk| {
+                        bytes.extend_from_slice(chunk.data);
                         Ok(std::ops::ControlFlow::Continue(()))
                     })
                     .unwrap();
@@ -1362,11 +1362,11 @@ fn public_stream_cohorts_follow_file_and_parent_symlinks() {
             let mut actual = vec![Vec::new(); paths.len()];
             let mut last = 0;
             let completions = fs
-                .vstream_with(&paths, options, |index, offset, data| {
+                .vstream_with(&paths, options, |index, chunk| {
                     assert!(index >= last, "callbacks must retain input order");
                     last = index;
-                    assert_eq!(offset, actual[index].len() as u64);
-                    actual[index].extend_from_slice(data);
+                    assert_eq!(chunk.offset, actual[index].len() as u64);
+                    actual[index].extend_from_slice(chunk.data);
                     Ok(std::ops::ControlFlow::Continue(()))
                 })
                 .unwrap_or_else(|error| panic!("{paths:?}, chunk={chunk}: {error}"));
@@ -1404,17 +1404,17 @@ fn public_stream_cohorts_preserve_symlink_errors_and_early_stop() {
     let options = StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(4).unwrap());
     for bad in ["/dangling", "/loop"] {
         let expected = fs
-            .stream_with(bad, options, |_, _| panic!("invalid target"))
+            .stream_with(bad, options, |_| panic!("invalid target"))
             .unwrap_err();
         for failing_index in [0, 1, 4] {
             let mut paths = vec!["/regular"; failing_index + 2];
             paths[failing_index] = bad;
             let mut actual = vec![Vec::new(); paths.len()];
             let outcomes = fs
-                .vstream_each(&paths, options, |index, offset, bytes| {
+                .vstream_each(&paths, options, |index, chunk| {
                     assert_ne!(index, failing_index);
-                    assert_eq!(offset, actual[index].len() as u64);
-                    actual[index].extend_from_slice(bytes);
+                    assert_eq!(chunk.offset, actual[index].len() as u64);
+                    actual[index].extend_from_slice(chunk.data);
                     Ok(std::ops::ControlFlow::Continue(()))
                 })
                 .unwrap();
@@ -1439,15 +1439,14 @@ fn public_stream_cohorts_preserve_symlink_errors_and_early_stop() {
         }
         let mut calls = 0;
         let result = fs
-            .vstream_each(
-                &["/regular", bad, "/regular"],
-                options,
-                |index, offset, bytes| {
-                    calls += 1;
-                    assert_eq!((index, offset, bytes), (0, 0, b"hell".as_slice()));
-                    Ok(std::ops::ControlFlow::Break(()))
-                },
-            )
+            .vstream_each(&["/regular", bad, "/regular"], options, |index, chunk| {
+                calls += 1;
+                assert_eq!(
+                    (index, chunk.offset, chunk.data),
+                    (0, 0, b"hell".as_slice())
+                );
+                Ok(std::ops::ControlFlow::Break(()))
+            })
             .unwrap();
         assert_eq!(calls, 1);
         assert_eq!(result.len(), 3);

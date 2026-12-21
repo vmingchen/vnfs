@@ -123,7 +123,7 @@ impl Vfsi for Counted {
         &self,
         p: &[impl AsRef<Path>],
         o: StreamOptions,
-        c: impl FnMut(usize, u64, &[u8]) -> IoResult<ControlFlow<()>>,
+        c: impl FnMut(usize, StreamChunk<'_>) -> IoResult<ControlFlow<()>>,
     ) -> vfsi_core::EachResult<StreamCompletion> {
         self.fs.vstream_each(p, o, c)
     }

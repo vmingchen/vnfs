@@ -365,6 +365,10 @@ pub trait ScalarExt: Vfsi {
 
     /// Stream one file with the client’s default chunk size.
     ///
+    /// Each [`StreamChunk`](crate::api::StreamChunk) carries its offset, borrowed
+    /// data, and an EOF flag. Process the final bytes before checking `chunk.eof`.
+    /// An empty file produces one empty EOF chunk.
+    ///
     /// The callback runs outside the backend lock. Return `Ok(ControlFlow::Break(()))`
     /// to stop after a chunk and get the next byte offset. Use
     /// [`Self::stream_with`] to set a chunk size for this call.
@@ -375,8 +379,11 @@ pub trait ScalarExt: Vfsi {
     /// use std::ops::ControlFlow;
     /// use vfsi_core::api::{Vfsi, ScalarExt};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
-    /// fs.stream("/large", |offset, bytes| {
-    ///     println!("{} bytes at {offset}", bytes.len());
+    /// fs.stream("/large", |chunk| {
+    ///     println!("{} bytes at {}", chunk.data.len(), chunk.offset);
+    ///     if chunk.eof {
+    ///         println!("reached EOF");
+    ///     }
     ///     Ok(ControlFlow::Continue(()))
     /// })?;
     /// # Ok(())
@@ -385,23 +392,23 @@ pub trait ScalarExt: Vfsi {
     fn stream(
         &self,
         path: impl AsRef<Path>,
-        callback: impl FnMut(u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+        callback: impl FnMut(crate::api::StreamChunk<'_>) -> IoResult<std::ops::ControlFlow<()>>,
     ) -> IoResult<crate::api::StreamCompletion> {
         self.stream_with(path, self.limits().stream_options(), callback)
     }
 
     /// Stream one file with a custom maximum chunk size.
     ///
+    /// As with [`Self::stream`], check `chunk.eof` even when `chunk.data` is empty.
     /// The callback runs outside the backend lock. Returning `Ok(ControlFlow::Break(()))`
     /// stops after the current chunk and reports the next offset. Errors retain
     /// the underlying cause, including a callback's diagnostic index. Use
     /// [`Vfsi::vstream_each`] to also retain delivery progress on failure.
     /// Chunks are never replayed and reads do not provide a snapshot.
     ///
-    /// The callback borrows each chunk only for its invocation. Consume it
-    /// without collecting chunks to keep memory bounded. `chunk_size` is a
-    /// maximum; negotiated protocol limits and short reads can produce smaller
-    /// chunks. The internally opened file is closed on completion, stopping,
+    /// Consume each chunk as it arrives to keep memory bounded. Protocol
+    /// limits and short reads can produce chunks smaller than `chunk_size`.
+    /// The internally opened file is closed on completion, stopping,
     /// callback error, or read failure. Stopping successfully does not mean EOF.
     /// This simple stream does not promise RTT-hiding parallelism; direct NFS
     /// applications can use `NfsBuilder::connect_read_pool` for pipelined reads.
@@ -413,8 +420,8 @@ pub trait ScalarExt: Vfsi {
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let size = NonZeroUsize::new(256 * 1024).unwrap();
     /// let options = StreamOptions::new().with_chunk_size(size);
-    /// let completion = fs.stream_with("/large", options, |_, chunk| {
-    ///     println!("first chunk: {} bytes", chunk.len());
+    /// let completion = fs.stream_with("/large", options, |chunk| {
+    ///     println!("first chunk: {} bytes", chunk.data.len());
     ///     Ok(ControlFlow::Break(()))
     /// })?;
     ///
@@ -430,13 +437,13 @@ pub trait ScalarExt: Vfsi {
         &self,
         path: impl AsRef<Path>,
         options: crate::api::StreamOptions,
-        callback: impl FnMut(u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+        callback: impl FnMut(crate::api::StreamChunk<'_>) -> IoResult<std::ops::ControlFlow<()>>,
     ) -> IoResult<crate::api::StreamCompletion> {
         let path = path.as_ref();
         let mut callback = callback;
         // A visitor error belongs to the visitor, including its path and operation.
         single_completion(
-            self.vstream_with(&[path], options, |_, offset, data| callback(offset, data)),
+            self.vstream_with(&[path], options, |_, chunk| callback(chunk)),
             "stream",
         )
     }

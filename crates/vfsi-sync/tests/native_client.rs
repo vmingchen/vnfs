@@ -112,9 +112,9 @@ fn client_policy_applies_to_scalar_vector_and_into_reads_before_dispatch() {
     assert_eq!(buffer, [0xff; 4]);
     let mut offsets = Vec::new();
     let result = client
-        .stream("/file", |offset, bytes| {
-            offsets.push((offset, bytes.len()));
-            Ok(if offset == 0 {
+        .stream("/file", |chunk| {
+            offsets.push((chunk.offset, chunk.data.len()));
+            Ok(if chunk.offset == 0 {
                 std::ops::ControlFlow::Continue(())
             } else {
                 std::ops::ControlFlow::Break(())
@@ -128,7 +128,7 @@ fn client_policy_applies_to_scalar_vector_and_into_reads_before_dispatch() {
     );
     assert_eq!(
         client
-            .stream("/file", |_, _| Ok(std::ops::ControlFlow::Continue(())))
+            .stream("/file", |_| Ok(std::ops::ControlFlow::Continue(())))
             .unwrap(),
         vfsi_sync::StreamCompletion::Complete
     );
@@ -3300,11 +3300,11 @@ fn stream_callback_can_reenter_client_and_drop_another_file() {
             "/file",
             vfsi_sync::StreamOptions::new()
                 .with_chunk_size(std::num::NonZeroUsize::new(2).unwrap()),
-            |_, data| {
+            |chunk| {
                 drop(other.take());
                 let file = client.open("/nested")?;
                 file.close()?;
-                received.extend_from_slice(data);
+                received.extend_from_slice(chunk.data);
                 Ok(std::ops::ControlFlow::Continue(()))
             },
         )
@@ -3348,7 +3348,7 @@ fn stream_callback_errors_keep_nested_operation_indices_and_close_the_stream() {
         .vstream_each(
             &["/first", "/second", "/never-started"],
             vfsi_sync::StreamOptions::new(),
-            |index, _, _| {
+            |index, _| {
                 seen.push(index);
                 if index == 1 {
                     client
@@ -3528,11 +3528,12 @@ fn stream_cohorts_batch_small_files_with_bounded_memory_and_ordered_callbacks() 
             &["/a", "/b", "/c", "/d", "/e"],
             vfsi_sync::StreamOptions::new()
                 .with_chunk_size(std::num::NonZeroUsize::new(8).unwrap()),
-            |index, offset, bytes| {
+            |index, chunk| {
                 // Reentry proves callbacks are outside the backend mutex.
                 assert_eq!(client.limits().max_read_bytes(), 16);
                 client.capabilities()?;
-                seen.push((index, offset, bytes.to_vec()));
+                assert!(chunk.eof);
+                seen.push((index, chunk.offset, chunk.data.to_vec()));
                 Ok(std::ops::ControlFlow::Continue(()))
             },
         )
@@ -3586,8 +3587,8 @@ fn stream_cohorts_keep_known_failures_and_independent_siblings_on_stop_or_error(
                 &["/first", "/bad", "/never"],
                 vfsi_sync::StreamOptions::new()
                     .with_chunk_size(std::num::NonZeroUsize::new(2).unwrap()),
-                |index, offset, bytes| {
-                    seen.push((index, offset, bytes.to_vec()));
+                |index, chunk| {
+                    seen.push((index, chunk.offset, chunk.data.to_vec()));
                     Ok(if stop {
                         std::ops::ControlFlow::Break(())
                     } else {
@@ -3670,11 +3671,20 @@ fn stream_cohorts_never_replay_transport_failures_and_close_all_opened_files() {
             read_error: Some(expected),
             ..Default::default()
         });
+        let mut completed = Vec::new();
         let error = client
-            .vstream_with(&["/a", "/b"], vfsi_sync::StreamOptions::new(), |_, _, _| {
-                panic!("no data confirmed")
-            })
+            .vstream_with(
+                &["/a", "/b"],
+                vfsi_sync::StreamOptions::new(),
+                |file, chunk| {
+                    assert!(chunk.eof && chunk.data.is_empty());
+                    completed.push(file);
+                    Ok(std::ops::ControlFlow::Continue(()))
+                },
+            )
             .unwrap_err();
+        // Only an indexed failure leaves the first empty file readable.
+        assert_eq!(completed, if index.is_some() { vec![0] } else { vec![] });
         assert_eq!(error.index(), Some(index.unwrap_or(0)));
         assert!(vfsi_core::transport_kind(error.cause()).is_some());
         assert!(error.to_string().contains("lost read reply"));
@@ -3711,7 +3721,7 @@ fn stream_cohorts_keep_cleanup_failures_and_isolate_callback_errors() {
         let result = client.vstream_each(
             &["/a", "/b", "/c"],
             vfsi_sync::StreamOptions::new(),
-            |_, _, _| Ok(std::ops::ControlFlow::Break(())),
+            |_, _| Ok(std::ops::ControlFlow::Break(())),
         );
         let outcomes = result.unwrap();
         assert_eq!(outcomes.len(), 3);
@@ -3754,11 +3764,11 @@ fn stream_cohorts_keep_cleanup_failures_and_isolate_callback_errors() {
             .vstream_each(
                 &["/a", "/b", "/c"],
                 vfsi_sync::StreamOptions::new().with_chunk_size(2.try_into().unwrap()),
-                |_, offset, _| {
-                    if offset == 0 {
+                |_, chunk| {
+                    if chunk.offset == 0 {
                         Ok(std::ops::ControlFlow::Continue(()))
                     } else {
-                        assert_eq!(offset, 2);
+                        assert_eq!(chunk.offset, 2);
                         Err(causes.next().expect("one failed callback per root"))
                     }
                 },
@@ -3808,7 +3818,7 @@ fn stream_callback_errors_preserve_indexed_and_unattributed_transport_failures()
         // Scalar callbacks accept IO errors, so attribution loss is explicit.
         let mut expected = Some(expected.into_cause());
         let actual = client
-            .stream("/file", |_, _| {
+            .stream("/file", |_| {
                 Err(expected.take().expect("failed callback must not replay"))
             })
             .unwrap_err();
@@ -8329,9 +8339,12 @@ fn stream_read_error_prefixes_are_delivered_once_without_replaying_siblings() {
                 &["/first", "/partial", "/last"],
                 vfsi_sync::StreamOptions::new()
                     .with_chunk_size(std::num::NonZeroUsize::new(2).unwrap()),
-                |index, offset, bytes| {
-                    assert_eq!(offset, received[index].len() as u64);
-                    received[index].extend_from_slice(bytes);
+                |index, chunk| {
+                    if index == 1 {
+                        assert!(!chunk.eof, "a failed read may deliver only a prefix");
+                    }
+                    assert_eq!(chunk.offset, received[index].len() as u64);
+                    received[index].extend_from_slice(chunk.data);
                     if fail && index == 1 {
                         let cause = if contextual {
                             vfsi_core::internal::errors::with_context(
@@ -8443,7 +8456,7 @@ fn stream_budget_rejection_is_before_io_and_oversized_hints_stay_bounded() {
             .vstream_each(
                 &[] as &[&str],
                 vfsi_sync::StreamOptions::new(),
-                |_, _, _| panic!("empty")
+                |_, _| panic!("empty")
             )
             .unwrap()
             .is_empty()
@@ -8451,7 +8464,7 @@ fn stream_budget_rejection_is_before_io_and_oversized_hints_stay_bounded() {
     assert_eq!(
         vfsi_core::internal::errors::to_errno(
             &(client
-                .vstream_each(&["/a"], vfsi_sync::StreamOptions::new(), |_, _, _| panic!(
+                .vstream_each(&["/a"], vfsi_sync::StreamOptions::new(), |_, _| panic!(
                     "rejected before callbacks"
                 ))
                 .unwrap_err())
@@ -8469,16 +8482,12 @@ fn stream_budget_rejection_is_before_io_and_oversized_hints_stay_bounded() {
     .with_limits(vfsi_sync::ResourceLimits::new().with_max_read_bytes(2));
     let mut received = Vec::new();
     let result = client
-        .vstream_with(
-            &["/a"],
-            vfsi_sync::StreamOptions::new(),
-            |_, offset, bytes| {
-                assert_eq!(offset, received.len() as u64);
-                assert!(bytes.len() <= 2);
-                received.extend_from_slice(bytes);
-                Ok(std::ops::ControlFlow::Continue(()))
-            },
-        )
+        .vstream_with(&["/a"], vfsi_sync::StreamOptions::new(), |_, chunk| {
+            assert_eq!(chunk.offset, received.len() as u64);
+            assert!(chunk.data.len() <= 2);
+            received.extend_from_slice(chunk.data);
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
         .unwrap();
     assert_eq!(result, [vfsi_sync::StreamCompletion::Complete]);
     assert_eq!(received, b"abcdef");

@@ -1212,7 +1212,9 @@ pub trait VfsiExt: Vfsi {
 
     /// Stream multiple files with the client’s default chunk size.
     ///
-    /// The callback receives the input index, byte offset, and a borrowed chunk.
+    /// The callback receives the input index and a borrowed [`StreamChunk`](crate::api::StreamChunk).
+    /// Process `chunk.data` first, then check `chunk.eof` to finish that file.
+    /// The EOF chunk can be empty, including for an empty file.
     /// Return `Ok(ControlFlow::Break(()))` to stop delivery for all files.
     /// On success, completions follow input order. If any file fails, the call
     /// returns the first error in input order after the batch finishes.
@@ -1225,8 +1227,11 @@ pub trait VfsiExt: Vfsi {
     /// use vfsi_core::api::{Vfsi, VfsiExt};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let paths = ["/images", "/labels"];
-    /// fs.vstream(&paths, |index, offset, chunk| {
-    ///     println!("{} at {offset}: {} bytes", paths[index], chunk.len());
+    /// fs.vstream(&paths, |index, chunk| {
+    ///     println!("{} bytes at {}", chunk.data.len(), chunk.offset);
+    ///     if chunk.eof {
+    ///         println!("finished reading {}", paths[index]);
+    ///     }
     ///     Ok(ControlFlow::Continue(()))
     /// })?;
     /// # Ok(())
@@ -1235,7 +1240,7 @@ pub trait VfsiExt: Vfsi {
     fn vstream(
         &self,
         paths: &[impl AsRef<Path>],
-        callback: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+        callback: impl FnMut(usize, crate::api::StreamChunk<'_>) -> IoResult<std::ops::ControlFlow<()>>,
     ) -> VResult<Vec<crate::api::StreamCompletion>> {
         self.vstream_with(paths, self.limits().stream_options(), callback)
     }
@@ -1249,7 +1254,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::StreamOptions,
-        callback: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+        callback: impl FnMut(usize, crate::api::StreamChunk<'_>) -> IoResult<std::ops::ControlFlow<()>>,
     ) -> VResult<Vec<crate::api::StreamCompletion>> {
         streaming::stream_files_with_options(self, paths, options, callback)
     }

@@ -97,7 +97,7 @@ pub fn stream_cohorts<F: Vfsi, P: AsRef<Path>>(
     paths: &[P],
     options: StreamOptions,
     mut read_ranges: impl FnMut(&[F::File], u64, usize) -> vfsi_core::EachResult<ReadOutput>,
-    mut callback: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+    mut callback: impl FnMut(usize, StreamChunk<'_>) -> IoResult<std::ops::ControlFlow<()>>,
 ) -> vfsi_core::EachResult<StreamCompletion> {
     use vfsi_core::{IoProgress, OpError, internal::vec_result_slots};
     if paths.is_empty() {
@@ -177,8 +177,10 @@ pub fn stream_cohorts<F: Vfsi, P: AsRef<Path>>(
                     );
                     break;
                 };
-                if !data.is_empty() {
-                    match callback(index, offset, data) {
+                // A failed read can carry a confirmed prefix, but cannot finish a file.
+                let eof = value.eof() && output[index].is_ok();
+                if !data.is_empty() || eof {
+                    match callback(index, StreamChunk { offset, data, eof }) {
                         Err(cause) => {
                             let progress = (offset != 0).then_some(IoProgress::Stream {
                                 next_offset: offset,
@@ -233,7 +235,7 @@ pub fn stream_cohorts<F: Vfsi, P: AsRef<Path>>(
                 if output[index].is_err() {
                     break;
                 }
-                if value.eof() {
+                if eof {
                     output[index] = Ok(StreamCompletion::Complete);
                     break;
                 }

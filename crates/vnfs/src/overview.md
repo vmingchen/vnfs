@@ -128,6 +128,8 @@ The prelude exports three result types.
 A batch can partially succeed. For example, [`vread_each`](VfsiExt::vread_each) keeps [per-file read
 results](nfs/index.html#keep-per-file-read-results), and [`vstream_each`](Vfsi::vstream_each)
 tracks [streaming progress per file](nfs/index.html#large-files-and-parallelism).
+Use [`chunk.eof`](files::StreamChunk::eof) to finish processing each file
+as soon as its last bytes arrive.
 
 For [ranges on open handles](files/index.html#open-handles), use
 [`VfsiExt::vread_ops`] and [`VfsiExt::vwrite_ops`]. To create a new

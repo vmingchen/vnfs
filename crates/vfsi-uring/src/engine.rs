@@ -2173,10 +2173,10 @@ mod tests {
             .vstream_with(
                 &["/file"],
                 StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(10).unwrap()),
-                |index, offset, chunk| {
+                |index, chunk| {
                     assert_eq!(index, 0);
-                    offsets.push(offset);
-                    bytes.extend_from_slice(chunk);
+                    offsets.push((chunk.offset, chunk.data.len(), chunk.eof));
+                    bytes.extend_from_slice(chunk.data);
                     Ok(std::ops::ControlFlow::Continue(()))
                 },
             )
@@ -2185,7 +2185,17 @@ mod tests {
             bytes, b"abcdefghij",
             "stream must not truncate at the first short read"
         );
-        assert_eq!(offsets, [0, 2, 4, 6, 8]);
+        assert_eq!(
+            offsets,
+            [
+                (0, 2, false),
+                (2, 2, false),
+                (4, 2, false),
+                (6, 2, false),
+                (8, 2, false),
+                (10, 0, true)
+            ]
+        );
         assert_eq!(completion, [StreamCompletion::Complete]);
         let whole = fs
             .vread_ops([AppReadOp::whole("/file")], Default::default())

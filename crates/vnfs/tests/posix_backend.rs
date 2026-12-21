@@ -423,23 +423,30 @@ fn stream_files_inherits_client_limits_and_accepts_a_per_call_override() {
     client.write("/b", b"xyz").unwrap();
     let paths = ["/a", "/empty", "/b"];
     let mut contents = [Vec::new(), Vec::new(), Vec::new()];
+    let mut ends = [None; 3];
     let completions = client
-        .vstream(&paths, |index, offset, data| {
-            assert_eq!(offset as usize, contents[index].len());
-            assert!((1..=3).contains(&data.len()));
-            contents[index].extend_from_slice(data);
+        .vstream(&paths, |index, chunk| {
+            assert_eq!(chunk.offset as usize, contents[index].len());
+            assert_eq!(ends[index], None, "no delivery after EOF");
+            assert!(chunk.data.len() <= 3);
+            if chunk.eof {
+                ends[index] = Some(chunk.offset + chunk.data.len() as u64);
+            }
+            contents[index].extend_from_slice(chunk.data);
             Ok(ControlFlow::Continue(()))
         })
         .unwrap();
     assert_eq!(completions, [StreamCompletion::Complete; 3]);
+    assert_eq!(ends, [Some(7), Some(0), Some(3)]);
     assert_eq!(contents, [b"abcdefg".to_vec(), vec![], b"xyz".to_vec()]);
 
     let options = StreamOptions::new().with_chunk_size(NonZeroUsize::new(5).unwrap());
     let mut calls = 0;
     let stopped = client
-        .vstream_with(&paths, options, |index, offset, data| {
+        .vstream_with(&paths, options, |index, chunk| {
             calls += 1;
-            assert_eq!((index, offset, data), (0, 0, &b"abcde"[..]));
+            assert!(!chunk.eof);
+            assert_eq!((index, chunk.offset, chunk.data), (0, 0, &b"abcde"[..]));
             Ok(ControlFlow::Break(()))
         })
         .unwrap();
@@ -449,8 +456,8 @@ fn stream_files_inherits_client_limits_and_accepts_a_per_call_override() {
 
     let mut first = 0;
     client
-        .stream("/a", |_, data| {
-            first = data.len();
+        .stream("/a", |chunk| {
+            first = chunk.data.len();
             Ok(ControlFlow::Break(()))
         })
         .unwrap();
@@ -476,12 +483,12 @@ fn single_file_stream_is_bounded_ordered_and_cancellable() {
         .stream_with(
             "/stream",
             StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(64 * 1024).unwrap()),
-            |offset, chunk| {
-                assert_eq!(offset, next_offset);
-                assert!(!chunk.is_empty());
-                assert!(chunk.len() <= 64 * 1024);
-                next_offset += chunk.len() as u64;
-                actual.extend_from_slice(chunk);
+            |chunk| {
+                assert_eq!(chunk.offset, next_offset);
+                assert!(chunk.eof || !chunk.data.is_empty());
+                assert!(chunk.data.len() <= 64 * 1024);
+                next_offset += chunk.data.len() as u64;
+                actual.extend_from_slice(chunk.data);
                 Ok(std::ops::ControlFlow::Continue(()))
             },
         )
@@ -490,10 +497,10 @@ fn single_file_stream_is_bounded_ordered_and_cancellable() {
 
     let mut default_bytes = 0usize;
     client
-        .stream("/stream", |offset, chunk| {
-            assert_eq!(offset, default_bytes as u64);
-            assert!(chunk.len() <= vfsi_sync::DEFAULT_READ_STREAM_CHUNK_BYTES);
-            default_bytes += chunk.len();
+        .stream("/stream", |chunk| {
+            assert_eq!(chunk.offset, default_bytes as u64);
+            assert!(chunk.data.len() <= vfsi_sync::DEFAULT_READ_STREAM_CHUNK_BYTES);
+            default_bytes += chunk.data.len();
             Ok(std::ops::ControlFlow::Continue(()))
         })
         .unwrap();
@@ -504,8 +511,8 @@ fn single_file_stream_is_bounded_ordered_and_cancellable() {
         .stream_with(
             "/stream",
             StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(1234).unwrap()),
-            |_, chunk| {
-                seen += chunk.len();
+            |chunk| {
+                seen += chunk.data.len();
                 Ok(std::ops::ControlFlow::Break(()))
             },
         )
@@ -513,7 +520,7 @@ fn single_file_stream_is_bounded_ordered_and_cancellable() {
     assert_eq!(seen, 1234);
 
     let error = client
-        .stream("/stream", |_, _| {
+        .stream("/stream", |_| {
             Err(std::io::Error::from_raw_os_error(libc::EIO))
         })
         .unwrap_err();
@@ -522,12 +529,33 @@ fn single_file_stream_is_bounded_ordered_and_cancellable() {
     client.write("/empty", &[]).unwrap();
     let mut empty_callbacks = 0;
     client
-        .stream("/empty", |_, _| {
+        .stream("/empty", |chunk| {
+            assert_eq!(
+                chunk,
+                vnfs::files::StreamChunk {
+                    offset: 0,
+                    data: &[],
+                    eof: true
+                }
+            );
             empty_callbacks += 1;
             Ok(std::ops::ControlFlow::Continue(()))
         })
         .unwrap();
-    assert_eq!(empty_callbacks, 0);
+    assert_eq!(empty_callbacks, 1);
+
+    // Breaking on EOF still cancels all later files, even at offset zero.
+    let outcomes = client
+        .vstream(&["/empty", "/stream"], |index, chunk| {
+            assert_eq!(index, 0);
+            assert!(chunk.eof);
+            Ok(std::ops::ControlFlow::Break(()))
+        })
+        .unwrap();
+    assert_eq!(
+        outcomes,
+        [vnfs::files::StreamCompletion::Stopped { next_offset: 0 }; 2]
+    );
 }
 
 #[test]

@@ -357,12 +357,17 @@ impl Vfsi for PortableFs {
         &self,
         paths: &[impl AsRef<Path>],
         _: StreamOptions,
-        mut callback: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+        mut callback: impl FnMut(usize, StreamChunk<'_>) -> IoResult<std::ops::ControlFlow<()>>,
     ) -> vfsi_core::EachResult<StreamCompletion> {
+        let payload = StreamChunk {
+            offset: 0,
+            data: b"payload",
+            eof: true,
+        };
         if matches!(self.shape.get(), 30 | 31) {
             // Ignore a callback failure and incorrectly claim success.
             for _ in 0..2 {
-                assert!(callback(0, 0, b"payload").is_err());
+                assert!(callback(0, payload).is_err());
             }
             if self.shape.get() == 31 {
                 return Ok(vec![Err(vfsi_core::OpError::not_attempted(
@@ -371,10 +376,39 @@ impl Vfsi for PortableFs {
             }
             return Ok(vec![Ok(StreamCompletion::Complete)]);
         }
+        if let shape @ 70..=73 = self.shape.get() {
+            // Missing EOF, empty nonterminal chunk, repeated EOF, or data after EOF.
+            let _ = callback(
+                0,
+                StreamChunk {
+                    offset: 0,
+                    data: b"a",
+                    eof: shape >= 72,
+                },
+            );
+            if shape != 70 {
+                let _ = callback(
+                    0,
+                    StreamChunk {
+                        offset: 1,
+                        data: if shape == 73 { b"b" } else { b"" },
+                        eof: shape != 71,
+                    },
+                );
+            }
+            return Ok(vec![Ok(StreamCompletion::Complete)]);
+        }
         if let shape @ 32..=37 = self.shape.get() {
             use StreamCompletion::{Complete, Stopped};
             // A faulty backend can ignore a rejected chunk or misreport a stop.
-            let _ = callback(0, 0, b"a");
+            let _ = callback(
+                0,
+                StreamChunk {
+                    offset: 0,
+                    data: b"a",
+                    eof: false,
+                },
+            );
             let completion = match shape {
                 32..=34 => {
                     let (offset, chunk): (_, &[u8]) = match shape {
@@ -382,7 +416,14 @@ impl Vfsi for PortableFs {
                         33 => (2, b"b"),
                         _ => (1, b"bc"),
                     };
-                    let _ = callback(0, offset, chunk);
+                    let _ = callback(
+                        0,
+                        StreamChunk {
+                            offset,
+                            data: chunk,
+                            eof: false,
+                        },
+                    );
                     Complete
                 }
                 35 => Stopped { next_offset: 2 },
@@ -403,7 +444,7 @@ impl Vfsi for PortableFs {
                         None,
                     ))
                 } else {
-                    callback(index + self.stream_index_shift.get(), 0, b"payload")
+                    callback(index + self.stream_index_shift.get(), payload)
                         .map(|decision| {
                             if decision.is_break() {
                                 StreamCompletion::Stopped { next_offset: 7 }
@@ -2068,12 +2109,14 @@ fn fallback_pages_keep_known_roots_when_completion_slots_are_missing() {
 fn stream_checks_offsets_chunk_limits_and_stop_before_reporting_success() {
     use std::ops::ControlFlow;
     let fs = PortableFs::default();
-    for shape in 32..=37 {
+    for shape in (32..=37).chain(70..=73) {
         fs.shape.set(shape);
         let options = StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::MIN);
         let mut bytes = Vec::new();
-        let result = fs.stream_with("/a", options, |_, chunk| {
-            bytes.extend_from_slice(chunk);
+        let mut calls = 0;
+        let result = fs.stream_with("/a", options, |chunk| {
+            calls += 1;
+            bytes.extend_from_slice(chunk.data);
             Ok(if matches!(shape, 35 | 36) {
                 ControlFlow::Break(())
             } else {
@@ -2081,6 +2124,7 @@ fn stream_checks_offsets_chunk_limits_and_stop_before_reporting_success() {
             })
         });
         assert_eq!(bytes, b"a");
+        assert_eq!(calls, 1);
         assert_eq!(
             vfsi_core::transport_kind(&result.unwrap_err()),
             Some(vfsi_core::TransportKind::InvalidReply)
@@ -2095,7 +2139,7 @@ fn scalar_stream_rejects_ignored_callback_errors_without_replay() {
         fs.shape.set(shape);
         let mut calls = 0;
         let error = fs
-            .stream("/file", |_, _| {
+            .stream("/file", |_| {
                 calls += 1;
                 Err(std::io::Error::other("consumer failed"))
             })
@@ -2114,7 +2158,7 @@ fn stream_files_checks_indices_and_stops_delivery_without_masking_sibling_errors
     fs.shape.set(13);
     fs.stream_index_shift.set(99);
     let error = fs
-        .vstream_with(&["/a"], StreamOptions::new(), |_, _, _| {
+        .vstream_with(&["/a"], StreamOptions::new(), |_, _| {
             panic!("foreign stream input")
         })
         .unwrap_err();
@@ -2130,7 +2174,7 @@ fn stream_files_checks_indices_and_stops_delivery_without_masking_sibling_errors
         .vstream_with(
             &["/a", "/missing", "/b"],
             StreamOptions::new(),
-            |index, _, _| {
+            |index, _| {
                 seen.push(index);
                 Ok(std::ops::ControlFlow::Break(()))
             },
@@ -2147,8 +2191,8 @@ fn strict_stream_collection_dispatches_once_and_does_not_invent_a_prefix() {
     fs.shape.set(13);
     let mut seen = Vec::new();
     let error = fs
-        .vstream(&["/a", "/missing", "/b"], |index, _, bytes| {
-            assert_eq!(bytes, b"payload");
+        .vstream(&["/a", "/missing", "/b"], |index, chunk| {
+            assert_eq!(chunk.data, b"payload");
             seen.push(index);
             Ok(std::ops::ControlFlow::Continue(()))
         })
@@ -2183,7 +2227,7 @@ fn scalar_stream_preserves_nested_callback_error_after_rich_normalization() {
     let source = expected.get_ref().unwrap() as *const (dyn std::error::Error + Send + Sync);
     let mut expected = Some(expected);
     let actual = fs
-        .stream_with("/a", StreamOptions::new(), |_, _| {
+        .stream_with("/a", StreamOptions::new(), |_| {
             Err(expected.take().expect("callback error must not replay"))
         })
         .unwrap_err();
@@ -2211,9 +2255,9 @@ fn scalar_stream_rejects_foreign_callback_indices_before_delivery() {
         fs.shape.set(13);
         fs.stream_index_shift.set(index);
         let mut delivered = Vec::new();
-        let result = fs.stream_with("/a", StreamOptions::new(), |offset, bytes| {
-            assert_eq!(offset, 0);
-            delivered.extend_from_slice(bytes);
+        let result = fs.stream_with("/a", StreamOptions::new(), |chunk| {
+            assert_eq!(chunk.offset, 0);
+            delivered.extend_from_slice(chunk.data);
             Ok(std::ops::ControlFlow::Continue(()))
         });
         if index == 0 {

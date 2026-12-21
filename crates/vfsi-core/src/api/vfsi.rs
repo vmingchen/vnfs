@@ -527,9 +527,12 @@ pub trait Vfsi {
     /// Deliver bounded chunks by callback and track progress for each file.
     ///
     /// [`StreamOptions`](crate::api::StreamOptions) sets the maximum chunk size.
-    /// The callback receives the input index, byte offset, and a borrowed chunk.
-    /// Deliver nonempty, contiguous chunks starting at offset zero for each
-    /// file. Chunks from different files can be interleaved.
+    /// The callback receives the input index and a borrowed [`StreamChunk`](crate::api::StreamChunk).
+    /// Process `chunk.data` first, then check `chunk.eof` to finish that file.
+    /// The EOF chunk can be empty, including for an empty file.
+    /// Deliver contiguous chunks from offset zero and signal EOF exactly once
+    /// per completed file. Only an EOF chunk may be empty. Do not signal EOF
+    /// for a partial read that failed. Different files may be interleaved.
     /// A read or callback error affects that file. Other files can still succeed.
     /// Use [`ScalarExt::stream`](super::ScalarExt::stream) for one file or
     /// [`VfsiExt::vstream`](super::VfsiExt::vstream) if you only need
@@ -545,8 +548,11 @@ pub trait Vfsi {
     /// let options = StreamOptions::new().with_chunk_size(size);
     /// let paths = ["/large-1", "/large-2"];
     ///
-    /// let outcomes = fs.vstream_each(&paths, options, |index, offset, chunk| {
-    ///     println!("{} at {offset}: {} bytes", paths[index], chunk.len());
+    /// let outcomes = fs.vstream_each(&paths, options, |index, chunk| {
+    ///     println!("{} bytes at {}", chunk.data.len(), chunk.offset);
+    ///     if chunk.eof {
+    ///         println!("finished reading {}", paths[index]);
+    ///     }
     ///     Ok(ControlFlow::Continue(()))
     /// })?;
     ///
@@ -574,7 +580,7 @@ pub trait Vfsi {
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::StreamOptions,
-        callback: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+        callback: impl FnMut(usize, crate::api::StreamChunk<'_>) -> IoResult<std::ops::ControlFlow<()>>,
     ) -> crate::EachResult<crate::api::StreamCompletion>;
 
     // Create and move entries -----------------------------------------------------

@@ -246,7 +246,7 @@ fn listdir(fs: &impl Vfsi) {
 ```compile_fail,E0599
 use vnfs::files::Vfsi;
 fn stream_with(fs: &impl Vfsi) {
-    let _ = fs.stream_with("/file", vnfs::files::StreamOptions::new(), |_, _| Ok(std::ops::ControlFlow::Continue(())));
+    let _ = fs.stream_with("/file", vnfs::files::StreamOptions::new(), |_| Ok(std::ops::ControlFlow::Continue(())));
 }
 ```
 
@@ -414,7 +414,7 @@ Streaming callbacks use the same control type as directory visitors:
 
 ```compile_fail,E0308
 use vnfs::files::{ScalarExt, Vfsi};
-fn bool_callback(fs: &impl Vfsi) { let _ = fs.stream("/file", |_, _| Ok(false)); }
+fn bool_callback(fs: &impl Vfsi) { let _ = fs.stream("/file", |_| Ok(false)); }
 ```
 
 Standard I/O has one opaque adapter, obtained through `VfsiExt::std_io`.

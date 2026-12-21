@@ -5,10 +5,13 @@ use vnfs::nfs::Nfs;
 
 pub fn run(fs: &impl Vfsi, path: &str) -> vnfs::IoResult<u64> {
     let mut bytes = 0_u64;
-    fs.stream(path, |offset, chunk| {
-        // Process each borrowed chunk here to keep memory use bounded.
-        assert_eq!(offset, bytes);
-        bytes += chunk.len() as u64;
+    fs.stream(path, |chunk| {
+        // Consume the final bytes before checking EOF.
+        assert_eq!(chunk.offset, bytes);
+        bytes += chunk.data.len() as u64;
+        if chunk.eof {
+            println!("{path}: {bytes} bytes");
+        }
         Ok(ControlFlow::Continue(()))
     })?;
     Ok(bytes)
@@ -21,6 +24,6 @@ fn main() -> vnfs::IoResult<()> {
         std::process::exit(2);
     }
     let fs = Nfs::builder(&args[1]).root(&args[2]).connect()?;
-    println!("processed {} bytes", run(&fs, &args[3])?);
+    run(&fs, &args[3])?;
     Ok(())
 }

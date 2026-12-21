@@ -578,7 +578,13 @@ after translation into the public namespace, including mount prefixes.
 `vread_ops_each` range requests are bounded by their caller-supplied lengths and the
 aggregate budget. Applications processing larger or untrusted files can use
 `ScalarExt::stream` for one file, `VfsiExt::vstream` for several, or
-`Vfsi::vstream_each` for per-file outcomes. Other options include
+`Vfsi::vstream_each` for per-file outcomes. Scalar callbacks take `|chunk|`
+and vector callbacks take `|index, chunk|`. Both receive a borrowed
+`StreamChunk`. Process `chunk.data` at `chunk.offset` before checking
+`chunk.eof`. An empty EOF chunk is possible even for nonempty files.
+Check the returned outcome for errors during delivery or close.
+
+Other options include
 `fs.std_io(&file)` and repeated positional vectors. The adapter uses singleton `vread_ops_each`, `vwrite_ops_each`, `vattrs_each`,
 and `vfsync_each` calls against the retained handle; rename does not redirect it.
 Each adapter has an independent cursor. Its `read_to_end` and `read_to_string`

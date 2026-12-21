@@ -4,26 +4,33 @@ pub(super) fn stream_files_with_options(
     fs: &(impl Vfsi + ?Sized),
     paths: &[impl AsRef<Path>],
     options: crate::api::StreamOptions,
-    mut callback: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+    mut callback: impl FnMut(usize, crate::api::StreamChunk<'_>) -> IoResult<std::ops::ControlFlow<()>>,
 ) -> VResult<Vec<crate::api::StreamCompletion>> {
     use crate::api::StreamCompletion;
-    // Track the next accepted offset per file. None prevents any further
-    // delivery for a rejected file. Keep small streams allocation-free.
-    let mut history = DeliveryHistory::new(paths.len(), Some(0u64));
-    let offsets = history.states();
-    let mut stopped_by = None;
+    #[derive(Clone, Copy, PartialEq)]
+    enum StreamState {
+        Pending(u64),
+        Stopped(u64),
+        Eof,
+        Rejected,
+    }
+    use StreamState::*;
+    let mut history = DeliveryHistory::new(paths.len(), Pending(0));
+    let states = history.states();
+    let mut stopped = false;
     let mut invalid_index = false;
-    let mut result = fs.vstream_each(paths, options, |index, offset, data| {
+    let mut result = fs.vstream_each(paths, options, |index, chunk| {
+        let crate::api::StreamChunk { offset, data, eof } = chunk;
         if invalid_index || index >= paths.len() {
             invalid_index = true;
             return Err(crate::internal::errors::invalid_reply(
                 "invalid stream input index",
             ));
         }
-        let expected = offsets[index].take();
-        if stopped_by.is_some()
-            || expected != Some(offset)
-            || data.is_empty()
+        let expected = std::mem::replace(&mut states[index], Rejected);
+        if stopped
+            || expected != Pending(offset)
+            || (data.is_empty() && !eof)
             || data.len() > options.chunk_size()
         {
             return Err(crate::internal::errors::invalid_reply(
@@ -33,11 +40,15 @@ pub(super) fn stream_files_with_options(
         let next = offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| crate::internal::errors::invalid_reply("stream offset overflow"))?;
-        let control = callback(index, offset, data)?;
-        offsets[index] = Some(next);
-        if control.is_break() {
-            stopped_by = Some(index);
-        }
+        let control = callback(index, chunk)?;
+        states[index] = if control.is_break() {
+            stopped = true;
+            Stopped(next)
+        } else if eof {
+            Eof
+        } else {
+            Pending(next)
+        };
         Ok(control)
     });
     if invalid_index {
@@ -46,14 +57,14 @@ pub(super) fn stream_files_with_options(
         ));
     }
     if let Ok(slots) = &mut result {
-        for (index, (offset, slot)) in offsets.iter().zip(slots).enumerate() {
+        for (state, slot) in states.iter().zip(slots) {
             let inconsistent = match slot {
-                Ok(StreamCompletion::Complete) => offset.is_none() || stopped_by == Some(index),
+                Ok(StreamCompletion::Complete) => *state != Eof,
                 Ok(StreamCompletion::Stopped { next_offset }) => {
-                    stopped_by.is_none() || *offset != Some(*next_offset)
+                    !stopped || !matches!(*state, Pending(n) | Stopped(n) if n == *next_offset)
                 }
                 Err(error) => {
-                    *offset != Some(0) && error.state() == crate::FailureState::NotAttempted
+                    *state != Pending(0) && error.state() == crate::FailureState::NotAttempted
                 }
             };
             if inconsistent {

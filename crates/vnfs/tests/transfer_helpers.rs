@@ -637,25 +637,31 @@ impl Vfsi for Harness {
         &self,
         p: &[impl AsRef<Path>],
         o: StreamOptions,
-        c: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+        c: impl FnMut(usize, StreamChunk<'_>) -> IoResult<std::ops::ControlFlow<()>>,
     ) -> vfsi_core::EachResult<StreamCompletion> {
         self.calls.borrow_mut().stream_calls += 1;
-        if self.fault.get() == Fault::InvalidStreamIndex {
+        if matches!(
+            self.fault.get(),
+            Fault::InvalidStreamIndex | Fault::IgnoreStreamStop
+        ) {
             let mut callback = c;
-            let _ = callback(1, 0, b"abc");
-            let _ = callback(0, 0, b"abc");
-            return Ok(vec![Ok(StreamCompletion::Complete)]);
-        }
-        if self.fault.get() == Fault::IgnoreStreamStop {
-            let mut callback = c;
-            let _ = callback(0, 0, b"abc");
-            let _ = callback(0, 0, b"abc");
+            let chunk = StreamChunk {
+                offset: 0,
+                data: b"abc",
+                eof: false,
+            };
+            let index = usize::from(self.fault.get() == Fault::InvalidStreamIndex);
+            let _ = callback(index, chunk);
+            let _ = callback(0, chunk);
             return Ok(vec![Ok(StreamCompletion::Complete)]);
         }
         if let Fault::StreamOffset(offset) = self.fault.get() {
             let mut callback = c;
-            for (offset, data) in [(0, b"abc".as_slice()), (offset, b"def".as_slice())] {
-                match callback(0, offset, data) {
+            for (offset, data, eof) in [
+                (0, b"abc".as_slice(), false),
+                (offset, b"def".as_slice(), true),
+            ] {
+                match callback(0, StreamChunk { offset, data, eof }) {
                     Err(cause) => return Ok(vec![Err(OpError::failed(cause, None))]),
                     Ok(ControlFlow::Break(())) => {
                         return Ok(vec![Ok(StreamCompletion::Stopped {

@@ -40,8 +40,10 @@ Use `stream` for one file and `vstream` for several. Both use the
 client's chunk size, which defaults to 1 MiB. To change it for one call,
 pass `StreamOptions` to `stream_with` or `vstream_with`.
 The server's negotiated limits and short reads can produce smaller chunks.
-Process each chunk as it arrives to keep memory bounded. The callback
-can call the client again.
+Process `chunk.data` at `chunk.offset` before checking `chunk.eof`. Each
+completed file signals EOF once, either with its last bytes or in a separate
+empty chunk. An empty file signals EOF at offset zero. The callback can call
+the client again.
 
 Use `vstream_each` to keep each file's outcome, including failures. The example
 below counts bytes separately for each input. The `?` handles
@@ -56,20 +58,21 @@ use vnfs::Vfsi;
 
 # fn example(fs: &vnfs::nfs::Nfs) -> vnfs::IoResult<()> {
 let paths = ["/dataset/images", "/dataset/labels"];
-let mut totals = [0_u64; 2];
 let size = NonZeroUsize::new(256 * 1024).unwrap();
 let options = StreamOptions::new().with_chunk_size(size);
 
-let outcomes = fs.vstream_each(&paths, options, |index, _, chunk| {
-    totals[index] += chunk.len() as u64;
+let outcomes = fs.vstream_each(&paths, options, |index, chunk| {
+    let end = chunk.offset + chunk.data.len() as u64;
+    if chunk.eof {
+        println!("{}: {end} bytes", paths[index]);
+    }
     Ok(ControlFlow::Continue(()))
 })?;
 
 for (index, outcome) in outcomes.into_iter().enumerate() {
     let path = paths[index];
-    match outcome {
-        Ok(_) => println!("{path}: {} bytes", totals[index]),
-        Err(error) => eprintln!("{path}: {error}"),
+    if let Err(error) = outcome {
+        eprintln!("{path}: {error}");
     }
 }
 # Ok(())
@@ -77,7 +80,8 @@ for (index, outcome) in outcomes.into_iter().enumerate() {
 ```
 
 A callback error affects its file. Returning `Ok(ControlFlow::Break(()))` stops
-delivery for the whole call. Errors retain the offset accepted by successful
+delivery for the whole call, even on an EOF chunk. Closing a file can still
+fail after EOF. Errors retain the offset accepted by successful
 callbacks, though a failing callback may have consumed additional bytes.
 `vstream` and `vstream_with` report the first error in input order.
 Streaming does not provide a snapshot.
@@ -90,6 +94,9 @@ each batch with `next_client`. Each batch stays on one session.
 
 For one large file, `connect_read_pool` reads several ranges concurrently
 and delivers them in order. The pool keeps its sessions open between files.
+Its `read_stream` callback receives an offset and bytes. Check the returned
+`StreamCompletion` for completion, including when an empty file produces
+no callbacks.
 
 ```rust,no_run
 use std::num::NonZeroUsize;

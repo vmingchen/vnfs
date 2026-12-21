@@ -61,7 +61,7 @@ pub use support::{
     DEFAULT_DIRECTORY_MAX_ENTRIES, DEFAULT_DIRECTORY_MAX_PATH_BYTES,
     DEFAULT_READ_ALLV_MAX_TOTAL_BYTES, DEFAULT_READ_MAX_BYTES, DEFAULT_READ_STREAM_CHUNK_BYTES,
     DEFAULT_READV_MAX_TOTAL_BYTES, DEFAULT_WALK_MAX_DEPTH, DepthLimit, DirectoryListing,
-    ResourceLimits, StreamCompletion, StreamOptions, TraversalCompletion,
+    ResourceLimits, StreamChunk, StreamCompletion, StreamOptions, TraversalCompletion,
 };
 pub use support::{ReadIntoResult, WriteOutput};
 mod paging;
@@ -118,8 +118,8 @@ pub mod prelude {
         AsTarget, Attributes, AttrsOptions, ControlFlow, CopyOptions, CreateDirOp, DirHandle,
         EachResult, FileHandle, IoResult, ListDirControl, ListDirOptions, OpenFlags, OpenOp,
         ReadOp, ReadOptions, ReadOutput, RemoveMode, RemoveOptions, RenameMode, ResourceLimits,
-        SetAttrsOp, StreamOptions, SyncMode, Target, VResult, Vfsi, VfsiExt, WalkOptions, WriteOp,
-        WriteOptions,
+        SetAttrsOp, StreamChunk, StreamOptions, SyncMode, Target, VResult, Vfsi, VfsiExt,
+        WalkOptions, WriteOp, WriteOptions,
     };
 }
 

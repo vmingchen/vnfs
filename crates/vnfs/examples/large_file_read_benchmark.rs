@@ -149,9 +149,9 @@ fn read_once(
     client.stream_with(
         path,
         StreamOptions::new().with_chunk_size(std::num::NonZeroUsize::new(chunk_size).unwrap()),
-        |_, data| {
-            bytes += data.len() as u64;
-            chunks += 1;
+        |chunk| {
+            bytes += chunk.data.len() as u64;
+            chunks += u64::from(!chunk.data.is_empty());
             Ok(std::ops::ControlFlow::Continue(()))
         },
     )?;

@@ -97,7 +97,7 @@ macro_rules! __vfsi_client_methods {
             &self,
             paths: &[impl AsRef<Path>],
             options: $crate::StreamOptions,
-            callback: impl FnMut(usize, u64, &[u8]) -> IoResult<std::ops::ControlFlow<()>>,
+            callback: impl FnMut(usize, $crate::StreamChunk<'_>) -> IoResult<std::ops::ControlFlow<()>>,
         ) -> vfsi_core::EachResult<$crate::StreamCompletion> {
             $crate::application::stream_cohorts(
                 self,

@@ -140,14 +140,35 @@ pub struct WriteOutput {
     pub stable: bool,
 }
 
+/// A borrowed portion of a file, with an explicit end-of-file signal.
+///
+/// Process `data` before acting on `eof`. A completed stream reports EOF
+/// exactly once, either with the final bytes or in an empty chunk at the
+/// next offset. An empty file produces one empty chunk at offset zero.
+/// A short chunk alone does not imply EOF.
+///
+/// EOF describes the read. Check the returned outcome for callback and
+/// close errors, which can still occur after EOF was observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamChunk<'a> {
+    /// Starting byte offset within this file.
+    pub offset: u64,
+    /// Bytes borrowed for this callback. Empty only at EOF.
+    pub data: &'a [u8],
+    /// Whether this read reached the end of the file.
+    pub eof: bool,
+}
+
 /// Completion of a streaming read. Stopping does not mean EOF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamCompletion {
-    /// The stream reached EOF.
+    /// The stream finished successfully. For callbacks receiving [`StreamChunk`],
+    /// this means the callback returned `Continue` on the EOF chunk.
     Complete,
-    /// Delivery stopped at the callback’s request, possibly on the last chunk.
+    /// Delivery stopped at the callback’s request, even if that chunk signaled EOF.
     Stopped {
-        /// Byte offset after the last delivered chunk, or zero for an unvisited file.
+        /// Byte offset after the last delivered chunk. Zero can mean an
+        /// unvisited file or a stop on an empty file's EOF chunk.
         next_offset: u64,
     },
 }

@@ -95,15 +95,11 @@ fn streams_and_writer_helpers_remain_ready_with_a_fifo() {
     fn check_stream(fs: &impl Vfsi) {
         let mut data = Vec::new();
         let result = fs
-            .vstream_each(
-                &["/pipe", "/file"],
-                StreamOptions::new(),
-                |index, _, bytes| {
-                    assert_eq!(index, 1);
-                    data.extend_from_slice(bytes);
-                    Ok(ControlFlow::Continue(()))
-                },
-            )
+            .vstream_each(&["/pipe", "/file"], StreamOptions::new(), |index, chunk| {
+                assert_eq!(index, 1);
+                data.extend_from_slice(chunk.data);
+                Ok(ControlFlow::Continue(()))
+            })
             .unwrap();
         assert_eq!(
             native_status(result[0].as_ref().unwrap_err().cause()),

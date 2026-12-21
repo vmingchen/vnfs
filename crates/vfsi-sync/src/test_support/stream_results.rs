@@ -7,7 +7,7 @@ use vfsi_core::{FailureState, IoProgress};
 pub fn public_stream_results(fs: &impl Vfsi, directory: &str) {
     let options = StreamOptions::new().with_chunk_size(NonZeroUsize::new(2).unwrap());
     assert!(
-        fs.vstream_each(&[] as &[&str], options, |_, _, _| panic!("empty stream"))
+        fs.vstream_each(&[] as &[&str], options, |_, _| panic!("empty stream"))
             .unwrap()
             .is_empty()
     );
@@ -21,16 +21,20 @@ pub fn public_stream_results(fs: &impl Vfsi, directory: &str) {
     fs.write(&last, b"uvwxyz").unwrap();
     let paths = [&first, &missing, &last];
     let mut bytes = [Vec::new(), Vec::new(), Vec::new()];
+    let mut finished = [false; 3];
     let outcomes = fs
-        .vstream_each(&paths, options, |index, offset, data| {
-            assert_eq!(offset, bytes[index].len() as u64);
-            assert!(data.len() <= 2);
+        .vstream_each(&paths, options, |index, chunk| {
+            assert!(!finished[index]);
+            finished[index] = chunk.eof;
+            assert_eq!(chunk.offset, bytes[index].len() as u64);
+            assert!(chunk.data.len() <= 2);
             // Callbacks must not hold the backend lock.
             fs.capabilities()?;
-            bytes[index].extend_from_slice(data);
+            bytes[index].extend_from_slice(chunk.data);
             Ok(ControlFlow::Continue(()))
         })
         .unwrap();
+    assert_eq!(finished, [true, false, true]);
     assert_eq!(outcomes.len(), 3);
     assert_eq!(outcomes[0].as_ref().unwrap(), &StreamCompletion::Complete);
     assert_eq!(outcomes[2].as_ref().unwrap(), &StreamCompletion::Complete);
@@ -41,11 +45,34 @@ pub fn public_stream_results(fs: &impl Vfsi, directory: &str) {
     assert!(error.progress().is_none());
     assert_eq!(bytes, [b"abcdef".to_vec(), vec![], b"uvwxyz".to_vec()]);
 
+    // Rejecting an empty EOF must fail only that input, with no byte progress.
+    let empty = format!("{directory}/empty");
+    fs.write(&empty, b"").unwrap();
+    let mut ends = [0; 2];
+    let outcomes = fs
+        .vstream_each(&[&empty, &last], options, |index, chunk| {
+            if chunk.eof {
+                ends[index] += 1;
+            }
+            if index == 0 {
+                assert!(chunk.eof && chunk.data.is_empty());
+                assert_eq!(chunk.offset, 0);
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            Ok(ControlFlow::Continue(()))
+        })
+        .unwrap();
+    assert_eq!(ends, [1, 1]);
+    let error = outcomes[0].as_ref().unwrap_err();
+    assert_eq!(error.cause().kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.progress().is_none());
+    assert_eq!(outcomes[1].as_ref().unwrap(), &StreamCompletion::Complete);
+
     let mut calls = [0; 2];
     let outcomes = fs
-        .vstream_each(&[&first, &last], options, |index, offset, _| {
-            calls[index] += 1;
-            if index == 0 && offset == 2 {
+        .vstream_each(&[&first, &last], options, |index, chunk| {
+            calls[index] += usize::from(!chunk.data.is_empty());
+            if index == 0 && chunk.offset == 2 {
                 Err(std::io::Error::from_raw_os_error(libc::EACCES))
             } else {
                 Ok(ControlFlow::Continue(()))
@@ -72,9 +99,9 @@ pub fn public_stream_results(fs: &impl Vfsi, directory: &str) {
 
     let mut calls = 0;
     let outcomes = fs
-        .vstream_each(&paths, options, |index, offset, _| {
+        .vstream_each(&paths, options, |index, chunk| {
             calls += 1;
-            assert_eq!((index, offset), (0, 0));
+            assert_eq!((index, chunk.offset), (0, 0));
             Ok(ControlFlow::Break(()))
         })
         .unwrap();
@@ -96,9 +123,9 @@ pub fn public_stream_results(fs: &impl Vfsi, directory: &str) {
         .collect();
     let mut received = [0; 40];
     let outcomes = fs
-        .vstream_each(&paths, options, |index, offset, data| {
-            assert_eq!(offset, received[index]);
-            received[index] += data.len() as u64;
+        .vstream_each(&paths, options, |index, chunk| {
+            assert_eq!(chunk.offset, received[index]);
+            received[index] += chunk.data.len() as u64;
             Ok(ControlFlow::Continue(()))
         })
         .unwrap();
