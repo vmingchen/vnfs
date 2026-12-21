@@ -7,14 +7,11 @@ pub fn run(fs: &impl Vfsi, paths: &[String]) -> vnfs::IoResult<Vec<Vec<u8>>> {
         .vopen(paths)
         .map_err(vnfs::error::IndexedError::into_cause)?;
     let mut buffers = vec![[0_u8; 4096]; files.len()];
-    let result = {
-        let reads: Vec<_> = files
-            .iter()
-            .zip(&mut buffers)
-            .map(|(file, buffer)| vnfs::files::ReadOp::into(file, 0, buffer))
-            .collect();
-        fs.vread_ops(reads, Default::default())
-    };
+    let reads = files
+        .iter()
+        .zip(&mut buffers)
+        .map(|(file, buffer)| vnfs::files::ReadOp::into(file, 0, buffer));
+    let result = fs.vread_ops(reads, Default::default());
     // Explicit close surfaces errors; dropping handles is best-effort only.
     let close = fs.vclose(files);
     let results = result.map_err(vnfs::error::IndexedError::into_cause)?;

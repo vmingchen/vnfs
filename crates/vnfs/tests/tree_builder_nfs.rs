@@ -43,15 +43,7 @@ fn tree_creation_batches_compounds_on_nfsv41_and_nfsv42() {
             stats.compounds
         );
         let paths: Vec<_> = (0..16).map(|i| format!("{root}/dir-{i}/file")).collect();
-        let requests: Vec<_> = paths.iter().map(vnfs::files::ReadOp::whole).collect();
-        let contents = client
-            .vread_ops(requests, Default::default())
-            .map(|results| {
-                results
-                    .into_iter()
-                    .map(|result| result.into_data().unwrap())
-                    .collect::<Vec<_>>()
-            });
+        let contents = client.vread(&paths);
         // Clean the successfully created fixture before assertions, including
         // when verification failed. Never remove a root we failed to create.
         let cleanup = client.remove_tree(tree.root());

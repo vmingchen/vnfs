@@ -239,14 +239,14 @@ fn run(config: support::Config) -> Result<(), Box<dyn std::error::Error>> {
                     .map(|result| result.into_data().unwrap())
                     .collect();
             } else {
-                let ops: Vec<_> = offsets
-                    .iter()
-                    .zip(&mut buffers)
-                    .enumerate()
-                    .map(|(i, (offset, buffer))| {
-                        ReadOp::into(&files[i % file_count], *offset, buffer)
-                    })
-                    .collect();
+                let ops =
+                    offsets
+                        .iter()
+                        .zip(&mut buffers)
+                        .enumerate()
+                        .map(|(i, (offset, buffer))| {
+                            ReadOp::into(&files[i % file_count], *offset, buffer)
+                        });
                 let results = fs.vread_ops(ops, budget)?;
                 assert_eq!(results.len(), offsets.len());
                 assert!(
