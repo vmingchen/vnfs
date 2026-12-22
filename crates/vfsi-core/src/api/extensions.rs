@@ -77,6 +77,8 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// Start with [`Self::vread`] for whole files, [`Self::vread_each`] to keep
 /// successful siblings, or [`Self::vread_ops`] to mix paths and ranges.
 /// Use [`Self::tree`] to collect descendants or [`Self::walk`] to visit them.
+/// To write a tree, use [`Self::create_tree`] for a manifest or [`Self::tree_writer`]
+/// when entries arrive one at a time.
 /// Import [`ScalarExt`] explicitly for individual calls such as [`ScalarExt::read`].
 ///
 /// | Form | Meaning |
@@ -100,13 +102,19 @@ impl<T> AsMut<[T]> for Scratch<T> {
 ///
 /// ## Create a tree
 ///
+/// Pass an iterator of [`TreeEntry`](crate::TreeEntry) values or add one entry
+/// at a time. Both APIs create missing parents. The default
+/// [`Merge`](crate::TreeCreateMode::Merge) policy needs atomic no-replace
+/// rename to publish new files. Choose a
+/// [`TreeCreateMode`](crate::TreeCreateMode) before opening the writer.
+///
 /// | Method | Purpose |
 /// | --- | --- |
 /// | [`create_tree`](Self::create_tree) | Create files and directories below a trusted root, including missing parents. |
 /// | [`create_tree_each`](Self::create_tree_each) | Like [create_tree](Self::create_tree), with one result per original entry. |
 /// | [`create_tree_with`](Self::create_tree_with) | Create a tree with explicit destination policy and limits. |
 /// | [`create_tree_each_with`](Self::create_tree_each_with) | Apply tree options and retain results in input order. |
-/// | [`tree_writer`](Self::tree_writer) | Start incremental creation. Finish each file explicitly to observe close errors. |
+/// | [`tree_writer`](Self::tree_writer) | Write entries as they arrive and finish the tree explicitly. |
 ///
 /// ## Read file contents
 ///
@@ -367,6 +375,10 @@ pub trait VfsiExt: Vfsi {
 
     /// Create a tree with explicit destination policy and limits.
     ///
+    /// Review [`crate::TreeCreateMode`] before choosing a policy. In particular,
+    /// `Replace` clears the root before writing on backends without exchange.
+    /// See [`Self::create_tree_each_with`] for per-entry errors and cancellation.
+    ///
     /// ```
     /// use vfsi_core::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt, VResult};
     /// fn install(fs: &impl VfsiExt) -> VResult<()> {
@@ -404,7 +416,13 @@ pub trait VfsiExt: Vfsi {
         tree::create(self, root.as_ref(), entries, options, true)
     }
 
-    /// Start incremental creation. Finish each file explicitly to observe close errors.
+    /// Write entries as they arrive and finish the tree explicitly.
+    ///
+    /// [`TreeWriter::add`](crate::TreeWriter::add) consumes one complete entry.
+    /// For incremental output, call [`TreeWriter::create_file`](crate::TreeWriter::create_file),
+    /// write the chunks and call [`TreeFile::finish`](crate::TreeFile::finish).
+    /// See [`TreeWriter`](crate::TreeWriter) for a complete example.
+    ///
     /// Atomic requires a missing root. Only [TreeWriter::finish](crate::TreeWriter::finish)
     /// publishes it. Dropping an unfinished writer attempts to clean up the staging tree.
     /// Replace stages the entire directory on Linux POSIX and io_uring. Backends

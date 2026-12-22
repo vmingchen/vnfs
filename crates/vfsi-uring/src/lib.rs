@@ -20,6 +20,42 @@
 //!
 //! Ring setup failures (including sandbox/seccomp restrictions) are returned;
 //! there is no silent fallback to a different backend.
+//!
+//! # Write a directory tree
+//!
+//! Use [`VfsiExt::create_tree`] for a batch of [`api::TreeEntry`] values or
+//! [`VfsiExt::tree_writer`] to supply entries one at a time.
+//! Reuse a client from [`new()`] or [`Options::build`]. A single file is written
+//! sequentially. Use a batch for independent files that can be written together.
+//!
+//! This example streams a reader into a new tree on Linux. The root must be
+//! absent and the filesystem must support atomic no-replace rename.
+//!
+//! ```no_run
+//! use std::io::{self, Read};
+//! use vfsi_uring::api::{TreeCreateMode, TreeOptions};
+//! use vfsi_uring::VfsiExt;
+//!
+//! fn unpack(mut input: impl Read) -> io::Result<()> {
+//!     let fs = vfsi_uring::new()?;
+//!     let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
+//!     let mut tree = fs.tree_writer("unpacked", options)?;
+//!     tree.write("version", b"1")?;
+//!     let mut file = tree.create_file("docs/data.bin")?;
+//!     io::copy(&mut input, &mut file)?;
+//!     file.finish()?;
+//!     tree.finish()
+//! }
+//! ```
+//!
+//! [`api::TreeWriter::add`] accepts a complete entry and closes any file it
+//! opens. With [`api::TreeWriter::create_file`], call [`api::TreeFile::finish`]
+//! yourself before supplying the next entry. Then call [`api::TreeWriter::finish`]
+//! to publish the staged tree. Neither operation requests a storage barrier.
+//!
+//! [`api::TreeOptions`] defaults to [`api::TreeCreateMode::Merge`], which
+//! publishes files individually. On Linux, [`api::TreeCreateMode::Replace`]
+//! stages the entire tree and exchanges it with an existing directory.
 #![cfg(target_os = "linux")]
 
 pub use vfsi_core::{ScalarExt, Vfsi, VfsiExt, api, native_status, transport_kind};
@@ -121,6 +157,8 @@ pub use engine::{Stats, Telemetry};
 pub type Client = FsClient<vfsi_posix::PosixBackend>;
 
 /// Create a ring with default limits. Setup failures are returned directly.
+/// Keep the client in a local variable when using [`VfsiExt::tree_writer`].
+/// See the [tree writing example](index.html#write-a-directory-tree).
 pub fn new() -> IoResult<Client> {
     Options::default().build()
 }

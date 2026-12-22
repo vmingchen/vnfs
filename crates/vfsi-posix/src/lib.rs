@@ -6,6 +6,7 @@
 //!
 //! For generic [`Vfsi`] code, retained handles or custom limits, use
 //! [`local()`]. The [`api`] module provides request and result types.
+//!
 //! Backend implementers can use [`backend()`] for a rooted namespace.
 //!
 //! A positive short read is progress, not proof of EOF. Local reads report EOF
@@ -13,6 +14,44 @@
 //! Writes are buffered and report `stable = false`; request durability explicitly
 //! with `Vfsi::vfsync_each`.
 //!
+//! # Write a directory tree
+//!
+//! Use [`VfsiExt::create_tree`] for a batch of [`api::TreeEntry`] values or
+//! [`VfsiExt::tree_writer`] to supply entries one at a time.
+//! Keep the [`local()`] client alive for the lifetime of the writer.
+//!
+//! This example streams a reader into a new tree on Linux. The root must be
+//! absent and the filesystem must support atomic no-replace rename.
+//!
+//! ```no_run
+//! use std::io::{self, Read};
+//! use vfsi_posix::api::{TreeCreateMode, TreeOptions};
+//! use vfsi_posix::VfsiExt;
+//!
+//! fn unpack(mut input: impl Read) -> io::Result<()> {
+//!     let fs = vfsi_posix::local();
+//!     let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
+//!     let mut tree = fs.tree_writer("unpacked", options)?;
+//!     tree.write("version", b"1")?;
+//!     let mut file = tree.create_file("docs/data.bin")?;
+//!     io::copy(&mut input, &mut file)?;
+//!     file.finish()?;
+//!     tree.finish()
+//! }
+//! ```
+//!
+//! [`api::TreeWriter::add`] accepts a complete entry and closes any file it
+//! opens. With [`api::TreeWriter::create_file`], call [`api::TreeFile::finish`]
+//! yourself before supplying the next entry. Then call [`api::TreeWriter::finish`]
+//! to publish the staged tree. Neither operation requests a storage barrier.
+//!
+//! [`api::TreeOptions`] defaults to [`api::TreeCreateMode::Merge`], which
+//! publishes files individually. On Linux, [`api::TreeCreateMode::Replace`]
+//! stages the entire tree and exchanges it with an existing directory.
+//!
+//! On other Unix systems, opening a `Replace` writer clears the destination
+//! immediately. Publishing a new file in merge modes or a new tree in atomic
+//! mode can fail with `Unsupported` because no-replace rename is unavailable.
 
 pub use vfsi_core::{ScalarExt, Vfsi, VfsiExt, api, native_status, transport_kind};
 pub use vfsi_sync::FsClient;

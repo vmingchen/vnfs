@@ -1,11 +1,39 @@
 #![cfg(all(feature = "auto", target_os = "linux"))]
 
 use vnfs::ScalarExt;
+use vnfs::directory::{TreeCreateMode, TreeEntry, TreeOptions};
 use vnfs::error::ErrorKind;
 use vnfs::files::Vfsi;
 use vnfs::files::VfsiExt;
 use vnfs::helpers::TreeBuilder;
 use vnfs::posix::Posix;
+
+#[test]
+fn public_tree_writer_publishes_the_complete_tree_at_finish() {
+    use std::io::Write;
+
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    let root = temp.path().join("release");
+    fs.create_tree("source", [TreeEntry::file("data", b"sample")])
+        .unwrap();
+
+    let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
+    let mut tree = fs.tree_writer("release", options).unwrap();
+    tree.add(TreeEntry::copy("docs/data", "source/data"))
+        .unwrap();
+    let mut file = tree.create_file("manifest").unwrap();
+    writeln!(file, "docs/data").unwrap();
+    file.finish().unwrap();
+    assert!(!root.try_exists().unwrap());
+
+    tree.finish().unwrap();
+    assert_eq!(std::fs::read(root.join("docs/data")).unwrap(), b"sample");
+    assert_eq!(
+        std::fs::read(root.join("manifest")).unwrap(),
+        b"docs/data\n"
+    );
+}
 
 #[test]
 fn duplicate_directories_do_not_consume_planned_entry_slots() {

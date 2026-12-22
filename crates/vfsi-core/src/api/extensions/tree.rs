@@ -14,7 +14,14 @@ use publication::Stage;
 mod sources;
 use sources::{Transfer, source_len, stream, transfer};
 
-/// A relative destination and its single-use content source. Directories may follow children.
+/// A relative destination and its single-use content source.
+///
+/// Use [`Self::dir`] for empty directories. Missing parents are inferred,
+/// so a directory entry may follow its children.
+/// Use normal relative components such as `docs/index.html`. Empty components,
+/// trailing separators, components ending in a dot or space, colons and NULs
+/// are rejected. Both slash styles are checked for invalid components.
+///
 /// Source paths use the client's namespace. Keep sources stable and independent of output
 /// paths, including aliases. Only the destination is relative to the tree root.
 pub struct TreeEntry<'a> {
@@ -99,6 +106,13 @@ impl<'a> TreeEntry<'a> {
 }
 
 /// Destination policy for batch and streaming tree creation.
+///
+/// New files in merge modes and new roots in [`Self::Atomic`] require
+/// [`Capabilities::RENAME_NOREPLACE`](crate::Capabilities::RENAME_NOREPLACE).
+/// Backends such as direct NFS and SMB can return [`ErrorKind::Unsupported`]
+/// at publication, after consuming input. [`Self::Replace`] without
+/// [`Capabilities::RENAME_EXCHANGE`](crate::Capabilities::RENAME_EXCHANGE)
+/// clears an existing directory before writing any entries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TreeCreateMode {
@@ -129,8 +143,10 @@ pub enum TreeCreateMode {
 /// its ancestors must be trusted. Existing directories below it are checked
 /// without following the final link. Path checks and opens are separate operations:
 /// use a private, stable destination. This is **not** a sandbox for hostile archives
-/// or concurrent namespace changes. Atomic and exchange-capable Replace stage the entire tree. Publication
-/// does not imply durability. A crash or ambiguous rename may leave a staging name.
+/// or concurrent namespace changes.
+///
+/// [`TreeCreateMode`] controls when readers see changes. A crash or ambiguous
+/// rename may leave a staging name. Publication does not imply durability.
 #[derive(Debug, Clone, Copy)]
 pub struct TreeOptions {
     mode: TreeCreateMode,
@@ -175,7 +191,8 @@ impl TreeOptions {
         self
     }
     /// Limit cumulative file contents, including logical sizes of copies and moves.
-    /// Known sizes are reserved before streaming readers consume the remaining budget.
+    /// A batch reserves known sizes before readers share the remainder.
+    /// A [`TreeWriter`] charges entries in the order supplied.
     pub const fn with_max_bytes(mut self, n: u64) -> Self {
         self.bytes = n;
         self
@@ -547,7 +564,36 @@ enum WriterState {
     Retry(PathBuf),
 }
 
-/// Incremental tree creation. Retains entry names and reuses a 64 KiB reader buffer.
+/// Write a directory tree one entry at a time with [`VfsiExt::tree_writer`](crate::VfsiExt::tree_writer).
+///
+/// Use [`Self::write`] for bytes, [`Self::add`] for any [`TreeEntry`], or
+/// [`Self::create_file`] for a producer that writes chunks. The writer retains
+/// entry names for duplicate checks and reuses a 64 KiB buffer for readers.
+/// For a known batch, [`VfsiExt::create_tree`](crate::VfsiExt::create_tree)
+/// can group independent operations.
+///
+/// Finish each [`TreeFile`] before adding another entry. Then call [`Self::finish`]
+/// even for an empty tree. Dropping a writer attempts to discard staged work.
+/// Changes already visible at the destination remain in place.
+///
+/// This example requires a missing root and atomic no-replace rename.
+///
+/// ```
+/// use std::io::{self, Write};
+/// use vfsi_core::{TreeCreateMode, TreeOptions, VfsiExt};
+///
+/// fn report(fs: &impl VfsiExt) -> io::Result<()> {
+///     let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
+///     let mut tree = fs.tree_writer("report", options)?;
+///     tree.write("title", b"Results")?;
+///     let mut file = tree.create_file("rows.csv")?;
+///     for row in 0..10 {
+///         writeln!(file, "{row},ok")?;
+///     }
+///     file.finish()?;
+///     tree.finish()
+/// }
+/// ```
 #[must_use = "finish the tree to check for unfinished files"]
 pub struct TreeWriter<'a, F: Vfsi + ?Sized> {
     fs: &'a F,
@@ -756,8 +802,11 @@ impl<'a, F: Vfsi + ?Sized> TreeWriter<'a, F> {
             failed: false,
         })
     }
-    /// Publish a staged tree, or check that every opened file was finished.
-    /// Any failed entry prevents whole-tree publication. This does not fsync.
+    /// Publish a staged tree or check that no file remains unfinished.
+    ///
+    /// Any failed entry prevents whole-tree publication. In direct modes, check
+    /// every entry result as well. This call does not repeat earlier errors or
+    /// sync data to stable storage.
     pub fn finish(self) -> IoResult<()> {
         if !matches!(self.state, WriterState::Ready) {
             Err(unfinished())
@@ -770,7 +819,12 @@ fn unfinished() -> Error {
     Error::other("tree file failed or was not finished")
 }
 
-/// An unbuffered, sequential file. Writes borrow the supplied chunk directly.
+/// An unbuffered, sequential [`Write`] sink from [`TreeWriter::create_file`].
+///
+/// Writes borrow the supplied chunk directly. [`Write::flush`] checks for
+/// prior write errors. Only [`Self::finish`] reports close and publication
+/// errors for this file. Neither operation requests a storage barrier.
+///
 /// A rejected interruption can be retried. Other failures leave the file
 /// unfinished, since partial progress is possible.
 #[must_use = "call finish to check the close result"]
@@ -795,7 +849,11 @@ impl<F: Vfsi + ?Sized> TreeFile<'_, F> {
             *self.state = WriterState::Retry(std::mem::take(&mut self.path));
         }
     }
-    /// Close and publish the file in merge modes. Dropping alone leaves the tree unfinished.
+    /// Close the file and publish it in merge modes.
+    ///
+    /// For a staged tree the file stays inside the staging directory until
+    /// [`TreeWriter::finish`]. Dropping a file without finishing it leaves
+    /// the writer unfinished. See [`TreeWriter::create_file`] for retry rules.
     pub fn finish(mut self) -> IoResult<()> {
         self.fs
             .vclose([self.file.take().unwrap()])

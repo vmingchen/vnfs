@@ -1,7 +1,9 @@
 //! Protocol-neutral vectorized filesystem contracts for the VFSI workspace.
 //!
 //! [`Vfsi`] provides native vector execution. [`VfsiExt`] adds batch helpers
-//! and traversal. Import [`ScalarExt`] explicitly for single-file operations.
+//! and traversal. Use [`VfsiExt::create_tree`] to batch [`TreeEntry`] values or
+//! [`VfsiExt::tree_writer`] to stream a tree. [`TreeCreateMode`] controls publication.
+//! Import [`ScalarExt`] explicitly for single-file operations.
 //! Portable requests, results, options, and imports live in [`api`].
 //! No filesystem backend, RPC library, or async runtime is required.
 //! The `vnfs` crate supplies NFS clients and re-exports these same contracts.

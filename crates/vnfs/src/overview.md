@@ -73,6 +73,14 @@ and call `read`. A single root can drive a whole traversal, so `tree`, `walk`,
 | Create hard links | [`vhard_link`](VfsiExt::vhard_link) | [`hard_link`](ScalarExt::hard_link) |
 | Query filesystem capacity and limits | [`vfilesystem_stats`](VfsiExt::vfilesystem_stats) | [`filesystem_stats`](ScalarExt::filesystem_stats) |
 
+### Create a directory tree
+
+Use [`VfsiExt::create_tree`] to batch [`directory::TreeEntry`] values or
+[`VfsiExt::tree_writer`] when entries arrive one at a time. Both create missing
+parents. [Choose a publication mode](directory/index.html#creating-a-tree)
+before writing. The default merge needs atomic no-replace rename for new files.
+On direct NFS, use [`helpers::TreeBuilder`] for a fresh tree of in-memory files.
+
 ### Reading method names
 
 | Pattern | Meaning | Example |
@@ -132,8 +140,7 @@ Use [`chunk.eof`](files::StreamChunk::eof) to finish processing each file
 as soon as its last bytes arrive.
 
 For [ranges on open handles](files/index.html#open-handles), use
-[`VfsiExt::vread_ops`] and [`VfsiExt::vwrite_ops`]. To create a new
-directory tree, use [`helpers::TreeBuilder`](helpers/index.html#treebuilder).
+[`VfsiExt::vread_ops`] and [`VfsiExt::vwrite_ops`].
 To connect through a Linux NFS mount, use
 [`Nfs::from_mount`](nfs/index.html#existing-mounts).
 

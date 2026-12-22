@@ -21,11 +21,14 @@ Pass the same options to `create_tree_with`, `create_tree_each_with`, or
 | `MergeOverwrite` | Reuse or create | Atomically replace existing regular files for byte and reader entries |
 | `Replace` | Replace all contents | Linux POSIX and io_uring publish the whole tree atomically. Other backends clear the root and write directly. |
 
-`Atomic` builds a temporary sibling directory. It replaces the former
-`CreateNew` mode. A writer publishes only on successful `finish()`. A failed
-entry cancels the entire publication. Dropping the writer attempts cleanup.
-Missing ancestor directories can remain. Use copy instead of a consuming
-rename in this mode so an aborted build preserves every source.
+Check `Capabilities::RENAME_NOREPLACE` before relying on these examples.
+Direct NFS and SMB lack the no-replace rename needed to publish new files
+in merge modes and whole trees in atomic mode.
+
+`Atomic` builds a temporary sibling directory. A writer publishes it only
+on successful `finish()`. A failed entry cancels publication. Dropping the
+writer attempts cleanup. Newly created ancestors can remain. Use copy
+instead of a consuming rename so an aborted build preserves every source.
 
 Merge modes use temporary sibling files. `MergeOverwrite` rejects links and
 directories. Replacement changes file identity and may change permissions.
@@ -80,7 +83,7 @@ while independent siblings can succeed. Neither method rolls back earlier work.
 Pass an array, vector or iterator **by value**. A manifest owns its entries,
 so a reader may borrow a stream or own it. The planner collects the entries
 before running any writes. It borrows byte slices and streams one reader at a
-time through a reusable 64 KiB buffer. Use `tree_writer().add(...)` to supply
+time through a reusable 64 KiB buffer. Use `TreeWriter::add` to supply
 one entry at a time when an archive only allows one live reader.
 
 Destinations are relative to the tree root. Copy and rename sources are

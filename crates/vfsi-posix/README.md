@@ -5,19 +5,6 @@ Call the functions directly with the same paths you would pass to `std::fs`.
 
 [API documentation](https://docs.rs/vfsi-posix/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-posix)
 
-## Replace a directory on Linux
-
-Use `TreeOptions::new().with_mode(TreeCreateMode::Replace)` with
-`create_tree_with` or `tree_writer`. The client builds a sibling directory and
-publishes it at batch completion or writer `finish()`. An existing directory
-uses Linux `renameat2(RENAME_EXCHANGE)`. A missing destination uses
-`RENAME_NOREPLACE`. A rejected exchange leaves the existing directory intact.
-Cleanup of the old tree is best effort after a successful swap.
-
-Use a stable, trusted parent directory and plan for both trees to exist
-simultaneously. The new root has a new identity. Consuming rename entries
-are rejected during whole-tree staging. On non-Linux POSIX systems, `Replace` clears the destination and writes directly.
-
 ## Read two files from the current directory
 
 ```sh
@@ -40,6 +27,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Run the example in a directory containing both files.
 Results follow input order. Use `fs::vread_each` to keep successful reads
 when another file is missing.
+
+## Write a directory tree
+
+Tree creation was added after 0.8.4. To try it from a checkout, use
+`cargo add --path /path/to/vnfs/crates/vfsi-posix`.
+
+Use `create_tree` for a known batch or `tree_writer` when entries arrive
+one at a time. The writer borrows the client, so bind `local()` to a
+variable before calling `tree_writer`.
+
+The following Linux example creates a new `report` directory. If the name
+already exists, publication fails without replacing it. Run it from a
+trusted, writable directory on a filesystem with no-replace rename.
+
+```rust,no_run
+use std::io::{self, Write};
+use vfsi_posix::api::{TreeCreateMode, TreeEntry, TreeOptions};
+use vfsi_posix::VfsiExt;
+
+fn main() -> io::Result<()> {
+    let fs = vfsi_posix::local();
+    let options = TreeOptions::new()
+        .with_mode(TreeCreateMode::Atomic)
+        .with_max_bytes(64 * 1024 * 1024);
+    let mut tree = fs.tree_writer("report", options)?;
+    tree.mkdir("images")?;
+    tree.write("docs/title", b"Summary")?;
+    tree.add(TreeEntry::reader("notes", &b"Draft"[..]))?;
+
+    let mut file = tree.create_file("rows.csv")?;
+    writeln!(file, "id,value")?;
+    writeln!(file, "1,42")?;
+    file.finish()?;
+    tree.finish()
+}
+```
+
+Entry names are relative to `report`. Missing parents such as `docs` are
+created automatically. Use `write` for a complete byte slice, `add` to read
+a stream through EOF, and `create_file` to write chunks as you generate
+them. The byte limit applies across all files.
+
+For existing files, pass `TreeEntry::copy(destination, source)` or
+`TreeEntry::rename(destination, source)` to `add`. Only the destination
+is relative to the tree root. A relative source uses the process working
+directory. Keep sources separate from outputs.
+
+Finish each open file to check close errors before starting the next entry.
+Finish the writer to publish the staged tree. Dropping it attempts cleanup.
+Neither call guarantees crash durability. If publication has an unknown
+outcome, inspect the destination before retrying.
+
+### Choose a Linux destination policy
+
+| `TreeCreateMode` | Effect |
+| --- | --- |
+| `Merge` (default) | Reuse directories and publish each finished file separately. Existing names are preserved. |
+| `MergeOverwrite` | Also replace regular files for byte, reader and streamed writes. Copies and moves still need unused names. |
+| `Atomic` | Publish the entire tree at a new name with `RENAME_NOREPLACE`. |
+| `Replace` | Exchange a staged sibling with the existing directory using `RENAME_EXCHANGE`, or publish a new root if absent. |
+
+Keep the parent stable and allow space for both trees during staging.
+`Atomic` and staged `Replace` reject `TreeEntry::rename` because it consumes
+the source. A rejected exchange leaves the original directory intact.
+Cleanup of a displaced tree is best effort.
+
+**Other Unix systems.** This backend lacks no-replace rename outside Linux.
+Publishing a new file in either merge mode or a whole tree in `Atomic`
+mode can return `Unsupported`. Opening a `Replace` writer clears the root
+immediately and writes directly. A failure can leave a partial tree.
 
 ## Paths and handles
 

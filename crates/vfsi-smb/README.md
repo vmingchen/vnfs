@@ -47,6 +47,17 @@ create, use, and drop the client inside a blocking worker such as
 Enable the `server-copy` feature to let the server copy file data when
 supported. The default build copies through the client.
 
+## Creating a directory tree
+
+Use `VfsiExt::create_tree_with` for a batch or `VfsiExt::tree_writer` for
+incremental input. Import `TreeEntry`, `TreeOptions` and `TreeCreateMode` from
+`vfsi_smb::api`. This backend lacks the no-replace rename needed to publish
+new files in merge modes and whole trees in atomic mode.
+
+Use `Replace` only for a disposable destination. Opening the writer clears
+an existing root immediately. A failure can leave a partial tree. Finish
+each open file, then call `finish()` on the writer.
+
 ## Path and permission semantics
 
 Paths must be valid UTF-8. Non-UTF-8 paths return `EILSEQ`. The server

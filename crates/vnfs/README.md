@@ -127,6 +127,20 @@ Import `vnfs::VfsiExt` for helpers such as `vread` and `vnfs::Vfsi` for
 the underlying vector operations. Both are in `vnfs::prelude::*`. See the
 [compiled examples][examples] and [API overview][api].
 
+## Create a directory tree
+
+The `VfsiExt` tree creation methods were added after vnfs 0.0.55.
+
+Use `VfsiExt::create_tree` for a batch of files and directories. Use
+`VfsiExt::tree_writer` for an archive or generated data that arrives one
+entry at a time. Import `TreeEntry`, `TreeOptions` and `TreeCreateMode` from
+`vnfs::directory`. Finish each open file, then finish the writer.
+
+The default merge needs atomic no-replace rename to publish new files.
+For a fresh tree of in-memory files on direct NFS, use `helpers::TreeBuilder`.
+On that backend, `Replace` clears an existing tree as soon as the writer opens.
+See the [examples and destination policies](https://github.com/vmingchen/vnfs/blob/main/crates/vnfs/src/guides/create_tree.md).
+
 ## Small-file benchmark
 
 The [benchmark driver][benchmark] compares the public Rust API with

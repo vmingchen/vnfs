@@ -1,6 +1,8 @@
 //! Create directory trees, copy or move files, and summarize directory contents.
 //!
-//! Start with [`TreeBuilder`] to create a tree, [`copy_items`] or [`move_items`]
+//! Use [`TreeBuilder`] for a new root with in-memory files. For readers, copies
+//! or incremental writes, see [tree creation](../directory/index.html#creating-a-tree).
+//! Use [`copy_items`] or [`move_items`]
 //! to transfer existing paths, and [`tree_stats`] to count files and bytes.
 //! These helpers batch independent operations where possible. An error can
 //! leave completed changes in place.

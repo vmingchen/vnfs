@@ -2,6 +2,12 @@
 //!
 //! Wrap a connected NFS backend in [`FsClient`] to use [`Vfsi`] and [`VfsiExt`].
 //! The [`api`] module provides portable requests, options, results, and errors.
+//!
+//! [`VfsiExt::tree_writer`] and [`VfsiExt::create_tree`] default to
+//! [`api::TreeCreateMode::Merge`]. This backend lacks atomic no-replace rename,
+//! so publishing a new file in either merge mode or a tree in atomic mode
+//! can fail with `Unsupported`. [`api::TreeCreateMode::Replace`] clears an
+//! existing root immediately and writes directly. Use a disposable root.
 
 pub use vfsi_core::{ScalarExt, Vfsi, VfsiExt, api, native_status, transport_kind};
 pub use vfsi_sync::FsClient;

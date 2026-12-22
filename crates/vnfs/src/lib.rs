@@ -93,7 +93,7 @@ pub mod files {
     };
 }
 
-/// List directories, select metadata, and walk trees.
+/// List directories, select metadata, and read or create trees.
 ///
 /// Use [`ScalarExt::list`] or [`VfsiExt::vlist`] for immediate children.
 /// Use [`VfsiExt::tree`] or [`VfsiExt::vtree`] to collect recursive listings.
@@ -103,6 +103,10 @@ pub mod files {
 /// Pass an [`Attributes`] mask to [`ScalarExt::list_with`]
 /// or [`VfsiExt::tree_with`] to request metadata with each entry.
 /// Use [`directory::ListDirOptions`] to also set limits or require fields.
+///
+/// Write a tree with [`VfsiExt::create_tree`] or [`VfsiExt::tree_writer`].
+/// [`directory::TreeOptions`] selects the [`directory::TreeCreateMode`] and limits.
+#[doc = include_str!("guides/create_tree.md")]
 #[cfg_attr(
     feature = "nfs",
     doc = "\n\n## Runnable example\n\nBatch directory metadata or visit a tree incrementally.\n"
@@ -113,8 +117,8 @@ pub mod directory {
     pub use vfsi_core::api::{
         AttrsOptions, CreateDirOp, CursorListing, DepthLimit, DirHandle, DirectoryCursor,
         DirectoryListing, DirectoryPage, ListDirControl, ListDirOptions, RemoveMode, RemoveOptions,
-        RenameMode, SetAttrs, SetAttrsOp, TraversalCompletion, WalkControl, WalkEvent,
-        WalkEventKind, WalkOptions,
+        RenameMode, SetAttrs, SetAttrsOp, TraversalCompletion, TreeCreateMode, TreeEntry, TreeFile,
+        TreeOptions, TreeWriter, WalkControl, WalkEvent, WalkEventKind, WalkOptions,
     };
     pub use vfsi_core::{
         AttrMask as Attributes, Attrs, DirEntry, FsObjId, Permissions, VfType as FileType,

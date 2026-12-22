@@ -61,6 +61,12 @@ round-trip latency, it used **81 vs. 4,668 RPCs** and took **157 ms vs. 5.75 s**
 compared with the same binary over a kernel NFS mount. The kernel was faster
 on a single flat directory.
 
+## Create a directory tree
+
+Batch known entries with `VfsiExt::create_tree` or stream entries through
+`VfsiExt::tree_writer`. For a fresh tree of in-memory files on direct NFS,
+use `vnfs::helpers::TreeBuilder`. See [tree creation and publication modes](crates/vnfs/src/guides/create_tree.md).
+
 ## Libraries and ports
 
 - [Rust](crates/vnfs/) · NFSv4.1 and NFSv4.2, with local executors and a

@@ -32,6 +32,17 @@ start at the configured export root. `FsClient` and `VfsiExt` come with
 `vfsi-nfs`. Use `vread_each` if you want to keep the contents of one file
 when the other is missing.
 
+## Creating a directory tree
+
+Use `VfsiExt::create_tree_with` for a batch or `VfsiExt::tree_writer` for
+incremental input. Import `TreeEntry`, `TreeOptions` and `TreeCreateMode` from
+`vfsi_nfs::api`. This backend lacks the no-replace rename needed to publish
+new files in merge modes and whole trees in atomic mode.
+
+Use `Replace` only for a disposable destination. Opening the writer clears
+an existing root immediately. A failure can leave a partial tree. Finish
+each open file, then call `finish()` on the writer.
+
 ## Build requirements
 
 The default `ffi` feature builds the native RPC and NFS dependencies on Linux.

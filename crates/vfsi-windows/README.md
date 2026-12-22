@@ -53,6 +53,17 @@ In a fresh project the manifest succeeds and `optional.txt` reports a missing fi
 
 `vread` reports a batch error with an optional input index. With `vread_each`, the outer `?` handles batch failure and each inner result belongs to one input. Use `vstream` for data that may exceed the whole-file read budget.
 
+## Create a directory tree
+
+Use `VfsiExt::create_tree` for a batch or `VfsiExt::tree_writer` for entries
+that arrive one at a time. Import `TreeEntry`, `TreeOptions` and `TreeCreateMode`
+from `api`. Choose distinct names even after case folding.
+
+The default `Merge` preserves existing files. Use `Atomic` to publish a
+new root when the writer finishes. Windows lacks directory exchange, so
+opening a `Replace` writer clears the root immediately. Call `finish()` on
+each file opened with `create_file`, then on the writer.
+
 ## Write and flush
 
 `client.vwrite(&[("report.txt", "ready")])?` creates or overwrites a file. A batch can succeed partially. For positioned I/O, open handles with `vopen_ops` and keep using the same client. Check the byte counts from `vwrite_ops` and `vread_ops`. A successful buffered write does not guarantee durability. Use `vfsync` with `api::SyncMode::All` before `vclose` when you need an explicit flush.

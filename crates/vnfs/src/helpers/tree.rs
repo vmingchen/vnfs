@@ -29,6 +29,10 @@ struct Entry {
 
 /// Lazily create a fresh directory tree with vectorized directory and file I/O.
 ///
+/// Choose this helper for a new root on direct NFS. It creates files exclusively
+/// without a no-replace rename. For borrowed data, readers or incremental input,
+/// see [`crate::VfsiExt::create_tree`] and [`crate::VfsiExt::tree_writer`].
+///
 /// Relative entry paths must not contain `..`, a root/prefix, or NUL. File
 /// paths cannot end in `/` or `/.`. Missing parents are inferred, and sibling
 /// directories are created together, level by

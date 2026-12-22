@@ -6,6 +6,8 @@ pub type Local = FsClient<PosixBackend>;
 
 /// Obtain an independent handle owner without opening a directory.
 /// Use the same client for all operations on a given handle.
+/// Keep the client in a local variable when using [`VfsiExt::tree_writer`].
+/// See the [tree writing example](index.html#write-a-directory-tree).
 ///
 /// ```
 /// use vfsi_posix::{local, VfsiExt};
