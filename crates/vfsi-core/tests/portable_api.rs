@@ -1581,10 +1581,7 @@ fn shallow_collection_keeps_duplicate_empty_and_failed_roots_in_one_visit() {
         .vlist_each(&["/empty", "/tree", "/empty"], opts.with_max_entries(2))
         .unwrap();
     assert!(results[0].is_ok() && results[2].is_ok());
-    assert_eq!(
-        results[1].as_ref().unwrap_err().cause().raw_os_error(),
-        Some(libc::EFBIG)
-    );
+    assert_limit_error(results[1].as_ref().unwrap_err().cause());
     assert_eq!(fs.listings.get(), 2);
     let shallow = fs.vlist_each(&paths, opts.with_recursive(true)).unwrap();
     assert_eq!(shallow[0].as_ref().unwrap().entries.len(), 6);
@@ -1666,6 +1663,16 @@ fn directory_collection_rejects_incomplete_or_misassociated_pages() {
     }
 }
 
+fn assert_limit_error(error: &std::io::Error) {
+    assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+    assert_eq!(
+        vfsi_core::native_status(error),
+        Some(vfsi_core::StatusCode::Errno(libc::EFBIG as u32))
+    );
+    #[cfg(not(windows))]
+    assert_eq!(error.raw_os_error(), Some(libc::EFBIG));
+}
+
 #[test]
 fn directory_collection_bounds_entries_and_retained_paths() {
     let fs = tree_fs();
@@ -1673,7 +1680,7 @@ fn directory_collection_bounds_entries_and_retained_paths() {
         .vlist_with(&["/one", "/two"], ListDirOptions::new().with_max_entries(1))
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
-    assert_eq!(error.cause().raw_os_error(), Some(libc::EFBIG));
+    assert_limit_error(error.cause());
 
     let fs = tree_fs();
     let options = ListDirOptions::new().with_recursive(true);
@@ -1697,7 +1704,7 @@ fn directory_collection_bounds_entries_and_retained_paths() {
         .vtree_with(&["/tree"], options.with_max_path_bytes(path_bytes - 1))
         .unwrap_err();
     assert_eq!(error.index(), Some(0));
-    assert_eq!(error.cause().raw_os_error(), Some(libc::EFBIG));
+    assert_limit_error(error.cause());
 }
 
 #[test]

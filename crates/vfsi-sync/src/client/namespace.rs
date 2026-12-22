@@ -143,7 +143,7 @@ impl<F: VectorBackend> FsClient<F> {
             {
                 rejected.push((
                     index,
-                    vfsi_core::OpError::not_attempted(std::io::Error::from_raw_os_error(
+                    vfsi_core::OpError::not_attempted(vfsi_core::internal::errors::from_errno(
                         libc::ENOTDIR,
                     ))
                     .with_context("vcopy", to),

@@ -48,7 +48,7 @@ impl TraversalBudget {
 }
 
 fn limit_error() -> std::io::Error {
-    std::io::Error::from_raw_os_error(libc::EFBIG)
+    crate::internal::errors::file_too_large()
 }
 
 #[cfg(test)]

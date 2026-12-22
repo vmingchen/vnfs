@@ -160,13 +160,13 @@ fn create_tree_child<F: VectorBackend + ?Sized>(
             return Ok(None);
         }
         Ok(attrs) if attrs.ftype == VfType::Symlink => {}
-        Ok(_) => return Err(std::io::Error::from_raw_os_error(ERR_NOTDIR as i32)),
+        Ok(_) => return Err(vfsi_core::internal::errors::from_errno(ERR_NOTDIR as i32)),
         Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
         Err(error) => return Err(error),
     }
     let attrs = backend.stat_impl(path)?;
     if attrs.ftype != VfType::Directory {
-        return Err(std::io::Error::from_raw_os_error(ERR_NOTDIR as i32));
+        return Err(vfsi_core::internal::errors::from_errno(ERR_NOTDIR as i32));
     }
     Ok(directory_identity(&attrs))
 }

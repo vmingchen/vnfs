@@ -9,6 +9,7 @@
 VFSI batches filesystem operations to cut network round trips for small files
 and directory metadata. Connect directly to NFS from Rust, Python, or C without
 a kernel mount.
+For local files on Windows, [choose a native Rust backend](#choosing-a-windows-backend).
 
 The project builds on my FAST ’17 paper,
 [vNFS: Maximizing NFS Performance with Compounds and Vectorized I/O](https://www.usenix.org/conference/fast17/technical-sessions/presentation/chen).
@@ -65,6 +66,8 @@ on a single flat directory.
 - [Rust](crates/vnfs/) · NFSv4.1 and NFSv4.2, with local executors and a
   separate [SMB backend](crates/vfsi-smb/). Start with the
   [Rust API guide](docs/RUST_API.md) and [compiled examples](crates/vnfs/examples/).
+- [Native Windows](#choosing-a-windows-backend) · [vfsi-windows](crates/vfsi-windows/) for general file I/O and
+  [vfsi-ioring](crates/vfsi-ioring/) for Windows I/O Ring batches.
 - [Python](docs/PROJECT_ORGANIZATION.md) · [nfs4fs](adapters/nfs4fs/) for
   NFS, [vsmbfs](adapters/vsmbfs/) for SMB, and [vsmb](adapters/vsmb/)
   for direct SMB access.
@@ -75,10 +78,42 @@ Development, issues, and releases live in [vmingchen/vnfs](https://github.com/vm
 The [version manifest](ecosystem/versions.toml) records published packages and
 the four pinned application ports; see the [repository policy](docs/PROJECT_ORGANIZATION.md).
 
+## Choosing a Windows backend
+
+**Start with [vfsi-windows](crates/vfsi-windows/README.md)** for local file
+I/O. Both backends run natively on Windows with Rust 1.88 or newer, without
+WSL or an async runtime. Both return batch results in input order.
+
+| Choose | When to use it | Create a client |
+| --- | --- | --- |
+| [vfsi-windows](crates/vfsi-windows/README.md) | General file operations, small reads and writes, or deployment to machines without I/O Ring support. | `vfsi_windows::local()` |
+| [vfsi-ioring](crates/vfsi-ioring/README.md) | Windows 11 applications that batch independent positioned reads and writes or reuse registered 4 KiB buffers. | `vfsi_ioring::new()?` |
+
+Keep the ring client alive across batches to reuse its queue. The executable
+requires the Windows I/O Ring read API at load time. The client can use
+ordinary Windows calls if ring writes or flushes are unavailable. Benchmark
+your workload before switching, especially for small cached requests.
+
+### Try a batch in PowerShell
+
+From the checkout root, run the example for your chosen backend. Each writes
+two temporary files, flushes them, reads them back and prints `hello world`.
+
+```powershell
+cargo run --locked -p vfsi-windows --example windows_batch
+cargo run --locked -p vfsi-ioring --example ioring_batch
+```
+
+Both crates are unpublished. In your application's `Cargo.toml`, add only
+the chosen backend under `[dependencies]` using a path to the checkout.
+For example, use `vfsi-windows = { path = "C:/dev/vnfs/crates/vfsi-windows" }`.
+Each guide above includes a complete quick start and shows how to anchor
+file access to a directory with `rooted_client`.
+
 ## Project status
 
-VFSI is beta. The Rust API may change before 1.0. Native packages target
-Linux and expose synchronous APIs. Read-only NFS operations can recover
+VFSI is beta. The Rust API may change before 1.0. Local Rust backends support
+Linux and Windows through synchronous APIs. Read-only NFS operations can recover
 from transport and session failures. If a mutation loses its reply and its
 outcome is unknown, the client reports the uncertainty without replaying it.
 See [Using vNFS in an application](crates/vnfs/README.md#using-vnfs-in-an-application)

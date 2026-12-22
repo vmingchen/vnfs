@@ -18,6 +18,8 @@
 //! [`api::WriteOp`] and the native [`WriteOp`] share one operation definition;
 //! their offset types preserve positional versus cursor/append semantics.
 
+#[macro_use]
+mod flags;
 mod error;
 mod outcome;
 /// An I/O result for scalar calls and rejection before vector dispatch.

@@ -71,7 +71,7 @@ fn pruning_error(path: &Path) -> Error {
 
 fn limit_error(path: &Path) -> Error {
     crate::internal::errors::with_context(
-        std::io::Error::from_raw_os_error(libc::EFBIG),
+        crate::internal::errors::file_too_large(),
         "listdir",
         path,
     )
@@ -124,7 +124,7 @@ fn strict_root_attrs<F: Vfsi + ?Sized>(
         None => scan_child_attrs(fs, parent, name, options)?,
     };
     if crate::path::requires_directory(root) && !attrs.is_dir() {
-        return Err(Error::from_raw_os_error(libc::ENOTDIR));
+        return Err(crate::internal::errors::from_errno(libc::ENOTDIR));
     }
     attrs.require(options.required_fields())?;
     Ok(attrs)
@@ -155,7 +155,7 @@ fn scan_child_attrs<F: Vfsi + ?Sized>(
         Ok(ControlFlow::Continue(()))
     })
     .map_err(crate::IndexedError::into_cause)?;
-    found.ok_or_else(|| Error::from_raw_os_error(libc::ENOENT))
+    found.ok_or_else(|| crate::internal::errors::from_errno(libc::ENOENT))
 }
 
 pub(super) type Compare<'a> = dyn FnMut(&DirEntry, &DirEntry) -> std::cmp::Ordering + 'a;
@@ -221,7 +221,7 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
     if !include_root && !attrs.is_dir() && !(attrs.is_symlink() && presentation.follow_root_links())
     {
         return Err(crate::internal::errors::with_context(
-            std::io::Error::from_raw_os_error(libc::ENOTDIR),
+            crate::internal::errors::from_errno(libc::ENOTDIR),
             "listdir",
             root,
         ));
@@ -281,7 +281,7 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
                 if attrs.is_dir() {
                     event.kind = WalkEventKind::Enter;
                 } else if is_root && !include_root {
-                    return Err(Error::from_raw_os_error(libc::ENOTDIR));
+                    return Err(crate::internal::errors::from_errno(libc::ENOTDIR));
                 }
                 event.entry = DirEntry::new(path.to_owned(), attrs);
             }
@@ -298,7 +298,7 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
                     ancestors.truncate(event.depth);
                     if ancestors.contains(&id) {
                         return Err(crate::internal::errors::with_context(
-                            Error::from_raw_os_error(libc::ELOOP),
+                            crate::internal::errors::from_errno(libc::ELOOP),
                             "walk",
                             event.entry.path(),
                         ));
@@ -359,7 +359,10 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
                 )?;
                 if current.fs_obj_id() != Some(expected) {
                     return Err(crate::internal::errors::with_context(
+                        #[cfg(not(windows))]
                         Error::from_raw_os_error(libc::ESTALE),
+                        #[cfg(windows)]
+                        Error::other("directory identity changed"),
                         "walk",
                         path,
                     ));

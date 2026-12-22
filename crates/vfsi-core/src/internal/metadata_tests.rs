@@ -22,11 +22,15 @@ fn metadata_validation_rejects_reserved_ids_and_preserves_absent_times() {
 
 #[test]
 fn timestamp_normalization_handles_both_sides_of_epoch() {
+    let nanos = if cfg!(windows) { 100 } else { 123 };
     for (time, expected) in [
         (UNIX_EPOCH, (0, 0)),
-        (UNIX_EPOCH + Duration::new(7, 123), (7, 123)),
+        (UNIX_EPOCH + Duration::new(7, nanos), (7, nanos)),
         (UNIX_EPOCH - Duration::new(7, 0), (-7, 0)),
-        (UNIX_EPOCH - Duration::new(7, 123), (-8, 999_999_877)),
+        (
+            UNIX_EPOCH - Duration::new(7, nanos),
+            (-8, 1_000_000_000 - nanos),
+        ),
     ] {
         let op = SetAttrsOp::new("/file").accessed(time).modified(time);
         assert_eq!(validate_setattrs(&op).unwrap(), [Some(expected); 2]);

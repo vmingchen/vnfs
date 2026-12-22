@@ -1,13 +1,10 @@
 use crate::{Fd, FileOperand, VfOffset};
 use std::path::Path;
 
-#[bitfields::bitfield(u8)]
-struct NativeWriteFlags {
-    creation: bool,
-    truncate: bool,
-    #[bits(6)]
-    _reserved: u8,
-}
+packed_flags!(NativeWriteFlags, u8, 0,
+    creation set_creation 0,
+    truncate set_truncate 1,
+);
 
 /// A native write with owned or borrowed target and payload storage.
 /// Positioning is always [`VfOffset`], with packed create/truncate flags.
@@ -56,24 +53,24 @@ impl<T, D, O, P: Default> WriteRequest<T, D, O, P> {
 impl<T, D> WriteRequest<T, D, VfOffset, u8> {
     /// Whether the native path write creates a missing file.
     pub fn creates(&self) -> bool {
-        NativeWriteFlags::from_bits(self.flags).creation()
+        NativeWriteFlags(self.flags).creation()
     }
     /// Whether the native path write truncates before writing.
     pub fn truncates(&self) -> bool {
-        NativeWriteFlags::from_bits(self.flags).truncate()
+        NativeWriteFlags(self.flags).truncate()
     }
     /// Create a missing native path when executing this operation.
     pub fn with_creation(mut self) -> Self {
-        let mut flags = NativeWriteFlags::from_bits(self.flags);
+        let mut flags = NativeWriteFlags(self.flags);
         flags.set_creation(true);
-        self.flags = flags.into_bits();
+        self.flags = flags.0;
         self
     }
     /// Truncate a native path before writing, fused into the native write.
     pub fn with_truncate(mut self) -> Self {
-        let mut flags = NativeWriteFlags::from_bits(self.flags);
+        let mut flags = NativeWriteFlags(self.flags);
         flags.set_truncate(true);
-        self.flags = flags.into_bits();
+        self.flags = flags.0;
         self
     }
 }

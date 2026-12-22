@@ -1800,7 +1800,7 @@ fn create_or_check_directory(fs: &(impl Vfsi + ?Sized), path: &Path) -> IoResult
                 Ok(())
             } else {
                 Err(crate::internal::errors::with_context(
-                    std::io::Error::from_raw_os_error(crate::ERR_NOTDIR as i32),
+                    crate::internal::errors::from_errno(crate::ERR_NOTDIR as i32),
                     "create_dir_all",
                     path,
                 ))

@@ -167,13 +167,13 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
 ) -> crate::EachResult<DirectoryPage> {
     use crate::{OpError, internal::vec_result_slots};
     if paths.len() > MAX_OWNED_PAGE_INPUTS || paths.len() != cursors.len() {
-        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        return Err(crate::internal::errors::from_errno(libc::EINVAL));
     }
     if paths.is_empty() {
         return Ok(Vec::new());
     }
     if options.recursive() {
-        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        return Err(crate::internal::errors::from_errno(libc::EINVAL));
     }
     let fields = options.fields();
     let paths: Vec<_> = paths.iter().map(AsRef::as_ref).collect();
@@ -183,7 +183,7 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
         match cursor {
             Some(cursor) if cursor.path != *path || !Arc::ptr_eq(&cursor.owner, owner) => {
                 output[index] = Some(Err(OpError::not_attempted(
-                    std::io::Error::from_raw_os_error(libc::EBADF),
+                    crate::internal::errors::from_errno(libc::EBADF),
                 )
                 .with_context("vlist_pages_each", path)));
             }
@@ -193,7 +193,7 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
                     .is_some_and(|previous| !previous.contains(fields)) =>
             {
                 output[index] = Some(Err(OpError::not_attempted(
-                    std::io::Error::from_raw_os_error(libc::EINVAL),
+                    crate::internal::errors::from_errno(libc::EINVAL),
                 )
                 .with_context("vlist_pages_each", path)));
             }
@@ -279,13 +279,13 @@ pub fn native_directory_pages_with_cursors<P: AsRef<Path>>(
                     });
                     let Some(bytes) = bytes.filter(|&bytes| bytes <= remaining_bytes) else {
                         return Err(OpError::failed(
-                            std::io::Error::from_raw_os_error(libc::EFBIG),
+                            crate::internal::errors::file_too_large(),
                             None,
                         ));
                     };
                     if listing.entries.len() > remaining_entries {
                         return Err(OpError::failed(
-                            std::io::Error::from_raw_os_error(libc::EFBIG),
+                            crate::internal::errors::file_too_large(),
                             None,
                         ));
                     }
@@ -327,13 +327,13 @@ pub(super) fn fallback_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
 ) -> crate::EachResult<DirectoryPage> {
     use crate::{OpError, internal::vec_result_slots};
     if paths.len() > MAX_OWNED_PAGE_INPUTS || paths.len() != cursors.len() {
-        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        return Err(crate::internal::errors::from_errno(libc::EINVAL));
     }
     if paths.is_empty() {
         return Ok(Vec::new());
     }
     if options.recursive() {
-        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        return Err(crate::internal::errors::from_errno(libc::EINVAL));
     }
     let paths: Vec<_> = paths.iter().map(AsRef::as_ref).collect();
     let mut output: Vec<_> = (0..paths.len()).map(|_| None).collect();
@@ -341,7 +341,7 @@ pub(super) fn fallback_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
     for (index, cursor) in cursors.into_iter().enumerate() {
         if cursor.is_some() {
             output[index] = Some(Err(OpError::not_attempted(
-                std::io::Error::from_raw_os_error(libc::EBADF),
+                crate::internal::errors::from_errno(libc::EBADF),
             )
             .with_context("vlist_pages_each", paths[index])));
         } else {
@@ -384,9 +384,9 @@ pub(super) fn fallback_pages<F: Vfsi + ?Sized, P: AsRef<Path>>(
                 .try_fold(0usize, |total, entry| {
                     total.checked_add(entry.path().as_os_str().len())
                 })
-                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
+                .ok_or_else(crate::internal::errors::file_too_large)?;
             if listing.entries.len() > remaining_entries || bytes > remaining_bytes {
-                return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+                return Err(crate::internal::errors::file_too_large());
             }
             Ok(bytes)
         })();
@@ -504,7 +504,7 @@ pub(super) fn collect_directory<F: Vfsi + ?Sized>(
             .checked_sub(page.listing.entries.len())
             .ok_or_else(|| {
                 crate::internal::errors::with_context(
-                    std::io::Error::from_raw_os_error(libc::EFBIG),
+                    crate::internal::errors::file_too_large(),
                     "listdir",
                     path,
                 )
@@ -519,7 +519,7 @@ pub(super) fn collect_directory<F: Vfsi + ?Sized>(
             )
             .ok_or_else(|| {
                 crate::internal::errors::with_context(
-                    std::io::Error::from_raw_os_error(libc::EFBIG),
+                    crate::internal::errors::file_too_large(),
                     "listdir",
                     path,
                 )
@@ -701,7 +701,7 @@ mod tests {
             ListDirOptions::new().with_page_size(NonZeroUsize::MIN),
             |pending| {
                 if pending[0].0 == Path::new("/blocked") {
-                    return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+                    return Err(crate::internal::errors::from_errno(libc::EACCES));
                 }
                 Ok(1)
             },

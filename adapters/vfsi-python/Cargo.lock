@@ -1023,7 +1023,6 @@ dependencies = [
 name = "vfsi-core"
 version = "0.8.4"
 dependencies = [
- "bitfields",
  "bitflags",
  "libc",
 ]

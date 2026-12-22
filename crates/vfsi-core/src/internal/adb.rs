@@ -9,9 +9,9 @@ pub fn adb_layout(
     pattern: &Adb,
 ) -> IoResult<impl ExactSizeIterator<Item = Block> + DoubleEndedIterator> {
     if crate::path::requires_directory(&pattern.path) {
-        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        return Err(crate::internal::errors::from_errno(libc::ENOTDIR));
     }
-    let overflow = || std::io::Error::from_raw_os_error(libc::EOVERFLOW);
+    let overflow = || crate::internal::errors::from_errno(libc::EOVERFLOW);
     let pattern_len = u64::try_from(pattern.adb_pattern_data.len()).map_err(|_| overflow())?;
     if let Some(last) = pattern.adb_block_count.checked_sub(1) {
         let last = u64::try_from(last).map_err(|_| overflow())?;
@@ -59,7 +59,7 @@ mod tests {
             Err(error) => {
                 let _: &std::io::Error = &error;
                 assert_eq!(
-                    error.raw_os_error().expect("OS errno") as u32,
+                    crate::internal::errors::to_errno(&error) as u32,
                     libc::EOVERFLOW as u32
                 );
             }
@@ -78,7 +78,7 @@ mod tests {
                 Err(error) => {
                     let _: &std::io::Error = &error;
                     assert_eq!(
-                        error.raw_os_error().expect("OS errno") as u32,
+                        crate::internal::errors::to_errno(&error) as u32,
                         libc::EOVERFLOW as u32
                     );
                 }
@@ -135,7 +135,7 @@ mod tests {
             match adb_layout(&p) {
                 Ok(layout) => { prop_assert!(valid); prop_assert_eq!(layout.collect::<Vec<_>>(), expected); }
                 Err(error) => { prop_assert!(!valid); let _: &std::io::Error = &error;
-                    prop_assert_eq!(error.raw_os_error().expect("OS errno") as u32, libc::EOVERFLOW as u32); }
+                    prop_assert_eq!(crate::internal::errors::to_errno(&error) as u32, libc::EOVERFLOW as u32); }
             }
         }
     }

@@ -36,6 +36,8 @@ impl Error for Transport {}
 
 #[derive(Debug, Default)]
 struct Context {
+    #[cfg(windows)]
+    win32_kind: Option<io::ErrorKind>,
     native: Option<StatusCode>,
     transport: Option<TransportKind>,
     operation: Option<&'static str>,
@@ -74,6 +76,8 @@ impl Error for Context {
 
 #[derive(Debug)]
 struct SharedCause {
+    #[cfg(windows)]
+    win32_kind: Option<io::ErrorKind>,
     source: Arc<io::Error>,
     native: Option<StatusCode>,
     transport: Option<TransportKind>,
@@ -121,6 +125,37 @@ pub fn transport_kind(error: &io::Error) -> Option<TransportKind> {
         .and_then(|shared| shared.transport)
 }
 
+/// CRT errno values are not Win32 last-error codes. Preserve the portable
+/// errno for VFSI callers while giving Rust the correct failure category.
+pub fn from_errno(errno: i32) -> io::Error {
+    #[cfg(windows)]
+    {
+        use io::ErrorKind as K;
+        let kind = match errno {
+            libc::EACCES => K::PermissionDenied,
+            libc::EINTR => K::Interrupted,
+            libc::EFBIG => K::FileTooLarge,
+            libc::ENOENT => K::NotFound,
+            libc::ENOTDIR => K::NotADirectory,
+            libc::EISDIR => K::IsADirectory,
+            libc::EEXIST => K::AlreadyExists,
+            libc::ENOTEMPTY => K::DirectoryNotEmpty,
+            libc::EINVAL => K::InvalidInput,
+            libc::EBUSY => K::ResourceBusy,
+            libc::ENOSPC => K::StorageFull,
+            libc::EPIPE => K::BrokenPipe,
+            _ => K::Other,
+        };
+        io::Error::new(kind, NativeStatus(StatusCode::Errno(errno as u32)))
+    }
+    #[cfg(not(windows))]
+    io::Error::from_raw_os_error(errno)
+}
+
+pub fn file_too_large() -> io::Error {
+    from_errno(libc::EFBIG)
+}
+
 /// Construct a native failure without relabeling a protocol status as OS errno.
 pub fn from_status(status: StatusCode) -> io::Error {
     match status {
@@ -156,6 +191,8 @@ fn update_context(mut error: io::Error, update: impl FnOnce(&mut Context)) -> io
     }
     let kind = error.kind();
     let mut context = Context {
+        #[cfg(windows)]
+        win32_kind: win32_kind(&error),
         native: native_status(&error),
         transport: transport_kind(&error),
         ..Context::default()
@@ -249,8 +286,27 @@ pub fn message(error: &io::Error) -> Option<&str> {
     None
 }
 
+// The public native status preserves the original number. Keep its
+// provenance separately because Win32 and CRT numbers overlap.
+#[cfg(windows)]
+fn win32_kind(error: &io::Error) -> Option<io::ErrorKind> {
+    if error.raw_os_error().is_some() {
+        return Some(error.kind());
+    }
+    let payload = error.get_ref()?;
+    if let Some(c) = payload.downcast_ref::<Context>() {
+        return c.win32_kind;
+    }
+    payload.downcast_ref::<SharedCause>()?.win32_kind
+}
+
 /// Lossy errno translation for existing adapters, not a Rust cause contract.
 pub fn to_errno(error: &io::Error) -> i32 {
+    // Raw OS errors on Windows carry Win32 codes, not CRT errno values.
+    #[cfg(windows)]
+    if let Some(kind) = win32_kind(error) {
+        return errno_for(kind, None);
+    }
     errno_for(error.kind(), native_status(error))
 }
 
@@ -295,6 +351,13 @@ pub fn fanout(error: io::Error, count: usize) -> impl ExactSizeIterator<Item = i
                 .and_then(|e| e.downcast_ref::<NativeStatus>())
                 .map(|n| n.0)
         })
+        // Reconstructing a CRT payload through from_status would turn
+        // its numeric value into a Win32 last-error code.
+        .filter(|status| {
+            !cfg!(windows)
+                || error.raw_os_error().is_some()
+                || !matches!(status, StatusCode::Errno(_))
+        })
         .filter(|status| error.kind() == status_kind(*status))
     {
         Recipe::Native(native)
@@ -321,6 +384,8 @@ pub fn fanout(error: io::Error, count: usize) -> impl ExactSizeIterator<Item = i
         } => io::Error::new(
             source.kind(),
             SharedCause {
+                #[cfg(windows)]
+                win32_kind: win32_kind(source),
                 source: source.clone(),
                 native: *native,
                 transport: *transport,
@@ -336,6 +401,8 @@ pub fn suppress_interrupted(error: io::Error) -> io::Error {
         return error;
     }
     io::Error::other(Context {
+        #[cfg(windows)]
+        win32_kind: win32_kind(&error),
         native: native_status(&error),
         transport: transport_kind(&error),
         source: Some(error),
@@ -361,6 +428,8 @@ pub fn from_shared(source: &Arc<io::Error>) -> io::Error {
     io::Error::new(
         source.kind(),
         SharedCause {
+            #[cfg(windows)]
+            win32_kind: win32_kind(source),
             native: native_status(source),
             transport: transport_kind(source),
             source: source.clone(),

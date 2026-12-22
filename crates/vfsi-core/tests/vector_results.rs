@@ -67,8 +67,12 @@ fn owned_and_borrowed_read_prefixes_survive_errors() {
 #[test]
 fn native_cause_context_and_source_survive_normalization() {
     use std::error::Error;
+    #[cfg(windows)]
+    let denied = 5; // Win32 ERROR_ACCESS_DENIED
+    #[cfg(not(windows))]
+    let denied = libc::EACCES;
     let cause = vfsi_core::internal::errors::with_context(
-        std::io::Error::from_raw_os_error(libc::EACCES),
+        std::io::Error::from_raw_os_error(denied),
         "vread",
         "/file",
     );
@@ -83,7 +87,7 @@ fn native_cause_context_and_source_survive_normalization() {
     );
     assert_eq!(
         vfsi_core::native_status(error.cause()),
-        Some(vfsi_core::StatusCode::Errno(libc::EACCES as u32))
+        Some(vfsi_core::StatusCode::Errno(denied as u32))
     );
     assert!(error.source().unwrap().source().is_some());
     let selected = vfsi_core::IndexedError::at(2, error.into_cause());

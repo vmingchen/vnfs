@@ -164,7 +164,7 @@ fn copy_handles<F: VectorBackend + ?Sized>(
                 if result.bytes_written == 0 {
                     return Err(IndexedError::at(
                         active[slot],
-                        std::io::Error::from_raw_os_error(libc::EIO),
+                        vfsi_core::internal::errors::from_errno(libc::EIO),
                     ));
                 }
                 let sent = sent + result.bytes_written;

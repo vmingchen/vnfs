@@ -105,7 +105,7 @@ pub fn stream_cohorts<F: Vfsi, P: AsRef<Path>>(
     }
     let memory = fs.limits().max_read_bytes();
     if memory == 0 {
-        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+        return Err(vfsi_core::internal::errors::file_too_large());
     }
     let chunk = options.chunk_size().min(memory);
     let capacity = (memory / chunk).clamp(1, 32);
@@ -172,7 +172,10 @@ pub fn stream_cohorts<F: Vfsi, P: AsRef<Path>>(
                 let Some(next) = offset.checked_add(data.len() as u64) else {
                     stream_error(
                         &mut output[index],
-                        OpError::failed(std::io::Error::from_raw_os_error(libc::EOVERFLOW), None),
+                        OpError::failed(
+                            vfsi_core::internal::errors::from_errno(libc::EOVERFLOW),
+                            None,
+                        ),
                         offset,
                     );
                     break;
@@ -360,9 +363,9 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
             && front.2 == 0
             && front.1.as_os_str().len() > budget.remaining_path_bytes()
         {
-            completed[owner] = Err(OpError::not_attempted(std::io::Error::from_raw_os_error(
-                libc::EFBIG,
-            ))
+            completed[owner] = Err(OpError::not_attempted(
+                vfsi_core::internal::errors::file_too_large(),
+            )
             .with_context("vector traversal", front.1.as_ref()));
             continue;
         }
@@ -587,7 +590,7 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
                             true,
                             OpError::failed(
                                 vfsi_core::internal::errors::with_context(
-                                    std::io::Error::from_raw_os_error(libc::EFBIG),
+                                    vfsi_core::internal::errors::file_too_large(),
                                     "visit_dirs",
                                     candidates[0].1.as_ref(),
                                 ),
@@ -1043,7 +1046,7 @@ mod traversal_tests {
                             match outcome {
                                 0 => Ok(std::ops::ControlFlow::Break(())),
                                 4 if callbacks == 2 => Ok(std::ops::ControlFlow::Break(())),
-                                1 => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+                                1 => Err(vfsi_core::internal::errors::from_errno(libc::EIO)),
                                 _ => Ok(std::ops::ControlFlow::Continue(())),
                             }
                         },

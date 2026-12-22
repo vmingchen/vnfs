@@ -203,7 +203,7 @@ pub fn insert_fd_unreserved<T>(
             return Ok(candidate);
         }
     }
-    Err(std::io::Error::from_raw_os_error(libc::EMFILE))
+    Err(crate::internal::errors::from_errno(libc::EMFILE))
 }
 
 // ---------------------------------------------------------------------------
@@ -274,7 +274,7 @@ impl FileOperand {
 
     /// Take ownership of a native path without copying its bytes.
     pub fn from_path_buf(path: PathBuf) -> FileOperand {
-        let base = if path.as_os_str().as_encoded_bytes().starts_with(b"/") {
+        let base = if path.has_root() {
             VfPathBase::Abs
         } else {
             VfPathBase::Cwd
@@ -1081,13 +1081,9 @@ bitflags::bitflags! {
     }
 }
 
-#[bitfields::bitfield(u8)]
-#[derive(PartialEq, Eq)]
-struct RemoveFlags {
-    continue_on_error: bool,
-    #[bits(7)]
-    _reserved: u8,
-}
+packed_flags!(RemoveFlags, u8, 0,
+    continue_on_error set_continue_on_error 0,
+);
 
 /// Removal policy for paths and directory trees.
 ///
@@ -1119,7 +1115,7 @@ impl Default for RemoveOptions {
     fn default() -> Self {
         Self {
             mode: crate::api::RemoveMode::Entry,
-            flags: RemoveFlags::new(),
+            flags: RemoveFlags(0),
             batch: None,
             parallelism: None,
             retries: 4,
@@ -1247,17 +1243,19 @@ pub struct FilesystemStats {
     flags: FilesystemStatsFlags,
 }
 
-#[bitfields::bitfield(u32)]
-#[derive(PartialEq, Eq)]
-struct FilesystemStatsFlags {
-    #[bits(15)]
-    present: u16,
-    read_only: bool,
-    no_set_id: bool,
-    #[bits(15)]
-    _reserved: u16,
-}
+packed_flags!(FilesystemStatsFlags, u32, 0,
+    read_only set_read_only 15,
+    no_set_id set_no_set_id 16,
+);
 
+impl FilesystemStatsFlags {
+    const fn present(self) -> u16 {
+        (self.0 & 0x7fff) as u16
+    }
+    fn set_present(&mut self, bits: u16) {
+        self.0 = (self.0 & !0x7fff) | u32::from(bits & 0x7fff);
+    }
+}
 // One presence bit per logical field. Unknown payloads are always zeroed so
 // derived equality is semantic and independent of a value's update history.
 macro_rules! filesystem_stat_field {
@@ -1542,14 +1540,9 @@ mod filesystem_stats_tests {
     }
 }
 
-#[bitfields::bitfield(u8)]
-#[derive(PartialEq, Eq)]
-struct CopyFlags {
-    #[bits(default = true)]
-    follow_source_symlinks: bool,
-    #[bits(7)]
-    _reserved: u8,
-}
+packed_flags!(CopyFlags, u8, 1,
+    follow_source_symlinks set_follow_source_symlinks 0,
+);
 
 /// Options for whole-file copies through [`crate::api::Vfsi::vcopy_each`].
 /// Source final symlinks are followed by default; ancestor symlinks use normal

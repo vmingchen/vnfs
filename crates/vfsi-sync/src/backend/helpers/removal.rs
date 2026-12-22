@@ -164,7 +164,7 @@ pub fn remove_paths_using<F: VectorBackend + ?Sized>(
         match result {
             Ok(()) if mode == RemoveMode::File && attrs.ftype == VfType::Directory => {
                 output[index] = Some(Err(OpError::not_attempted(
-                    std::io::Error::from_raw_os_error(vfsi_core::ERR_ISDIR as i32),
+                    vfsi_core::internal::errors::from_errno(vfsi_core::ERR_ISDIR as i32),
                 )));
             }
             Ok(())
@@ -174,7 +174,7 @@ pub fn remove_paths_using<F: VectorBackend + ?Sized>(
                 ) && attrs.ftype != VfType::Directory =>
             {
                 output[index] = Some(Err(OpError::not_attempted(
-                    std::io::Error::from_raw_os_error((ERR_NOTDIR) as i32),
+                    vfsi_core::internal::errors::from_errno((ERR_NOTDIR) as i32),
                 )));
             }
             Ok(()) => ready.push((index, attrs.ftype)),
@@ -351,7 +351,7 @@ pub fn vopen_dirs_impl_default<F: VectorBackend + ?Sized>(
                 Ok(VfDir::Path((*path).to_owned()))
             } else {
                 Err(OpError::failed(
-                    std::io::Error::from_raw_os_error((ERR_NOTDIR) as i32),
+                    vfsi_core::internal::errors::from_errno((ERR_NOTDIR) as i32),
                     None,
                 ))
             }
@@ -478,7 +478,7 @@ pub fn ensure_empty_dir_impl_default<F: VectorBackend + ?Sized>(
             )
             .map_err(vfsi_core::IndexedError::into_cause)?;
             if attrs.ftype != VfType::Directory {
-                return Err(std::io::Error::from_raw_os_error((ERR_NOTDIR) as i32));
+                return Err(vfsi_core::internal::errors::from_errno((ERR_NOTDIR) as i32));
             }
             backend.remove_dir_contents_path_impl(dir)
         }

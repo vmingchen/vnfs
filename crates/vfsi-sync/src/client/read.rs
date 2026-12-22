@@ -44,7 +44,7 @@ impl<F: VectorBackend> FsClient<F> {
                 .filter(|bytes| *bytes <= max_total_bytes)
                 .ok_or_else(|| {
                     vfsi_core::internal::errors::with_context(
-                        std::io::Error::from_raw_os_error(libc::EFBIG),
+                        vfsi_core::internal::errors::file_too_large(),
                         "vread_native",
                         request.file.path(),
                     )
@@ -136,7 +136,7 @@ impl<F: VectorBackend> FsClient<F> {
                 .filter(|bytes| *bytes <= max_bytes)
                 .ok_or_else(|| {
                     vfsi_core::internal::errors::with_context(
-                        std::io::Error::from_raw_os_error(libc::EFBIG),
+                        vfsi_core::internal::errors::file_too_large(),
                         "vread_into_native",
                         request.file.path(),
                     )

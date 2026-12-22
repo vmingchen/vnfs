@@ -279,6 +279,12 @@ pub trait HandleBackend {
 /// This trait is object-safe for C/Python dispatch. No blanket implementation
 /// synthesizes a complete backend from scalar methods.
 pub trait VectorBackend: HandleBackend {
+    /// Maximum simultaneously pinned path handles for whole-file reads.
+    #[doc(hidden)]
+    fn pinned_path_batch_size(&self) -> usize {
+        32
+    }
+
     // Vector I/O and strict opens.
     fn vread_impl(&mut self, reads: &[ReadOp]) -> vfsi_core::EachResult<ReadOutput>;
 

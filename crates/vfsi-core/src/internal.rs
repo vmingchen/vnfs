@@ -66,7 +66,7 @@ pub fn system_time_parts(time: std::time::SystemTime) -> IoResult<(i64, u32)> {
     match time.duration_since(std::time::UNIX_EPOCH) {
         Ok(duration) => Ok((
             i64::try_from(duration.as_secs())
-                .map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?,
+                .map_err(|_| crate::internal::errors::from_errno(libc::EOVERFLOW))?,
             duration.subsec_nanos(),
         )),
         Err(error) => {
@@ -77,7 +77,7 @@ pub fn system_time_parts(time: std::time::SystemTime) -> IoResult<(i64, u32)> {
             let seconds = -i128::from(duration.as_secs()) - i128::from(nanos != 0);
             Ok((
                 i64::try_from(seconds)
-                    .map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?,
+                    .map_err(|_| crate::internal::errors::from_errno(libc::EOVERFLOW))?,
                 if nanos == 0 { 0 } else { 1_000_000_000 - nanos },
             ))
         }
@@ -832,9 +832,9 @@ fn copy_prefix_overflow_preserves_native_cause_and_certainty() {
 /// seams are not an application-facing replacement for std::io::Error.
 pub mod errors {
     pub use crate::error::standard::{
-        append_message, fanout, from_rpc, from_shared, from_status, invalid_reply, message,
-        operation, path, share_in_place, shared_source, suppress_interrupted, to_errno, transport,
-        with_context, with_message,
+        append_message, fanout, file_too_large, from_errno, from_rpc, from_shared, from_status,
+        invalid_reply, message, operation, path, share_in_place, shared_source,
+        suppress_interrupted, to_errno, transport, with_context, with_message,
     };
     pub use crate::outcome::share_op_cause;
 }
@@ -844,9 +844,9 @@ pub fn validate_copy_paths(pair: &crate::ExtentPair) -> crate::OpResult<()> {
     if crate::path::requires_directory(&pair.src_path)
         || crate::path::requires_directory(&pair.dst_path)
     {
-        return Err(crate::OpError::not_attempted(
-            std::io::Error::from_raw_os_error(libc::ENOTDIR),
-        ));
+        return Err(crate::OpError::not_attempted(errors::from_errno(
+            libc::ENOTDIR,
+        )));
     }
     Ok(())
 }
@@ -859,7 +859,7 @@ pub fn validate_attr_path(attr: &crate::VfAttrs) -> IoResult<()> {
             .path()
             .is_some_and(crate::path::requires_directory)
     {
-        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        return Err(errors::from_errno(libc::ENOTDIR));
     }
     Ok(())
 }

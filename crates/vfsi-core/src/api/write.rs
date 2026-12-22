@@ -1,12 +1,8 @@
 //! Portable borrowed positional writes.
 
-#[bitfields::bitfield(u8)]
-#[derive(PartialEq, Eq)]
-struct WriteFlags {
-    write_all: bool,
-    #[bits(7)]
-    _reserved: u8,
-}
+packed_flags!(WriteFlags, u8, 0,
+    write_all set_write_all 0,
+);
 
 /// Policy for positional vector writes. By default, callers handle short writes.
 /// Completion is not atomicity, durability, or permission to replay failed RPCs.
@@ -19,7 +15,7 @@ impl WriteOptions {
     /// Report accepted byte counts. A backend may return a short write.
     pub const fn new() -> Self {
         Self {
-            flags: WriteFlags::new(),
+            flags: WriteFlags(0),
         }
     }
     /// Complete successful short writes at their remaining offsets when true.

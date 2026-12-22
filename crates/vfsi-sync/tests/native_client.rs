@@ -882,7 +882,7 @@ fn consolidated_write_dispatch_retries_only_successful_short_writes_without_copy
         None,
         Some(IndexedError::at(
             1,
-            std::io::Error::from_raw_os_error(libc::ENOSPC),
+            vfsi_core::internal::errors::from_errno(libc::ENOSPC),
         )),
         Some(IndexedError::unattributed(
             vfsi_core::internal::errors::transport(
@@ -1041,7 +1041,7 @@ impl VectorBackend for AttrsBackend {
             .map(|index| {
                 if self.metadata_failure == Some(index) {
                     Err(vfsi_core::OpError::failed(
-                        std::io::Error::from_raw_os_error(libc::EACCES),
+                        vfsi_core::internal::errors::from_errno(libc::EACCES),
                         self.metadata_error_progress.clone(),
                     ))
                 } else {
@@ -1067,7 +1067,7 @@ impl VectorBackend for AttrsBackend {
             .map(|index| {
                 if self.metadata_failure == Some(index) {
                     Err(vfsi_core::OpError::failed(
-                        std::io::Error::from_raw_os_error(libc::EACCES),
+                        vfsi_core::internal::errors::from_errno(libc::EACCES),
                         self.metadata_error_progress.clone(),
                     ))
                 } else {
@@ -1121,8 +1121,9 @@ fn shared_attribute_ops_preserve_all_fields_at_the_raw_backend_boundary() {
         .permissions(Permissions::from_mode(0o640))
         .uid(42)
         .gid(43)
-        .accessed(std::time::UNIX_EPOCH + std::time::Duration::new(123, 456))
-        .modified(std::time::UNIX_EPOCH - std::time::Duration::new(1, 25))
+        // Windows SystemTime has 100 ns precision.
+        .accessed(std::time::UNIX_EPOCH + std::time::Duration::new(123, 400))
+        .modified(std::time::UNIX_EPOCH - std::time::Duration::new(1, 100))
         .with_follow_final_symlink(false);
     vsetattrs_typed_default(backend, std::slice::from_ref(&op)).unwrap();
     // Borrowing the operation leaves it reusable; changing options performs no I/O.
@@ -1160,8 +1161,8 @@ fn shared_attribute_ops_preserve_all_fields_at_the_raw_backend_boundary() {
             (attrs.mode, attrs.size, attrs.uid, attrs.gid),
             (0o640, 0, 42, 43)
         );
-        assert_eq!((attrs.atime_sec, attrs.atime_nsec), (123, 456));
-        assert_eq!((attrs.mtime_sec, attrs.mtime_nsec), (-2, 999_999_975));
+        assert_eq!((attrs.atime_sec, attrs.atime_nsec), (123, 400));
+        assert_eq!((attrs.mtime_sec, attrs.mtime_nsec), (-2, 999_999_900));
     }
     assert_eq!(
         concrete.queries,
@@ -1971,7 +1972,7 @@ fn minimal_backend_defaults_are_object_safe_bounded_and_terminate() {
 impl HandleBackend for ScalarOnly {
     fn prepare_object_refs(&mut self, _: &[&FileOperand]) -> IoResult<()> {
         if self.identity_preflight_failure {
-            Err(std::io::Error::from_raw_os_error(libc::EACCES))
+            Err(vfsi_core::internal::errors::from_errno(libc::EACCES))
         } else {
             Ok(())
         }
@@ -1992,7 +1993,7 @@ impl HandleBackend for ScalarOnly {
         file: &FileOperand,
     ) -> IoResult<Option<vfsi_sync::backend::OpenObjectRef<'_>>> {
         if self.identity_ref_failure {
-            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+            return Err(vfsi_core::internal::errors::from_errno(libc::EACCES));
         }
         Ok(
             if self.unknown_objects || self.unknown_object_fd == file.fd() {
@@ -2153,7 +2154,7 @@ impl HandleBackend for ScalarOnly {
             return Err(std::io::Error::from_raw_os_error(libc::EIO));
         }
         if self.read_failure {
-            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+            return Err(vfsi_core::internal::errors::from_errno(libc::EACCES));
         }
         if self.oversized_read {
             return Ok(ReadOutput {
@@ -2185,8 +2186,8 @@ impl HandleBackend for ScalarOnly {
         if !self.direct_into_only {
             let result = self.read_impl(request)?;
             if result.data.len() > buffer.len() {
-                return Err(std::io::Error::from_raw_os_error(
-                    (vfsi_sync::ERR_IO) as i32,
+                return Err(vfsi_core::internal::errors::from_errno(
+                    vfsi_sync::ERR_IO as i32,
                 ));
             }
             buffer[..result.data.len()].copy_from_slice(&result.data);
@@ -2223,7 +2224,7 @@ impl HandleBackend for ScalarOnly {
     fn write_impl(&mut self, request: WriteOp<&FileOperand, &[u8]>) -> IoResult<WriteOutput> {
         let call = self.write_calls.fetch_add(1, Ordering::SeqCst);
         if self.interrupt_write_call == Some(call) {
-            return Err(std::io::Error::from_raw_os_error(libc::EINTR));
+            return Err(vfsi_core::internal::errors::from_errno(libc::EINTR));
         }
         if self.oversized_write_count {
             return Ok(WriteOutput {
@@ -2953,8 +2954,8 @@ fn write_allv_dependency_schedule_matches_reference_waves() {
 #[test]
 fn write_allv_whole_wave_rejection_preserves_prior_progress_without_replay() {
     for error in [
-        IndexedError::at(0, std::io::Error::from_raw_os_error(libc::ENOSPC)),
-        IndexedError::at(1, std::io::Error::from_raw_os_error(libc::ENOSPC)),
+        IndexedError::at(0, vfsi_core::internal::errors::from_errno(libc::ENOSPC)),
+        IndexedError::at(1, vfsi_core::internal::errors::from_errno(libc::ENOSPC)),
         IndexedError::unattributed(vfsi_core::internal::errors::transport(
             vfsi_core::TransportKind::Other,
             "lost write reply",
@@ -4536,7 +4537,7 @@ fn complete_append_vectors_order_short_writes_and_never_replay_failures() {
     assert_eq!(client.into_inner().unwrap().data, b"abcAAAABBBB");
     for failure_after in [0, 1] {
         for error in [
-            IndexedError::at(0, std::io::Error::from_raw_os_error(libc::ENOSPC)),
+            IndexedError::at(0, vfsi_core::internal::errors::from_errno(libc::ENOSPC)),
             IndexedError::unattributed(vfsi_core::internal::errors::transport(
                 vfsi_core::TransportKind::Other,
                 "lost append reply",
@@ -4623,7 +4624,7 @@ impl VectorBackend for DirectoryProbe {
             2 => results.push(Ok(VfDir::Descriptor { fd: 3, owner: 1 })),
             3 => {
                 results[1] = Err(OpError::failed(
-                    std::io::Error::from_raw_os_error(libc::EACCES),
+                    vfsi_core::internal::errors::from_errno(libc::EACCES),
                     Some(IoProgress::Write { bytes_written: 1 }),
                 ))
             }
@@ -4781,7 +4782,7 @@ fn directory_vector_errors_preserve_index_and_do_not_replay_transport_failures()
                         "reply lost",
                     )
                 } else {
-                    std::io::Error::from_raw_os_error(libc::EACCES)
+                    vfsi_core::internal::errors::from_errno(libc::EACCES)
                 },
             )),
             ..Default::default()
@@ -4967,7 +4968,7 @@ fn write_allv_orders_aliases_and_unknown_objects_across_short_writes() {
 #[test]
 fn indexed_write_frontier_stops_at_late_short_write_failure_without_replay() {
     for error in [
-        IndexedError::at(0, std::io::Error::from_raw_os_error(libc::ENOSPC)),
+        IndexedError::at(0, vfsi_core::internal::errors::from_errno(libc::ENOSPC)),
         IndexedError::unattributed(vfsi_core::internal::errors::transport(
             vfsi_core::TransportKind::Other,
             "lost indexed write reply",
@@ -5084,7 +5085,7 @@ fn projected_io_errors_allow_client_reentry() {
     let fs = FsClient::new(WriteBoundaryProbe {
         failure: Some(IndexedError::at(
             0,
-            std::io::Error::from_raw_os_error(libc::ENOSPC),
+            vfsi_core::internal::errors::from_errno(libc::ENOSPC),
         )),
         ..Default::default()
     });
@@ -5629,7 +5630,7 @@ impl VectorBackend for ReadOutcomes {
                                 "lost reply after prefix",
                             )
                         },
-                        std::io::Error::from_raw_os_error,
+                        vfsi_core::internal::errors::from_errno,
                     );
                     let offset = match read.offset {
                         VfOffset::At(offset) => offset,
@@ -5663,7 +5664,7 @@ impl VectorBackend for ReadOutcomes {
 fn native_read_outer_rejections_preserve_causes_without_attribution_or_replay() {
     for buffered in [false, true] {
         for cause in [
-            std::io::Error::from_raw_os_error(libc::EACCES),
+            vfsi_core::internal::errors::from_errno(libc::EACCES),
             std::io::Error::from(std::io::ErrorKind::PermissionDenied),
             vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(13)),
             vfsi_core::internal::errors::transport(
@@ -6405,7 +6406,7 @@ fn close_outcomes_retire_successes_and_keep_each_failure_owner_without_replay() 
         response: Some(Ok(vec![
             Ok(()),
             Err(OpError::failed(
-                std::io::Error::from_raw_os_error(libc::EACCES),
+                vfsi_core::internal::errors::from_errno(libc::EACCES),
                 None,
             )),
             Ok(()),
@@ -6876,7 +6877,7 @@ fn native_write_outcomes_isolate_rejected_handles_without_copying_or_reprojectio
 fn native_write_outcomes_keep_confirmed_prefixes_and_independent_successes() {
     use vfsi_sync::{FailureState, IoProgress, OpError};
     for state in [FailureState::Failed, FailureState::Unknown] {
-        let cause = std::io::Error::from_raw_os_error(libc::ENOSPC);
+        let cause = vfsi_core::internal::errors::from_errno(libc::ENOSPC);
         let progress = Some(IoProgress::Write { bytes_written: 2 });
         let error = if state == FailureState::Failed {
             OpError::failed(cause, progress)
@@ -6983,7 +6984,7 @@ fn native_write_outcomes_quarantine_only_invalid_progress_or_missing_slots() {
 fn complete_write_outcomes_keep_independent_waves_and_resolve_only_safe_dependencies() {
     use vfsi_sync::{FailureState, IoProgress, OpError};
     for uncertain in [false, true] {
-        let cause = std::io::Error::from_raw_os_error(libc::ENOSPC);
+        let cause = vfsi_core::internal::errors::from_errno(libc::ENOSPC);
         let prefix = Some(IoProgress::Write { bytes_written: 1 });
         let error = if uncertain {
             OpError::unknown(cause, prefix)
@@ -7067,7 +7068,7 @@ fn complete_write_outcomes_accumulate_prior_acknowledgments_on_failure_and_malfo
         "excess",
         "zero",
     ] {
-        let cause = std::io::Error::from_raw_os_error(libc::ENOSPC);
+        let cause = vfsi_core::internal::errors::from_errno(libc::ENOSPC);
         let second = match case {
             "failed" => vec![
                 Err(OpError::failed(
@@ -7211,7 +7212,7 @@ fn standard_write_errors_preserve_progress_and_never_retry_uncertain_interruptio
         (FailureState::Failed, 4),
     ] {
         let make_error = || {
-            let cause = std::io::Error::from_raw_os_error(libc::EINTR);
+            let cause = vfsi_core::internal::errors::from_errno(libc::EINTR);
             let progress = (count != 0).then_some(IoProgress::Write {
                 bytes_written: count,
             });
@@ -7277,7 +7278,7 @@ fn standard_write_errors_preserve_progress_and_never_retry_uncertain_interruptio
     }
     let backend = WriteBoundaryProbe {
         write_outcomes: Some(vec![Err(OpError::failed(
-            std::io::Error::from_raw_os_error(libc::EINTR),
+            vfsi_core::internal::errors::from_errno(libc::EINTR),
             None,
         ))]),
         ..Default::default()
@@ -7376,7 +7377,7 @@ impl VectorBackend for NamespaceProbe {
         self.scalar.vread_impl(requests)
     }
     fn vreadlink_impl(&mut self, paths: &[&std::path::Path]) -> vfsi_sync::EachResult<Vec<u8>> {
-        self.respond(paths.len(), || b"../raw-\xff".to_vec())
+        self.respond(paths.len(), || LINK_TARGET.to_vec())
     }
     fn vmkdir_impl(&mut self, dirs: &[VfAttrs]) -> vfsi_sync::EachResult<()> {
         self.respond(dirs.len(), || ())
@@ -7417,7 +7418,7 @@ impl NamespaceProbe {
             .map(|index| {
                 if index == 1 {
                     Err(vfsi_sync::OpError::failed(
-                        std::io::Error::from_raw_os_error(libc::EACCES),
+                        vfsi_core::internal::errors::from_errno(libc::EACCES),
                         (self.shape == 3)
                             .then_some(vfsi_sync::IoProgress::Write { bytes_written: 1 }),
                     ))
@@ -7436,9 +7437,13 @@ impl NamespaceProbe {
     }
 }
 
+#[cfg(unix)]
+const LINK_TARGET: &[u8] = b"../raw-\xff";
+#[cfg(not(unix))]
+const LINK_TARGET: &[u8] = "../raw-文".as_bytes();
+
 #[test]
 fn readlink_results_preserve_siblings_validate_shape_and_never_replay() {
-    use std::os::unix::ffi::OsStrExt;
     use vfsi_sync::FailureState;
     for shape in 0..5 {
         let backend = NamespaceProbe {
@@ -7459,8 +7464,8 @@ fn readlink_results_preserve_siblings_validate_shape_and_never_replay() {
         assert_eq!(results.len(), 3);
         if shape != 2 {
             assert_eq!(
-                results[0].as_ref().unwrap().as_os_str().as_bytes(),
-                b"../raw-\xff"
+                results[0].as_ref().unwrap().as_os_str().as_encoded_bytes(),
+                LINK_TARGET
             );
         }
         if shape == 0 || shape == 3 {
@@ -7500,8 +7505,11 @@ fn readlink_results_preserve_siblings_validate_shape_and_never_replay() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        fs.read_link("/single").unwrap().as_os_str().as_bytes(),
-        b"../raw-\xff"
+        fs.read_link("/single")
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+        LINK_TARGET
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
@@ -8356,7 +8364,7 @@ fn stream_read_error_prefixes_are_delivered_once_without_replaying_siblings() {
                                 "/destination",
                             )
                         } else {
-                            std::io::Error::from_raw_os_error(libc::ENOSPC)
+                            vfsi_core::internal::errors::from_errno(libc::ENOSPC)
                         };
                         return Err(cause);
                     }
@@ -8510,7 +8518,7 @@ fn standard_single_write_acknowledges_prefix_and_defers_original_error() {
     use vfsi_sync::{IoProgress, OpError};
     for append in [false, true] {
         for unknown in [false, true] {
-            let cause = std::io::Error::from_raw_os_error(libc::EINTR);
+            let cause = vfsi_core::internal::errors::from_errno(libc::EINTR);
             let progress = Some(IoProgress::Write { bytes_written: 2 });
             let error = if unknown {
                 OpError::unknown(cause, progress)

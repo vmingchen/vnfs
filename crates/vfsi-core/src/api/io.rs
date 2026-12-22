@@ -76,11 +76,11 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
         let position = self.known_position()?;
         let length = buffer.len().min(budget);
         if !buffer.is_empty() && length == 0 {
-            return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+            return Err(crate::internal::errors::file_too_large());
         }
         position
             .checked_add(length as u64)
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+            .ok_or_else(|| crate::internal::errors::from_errno(libc::EOVERFLOW))?;
         let values = self.client.vread_ops_each(
             [ReadOp::into(self.file, position, &mut buffer[..length])],
             ReadOptions::new().with_max_total_bytes(std::num::NonZeroUsize::new(budget).unwrap()),
@@ -208,7 +208,7 @@ impl<C: Vfsi + ?Sized> Read for StdIo<'_, C> {
                 return if count == 0 {
                     Ok(added)
                 } else {
-                    Err(std::io::Error::from_raw_os_error(libc::EFBIG))
+                    Err(crate::internal::errors::file_too_large())
                 };
             }
             // Reserve before I/O and fill caller storage directly. Reuse the

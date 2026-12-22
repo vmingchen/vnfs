@@ -1160,7 +1160,7 @@ pub fn run_pruning_suite(
             |_, _| {
                 calls += 1;
                 if fail {
-                    Err(std::io::Error::from_raw_os_error(libc::ECANCELED))
+                    Err(vfsi_core::internal::errors::from_errno(libc::ECANCELED))
                 } else {
                     Ok(ListDirControl::Stop)
                 }
@@ -1893,8 +1893,8 @@ pub fn raw_file_path_intent(fs: &mut impl VectorBackend, root: &Path) {
         }
         .unwrap();
         assert_eq!(
-            results[0].as_ref().unwrap_err().cause().raw_os_error(),
-            Some(libc::ENOTDIR)
+            vfsi_core::internal::errors::to_errno(results[0].as_ref().unwrap_err().cause()),
+            libc::ENOTDIR
         );
         assert!(results[1].is_ok() && results[2].is_ok(), "{results:?}");
     }

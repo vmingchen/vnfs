@@ -61,7 +61,7 @@ pub fn ensure_dir_impl_default<F: VectorBackend + ?Sized>(
                     // Later mkdir calls validate ancestors. Only the existing
                     // final component needs a separate, following type check.
                     if so_far == target && backend.stat_impl(&so_far)?.ftype != VfType::Directory {
-                        return Err(std::io::Error::from_raw_os_error((ERR_NOTDIR) as i32));
+                        return Err(vfsi_core::internal::errors::from_errno((ERR_NOTDIR) as i32));
                     }
                 }
                 Err(e) => return Err(e),

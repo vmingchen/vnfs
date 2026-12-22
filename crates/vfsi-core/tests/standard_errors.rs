@@ -51,13 +51,14 @@ fn protocol_categories_preserve_namespace_and_never_become_os_errno() {
 
 #[test]
 fn original_os_errno_survives_context_while_raw_os_error_stays_honest() {
-    let error = from_status(StatusCode::Errno(libc::EACCES as u32));
-    assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+    let denied = if cfg!(windows) { 5 } else { libc::EACCES };
+    let error = from_status(StatusCode::Errno(denied as u32));
+    assert_eq!(error.raw_os_error(), Some(denied));
     let error = with_context(error, "vopen", "/denied");
     assert_eq!(error.raw_os_error(), None);
     assert_eq!(
         native_status(&error),
-        Some(StatusCode::Errno(libc::EACCES as u32))
+        Some(StatusCode::Errno(denied as u32))
     );
     assert_eq!(to_errno(&error), libc::EACCES);
     let source = error
@@ -67,7 +68,7 @@ fn original_os_errno_survives_context_while_raw_os_error_stays_honest() {
         .unwrap()
         .downcast_ref::<io::Error>()
         .unwrap();
-    assert_eq!(source.raw_os_error(), Some(libc::EACCES));
+    assert_eq!(source.raw_os_error(), Some(denied));
 }
 
 #[test]
@@ -399,7 +400,7 @@ fn sharing_an_operation_cause_keeps_progress_owned_and_does_not_nest_groups() {
 
 #[test]
 fn standard_io_interruption_suppression_keeps_the_original_cause() {
-    let error = suppress_interrupted(io::Error::from_raw_os_error(libc::EINTR));
+    let error = suppress_interrupted(vfsi_core::internal::errors::from_errno(libc::EINTR));
     assert_eq!(error.kind(), K::Other);
     assert_eq!(
         native_status(&error),
@@ -412,6 +413,12 @@ fn standard_io_interruption_suppression_keeps_the_original_cause() {
         .unwrap()
         .downcast_ref::<io::Error>()
         .unwrap();
+    assert_eq!(original.kind(), K::Interrupted);
+    assert_eq!(
+        native_status(original),
+        Some(StatusCode::Errno(libc::EINTR as u32))
+    );
+    #[cfg(not(windows))]
     assert_eq!(original.raw_os_error(), Some(libc::EINTR));
     let drops = Arc::new(AtomicUsize::new(0));
     let original = io::Error::new(K::PermissionDenied, Opaque(drops.clone()));
@@ -420,4 +427,24 @@ fn standard_io_interruption_suppression_keeps_the_original_cause() {
     assert_eq!(error.get_ref().unwrap() as *const _ as *const (), pointer);
     drop(error);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn win32_errors_keep_errno_across_context_and_sharing() {
+    for (raw, expected) in [(5, libc::EACCES), (3, libc::ENOENT), (183, libc::EEXIST)] {
+        let os = io::Error::from_raw_os_error(raw);
+        assert_eq!(to_errno(&os), expected);
+        let wrapped = with_context(os, "open", "x");
+        assert_eq!(to_errno(&wrapped), expected);
+        for slot in fanout(wrapped, 2) {
+            assert_eq!(to_errno(&slot), expected);
+            assert_eq!(native_status(&slot), Some(StatusCode::Errno(raw as u32)));
+        }
+    }
+    for code in [libc::EIO, libc::EBADF, libc::EACCES, libc::EFBIG] {
+        for slot in fanout(from_errno(code), 2) {
+            assert_eq!(to_errno(&with_message(slot, "test")), code);
+        }
+    }
 }
