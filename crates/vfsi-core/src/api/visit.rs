@@ -20,18 +20,14 @@ impl From<std::ops::ControlFlow<()>> for ListDirControl {
     }
 }
 
-#[bitfields::bitfield(u8)]
-#[derive(PartialEq, Eq)]
-struct VisitFlags {
-    recursive: bool,
-    truncate: bool,
-    entries_unlimited: bool,
-    bytes_unlimited: bool,
-    no_follow: bool,
-    no_follow_final: bool,
-    #[bits(2)]
-    _reserved: u8,
-}
+packed_flags!(VisitFlags, u8, 0,
+    recursive set_recursive 0,
+    truncate set_truncate 1,
+    entries_unlimited set_entries_unlimited 2,
+    bytes_unlimited set_bytes_unlimited 3,
+    no_follow set_no_follow 4,
+    no_follow_final set_no_follow_final 5,
+);
 
 /// Metadata and limits for collecting directories or visiting pages.
 ///
@@ -67,7 +63,7 @@ impl ListDirOptions {
     /// Explicitly disable entry, path-byte and depth limits. This can permit
     /// unbounded collection or traversal; prefer finite application budgets.
     pub const fn unlimited() -> Self {
-        let mut flags = VisitFlags::new();
+        let mut flags = VisitFlags(0);
         flags.set_entries_unlimited(true);
         flags.set_bytes_unlimited(true);
         Self {
@@ -82,7 +78,7 @@ impl ListDirOptions {
     }
     pub const fn new() -> Self {
         Self {
-            flags: VisitFlags::new(),
+            flags: VisitFlags(0),
             page_size: None,
             entries: None,
             bytes: None,
@@ -293,19 +289,15 @@ impl ListDirOptions {
     }
 }
 
-#[bitfields::bitfield(u8)]
-#[derive(PartialEq, Eq)]
-struct WalkFlags {
-    enter_leave: bool,
-    sort_by_name: bool,
-    include_root: bool,
-    contents_first: bool,
-    follow_links: bool,
-    follow_root_links: bool,
-    same_file_system: bool,
-    #[bits(1)]
-    _reserved: u8,
-}
+packed_flags!(WalkFlags, u8, 0,
+    enter_leave set_enter_leave 0,
+    sort_by_name set_sort_by_name 1,
+    include_root set_include_root 2,
+    contents_first set_contents_first 3,
+    follow_links set_follow_links 4,
+    follow_root_links set_follow_root_links 5,
+    same_file_system set_same_file_system 6,
+);
 
 /// Choose [`Self::shallow`] for immediate children or [`Self::tree`] for descendants.
 /// Use [`Self::new`] to reuse an existing listing policy.
@@ -402,7 +394,7 @@ impl WalkOptions {
     pub const fn new(listing: ListDirOptions) -> Self {
         Self {
             listing,
-            flags: WalkFlags::new(),
+            flags: WalkFlags(0),
             min_depth: 0,
             max_entry_depth: None,
             max_open: None,
@@ -495,7 +487,7 @@ impl WalkOptions {
         self.max_open
     }
     pub(super) fn buffered(self) -> bool {
-        self.flags != WalkFlags::new() || self.max_entry_depth.is_some() || self.max_open.is_some()
+        self.flags != WalkFlags(0) || self.max_entry_depth.is_some() || self.max_open.is_some()
     }
     pub const fn enter_leave(self) -> bool {
         self.flags.enter_leave()

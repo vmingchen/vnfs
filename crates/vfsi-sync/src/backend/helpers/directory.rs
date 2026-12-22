@@ -237,7 +237,7 @@ pub fn walk_with_options_impl_default<F: VectorBackend + ?Sized>(
             stack.extend(subdirs.rev().map(|path| (path.to_path_buf(), depth + 1)));
         } else if !options.truncate_at_max_depth() && subdirs.next().is_some() {
             return Err(vfsi_core::internal::errors::with_context(
-                std::io::Error::from_raw_os_error(libc::EFBIG),
+                vfsi_core::internal::errors::file_too_large(),
                 "walk",
                 &dir,
             ));
@@ -336,7 +336,7 @@ pub fn native_read_dir_impl_default<F: VectorBackend + ?Sized>(
         .map_err(|error| vfsi_core::internal::errors::with_context(error, "read_dir", path))?;
     if entries.len() > options.max_entries_or(vfsi_core::api::DEFAULT_DIRECTORY_MAX_ENTRIES) {
         return Err(vfsi_core::internal::errors::with_context(
-            std::io::Error::from_raw_os_error(libc::EFBIG),
+            vfsi_core::internal::errors::file_too_large(),
             "read_dir",
             path,
         ));
@@ -347,7 +347,7 @@ pub fn native_read_dir_impl_default<F: VectorBackend + ?Sized>(
         .map(|mut attributes| {
             let entry_path = take_entry_path(&mut attributes).ok_or_else(|| {
                 vfsi_core::internal::errors::with_context(
-                    std::io::Error::from_raw_os_error((ERR_IO) as i32),
+                    vfsi_core::internal::errors::from_errno((ERR_IO) as i32),
                     "read_dir",
                     path,
                 )
@@ -356,7 +356,7 @@ pub fn native_read_dir_impl_default<F: VectorBackend + ?Sized>(
                 .checked_add(entry_path.as_os_str().len())
                 .ok_or_else(|| {
                     vfsi_core::internal::errors::with_context(
-                        std::io::Error::from_raw_os_error(libc::EFBIG),
+                        vfsi_core::internal::errors::file_too_large(),
                         "read_dir",
                         path,
                     )
@@ -365,7 +365,7 @@ pub fn native_read_dir_impl_default<F: VectorBackend + ?Sized>(
                 > options.max_path_bytes_or(vfsi_core::api::DEFAULT_DIRECTORY_MAX_PATH_BYTES)
             {
                 return Err(vfsi_core::internal::errors::with_context(
-                    std::io::Error::from_raw_os_error(libc::EFBIG),
+                    vfsi_core::internal::errors::file_too_large(),
                     "read_dir",
                     path,
                 ));
@@ -416,7 +416,7 @@ pub fn native_read_dir_page_with_fields_impl_default<F: VectorBackend + ?Sized>(
         .map(|mut attributes| {
             let entry_path = take_entry_path(&mut attributes).ok_or_else(|| {
                 vfsi_core::internal::errors::with_context(
-                    std::io::Error::from_raw_os_error((ERR_IO) as i32),
+                    vfsi_core::internal::errors::from_errno((ERR_IO) as i32),
                     "visit_dir",
                     path,
                 )

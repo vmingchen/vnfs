@@ -1,0 +1,25 @@
+name: Native Windows
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/windows.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/vfsi-core/**'
+      - 'crates/vfsi-sync/**'
+      - 'crates/vfsi-windows/**'
+      - 'crates/vfsi-ioring/**'
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # stable
+      - name: Native backend and shared contracts
+        run: cargo test --locked --no-fail-fast --features "vfsi-sync/test-faults vfsi-sync/test-support vfsi-windows/test-faults" -p vfsi-core -p vfsi-sync -p vfsi-windows -p vfsi-ioring

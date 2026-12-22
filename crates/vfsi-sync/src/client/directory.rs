@@ -201,7 +201,7 @@ impl<F: VectorBackend> FsClient<F> {
         let mut paths = Vec::with_capacity(dirs.len());
         for (index, dir) in dirs.iter().enumerate() {
             if !Arc::ptr_eq(&self.inner, &dir.inner) || dir.is_closed() {
-                let cause = std::io::Error::from_raw_os_error(crate::ERR_EBADF as i32);
+                let cause = vfsi_core::internal::errors::from_errno(crate::ERR_EBADF as i32);
                 rejected.push((
                     index,
                     OpError::not_attempted(cause).with_context("vempty_trees", &dir.path),

@@ -78,7 +78,7 @@ pub(super) fn walk_ordered(
         if depth >= options.max_depth_or(Default::default()).get() {
             if !options.truncate_at_max_depth() {
                 return Err(crate::internal::errors::with_context(
-                    std::io::Error::from_raw_os_error(libc::EFBIG),
+                    crate::internal::errors::file_too_large(),
                     "walk_ordered",
                     &pending[start].0,
                 ));

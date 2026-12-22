@@ -224,7 +224,7 @@ impl<F: VectorBackend> FsClient<F> {
                 if let VfOffset::At(offset) = offset {
                     offset
                         .checked_add(request.data().len() as u64)
-                        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+                        .ok_or_else(|| vfsi_core::internal::errors::from_errno(libc::EOVERFLOW))?;
                 }
                 file.raw()
             });
@@ -345,7 +345,7 @@ impl<F: VectorBackend> FsClient<F> {
                 } else {
                     offset
                         .checked_add(request.data().len() as u64)
-                        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+                        .ok_or_else(|| vfsi_core::internal::errors::from_errno(libc::EOVERFLOW))?;
                     offset
                 };
                 Ok((raw, offset))

@@ -82,9 +82,9 @@ pub fn native_open_impl_default<F: HandleBackend + ?Sized>(
 pub fn checked_seek_offset(base: u64, offset: i64) -> IoResult<i64> {
     let position = i128::from(base) + i128::from(offset);
     if position < 0 {
-        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        return Err(vfsi_core::internal::errors::from_errno(libc::EINVAL));
     }
-    i64::try_from(position).map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))
+    i64::try_from(position).map_err(|_| vfsi_core::internal::errors::from_errno(libc::EOVERFLOW))
 }
 
 pub fn native_seek_impl_default<F: HandleBackend + ?Sized>(
@@ -95,7 +95,7 @@ pub fn native_seek_impl_default<F: HandleBackend + ?Sized>(
     let (offset, whence) = match position {
         std::io::SeekFrom::Start(offset) => (
             i64::try_from(offset)
-                .map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?,
+                .map_err(|_| vfsi_core::internal::errors::from_errno(libc::EOVERFLOW))?,
             SeekFrom::Set,
         ),
         std::io::SeekFrom::End(offset) => (offset, SeekFrom::End),
@@ -146,10 +146,10 @@ pub fn read_file_impl_default<F: HandleBackend + ?Sized>(
         )
         .map_err(vfsi_core::IndexedError::into_cause)?;
         if result.data.len() > remaining {
-            return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+            return Err(vfsi_core::internal::errors::file_too_large());
         }
         if result.data.is_empty() && !result.eof {
-            return Err(std::io::Error::from_raw_os_error((ERR_IO) as i32));
+            return Err(vfsi_core::internal::errors::from_errno((ERR_IO) as i32));
         }
         output.extend_from_slice(&result.data);
         if result.eof {
@@ -168,7 +168,7 @@ pub fn read_into_impl_default<F: HandleBackend + ?Sized>(
     }
     let result = backend.read_impl(request)?;
     if result.data.len() > buffer.len() {
-        return Err(std::io::Error::from_raw_os_error((ERR_IO) as i32));
+        return Err(vfsi_core::internal::errors::from_errno((ERR_IO) as i32));
     }
     validate_read_results(
         "read_into_impl",

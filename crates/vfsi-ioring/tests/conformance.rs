@@ -1,0 +1,38 @@
+#![cfg(windows)]
+mod support;
+use vfsi_ioring::{Options, rooted_client};
+use vfsi_sync::test_support;
+
+#[test]
+fn shared_backend_contracts_run_through_the_ring() {
+    let root = support::tempdir().unwrap();
+    let (client, stats) = rooted_client(root.path(), Options::default()).unwrap();
+    let mut backend = client.into_inner().unwrap();
+    test_support::run_suite(&mut backend, "/suite");
+    test_support::raw_file_path_intent(&mut backend, std::path::Path::new("/"));
+    test_support::read_vector_outcomes(&mut backend, std::path::Path::new("/reads"));
+    let counts = stats.snapshot();
+    assert!(counts.submissions > 0);
+    assert_eq!(counts.submissions, counts.completions);
+    assert_eq!(counts.poisoned_executors, 0);
+}
+
+#[test]
+fn public_outcomes_are_isolated_across_clients() {
+    let root = support::tempdir().unwrap();
+    let (client, _) = rooted_client(root.path(), Options::default()).unwrap();
+    let (other, _) = rooted_client(root.path(), Options::default()).unwrap();
+    for name in ["reads", "writes", "close", "sync"] {
+        std::fs::create_dir(root.path().join(name)).unwrap();
+    }
+    test_support::public_read_outcomes(&client, &other, "/reads");
+    test_support::public_write_outcomes(
+        &client,
+        &other,
+        "/writes",
+        vfsi_sync::FailureState::Failed,
+    );
+    test_support::public_close_outcomes(&client, &other, "/close");
+    test_support::public_sync_outcomes(&client, &other, "/sync");
+    test_support::run_pruning_suite(&client, &other, "/prune", true);
+}

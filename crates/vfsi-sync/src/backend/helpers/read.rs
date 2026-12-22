@@ -124,7 +124,11 @@ pub fn read_all_pinned_paths_with_open_and_close<F: VectorBackend + ?Sized>(
     // allocated after admission. Keep path and borrowed cohorts separate.
     for group in files.chunk_by(|left, right| is_path(left) == is_path(right)) {
         let pinned = is_path(&group[0]);
-        let capacity = if pinned { 32 } else { group.len() };
+        let capacity = if pinned {
+            backend.pinned_path_batch_size().max(1)
+        } else {
+            group.len()
+        };
         for files in group.chunks(capacity) {
             let options = options.with_max_total_bytes(remaining);
             let outcomes = if pinned {
@@ -181,7 +185,7 @@ fn read_all_path_cohort<F: VectorBackend + ?Sized>(
                     libc::ENOTDIR
                 };
                 slots[index] = Some(Err(OpError::not_attempted(
-                    std::io::Error::from_raw_os_error(errno),
+                    vfsi_core::internal::errors::from_errno(errno),
                 )));
             }
             Ok(path) => {
@@ -439,7 +443,7 @@ fn collect_whole_reads(
                 let cause = if !appended {
                     std::io::Error::from(std::io::ErrorKind::OutOfMemory)
                 } else if exceeded {
-                    std::io::Error::from_raw_os_error(libc::EFBIG)
+                    vfsi_core::internal::errors::file_too_large()
                 } else {
                     return None;
                 };
@@ -561,7 +565,10 @@ pub fn stream_read_chunks_indexed(
             offsets[index] = offset
                 .checked_add(result.data.len() as u64)
                 .ok_or_else(|| {
-                    IndexedError::at(index, std::io::Error::from_raw_os_error(libc::EOVERFLOW))
+                    IndexedError::at(
+                        index,
+                        vfsi_core::internal::errors::from_errno(libc::EOVERFLOW),
+                    )
                 })?;
             if !cb(index, result) {
                 return Ok(());
@@ -589,7 +596,7 @@ pub fn native_read_file_impl_default<F: VectorBackend + ?Sized>(
     .map_err(vfsi_core::IndexedError::into_cause)?;
     let data = results.pop().expect("validated one result");
     if data.len() > max_bytes {
-        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+        return Err(vfsi_core::internal::errors::file_too_large());
     }
     Ok(data)
 }

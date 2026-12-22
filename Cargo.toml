@@ -5,6 +5,8 @@ members = [
     "crates/vfsi-sync",
     "crates/vfsi-nfs",
     "crates/vfsi-smb",
+    "crates/vfsi-windows",
+    "crates/vfsi-ioring",
     "crates/vfsi-posix",
     "crates/vfsi-uring",
     "crates/nfsv41-sys",

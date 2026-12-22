@@ -256,12 +256,12 @@ mod contract_tests {
         assert_eq!(checked_seek_offset(u64::MAX, i64::MIN).unwrap(), i64::MAX);
         assert_eq!(checked_seek_offset(1 << 63, i64::MIN).unwrap(), 0);
         assert_eq!(
-            checked_seek_offset(1 << 63, 0).unwrap_err().raw_os_error(),
-            Some(libc::EOVERFLOW)
+            vfsi_core::internal::errors::to_errno(&checked_seek_offset(1 << 63, 0).unwrap_err()),
+            libc::EOVERFLOW
         );
         assert_eq!(
-            checked_seek_offset(0, -1).unwrap_err().raw_os_error(),
-            Some(libc::EINVAL)
+            vfsi_core::internal::errors::to_errno(&checked_seek_offset(0, -1).unwrap_err()),
+            libc::EINVAL
         );
     }
 

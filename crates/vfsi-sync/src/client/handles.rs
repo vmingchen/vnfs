@@ -99,7 +99,7 @@ impl<F: HandleBackend> OpenFile<F> {
     pub(super) fn raw(&self) -> IoResult<&FileOperand> {
         self.file
             .as_ref()
-            .ok_or_else(|| std::io::Error::from_raw_os_error((crate::ERR_EBADF) as i32))
+            .ok_or_else(|| vfsi_core::internal::errors::from_errno((crate::ERR_EBADF) as i32))
     }
 
     pub fn read_request_at(&self, offset: u64, length: usize) -> FsRead<'_, F> {

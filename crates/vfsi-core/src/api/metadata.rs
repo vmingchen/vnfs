@@ -1,13 +1,8 @@
 //! Options shared by scalar convenience and vector metadata queries.
 
-#[bitfields::bitfield(u8)]
-#[derive(PartialEq, Eq)]
-struct AttrsFlags {
-    #[bits(default = true)]
-    follow: bool,
-    #[bits(7)]
-    _reserved: u8,
-}
+packed_flags!(AttrsFlags, u8, 1,
+    follow set_follow 0,
+);
 
 /// Select metadata fields and whether to follow the final symlink.
 /// Ancestor symlinks use ordinary backend path-resolution semantics.
@@ -37,7 +32,7 @@ impl Default for AttrsOptions {
         Self {
             fields: crate::api::Attributes::stat(),
             required: crate::api::Attributes::empty(),
-            flags: AttrsFlags::new(),
+            flags: AttrsFlags(1),
         }
     }
 }
@@ -186,7 +181,7 @@ impl<T> SetAttrsOp<T> {
             len: 0,
             accessed: None,
             modified: None,
-            flags: AttrsFlags::new(),
+            flags: AttrsFlags(1),
             present: 0,
         }
     }
@@ -396,7 +391,10 @@ mod compact_update_tests {
     #[test]
     fn integer_presence_is_independent_and_keeps_zero_and_maximum_values() {
         if cfg!(target_pointer_width = "64") {
-            assert_eq!(std::mem::size_of::<SetAttrsOp<&std::path::Path>>(), 72);
+            assert_eq!(
+                std::mem::size_of::<SetAttrsOp<&std::path::Path>>(),
+                if cfg!(windows) { 64 } else { 72 }
+            );
         }
         for bits in 0u8..16 {
             for maximum in [false, true] {

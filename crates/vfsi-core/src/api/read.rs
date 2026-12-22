@@ -288,7 +288,7 @@ pub fn consume_ops<'a, H: crate::api::FileHandle + 'a, R, B>(
             OpSource::Into(_, offset, buffer) => (*offset, buffer.len(), false),
         };
         if length > budget {
-            return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+            return Err(crate::internal::errors::file_too_large());
         }
         let mut remaining = budget;
         let request = match first.source {
@@ -376,7 +376,7 @@ pub fn consume_ops<'a, H: crate::api::FileHandle + 'a, R, B>(
         requested = requested
             .checked_add(length)
             .filter(|bytes| *bytes <= budget)
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFBIG))?;
+            .ok_or_else(crate::internal::errors::file_too_large)?;
         match op.source {
             OpSource::Whole(path) => {
                 if !mixed && !buffer_ops.is_empty() {

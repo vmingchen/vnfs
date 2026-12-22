@@ -159,7 +159,7 @@ pub(super) fn walk_configured(
                         continue;
                     }
                     return Err(crate::internal::errors::with_context(
-                        std::io::Error::from_raw_os_error(libc::EFBIG),
+                        crate::internal::errors::file_too_large(),
                         "walk_events",
                         event.entry.path(),
                     ));
@@ -279,7 +279,7 @@ mod tests {
             false,
             |path, _| {
                 Err(crate::internal::errors::with_context(
-                    std::io::Error::from_raw_os_error(libc::ELOOP),
+                    crate::internal::errors::from_errno(libc::ELOOP),
                     "open",
                     path,
                 ))
@@ -310,7 +310,7 @@ mod tests {
             true,
             |path, _| match path.to_str().unwrap() {
                 "/" => Ok(vec![entry("/a-denied", true), entry("/z-readable", true)]),
-                "/a-denied" => Err(std::io::Error::from_raw_os_error(libc::EACCES)),
+                "/a-denied" => Err(crate::internal::errors::from_errno(libc::EACCES)),
                 "/z-readable" => Ok(vec![entry("/z-readable/keep", false)]),
                 _ => panic!("unexpected directory"),
             },
@@ -355,7 +355,7 @@ mod tests {
                 entry("/", true),
                 ListDirOptions::new(),
                 false,
-                |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
+                |_, _| Err(crate::internal::errors::from_errno(libc::ENOENT)),
                 |_| {
                     events += 1;
                     Ok(WalkControl::Continue)
@@ -384,8 +384,8 @@ mod tests {
     fn directory_error_recovery_never_swallows_transport_or_budget_failures() {
         for error in [
             crate::internal::errors::invalid_reply("bad page"),
-            std::io::Error::from_raw_os_error(libc::EFBIG),
-            std::io::Error::from_raw_os_error(libc::EIO),
+            crate::internal::errors::file_too_large(),
+            crate::internal::errors::from_errno(libc::EIO),
         ] {
             let expected = (
                 error.kind(),
@@ -549,7 +549,7 @@ mod tests {
                 ListDirOptions::default().with_recursive(true),
                 false,
                 |_, _| panic!("callback failed"),
-                |_| Err(std::io::Error::from_raw_os_error(libc::EIO))
+                |_| Err(crate::internal::errors::from_errno(libc::EIO))
             )
             .is_err()
         );

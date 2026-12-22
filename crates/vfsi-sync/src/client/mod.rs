@@ -45,7 +45,7 @@ fn write_result(result: WriteOutput) -> FsWriteResult {
 }
 
 fn poisoned() -> std::io::Error {
-    std::io::Error::from_raw_os_error((crate::ERR_IO) as i32)
+    vfsi_core::internal::errors::from_errno((crate::ERR_IO) as i32)
 }
 
 /// Cloneable owner of one synchronous backend connection.

@@ -61,7 +61,7 @@ pub fn validate_entry_operand(file: &crate::FileOperand) -> IoResult<()> {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         if terminal_dot(path) {
-            return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+            return Err(crate::internal::errors::from_errno(libc::EBUSY));
         }
     }
     Ok(())
@@ -72,17 +72,19 @@ pub fn validate_entry_operand(file: &crate::FileOperand) -> IoResult<()> {
 #[doc(hidden)]
 pub fn terminal_dot(path: &Path) -> bool {
     let raw = path.as_os_str().as_encoded_bytes();
-    matches!(raw.last(), Some(b'.' | b'/'))
-        && matches!(
-            trim_slashes(raw).rsplit(|&b| b == b'/').next(),
-            Some(b"." | b"..")
-        )
+    raw.rsplit(|&b| std::path::is_separator(b as char))
+        .find(|s| !s.is_empty())
+        .is_some_and(|name| matches!(name, b"." | b".."))
 }
 
 /// A regular file cannot satisfy these terminal path components.
 #[doc(hidden)]
 pub fn requires_directory(path: &Path) -> bool {
-    path.as_os_str().as_encoded_bytes().ends_with(b"/") || terminal_dot(path)
+    path.as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|&b| std::path::is_separator(b as char))
+        || terminal_dot(path)
 }
 
 /// Reconstruct a native Unix path from raw bytes.
@@ -181,6 +183,7 @@ pub fn cstring_from_bytes(bytes: &[u8]) -> Option<std::ffi::CString> {
     std::ffi::CString::new(bytes).ok()
 }
 
+#[cfg(unix)]
 fn trim_slashes(path: &[u8]) -> &[u8] {
     let start = path.iter().position(|&b| b != b'/').unwrap_or(path.len());
     let end = path
