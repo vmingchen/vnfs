@@ -5,6 +5,12 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-22 — nfs4fs 0.3.25
+
+- Fix guarded creation of NFS copy destinations.
+- Add opt-in metrics, diagnostics and the read-only `python -m nfs4fs doctor` check.
+- Require vfsi-fsspec 0.1.24 or later in the 0.1 series.
+
 ## 2026-12-22 — vfsi-fsspec 0.1.24
 
 - Add opt-in operation metrics and diagnostics for filesystem clients.
