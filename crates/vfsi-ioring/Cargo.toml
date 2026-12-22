@@ -9,7 +9,7 @@ description = "Windows I/O Ring executor for vfsi-windows"
 
 [dependencies]
 vfsi-core.workspace = true
-vfsi-windows = { path = "../vfsi-windows" }
+vfsi-windows = { path = "../vfsi-windows", version = "=0.1.0" }
 
 [dev-dependencies]
 vfsi-sync = { workspace = true, features = ["test-support"] }
