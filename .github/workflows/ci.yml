@@ -171,7 +171,8 @@ jobs:
 
           # Package the workspace as a unit so unpublished feature additions
           # in one member are available to dependent member manifests.
-          cargo package --workspace --locked --no-verify
+          # The private Windows backends depend on unpublished crates.
+          cargo package --workspace --exclude vfsi-ioring --exclude vfsi-windows --locked --no-verify
 
           patches=()
           while read -r package manifest; do

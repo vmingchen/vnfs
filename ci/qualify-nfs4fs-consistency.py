@@ -11,13 +11,14 @@ import errno
 import json
 import os
 import platform
+import shutil
 import time
 import traceback
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from threading import Barrier
 
 import fsspec
@@ -273,8 +274,9 @@ def run(args, cases):
     require(
         config.minor_version == args.minor and not config.read_only, "mount mismatch"
     )
-    with TemporaryDirectory(dir=args.mount, prefix="nfs4fs-") as directory:
-        mount = Path(directory)
+    mount = Path(mkdtemp(dir=args.mount, prefix="nfs4fs-"))
+    verified = False
+    try:
         marker = os.urandom(32)
         (mount / "marker").write_bytes(marker)
         options = dict(
@@ -300,6 +302,7 @@ def run(args, cases):
                 require(
                     read_file(fs, "/marker") == marker, "mount maps to a different root"
                 )
+            verified = True
             for case in CASES:
                 try:
                     details = case(a, b, mount) or {}
@@ -307,6 +310,18 @@ def run(args, cases):
                 except Exception as error:
                     traceback.print_exc()
                     cases[case.__name__] = {"passed": False, "error": repr(error)}
+    finally:
+        if verified:
+            # Remove the thousand-entry fixture through a fresh direct client.
+            # Linux lstat during rmtree can return EREMOTEIO on Ganesha.
+            # Check identity again before deleting and verify via the mount.
+            with fsspec.filesystem("nfs4", **options) as cleanup:
+                require(read_file(cleanup, "/marker") == marker, "fixture changed")
+                cleanup.rm("/", recursive=True)
+            require(mount.name not in os.listdir(args.mount), "fixture still visible")
+        else:
+            # Never direct a recursive removal at an unverified remote root.
+            shutil.rmtree(mount)
 
 
 def main():
