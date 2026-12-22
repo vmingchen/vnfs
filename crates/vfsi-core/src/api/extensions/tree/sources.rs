@@ -272,7 +272,7 @@ pub(super) fn transfer(
         .with_create_new(true)
         .with_mode(0o600);
     let paths = candidates.iter().map(|&j| &temps[j]).collect::<Vec<_>>();
-    let opened = vec_result_slots(fs.vopen_with_each(&paths, opts), paths.len());
+    let opened = vec_result_slots(fs.vopen_each_with(&paths, opts), paths.len());
     let mut handles = Vec::new();
     let mut owned = Vec::new();
     for (j, r) in candidates.into_iter().zip(opened) {

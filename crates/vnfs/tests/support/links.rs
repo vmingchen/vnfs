@@ -431,7 +431,11 @@ fn check_plural_helpers(fs: &impl Vfsi, directory: &str) {
     fs.vmkdir(&dirs).unwrap();
     let paths = dirs.each_ref().map(|dir| format!("{dir}/child"));
     fs.write(&paths[0], b"old contents").unwrap();
-    let files = fs.vcreate(&paths).unwrap();
+    let options = vnfs::files::OpenOptions::new()
+        .with_write(true)
+        .with_create(true)
+        .with_truncate(true);
+    let files = fs.vopen_with(&paths, options).unwrap();
     fs.vclose(files).unwrap();
     assert!(
         fs.vattrs(&paths)

@@ -8,6 +8,42 @@ use crate::backend::VectorBackend;
 use crate::*;
 use std::path::{Path, PathBuf};
 
+/// Check exclusive creation and explicit truncation in a fresh client root.
+pub fn exclusive_create_shortcuts(fs: &impl Vfsi) {
+    use std::io::ErrorKind;
+    fs.create("existing").unwrap().close().unwrap();
+    fs.write("existing", b"keep").unwrap();
+    let error = fs.create("existing").err().expect("existing name");
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(fs.read("existing").unwrap(), b"keep");
+
+    fs.vclose(fs.vcreate(&["one", "two"]).unwrap()).unwrap();
+    let error = fs
+        .vcreate(&["fresh", "existing"])
+        .err()
+        .expect("batch conflict");
+    assert_eq!(error.index(), Some(1));
+    assert_eq!(error.cause().kind(), ErrorKind::AlreadyExists);
+    assert_eq!(fs.read("existing").unwrap(), b"keep");
+
+    let truncate = OpenOptions::new().with_write(true).with_truncate(true);
+    let missing = fs
+        .open_with("absent", truncate)
+        .err()
+        .expect("existing file required");
+    assert_eq!(missing.kind(), ErrorKind::NotFound);
+    fs.open_with("existing", truncate).unwrap().close().unwrap();
+    assert!(fs.read("existing").unwrap().is_empty());
+
+    fs.write("one", b"old").unwrap();
+    let files = fs
+        .vopen_with(&["one", "absent"], truncate.with_create(true))
+        .unwrap();
+    fs.vclose(files).unwrap();
+    assert!(fs.read("one").unwrap().is_empty());
+    assert!(fs.read("absent").unwrap().is_empty());
+}
+
 /// Extract the native code and attribute missing-status failures to the assertion site.
 #[track_caller]
 pub fn test_native_code(error: &std::io::Error) -> u32 {

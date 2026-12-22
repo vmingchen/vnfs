@@ -72,7 +72,8 @@ and call `read`. A single root can drive a whole traversal, so `tree`, `walk`,
 | Collect directory listings recursively | `vtree` | `tree` |
 | Process directory entries or pages incrementally | `walk_pages` | `walk` |
 | Open files for reading | `vopen` | `open` |
-| Create or truncate files for writing | `vcreate` | `create` |
+| Create new files exclusively | `vcreate` | `create` |
+| Truncate on open with explicit options | `vopen_with` | `open_with` |
 | Process file contents in chunks | `vstream` | `stream` |
 | Create directories | `vmkdir` | `mkdir` |
 | Copy file contents | `vcopy` | `copy` |

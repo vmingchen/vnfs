@@ -5,6 +5,46 @@ use vfsi_sync::{FailureState, test_support::*};
 use vfsi_windows::{backend, rooted_client};
 
 #[test]
+fn each_with_standalone_reads_keep_mixed_results() {
+    let dir = support::TempDir::new().unwrap();
+    let paths = [dir.0.join("missing"), dir.0.join("data")];
+    std::fs::write(&paths[1], b"ok").unwrap();
+    let opts = vfsi_sync::ReadOptions::default();
+    let results = vfsi_windows::vread_each_with(&paths, opts).unwrap();
+    #[allow(deprecated)]
+    let legacy = vfsi_windows::vread_with_each(&paths, opts).unwrap();
+    for outcomes in [results, legacy] {
+        assert!(outcomes[0].is_err());
+        assert_eq!(outcomes[1].as_ref().unwrap(), b"ok");
+    }
+}
+
+#[test]
+fn exclusive_create_rejects_existing_and_dangling_links() {
+    use std::os::windows::fs::symlink_file;
+    use vfsi_sync::{ScalarExt, VfsiExt};
+    let temp = support::TempDir::new().unwrap();
+    let client = rooted_client(&temp.0).unwrap();
+    std::fs::write(temp.0.join("target"), b"keep").unwrap();
+    symlink_file("target", temp.0.join("link")).unwrap();
+    symlink_file("absent", temp.0.join("dangling")).unwrap();
+    for name in ["link", "dangling"] {
+        assert!(client.create(name).is_err());
+        assert!(client.vcreate(&[name]).is_err());
+        assert!(temp.0.join(name).is_symlink());
+    }
+    assert_eq!(std::fs::read(temp.0.join("target")).unwrap(), b"keep");
+    assert!(!temp.0.join("absent").exists());
+}
+
+#[test]
+fn exclusive_create_windows() {
+    let temp = support::TempDir::new().unwrap();
+    let client = rooted_client(&temp.0).unwrap();
+    exclusive_create_shortcuts(&client);
+}
+
+#[test]
 fn run_suite_windows() {
     let temp = support::TempDir::new().unwrap();
     let mut b = backend(&temp.0).unwrap();

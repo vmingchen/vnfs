@@ -54,8 +54,13 @@ Generic code needs only a `Vfsi` bound.
 | Inputs | Aggregate | One outcome per input |
 | --- | --- | --- |
 | Paths | `vread` | `vread_each` |
-| Paths and shared options | `vread_with` | `vread_with_each` |
+| Paths and shared options | `vread_with` | `vread_each_with` |
 | Read descriptors and options | `vread_ops` | `vread_ops_each` |
+| Open paths | `vopen` | `vopen_each` |
+| Open paths with shared options | `vopen_with` | `vopen_each_with` |
+
+Use `_each_with` when you need both per-input outcomes and shared options.
+The deprecated names `vread_with_each` and `vopen_with_each` accept the same arguments.
 
 Concrete clients do not duplicate these helpers as inherent methods. Native
 open and streaming execution hooks are private; directory collection uses the public page visitor. Method syntax
@@ -817,9 +822,30 @@ any type that converts to `ListDirControl`.
 
 ### Shortcuts and explicit options
 
-`vopen(paths)` opens existing files for reading. `vcreate(paths)`
-creates or truncates files for writing. Both return open handles. Use
-`fs.vopen_with(paths, options)` for shared flags or `vopen_ops`
+`open` and `vopen` open existing files for reading. `create` and `vcreate`
+are shortcuts for `open_with` and `vopen_with` using `WRITE | CREATE_NEW`.
+An existing name fails with `AlreadyExists` and keeps its contents. A failed
+batch can still create files at other paths.
+
+**Migration:** If you relied on the previous create-or-truncate behavior,
+use explicit options. Omit `.with_create(true)` to require an existing file.
+
+```rust
+use vfsi_core::api::{FileHandle, IndexedError, OpenOptions, ScalarExt, Vfsi, VfsiExt, VResult};
+
+fn reset_outputs(fs: &impl Vfsi) -> VResult<()> {
+    let options = OpenOptions::new()
+        .with_write(true)
+        .with_create(true)
+        .with_truncate(true);
+    let file = fs.open_with("output", options).map_err(IndexedError::unattributed)?;
+    file.close().map_err(IndexedError::unattributed)?;
+    let files = fs.vopen_with(&["a", "b"], options)?;
+    fs.vclose(files)
+}
+```
+
+Use `fs.vopen_with(paths, options)` for shared flags or `vopen_ops`
 for per-file flags. Construct `options` with
 `OpenOptions::new().with_read(true).with_write(true)` or
 `OpenOptions::from_flags(flags)`. The `with_*` methods return a new value. Use `vmkdir(paths)` for independent

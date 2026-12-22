@@ -31,6 +31,7 @@ impl FileHandle for TestFile {
 struct PortableFs {
     fail_second: bool,
     opens: Cell<usize>,
+    expected_open_flags: Cell<Option<OpenFlags>>,
     mkdirs: Cell<usize>,
     mkdir_error: RefCell<Option<vfsi_core::OpError>>,
     reads: Cell<usize>,
@@ -185,6 +186,9 @@ impl Vfsi for PortableFs {
     }
     fn vopen_ops_each(&self, requests: &[OpenOp]) -> vfsi_core::EachResult<TestFile> {
         self.opens.set(self.opens.get() + 1);
+        if let Some(flags) = self.expected_open_flags.get() {
+            assert!(requests.iter().all(|request| request.flags() == flags));
+        }
         if self.publishing.get() && self.shape.get() == 55 {
             assert!(requests.iter().all(
                 |op| op.creation_mode() == 0o600 && op.flags().contains(OpenFlags::CREATE_NEW)
@@ -2549,6 +2553,17 @@ fn create_dir_all_uses_one_request_when_parent_exists() {
 }
 
 #[test]
+fn exclusive_create_shortcuts_send_only_write_and_create_new() {
+    let fs = PortableFs::default();
+    fs.expected_open_flags
+        .set(Some(OpenFlags::WRITE | OpenFlags::CREATE_NEW));
+    FileHandle::close(fs.create("one").unwrap()).unwrap();
+    fs.vclose(fs.vcreate(&["two", "three"]).unwrap()).unwrap();
+    assert_eq!(fs.opens.get(), 2);
+    assert_eq!(fs.metadata.get(), 0);
+}
+
+#[test]
 fn plural_helpers_submit_one_vector_per_call() {
     let fs = PortableFs::default();
     let paths = ["/a", "/b", "/c"];
@@ -2627,6 +2642,47 @@ fn excess_open_replies_close_all_handles_before_reporting_unknown() {
 }
 
 #[test]
+#[allow(deprecated)]
+fn each_with_legacy_names_forward_to_the_same_operations() {
+    let fs = PortableFs::default();
+    let paths = ["a", "b"];
+    let options = ReadOptions::default().with_max_total_bytes(std::num::NonZeroUsize::MIN);
+    let results = fs.vread_with_each(&paths, options).unwrap();
+    assert!(results[0].is_ok());
+    assert!(results[1].is_err());
+    let options = OpenOptions::new().with_write(true).with_create_new(true);
+    fs.expected_open_flags.set(Some(options.flags()));
+    let files = fs.vopen_with_each(&paths, options).unwrap();
+    assert_eq!(files.len(), 2);
+    for file in files {
+        FileHandle::close(file.unwrap()).unwrap();
+    }
+    assert_eq!((fs.reads.get(), fs.opens.get()), (1, 1));
+}
+
+#[test]
+fn exclusive_create_partial_failure_transfers_or_closes_successes() {
+    let fs = PortableFs {
+        fail_second: true,
+        ..Default::default()
+    };
+    let paths = ["a", "b"];
+    let options = OpenOptions::new().with_write(true).with_create_new(true);
+    fs.expected_open_flags.set(Some(options.flags()));
+    let mut results = fs.vopen_each_with(&paths, options).unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(
+        results.pop().unwrap().unwrap_err().cause().kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert_eq!(fs.closed.get(), 0);
+    FileHandle::close(results.pop().unwrap().unwrap()).unwrap();
+    assert_eq!(fs.vcreate(&paths).unwrap_err().index(), Some(1));
+    assert_eq!(fs.closed.get(), 1);
+    assert_eq!(fs.opens.get(), 2);
+}
+
+#[test]
 fn open_each_transfers_successes_while_aggregate_open_cleans_them_up() {
     let fs = PortableFs {
         fail_second: true,
@@ -2662,7 +2718,7 @@ fn path_and_descriptor_reads_dispatch_once_and_respect_shared_limits() {
     );
     assert_eq!(fs.reads.get(), 4);
     let limited = normal.with_max_total_bytes(std::num::NonZeroUsize::MIN);
-    let reads = fs.vread_with_each(&paths, limited).unwrap();
+    let reads = fs.vread_each_with(&paths, limited).unwrap();
     assert!(reads[0].is_ok());
     assert!(reads[1].is_err());
     assert_eq!(fs.vread_with(&paths, limited).unwrap_err().index(), Some(1));

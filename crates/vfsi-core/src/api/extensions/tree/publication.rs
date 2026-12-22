@@ -141,7 +141,7 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
         } else {
             opts
         };
-        let file = vec_result_slots(fs.vopen_with_each(&[&stage.path], opts), 1)
+        let file = vec_result_slots(fs.vopen_each_with(&[&stage.path], opts), 1)
             .pop()
             .unwrap()?;
         stage.acquire();

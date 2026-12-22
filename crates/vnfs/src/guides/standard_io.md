@@ -49,10 +49,11 @@ or `fs.sync_all(&file)` explicitly when durability errors matter.
 
 ## Opening and closing
 
-Use `fs.open` to read an existing file or `fs.create` to create or truncate
-one. For several paths, use `vopen` or `vcreate`. To choose access
-flags, pass the same [`OpenOptions`](crate::files::OpenOptions) value to
-`open_with` or `vopen_with`.
+Use `fs.open` to read an existing file or `fs.create` to create a new one.
+For several paths, use `vopen` or `vcreate`. Both creation shortcuts fail on
+existing names. To create or truncate, pass
+`OpenOptions::new().with_write(true).with_create(true).with_truncate(true)`
+to `open_with` or `vopen_with`. Truncation happens as soon as the open succeeds.
 
 ```no_run
 use vnfs::files::{FileHandle, OpenOptions, Vfsi, ScalarExt, VfsiExt};

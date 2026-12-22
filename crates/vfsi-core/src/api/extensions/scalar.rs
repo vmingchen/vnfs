@@ -337,16 +337,17 @@ pub trait ScalarExt: Vfsi {
         open_one(self, options.request(path.as_ref()))
     }
 
-    /// Open one file for writing, creating or truncating it.
+    /// Create a new file for writing and fail if the name exists.
     ///
-    /// The parent directory must exist. Opening the file immediately discards
-    /// its old contents. To fail if the path already exists, use
-    /// [`Self::open_with`] with `WRITE | CREATE_NEW`.
+    /// Shorthand for [`Self::open_with`] with `WRITE | CREATE_NEW`. The parent
+    /// must exist. Unlike [`std::fs::File::create`], this returns `AlreadyExists`
+    /// for an existing name and leaves its contents intact. To truncate on open,
+    /// use [`Self::open_with`] with `WRITE | CREATE | TRUNCATE`.
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt, VfsiExt, FileHandle, WriteOp, WriteOptions};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
-    /// let file = fs.create("/output")
+    /// let file = fs.create("/new-output")
     ///     .map_err(vfsi_core::IndexedError::unattributed)?;
     /// let writes = [WriteOp::at(&file, 0, b"complete contents")];
     /// let options = WriteOptions::new().with_write_all(true);
@@ -360,7 +361,7 @@ pub trait ScalarExt: Vfsi {
     ///
     /// For multiple inputs, use [`VfsiExt::vcreate`].
     fn create(&self, path: impl AsRef<Path>) -> IoResult<Self::File> {
-        self.open_with(path, OpenOptions::create_or_truncate())
+        self.open_with(path, OpenOptions::exclusive_write())
     }
 
     /// Stream one file with the client’s default chunk size.

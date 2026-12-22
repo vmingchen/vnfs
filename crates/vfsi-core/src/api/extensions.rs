@@ -85,6 +85,7 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | `_ops` | Supply operation descriptors instead of simple operands. |
 /// | `_with` | Choose shared options. |
 /// | `_each` | Keep one outcome per input in input order. |
+/// | `_each_with` | Keep per-input outcomes and choose shared options. |
 ///
 /// [`VResult`] selects one error. Other operations may already have succeeded.
 /// [`crate::EachResult`] retains per-input failures unless the request itself fails.
@@ -115,7 +116,7 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | --- | --- |
 /// | [`vread`](Self::vread) | Read multiple complete files as bytes in input order. |
 /// | [`vread_each`](Self::vread_each) | Read whole files and keep each successful file alongside any errors. |
-/// | [`vread_with_each`](Self::vread_with_each) | Read whole files with one outcome per path under a shared byte limit. |
+/// | [`vread_each_with`](Self::vread_each_with) | Read whole files with one outcome per path under a shared byte limit. |
 /// | [`vread_with`](Self::vread_with) | Read multiple complete files under a shared byte budget. |
 /// | [`vread_to_string`](Self::vread_to_string) | Read multiple complete files as UTF-8 text in input order. |
 /// | [`vread_to_string_with`](Self::vread_to_string_with) | Read multiple UTF-8 files under a shared byte budget. |
@@ -167,16 +168,16 @@ impl<T> AsMut<[T]> for Scratch<T> {
 ///
 /// ## Open and close files
 ///
-/// Use `open` for reading and `create` to start writing an empty file.
+/// Use `open` to read an existing file and `create` to write a new file exclusively.
 ///
 /// | Method | Purpose |
 /// | --- | --- |
 /// | [`vopen`](Self::vopen) | Open existing files for reading and return handles in input order. |
 /// | [`vopen_each`](Self::vopen_each) | Open files for reading and keep each successful handle even on partial failure. |
-/// | [`vopen_with_each`](Self::vopen_with_each) | Open files with common options and return one outcome per input. |
+/// | [`vopen_each_with`](Self::vopen_each_with) | Open files with common options and return one outcome per input. |
 /// | [`vopen_with`](Self::vopen_with) | Open several files with the same flags and creation permissions. |
 /// | [`vopen_ops`](Self::vopen_ops) | Open files with individual flags and permissions for each request. |
-/// | [`vcreate`](Self::vcreate) | Open several files for writing, creating or truncating each. |
+/// | [`vcreate`](Self::vcreate) | Create new files for writing and fail on existing names. |
 /// | [`vclose`](Self::vclose) | Close multiple files, borrowing or consuming their handles. |
 ///
 /// ## Stream file contents
@@ -446,18 +447,35 @@ pub trait VfsiExt: Vfsi {
 
     /// Read whole files and keep each successful file alongside any errors.
     fn vread_each(&self, paths: &[impl AsRef<Path>]) -> crate::EachResult<Vec<u8>> {
-        self.vread_with_each(paths, crate::api::ReadOptions::default())
+        self.vread_each_with(paths, crate::api::ReadOptions::default())
     }
 
     /// Read whole files with one outcome per path under a shared byte limit.
     ///
     /// Use [`Vfsi::vread_ops_each`] for ranges or caller-provided buffers.
-    fn vread_with_each(
+    ///
+    /// ```
+    /// use vfsi_core::api::*;
+    /// fn vread_example<F: Vfsi>(fs: &F, paths: &[&str]) -> EachResult<Vec<u8>> {
+    ///     fs.vread_each_with(paths, ReadOptions::default())
+    /// }
+    /// ```
+    fn vread_each_with(
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::ReadOptions,
     ) -> crate::EachResult<Vec<u8>> {
         reads::read_each(self, paths, options)
+    }
+
+    #[doc(hidden)]
+    #[deprecated(note = "use vread_each_with instead")]
+    fn vread_with_each(
+        &self,
+        paths: &[impl AsRef<Path>],
+        options: crate::api::ReadOptions,
+    ) -> crate::EachResult<Vec<u8>> {
+        self.vread_each_with(paths, options)
     }
 
     /// Read multiple complete files under a shared byte budget.
@@ -1203,7 +1221,7 @@ pub trait VfsiExt: Vfsi {
     }
 
     // Open and close files --------------------------------------------------------
-    // Use `open` for reading and `create` to start writing an empty file.
+    // Use `open` to read an existing file and `create` to write a new file exclusively.
 
     /// Open existing files for reading and return handles in input order.
     ///
@@ -1219,17 +1237,37 @@ pub trait VfsiExt: Vfsi {
     /// The caller owns every successful handle. Use [`Vfsi::vopen_ops_each`]
     /// when each file needs different flags or permissions.
     fn vopen_each(&self, paths: &[impl AsRef<Path>]) -> crate::EachResult<Self::File> {
-        self.vopen_with_each(paths, OpenOptions::new().with_read(true))
+        self.vopen_each_with(paths, OpenOptions::new().with_read(true))
     }
 
     /// Open files with common options and return one outcome per input.
-    fn vopen_with_each(
+    ///
+    /// The caller owns every successful handle, even if other paths fail.
+    /// Use [`Self::vopen_with`] to close successful handles automatically on error.
+    ///
+    /// ```
+    /// use vfsi_core::api::*;
+    /// fn vopen_example<F: Vfsi>(fs: &F, paths: &[&str]) -> EachResult<F::File> {
+    ///     fs.vopen_each_with(paths, OpenOptions::new().with_read(true))
+    /// }
+    /// ```
+    fn vopen_each_with(
         &self,
         paths: &[impl AsRef<Path>],
         options: OpenOptions,
     ) -> crate::EachResult<Self::File> {
         let requests = Scratch::new(paths.len(), |i| options.request(paths[i].as_ref()));
         open_each(self, requests.as_slice())
+    }
+
+    #[doc(hidden)]
+    #[deprecated(note = "use vopen_each_with instead")]
+    fn vopen_with_each(
+        &self,
+        paths: &[impl AsRef<Path>],
+        options: OpenOptions,
+    ) -> crate::EachResult<Self::File> {
+        self.vopen_each_with(paths, options)
     }
 
     /// Open several files with the same flags and creation permissions.
@@ -1299,12 +1337,38 @@ pub trait VfsiExt: Vfsi {
         Err(primary)
     }
 
-    /// Open several files for writing, creating or truncating each.
+    /// Create new files for writing and fail on existing names.
     ///
-    /// Parents must exist. If an open fails, other files may already have
-    /// been created or truncated. Use [`Self::vwrite`] for complete contents.
+    /// Shorthand for [`Self::vopen_with`] with `WRITE | CREATE_NEW`.
+    /// Parents must exist. Each creation is exclusive. An existing name returns
+    /// `AlreadyExists` without truncation. Other files may already have been
+    /// created when the batch fails. See [`Self::vopen_ops`] for cleanup.
+    ///
+    /// Use [`Self::vopen_each_with`] with `WRITE | CREATE_NEW` to retain successful
+    /// handles on partial failure.
+    ///
+    /// ```no_run
+    /// use vfsi_core::api::{Vfsi, VfsiExt};
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
+    /// let files = fs.vcreate(&["new-a", "new-b"])?;
+    /// fs.vclose(files)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// To explicitly create missing files and truncate existing ones on open:
+    ///
+    /// ```no_run
+    /// use vfsi_core::api::{OpenOptions, Vfsi, VfsiExt};
+    /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
+    /// let options = OpenOptions::new().with_write(true).with_create(true).with_truncate(true);
+    /// let files = fs.vopen_with(&["a", "b"], options)?;
+    /// fs.vclose(files)?;
+    /// # Ok(())
+    /// # }
+    /// ```
     fn vcreate(&self, paths: &[impl AsRef<Path>]) -> VResult<Vec<Self::File>> {
-        self.vopen_with(paths, OpenOptions::create_or_truncate())
+        self.vopen_with(paths, OpenOptions::exclusive_write())
     }
 
     /// Close multiple files, borrowing or consuming their handles.

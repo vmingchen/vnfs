@@ -55,7 +55,7 @@ and call `read`. A single root can drive a whole traversal, so `tree`, `walk`,
 | Collect directory listings recursively | [`vtree`](VfsiExt::vtree) | [`tree`](VfsiExt::tree) |
 | [Process directory entries or pages incrementally](directory/index.html#runnable-example) | [`walk_entries`](VfsiExt::walk_entries), [`walk_pages`](VfsiExt::walk_pages) | [`walk`](VfsiExt::walk) |
 | Open files for reading | [`vopen`](VfsiExt::vopen) | [`open`](ScalarExt::open) |
-| Create or truncate files for writing | [`vcreate`](VfsiExt::vcreate) | [`create`](ScalarExt::create) |
+| Create new files exclusively | [`vcreate`](VfsiExt::vcreate) | [`create`](ScalarExt::create) |
 | [Process file contents in chunks](files/index.html#bounded-streaming) | [`vstream`](VfsiExt::vstream) | [`stream`](ScalarExt::stream) |
 | Create directories | [`vmkdir`](VfsiExt::vmkdir) | [`mkdir`](ScalarExt::mkdir) |
 | Copy file contents | [`vcopy`](VfsiExt::vcopy) | [`copy`](ScalarExt::copy) |

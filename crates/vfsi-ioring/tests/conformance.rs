@@ -4,6 +4,13 @@ use vfsi_ioring::{Options, rooted_client};
 use vfsi_sync::test_support;
 
 #[test]
+fn exclusive_create_ioring() {
+    let root = support::tempdir().unwrap();
+    let (client, _) = rooted_client(root.path(), Options::default()).unwrap();
+    test_support::exclusive_create_shortcuts(&client);
+}
+
+#[test]
 fn shared_backend_contracts_run_through_the_ring() {
     let root = support::tempdir().unwrap();
     let (client, stats) = rooted_client(root.path(), Options::default()).unwrap();

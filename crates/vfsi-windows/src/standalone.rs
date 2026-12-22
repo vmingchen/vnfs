@@ -1,6 +1,12 @@
 use crate::{api::*, local};
 use std::path::{Path, PathBuf};
 
+#[doc(hidden)]
+#[deprecated(note = "use vread_each_with instead")]
+pub fn vread_with_each(paths: &[impl AsRef<Path>], options: ReadOptions) -> EachResult<Vec<u8>> {
+    vread_each_with(paths, options)
+}
+
 // Forward whole batches, keeping validation, ordering, and error attribution
 // in the portable implementation. No global client lock or cached cwd.
 macro_rules! functions {
@@ -21,7 +27,7 @@ functions! {
     /// Read multiple complete files under a shared byte budget.
     VfsiExt::vread_with(paths: &[impl AsRef<Path>], options: ReadOptions) -> VResult<Vec<Vec<u8>>>;
     /// Read whole files with one outcome per path under a shared byte limit.
-    VfsiExt::vread_with_each(paths: &[impl AsRef<Path>], options: ReadOptions) -> EachResult<Vec<u8>>;
+    VfsiExt::vread_each_with(paths: &[impl AsRef<Path>], options: ReadOptions) -> EachResult<Vec<u8>>;
     /// Read multiple complete files as UTF-8 text in input order.
     VfsiExt::vread_to_string(paths: &[impl AsRef<Path>]) -> VResult<Vec<String>>;
     /// Read multiple UTF-8 files under a shared byte budget.

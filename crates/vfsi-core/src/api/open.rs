@@ -126,8 +126,8 @@ impl OpenOptions {
         OpenOp::new(path, self.flags).mode(self.mode)
     }
 
-    pub(super) fn create_or_truncate() -> Self {
-        Self::from_flags(OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE)
+    pub(super) fn exclusive_write() -> Self {
+        Self::from_flags(OpenFlags::WRITE | OpenFlags::CREATE_NEW)
     }
 }
 

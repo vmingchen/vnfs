@@ -878,7 +878,7 @@ fn plural_file_helpers_preserve_native_batching() {
     fs.attrs(&dir).unwrap();
     for create in [true, false] {
         let flags = if create {
-            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE
+            OpenFlags::WRITE | OpenFlags::CREATE_NEW
         } else {
             OpenFlags::READ
         };
