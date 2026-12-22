@@ -10,7 +10,7 @@ to reduce network round trips.
 
 ```toml
 [dependencies]
-vfsi-nfs = "0.8.4"
+vfsi-nfs = "0.8.5"
 ```
 
 ```rust,no_run

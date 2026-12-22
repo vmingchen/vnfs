@@ -19,7 +19,7 @@ The vector API builds on the FAST'17 paper
 
 ```toml
 [dependencies]
-vnfs = "0.0.55"
+vnfs = "0.0.56"
 ```
 
 On Ubuntu 24.04 or newer, install the Linux native build prerequisites:
@@ -128,8 +128,6 @@ the underlying vector operations. Both are in `vnfs::prelude::*`. See the
 [compiled examples][examples] and [API overview][api].
 
 ## Create a directory tree
-
-The `VfsiExt` tree creation methods were added after vnfs 0.0.55.
 
 Use `VfsiExt::create_tree` for a batch of files and directories. Use
 `VfsiExt::tree_writer` for an archive or generated data that arrives one

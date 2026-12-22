@@ -122,8 +122,8 @@ at the backend.
 
 ```toml
 [dependencies]
-vfsi-sync = "0.8.4"
-vfsi-posix = "0.8.4"
+vfsi-sync = "0.8.5"
+vfsi-posix = "0.8.5"
 ```
 
 ```rust,no_run

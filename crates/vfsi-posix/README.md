@@ -8,7 +8,7 @@ Call the functions directly with the same paths you would pass to `std::fs`.
 ## Read two files from the current directory
 
 ```sh
-cargo add vfsi-posix@0.8.4
+cargo add vfsi-posix@0.8.5
 ```
 
 ```rust,no_run
@@ -29,9 +29,6 @@ Results follow input order. Use `fs::vread_each` to keep successful reads
 when another file is missing.
 
 ## Write a directory tree
-
-Tree creation was added after 0.8.4. To try it from a checkout, use
-`cargo add --path /path/to/vnfs/crates/vfsi-posix`.
 
 Use `create_tree` for a known batch or `tree_writer` when entries arrive
 one at a time. The writer borrows the client, so bind `local()` to a

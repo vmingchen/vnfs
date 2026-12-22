@@ -5,6 +5,15 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-22 — vnfs 0.0.56, VFSI 0.8.5, nfsv41-sys 0.1.28 and vfsi-c 0.3.40
+
+- **Behavior change.** `create` and `vcreate` now fail if the destination
+  exists. Use explicit open options to truncate an existing file.
+- Use `create_tree` to batch directory and file creation or `tree_writer`
+  for incremental input. Publication modes depend on backend rename support.
+- Prefer `*_each_with` for per-input outcomes with shared options.
+- The C SDK retains ABI v3.
+
 ## 2026-12-22 — nfs4fs 0.3.25
 
 - Fix guarded creation of NFS copy destinations.

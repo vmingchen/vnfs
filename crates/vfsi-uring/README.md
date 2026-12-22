@@ -10,7 +10,7 @@ required.
 ## Read two local files
 
 ```sh
-cargo add vfsi-uring@0.8.4
+cargo add vfsi-uring@0.8.5
 ```
 
 ```rust,no_run
@@ -45,9 +45,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 ## Write a directory tree
-
-Tree creation was added after 0.8.4. To try it from a checkout, use
-`cargo add --path /path/to/vnfs/crates/vfsi-uring`.
 
 Reuse the client from `new()?`. Use `create_tree` when the entries are known
 up front so the client can batch independent writes. A single open
