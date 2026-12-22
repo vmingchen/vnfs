@@ -47,5 +47,5 @@ pub use types::*;
 pub mod api;
 pub use api::{
     AsTarget, CreateDirOp, DirHandle, FileHandle, ScalarExt, SetAttrs, SetAttrsOp, Target,
-    TreeEntry, TreeFile, TreeOptions, TreeWriter, Vfsi, VfsiExt,
+    TreeCreateMode, TreeEntry, TreeFile, TreeOptions, TreeWriter, Vfsi, VfsiExt,
 };

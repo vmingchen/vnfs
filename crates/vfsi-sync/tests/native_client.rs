@@ -9014,6 +9014,20 @@ fn namespace_rejections_preserve_preflight_errors_and_skip_empty_dispatch() {
 }
 
 #[test]
+fn create_tree_mode_sync_dispatch() {
+    use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions};
+    let backend = NamespaceProbe::default();
+    let calls = backend.calls.clone();
+    let client = FsClient::new(backend);
+    let opts = TreeOptions::new().with_mode(TreeCreateMode::CreateNew);
+    client
+        .create_tree_with("out", &[TreeEntry::dir("sub")], opts)
+        .unwrap();
+    client.tree_writer("other", opts).unwrap().finish().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
 fn create_tree_batches_siblings_and_skips_failed_subtrees() {
     use vfsi_sync::{FailureState, TreeEntry};
     let backend = NamespaceProbe::default();

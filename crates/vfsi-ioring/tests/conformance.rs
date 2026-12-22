@@ -38,6 +38,34 @@ fn public_outcomes_are_isolated_across_clients() {
 }
 
 #[test]
+fn create_tree_mode_mixed_ring_outcomes() {
+    use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt};
+    let temp = support::tempdir().unwrap();
+    let (client, _) = rooted_client(temp.path(), Options::default()).unwrap();
+    client
+        .create_tree(
+            "out",
+            &[TreeEntry::dir("dir"), TreeEntry::file("old", b"long")],
+        )
+        .unwrap();
+    let results = client
+        .create_tree_each_with(
+            "out",
+            &[
+                TreeEntry::file("dir", b"bad"),
+                TreeEntry::file("old", b"x"),
+                TreeEntry::file("new", b"y"),
+            ],
+            TreeOptions::new().with_mode(TreeCreateMode::MergeOverwrite),
+        )
+        .unwrap();
+    assert!(results[0].is_err());
+    assert!(results[1..].iter().all(Result::is_ok));
+    assert_eq!(std::fs::read(temp.path().join("out/old")).unwrap(), b"x");
+    assert_eq!(std::fs::read(temp.path().join("out/new")).unwrap(), b"y");
+}
+
+#[test]
 fn create_tree_and_stream_through_ring() {
     use vfsi_sync::{TreeEntry, TreeOptions, VfsiExt};
     let root = support::tempdir().unwrap();

@@ -9,6 +9,29 @@ backend or use an existing one.
 
 ## Create a directory tree
 
+### Destination policy
+
+Pass the same options to `create_tree_with`, `create_tree_each_with`, or
+`tree_writer`. The default `Merge` reuses directories and rejects existing files.
+`CreateNew` requires a missing root. `Replace` empties a named directory,
+including unrelated files, even for an empty manifest or when opening a writer.
+Before clearing the directory, batch `Replace` rejects invalid paths, duplicates
+and files used as parents. A streaming writer cannot validate future entries.
+`MergeOverwrite` preserves unrelated entries and truncates regular files in
+place, affecting hard links. It rejects symbolic links and directory conflicts.
+All modes require a trusted, stable destination. Changes are non-atomic.
+
+```rust
+use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt, VResult};
+
+fn export(fs: &impl VfsiExt) -> VResult<()> {
+    let options = TreeOptions::new().with_mode(TreeCreateMode::CreateNew);
+    fs.create_tree_with("export", &[TreeEntry::file("data", b"hello")], options)
+}
+```
+
+### Streaming creation
+
 Use `tree_writer` for a sequence of files or a large input stream. It keeps
 entry names for duplicate detection and writes each chunk directly to the
 open file. Call `finish` on each file to catch close errors.
@@ -33,7 +56,7 @@ For in-memory data, pass a slice of `TreeEntry::file` and `TreeEntry::dir` value
 
 Choose a private, stable destination. Use relative entry names such as
 `docs/data.bin` with no trailing slash, dot components, or drive prefix.
-Existing files are never replaced. Directory checks cannot prevent concurrent
+By default, existing files are never replaced. Directory checks cannot prevent concurrent
 link swaps. Validate untrusted archive names separately and enforce confinement
 at the backend. Partial files may remain after errors.
 

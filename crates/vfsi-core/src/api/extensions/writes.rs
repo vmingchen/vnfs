@@ -55,18 +55,10 @@ pub(super) fn validate_write<H>(
 
 fn write_requests<P: AsRef<Path>, B>(
     entries: &[(P, B)],
-    exclusive: bool,
+    flags: crate::OpenFlags,
 ) -> VResult<Scratch<OpenOp<'_>>> {
     let requests = Scratch::new(entries.len(), |i| {
-        OpenOp::for_positioned_io(
-            entries[i].0.as_ref(),
-            crate::api::OpenFlags::WRITE
-                | if exclusive {
-                    crate::api::OpenFlags::CREATE_NEW
-                } else {
-                    crate::api::OpenFlags::CREATE | crate::api::OpenFlags::TRUNCATE
-                },
-        )
+        OpenOp::for_positioned_io(entries[i].0.as_ref(), crate::OpenFlags::WRITE | flags)
     });
     if entries.len() > 1 {
         let mut seen = std::collections::HashSet::with_capacity(entries.len());
@@ -94,7 +86,10 @@ pub(super) fn write_files(
     if entries.is_empty() {
         return Ok(());
     }
-    let requests = write_requests(entries, false)?;
+    let requests = write_requests(
+        entries,
+        crate::OpenFlags::CREATE | crate::OpenFlags::TRUNCATE,
+    )?;
     let files = fs.vopen_ops(requests.as_slice())?;
     drop(requests);
     let result = write_open_files(fs, &files, entries);
@@ -106,13 +101,13 @@ pub(super) fn write_files(
 pub(super) fn write_each(
     fs: &(impl Vfsi + ?Sized),
     entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
-    exclusive: bool,
+    flags: crate::OpenFlags,
 ) -> crate::EachResult<()> {
     use crate::{FailureState, IoProgress, OpError, internal::vec_result_slots};
     if entries.is_empty() {
         return Ok(Vec::new());
     }
-    let requests = write_requests(entries, exclusive).map_err(crate::IndexedError::into_cause)?;
+    let requests = write_requests(entries, flags).map_err(crate::IndexedError::into_cause)?;
     let opened = super::open_each(fs, requests.as_slice())?;
     drop(requests);
     let mut files = Vec::with_capacity(opened.len());

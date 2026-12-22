@@ -128,6 +128,14 @@ impl Vfsi for PortableFs {
         paths: &[impl AsTarget<Self::File>],
         options: AttrsOptions,
     ) -> vfsi_core::EachResult<Attrs> {
+        if self.shape.get() == 90 {
+            assert!(!options.follow_final_symlink());
+            self.metadata.set(self.metadata.get() + 1);
+            return Ok(paths
+                .iter()
+                .map(|_| Err(OpError::unknown(ErrorKind::NotFound.into(), None)))
+                .collect());
+        }
         assert!(self.tree.get(), "unexpected metadata");
         assert!(!options.follow_final_symlink());
         self.metadata.set(self.metadata.get() + 1);
@@ -2670,6 +2678,43 @@ fn whole_file_writes_reject_inconsistent_failure_progress() {
         assert!(error.progress().is_none());
     }
     assert_eq!(fs.closed.get(), 2);
+}
+
+#[test]
+fn create_tree_mode_unknown_metadata_never_opens_files() {
+    let fs = PortableFs::default();
+    fs.shape.set(90);
+    let opts = TreeOptions::new().with_mode(TreeCreateMode::MergeOverwrite);
+    let entries = [TreeEntry::file("a", b""), TreeEntry::file("b", b"")];
+    let results = fs.create_tree_each_with("out", &entries, opts).unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results
+            .iter()
+            .all(|r| r.as_ref().unwrap_err().state() == FailureState::NotAttempted)
+    );
+    assert_eq!(fs.metadata.get(), 1);
+    let mut writer = fs.tree_writer("out", opts).unwrap();
+    assert!(writer.write("a", b"").is_err());
+    writer.finish().unwrap();
+    assert_eq!(fs.opens.get(), 0);
+}
+
+#[test]
+fn create_tree_mode_limits_before_root_setup() {
+    let fs = PortableFs::default();
+    assert_eq!(TreeOptions::new().mode(), TreeCreateMode::Merge);
+    let options = TreeOptions::new()
+        .with_mode(TreeCreateMode::Replace)
+        .with_max_bytes(1);
+    assert!(
+        fs.create_tree_each_with("out", &[TreeEntry::file("x", b"xx")], options)
+            .is_err()
+    );
+    assert_eq!(fs.mkdirs.get(), 0);
+    let options = TreeOptions::new().with_mode(TreeCreateMode::CreateNew);
+    fs.create_tree_with("out", &[], options).unwrap();
+    assert_eq!(fs.mkdirs.get(), 1);
 }
 
 #[test]

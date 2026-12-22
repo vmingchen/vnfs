@@ -33,6 +33,22 @@ impl<'a> TreeEntry<'a> {
     }
 }
 
+/// Destination policy for batch and streaming tree creation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TreeCreateMode {
+    /// Require an exclusive mkdir of the root. Missing ancestors may be created.
+    CreateNew,
+    /// Empty the existing directory before writing. This is destructive and non-atomic.
+    Replace,
+    /// Reuse directories and create files exclusively.
+    #[default]
+    Merge,
+    /// Truncate existing regular files in place. Hard links observe the changes.
+    /// Reject symlinks, special files and file/directory conflicts.
+    MergeOverwrite,
+}
+
 /// Limits for creating regular files and directories. The destination root and
 /// its ancestors must be trusted. Existing directories below it are checked
 /// without following the final link. Path checks and opens are separate operations:
@@ -40,6 +56,7 @@ impl<'a> TreeEntry<'a> {
 /// or concurrent namespace changes. There is no rollback on failure.
 #[derive(Debug, Clone, Copy)]
 pub struct TreeOptions {
+    mode: TreeCreateMode,
     entries: usize,
     depth: usize,
     bytes: u64,
@@ -54,11 +71,21 @@ impl TreeOptions {
     /// Allow 100,000 explicit entries, 128 levels, 64 MiB of names and 16 GiB of data.
     pub const fn new() -> Self {
         Self {
+            mode: TreeCreateMode::Merge,
             entries: 100_000,
             depth: 128,
             bytes: 16 << 30,
             paths: 64 << 20,
         }
+    }
+    /// Choose the destination policy. Defaults to [TreeCreateMode::Merge].
+    pub const fn with_mode(mut self, mode: TreeCreateMode) -> Self {
+        self.mode = mode;
+        self
+    }
+    /// Return the destination policy.
+    pub const fn mode(self) -> TreeCreateMode {
+        self.mode
     }
     /// Limit explicit entries.
     pub const fn with_max_entries(mut self, n: usize) -> Self {
@@ -142,14 +169,50 @@ fn ensure_dir(fs: &(impl Vfsi + ?Sized), path: &Path) -> crate::OpResult<()> {
         .unwrap();
     directory_result(fs, path, outcome)
 }
-fn setup(fs: &(impl Vfsi + ?Sized), root: &Path) -> IoResult<()> {
+// Only a definitive missing-path reply permits creation. Keep rejected or
+// uncertain metadata requests distinct from a missing file.
+fn overwrite_checks(
+    fs: &(impl Vfsi + ?Sized),
+    paths: &[PathBuf],
+) -> impl Iterator<Item = IoResult<bool>> {
+    let options = crate::api::AttrsOptions::nofollow(crate::api::Attributes::stat());
+    crate::internal::vec_result_slots(fs.vattrs_each(paths, options), paths.len())
+        .into_iter()
+        .map(|reply| match reply {
+            Ok(attrs) if attrs.is_file() => Ok(true),
+            Ok(_) => Err(Error::new(
+                ErrorKind::AlreadyExists,
+                "tree destination is not a regular file",
+            )),
+            Err(e)
+                if e.state() == crate::FailureState::Failed
+                    && e.cause().kind() == ErrorKind::NotFound =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.into_cause()),
+        })
+}
+
+fn setup(fs: &(impl Vfsi + ?Sized), root: &Path, mode: TreeCreateMode) -> IoResult<()> {
     if root.as_os_str().is_empty() {
         return Err(invalid());
     }
     if root.file_name().is_none() {
-        return check_dir(fs, root);
+        return match mode {
+            TreeCreateMode::CreateNew => Err(ErrorKind::AlreadyExists.into()),
+            TreeCreateMode::Replace => Err(invalid()),
+            _ => check_dir(fs, root),
+        };
     }
-    match ensure_dir(fs, root) {
+    // Strip trailing separators and dot components before checking a final link.
+    let root = root.components().as_path();
+    let create_root = || {
+        crate::internal::vec_result_slots(fs.vmkdir_each(&[root]), 1)
+            .pop()
+            .unwrap()
+    };
+    let outcome = match create_root() {
         Err(e)
             if e.state() == crate::FailureState::Failed
                 && e.cause().kind() == ErrorKind::NotFound =>
@@ -159,10 +222,18 @@ fn setup(fs: &(impl Vfsi + ?Sized), root: &Path) -> IoResult<()> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .ok_or_else(|| e.into_cause())?;
             fs.create_dir_all(parent)?;
-            ensure_dir(fs, root).map_err(OpError::into_cause)
+            create_root()
         }
-        result => result.map_err(OpError::into_cause),
+        other => other,
+    };
+    if mode == TreeCreateMode::CreateNew || outcome.is_ok() {
+        return outcome.map_err(OpError::into_cause);
     }
+    directory_result(fs, root, outcome).map_err(OpError::into_cause)?;
+    if mode == TreeCreateMode::Replace {
+        fs.empty_tree(root)?;
+    }
+    Ok(())
 }
 
 const BATCH_SIZE: usize = 128;
@@ -171,8 +242,8 @@ pub(super) fn create(
     fs: &(impl Vfsi + ?Sized),
     root: &Path,
     entries: &[TreeEntry<'_>],
+    mut budget: TreeOptions,
 ) -> EachResult<()> {
-    let mut budget = TreeOptions::new();
     if entries.len() > budget.entries {
         return Err(limit());
     }
@@ -195,10 +266,22 @@ pub(super) fn create(
         }
         results.push(result.map_err(OpError::not_attempted));
     }
-    if names.is_empty() {
+    if budget.mode == TreeCreateMode::Replace {
+        // A malformed manifest must never erase a previously valid tree.
+        if results.iter().any(Result::is_err)
+            || names.keys().any(|path| {
+                path.ancestors()
+                    .skip(1)
+                    .any(|p| names.get(p).is_some_and(|&i| entries[i].data.is_some()))
+            })
+        {
+            return Err(invalid());
+        }
+    } else if names.is_empty() && !(entries.is_empty() && budget.mode == TreeCreateMode::CreateNew)
+    {
         return Ok(results);
     }
-    setup(fs, root)?;
+    setup(fs, root, budget.mode)?;
     // Borrow prefixes from the manifest. At each level only independent names are submitted.
     let mut levels = Vec::<Vec<&Path>>::new();
     let mut scheduled = HashSet::new();
@@ -263,16 +346,41 @@ pub(super) fn create(
         }
     }
     for batch in files.chunks(BATCH_SIZE) {
-        let requests = batch
+        let paths = batch
             .iter()
-            .map(|(_, p, b)| (root.join(p), *b))
+            .map(|(_, p, _)| root.join(p))
             .collect::<Vec<_>>();
-        let outcomes = crate::internal::vec_result_slots(
-            super::writes::write_each(fs, &requests, true),
-            requests.len(),
-        );
-        for ((i, _, _), outcome) in batch.iter().zip(outcomes) {
-            results[*i] = outcome;
+        let mut existing = Vec::new();
+        let mut missing = Vec::new();
+        if budget.mode == TreeCreateMode::MergeOverwrite {
+            for (slot, check) in overwrite_checks(fs, &paths).enumerate() {
+                match check {
+                    Ok(true) => existing.push(slot),
+                    Ok(false) => missing.push(slot),
+                    Err(e) => results[batch[slot].0] = Err(OpError::not_attempted(e)),
+                }
+            }
+        } else {
+            missing.extend(0..batch.len());
+        }
+        for (slots, flags) in [
+            (existing, crate::OpenFlags::TRUNCATE),
+            (missing, crate::OpenFlags::CREATE_NEW),
+        ] {
+            if slots.is_empty() {
+                continue;
+            }
+            let requests = slots
+                .iter()
+                .map(|&i| (&paths[i], batch[i].2))
+                .collect::<Vec<_>>();
+            let outcomes = crate::internal::vec_result_slots(
+                super::writes::write_each(fs, &requests, flags),
+                requests.len(),
+            );
+            for (slot, outcome) in slots.into_iter().zip(outcomes) {
+                results[batch[slot].0] = outcome;
+            }
         }
     }
     Ok(results)
@@ -289,7 +397,7 @@ pub struct TreeWriter<'a, F: Vfsi + ?Sized> {
 }
 impl<'a, F: Vfsi + ?Sized> TreeWriter<'a, F> {
     pub(super) fn new(fs: &'a F, root: &Path, budget: TreeOptions) -> IoResult<Self> {
-        setup(fs, root)?;
+        setup(fs, root, budget.mode)?;
         Ok(Self {
             fs,
             root: root.into(),
@@ -337,14 +445,21 @@ impl<'a, F: Vfsi + ?Sized> TreeWriter<'a, F> {
         file.write_all(data)?;
         file.finish()
     }
-    /// Open a new file exclusively. Call [TreeFile::finish] before the next entry.
+    /// Open a file under the configured destination policy. Call [TreeFile::finish] before the next entry.
     pub fn create_file(&mut self, path: impl AsRef<Path>) -> IoResult<TreeFile<'_, F>> {
         let path = path.as_ref();
         let (target, available) = self.prepare(path)?;
-        let file = self.fs.open_with(
-            target,
-            OpenOptions::new().with_write(true).with_create_new(true),
-        )?;
+        let options = OpenOptions::new().with_write(true);
+        let options = if available.mode == TreeCreateMode::MergeOverwrite
+            && overwrite_checks(self.fs, std::slice::from_ref(&target))
+                .next()
+                .unwrap()?
+        {
+            options.with_truncate(true)
+        } else {
+            options.with_create_new(true)
+        };
+        let file = self.fs.open_with(target, options)?;
         self.record(path, available);
         self.pending = true;
         Ok(TreeFile {

@@ -103,6 +103,8 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | --- | --- |
 /// | [`create_tree`](Self::create_tree) | Create files and directories below a trusted root, including missing parents. |
 /// | [`create_tree_each`](Self::create_tree_each) | Like [create_tree](Self::create_tree), with one result per original entry. |
+/// | [`create_tree_with`](Self::create_tree_with) | Create a tree with explicit destination policy and limits. |
+/// | [`create_tree_each_with`](Self::create_tree_each_with) | Apply tree options and retain results in input order. |
 /// | [`tree_writer`](Self::tree_writer) | Start incremental creation. Finish each file explicitly to observe close errors. |
 ///
 /// ## Read file contents
@@ -346,10 +348,47 @@ pub trait VfsiExt: Vfsi {
         root: impl AsRef<Path>,
         entries: &[crate::TreeEntry<'_>],
     ) -> crate::EachResult<()> {
-        tree::create(self, root.as_ref(), entries)
+        self.create_tree_each_with(root, entries, crate::TreeOptions::new())
+    }
+
+    /// Create a tree with explicit destination policy and limits.
+    ///
+    /// ```
+    /// use vfsi_core::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt, VResult};
+    /// fn install(fs: &impl VfsiExt) -> VResult<()> {
+    ///     let options = TreeOptions::new().with_mode(TreeCreateMode::CreateNew);
+    ///     fs.create_tree_with("out", &[TreeEntry::dir("logs")], options)
+    /// }
+    /// ```
+    fn create_tree_with(
+        &self,
+        root: impl AsRef<Path>,
+        entries: &[crate::TreeEntry<'_>],
+        options: crate::TreeOptions,
+    ) -> VResult<()> {
+        crate::internal::collect_unit(
+            self.create_tree_each_with(root, entries, options),
+            entries.len(),
+        )
+    }
+
+    /// Apply tree options and retain results in input order.
+    /// Replace rejects invalid paths, duplicate names and file/descendant conflicts
+    /// as outer errors before deleting anything.
+    /// Root errors and limit violations are outer errors. Even an empty manifest
+    /// creates the root in CreateNew mode or clears it in Replace mode.
+    /// See [TreeCreateMode](crate::TreeCreateMode) for the destructive policies.
+    fn create_tree_each_with(
+        &self,
+        root: impl AsRef<Path>,
+        entries: &[crate::TreeEntry<'_>],
+        options: crate::TreeOptions,
+    ) -> crate::EachResult<()> {
+        tree::create(self, root.as_ref(), entries, options)
     }
 
     /// Start incremental creation. Finish each file explicitly to observe close errors.
+    /// Replace mode empties the destination immediately, before any entries are supplied.
     /// See [TreeOptions](crate::TreeOptions) for the trusted destination requirement.
     fn tree_writer(
         &self,
@@ -536,7 +575,11 @@ pub trait VfsiExt: Vfsi {
         &self,
         entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
     ) -> crate::EachResult<()> {
-        writes::write_each(self, entries, false)
+        writes::write_each(
+            self,
+            entries,
+            crate::OpenFlags::CREATE | crate::OpenFlags::TRUNCATE,
+        )
     }
 
     /// Write byte ranges to open files and return results in request order.
