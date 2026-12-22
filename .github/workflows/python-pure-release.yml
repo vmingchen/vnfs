@@ -19,6 +19,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: python3 ci/test-python-release-set.py
       - name: Require a successful CI run for this commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -77,15 +78,40 @@ jobs:
           path: sbom/*.cdx.json
           if-no-files-found: error
 
+
+  freeze:
+    needs: build
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vfsi-fsspec-dist
+          path: dist
+      - name: Check installed engine with released consumers
+        run: |
+          python3 -m venv /tmp/consumers
+          /tmp/consumers/bin/pip install dist/*.whl nfs4fs vsmbfs
+          /tmp/consumers/bin/pip check
+          /tmp/consumers/bin/python -I ci/smoke-nfs4fs.py nfs4
+          /tmp/consumers/bin/python -I ci/smoke-nfs4fs.py vfsi
+          /tmp/consumers/bin/python -I -c 'import fsspec; assert fsspec.get_filesystem_class("vsmbfs").__name__ == "VsmbFileSystem"'
+      - run: python3 ci/python-release-set.py vfsi-fsspec freeze
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vfsi-fsspec-release-set
+          path: release-set.json
+          if-no-files-found: error
+
   publish:
-    if: github.repository == 'vmingchen/vnfs' && startsWith(github.ref, 'refs/tags/vfsi-fsspec-v')
-    needs: [verify, build]
+    if: github.repository == 'vmingchen/vnfs' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/vfsi-fsspec-v')
+    needs: [verify, build, freeze]
     runs-on: ubuntu-26.04
     environment:
       name: pypi
       url: https://pypi.org/project/vfsi-fsspec/
     permissions:
-      contents: write
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,12 +121,58 @@ jobs:
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: vfsi-fsspec-sbom
-          path: sbom
+          name: vfsi-fsspec-release-set
+          path: approved
+      - name: Require approval of these exact files and revision
+        env:
+          APPROVED_SHA256: ${{ vars.VFSI_FSSPEC_APPROVED_SHA256 }}
+        run: python3 ci/python-release-set.py vfsi-fsspec authorize
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           attestations: true
+
+  attach:
+    needs: publish
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vfsi-fsspec-sbom
+          path: sbom
       - name: Attach the SBOM to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: ci/attach-release-assets.sh sbom/*.cdx.json
+
+  verify-index:
+    needs: publish
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vfsi-fsspec-dist
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vfsi-fsspec-release-set
+          path: approved
+      - name: Check PyPI against the pre-upload record
+        run: |
+          export APPROVED_SHA256=$(sha256sum approved/release-set.json | cut -d' ' -f1)
+          python3 ci/python-release-set.py vfsi-fsspec verify-index
+
+      - name: Verify the indexed engine with published consumers
+        run: |
+          python3 -m venv /tmp/consumers
+          version=${GITHUB_REF_NAME#vfsi-fsspec-v}
+          /tmp/consumers/bin/pip download --no-deps --only-binary=:all: -d fetched "vfsi-fsspec==$version"
+          cmp fetched/*.whl dist/*.whl
+          /tmp/consumers/bin/pip install fetched/*.whl nfs4fs vsmbfs
+          /tmp/consumers/bin/pip check
+          /tmp/consumers/bin/python -I ci/smoke-nfs4fs.py nfs4
+          /tmp/consumers/bin/python -I ci/smoke-nfs4fs.py vfsi
+          /tmp/consumers/bin/python -I -c 'import fsspec; assert fsspec.get_filesystem_class("vsmbfs").__name__ == "VsmbFileSystem"'

@@ -1,5 +1,7 @@
 # Using nfs4fs in production
 
+See the [release qualification index](releases.md) and [Python support policy](support.md).
+
 Start with immutable, versioned data and a server-enforced read-only export.
 Keep a known-good mount available for rollback. Before switching, compare
 the same dataset manifest, contents and access denials through both paths.

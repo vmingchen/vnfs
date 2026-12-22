@@ -2,6 +2,11 @@ name: nfs4fs release
 
 on:
   workflow_dispatch:
+    inputs:
+      require_published:
+        description: Require diagnostics with the published engine floor
+        type: boolean
+        default: false
   push:
     tags:
       - "nfs4fs-v*"
@@ -19,6 +24,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: python3 ci/test-python-release-set.py
       - name: Require a successful CI run for this commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -110,6 +116,19 @@ jobs:
                 "$py" /io/ci/smoke-nfs4fs.py "$protocol"
               done
             '
+      - name: Check the repaired abi3 wheel in a minimal Debian image
+        if: matrix.wheel-kind == 'abi3'
+        env:
+          MANYLINUX_PLATFORM: ${{ matrix.platform }}
+        run: |
+          docker run --rm --platform "$MANYLINUX_PLATFORM" -v "$PWD:/io:ro" \
+            python:3.12-slim-bookworm sh -ec '
+              cd /tmp
+              python -m pip install /io/adapters/nfs4fs/dist/*.whl
+              python -m pip check
+              python -I /io/ci/smoke-nfs4fs.py nfs4
+              python -I /io/ci/smoke-nfs4fs.py vfsi
+            '
       - name: Verify the wheel bundles the native NFS libraries
         run: python3 ci/check-wheel-bundling.py adapters/nfs4fs/dist/*.whl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -137,7 +156,7 @@ jobs:
 
   wheel-nfs-integration:
     name: Installed wheel against live NFS RPCSEC_GSS
-    needs: wheels
+    needs: freeze
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
@@ -149,6 +168,10 @@ jobs:
         with:
           name: wheel-x86_64-unknown-linux-gnu-abi3
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nfs4fs-release-set
+          path: approved
       - name: Install private NFS and Kerberos server
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -160,9 +183,13 @@ jobs:
         run: |
           wheels=(dist/nfs4fs-*.whl)
           test "${#wheels[@]}" -eq 1
+          engines=(approved/engine/*.whl)
+          test "${#engines[@]}" -eq 1
+          export VFSI_FSSPEC_WHEEL="$PWD/${engines[0]}"
           NFS4FS_WHEEL="$PWD/${wheels[0]}" ci/run-nfs-gss-integration.sh
 
   sbom:
+    needs: freeze
     if: github.repository == 'vmingchen/vnfs'
     runs-on: ubuntu-26.04
     steps:
@@ -173,13 +200,21 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-x86_64-unknown-linux-gnu-abi3
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nfs4fs-release-set
+          path: approved
       - name: Generate Rust and Python CycloneDX SBOMs
         run: |
           cargo install cargo-cyclonedx --version 0.5.9 --locked
           python -m venv .sbom-venv
           .sbom-venv/bin/pip install cyclonedx-bom==7.3.1
           python -m venv .sbom-runtime
-          .sbom-runtime/bin/pip install adapters/vfsi-fsspec
+          .sbom-runtime/bin/pip install approved/engine/*.whl dist/nfs4fs-*.whl
           mkdir -p sbom
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) cargo cyclonedx \
             --manifest-path adapters/nfs4fs/Cargo.toml \
@@ -200,15 +235,86 @@ jobs:
           path: sbom/*.json
           if-no-files-found: error
 
+
+  runtime:
+    name: Installed nfs4fs (${{ matrix.runner }}, ${{ matrix.python }}, ${{ matrix.kind }})
+    needs: [wheels, sdist, freeze]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        kind: [abi3]
+        include:
+          - runner: ubuntu-24.04
+            python: "3.14t"
+            kind: cp314t
+          - runner: ubuntu-24.04
+            python: "3.14"
+            kind: source
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: ci/install-ubuntu-packages.sh clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.kind == 'source' && 'sdist' || format('wheel-{0}-unknown-linux-gnu-{1}', runner.arch == 'ARM64' && 'aarch64' || 'x86_64', matrix.kind) }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nfs4fs-release-set
+          path: approved
+      - name: Exercise both NFS minors on native hardware
+        run: |
+          python -m pip wheel --no-deps -w engine adapters/vfsi-fsspec
+          export ENGINE_WHEEL=$(realpath engine/*.whl)
+          export PYTHON=$(command -v python)
+          profiles=(floor latest candidate)
+          if [[ "$GITHUB_REF_TYPE" == tag || "${{ inputs.require_published }}" == true ]]; then profiles+=(published); fi
+          export PUBLISHED_ENGINE=$(realpath approved/engine/*.whl)
+          bash ci/run-nfs4fs-dist.sh dist/* "${profiles[@]}"
+
+  freeze:
+    needs: [wheels, sdist]
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "wheel-*"
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdist
+          path: dist
+      - name: Freeze the declared published engine floor
+        run: |
+          python3 -m venv /tmp/engine
+          floor=$(python3 ci/python-release-set.py nfs4fs floor)
+          /tmp/engine/bin/pip download --no-deps --only-binary=:all: -d engine "$floor"
+          python3 ci/python-release-set.py nfs4fs freeze
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nfs4fs-release-set
+          path: |
+            release-set.json
+            engine/*.whl
+          if-no-files-found: error
+
   publish:
-    if: github.repository == 'vmingchen/vnfs' && startsWith(github.ref, 'refs/tags/nfs4fs-v')
-    needs: [verify, wheels, wheel-nfs-integration, sdist, sbom]
+    if: github.repository == 'vmingchen/vnfs' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/nfs4fs-v')
+    needs: [verify, wheels, wheel-nfs-integration, sdist, sbom, runtime, freeze]
     runs-on: ubuntu-26.04
     environment:
       name: pypi
       url: https://pypi.org/project/nfs4fs/
     permissions:
-      contents: write
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -223,30 +329,63 @@ jobs:
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: nfs4fs-sbom
-          path: sbom
-      - name: Check tag matches package version
+          name: nfs4fs-release-set
+          path: approved
+      - name: Require approval of these exact files and revision
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          python - <<'PY'
-          import os
-          import pathlib
-
-          tag_version = os.environ["RELEASE_TAG"].removeprefix("nfs4fs-v")
-          names = [path.name for path in pathlib.Path("dist").iterdir()]
-          versions = {
-              name.removeprefix("nfs4fs-").removesuffix(".tar.gz").split("-", 1)[0]
-              for name in names
-              if name.startswith("nfs4fs-")
-          }
-          if versions != {tag_version}:
-              raise SystemExit(f"tag version {tag_version!r} != artifacts {versions!r}")
-          PY
+          APPROVED_SHA256: ${{ vars.NFS4FS_APPROVED_SHA256 }}
+        run: python3 ci/python-release-set.py nfs4fs authorize
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           attestations: true
+
+  attach:
+    needs: publish
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nfs4fs-sbom
+          path: sbom
       - name: Attach the SBOM to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: ci/attach-release-assets.sh sbom/*.json
+
+  verify-index:
+    needs: publish
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "wheel-*"
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdist
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nfs4fs-release-set
+          path: approved
+      - name: Check PyPI against the pre-upload record
+        run: |
+          export APPROVED_SHA256=$(sha256sum approved/release-set.json | cut -d' ' -f1)
+          python3 ci/python-release-set.py nfs4fs verify-index
+      - name: Reinstall verified wheel from PyPI and run live checks
+        run: |
+          ci/install-ubuntu-packages.sh clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
+          version=${GITHUB_REF_NAME#nfs4fs-v}
+          python3 -m venv /tmp/fetch
+          /tmp/fetch/bin/pip download --no-deps --only-binary=:all: -d fetched "nfs4fs==$version"
+          for wheel in fetched/*.whl; do cmp "$wheel" "dist/${wheel##*/}"; done
+          floor=$(python3 ci/python-release-set.py nfs4fs floor)
+          /tmp/fetch/bin/pip download --no-deps --only-binary=:all: -d installed "$floor"
+          cmp installed/*.whl approved/engine/*.whl
+          export PUBLISHED_ENGINE=$(realpath installed/*.whl)
+          bash ci/run-nfs4fs-dist.sh fetched/*.whl floor latest published
