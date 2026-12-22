@@ -242,3 +242,10 @@ stream. Join replies to those calls by stream and transaction ID, then sum
 the decoded NFS READ response lengths. This measures file payload fetched
 over NFS, including kernel read-ahead. Cross-check counts with the driver's
 kernel mountstats or nfs4fs RPC counters, and check tcpdump for drops.
+
+## Paired release comparison
+
+Use [the four-client procedure](../docs/production/comparison.md) for
+matched data, alternating client order, per-trial JSONL and uncertainty
+intervals. The separate training and Parquet drivers above cover larger
+data and additional access patterns.

@@ -4,6 +4,9 @@ Start with immutable, versioned data and a server-enforced read-only export.
 Keep a known-good mount available for rollback. Before switching, compare
 the same dataset manifest, contents and access denials through both paths.
 
+See [application reports and pilot decisions](applications.md) and the
+[four-client benchmark](comparison.md) for Milestone C.
+
 See [operations](operations.md) for diagnostics and capacity planning and the
 [canary decision](canary.md) for Milestone B evidence and open gates.
 

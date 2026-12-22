@@ -194,90 +194,19 @@ The largest benefit comes from giving `fsspec` multiple paths at once:
 `compound_stats()`, and `rpc_stats()` are available on the native client for
 feature inspection and diagnostics.
 
-## Small-file benchmark
+## When batching helps
 
-A local benchmark compared nfs4fs directly with vanilla fsspec
-`LocalFileSystem` accessing the same export through a Linux kernel NFS mount.
-The server was NFS-Ganesha V15.3 over NFSv4.2 on an AArch64 Ubuntu VM, using
-nfs4fs 0.3.1 and fsspec 2026.7.0. Linux `netem` added 500 microseconds to each
-loopback traversal, approximately 1 ms of network round-trip delay; ping
-averaged 1.43 ms including VM scheduling overhead. Each result is the median
-of 30 fresh-path trials over 20 files of 4 KiB, with connection setup excluded,
-fresh paths used for every trial, and client execution order alternated.
+In a local NFSv4.2 trial, the candidate read 16 small files in four RPCs.
+The median was 2.56 ms with `fs.cat(paths)` and 11.73 ms with a loop over
+kernel-mounted files. The mount won for a single sequential read (1.10 ms
+versus 1.85 ms) and four ranges in one file. These are warm lab results
+from a development candidate built in release mode. They do not predict
+performance on another export.
 
-| Operation | nfs4fs | Kernel NFS + `LocalFileSystem` | Speedup | nfs4fs RPCs |
-| --- | ---: | ---: | ---: | ---: |
-| `pipe` 20 files | 38.80 ms | 151.31 ms | 3.90x | 1 |
-| `cat` 20 files | 4.16 ms | 83.19 ms | 20.01x | 2 |
-
-The same benchmark was repeated after an untimed warm-up, reusing the exact
-same files for every measured trial. Ping averaged 1.35 ms during this run:
-
-| Warm operation | nfs4fs | Kernel NFS + `LocalFileSystem` | Speedup | nfs4fs RPCs |
-| --- | ---: | ---: | ---: | ---: |
-| `pipe` 20 files | 38.03 ms | 143.30 ms | 3.77x | 1 |
-| `cat` 20 files | 3.65 ms | 51.94 ms | 14.25x | 2 |
-
-The kernel's metadata and page caches reduced its repeated-read time, but a
-normal NFSv4 open and close still involves server state. `LocalFileSystem`
-opens the files serially, so those latency-bearing operations remain serial as
-well. nfs4fs does not retain file data across separate `cat()` calls; its warm
-improvement comes from server-side caches while it continues to batch the
-remote operations. Repeated writes changed little because both clients still
-have to send the new contents to the server.
-
-The benchmark measures a latency-bound small-file workload, not sequential
-bandwidth, and results will vary with the server, client, mount options, and
-compound limits. The exact driver is
-[`benchmarks/small_files.py`](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/benchmarks/small_files.py);
-it verifies returned data and reports VFSI's compound and RPC counters so
-batching regressions are visible alongside timing changes. Pass
-`--reuse-paths` to reproduce the warm-cache variant.
-
-## Directory and large-file benchmarks
-
-The [benchmark drivers](https://github.com/vmingchen/vnfs/tree/main/adapters/nfs4fs/benchmarks)
-also measure a metadata-heavy directory tree (`find` and recursive `rm`) and
-bounded sequential reading of a single large file. Each compares nfs4fs with
-fsspec `LocalFileSystem` on the same kernel NFS mount, checks results, and
-reports timings alongside nfs4fs RPC counts. The large-file driver explicitly
-disables per-open read caching so it measures the streaming path.
-
-For stable large files, `read_stream_pipelined()` overlaps positional reads
-across independent native sessions and calls `on_chunk(offset, data)` in file
-order. By default it uses `min(3, connection_pool_size)` workers. The default
-pool has one session. This example configures three.
-
-```python
-import fsspec
-
-with fsspec.filesystem(
-    "nfs4", host="nfs.example", auth="auth_sys", connection_pool_size=3
-) as fs:
-    with open("download.bin", "wb") as output:
-        fs.read_stream_pipelined(
-            "/large.bin", lambda offset, data: output.write(data)
-        )
-```
-
-Read-ahead is capped at one chunk per worker-owned descriptor, up to
-`max_in_flight` chunks and `max_buffered_bytes` of read-ahead payload. With the
-three workers above and the default 1 MiB chunks, at most 3 MiB is in flight.
-Short-read assembly and data retained by callbacks use additional memory.
-Concurrent file modifications can affect the streamed results.
-On the development VM, a 64 MiB warm-file read with approximately 5 ms RTT
-fell from a 607 ms sequential median to 262 ms with three workers; the kernel
-client's warm page-cache read was still faster. See the
-[benchmark methodology](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/benchmarks/README.md)
-for the measured workload and limits.
-
-For fsspec progress reporting, pass `callback=` to `cat`, `cat_ranges`, `pipe`,
-`get`, `put`, or `copy`. For bulk inputs, the parent callback tracks items
-and a branched callback tracks bytes for each file. Single-file calls to
-`cat(path)` and `pipe(path, data)` report bytes directly, as do `cat_file`,
-`pipe_file`, `get_file`, `put_file`, and `cp_file`. Oversized streaming transfers
-update after every chunk.
-`read_stream_pipelined()` uses the separate `on_chunk` argument shown above.
+See the [four-client comparison](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/docs/production/comparison.md)
+for the released wheel, fsspec on the mount, added latency and reproduction
+steps. The [application guide](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/docs/production/applications.md)
+covers pandas, PyArrow, PyTorch and Dask.
 
 ## File buffering
 

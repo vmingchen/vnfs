@@ -619,7 +619,7 @@ jobs:
 
   vnfs-test-server:
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # stable
@@ -682,6 +682,12 @@ jobs:
           ./scripts/test-vnfs-server.sh python-restart
           ./scripts/test-vnfs-server.sh python-pressure
           ./scripts/test-vnfs-server.sh python-operations
+      - name: Qualify nfs4fs applications on both protocol minors
+        run: |
+          .venv/bin/pip install pandas pyarrow "dask[distributed]"
+          .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch
+          .venv/bin/python -m pip check
+          ./scripts/test-vnfs-server.sh python-frameworks
       - name: Require server-side COPY through the C and Python clients
         run: ./scripts/test-vnfs-server.sh copy-clients
 
