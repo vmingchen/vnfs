@@ -1,8 +1,22 @@
 # Release qualification index
 
-**nfs4fs publication blocked. Rollout blocked. 1.0 deferred.** The current evidence
-covers specific builds. Neither an environment approval nor
-a successful workflow grants permission to deploy.
+**Patch 0.3.25 published. Production rollout blocked. 1.0 deferred.**
+
+[PyPI 0.3.25](https://pypi.org/project/nfs4fs/0.3.25/) was built from
+`a79efe6475ab47daf8232d800f3922fe7aa7a48e` with vfsi-fsspec 0.1.24.
+The [rehearsal](https://github.com/vmingchen/vnfs/actions/runs/51119716651),
+[tag CI](https://github.com/vmingchen/vnfs/actions/runs/51128131175) and
+[release checks](https://github.com/vmingchen/vnfs/actions/runs/51128131067)
+passed. The three indexed wheels and source archive matched the tag build
+byte for byte. The approved release manifest SHA-256 was
+`733eb7e6f5949ab8a3f0dc6861fc8d00f292143f6bbdf5cbd1a2e39f49f08497`.
+[Software inventories](https://github.com/vmingchen/vnfs/releases/tag/nfs4fs-v0.3.25)
+cover Rust and Python dependencies.
+
+A one-release exception allowed patch publication without independent
+environment review, signed A–C decisions or a completed 72-hour soak.
+Those requirements remain open for production. The exception does not
+apply to future releases.
 
 | Gate | Current evidence and missing approvals | Required sign-off |
 |---|---|---|
@@ -12,8 +26,8 @@ a successful workflow grants permission to deploy.
 | Operations | [Resource tests and native allocation risk](canary.md). Staging and frozen 72-hour runs pending. | Operations lead |
 | Performance | [Paired results](comparison.md). Representative service targets, costs and tail samples pending. | Performance engineer |
 | Adoption | [Four applications, two blocked pilots](applications.md). Real rollback, owners and production cycles pending. | Pilot leads |
-| Publication | [Support policy](support.md). [Engine 0.1.24 published and verified](https://github.com/vmingchen/vnfs/actions/runs/51085308212). Native release provenance and approvals pending. | Release maintainer |
-| Rollout | No authorized upload or installed PyPI verification for this candidate. | Operations and pilot leads |
+| Publication | [Support policy](support.md). [Engine 0.1.24 published and verified](https://github.com/vmingchen/vnfs/actions/runs/51085308212). Patch exception recorded above. | Release maintainer |
+| Rollout | Installed-package checks passed. Pilot approval and staged rollout remain pending. | Operations and pilot leads |
 
 Release owner and backup are **unassigned**. Record the two consenting
 maintainers, contact path, handoff date and coverage before authorization.
