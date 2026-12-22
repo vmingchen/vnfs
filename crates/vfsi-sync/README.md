@@ -12,21 +12,44 @@ backend or use an existing one.
 ### Destination policy
 
 Pass the same options to `create_tree_with`, `create_tree_each_with`, or
-`tree_writer`. The default `Merge` reuses directories and rejects existing files.
-`CreateNew` requires a missing root. `Replace` empties a named directory,
-including unrelated files, even for an empty manifest or when opening a writer.
-Before clearing the directory, batch `Replace` rejects invalid paths, duplicates
-and files used as parents. A streaming writer cannot validate future entries.
-`MergeOverwrite` preserves unrelated entries and truncates regular files in
-place, affecting hard links. It rejects symbolic links and directory conflicts.
-All modes require a trusted, stable destination. Changes are non-atomic.
+`tree_writer`. Choose a mode according to what readers should see.
+
+| Mode | Root | When files become visible |
+| --- | --- | --- |
+| `Atomic` | Must be absent, even an empty directory conflicts | One no-replace directory rename publishes everything |
+| `Merge` (default) | Reuse or create | Publish completed files individually, preserving existing names |
+| `MergeOverwrite` | Reuse or create | Atomically replace existing regular files for byte and reader entries |
+| `Replace` | Replace all contents | Linux POSIX and io_uring publish the whole tree atomically. Other backends clear the root and write directly. |
+
+`Atomic` builds a temporary sibling directory. It replaces the former
+`CreateNew` mode. A writer publishes only on successful `finish()`. A failed
+entry cancels the entire publication. Dropping the writer attempts cleanup.
+Missing ancestor directories can remain. Use copy instead of a consuming
+rename in this mode so an aborted build preserves every source.
+
+Merge modes use temporary sibling files. `MergeOverwrite` rejects links and
+directories. Replacement changes file identity and may change permissions.
+Other hard links continue to reference the old file.
+
+On Linux, `vfsi-posix` and `vfsi-uring` advertise `RENAME_EXCHANGE`. Their
+`Replace` builds a sibling directory and swaps it with an existing root in
+one operation. A missing root uses no-replace rename. The old root remains
+visible until successful publication. An empty manifest publishes an empty
+directory. Consuming rename entries are rejected. The new directory has a
+new identity and does not inherit the old directory's permissions or ACLs.
+
+If exchange fails, the operation returns the error without clearing the
+destination. Cleanup of the displaced tree is best effort. After an uncertain
+exchange, inspect both names before retrying. On backends without exchange,
+including Windows and NFS, `Replace` clears the directory immediately, even
+when opening a writer. A failure there can leave partial files.
 
 ```rust
 use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt, VResult};
 
 fn export(fs: &impl VfsiExt) -> VResult<()> {
-    let options = TreeOptions::new().with_mode(TreeCreateMode::CreateNew);
-    fs.create_tree_with("export", &[TreeEntry::file("data", b"hello")], options)
+    let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
+    fs.create_tree_with("export", [TreeEntry::file("data", b"hello")], options)
 }
 ```
 
@@ -34,31 +57,59 @@ fn export(fs: &impl VfsiExt) -> VResult<()> {
 
 Use `tree_writer` for a sequence of files or a large input stream. It keeps
 entry names for duplicate detection and writes each chunk directly to the
-open file. Call `finish` on each file to catch close errors.
+open file. `add` closes each entry. With `create_file`, call `finish` yourself.
 
 ```rust
 use std::io::{self, Read};
-use vfsi_sync::{TreeOptions, VfsiExt};
+use vfsi_sync::{TreeEntry, TreeOptions, VfsiExt};
 
 fn unpack(fs: &impl VfsiExt, mut input: impl Read) -> io::Result<()> {
     let options = TreeOptions::new().with_max_bytes(64 * 1024 * 1024);
     let mut tree = fs.tree_writer("out", options)?;
     tree.mkdir("empty")?;
     tree.write("docs/title", b"Report")?;
-    let mut file = tree.create_file("docs/data.bin")?;
-    io::copy(&mut input, &mut file)?;
-    file.finish()?;
+    tree.add(TreeEntry::reader("docs/data.bin", &mut input))?;
+    tree.add(TreeEntry::copy("cover.png", "assets/cover.png"))?;
+    tree.add(TreeEntry::rename("final.pdf", "staging/report.tmp"))?;
     tree.finish()
 }
 ```
 
-For in-memory data, pass a slice of `TreeEntry::file` and `TreeEntry::dir` values to `create_tree` or `create_tree_each` on the same client.
+Pass an array, vector or iterator **by value**. A manifest owns its entries,
+so a reader may borrow a stream or own it. The planner collects the entries
+before running any writes. It borrows byte slices and streams one reader at a
+time through a reusable 64 KiB buffer. Use `tree_writer().add(...)` to supply
+one entry at a time when an archive only allows one live reader.
+
+Destinations are relative to the tree root. Copy and rename sources are
+regular files in the same client's namespace. Keep them stable and separate
+from outputs. The byte limit reserves known file sizes, including copies and
+moves, before readers share the remainder. The backend determines copy offload.
+Copy and rename never overwrite a file, including in `MergeOverwrite`.
+Batch renames run last. A successful rename consumes its source. If a copy
+fails, a rename of the same source is skipped so you can retry the copy.
+On Windows, use distinct names even after case folding. The planner rejects
+duplicate destinations and file/parent conflicts before clearing a tree.
+
+In merge modes, a dropped or definitively failed `TreeFile` can be restarted
+at byte zero. Reopen the same path on the writer and finish it before continuing.
+A lost publication reply blocks that writer. Inspect the destination before
+starting another writer. Replacement files request private permissions
+(`0o600` where supported). Existing permissions and ACLs are not copied.
+
+For batch retries, use `create_tree_each` to identify definitively failed entries.
+Supply fresh readers for those entries. Replaying completed files under
+`Merge` returns `AlreadyExists`. For an aborted `Atomic` build, retry the
+whole manifest after confirming the root is absent. A lost rename reply
+requires checking the destination first. Cleanup is best effort and can leave
+temporary names. Atomic visibility does not guarantee crash durability.
+Backends without the required atomic rename support may return `Unsupported`.
 
 Choose a private, stable destination. Use relative entry names such as
 `docs/data.bin` with no trailing slash, dot components, or drive prefix.
 By default, existing files are never replaced. Directory checks cannot prevent concurrent
 link swaps. Validate untrusted archive names separately and enforce confinement
-at the backend. Partial files may remain after errors.
+at the backend.
 
 ## Wrap a local backend
 

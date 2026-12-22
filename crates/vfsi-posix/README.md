@@ -5,6 +5,19 @@ Call the functions directly with the same paths you would pass to `std::fs`.
 
 [API documentation](https://docs.rs/vfsi-posix/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-posix)
 
+## Replace a directory on Linux
+
+Use `TreeOptions::new().with_mode(TreeCreateMode::Replace)` with
+`create_tree_with` or `tree_writer`. The client builds a sibling directory and
+publishes it at batch completion or writer `finish()`. An existing directory
+uses Linux `renameat2(RENAME_EXCHANGE)`. A missing destination uses
+`RENAME_NOREPLACE`. A rejected exchange leaves the existing directory intact.
+Cleanup of the old tree is best effort after a successful swap.
+
+Use a stable, trusted parent directory and plan for both trees to exist
+simultaneously. The new root has a new identity. Consuming rename entries
+are rejected during whole-tree staging. On non-Linux POSIX systems, `Replace` clears the destination and writes directly.
+
 ## Read two files from the current directory
 
 ```sh

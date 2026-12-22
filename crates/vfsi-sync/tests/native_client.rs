@@ -7340,6 +7340,17 @@ handle_contract!(
     }
 );
 impl VectorBackend for NamespaceProbe {
+    fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_sync::EachResult<()> {
+        Ok(attrs
+            .iter()
+            .map(|_| {
+                Err(vfsi_sync::OpError::failed(
+                    std::io::ErrorKind::NotFound.into(),
+                    None,
+                ))
+            })
+            .collect())
+    }
     fn remove_paths_with_options_impl(
         &mut self,
         paths: &[&std::path::Path],
@@ -9019,12 +9030,13 @@ fn create_tree_mode_sync_dispatch() {
     let backend = NamespaceProbe::default();
     let calls = backend.calls.clone();
     let client = FsClient::new(backend);
-    let opts = TreeOptions::new().with_mode(TreeCreateMode::CreateNew);
+    let opts = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
     client
-        .create_tree_with("out", &[TreeEntry::dir("sub")], opts)
+        .create_tree_with("out", [TreeEntry::dir("sub")], opts)
         .unwrap();
     client.tree_writer("other", opts).unwrap().finish().unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    // Two staging mkdirs, one child mkdir and two no-replace publications.
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
 }
 
 #[test]
@@ -9036,7 +9048,7 @@ fn create_tree_batches_siblings_and_skips_failed_subtrees() {
     let results = client
         .create_tree_each(
             "out",
-            &[
+            [
                 TreeEntry::dir("a"),
                 TreeEntry::dir("b"),
                 TreeEntry::dir("a/sub"),

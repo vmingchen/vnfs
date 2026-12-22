@@ -384,6 +384,13 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn create_tree_replace_uses_directory_exchange() {
+        let (root, backend) = fs("replace-exchange");
+        vfsi_sync::test_support::public_tree_exchange(&FsClient::new(backend), &root.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn file_review_exchange_self_still_checks_existence_and_preserves_later_exchange() {
         let (root, backend) = fs("exchange-self-missing");
         let client = FsClient::new(backend);

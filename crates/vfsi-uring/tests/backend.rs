@@ -599,3 +599,10 @@ fn native_write_hook_retains_later_waves_after_a_failed_completion() {
         "the failed CQE must precede a later independent wave"
     );
 }
+
+#[test]
+fn create_tree_replace_uses_directory_exchange() {
+    let root = tempfile::tempdir().unwrap();
+    let (client, _) = rooted_client(root.path(), Options::default()).unwrap();
+    vfsi_sync::test_support::public_tree_exchange(&client, root.path());
+}

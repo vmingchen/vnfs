@@ -77,7 +77,7 @@ impl ReplaceOptions {
 // The counter distinguishes simultaneous calls under a coarse clock. The
 // random salt helps across hosts sharing a PID and filesystem. CREATE_NEW
 // is the actual ownership check, even if names collide.
-fn temp_prefix() -> String {
+pub(super) fn temp_prefix() -> String {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)

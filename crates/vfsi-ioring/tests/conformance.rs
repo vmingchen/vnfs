@@ -45,13 +45,13 @@ fn create_tree_mode_mixed_ring_outcomes() {
     client
         .create_tree(
             "out",
-            &[TreeEntry::dir("dir"), TreeEntry::file("old", b"long")],
+            [TreeEntry::dir("dir"), TreeEntry::file("old", b"long")],
         )
         .unwrap();
     let results = client
         .create_tree_each_with(
             "out",
-            &[
+            [
                 TreeEntry::file("dir", b"bad"),
                 TreeEntry::file("old", b"x"),
                 TreeEntry::file("new", b"y"),
@@ -73,7 +73,7 @@ fn create_tree_and_stream_through_ring() {
     client
         .create_tree(
             "out",
-            &[
+            [
                 TreeEntry::file("a/x", b"one"),
                 TreeEntry::file("b/y", b"two"),
             ],
@@ -93,4 +93,25 @@ fn create_tree_and_stream_through_ring() {
     let counts = stats.snapshot();
     assert!(counts.submissions > 0);
     assert_eq!(counts.submissions, counts.completions);
+}
+
+#[test]
+fn create_tree_unified_ring() {
+    let root = support::tempdir().unwrap();
+    let (client, _) = rooted_client(root.path(), Options::default()).unwrap();
+    test_support::public_tree_sources(&client);
+}
+
+#[test]
+fn create_tree_atomic_ring() {
+    let tmp = support::tempdir().unwrap();
+    let (client, _) = rooted_client(tmp.path(), Options::default()).unwrap();
+    test_support::public_atomic_trees(&client);
+}
+
+#[test]
+fn create_tree_retry_ring() {
+    let tmp = support::tempdir().unwrap();
+    let (client, _) = rooted_client(tmp.path(), Options::default()).unwrap();
+    test_support::public_tree_retries(&client);
 }

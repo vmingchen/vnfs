@@ -12,13 +12,14 @@
 //!
 //! ```rust
 //! use std::io::{self, Read};
-//! use vfsi_sync::{TreeCreateMode, TreeOptions, VfsiExt};
+//! use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt};
 //!
 //! fn unpack(fs: &impl VfsiExt, mut input: impl Read) -> io::Result<()> {
-//!     let options = TreeOptions::new().with_mode(TreeCreateMode::CreateNew).with_max_bytes(64 * 1024 * 1024);
+//!     let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic).with_max_bytes(64 * 1024 * 1024);
 //!     let mut tree = fs.tree_writer("out", options)?;
 //!     tree.mkdir("empty")?;
-//!     tree.write("docs/title", b"Report")?;
+//!     tree.add(TreeEntry::file("docs/title", b"Report"))?;
+//!     tree.add(TreeEntry::reader("docs/extra", io::empty()))?;
 //!     let mut file = tree.create_file("docs/data.bin")?;
 //!     io::copy(&mut input, &mut file)?;
 //!     file.finish()?;

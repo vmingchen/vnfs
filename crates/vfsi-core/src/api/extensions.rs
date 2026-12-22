@@ -315,15 +315,28 @@ pub trait VfsiExt: Vfsi {
     /// Existing files are never replaced. Returns the first error in input order.
     /// Independent entries can succeed even on error. See [TreeOptions](crate::TreeOptions)
     /// for path safety and limits.
+    /// The manifest is consumed and planned before dispatch. Reader payloads are streamed
+    /// one at a time. Copies run before staged renames. Use [Self::tree_writer] for
+    /// incremental inputs that cannot all be kept open at once.
     ///
     /// ```
     /// use vfsi_core::{TreeEntry, VfsiExt, VResult};
     /// fn install(fs: &impl VfsiExt) -> VResult<()> {
-    ///     fs.create_tree("out", &[TreeEntry::dir("empty"), TreeEntry::file("docs/a", b"hello")])
+    ///     fs.create_tree("out", [
+    ///         TreeEntry::dir("empty"),
+    ///         TreeEntry::file("docs/a", b"hello"),
+    ///         TreeEntry::reader("notes", std::io::empty()),
+    ///         TreeEntry::copy("logo", "templates/logo"),
+    ///         TreeEntry::rename("video", "staging/video.tmp"),
+    ///     ])
     /// }
     /// ```
-    fn create_tree(&self, root: impl AsRef<Path>, entries: &[crate::TreeEntry<'_>]) -> VResult<()> {
-        crate::internal::collect_unit(self.create_tree_each(root, entries), entries.len())
+    fn create_tree<'a>(
+        &self,
+        root: impl AsRef<Path>,
+        entries: impl IntoIterator<Item = crate::TreeEntry<'a>>,
+    ) -> VResult<()> {
+        self.create_tree_with(root, entries, crate::TreeOptions::new())
     }
 
     /// Like [create_tree](Self::create_tree), with one result per original entry.
@@ -335,7 +348,7 @@ pub trait VfsiExt: Vfsi {
     /// use vfsi_core::{TreeEntry, VfsiExt, IoResult};
     /// fn report(fs: &impl VfsiExt) -> IoResult<()> {
     ///     let entries = [TreeEntry::dir("logs"), TreeEntry::file("config", b"")];
-    ///     for (i, result) in fs.create_tree_each("app", &entries)?.into_iter().enumerate() {
+    ///     for (i, result) in fs.create_tree_each("app", entries)?.into_iter().enumerate() {
     ///         if let Err(error) = result {
     ///             eprintln!("entry {i}: {}", error.cause());
     ///         }
@@ -343,10 +356,10 @@ pub trait VfsiExt: Vfsi {
     ///     Ok(())
     /// }
     /// ```
-    fn create_tree_each(
+    fn create_tree_each<'a>(
         &self,
         root: impl AsRef<Path>,
-        entries: &[crate::TreeEntry<'_>],
+        entries: impl IntoIterator<Item = crate::TreeEntry<'a>>,
     ) -> crate::EachResult<()> {
         self.create_tree_each_with(root, entries, crate::TreeOptions::new())
     }
@@ -356,39 +369,45 @@ pub trait VfsiExt: Vfsi {
     /// ```
     /// use vfsi_core::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt, VResult};
     /// fn install(fs: &impl VfsiExt) -> VResult<()> {
-    ///     let options = TreeOptions::new().with_mode(TreeCreateMode::CreateNew);
-    ///     fs.create_tree_with("out", &[TreeEntry::dir("logs")], options)
+    ///     let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
+    ///     fs.create_tree_with("out", [TreeEntry::dir("logs")], options)
     /// }
     /// ```
-    fn create_tree_with(
+    fn create_tree_with<'a>(
         &self,
         root: impl AsRef<Path>,
-        entries: &[crate::TreeEntry<'_>],
+        entries: impl IntoIterator<Item = crate::TreeEntry<'a>>,
         options: crate::TreeOptions,
     ) -> VResult<()> {
-        crate::internal::collect_unit(
-            self.create_tree_each_with(root, entries, options),
-            entries.len(),
-        )
+        let results = tree::create(self, root.as_ref(), entries, options, false)
+            .map_err(crate::IndexedError::unattributed)?;
+        let count = results.len();
+        crate::internal::collect_unit(Ok(results), count)
     }
 
     /// Apply tree options and retain results in input order.
     /// Replace rejects invalid paths, duplicate names and file/descendant conflicts
     /// as outer errors before deleting anything.
-    /// Root errors and limit violations are outer errors. Even an empty manifest
-    /// creates the root in CreateNew mode or clears it in Replace mode.
-    /// See [TreeCreateMode](crate::TreeCreateMode) for the destructive policies.
-    fn create_tree_each_with(
+    /// Root errors and known-size limit violations are outer errors. Reader failures,
+    /// including exceeding the remaining budget, belong to the reader slot. An empty manifest
+    /// creates the root in Atomic mode or clears it in Replace mode.
+    /// With whole-tree staging a failed entry cancels publication for its siblings. Those slots
+    /// report cancellation. Directory publication failures are outer errors.
+    /// See [TreeCreateMode](crate::TreeCreateMode) for the destination policies.
+    fn create_tree_each_with<'a>(
         &self,
         root: impl AsRef<Path>,
-        entries: &[crate::TreeEntry<'_>],
+        entries: impl IntoIterator<Item = crate::TreeEntry<'a>>,
         options: crate::TreeOptions,
     ) -> crate::EachResult<()> {
-        tree::create(self, root.as_ref(), entries, options)
+        tree::create(self, root.as_ref(), entries, options, true)
     }
 
     /// Start incremental creation. Finish each file explicitly to observe close errors.
-    /// Replace mode empties the destination immediately, before any entries are supplied.
+    /// Atomic requires a missing root. Only [TreeWriter::finish](crate::TreeWriter::finish)
+    /// publishes it. Dropping an unfinished writer attempts to clean up the staging tree.
+    /// Replace stages the entire directory on Linux POSIX and io_uring. Backends
+    /// without RENAME_EXCHANGE empty it immediately, before any entries are supplied.
     /// See [TreeOptions](crate::TreeOptions) for the trusted destination requirement.
     fn tree_writer(
         &self,

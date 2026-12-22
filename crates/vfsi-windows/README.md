@@ -59,6 +59,8 @@ In a fresh project the manifest succeeds and `optional.txt` reports a missing fi
 
 For a complete example, run `cargo run -p vfsi-windows --example windows_batch` in the checkout. It prints `hello world` after checking both files.
 
+Run `cargo run -p vfsi-windows --example windows_tree` to build and verify a tree with borrowed bytes, a generated stream, a retained template and an atomically moved file. Both copy and rename reject existing destinations.
+
 ## Behavior
 
 | Operation | Windows behavior |

@@ -5,30 +5,95 @@ use crate::api::{
 use crate::internal::errors::{from_shared, share_op_cause, shared_source, suppress_interrupted};
 use std::{
     collections::{HashMap, HashSet},
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
 
-/// One relative destination with borrowed file data. Directory entries may follow their children.
-#[derive(Debug, Clone)]
+mod publication;
+use publication::Stage;
+mod sources;
+use sources::{Transfer, source_len, stream, transfer};
+
+/// A relative destination and its single-use content source. Directories may follow children.
+/// Source paths use the client's namespace. Keep sources stable and independent of output
+/// paths, including aliases. Only the destination is relative to the tree root.
 pub struct TreeEntry<'a> {
     path: PathBuf,
-    data: Option<&'a [u8]>,
+    kind: Kind<'a>,
 }
 
+enum Kind<'a> {
+    Directory,
+    Bytes(&'a [u8]),
+    Reader(Box<dyn Read + 'a>),
+    Copy(PathBuf),
+    Rename(PathBuf),
+}
+
+impl Kind<'_> {
+    fn is_file(&self) -> bool {
+        !matches!(self, Self::Directory)
+    }
+    fn source(&self) -> Option<&Path> {
+        match self {
+            Self::Copy(p) | Self::Rename(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+impl std::fmt::Debug for TreeEntry<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self.kind {
+            Kind::Directory => "dir",
+            Kind::Bytes(_) => "file",
+            Kind::Reader(_) => "reader",
+            Kind::Copy(_) => "copy",
+            Kind::Rename(_) => "rename",
+        };
+        f.debug_struct("TreeEntry")
+            .field("path", &self.path)
+            .field("kind", &kind)
+            .finish()
+    }
+}
 impl<'a> TreeEntry<'a> {
     /// Include a directory even when it has no children.
     pub fn dir(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            data: None,
+            kind: Kind::Directory,
         }
     }
-    /// Create a new regular file, including zero-length files.
+    /// Borrow bytes for a vectorized file write, including zero-length files.
     pub fn file(path: impl Into<PathBuf>, data: &'a [u8]) -> Self {
         Self {
             path: path.into(),
-            data: Some(data),
+            kind: Kind::Bytes(data),
+        }
+    }
+    /// Read from the current position through EOF using bounded storage.
+    /// A read error or byte limit can leave a partial destination in direct Replace mode.
+    pub fn reader(path: impl Into<PathBuf>, reader: impl Read + 'a) -> Self {
+        Self {
+            path: path.into(),
+            kind: Kind::Reader(Box::new(reader)),
+        }
+    }
+    /// Copy a regular file via the backend. Merge modes publish via no-replace rename.
+    /// The backend may offload copying. The source is retained.
+    pub fn copy(path: impl Into<PathBuf>, source: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            kind: Kind::Copy(source.into()),
+        }
+    }
+    /// Atomically move a staged regular file to this destination without replacement.
+    /// Cross-filesystem or unsupported moves fail without a copy/delete fallback.
+    /// Whole-tree staging rejects this operation because it consumes an external source.
+    pub fn rename(path: impl Into<PathBuf>, source: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            kind: Kind::Rename(source.into()),
         }
     }
 }
@@ -37,14 +102,25 @@ impl<'a> TreeEntry<'a> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TreeCreateMode {
-    /// Require an exclusive mkdir of the root. Missing ancestors may be created.
-    CreateNew,
-    /// Empty the existing directory before writing. This is destructive and non-atomic.
+    /// Require an absent, named root and publish the entire tree by one atomic
+    /// no-replace directory rename. Missing ancestors may be created. Consuming
+    /// rename entries are rejected to protect their sources on rollback.
+    Atomic,
+    /// Replace all contents. Linux POSIX and io_uring stage a sibling and atomically
+    /// exchange it with an existing directory, or publish a missing root exclusively.
+    /// Backends without RENAME_EXCHANGE clear the root immediately and write directly.
+    /// Those writes are destructive and can leave partial files.
+    /// Staged replacement rejects consuming renames. A rejected exchange never
+    /// falls back to direct writes. Cleanup after a successful swap is best effort.
     Replace,
-    /// Reuse directories and create files exclusively.
+    /// Reuse directories and publish each completed file by no-replace rename.
+    /// Retry only definitively failed entries with fresh input. A successful
+    /// sibling will report AlreadyExists if replayed.
     #[default]
     Merge,
-    /// Truncate existing regular files in place. Hard links observe the changes.
+    /// Atomically replace existing regular byte and reader targets with new files.
+    /// Hard links and open handles retain the old file identity.
+    /// Copy and rename always require a missing destination.
     /// Reject symlinks, special files and file/directory conflicts.
     MergeOverwrite,
 }
@@ -53,7 +129,8 @@ pub enum TreeCreateMode {
 /// its ancestors must be trusted. Existing directories below it are checked
 /// without following the final link. Path checks and opens are separate operations:
 /// use a private, stable destination. This is **not** a sandbox for hostile archives
-/// or concurrent namespace changes. There is no rollback on failure.
+/// or concurrent namespace changes. Atomic and exchange-capable Replace stage the entire tree. Publication
+/// does not imply durability. A crash or ambiguous rename may leave a staging name.
 #[derive(Debug, Clone, Copy)]
 pub struct TreeOptions {
     mode: TreeCreateMode,
@@ -97,7 +174,8 @@ impl TreeOptions {
         self.depth = n;
         self
     }
-    /// Limit cumulative file contents.
+    /// Limit cumulative file contents, including logical sizes of copies and moves.
+    /// Known sizes are reserved before streaming readers consume the remaining budget.
     pub const fn with_max_bytes(mut self, n: u64) -> Self {
         self.bytes = n;
         self
@@ -200,7 +278,7 @@ fn setup(fs: &(impl Vfsi + ?Sized), root: &Path, mode: TreeCreateMode) -> IoResu
     }
     if root.file_name().is_none() {
         return match mode {
-            TreeCreateMode::CreateNew => Err(ErrorKind::AlreadyExists.into()),
+            TreeCreateMode::Atomic => Err(ErrorKind::AlreadyExists.into()),
             TreeCreateMode::Replace => Err(invalid()),
             _ => check_dir(fs, root),
         };
@@ -226,7 +304,7 @@ fn setup(fs: &(impl Vfsi + ?Sized), root: &Path, mode: TreeCreateMode) -> IoResu
         }
         other => other,
     };
-    if mode == TreeCreateMode::CreateNew || outcome.is_ok() {
+    if mode == TreeCreateMode::Atomic || outcome.is_ok() {
         return outcome.map_err(OpError::into_cause);
     }
     directory_result(fs, root, outcome).map_err(OpError::into_cause)?;
@@ -238,67 +316,98 @@ fn setup(fs: &(impl Vfsi + ?Sized), root: &Path, mode: TreeCreateMode) -> IoResu
 
 const BATCH_SIZE: usize = 128;
 
-pub(super) fn create(
+pub(super) fn create<'a>(
     fs: &(impl Vfsi + ?Sized),
     root: &Path,
-    entries: &[TreeEntry<'_>],
+    manifest: impl IntoIterator<Item = TreeEntry<'a>>,
     mut budget: TreeOptions,
+    report_cancelled: bool,
 ) -> EachResult<()> {
-    if entries.len() > budget.entries {
-        return Err(limit());
+    let mut entries = Vec::new();
+    for entry in manifest {
+        if budget.mode == TreeCreateMode::Atomic && matches!(entry.kind, Kind::Rename(_)) {
+            return Err(invalid());
+        }
+        budget.reserve(&entry.path)?;
+        entries.push(entry);
     }
+    // Use the same comparison for duplicate detection, parent dependencies
+    // and destructive preflight. Keep the original spelling for backend I/O.
+    #[cfg(windows)]
+    let keys = entries
+        .iter()
+        .map(|e| sources::key(&e.path))
+        .collect::<Vec<_>>();
+    #[cfg(windows)]
+    let key = |i: usize| keys[i].as_path();
+    #[cfg(not(windows))]
+    let key = |i: usize| entries[i].path.as_path();
     let mut names = HashMap::new();
     let mut results = Vec::with_capacity(entries.len());
     for (i, e) in entries.iter().enumerate() {
-        budget.reserve(&e.path)?;
         let result = validate(&e.path).and_then(|()| {
-            if names.contains_key(e.path.as_path()) {
+            if names.contains_key(key(i)) {
                 return Err(invalid());
             }
-            names.insert(e.path.as_path(), i);
+            names.insert(key(i), i);
             Ok(())
         });
-        if result.is_ok() {
+        if result.is_ok()
+            && let Kind::Bytes(data) = e.kind
+        {
             budget.bytes = budget
                 .bytes
-                .checked_sub(e.data.map_or(0, |b| b.len() as u64))
+                .checked_sub(data.len() as u64)
                 .ok_or_else(limit)?;
         }
         results.push(result.map_err(OpError::not_attempted));
     }
-    if budget.mode == TreeCreateMode::Replace {
+    sources::preflight(fs, root, &entries, &mut results, &mut budget)?;
+    if matches!(
+        budget.mode,
+        TreeCreateMode::Replace | TreeCreateMode::Atomic
+    ) {
         // A malformed manifest must never erase a previously valid tree.
         if results.iter().any(Result::is_err)
             || names.keys().any(|path| {
                 path.ancestors()
                     .skip(1)
-                    .any(|p| names.get(p).is_some_and(|&i| entries[i].data.is_some()))
+                    .any(|p| names.get(p).is_some_and(|&i| entries[i].kind.is_file()))
             })
         {
             return Err(invalid());
         }
-    } else if names.is_empty() && !(entries.is_empty() && budget.mode == TreeCreateMode::CreateNew)
-    {
+    } else if results.iter().all(Result::is_err) {
         return Ok(results);
     }
-    setup(fs, root, budget.mode)?;
+    let stage = Stage::root(
+        fs,
+        root,
+        budget.mode,
+        entries
+            .iter()
+            .any(|entry| matches!(entry.kind, Kind::Rename(_))),
+    )?;
+    let root = stage.path.as_path();
     // Borrow prefixes from the manifest. At each level only independent names are submitted.
-    let mut levels = Vec::<Vec<&Path>>::new();
+    let mut levels = Vec::<Vec<(&Path, &Path)>>::new();
     let mut scheduled = HashSet::new();
     for (i, entry) in entries.iter().enumerate() {
         if results[i].is_err() {
             continue;
         }
         let path = &entry.path;
-        let mut parts = path
+        let mut parts = key(i)
             .ancestors()
-            .skip(usize::from(entries[i].data.is_some()))
-            .take_while(|p| !p.as_os_str().is_empty())
+            .zip(path.ancestors())
+            .skip(usize::from(entry.kind.is_file()))
+            .take_while(|(k, _)| !k.as_os_str().is_empty())
             .collect::<Vec<_>>();
         levels.resize_with(levels.len().max(parts.len()), Vec::new);
-        for (level, p) in levels.iter_mut().zip(parts.drain(..).rev()) {
-            if scheduled.insert(p) {
-                level.push(p);
+        for (level, (k, p)) in levels.iter_mut().zip(parts.drain(..).rev()) {
+            if scheduled.insert(k) {
+                let original = names.get(k).map_or(p, |&j| entries[j].path.as_path());
+                level.push((k, original));
             }
         }
     }
@@ -306,8 +415,8 @@ pub(super) fn create(
     let mut blocked = HashMap::new();
     for level in levels {
         let mut dirs = Vec::new();
-        for path in level {
-            if names.get(path).is_some_and(|&i| entries[i].data.is_some()) {
+        for (path, original) in level {
+            if names.get(path).is_some_and(|&i| entries[i].kind.is_file()) {
                 blocked.insert(path, shared_source(ErrorKind::NotADirectory.into()));
             } else if let Some(cause) = blocked.get(path.parent().unwrap()) {
                 let cause = cause.clone();
@@ -316,13 +425,16 @@ pub(super) fn create(
                 }
                 blocked.insert(path, cause);
             } else {
-                dirs.push(path);
+                dirs.push((path, original));
             }
         }
         for batch in dirs.chunks(BATCH_SIZE) {
-            let paths = batch.iter().map(|p| root.join(p)).collect::<Vec<_>>();
+            let paths = batch
+                .iter()
+                .map(|(_, original)| root.join(original))
+                .collect::<Vec<_>>();
             let outcomes = crate::internal::vec_result_slots(fs.vmkdir_each(&paths), paths.len());
-            for ((&path, full), outcome) in batch.iter().zip(&paths).zip(outcomes) {
+            for ((&(path, _), full), outcome) in batch.iter().zip(&paths).zip(outcomes) {
                 let result = directory_result(fs, full, outcome);
                 if let Err(mut e) = result {
                     blocked.insert(path, share_op_cause(&mut e));
@@ -335,88 +447,142 @@ pub(super) fn create(
     }
     let mut files = Vec::new();
     for (i, e) in entries.iter().enumerate() {
-        if let Some(data) = e.data
-            && results[i].is_ok()
-        {
-            if let Some(cause) = blocked.get(e.path.parent().unwrap()) {
+        if e.kind.is_file() && results[i].is_ok() {
+            if let Some(cause) = blocked.get(key(i).parent().unwrap()) {
                 results[i] = Err(OpError::not_attempted(from_shared(cause)));
-            } else {
+            } else if let Kind::Bytes(data) = e.kind {
                 files.push((i, &e.path, data));
             }
         }
     }
     for batch in files.chunks(BATCH_SIZE) {
-        let paths = batch
-            .iter()
-            .map(|(_, p, _)| root.join(p))
-            .collect::<Vec<_>>();
-        let mut existing = Vec::new();
-        let mut missing = Vec::new();
-        if budget.mode == TreeCreateMode::MergeOverwrite {
-            for (slot, check) in overwrite_checks(fs, &paths).enumerate() {
-                match check {
-                    Ok(true) => existing.push(slot),
-                    Ok(false) => missing.push(slot),
-                    Err(e) => results[batch[slot].0] = Err(OpError::not_attempted(e)),
-                }
+        publication::write_batch(fs, root, budget.mode, batch, &mut results);
+    }
+    let mut buffer = Vec::new();
+    let mut copies = Vec::new();
+    let mut moves = Vec::new();
+    let mut failed_sources = HashSet::new();
+    for (i, entry) in entries.into_iter().enumerate() {
+        if results[i].is_err() {
+            if let Kind::Copy(source) = entry.kind {
+                failed_sources.insert(sources::key(&source));
             }
-        } else {
-            missing.extend(0..batch.len());
+            continue;
         }
-        for (slots, flags) in [
-            (existing, crate::OpenFlags::TRUNCATE),
-            (missing, crate::OpenFlags::CREATE_NEW),
-        ] {
-            if slots.is_empty() {
-                continue;
+        match entry.kind {
+            Kind::Reader(mut reader) => {
+                results[i] = stream(
+                    fs,
+                    &root.join(entry.path),
+                    reader.as_mut(),
+                    &mut budget,
+                    &mut buffer,
+                )
             }
-            let requests = slots
-                .iter()
-                .map(|&i| (&paths[i], batch[i].2))
-                .collect::<Vec<_>>();
-            let outcomes = crate::internal::vec_result_slots(
-                super::writes::write_each(fs, &requests, flags),
-                requests.len(),
-            );
-            for (slot, outcome) in slots.into_iter().zip(outcomes) {
-                results[batch[slot].0] = outcome;
+            Kind::Copy(source) => copies.push(Transfer {
+                i,
+                source,
+                path: entry.path,
+            }),
+            Kind::Rename(source) => moves.push(Transfer {
+                i,
+                source,
+                path: entry.path,
+            }),
+            _ => {}
+        }
+    }
+    for batch in copies.chunks(BATCH_SIZE) {
+        transfer(fs, root, batch, true, budget.mode, &mut results);
+    }
+    // A rename consumes its source. Preserve it when a dependent copy still
+    // needs to be retried or reconciled, even across batch boundaries.
+    if !moves.is_empty() {
+        for copy in &copies {
+            if results[copy.i].is_err() {
+                failed_sources.insert(sources::key(&copy.source));
             }
         }
+        moves.retain(|m| {
+            if failed_sources.contains(&sources::key(&m.source)) {
+                results[m.i] = Err(OpError::not_attempted(Error::other(
+                    "source retained because a copy failed",
+                )));
+                return false;
+            }
+            true
+        });
+        for batch in moves.chunks(BATCH_SIZE) {
+            transfer(fs, root, batch, false, budget.mode, &mut results);
+        }
+    }
+    if !stage.staged() || results.iter().all(Result::is_ok) {
+        stage.publish().map_err(OpError::into_cause)?;
+    } else if report_cancelled {
+        report_atomic_cancellation(&mut results);
     }
     Ok(results)
 }
 
-/// Incremental tree creation. Only names are retained between files.
+// Keep cancellation separate from the original entry failures so create_tree_with
+// can report the real failure index even if an earlier sibling was cancelled.
+fn report_atomic_cancellation(results: &mut [crate::OpResult<()>]) {
+    if results.iter().any(Result::is_err) {
+        for outcome in results {
+            if outcome.is_ok() {
+                *outcome = Err(OpError::failed(
+                    Error::other("atomic tree publication cancelled by another entry"),
+                    None,
+                ));
+            }
+        }
+    }
+}
+
+// A pending explicit file must be finished. In merge modes an unpublished
+// file can instead be restarted with its original entry and byte budgets.
+enum WriterState {
+    Ready,
+    Blocked,
+    Retry(PathBuf),
+}
+
+/// Incremental tree creation. Retains entry names and reuses a 64 KiB reader buffer.
 #[must_use = "finish the tree to check for unfinished files"]
 pub struct TreeWriter<'a, F: Vfsi + ?Sized> {
     fs: &'a F,
-    root: PathBuf,
+    root: Stage<'a, F>,
     budget: TreeOptions,
     names: HashSet<PathBuf>,
-    pending: bool,
+    state: WriterState,
+    buffer: Vec<u8>,
 }
 impl<'a, F: Vfsi + ?Sized> TreeWriter<'a, F> {
     pub(super) fn new(fs: &'a F, root: &Path, budget: TreeOptions) -> IoResult<Self> {
-        setup(fs, root, budget.mode)?;
+        let root = Stage::root(fs, root, budget.mode, false)?;
         Ok(Self {
             fs,
-            root: root.into(),
+            root,
             budget,
             names: HashSet::new(),
-            pending: false,
+            state: WriterState::Ready,
+            buffer: Vec::new(),
         })
     }
     fn prepare(&self, path: &Path) -> IoResult<(PathBuf, TreeOptions)> {
-        if self.pending {
+        if !matches!(self.state, WriterState::Ready) {
             return Err(unfinished());
         }
+        self.prepare_name(path)
+    }
+    fn prepare_name(&self, path: &Path) -> IoResult<(PathBuf, TreeOptions)> {
         validate(path)?;
         let mut available = self.budget;
         available.reserve(path)?;
-        if self.names.contains(path) {
+        if self.names.contains(&sources::key(path)) {
             return Err(invalid());
         }
-        let mut target = self.root.clone();
+        let mut target = self.root.path.clone();
         for part in path.parent().unwrap().components() {
             target.push(part);
             ensure_dir(self.fs, &target).map_err(OpError::into_cause)?;
@@ -426,19 +592,132 @@ impl<'a, F: Vfsi + ?Sized> TreeWriter<'a, F> {
     }
     fn record(&mut self, path: &Path, available: TreeOptions) {
         self.budget = available;
-        self.names.insert(path.to_owned());
+        self.names.insert(sources::key(path));
+    }
+    /// Apply one entry immediately. A successful rename consumes its source.
+    /// Unlike a manifest, the writer cannot check conflicts with future entries.
+    /// Reader entries are closed before this call returns.
+    ///
+    /// ```
+    /// use vfsi_core::{VfsiExt, TreeEntry, TreeOptions, IoResult};
+    /// fn unpack(fs: &impl VfsiExt, input: impl std::io::Read) -> IoResult<()> {
+    ///     let mut tree = fs.tree_writer("out", TreeOptions::new())?;
+    ///     tree.add(TreeEntry::reader("data", input))?;
+    ///     tree.add(TreeEntry::copy("logo", "assets/logo"))?;
+    ///     tree.add(TreeEntry::rename("report", "staging/draft"))?;
+    ///     tree.finish()
+    /// }
+    /// ```
+    pub fn add(&mut self, entry: TreeEntry<'_>) -> IoResult<()> {
+        let result = self.add_entry(entry);
+        if result.is_err() && self.root.staged() {
+            self.state = WriterState::Blocked;
+        }
+        result
+    }
+    fn add_entry(&mut self, entry: TreeEntry<'_>) -> IoResult<()> {
+        let TreeEntry { path, kind } = entry;
+        if self.root.staged() && matches!(kind, Kind::Rename(_)) {
+            return Err(invalid());
+        }
+        match kind {
+            Kind::Directory => self.mkdir(path),
+            Kind::Bytes(data) => self.write(path, data),
+            Kind::Reader(mut reader) => {
+                let (target, mut available) = self.prepare(&path)?;
+                // A caller-provided reader can unwind. Leave the writer blocked
+                // until the entry has returned a definite outcome.
+                self.state = WriterState::Blocked;
+                let result = stream(
+                    self.fs,
+                    &target,
+                    reader.as_mut(),
+                    &mut available,
+                    &mut self.buffer,
+                );
+                self.state = WriterState::Ready;
+                if result.as_ref().err().is_none_or(|e| {
+                    e.state() == crate::FailureState::Unknown
+                        || (available.mode == TreeCreateMode::Replace
+                            && e.state() == crate::FailureState::Failed)
+                }) {
+                    self.record(&path, available);
+                }
+                if result
+                    .as_ref()
+                    .is_err_and(|e| e.state() == crate::FailureState::Unknown)
+                {
+                    self.state = WriterState::Blocked;
+                }
+                result.map_err(OpError::into_cause)
+            }
+            kind => {
+                let copy = matches!(kind, Kind::Copy(_));
+                let source = kind.source().unwrap();
+                if !copy
+                    && sources::key(source)
+                        .strip_prefix(sources::key(&self.root.path))
+                        .is_ok_and(|relative| self.names.contains(relative))
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "cannot move a previously published tree entry",
+                    ));
+                }
+                let (_, mut available) = self.prepare(&path)?;
+                let len = source_len(self.fs, source)?;
+                available.bytes = available.bytes.checked_sub(len).ok_or_else(limit)?;
+                let mut results = [Ok(())];
+                transfer(
+                    self.fs,
+                    &self.root.path,
+                    &[Transfer {
+                        i: 0,
+                        source: source.to_owned(),
+                        path: path.clone(),
+                    }],
+                    copy,
+                    available.mode,
+                    &mut results,
+                );
+                let [result] = results;
+                if result
+                    .as_ref()
+                    .err()
+                    .is_none_or(|e| e.state() == crate::FailureState::Unknown)
+                {
+                    self.record(&path, available);
+                }
+                if result
+                    .as_ref()
+                    .is_err_and(|e| e.state() == crate::FailureState::Unknown)
+                {
+                    self.state = WriterState::Blocked;
+                }
+                result.map_err(OpError::into_cause)
+            }
+        }
     }
     /// Create a directory and any missing parents.
     pub fn mkdir(&mut self, path: impl AsRef<Path>) -> IoResult<()> {
         let path = path.as_ref();
-        let (target, available) = self.prepare(path)?;
-        ensure_dir(self.fs, &target).map_err(OpError::into_cause)?;
+        let result = self.prepare(path).and_then(|(target, available)| {
+            ensure_dir(self.fs, &target).map_err(OpError::into_cause)?;
+            Ok(available)
+        });
+        if result.is_err() && self.root.staged() {
+            self.state = WriterState::Blocked;
+        }
+        let available = result?;
         self.record(path, available);
         Ok(())
     }
     /// Create, write and close one file.
     pub fn write(&mut self, path: impl AsRef<Path>, data: &[u8]) -> IoResult<()> {
         if data.len() as u64 > self.budget.bytes {
+            if self.root.staged() {
+                self.state = WriterState::Blocked;
+            }
             return Err(limit());
         }
         let mut file = self.create_file(path)?;
@@ -446,37 +725,44 @@ impl<'a, F: Vfsi + ?Sized> TreeWriter<'a, F> {
         file.finish()
     }
     /// Open a file under the configured destination policy. Call [TreeFile::finish] before the next entry.
+    /// In merge modes, after dropping a file or a definite failure, reopen the same
+    /// path to restart at byte zero. An uncertain publication blocks the writer.
     pub fn create_file(&mut self, path: impl AsRef<Path>) -> IoResult<TreeFile<'_, F>> {
         let path = path.as_ref();
-        let (target, available) = self.prepare(path)?;
-        let options = OpenOptions::new().with_write(true);
-        let options = if available.mode == TreeCreateMode::MergeOverwrite
-            && overwrite_checks(self.fs, std::slice::from_ref(&target))
-                .next()
-                .unwrap()?
-        {
-            options.with_truncate(true)
-        } else {
-            options.with_create_new(true)
+        let prepared = match &self.state {
+            WriterState::Retry(name) if name == path => self.prepare_name(path),
+            _ => self.prepare(path),
         };
-        let file = self.fs.open_with(target, options)?;
-        self.record(path, available);
-        self.pending = true;
+        let opened = prepared.and_then(|(target, available)| {
+            let (stage, file) =
+                Stage::open(self.fs, target, available.mode).map_err(OpError::into_cause)?;
+            Ok((stage, file, available))
+        });
+        if opened.is_err() && self.root.staged() {
+            self.state = WriterState::Blocked;
+        }
+        let (stage, file, available) = opened?;
+        self.state = WriterState::Blocked;
         Ok(TreeFile {
             fs: self.fs,
             file: Some(file),
-            pending: &mut self.pending,
-            remaining: &mut self.budget.bytes,
+            stage: Some(stage),
+            state: &mut self.state,
+            budget: &mut self.budget,
+            available,
+            names: &mut self.names,
+            path: path.to_owned(),
             offset: 0,
             failed: false,
         })
     }
-    /// Check that every opened file was successfully finished. This does not fsync.
+    /// Publish a staged tree, or check that every opened file was finished.
+    /// Any failed entry prevents whole-tree publication. This does not fsync.
     pub fn finish(self) -> IoResult<()> {
-        if self.pending {
+        if !matches!(self.state, WriterState::Ready) {
             Err(unfinished())
         } else {
-            Ok(())
+            self.root.publish().map_err(OpError::into_cause)
         }
     }
 }
@@ -491,13 +777,25 @@ fn unfinished() -> Error {
 pub struct TreeFile<'a, F: Vfsi + ?Sized> {
     fs: &'a F,
     file: Option<F::File>,
-    pending: &'a mut bool,
-    remaining: &'a mut u64,
+    stage: Option<Stage<'a, F>>,
+    state: &'a mut WriterState,
+    budget: &'a mut TreeOptions,
+    available: TreeOptions,
+    names: &'a mut HashSet<PathBuf>,
+    path: PathBuf,
     offset: u64,
     failed: bool,
 }
 impl<F: Vfsi + ?Sized> TreeFile<'_, F> {
-    /// Close the handle and report any failure. Dropping alone leaves the tree unfinished.
+    fn allow_retry(&mut self) {
+        if matches!(
+            self.available.mode,
+            TreeCreateMode::Merge | TreeCreateMode::MergeOverwrite
+        ) {
+            *self.state = WriterState::Retry(std::mem::take(&mut self.path));
+        }
+    }
+    /// Close and publish the file in merge modes. Dropping alone leaves the tree unfinished.
     pub fn finish(mut self) -> IoResult<()> {
         self.fs
             .vclose([self.file.take().unwrap()])
@@ -505,7 +803,15 @@ impl<F: Vfsi + ?Sized> TreeFile<'_, F> {
         if self.failed {
             return Err(unfinished());
         }
-        *self.pending = false;
+        if let Err(error) = self.stage.take().unwrap().publish() {
+            if error.state() != crate::FailureState::Unknown {
+                self.allow_retry();
+            }
+            return Err(error.into_cause());
+        }
+        *self.budget = self.available;
+        self.names.insert(sources::key(&self.path));
+        *self.state = WriterState::Ready;
         Ok(())
     }
 }
@@ -513,6 +819,9 @@ impl<F: Vfsi + ?Sized> Drop for TreeFile<'_, F> {
     fn drop(&mut self) {
         if let Some(file) = self.file.take() {
             let _ = self.fs.vclose([file]);
+        }
+        if self.stage.is_some() {
+            self.allow_retry();
         }
     }
 }
@@ -525,7 +834,7 @@ impl<F: Vfsi + ?Sized> Write for TreeFile<'_, F> {
             return Ok(0);
         }
         let n = data.len() as u64;
-        if n > *self.remaining {
+        if n > self.available.bytes {
             self.failed = true;
             return Err(limit());
         }
@@ -561,7 +870,7 @@ impl<F: Vfsi + ?Sized> Write for TreeFile<'_, F> {
             }
         };
         self.offset += written as u64;
-        *self.remaining -= written as u64;
+        self.available.bytes -= written as u64;
         Ok(written)
     }
     fn flush(&mut self) -> IoResult<()> {

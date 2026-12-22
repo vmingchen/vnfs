@@ -103,13 +103,23 @@ pub(super) fn write_each(
     entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
     flags: crate::OpenFlags,
 ) -> crate::EachResult<()> {
-    use crate::{FailureState, IoProgress, OpError, internal::vec_result_slots};
     if entries.is_empty() {
         return Ok(Vec::new());
     }
     let requests = write_requests(entries, flags).map_err(crate::IndexedError::into_cause)?;
     let opened = super::open_each(fs, requests.as_slice())?;
     drop(requests);
+    Ok(write_opened_each(fs, entries, opened))
+}
+
+// Tree publication needs to establish ownership before the first write.
+pub(super) fn write_opened_each<F: Vfsi + ?Sized>(
+    fs: &F,
+    entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
+    opened: Vec<crate::OpResult<F::File>>,
+) -> Vec<crate::OpResult<()>> {
+    use crate::{FailureState, IoProgress, OpError, internal::vec_result_slots};
+    debug_assert_eq!(entries.len(), opened.len());
     let mut files = Vec::with_capacity(opened.len());
     let mut indices = Vec::with_capacity(opened.len());
     let mut results: Vec<_> = opened
@@ -123,7 +133,7 @@ pub(super) fn write_each(
         })
         .collect();
     if files.is_empty() {
-        return Ok(results);
+        return results;
     }
 
     // An open may have truncated the file. All subsequent failures belong
@@ -166,5 +176,5 @@ pub(super) fn write_each(
             });
         }
     }
-    Ok(results)
+    results
 }
