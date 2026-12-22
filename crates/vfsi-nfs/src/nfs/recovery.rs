@@ -287,6 +287,9 @@ impl NfsVecFs {
     }
 
     fn reconnect_once(&mut self) -> IoResult<()> {
+        if let Some(metrics) = &self.connection.telemetry {
+            metrics.reconnect_attempt();
+        }
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount_source {
             mount.check_credentials()?;

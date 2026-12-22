@@ -16,6 +16,8 @@ pub struct Telemetry(Arc<Counters>);
 #[derive(Debug, Default)]
 struct Counters {
     calls: AtomicU64,
+    reconnect_attempts: AtomicU64,
+    permission_errors: AtomicU64,
     transport_errors: AtomicU64,
     nfs_errors: AtomicU64,
     operations: AtomicU64,
@@ -45,6 +47,20 @@ pub struct Snapshot {
 }
 
 impl Telemetry {
+    /// Attempts to replace an established connection, including retries.
+    pub fn reconnect_attempts(&self) -> u64 {
+        self.0.reconnect_attempts.load(Ordering::Relaxed)
+    }
+
+    /// NFS ACCESS, PERM and WRONGSEC replies, including permission probes.
+    pub fn permission_errors(&self) -> u64 {
+        self.0.permission_errors.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn reconnect_attempt(&self) {
+        self.0.reconnect_attempts.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let c = &self.0;
         Snapshot {
@@ -66,7 +82,10 @@ impl Telemetry {
         c.max_operations.fetch_max(operations, Ordering::Relaxed);
         match status {
             Some(0) => {}
-            Some(_) => {
+            Some(status) => {
+                if matches!(status, 1 | 13 | 10016) {
+                    c.permission_errors.fetch_add(1, Ordering::Relaxed);
+                }
                 c.nfs_errors.fetch_add(1, Ordering::Relaxed);
             }
             None => {

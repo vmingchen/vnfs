@@ -250,9 +250,20 @@ fn connect_explicit_endpoint(
             last_error = Some(RpcError::transport("clnt_vc_ncreatef returned NULL"));
             continue;
         }
+        // A non-null error client may have no transport. CLSET_FD_CLOSE
+        // dereferences that transport, so check before handing over the fd.
+        // SAFETY: clnt is non-null and still owned exclusively here.
+        if let Err(error) = unsafe { check_client(clnt) } {
+            last_error = Some(error);
+            continue;
+        }
         // SAFETY: clnt was checked non-null and its live ops table belongs to the
         // successfully constructed libntirpc client.
         let closes_fd = unsafe {
+            // Match clnt_generic.c for a newly allocated, unshared socket.
+            // CLSET_FD_CLOSE only controls what happens when the transport
+            // dies. LOCAL makes clnt_vc_destroy retire the transport itself.
+            (*clnt).cl_flags |= CLNT_FLAG_LOCAL as u16;
             (*(*clnt).cl_ops)
                 .cl_control
                 .is_some_and(|control| control(clnt, CLSET_FD_CLOSE, std::ptr::null_mut()))
@@ -272,6 +283,24 @@ fn connect_explicit_endpoint(
     Some(Err(last_error.unwrap_or_else(|| {
         RpcError::transport(format!("no addresses resolved for {endpoint}"))
     })))
+}
+
+/// Release a failed client before touching its potentially absent transport.
+///
+/// # Safety
+/// The caller must transfer a non-null, newly constructed client and only
+/// use it again on success.
+unsafe fn check_client(clnt: *mut CLIENT) -> Result<(), RpcError> {
+    // SAFETY: the constructor initializes the error field even on failure.
+    let status = unsafe { (*clnt).cl_error.re_status };
+    if status != clnt_stat_RPC_SUCCESS {
+        // SAFETY: on failure we own the sole client reference.
+        unsafe { destroy_client(clnt) };
+        return Err(RpcError::transport(format!(
+            "failed to create client: rpc_err {status}"
+        )));
+    }
+    Ok(())
 }
 
 /// A connected RPC client on a single TCP transport.
@@ -346,21 +375,8 @@ impl RpcClient {
         if clnt.is_null() {
             return Err(RpcError::transport("clnt_ncreate_timed returned NULL"));
         }
-        // SAFETY: the returned client is non-null and owns a valid C ops table; on failure
-        // it is destroyed exactly once.
-        unsafe {
-            if (*clnt).cl_error.re_status != clnt_stat_RPC_SUCCESS {
-                let e = format!(
-                    "failed to create client: rpc_err {}",
-                    (*clnt).cl_error.re_status
-                );
-                let ops = (*(*clnt).cl_ops).cl_destroy;
-                if let Some(d) = ops {
-                    d(clnt);
-                }
-                return Err(RpcError::transport(e));
-            }
-        }
+        // SAFETY: the constructor returned an exclusively owned non-null client.
+        unsafe { check_client(clnt)? };
 
         let auth = match authentication {
             // SAFETY: AUTH_SYS construction takes no caller pointers; the returned handle
@@ -781,6 +797,25 @@ mod no_hidden_resend_tests {
     use std::net::TcpListener;
 
     use super::test_support::{accepted_reply, read_record as record};
+
+    #[test]
+    fn dropping_explicit_client_closes_its_tcp_transport() {
+        use std::io::Read;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        for _ in 0..4 {
+            let rpc = RpcClient::connect_with_timeouts(
+                &endpoint,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            drop(rpc);
+            assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+        }
+    }
 
     #[test]
     fn timeout_does_not_resend_a_request_on_a_live_tcp_connection() {

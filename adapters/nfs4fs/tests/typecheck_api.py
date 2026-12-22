@@ -23,7 +23,10 @@ def use_api(root: Path) -> None:
         directory_max_path_bytes=4096,
         walk_max_depth=8,
         connection_pool_size=2,
+        metrics=True,
     )
+    assert fs.stats()["sessions"] == 2
+    assert fs.diagnostics()["metrics_enabled"]
     fs.pipe_file("/file", b"data")
     info: dict[str, object] = fs.info("/file")
     assert info["size"] == 4

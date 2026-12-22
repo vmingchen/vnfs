@@ -681,6 +681,7 @@ jobs:
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --locked --manifest-path adapters/nfs4fs/Cargo.toml
           ./scripts/test-vnfs-server.sh python-restart
           ./scripts/test-vnfs-server.sh python-pressure
+          ./scripts/test-vnfs-server.sh python-operations
       - name: Require server-side COPY through the C and Python clients
         run: ./scripts/test-vnfs-server.sh copy-clients
 
@@ -1023,6 +1024,7 @@ jobs:
           ../../.venv/bin/python -m pytest \
             tests/test_nfs_integration.py \
             tests/test_production_contract.py \
+            tests/test_operations.py \
             tests/test_behavior_parity.py \
             tests/test_fsspec_abstract.py \
             tests/test_callbacks.py::test_callback_smoke_on_network_backends \

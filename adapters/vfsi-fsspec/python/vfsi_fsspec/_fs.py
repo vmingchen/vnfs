@@ -1738,7 +1738,8 @@ class _ResilientClient:
         }
     )
 
-    def __init__(self, native_module, factory_args, auto_reconnect=True):
+    def __init__(self, native_module, factory_args, auto_reconnect=True, observer=None):
+        self._observer = observer
         self._native_module = native_module
         self._factory_args = factory_args
         self._auto_reconnect = auto_reconnect
@@ -1752,6 +1753,8 @@ class _ResilientClient:
         current = self._session
         native = None
         try:
+            if self._observer is not None and current is not None:
+                self._observer.replacing()
             native = self._native_module.NfsClient(*self._factory_args)
             probe = getattr(native, "_nfs_server_identity", None)
             identity = probe() if probe is not None else None
@@ -1763,7 +1766,14 @@ class _ResilientClient:
                 raise OSError(
                     errno.ESTALE, "NFS server identity changed during reconnect"
                 )
-            yield native, identity
+            observer = self._observer
+            candidate = observer.prepare(native) if observer is not None else None
+            try:
+                yield native, identity
+            finally:
+                # Only publish capabilities if this session actually took over.
+                if observer is not None and self._session is not current:
+                    observer.publish(candidate)
         except BaseException as error:
             # Keep ownership of a candidate until its state is published.
             if native is not None and (current is None or self._session is current):
@@ -1849,6 +1859,8 @@ class _ResilientClient:
             raise _RetiredDescriptorError(
                 errno.EBADF, "session changed before dispatch"
             )
+        if self._observer is not None:
+            return self._observer.call(name, target, args, kwargs)
         return target(*args, **kwargs)
 
     # Scalar descriptor calls must never be replayed on a new session.
@@ -1879,7 +1891,10 @@ class _ResilientClient:
         def call(*args, **kwargs):
             self.ensure_ready()
             try:
-                return getattr(self._native, name)(*args, **kwargs)
+                target = getattr(self._native, name)
+                if self._observer is not None:
+                    return self._observer.call(name, target, args, kwargs)
+                return target(*args, **kwargs)
             except OSError as error:
                 if (
                     not _can_reconnect(error)
@@ -1946,7 +1961,14 @@ class _ClientPool:
         }
     )
 
-    def __init__(self, native_module, factory_args, size=1, auto_reconnect=True):
+    def __init__(
+        self,
+        native_module,
+        factory_args,
+        size=1,
+        auto_reconnect=True,
+        observer_factory=None,
+    ):
         # Allocate the pool before opening any native resources.
         self._clients = [None] * size
         self._auto_reconnect = auto_reconnect
@@ -1985,7 +2007,10 @@ class _ClientPool:
         try:
             for index in range(size):
                 self._clients[index] = _ResilientClient(
-                    native_module, factory_args, auto_reconnect=False
+                    native_module,
+                    factory_args,
+                    auto_reconnect=False,
+                    observer=observer_factory() if observer_factory else None,
                 )
             identities = {client._session.identity for client in self._clients}
             if len(identities) > 1:
@@ -5671,6 +5696,7 @@ class VfsiFileSystem(AbstractFileSystem):
     root_marker = "/"
     transaction_type = _VfsiTransaction
     _native_module = None
+    _observer_factory = None
     _supported_backends = frozenset({"nfs", "smb", "dummy"})
     _default_dir_mode = 0o755
 
@@ -5912,6 +5938,7 @@ class VfsiFileSystem(AbstractFileSystem):
             native_module,
             factory_args,
             size=self.connection_pool_size,
+            observer_factory=self._observer_factory,
             auto_reconnect=self.auto_reconnect,
         )
         self._mount_identity_domain = getattr(

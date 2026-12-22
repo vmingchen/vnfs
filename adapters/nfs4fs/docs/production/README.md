@@ -4,6 +4,9 @@ Start with immutable, versioned data and a server-enforced read-only export.
 Keep a known-good mount available for rollback. Before switching, compare
 the same dataset manifest, contents and access denials through both paths.
 
+See [operations](operations.md) for diagnostics and capacity planning and the
+[canary decision](canary.md) for Milestone B evidence and open gates.
+
 This guide covers the **Milestone A candidate** for NFSv4.1 and 4.2.
 The [qualification record](qualification.md) identifies the exact builds,
 observations, open gates and commands. The published 0.3.24 wheel lacks

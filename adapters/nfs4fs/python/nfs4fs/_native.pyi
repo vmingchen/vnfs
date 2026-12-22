@@ -27,7 +27,11 @@ class MountConfiguration:
 
 def discover_mount(path: str) -> MountConfiguration: ...
 
+class _Metrics:
+    def snapshot(self) -> Dict[str, int]: ...
+
 class NfsClient:
+    def _enable_metrics(self, previous: Optional[_Metrics]) -> _Metrics: ...
     def __init__(
         self,
         host: str,

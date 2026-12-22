@@ -20,6 +20,7 @@ from vfsi_fsspec._fs import (
 )
 
 from . import _native
+from ._metrics import Metrics, snapshot
 
 try:
     from vfsi_fsspec._fs import _prepend_read_prefix
@@ -91,7 +92,7 @@ class Nfs4FileSystem(_VfsiFileSystem):
         host = options.get("host")
         return {"_url_host": host} if host is not None else {}
 
-    def __init__(self, *args, mount=None, **kwargs):
+    def __init__(self, *args, mount=None, metrics=False, **kwargs):
         """Optionally infer a direct NFS connection from a Linux mounted directory.
 
         The directory becomes this instance's remote root. Discovery is pinned
@@ -148,7 +149,38 @@ class Nfs4FileSystem(_VfsiFileSystem):
                 minor_version=config.minor_version,
                 _mount_config=config,
             )
+        if type(metrics) is not bool:
+            raise TypeError("metrics must be a bool")
+        self._metrics = None
+        if metrics:
+            if not hasattr(_VfsiFileSystem, "_observer_factory"):
+                raise ImportError("metrics require upgrading vfsi-fsspec with nfs4fs")
+            self._metrics = Metrics()
+            self._observer_factory = self._metrics.add_slot
         super().__init__(*args, **kwargs)
+
+    def _reset_cache_locks(self):
+        super()._reset_cache_locks()
+        if self._metrics is not None:
+            self._metrics.reset()
+
+    def _cached_listing(self, internal):
+        listing = super()._cached_listing(internal)
+        if self._metrics is not None and self.dircache.use_listings_cache:
+            self._metrics.listing(listing is not None)
+        return listing
+
+    def stats(self):
+        """Read cumulative instance counters and current pool gauges without I/O.
+
+        Enable counters with metrics=True. Snapshots never clear counters.
+        Sessions in the same pool slot accumulate across reconnects.
+        """
+        return snapshot(self, detailed=False)
+
+    def diagnostics(self):
+        """Include redacted per-slot counters, capabilities and pressure signals."""
+        return snapshot(self, detailed=True)
 
     def read_stream_pipelined(
         self,

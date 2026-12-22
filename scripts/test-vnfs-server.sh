@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 repo=$PWD
 mode=${1:-ro}
 case "$mode" in
-    ro|rw|native-mount|cross-mounts|ports|client-suites|copy-clients|fault|replay|uncached|slots|large|sparse|xattr|posix-acl|offload|delegation|pnfs|legacy|protocol|locking|restart|python-restart|python-pressure) ;;
-    *) echo "usage: $0 [ro|rw|native-mount|cross-mounts|ports|client-suites|copy-clients|fault|replay|uncached|slots|large|sparse|xattr|posix-acl|offload|delegation|pnfs|legacy|protocol|locking|restart|python-restart|python-pressure] [ports fault options]" >&2; exit 2 ;;
+    ro|rw|native-mount|cross-mounts|ports|client-suites|copy-clients|fault|replay|uncached|slots|large|sparse|xattr|posix-acl|offload|delegation|pnfs|legacy|protocol|locking|restart|python-restart|python-pressure|python-operations) ;;
+    *) echo "usage: $0 [ro|rw|native-mount|cross-mounts|ports|client-suites|copy-clients|fault|replay|uncached|slots|large|sparse|xattr|posix-acl|offload|delegation|pnfs|legacy|protocol|locking|restart|python-restart|python-pressure|python-operations] [ports fault options]" >&2; exit 2 ;;
 esac
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
 test_args=(-p vnfs-test-server --test live)
@@ -42,7 +42,7 @@ case "$mode" in
             ports_library="$CARGO_TARGET_DIR/debug/libvfsi_c.so"
         fi
         ;;
-    copy-clients|python-restart|python-pressure)
+    copy-clients|python-restart|python-pressure|python-operations)
         python_test=${VFSI_NFS_TEST_PYTHON:-.venv/bin/python}
         [[ $python_test == /* ]] || python_test="$repo/$python_test"
         if [[ ! -x $python_test ]]; then
@@ -201,6 +201,31 @@ if [[ $mode == client-suites ]]; then
                 VFSI_NFS_REQUIRED=1 VFSI_NFS_MINOR="$minor" \
                 timeout -k 5 120 "$binary" --test-threads=1
         done
+        stop_server
+    done
+    exit
+fi
+if [[ $mode == python-operations ]]; then
+    operational_check() {
+        as_user env MALLOC_ARENA_MAX=1 timeout -k 5 45 "$python_test" ci/nfs4fs-operations.py "$minor" "$@"
+    }
+    for minor in 1 2; do
+        start_server denied --fail-on READ:1:ACCESS
+        operational_check permission
+        stop_server
+        start_server outage --delay-on READ:1:2500
+        operational_check timeout
+        grep -qx "FAULT delaying operation 25" "$server_log"
+        stop_server
+        start_server busy --rw --delay-on WRITE:1:1500
+        operational_check saturated
+        grep -qx "FAULT delaying operation 38" "$server_log"
+        stop_server
+        start_server rollback
+        operational_check pressure
+        timeout -k 3 15 mount -t nfs -o "vers=4.$minor,port=12049,proto=tcp,sec=sys,soft,timeo=5,retrans=2,retry=0,nosharecache,ro" 127.0.0.1:/ "$work/mount"
+        operational_check rollback "$work/mount"
+        umount "$work/mount"
         stop_server
     done
     exit

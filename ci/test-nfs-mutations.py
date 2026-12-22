@@ -7,15 +7,14 @@ its verifier require a synthetic UNSTABLE response to that COPY.
 """
 
 import argparse
-from contextlib import suppress
 import json
+import uuid
+from contextlib import suppress
 from importlib.metadata import version
 from pathlib import Path
-import uuid
 
 from fsspec.core import OpenFile
 from nfs4fs import Nfs4FileSystem
-
 from nfs_outcome_fixture import COMMIT, REMOVE, RENAME, WRITE, NfsOutcomeProxy
 
 DATA = b"abcdefghijklmnop"
@@ -161,6 +160,7 @@ def run(args, case, mode, target):
             fs = connect(
                 proxy.endpoint,
                 args.minor,
+                metrics=True,
                 write_buffering=True,
                 read_all_max_total_bytes=8,
                 request_timeout=1.0,
@@ -176,6 +176,8 @@ def run(args, case, mode, target):
                         raise
         finally:
             proxy.close()
+        uncertain = fs.stats()["uncertain_mutations"]
+        assert uncertain == int(mode not in ("short", "prefix")), (case, uncertain)
         events = proxy.mutations
         assert [e["operations"] for e in events] == operations, events
         actions = [e["action"] for e in events if e["action"]]
@@ -208,6 +210,7 @@ def run(args, case, mode, target):
         return dict(
             case=case,
             result=outcome,
+            uncertain_mutations=uncertain,
             trace=events,
             writes=proxy.writes,
             readback={path: data.hex() for path, data in actual.items()},

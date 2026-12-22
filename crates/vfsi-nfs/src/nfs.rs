@@ -329,10 +329,7 @@ impl NfsClientBuilder {
     pub fn connect(self) -> IoResult<NfsVecFs> {
         self.validate()?;
         let mut filesystem = NfsVecFs::connect_with_options(&self.host, self.options)?;
-        filesystem.connection.telemetry = self.telemetry;
-        filesystem
-            .nfs
-            .set_telemetry(filesystem.connection.telemetry.clone());
+        filesystem.set_telemetry(self.telemetry);
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount {
             let identity = mount.verify(&mut filesystem)?;
@@ -527,6 +524,13 @@ fn check_mount_write(read_only: bool, count: usize) -> IoResult<()> {
 }
 
 impl NfsVecFs {
+    /// Attach counters to this session and its future reconnects. Passing
+    /// `None` stops recording without resetting previously collected data.
+    pub fn set_telemetry(&mut self, telemetry: Option<crate::telemetry::Telemetry>) {
+        self.nfs.set_telemetry(telemetry.clone());
+        self.connection.telemetry = telemetry;
+    }
+
     /// Configured endpoint delimiting the server's object-ID namespace.
     /// Mount/export roots and NFS minor versions do not delimit object IDs.
     /// Endpoint aliases are conservatively distinct; this is not a durable

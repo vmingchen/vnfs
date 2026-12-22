@@ -1416,6 +1416,31 @@ fn mount_error(error: std::io::Error, path: &Path) -> PyErr {
     to_py_err(error, Some(path), None)
 }
 
+// Snapshots must remain available even while the backend is blocked in an RPC.
+#[cfg(feature = "nfs")]
+#[pyclass(frozen)]
+#[derive(Default, Clone)]
+struct NfsMetrics(vfsi_nfs::telemetry::Telemetry);
+
+#[cfg(feature = "nfs")]
+#[pymethods]
+impl NfsMetrics {
+    fn snapshot(&self) -> HashMap<&'static str, u64> {
+        let stats = self.0.snapshot();
+        HashMap::from([
+            ("rpc_calls", stats.calls),
+            ("operations", stats.operations),
+            ("max_operations", stats.max_operations),
+            ("request_bytes", stats.request_bytes),
+            ("rpc_nanos", stats.rpc_nanos),
+            ("transport_errors", stats.transport_errors),
+            ("nfs_errors", stats.nfs_errors),
+            ("permission_errors", self.0.permission_errors()),
+            ("reconnect_attempts", self.0.reconnect_attempts()),
+        ])
+    }
+}
+
 /// One vectorized filesystem client behind a mutex.
 #[pyclass]
 struct NfsClient {
@@ -1994,6 +2019,19 @@ impl NfsClient {
     /// protocol cleanup would affect the parent's live connection.
     fn _abandon_after_fork(slf: Py<Self>) {
         std::mem::forget(slf);
+    }
+
+    #[cfg(feature = "nfs")]
+    fn _enable_metrics(
+        &self,
+        py: Python<'_>,
+        previous: Option<&NfsMetrics>,
+    ) -> PyResult<NfsMetrics> {
+        let metrics = previous.cloned().unwrap_or_default();
+        self.with_fs(py, |fs| {
+            fs.attach_metrics(metrics.0.clone());
+            Ok(metrics)
+        })
     }
 
     /// Negotiated NFS minor version, or None for the dummy backend.
@@ -3613,6 +3651,8 @@ trait BindingBackend: vfsi_sync::backend::VectorBackend {
             std::io::ErrorKind::Unsupported,
         )))
     }
+    #[cfg(feature = "nfs")]
+    fn attach_metrics(&mut self, _metrics: vfsi_nfs::telemetry::Telemetry) {}
     fn nfs_minorversion(&self) -> Option<u32> {
         None
     }
@@ -3663,6 +3703,10 @@ impl BindingBackend for PosixBackend {
 }
 #[cfg(feature = "nfs")]
 impl BindingBackend for vfsi_nfs::NfsVecFs {
+    fn attach_metrics(&mut self, metrics: vfsi_nfs::telemetry::Telemetry) {
+        self.set_telemetry(Some(metrics));
+    }
+
     fn shutdown_backend(self: Box<Self>) -> IoResult<()> {
         (*self).shutdown()
     }

@@ -367,6 +367,7 @@ run_nfs() {
     "$python_bin" -m pytest \
       adapters/nfs4fs/tests/test_nfs_integration.py \
       adapters/nfs4fs/tests/test_production_contract.py \
+      adapters/nfs4fs/tests/test_operations.py \
       adapters/nfs4fs/tests/test_behavior_parity.py \
       adapters/nfs4fs/tests/test_fsspec_abstract.py
   done

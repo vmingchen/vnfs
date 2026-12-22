@@ -410,6 +410,10 @@ visible when the TTL expires or when the caller requests a refresh. Use
 
 ## Production notes
 
+Use [the operations guide](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/docs/production/operations.md)
+for the read-only doctor, optional `metrics=True` counters, pool diagnostics
+and resource budgets.
+
 - One filesystem instance owns `connection_pool_size` native sessions (one by
   default), each protected by its own mutex. Operations on one session are
   serialized, while a larger pool permits concurrent independent requests.
