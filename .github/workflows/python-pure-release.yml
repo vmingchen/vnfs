@@ -169,7 +169,7 @@ jobs:
         run: |
           python3 -m venv /tmp/consumers
           version=${GITHUB_REF_NAME#vfsi-fsspec-v}
-          /tmp/consumers/bin/pip download --no-deps --only-binary=:all: -d fetched "vfsi-fsspec==$version"
+          bash ci/fetch-indexed-wheel.sh /tmp/consumers/bin/python fetched "vfsi-fsspec==$version"
           cmp fetched/*.whl dist/*.whl
           /tmp/consumers/bin/pip install fetched/*.whl nfs4fs vsmbfs
           /tmp/consumers/bin/pip check

@@ -28,7 +28,7 @@ scoped_identity_published = true
 
 [python]
 nfs4fs = { version = "0.3.24", revision = "38db574dd4a16b5cde72966c3a8b460834ea6cb7" }
-vfsi-fsspec = { version = "0.1.23", revision = "38db574dd4a16b5cde72966c3a8b460834ea6cb7" }
+vfsi-fsspec = { version = "0.1.24", revision = "cf5f0131869f6202c33a1e40e781dbdcfdd904a9" }
 vsmb = { version = "0.1.18", revision = "38db574dd4a16b5cde72966c3a8b460834ea6cb7" }
 vsmbfs = { version = "0.1.17", revision = "38db574dd4a16b5cde72966c3a8b460834ea6cb7" }
 

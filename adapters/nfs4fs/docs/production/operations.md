@@ -1,9 +1,9 @@
 # Operate nfs4fs
 
 Start with a **read-only** check using the same identity, container and network as
-the affected worker. Install the matching nfs4fs and vfsi-fsspec wheels from
-this checkout. The published vfsi-fsspec 0.1.23 lacks the observer required by
-`metrics=True` and the doctor. Record both hashes, even when versions match.
+the affected worker. Install the nfs4fs build from this checkout with
+vfsi-fsspec 0.1.24 or a compatible later release. Version 0.1.23 lacks the
+observer required by `metrics=True` and the doctor. Record both hashes, even when versions match.
 
 ```sh
 python -m pip check

@@ -15,7 +15,7 @@ for profile in "${@:2}"; do
     options=()
     extra=()
     case "$profile" in
-        floor) options=("${PUBLISHED_ENGINE:-vfsi-fsspec==0.1.23}" fsspec==2024.12.0) ;;
+        floor) options=("${PUBLISHED_ENGINE:-vfsi-fsspec==0.1.24}" fsspec==2024.12.0) ;;
         latest) ;;
         candidate) options=("${ENGINE_WHEEL:?set the matching engine wheel}"); extra=(--metrics) ;;
         published) options=("${PUBLISHED_ENGINE:?set the verified published engine wheel}"); extra=(--metrics) ;;

@@ -31,12 +31,12 @@ version numbers. A successful install alone does not qualify a deployment.
 
 ## Package pairs and upgrade path
 
-The current published baseline is nfs4fs 0.3.24 with vfsi-fsspec 0.1.23.
+The original comparison baseline is nfs4fs 0.3.24 with vfsi-fsspec 0.1.23.
 It predates the guarded OPEN fix and diagnostics. See the
-[baseline comparison](qualification.md) before using writes. The working
-tree's diagnostics need an observer-capable engine. The development wheels
-reuse those version numbers but have different hashes. Do not substitute
-them into a production lock. No pair currently has production approval.
+[baseline comparison](qualification.md) before using writes. The nfs4fs build in
+this checkout requires vfsi-fsspec 0.1.24 or later in the 0.1 series.
+Its native version number still matches the older PyPI release. Use the
+artifact hash to distinguish them. No pair currently has production approval.
 
 1. Save the working environment lock, artifact hashes and mounted fallback.
    Check the [qualification index](releases.md) for the exact profile.

@@ -1,7 +1,7 @@
 # Release qualification index
 
-**Publication blocked. Rollout blocked. 1.0 deferred.** The current evidence
-covers local checks on specific builds. Neither an environment approval nor
+**nfs4fs publication blocked. Rollout blocked. 1.0 deferred.** The current evidence
+covers specific builds. Neither an environment approval nor
 a successful workflow grants permission to deploy.
 
 | Gate | Current evidence and missing approvals | Required sign-off |
@@ -12,7 +12,7 @@ a successful workflow grants permission to deploy.
 | Operations | [Resource tests and native allocation risk](canary.md). Staging and frozen 72-hour runs pending. | Operations lead |
 | Performance | [Paired results](comparison.md). Representative service targets, costs and tail samples pending. | Performance engineer |
 | Adoption | [Four applications, two blocked pilots](applications.md). Real rollback, owners and production cycles pending. | Pilot leads |
-| Publication | [Support policy](support.md). Published engine upgrade, full distribution matrix, provenance and approvals pending. | Release maintainer |
+| Publication | [Support policy](support.md). [Engine 0.1.24 published and verified](https://github.com/vmingchen/vnfs/actions/runs/51085308212). Native release provenance and approvals pending. | Release maintainer |
 | Rollout | No authorized upload or installed PyPI verification for this candidate. | Operations and pilot leads |
 
 Release owner and backup are **unassigned**. Record the two consenting

@@ -382,7 +382,7 @@ jobs:
           ci/install-ubuntu-packages.sh clang libclang-dev cmake pkg-config libkrb5-dev liburcu-dev
           version=${GITHUB_REF_NAME#nfs4fs-v}
           python3 -m venv /tmp/fetch
-          /tmp/fetch/bin/pip download --no-deps --only-binary=:all: -d fetched "nfs4fs==$version"
+          bash ci/fetch-indexed-wheel.sh /tmp/fetch/bin/python fetched "nfs4fs==$version"
           for wheel in fetched/*.whl; do cmp "$wheel" "dist/${wheel##*/}"; done
           floor=$(python3 ci/python-release-set.py nfs4fs floor)
           /tmp/fetch/bin/pip download --no-deps --only-binary=:all: -d installed "$floor"
