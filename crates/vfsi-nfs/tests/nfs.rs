@@ -157,10 +157,13 @@ fn exclusive_open_cleanup_preserves_times_across_mixed_compound_chunks() {
                 client.close(&fh, &stateid).unwrap();
             }
         }
-        let before = SystemTime::now()
+        // Server-side filesystem timestamps can use a coarse clock one tick
+        // behind realtime. At a second boundary that rounds down by one second.
+        let earliest_second = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_secs() as i64;
+            .as_secs() as i64
+            - 1;
         let ops: Vec<_> = names
             .iter()
             .enumerate()
@@ -217,8 +220,8 @@ fn exclusive_open_cleanup_preserves_times_across_mixed_compound_chunks() {
                 for offset in [0, 12] {
                     let seconds = i64::from_be_bytes(attrs[offset..offset + 8].try_into().unwrap());
                     assert!(
-                        (before..=after).contains(&seconds),
-                        "verifier timestamp was not restored: mixed={mixed}, file={index}, seconds={seconds}, expected {before}..={after}"
+                        (earliest_second..=after).contains(&seconds),
+                        "verifier timestamp was not restored: mixed={mixed}, file={index}, seconds={seconds}, expected {earliest_second}..={after}"
                     );
                 }
             }
