@@ -1483,7 +1483,7 @@ if kind != "missing" or pair == 0:
 
 
 class PythonPackageMetadataTests(unittest.TestCase):
-    def check_with_override(self, relative_path, section, key, change):
+    def check_with_override(self, relative_path, section, key, change, expected=1):
         import contextlib
         import runpy
         from unittest.mock import patch
@@ -1501,8 +1501,14 @@ class PythonPackageMetadataTests(unittest.TestCase):
 
         errors = io.StringIO()
         with patch.dict(check.__globals__, load=load_changed), contextlib.redirect_stderr(errors):
-            self.assertEqual(check(), 1)
+            self.assertEqual(check(), expected)
         return errors.getvalue()
+
+    def test_stage_engine_before_raising_verified_adapter_floors(self):
+        path = "adapters/vfsi-fsspec/pyproject.toml"
+        self.check_with_override(path, "project", "version", lambda _: "0.1.999", expected=0)
+        errors = self.check_with_override(path, "project", "version", lambda _: "0.0.1")
+        self.assertIn("checkout predates the verified engine", errors)
 
     def test_rejects_mismatched_smb_native_version(self):
         errors = self.check_with_override(

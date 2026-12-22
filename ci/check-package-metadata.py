@@ -107,6 +107,12 @@ def main() -> int:
         if projects[package]["version"] != native["version"]:
             errors.append(f"{package}: Python and native package versions must match")
 
+    # Publish and verify the engine before requiring it in either adapter.
+    # During a release rehearsal the checkout can be ahead of the index.
+    engine_floor = load("ecosystem/versions.toml")["python"]["vfsi-fsspec"]["version"]
+    if tuple(map(int, projects["vfsi-fsspec"]["version"].split("."))) < tuple(map(int, engine_floor.split("."))):
+        errors.append("vfsi-fsspec: checkout predates the verified engine")
+
     for adapter, dependencies in (
         ("nfs4fs", ("vfsi-fsspec",)),
         ("vsmbfs", ("vfsi-fsspec", "vsmb")),
@@ -117,7 +123,8 @@ def main() -> int:
                 for requirement in projects[adapter]["dependencies"]
                 if dependency_name(requirement) == dependency
             ]
-            expected = f"{dependency}>={projects[dependency]['version']},<0.2"
+            floor = engine_floor if dependency == "vfsi-fsspec" else projects[dependency]["version"]
+            expected = f"{dependency}>={floor},<0.2"
             if requirements != [expected]:
                 errors.append(f"{adapter}: require the current {dependency} with {expected!r}")
 
