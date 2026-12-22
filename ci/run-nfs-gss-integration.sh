@@ -8,8 +8,35 @@ gss_args=()
 protection=""
 privacy=0
 mixed=0
+lifecycle_python=
 case "${1:-}" in
     "") native=0 ;;
+    --wheel-lifecycle)
+        # Keep rpcbind, Ganesha recovery state, and the test KDC private.
+        [[ $# == 2 && $2 == /* && -f $2 && -x $2 ]] || {
+            echo "expected an absolute path to the installed wheel interpreter" >&2
+            exit 2
+        }
+        exec sudo -n unshare --net --mount --pid --fork --kill-child --mount-proc \
+            bash -c '
+                set -euo pipefail
+                ip link set lo up
+                mount -t tmpfs tmpfs /run
+                mount -t tmpfs tmpfs /var/lib/nfs
+                mkdir /var/lib/nfs/ganesha
+                rpcbind -w
+                exec setpriv --reuid "$1" --regid "$2" --init-groups \
+                    env "HOME=$3" bash "$4" --wheel-lifecycle-in-namespace "$5"
+            ' _ "$(id -u)" "$(id -g)" "$HOME" "$repo_root/ci/run-nfs-gss-integration.sh" "$2"
+        ;;
+    --wheel-lifecycle-in-namespace)
+        [[ $$ == 1 && $EUID != 0 ]] || {
+            echo "use --wheel-lifecycle as a non-root user" >&2
+            exit 2
+        }
+        native=0
+        lifecycle_python=$2
+        ;;
     --test-server) native=1 ;;
     --test-server-protection)
         native=1
@@ -53,7 +80,7 @@ case "${1:-}" in
         fault_args=(--fail-on REMOVE:1:IO --fail-on REMOVE:3:IO
                     --drop-reply-on REMOVE:1 --drop-reply-on REMOVE:2)
         ;;
-    *) echo "usage: $0 [--test-server | --test-server-faults | --test-server-protection [krb5|krb5i] | --test-server-privacy | --test-server-mixed]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--wheel-lifecycle /path/to/python | --test-server | --test-server-faults | --test-server-protection [krb5|krb5i] | --test-server-privacy | --test-server-mixed]" >&2; exit 2 ;;
 esac
 if [[ -n $protection ]]; then gss_args+=(--gss-protection "$protection"); fi
 if ((mixed)); then gss_args+=(--sec-type sys); fi
@@ -64,6 +91,9 @@ state_dir=$(mktemp -d "${TMPDIR:-/tmp}/vnfs-gss.XXXXXX")
 if ((native)); then
     export_dir="$state_dir/export"
     mkdir "$export_dir"
+elif [[ -n $lifecycle_python ]]; then
+    # VFS needs a backing filesystem with persistent file handles (e.g. ext4).
+    export_dir=$(mktemp -d /var/tmp/vnfs-gss.XXXXXX)
 else
     sudo install -d -m 755 /export
     export_dir=$(sudo mktemp -d /export/vnfs-gss.XXXXXX)
@@ -142,13 +172,22 @@ sed -i \
     -e "s|61088|$kdc_port|g" \
     "$state_dir/krb5.conf" "$state_dir/kdc.conf"
 if ((!native)); then
-    sudo chmod 777 "$export_dir"
+    if [[ -z $lifecycle_python ]]; then sudo chmod 777 "$export_dir"; fi
     install -m 600 "$repo_root/ci/nfs-gss/ganesha.conf" "$state_dir/ganesha.conf"
     sed -i \
         -e "s|/tmp/vnfs-gss|$state_dir|g" \
         -e "s|/export/vnfs-gss-test|$export_dir|g" \
         -e "s|NFS_Port = 2049;|NFS_Port = $nfs_port;|" \
         "$state_dir/ganesha.conf"
+    if [[ -n $lifecycle_python ]]; then
+        sed -i \
+            -e 's/Minor_Versions = 1;/Minor_Versions = 1, 2;/' \
+            -e 's/Access_Type = RW;/Access_Type = RO;/' \
+            -e "s/Anonymous_Uid = 1000;/Anonymous_Uid = $(id -u);/" \
+            -e "s/Anonymous_Gid = 1000;/Anonymous_Gid = $(id -g);/" \
+            -e '/Access_Type = RO;/a\    Attr_Expiration_Time = 0;' \
+            "$state_dir/ganesha.conf"
+    fi
 fi
 
 export KRB5_CONFIG="$state_dir/krb5.conf"
@@ -174,14 +213,24 @@ klist -s || {
     exit 1
 }
 
+if [[ -n $lifecycle_python ]]; then
+    # Tighten the skew for both GSS peers. Keep KDC renewal grace unchanged.
+    sed '/^\[libdefaults\]/a\    clockskew = 1' "$KRB5_CONFIG" >"$state_dir/peers.conf"
+    export KRB5_CONFIG="$state_dir/peers.conf"
+    export KRB5_CLIENT_KTNAME="FILE:$state_dir/no-client.keytab"
+fi
+
 if ((native)); then
     KRB5_KTNAME="FILE:$state_dir/server.keytab" \
         "${CARGO_TARGET_DIR:-target}/debug/vnfs-test-server" --rw --gss nfs@localhost. \
         "${gss_args[@]}" "${fault_args[@]}" "$export_dir" "$gss_host" >"$server_log" 2>&1 &
 else
+    ganesha_env=()
+    if [[ -n $lifecycle_python ]]; then ganesha_env+=("KRB5RCACHEDIR=$state_dir"); fi
     sudo install -d -m 755 /run/ganesha
     sudo env \
         KRB5_CONFIG="$KRB5_CONFIG" \
+        "${ganesha_env[@]}" \
         KRB5_KTNAME="FILE:$state_dir/server.keytab" \
         LD_LIBRARY_PATH="${GANESHA_LIBRARY_PATH:-}" \
         "${GANESHA_BIN:-ganesha.nfsd}" -F -p "$state_dir/ganesha.pid" \
@@ -204,6 +253,13 @@ if ((!native)) && sudo grep -Eq "No export entries found|Failed to load FSAL|Err
     "$server_log"; then
     echo "Ganesha did not load the RPCSEC_GSS test export" >&2
     exit 1
+fi
+
+if [[ -n $lifecycle_python ]]; then
+    cd "$state_dir"
+    ganesha.nfsd -v
+    timeout -k 5 90 "$lifecycle_python" -IBu "$repo_root/ci/nfs-gss/lifecycle.py" "$nfs_port" "$export_dir"
+    exit 0
 fi
 
 if ((native)); then

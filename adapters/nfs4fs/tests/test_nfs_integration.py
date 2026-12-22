@@ -1,6 +1,7 @@
 """Integration tests against the configured NFSv4.1/v4.2 server, including
 round-trip (compound-count) assertions."""
 
+import errno
 import os
 import random
 import subprocess
@@ -123,18 +124,51 @@ def test_python_reader_recovers_across_server_restart(nfs_fs):
         import pytest
 
         pytest.skip("requires an externally coordinated NFS server restart")
-    nfs_fs.pipe_file("nfs4:///python-recovery", b"recovered-through-python")
-    reader = nfs_fs.open("nfs4:///python-recovery", "rb", cache_type="none")
-    assert reader.read(1) == b"r"
-    open(os.path.join(control, "ready"), "wb").close()
-    deadline = time.monotonic() + 60
-    while not os.path.exists(os.path.join(control, "continue")):
-        if time.monotonic() >= deadline:
-            raise TimeoutError("timed out waiting for the NFS restart coordinator")
-        time.sleep(0.1)
-    reader.seek(0)
-    assert reader.read() == b"recovered-through-python"
-    reader.close()
+    nfs_fs.pipe(
+        {
+            "/stable": b"recovered-through-python",
+            "/replaced": b"original",
+            "/new": b"swapped!",
+        }
+    )
+    with (
+        nfs_fs.open("/stable", "rb", cache_type="none") as reader,
+        nfs_fs.open("/replaced", "rb", cache_type="none") as replaced,
+    ):
+        assert reader.read(1) == b"r"
+        assert replaced.read(1) == b"o"
+        nfs_fs.mv("/replaced", "/saved")
+        nfs_fs.mv("/new", "/replaced")
+        open(os.path.join(control, "ready"), "wb").close()
+        deadline = time.monotonic() + 60
+        while not os.path.exists(os.path.join(control, "continue")):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timed out waiting for the NFS restart coordinator")
+            time.sleep(0.1)
+        assert reader.read() == b"ecovered-through-python"
+        # A recovered descriptor may retain the original identity or be stale.
+        # It must never silently read the tail of the replacement.
+        try:
+            tail = replaced.read()
+        except OSError as error:
+            assert error.errno == errno.ESTALE
+        else:
+            assert tail == b"riginal"
+        assert nfs_fs.cat_file("/replaced") == b"swapped!"
+    with fsspec.filesystem(
+        "nfs4",
+        host=nfs_fs.host,
+        root=nfs_fs._root,
+        auth="auth_sys",
+        minor_version=nfs_fs._client.minor_version(),
+        skip_instance_cache=True,
+    ) as fresh:
+        expected = {
+            "/stable": b"recovered-through-python",
+            "/saved": b"original",
+            "/replaced": b"swapped!",
+        }
+        assert fresh.cat(list(expected)) == expected
 
 
 def _measured(fs, fn):

@@ -703,17 +703,8 @@ impl Compound {
         self.push(op);
     }
 
-    /// CREATE a new object below the current directory. `ftype` is the object
-    /// type (e.g. NF4DIR for mkdir, NF4LNK for a symlink); when it is NF4LNK,
-    /// `linkdata` is the symlink target. This is the single NFSv4 op that
-    /// implements the high-level mkdir / symlink calls.
-    pub fn create(
-        &mut self,
-        name: &[u8],
-        ftype: nfs_ftype4,
-        linkdata: Option<&[u8]>,
-        mode: Option<u32>,
-    ) {
+    /// Encoded values stay owned by this compound until the RPC completes.
+    pub(crate) fn mode_attributes(&mut self, mode: Option<u32>) -> fattr4 {
         let mut attributes = fattr4 {
             attrmask: bitmap4 {
                 bitmap4_len: 0,
@@ -731,6 +722,21 @@ impl Compound {
             attributes.attr_vals.attrlist4_len = len;
             attributes.attr_vals.attrlist4_val = ptr;
         }
+        attributes
+    }
+
+    /// CREATE a new object below the current directory. `ftype` is the object
+    /// type (e.g. NF4DIR for mkdir, NF4LNK for a symlink); when it is NF4LNK,
+    /// `linkdata` is the symlink target. This is the single NFSv4 op that
+    /// implements the high-level mkdir / symlink calls.
+    pub fn create(
+        &mut self,
+        name: &[u8],
+        ftype: nfs_ftype4,
+        linkdata: Option<&[u8]>,
+        mode: Option<u32>,
+    ) {
+        let attributes = self.mode_attributes(mode);
         let (nptr, nlen) = self.keep_name(name);
         let objtype = match linkdata {
             Some(target) => {

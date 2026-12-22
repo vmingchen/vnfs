@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 repo=$PWD
 mode=${1:-ro}
 case "$mode" in
-    ro|rw|native-mount|cross-mounts|ports|client-suites|copy-clients|fault|replay|uncached|slots|large|sparse|xattr|posix-acl|offload|delegation|pnfs|legacy|protocol|locking|restart|python-restart) ;;
-    *) echo "usage: $0 [ro|rw|native-mount|cross-mounts|ports|client-suites|copy-clients|fault|replay|uncached|slots|large|sparse|xattr|posix-acl|offload|delegation|pnfs|legacy|protocol|locking|restart|python-restart] [ports fault options]" >&2; exit 2 ;;
+    ro|rw|native-mount|cross-mounts|ports|client-suites|copy-clients|fault|replay|uncached|slots|large|sparse|xattr|posix-acl|offload|delegation|pnfs|legacy|protocol|locking|restart|python-restart|python-pressure) ;;
+    *) echo "usage: $0 [ro|rw|native-mount|cross-mounts|ports|client-suites|copy-clients|fault|replay|uncached|slots|large|sparse|xattr|posix-acl|offload|delegation|pnfs|legacy|protocol|locking|restart|python-restart|python-pressure] [ports fault options]" >&2; exit 2 ;;
 esac
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
 test_args=(-p vnfs-test-server --test live)
@@ -42,7 +42,7 @@ case "$mode" in
             ports_library="$CARGO_TARGET_DIR/debug/libvfsi_c.so"
         fi
         ;;
-    copy-clients|python-restart)
+    copy-clients|python-restart|python-pressure)
         python_test=${VFSI_NFS_TEST_PYTHON:-.venv/bin/python}
         [[ $python_test == /* ]] || python_test="$repo/$python_test"
         if [[ ! -x $python_test ]]; then
@@ -202,6 +202,23 @@ if [[ $mode == client-suites ]]; then
                 timeout -k 5 120 "$binary" --test-threads=1
         done
         stop_server
+    done
+    exit
+fi
+if [[ $mode == python-pressure ]]; then
+    # Real tmpfs limits in this private namespace. Never fill the host filesystem.
+    for limit in space quota; do
+        opts=size=128k
+        if [[ $limit == quota ]]; then
+            opts=size=4m,usrquota,usrquota_block_hardlimit=128k
+        fi
+        mount -t tmpfs -o "$opts,uid=$uid,gid=$gid,mode=0700,nodev,nosuid" tmpfs "$work/export"
+        for minor in 1 2; do
+            start_server "$limit" --rw
+            as_user timeout -k 5 60 "$python_test" ci/nfs4fs-pressure.py "$minor" "$limit"
+            stop_server
+        done
+        umount "$work/export"
     done
     exit
 fi
@@ -841,6 +858,11 @@ PYLOCK
             "$test_binary" --ignored --exact traverses_more_objects_than_the_handle_cache
         stop_server
         continue
+    fi
+    if [[ $mode == python-restart ]]; then
+        start_server lease --lease-seconds 2
+        as_user timeout -k 5 60 "$python_test" ci/nfs4fs-lease.py "$minor"
+        stop_server
     fi
     start_server initial
     if [[ $mode == *restart ]]; then

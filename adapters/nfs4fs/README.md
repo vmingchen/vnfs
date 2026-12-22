@@ -5,6 +5,9 @@
 `fsspec` operations are translated into NFS compounds, reducing round trips
 for workloads with many small files.
 
+See the [production guide](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/docs/production/README.md)
+for cache consistency, write guarantees and recovery after a lost reply.
+
 ## Install
 
 ```sh

@@ -680,6 +680,7 @@ jobs:
           .venv/bin/pip install -e adapters/vfsi-fsspec
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --locked --manifest-path adapters/nfs4fs/Cargo.toml
           ./scripts/test-vnfs-server.sh python-restart
+          ./scripts/test-vnfs-server.sh python-pressure
       - name: Require server-side COPY through the C and Python clients
         run: ./scripts/test-vnfs-server.sh copy-clients
 
@@ -1007,11 +1008,21 @@ jobs:
           sudo mount -t nfs4 -o vers=4.${{ matrix.minor-version }},proto=tcp,sec=sys,port=2049 127.0.0.1:/ /mnt/vnfs-ci-python-mount
           sudo mount -t nfs4 -o ro,vers=4.${{ matrix.minor-version }},proto=tcp,sec=sys,port=2049 127.0.0.1:/ /mnt/vnfs-ci-python-mount-ro
           trap 'sudo umount /mnt/vnfs-ci-python-mount-ro; sudo umount /mnt/vnfs-ci-python-mount' EXIT
+          if [[ $NFS_CI_BACKEND == vnfs-test-server ]]; then
+            ../../.venv/bin/python ../../ci/test-nfs-mutations.py \
+              --server 127.0.0.1:2049 --minor "$VFSI_NFS_MINOR" --export /srv/vnfs-ci \
+              --output "$RUNNER_TEMP/nfs-mutations-$VFSI_NFS_MINOR.json"
+          else
+            ../../.venv/bin/python ../../ci/qualify-nfs4fs-consistency.py \
+              --server 127.0.0.1:2049 --minor "$VFSI_NFS_MINOR" \
+              --mount /mnt/vnfs-ci-python-mount --root ''
+          fi
           VFSI_NFS_TEST_LOCAL_EXPORT=/srv/vnfs-ci \
           VFSI_NFS_TEST_MOUNT=/mnt/vnfs-ci-python-mount VFSI_NFS_TEST_MOUNT_RO=/mnt/vnfs-ci-python-mount-ro \
             ../../.venv/bin/python -m pytest tests/test_mount_discovery.py
           ../../.venv/bin/python -m pytest \
             tests/test_nfs_integration.py \
+            tests/test_production_contract.py \
             tests/test_behavior_parity.py \
             tests/test_fsspec_abstract.py \
             tests/test_callbacks.py::test_callback_smoke_on_network_backends \

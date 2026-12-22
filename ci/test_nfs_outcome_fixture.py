@@ -7,12 +7,21 @@ from pathlib import Path
 import unittest
 
 from nfs_outcome_fixture import (
+    COMMIT,
+    COPY,
     GETFH,
+    LOOKUP,
+    PUTROOTFH,
+    REMOVE,
+    RENAME,
+    RESTOREFH,
+    SAVEFH,
     NOSPC,
     PUTFH,
     SEQUENCE,
     UNCACHED,
     WRITE,
+    alter_result,
     fault_action,
     failure_reply,
     operation_offset,
@@ -72,6 +81,23 @@ def request():
     )
 
 
+def compound(ops, results):
+    original = request()
+    start = operation_offset(original)
+    sequence = original[start : start + 36]
+    call = original[: start - 4] + words(1 + len(ops)) + sequence + b"".join(ops)
+    reply = (
+        words(42, 1, 0, 0, 0, 0, 0, 1)
+        + b"t\0\0\0"
+        + words(1 + len(results))
+        + words(SEQUENCE, 0)
+        + sequence[4:28]
+        + bytes(12)
+        + b"".join(results)
+    )
+    return call, reply
+
+
 class WireFixtureTests(unittest.TestCase):
     def test_transport_stops_and_uncached_continuation_use_distinct_actions(self):
         for mode, expected in {
@@ -114,6 +140,78 @@ class WireFixtureTests(unittest.TestCase):
                 start = operations(original)[0][1]
                 self.assertEqual(reply[44:68], original[start + 4 : start + 28])
                 self.assertEqual(reply[-8:], words(opcode, status))
+
+    def test_success_requires_every_mutation_in_the_reply(self):
+        ops = [
+            words(PUTROOTFH),
+            words(LOOKUP, 3) + b"dir\0",
+            words(SAVEFH),
+            words(RENAME, 1) + b"a\0\0\0" + words(2) + b"bb\0\0",
+            words(RESTOREFH),
+            words(REMOVE, 2) + b"bb\0\0",
+        ]
+        results = [words(code, 0) for code in (PUTROOTFH, LOOKUP, SAVEFH)]
+        results += [
+            words(RENAME, 0) + bytes(40),
+            words(RESTOREFH, 0),
+            words(REMOVE, 0) + bytes(20),
+        ]
+        call, reply = compound(ops, results)
+        self.assertEqual(alter_result(call, reply, "lost"), reply)
+        for invalid in (
+            words(0) + reply[4:],
+            reply[:24] + words(NOSPC) + reply[28:],
+            compound(ops, results[:-1])[1],
+            reply[:-28] + words(REMOVE, NOSPC),
+            reply[:-1],
+        ):
+            with self.assertRaises(ValueError):
+                alter_result(call, invalid, "lost")
+
+    def test_lost_write_allows_a_real_server_prefix(self):
+        original = request()
+        _, start, end = operations(original)[2]
+        for count in (0, 4, 8, 9):
+            result = words(WRITE, 0, count, 2) + b"verifier"
+            call, reply = compound([original[start:end]], [result])
+            if count in (4, 8):
+                self.assertEqual(alter_result(call, reply, "lost"), reply)
+            else:
+                with self.assertRaises(ValueError):
+                    alter_result(call, reply, "lost")
+
+    def test_stability_faults_require_valid_server_results(self):
+        original = request()
+        _, start, end = operations(original)[2]
+        for stability in (0, 1, 3):
+            result = words(WRITE, 0, 8, stability) + b"verifier"
+            call, reply = compound([original[start:end]], [result])
+            with self.assertRaisesRegex(ValueError, "WRITE stability"):
+                alter_result(call, reply, "unstable")
+
+        copy = words(COPY) + bytes(48) + words(0, 16, 1, 1, 0)
+        for stability in (0, 1, 3):
+            result = words(COPY, 0, 0, 0, 16, stability) + b"verifier" + words(1, 1)
+            call, reply = compound([copy], [result])
+            if stability == 3:
+                with self.assertRaisesRegex(ValueError, "COPY stability"):
+                    alter_result(call, reply, "unstable")
+            else:
+                self.assertEqual(word(alter_result(call, reply, "unstable"), -20), 0)
+
+    def test_durability_faults_change_only_the_target_field(self):
+        verifier = b"verifier"
+        copy = words(COPY) + bytes(48) + words(0, 16, 1, 1, 0)
+        result = words(COPY, 0, 0, 0, 16, 2) + verifier + words(1, 1)
+        call, reply = compound([copy], [result])
+        self.assertEqual(
+            alter_result(call, reply, "unstable"),
+            reply[:-20] + words(0) + verifier + words(1, 1),
+        )
+        call, reply = compound([words(COMMIT, 0, 0, 16)], [words(COMMIT, 0) + verifier])
+        self.assertEqual(
+            alter_result(call, reply, "verifier"), reply[:-8] + b"werifier"
+        )
 
     def test_fragmented_records_are_reassembled(self):
         sender, receiver = socket.socketpair()

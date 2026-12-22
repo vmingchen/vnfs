@@ -93,3 +93,15 @@ outcomes, wire requests, and consumer/library/fixture hashes without overwriting
 prior evidence. The C wrapper accepts the same output argument for live rows.
 Set --legacy-library to an already verified older SDK to reuse that binary;
 otherwise the wrapper downloads, verifies and builds published 0.3.11.
+
+## nfs4fs public API
+
+The [public mutation runner](../ci/test-nfs-mutations.py) compares fsspec
+errors and exact mutation traces with a fresh direct inventory. Pass
+`--export` for independent backing-file checks. A disconnect before forwarding
+and a lost successful WRITE have different server effects and the same
+uncertain result. v4.2 adds real COMMIT after a synthetic weak COPY reply.
+The [qualification record](../adapters/nfs4fs/docs/production/qualification.md)
+describes the evidence, commands and exclusions. See the
+[operation table](../adapters/nfs4fs/docs/production/README.md#what-success-means)
+before attempting recovery.

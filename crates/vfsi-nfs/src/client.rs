@@ -1735,13 +1735,14 @@ impl NfsClient {
                             false,
                         );
                     } else {
+                        let how = make_open_how(target.compound, open.create, OwnerSlot::Path);
                         target.compound.open_claim_null(
                             seqid,
                             open.access,
                             OPEN4_SHARE_DENY_NONE,
                             self.session.clientid,
                             &self.session.path_owner.name,
-                            make_open_how(open.create),
+                            how,
                             leaf,
                         );
                     }
@@ -2503,7 +2504,7 @@ impl NfsClient {
         let mut c = Compound::new();
         c.tag(b"open");
         c.putfh(&dir.as_nfs_fh());
-        let openhow = make_open_how(create);
+        let openhow = make_open_how(&mut c, create, slot);
         c.open_claim_null(
             seqid,
             access,
@@ -2884,7 +2885,7 @@ impl NfsClient {
             ops,
             |c, op, gi| {
                 c.putfh(&op.dir.as_nfs_fh());
-                let openhow = make_open_how(op.create);
+                let openhow = make_open_how(c, op.create, slot);
                 let (seqid, owner) = if matches!(slot, OwnerSlot::User) {
                     (0, &public_owner_names[gi])
                 } else {
@@ -5757,7 +5758,7 @@ fn session_mount_root(session: &mut Session) -> RpcResult<NfsFh> {
 }
 
 /// Build the `openflag4` for an OPEN based on the create mode.
-fn make_open_how(create: OpenCreate) -> openflag4 {
+fn make_open_how(c: &mut Compound, create: OpenCreate, slot: OwnerSlot) -> openflag4 {
     match create {
         OpenCreate::NoCreate => crate::compound::no_create_how(),
         OpenCreate::Exclusive => openflag4 {
@@ -5781,16 +5782,13 @@ fn make_open_how(create: OpenCreate) -> openflag4 {
                         createmode4_UNCHECKED4
                     },
                     createhow4_u: createhow4__bindgen_ty_1 {
-                        createattrs: fattr4 {
-                            attrmask: bitmap4 {
-                                bitmap4_len: 0,
-                                map: [0; 3],
-                            },
-                            attr_vals: attrlist4 {
-                                attrlist4_len: 0,
-                                attrlist4_val: std::ptr::null_mut(),
-                            },
-                        },
+                        // Linux nfsd creates mode 000 without FATTR4_MODE. Path
+                        // copies have no later SETATTR. Keep GUARDED so a racing
+                        // creator's permissions are never changed on fallback.
+                        createattrs: c.mode_attributes(
+                            (matches!(slot, OwnerSlot::Path) && create == OpenCreate::Guarded)
+                                .then_some(PATH_WRITE_CREATE_MODE),
+                        ),
                     },
                 },
             },
@@ -5801,6 +5799,27 @@ fn make_open_how(create: OpenCreate) -> openflag4 {
 #[cfg(test)]
 #[allow(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 mod tests {
+
+    #[test]
+    fn guarded_path_create_sends_mode_without_changing_descriptor_creation() {
+        use super::*;
+        let mut c = Compound::new();
+        let path = make_open_how(&mut c, OpenCreate::Guarded, OwnerSlot::Path);
+        let descriptor = make_open_how(&mut c, OpenCreate::Guarded, OwnerSlot::User);
+        unsafe {
+            let how = path.openflag4_u.how;
+            assert_eq!(how.mode, createmode4_GUARDED4);
+            let attrs = how.createhow4_u.createattrs;
+            assert_eq!(attrs.attrmask.bitmap4_len, 2);
+            assert_eq!(attrs.attrmask.map[1], 1 << (FATTR4_MODE % 32));
+            let values = attrs.attr_vals;
+            assert_eq!(values.attrlist4_len, 4);
+            let bytes = std::slice::from_raw_parts(values.attrlist4_val.cast::<u8>(), 4);
+            assert_eq!(bytes, PATH_WRITE_CREATE_MODE.to_be_bytes());
+            let other = descriptor.openflag4_u.how.createhow4_u.createattrs;
+            assert_eq!(other.attrmask.bitmap4_len, 0);
+        }
+    }
 
     #[test]
     fn path_read_chunks_obey_the_per_compound_read_cap() {

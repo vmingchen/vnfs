@@ -1,8 +1,7 @@
 """Real-server RPC proxy for deterministic I/O outcome conformance.
 
-Only an armed WRITE is altered. Session negotiation, OPEN, real effects and
-cleanup use the actual server. Consumers arm after OPEN and before dispatch.
-No retry logic lives in this fixture: every observed WRITE is recorded.
+Only armed mutations are altered. Session negotiation, OPEN, real effects
+and cleanup use the actual server. The proxy never retries an operation.
 """
 
 import socket
@@ -10,6 +9,24 @@ import struct
 import threading
 
 SEQUENCE, PUTFH, GETATTR, GETFH, READ, WRITE = 53, 22, 9, 10, 25, 38
+COMMIT, LOOKUP, LOOKUPP, PUTROOTFH, REMOVE, RENAME, RESTOREFH, SAVEFH, COPY = (
+    5,
+    15,
+    16,
+    24,
+    28,
+    29,
+    31,
+    32,
+    60,
+)
+MUTATIONS = {
+    WRITE: "WRITE",
+    COMMIT: "COMMIT",
+    REMOVE: "REMOVE",
+    RENAME: "RENAME",
+    COPY: "COPY",
+}
 UNCACHED, NOSPC = 10068, 28
 
 
@@ -65,11 +82,19 @@ def operations(request):
         code = word(request, at)
         if code == SEQUENCE:
             at += 36
-        elif code == PUTFH:
+        elif code in (PUTFH, LOOKUP, REMOVE):
             at += 8 + padded(word(request, at + 4))
         elif code == GETATTR:
             at += 8 + 4 * word(request, at + 4)
-        elif code == GETFH:
+        elif code == RENAME:
+            at += 8 + padded(word(request, at + 4))
+            at += 4 + padded(word(request, at))
+        elif code == COMMIT:
+            at += 16
+        elif code == COPY and word(request, at + 68) == 0:
+            # Two stateids, three u64s, two booleans and no source servers.
+            at += 72
+        elif code in (GETFH, LOOKUPP, PUTROOTFH, RESTOREFH, SAVEFH):
             at += 4
         elif code == READ:
             at += 32
@@ -83,6 +108,75 @@ def operations(request):
             raise ValueError("truncated operation")
         result.append((code, start, at))
     return result
+
+
+def successful_results(request, reply):
+    """Validate the complete AUTH_SYS reply before claiming a mutation ran."""
+    ops = operations(request)
+    if reply[:28] != request[:4] + words(1, 0, 0, 0, 0, 0):
+        raise ValueError("RPC or NFS error or mismatched XID")
+    at = 32 + padded(word(reply, 28))
+    if not (
+        len(ops) == word(request, operation_offset(request) - 4) == word(reply, at)
+    ):
+        raise ValueError("incomplete compound")
+    at += 4
+    results = []
+    for code, start, _ in ops:
+        if reply[at : at + 8] != words(code, 0):
+            raise ValueError("missing or failed operation")
+        at += 8
+        if code == SEQUENCE and reply[at : at + 24] != request[start + 4 : start + 28]:
+            raise ValueError("wrong sequence")
+        if code == COPY and (word(reply, at) != 0 or word(reply, at + 28) != 1):
+            raise ValueError("expected synchronous COPY")
+        # COPY can already be UNSTABLE or DATA_SYNC. A FILE_SYNC WRITE must
+        # be stable before the fixture intentionally weakens its reply.
+        if code == COPY and word(reply, at + 12) > 2:
+            raise ValueError("invalid COPY stability")
+        if code == WRITE:
+            if word(reply, at + 4) != 2:
+                raise ValueError("expected FILE_SYNC WRITE stability")
+            # A real server may accept only a prefix of a large request.
+            requested = word(request, start + 32)
+            count = word(reply, at)
+            if word(request, start + 28) != 2 or not (
+                min(requested, 1) <= count <= requested
+            ):
+                raise ValueError(
+                    f"unexpected FILE_SYNC WRITE result {count}/{requested}"
+                )
+        if code in MUTATIONS:
+            results.append((code, at))
+        at += {
+            SEQUENCE: 36,
+            WRITE: 16,
+            COMMIT: 8,
+            REMOVE: 20,
+            RENAME: 40,
+            COPY: 32,
+        }.get(code, 0)
+    if at != len(reply):
+        raise ValueError("invalid mutation result length")
+    return results
+
+
+def alter_result(request, reply, action):
+    results = successful_results(request, reply)
+    if action not in ("unstable", "verifier"):
+        return reply
+    [(code, at)] = results
+    modified = bytearray(reply)
+    if action == "verifier":
+        assert code == COMMIT
+        modified[at] ^= 1
+    else:
+        # Only COPY can trigger a subsequent COMMIT. A weaker-than-requested
+        # WRITE completion must instead make the client reject the result.
+        assert code in (COPY, WRITE)
+        stable = at + (12 if code == COPY else 4)
+        modified[stable : stable + 4] = words(0)
+    return bytes(modified)
 
 
 def shorten(request, limit):
@@ -136,7 +230,10 @@ SCENARIO_OUTCOMES = {
 def fault_action(mode, wave):
     if wave == 1:
         return {
+            "disconnect": "disconnect",
             "lost": "lost",
+            "unstable": "unstable",
+            "verifier": "verifier",
             "later": "lost",
             "uncached": "uncached",
             "uncached-later": "uncached",
@@ -158,22 +255,53 @@ class NfsOutcomeProxy:
         self.workers = []
         self.mode = None
         self.writes = []
+        self.mutations = []
+        self.target = WRITE
+        self.waves = 0
         self.errors = []
         self.thread = threading.Thread(target=self._accept)
         self.thread.start()
 
-    def arm(self, mode):
-        assert mode in (
-            "uncached",
-            "lost",
-            "prefix",
-            "short",
-            "later",
-            "uncached-later",
-        )
+    def arm(self, mode, target=WRITE):
+        assert target in (WRITE, COMMIT, REMOVE, RENAME)
+        if target == COMMIT:
+            assert mode in ("lost", "verifier")
+        elif target == WRITE:
+            assert mode in SCENARIO_OUTCOMES or mode in ("disconnect", "unstable")
+        else:
+            assert mode == "lost"
         with self.lock:
             assert self.mode is None
+            self.target = target
             self.mode = mode
+
+    def _record(self, request):
+        ops = [
+            (code, start) for code, start, _ in operations(request) if code in MUTATIONS
+        ]
+        if not self.mode or not ops:
+            return None
+        codes = [code for code, _ in ops]
+        if WRITE in codes:
+            self.writes.append(
+                [
+                    {
+                        "offset": struct.unpack_from(">Q", request, start + 20)[0],
+                        "bytes": word(request, start + 32),
+                    }
+                    for code, start in ops
+                    if code == WRITE
+                ]
+            )
+        action = None
+        if self.target in codes:
+            self.waves += 1
+            action = fault_action(self.mode, self.waves)
+        elif self.target == COMMIT and COPY in codes:
+            action = "unstable"
+        event = dict(operations=[MUTATIONS[code] for code in codes], action=action)
+        self.mutations.append(event)
+        return event
 
     def _accept(self):
         while not self.stop.is_set():
@@ -187,6 +315,9 @@ class NfsOutcomeProxy:
             self.workers.append(worker)
             worker.start()
 
+    def observe_reply(self, request, reply):
+        """Optional evidence hook for unmodified server replies."""
+
     def _serve(self, client):
         try:
             with client, socket.create_connection(self.upstream, timeout=10) as server:
@@ -196,23 +327,14 @@ class NfsOutcomeProxy:
                     self.sockets.extend((client, server))
                 while not self.stop.is_set():
                     request = receive(client)
-                    write_ops = [op for op in operations(request) if op[0] == WRITE]
-                    action = None
                     with self.lock:
-                        if self.mode and write_ops:
-                            self.writes.append(
-                                [
-                                    {
-                                        "offset": struct.unpack_from(
-                                            ">Q", request, start + 20
-                                        )[0],
-                                        "bytes": word(request, start + 32),
-                                    }
-                                    for _, start, _ in write_ops
-                                ]
-                            )
-                            wave = len(self.writes)
-                            action = fault_action(self.mode, wave)
+                        event = self._record(request)
+                    action = event and event["action"]
+                    if action == "disconnect":
+                        # Received from the client, never sent upstream. The
+                        # client cannot tell this apart from a lost reply.
+                        event["forwarded"] = False
+                        return
                     forwarded = (
                         shorten(request, 4 if action == "short" else 0)
                         if action in ("short", "failed")
@@ -220,6 +342,10 @@ class NfsOutcomeProxy:
                     )
                     send(server, forwarded)
                     reply = receive(server)
+                    self.observe_reply(forwarded, reply)
+                    if action:
+                        reply = alter_result(forwarded, reply, action)
+                        event["server_success"] = True
                     if action == "lost":
                         # The server executed it; the caller cannot know that.
                         return

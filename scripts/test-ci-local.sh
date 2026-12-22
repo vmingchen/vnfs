@@ -366,6 +366,7 @@ run_nfs() {
     VFSI_NFS_EXPORT=${VFSI_NFS_EXPORT:-/} cargo test -p vnfs --test canonical_examples canonical_workflows_on_nfsv41_and_nfsv42 -- --ignored --test-threads=1
     "$python_bin" -m pytest \
       adapters/nfs4fs/tests/test_nfs_integration.py \
+      adapters/nfs4fs/tests/test_production_contract.py \
       adapters/nfs4fs/tests/test_behavior_parity.py \
       adapters/nfs4fs/tests/test_fsspec_abstract.py
   done

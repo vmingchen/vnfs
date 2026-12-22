@@ -123,15 +123,18 @@ impl NfsClient {
                         Some(op.mode.unwrap_or(0o644)),
                         op.truncate,
                     ),
-                    create => compound.open_claim_null(
-                        0,
-                        op.access,
-                        OPEN4_SHARE_DENY_NONE,
-                        self.session.clientid,
-                        &owners[global],
-                        make_open_how(create),
-                        leaf,
-                    ),
+                    create => {
+                        let how = make_open_how(&mut compound, create, OwnerSlot::User);
+                        compound.open_claim_null(
+                            0,
+                            op.access,
+                            OPEN4_SHARE_DENY_NONE,
+                            self.session.clientid,
+                            &owners[global],
+                            how,
+                            leaf,
+                        )
+                    }
                 }
                 map.note_ops(1);
                 compound.getfh();
