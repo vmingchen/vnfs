@@ -5,6 +5,11 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-22 — vfsi-fsspec 0.1.24
+
+- Add opt-in operation metrics and diagnostics for filesystem clients.
+- Improve cache handling and cleanup of retired client pools.
+
 ## 2026-12-21 — vnfs 0.0.55, VFSI 0.8.4, vfsi-c 0.3.39 and nfsv41-sys 0.1.27
 
 - **Breaking Rust API change.** Callbacks for `stream`, `vstream`, and
