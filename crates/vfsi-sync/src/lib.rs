@@ -3,6 +3,30 @@
 //! Application code uses [`Vfsi`] and [`VfsiExt`]. Backend implementers use
 //! [`backend::HandleBackend`] and [`backend::VectorBackend`]; shared defaults
 //! live in [`backend::helpers`].
+//!
+//! # Streaming a tree through an [`FsClient`]
+//!
+//! Use `tree_writer` for a sequence of files or a large input stream. It keeps
+//! entry names for duplicate detection and writes each chunk directly to the
+//! open file. Call `finish` on each file to catch close errors.
+//!
+//! ```rust
+//! use std::io::{self, Read};
+//! use vfsi_sync::{TreeOptions, VfsiExt};
+//!
+//! fn unpack(fs: &impl VfsiExt, mut input: impl Read) -> io::Result<()> {
+//!     let options = TreeOptions::new().with_max_bytes(64 * 1024 * 1024);
+//!     let mut tree = fs.tree_writer("out", options)?;
+//!     tree.mkdir("empty")?;
+//!     tree.write("docs/title", b"Report")?;
+//!     let mut file = tree.create_file("docs/data.bin")?;
+//!     io::copy(&mut input, &mut file)?;
+//!     file.finish()?;
+//!     tree.finish()
+//! }
+//! ```
+//!
+//! Use a trusted, stable destination. See [`TreeOptions`] for limits and path safety.
 
 #[doc(hidden)]
 pub use vfsi_core::path;

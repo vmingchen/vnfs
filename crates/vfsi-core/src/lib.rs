@@ -46,6 +46,6 @@ pub use types::*;
 /// Portable application contracts, operations, options, and extension workflows.
 pub mod api;
 pub use api::{
-    AsTarget, CreateDirOp, DirHandle, FileHandle, ScalarExt, SetAttrs, SetAttrsOp, Target, Vfsi,
-    VfsiExt,
+    AsTarget, CreateDirOp, DirHandle, FileHandle, ScalarExt, SetAttrs, SetAttrsOp, Target,
+    TreeEntry, TreeFile, TreeOptions, TreeWriter, Vfsi, VfsiExt,
 };

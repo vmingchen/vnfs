@@ -244,6 +244,15 @@ impl Vfsi for PortableFs {
         let ops = ops.as_ref();
         self.writes.set(self.writes.get() + 1);
         let (offset, bytes_written) = match self.shape.get() {
+            65 if self.writes.get() == 1 => {
+                return Ok(vec![Err(OpError::not_attempted(
+                    ErrorKind::Interrupted.into(),
+                ))]);
+            }
+            65 => {
+                assert_eq!(ops[0].offset(), (self.writes.get() - 2) as u64);
+                (ops[0].offset(), 1)
+            }
             21 => return Ok(Vec::new()),
             58 => (0, 3),
             25 => (0, 1),
@@ -2661,4 +2670,182 @@ fn whole_file_writes_reject_inconsistent_failure_progress() {
         assert!(error.progress().is_none());
     }
     assert_eq!(fs.closed.get(), 2);
+}
+
+#[test]
+fn create_tree_batches_and_preserves_slots() {
+    let fs = PortableFs::default();
+    fs.shape.set(25);
+    let results = fs
+        .create_tree_each(
+            "out",
+            &[
+                TreeEntry::file("a/b", b"x"),
+                TreeEntry::dir("empty"),
+                TreeEntry::dir("a"),
+                TreeEntry::file("c", b"y"),
+                TreeEntry::file("c", b"z"),
+                TreeEntry::dir("c/sub"),
+            ],
+        )
+        .unwrap();
+    assert!(results[..4].iter().all(Result::is_ok));
+    for r in &results[4..] {
+        assert_eq!(r.as_ref().unwrap_err().state(), FailureState::NotAttempted);
+    }
+    assert_eq!(
+        (
+            fs.mkdirs.get(),
+            fs.opens.get(),
+            fs.writes.get(),
+            fs.closed.get()
+        ),
+        (2, 1, 1, 2)
+    );
+}
+
+#[test]
+fn create_tree_rejects_bad_names_before_io() {
+    let fs = PortableFs::default();
+    for name in [
+        "",
+        "../escape",
+        "/absolute",
+        "a/../x",
+        "a//x",
+        "a/./b",
+        "C:foo",
+        "a\0b",
+        r"..\escape",
+    ] {
+        let err = fs.create_tree("out", &[TreeEntry::dir(name)]).unwrap_err();
+        assert_eq!(err.index(), Some(0), "{name}");
+    }
+    fs.create_tree("out", &[]).unwrap();
+    assert_eq!(fs.mkdirs.get(), 0);
+}
+
+#[test]
+fn create_tree_stream_close_and_limits() {
+    use std::io::Write;
+    let fs = PortableFs::default();
+    let mut w = fs
+        .tree_writer(
+            "out",
+            TreeOptions::new().with_max_depth(1).with_max_bytes(1),
+        )
+        .unwrap();
+    assert!(w.mkdir("a/b").is_err());
+    assert!(w.write("a", b"xx").is_err());
+    let mut f = w.create_file("a").unwrap();
+    assert!(f.write_all(b"xx").is_err());
+    assert!(f.finish().is_err());
+    assert!(w.finish().is_err());
+    assert_eq!(fs.closed.get(), 1);
+    let mut w = fs.tree_writer("out", TreeOptions::new()).unwrap();
+    drop(w.create_file("dropped").unwrap());
+    assert!(w.finish().is_err());
+    fs.shape.set(58);
+    let mut w = fs.tree_writer("out", TreeOptions::new()).unwrap();
+    assert!(w.create_file("fail-close").unwrap().finish().is_err());
+    assert!(w.finish().is_err());
+    assert_eq!(fs.closed.get(), 3);
+}
+
+#[test]
+fn create_tree_preserves_parent_diagnostics_and_uncertainty() {
+    let fs = PortableFs::default();
+    fs.tree.set(true);
+    for make in [OpError::not_attempted as fn(Error) -> OpError, |e| {
+        OpError::unknown(e, None)
+    }] {
+        fs.mkdir_error
+            .replace(Some(make(ErrorKind::AlreadyExists.into())));
+        assert!(fs.tree_writer("out", TreeOptions::new()).is_err());
+    }
+    assert_eq!(fs.metadata.get(), 0);
+    fs.mkdir_error.replace(Some(OpError::unknown(
+        Error::new(ErrorKind::AlreadyExists, "uncertain parent"),
+        None,
+    )));
+    let results = fs
+        .create_tree_each("/", &[TreeEntry::dir("a"), TreeEntry::file("a/b/c", b"x")])
+        .unwrap();
+    assert_eq!(
+        results[0].as_ref().unwrap_err().state(),
+        FailureState::Unknown
+    );
+    let child = results[1].as_ref().unwrap_err();
+    assert_eq!(child.state(), FailureState::NotAttempted);
+    assert_eq!(child.cause().to_string(), "uncertain parent");
+    assert_eq!(fs.opens.get(), 0);
+}
+
+#[test]
+fn create_tree_stream_handles_short_writes_and_interruptions() {
+    use std::io::Write;
+    let fs = PortableFs::default();
+    let mut w = fs
+        .tree_writer("out", TreeOptions::new().with_max_bytes(3))
+        .unwrap();
+    let mut f = w.create_file("ok").unwrap();
+    fs.shape.set(65);
+    f.write_all(b"abc").unwrap();
+    f.finish().unwrap();
+    assert_eq!(fs.writes.get(), 4);
+    w.finish().unwrap();
+    fs.shape.set(22);
+    let mut w = fs.tree_writer("out", TreeOptions::new()).unwrap();
+    let mut f = w.create_file("partial").unwrap();
+    let err = f.write_all(b"abc").unwrap_err();
+    assert_ne!(err.kind(), ErrorKind::Interrupted);
+    assert!(err.to_string().contains("interrupted"), "{err}");
+    assert_eq!(fs.writes.get(), 5);
+    assert!(f.finish().is_err());
+    assert!(w.finish().is_err());
+}
+
+#[test]
+fn create_tree_writer_rejections_do_not_consume_entry_limits() {
+    let fs = PortableFs::default();
+    let mut w = fs
+        .tree_writer(
+            "out",
+            TreeOptions::new()
+                .with_max_entries(2)
+                .with_max_path_bytes(2),
+        )
+        .unwrap();
+    w.mkdir("a").unwrap();
+    assert!(w.mkdir("a").is_err());
+    fs.mkdir_error.replace(Some(OpError::not_attempted(
+        ErrorKind::PermissionDenied.into(),
+    )));
+    assert!(w.mkdir("b").is_err());
+    w.mkdir("b").unwrap();
+    assert!(w.mkdir("c").is_err());
+    w.finish().unwrap();
+}
+
+#[test]
+fn create_tree_keeps_slots_across_batch_boundaries() {
+    let fs = PortableFs::default();
+    fs.shape.set(25);
+    let mut entries = (0..129)
+        .map(|i| TreeEntry::file(format!("d{i}/f"), b"x"))
+        .collect::<Vec<_>>();
+    entries.insert(128, TreeEntry::dir("d0/f"));
+    let results = fs.create_tree_each("out", &entries).unwrap();
+    assert_eq!(results.len(), 130);
+    assert!(results[128].is_err());
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 129);
+    assert_eq!(
+        (
+            fs.mkdirs.get(),
+            fs.opens.get(),
+            fs.writes.get(),
+            fs.closed.get()
+        ),
+        (3, 2, 2, 129)
+    );
 }

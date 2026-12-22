@@ -7,6 +7,36 @@ or a remote filesystem without depending on either implementation.
 
 [API documentation](https://docs.rs/vfsi-core/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-core)
 
+## Create a directory tree
+
+Use `create_tree` for a manifest that fits in memory. File bytes are borrowed.
+Missing parents are created automatically, and explicit directories may be empty.
+
+```rust
+use vfsi_core::{TreeEntry, VfsiExt, VResult};
+
+fn install(fs: &impl VfsiExt) -> VResult<()> {
+    fs.create_tree("site", &[
+        TreeEntry::file("docs/index.html", b"Hello"),
+        TreeEntry::dir("cache"),
+        TreeEntry::file("robots.txt", b""),
+    ])
+}
+```
+
+Use `create_tree_each` to handle failures separately. The outer result covers
+setup and budget errors. Each inner result matches its original entry, even when
+the backend groups directories by depth. A failed parent blocks its descendants
+while independent siblings can succeed. Neither method rolls back earlier work.
+
+For large inputs, use `tree_writer` and `std::io::copy` instead of loading all file data.
+
+Choose a private, stable destination. Use relative entry names such as
+`docs/data.bin` with no trailing slash, dot components, or drive prefix.
+Existing files are never replaced. Directory checks cannot prevent concurrent
+link swaps. Validate untrusted archive names separately and enforce confinement
+at the backend. Partial files may remain after errors.
+
 ## Read files from any VFSI client
 
 ```toml

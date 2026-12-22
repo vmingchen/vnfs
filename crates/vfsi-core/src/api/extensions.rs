@@ -10,6 +10,7 @@ mod metadata;
 mod reads;
 mod streaming;
 mod traversal;
+pub(super) mod tree;
 mod writes;
 
 fn open_each<F: Vfsi + ?Sized>(fs: &F, requests: &[OpenOp<'_>]) -> crate::EachResult<F::File> {
@@ -90,11 +91,19 @@ impl<T> AsMut<[T]> for Scratch<T> {
 ///
 /// # Methods by task
 ///
-/// - [Read](#read-file-contents) · [Write](#write-and-replace-files) · [File attributes](#file-attributes)
+/// - [Create a tree](#create-a-tree) · [Read](#read-file-contents) · [Write](#write-and-replace-files) · [File attributes](#file-attributes)
 /// - [Traverse](#list-and-traverse-directories) · [Open and close](#open-and-close-files) · [Stream](#stream-file-contents)
 /// - [Create directories](#create-directories) · [Copy and rename](#copy-and-rename) · [Remove](#remove-files-and-directories)
 /// - [Modify metadata](#modify-metadata) · [Links](#work-with-links) · [I/O and sync](#use-handles-and-synchronize-data)
 /// - [Filesystem information](#filesystem-information)
+///
+/// ## Create a tree
+///
+/// | Method | Purpose |
+/// | --- | --- |
+/// | [`create_tree`](Self::create_tree) | Create files and directories below a trusted root, including missing parents. |
+/// | [`create_tree_each`](Self::create_tree_each) | Like [create_tree](Self::create_tree), with one result per original entry. |
+/// | [`tree_writer`](Self::tree_writer) | Start incremental creation. Finish each file explicitly to observe close errors. |
 ///
 /// ## Read file contents
 ///
@@ -300,6 +309,56 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// removing the name, so a concurrent rename can change what gets removed.
 /// Use [`Vfsi::vremove_each`] for per-path outcomes or [`Vfsi::vempty_open_dirs_each`] for open directories.
 pub trait VfsiExt: Vfsi {
+    /// Create files and directories below a trusted root, including missing parents.
+    /// Existing files are never replaced. Returns the first error in input order.
+    /// Independent entries can succeed even on error. See [TreeOptions](crate::TreeOptions)
+    /// for path safety and limits.
+    ///
+    /// ```
+    /// use vfsi_core::{TreeEntry, VfsiExt, VResult};
+    /// fn install(fs: &impl VfsiExt) -> VResult<()> {
+    ///     fs.create_tree("out", &[TreeEntry::dir("empty"), TreeEntry::file("docs/a", b"hello")])
+    /// }
+    /// ```
+    fn create_tree(&self, root: impl AsRef<Path>, entries: &[crate::TreeEntry<'_>]) -> VResult<()> {
+        crate::internal::collect_unit(self.create_tree_each(root, entries), entries.len())
+    }
+
+    /// Like [create_tree](Self::create_tree), with one result per original entry.
+    /// Invalid entries, later duplicates and children of failed directories are
+    /// not attempted. An explicit file takes precedence over descendants.
+    /// A batch limit or root setup failure is returned as an outer error.
+    ///
+    /// ```
+    /// use vfsi_core::{TreeEntry, VfsiExt, IoResult};
+    /// fn report(fs: &impl VfsiExt) -> IoResult<()> {
+    ///     let entries = [TreeEntry::dir("logs"), TreeEntry::file("config", b"")];
+    ///     for (i, result) in fs.create_tree_each("app", &entries)?.into_iter().enumerate() {
+    ///         if let Err(error) = result {
+    ///             eprintln!("entry {i}: {}", error.cause());
+    ///         }
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    fn create_tree_each(
+        &self,
+        root: impl AsRef<Path>,
+        entries: &[crate::TreeEntry<'_>],
+    ) -> crate::EachResult<()> {
+        tree::create(self, root.as_ref(), entries)
+    }
+
+    /// Start incremental creation. Finish each file explicitly to observe close errors.
+    /// See [TreeOptions](crate::TreeOptions) for the trusted destination requirement.
+    fn tree_writer(
+        &self,
+        root: impl AsRef<Path>,
+        options: crate::TreeOptions,
+    ) -> IoResult<crate::TreeWriter<'_, Self>> {
+        tree::TreeWriter::new(self, root.as_ref(), options)
+    }
+
     // Read file contents ----------------------------------------------------------
     // Choose bytes, UTF-8 text, or a mix of files and ranges.
 
@@ -477,7 +536,7 @@ pub trait VfsiExt: Vfsi {
         &self,
         entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
     ) -> crate::EachResult<()> {
-        writes::write_each(self, entries)
+        writes::write_each(self, entries, false)
     }
 
     /// Write byte ranges to open files and return results in request order.

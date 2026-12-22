@@ -9012,3 +9012,34 @@ fn namespace_rejections_preserve_preflight_errors_and_skip_empty_dispatch() {
     }
     assert_eq!(fs.vcopy(&pairs).unwrap_err().index(), Some(0));
 }
+
+#[test]
+fn create_tree_batches_siblings_and_skips_failed_subtrees() {
+    use vfsi_sync::{FailureState, TreeEntry};
+    let backend = NamespaceProbe::default();
+    let calls = backend.calls.clone();
+    let client = FsClient::new(backend);
+    let results = client
+        .create_tree_each(
+            "out",
+            &[
+                TreeEntry::dir("a"),
+                TreeEntry::dir("b"),
+                TreeEntry::dir("a/sub"),
+                TreeEntry::dir("b/sub"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(results.len(), 4);
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 2);
+    for i in 0..2 {
+        assert_eq!(results[i].is_ok(), results[i + 2].is_ok());
+        if results[i].is_err() {
+            assert_eq!(
+                results[i + 2].as_ref().unwrap_err().state(),
+                FailureState::NotAttempted
+            );
+        }
+    }
+}

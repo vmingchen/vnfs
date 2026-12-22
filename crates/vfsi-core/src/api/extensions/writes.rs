@@ -30,7 +30,7 @@ pub(super) fn collect_write_results<H>(
     })
 }
 
-fn validate_write<H>(
+pub(super) fn validate_write<H>(
     request: &crate::api::WriteOp<'_, H>,
     write: crate::api::WriteOutput,
     options: crate::api::WriteOptions,
@@ -53,13 +53,19 @@ fn validate_write<H>(
     Ok(())
 }
 
-fn write_requests<P: AsRef<Path>, B>(entries: &[(P, B)]) -> VResult<Scratch<OpenOp<'_>>> {
+fn write_requests<P: AsRef<Path>, B>(
+    entries: &[(P, B)],
+    exclusive: bool,
+) -> VResult<Scratch<OpenOp<'_>>> {
     let requests = Scratch::new(entries.len(), |i| {
         OpenOp::for_positioned_io(
             entries[i].0.as_ref(),
             crate::api::OpenFlags::WRITE
-                | crate::api::OpenFlags::CREATE
-                | crate::api::OpenFlags::TRUNCATE,
+                | if exclusive {
+                    crate::api::OpenFlags::CREATE_NEW
+                } else {
+                    crate::api::OpenFlags::CREATE | crate::api::OpenFlags::TRUNCATE
+                },
         )
     });
     if entries.len() > 1 {
@@ -88,7 +94,7 @@ pub(super) fn write_files(
     if entries.is_empty() {
         return Ok(());
     }
-    let requests = write_requests(entries)?;
+    let requests = write_requests(entries, false)?;
     let files = fs.vopen_ops(requests.as_slice())?;
     drop(requests);
     let result = write_open_files(fs, &files, entries);
@@ -100,12 +106,13 @@ pub(super) fn write_files(
 pub(super) fn write_each(
     fs: &(impl Vfsi + ?Sized),
     entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)],
+    exclusive: bool,
 ) -> crate::EachResult<()> {
     use crate::{FailureState, IoProgress, OpError, internal::vec_result_slots};
     if entries.is_empty() {
         return Ok(Vec::new());
     }
-    let requests = write_requests(entries).map_err(crate::IndexedError::into_cause)?;
+    let requests = write_requests(entries, exclusive).map_err(crate::IndexedError::into_cause)?;
     let opened = super::open_each(fs, requests.as_slice())?;
     drop(requests);
     let mut files = Vec::with_capacity(opened.len());

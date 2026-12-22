@@ -36,3 +36,33 @@ fn public_outcomes_are_isolated_across_clients() {
     test_support::public_sync_outcomes(&client, &other, "/sync");
     test_support::run_pruning_suite(&client, &other, "/prune", true);
 }
+
+#[test]
+fn create_tree_and_stream_through_ring() {
+    use vfsi_sync::{TreeEntry, TreeOptions, VfsiExt};
+    let root = support::tempdir().unwrap();
+    let (client, stats) = rooted_client(root.path(), Options::default()).unwrap();
+    client
+        .create_tree(
+            "out",
+            &[
+                TreeEntry::file("a/x", b"one"),
+                TreeEntry::file("b/y", b"two"),
+            ],
+        )
+        .unwrap();
+    let mut writer = client.tree_writer("out", TreeOptions::new()).unwrap();
+    let mut file = writer.create_file("a/z").unwrap();
+    std::io::copy(&mut &b"stream"[..], &mut file).unwrap();
+    file.finish().unwrap();
+    writer.finish().unwrap();
+    for (path, data) in [("a/x", "one"), ("b/y", "two"), ("a/z", "stream")] {
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("out").join(path)).unwrap(),
+            data
+        );
+    }
+    let counts = stats.snapshot();
+    assert!(counts.submissions > 0);
+    assert_eq!(counts.submissions, counts.completions);
+}
