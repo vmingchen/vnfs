@@ -108,7 +108,9 @@ pub(super) fn preflight(
         if conflict
             && matches!(
                 budget.mode,
-                TreeBuildMode::Replace | TreeBuildMode::MergeReplace
+                TreeBuildMode::Replace
+                    | TreeBuildMode::MergeReplace
+                    | TreeBuildMode::MergeOverwrite
             )
         {
             return Err((
@@ -253,8 +255,8 @@ pub(super) struct CopyEntry {
     pub path: PathBuf,
 }
 
-// A copy backend may truncate its destination. Reserve private sibling files
-// exclusively, close them before dispatch, then publish only successful copies.
+// Only MergeOverwrite may send an existing user file directly to COPY.
+// Staged modes reserve private siblings and publish successful copies only.
 pub(super) fn copy_batch(
     fs: &(impl Vfsi + ?Sized),
     root: &Path,
@@ -263,15 +265,17 @@ pub(super) fn copy_batch(
     results: &mut [OpResult<()>],
 ) {
     let targets = batch.iter().map(|t| root.join(&t.path)).collect::<Vec<_>>();
-    let direct = !mode.is_merge();
+    let direct = !mode.stages_files();
+    let mut ready = Vec::new();
     let mut candidates = Vec::new();
-    if direct || mode == TreeBuildMode::MergeSkip {
+    if !mode.is_merge() || mode == TreeBuildMode::MergeSkip {
         // Direct writes reserve the final name with CREATE_NEW. MergeSkip
         // checked targets before preflight and still publishes exclusively.
         candidates.extend(0..batch.len());
     } else {
         for (j, check) in overwrite_checks(fs, &targets).enumerate() {
             match check {
+                Ok(true) if mode == TreeBuildMode::MergeOverwrite => ready.push(j),
                 Ok(true) if mode != TreeBuildMode::MergeReplace => {
                     results[batch[j].i] =
                         Err(OpError::not_attempted(ErrorKind::AlreadyExists.into()))
@@ -281,7 +285,7 @@ pub(super) fn copy_batch(
             }
         }
     }
-    if candidates.is_empty() {
+    if candidates.is_empty() && ready.is_empty() {
         return;
     }
     let staging;
@@ -296,55 +300,65 @@ pub(super) fn copy_batch(
             .collect::<Vec<_>>();
         &staging
     };
-    let opts = OpenOptions::new()
-        .with_write(true)
-        .with_create_new(true)
-        .with_mode(0o600);
-    let paths = candidates.iter().map(|&j| &temps[j]).collect::<Vec<_>>();
-    let opened = vec_result_slots(fs.vopen_each_with(&paths, opts), paths.len());
-    let mut handles = Vec::new();
-    let mut owned = Vec::new();
-    for (j, r) in candidates.into_iter().zip(opened) {
-        match r {
-            Ok(f) => {
-                handles.push(f);
-                owned.push(j);
-            }
-            Err(e) => results[batch[j].i] = Err(e),
-        }
-    }
-    if handles.is_empty() {
-        return;
-    }
-    let closes = vec_result_slots(fs.vclose_each(&mut handles), handles.len());
-    drop(handles);
+    // A backend that opens new files as part of COPY can keep those
+    // handles through data transfer. Staged publications retain explicit
+    // reservations so cleanup only unlinks names we know we own.
+    let exclusive = direct
+        && !candidates.is_empty()
+        && fs
+            .capabilities()
+            .is_ok_and(|c| c.contains(crate::Capabilities::EXCLUSIVE_COPY));
     let mut cleanup = Vec::new();
-    let mut ready = Vec::new();
-    for (j, r) in owned.into_iter().zip(closes) {
-        match r {
-            Ok(()) => ready.push(j),
-            Err(e) => {
-                cleanup.push(&temps[j]);
-                results[batch[j].i] = Err(e);
+    if !exclusive && !candidates.is_empty() {
+        let opts = OpenOptions::new()
+            .with_write(true)
+            .with_create_new(true)
+            .with_mode(0o600);
+        let paths = candidates.iter().map(|&j| &temps[j]).collect::<Vec<_>>();
+        let opened = vec_result_slots(fs.vopen_each_with(&paths, opts), paths.len());
+        let mut handles = Vec::new();
+        let mut owned = Vec::new();
+        for (j, r) in candidates.drain(..).zip(opened) {
+            match r {
+                Ok(f) => {
+                    handles.push(f);
+                    owned.push(j);
+                }
+                Err(e) => results[batch[j].i] = Err(e),
+            }
+        }
+        if !handles.is_empty() {
+            let closes = vec_result_slots(fs.vclose_each(&mut handles), handles.len());
+            drop(handles);
+            for (j, r) in owned.into_iter().zip(closes) {
+                match r {
+                    Ok(()) => ready.push(j),
+                    Err(e) => {
+                        cleanup.push(&temps[j]);
+                        results[batch[j].i] = Err(e);
+                    }
+                }
             }
         }
     }
     let mut publish = Vec::new();
-    if !ready.is_empty() {
-        let pairs = ready
+    for (indices, create) in [(ready, false), (candidates, true)] {
+        if indices.is_empty() {
+            continue;
+        }
+        let pairs = indices
             .iter()
             .map(|&j| (&batch[j].source, &temps[j]))
             .collect::<Vec<_>>();
-        // Every output has already been created exclusively. With no-follow
-        // dispatch a swapped symlink can neither supply data nor replace
-        // the reservation (recreating a symlink requires an absent name).
-        let options = CopyOptions::for_tree();
-        let copied = vec_result_slots(fs.vcopy_each(&pairs, options), pairs.len());
-        for (j, r) in ready.into_iter().zip(copied) {
+        let copied = vec_result_slots(
+            fs.vcopy_each(&pairs, CopyOptions::for_tree(create)),
+            pairs.len(),
+        );
+        for (j, r) in indices.into_iter().zip(copied) {
             match r {
                 Ok(()) => publish.push(j),
                 Err(e) => {
-                    if e.state() != FailureState::Unknown {
+                    if !direct && e.state() != FailureState::Unknown {
                         cleanup.push(&temps[j]);
                     }
                     results[batch[j].i] = Err(e);

@@ -109,8 +109,9 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// direct NFS. Use [`Fresh`](crate::TreeBuildMode::Fresh)
 /// for a new root under an existing parent on direct NFS. To merge into an
 /// existing directory, [`MergeReplace`](crate::TreeBuildMode::MergeReplace)
-/// atomically replaces regular files and [`MergeSkip`](crate::TreeBuildMode::MergeSkip)
-/// skips them. These policies also apply to copies.
+/// atomically replaces regular files, [`MergeSkip`](crate::TreeBuildMode::MergeSkip)
+/// skips them and [`MergeOverwrite`](crate::TreeBuildMode::MergeOverwrite)
+/// updates them in place. These policies also apply to copies.
 ///
 /// | Method | Purpose |
 /// | --- | --- |

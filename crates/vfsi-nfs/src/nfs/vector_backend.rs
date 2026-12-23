@@ -1027,8 +1027,8 @@ impl VectorBackend for NfsVecFs {
         if options.follow_source_symlinks() {
             return self.vcopy_data_nfs(pairs);
         }
-        if options.reserved_destination() {
-            return self.vcopy_data_nfs_with_follow(pairs, false);
+        if options.exclusive_destination() || options.reserved_destination() {
+            return self.copy_tree_files(pairs, options.exclusive_destination());
         }
         let mut attrs: Vec<_> = pairs
             .iter()

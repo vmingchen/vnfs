@@ -304,7 +304,7 @@ impl HandleBackend for NfsVecFs {
                 Capabilities::empty()
             }
             | if self.server_copy_enabled() {
-                Capabilities::SERVER_COPY
+                Capabilities::SERVER_COPY | Capabilities::EXCLUSIVE_COPY
             } else {
                 Capabilities::empty()
             }

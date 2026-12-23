@@ -142,12 +142,13 @@ fn copy_admitted_in_order<'a>(
 
 fn copy_extent_batches(
     pairs: &[ExtentPair],
+    width: usize,
     mut copy_batch: impl FnMut(&[ExtentPair]) -> Vec<vfsi_core::OpResult<u64>>,
 ) -> Vec<vfsi_core::OpResult<u64>> {
     let mut output = Vec::with_capacity(pairs.len());
     // Admission recovery is scoped to an OPEN batch. Use separate calls
     // for dependencies that require completion of an earlier copy.
-    for batch in pairs.chunks(8) {
+    for batch in pairs.chunks(width) {
         let start = output.len();
         output.extend(copy_batch(batch));
         if output.len() < pairs.len()
@@ -305,6 +306,13 @@ fn copy_extent_data<C>(
         }
     })();
     outcome.map_err(|cause| copy_after_effect(copy_error(cause), copied))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    OpenOrCreate,
+    Existing,
+    Exclusive,
 }
 
 impl NfsVecFs {
@@ -557,10 +565,31 @@ impl NfsVecFs {
             .collect())
     }
 
+    pub(super) fn copy_tree_files(
+        &mut self,
+        pairs: &[ExtentPair],
+        create: bool,
+    ) -> vfsi_core::EachResult<()> {
+        let destination = if create {
+            Destination::Exclusive
+        } else {
+            Destination::Existing
+        };
+        // TreeBuilder supplies independent paths. Wider batches amortize OPEN,
+        // COPY and CLOSE while bounding the number of simultaneous owners.
+        Ok(copy_extent_batches(pairs, 32, |batch| {
+            self.copy_extents_server_side(batch, true, destination)
+        })
+        .into_iter()
+        .map(|r| r.map(|_| ()))
+        .collect())
+    }
+
     fn copy_extents_server_side(
         &mut self,
         pairs: &[ExtentPair],
         no_follow_source: bool,
+        destination: Destination,
     ) -> Vec<vfsi_core::OpResult<u64>> {
         use vfsi_core::{OpError, OpResult};
         let sources: Vec<_> = pairs.iter().map(|pair| pair.src_path.as_path()).collect();
@@ -615,7 +644,14 @@ impl NfsVecFs {
             }
         }
         let prefix = active.partition_point(|&index| index < retry_from);
-        self.copy_admitted_extents(pairs, &src, &mut dst, &active[..prefix], &mut output);
+        self.copy_admitted_extents(
+            pairs,
+            destination,
+            &src,
+            &mut dst,
+            &active[..prefix],
+            &mut output,
+        );
         // An absent source can be created by an earlier copy, including
         // through an alias. Recheck only definite missing sources, in order.
         // Keep already-open owners until cleanup and preserve other failures.
@@ -734,7 +770,14 @@ impl NfsVecFs {
                         vfsi_core::internal::errors::from_shared(cause),
                     )));
                 } else if src[index].is_some() {
-                    self.copy_admitted_extents(pairs, &src, &mut dst, &[index], &mut output);
+                    self.copy_admitted_extents(
+                        pairs,
+                        destination,
+                        &src,
+                        &mut dst,
+                        &[index],
+                        &mut output,
+                    );
                     uncertain = record_copy(
                         self,
                         index,
@@ -789,6 +832,7 @@ impl NfsVecFs {
     fn copy_admitted_extents(
         &mut self,
         pairs: &[ExtentPair],
+        destination: Destination,
         src: &[Option<FileOperand>],
         dst: &mut [Option<FileOperand>],
         active: &[usize],
@@ -799,13 +843,14 @@ impl NfsVecFs {
         });
         // The surrounding batch owns dependency outcomes and source OPENs.
         copy_admitted_in_order(groups, output, |group, output| {
-            self.copy_admitted_group(pairs, src, dst, group, output);
+            self.copy_admitted_group(pairs, destination, src, dst, group, output);
         });
     }
 
     fn copy_admitted_group(
         &mut self,
         pairs: &[ExtentPair],
+        destination: Destination,
         src: &[Option<FileOperand>],
         dst: &mut [Option<FileOperand>],
         active: &[usize],
@@ -831,12 +876,16 @@ impl NfsVecFs {
             .iter()
             .map(|&index| pairs[index].dst_path.as_path())
             .collect();
-        let opened = copy_slots(
-            self.vopen_raw_impl(
-                &paths,
-                &vec![libc::O_WRONLY | libc::O_CREAT; paths.len()],
-                &vec![0o644; paths.len()],
+        let (flags, mode) = match destination {
+            Destination::OpenOrCreate => (libc::O_WRONLY | libc::O_CREAT, 0o644),
+            Destination::Existing => (libc::O_WRONLY | libc::O_NOFOLLOW, 0),
+            Destination::Exclusive => (
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+                0o600,
             ),
+        };
+        let opened = copy_slots(
+            self.vopen_raw_impl(&paths, &vec![flags; paths.len()], &vec![mode; paths.len()]),
             paths.len(),
         );
         let mut ready = Vec::new();
@@ -1095,9 +1144,13 @@ impl NfsVecFs {
         follow_source_symlinks: bool,
     ) -> vfsi_core::EachResult<u64> {
         self.ensure_writable(pairs.len())?;
-        Ok(copy_extent_batches(pairs, |batch| {
+        Ok(copy_extent_batches(pairs, 8, |batch| {
             if self.server_copy_enabled {
-                self.copy_extents_server_side(batch, !follow_source_symlinks)
+                self.copy_extents_server_side(
+                    batch,
+                    !follow_source_symlinks,
+                    Destination::OpenOrCreate,
+                )
             } else {
                 copy_slots(
                     self.copy_data_client_side(
@@ -1569,7 +1622,7 @@ mod uncached_reply_tests {
                 StatusCode::Errno(libc::EACCES as u32)
             };
             let mut dispatched = Vec::new();
-            let results = copy_extent_batches(&pairs, |batch| {
+            let results = copy_extent_batches(&pairs, 8, |batch| {
                 dispatched.push(batch.len());
                 (0..batch.len())
                     .map(|index| {

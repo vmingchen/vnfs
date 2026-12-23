@@ -82,6 +82,7 @@ before writing. The default `MergeStrict` rejects conflicts. `MergeSkip` skips
 existing regular files. Both publish completed writes and copies using
 hard links on standard NFS when the export supports them.
 `MergeReplace` atomically replaces individual files, including copies.
+`MergeOverwrite` writes in place to preserve hard links and can leave partial data.
 On direct NFS, start with [`VfsiExt::tree_builder`] and select
 [`directory::TreeBuildMode::Fresh`] for an absent root under an existing parent.
 

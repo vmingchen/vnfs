@@ -1080,6 +1080,9 @@ bitflags::bitflags! {
         const ANCHORED_REMOVAL = 1 << 9;
         /// Can condition replacement and exchange on destination identity.
         const RENAME_CONDITIONAL = 1 << 10;
+        /// Can create a private destination exclusively during a tree copy.
+        #[doc(hidden)]
+        const EXCLUSIVE_COPY = 1 << 11;
     }
 }
 
@@ -1545,6 +1548,7 @@ mod filesystem_stats_tests {
 packed_flags!(CopyFlags, u8, 1,
     follow_source_symlinks set_follow_source_symlinks 0,
     reserved_destination set_reserved_destination 1,
+    exclusive_destination set_exclusive_destination 2,
 );
 
 /// Options for whole-file copies through [`crate::api::Vfsi::vcopy_each`].
@@ -1561,12 +1565,17 @@ impl CopyOptions {
     pub fn new() -> Self {
         Self::default()
     }
-    // TreeBuilder reserves every destination exclusively. Backends may
-    // skip link recreation and dispatch straight to no-follow data copy.
-    pub(crate) fn for_tree() -> Self {
+    // A tree copy either requires a private, exclusive create or targets
+    // an existing regular file. Never recreate a substituted source symlink.
+    pub(crate) fn for_tree(exclusive: bool) -> Self {
         let mut options = Self::new().with_follow_source_symlinks(false);
-        options.flags.set_reserved_destination(true);
+        options.flags.set_exclusive_destination(exclusive);
+        options.flags.set_reserved_destination(!exclusive);
         options
+    }
+    #[doc(hidden)]
+    pub fn exclusive_destination(self) -> bool {
+        self.flags.exclusive_destination()
     }
     #[doc(hidden)]
     pub fn reserved_destination(self) -> bool {

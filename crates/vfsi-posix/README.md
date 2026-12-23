@@ -67,6 +67,7 @@ Use `build_tree` for a complete manifest.
 | `Fresh` | Exclusively create the root under an existing parent. Partial output can be visible. |
 | `MergeStrict` (default) | Reuse directories and publish each finished file separately. Existing names are preserved. |
 | `MergeReplace` | Reuse directories and atomically replace regular files, including copies. |
+| `MergeOverwrite` | Update regular files in place, preserving hard links. Failures can leave partial contents. |
 | `MergeSkip` | Reuse directories and skip existing regular files successfully. |
 | `Atomic` | Publish the entire tree at a new name with `RENAME_NOREPLACE`. |
 | `Replace` | Exchange a staged sibling with the existing directory using `RENAME_EXCHANGE`, or publish a new root if absent. |

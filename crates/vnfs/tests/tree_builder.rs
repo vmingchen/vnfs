@@ -889,3 +889,79 @@ fn forward_hard_link_reports_primary_failure_without_linking_existing_data() {
     assert!(!temp.path().join("out/alias").exists());
     assert_eq!(fs.read("out/existing").unwrap(), b"original");
 }
+
+#[test]
+fn overwrite_updates_all_regular_sources_in_place() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(tmp.path()).unwrap();
+    let out = tmp.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    fs.write("source", b"copy").unwrap();
+    let cases = ["file", "reader", "stream", "writer", "copy", "empty"];
+    for name in cases {
+        let p = out.join(name);
+        std::fs::write(&p, b"longer than the new data").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::hard_link(&p, tmp.path().join(name)).unwrap();
+    }
+    fs.tree_builder("out")
+        .with_mode(TreeBuildMode::MergeOverwrite)
+        .add_file("file", b"file")
+        .add_reader("reader", &b"reader"[..])
+        .add_stream("stream", &b"stream"[..])
+        .add_writer("writer", |file| file.write_all(b"writer"))
+        .add_copy("copy", "source")
+        .add_empty_file("empty")
+        .add_copy("new", "source")
+        .build()
+        .unwrap();
+    for name in cases {
+        let prior = tmp.path().join(name);
+        let m = out.join(name).metadata().unwrap();
+        assert_eq!(m.ino(), prior.metadata().unwrap().ino());
+        assert_eq!(m.mode() & 0o777, 0o640);
+        assert_eq!(
+            std::fs::read(prior).unwrap(),
+            if name == "empty" {
+                b""
+            } else {
+                name.as_bytes()
+            }
+        );
+    }
+    assert_eq!(fs.read("out/new").unwrap(), b"copy");
+}
+
+#[test]
+fn overwrite_rejects_links_special_files_and_overlapping_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(tmp.path()).unwrap();
+    fs.build_tree(
+        "out",
+        [
+            TreeEntry::file("data", b"protected"),
+            TreeEntry::symlink("link", "data"),
+            TreeEntry::dir("dir"),
+        ],
+    )
+    .unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(tmp.path().join("out/socket")).unwrap();
+    let plan = || {
+        fs.tree_builder("out")
+            .with_mode(TreeBuildMode::MergeOverwrite)
+    };
+    for name in ["link", "socket", "dir"] {
+        assert!(plan().add_file(name, b"wrong").build().is_err());
+        assert!(plan().add_copy(name, "out/data").build().is_err());
+    }
+    assert!(
+        plan()
+            .add_file("data", b"wrong")
+            .add_copy("other", "out/data")
+            .build()
+            .is_err()
+    );
+    assert!(plan().add_symlink("data", "other").build().is_err());
+    assert_eq!(fs.read("out/data").unwrap(), b"protected");
+}

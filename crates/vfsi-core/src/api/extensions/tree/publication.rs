@@ -96,6 +96,7 @@ pub(super) struct Stage<'a, F: Vfsi + ?Sized> {
     directory: bool,
     owned: bool,
     skip_existing: bool,
+    overwrite: bool,
     root_attrs: Option<Box<SetAttrs>>,
     guard: Option<crate::api::RenameGuard>,
 }
@@ -124,6 +125,7 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
             directory,
             owned: false,
             skip_existing: false,
+            overwrite: false,
             root_attrs: None,
             guard: None,
         }
@@ -208,17 +210,18 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
         if existing {
             match mode {
                 TreeBuildMode::MergeSkip => return Ok(None),
-                TreeBuildMode::MergeReplace => (),
+                TreeBuildMode::MergeReplace | TreeBuildMode::MergeOverwrite => (),
                 _ => return Err(ErrorKind::AlreadyExists.into()),
             }
         }
         let mut stage = Self::new(
             builder::Client::Borrowed(fs),
             target,
-            mode.is_merge(),
+            mode.stages_files(),
             mode.file_rename(),
             false,
         );
+        stage.overwrite = existing && mode == TreeBuildMode::MergeOverwrite;
         stage.skip_existing = mode == TreeBuildMode::MergeSkip;
         Ok(Some(stage))
     }
@@ -239,7 +242,10 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
         else {
             return Ok(None);
         };
-        let opts = OpenOptions::new().with_write(true).with_create_new(true);
+        let opts = OpenOptions::new()
+            .with_write(true)
+            .with_create_new(!stage.overwrite)
+            .with_truncate(stage.overwrite);
         let opts = if private || mode == TreeBuildMode::MergeReplace {
             opts.with_mode(0o600)
         } else {
@@ -328,7 +334,7 @@ pub(super) fn write_batch<F: Vfsi + ?Sized>(
         .iter()
         .map(|(_, p, _, _)| root.join(p))
         .collect::<Vec<_>>();
-    let checks = if matches!(mode, TreeBuildMode::MergeReplace | TreeBuildMode::MergeSkip) {
+    let checks = if mode.is_merge() && mode != TreeBuildMode::MergeStrict {
         Some(overwrite_checks(fs, &paths).collect::<Vec<_>>())
     } else {
         None
@@ -359,7 +365,12 @@ pub(super) fn write_batch<F: Vfsi + ?Sized>(
         .map(|(stage, &j)| {
             let op = crate::OpenOp::for_positioned_io(
                 &stage.path,
-                crate::OpenFlags::WRITE | crate::OpenFlags::CREATE_NEW,
+                crate::OpenFlags::WRITE
+                    | if stage.overwrite {
+                        crate::OpenFlags::TRUNCATE
+                    } else {
+                        crate::OpenFlags::CREATE_NEW
+                    },
             );
             // Avoid making replacement contents more widely readable through
             // the temporary sibling or the new file's default permissions.
@@ -394,7 +405,7 @@ pub(super) fn write_batch<F: Vfsi + ?Sized>(
             .filter_map(|(stage, &j)| batch[j].3.map(|a| (batch[j].0, stage.path.as_path(), a))),
         results,
     );
-    if !mode.is_merge() {
+    if !mode.stages_files() {
         return;
     }
     let ready = stages

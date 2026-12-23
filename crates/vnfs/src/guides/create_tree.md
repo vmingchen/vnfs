@@ -76,6 +76,13 @@ consuming a reader, invoking a writer or looking up a copy source in this mode.
 `MergeReplace` publishes each file by rename. Other hard links and open
 handles keep referring to the old file. A concurrent creator can lose its
 file between the destination check and rename. Use a stable, trusted tree.
+
+With `MergeOverwrite`, readers and other hard links see the same file
+truncated and rewritten. This applies to copies, streams and byte slices.
+Explicit attributes still apply. Missing files are created exclusively.
+Link entries require absent names. Keep copy inputs independent of all
+outputs, even through aliases. There is no rollback.
+
 Use unique relative names without dot components. Configure `TreeOptions`
 with `with_options` before adding entries. Limits count explicit entries
 and relative names separately from content bytes. The first failed slot
@@ -88,6 +95,7 @@ is reported in declaration order. Independent entries may still succeed.
 | `Fresh` | Exclusively create a new root under an existing parent. Files become visible as they are written. |
 | `MergeStrict` (default) | Reuse directories and publish completed files individually. Existing files cause conflicts. |
 | `MergeReplace` | Reuse directories and atomically replace regular files, including copies. |
+| `MergeOverwrite` | Update regular files in place, preserving hard links. Failures can leave partial contents. |
 | `MergeSkip` | Reuse directories and skip existing regular files successfully. |
 | `Atomic` | Stage the whole tree beside an absent root. A single no-replace rename publishes the tree. |
 | `Replace` | On exchange-capable backends, stage and swap the whole tree. Otherwise clear the root immediately and write directly. |

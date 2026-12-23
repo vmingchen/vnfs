@@ -84,7 +84,7 @@ guard. No-replace and unconditional exchange do not need birth time.
 | `Atomic` | Stage a sibling and publish exclusively. A competing creator wins. |
 | `Replace` | Observe the root at the start of staging. Exchange only with that directory, or use no-replace if it was absent. Clean up the displaced tree best effort. |
 | `MergeStrict`, `MergeSkip` | Publish completed writes and copies with no-replace. Report a conflict or skip an existing regular file, respectively. |
-| `Fresh`, `MergeReplace` | Keep direct creation and per-file replacement semantics. |
+| `Fresh`, `MergeReplace`, `MergeOverwrite` | Unchanged. Create directly, replace by rename or update in place, respectively. |
 
 A rejected exchange never triggers destructive fallback. On standard NFS,
 `Atomic` is unsupported, `Replace` clears an existing root before writing,

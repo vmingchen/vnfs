@@ -52,6 +52,11 @@ Copy sources use the client's namespace. Use `add_copy(destination, source)`
 to copy a regular file without consuming it. Use `MergeReplace` to replace
 existing regular files or `MergeSkip` to leave them intact.
 
+`MergeOverwrite` updates existing regular files in place, preserving hard
+links. Readers can see partial data, including after a failed copy. Keep
+sources and destinations independent and stable. Direct tree copies batch
+opens and reuse newly created file handles for NFSv4.2 COPY when available.
+
 Use `VfsiExt::build_tree_with` for a batch or `VfsiExt::tree_builder` for
 incremental input. Import `TreeEntry`, `TreeOptions` and `TreeBuildMode` from
 `vfsi_nfs::api`. The default `MergeStrict` and `MergeSkip` publish completed

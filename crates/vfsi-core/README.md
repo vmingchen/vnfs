@@ -40,6 +40,7 @@ Pass the same options to `build_tree_with`, `build_tree_each_with`, or
 | `Atomic` | Must be absent, even an empty directory conflicts | One no-replace directory rename publishes everything |
 | `MergeStrict` (default) | Reuse or create | Publish completed files individually, preserving existing names |
 | `MergeReplace` | Reuse or create | Atomically replace regular files, including copies |
+| `MergeOverwrite` | Reuse or create | Update regular files in place, preserving hard links |
 | `MergeSkip` | Reuse or create | Skip existing regular files and publish only missing files |
 | `Replace` | Replace all contents | Exchange-capable backends publish the whole tree atomically. Other backends clear the root and write directly. |
 
@@ -53,7 +54,11 @@ publication mechanisms. Use `MergeReplace` when replacement is acceptable.
 on successful `build()`. A failed entry cancels publication. Dropping the
 builder attempts cleanup. Newly created ancestors can remain.
 
-Merge modes stage writes and copies in temporary sibling files.
+`MergeOverwrite` truncates existing regular files in place. Other hard links
+and open handles see the writes. A failure can leave partial data. New links
+require absent names. Keep sources and outputs independent, including aliases.
+
+The other merge modes stage writes and copies in temporary sibling files.
 `MergeReplace` can publish a new file or link over an existing regular file.
 It rejects existing symbolic links, special files and directories at that name.
 Replacement changes file identity and may change permissions.
@@ -119,7 +124,7 @@ Destinations are relative to the tree root. Copy sources are
 regular files in the same client's namespace. Keep them stable and separate
 from outputs. The byte limit reserves known file sizes, including copies,
 before readers share the remainder. The backend determines copy offload.
-Only `MergeReplace` allows a copy to replace an existing file.
+Choose `MergeReplace` for atomic replacement or `MergeOverwrite` for in-place copies.
 On Windows, use distinct names even after case folding. The planner rejects
 duplicate destinations and file/parent conflicts before clearing a tree.
 

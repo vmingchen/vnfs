@@ -126,6 +126,7 @@ fn tree_creation_batches_compounds_on_nfsv41_and_nfsv42() {
                     format!("{root}/new"),
                 ])
             });
+        let overwritten = check_overwrite(&client, &root, &paths[0]);
         let linked = check_link_publication(&client, &root, &paths[0]);
         // Clean the successfully created fixture before assertions, including
         // when verification failed. Never remove a root we failed to create.
@@ -137,6 +138,7 @@ fn tree_creation_batches_compounds_on_nfsv41_and_nfsv42() {
                 .collect::<Vec<_>>()
         );
         cleanup.unwrap();
+        overwritten.unwrap();
         linked.unwrap();
         assert_eq!(
             copy.unwrap(),
@@ -232,5 +234,48 @@ fn check_link_publication(client: &impl VfsiExt, root: &str, source: &str) -> st
             "staging names leaked"
         );
     }
+    Ok(())
+}
+
+fn check_overwrite(client: &impl VfsiExt, root: &str, source: &str) -> std::io::Result<()> {
+    // Exercise existing and new destinations in the same batch. The alias
+    // must still name the original inode after the shorter copy.
+    let retained = format!("{root}/linked/alias");
+    let original = client.attrs(&retained)?.file_id().expect("NFS file ID");
+    client.write(format!("{root}/short"), b"x")?;
+    let mut overwrite = client
+        .tree_builder(format!("{root}/linked"))
+        .with_mode(TreeBuildMode::MergeOverwrite)
+        .add_copy("sub/tool", format!("{root}/short"));
+    for i in 0..35 {
+        overwrite = overwrite.add_copy(format!("extra-{i}"), source);
+    }
+    overwrite.build().map_err(|e| e.into_cause())?;
+    assert_eq!(client.read(&retained)?, b"x");
+    assert_eq!(client.attrs(&retained)?.file_id(), Some(original));
+    assert_eq!(
+        client.read(format!("{root}/linked/extra-34"))?,
+        b"payload-0"
+    );
+    client
+        .tree_builder(format!("{root}/linked"))
+        .with_mode(TreeBuildMode::MergeOverwrite)
+        .add_file("extra-0", b"")
+        .add_stream("extra-1", &b"hi"[..])
+        .build()
+        .map_err(|e| e.into_cause())?;
+    assert!(client.read(format!("{root}/linked/extra-0"))?.is_empty());
+    assert_eq!(client.read(format!("{root}/linked/extra-1"))?, b"hi");
+    let collision = format!("{root}/race");
+    let plan = client
+        .tree_builder(&collision)
+        .with_mode(TreeBuildMode::Fresh)
+        .add_copy("name", source)
+        .add_stream("start", std::io::empty());
+    plan.status()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    client.write(format!("{collision}/name"), b"winner")?;
+    assert!(plan.build().is_err());
+    assert_eq!(client.read(format!("{collision}/name"))?, b"winner");
     Ok(())
 }

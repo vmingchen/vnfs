@@ -21,9 +21,11 @@ This project follows [Semantic Versioning](https://semver.org/) for the
   exports supporting hard links.
 
 - Rename Rust `TreeCreateMode` to `TreeBuildMode` and default `Merge` to
-  `MergeStrict`. Use `MergeReplace` in place of `MergeOverwrite` to publish
-  files by replacing rename, including copies. `MergeSkip` leaves existing
-  regular files untouched.
+  `MergeStrict`. `MergeReplace` publishes by replacing rename. `MergeOverwrite`
+  now truncates regular files in place, preserving hard links. `MergeSkip`
+  leaves existing regular files untouched. These policies also apply to copies.
+
+- Batch NFS tree copies and reuse exclusive destination opens for direct writes.
 
 - Replace `tree_writer`, `TreeWriter` and `TreeFile` with
   `tree_builder(root).add_stream(path, reader).add_writer(path2, producer).build()`.

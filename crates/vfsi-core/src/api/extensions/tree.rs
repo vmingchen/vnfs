@@ -134,7 +134,7 @@ impl<'a> TreeEntry<'a> {
         }
     }
     /// Read from the current position through EOF using bounded storage.
-    /// A read error or byte limit can leave partial output in Fresh or direct Replace mode.
+    /// A read error or byte limit can leave partial output in Fresh, MergeOverwrite or direct Replace mode.
     pub fn reader(path: impl Into<PathBuf>, reader: impl Read + 'a) -> Self {
         Self {
             path: path.into(),
@@ -195,6 +195,11 @@ pub enum TreeBuildMode {
     /// file identity. A file created after the destination check can be replaced.
     /// Reject observed symlinks, special files and file/directory conflicts.
     MergeReplace,
+    /// Write regular files in place, preserving their identity and hard links.
+    /// Explicit attributes still apply. Missing files are created exclusively.
+    /// Link entries require absent names. Use only in a stable, trusted namespace
+    /// with independent inputs and outputs. Failures can leave partial contents.
+    MergeOverwrite,
     /// Reuse directories and skip existing regular files successfully.
     /// Known conflicts do not consume readers or invoke producers.
     /// New files use atomic no-replace publication.
@@ -204,6 +209,10 @@ pub enum TreeBuildMode {
 
 impl TreeBuildMode {
     fn is_merge(self) -> bool {
+        self == Self::MergeOverwrite || self.stages_files()
+    }
+
+    fn stages_files(self) -> bool {
         matches!(
             self,
             Self::MergeStrict | Self::MergeReplace | Self::MergeSkip
