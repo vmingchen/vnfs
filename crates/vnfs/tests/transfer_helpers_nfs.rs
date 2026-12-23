@@ -27,14 +27,14 @@ fn transfers_and_statistics_on_nfsv41_and_nfsv42() {
             .as_nanos();
         let root = format!("/transfer-{}-{nonce}", std::process::id());
         fs.tree_builder(&root)
-            .with_mode(vnfs::directory::TreeCreateMode::Fresh)
+            .with_mode(vnfs::directory::TreeBuildMode::Fresh)
             .add_directory("source/nested")
             .build()
             .unwrap();
         let operation = (|| -> IoResult<()> {
             let src = format!("{root}/source");
             fs.tree_builder(format!("{src}/nested/files"))
-                .with_mode(vnfs::directory::TreeCreateMode::Fresh)
+                .with_mode(vnfs::directory::TreeBuildMode::Fresh)
                 .add_file("a", vec![19; 97])
                 .add_file("b", b"second")
                 .build()
@@ -100,7 +100,7 @@ fn transfers_and_statistics_on_nfsv41_and_nfsv42() {
                 std::io::ErrorKind::NotFound
             );
             let batchsrc = format!("{root}/batch-source");
-            let mut builder = fs.tree_builder(&batchsrc).with_mode(TreeCreateMode::Fresh);
+            let mut builder = fs.tree_builder(&batchsrc).with_mode(TreeBuildMode::Fresh);
             for i in 0..16 {
                 builder = builder.add_file(format!("f-{i}"), format!("payload-{i}").into_bytes());
             }

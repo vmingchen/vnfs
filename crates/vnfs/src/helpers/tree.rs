@@ -1,4 +1,4 @@
-use crate::{VfsiExt, directory::TreeCreateMode};
+use crate::{VfsiExt, directory::TreeBuildMode};
 use std::path::Path;
 use std::sync::Arc;
 use vfsi_core::internal::faults::{FaultScript, OpenFaultPoint};
@@ -11,7 +11,7 @@ fn owned_bytes_and_empty_files() {
     let contents = vec![0, 255, 17, 42];
     client
         .tree_builder("out")
-        .with_mode(TreeCreateMode::Fresh)
+        .with_mode(TreeBuildMode::Fresh)
         .add_file("data", contents)
         .add_empty_file("empty")
         .add_directory("directory")
@@ -48,7 +48,7 @@ fn failed_open_preserves_original_index_and_partial_tree_without_replay_or_leaks
     // The second file is declaration 2 because a directory comes first.
     let error = client
         .tree_builder("/fixture")
-        .with_mode(TreeCreateMode::Fresh)
+        .with_mode(TreeBuildMode::Fresh)
         .add_directory("unused")
         .add_file("a", b"a")
         .add_file("b", b"b")
@@ -94,7 +94,7 @@ fn failed_directory_batch_maps_inferred_parent_to_original_declaration() {
     };
     let error = client
         .tree_builder("/fixture")
-        .with_mode(TreeCreateMode::Fresh)
+        .with_mode(TreeBuildMode::Fresh)
         .add_directory("unused")
         .add_file("b/file", b"b")
         .add_file("a/file", b"a")

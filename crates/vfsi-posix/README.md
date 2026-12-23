@@ -42,11 +42,11 @@ to execute queued entries and report errors.
 Plan a new tree under an existing directory and execute it in one call.
 
 ```rust,no_run
-use vfsi_posix::api::TreeCreateMode;
+use vfsi_posix::api::TreeBuildMode;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     vfsi_posix::tree_builder("report")
-        .with_mode(TreeCreateMode::Fresh)
+        .with_mode(TreeBuildMode::Fresh)
         .add_file("docs/title", b"Summary")
         .add_directory("images")
         .build()?;
@@ -54,30 +54,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The builder creates `report/docs` automatically. Use `add_reader` for streams,
-`add_copy(destination, source)` to retain a source and `add_rename(destination, source)`
-to move it. Only destinations are relative to the tree. A relative source
-uses the process working directory. Moves require no-replace rename support.
+The builder creates `report/docs` automatically. Use `add_reader` for streams
+and `add_copy(destination, source)` to copy a regular file. Destinations and
+hard-link primaries are relative to the tree root. Relative copy sources use
+the process working directory with the standalone API.
 Use `build_tree` for a complete manifest.
 
 ### Choose a Linux destination policy
 
-| `TreeCreateMode` | Effect |
+| `TreeBuildMode` | Effect |
 | --- | --- |
 | `Fresh` | Exclusively create the root under an existing parent. Partial output can be visible. |
-| `Merge` (default) | Reuse directories and publish each finished file separately. Existing names are preserved. |
-| `MergeOverwrite` | Also replace regular files for byte, reader and streamed writes. Copies and moves still need unused names. |
+| `MergeStrict` (default) | Reuse directories and publish each finished file separately. Existing names are preserved. |
+| `MergeReplace` | Reuse directories and atomically replace regular files, including copies. |
+| `MergeSkip` | Reuse directories and skip existing regular files successfully. |
 | `Atomic` | Publish the entire tree at a new name with `RENAME_NOREPLACE`. |
 | `Replace` | Exchange a staged sibling with the existing directory using `RENAME_EXCHANGE`, or publish a new root if absent. |
 
 Keep the parent stable and allow space for both trees during staging.
-`Atomic` and staged `Replace` reject `TreeEntry::rename` because it consumes
-the source. A rejected exchange leaves the original directory intact.
+A rejected exchange leaves the original directory intact.
 Cleanup of a displaced tree is best effort.
 
 **Other Unix systems.** This backend lacks no-replace rename outside Linux.
-Publishing a new file in either merge mode or a whole tree in `Atomic`
-mode can return `Unsupported`. Starting I/O in `Replace` mode clears the root
+`MergeStrict` and `MergeSkip` publish writes and copies using hard links.
+Publishing an `Atomic` root can return `Unsupported`.
+Starting I/O in `Replace` mode clears the root
 immediately and writes directly. A failure can leave a partial tree.
 
 ## Paths and handles

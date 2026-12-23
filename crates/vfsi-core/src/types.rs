@@ -1542,6 +1542,7 @@ mod filesystem_stats_tests {
 
 packed_flags!(CopyFlags, u8, 1,
     follow_source_symlinks set_follow_source_symlinks 0,
+    reserved_destination set_reserved_destination 1,
 );
 
 /// Options for whole-file copies through [`crate::api::Vfsi::vcopy_each`].
@@ -1557,6 +1558,17 @@ pub struct CopyOptions {
 impl CopyOptions {
     pub fn new() -> Self {
         Self::default()
+    }
+    // TreeBuilder reserves every destination exclusively. Backends may
+    // skip link recreation and dispatch straight to no-follow data copy.
+    pub(crate) fn for_tree() -> Self {
+        let mut options = Self::new().with_follow_source_symlinks(false);
+        options.flags.set_reserved_destination(true);
+        options
+    }
+    #[doc(hidden)]
+    pub fn reserved_destination(self) -> bool {
+        self.flags.reserved_destination()
     }
     /// Follow final source symlinks when true; otherwise recreate the links.
     pub fn with_follow_source_symlinks(mut self, follow: bool) -> Self {

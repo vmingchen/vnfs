@@ -1450,7 +1450,7 @@ fn dispatch(
             end += 1;
         }
         copy_batch(
-            fs,
+            (fs, fs),
             &files[start..end],
             options,
             chunk,
@@ -1497,8 +1497,74 @@ fn skip_without_payload(
     Ok(())
 }
 
+/// Copy regular files between clients in bounded batches using positioned I/O.
+///
+/// Each pair is (source, destination) in the respective client's namespace.
+/// Destination parents must exist. Files are created exclusively with mode
+/// 0600 subject to the destination's rules. An error can leave partial files.
+/// Keep both namespaces stable throughout discovery and I/O. This rejects
+/// observed final symlinks but does not guard against concurrent replacement.
+/// For copies on one client, prefer [VfsiExt::vcopy] for backend offload.
+pub fn copy_files_between(
+    source: &impl Vfsi,
+    destination: &impl Vfsi,
+    pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
+) -> VResult<TransferSummary> {
+    let options = TransferOptions::new();
+    let mut summary = TransferSummary::default();
+    let budget = source.limits().max_read_bytes();
+    let width = options.batch_size.min(budget.max(1));
+    for (batch, paths) in pairs.chunks(width).enumerate() {
+        let offset = batch * width;
+        let sources = paths.iter().map(|(s, _)| s.as_ref()).collect::<Vec<_>>();
+        let attrs = source
+            .vattrs_with(
+                &sources,
+                AttrsOptions::new()
+                    .with_fields(Attributes::MODE | Attributes::SIZE)
+                    .with_follow_final_symlink(false),
+            )
+            .map_err(|e| e.map_index(|i| offset + i))?;
+        if attrs.len() != paths.len() {
+            return Err(contract("transfer: invalid source attribute cardinality"));
+        }
+        let mut tasks = Vec::with_capacity(paths.len());
+        for (i, ((src, dst), metadata)) in paths.iter().zip(attrs).enumerate() {
+            let root = offset + i;
+            let size = metadata
+                .len()
+                .filter(|_| metadata.is_file())
+                .ok_or_else(|| {
+                    IndexedError::at(root, std::io::ErrorKind::Unsupported.into())
+                        .with_context("copy regular file", src.as_ref())
+                })?;
+            tasks.push(Task {
+                source: src.as_ref().to_owned(),
+                destination: dst.as_ref().to_owned(),
+                metadata,
+                size,
+                root,
+                depth: 0,
+                fresh_destination: true,
+                descriptor_copy: true,
+            });
+        }
+        let chunk = options.chunk_bytes.min(budget / paths.len());
+        copy_batch(
+            (source, destination),
+            &tasks,
+            options,
+            chunk,
+            &mut summary,
+            &mut None,
+            &mut CopyState::default(),
+        )?;
+    }
+    Ok(summary)
+}
+
 fn copy_batch(
-    fs: &impl Vfsi,
+    (source, fs): (&impl Vfsi, &impl Vfsi),
     tasks: &[Task],
     options: TransferOptions,
     chunk: usize,
@@ -1572,7 +1638,7 @@ fn copy_batch(
         .iter()
         .map(|t| OpenOp::for_positioned_io(&t.source, OpenFlags::READ))
         .collect();
-    let sources = fs.vopen_ops(&requests).map_err(|e| mapped(e, tasks))?;
+    let sources = source.vopen_ops(&requests).map_err(|e| mapped(e, tasks))?;
     let mut destinations = Vec::new();
     let mut selected = Vec::new();
     let operation = (|| {
@@ -1655,7 +1721,7 @@ fn copy_batch(
                         .min(usize::try_from(remaining).unwrap_or(usize::MAX));
                     ReadOp::into(&sources[selected[i]], offsets[i], &mut buffer[..length])
                 });
-            let read = fs
+            let read = source
                 .vread_ops(reads, ReadOptions::new())
                 .map_err(|e| active_error(e, &active, &selected, tasks, |t| &t.source))?;
             if read.len() != active.len() {
@@ -1768,7 +1834,7 @@ fn copy_batch(
         }
         Ok(())
     })();
-    let close_sources = fs.vclose(sources).map_err(|e| mapped(e, tasks));
+    let close_sources = source.vclose(sources).map_err(|e| mapped(e, tasks));
     let close_destinations = fs.vclose(destinations).map_err(|e| {
         if let Some(task) = e
             .index()

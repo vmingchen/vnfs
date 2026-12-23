@@ -487,8 +487,10 @@ impl SmbVecFs {
         &mut self,
         pair: &ExtentPair,
         server: bool,
+        nofollow: bool,
     ) -> vfsi_core::OpResult<()> {
-        self.copy_retained(pair, server, false).map(|_| ())
+        self.copy_retained(pair, server, false, nofollow)
+            .map(|_| ())
     }
 
     /// Whole-file copy for the Python adapter. An identical source and
@@ -541,7 +543,7 @@ impl SmbVecFs {
             return self.copy_buffered_existing(&path, data, identity);
         }
         let pair = ExtentPair::from_os_paths(source, 0, destination, 0, None);
-        self.copy_retained(&pair, self.server_copy_enabled, true)
+        self.copy_retained(&pair, self.server_copy_enabled, true, false)
     }
 
     fn copy_buffered_existing(
@@ -582,6 +584,7 @@ impl SmbVecFs {
         pair: &ExtentPair,
         server: bool,
         reject_alias: bool,
+        nofollow: bool,
     ) -> vfsi_core::OpResult<Option<u64>> {
         let source = self
             .local_path_string(&pair.src_path)
@@ -590,8 +593,21 @@ impl SmbVecFs {
             .local_path_string(&pair.dst_path)
             .map_err(OpError::not_attempted)?;
         let _ = self.drain_deferred_closes();
-        let source = self.open_response_outcome(&source, libc::O_RDONLY)?;
+        let mut request = self
+            .open_request(&source, libc::O_RDONLY)
+            .map_err(OpError::not_attempted)?;
+        if nofollow {
+            request.create_options |= FILE_OPEN_REPARSE_POINT;
+        }
+        let source = self.open_request_outcome(request)?;
         let src_id = source.file_id;
+        if nofollow && source.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            let close = self.copy_close_handle(src_id, false);
+            return Err(merge_cleanup_failure(
+                copy_error(std::io::ErrorKind::Unsupported.into()),
+                close,
+            ));
+        }
         let src_size = source.end_of_file;
         let available = src_size.saturating_sub(pair.src_offset);
         let length = pair.length.unwrap_or(available).min(available);

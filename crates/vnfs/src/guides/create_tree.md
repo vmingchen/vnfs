@@ -7,12 +7,12 @@ you already have a manifest, pass it directly to `fs.build_tree`. Use
 `add_stream` for a short-lived archive entry or `add_writer` for a producer.
 
 ```rust
-use vnfs::directory::TreeCreateMode;
+use vnfs::directory::TreeBuildMode;
 use vnfs::prelude::*;
 
 fn report(fs: &impl Vfsi, rows: impl std::io::Read) -> VResult<()> {
     fs.tree_builder("report")
-        .with_mode(TreeCreateMode::Fresh)
+        .with_mode(TreeBuildMode::Fresh)
         .add_directory("images")
         .add_file("docs/title", b"Summary")
         .add_reader("rows.csv", rows)
@@ -25,8 +25,8 @@ This example defers all I/O until `build()`. Pass a
 borrowed slice or move a byte vector into the plan. Deferred readers must remain
 available until execution and are consumed in bounded chunks.
 
-To include existing regular files, put the destination first. This example
-requires no-replace rename support and leaves the template intact.
+To include existing regular files, put the destination first. The source
+stays in place and can supply multiple entries.
 
 ```rust
 use vnfs::prelude::*;
@@ -34,13 +34,48 @@ use vnfs::prelude::*;
 fn publish(fs: &impl Vfsi) -> VResult<()> {
     fs.tree_builder("report")
         .add_copy("assets/logo", "templates/logo")
-        .add_rename("docs/final", "inbox/draft")
+        .add_copy("docs/logo", "templates/logo")
         .build()
 }
 ```
 
-Copies run before moves. A failed copy prevents a move of the same source.
-Both operations require unused destinations even in MergeOverwrite mode.
+To reproduce a directory layout, declare links and final attributes in the
+same plan. File attributes apply after writing. Directories are finalized
+from the deepest level back to the root, so creating children does not
+change the requested directory timestamps.
+
+```rust
+use vnfs::directory::{Permissions, SetAttrs, TreeEntry, TreeOptions};
+use vnfs::prelude::*;
+
+fn install(fs: &impl Vfsi) -> VResult<()> {
+    let mode = |bits| SetAttrs::new().permissions(Permissions::from_mode(bits));
+    fs.tree_builder("release")
+        .with_options(TreeOptions::new().with_root_attrs(mode(0o750)))
+        .add_entry(TreeEntry::copy("bin/tool", "build/tool").with_attrs(mode(0o755)))
+        .add_hard_link("bin/alias", "bin/tool")
+        .add_symlink("current", "bin/tool")
+        .build()
+}
+```
+
+Hard links refer to a declared regular file by its path from the tree root.
+`MergeSkip` rejects hard links because a skipped primary could refer to
+unrelated data. Symbolic links store the supplied text, even for dangling
+targets or targets outside the tree. Treat link text as untrusted when
+extracting archives. Link targets count toward the path budget.
+Use `TreeOptions::with_portable_names(true)` to restrict Unix names for
+cross-platform use. For regular files on different clients, use
+[copy_files_between](crate::helpers::copy_files_between) with existing destination parents.
+
+Use `VfsiExt::vrename` separately to move existing files. With `MergeSkip`,
+a successful build can include skipped copies, so deleting all sources after
+a build can lose data. The builder checks for an existing regular file before
+consuming a reader, invoking a writer or looking up a copy source in this mode.
+
+`MergeReplace` publishes each file by rename. Other hard links and open
+handles keep referring to the old file. A concurrent creator can lose its
+file between the destination check and rename. Use a stable, trusted tree.
 Use unique relative names without dot components. Configure `TreeOptions`
 with `with_options` before adding entries. Limits count explicit entries
 and relative names separately from content bytes. The first failed slot
@@ -48,28 +83,32 @@ is reported in declaration order. Independent entries may still succeed.
 
 ### Choose when readers see changes
 
-| `TreeCreateMode` | What happens at the destination |
+| `TreeBuildMode` | What happens at the destination |
 | --- | --- |
 | `Fresh` | Exclusively create a new root under an existing parent. Files become visible as they are written. |
-| `Merge` (default) | Reuse directories and publish completed files individually. Existing files cause conflicts. |
-| `MergeOverwrite` | Also replace existing regular files for byte, reader and streamed writes. Copies and moves still need unused names. |
+| `MergeStrict` (default) | Reuse directories and publish completed files individually. Existing files cause conflicts. |
+| `MergeReplace` | Reuse directories and atomically replace regular files, including copies. |
+| `MergeSkip` | Reuse directories and skip existing regular files successfully. |
 | `Atomic` | Stage the whole tree beside an absent root. A single no-replace rename publishes the tree. |
 | `Replace` | On exchange-capable backends, stage and swap the whole tree. Otherwise clear the root immediately and write directly. |
 
-**Direct NFS** lacks atomic no-replace rename. Publishing a new file in
-either merge mode or publishing an atomic tree can fail with `Unsupported`,
-even after the data was written. Use `Fresh` for new trees under an existing
-parent. Consuming renames still require no-replace support. On direct NFS,
-starting I/O in `Replace` mode clears an existing root before the first entry.
-Failed writes can leave partial files.
+**Direct NFS.** For a new tree under an existing parent, `Fresh` avoids
+staging. For an existing tree, `MergeStrict` and `MergeSkip` write or copy
+into a temporary sibling, then publish the complete file with NFS `LINK`.
+The export must support hard links. If another writer creates a regular file
+first, `MergeStrict` reports a conflict and `MergeSkip` preserves the winner.
+Cleanup of temporary names is best effort. A lost publication reply requires
+inspection before retrying.
+
+NFS lacks the no-replace rename required for `Atomic` roots.
+Use `MergeReplace` when replacement is acceptable. On direct NFS, `Replace` clears an existing root before the first
+entry. Failed writes can leave partial files.
 
 ### Batch known entries
 
-This example uses a backend with no-replace rename, such as Linux POSIX.
-Destinations are relative to the tree root. For `TreeEntry::copy` and
-`TreeEntry::rename`, the second argument names a regular file in the
-client's namespace. A successful rename consumes its source, so whole-tree
-staging rejects it.
+This example works on Linux POSIX and NFS exports that support hard links.
+Destinations are relative to the tree root. The second argument of
+`TreeEntry::copy` names a regular file in the client's namespace.
 
 ```rust
 use vnfs::directory::TreeEntry;
@@ -98,11 +137,11 @@ directly. These two methods run immediately and close the file for you.
 
 ```rust
 use vnfs::{VfsiExt, VResult};
-use vnfs::directory::TreeCreateMode;
+use vnfs::directory::TreeBuildMode;
 
 fn unpack(fs: &impl VfsiExt, input: impl std::io::Read) -> VResult<()> {
     fs.tree_builder("release")
-        .with_mode(TreeCreateMode::Atomic)
+        .with_mode(TreeBuildMode::Atomic)
         .add_file("version", b"1")
         .add_stream("docs/data.bin", input)
         .add_writer("index", |file| writeln!(file, "docs/data.bin"))
@@ -110,8 +149,8 @@ fn unpack(fs: &impl VfsiExt, input: impl std::io::Read) -> VResult<()> {
 }
 ```
 
-The first immediate entry starts destination I/O. Deferred files, copies
-and moves run at `build()`. Check `status()` to stop a loop early after an
+The first immediate entry starts destination I/O. Deferred files and
+copies run at `build()`. Check `status()` to stop a loop early after an
 error. Later producers are skipped and `build()` returns the latched error.
 A failed or abandoned atomic build attempts to remove its staging tree.
 Other modes can leave visible changes. Inspect the destination after a

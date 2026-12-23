@@ -44,6 +44,8 @@ struct PortableFs {
     tree: Cell<bool>,
     publishing: Cell<bool>,
     publications: Cell<usize>,
+    link_batches: RefCell<Vec<Vec<PathBuf>>>,
+    hardlinks: bool,
     exchange: bool,
     existing_root: bool,
     case_insensitive: bool,
@@ -74,7 +76,9 @@ impl Vfsi for PortableFs {
     }
 
     fn capabilities(&self) -> IoResult<vfsi_core::Capabilities> {
-        Ok(if self.exchange {
+        Ok(if self.hardlinks {
+            Capabilities::HARDLINKS
+        } else if self.exchange {
             vfsi_core::Capabilities::RENAME_EXCHANGE | vfsi_core::Capabilities::RENAME_NOREPLACE
         } else {
             vfsi_core::Capabilities::empty()
@@ -92,9 +96,28 @@ impl Vfsi for PortableFs {
     }
     fn vhard_link_each(
         &self,
-        _: &[(impl AsRef<Path>, impl AsRef<Path>)],
+        pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
     ) -> vfsi_core::EachResult<()> {
-        panic!("unexpected hardlink")
+        assert!(self.hardlinks);
+        self.link_batches.borrow_mut().push(
+            pairs
+                .iter()
+                .map(|(src, dst)| {
+                    assert_eq!(src.as_ref().parent(), dst.as_ref().parent());
+                    src.as_ref().to_owned()
+                })
+                .collect(),
+        );
+        Ok(pairs
+            .iter()
+            .map(
+                |(_, dst)| match dst.as_ref().file_name().unwrap().to_str().unwrap() {
+                    "lost" => Err(OpError::unknown(ErrorKind::Interrupted.into(), None)),
+                    "unsupported" => Err(OpError::failed(ErrorKind::Unsupported.into(), None)),
+                    _ => Ok(()),
+                },
+            )
+            .collect())
     }
 
     fn vfilesystem_stats_each(
@@ -317,6 +340,7 @@ impl Vfsi for PortableFs {
             17 => (5, 1),
             18 => (5, 3),
             19 => (u64::MAX, 1),
+            _ if self.hardlinks => (0, 3),
             _ => panic!("unexpected write"),
         };
         Ok(ops
@@ -2806,7 +2830,7 @@ fn whole_file_writes_reject_inconsistent_failure_progress() {
 fn build_tree_mode_unknown_metadata_never_opens_files() {
     let fs = PortableFs::default();
     fs.shape.set(90);
-    let opts = TreeOptions::new().with_mode(TreeCreateMode::MergeOverwrite);
+    let opts = TreeOptions::new().with_mode(TreeBuildMode::MergeReplace);
     let entries = [TreeEntry::file("a", b""), TreeEntry::file("b", b"")];
     let results = fs.build_tree_each_with("out", entries, opts).unwrap();
     assert_eq!(results.len(), 2);
@@ -2830,16 +2854,16 @@ fn build_tree_mode_unknown_metadata_never_opens_files() {
 fn build_tree_mode_limits_before_root_setup() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
-    assert_eq!(TreeOptions::new().mode(), TreeCreateMode::Merge);
+    assert_eq!(TreeOptions::new().mode(), TreeBuildMode::MergeStrict);
     let options = TreeOptions::new()
-        .with_mode(TreeCreateMode::Replace)
+        .with_mode(TreeBuildMode::Replace)
         .with_max_bytes(1);
     assert!(
         fs.build_tree_each_with("out", [TreeEntry::file("x", b"xx")], options)
             .is_err()
     );
     assert_eq!(fs.mkdirs.get(), 0);
-    let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
+    let options = TreeOptions::new().with_mode(TreeBuildMode::Atomic);
     fs.build_tree_with("out", [], options).unwrap();
     assert_eq!(fs.mkdirs.get(), 1);
 }
@@ -2891,7 +2915,13 @@ fn build_tree_rejects_bad_names_before_io() {
         "a\0b",
         r"..\escape",
     ] {
-        let err = fs.build_tree("out", [TreeEntry::dir(name)]).unwrap_err();
+        let err = fs
+            .build_tree_with(
+                "out",
+                [TreeEntry::dir(name)],
+                TreeOptions::new().with_portable_names(true),
+            )
+            .unwrap_err();
         assert_eq!(err.index(), Some(0), "{name}");
     }
     fs.build_tree("out", []).unwrap();
@@ -3091,7 +3121,7 @@ fn build_tree_atomic_cleanup_requires_definitive_ownership() {
             .build_tree_with(
                 "out",
                 [TreeEntry::dir("d")],
-                TreeOptions::new().with_mode(TreeCreateMode::Atomic),
+                TreeOptions::new().with_mode(TreeBuildMode::Atomic),
             )
             .unwrap_err();
         assert_eq!(
@@ -3119,7 +3149,7 @@ fn build_tree_atomic_close_failure_never_publishes() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
     fs.shape.set(58);
-    for mode in [TreeCreateMode::Merge, TreeCreateMode::Atomic] {
+    for mode in [TreeBuildMode::MergeStrict, TreeBuildMode::Atomic] {
         let entry = TreeEntry::file("file", b"abc");
         assert!(
             fs.build_tree_with("out", [entry], TreeOptions::new().with_mode(mode))
@@ -3128,6 +3158,62 @@ fn build_tree_atomic_close_failure_never_publishes() {
     }
     assert_eq!(fs.publications.get(), 0);
     assert_eq!(fs.removals.borrow().len(), 2);
+}
+
+#[test]
+fn build_tree_link_publication_batches_cleanup_and_preserves_uncertainty() {
+    for mode in [TreeBuildMode::MergeStrict, TreeBuildMode::MergeSkip] {
+        let fs = PortableFs {
+            hardlinks: true,
+            ..Default::default()
+        };
+        fs.publishing.set(true);
+        let outcomes = fs
+            .build_tree_each_with(
+                "out",
+                ["a", "lost", "unsupported", "b"].map(|name| TreeEntry::file(name, b"abc")),
+                TreeOptions::new().with_mode(mode),
+            )
+            .unwrap();
+        assert!(outcomes[0].is_ok() && outcomes[3].is_ok());
+        let lost = outcomes[1].as_ref().unwrap_err();
+        assert_eq!(lost.state(), FailureState::Unknown);
+        assert_ne!(lost.cause().kind(), ErrorKind::Interrupted);
+        assert!(
+            lost.cause()
+                .to_string()
+                .contains("publication outcome unknown")
+        );
+        assert_eq!(
+            outcomes[2].as_ref().unwrap_err().cause().kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(fs.publications.get(), 0, "must not retry with rename");
+        let batches = fs.link_batches.borrow();
+        assert_eq!(batches.len(), 1);
+        let staged = &batches[0];
+        let cleanup = fs.removals.borrow();
+        assert_eq!(cleanup.len(), 2);
+        assert_eq!(cleanup[0].0, [staged[0].clone(), staged[3].clone()]);
+        assert_eq!(cleanup[1].0, [staged[2].clone()]);
+    }
+}
+
+#[test]
+fn build_tree_link_cleanup_failure_does_not_undo_publication() {
+    let fs = PortableFs {
+        hardlinks: true,
+        ..Default::default()
+    };
+    fs.publishing.set(true);
+    fs.shape.set(6);
+    fs.tree_builder("out")
+        .add_file("data", b"abc")
+        .build()
+        .unwrap();
+    assert_eq!(fs.link_batches.borrow().len(), 1);
+    assert_eq!(fs.removals.borrow().len(), 1);
+    assert_eq!(fs.publications.get(), 0);
 }
 
 #[test]
@@ -3186,7 +3272,7 @@ fn build_tree_unwind_during_rename_does_not_delete_a_reused_name() {
         fs.build_tree_with(
             "out",
             [],
-            TreeOptions::new().with_mode(TreeCreateMode::Atomic),
+            TreeOptions::new().with_mode(TreeBuildMode::Atomic),
         )
     }));
     assert!(err.is_err());
@@ -3206,7 +3292,7 @@ fn build_tree_reader_unwind_blocks_atomic_finish() {
     fs.publishing.set(true);
     let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         fs.tree_builder("out")
-            .with_mode(TreeCreateMode::Atomic)
+            .with_mode(TreeBuildMode::Atomic)
             .add_stream("broken", Broken)
             .build()
     }));
@@ -3221,7 +3307,7 @@ fn build_tree_overwrite_uses_private_exclusive_staging() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
     fs.shape.set(55);
-    let opts = TreeOptions::new().with_mode(TreeCreateMode::MergeOverwrite);
+    let opts = TreeOptions::new().with_mode(TreeBuildMode::MergeReplace);
     fs.build_tree_with(
         "out",
         [
@@ -3242,7 +3328,7 @@ fn build_tree_overwrite_uses_private_exclusive_staging() {
 
 #[test]
 fn build_tree_replace_exchange_owns_only_the_staging_name() {
-    let opts = TreeOptions::new().with_mode(TreeCreateMode::Replace);
+    let opts = TreeOptions::new().with_mode(TreeBuildMode::Replace);
     for (exists, shape, cleanup) in [
         (true, 0, 1),
         (true, 51, 0),
@@ -3288,7 +3374,7 @@ fn build_tree_replace_exchange_cancels_batch_and_writer_on_failure() {
     };
     fs.publishing.set(true);
     let opts = TreeOptions::new()
-        .with_mode(TreeCreateMode::Replace)
+        .with_mode(TreeBuildMode::Replace)
         .with_max_bytes(0);
     let results = fs
         .build_tree_each_with(
@@ -3309,7 +3395,7 @@ fn build_tree_replace_exchange_cancels_batch_and_writer_on_failure() {
         fs.tree_builder("out")
             .with_options(opts)
             .add_stream("file", std::io::empty())
-            .add_rename("x", "staged")
+            .add_reader("x", &b"x"[..])
             .build()
             .is_err()
     );

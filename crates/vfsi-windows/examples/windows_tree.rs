@@ -13,14 +13,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     use vfsi_windows::{
         ScalarExt, VfsiExt,
-        api::{TreeCreateMode, TreeEntry, TreeOptions},
+        api::{TreeBuildMode, TreeEntry, TreeOptions},
         rooted_client,
     };
 
     fn assemble(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let fs = rooted_client(dir)?;
         fs.write("template", b"shared")?;
-        fs.write("staged", b"finished")?;
 
         // Destinations are relative to release. Source paths use the client root.
         fs.build_tree_with(
@@ -31,10 +30,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 TreeEntry::reader("data", io::repeat(42).take(1024 * 1024)),
                 TreeEntry::copy("assets/template", "template"),
             ],
-            TreeOptions::new().with_mode(TreeCreateMode::Atomic),
+            TreeOptions::new().with_mode(TreeBuildMode::Atomic),
         )?;
         fs.tree_builder("release")
-            .add_rename("report", "staged")
+            .add_file("report", b"finished")
             .add_stream("notes", &b"ready"[..])
             .build()?;
 

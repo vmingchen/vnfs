@@ -1,6 +1,6 @@
 use crate::api::{
-    EachResult, Error, ErrorKind, IoResult, OpError, OpenOptions, ScalarExt, Vfsi, VfsiExt,
-    WriteOp, WriteOptions,
+    EachResult, Error, ErrorKind, IoResult, OpError, OpenOptions, ScalarExt, SetAttrs, Vfsi,
+    VfsiExt, WriteOp, WriteOptions,
 };
 use crate::internal::errors::{from_shared, share_op_cause, shared_source, suppress_interrupted};
 use std::{
@@ -10,24 +10,27 @@ use std::{
 };
 
 mod builder;
+mod finish;
 pub use builder::TreeBuilder;
 mod publication;
 use publication::Stage;
 mod sources;
-use sources::{Transfer, stream, transfer};
+use sources::{CopyEntry, copy_batch, stream};
 
 /// A relative destination and its single-use content source.
 ///
 /// Use [`Self::dir`] for empty directories. Missing parents are inferred,
 /// so a directory entry may follow its children.
 /// Use normal relative components such as `docs/index.html`. Empty components,
-/// trailing separators, components ending in a dot or space, colons and NULs
-/// are rejected. Both slash styles are checked for invalid components.
+/// dot components, trailing separators and NULs are rejected. For stricter
+/// cross-platform checks see [TreeOptions::with_portable_names].
 ///
-/// Source paths use the client's namespace. Keep sources stable and independent of output
-/// paths, including aliases. Only the destination is relative to the tree root.
+/// Copy sources use the client's namespace. Keep them stable and independent of
+/// outputs, including aliases. Destinations and hard-link primaries are relative
+/// to the tree root. Symbolic link targets are stored verbatim.
 pub struct TreeEntry<'a> {
     path: PathBuf,
+    attrs: Option<Box<SetAttrs>>,
     kind: Kind<'a>,
 }
 
@@ -37,18 +40,13 @@ enum Kind<'a> {
     Bytes(std::borrow::Cow<'a, [u8]>),
     Reader(Box<dyn Read + 'a>),
     Copy(PathBuf),
-    Rename(PathBuf),
+    Symlink(PathBuf),
+    HardLink(PathBuf),
 }
 
 impl Kind<'_> {
     fn is_file(&self) -> bool {
         !matches!(self, Self::Directory)
-    }
-    fn source(&self) -> Option<&Path> {
-        match self {
-            Self::Copy(p) | Self::Rename(p) => Some(p),
-            _ => None,
-        }
     }
 }
 impl std::fmt::Debug for TreeEntry<'_> {
@@ -59,7 +57,8 @@ impl std::fmt::Debug for TreeEntry<'_> {
             Kind::Bytes(_) => "file",
             Kind::Reader(_) => "reader",
             Kind::Copy(_) => "copy",
-            Kind::Rename(_) => "rename",
+            Kind::Symlink(_) => "symlink",
+            Kind::HardLink(_) => "hard_link",
         };
         f.debug_struct("TreeEntry")
             .field("path", &self.path)
@@ -68,10 +67,61 @@ impl std::fmt::Debug for TreeEntry<'_> {
     }
 }
 impl<'a> TreeEntry<'a> {
+    /// Set permissions, ownership or timestamps before publishing a file or
+    /// after completing a directory's children. Explicit directory updates
+    /// also apply to reused directories. Length changes and link attributes
+    /// are rejected. Set hard-link metadata on its primary file.
+    pub fn with_attrs(mut self, attrs: SetAttrs) -> Self {
+        self.attrs = Some(Box::new(attrs));
+        self
+    }
+
+    /// Store the target text verbatim. A relative target is interpreted
+    /// from the link's parent, and may be dangling or point outside the tree.
+    pub fn symlink(path: impl Into<PathBuf>, target: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            attrs: None,
+            kind: Kind::Symlink(target.into()),
+        }
+    }
+
+    /// Link to a regular file declared in this tree, in either order.
+    /// Both names are root-relative. MergeSkip cannot guarantee that an
+    /// existing primary has the intended identity, so it rejects hard links.
+    pub fn hard_link(path: impl Into<PathBuf>, primary: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            attrs: None,
+            kind: Kind::HardLink(primary.into()),
+        }
+    }
+
+    fn validate(&self, options: &TreeOptions, fs: &(impl Vfsi + ?Sized)) -> IoResult<()> {
+        options.validate(&self.path, fs)?;
+        if let Some(attrs) = &self.attrs
+            && (invalid_attrs(**attrs) || matches!(self.kind, Kind::Symlink(_) | Kind::HardLink(_)))
+        {
+            return Err(invalid());
+        }
+        match &self.kind {
+            Kind::Symlink(target)
+                if target.as_os_str().is_empty()
+                    || target.as_os_str().as_encoded_bytes().contains(&0) =>
+            {
+                Err(invalid())
+            }
+            Kind::HardLink(_) if options.mode == TreeBuildMode::MergeSkip => Err(invalid()),
+            Kind::HardLink(target) => options.validate(target, fs),
+            _ => Ok(()),
+        }
+    }
+
     /// Include a directory even when it has no children.
     pub fn dir(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
+            attrs: None,
             kind: Kind::Directory,
         }
     }
@@ -79,6 +129,7 @@ impl<'a> TreeEntry<'a> {
     pub fn file(path: impl Into<PathBuf>, data: &'a [u8]) -> Self {
         Self {
             path: path.into(),
+            attrs: None,
             kind: Kind::Bytes(data.into()),
         }
     }
@@ -87,78 +138,98 @@ impl<'a> TreeEntry<'a> {
     pub fn reader(path: impl Into<PathBuf>, reader: impl Read + 'a) -> Self {
         Self {
             path: path.into(),
+            attrs: None,
             kind: Kind::Reader(Box::new(reader)),
         }
     }
-    /// Copy a regular file via the backend. Merge modes publish via no-replace rename.
+    /// Copy a regular file via the backend. Merge modes apply the selected file conflict policy.
     /// The backend may offload copying. The source is retained.
     pub fn copy(path: impl Into<PathBuf>, source: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
+            attrs: None,
             kind: Kind::Copy(source.into()),
-        }
-    }
-    /// Atomically move a staged regular file to this destination without replacement.
-    /// Cross-filesystem or unsupported moves fail without a copy/delete fallback.
-    /// Whole-tree staging rejects this operation because it consumes an external source.
-    pub fn rename(path: impl Into<PathBuf>, source: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            kind: Kind::Rename(source.into()),
         }
     }
 }
 
 /// Destination policy for batch and streaming tree creation.
 ///
-/// New files in merge modes and new roots in [`Self::Atomic`] require
-/// [`Capabilities::RENAME_NOREPLACE`](crate::Capabilities::RENAME_NOREPLACE).
-/// Backends such as direct NFS and SMB can return [`ErrorKind::Unsupported`]
-/// at publication, after consuming input. [`Self::Replace`] without
+/// [`Self::MergeStrict`] and [`Self::MergeSkip`] publish completed writes and
+/// copies using atomic no-replace rename or, on backends such as direct NFS
+/// that advertise [`HARDLINKS`](crate::Capabilities::HARDLINKS) without
+/// [`RENAME_NOREPLACE`](crate::Capabilities::RENAME_NOREPLACE), a hard link.
+/// Removing the temporary name after a successful link is best effort.
+/// A server can reject links after input has been consumed.
+/// [`Self::Atomic`] roots still require no-replace rename.
+///
+/// [`Self::Replace`] without
 /// [`Capabilities::RENAME_EXCHANGE`](crate::Capabilities::RENAME_EXCHANGE)
 /// clears an existing directory before writing any entries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum TreeCreateMode {
+pub enum TreeBuildMode {
     /// Create a new root under an existing parent and write files exclusively.
     /// No publication rename is needed for files or copies. Useful on direct NFS.
     /// Readers may see partial output and failures do not roll back the tree.
-    /// A rename entry still requires no-replace rename support.
     Fresh,
     /// Require an absent, named root and publish the entire tree by one atomic
-    /// no-replace directory rename. Missing ancestors may be created. Consuming
-    /// rename entries are rejected to protect their sources on rollback.
+    /// no-replace directory rename. Missing ancestors may be created.
     Atomic,
     /// Replace all contents. Linux POSIX and io_uring stage a sibling and atomically
     /// exchange it with an existing directory, or publish a missing root exclusively.
     /// Backends without RENAME_EXCHANGE clear the root immediately and write directly.
     /// Those writes are destructive and can leave partial files.
-    /// Staged replacement rejects consuming renames. A rejected exchange never
-    /// falls back to direct writes. Cleanup after a successful swap is best effort.
+    /// A rejected exchange never falls back to direct writes.
+    /// Cleanup after a successful swap is best effort.
     Replace,
-    /// Reuse directories and publish each completed file by no-replace rename.
+    /// Reuse directories and fail if the destination file already exists.
     /// Retry only definitively failed entries with fresh input. A successful
     /// sibling will report AlreadyExists if replayed.
     #[default]
-    Merge,
-    /// Atomically replace existing regular byte and reader targets with new files.
-    /// Hard links and open handles retain the old file identity.
-    /// Copy and rename always require a missing destination.
-    /// Reject symlinks, special files and file/directory conflicts.
-    MergeOverwrite,
+    MergeStrict,
+    /// Reuse directories and atomically publish each file by replacing rename.
+    /// Hard links and open handles retain the old
+    /// file identity. A file created after the destination check can be replaced.
+    /// Reject observed symlinks, special files and file/directory conflicts.
+    MergeReplace,
+    /// Reuse directories and skip existing regular files successfully.
+    /// Known conflicts do not consume readers or invoke producers.
+    /// New files use atomic no-replace publication.
+    /// Symlinks, special files and file/directory conflicts remain errors.
+    MergeSkip,
 }
 
-/// Limits for creating regular files and directories. The destination root and
+impl TreeBuildMode {
+    fn is_merge(self) -> bool {
+        matches!(
+            self,
+            Self::MergeStrict | Self::MergeReplace | Self::MergeSkip
+        )
+    }
+
+    fn file_rename(self) -> crate::api::RenameMode {
+        if self == Self::MergeReplace {
+            crate::api::RenameMode::Replace
+        } else {
+            crate::api::RenameMode::NoReplace
+        }
+    }
+}
+
+/// Limits for creating files, directories and links. The destination root and
 /// its ancestors must be trusted. Existing directories below it are checked
 /// without following the final link. Path checks and opens are separate operations:
 /// use a private, stable destination. This is **not** a sandbox for hostile archives
 /// or concurrent namespace changes.
 ///
-/// [`TreeCreateMode`] controls when readers see changes. A crash or ambiguous
+/// [`TreeBuildMode`] controls when readers see changes. A crash or ambiguous
 /// rename may leave a staging name. Publication does not imply durability.
 #[derive(Debug, Clone, Copy)]
 pub struct TreeOptions {
-    mode: TreeCreateMode,
+    mode: TreeBuildMode,
+    portable: bool,
+    root_attrs: Option<SetAttrs>,
     entries: usize,
     depth: usize,
     bytes: u64,
@@ -174,7 +245,9 @@ impl TreeOptions {
     /// Allow 100,000 explicit entries, 128 levels, 64 MiB of names and 16 GiB of data.
     pub const fn new() -> Self {
         Self {
-            mode: TreeCreateMode::Merge,
+            mode: TreeBuildMode::MergeStrict,
+            portable: false,
+            root_attrs: None,
             entries: 100_000,
             depth: 128,
             bytes: 16 << 30,
@@ -182,13 +255,13 @@ impl TreeOptions {
             batch: BATCH_SIZE,
         }
     }
-    /// Choose the destination policy. Defaults to [TreeCreateMode::Merge].
-    pub const fn with_mode(mut self, mode: TreeCreateMode) -> Self {
+    /// Choose the destination policy. Defaults to [TreeBuildMode::MergeStrict].
+    pub const fn with_mode(mut self, mode: TreeBuildMode) -> Self {
         self.mode = mode;
         self
     }
     /// Return the destination policy.
-    pub const fn mode(self) -> TreeCreateMode {
+    pub const fn mode(self) -> TreeBuildMode {
         self.mode
     }
     /// Bound the number of independent operations per batch. Backends can split
@@ -197,6 +270,21 @@ impl TreeOptions {
         self.batch = size.get();
         self
     }
+    /// Apply Windows-style filename restrictions on Unix too. Native Unix
+    /// names may contain colons, backslashes, trailing dots and spaces.
+    /// Windows always enforces its component restrictions.
+    pub const fn with_portable_names(mut self, portable: bool) -> Self {
+        self.portable = portable;
+        self
+    }
+
+    /// Finalize the root after its descendants. Also updates a reused root.
+    /// New roots start with mode 0700. Length changes are invalid.
+    pub const fn with_root_attrs(mut self, attrs: SetAttrs) -> Self {
+        self.root_attrs = Some(attrs);
+        self
+    }
+
     /// Limit explicit entries.
     pub const fn with_max_entries(mut self, n: usize) -> Self {
         self.entries = n;
@@ -207,18 +295,28 @@ impl TreeOptions {
         self.depth = n;
         self
     }
-    /// Limit cumulative file contents, including logical sizes of copies and moves.
+    /// Limit cumulative file contents, including logical sizes of copies.
     /// A batch reserves known sizes before readers share the remainder.
-    /// Immediate streams reserve space for previously queued bytes, copies and moves.
+    /// Immediate streams reserve space for previously queued bytes and copies.
     /// Deferred readers share the remainder at build time.
     pub const fn with_max_bytes(mut self, n: u64) -> Self {
         self.bytes = n;
         self
     }
-    /// Limit cumulative encoded bytes of explicit relative names.
+    /// Limit cumulative encoded bytes of explicit relative names and link targets.
     pub const fn with_max_path_bytes(mut self, n: usize) -> Self {
         self.paths = n;
         self
+    }
+    fn reserve_entry(&mut self, entry: &TreeEntry<'_>) -> IoResult<()> {
+        self.reserve(&entry.path)?;
+        if let Kind::Symlink(target) | Kind::HardLink(target) = &entry.kind {
+            self.paths = self
+                .paths
+                .checked_sub(target.as_os_str().len())
+                .ok_or_else(limit)?;
+        }
+        Ok(())
     }
     fn reserve(&mut self, path: &Path) -> IoResult<()> {
         if self.entries == 0
@@ -232,27 +330,46 @@ impl TreeOptions {
         Ok(())
     }
 }
+fn invalid_attrs(attrs: SetAttrs) -> bool {
+    let op = attrs.with_target(());
+    op.requested_len().is_some() || crate::internal::validate_setattrs(&op).is_err()
+}
 fn limit() -> Error {
     Error::new(ErrorKind::InvalidInput, "tree creation limit exceeded")
 }
 fn invalid() -> Error {
     Error::new(ErrorKind::InvalidInput, "invalid or duplicate tree entry")
 }
-fn validate(path: &Path) -> IoResult<()> {
-    let raw = path.as_os_str().as_encoded_bytes();
-    if raw.is_empty()
-        || raw.contains(&0)
-        || raw.contains(&b':')
-        || path
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
-        || raw
-            .split(|&b| b == b'/' || b == b'\\')
-            .any(|s| s.is_empty() || s.ends_with(b".") || s.ends_with(b" "))
-    {
-        return Err(invalid());
+impl TreeOptions {
+    fn validate(&self, path: &Path, fs: &(impl Vfsi + ?Sized)) -> IoResult<()> {
+        let raw = path.as_os_str().as_encoded_bytes();
+        // A protocol may treat backslashes as separators even on a Unix host.
+        let portable = self.portable
+            || cfg!(windows)
+            || (raw.split(|&b| b == b'/').any(|s| {
+                s.contains(&b':') || s.contains(&b'\\') || s.ends_with(b".") || s.ends_with(b" ")
+            }) && !fs
+                .capabilities()?
+                .contains(crate::Capabilities::UNIX_SEMANTICS));
+        if raw.is_empty()
+            || raw.contains(&0)
+            || (portable && (raw.contains(&b':') || (!cfg!(windows) && raw.contains(&b'\\'))))
+            || path
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+            || raw
+                .split(|&b| b == b'/' || (portable && b == b'\\'))
+                .any(|s| {
+                    s.is_empty()
+                        || s == b"."
+                        || s == b".."
+                        || (portable && (s.ends_with(b".") || s.ends_with(b" ")))
+                })
+        {
+            return Err(invalid());
+        }
+        Ok(())
     }
-    Ok(())
 }
 fn check_dir(fs: &(impl Vfsi + ?Sized), path: &Path) -> IoResult<()> {
     if fs.attrs_nofollow(path)?.is_dir() {
@@ -275,12 +392,6 @@ fn directory_result(
         }
         other => other,
     }
-}
-fn ensure_dir(fs: &(impl Vfsi + ?Sized), path: &Path) -> crate::OpResult<()> {
-    let outcome = crate::internal::vec_result_slots(fs.vmkdir_each(&[path]), 1)
-        .pop()
-        .unwrap();
-    directory_result(fs, path, outcome)
 }
 // Only a definitive missing-path reply permits creation. Keep rejected or
 // uncertain metadata requests distinct from a missing file.
@@ -307,25 +418,36 @@ fn overwrite_checks(
         })
 }
 
-fn setup(fs: &(impl Vfsi + ?Sized), root: &Path, mode: TreeCreateMode) -> IoResult<()> {
+fn setup(
+    fs: &(impl Vfsi + ?Sized),
+    root: &Path,
+    mode: TreeBuildMode,
+    private: bool,
+) -> IoResult<()> {
     if root.as_os_str().is_empty() {
         return Err(invalid());
     }
     if root.file_name().is_none() {
         return match mode {
-            TreeCreateMode::Atomic | TreeCreateMode::Fresh => Err(ErrorKind::AlreadyExists.into()),
-            TreeCreateMode::Replace => Err(invalid()),
+            TreeBuildMode::Atomic | TreeBuildMode::Fresh => Err(ErrorKind::AlreadyExists.into()),
+            TreeBuildMode::Replace => Err(invalid()),
             _ => check_dir(fs, root),
         };
     }
     // Strip trailing separators and dot components before checking a final link.
     let root = root.components().as_path();
     let create_root = || {
-        crate::internal::vec_result_slots(fs.vmkdir_each(&[root]), 1)
-            .pop()
-            .unwrap()
+        crate::internal::vec_result_slots(
+            fs.vmkdir_ops_each(&[crate::api::CreateDirOp::new(
+                root,
+                if private { 0o700 } else { 0o777 },
+            )]),
+            1,
+        )
+        .pop()
+        .unwrap()
     };
-    if mode == TreeCreateMode::Fresh {
+    if mode == TreeBuildMode::Fresh {
         return create_root().map_err(OpError::into_cause);
     }
     let outcome = match create_root() {
@@ -342,11 +464,11 @@ fn setup(fs: &(impl Vfsi + ?Sized), root: &Path, mode: TreeCreateMode) -> IoResu
         }
         other => other,
     };
-    if mode == TreeCreateMode::Atomic || outcome.is_ok() {
+    if mode == TreeBuildMode::Atomic || outcome.is_ok() {
         return outcome.map_err(OpError::into_cause);
     }
     directory_result(fs, root, outcome).map_err(OpError::into_cause)?;
-    if mode == TreeCreateMode::Replace {
+    if mode == TreeBuildMode::Replace {
         fs.empty_tree(root)?;
     }
     Ok(())
@@ -374,10 +496,7 @@ fn execute<'a, F: Vfsi + ?Sized>(
 ) -> EachResult<()> {
     let mut entries = Vec::new();
     for entry in manifest {
-        if budget.mode == TreeCreateMode::Atomic && matches!(entry.kind, Kind::Rename(_)) {
-            return Err(invalid());
-        }
-        budget.reserve(&entry.path)?;
+        budget.reserve_entry(&entry)?;
         entries.push(entry);
     }
     // Use the same comparison for duplicate detection, parent dependencies
@@ -394,7 +513,7 @@ fn execute<'a, F: Vfsi + ?Sized>(
     let mut names = HashMap::new();
     let mut results = Vec::with_capacity(entries.len());
     for (i, e) in entries.iter().enumerate() {
-        let result = validate(&e.path).and_then(|()| {
+        let result = e.validate(&budget, fs).and_then(|()| {
             if names.contains_key(key(i)) {
                 return Err(invalid());
             }
@@ -411,12 +530,31 @@ fn execute<'a, F: Vfsi + ?Sized>(
         }
         results.push(result.map_err(OpError::not_attempted));
     }
+    let mut primary = HashMap::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if results[i].is_ok()
+            && let Kind::HardLink(path) = &entry.kind
+        {
+            let target = sources::key(path);
+            match names.get(target.as_path()) {
+                Some(&j)
+                    if matches!(
+                        entries[j].kind,
+                        Kind::Bytes(_) | Kind::Copy(_) | Kind::Reader(_) | Kind::Streamed
+                    ) =>
+                {
+                    primary.insert(i, j);
+                }
+                _ => results[i] = Err(OpError::not_attempted(invalid())),
+            }
+        }
+    }
     // Per-entry merge can still apply independent siblings. Whole-tree
     // policies and single-result builds reject manifest conflicts up front.
     let strict = !report_cancelled
         || matches!(
             budget.mode,
-            TreeCreateMode::Replace | TreeCreateMode::Atomic | TreeCreateMode::Fresh
+            TreeBuildMode::Replace | TreeBuildMode::Atomic | TreeBuildMode::Fresh
         );
     if strict {
         for (path, &i) in &names {
@@ -430,8 +568,9 @@ fn execute<'a, F: Vfsi + ?Sized>(
             }
         }
     }
+    let mut skipped = HashSet::new();
     if !strict || results.iter().all(Result::is_ok) {
-        sources::preflight(fs, root, &entries, &mut results, &mut budget)
+        skipped = sources::preflight(fs, root, &entries, &mut results, &mut budget)
             .map_err(|(_, error)| error)?;
     }
     if strict && results.iter().any(Result::is_err) {
@@ -449,30 +588,15 @@ fn execute<'a, F: Vfsi + ?Sized>(
     if !strict && results.iter().all(Result::is_err) {
         return Ok(results);
     }
-    if matches!(
-        budget.mode,
-        TreeCreateMode::Merge | TreeCreateMode::MergeOverwrite
-    ) && entries.is_empty()
-    {
+    if budget.mode.is_merge() && entries.is_empty() && budget.root_attrs.is_none() {
         return Ok(results);
     }
-    let consumes_source = entries
-        .iter()
-        .any(|entry| matches!(entry.kind, Kind::Rename(_)));
     let new_stage = if started.is_none() {
-        Some(Stage::root(
-            builder::Client::Borrowed(fs),
-            root,
-            budget.mode,
-            consumes_source,
-        )?)
+        Some(Stage::root(builder::Client::Borrowed(fs), root, &budget)?)
     } else {
         None
     };
     let stage = started.or(new_stage.as_ref()).unwrap();
-    if consumes_source && stage.staged() {
-        return Err(invalid());
-    }
     let root = stage.path.as_path();
     // Borrow prefixes from the manifest. At each level only independent names are submitted.
     let mut levels = Vec::<Vec<(&Path, &Path)>>::new();
@@ -518,9 +642,17 @@ fn execute<'a, F: Vfsi + ?Sized>(
                 .iter()
                 .map(|(_, original)| root.join(original))
                 .collect::<Vec<_>>();
-            let outcomes = crate::internal::vec_result_slots(fs.vmkdir_each(&paths), paths.len());
+            let ops = paths
+                .iter()
+                .zip(batch)
+                .map(|(path, (key, _))| {
+                    let private = names.get(key).is_some_and(|&i| entries[i].attrs.is_some());
+                    crate::api::CreateDirOp::new(path, if private { 0o700 } else { 0o777 })
+                })
+                .collect::<Vec<_>>();
+            let outcomes = crate::internal::vec_result_slots(fs.vmkdir_ops_each(&ops), paths.len());
             for ((&(path, _), full), outcome) in batch.iter().zip(&paths).zip(outcomes) {
-                let result = if budget.mode == TreeCreateMode::Fresh && started.is_none() {
+                let result = if budget.mode == TreeBuildMode::Fresh && started.is_none() {
                     outcome
                 } else {
                     directory_result(fs, full, outcome)
@@ -540,7 +672,7 @@ fn execute<'a, F: Vfsi + ?Sized>(
             if let Some(cause) = blocked.get(key(i).parent().unwrap()) {
                 results[i] = Err(OpError::not_attempted(from_shared(cause)));
             } else if let Kind::Bytes(data) = &e.kind {
-                files.push((i, &e.path, data.as_ref()));
+                files.push((i, &e.path, data.as_ref(), e.attrs.as_deref().copied()));
             }
         }
     }
@@ -549,31 +681,34 @@ fn execute<'a, F: Vfsi + ?Sized>(
     }
     let mut buffer = Vec::new();
     let mut copies = Vec::new();
-    let mut moves = Vec::new();
-    let mut failed_sources = HashSet::new();
+    let mut directories = Vec::new();
+    let mut links = Vec::new();
     for (i, entry) in entries.into_iter().enumerate() {
-        if results[i].is_err() {
-            if let Kind::Copy(source) = entry.kind {
-                failed_sources.insert(sources::key(&source));
-            }
+        if results[i].is_err() || skipped.contains(&i) {
             continue;
         }
         match entry.kind {
+            Kind::Directory => {
+                if let Some(attrs) = entry.attrs {
+                    directories.push((entry.path.components().count(), i, entry.path, *attrs));
+                }
+            }
+            Kind::Symlink(target) => links.push((i, entry.path, target, None)),
+            Kind::HardLink(target) => {
+                links.push((i, entry.path, root.join(target), Some(primary[&i])))
+            }
             Kind::Reader(mut reader) => {
                 results[i] = stream(
                     fs,
                     &root.join(entry.path),
                     reader.as_mut(),
+                    entry.attrs.as_deref().copied(),
                     &mut budget,
                     &mut buffer,
                 )
             }
-            Kind::Copy(source) => copies.push(Transfer {
-                i,
-                source,
-                path: entry.path,
-            }),
-            Kind::Rename(source) => moves.push(Transfer {
+            Kind::Copy(source) => copies.push(CopyEntry {
+                attrs: entry.attrs,
                 i,
                 source,
                 path: entry.path,
@@ -582,29 +717,10 @@ fn execute<'a, F: Vfsi + ?Sized>(
         }
     }
     for batch in copies.chunks(budget.batch) {
-        transfer(fs, root, batch, true, budget.mode, &mut results);
+        copy_batch(fs, root, batch, budget.mode, &mut results);
     }
-    // A rename consumes its source. Preserve it when a dependent copy still
-    // needs to be retried or reconciled, even across batch boundaries.
-    if !moves.is_empty() {
-        for copy in &copies {
-            if results[copy.i].is_err() {
-                failed_sources.insert(sources::key(&copy.source));
-            }
-        }
-        moves.retain(|m| {
-            if failed_sources.contains(&sources::key(&m.source)) {
-                results[m.i] = Err(OpError::not_attempted(Error::other(
-                    "source retained because a copy failed",
-                )));
-                return false;
-            }
-            true
-        });
-        for batch in moves.chunks(budget.batch) {
-            transfer(fs, root, batch, false, budget.mode, &mut results);
-        }
-    }
+    finish::links(fs, root, links, &budget, &mut results);
+    finish::directories(fs, root, directories, budget.batch, &mut results);
     if let Some(stage) = new_stage {
         if !stage.staged() || results.iter().all(Result::is_ok) {
             stage.publish().map_err(OpError::into_cause)?;

@@ -1,7 +1,7 @@
 //! Linux io_uring execution of independent descriptor reads, writes and fsyncs.
 //!
 //! Assemble a tree with [`VfsiExt::tree_builder`] and execute the plan with
-//! [`api::TreeBuilder::build`]. Select [`api::TreeCreateMode::Fresh`] to
+//! [`api::TreeBuilder::build`]. Select [`api::TreeBuildMode::Fresh`] to
 //! create an absent root under an existing parent without staging.
 //!
 //! [`new()`] returns a client implementing [`Vfsi`] and [`VfsiExt`].
@@ -32,10 +32,10 @@
 //! The example needs atomic no-replace rename support.
 //!
 //! ```no_run
-//! use vfsi_uring::{api::TreeCreateMode, VfsiExt};
+//! use vfsi_uring::{api::TreeBuildMode, VfsiExt};
 //! fn unpack(input: impl std::io::Read) -> Result<(), Box<dyn std::error::Error>> {
 //!     vfsi_uring::new()?.tree_builder("out")
-//!         .with_mode(TreeCreateMode::Atomic)
+//!         .with_mode(TreeBuildMode::Atomic)
 //!         .add_stream("docs/data.bin", input)
 //!         .add_writer("index", |file| writeln!(file, "docs/data.bin"))
 //!         .build()?;
@@ -43,8 +43,8 @@
 //! }
 //! ```
 //!
-//! [`api::TreeOptions`] defaults to [`api::TreeCreateMode::Merge`], which
-//! publishes files individually. On Linux, [`api::TreeCreateMode::Replace`]
+//! [`api::TreeOptions`] defaults to [`api::TreeBuildMode::MergeStrict`], which
+//! publishes files individually. On Linux, [`api::TreeBuildMode::Replace`]
 //! stages the entire tree and exchanges it with an existing directory.
 #![cfg(target_os = "linux")]
 

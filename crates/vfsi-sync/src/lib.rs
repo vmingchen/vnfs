@@ -1,7 +1,7 @@
 //! Synchronous filesystem contracts.
 //!
 //! Assemble a tree with [`VfsiExt::tree_builder`] and execute the plan with
-//! [`api::TreeBuilder::build`]. Select [`api::TreeCreateMode::Fresh`] to
+//! [`api::TreeBuilder::build`]. Select [`api::TreeBuildMode::Fresh`] to
 //! create an absent root under an existing parent without staging.
 //!
 //! Application code uses [`Vfsi`] and [`VfsiExt`]. Backend implementers use
@@ -15,10 +15,10 @@
 //! The example needs atomic no-replace rename support.
 //!
 //! ```no_run
-//! use vfsi_sync::{api::TreeCreateMode, VfsiExt};
+//! use vfsi_sync::{api::TreeBuildMode, VfsiExt};
 //! fn unpack(fs: &impl VfsiExt, input: impl std::io::Read) -> Result<(), Box<dyn std::error::Error>> {
 //!     fs.tree_builder("out")
-//!         .with_mode(TreeCreateMode::Atomic)
+//!         .with_mode(TreeBuildMode::Atomic)
 //!         .add_stream("docs/data.bin", input)
 //!         .add_writer("index", |file| writeln!(file, "docs/data.bin"))
 //!         .build()?;

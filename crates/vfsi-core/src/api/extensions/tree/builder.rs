@@ -18,15 +18,37 @@ impl<F: ?Sized> Client<'_, F> {
 
 // Only streamed plans need an index before batch execution. File names
 // cannot be parents, even when their children are declared first.
-fn register(names: &mut BTreeMap<PathBuf, bool>, path: &Path, file: bool) -> IoResult<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Planned {
+    File,
+    Directory,
+    PrivateDirectory,
+}
+
+impl Planned {
+    fn entry(entry: &TreeEntry<'_>) -> Self {
+        if entry.kind.is_file() {
+            Self::File
+        } else if entry.attrs.is_some() {
+            Self::PrivateDirectory
+        } else {
+            Self::Directory
+        }
+    }
+}
+
+fn register(names: &mut BTreeMap<PathBuf, Planned>, path: &Path, kind: Planned) -> IoResult<()> {
     let key = sources::key(path);
-    if key.ancestors().skip(1).any(|p| names.get(p) == Some(&true))
-        || (file
+    if key
+        .ancestors()
+        .skip(1)
+        .any(|p| names.get(p) == Some(&Planned::File))
+        || (kind == Planned::File
             && names
                 .range(key.clone()..)
                 .next()
                 .is_some_and(|(next, _)| next.starts_with(&key)))
-        || names.insert(key, file).is_some()
+        || names.insert(key, kind).is_some()
     {
         return Err(invalid());
     }
@@ -36,7 +58,7 @@ fn register(names: &mut BTreeMap<PathBuf, bool>, path: &Path, file: bool) -> IoR
 /// A tree plan. Start with [VfsiExt::tree_builder].
 ///
 /// Configure limits before adding entries. Missing parents are inferred.
-/// All destination names are relative to the root. Copy and rename sources
+/// All destination names are relative to the root. Copy sources
 /// use the client's namespace and must remain stable through [Self::build].
 /// Owned data and readers stay in the plan until execution. For short-lived
 /// archive entries use [Self::add_stream]. For generated output use [Self::add_writer].
@@ -44,13 +66,13 @@ fn register(names: &mut BTreeMap<PathBuf, bool>, path: &Path, file: bool) -> IoR
 /// Immediate streams start destination I/O before [Self::build]. Queued
 /// entries execute later, regardless of declaration order. A failed or
 /// abandoned plan attempts to discard staged output. Direct changes remain.
-/// See [TreeCreateMode] and [TreeOptions].
+/// See [TreeBuildMode] and [TreeOptions].
 #[must_use = "call build to execute the plan"]
 pub struct TreeBuilder<'a, F: Vfsi + ?Sized> {
     client: Option<Client<'a, F>>,
     stage: Option<Stage<'a, F>>,
     buffer: Vec<u8>,
-    names: BTreeMap<PathBuf, bool>,
+    names: BTreeMap<PathBuf, Planned>,
     sources: HashSet<PathBuf>,
     root: PathBuf,
     entries: Vec<TreeEntry<'a>>,
@@ -86,6 +108,15 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
         }
     }
 
+    fn fs(&self) -> &F {
+        self.stage
+            .as_ref()
+            .map(|s| &s.client)
+            .or(self.client.as_ref())
+            .unwrap()
+            .get()
+    }
+
     /// Set limits and publication mode before adding any entries.
     pub fn with_options(mut self, options: TreeOptions) -> Self {
         if !self.entries.is_empty() {
@@ -101,8 +132,8 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
         self
     }
 
-    /// Select a destination policy before streaming. Defaults to [TreeCreateMode::Merge].
-    pub fn with_mode(mut self, mode: TreeCreateMode) -> Self {
+    /// Select a destination policy before streaming. Defaults to [TreeBuildMode::MergeStrict].
+    pub fn with_mode(mut self, mode: TreeBuildMode) -> Self {
         if self.stage.is_some() {
             self.error
                 .get_or_insert_with(|| IndexedError::unattributed(invalid()));
@@ -119,8 +150,8 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
         }
         let check = self
             .remaining
-            .reserve(&entry.path)
-            .and_then(|()| validate(&entry.path))
+            .reserve_entry(&entry)
+            .and_then(|()| entry.validate(&self.remaining, self.fs()))
             .and_then(|()| {
                 if let Kind::Bytes(data) = &entry.kind {
                     self.remaining.bytes = self
@@ -139,7 +170,7 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
             self.entries.clear();
         } else {
             if self.stage.is_some()
-                && register(&mut self.names, &entry.path, entry.kind.is_file()).is_err()
+                && register(&mut self.names, &entry.path, Planned::entry(&entry)).is_err()
             {
                 self.error = Some(IndexedError::at(self.entries.len(), invalid()));
                 return;
@@ -159,10 +190,22 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
         self.add_entry(TreeEntry::dir(path))
     }
 
+    /// Create a symbolic link, retaining the target text verbatim.
+    pub fn add_symlink(self, path: impl Into<PathBuf>, target: impl Into<PathBuf>) -> Self {
+        self.add_entry(TreeEntry::symlink(path, target))
+    }
+
+    /// Share the contents and identity of a file declared in this tree.
+    /// See [TreeEntry::hard_link] for restrictions.
+    pub fn add_hard_link(self, path: impl Into<PathBuf>, primary: impl Into<PathBuf>) -> Self {
+        self.add_entry(TreeEntry::hard_link(path, primary))
+    }
+
     /// Borrow a byte slice or take ownership of a byte vector without copying.
     pub fn add_file(self, path: impl Into<PathBuf>, bytes: impl Into<Cow<'a, [u8]>>) -> Self {
         self.add_entry(TreeEntry {
             path: path.into(),
+            attrs: None,
             kind: Kind::Bytes(bytes.into()),
         })
     }
@@ -177,15 +220,9 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
         self.add_entry(TreeEntry::reader(path, reader))
     }
 
-    /// Copy a regular file to a new relative destination, retaining the source.
+    /// Copy a regular file to a relative destination, retaining the source.
     pub fn add_copy(self, destination: impl Into<PathBuf>, source: impl Into<PathBuf>) -> Self {
         self.add_entry(TreeEntry::copy(destination, source))
-    }
-
-    /// Move a regular file after dependent copies succeed. Requires no-replace
-    /// rename and rejects whole-tree staging. Never falls back to copy and delete.
-    pub fn add_rename(self, destination: impl Into<PathBuf>, source: impl Into<PathBuf>) -> Self {
-        self.add_entry(TreeEntry::rename(destination, source))
     }
 
     /// Check for a latched error without submitting deferred entries.
@@ -198,7 +235,7 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
     /// clear an existing tree. Queued entries still run at build time.
     pub fn add_stream(self, path: impl Into<PathBuf>, mut reader: impl Read) -> Self {
         self.immediate(path.into(), |fs, target, budget, buffer| {
-            stream(fs, target, &mut reader, budget, buffer).map_err(OpError::into_cause)
+            stream(fs, target, &mut reader, None, budget, buffer).map_err(OpError::into_cause)
         })
     }
 
@@ -211,8 +248,11 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
         produce: impl FnOnce(&mut dyn Write) -> IoResult<()>,
     ) -> Self {
         self.immediate(path.into(), |fs, target, budget, _| {
-            let (stage, file) =
-                Stage::open(fs, target.clone(), budget.mode).map_err(OpError::into_cause)?;
+            let Some((stage, file)) =
+                Stage::open(fs, target.clone(), budget.mode, false).map_err(OpError::into_cause)?
+            else {
+                return Ok(());
+            };
             let mut sink = Sink {
                 fs,
                 file: Some(file),
@@ -240,16 +280,16 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
         }
         let mut index = self.entries.len();
         let result = (|| {
-            validate(&path)?;
+            self.remaining.validate(&path, self.fs())?;
             self.remaining.reserve(&path)?;
             if self.stage.is_none() {
                 for (i, entry) in self.entries.iter().enumerate() {
                     index = i;
-                    register(&mut self.names, &entry.path, entry.kind.is_file())?;
+                    register(&mut self.names, &entry.path, Planned::entry(entry))?;
                 }
                 index = self.entries.len();
             }
-            register(&mut self.names, &path, true)?;
+            register(&mut self.names, &path, Planned::File)?;
             // Reserve known sizes before an immediate write can publish. Only
             // check declarations since the previous stream. The batch planner
             // rechecks all sources at build time against the final manifest.
@@ -258,7 +298,7 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
                 .rsplit(|e| matches!(e.kind, Kind::Streamed))
                 .next()
                 .unwrap();
-            if pending.iter().any(|e| e.kind.source().is_some()) {
+            if pending.iter().any(|e| matches!(e.kind, Kind::Copy(_))) {
                 let first = self.entries.len() - pending.len();
                 let client = match &self.stage {
                     Some(stage) => &stage.client,
@@ -281,21 +321,14 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
                         return Err(error.into_cause());
                     }
                 }
-                self.sources.extend(
-                    pending
-                        .iter()
-                        .filter_map(|entry| entry.kind.source().map(sources::key)),
-                );
+                self.sources
+                    .extend(pending.iter().filter_map(|entry| match &entry.kind {
+                        Kind::Copy(path) => Some(sources::key(path)),
+                        _ => None,
+                    }));
             }
             if let Some(client) = self.client.take() {
-                self.stage = Some(Stage::root(
-                    client,
-                    &self.root,
-                    self.options.mode,
-                    self.entries
-                        .iter()
-                        .any(|e| matches!(e.kind, Kind::Rename(_))),
-                )?);
+                self.stage = Some(Stage::root(client, &self.root, &self.options)?);
             }
             if !self.sources.is_empty()
                 && self.sources.contains(&sources::key(&self.root.join(&path)))
@@ -307,7 +340,19 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
             let mut target = root.path.clone();
             for part in path.parent().unwrap().components() {
                 target.push(part);
-                ensure_dir(fs, &target).map_err(OpError::into_cause)?;
+                let relative = target.strip_prefix(&root.path).unwrap();
+                #[cfg(windows)]
+                let relative = &*sources::key(relative);
+                let mode = if self.names.get(relative) == Some(&Planned::PrivateDirectory) {
+                    0o700
+                } else {
+                    0o777
+                };
+                let op = crate::api::CreateDirOp::new(&target, mode);
+                let result = crate::internal::vec_result_slots(fs.vmkdir_ops_each(&[op]), 1)
+                    .pop()
+                    .unwrap();
+                directory_result(fs, &target, result).map_err(OpError::into_cause)?;
             }
             target.push(path.file_name().unwrap());
             let before = self.remaining.bytes;
@@ -318,6 +363,7 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
         match result {
             Ok(()) => self.entries.push(TreeEntry {
                 path,
+                attrs: None,
                 kind: Kind::Streamed,
             }),
             Err(e) => {

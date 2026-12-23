@@ -452,6 +452,13 @@ impl SmbVecFs {
         let request = self
             .open_request(path, flags)
             .map_err(OpError::not_attempted)?;
+        self.open_request_outcome(request)
+    }
+
+    pub(super) fn open_request_outcome(
+        &mut self,
+        request: CreateRequest,
+    ) -> OpResult<CreateResponse> {
         let tree_id = self.tree.tree_id;
         let frame = self
             .runtime

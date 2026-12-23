@@ -78,9 +78,12 @@ and call `read`. A single root can drive a whole traversal, so `tree`, `walk`,
 Use [`VfsiExt::build_tree`] to batch [`directory::TreeEntry`] values or
 [`VfsiExt::tree_builder`] when entries arrive one at a time. Both create missing
 parents. [Choose a publication mode](directory/index.html#creating-a-tree)
-before writing. The default merge needs atomic no-replace rename for new files.
+before writing. The default `MergeStrict` rejects conflicts. `MergeSkip` skips
+existing regular files. Both publish completed writes and copies using
+hard links on direct NFS when the export supports them.
+`MergeReplace` atomically replaces individual files, including copies.
 On direct NFS, start with [`VfsiExt::tree_builder`] and select
-[`directory::TreeCreateMode::Fresh`] for an absent root under an existing parent.
+[`directory::TreeBuildMode::Fresh`] for an absent root under an existing parent.
 
 ### Reading method names
 

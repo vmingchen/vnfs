@@ -2030,7 +2030,7 @@ pub fn public_tree_sources(fs: &impl Vfsi) {
     use std::io::{Cursor, ErrorKind, Read};
     fs.vwrite(&[
         ("template", b"source"),
-        ("staged", b"moving"),
+        ("staged", b"shared"),
         ("kept", b"retain"),
     ])
     .unwrap();
@@ -2038,7 +2038,7 @@ pub fn public_tree_sources(fs: &impl Vfsi) {
     let mut input = Cursor::new(&payload);
     input.set_position(3);
     let entries = vec![
-        TreeEntry::rename("files/moved", "staged"),
+        TreeEntry::copy("files/primary", "staged"),
         TreeEntry::copy("files/backup", "staged"),
         TreeEntry::reader("files/stream", &mut input),
         TreeEntry::dir("empty"),
@@ -2048,13 +2048,10 @@ pub fn public_tree_sources(fs: &impl Vfsi) {
     fs.build_tree("out", entries).unwrap();
     assert_eq!(input.position(), payload.len() as u64);
     assert_eq!(fs.read("out/files/stream").unwrap(), payload[3..]);
-    for path in ["out/files/moved", "out/files/backup"] {
-        assert_eq!(fs.read(path).unwrap(), b"moving");
+    for path in ["out/files/primary", "out/files/backup"] {
+        assert_eq!(fs.read(path).unwrap(), b"shared");
     }
-    assert_eq!(
-        fs.attrs_nofollow("staged").unwrap_err().kind(),
-        ErrorKind::NotFound
-    );
+    assert_eq!(fs.read("staged").unwrap(), b"shared");
     assert_eq!(fs.read("template").unwrap(), b"source");
     assert_eq!(fs.read("out/files/copied").unwrap(), b"source");
 
@@ -2063,8 +2060,8 @@ pub fn public_tree_sources(fs: &impl Vfsi) {
         .build_tree_each(
             "out",
             [
-                TreeEntry::copy("files/moved", "template"),
-                TreeEntry::rename("files/copied", "kept"),
+                TreeEntry::copy("files/primary", "template"),
+                TreeEntry::copy("files/copied", "kept"),
                 TreeEntry::reader("note", &mut untouched),
                 TreeEntry::copy("missing", "absent"),
                 TreeEntry::reader("valid", std::io::empty()),
@@ -2088,7 +2085,7 @@ pub fn public_tree_sources(fs: &impl Vfsi) {
     assert_eq!(fs.read("out/files/another").unwrap(), b"source");
     assert_eq!(untouched.position(), 0);
     assert_eq!(fs.read("kept").unwrap(), b"retain");
-    assert_eq!(fs.read("out/files/moved").unwrap(), b"moving");
+    assert_eq!(fs.read("out/files/primary").unwrap(), b"shared");
     assert_eq!(fs.read("out/files/copied").unwrap(), b"source");
     assert_eq!(fs.read("out/note").unwrap(), b"hello");
     assert_eq!(
@@ -2103,16 +2100,16 @@ pub fn public_tree_sources(fs: &impl Vfsi) {
         .add_file("a", b"x")
         .add_stream("b", std::io::repeat(b'y').take(3))
         .add_copy("c", "template")
-        .add_rename("d", "kept")
+        .add_copy("d", "kept")
         .build()
         .unwrap();
     assert_eq!(fs.read("more/b").unwrap(), b"yyy");
     assert_eq!(fs.read("more/c").unwrap(), b"source");
     assert_eq!(fs.read("more/d").unwrap(), b"retain");
 
-    let opts = TreeOptions::new().with_mode(TreeCreateMode::Replace);
+    let opts = TreeOptions::new().with_mode(TreeBuildMode::Replace);
     assert!(
-        fs.build_tree_with("out", [TreeEntry::rename("fresh", "out/note")], opts)
+        fs.build_tree_with("out", [TreeEntry::copy("fresh", "out/note")], opts)
             .is_err()
     );
     assert!(
@@ -2128,7 +2125,7 @@ pub fn public_tree_sources(fs: &impl Vfsi) {
 
 /// Exercise atomic visibility, cleanup, and retries in a fresh backend namespace.
 pub fn public_atomic_trees(fs: &impl Vfsi) {
-    use TreeCreateMode::*;
+    use TreeBuildMode::*;
     use std::io::{self, Read};
     let opts = |mode| TreeOptions::new().with_mode(mode);
     let absent = |p: &str| {
@@ -2195,21 +2192,14 @@ pub fn public_atomic_trees(fs: &impl Vfsi) {
     assert!(w.build().is_err());
     absent("failed");
     assert!(
-        fs.build_tree_with(
-            "failed",
-            [TreeEntry::rename("moved", "source")],
-            opts(Atomic)
-        )
-        .is_err()
-    );
-    assert!(
         fs.tree_builder("failed")
             .with_mode(Atomic)
             .add_stream("a", io::empty())
-            .add_rename("moved", "source")
+            .add_copy("missing", "absent")
             .build()
             .is_err()
     );
+    absent("failed");
     assert_eq!(fs.read("source").unwrap(), b"keep");
     assert_eq!(fs.list("/").unwrap().len(), before, "staging tree leaked");
 
@@ -2237,12 +2227,12 @@ pub fn public_atomic_trees(fs: &impl Vfsi) {
     fs.build_tree("merge", [TreeEntry::reader("data", &b"retry"[..])])
         .unwrap();
     assert!(
-        fs.build_tree_with("merge", [broken()], opts(MergeOverwrite))
+        fs.build_tree_with("merge", [broken()], opts(MergeReplace))
             .is_err()
     );
     assert_eq!(fs.read("merge/data").unwrap(), b"retry");
     fs.tree_builder("merge")
-        .with_mode(MergeOverwrite)
+        .with_mode(MergeReplace)
         .add_writer("data", |f| {
             f.write_all(b"new")?;
             assert_eq!(fs.read("merge/data").unwrap(), b"retry");
@@ -2278,49 +2268,46 @@ pub fn public_atomic_trees(fs: &impl Vfsi) {
         fs.build_tree_with("direct", [broken()], opts(Replace))
             .is_err()
     );
-    assert_eq!(fs.read("direct/data").unwrap(), b"prefix");
+    if fs
+        .capabilities()
+        .unwrap()
+        .contains(Capabilities::RENAME_EXCHANGE)
+    {
+        absent("direct");
+    } else {
+        assert_eq!(fs.read("direct/data").unwrap(), b"prefix");
+    }
 }
 
-/// A failed copy must leave its source available for retry, even when a
-/// consuming rename precedes the copy in the input order.
+/// Independent copies can succeed even when a sibling conflicts.
 pub fn public_tree_retries(fs: &impl Vfsi) {
     fs.write("source", b"original").unwrap();
-    fs.write("unrelated", b"other").unwrap();
     fs.build_tree("out", [TreeEntry::file("taken", b"winner")])
         .unwrap();
     let results = fs
         .build_tree_each(
             "out",
             [
-                TreeEntry::rename("moved", "source"),
                 TreeEntry::copy("taken", "source"),
-                TreeEntry::rename("ok", "unrelated"),
+                TreeEntry::copy("ok", "source"),
             ],
         )
         .unwrap();
     assert_eq!(
-        results[0].as_ref().unwrap_err().state(),
-        FailureState::NotAttempted
+        results[0].as_ref().unwrap_err().cause().kind(),
+        std::io::ErrorKind::AlreadyExists
     );
-    assert!(results[1].is_err());
-    assert!(results[2].is_ok());
-    assert_eq!(fs.read("source").unwrap(), b"original");
+    assert!(results[1].is_ok());
     assert_eq!(fs.read("out/taken").unwrap(), b"winner");
-    assert_eq!(fs.read("out/ok").unwrap(), b"other");
-    fs.build_tree(
-        "out",
-        [
-            TreeEntry::copy("backup", "source"),
-            TreeEntry::rename("moved", "source"),
-        ],
-    )
-    .unwrap();
-    assert_eq!(
-        fs.read("out/moved").unwrap(),
-        fs.read("out/backup").unwrap()
-    );
+    assert_eq!(fs.read("out/ok").unwrap(), b"original");
+    fs.tree_builder("out")
+        .add_copy("backup", "source")
+        .build()
+        .unwrap();
+    assert_eq!(fs.read("out/backup").unwrap(), b"original");
+    assert_eq!(fs.read("source").unwrap(), b"original");
 
-    for mode in [TreeCreateMode::Merge, TreeCreateMode::MergeOverwrite] {
+    for mode in [TreeBuildMode::MergeStrict, TreeBuildMode::MergeReplace] {
         let opts = TreeOptions::new()
             .with_mode(mode)
             .with_max_entries(1)
@@ -2350,7 +2337,7 @@ pub fn public_tree_retries(fs: &impl Vfsi) {
     assert!(
         fs.tree_builder("later")
             .add_stream("a", &b"stay"[..])
-            .add_rename("b", "later/a")
+            .add_copy("b", "later/a")
             .build()
             .is_err()
     );
@@ -2366,7 +2353,7 @@ pub fn public_tree_exchange(fs: &impl Vfsi, base: &Path) {
             .unwrap()
             .contains(Capabilities::RENAME_EXCHANGE)
     );
-    let opts = TreeOptions::new().with_mode(TreeCreateMode::Replace);
+    let opts = TreeOptions::new().with_mode(TreeBuildMode::Replace);
     let root = base.join("release");
     local::create_dir_all(root.join("old")).unwrap();
     local::write(root.join("old/data"), b"original").unwrap();

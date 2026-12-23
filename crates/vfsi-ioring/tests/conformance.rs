@@ -46,7 +46,7 @@ fn public_outcomes_are_isolated_across_clients() {
 
 #[test]
 fn build_tree_mode_mixed_ring_outcomes() {
-    use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt};
+    use vfsi_sync::{TreeBuildMode, TreeEntry, TreeOptions, VfsiExt};
     let temp = support::tempdir().unwrap();
     let (client, _) = rooted_client(temp.path(), Options::default()).unwrap();
     client
@@ -63,7 +63,7 @@ fn build_tree_mode_mixed_ring_outcomes() {
                 TreeEntry::file("old", b"x"),
                 TreeEntry::file("new", b"y"),
             ],
-            TreeOptions::new().with_mode(TreeCreateMode::MergeOverwrite),
+            TreeOptions::new().with_mode(TreeBuildMode::MergeReplace),
         )
         .unwrap();
     assert!(results[0].is_err());

@@ -9026,11 +9026,11 @@ fn namespace_rejections_preserve_preflight_errors_and_skip_empty_dispatch() {
 
 #[test]
 fn build_tree_mode_sync_dispatch() {
-    use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions};
+    use vfsi_sync::{TreeBuildMode, TreeEntry, TreeOptions};
     let backend = NamespaceProbe::default();
     let calls = backend.calls.clone();
     let client = FsClient::new(backend);
-    let opts = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
+    let opts = TreeOptions::new().with_mode(TreeBuildMode::Atomic);
     client
         .build_tree_with("out", [TreeEntry::dir("sub")], opts)
         .unwrap();

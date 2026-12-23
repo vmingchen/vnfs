@@ -217,10 +217,10 @@ fn concurrent_append_offsets_identify_each_record() {
 #[test]
 fn build_tree_mode_replace_preflight_protects_existing_data() {
     use std::fs;
-    use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt};
+    use vfsi_sync::{TreeBuildMode, TreeEntry, TreeOptions, VfsiExt};
     let tmp = support::TempDir::new().unwrap();
     let client = rooted_client(&tmp.0).unwrap();
-    let opts = TreeOptions::new().with_mode(TreeCreateMode::Replace);
+    let opts = TreeOptions::new().with_mode(TreeBuildMode::Replace);
     let dir = tmp.0.join("out");
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("keep"), b"original").unwrap();
@@ -254,7 +254,7 @@ fn build_tree_mode_replace_preflight_protects_existing_data() {
 #[test]
 fn build_tree_modes_windows() {
     use std::fs;
-    use vfsi_sync::{TreeCreateMode::*, TreeEntry, TreeOptions, VfsiExt};
+    use vfsi_sync::{TreeBuildMode::*, TreeEntry, TreeOptions, VfsiExt};
     let tmp = support::TempDir::new().unwrap();
     let fs = rooted_client(&tmp.0).unwrap();
     let opts = |mode| TreeOptions::new().with_mode(mode);
@@ -279,16 +279,16 @@ fn build_tree_modes_windows() {
         };
         run(Atomic, "d/a", b"original").unwrap();
         assert!(run(Atomic, "b", b"x").is_err());
-        assert!(run(Merge, "d/a", b"x").is_err());
+        assert!(run(MergeStrict, "d/a", b"x").is_err());
         assert_eq!(fs::read(dir.join("d/a")).unwrap(), b"original");
-        run(Merge, "keep", b"k").unwrap();
+        run(MergeStrict, "keep", b"k").unwrap();
         fs::hard_link(dir.join("d/a"), dir.join("prior")).unwrap();
-        run(MergeOverwrite, "d/a", b"x").unwrap();
+        run(MergeReplace, "d/a", b"x").unwrap();
         assert_eq!(fs::read(dir.join("prior")).unwrap(), b"original");
         assert_eq!(fs::read(dir.join("d/a")).unwrap(), b"x");
-        assert!(run(MergeOverwrite, "d", b"x").is_err());
+        assert!(run(MergeReplace, "d", b"x").is_err());
         std::os::windows::fs::symlink_file("keep", dir.join("alias")).unwrap();
-        assert!(run(MergeOverwrite, "alias", b"x").is_err());
+        assert!(run(MergeReplace, "alias", b"x").is_err());
         assert_eq!(fs::read(dir.join("keep")).unwrap(), b"k");
         run(Replace, "new", b"new").unwrap();
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
@@ -388,7 +388,7 @@ fn build_tree_atomic_windows() {
 
 #[test]
 fn build_tree_retry_windows() {
-    use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt};
+    use vfsi_sync::{TreeBuildMode, TreeEntry, TreeOptions, VfsiExt};
     let tmp = support::TempDir::new().unwrap();
     let client = rooted_client(&tmp.0).unwrap();
     public_tree_retries(&client);
@@ -398,7 +398,7 @@ fn build_tree_retry_windows() {
             .build_tree_with(
                 "out",
                 alias(),
-                TreeOptions::new().with_mode(TreeCreateMode::Replace)
+                TreeOptions::new().with_mode(TreeBuildMode::Replace)
             )
             .is_err()
     );
@@ -410,7 +410,7 @@ fn build_tree_retry_windows() {
                     TreeEntry::file("parent", b"a"),
                     TreeEntry::file("PARENT/child", b"b")
                 ],
-                TreeOptions::new().with_mode(TreeCreateMode::Replace)
+                TreeOptions::new().with_mode(TreeBuildMode::Replace)
             )
             .is_err()
     );
@@ -419,7 +419,7 @@ fn build_tree_retry_windows() {
         .build_tree_each_with(
             "alias",
             alias(),
-            TreeOptions::new().with_mode(TreeCreateMode::MergeOverwrite),
+            TreeOptions::new().with_mode(TreeBuildMode::MergeReplace),
         )
         .unwrap();
     assert!(results[0].is_ok() && results[1].is_err());

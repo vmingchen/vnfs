@@ -144,6 +144,11 @@ impl NfsMount {
     pub fn host(&self) -> &str {
         self.inner.host()
     }
+    /// NFSv4 minor version of the discovered kernel mount. Version 2
+    /// permits server-side COPY, but a particular server may decline it.
+    pub fn minor_version(&self) -> u32 {
+        self.inner.minor_version()
+    }
     pub fn mount_point(&self) -> &Path {
         self.inner.mount_point()
     }

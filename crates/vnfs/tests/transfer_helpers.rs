@@ -3094,7 +3094,7 @@ fn tree_rejects_misplaced_writes_and_closes_the_batch() {
     fs.fault.set(Fault::WrongWriteOffset);
     let error = fs
         .tree_builder("/tree")
-        .with_mode(vnfs::directory::TreeCreateMode::Fresh)
+        .with_mode(vnfs::directory::TreeBuildMode::Fresh)
         .add_file("z", b"last")
         .add_file("a", b"first")
         .build()
@@ -3176,4 +3176,37 @@ fn invalid_stream_index_stops_delivery_even_if_the_producer_continues() {
         Some(TransportKind::InvalidReply)
     );
     assert!(output.is_empty());
+}
+
+#[test]
+fn between_clients_keeps_handles_and_error_indices_in_their_namespaces() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let source = Posix::new(a.path()).unwrap();
+    let destination = Posix::new(b.path()).unwrap();
+    std::fs::write(a.path().join("bytes"), vec![7; 1_048_577]).unwrap();
+    std::fs::write(a.path().join("empty"), []).unwrap();
+    let pairs = [("bytes", "empty"), ("empty", "bytes")];
+    let summary = copy_files_between(&source, &destination, &pairs).unwrap();
+    assert_eq!(summary.bytes_copied, Some(1_048_577));
+    assert_eq!(summary.files_copied, 2);
+    assert_eq!(
+        std::fs::read(b.path().join("empty")).unwrap(),
+        vec![7; 1_048_577]
+    );
+    assert_eq!(std::fs::metadata(b.path().join("bytes")).unwrap().len(), 0);
+    assert!(copy_files_between(&source, &destination, &pairs).is_err());
+    std::os::unix::fs::symlink("bytes", a.path().join("link")).unwrap();
+    let mut many = (0..65)
+        .map(|i| ("empty", format!("out{i}")))
+        .collect::<Vec<_>>();
+    many[64].0 = "link";
+    let err = copy_files_between(&source, &destination, &many).unwrap_err();
+    assert_eq!(err.index(), Some(64));
+    assert!(!b.path().join("out64").exists());
+    let source = source.with_limits(ResourceLimits::new().with_max_read_bytes(0));
+    let err = copy_files_between(&source, &destination, &[("bytes", "blocked")]).unwrap_err();
+    assert_eq!(err.cause().kind(), std::io::ErrorKind::FileTooLarge);
+    assert!(!b.path().join("blocked").exists());
+    copy_files_between(&source, &destination, &[("empty", "allowed")]).unwrap();
 }

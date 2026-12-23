@@ -104,9 +104,13 @@ impl<T> AsMut<[T]> for Scratch<T> {
 ///
 /// Pass an iterator of [`TreeEntry`](crate::TreeEntry) values or add one entry
 /// at a time. Missing parents below the root are inferred. The default
-/// [`Merge`](crate::TreeCreateMode::Merge) policy needs atomic no-replace
-/// rename to publish new files. Use [`Fresh`](crate::TreeCreateMode::Fresh)
-/// for a new root under an existing parent on direct NFS.
+/// [`MergeStrict`](crate::TreeBuildMode::MergeStrict) policy publishes completed
+/// writes and copies without overwriting existing files, using hard links on
+/// direct NFS. Use [`Fresh`](crate::TreeBuildMode::Fresh)
+/// for a new root under an existing parent on direct NFS. To merge into an
+/// existing directory, [`MergeReplace`](crate::TreeBuildMode::MergeReplace)
+/// atomically replaces regular files and [`MergeSkip`](crate::TreeBuildMode::MergeSkip)
+/// skips them. These policies also apply to copies.
 ///
 /// | Method | Purpose |
 /// | --- | --- |
@@ -325,7 +329,7 @@ pub trait VfsiExt: Vfsi {
     /// Independent entries can succeed even on error. See [TreeOptions](crate::TreeOptions)
     /// for path safety and limits.
     /// The manifest is consumed and planned before dispatch. Reader payloads are streamed
-    /// one at a time. Copies run before staged renames. Use [crate::TreeBuilder::add_stream] for
+    /// one at a time. Use [crate::TreeBuilder::add_stream] for
     /// incremental inputs that cannot all be kept open at once.
     ///
     /// ```
@@ -336,7 +340,6 @@ pub trait VfsiExt: Vfsi {
     ///         TreeEntry::file("docs/a", b"hello"),
     ///         TreeEntry::reader("notes", std::io::empty()),
     ///         TreeEntry::copy("logo", "templates/logo"),
-    ///         TreeEntry::rename("video", "staging/video.tmp"),
     ///     ])
     /// }
     /// ```
@@ -375,14 +378,14 @@ pub trait VfsiExt: Vfsi {
 
     /// Create a tree with explicit destination policy and limits.
     ///
-    /// Review [`crate::TreeCreateMode`] before choosing a policy. In particular,
+    /// Review [`crate::TreeBuildMode`] before choosing a policy. In particular,
     /// `Replace` clears the root before writing on backends without exchange.
     /// See [`Self::build_tree_each_with`] for per-entry errors and cancellation.
     ///
     /// ```
-    /// use vfsi_core::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt, VResult};
+    /// use vfsi_core::{TreeBuildMode, TreeEntry, TreeOptions, VfsiExt, VResult};
     /// fn install(fs: &impl VfsiExt) -> VResult<()> {
-    ///     let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
+    ///     let options = TreeOptions::new().with_mode(TreeBuildMode::Atomic);
     ///     fs.build_tree_with("out", [TreeEntry::dir("logs")], options)
     /// }
     /// ```
@@ -406,7 +409,7 @@ pub trait VfsiExt: Vfsi {
     /// creates the root in Fresh or Atomic mode or clears it in Replace mode.
     /// With whole-tree staging a failed entry cancels publication for its siblings. Those slots
     /// report cancellation. Directory publication failures are outer errors.
-    /// See [TreeCreateMode](crate::TreeCreateMode) for the destination policies.
+    /// See [TreeBuildMode](crate::TreeBuildMode) for the destination policies.
     fn build_tree_each_with<'a>(
         &self,
         root: impl AsRef<Path>,
@@ -422,10 +425,10 @@ pub trait VfsiExt: Vfsi {
     /// when a source must be consumed before the next entry becomes available.
     ///
     /// ```
-    /// use vfsi_core::{VfsiExt, VResult, TreeCreateMode};
+    /// use vfsi_core::{VfsiExt, VResult, TreeBuildMode};
     /// fn report(fs: &impl VfsiExt) -> VResult<()> {
     ///     fs.tree_builder("report")
-    ///         .with_mode(TreeCreateMode::Fresh)
+    ///         .with_mode(TreeBuildMode::Fresh)
     ///         .add_directory("images")
     ///         .add_file("docs/title", b"Summary")
     ///         .add_reader("rows.csv", &b"id,value\n"[..])

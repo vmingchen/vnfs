@@ -1,6 +1,6 @@
 //! Single-use sources for the tree planner and incremental writer.
 use super::*;
-use crate::api::{CopyOptions, FailureState, IoProgress, OpResult, RenameMode};
+use crate::api::{CopyOptions, FailureState, IoProgress, OpResult};
 use crate::internal::{errors::invalid_reply, vec_result_slots};
 
 // Compare namespace-relative names too: rooted clients can interpret "/x" and
@@ -54,9 +54,35 @@ pub(super) fn preflight(
     entries: &[TreeEntry<'_>],
     results: &mut [OpResult<()>],
     budget: &mut TreeOptions,
-) -> Result<(), (usize, Error)> {
-    if !entries.iter().any(|e| e.kind.source().is_some()) {
-        return Ok(());
+) -> Result<HashSet<usize>, (usize, Error)> {
+    let mut skipped = HashSet::new();
+    if !entries.iter().any(|e| matches!(e.kind, Kind::Copy(_))) {
+        return Ok(skipped);
+    }
+    // Skip existing targets before querying or budgeting copy sources.
+    if budget.mode == TreeBuildMode::MergeSkip {
+        let indices = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                (results[i].is_ok() && matches!(e.kind, Kind::Copy(_))).then_some(i)
+            })
+            .collect::<Vec<_>>();
+        for batch in indices.chunks(budget.batch) {
+            let paths = batch
+                .iter()
+                .map(|&i| root.join(&entries[i].path))
+                .collect::<Vec<_>>();
+            for (&i, result) in batch.iter().zip(overwrite_checks(fs, &paths)) {
+                match result {
+                    Ok(true) => {
+                        skipped.insert(i);
+                    }
+                    Ok(false) => (),
+                    Err(e) => results[i] = Err(OpError::not_attempted(e)),
+                }
+            }
+        }
     }
     let root = key(root);
     let destinations = entries
@@ -65,25 +91,24 @@ pub(super) fn preflight(
         .filter(|(_, r)| r.is_ok())
         .map(|(e, _)| key(&e.path))
         .collect::<HashSet<_>>();
-    let mut moved = HashSet::new();
     let mut sources = Vec::new();
     for (i, entry) in entries.iter().enumerate() {
-        let Some(source) = entry.kind.source() else {
+        let Kind::Copy(source) = &entry.kind else {
             continue;
         };
-        if results[i].is_err() {
+        if results[i].is_err() || skipped.contains(&i) {
             continue;
         }
         let name = key(source);
         let conflict = name.strip_prefix(&root).is_ok_and(|relative| {
-            budget.mode == TreeCreateMode::Replace
+            budget.mode == TreeBuildMode::Replace
                 || relative.as_os_str().is_empty()
                 || destinations.contains(relative)
         });
         if conflict
             && matches!(
                 budget.mode,
-                TreeCreateMode::Replace | TreeCreateMode::MergeOverwrite
+                TreeBuildMode::Replace | TreeBuildMode::MergeReplace
             )
         {
             return Err((
@@ -94,10 +119,7 @@ pub(super) fn preflight(
                 ),
             ));
         }
-        if conflict
-            || validate_source(source).is_err()
-            || (matches!(entry.kind, Kind::Rename(_)) && !moved.insert(name))
-        {
+        if conflict || validate_source(source).is_err() {
             results[i] = Err(OpError::not_attempted(invalid()));
         } else {
             sources.push((i, source));
@@ -112,19 +134,14 @@ pub(super) fn preflight(
                 Ok(len) => {
                     budget.bytes = budget.bytes.checked_sub(len).ok_or_else(|| (i, limit()))?
                 }
-                Err(e)
-                    if matches!(
-                        budget.mode,
-                        TreeCreateMode::Replace | TreeCreateMode::Atomic
-                    ) =>
-                {
+                Err(e) if matches!(budget.mode, TreeBuildMode::Replace | TreeBuildMode::Atomic) => {
                     return Err((i, e));
                 }
                 Err(e) => results[i] = Err(OpError::not_attempted(e)),
             }
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
 fn one<T>(result: EachResult<T>) -> OpResult<T> {
@@ -135,10 +152,14 @@ pub(super) fn stream(
     fs: &(impl Vfsi + ?Sized),
     target: &PathBuf,
     reader: &mut dyn Read,
+    attrs: Option<SetAttrs>,
     budget: &mut TreeOptions,
     buffer: &mut Vec<u8>,
 ) -> OpResult<()> {
-    let (stage, file) = Stage::open(fs, target.to_owned(), budget.mode)?;
+    let Some((stage, file)) = Stage::open(fs, target.to_owned(), budget.mode, attrs.is_some())?
+    else {
+        return Ok(());
+    };
     // Readers can unwind. Keep the same close-on-drop guard as producers.
     let mut guard = Sink {
         fs,
@@ -217,10 +238,16 @@ pub(super) fn stream(
             OpError::failed(e.into_cause(), progress(offset))
         }
     })?;
+    if let Some(attrs) = attrs {
+        one(fs.vset_attrs_ops_each(&[attrs
+            .with_follow_final_symlink(false)
+            .with_target(&stage.path)]))?;
+    }
     stage.publish()
 }
 
-pub(super) struct Transfer {
+pub(super) struct CopyEntry {
+    pub attrs: Option<Box<SetAttrs>>,
     pub i: usize,
     pub source: PathBuf,
     pub path: PathBuf,
@@ -228,57 +255,46 @@ pub(super) struct Transfer {
 
 // A copy backend may truncate its destination. Reserve private sibling files
 // exclusively, close them before dispatch, then publish only successful copies.
-pub(super) fn transfer(
+pub(super) fn copy_batch(
     fs: &(impl Vfsi + ?Sized),
     root: &Path,
-    batch: &[Transfer],
-    copy: bool,
-    mode: TreeCreateMode,
+    batch: &[CopyEntry],
+    mode: TreeBuildMode,
     results: &mut [OpResult<()>],
 ) {
     let targets = batch.iter().map(|t| root.join(&t.path)).collect::<Vec<_>>();
-    if !copy {
-        let pairs = batch
-            .iter()
-            .zip(&targets)
-            .map(|(t, p)| (&t.source, p))
-            .collect::<Vec<_>>();
-        for (t, r) in batch
-            .iter()
-            .zip(publication::rename(fs, &pairs, RenameMode::NoReplace))
-        {
-            results[t.i] = r;
-        }
-        return;
-    }
-    let direct = matches!(
-        mode,
-        TreeCreateMode::Atomic | TreeCreateMode::Replace | TreeCreateMode::Fresh
-    );
-    // Avoid copying a large payload when a collision is already known. The
-    // no-replace rename below remains authoritative if the name appears later.
+    let direct = !mode.is_merge();
     let mut candidates = Vec::new();
-    for (j, check) in overwrite_checks(fs, &targets).enumerate() {
-        match check {
-            Ok(false) => candidates.push(j),
-            Ok(true) => {
-                results[batch[j].i] = Err(OpError::not_attempted(ErrorKind::AlreadyExists.into()))
+    if direct || mode == TreeBuildMode::MergeSkip {
+        // Direct writes reserve the final name with CREATE_NEW. MergeSkip
+        // checked targets before preflight and still publishes exclusively.
+        candidates.extend(0..batch.len());
+    } else {
+        for (j, check) in overwrite_checks(fs, &targets).enumerate() {
+            match check {
+                Ok(true) if mode != TreeBuildMode::MergeReplace => {
+                    results[batch[j].i] =
+                        Err(OpError::not_attempted(ErrorKind::AlreadyExists.into()))
+                }
+                Ok(_) => candidates.push(j),
+                Err(e) => results[batch[j].i] = Err(OpError::not_attempted(e)),
             }
-            Err(e) => results[batch[j].i] = Err(OpError::not_attempted(e)),
         }
     }
     if candidates.is_empty() {
         return;
     }
-    let prefix = crate::api::replace::temp_prefix();
+    let staging;
     let temps = if direct {
-        targets.clone()
+        &targets
     } else {
-        targets
+        let prefix = crate::api::replace::temp_prefix();
+        staging = targets
             .iter()
             .enumerate()
             .map(|(i, p)| p.with_file_name(format!("{prefix}-{i:x}")))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        &staging
     };
     let opts = OpenOptions::new()
         .with_write(true)
@@ -319,7 +335,11 @@ pub(super) fn transfer(
             .iter()
             .map(|&j| (&batch[j].source, &temps[j]))
             .collect::<Vec<_>>();
-        let copied = vec_result_slots(fs.vcopy_each(&pairs, CopyOptions::new()), pairs.len());
+        // Every output has already been created exclusively. With no-follow
+        // dispatch a swapped symlink can neither supply data nor replace
+        // the reservation (recreating a symlink requires an absent name).
+        let options = CopyOptions::for_tree();
+        let copied = vec_result_slots(fs.vcopy_each(&pairs, options), pairs.len());
         for (j, r) in ready.into_iter().zip(copied) {
             match r {
                 Ok(()) => publish.push(j),
@@ -332,22 +352,45 @@ pub(super) fn transfer(
             }
         }
     }
+    finish::attributes(
+        fs,
+        publish.iter().filter_map(|&j| {
+            batch[j]
+                .attrs
+                .as_deref()
+                .map(|a| (batch[j].i, temps[j].as_path(), *a))
+        }),
+        results,
+    );
     if direct {
         return;
     }
+    publish.retain(|&j| {
+        if let Err(error) = &results[batch[j].i] {
+            if error.state() != FailureState::Unknown {
+                cleanup.push(&temps[j]);
+            }
+            return false;
+        }
+        true
+    });
     if !publish.is_empty() {
         let pairs = publish
             .iter()
             .map(|&j| (&temps[j], &targets[j]))
             .collect::<Vec<_>>();
-        let outcomes = publication::rename(fs, &pairs, RenameMode::NoReplace);
+        let outcomes = publication::publish_files(fs, &pairs, mode.file_rename());
         for (j, r) in publish.into_iter().zip(outcomes) {
             if r.as_ref()
                 .is_err_and(|e| e.state() != FailureState::Unknown)
             {
                 cleanup.push(&temps[j]);
             }
-            results[batch[j].i] = r;
+            results[batch[j].i] = if mode == TreeBuildMode::MergeSkip {
+                publication::skip_collision(fs, &targets[j], r)
+            } else {
+                r
+            };
         }
     }
     if !cleanup.is_empty() {

@@ -76,6 +76,7 @@ impl SmbVecFs {
         &mut self,
         pairs: &[ExtentPair],
         allow_server: bool,
+        nofollow: bool,
     ) -> Vec<vfsi_core::OpResult<()>> {
         let mut fatal: Option<Arc<std::io::Error>> = None;
         pairs
@@ -86,8 +87,11 @@ impl SmbVecFs {
                         vfsi_core::internal::errors::from_shared(cause),
                     ));
                 }
-                let result =
-                    self.copy_extent_with_strategy(pair, allow_server && self.server_copy_enabled);
+                let result = self.copy_extent_with_strategy(
+                    pair,
+                    allow_server && self.server_copy_enabled,
+                    nofollow,
+                );
                 result.map_err(|mut error| {
                     if error.state() == vfsi_core::FailureState::Unknown
                         || self.client.is_disconnected()
@@ -1022,7 +1026,7 @@ impl VectorBackend for SmbVecFs {
     }
 
     fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::EachResult<()> {
-        Ok(self.copy_extent_results(pairs, false))
+        Ok(self.copy_extent_results(pairs, false, false))
     }
 
     fn vcopy_impl(
@@ -1033,10 +1037,10 @@ impl VectorBackend for SmbVecFs {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
-        if !options.follow_source_symlinks() {
+        if !options.follow_source_symlinks() && !options.reserved_destination() {
             return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
         }
-        Ok(self.copy_extent_results(pairs, true))
+        Ok(self.copy_extent_results(pairs, true, options.reserved_destination()))
     }
 
     fn copy_tree_impl(

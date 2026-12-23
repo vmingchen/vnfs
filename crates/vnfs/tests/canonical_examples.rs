@@ -149,7 +149,7 @@ fn canonical_workflows_on_nfsv41_and_nfsv42() -> IoResult<()> {
         let root = format!("/canonical-example-{}-{nonce}", std::process::id());
         let bytes = 2 * 1024 * 1024 + 7;
         fs.tree_builder(&root)
-            .with_mode(vnfs::directory::TreeCreateMode::Fresh)
+            .with_mode(vnfs::directory::TreeBuildMode::Fresh)
             .add_empty_file("empty")
             .add_file("large", vec![37; bytes])
             .add_file("sub/file", b"hello")

@@ -171,3 +171,22 @@ The budget excludes client/RPC overhead and destination storage. Files may
 advance together, so an error can leave several writers partial; input indices
 are not completion boundaries. Destination admission, metadata, flushing and
 publication remain caller responsibilities.
+
+### Copy between clients
+
+Use `copy_files_between` for regular files on different clients. The
+destination directories must exist and the files must be new. The helper
+uses bounded batches and reports the original pair index on failure.
+Keep both namespaces stable during the copy.
+
+```rust,no_run
+use vnfs::helpers::copy_files_between;
+use vnfs::nfs::Nfs;
+
+let source = Nfs::connect("source.example.com")?;
+let destination = Nfs::connect("archive.example.com")?;
+let pairs = [("reports/a", "backup/a"), ("reports/b", "backup/b")];
+let summary = copy_files_between(&source, &destination, &pairs)?;
+println!("Copied {} files", summary.files_copied);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```

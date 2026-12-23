@@ -1,16 +1,16 @@
 //! SMB2/3 [`VectorBackend`] backend.
 //!
 //! Assemble a tree with [`VfsiExt::tree_builder`] and execute the plan with
-//! [`api::TreeBuilder::build`]. Select [`api::TreeCreateMode::Fresh`] to
+//! [`api::TreeBuilder::build`]. Select [`api::TreeBuildMode::Fresh`] to
 //! create an absent root under an existing parent without staging.
 //!
 //! Wrap a connected [`SmbVecFs`] in [`FsClient`] to use [`Vfsi`] and [`VfsiExt`].
 //! The [`api`] module provides portable requests, options, results, and errors.
 //!
 //! [`VfsiExt::tree_builder`] and [`VfsiExt::build_tree`] default to
-//! [`api::TreeCreateMode::Merge`]. This backend lacks atomic no-replace rename,
-//! so publishing a new file in either merge mode or a tree in atomic mode
-//! can fail with `Unsupported`. [`api::TreeCreateMode::Replace`] clears an
+//! [`api::TreeBuildMode::MergeStrict`]. This backend lacks atomic no-replace rename,
+//! so publishing a new file in `MergeStrict` or `MergeSkip` or a tree in atomic mode
+//! can fail with `Unsupported`. [`api::TreeBuildMode::Replace`] clears an
 //! existing root immediately and writes directly. Use a disposable root.
 //!
 //! The backend talks to Samba (or any modern SMB server) with the pure-Rust

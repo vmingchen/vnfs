@@ -3240,7 +3240,9 @@ fn live_copy_reports_known_failures_before_the_first_write() {
             ),
         ));
         fs.set_fault_injector(fault.clone());
-        let error = fs.copy_extent_with_strategy(&pair, false).unwrap_err();
+        let error = fs
+            .copy_extent_with_strategy(&pair, false, false)
+            .unwrap_err();
         assert!(fault.is_consumed());
         assert_eq!(error.state(), FailureState::Failed);
         assert_eq!(error.progress(), None);
@@ -3250,7 +3252,7 @@ fn live_copy_reports_known_failures_before_the_first_write() {
         fs.unlink_impl(&destination).unwrap();
     }
 
-    fs.copy_extent_with_strategy(&pair, false).unwrap();
+    fs.copy_extent_with_strategy(&pair, false, false).unwrap();
     let file = fs.open_raw_impl(&destination, libc::O_RDONLY, 0).unwrap();
     assert_eq!(fs.read_raw_impl(&file, 0, 8).unwrap(), b"source");
     fs.close_impl(&file).unwrap();

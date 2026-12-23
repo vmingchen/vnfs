@@ -1,15 +1,55 @@
-//! Track names acquired exclusively. Never unlink a name after an ambiguous rename.
+//! Track names acquired exclusively. Never unlink a name after an ambiguous publication.
 use super::*;
-use crate::{FailureState, OpResult, api::RenameMode, internal::vec_result_slots};
+use crate::{Capabilities, FailureState, OpResult, api::RenameMode, internal::vec_result_slots};
 
-// Preserve uncertainty even for scalar callers that only receive io::Error.
-// Interrupted must not invite an automatic retry after a lost rename reply.
-pub(super) fn rename(
+fn rename(
     fs: &(impl Vfsi + ?Sized),
-    pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
+    pairs: &[(&PathBuf, &PathBuf)],
     mode: RenameMode,
 ) -> Vec<OpResult<()>> {
-    vec_result_slots(fs.vrename_each(pairs, mode), pairs.len())
+    publication_results(fs.vrename_each(pairs, mode), pairs)
+}
+
+// Only completed temporary regular files can use LINK. Publishing a directory
+// still requires an atomic rename.
+pub(super) fn publish_files(
+    fs: &(impl Vfsi + ?Sized),
+    pairs: &[(&PathBuf, &PathBuf)],
+    mode: RenameMode,
+) -> Vec<OpResult<()>> {
+    if mode != RenameMode::NoReplace {
+        return rename(fs, pairs, mode);
+    }
+    let caps = match fs.capabilities() {
+        Ok(caps) => caps,
+        Err(e) => return vec_result_slots(Err(e), pairs.len()),
+    };
+    if caps.contains(Capabilities::RENAME_NOREPLACE) || !caps.contains(Capabilities::HARDLINKS) {
+        return rename(fs, pairs, mode);
+    }
+
+    // LINK creates the final name exclusively. Publication has succeeded
+    // even if removing the temporary sibling later fails. The caller still
+    // owns cleanup for definite rejections and leaves unknown outcomes alone.
+    let results = publication_results(fs.vhard_link_each(pairs), pairs);
+    let published = pairs
+        .iter()
+        .zip(&results)
+        .filter_map(|(&(temp, _), result)| result.is_ok().then_some(temp))
+        .collect::<Vec<_>>();
+    if !published.is_empty() {
+        let _ = fs.vremove_each(&published, crate::api::RemoveMode::File);
+    }
+    results
+}
+
+// Preserve uncertainty even for scalar callers that only receive io::Error.
+// Interrupted must not invite an automatic retry after a lost reply.
+fn publication_results(
+    results: EachResult<()>,
+    pairs: &[(&PathBuf, &PathBuf)],
+) -> Vec<OpResult<()>> {
+    vec_result_slots(results, pairs.len())
         .into_iter()
         .zip(pairs)
         .map(|(result, (_, target))| {
@@ -21,13 +61,31 @@ pub(super) fn rename(
                     suppress_interrupted(e.into_cause()),
                     format!(
                         "publication outcome unknown for {}, inspect before retrying",
-                        target.as_ref().display()
+                        target.display()
                     ),
                 );
                 OpError::unknown(cause, None)
             })
         })
         .collect()
+}
+
+// A concurrent creator may win after the initial check. Preserve the
+// original cleanup decision and only forgive a definite regular-file conflict.
+pub(super) fn skip_collision(
+    fs: &(impl Vfsi + ?Sized),
+    target: &PathBuf,
+    result: OpResult<()>,
+) -> OpResult<()> {
+    if result.as_ref().is_err_and(|e| {
+        e.state() == FailureState::Failed && e.cause().kind() == ErrorKind::AlreadyExists
+    }) && matches!(
+        overwrite_checks(fs, std::slice::from_ref(target)).next(),
+        Some(Ok(true))
+    ) {
+        return Ok(());
+    }
+    result
 }
 
 pub(super) struct Stage<'a, F: Vfsi + ?Sized> {
@@ -37,6 +95,8 @@ pub(super) struct Stage<'a, F: Vfsi + ?Sized> {
     rename: RenameMode,
     directory: bool,
     owned: bool,
+    skip_existing: bool,
+    root_attrs: Option<Box<SetAttrs>>,
 }
 
 impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
@@ -62,37 +122,31 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
             rename,
             directory,
             owned: false,
+            skip_existing: false,
+            root_attrs: None,
         }
     }
     pub(super) fn root(
         client: builder::Client<'a, F>,
         root: &Path,
-        mode: TreeCreateMode,
-        consumes_source: bool,
+        options: &TreeOptions,
     ) -> IoResult<Self> {
-        let fs = client.get();
-        if consumes_source
-            && mode == TreeCreateMode::Fresh
-            && !fs
-                .capabilities()?
-                .contains(crate::Capabilities::RENAME_NOREPLACE)
-        {
-            return Err(ErrorKind::Unsupported.into());
+        let mode = options.mode;
+        if options.root_attrs.is_some_and(invalid_attrs) {
+            return Err(invalid());
         }
+        let fs = client.get();
         let target = root.components().as_path().to_owned();
         // Linux PosixBackend (including the io_uring engine) advertises exchange.
         // Choose once, before setup. Never retry a rejected exchange by clearing the root.
-        let exchange = mode == TreeCreateMode::Replace
+        let exchange = mode == TreeBuildMode::Replace
             && fs
                 .capabilities()?
                 .contains(crate::Capabilities::RENAME_EXCHANGE);
-        let staged = mode == TreeCreateMode::Atomic || exchange;
+        let staged = mode == TreeBuildMode::Atomic || exchange;
         let mut rename = RenameMode::NoReplace;
         if staged {
-            if consumes_source
-                || target.file_name().is_none()
-                || root.as_os_str().as_encoded_bytes().contains(&0)
-            {
+            if target.file_name().is_none() || root.as_os_str().as_encoded_bytes().contains(&0) {
                 return Err(invalid());
             }
             // A missing destination may appear while staging. Do not exchange
@@ -115,9 +169,11 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
         setup(
             stage.client.get(),
             &stage.path,
-            if staged { TreeCreateMode::Atomic } else { mode },
+            if staged { TreeBuildMode::Atomic } else { mode },
+            options.root_attrs.is_some(),
         )?;
         stage.owned = staged;
+        stage.root_attrs = options.root_attrs.map(Box::new);
         Ok(stage)
     }
 
@@ -125,39 +181,48 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
         self.destination.is_some()
     }
 
-    pub fn file(
+    fn file(
         fs: &'a F,
         target: PathBuf,
-        mode: TreeCreateMode,
+        mode: TreeBuildMode,
         existing: bool,
-    ) -> IoResult<Self> {
-        if existing && mode != TreeCreateMode::MergeOverwrite {
-            return Err(ErrorKind::AlreadyExists.into());
+    ) -> IoResult<Option<Self>> {
+        if existing {
+            match mode {
+                TreeBuildMode::MergeSkip => return Ok(None),
+                TreeBuildMode::MergeReplace => (),
+                _ => return Err(ErrorKind::AlreadyExists.into()),
+            }
         }
-        let staged = matches!(mode, TreeCreateMode::Merge | TreeCreateMode::MergeOverwrite);
-        let rename = if existing {
-            RenameMode::Replace
-        } else {
-            RenameMode::NoReplace
-        };
-        Ok(Self::new(
+        let mut stage = Self::new(
             builder::Client::Borrowed(fs),
             target,
-            staged,
-            rename,
+            mode.is_merge(),
+            mode.file_rename(),
             false,
-        ))
+        );
+        stage.skip_existing = mode == TreeBuildMode::MergeSkip;
+        Ok(Some(stage))
     }
 
-    pub fn open(fs: &'a F, target: PathBuf, mode: TreeCreateMode) -> OpResult<(Self, F::File)> {
-        let existing = matches!(mode, TreeCreateMode::Merge | TreeCreateMode::MergeOverwrite)
+    pub fn open(
+        fs: &'a F,
+        target: PathBuf,
+        mode: TreeBuildMode,
+        private: bool,
+    ) -> OpResult<Option<(Self, F::File)>> {
+        let existing = mode.is_merge()
             && overwrite_checks(fs, std::slice::from_ref(&target))
                 .next()
                 .unwrap()
                 .map_err(OpError::not_attempted)?;
-        let mut stage = Self::file(fs, target, mode, existing).map_err(OpError::not_attempted)?;
+        let Some(mut stage) =
+            Self::file(fs, target, mode, existing).map_err(OpError::not_attempted)?
+        else {
+            return Ok(None);
+        };
         let opts = OpenOptions::new().with_write(true).with_create_new(true);
-        let opts = if existing {
+        let opts = if private || mode == TreeBuildMode::MergeReplace {
             opts.with_mode(0o600)
         } else {
             opts
@@ -166,31 +231,53 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
             .pop()
             .unwrap()?;
         stage.acquire();
-        Ok((stage, file))
+        Ok(Some((stage, file)))
     }
     pub fn acquire(&mut self) {
         self.owned = self.destination.is_some();
     }
-    fn complete(&mut self, result: &OpResult<()>) {
-        self.owned = match result {
+    fn complete(&mut self, result: OpResult<()>) -> OpResult<()> {
+        self.owned = match &result {
             // After a successful exchange the staging path names the old tree.
             // Drop removes it best-effort without changing the publication result.
             Ok(()) => self.rename == RenameMode::Exchange,
             Err(error) => error.state() != FailureState::Unknown,
         };
+        if self.skip_existing {
+            return skip_collision(
+                self.client.get(),
+                self.destination.as_ref().unwrap(),
+                result,
+            );
+        }
+        result
     }
     pub fn publish(mut self) -> OpResult<()> {
+        if let Some(attrs) = self.root_attrs.take() {
+            vec_result_slots(
+                self.client.get().vset_attrs_ops_each(&[attrs
+                    .with_follow_final_symlink(false)
+                    .with_target(&self.path)]),
+                1,
+            )
+            .pop()
+            .unwrap()?;
+        }
         let Some(target) = &self.destination else {
             return Ok(());
         };
         // Once dispatched, even unwinding cannot prove the temporary name
         // still belongs to us. Re-arm cleanup only for a definite rejection.
         self.owned = false;
-        let result = rename(self.client.get(), &[(&self.path, target)], self.rename)
-            .pop()
-            .unwrap();
-        self.complete(&result);
-        result
+        let pairs = [(&self.path, target)];
+        let result = if self.directory {
+            rename(self.client.get(), &pairs, self.rename)
+        } else {
+            publish_files(self.client.get(), &pairs, self.rename)
+        }
+        .pop()
+        .unwrap();
+        self.complete(result)
     }
 }
 
@@ -211,15 +298,15 @@ impl<F: Vfsi + ?Sized> Drop for Stage<'_, F> {
 pub(super) fn write_batch<F: Vfsi + ?Sized>(
     fs: &F,
     root: &Path,
-    mode: TreeCreateMode,
-    batch: &[(usize, &PathBuf, &[u8])],
+    mode: TreeBuildMode,
+    batch: &[(usize, &PathBuf, &[u8], Option<SetAttrs>)],
     results: &mut [OpResult<()>],
 ) {
     let paths = batch
         .iter()
-        .map(|(_, p, _)| root.join(p))
+        .map(|(_, p, _, _)| root.join(p))
         .collect::<Vec<_>>();
-    let checks = if mode == TreeCreateMode::MergeOverwrite {
+    let checks = if matches!(mode, TreeBuildMode::MergeReplace | TreeBuildMode::MergeSkip) {
         Some(overwrite_checks(fs, &paths).collect::<Vec<_>>())
     } else {
         None
@@ -233,7 +320,8 @@ pub(super) fn write_batch<F: Vfsi + ?Sized>(
             .unwrap_or(Ok(false))
             .and_then(|exists| Stage::file(fs, path, mode, exists));
         match checked {
-            Ok(stage) => {
+            Ok(None) => continue,
+            Ok(Some(stage)) => {
                 stages.push(stage);
                 indices.push(j);
             }
@@ -245,14 +333,15 @@ pub(super) fn write_batch<F: Vfsi + ?Sized>(
     }
     let opens = stages
         .iter()
-        .map(|stage| {
+        .zip(&indices)
+        .map(|(stage, &j)| {
             let op = crate::OpenOp::for_positioned_io(
                 &stage.path,
                 crate::OpenFlags::WRITE | crate::OpenFlags::CREATE_NEW,
             );
             // Avoid making replacement contents more widely readable through
             // the temporary sibling or the new file's default permissions.
-            if stage.rename == RenameMode::Replace {
+            if stage.rename == RenameMode::Replace || batch[j].3.is_some() {
                 op.mode(0o600)
             } else {
                 op
@@ -275,29 +364,34 @@ pub(super) fn write_batch<F: Vfsi + ?Sized>(
     for (&j, outcome) in indices.iter().zip(writes) {
         results[batch[j].0] = outcome;
     }
-    for rename in [RenameMode::NoReplace, RenameMode::Replace] {
-        let ready = stages
+    finish::attributes(
+        fs,
+        stages
             .iter()
-            .enumerate()
-            .filter_map(|(i, stage)| {
-                (stage.owned && stage.rename == rename && results[batch[indices[i]].0].is_ok())
-                    .then_some(i)
-            })
-            .collect::<Vec<_>>();
-        if ready.is_empty() {
-            continue;
-        }
-        for &i in &ready {
-            stages[i].owned = false;
-        }
-        let pairs = ready
-            .iter()
-            .map(|&i| (&stages[i].path, stages[i].destination.as_ref().unwrap()))
-            .collect::<Vec<_>>();
-        let outcomes = self::rename(fs, &pairs, rename);
-        for (i, outcome) in ready.into_iter().zip(outcomes) {
-            stages[i].complete(&outcome);
-            results[batch[indices[i]].0] = outcome;
-        }
+            .zip(&indices)
+            .filter_map(|(stage, &j)| batch[j].3.map(|a| (batch[j].0, stage.path.as_path(), a))),
+        results,
+    );
+    if !mode.is_merge() {
+        return;
+    }
+    let ready = stages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, stage)| (stage.owned && results[batch[indices[i]].0].is_ok()).then_some(i))
+        .collect::<Vec<_>>();
+    if ready.is_empty() {
+        return;
+    }
+    for &i in &ready {
+        stages[i].owned = false;
+    }
+    let pairs = ready
+        .iter()
+        .map(|&i| (&stages[i].path, stages[i].destination.as_ref().unwrap()))
+        .collect::<Vec<_>>();
+    let outcomes = publish_files(fs, &pairs, mode.file_rename());
+    for (i, outcome) in ready.into_iter().zip(outcomes) {
+        results[batch[indices[i]].0] = stages[i].complete(outcome);
     }
 }

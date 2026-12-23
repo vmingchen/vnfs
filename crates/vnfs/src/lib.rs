@@ -105,7 +105,7 @@ pub mod files {
 /// Use [`directory::ListDirOptions`] to also set limits or require fields.
 ///
 /// Write a tree with [`VfsiExt::build_tree`] or [`VfsiExt::tree_builder`].
-/// [`directory::TreeOptions`] selects the [`directory::TreeCreateMode`] and limits.
+/// [`directory::TreeOptions`] selects the [`directory::TreeBuildMode`] and limits.
 #[doc = include_str!("guides/create_tree.md")]
 #[cfg_attr(
     feature = "nfs",
@@ -117,7 +117,7 @@ pub mod directory {
     pub use vfsi_core::api::{
         AttrsOptions, CreateDirOp, CursorListing, DepthLimit, DirHandle, DirectoryCursor,
         DirectoryListing, DirectoryPage, ListDirControl, ListDirOptions, RemoveMode, RemoveOptions,
-        RenameMode, SetAttrs, SetAttrsOp, TraversalCompletion, TreeBuilder, TreeCreateMode,
+        RenameMode, SetAttrs, SetAttrsOp, TraversalCompletion, TreeBuildMode, TreeBuilder,
         TreeEntry, TreeOptions, WalkControl, WalkEvent, WalkEventKind, WalkOptions,
     };
     pub use vfsi_core::{

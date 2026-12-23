@@ -5,6 +5,21 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Support final file, directory and root metadata, symbolic links, hard links
+  and native Unix names in TreeBuilder. Add copy_files_between for bounded
+  transfers of regular files between two clients.
+
+- Remove `TreeBuilder::add_rename` and `TreeEntry::rename`. Use `add_copy` or
+  `TreeEntry::copy` to retain the source, or `VfsiExt::vrename` for separate moves.
+
+- Publish completed `MergeStrict` and `MergeSkip` writes and copies on NFS
+  exports supporting hard links.
+
+- Rename Rust `TreeCreateMode` to `TreeBuildMode` and default `Merge` to
+  `MergeStrict`. Use `MergeReplace` in place of `MergeOverwrite` to publish
+  files by replacing rename, including copies. `MergeSkip` leaves existing
+  regular files untouched.
+
 - Replace `tree_writer`, `TreeWriter` and `TreeFile` with
   `tree_builder(root).add_stream(path, reader).add_writer(path2, producer).build()`.
   Streams and producers run immediately. Use `status()` for early failure

@@ -1,7 +1,7 @@
 #![cfg(all(feature = "auto", target_os = "linux"))]
 
 use vnfs::ScalarExt;
-use vnfs::directory::{TreeCreateMode, TreeEntry, TreeOptions};
+use vnfs::directory::{TreeBuildMode, TreeEntry, TreeOptions};
 use vnfs::error::ErrorKind;
 use vnfs::files::Vfsi;
 use vnfs::files::VfsiExt;
@@ -16,7 +16,7 @@ fn builder_publishes_the_complete_tree_at_build() {
     fs.build_tree("source", [TreeEntry::file("data", b"sample")])
         .unwrap();
 
-    let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
+    let options = TreeOptions::new().with_mode(TreeBuildMode::Atomic);
     let tree = fs
         .tree_builder("release")
         .with_options(options)
@@ -234,7 +234,7 @@ fn existing_root_is_not_overwritten_or_cleaned_up_even_if_it_is_a_symlink() {
         assert!(
             client
                 .tree_builder(root)
-                .with_mode(TreeCreateMode::Fresh)
+                .with_mode(TreeBuildMode::Fresh)
                 .add_file("keep", b"replacement")
                 .build()
                 .is_err()
@@ -260,13 +260,13 @@ fn empty_tree_and_missing_root_parent_have_explicit_semantics() {
     let client = Posix::new(temp.path()).unwrap();
     client
         .tree_builder("/empty")
-        .with_mode(TreeCreateMode::Fresh)
+        .with_mode(TreeBuildMode::Fresh)
         .build()
         .unwrap();
     assert!(client.list("/empty").unwrap().is_empty());
     let error = client
         .tree_builder("/missing/root")
-        .with_mode(TreeCreateMode::Fresh)
+        .with_mode(TreeBuildMode::Fresh)
         .add_file("f", b"payload")
         .build()
         .unwrap_err();
@@ -370,7 +370,7 @@ fn routed_client_supports_the_same_builder_and_directory_preflight() {
 }
 
 #[test]
-fn plan_defers_io_and_copies_before_consuming_source() {
+fn plan_defers_io_and_reuses_copy_source() {
     let temp = tempfile::tempdir().unwrap();
     let fs = Posix::new(temp.path()).unwrap();
     fs.write("/source", b"original").unwrap();
@@ -379,10 +379,9 @@ fn plan_defers_io_and_copies_before_consuming_source() {
         .tree_builder("report")
         .with_options(
             TreeOptions::new()
-                .with_mode(TreeCreateMode::Fresh)
+                .with_mode(TreeBuildMode::Fresh)
                 .with_batch_size(std::num::NonZeroUsize::MIN),
         )
-        .add_rename("moved", "/source")
         .add_copy("docs/a", "/source")
         .add_reader("notes", &mut input);
     plan.push(TreeEntry::copy("docs/b", "/source"));
@@ -390,26 +389,16 @@ fn plan_defers_io_and_copies_before_consuming_source() {
     assert!(temp.path().join("source").exists());
     plan.build().unwrap();
     assert!(input.is_empty());
-    assert!(!temp.path().join("source").exists());
+    assert_eq!(fs.read("source").unwrap(), b"original");
     assert_eq!(
-        fs.vread(&[
-            "report/docs/a",
-            "report/docs/b",
-            "report/moved",
-            "report/notes"
-        ])
-        .unwrap(),
-        [
-            b"original".to_vec(),
-            b"original".to_vec(),
-            b"original".to_vec(),
-            b"abc".to_vec()
-        ]
+        fs.vread(&["report/docs/a", "report/docs/b", "report/notes"])
+            .unwrap(),
+        [b"original".to_vec(), b"original".to_vec(), b"abc".to_vec()]
     );
 }
 
 #[test]
-fn failed_copy_keeps_source_and_staged_rename_never_starts() {
+fn failed_copy_preserves_source_for_staged_retry() {
     let temp = tempfile::tempdir().unwrap();
     let fs = Posix::new(temp.path()).unwrap();
     fs.write("source", b"source").unwrap();
@@ -418,20 +407,17 @@ fn failed_copy_keeps_source_and_staged_rename_never_starts() {
     let e = fs
         .tree_builder("existing")
         .add_copy("target", "source")
-        .add_rename("moved", "source")
         .build()
         .unwrap_err();
     assert_eq!(e.index(), Some(0));
     assert_eq!(fs.read("existing/target").unwrap(), b"keep");
-    for mode in [TreeCreateMode::Atomic, TreeCreateMode::Replace] {
-        assert!(
-            fs.tree_builder("out")
-                .with_mode(mode)
-                .add_rename("target", "source")
-                .build()
-                .is_err()
-        );
-        assert!(!temp.path().join("out").exists());
+    for mode in [TreeBuildMode::Atomic, TreeBuildMode::Replace] {
+        fs.tree_builder("out")
+            .with_mode(mode)
+            .add_copy("target", "source")
+            .build()
+            .unwrap();
+        assert_eq!(fs.read("out/target").unwrap(), b"source");
     }
     assert_eq!(fs.read("source").unwrap(), b"source");
 }
@@ -444,12 +430,12 @@ fn abandoned_and_invalid_plans_preserve_existing_tree() {
     fs.write("out/data", b"keep").unwrap();
     drop(
         fs.tree_builder("out")
-            .with_mode(TreeCreateMode::Replace)
+            .with_mode(TreeBuildMode::Replace)
             .add_empty_file("data"),
     );
     assert!(
         fs.tree_builder("out")
-            .with_mode(TreeCreateMode::Replace)
+            .with_mode(TreeBuildMode::Replace)
             .add_copy("copy", "out/data")
             .build()
             .is_err()
@@ -463,7 +449,7 @@ fn immediate_entries_preserve_deferred_sources_and_share_limits() {
     let fs = Posix::new(dir.path()).unwrap();
     fs.mkdir("report").unwrap();
     fs.write("report/source", b"keep").unwrap();
-    for mode in [TreeCreateMode::Replace, TreeCreateMode::MergeOverwrite] {
+    for mode in [TreeBuildMode::Replace, TreeBuildMode::MergeReplace] {
         let plan = fs
             .tree_builder("report")
             .with_mode(mode)
@@ -476,7 +462,7 @@ fn immediate_entries_preserve_deferred_sources_and_share_limits() {
         .tree_builder("new")
         .with_options(
             TreeOptions::new()
-                .with_mode(TreeCreateMode::Atomic)
+                .with_mode(TreeBuildMode::Atomic)
                 .with_max_bytes(4),
         )
         .add_file("queued", b"ab")
@@ -525,7 +511,7 @@ fn preflight_errors_belong_to_the_queued_transfer() {
     for source in ["out/original", "missing"] {
         let plan = fs
             .tree_builder("out")
-            .with_mode(TreeCreateMode::Replace)
+            .with_mode(TreeBuildMode::Replace)
             .add_directory("docs")
             .add_copy("docs/data", source)
             .add_writer("later", |_| panic!("preflight must fail first"));
@@ -546,7 +532,7 @@ fn streams_cannot_spend_bytes_reserved_for_copies() {
         .tree_builder("out")
         .with_options(
             TreeOptions::new()
-                .with_mode(TreeCreateMode::MergeOverwrite)
+                .with_mode(TreeBuildMode::MergeReplace)
                 .with_max_bytes(4),
         )
         .add_copy("copy", "source")
@@ -566,7 +552,7 @@ fn immediate_writers_reserve_new_transfers_once_per_group() {
             .tree_builder(&root)
             .with_options(
                 TreeOptions::new()
-                    .with_mode(TreeCreateMode::Atomic)
+                    .with_mode(TreeBuildMode::Atomic)
                     .with_max_bytes(limit),
             )
             .add_stream("first", &b"a"[..])
@@ -582,4 +568,324 @@ fn immediate_writers_reserve_new_transfers_once_per_group() {
             assert_eq!(fs.read(format!("{root}/copy")).unwrap(), b"123");
         }
     }
+}
+
+#[test]
+fn merge_policies_cover_copies_and_unrelated_files() {
+    for mode in [
+        TreeBuildMode::MergeStrict,
+        TreeBuildMode::MergeReplace,
+        TreeBuildMode::MergeSkip,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let fs = Posix::new(temp.path()).unwrap();
+        fs.mkdir("out").unwrap();
+        for name in ["out/copy", "out/keep"] {
+            fs.write(name, b"old").unwrap();
+        }
+        fs.write("source", b"new").unwrap();
+        let results = fs
+            .build_tree_each_with(
+                "out",
+                [
+                    TreeEntry::copy("copy", "source"),
+                    TreeEntry::copy("new-copy", "source"),
+                ],
+                TreeOptions::new().with_mode(mode),
+            )
+            .unwrap();
+        for (i, result) in results.into_iter().enumerate() {
+            if i == 0 && mode == TreeBuildMode::MergeStrict {
+                assert_eq!(result.unwrap_err().cause().kind(), ErrorKind::AlreadyExists);
+            } else {
+                result.unwrap();
+            }
+        }
+        let replaced = mode == TreeBuildMode::MergeReplace;
+        assert_eq!(
+            fs.read("out/copy").unwrap(),
+            if replaced { b"new" } else { b"old" }
+        );
+        for path in ["out/new-copy", "source"] {
+            assert_eq!(fs.read(path).unwrap(), b"new");
+        }
+        assert_eq!(fs.read("out/keep").unwrap(), b"old");
+        assert_eq!(fs.list("out").unwrap().len(), 3);
+    }
+}
+
+#[test]
+fn merge_skip_avoids_consuming_inputs_and_handles_late_conflicts() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    fs.mkdir("out").unwrap();
+    for name in ["file", "reader", "stream", "writer", "done"] {
+        fs.write(format!("out/{name}"), b"old").unwrap();
+    }
+    let mut reader = std::io::Cursor::new(b"data");
+    let mut stream = std::io::Cursor::new(b"more");
+    fs.tree_builder("out")
+        .with_mode(TreeBuildMode::MergeSkip)
+        .add_file("file", b"new")
+        .add_reader("reader", &mut reader)
+        .add_copy("done", "missing-source")
+        .add_stream("stream", &mut stream)
+        .add_writer("writer", |_| panic!("skipped producer"))
+        .add_writer("race", |out| {
+            fs.write("out/race", b"winner")?;
+            out.write_all(b"loser")
+        })
+        .add_file("nested/new", b"new")
+        .build()
+        .unwrap();
+    assert_eq!((reader.position(), stream.position()), (0, 0));
+    for name in ["file", "reader", "stream", "writer", "done"] {
+        assert_eq!(fs.read(format!("out/{name}")).unwrap(), b"old");
+    }
+    assert_eq!(fs.read("out/race").unwrap(), b"winner");
+    assert_eq!(fs.read("out/nested/new").unwrap(), b"new");
+    assert_eq!(fs.list("out").unwrap().len(), 7);
+}
+
+#[test]
+fn merge_skip_and_replace_reject_nonregular_targets() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    fs.mkdir("out").unwrap();
+    fs.mkdir("out/dir").unwrap();
+    fs.write("src", b"keep").unwrap();
+    std::os::unix::fs::symlink("../src", temp.path().join("out/link")).unwrap();
+    for mode in [TreeBuildMode::MergeSkip, TreeBuildMode::MergeReplace] {
+        for path in ["link", "dir"] {
+            let tree = || fs.tree_builder("out").with_mode(mode);
+            assert!(tree().add_copy(path, "src").build().is_err());
+            assert!(tree().add_file(path, b"bad").build().is_err());
+        }
+    }
+    assert_eq!(fs.read("src").unwrap(), b"keep");
+    assert!(temp.path().join("out/link").is_symlink());
+}
+
+#[test]
+fn metadata_and_links_are_finalized_after_data() {
+    use std::os::unix::fs::MetadataExt;
+    use vnfs::directory::{Permissions, SetAttrs};
+    let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    for mode in [
+        TreeBuildMode::Fresh,
+        TreeBuildMode::Atomic,
+        TreeBuildMode::MergeStrict,
+        TreeBuildMode::MergeReplace,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let fs = Posix::new(temp.path()).unwrap();
+        fs.write("source", b"copy").unwrap();
+        let attrs = |mode| {
+            SetAttrs::new()
+                .permissions(Permissions::from_mode(mode))
+                .modified(stamp)
+        };
+        fs.tree_builder("out")
+            .with_options(
+                TreeOptions::new()
+                    .with_mode(mode)
+                    .with_root_attrs(attrs(0o750)),
+            )
+            .add_hard_link("alias", "sub/tool")
+            .add_symlink("sub/link", "../missing")
+            .add_entry(TreeEntry::copy("sub/tool", "source").with_attrs(attrs(0o751)))
+            .add_entry(TreeEntry::file("sub/bytes", b"data").with_attrs(attrs(0o640)))
+            .add_entry(TreeEntry::reader("sub/read", &b"data"[..]).with_attrs(attrs(0o600)))
+            .add_entry(TreeEntry::dir("sub").with_attrs(attrs(0o550)))
+            .build()
+            .unwrap();
+        let root = temp.path().join("out");
+        let meta = |p: &str| std::fs::metadata(root.join(p)).unwrap();
+        for (path, mode) in [
+            ("", 0o750),
+            ("sub/tool", 0o751),
+            ("sub/bytes", 0o640),
+            ("sub/read", 0o600),
+            ("sub", 0o550),
+        ] {
+            let m = meta(path);
+            assert_eq!(m.mode() & 0o777, mode);
+            assert_eq!(m.modified().unwrap(), stamp);
+        }
+        assert_eq!(meta("alias").ino(), meta("sub/tool").ino());
+        assert_eq!(
+            std::fs::read_link(root.join("sub/link")).unwrap(),
+            std::path::Path::new("../missing")
+        );
+        fs.chmod("out/sub", Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[test]
+fn native_names_and_portable_validation() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    for path in ["a:b", "dot.", "space ", "literal\\name", "literal\\\\name"] {
+        fs.tree_builder("out").add_file(path, b"x").build().unwrap();
+        assert_eq!(fs.read(format!("out/{path}")).unwrap(), b"x");
+        assert!(
+            fs.tree_builder("portable")
+                .with_options(TreeOptions::new().with_portable_names(true))
+                .add_file(path, b"x")
+                .build()
+                .is_err()
+        );
+    }
+    for path in ["a/./b", "a//b", "a/../b"] {
+        assert!(
+            fs.tree_builder("other")
+                .add_file(path, b"")
+                .build()
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn invalid_links_and_truncation_cannot_clear_replace_root() {
+    use vnfs::directory::SetAttrs;
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    fs.mkdir("out").unwrap();
+    fs.write("out/keep", b"keep").unwrap();
+    for entry in [
+        TreeEntry::hard_link("alias", "../outside"),
+        TreeEntry::hard_link("alias", "missing"),
+        TreeEntry::symlink("alias", ""),
+        TreeEntry::file("data", b"x").with_attrs(SetAttrs::new().len(10)),
+    ] {
+        assert!(
+            fs.tree_builder("out")
+                .with_mode(TreeBuildMode::Replace)
+                .add_entry(entry)
+                .build()
+                .is_err()
+        );
+        assert_eq!(fs.read("out/keep").unwrap(), b"keep");
+    }
+    assert!(
+        fs.tree_builder("out")
+            .add_symlink("dir", "..")
+            .add_file("dir/leak", b"x")
+            .build()
+            .is_err()
+    );
+    assert!(!temp.path().join("leak").exists());
+}
+
+#[test]
+fn copy_rejects_symlink_substituted_after_preflight() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    fs.write("source", b"old").unwrap();
+    fs.write("secret", b"hidden").unwrap();
+    let plan = fs
+        .tree_builder("out")
+        .add_copy("copy", "source")
+        .add_reader("trigger", std::io::empty());
+    // A deferred reader runs between source validation and copy dispatch.
+    struct Swap(std::path::PathBuf);
+    impl std::io::Read for Swap {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            std::fs::remove_file(&self.0)?;
+            std::os::unix::fs::symlink("secret", &self.0)?;
+            Ok(0)
+        }
+    }
+    assert!(
+        plan.add_reader("swap", Swap(temp.path().join("source")))
+            .build()
+            .is_err()
+    );
+    assert!(!temp.path().join("out/copy").exists());
+    assert_eq!(fs.read("secret").unwrap(), b"hidden");
+}
+
+#[test]
+fn link_validation_precedes_immediate_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    let plan = fs
+        .tree_builder("out")
+        .with_options(TreeOptions::new().with_max_path_bytes(6))
+        .add_symlink("link", "abc")
+        .add_writer("x", |_| panic!("budget must cover the link target"));
+    assert!(plan.build().is_err());
+    assert!(
+        fs.tree_builder("out")
+            .with_mode(TreeBuildMode::MergeSkip)
+            .add_file("primary", b"x")
+            .add_hard_link("alias", "primary")
+            .build()
+            .is_err()
+    );
+    assert!(!temp.path().join("out").exists());
+}
+
+#[test]
+fn immediate_stream_respects_declared_private_parent_until_finalization() {
+    use std::os::unix::fs::MetadataExt;
+    use vnfs::directory::{Permissions, SetAttrs};
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    let dir = temp.path().join("out/private");
+    let plan = fs
+        .tree_builder("out")
+        .add_entry(
+            TreeEntry::dir("private")
+                .with_attrs(SetAttrs::new().permissions(Permissions::from_mode(0o750))),
+        )
+        .add_stream("private/data", &b"body"[..]);
+    assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o077, 0);
+    plan.build().unwrap();
+    assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o750);
+}
+
+#[test]
+fn merge_link_conflicts_preserve_existing_referents() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    fs.tree_builder("out")
+        .add_file("name", b"old")
+        .add_hard_link("saved", "name")
+        .build()
+        .unwrap();
+    fs.tree_builder("out")
+        .with_mode(TreeBuildMode::MergeSkip)
+        .add_symlink("name", "missing")
+        .build()
+        .unwrap();
+    assert_eq!(fs.read("out/name").unwrap(), b"old");
+    fs.tree_builder("out")
+        .with_mode(TreeBuildMode::MergeReplace)
+        .add_symlink("name", "missing")
+        .build()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_link(temp.path().join("out/name")).unwrap(),
+        std::path::Path::new("missing")
+    );
+    assert_eq!(fs.read("out/saved").unwrap(), b"old");
+}
+
+#[test]
+fn forward_hard_link_reports_primary_failure_without_linking_existing_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    fs.mkdir("out").unwrap();
+    fs.write("out/existing", b"original").unwrap();
+    let err = fs
+        .tree_builder("out")
+        .add_hard_link("alias", "existing")
+        .add_file("existing", b"replacement")
+        .build()
+        .unwrap_err();
+    assert_eq!(err.cause().kind(), ErrorKind::AlreadyExists);
+    assert!(!temp.path().join("out/alias").exists());
+    assert_eq!(fs.read("out/existing").unwrap(), b"original");
 }

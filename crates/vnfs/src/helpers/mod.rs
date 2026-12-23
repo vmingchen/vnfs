@@ -14,8 +14,8 @@ mod tree;
 mod transfer;
 pub use transfer::{
     CopyLayout, Existing, TransferOptions, TransferProgress, TransferSummary, UnsupportedEntry,
-    copy_items, copy_items_with_progress, copy_tree, copy_tree_with_progress, move_items,
-    move_items_with_progress,
+    copy_files_between, copy_items, copy_items_with_progress, copy_tree, copy_tree_with_progress,
+    move_items, move_items_with_progress,
 };
 mod stats;
 pub use stats::{TreeStats, tree_stats};

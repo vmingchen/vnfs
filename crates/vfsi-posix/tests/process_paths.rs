@@ -79,11 +79,11 @@ fn process_paths_follow_cwd_and_kernel_component_order() -> Result<(), Box<dyn s
 
 #[test]
 fn standalone_tree_uses_absolute_root_without_client() {
-    use posix::api::{TreeCreateMode, TreeEntry, TreeOptions};
+    use posix::api::{TreeBuildMode, TreeEntry, TreeOptions};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("report");
     posix::tree_builder(&root)
-        .with_mode(TreeCreateMode::Fresh)
+        .with_mode(TreeBuildMode::Fresh)
         .add_file("docs/title", b"Summary")
         .build()
         .unwrap();
@@ -92,7 +92,7 @@ fn standalone_tree_uses_absolute_root_without_client() {
     posix::build_tree_with(
         &copy,
         [TreeEntry::copy("title", root.join("docs/title"))],
-        TreeOptions::new().with_mode(TreeCreateMode::Fresh),
+        TreeOptions::new().with_mode(TreeBuildMode::Fresh),
     )
     .unwrap();
     assert_eq!(fs::read(copy.join("title")).unwrap(), b"Summary");
@@ -100,11 +100,11 @@ fn standalone_tree_uses_absolute_root_without_client() {
 
 #[test]
 fn standalone_streams_release_borrowed_inputs_before_build() {
-    use posix::api::TreeCreateMode;
+    use posix::api::TreeBuildMode;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("report");
     let mut plan = posix::tree_builder(&root)
-        .with_mode(TreeCreateMode::Fresh)
+        .with_mode(TreeBuildMode::Fresh)
         .add_file("docs/title", b"queued");
     for n in 0..3 {
         let value = format!("row {n}");

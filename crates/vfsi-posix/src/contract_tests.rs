@@ -384,6 +384,18 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn build_tree_copy_contracts() {
+        use vfsi_sync::test_support;
+        let (_sources, backend) = fs("tree-sources");
+        test_support::public_tree_sources(&FsClient::new(backend));
+        let (_atomic, backend) = fs("tree-atomic");
+        test_support::public_atomic_trees(&FsClient::new(backend));
+        let (_retry, backend) = fs("tree-retry");
+        test_support::public_tree_retries(&FsClient::new(backend));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn build_tree_replace_uses_directory_exchange() {
         let (root, backend) = fs("replace-exchange");
         vfsi_sync::test_support::public_tree_exchange(&FsClient::new(backend), &root.0);
