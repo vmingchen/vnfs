@@ -389,18 +389,49 @@ fn check_dir(fs: &(impl Vfsi + ?Sized), path: &Path) -> IoResult<()> {
         Err(ErrorKind::NotADirectory.into())
     }
 }
+fn already_exists(error: &OpError) -> bool {
+    error.state() == crate::FailureState::Failed && error.cause().kind() == ErrorKind::AlreadyExists
+}
+
+// A failed mkdir only permits reuse after checking the final component
+// without following symlinks. Batch sibling checks and retain slot order.
+fn check_reused_dirs(
+    fs: &(impl Vfsi + ?Sized),
+    paths: &[PathBuf],
+    outcomes: &mut [crate::OpResult<()>],
+) {
+    let existing: Vec<_> = paths
+        .iter()
+        .zip(outcomes.iter())
+        .filter_map(|(path, result)| result.as_ref().is_err_and(already_exists).then_some(path))
+        .collect();
+    if existing.is_empty() {
+        return;
+    }
+    let options = crate::api::AttrsOptions::nofollow(crate::api::Attributes::MODE);
+    let checks =
+        crate::internal::vec_result_slots(fs.vattrs_each(&existing, options), existing.len());
+    let conflicts = outcomes
+        .iter_mut()
+        .filter(|result| result.as_ref().is_err_and(already_exists));
+    for (result, check) in conflicts.zip(checks) {
+        // mkdir was attempted and definitively failed. A later lookup cannot
+        // turn it into a not-attempted or ambiguous mutation.
+        *result = match check {
+            Ok(attrs) if attrs.is_dir() => Ok(()),
+            Ok(_) => Err(OpError::failed(ErrorKind::NotADirectory.into(), None)),
+            Err(e) => Err(OpError::failed(e.into_cause(), None)),
+        };
+    }
+}
+
 fn directory_result(
     fs: &(impl Vfsi + ?Sized),
     path: &Path,
     outcome: crate::OpResult<()>,
 ) -> crate::OpResult<()> {
     match outcome {
-        Err(e)
-            if e.state() == crate::FailureState::Failed
-                && e.cause().kind() == ErrorKind::AlreadyExists =>
-        {
-            check_dir(fs, path).map_err(|e| OpError::failed(e, None))
-        }
+        Err(e) if already_exists(&e) => check_dir(fs, path).map_err(|e| OpError::failed(e, None)),
         other => other,
     }
 }
@@ -410,7 +441,7 @@ fn overwrite_checks(
     fs: &(impl Vfsi + ?Sized),
     paths: &[PathBuf],
 ) -> impl Iterator<Item = IoResult<bool>> {
-    let options = crate::api::AttrsOptions::nofollow(crate::api::Attributes::stat());
+    let options = crate::api::AttrsOptions::nofollow(crate::api::Attributes::MODE);
     crate::internal::vec_result_slots(fs.vattrs_each(paths, options), paths.len())
         .into_iter()
         .map(|reply| match reply {
@@ -661,13 +692,12 @@ fn execute<'a, F: Vfsi + ?Sized>(
                     crate::api::CreateDirOp::new(path, if private { 0o700 } else { 0o777 })
                 })
                 .collect::<Vec<_>>();
-            let outcomes = crate::internal::vec_result_slots(fs.vmkdir_ops_each(&ops), paths.len());
-            for ((&(path, _), full), outcome) in batch.iter().zip(&paths).zip(outcomes) {
-                let result = if budget.mode == TreeBuildMode::Fresh && started.is_none() {
-                    outcome
-                } else {
-                    directory_result(fs, full, outcome)
-                };
+            let mut outcomes =
+                crate::internal::vec_result_slots(fs.vmkdir_ops_each(&ops), paths.len());
+            if budget.mode != TreeBuildMode::Fresh || started.is_some() {
+                check_reused_dirs(fs, &paths, &mut outcomes);
+            }
+            for (&(path, _), result) in batch.iter().zip(outcomes) {
                 if let Err(mut e) = result {
                     blocked.insert(path, share_op_cause(&mut e));
                     if let Some(&i) = names.get(path) {

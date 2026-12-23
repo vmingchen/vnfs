@@ -100,6 +100,13 @@ is reported in declaration order. Independent entries may still succeed.
 | `Atomic` | Stage the whole tree beside an absent root. A single no-replace rename publishes the tree. |
 | `Replace` | On exchange-capable backends, stage and swap the whole tree. Otherwise clear the root immediately and write directly. |
 
+When merging, the builder checks existing sibling directories together
+without following final symlinks. A file or link in place of a directory
+blocks its descendants. Independent subtrees can still succeed.
+To preserve metadata, use `TreeEntry::with_attrs` on files and directories
+and `TreeOptions::with_root_attrs` on the root. Directory metadata is applied
+after children so creating them does not change the final timestamps.
+
 **Standard NFS.** For a new tree under an existing parent, `Fresh` avoids
 staging. For an existing tree, `MergeStrict` and `MergeSkip` write or copy
 into a temporary sibling, then publish the complete file with NFS `LINK`.

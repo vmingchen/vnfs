@@ -965,3 +965,41 @@ fn overwrite_rejects_links_special_files_and_overlapping_sources() {
     assert!(plan().add_symlink("data", "other").build().is_err());
     assert_eq!(fs.read("out/data").unwrap(), b"protected");
 }
+
+#[test]
+fn reused_sibling_directories_reject_links_and_files_without_blocking_peers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let client = Posix::new(tmp.path()).unwrap();
+    client
+        .build_tree(
+            "out",
+            [
+                TreeEntry::dir("left"),
+                TreeEntry::dir("right"),
+                TreeEntry::dir("protected"),
+                TreeEntry::file("occupied", b"original"),
+                TreeEntry::symlink("alias", "protected"),
+            ],
+        )
+        .unwrap();
+    let err = client
+        .tree_builder("out")
+        .with_mode(TreeBuildMode::MergeOverwrite)
+        .add_file("left/a", b"left")
+        .add_file("alias/a", b"wrong")
+        .add_file("occupied/a", b"wrong")
+        .add_file("fresh/a", b"fresh")
+        .add_file("right/a", b"right")
+        .build()
+        .unwrap_err();
+    assert_eq!(err.index(), Some(1));
+    assert_eq!(err.cause().kind(), ErrorKind::NotADirectory);
+    for name in ["left", "fresh", "right"] {
+        assert_eq!(
+            client.read(format!("out/{name}/a")).unwrap(),
+            name.as_bytes()
+        );
+    }
+    assert_eq!(client.read("out/occupied").unwrap(), b"original");
+    assert!(client.list("out/protected").unwrap().is_empty());
+}
