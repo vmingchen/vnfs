@@ -46,11 +46,6 @@ fn regular_len(attrs: crate::Attrs) -> IoResult<u64> {
         .ok_or_else(|| invalid_reply("tree source has no size"))
 }
 
-pub(super) fn source_len(fs: &(impl Vfsi + ?Sized), source: &Path) -> IoResult<u64> {
-    validate_source(source)?;
-    regular_len(fs.attrs_nofollow(source)?)
-}
-
 // Check source metadata before setup, especially before destructive Replace.
 // Only use relative output keys here to avoid duplicating large root prefixes.
 pub(super) fn preflight(
@@ -59,7 +54,7 @@ pub(super) fn preflight(
     entries: &[TreeEntry<'_>],
     results: &mut [OpResult<()>],
     budget: &mut TreeOptions,
-) -> IoResult<()> {
+) -> Result<(), (usize, Error)> {
     if !entries.iter().any(|e| e.kind.source().is_some()) {
         return Ok(());
     }
@@ -91,9 +86,12 @@ pub(super) fn preflight(
                 TreeCreateMode::Replace | TreeCreateMode::MergeOverwrite
             )
         {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "tree source overlaps a destructive destination",
+            return Err((
+                i,
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "tree source overlaps a destructive destination",
+                ),
             ));
         }
         if conflict
@@ -111,14 +109,16 @@ pub(super) fn preflight(
         let replies = vec_result_slots(fs.vattrs_each(&paths, options), paths.len());
         for (&(i, _), reply) in batch.iter().zip(replies) {
             match reply.map_err(OpError::into_cause).and_then(regular_len) {
-                Ok(len) => budget.bytes = budget.bytes.checked_sub(len).ok_or_else(limit)?,
+                Ok(len) => {
+                    budget.bytes = budget.bytes.checked_sub(len).ok_or_else(|| (i, limit()))?
+                }
                 Err(e)
                     if matches!(
                         budget.mode,
                         TreeCreateMode::Replace | TreeCreateMode::Atomic
                     ) =>
                 {
-                    return Err(e);
+                    return Err((i, e));
                 }
                 Err(e) => results[i] = Err(OpError::not_attempted(e)),
             }
@@ -138,7 +138,16 @@ pub(super) fn stream(
     budget: &mut TreeOptions,
     buffer: &mut Vec<u8>,
 ) -> OpResult<()> {
-    let (stage, mut file) = Stage::open(fs, target.to_owned(), budget.mode)?;
+    let (stage, file) = Stage::open(fs, target.to_owned(), budget.mode)?;
+    // Readers can unwind. Keep the same close-on-drop guard as producers.
+    let mut guard = Sink {
+        fs,
+        file: Some(file),
+        available: *budget,
+        offset: 0,
+        failed: false,
+    };
+    let file = guard.file.as_ref().unwrap();
     buffer.resize(64 * 1024, 0);
     let mut offset = 0u64;
     let progress = |n| {
@@ -164,7 +173,7 @@ pub(super) fn stream(
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => break Err(OpError::failed(e, progress(offset))),
         };
-        let ops = [WriteOp::at(&file, offset, &buffer[..n])];
+        let ops = [WriteOp::at(file, offset, &buffer[..n])];
         let options = WriteOptions::new().with_write_all(true);
         match one(fs.vwrite_ops_each(ops.as_slice(), options)) {
             Ok(output) => {
@@ -198,6 +207,7 @@ pub(super) fn stream(
             }
         }
     };
+    let mut file = guard.file.take().unwrap();
     let close = one(fs.vclose_each(std::slice::from_mut(&mut file)));
     result?;
     close.map_err(|e| {

@@ -4,8 +4,7 @@
 Use `fs.tree_builder(root)` to assemble a plan and `build()` to execute it.
 The builder infers missing directories and batches independent work. If
 you already have a manifest, pass it directly to `fs.build_tree`. Use
-`tree_writer` for a short-lived archive entry or a producer that needs
-`std::io::Write`.
+`add_stream` for a short-lived archive entry or `add_writer` for a producer.
 
 ```rust
 use vnfs::directory::TreeCreateMode;
@@ -22,8 +21,8 @@ fn report(fs: &impl Vfsi, rows: impl std::io::Read) -> VResult<()> {
 ```
 
 This creates `report/docs` automatically and leaves `report/images` empty.
-Dropping the plan before `build()` makes no destination changes. Pass a
-borrowed slice or move a byte vector into the plan. Readers must remain
+This example defers all I/O until `build()`. Pass a
+borrowed slice or move a byte vector into the plan. Deferred readers must remain
 available until execution and are consumed in bounded chunks.
 
 To include existing regular files, put the destination first. This example
@@ -61,7 +60,7 @@ is reported in declaration order. Independent entries may still succeed.
 either merge mode or publishing an atomic tree can fail with `Unsupported`,
 even after the data was written. Use `Fresh` for new trees under an existing
 parent. Consuming renames still require no-replace support. On direct NFS,
-opening a `Replace` writer clears an existing root before the first entry.
+starting I/O in `Replace` mode clears an existing root before the first entry.
 Failed writes can leave partial files.
 
 ### Batch known entries
@@ -93,36 +92,30 @@ to select a mode and limit entries, depth, path bytes and total file bytes.
 
 ### Stream entries and file contents
 
-This example publishes a new directory only after all entries succeed.
-Use `add` for an existing reader and `create_file` for a producer that
-writes chunks through `std::io::Write`.
+Use `add_reader` to defer reads until `build()`. Use `add_stream` to
+consume a reader before it expires or `add_writer` to generate bytes
+directly. These two methods run immediately and close the file for you.
 
 ```rust
-use std::io::{self, Read, Write};
-use vnfs::directory::{TreeCreateMode, TreeEntry, TreeOptions};
-use vnfs::prelude::*;
+use vnfs::{VfsiExt, VResult};
+use vnfs::directory::TreeCreateMode;
 
-fn export(fs: &impl Vfsi, data: impl Read) -> io::Result<()> {
-    let options = TreeOptions::new()
+fn unpack(fs: &impl VfsiExt, input: impl std::io::Read) -> VResult<()> {
+    fs.tree_builder("release")
         .with_mode(TreeCreateMode::Atomic)
-        .with_max_bytes(64 * 1024 * 1024);
-    let mut tree = fs.tree_writer("release", options)?;
-    tree.mkdir("logs")?;
-    tree.write("version", b"1")?;
-    tree.add(TreeEntry::reader("data.bin", data))?;
-
-    let mut file = tree.create_file("manifest")?;
-    writeln!(file, "data.bin")?;
-    file.finish()?;
-    tree.finish()
+        .add_file("version", b"1")
+        .add_stream("docs/data.bin", input)
+        .add_writer("index", |file| writeln!(file, "docs/data.bin"))
+        .build()
 }
 ```
 
-`TreeFile::finish` checks close and any per-file publication.
-`TreeWriter::finish` checks for unfinished files and publishes a staged
-tree. Neither guarantees crash durability. Dropping the writer attempts
-staging cleanup and leaves already published changes in place. If a rename
-outcome is unknown, inspect the destination before retrying.
+The first immediate entry starts destination I/O. Deferred files, copies
+and moves run at `build()`. Check `status()` to stop a loop early after an
+error. Later producers are skipped and `build()` returns the latched error.
+A failed or abandoned atomic build attempts to remove its staging tree.
+Other modes can leave visible changes. Inspect the destination after a
+lost publication reply. Success does not guarantee crash durability.
 
 Use a trusted, stable root and relative names such as `docs/index.html`.
 Validate archive paths separately. Concurrent symlink swaps can defeat

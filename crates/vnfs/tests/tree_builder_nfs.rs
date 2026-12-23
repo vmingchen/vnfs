@@ -55,11 +55,15 @@ fn tree_creation_batches_compounds_on_nfsv41_and_nfsv42() {
             .with_mode(vnfs::directory::TreeCreateMode::Fresh)
             .add_copy("nested/data", &paths[0])
             .add_reader("reader", &b"stream"[..])
+            .add_stream("nested/input", &b"short"[..])
+            .add_writer("nested/output", |f| writeln!(f, "generated"))
             .build()
             .and_then(|()| {
                 client.vread(&[
                     format!("{root}/copy/nested/data"),
                     format!("{root}/copy/reader"),
+                    format!("{root}/copy/nested/input"),
+                    format!("{root}/copy/nested/output"),
                 ])
             });
         let moved = client
@@ -78,7 +82,15 @@ fn tree_creation_batches_compounds_on_nfsv41_and_nfsv42() {
                 .collect::<Vec<_>>()
         );
         cleanup.unwrap();
-        assert_eq!(copy.unwrap(), [b"payload-0".to_vec(), b"stream".to_vec()]);
+        assert_eq!(
+            copy.unwrap(),
+            [
+                b"payload-0".to_vec(),
+                b"stream".to_vec(),
+                b"short".to_vec(),
+                b"generated\n".to_vec()
+            ]
+        );
         assert_eq!(
             moved.unwrap_err().cause().kind(),
             std::io::ErrorKind::Unsupported

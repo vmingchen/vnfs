@@ -5,6 +5,11 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Replace `tree_writer`, `TreeWriter` and `TreeFile` with
+  `tree_builder(root).add_stream(path, reader).add_writer(path2, producer).build()`.
+  Streams and producers run immediately. Use `status()` for early failure
+  detection and `build()` to complete the tree. No explicit finish calls are needed.
+
 ## 2026-12-23 — vnfs 0.0.57, VFSI 0.8.6, nfsv41-sys 0.1.29 and vfsi-c 0.3.41
 
 - Replace `helpers::TreeBuilder::new().create(fs, root)` with

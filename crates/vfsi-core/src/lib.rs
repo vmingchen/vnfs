@@ -6,7 +6,7 @@
 //!
 //! [`Vfsi`] provides native vector execution. [`VfsiExt`] adds batch helpers
 //! and traversal. Use [`VfsiExt::build_tree`] to batch [`TreeEntry`] values or
-//! [`VfsiExt::tree_writer`] to stream a tree. [`TreeCreateMode`] controls publication.
+//! [`VfsiExt::tree_builder`] to stream a tree. [`TreeCreateMode`] controls publication.
 //! Import [`ScalarExt`] explicitly for single-file operations.
 //! Portable requests, results, options, and imports live in [`api`].
 //! No filesystem backend, RPC library, or async runtime is required.
@@ -53,5 +53,5 @@ pub use types::*;
 pub mod api;
 pub use api::{
     AsTarget, CreateDirOp, DirHandle, FileHandle, ScalarExt, SetAttrs, SetAttrsOp, Target,
-    TreeBuilder, TreeCreateMode, TreeEntry, TreeFile, TreeOptions, TreeWriter, Vfsi, VfsiExt,
+    TreeBuilder, TreeCreateMode, TreeEntry, TreeOptions, Vfsi, VfsiExt,
 };

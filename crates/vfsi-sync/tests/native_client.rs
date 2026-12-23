@@ -9034,7 +9034,11 @@ fn build_tree_mode_sync_dispatch() {
     client
         .build_tree_with("out", [TreeEntry::dir("sub")], opts)
         .unwrap();
-    client.tree_writer("other", opts).unwrap().finish().unwrap();
+    client
+        .tree_builder("other")
+        .with_options(opts)
+        .build()
+        .unwrap();
     // Two staging mkdirs, one child mkdir and two no-replace publications.
     assert_eq!(calls.load(Ordering::SeqCst), 5);
 }

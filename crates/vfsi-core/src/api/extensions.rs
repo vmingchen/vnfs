@@ -78,7 +78,7 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// successful siblings, or [`Self::vread_ops`] to mix paths and ranges.
 /// Use [`Self::tree`] to collect descendants or [`Self::walk`] to visit them.
 /// To write a tree, use [`Self::build_tree`] for a manifest or [`Self::tree_builder`]
-/// to assemble a plan. Use [`Self::tree_writer`] for short-lived streams.
+/// to assemble a plan. Use [`crate::TreeBuilder::add_stream`] for short-lived streams.
 /// Import [`ScalarExt`] explicitly for individual calls such as [`ScalarExt::read`].
 ///
 /// | Form | Meaning |
@@ -114,8 +114,7 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | [`build_tree_each`](Self::build_tree_each) | Like [build_tree](Self::build_tree), with one result per original entry. |
 /// | [`build_tree_with`](Self::build_tree_with) | Create a tree with explicit destination policy and limits. |
 /// | [`build_tree_each_with`](Self::build_tree_each_with) | Apply tree options and retain results in input order. |
-/// | [`tree_builder`](Self::tree_builder) | Plan a tree incrementally, then submit all entries together. |
-/// | [`tree_writer`](Self::tree_writer) | Write entries as they arrive and finish the tree explicitly. |
+/// | [`tree_builder`](Self::tree_builder) | Combine deferred batches with immediate readers and producers. |
 ///
 /// ## Read file contents
 ///
@@ -326,7 +325,7 @@ pub trait VfsiExt: Vfsi {
     /// Independent entries can succeed even on error. See [TreeOptions](crate::TreeOptions)
     /// for path safety and limits.
     /// The manifest is consumed and planned before dispatch. Reader payloads are streamed
-    /// one at a time. Copies run before staged renames. Use [Self::tree_writer] for
+    /// one at a time. Copies run before staged renames. Use [crate::TreeBuilder::add_stream] for
     /// incremental inputs that cannot all be kept open at once.
     ///
     /// ```
@@ -417,9 +416,9 @@ pub trait VfsiExt: Vfsi {
         tree::create(self, root.as_ref(), entries, options, true)
     }
 
-    /// Plan a tree without touching the destination until [build](crate::TreeBuilder::build).
+    /// Plan a tree with optional immediate streams and a single [build](crate::TreeBuilder::build) call.
     ///
-    /// Use [Self::build_tree] for an existing manifest or [Self::tree_writer]
+    /// Use [Self::build_tree] for an existing manifest or [crate::TreeBuilder::add_stream]
     /// when a source must be consumed before the next entry becomes available.
     ///
     /// ```
@@ -435,26 +434,6 @@ pub trait VfsiExt: Vfsi {
     /// ```
     fn tree_builder(&self, root: impl AsRef<Path>) -> crate::TreeBuilder<'_, Self> {
         tree::TreeBuilder::borrowed(self, root.as_ref())
-    }
-
-    /// Write entries as they arrive and finish the tree explicitly.
-    ///
-    /// [`TreeWriter::add`](crate::TreeWriter::add) consumes one complete entry.
-    /// For incremental output, call [`TreeWriter::create_file`](crate::TreeWriter::create_file),
-    /// write the chunks and call [`TreeFile::finish`](crate::TreeFile::finish).
-    /// See [`TreeWriter`](crate::TreeWriter) for a complete example.
-    ///
-    /// Atomic requires a missing root. Only [TreeWriter::finish](crate::TreeWriter::finish)
-    /// publishes it. Dropping an unfinished writer attempts to clean up the staging tree.
-    /// Replace stages the entire directory on Linux POSIX and io_uring. Backends
-    /// without RENAME_EXCHANGE empty it immediately, before any entries are supplied.
-    /// See [TreeOptions](crate::TreeOptions) for the trusted destination requirement.
-    fn tree_writer(
-        &self,
-        root: impl AsRef<Path>,
-        options: crate::TreeOptions,
-    ) -> IoResult<crate::TreeWriter<'_, Self>> {
-        tree::TreeWriter::new(self, root.as_ref(), options)
     }
 
     // Read file contents ----------------------------------------------------------

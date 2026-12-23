@@ -1,25 +1,57 @@
 use super::*;
 use crate::{IndexedError, VResult};
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeMap};
 
-enum Client<'a, F: ?Sized> {
+pub(super) enum Client<'a, F: ?Sized> {
     Borrowed(&'a F),
     Owned(Box<F>),
 }
 
-/// A deferred tree plan. Start with [VfsiExt::tree_builder].
+impl<F: ?Sized> Client<'_, F> {
+    pub(super) fn get(&self) -> &F {
+        match self {
+            Self::Borrowed(fs) => fs,
+            Self::Owned(fs) => fs,
+        }
+    }
+}
+
+// Only streamed plans need an index before batch execution. File names
+// cannot be parents, even when their children are declared first.
+fn register(names: &mut BTreeMap<PathBuf, bool>, path: &Path, file: bool) -> IoResult<()> {
+    let key = sources::key(path);
+    if key.ancestors().skip(1).any(|p| names.get(p) == Some(&true))
+        || (file
+            && names
+                .range(key.clone()..)
+                .next()
+                .is_some_and(|(next, _)| next.starts_with(&key)))
+        || names.insert(key, file).is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// A tree plan. Start with [VfsiExt::tree_builder].
 ///
 /// Configure limits before adding entries. Missing parents are inferred.
 /// All destination names are relative to the root. Copy and rename sources
 /// use the client's namespace and must remain stable through [Self::build].
 /// Owned data and readers stay in the plan until execution. For short-lived
-/// archive entries or a producer requiring [Write], use [TreeWriter].
+/// archive entries use [Self::add_stream]. For generated output use [Self::add_writer].
 ///
-/// Dropping a plan does no destination I/O. A failed build can leave partial
-/// output unless publication is staged. See [TreeCreateMode] and [TreeOptions].
+/// Immediate streams start destination I/O before [Self::build]. Queued
+/// entries execute later, regardless of declaration order. A failed or
+/// abandoned plan attempts to discard staged output. Direct changes remain.
+/// See [TreeCreateMode] and [TreeOptions].
 #[must_use = "call build to execute the plan"]
 pub struct TreeBuilder<'a, F: Vfsi + ?Sized> {
-    client: Client<'a, F>,
+    client: Option<Client<'a, F>>,
+    stage: Option<Stage<'a, F>>,
+    buffer: Vec<u8>,
+    names: BTreeMap<PathBuf, bool>,
+    sources: HashSet<PathBuf>,
     root: PathBuf,
     entries: Vec<TreeEntry<'a>>,
     options: TreeOptions,
@@ -41,7 +73,11 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
 
     fn new(client: Client<'a, F>, root: &Path) -> Self {
         Self {
-            client,
+            client: Some(client),
+            stage: None,
+            buffer: Vec::new(),
+            names: BTreeMap::new(),
+            sources: HashSet::new(),
             root: root.to_owned(),
             entries: Vec::new(),
             options: TreeOptions::new(),
@@ -65,9 +101,14 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
         self
     }
 
-    /// Select a destination policy. Defaults to [TreeCreateMode::Merge].
+    /// Select a destination policy before streaming. Defaults to [TreeCreateMode::Merge].
     pub fn with_mode(mut self, mode: TreeCreateMode) -> Self {
+        if self.stage.is_some() {
+            self.error
+                .get_or_insert_with(|| IndexedError::unattributed(invalid()));
+        }
         self.options.mode = mode;
+        self.remaining.mode = mode;
         self
     }
 
@@ -97,6 +138,12 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
             );
             self.entries.clear();
         } else {
+            if self.stage.is_some()
+                && register(&mut self.names, &entry.path, entry.kind.is_file()).is_err()
+            {
+                self.error = Some(IndexedError::at(self.entries.len(), invalid()));
+                return;
+            }
             self.entries.push(entry);
         }
     }
@@ -141,17 +188,184 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
         self.add_entry(TreeEntry::rename(destination, source))
     }
 
-    /// Consume this plan and return one result, including close and publication errors.
-    /// Entry indices follow declaration order. Use [VfsiExt::build_tree_each_with]
-    /// for independent outcomes. Success does not guarantee crash durability.
+    /// Check for a latched error without submitting deferred entries.
+    pub fn status(&self) -> Result<(), &IndexedError> {
+        self.error.as_ref().map_or(Ok(()), Err)
+    }
+
+    /// Consume a short-lived reader now, reusing a bounded buffer.
+    /// The first stream sets up the root. In direct Replace mode this can
+    /// clear an existing tree. Queued entries still run at build time.
+    pub fn add_stream(self, path: impl Into<PathBuf>, mut reader: impl Read) -> Self {
+        self.immediate(path.into(), |fs, target, budget, buffer| {
+            stream(fs, target, &mut reader, budget, buffer).map_err(OpError::into_cause)
+        })
+    }
+
+    /// Generate a file now. The builder closes it and records any error.
+    /// Returning an error prevents publication of staged output. Use
+    /// [Self::status] to stop a loop early and [Self::build] for the final result.
+    pub fn add_writer(
+        self,
+        path: impl Into<PathBuf>,
+        produce: impl FnOnce(&mut dyn Write) -> IoResult<()>,
+    ) -> Self {
+        self.immediate(path.into(), |fs, target, budget, _| {
+            let (stage, file) =
+                Stage::open(fs, target.clone(), budget.mode).map_err(OpError::into_cause)?;
+            let mut sink = Sink {
+                fs,
+                file: Some(file),
+                available: *budget,
+                offset: 0,
+                failed: false,
+            };
+            produce(&mut sink)?;
+            sink.flush()?;
+            fs.vclose([sink.file.take().unwrap()])
+                .map_err(IndexedError::into_cause)?;
+            stage.publish().map_err(OpError::into_cause)?;
+            *budget = sink.available;
+            Ok(())
+        })
+    }
+
+    fn immediate(
+        mut self,
+        path: PathBuf,
+        write: impl FnOnce(&F, &PathBuf, &mut TreeOptions, &mut Vec<u8>) -> IoResult<()>,
+    ) -> Self {
+        if self.error.is_some() {
+            return self;
+        }
+        let mut index = self.entries.len();
+        let result = (|| {
+            validate(&path)?;
+            self.remaining.reserve(&path)?;
+            if self.stage.is_none() {
+                for (i, entry) in self.entries.iter().enumerate() {
+                    index = i;
+                    register(&mut self.names, &entry.path, entry.kind.is_file())?;
+                }
+                index = self.entries.len();
+            }
+            register(&mut self.names, &path, true)?;
+            // Reserve known sizes before an immediate write can publish. Only
+            // check declarations since the previous stream. The batch planner
+            // rechecks all sources at build time against the final manifest.
+            let pending = self
+                .entries
+                .rsplit(|e| matches!(e.kind, Kind::Streamed))
+                .next()
+                .unwrap();
+            if pending.iter().any(|e| e.kind.source().is_some()) {
+                let first = self.entries.len() - pending.len();
+                let client = match &self.stage {
+                    Some(stage) => &stage.client,
+                    None => self.client.as_ref().unwrap(),
+                };
+                let mut results = (0..pending.len()).map(|_| Ok(())).collect::<Vec<_>>();
+                if let Err((i, cause)) = sources::preflight(
+                    client.get(),
+                    &self.root,
+                    pending,
+                    &mut results,
+                    &mut self.remaining,
+                ) {
+                    index = first + i;
+                    return Err(cause);
+                }
+                for (i, outcome) in results.into_iter().enumerate() {
+                    if let Err(error) = outcome {
+                        index = first + i;
+                        return Err(error.into_cause());
+                    }
+                }
+                self.sources.extend(
+                    pending
+                        .iter()
+                        .filter_map(|entry| entry.kind.source().map(sources::key)),
+                );
+            }
+            if let Some(client) = self.client.take() {
+                self.stage = Some(Stage::root(
+                    client,
+                    &self.root,
+                    self.options.mode,
+                    self.entries
+                        .iter()
+                        .any(|e| matches!(e.kind, Kind::Rename(_))),
+                )?);
+            }
+            if !self.sources.is_empty()
+                && self.sources.contains(&sources::key(&self.root.join(&path)))
+            {
+                return Err(invalid());
+            }
+            let root = self.stage.as_ref().unwrap();
+            let fs = root.client.get();
+            let mut target = root.path.clone();
+            for part in path.parent().unwrap().components() {
+                target.push(part);
+                ensure_dir(fs, &target).map_err(OpError::into_cause)?;
+            }
+            target.push(path.file_name().unwrap());
+            let before = self.remaining.bytes;
+            write(fs, &target, &mut self.remaining, &mut self.buffer)?;
+            self.options.bytes -= before - self.remaining.bytes;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.entries.push(TreeEntry {
+                path,
+                kind: Kind::Streamed,
+            }),
+            Err(e) => {
+                let target = self.entries.get(index).map_or(&path, |entry| &entry.path);
+                self.error = Some(
+                    IndexedError::at(index, e).with_context("build_tree", self.root.join(target)),
+                );
+            }
+        }
+        self
+    }
+
+    /// Execute deferred entries and publish staged output. Returns the first
+    /// immediate failure or one batch error. Success does not imply durability.
     pub fn build(self) -> VResult<()> {
         if let Some(e) = self.error {
             return Err(e);
         }
-        let fs = match &self.client {
-            Client::Borrowed(fs) => *fs,
-            Client::Owned(fs) => fs.as_ref(),
-        };
-        fs.build_tree_with(self.root, self.entries, self.options)
+        if let Some(stage) = self.stage {
+            // The batch planner builds its own index over the full manifest.
+            drop(self.names);
+            drop(self.sources);
+            if self
+                .entries
+                .iter()
+                .any(|e| !matches!(e.kind, Kind::Streamed))
+            {
+                let count = self.entries.len();
+                crate::internal::collect_unit(
+                    execute(
+                        stage.client.get(),
+                        &self.root,
+                        self.entries,
+                        self.options,
+                        false,
+                        Some(&stage),
+                    ),
+                    count,
+                )?;
+            }
+            stage
+                .publish()
+                .map_err(|e| IndexedError::unattributed(e.into_cause()))
+        } else {
+            self.client
+                .unwrap()
+                .get()
+                .build_tree_with(self.root, self.entries, self.options)
+        }
     }
 }

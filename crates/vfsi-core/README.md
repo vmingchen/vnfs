@@ -25,7 +25,7 @@ require no-replace rename support.
 ### Destination policy
 
 Pass the same options to `build_tree_with`, `build_tree_each_with`, or
-`tree_writer`. Choose a mode according to what readers should see.
+`tree_builder(root).with_options(...)`. Choose a mode according to what readers should see.
 
 | Mode | Root | When files become visible |
 | --- | --- | --- |
@@ -39,9 +39,9 @@ Check `Capabilities::RENAME_NOREPLACE` before relying on atomic publication.
 Direct NFS and SMB lack the no-replace rename needed to publish new files
 in merge modes and whole trees in atomic mode.
 
-`Atomic` builds a temporary sibling directory. A writer publishes it only
-on successful `finish()`. A failed entry cancels publication. Dropping the
-writer attempts cleanup. Newly created ancestors can remain. Use copy
+`Atomic` builds a temporary sibling directory. The builder publishes it only
+on successful `build()`. A failed entry cancels publication. Dropping the
+builder attempts cleanup. Newly created ancestors can remain. Use copy
 instead of a consuming rename so an aborted build preserves every source.
 
 Merge modes use temporary sibling files. `MergeOverwrite` rejects links and
@@ -58,8 +58,9 @@ new identity and does not inherit the old directory's permissions or ACLs.
 If exchange fails, the operation returns the error without clearing the
 destination. Cleanup of the displaced tree is best effort. After an uncertain
 exchange, inspect both names before retrying. On backends without exchange,
-including Windows and NFS, `Replace` clears the directory immediately, even
-when opening a writer. A failure there can leave partial files.
+including Windows and NFS, `Replace` clears the directory on the first
+`add_stream` or `add_writer` call, or at `build()` if all entries are deferred.
+A failure can leave partial files.
 
 ```rust
 use vfsi_core::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt, VResult};
@@ -97,7 +98,7 @@ while independent siblings can succeed. Neither method rolls back earlier work.
 Pass an array, vector or iterator **by value**. A manifest owns its entries,
 so a reader may borrow a stream or own it. The planner collects the entries
 before running any writes. It borrows byte slices and streams one reader at a
-time through a reusable 64 KiB buffer. Use `TreeWriter::add` to supply
+time through a reusable 64 KiB buffer. Use `add_stream` to supply
 one entry at a time when an archive only allows one live reader.
 
 Destinations are relative to the tree root. Copy and rename sources are
@@ -110,11 +111,35 @@ fails, a rename of the same source is skipped so you can retry the copy.
 On Windows, use distinct names even after case folding. The planner rejects
 duplicate destinations and file/parent conflicts before clearing a tree.
 
-In merge modes, a dropped or definitively failed `TreeFile` can be restarted
-at byte zero. Reopen the same path on the writer and finish it before continuing.
-A lost publication reply blocks that writer. Inspect the destination before
-starting another writer. Replacement files request private permissions
+After a failed build, create a new plan. Replacement files request private permissions
 (`0o600` where supported). Existing permissions and ACLs are not copied.
+
+### Streaming creation
+
+Use `add_reader` to defer reads until `build()`. Use `add_stream` to
+consume a reader before it expires or `add_writer` to generate bytes
+directly. These two methods run immediately and close the file for you.
+
+```rust
+use vfsi_core::{VfsiExt, VResult};
+use vfsi_core::TreeCreateMode;
+
+fn unpack(fs: &impl VfsiExt, input: impl std::io::Read) -> VResult<()> {
+    fs.tree_builder("release")
+        .with_mode(TreeCreateMode::Atomic)
+        .add_file("version", b"1")
+        .add_stream("docs/data.bin", input)
+        .add_writer("index", |file| writeln!(file, "docs/data.bin"))
+        .build()
+}
+```
+
+The first immediate entry starts destination I/O. Deferred files, copies
+and moves run at `build()`. Check `status()` to stop a loop early after an
+error. Later producers are skipped and `build()` returns the latched error.
+A failed or abandoned atomic build attempts to remove its staging tree.
+Other modes can leave visible changes. Inspect the destination after a
+lost publication reply. Success does not guarantee crash durability.
 
 For batch retries, use `build_tree_each` to identify definitively failed entries.
 Supply fresh readers for those entries. Replaying completed files under

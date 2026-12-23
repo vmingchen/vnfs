@@ -31,7 +31,7 @@ pub(super) fn rename(
 }
 
 pub(super) struct Stage<'a, F: Vfsi + ?Sized> {
-    fs: &'a F,
+    pub(super) client: builder::Client<'a, F>,
     pub path: PathBuf,
     destination: Option<PathBuf>,
     rename: RenameMode,
@@ -40,7 +40,13 @@ pub(super) struct Stage<'a, F: Vfsi + ?Sized> {
 }
 
 impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
-    fn new(fs: &'a F, target: PathBuf, stage: bool, rename: RenameMode, directory: bool) -> Self {
+    fn new(
+        client: builder::Client<'a, F>,
+        target: PathBuf,
+        stage: bool,
+        rename: RenameMode,
+        directory: bool,
+    ) -> Self {
         let (path, destination) = if stage {
             (
                 target.with_file_name(crate::api::replace::temp_prefix()),
@@ -50,7 +56,7 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
             (target, None)
         };
         Self {
-            fs,
+            client,
             path,
             destination,
             rename,
@@ -58,12 +64,21 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
             owned: false,
         }
     }
-    pub fn root(
-        fs: &'a F,
+    pub(super) fn root(
+        client: builder::Client<'a, F>,
         root: &Path,
         mode: TreeCreateMode,
         consumes_source: bool,
     ) -> IoResult<Self> {
+        let fs = client.get();
+        if consumes_source
+            && mode == TreeCreateMode::Fresh
+            && !fs
+                .capabilities()?
+                .contains(crate::Capabilities::RENAME_NOREPLACE)
+        {
+            return Err(ErrorKind::Unsupported.into());
+        }
         let target = root.components().as_path().to_owned();
         // Linux PosixBackend (including the io_uring engine) advertises exchange.
         // Choose once, before setup. Never retry a rejected exchange by clearing the root.
@@ -96,9 +111,9 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
                 Err(e) => return Err(e.into_cause()),
             }
         }
-        let mut stage = Self::new(fs, target, staged, rename, true);
+        let mut stage = Self::new(client, target, staged, rename, true);
         setup(
-            fs,
+            stage.client.get(),
             &stage.path,
             if staged { TreeCreateMode::Atomic } else { mode },
         )?;
@@ -125,7 +140,13 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
         } else {
             RenameMode::NoReplace
         };
-        Ok(Self::new(fs, target, staged, rename, false))
+        Ok(Self::new(
+            builder::Client::Borrowed(fs),
+            target,
+            staged,
+            rename,
+            false,
+        ))
     }
 
     pub fn open(fs: &'a F, target: PathBuf, mode: TreeCreateMode) -> OpResult<(Self, F::File)> {
@@ -165,7 +186,7 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
         // Once dispatched, even unwinding cannot prove the temporary name
         // still belongs to us. Re-arm cleanup only for a definite rejection.
         self.owned = false;
-        let result = rename(self.fs, &[(&self.path, target)], self.rename)
+        let result = rename(self.client.get(), &[(&self.path, target)], self.rename)
             .pop()
             .unwrap();
         self.complete(&result);
@@ -177,9 +198,9 @@ impl<F: Vfsi + ?Sized> Drop for Stage<'_, F> {
     fn drop(&mut self) {
         if self.owned {
             if self.directory {
-                let _ = self.fs.remove_tree(&self.path);
+                let _ = self.client.get().remove_tree(&self.path);
             } else {
-                let _ = self.fs.remove_file(&self.path);
+                let _ = self.client.get().remove_file(&self.path);
             }
         }
     }

@@ -33,11 +33,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ],
             TreeOptions::new().with_mode(TreeCreateMode::Atomic),
         )?;
-        let mut writer = fs.tree_writer("release", TreeOptions::new())?;
-        // Merge publishes each entry separately. Only this step consumes the staged input.
-        writer.add(TreeEntry::rename("report", "staged"))?;
-        writer.add(TreeEntry::reader("notes", &b"ready"[..]))?;
-        writer.finish()?;
+        fs.tree_builder("release")
+            .add_rename("report", "staged")
+            .add_stream("notes", &b"ready"[..])
+            .build()?;
 
         assert_eq!(fs.attrs("release/data")?.len(), Some(1024 * 1024));
         assert_eq!(fs.read("release/assets/template")?, fs.read("template")?);

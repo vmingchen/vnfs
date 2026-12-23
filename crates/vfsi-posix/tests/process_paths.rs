@@ -97,3 +97,27 @@ fn standalone_tree_uses_absolute_root_without_client() {
     .unwrap();
     assert_eq!(fs::read(copy.join("title")).unwrap(), b"Summary");
 }
+
+#[test]
+fn standalone_streams_release_borrowed_inputs_before_build() {
+    use posix::api::TreeCreateMode;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("report");
+    let mut plan = posix::tree_builder(&root)
+        .with_mode(TreeCreateMode::Fresh)
+        .add_file("docs/title", b"queued");
+    for n in 0..3 {
+        let value = format!("row {n}");
+        let mut reader = value.as_bytes();
+        plan = plan.add_stream(format!("docs/{n}"), &mut reader);
+        plan.status().unwrap();
+        assert!(reader.is_empty());
+    }
+    assert!(!root.join("docs/title").exists());
+    plan.add_writer("docs/index", |out| writeln!(out, "rows: 3"))
+        .build()
+        .unwrap();
+    assert_eq!(fs::read(root.join("docs/title")).unwrap(), b"queued");
+    assert_eq!(fs::read(root.join("docs/index")).unwrap(), b"rows: 3\n");
+    assert_eq!(fs::read(root.join("docs/2")).unwrap(), b"row 2");
+}

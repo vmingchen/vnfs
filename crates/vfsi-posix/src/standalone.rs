@@ -6,7 +6,6 @@ pub type Local = FsClient<PosixBackend>;
 
 /// Obtain an independent handle owner without opening a directory.
 /// Use the same client for all operations on a given handle.
-/// Keep the client in a local variable when using [`VfsiExt::tree_writer`].
 /// See the [tree writing example](index.html#write-a-directory-tree).
 ///
 /// ```
@@ -156,7 +155,7 @@ pub fn vwalk_pages_each<C: Into<ListDirControl>>(
     local().vwalk_pages_each(paths, options, callback)
 }
 
-/// Plan entries relative to a local root. Only [TreeBuilder::build] performs I/O.
+/// Plan entries relative to a local root. Streams run immediately. Call [TreeBuilder::build] to complete the tree.
 pub fn tree_builder<'a>(root: impl AsRef<Path>) -> TreeBuilder<'a, crate::Local> {
     TreeBuilder::from_client(local(), root)
 }

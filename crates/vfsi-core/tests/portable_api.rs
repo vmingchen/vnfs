@@ -2816,9 +2816,13 @@ fn build_tree_mode_unknown_metadata_never_opens_files() {
             .all(|r| r.as_ref().unwrap_err().state() == FailureState::NotAttempted)
     );
     assert_eq!(fs.metadata.get(), 1);
-    let mut writer = fs.tree_writer("out", opts).unwrap();
-    assert!(writer.write("a", b"").is_err());
-    writer.finish().unwrap();
+    assert!(
+        fs.tree_builder("out")
+            .with_options(opts)
+            .add_writer("a", |_| Ok(()))
+            .build()
+            .is_err()
+    );
     assert_eq!(fs.opens.get(), 0);
 }
 
@@ -2898,27 +2902,27 @@ fn build_tree_rejects_bad_names_before_io() {
 fn build_tree_stream_close_and_limits() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
-    use std::io::Write;
-    let mut w = fs
-        .tree_writer(
-            "out",
-            TreeOptions::new().with_max_depth(1).with_max_bytes(1),
-        )
-        .unwrap();
-    assert!(w.mkdir("a/b").is_err());
-    assert!(w.write("a", b"xx").is_err());
-    let mut f = w.create_file("a").unwrap();
-    assert!(f.write_all(b"xx").is_err());
-    assert!(f.finish().is_err());
-    assert!(w.finish().is_err());
+    let plan = || {
+        fs.tree_builder("out")
+            .with_options(TreeOptions::new().with_max_depth(1).with_max_bytes(1))
+    };
+    assert!(plan().add_directory("a/b").build().is_err());
+    assert!(plan().add_file("a", b"xx").build().is_err());
+    assert!(
+        plan()
+            .add_writer("a", |f| f.write_all(b"xx"))
+            .build()
+            .is_err()
+    );
     assert_eq!(fs.closed.get(), 1);
-    let mut w = fs.tree_writer("out", TreeOptions::new()).unwrap();
-    drop(w.create_file("dropped").unwrap());
-    assert!(w.finish().is_err());
+    assert!(
+        plan()
+            .add_writer("dropped", |_| Err(Error::other("abort")))
+            .build()
+            .is_err()
+    );
     fs.shape.set(58);
-    let mut w = fs.tree_writer("out", TreeOptions::new()).unwrap();
-    assert!(w.create_file("fail-close").unwrap().finish().is_err());
-    assert!(w.finish().is_err());
+    assert!(plan().add_writer("fail-close", |_| Ok(())).build().is_err());
     assert_eq!(fs.closed.get(), 3);
 }
 
@@ -2931,7 +2935,12 @@ fn build_tree_preserves_parent_diagnostics_and_uncertainty() {
     }] {
         fs.mkdir_error
             .replace(Some(make(ErrorKind::AlreadyExists.into())));
-        assert!(fs.tree_writer("out", TreeOptions::new()).is_err());
+        assert!(
+            fs.tree_builder("out")
+                .add_stream("a", std::io::empty())
+                .build()
+                .is_err()
+        );
     }
     assert_eq!(fs.metadata.get(), 0);
     fs.mkdir_error.replace(Some(OpError::unknown(
@@ -2955,47 +2964,44 @@ fn build_tree_preserves_parent_diagnostics_and_uncertainty() {
 fn build_tree_stream_handles_short_writes_and_interruptions() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
-    use std::io::Write;
-    let mut w = fs
-        .tree_writer("out", TreeOptions::new().with_max_bytes(3))
+    fs.tree_builder("out")
+        .with_options(TreeOptions::new().with_max_bytes(3))
+        .add_writer("ok", |f| {
+            fs.shape.set(65);
+            f.write_all(b"abc")
+        })
+        .build()
         .unwrap();
-    let mut f = w.create_file("ok").unwrap();
-    fs.shape.set(65);
-    f.write_all(b"abc").unwrap();
-    f.finish().unwrap();
     assert_eq!(fs.writes.get(), 4);
-    w.finish().unwrap();
     fs.shape.set(22);
-    let mut w = fs.tree_writer("out", TreeOptions::new()).unwrap();
-    let mut f = w.create_file("partial").unwrap();
-    let err = f.write_all(b"abc").unwrap_err();
+    let err = fs
+        .tree_builder("out")
+        .add_writer("partial", |f| f.write_all(b"abc"))
+        .build()
+        .unwrap_err()
+        .into_cause();
     assert_ne!(err.kind(), ErrorKind::Interrupted);
     assert!(err.to_string().contains("interrupted"), "{err}");
     assert_eq!(fs.writes.get(), 5);
-    assert!(f.finish().is_err());
-    assert!(w.finish().is_err());
 }
 
 #[test]
-fn build_tree_writer_rejections_do_not_consume_entry_limits() {
+fn stream_failure_stops_later_producers() {
     let fs = PortableFs::default();
-    let mut w = fs
-        .tree_writer(
-            "out",
-            TreeOptions::new()
-                .with_max_entries(2)
-                .with_max_path_bytes(2),
-        )
-        .unwrap();
-    w.mkdir("a").unwrap();
-    assert!(w.mkdir("a").is_err());
-    fs.mkdir_error.replace(Some(OpError::not_attempted(
-        ErrorKind::PermissionDenied.into(),
-    )));
-    assert!(w.mkdir("b").is_err());
-    w.mkdir("b").unwrap();
-    assert!(w.mkdir("c").is_err());
-    w.finish().unwrap();
+    fs.publishing.set(true);
+    let plan = fs
+        .tree_builder("out")
+        .with_options(TreeOptions::new().with_max_entries(1))
+        .add_stream("a", std::io::empty())
+        .add_writer("b", |_| panic!("over limit"));
+    assert_eq!(plan.status().unwrap_err().index(), Some(1));
+    assert_eq!(
+        plan.add_writer("c", |_| panic!("already failed"))
+            .build()
+            .unwrap_err()
+            .index(),
+        Some(1)
+    );
 }
 
 #[test]
@@ -3098,9 +3104,12 @@ fn build_tree_atomic_cleanup_requires_definitive_ownership() {
         );
         assert_eq!(fs.publications.get(), 1);
         assert_eq!(fs.removals.borrow().len(), cleanup);
-        let mut writer = fs.tree_writer("out", TreeOptions::new()).unwrap();
-        assert!(writer.create_file("a").unwrap().finish().is_err());
-        assert!(writer.finish().is_err());
+        assert!(
+            fs.tree_builder("out")
+                .add_writer("a", |_| Ok(()))
+                .build()
+                .is_err()
+        );
         assert_eq!(fs.removals.borrow().len(), 2 * cleanup);
     }
 }
@@ -3126,15 +3135,21 @@ fn build_tree_uncertain_publication_is_not_retried_or_unlinked() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
     fs.shape.set(53);
-    let mut w = fs.tree_writer("out", TreeOptions::new()).unwrap();
-    let err = w.create_file("a").unwrap().finish().unwrap_err();
+    let err = fs
+        .tree_builder("out")
+        .add_writer("a", |_| Ok(()))
+        .add_writer("b", |_| panic!("no retry"))
+        .build()
+        .unwrap_err()
+        .into_cause();
     assert_ne!(err.kind(), ErrorKind::Interrupted);
     assert!(err.to_string().contains("publication outcome unknown"));
-    assert!(w.create_file("a").is_err());
-    assert!(w.finish().is_err());
-    let mut w = fs.tree_writer("out", TreeOptions::new()).unwrap();
-    assert!(w.add(TreeEntry::reader("a", std::io::empty())).is_err());
-    assert!(w.finish().is_err());
+    assert!(
+        fs.tree_builder("out")
+            .add_stream("a", std::io::empty())
+            .build()
+            .is_err()
+    );
     assert_eq!(fs.publications.get(), 2);
     assert!(fs.removals.borrow().is_empty());
 }
@@ -3145,20 +3160,17 @@ fn build_tree_retries_definite_close_and_rename_failures() {
         let fs = PortableFs::default();
         fs.publishing.set(true);
         fs.shape.set(shape);
-        let mut w = fs
-            .tree_writer(
-                "out",
+        let plan = || {
+            fs.tree_builder("out").with_options(
                 TreeOptions::new()
                     .with_max_entries(1)
                     .with_max_path_bytes(1),
             )
-            .unwrap();
-        assert!(w.create_file("a").unwrap().finish().is_err());
+        };
+        assert!(plan().add_writer("a", |_| Ok(())).build().is_err());
         assert_eq!(fs.removals.borrow().len(), 1);
-        assert!(w.create_file("b").is_err());
         fs.shape.set(0);
-        w.create_file("a").unwrap().finish().unwrap();
-        w.finish().unwrap();
+        plan().add_writer("a", |_| Ok(())).build().unwrap();
         assert_eq!(fs.closed.get(), 2);
         assert_eq!(fs.removals.borrow().len(), 1);
     }
@@ -3192,16 +3204,16 @@ fn build_tree_reader_unwind_blocks_atomic_finish() {
     }
     let fs = PortableFs::default();
     fs.publishing.set(true);
-    let mut w = fs
-        .tree_writer("out", TreeOptions::new().with_mode(TreeCreateMode::Atomic))
-        .unwrap();
     let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        w.add(TreeEntry::reader("broken", Broken))
+        fs.tree_builder("out")
+            .with_mode(TreeCreateMode::Atomic)
+            .add_stream("broken", Broken)
+            .build()
     }));
     assert!(err.is_err());
-    assert!(w.finish().is_err());
     assert_eq!(fs.publications.get(), 0);
     assert_eq!(fs.removals.borrow().len(), 1);
+    assert_eq!(fs.closed.get(), 1);
 }
 
 #[test]
@@ -3219,9 +3231,11 @@ fn build_tree_overwrite_uses_private_exclusive_staging() {
         opts,
     )
     .unwrap();
-    let mut w = fs.tree_writer("out", opts).unwrap();
-    w.write("c", b"ghi").unwrap();
-    w.finish().unwrap();
+    fs.tree_builder("out")
+        .with_options(opts)
+        .add_writer("c", |f| f.write_all(b"ghi"))
+        .build()
+        .unwrap();
     assert_eq!(fs.publications.get(), 3);
     assert!(fs.removals.borrow().is_empty());
 }
@@ -3243,11 +3257,13 @@ fn build_tree_replace_exchange_owns_only_the_staging_name() {
         };
         fs.publishing.set(true);
         fs.shape.set(shape);
-        let mut writer = fs.tree_writer("out", opts).unwrap();
-        writer.mkdir("child").unwrap();
+        let writer = fs
+            .tree_builder("out")
+            .with_options(opts)
+            .add_directory("child");
         assert!(fs.removals.borrow().is_empty());
         assert_eq!(fs.publications.get(), 0);
-        let result = writer.finish();
+        let result = writer.build().map_err(vfsi_core::IndexedError::into_cause);
         assert_eq!(result.is_ok(), shape == 0);
         if shape == 52 {
             assert_eq!(result.unwrap_err().kind(), ErrorKind::Unsupported);
@@ -3282,12 +3298,21 @@ fn build_tree_replace_exchange_cancels_batch_and_writer_on_failure() {
         )
         .unwrap();
     assert!(results.iter().all(Result::is_err));
-    let mut writer = fs.tree_writer("out", opts).unwrap();
-    assert!(writer.write("bad", b"x").is_err());
-    assert!(writer.finish().is_err());
-    let mut writer = fs.tree_writer("out", opts).unwrap();
-    assert!(writer.add(TreeEntry::rename("x", "staged")).is_err());
-    assert!(writer.finish().is_err());
+    assert!(
+        fs.tree_builder("out")
+            .with_options(opts)
+            .add_stream("bad", &b"x"[..])
+            .build()
+            .is_err()
+    );
+    assert!(
+        fs.tree_builder("out")
+            .with_options(opts)
+            .add_stream("file", std::io::empty())
+            .add_rename("x", "staged")
+            .build()
+            .is_err()
+    );
     assert_eq!(fs.publications.get(), 0);
     assert_eq!(fs.removals.borrow().len(), 3);
     fs.build_tree_with("out", [], opts).unwrap();

@@ -69,7 +69,9 @@ on a single flat directory.
 ## Create a directory tree
 
 Use `fs.tree_builder(root)` to plan files, readers, copies and moves, then
-call `build()` once. Pass a complete manifest to `fs.build_tree`. For new trees
+call `build()` once. Use `add_stream` to consume a short-lived reader or
+`add_writer` to generate bytes. Both run immediately. Pass a complete
+manifest to `fs.build_tree`. For new trees
 on direct NFS, select `TreeCreateMode::Fresh`. See [tree creation and publication modes](crates/vnfs/src/guides/create_tree.md).
 
 ## Libraries and ports

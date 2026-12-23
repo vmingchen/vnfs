@@ -7,7 +7,7 @@
 //! Wrap a connected [`SmbVecFs`] in [`FsClient`] to use [`Vfsi`] and [`VfsiExt`].
 //! The [`api`] module provides portable requests, options, results, and errors.
 //!
-//! [`VfsiExt::tree_writer`] and [`VfsiExt::build_tree`] default to
+//! [`VfsiExt::tree_builder`] and [`VfsiExt::build_tree`] default to
 //! [`api::TreeCreateMode::Merge`]. This backend lacks atomic no-replace rename,
 //! so publishing a new file in either merge mode or a tree in atomic mode
 //! can fail with `Unsupported`. [`api::TreeCreateMode::Replace`] clears an

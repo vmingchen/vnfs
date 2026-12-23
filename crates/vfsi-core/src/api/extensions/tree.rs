@@ -14,7 +14,7 @@ pub use builder::TreeBuilder;
 mod publication;
 use publication::Stage;
 mod sources;
-use sources::{Transfer, source_len, stream, transfer};
+use sources::{Transfer, stream, transfer};
 
 /// A relative destination and its single-use content source.
 ///
@@ -33,6 +33,7 @@ pub struct TreeEntry<'a> {
 
 enum Kind<'a> {
     Directory,
+    Streamed,
     Bytes(std::borrow::Cow<'a, [u8]>),
     Reader(Box<dyn Read + 'a>),
     Copy(PathBuf),
@@ -54,6 +55,7 @@ impl std::fmt::Debug for TreeEntry<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = match self.kind {
             Kind::Directory => "dir",
+            Kind::Streamed => "streamed",
             Kind::Bytes(_) => "file",
             Kind::Reader(_) => "reader",
             Kind::Copy(_) => "copy",
@@ -207,7 +209,8 @@ impl TreeOptions {
     }
     /// Limit cumulative file contents, including logical sizes of copies and moves.
     /// A batch reserves known sizes before readers share the remainder.
-    /// A [`TreeWriter`] charges entries in the order supplied.
+    /// Immediate streams reserve space for previously queued bytes, copies and moves.
+    /// Deferred readers share the remainder at build time.
     pub const fn with_max_bytes(mut self, n: u64) -> Self {
         self.bytes = n;
         self
@@ -355,8 +358,19 @@ pub(super) fn create<'a>(
     fs: &(impl Vfsi + ?Sized),
     root: &Path,
     manifest: impl IntoIterator<Item = TreeEntry<'a>>,
+    budget: TreeOptions,
+    report_cancelled: bool,
+) -> EachResult<()> {
+    execute(fs, root, manifest, budget, report_cancelled, None)
+}
+
+fn execute<'a, F: Vfsi + ?Sized>(
+    fs: &F,
+    root: &Path,
+    manifest: impl IntoIterator<Item = TreeEntry<'a>>,
     mut budget: TreeOptions,
     report_cancelled: bool,
+    started: Option<&Stage<'_, F>>,
 ) -> EachResult<()> {
     let mut entries = Vec::new();
     for entry in manifest {
@@ -417,7 +431,8 @@ pub(super) fn create<'a>(
         }
     }
     if !strict || results.iter().all(Result::is_ok) {
-        sources::preflight(fs, root, &entries, &mut results, &mut budget)?;
+        sources::preflight(fs, root, &entries, &mut results, &mut budget)
+            .map_err(|(_, error)| error)?;
     }
     if strict && results.iter().any(Result::is_err) {
         if report_cancelled {
@@ -444,21 +459,26 @@ pub(super) fn create<'a>(
     let consumes_source = entries
         .iter()
         .any(|entry| matches!(entry.kind, Kind::Rename(_)));
-    if consumes_source
-        && budget.mode == TreeCreateMode::Fresh
-        && !fs
-            .capabilities()?
-            .contains(crate::Capabilities::RENAME_NOREPLACE)
-    {
-        return Err(ErrorKind::Unsupported.into());
+    let new_stage = if started.is_none() {
+        Some(Stage::root(
+            builder::Client::Borrowed(fs),
+            root,
+            budget.mode,
+            consumes_source,
+        )?)
+    } else {
+        None
+    };
+    let stage = started.or(new_stage.as_ref()).unwrap();
+    if consumes_source && stage.staged() {
+        return Err(invalid());
     }
-    let stage = Stage::root(fs, root, budget.mode, consumes_source)?;
     let root = stage.path.as_path();
     // Borrow prefixes from the manifest. At each level only independent names are submitted.
     let mut levels = Vec::<Vec<(&Path, &Path)>>::new();
     let mut scheduled = HashSet::new();
     for (i, entry) in entries.iter().enumerate() {
-        if results[i].is_err() {
+        if results[i].is_err() || matches!(entry.kind, Kind::Streamed) {
             continue;
         }
         let path = &entry.path;
@@ -500,7 +520,7 @@ pub(super) fn create<'a>(
                 .collect::<Vec<_>>();
             let outcomes = crate::internal::vec_result_slots(fs.vmkdir_each(&paths), paths.len());
             for ((&(path, _), full), outcome) in batch.iter().zip(&paths).zip(outcomes) {
-                let result = if budget.mode == TreeCreateMode::Fresh {
+                let result = if budget.mode == TreeCreateMode::Fresh && started.is_none() {
                     outcome
                 } else {
                     directory_result(fs, full, outcome)
@@ -585,10 +605,12 @@ pub(super) fn create<'a>(
             transfer(fs, root, batch, false, budget.mode, &mut results);
         }
     }
-    if !stage.staged() || results.iter().all(Result::is_ok) {
-        stage.publish().map_err(OpError::into_cause)?;
-    } else if report_cancelled {
-        report_atomic_cancellation(&mut results);
+    if let Some(stage) = new_stage {
+        if !stage.staged() || results.iter().all(Result::is_ok) {
+            stage.publish().map_err(OpError::into_cause)?;
+        } else if report_cancelled {
+            report_atomic_cancellation(&mut results);
+        }
     }
     Ok(results)
 }
@@ -608,336 +630,26 @@ fn report_atomic_cancellation(results: &mut [crate::OpResult<()>]) {
     }
 }
 
-// A pending explicit file must be finished. In merge modes an unpublished
-// file can instead be restarted with its original entry and byte budgets.
-enum WriterState {
-    Ready,
-    Blocked,
-    Retry(PathBuf),
-}
-
-/// Write a directory tree one entry at a time with [`VfsiExt::tree_writer`](crate::VfsiExt::tree_writer).
-///
-/// Use [`Self::write`] for bytes, [`Self::add`] for any [`TreeEntry`], or
-/// [`Self::create_file`] for a producer that writes chunks. The writer retains
-/// entry names for duplicate checks and reuses a 64 KiB buffer for readers.
-/// For a known batch, [`VfsiExt::build_tree`](crate::VfsiExt::build_tree)
-/// can group independent operations.
-///
-/// Finish each [`TreeFile`] before adding another entry. Then call [`Self::finish`]
-/// even for an empty tree. Dropping a writer attempts to discard staged work.
-/// Changes already visible at the destination remain in place.
-///
-/// This example requires a missing root and atomic no-replace rename.
-///
-/// ```
-/// use std::io::{self, Write};
-/// use vfsi_core::{TreeCreateMode, TreeOptions, VfsiExt};
-///
-/// fn report(fs: &impl VfsiExt) -> io::Result<()> {
-///     let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
-///     let mut tree = fs.tree_writer("report", options)?;
-///     tree.write("title", b"Results")?;
-///     let mut file = tree.create_file("rows.csv")?;
-///     for row in 0..10 {
-///         writeln!(file, "{row},ok")?;
-///     }
-///     file.finish()?;
-///     tree.finish()
-/// }
-/// ```
-#[must_use = "finish the tree to check for unfinished files"]
-pub struct TreeWriter<'a, F: Vfsi + ?Sized> {
-    fs: &'a F,
-    root: Stage<'a, F>,
-    budget: TreeOptions,
-    names: HashSet<PathBuf>,
-    state: WriterState,
-    buffer: Vec<u8>,
-}
-impl<'a, F: Vfsi + ?Sized> TreeWriter<'a, F> {
-    pub(super) fn new(fs: &'a F, root: &Path, budget: TreeOptions) -> IoResult<Self> {
-        let root = Stage::root(fs, root, budget.mode, false)?;
-        Ok(Self {
-            fs,
-            root,
-            budget,
-            names: HashSet::new(),
-            state: WriterState::Ready,
-            buffer: Vec::new(),
-        })
-    }
-    fn prepare(&self, path: &Path) -> IoResult<(PathBuf, TreeOptions)> {
-        if !matches!(self.state, WriterState::Ready) {
-            return Err(unfinished());
-        }
-        self.prepare_name(path)
-    }
-    fn prepare_name(&self, path: &Path) -> IoResult<(PathBuf, TreeOptions)> {
-        validate(path)?;
-        let mut available = self.budget;
-        available.reserve(path)?;
-        if self.names.contains(&sources::key(path)) {
-            return Err(invalid());
-        }
-        let mut target = self.root.path.clone();
-        for part in path.parent().unwrap().components() {
-            target.push(part);
-            ensure_dir(self.fs, &target).map_err(OpError::into_cause)?;
-        }
-        target.push(path.file_name().unwrap());
-        Ok((target, available))
-    }
-    fn record(&mut self, path: &Path, available: TreeOptions) {
-        self.budget = available;
-        self.names.insert(sources::key(path));
-    }
-    /// Apply one entry immediately. A successful rename consumes its source.
-    /// Unlike a manifest, the writer cannot check conflicts with future entries.
-    /// Reader entries are closed before this call returns.
-    ///
-    /// ```
-    /// use vfsi_core::{VfsiExt, TreeEntry, TreeOptions, IoResult};
-    /// fn unpack(fs: &impl VfsiExt, input: impl std::io::Read) -> IoResult<()> {
-    ///     let mut tree = fs.tree_writer("out", TreeOptions::new())?;
-    ///     tree.add(TreeEntry::reader("data", input))?;
-    ///     tree.add(TreeEntry::copy("logo", "assets/logo"))?;
-    ///     tree.add(TreeEntry::rename("report", "staging/draft"))?;
-    ///     tree.finish()
-    /// }
-    /// ```
-    pub fn add(&mut self, entry: TreeEntry<'_>) -> IoResult<()> {
-        let result = self.add_entry(entry);
-        if result.is_err() && self.root.staged() {
-            self.state = WriterState::Blocked;
-        }
-        result
-    }
-    fn add_entry(&mut self, entry: TreeEntry<'_>) -> IoResult<()> {
-        let TreeEntry { path, kind } = entry;
-        if self.root.staged() && matches!(kind, Kind::Rename(_)) {
-            return Err(invalid());
-        }
-        match kind {
-            Kind::Directory => self.mkdir(path),
-            Kind::Bytes(data) => self.write(path, &data),
-            Kind::Reader(mut reader) => {
-                let (target, mut available) = self.prepare(&path)?;
-                // A caller-provided reader can unwind. Leave the writer blocked
-                // until the entry has returned a definite outcome.
-                self.state = WriterState::Blocked;
-                let result = stream(
-                    self.fs,
-                    &target,
-                    reader.as_mut(),
-                    &mut available,
-                    &mut self.buffer,
-                );
-                self.state = WriterState::Ready;
-                if result.as_ref().err().is_none_or(|e| {
-                    e.state() == crate::FailureState::Unknown
-                        || (matches!(
-                            available.mode,
-                            TreeCreateMode::Replace | TreeCreateMode::Fresh
-                        ) && e.state() == crate::FailureState::Failed)
-                }) {
-                    self.record(&path, available);
-                }
-                if result
-                    .as_ref()
-                    .is_err_and(|e| e.state() == crate::FailureState::Unknown)
-                {
-                    self.state = WriterState::Blocked;
-                }
-                result.map_err(OpError::into_cause)
-            }
-            kind => {
-                let copy = matches!(kind, Kind::Copy(_));
-                let source = kind.source().unwrap();
-                if !copy
-                    && sources::key(source)
-                        .strip_prefix(sources::key(&self.root.path))
-                        .is_ok_and(|relative| self.names.contains(relative))
-                {
-                    return Err(Error::new(
-                        ErrorKind::InvalidInput,
-                        "cannot move a previously published tree entry",
-                    ));
-                }
-                let (_, mut available) = self.prepare(&path)?;
-                let len = source_len(self.fs, source)?;
-                available.bytes = available.bytes.checked_sub(len).ok_or_else(limit)?;
-                let mut results = [Ok(())];
-                transfer(
-                    self.fs,
-                    &self.root.path,
-                    &[Transfer {
-                        i: 0,
-                        source: source.to_owned(),
-                        path: path.clone(),
-                    }],
-                    copy,
-                    available.mode,
-                    &mut results,
-                );
-                let [result] = results;
-                if result
-                    .as_ref()
-                    .err()
-                    .is_none_or(|e| e.state() == crate::FailureState::Unknown)
-                {
-                    self.record(&path, available);
-                }
-                if result
-                    .as_ref()
-                    .is_err_and(|e| e.state() == crate::FailureState::Unknown)
-                {
-                    self.state = WriterState::Blocked;
-                }
-                result.map_err(OpError::into_cause)
-            }
-        }
-    }
-    /// Create a directory and any missing parents.
-    pub fn mkdir(&mut self, path: impl AsRef<Path>) -> IoResult<()> {
-        let path = path.as_ref();
-        let result = self.prepare(path).and_then(|(target, available)| {
-            ensure_dir(self.fs, &target).map_err(OpError::into_cause)?;
-            Ok(available)
-        });
-        if result.is_err() && self.root.staged() {
-            self.state = WriterState::Blocked;
-        }
-        let available = result?;
-        self.record(path, available);
-        Ok(())
-    }
-    /// Create, write and close one file.
-    pub fn write(&mut self, path: impl AsRef<Path>, data: &[u8]) -> IoResult<()> {
-        if data.len() as u64 > self.budget.bytes {
-            if self.root.staged() {
-                self.state = WriterState::Blocked;
-            }
-            return Err(limit());
-        }
-        let mut file = self.create_file(path)?;
-        file.write_all(data)?;
-        file.finish()
-    }
-    /// Open a file under the configured destination policy. Call [TreeFile::finish] before the next entry.
-    /// In merge modes, after dropping a file or a definite failure, reopen the same
-    /// path to restart at byte zero. An uncertain publication blocks the writer.
-    pub fn create_file(&mut self, path: impl AsRef<Path>) -> IoResult<TreeFile<'_, F>> {
-        let path = path.as_ref();
-        let prepared = match &self.state {
-            WriterState::Retry(name) if name == path => self.prepare_name(path),
-            _ => self.prepare(path),
-        };
-        let opened = prepared.and_then(|(target, available)| {
-            let (stage, file) =
-                Stage::open(self.fs, target, available.mode).map_err(OpError::into_cause)?;
-            Ok((stage, file, available))
-        });
-        if opened.is_err() && self.root.staged() {
-            self.state = WriterState::Blocked;
-        }
-        let (stage, file, available) = opened?;
-        self.state = WriterState::Blocked;
-        Ok(TreeFile {
-            fs: self.fs,
-            file: Some(file),
-            stage: Some(stage),
-            state: &mut self.state,
-            budget: &mut self.budget,
-            available,
-            names: &mut self.names,
-            path: path.to_owned(),
-            offset: 0,
-            failed: false,
-        })
-    }
-    /// Publish a staged tree or check that no file remains unfinished.
-    ///
-    /// Any failed entry prevents whole-tree publication. In direct modes, check
-    /// every entry result as well. This call does not repeat earlier errors or
-    /// sync data to stable storage.
-    pub fn finish(self) -> IoResult<()> {
-        if !matches!(self.state, WriterState::Ready) {
-            Err(unfinished())
-        } else {
-            self.root.publish().map_err(OpError::into_cause)
-        }
-    }
-}
-fn unfinished() -> Error {
-    Error::other("tree file failed or was not finished")
-}
-
-/// An unbuffered, sequential [`Write`] sink from [`TreeWriter::create_file`].
-///
-/// Writes borrow the supplied chunk directly. [`Write::flush`] checks for
-/// prior write errors. Only [`Self::finish`] reports close and publication
-/// errors for this file. Neither operation requests a storage barrier.
-///
-/// A rejected interruption can be retried. Other failures leave the file
-/// unfinished, since partial progress is possible.
-#[must_use = "call finish to check the close result"]
-pub struct TreeFile<'a, F: Vfsi + ?Sized> {
+// Keep the handle private to the producer. Closing during unwind must
+// never publish the temporary file.
+struct Sink<'a, F: Vfsi + ?Sized> {
     fs: &'a F,
     file: Option<F::File>,
-    stage: Option<Stage<'a, F>>,
-    state: &'a mut WriterState,
-    budget: &'a mut TreeOptions,
     available: TreeOptions,
-    names: &'a mut HashSet<PathBuf>,
-    path: PathBuf,
     offset: u64,
     failed: bool,
 }
-impl<F: Vfsi + ?Sized> TreeFile<'_, F> {
-    fn allow_retry(&mut self) {
-        if matches!(
-            self.available.mode,
-            TreeCreateMode::Merge | TreeCreateMode::MergeOverwrite
-        ) {
-            *self.state = WriterState::Retry(std::mem::take(&mut self.path));
-        }
-    }
-    /// Close the file and publish it in merge modes.
-    ///
-    /// For a staged tree the file stays inside the staging directory until
-    /// [`TreeWriter::finish`]. Dropping a file without finishing it leaves
-    /// the writer unfinished. See [`TreeWriter::create_file`] for retry rules.
-    pub fn finish(mut self) -> IoResult<()> {
-        self.fs
-            .vclose([self.file.take().unwrap()])
-            .map_err(crate::IndexedError::into_cause)?;
-        if self.failed {
-            return Err(unfinished());
-        }
-        if let Err(error) = self.stage.take().unwrap().publish() {
-            if error.state() != crate::FailureState::Unknown {
-                self.allow_retry();
-            }
-            return Err(error.into_cause());
-        }
-        *self.budget = self.available;
-        self.names.insert(sources::key(&self.path));
-        *self.state = WriterState::Ready;
-        Ok(())
-    }
+fn unfinished() -> Error {
+    Error::other("tree file write failed")
 }
-impl<F: Vfsi + ?Sized> Drop for TreeFile<'_, F> {
+impl<F: Vfsi + ?Sized> Drop for Sink<'_, F> {
     fn drop(&mut self) {
         if let Some(file) = self.file.take() {
             let _ = self.fs.vclose([file]);
         }
-        if self.stage.is_some() {
-            self.allow_retry();
-        }
     }
 }
-impl<F: Vfsi + ?Sized> Write for TreeFile<'_, F> {
+impl<F: Vfsi + ?Sized> Write for Sink<'_, F> {
     fn write(&mut self, data: &[u8]) -> IoResult<usize> {
         if self.failed {
             return Err(unfinished());

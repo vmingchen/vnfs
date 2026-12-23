@@ -239,7 +239,14 @@ fn build_tree_mode_replace_preflight_protects_existing_data() {
     std::os::windows::fs::symlink_dir("out", tmp.0.join("alias")).unwrap();
     for root in ["alias", "alias/", "alias/.", "/", "."] {
         assert!(client.build_tree_with(root, [], opts).is_err(), "{root}");
-        assert!(client.tree_writer(root, opts).is_err(), "{root}");
+        assert!(
+            client
+                .tree_builder(root)
+                .with_options(opts)
+                .build()
+                .is_err(),
+            "{root}"
+        );
     }
     assert_eq!(fs::read(dir.join("keep")).unwrap(), b"original");
 }
@@ -260,9 +267,11 @@ fn build_tree_modes_windows() {
         let dir = tmp.0.join(root);
         let run = |mode, path: &str, data: &[u8]| -> std::io::Result<()> {
             if streaming {
-                let mut w = fs.tree_writer(root, opts(mode))?;
-                w.write(path, data)?;
-                w.finish()
+                fs.tree_builder(root)
+                    .with_mode(mode)
+                    .add_stream(path, data)
+                    .build()
+                    .map_err(vfsi_sync::IndexedError::into_cause)
             } else {
                 fs.build_tree_with(root, [TreeEntry::file(path, data)], opts(mode))
                     .map_err(vfsi_sync::IndexedError::into_cause)
@@ -291,7 +300,7 @@ fn build_tree_modes_windows() {
 
 #[test]
 fn build_tree_and_stream_windows() {
-    use std::{fs, io::Write};
+    use std::fs;
     use vfsi_sync::{FailureState, TreeEntry, TreeOptions, VfsiExt};
     let temp = support::TempDir::new().unwrap();
     let client = rooted_client(&temp.0).unwrap();
@@ -326,24 +335,24 @@ fn build_tree_and_stream_windows() {
     assert!(results[2].is_ok(), "{results:?}");
     assert_eq!(fs::read(out.join("docs/a")).unwrap(), b"original");
     assert_eq!(fs::read(out.join("docs/b")).unwrap(), b"ok");
-    let mut writer = client
-        .tree_writer("out", TreeOptions::new().with_max_bytes(6))
-        .unwrap();
-    writer.mkdir("empty").unwrap();
-    let mut file = writer.create_file("new/data").unwrap();
-    file.write_all(b"ab").unwrap();
-    file.write_all(b"cd").unwrap();
-    file.finish().unwrap();
-    writer.write("new/next", b"ef").unwrap();
-    assert!(writer.write("over", b"g").is_err());
-    writer.finish().unwrap();
+    let plan = client
+        .tree_builder("out")
+        .with_options(TreeOptions::new().with_max_bytes(6))
+        .add_directory("empty")
+        .add_writer("new/data", |file| {
+            file.write_all(b"ab")?;
+            file.write_all(b"cd")
+        })
+        .add_stream("new/next", &b"ef"[..])
+        .add_file("over", b"g");
+    assert!(plan.build().is_err());
     assert_eq!(fs::read(out.join("new/data")).unwrap(), b"abcd");
     assert!(!out.join("over").exists());
 }
 
 #[test]
 fn build_tree_does_not_follow_directory_links() {
-    use vfsi_sync::{TreeEntry, TreeOptions, VfsiExt};
+    use vfsi_sync::{TreeEntry, VfsiExt};
     let temp = support::TempDir::new().unwrap();
     let client = rooted_client(&temp.0).unwrap();
     let out = temp.0.join("out");
@@ -354,9 +363,13 @@ fn build_tree_does_not_follow_directory_links() {
             .build_tree("out", [TreeEntry::file("alias/x", b"x")])
             .is_err()
     );
-    let mut writer = client.tree_writer("out", TreeOptions::new()).unwrap();
-    assert!(writer.write("alias/y", b"y").is_err());
-    writer.finish().unwrap();
+    assert!(
+        client
+            .tree_builder("out")
+            .add_stream("alias/y", &b"y"[..])
+            .build()
+            .is_err()
+    );
     assert_eq!(std::fs::read_dir(out.join("real")).unwrap().count(), 0);
 }
 

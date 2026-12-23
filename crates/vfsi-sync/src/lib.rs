@@ -10,28 +10,19 @@
 //!
 //! # Streaming a tree through an [`FsClient`]
 //!
-//! Use [`VfsiExt::tree_writer`] for a sequence of files or a large input stream. It keeps
-//! entry names for duplicate detection and writes each chunk directly to the
-//! open file. Call [`TreeFile::finish`] to catch close errors and
-//! [`TreeWriter::finish`] to publish the staged tree. This example needs
-//! [`Capabilities::RENAME_NOREPLACE`].
+//! Use [`api::TreeBuilder::add_stream`] for short-lived readers and
+//! [`api::TreeBuilder::add_writer`] for generated chunks. Both run immediately.
+//! The example needs atomic no-replace rename support.
 //!
-//! ```rust
-//! use std::io::{self, Read};
-//! use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt};
-//!
-//! fn unpack(fs: &impl VfsiExt, mut input: impl Read) -> io::Result<()> {
-//!     let options = TreeOptions::new()
+//! ```no_run
+//! use vfsi_sync::{api::TreeCreateMode, VfsiExt};
+//! fn unpack(fs: &impl VfsiExt, input: impl std::io::Read) -> Result<(), Box<dyn std::error::Error>> {
+//!     fs.tree_builder("out")
 //!         .with_mode(TreeCreateMode::Atomic)
-//!         .with_max_bytes(64 * 1024 * 1024);
-//!     let mut tree = fs.tree_writer("out", options)?;
-//!     tree.mkdir("empty")?;
-//!     tree.add(TreeEntry::file("docs/title", b"Report"))?;
-//!     tree.add(TreeEntry::reader("docs/extra", io::empty()))?;
-//!     let mut file = tree.create_file("docs/data.bin")?;
-//!     io::copy(&mut input, &mut file)?;
-//!     file.finish()?;
-//!     tree.finish()
+//!         .add_stream("docs/data.bin", input)
+//!         .add_writer("index", |file| writeln!(file, "docs/data.bin"))
+//!         .build()?;
+//!     Ok(())
 //! }
 //! ```
 //!

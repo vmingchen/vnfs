@@ -76,7 +76,7 @@ and call `read`. A single root can drive a whole traversal, so `tree`, `walk`,
 ### Create a directory tree
 
 Use [`VfsiExt::build_tree`] to batch [`directory::TreeEntry`] values or
-[`VfsiExt::tree_writer`] when entries arrive one at a time. Both create missing
+[`VfsiExt::tree_builder`] when entries arrive one at a time. Both create missing
 parents. [Choose a publication mode](directory/index.html#creating-a-tree)
 before writing. The default merge needs atomic no-replace rename for new files.
 On direct NFS, start with [`VfsiExt::tree_builder`] and select

@@ -9,9 +9,7 @@ use vnfs::files::VfsiExt;
 use vnfs::posix::Posix;
 
 #[test]
-fn public_tree_writer_publishes_the_complete_tree_at_finish() {
-    use std::io::Write;
-
+fn builder_publishes_the_complete_tree_at_build() {
     let temp = tempfile::tempdir().unwrap();
     let fs = Posix::new(temp.path()).unwrap();
     let root = temp.path().join("release");
@@ -19,15 +17,13 @@ fn public_tree_writer_publishes_the_complete_tree_at_finish() {
         .unwrap();
 
     let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
-    let mut tree = fs.tree_writer("release", options).unwrap();
-    tree.add(TreeEntry::copy("docs/data", "source/data"))
-        .unwrap();
-    let mut file = tree.create_file("manifest").unwrap();
-    writeln!(file, "docs/data").unwrap();
-    file.finish().unwrap();
+    let tree = fs
+        .tree_builder("release")
+        .with_options(options)
+        .add_copy("docs/data", "source/data")
+        .add_writer("manifest", |file| writeln!(file, "docs/data"));
     assert!(!root.try_exists().unwrap());
-
-    tree.finish().unwrap();
+    tree.build().unwrap();
     assert_eq!(std::fs::read(root.join("docs/data")).unwrap(), b"sample");
     assert_eq!(
         std::fs::read(root.join("manifest")).unwrap(),
@@ -459,4 +455,131 @@ fn abandoned_and_invalid_plans_preserve_existing_tree() {
             .is_err()
     );
     assert_eq!(fs.read("out/data").unwrap(), b"keep");
+}
+
+#[test]
+fn immediate_entries_preserve_deferred_sources_and_share_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = Posix::new(dir.path()).unwrap();
+    fs.mkdir("report").unwrap();
+    fs.write("report/source", b"keep").unwrap();
+    for mode in [TreeCreateMode::Replace, TreeCreateMode::MergeOverwrite] {
+        let plan = fs
+            .tree_builder("report")
+            .with_mode(mode)
+            .add_copy("backup", "report/source")
+            .add_writer("source", |_| panic!("must reject before writing"));
+        assert!(plan.build().is_err());
+        assert_eq!(fs.read("report/source").unwrap(), b"keep");
+    }
+    let plan = fs
+        .tree_builder("new")
+        .with_options(
+            TreeOptions::new()
+                .with_mode(TreeCreateMode::Atomic)
+                .with_max_bytes(4),
+        )
+        .add_file("queued", b"ab")
+        .add_stream("stream", &b"x"[..])
+        .add_writer("writer", |out| out.write_all(b"yz"));
+    assert_eq!(plan.status().unwrap_err().index(), Some(2));
+    let failure = plan
+        .add_writer("later", |_| panic!("failure must be sticky"))
+        .build()
+        .unwrap_err();
+    assert_eq!(failure.index(), Some(2));
+    assert_eq!(failure.cause().kind(), ErrorKind::InvalidInput);
+    assert!(!dir.path().join("new").exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn immediate_input_rejects_parent_collisions_before_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = Posix::new(dir.path()).unwrap();
+    let plan = fs
+        .tree_builder("report")
+        .add_directory("docs")
+        .add_directory("docs")
+        .add_writer("later", |_| panic!("invalid manifest"));
+    assert_eq!(plan.status().unwrap_err().index(), Some(1));
+    assert_eq!(plan.build().unwrap_err().index(), Some(1));
+    for (queued, immediate) in [("a", "a/b"), ("a/b", "a"), ("a", "a")] {
+        assert!(
+            fs.tree_builder("report")
+                .add_empty_file(queued)
+                .add_stream(immediate, std::io::empty())
+                .build()
+                .is_err()
+        );
+        assert!(!dir.path().join("report").exists());
+    }
+}
+
+#[test]
+fn preflight_errors_belong_to_the_queued_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = Posix::new(dir.path()).unwrap();
+    fs.mkdir("out").unwrap();
+    fs.write("out/original", b"keep").unwrap();
+    for source in ["out/original", "missing"] {
+        let plan = fs
+            .tree_builder("out")
+            .with_mode(TreeCreateMode::Replace)
+            .add_directory("docs")
+            .add_copy("docs/data", source)
+            .add_writer("later", |_| panic!("preflight must fail first"));
+        assert_eq!(plan.status().unwrap_err().index(), Some(1));
+        assert_eq!(plan.build().unwrap_err().index(), Some(1));
+        assert_eq!(fs.read("out/original").unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn streams_cannot_spend_bytes_reserved_for_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = Posix::new(dir.path()).unwrap();
+    fs.write("source", b"123").unwrap();
+    fs.mkdir("out").unwrap();
+    fs.write("out/data", b"keep").unwrap();
+    let plan = fs
+        .tree_builder("out")
+        .with_options(
+            TreeOptions::new()
+                .with_mode(TreeCreateMode::MergeOverwrite)
+                .with_max_bytes(4),
+        )
+        .add_copy("copy", "source")
+        .add_stream("data", &b"xx"[..]);
+    assert_eq!(fs.read("out/data").unwrap(), b"keep");
+    assert_eq!(plan.build().unwrap_err().index(), Some(1));
+}
+
+#[test]
+fn immediate_writers_reserve_new_transfers_once_per_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = Posix::new(dir.path()).unwrap();
+    fs.write("source", b"123").unwrap();
+    for limit in [5, 6] {
+        let root = format!("out-{limit}");
+        let plan = fs
+            .tree_builder(&root)
+            .with_options(
+                TreeOptions::new()
+                    .with_mode(TreeCreateMode::Atomic)
+                    .with_max_bytes(limit),
+            )
+            .add_stream("first", &b"a"[..])
+            .add_copy("copy", "source")
+            .add_writer("second", |out| out.write_all(b"b"))
+            .add_writer("third", |out| out.write_all(b"c"));
+        if limit == 5 {
+            assert_eq!(plan.status().unwrap_err().index(), Some(3));
+            assert!(plan.build().is_err());
+            assert!(!dir.path().join(root).exists());
+        } else {
+            plan.build().unwrap();
+            assert_eq!(fs.read(format!("{root}/copy")).unwrap(), b"123");
+        }
+    }
 }

@@ -74,7 +74,7 @@ fn build_tree_mode_mixed_ring_outcomes() {
 
 #[test]
 fn build_tree_and_stream_through_ring() {
-    use vfsi_sync::{TreeEntry, TreeOptions, VfsiExt};
+    use vfsi_sync::{TreeEntry, VfsiExt};
     let root = support::tempdir().unwrap();
     let (client, stats) = rooted_client(root.path(), Options::default()).unwrap();
     client
@@ -86,11 +86,13 @@ fn build_tree_and_stream_through_ring() {
             ],
         )
         .unwrap();
-    let mut writer = client.tree_writer("out", TreeOptions::new()).unwrap();
-    let mut file = writer.create_file("a/z").unwrap();
-    std::io::copy(&mut &b"stream"[..], &mut file).unwrap();
-    file.finish().unwrap();
-    writer.finish().unwrap();
+    client
+        .tree_builder("out")
+        .add_writer("a/z", |file| {
+            std::io::copy(&mut &b"stream"[..], file).map(|_| ())
+        })
+        .build()
+        .unwrap();
     for (path, data) in [("a/x", "one"), ("b/y", "two"), ("a/z", "stream")] {
         assert_eq!(
             std::fs::read_to_string(root.path().join("out").join(path)).unwrap(),
