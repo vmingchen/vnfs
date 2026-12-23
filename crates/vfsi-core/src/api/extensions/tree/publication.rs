@@ -92,11 +92,12 @@ pub(super) struct Stage<'a, F: Vfsi + ?Sized> {
     pub(super) client: builder::Client<'a, F>,
     pub path: PathBuf,
     destination: Option<PathBuf>,
-    rename: RenameMode,
+    rename: RenameMode<'static>,
     directory: bool,
     owned: bool,
     skip_existing: bool,
     root_attrs: Option<Box<SetAttrs>>,
+    guard: Option<crate::api::RenameGuard>,
 }
 
 impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
@@ -104,7 +105,7 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
         client: builder::Client<'a, F>,
         target: PathBuf,
         stage: bool,
-        rename: RenameMode,
+        rename: RenameMode<'static>,
         directory: bool,
     ) -> Self {
         let (path, destination) = if stage {
@@ -124,6 +125,7 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
             owned: false,
             skip_existing: false,
             root_attrs: None,
+            guard: None,
         }
     }
     pub(super) fn root(
@@ -137,12 +139,14 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
         }
         let fs = client.get();
         let target = root.components().as_path().to_owned();
-        // Linux PosixBackend (including the io_uring engine) advertises exchange.
-        // Choose once, before setup. Never retry a rejected exchange by clearing the root.
-        let exchange = mode == TreeBuildMode::Replace
-            && fs
-                .capabilities()?
-                .contains(crate::Capabilities::RENAME_EXCHANGE);
+        // Choose once before setup. A rejected exchange must never clear the root.
+        let caps = if mode == TreeBuildMode::Replace {
+            fs.capabilities()?
+        } else {
+            Capabilities::empty()
+        };
+        let exchange = caps.contains(Capabilities::RENAME_EXCHANGE);
+        let mut guard = None;
         let staged = mode == TreeBuildMode::Atomic || exchange;
         let mut rename = RenameMode::NoReplace;
         if staged {
@@ -151,12 +155,25 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
             }
             // A missing destination may appear while staging. Do not exchange
             // a competing creator's directory in that case.
-            let opts = crate::api::AttrsOptions::nofollow(crate::api::Attributes::stat());
-            let outcome = vec_result_slots(fs.vattrs_each(&[&target], opts), 1)
-                .pop()
-                .unwrap();
+            let outcome = if exchange && caps.contains(Capabilities::RENAME_CONDITIONAL) {
+                match fs.rename_guard(&target) {
+                    Ok(observed) => {
+                        let directory = observed.is_dir();
+                        guard = Some(observed);
+                        Ok(directory)
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => Err(OpError::failed(e, None)),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let opts = crate::api::AttrsOptions::nofollow(crate::api::Attributes::stat());
+                vec_result_slots(fs.vattrs_each(&[&target], opts), 1)
+                    .pop()
+                    .unwrap()
+                    .map(|a| a.is_dir())
+            };
             match outcome {
-                Ok(attrs) if exchange && attrs.is_dir() => rename = RenameMode::Exchange,
+                Ok(true) if exchange => rename = RenameMode::Exchange,
                 Ok(_) if exchange => return Err(ErrorKind::NotADirectory.into()),
                 Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
                 Err(e)
@@ -173,6 +190,7 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
             options.root_attrs.is_some(),
         )?;
         stage.owned = staged;
+        stage.guard = guard;
         stage.root_attrs = options.root_attrs.map(Box::new);
         Ok(stage)
     }
@@ -271,7 +289,11 @@ impl<'a, F: Vfsi + ?Sized> Stage<'a, F> {
         self.owned = false;
         let pairs = [(&self.path, target)];
         let result = if self.directory {
-            rename(self.client.get(), &pairs, self.rename)
+            let mode = self
+                .guard
+                .as_ref()
+                .map_or(self.rename, RenameMode::ExchangeIf);
+            rename(self.client.get(), &pairs, mode)
         } else {
             publish_files(self.client.get(), &pairs, self.rename)
         }

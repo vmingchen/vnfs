@@ -73,6 +73,7 @@ call `build()` once. Use `add_stream` to consume a short-lived reader or
 `add_writer` to generate bytes. Both run immediately. Pass a complete
 manifest to `fs.build_tree`. For new trees
 on direct NFS, select `TreeBuildMode::Fresh`. See [tree creation and publication modes](crates/vnfs/src/guides/create_tree.md).
+The [experimental NFS extensions](docs/NFS_EXTENSIONS.md) include guarded tree publication with the test server.
 
 ## Libraries and ports
 

@@ -1,5 +1,8 @@
 # Session-based NFS operation coverage
 
+The optional [RENAME2 extension](../../docs/NFS_EXTENSIONS.md) is private to
+vNFS and excluded from the standard operation matrix.
+
 The reference is the VFS export at `vfsi/xattr` commit
 `ec1993746f815f32396f0de36cc7614658a33173`, pinned in
 `ci/nfs-ganesha/Dockerfile`. The local Ganesha checkout has a remote named

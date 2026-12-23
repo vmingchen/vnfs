@@ -202,8 +202,41 @@ def check_replay(minor, export):
     check(len(result.read()) == CHANGE_INFO.size, "LINK did not replay its change information")
     check_link()
     linked.unlink()
+    if minor == 2:
+        check_rename2(client, source, dest)
     dest.unlink()
     print(f"NFSv4.{minor}: replayed WRITE, COMMIT, RENAME, and LINK")
+
+
+def check_rename2(client, source, dest):
+    source.write_bytes(b"other")
+    original = dest.stat().st_ino
+    other = source.stat().st_ino
+    names = words(128) + opaque(source.name.encode()) + opaque(dest.name.encode())
+    parents = words(PUTROOTFH), words(SAVEFH)
+
+    def exchanged():
+        check(source.stat().st_ino == original and dest.stat().st_ino == other,
+              "RENAME2 exchange did not execute exactly once")
+
+    result = client.call(*parents, names + words(2) + opaque(b""), before_replay=exchanged)
+    for op in (PUTROOTFH, SAVEFH, 128):
+        expect_op(result, op)
+    expect_rename_changes(result)
+    exchanged()
+
+    for flags, handle, status in ((3, b"", 22), (5, b"", 22), (8, b"", 22),
+                                  (2, b"x", 22), (4, b"x", 10001)):
+        client.sequence += 1
+        request = client.request(0, client.sequence, *parents, names + words(flags) + opaque(handle))
+        result = client.send(request, 4, expected_status=status)
+        client.expect_sequence(result, 0, client.sequence)
+        for op in (PUTROOTFH, SAVEFH):
+            expect_op(result, op)
+        check(read_words(result, 2) == (128, status), "unexpected RENAME2 error")
+        exchanged()
+    source.unlink()
+    print("NFSv4.2: replayed RENAME2 exchange and rejected invalid arguments")
 
 
 def cached_data_handle(client):

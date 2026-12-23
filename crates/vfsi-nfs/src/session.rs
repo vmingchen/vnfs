@@ -318,7 +318,7 @@ impl Session {
                     sa_sequenceid: self.slot_seqid,
                     sa_slotid: 0,
                     sa_highest_slotid: 0,
-                    sa_cachethis: 0,
+                    sa_cachethis: c.requires_cached_reply().into(),
                 },
             },
         };

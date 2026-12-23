@@ -41,10 +41,10 @@ Pass the same options to `build_tree_with`, `build_tree_each_with`, or
 | `MergeStrict` (default) | Reuse or create | Publish completed files individually, preserving existing names |
 | `MergeReplace` | Reuse or create | Atomically replace regular files, including copies |
 | `MergeSkip` | Reuse or create | Skip existing regular files and publish only missing files |
-| `Replace` | Replace all contents | Linux POSIX and io_uring publish the whole tree atomically. Other backends clear the root and write directly. |
+| `Replace` | Replace all contents | Exchange-capable backends publish the whole tree atomically. Other backends clear the root and write directly. |
 
 `MergeStrict` and `MergeSkip` publish completed writes and copies with
-no-replace rename or, on direct NFS, a hard link. The export must allow
+no-replace rename or, on standard NFS, a hard link. The export must allow
 hard links. Cleanup of the temporary name is best effort. `Atomic` roots
 still need no-replace rename. SMB lacks both
 publication mechanisms. Use `MergeReplace` when replacement is acceptable.
@@ -59,6 +59,10 @@ It rejects existing symbolic links, special files and directories at that name.
 Replacement changes file identity and may change permissions.
 Other hard links continue to reference the old file.
 
+With the private [NFS RENAME2 extension](https://github.com/vmingchen/vnfs/blob/main/docs/NFS_EXTENSIONS.md),
+`Replace` checks the existing root's identity when exchanging directories.
+A competing replacement causes publication to fail.
+
 On Linux, `vfsi-posix` and `vfsi-uring` advertise `RENAME_EXCHANGE`. Their
 `Replace` builds a sibling directory and swaps it with an existing root in
 one operation. A missing root uses no-replace rename. The old root remains
@@ -69,7 +73,7 @@ new identity and does not inherit the old directory's permissions or ACLs.
 If exchange fails, the operation returns the error without clearing the
 destination. Cleanup of the displaced tree is best effort. After an uncertain
 exchange, inspect both names before retrying. On backends without exchange,
-including Windows and NFS, `Replace` clears the directory on the first
+including Windows and standard NFS, `Replace` clears the directory on the first
 `add_stream` or `add_writer` call, or at `build()` if all entries are deferred.
 A failure can leave partial files.
 

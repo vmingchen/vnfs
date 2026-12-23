@@ -976,6 +976,19 @@ impl Export {
         Ok(self.encode_handle(&self.node(handle)?.identity))
     }
 
+    /// Compare against the entry on disk without consuming a handle-cache slot.
+    /// Callers hold the export write lock until rename completes.
+    pub fn rename_destination(&self, parent: Handle, name: &[u8]) -> IoResult<WireHandle> {
+        let file = open_component(self.directory(parent)?, &component(name)?)?;
+        let metadata = file.metadata()?;
+        let identity = file_identity(&metadata, self.write_verifier);
+        // The boot-scoped fallback cannot distinguish a recycled inode.
+        if identity[24..] == NO_BIRTH_TIME {
+            return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        }
+        Ok(self.encode_handle(&identity))
+    }
+
     fn encode_handle(&self, identity: &FileIdentity) -> WireHandle {
         let mut wire = [0; WIRE_HANDLE_SIZE];
         wire[..ID_SIZE].copy_from_slice(&self.nodes[&ROOT].identity);
@@ -1496,6 +1509,7 @@ impl Export {
         old: &[u8],
         destination: Handle,
         new: &[u8],
+        flags: u32,
     ) -> IoResult<()> {
         let old_name = component(old)?;
         let new_name = component(new)?;
@@ -1511,15 +1525,28 @@ impl Export {
         let target_dir = self.directory(destination)?;
         // SAFETY: Both directory descriptors and terminated components are live.
         let result = checked(unsafe {
-            libc::renameat(
-                source_dir.as_raw_fd(),
-                old_name.as_ptr(),
-                target_dir.as_raw_fd(),
-                new_name.as_ptr(),
-            )
+            if flags == 0 {
+                libc::renameat(
+                    source_dir.as_raw_fd(),
+                    old_name.as_ptr(),
+                    target_dir.as_raw_fd(),
+                    new_name.as_ptr(),
+                )
+            } else {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    source_dir.as_raw_fd(),
+                    old_name.as_ptr(),
+                    target_dir.as_raw_fd(),
+                    new_name.as_ptr(),
+                    flags,
+                ) as i32
+            }
         });
         result.map_err(|error| {
-            if error.raw_os_error() == Some(libc::ENOENT)
+            if flags != 0 && error.raw_os_error() == Some(libc::ENOSYS) {
+                io::Error::from_raw_os_error(libc::EOPNOTSUPP)
+            } else if error.raw_os_error() == Some(libc::ENOENT)
                 && is_unlinked(target_dir)
                 && open_component(source_dir, &old_name).is_ok()
             {
@@ -1534,7 +1561,13 @@ impl Export {
             node.parent = destination;
         }
         if let Some(handle) = replaced {
-            self.note_server_unlink(handle);
+            if flags == libc::RENAME_EXCHANGE {
+                if let Some(node) = self.nodes.get_mut(&handle) {
+                    node.parent = source;
+                }
+            } else if moved != replaced {
+                self.note_server_unlink(handle);
+            }
         }
         Ok(())
     }
@@ -3123,6 +3156,8 @@ pub fn allows_access(file: &File, mode: libc::c_int) -> IoResult<bool> {
     }
 }
 
+const NO_BIRTH_TIME: [u8; 4] = [0xff; 4];
+
 fn file_identity(metadata: &Metadata, boot: [u8; 8]) -> FileIdentity {
     let mut identity = [0; ID_SIZE];
     identity[..8].copy_from_slice(&metadata.dev().to_be_bytes());
@@ -3136,7 +3171,7 @@ fn file_identity(metadata: &Metadata, boot: [u8; 8]) -> FileIdentity {
         identity[24..].copy_from_slice(&birth.subsec_nanos().to_be_bytes());
     } else {
         identity[16..24].copy_from_slice(&boot);
-        identity[24..].fill(0xff);
+        identity[24..].copy_from_slice(&NO_BIRTH_TIME);
     }
     identity
 }
@@ -3247,7 +3282,7 @@ mod tests {
         // Move b behind the server's back, then use its retained handle.
         std::fs::rename(fixture.0.join("a/b"), fixture.0.join("b")).unwrap();
         assert_eq!(export.directory_parent(b).unwrap(), ROOT);
-        export.rename(ROOT, b"a", b, b"a").unwrap();
+        export.rename(ROOT, b"a", b, b"a", 0).unwrap();
         assert_eq!(export.directory_parent(a).unwrap(), b);
         // Until b is looked up again the cached ancestry can contain a cycle.
         assert!(!export.can_scan_directory(a));

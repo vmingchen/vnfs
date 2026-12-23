@@ -117,8 +117,8 @@ pub mod directory {
     pub use vfsi_core::api::{
         AttrsOptions, CreateDirOp, CursorListing, DepthLimit, DirHandle, DirectoryCursor,
         DirectoryListing, DirectoryPage, ListDirControl, ListDirOptions, RemoveMode, RemoveOptions,
-        RenameMode, SetAttrs, SetAttrsOp, TraversalCompletion, TreeBuildMode, TreeBuilder,
-        TreeEntry, TreeOptions, WalkControl, WalkEvent, WalkEventKind, WalkOptions,
+        RenameGuard, RenameMode, SetAttrs, SetAttrsOp, TraversalCompletion, TreeBuildMode,
+        TreeBuilder, TreeEntry, TreeOptions, WalkControl, WalkEvent, WalkEventKind, WalkOptions,
     };
     pub use vfsi_core::{
         AttrMask as Attributes, Attrs, DirEntry, FsObjId, Permissions, VfType as FileType,

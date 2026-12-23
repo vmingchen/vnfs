@@ -176,8 +176,10 @@ pub enum TreeBuildMode {
     /// Require an absent, named root and publish the entire tree by one atomic
     /// no-replace directory rename. Missing ancestors may be created.
     Atomic,
-    /// Replace all contents. Linux POSIX and io_uring stage a sibling and atomically
+    /// Replace all contents. Exchange-capable backends stage a sibling and atomically
     /// exchange it with an existing directory, or publish a missing root exclusively.
+    /// With [`RENAME_CONDITIONAL`](crate::Capabilities::RENAME_CONDITIONAL), exchange
+    /// also requires the destination to still name the directory observed at staging.
     /// Backends without RENAME_EXCHANGE clear the root immediately and write directly.
     /// Those writes are destructive and can leave partial files.
     /// A rejected exchange never falls back to direct writes.
@@ -208,7 +210,7 @@ impl TreeBuildMode {
         )
     }
 
-    fn file_rename(self) -> crate::api::RenameMode {
+    fn file_rename(self) -> crate::api::RenameMode<'static> {
         if self == Self::MergeReplace {
             crate::api::RenameMode::Replace
         } else {

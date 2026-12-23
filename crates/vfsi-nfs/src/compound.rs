@@ -129,6 +129,7 @@ unsafe extern "C" fn wrap_compound4res(xdrs: *mut libntirpc_sys::XDR, objp: *mut
 pub struct Compound {
     pub args: COMPOUND4args,
     ops: Vec<nfs_argop4>,
+    cache_reply: bool,
     // Each fixed payload owns its allocation, so growing this list preserves
     // the pointers installed in the wire operations.
     keep: Vec<Box<[u8]>>,
@@ -162,6 +163,7 @@ impl Compound {
                 },
             },
             ops: Vec::new(),
+            cache_reply: false,
             keep: Vec::new(),
             tag_index: None,
             invalid_name: None,
@@ -988,24 +990,76 @@ impl Compound {
 
     /// RENAME `oldname` to `newname` within the current directory.
     pub fn rename(&mut self, oldname: &[u8], newname: &[u8]) {
+        self.rename_with(oldname, newname, vfsi_core::api::RenameMode::Replace);
+    }
+
+    pub(crate) fn rename_with(
+        &mut self,
+        oldname: &[u8],
+        newname: &[u8],
+        mode: vfsi_core::api::RenameMode,
+    ) {
+        use vfsi_core::api::RenameMode;
+        let names = self.rename_names(oldname, newname);
+        let (flags, expected) = match mode {
+            RenameMode::Replace => {
+                self.push(nfs_argop4 {
+                    argop: nfs_opnum4_NFS4_OP_RENAME,
+                    nfs_argop4_u: nfs_argop4__bindgen_ty_1 { oprename: names },
+                });
+                return;
+            }
+            RenameMode::Exchange => (VNFS_RENAME_EXCHANGE, &[][..]),
+            RenameMode::NoReplace => (VNFS_RENAME_NOREPLACE, &[][..]),
+            RenameMode::ReplaceIf(guard) => (VNFS_RENAME_MATCH, guard.identity()),
+            RenameMode::ExchangeIf(guard) => {
+                (VNFS_RENAME_MATCH | VNFS_RENAME_EXCHANGE, guard.identity())
+            }
+        };
+        // Replaying an exchange as a new mutation would undo it.
+        self.cache_reply = true;
+        self.rename2(names, flags, expected);
+    }
+
+    fn rename_names(&mut self, oldname: &[u8], newname: &[u8]) -> RENAME4args {
         let (optr, olen) = self.keep_name(oldname);
         let (nptr, nlen) = self.keep_name(newname);
-        let op = nfs_argop4 {
-            argop: nfs_opnum4_NFS4_OP_RENAME,
+        RENAME4args {
+            oldname: utf8string {
+                utf8string_len: olen,
+                utf8string_val: optr,
+            },
+            newname: utf8string {
+                utf8string_len: nlen,
+                utf8string_val: nptr,
+            },
+        }
+    }
+
+    pub(crate) fn rename2_probe(&mut self) {
+        let names = self.rename_names(b"", b"");
+        self.rename2(names, VNFS_RENAME_PROBE_V1, &[]);
+    }
+
+    fn rename2(&mut self, names: RENAME4args, flags: u32, expected: &[u8]) {
+        let (ptr, len) = self.keep(expected);
+        self.push(nfs_argop4 {
+            argop: nfs_opnum4_NFS4_OP_RENAME2,
             nfs_argop4_u: nfs_argop4__bindgen_ty_1 {
-                oprename: RENAME4args {
-                    oldname: utf8string {
-                        utf8string_len: olen,
-                        utf8string_val: optr,
-                    },
-                    newname: utf8string {
-                        utf8string_len: nlen,
-                        utf8string_val: nptr,
+                oprename2: RENAME2_4args {
+                    names,
+                    flags,
+                    expected: nfs_fh4 {
+                        nfs_fh4_len: len,
+                        nfs_fh4_val: ptr,
                     },
                 },
             },
-        };
-        self.push(op);
+        });
+    }
+
+    pub(crate) fn requires_cached_reply(&self) -> bool {
+        self.cache_reply
     }
 
     /// SAVEFH the current filehandle.
@@ -1228,7 +1282,11 @@ pub(crate) fn validate_response_ops(request: &[nfs_argop4], res: &COMPOUND4res) 
         // SAFETY: the decoder allocated count result operations, and count/null were
         // checked above; index is strictly below count.
         let actual = unsafe { &*res.resarray.resarray_val.add(index) };
-        if actual.resop != expected.argop {
+        if actual.resop != expected.argop
+            && !(expected.argop == nfs_opnum4_NFS4_OP_RENAME2
+                && actual.resop == nfs_opnum4_NFS4_OP_ILLEGAL
+                && response_op_status(actual) == nfsstat4_NFS4ERR_OP_ILLEGAL)
+        {
             return Err(RpcError::transport_with_kind(
                 vfsi_core::TransportKind::InvalidReply,
                 format!(
@@ -1346,7 +1404,10 @@ fn response_op_status(ro: &nfs_resop4) -> u32 {
             nfs_opnum4_NFS4_OP_SETATTR => ro.nfs_resop4_u.opsetattr.status,
             nfs_opnum4_NFS4_OP_READDIR => ro.nfs_resop4_u.opreaddir.status,
             nfs_opnum4_NFS4_OP_REMOVE => ro.nfs_resop4_u.opremove.status,
-            nfs_opnum4_NFS4_OP_RENAME => ro.nfs_resop4_u.oprename.status,
+            nfs_opnum4_NFS4_OP_ILLEGAL => ro.nfs_resop4_u.opillegal.status,
+            nfs_opnum4_NFS4_OP_RENAME | nfs_opnum4_NFS4_OP_RENAME2 => {
+                ro.nfs_resop4_u.oprename.status
+            }
             nfs_opnum4_NFS4_OP_LINK => ro.nfs_resop4_u.oplink.status,
             nfs_opnum4_NFS4_OP_SAVEFH => ro.nfs_resop4_u.opsavefh.status,
             nfs_opnum4_NFS4_OP_RESTOREFH => ro.nfs_resop4_u.oprestorefh.status,

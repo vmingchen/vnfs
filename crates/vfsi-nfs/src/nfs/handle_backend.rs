@@ -296,6 +296,13 @@ impl HandleBackend for NfsVecFs {
         Capabilities::UNIX_SEMANTICS
             | Capabilities::DIRECTORY_HANDLES
             | Capabilities::ANCHORED_REMOVAL
+            | if self.connection.rename2 {
+                Capabilities::RENAME_NOREPLACE
+                    | Capabilities::RENAME_EXCHANGE
+                    | Capabilities::RENAME_CONDITIONAL
+            } else {
+                Capabilities::empty()
+            }
             | if self.server_copy_enabled() {
                 Capabilities::SERVER_COPY
             } else {

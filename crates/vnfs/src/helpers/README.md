@@ -67,9 +67,11 @@ two copies. No ambiguous write or rename is replayed by these helpers.
 
 `Vfsi::vrename_each` accepts `RenameMode::NoReplace` for an atomic
 absent-destination check and `RenameMode::Exchange` to exchange two existing
-names atomically. The Linux local backends use `renameat2`; direct NFS and SMB
-backends return `Unsupported` for these modes because their exposed rename
-operations cannot promise those guarantees. A lost transport reply is never retried.
+names atomically. The Linux local backends use `renameat2`. Standard NFS
+and SMB return `Unsupported` for these modes. The experimental NFSv4.2
+[RENAME2 extension](https://github.com/vmingchen/vnfs/blob/main/docs/NFS_EXTENSIONS.md)
+also supports `ReplaceIf` and `ExchangeIf` with a destination guard from
+`Vfsi::rename_guard`. Inspect both names after an ambiguous transport failure.
 
 These are nontransactional workflows over **trusted, stable namespaces**. They
 do not sandbox ancestor symlinks or concurrent namespace changes, snapshot files,

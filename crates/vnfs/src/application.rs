@@ -57,6 +57,10 @@ impl FileHandle for crate::NfsFile {
 }
 #[cfg(feature = "nfs")]
 impl Vfsi for crate::NfsClient {
+    fn rename_guard(&self, path: impl AsRef<Path>) -> IoResult<vfsi_core::api::RenameGuard> {
+        self.inner.rename_guard(path)
+    }
+
     forward_strict_child_attrs!();
 
     type File = crate::NfsFile;

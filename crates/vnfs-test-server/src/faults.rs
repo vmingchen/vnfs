@@ -220,6 +220,7 @@ impl Trigger {
             "CREATE" => nfs_opnum4_NFS4_OP_CREATE,
             "REMOVE" => nfs_opnum4_NFS4_OP_REMOVE,
             "RENAME" => nfs_opnum4_NFS4_OP_RENAME,
+            "RENAME2" => nfs_opnum4_NFS4_OP_RENAME2,
             "OPENATTR" => nfs_opnum4_NFS4_OP_OPENATTR,
             "DELEGPURGE" => nfs_opnum4_NFS4_OP_DELEGPURGE,
             "BACKCHANNEL_CTL" => nfs_opnum4_NFS4_OP_BACKCHANNEL_CTL,
@@ -396,9 +397,11 @@ mod tests {
             LAYOUTRETURN SECINFO_NO_NAME SEQUENCE SET_SSV TEST_STATEID WANT_DELEGATION
             DESTROY_CLIENTID RECLAIM_COMPLETE ALLOCATE COPY COPY_NOTIFY DEALLOCATE IO_ADVISE
             LAYOUTERROR LAYOUTSTATS OFFLOAD_CANCEL OFFLOAD_STATUS READ_PLUS SEEK WRITE_SAME
-            CLONE GETXATTR SETXATTR LISTXATTR REMOVEXATTR";
+            CLONE GETXATTR SETXATTR LISTXATTR REMOVEXATTR RENAME2";
         let mut names = names.split_whitespace();
-        for op in nfs_opnum4_NFS4_OP_ACCESS..=nfs_opnum4_NFS4_OP_REMOVEXATTR {
+        for op in (nfs_opnum4_NFS4_OP_ACCESS..=nfs_opnum4_NFS4_OP_REMOVEXATTR)
+            .chain([nfs_opnum4_NFS4_OP_RENAME2])
+        {
             let name = names.next().unwrap();
             let mut faults = Faults::default();
             faults.add_failure(&format!("{name}:1:DELAY")).unwrap();

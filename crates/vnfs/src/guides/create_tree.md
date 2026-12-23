@@ -92,7 +92,7 @@ is reported in declaration order. Independent entries may still succeed.
 | `Atomic` | Stage the whole tree beside an absent root. A single no-replace rename publishes the tree. |
 | `Replace` | On exchange-capable backends, stage and swap the whole tree. Otherwise clear the root immediately and write directly. |
 
-**Direct NFS.** For a new tree under an existing parent, `Fresh` avoids
+**Standard NFS.** For a new tree under an existing parent, `Fresh` avoids
 staging. For an existing tree, `MergeStrict` and `MergeSkip` write or copy
 into a temporary sibling, then publish the complete file with NFS `LINK`.
 The export must support hard links. If another writer creates a regular file
@@ -100,9 +100,17 @@ first, `MergeStrict` reports a conflict and `MergeSkip` preserves the winner.
 Cleanup of temporary names is best effort. A lost publication reply requires
 inspection before retrying.
 
-NFS lacks the no-replace rename required for `Atomic` roots.
-Use `MergeReplace` when replacement is acceptable. On direct NFS, `Replace` clears an existing root before the first
-entry. Failed writes can leave partial files.
+Standard NFS lacks the no-replace rename required for `Atomic` roots.
+Use `MergeReplace` when replacement is acceptable. By default, `Replace` clears
+an existing root before the first entry. Failed writes can leave partial files.
+
+**Experimental NFSv4.2.** With [RENAME2](https://github.com/vmingchen/vnfs/blob/main/docs/NFS_EXTENSIONS.md)
+enabled on both peers, `Atomic` publishes an absent root exclusively.
+`Replace` observes the root when staging starts and exchanges it only if it
+still names the same directory. A missing root uses no-replace publication.
+`MergeStrict` and `MergeSkip` use no-replace rename for completed files.
+Route all namespace changes through one server. The guard cannot detect
+changes inside the directory or protect against local writers.
 
 ### Batch known entries
 

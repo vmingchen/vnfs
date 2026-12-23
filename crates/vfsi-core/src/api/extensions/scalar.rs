@@ -527,7 +527,8 @@ pub trait ScalarExt: Vfsi {
     /// Move one entry with explicit replacement or exchange rules.
     ///
     /// Use [`RenameMode::NoReplace`](crate::api::RenameMode::NoReplace) to
-    /// fail if the destination exists. Unsupported modes return an error.
+    /// fail if the destination exists. Use [`Vfsi::rename_guard`] to require a
+    /// particular destination identity. Unsupported modes return an error.
     ///
     /// For multiple inputs, use [`VfsiExt::vrename_with`].
     fn rename_with(

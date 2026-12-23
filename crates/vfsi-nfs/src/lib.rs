@@ -10,9 +10,10 @@
 //! [`VfsiExt::tree_builder`] and [`VfsiExt::build_tree`] default to
 //! [`api::TreeBuildMode::MergeStrict`]. This mode and `MergeSkip` publish
 //! completed writes and copies with hard links when the export permits them.
-//! `Atomic` roots require no-replace rename, which NFS lacks.
-//! [`api::TreeBuildMode::Replace`] clears an
-//! existing root immediately and writes directly. Use a disposable root.
+//! On standard NFS, `Atomic` is unsupported and [`api::TreeBuildMode::Replace`]
+//! clears an existing root before writing. Use a disposable root.
+//! With a cooperating test server, the opt-in [RENAME2 extension](https://github.com/vmingchen/vnfs/blob/main/docs/NFS_EXTENSIONS.md)
+//! allows atomic publication and guarded directory exchange.
 
 pub use vfsi_core::{ScalarExt, Vfsi, VfsiExt, api, native_status, transport_kind};
 pub use vfsi_sync::FsClient;

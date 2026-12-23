@@ -80,6 +80,7 @@ struct ConnectionConfig {
     request_timeout: Duration,
     authentication: NfsAuth,
     client_owner: Option<Box<[u8]>>,
+    rename2: bool,
     pin_server_owner: bool,
     /// Stable for the lifetime of this client, including reconnects. A
     /// changed verifier tells an NFS server that the client rebooted.
@@ -92,7 +93,8 @@ struct ConnectFlags {
     #[bits(default = true)]
     auto_reconnect: bool,
     pin_server_owner: bool,
-    #[bits(6)]
+    rename2: bool,
+    #[bits(5)]
     _reserved: u8,
 }
 
@@ -151,6 +153,13 @@ impl NfsConnectOptions {
             ));
         }
         Ok(())
+    }
+
+    /// Require the private vNFS opcode 128 extension on NFSv4.2. Only use
+    /// with explicitly configured peers that implement the same wire format.
+    pub fn with_experimental_rename2(mut self, enabled: bool) -> Self {
+        self.flags.set_rename2(enabled);
+        self
     }
 
     /// Configure automatic read-only recovery.
@@ -246,6 +255,13 @@ impl NfsClientBuilder {
 
     pub fn recovery_policy(mut self, policy: NfsRecoveryPolicy) -> Self {
         self.options.recovery_policy = policy;
+        self
+    }
+
+    /// Require vNFS RENAME2 (private opcode 128). Disabled by default.
+    /// Connect fails if the server does not recognize the extension.
+    pub fn experimental_rename2(mut self, enabled: bool) -> Self {
+        self.options = self.options.with_experimental_rename2(enabled);
         self
     }
 

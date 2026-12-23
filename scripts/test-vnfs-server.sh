@@ -65,6 +65,8 @@ test_binary=''
 vnfs_mount_test_binary=''
 transfer_test_binary=''
 if [[ $mode == client-suites ]]; then
+    # These client/server tests start private loopback exports on ephemeral ports.
+    cargo test -p vnfs-test-server --locked --test rename2
     nfs_binaries=$(build_test_binary -p vfsi-nfs --features "server-copy test-faults" \
         --test nfs --test prr_exclusive_symlinks --test prr_session_identity \
         --test prr_rust20_round11 --test prr_rust20_round12)
@@ -123,7 +125,8 @@ if [[ $mode == rw || $mode == native-mount || $mode == replay || $mode == uncach
     mount_mode=rw
 fi
 if [[ $mode == replay ]]; then
-    for operation in CREATE WRITE COMMIT RENAME LINK; do
+    options+=(--rename2)
+    for operation in CREATE WRITE COMMIT RENAME LINK RENAME2; do
         # A second execution of any replayed mutation would drop its reply again.
         options+=(--drop-reply-on "$operation:1" --drop-reply-on "$operation:2")
     done
@@ -980,8 +983,9 @@ TRANSFER
         timeout 10 rmdir "$work/mount/replayed"
         umount "$work/mount"
         as_user python3 crates/vnfs-test-server/tests/replay.py "$minor" "$work/export"
-        # CREATE, WRITE, COMMIT, RENAME, LINK must each drop exactly one reply.
-        diff -u <(printf '%s\n' 6 38 5 29 11) \
+        expected_drops=(6 38 5 29 11)
+        if [[ $minor == 2 ]]; then expected_drops+=(128); fi
+        diff -u <(printf '%s\n' "${expected_drops[@]}") \
             <(awk '/FAULT dropped reply/{print $NF}' "$server_log")
         stop_server
         continue

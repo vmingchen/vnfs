@@ -71,6 +71,7 @@ use super::{DirHandle, FileHandle};
 /// | --- | --- |
 /// | [`vmkdir_ops_each`](Self::vmkdir_ops_each) | Create independent directories with per-path permissions and outcomes. |
 /// | [`vcopy_each`](Self::vcopy_each) | Copy file pairs with a separate outcome for each pair. |
+/// | [`rename_guard`](Self::rename_guard) | Identify a destination for conditional rename. |
 /// | [`vrename_each`](Self::vrename_each) | Rename path pairs using one replacement or exchange policy. |
 ///
 /// ## Remove entries and empty directories
@@ -646,6 +647,17 @@ pub trait Vfsi {
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: CopyOptions,
     ) -> crate::EachResult<()>;
+
+    /// Identify a destination for conditional rename.
+    ///
+    /// The guard captures the existing entry without following a final symlink.
+    /// Pass it to [`ReplaceIf`](crate::api::RenameMode::ReplaceIf)
+    /// or [`ExchangeIf`](crate::api::RenameMode::ExchangeIf). Changes to file
+    /// contents or directory children do not invalidate the guard.
+    /// Backends without conditional rename return `Unsupported`.
+    fn rename_guard(&self, _path: impl AsRef<Path>) -> IoResult<crate::api::RenameGuard> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 
     /// Rename path pairs using one replacement or exchange policy.
     ///

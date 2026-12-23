@@ -153,10 +153,10 @@ fn report(fs: &impl Vfsi) -> VResult<()> {
 
 `Fresh` requires a missing root under an existing parent. It works on direct
 NFS. To merge into an existing tree, `MergeStrict` (the default) and
-`MergeSkip` publish completed writes and copies using hard links on NFS.
-`Atomic` roots require no-replace rename, which
-NFS lacks. Use `MergeReplace` when replacement is acceptable.
-On that backend, `Replace` clears an existing tree when I/O starts.
+`MergeSkip` publish completed writes and copies using hard links on standard NFS.
+By default, NFS lacks `Atomic` publication and `Replace` clears an existing
+tree when I/O starts. The opt-in [RENAME2 extension](https://github.com/vmingchen/vnfs/blob/main/docs/NFS_EXTENSIONS.md)
+supports `Atomic` and guarded `Replace` with the vNFS test server.
 See the [examples and destination policies](https://github.com/vmingchen/vnfs/blob/main/crates/vnfs/src/guides/create_tree.md).
 
 ## Small-file benchmark

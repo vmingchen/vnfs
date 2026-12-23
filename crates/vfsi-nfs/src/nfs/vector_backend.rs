@@ -789,6 +789,39 @@ impl VectorBackend for NfsVecFs {
         Ok(out)
     }
 
+    fn rename_guard_impl(&mut self, path: &Path) -> IoResult<vfsi_core::api::RenameGuard> {
+        if !self.connection.rename2 {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        let file = FileOperand::from_os_path(path);
+        let path = self.removal_entry_path(&file)?;
+        let (fh, kind) = self.resolve_path_and_type(&path, false)?;
+        Ok(vfsi_core::api::RenameGuard::from_backend(
+            fh.as_bytes().into(),
+            kind == nfs_ftype4_NF4DIR,
+        ))
+    }
+
+    fn vrename_with_options_impl(
+        &mut self,
+        pairs: &[(FileOperand, FileOperand)],
+        mode: vfsi_core::api::RenameMode,
+    ) -> vfsi_core::EachResult<()> {
+        if mode == vfsi_core::api::RenameMode::Replace || pairs.is_empty() {
+            return self.vrename_impl(pairs);
+        }
+        if !self.connection.rename2 {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        use vfsi_core::api::RenameMode::{ExchangeIf, ReplaceIf};
+        if let ReplaceIf(guard) | ExchangeIf(guard) = mode
+            && !(1..=nfsv41_sys::NFS4_FHSIZE as usize).contains(&guard.identity().len())
+        {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        self.rename_with_mode(pairs, mode)
+    }
+
     fn vrename_impl(&mut self, pairs: &[(FileOperand, FileOperand)]) -> vfsi_core::EachResult<()> {
         self.vrename_nfs(pairs)
     }

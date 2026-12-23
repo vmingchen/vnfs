@@ -3373,6 +3373,7 @@ impl VectorBackend for PosixBackend {
                             vfsi_core::api::RenameMode::NoReplace => libc::RENAME_NOREPLACE,
                             vfsi_core::api::RenameMode::Exchange => libc::RENAME_EXCHANGE,
                             vfsi_core::api::RenameMode::Replace => unreachable!(),
+                            _ => return Err(std::io::ErrorKind::Unsupported.into()),
                         };
                         // SAFETY: both NUL-terminated path buffers and their directory anchors
                         // stay live; flags are supported renameat2 constants.

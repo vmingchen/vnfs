@@ -8,6 +8,7 @@ Start with the [Rust crate README](../crates/vnfs/README.md), its
 
 | Guide | Purpose |
 |---|---|
+| [NFS protocol extensions](NFS_EXTENSIONS.md) | Private opcodes, opt-in, wire formats and interoperability limits |
 | [Rust API architecture](RUST_API.md) | `Vfsi`/`VfsiExt`, object-reference mappings, ownership, errors, recovery, and resource budgets. |
 | [Backend implementation](BACKENDS.md) | Native execution traits, adapter responsibilities, and fault-testing requirements. |
 | [Project organization](PROJECT_ORGANIZATION.md) | Package/repository ownership, platform boundaries, port registration, and publication policy. |

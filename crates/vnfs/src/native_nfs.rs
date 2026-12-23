@@ -299,6 +299,27 @@ impl NfsBuilder {
         self
     }
 
+    /// Require the private vNFS RENAME2 extension (opcode 128, NFSv4.2 only).
+    /// Enable only for a cooperating server with exclusive namespace control.
+    /// Ordinary connections never send this opcode.
+    /// See the [wire format and deployment limits](https://github.com/vmingchen/vnfs/blob/main/docs/NFS_EXTENSIONS.md).
+    ///
+    /// ```no_run
+    /// use vnfs::{ScalarExt, Vfsi, directory::RenameMode, nfs::Nfs};
+    ///
+    /// # fn main() -> std::io::Result<()> {
+    /// let fs = Nfs::builder("127.0.0.1:12049").experimental_rename2(true).connect()?;
+    /// let guard = fs.rename_guard("live")?;
+    /// fs.rename_with("staging", "live", RenameMode::ExchangeIf(&guard))?;
+    /// // The old directory is now named "staging".
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn experimental_rename2(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.experimental_rename2(enabled);
+        self
+    }
+
     /// Enable or disable automatic reconnection after a connection loss.
     pub fn auto_reconnect(mut self, enabled: bool) -> Self {
         self.inner = self.inner.auto_reconnect(enabled);

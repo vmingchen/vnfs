@@ -40,6 +40,7 @@ const ALL_MINOR_VERSIONS: u8 = 0b111;
 
 struct ProtocolConfig {
     minor_versions: u8,
+    rename2: bool,
     enforce_utf8_validation: bool,
 }
 static EXPORT: OnceLock<RwLock<export::Export>> = OnceLock::new();
@@ -132,7 +133,10 @@ fn sessions_and_reap() -> std::sync::MutexGuard<'static, session::Sessions> {
     sessions
 }
 
-fn illegal_operation(op: nfs_opnum4, minor: u32) -> bool {
+fn illegal_operation(op: nfs_opnum4, minor: u32, rename2: bool) -> bool {
+    if op == nfs_opnum4_NFS4_OP_RENAME2 {
+        return minor != 2 || !rename2;
+    }
     op == nfs_opnum4_NFS4_OP_ILLEGAL || (minor == 1 && op >= nfs_opnum4_NFS4_OP_ALLOCATE)
 }
 
@@ -650,8 +654,11 @@ unsafe fn compound(req: *mut svc_req) -> xprt_stat {
                     _ => {
                         // As in nfsd's nfs41_check_op_ordering, return the first
                         // operation's error. All result arms start with status.
-                        let (opcode, status) = if illegal_operation(first.argop, args.minorversion)
-                        {
+                        let (opcode, status) = if illegal_operation(
+                            first.argop,
+                            args.minorversion,
+                            protocol.rename2,
+                        ) {
                             (nfs_opnum4_NFS4_OP_ILLEGAL, nfsstat4_NFS4ERR_OP_ILLEGAL)
                         } else {
                             (first.argop, nfsstat4_NFS4ERR_OP_NOT_IN_SESSION)
@@ -1008,7 +1015,11 @@ unsafe fn sequence_compound(
                             None
                         }
                     };
-                    let illegal = illegal_operation(op.argop, args.minorversion);
+                    let illegal = illegal_operation(
+                        op.argop,
+                        args.minorversion,
+                        PROTOCOL.get().unwrap().rename2,
+                    );
                     let minimum_body = match op.argop {
                         // A delegation reclaim uses the claim discriminant even
                         // when the client sets no WANT bits in share_access.
@@ -1470,6 +1481,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut filesystem_id_override = None;
     let mut max_open_states_per_client = 0;
     let mut max_client_ids = 0;
+    let mut rename2 = false;
     let mut enforce_utf8_validation = false;
     let mut link_support = true;
     let mut symlink_support = true;
@@ -1492,7 +1504,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let root = loop {
         let arg = args
             .next()
-            .ok_or("usage: vnfs-test-server [--rw] [--metadata-only] [--delegations|--read-delegations] [--pnfs] [--posix-acl] [--referrals] [--cross-mounts] [--no-blocking-locks] [--no-copy-offload] [--max-copy-workers N] [--short-copy BYTES] [--max-read BYTES] [--max-write BYTES] [--force-sync-writes] [--max-read-offset BYTES] [--max-write-offset BYTES] [--filesystem-id MAJOR.MINOR] [--max-open-states-per-client N] [--max-client-ids N] [--enforce-utf8-validation] [--no-link-support] [--no-symlink-support] [--no-set-client-time] [--umask OCTAL] [--readdir-verifier boot|change|none] [--readdir-reply-bytes N] [--readdir-max-entries N] [--attribute-cache-seconds N] [--slots N] [--minor-versions 0,1,2] [--lease-seconds N] [--grace-seconds N] [--state-dir DIRECTORY] [--rpcbind] [--sec-type sys|none|sys,none] [--gss SERVICE] [--gss-protection krb5|krb5i|krb5p] [--fail-on OP:N:STATUS] [--delay-on OP:N:MS] [--drop-reply-on OP:N] [--drop-uncached-reply-on OP:N] EXPORT [ADDRESS]")?;
+            .ok_or("usage: vnfs-test-server [--rw] [--rename2] [--metadata-only] [--delegations|--read-delegations] [--pnfs] [--posix-acl] [--referrals] [--cross-mounts] [--no-blocking-locks] [--no-copy-offload] [--max-copy-workers N] [--short-copy BYTES] [--max-read BYTES] [--max-write BYTES] [--force-sync-writes] [--max-read-offset BYTES] [--max-write-offset BYTES] [--filesystem-id MAJOR.MINOR] [--max-open-states-per-client N] [--max-client-ids N] [--enforce-utf8-validation] [--no-link-support] [--no-symlink-support] [--no-set-client-time] [--umask OCTAL] [--readdir-verifier boot|change|none] [--readdir-reply-bytes N] [--readdir-max-entries N] [--attribute-cache-seconds N] [--slots N] [--minor-versions 0,1,2] [--lease-seconds N] [--grace-seconds N] [--state-dir DIRECTORY] [--rpcbind] [--sec-type sys|none|sys,none] [--gss SERVICE] [--gss-protection krb5|krb5i|krb5p] [--fail-on OP:N:STATUS] [--delay-on OP:N:MS] [--drop-reply-on OP:N] [--drop-uncached-reply-on OP:N] EXPORT [ADDRESS]")?;
         if arg == "--rw" {
             writable = true;
         } else if arg == "--metadata-only" {
@@ -1582,6 +1594,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(std::ffi::OsStr::to_str)
                 .and_then(|value| value.parse().ok())
                 .ok_or("--max-client-ids requires an unsigned 32-bit count")?;
+        } else if arg == "--rename2" {
+            rename2 = true;
         } else if arg == "--enforce-utf8-validation" {
             enforce_utf8_validation = true;
         } else if arg == "--no-link-support" {
@@ -1749,6 +1763,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "authentication already initialized")?;
     PROTOCOL
         .set(ProtocolConfig {
+            rename2,
             minor_versions,
             enforce_utf8_validation,
         })

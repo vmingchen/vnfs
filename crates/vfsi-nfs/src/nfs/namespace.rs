@@ -122,9 +122,8 @@ impl NfsVecFs {
         Ok(path)
     }
 
-    // NFS REMOVE and RENAME take bare names. A trailing separator on
-    // either rename operand requires a directory source, including when
-    // the destination does not yet exist. Never follow a final symlink.
+    // Namespace operations take bare names. Preserve trailing separators
+    // by checking directory intent without following the final symlink.
     fn require_directory_entry(&mut self, file: &FileOperand) -> IoResult<()> {
         let (_, kind) = self
             .resolve_files_nfs(&[file], false)?
@@ -152,14 +151,22 @@ impl NfsVecFs {
         &mut self,
         src: &FileOperand,
         dst: &FileOperand,
+        mode: vfsi_core::api::RenameMode,
     ) -> IoResult<(PathBuf, PathBuf)> {
+        use vfsi_core::api::RenameMode;
         let source = self.server_vf_entry_path(src)?;
         let destination = self.server_vf_entry_path(dst)?;
-        if [src, dst].iter().any(|file| {
+        let trailing = |file: &FileOperand| {
             file.path()
                 .is_some_and(|path| path_bytes(path).ends_with(b"/"))
-        }) {
+        };
+        // Exchange allows unlike types. Each slash constrains its own entry.
+        let exchange = matches!(mode, RenameMode::Exchange | RenameMode::ExchangeIf(_));
+        if trailing(src) || (!exchange && trailing(dst)) {
             self.require_directory_entry(src)?;
+        }
+        if exchange && trailing(dst) {
+            self.require_directory_entry(dst)?;
         }
         Ok((source, destination))
     }
@@ -666,13 +673,21 @@ impl NfsVecFs {
         &mut self,
         pairs: &[(FileOperand, FileOperand)],
     ) -> vfsi_core::EachResult<()> {
+        self.rename_with_mode(pairs, vfsi_core::api::RenameMode::Replace)
+    }
+
+    pub(super) fn rename_with_mode(
+        &mut self,
+        pairs: &[(FileOperand, FileOperand)],
+        mode: vfsi_core::api::RenameMode,
+    ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         self.ensure_writable(pairs.len())?;
         let mut slots = (0..pairs.len()).map(|_| None).collect::<Vec<_>>();
         let mut prepared = Vec::with_capacity(pairs.len());
         let mut indices = Vec::with_capacity(pairs.len());
         for (index, (src, dst)) in pairs.iter().enumerate() {
-            match self.rename_entry_paths(src, dst).map(|(src, dst)| {
+            match self.rename_entry_paths(src, dst, mode).map(|(src, dst)| {
                 crate::client::PathRenamePair {
                     src: path_bytes(&src).to_vec(),
                     dst: path_bytes(&dst).to_vec(),
@@ -690,13 +705,14 @@ impl NfsVecFs {
         }
         let mut start = 0;
         while start < prepared.len() {
-            let (results, repair) = match self.nfs.rename_path_results(&prepared[start..], true) {
-                Ok(result) => result,
-                Err(cause) => {
-                    reject_pending_mutations(&mut slots, &indices[start..], cause);
-                    break;
-                }
-            };
+            let (results, repair) =
+                match self.nfs.rename_path_results(&prepared[start..], true, mode) {
+                    Ok(result) => result,
+                    Err(cause) => {
+                        reject_pending_mutations(&mut slots, &indices[start..], cause);
+                        break;
+                    }
+                };
             let completed = repair.map_or(prepared.len() - start, |point| point.input);
             let mut outcomes = results.into_iter();
             for (offset, result) in outcomes.by_ref().take(completed).enumerate() {
@@ -709,12 +725,13 @@ impl NfsVecFs {
             // Some servers use NOTDIR for an incompatible named destination.
             // At RENAME, repair that status only after observing a symlink
             // parent. An ordinary failed rename must never be issued again.
-            if point.failed_op == Some(nfs_opnum4_NFS4_OP_RENAME)
-                && failure.as_ref().err().is_some_and(|error| {
-                    vfsi_core::native_status(error.cause())
-                        == Some(vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_NOTDIR))
-                })
-            {
+            if matches!(
+                point.failed_op,
+                Some(nfs_opnum4_NFS4_OP_RENAME | nfs_opnum4_NFS4_OP_RENAME2)
+            ) && failure.as_ref().err().is_some_and(|error| {
+                vfsi_core::native_status(error.cause())
+                    == Some(vfsi_core::StatusCode::Nfs(nfsstat4_NFS4ERR_NOTDIR))
+            }) {
                 let pair = &prepared[start + relative];
                 let follows_parent = match self.has_symlink_parent(&[&pair.src, &pair.dst]) {
                     Ok(found) => found,
@@ -729,7 +746,7 @@ impl NfsVecFs {
                     continue;
                 }
             }
-            let mut repaired = match self.renamev_phased(&pairs[index..index + 1]) {
+            let mut repaired = match self.renamev_phased(&pairs[index..index + 1], mode) {
                 Ok(mut results) if results.len() == 1 => results.pop().unwrap().map_err(|error| {
                     // A size rejection never submitted the logical input.
                     if point.failed_op.is_some()
@@ -784,6 +801,7 @@ impl NfsVecFs {
     pub(super) fn renamev_phased(
         &mut self,
         pairs: &[(FileOperand, FileOperand)],
+        mode: vfsi_core::api::RenameMode,
     ) -> vfsi_core::EachResult<()> {
         use vfsi_core::OpError;
         let mut cache = std::collections::HashMap::<
@@ -828,7 +846,7 @@ impl NfsVecFs {
         let mut indices = Vec::with_capacity(pairs.len());
         for (index, (src, dst)) in pairs.iter().enumerate() {
             let prepared = (|| {
-                let (source, destination) = self.rename_entry_paths(src, dst)?;
+                let (source, destination) = self.rename_entry_paths(src, dst, mode)?;
                 let (sdir, oldname) = split_path_bytes(path_bytes(&source))
                     .map_err(|_| std::io::Error::from_raw_os_error((ERR_NOENT) as i32))?;
                 let (ddir, newname) = split_path_bytes(path_bytes(&destination))
@@ -851,7 +869,7 @@ impl NfsVecFs {
         Ok(super::vector_backend::ordered_outcomes(
             slots,
             indices,
-            self.nfs.rename_many(&ops),
+            self.nfs.rename_many_with(&ops, mode),
             "missing phased rename outcome",
         ))
     }

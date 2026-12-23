@@ -1743,6 +1743,16 @@ extern "C" {
 	};
 	typedef struct RENAME4args RENAME4args;
 
+#define VNFS_RENAME_NOREPLACE 1U
+#define VNFS_RENAME_EXCHANGE 2U
+#define VNFS_RENAME_MATCH 4U
+#define VNFS_RENAME_PROBE_V1 0x564e0001U
+	typedef struct RENAME2_4args {
+		RENAME4args names;
+		uint32_t flags;
+		nfs_fh4 expected;
+	} RENAME2_4args;
+
 	struct RENAME4resok {
 		change_info4 source_cinfo;
 		change_info4 target_cinfo;
@@ -3105,6 +3115,8 @@ extern "C" {
 		NFS4_OP_LISTXATTR = 74,
 		NFS4_OP_REMOVEXATTR = 75,
 
+		/* Private vNFS experiment. See docs/NFS_EXTENSIONS.md. */
+		NFS4_OP_RENAME2 = 128,
 		NFS4_OP_ILLEGAL = 10044,
 	};
 	typedef enum nfs_opnum4 nfs_opnum4;
@@ -3134,6 +3146,7 @@ extern "C" {
 			READDIR4args opreaddir;
 			REMOVE4args opremove;
 			RENAME4args oprename;
+			RENAME2_4args oprename2;
 			RENEW4args oprenew;
 			SECINFO4args opsecinfo;
 			SETATTR4args opsetattr;
@@ -8669,6 +8682,15 @@ extern "C" {
 				return false;
 			lkhd->flags |= NFS_LOOKAHEAD_REMOVE;
 			break;
+		case NFS4_OP_RENAME2: {
+			RENAME2_4args *r = &objp->nfs_argop4_u.oprename2;
+			if (!xdr_RENAME4args(xdrs, &r->names) ||
+			    !inline_xdr_u_int32_t(xdrs, &r->flags) ||
+			    !xdr_nfs_fh4(xdrs, &r->expected))
+				return false;
+			lkhd->flags |= NFS_LOOKAHEAD_RENAME;
+			break;
+		}
 		case NFS4_OP_RENAME:
 			if (!xdr_RENAME4args
 			    (xdrs, &objp->nfs_argop4_u.oprename))
@@ -9038,6 +9060,7 @@ extern "C" {
 			if (!xdr_REMOVE4res(xdrs, &objp->nfs_resop4_u.opremove))
 				return false;
 			break;
+		case NFS4_OP_RENAME2:
 		case NFS4_OP_RENAME:
 			if (!xdr_RENAME4res(xdrs, &objp->nfs_resop4_u.oprename))
 				return false;

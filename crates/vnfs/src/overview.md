@@ -80,7 +80,7 @@ Use [`VfsiExt::build_tree`] to batch [`directory::TreeEntry`] values or
 parents. [Choose a publication mode](directory/index.html#creating-a-tree)
 before writing. The default `MergeStrict` rejects conflicts. `MergeSkip` skips
 existing regular files. Both publish completed writes and copies using
-hard links on direct NFS when the export supports them.
+hard links on standard NFS when the export supports them.
 `MergeReplace` atomically replaces individual files, including copies.
 On direct NFS, start with [`VfsiExt::tree_builder`] and select
 [`directory::TreeBuildMode::Fresh`] for an absent root under an existing parent.

@@ -664,6 +664,10 @@ impl<F: crate::backend::VectorBackend> vfsi_core::api::DirHandle for crate::FsDi
 }
 
 impl<F: crate::backend::VectorBackend + 'static> Vfsi for crate::FsClient<F> {
+    fn rename_guard(&self, path: impl AsRef<Path>) -> IoResult<RenameGuard> {
+        self.observe_rename(path.as_ref())
+    }
+
     fn strict_child_attrs(
         &self,
         parent: &Path,

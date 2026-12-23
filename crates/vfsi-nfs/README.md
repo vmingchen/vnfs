@@ -59,10 +59,15 @@ writes and copies with NFS `LINK`. The export must allow hard links.
 A competing file causes an error in `MergeStrict` and a successful skip
 in `MergeSkip`. Temporary names are removed best effort after publication.
 
-NFS lacks no-replace rename. Use `Fresh` for a new root and
-`MergeReplace` when replacing conflicting files is acceptable.
+Standard NFS lacks no-replace rename. Use `Fresh` for a new root and
+`MergeReplace` when replacing conflicting files is acceptable. By default
+`Replace` clears the root when I/O starts. A failure can leave partial output.
 
-Use `Replace` only for a disposable destination. The first stream or `build()` clears the root. A failure can leave partial output.
+For tests with `vnfs-test-server --rw --rename2`, set
+`NfsVecFs::builder(host).experimental_rename2(true)` before connecting.
+The private [RENAME2 extension](https://github.com/vmingchen/vnfs/blob/main/docs/NFS_EXTENSIONS.md)
+enables `Atomic`, guarded `Replace` and no-replace file publication without
+hard links. Use a single server with exclusive control of namespace changes.
 
 ## Build requirements
 

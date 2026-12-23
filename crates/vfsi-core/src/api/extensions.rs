@@ -118,7 +118,7 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | [`build_tree_each`](Self::build_tree_each) | Like [build_tree](Self::build_tree), with one result per original entry. |
 /// | [`build_tree_with`](Self::build_tree_with) | Create a tree with explicit destination policy and limits. |
 /// | [`build_tree_each_with`](Self::build_tree_each_with) | Apply tree options and retain results in input order. |
-/// | [`tree_builder`](Self::tree_builder) | Combine deferred batches with immediate readers and producers. |
+/// | [`tree_builder`](Self::tree_builder) | Plan a tree with optional immediate streams and a single [build](crate::TreeBuilder::build) call. |
 ///
 /// ## Read file contents
 ///
@@ -221,7 +221,7 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | [`vcopy`](Self::vcopy) | Copy multiple file pairs, following source symlinks. |
 /// | [`vcopy_with`](Self::vcopy_with) | Copy file pairs with a shared source symlink policy. |
 /// | [`vrename`](Self::vrename) | Move multiple entries using the default replacement rules. |
-/// | [`vrename_with`](Self::vrename_with) | Choose replacement, no replacement, or exchange for multiple renames. |
+/// | [`vrename_with`](Self::vrename_with) | Set replacement, exchange or destination checks for multiple renames. |
 ///
 /// ## Remove files and directories
 ///
@@ -1600,9 +1600,10 @@ pub trait VfsiExt: Vfsi {
         self.vrename_with(pairs, crate::api::RenameMode::Replace)
     }
 
-    /// Choose replacement, no replacement, or exchange for multiple renames.
+    /// Set replacement, exchange or destination checks for multiple renames.
     ///
     /// The selected [`RenameMode`](crate::api::RenameMode) applies to every pair.
+    /// A guarded mode compares every destination to the same [`Vfsi::rename_guard`].
     ///
     /// Like [`Self::vrename`], this returns the first error in input order.
     /// The batch is not atomic. Other pairs may have succeeded.

@@ -2766,6 +2766,27 @@ impl NfsClient {
     /// RENAME several pairs in as few compounds as possible. Each pair is
     /// `[PUTFH src, SAVEFH, PUTFH dst, RENAME]`.
     pub fn rename_many(&mut self, ops: &[RenameOp]) -> vfsi_core::EachResult<()> {
+        self.rename_many_with(ops, vfsi_core::api::RenameMode::Replace)
+    }
+
+    // Require a version-specific response. A generic NOFILEHANDLE could
+    // also come from an unrelated extension assigned the same opcode.
+    pub(crate) fn probe_rename2(&mut self) -> RpcResult<bool> {
+        if self.minorversion() != 2 {
+            return Ok(false);
+        }
+        let mut c = Compound::new();
+        c.tag(b"vnfs.rename2.v1");
+        c.rename2_probe();
+        let reply = self.call_compound(&mut c)?;
+        Ok(reply.nops() == 2 && reply.op_status(1) == nfsstat4_NFS4ERR_SAME)
+    }
+
+    pub(crate) fn rename_many_with(
+        &mut self,
+        ops: &[RenameOp],
+        mode: vfsi_core::api::RenameMode,
+    ) -> vfsi_core::EachResult<()> {
         self.fixed_results::<4, _, _>(
             b"renamev",
             ops,
@@ -2775,7 +2796,7 @@ impl NfsClient {
                 compound.putfh(&op.srcdir.as_nfs_fh());
                 compound.savefh();
                 compound.putfh(&op.dstdir.as_nfs_fh());
-                compound.rename(&op.oldname, &op.newname);
+                compound.rename_with(&op.oldname, &op.newname, mode);
             },
             |_, _, _| Ok(()),
         )
@@ -4886,7 +4907,7 @@ impl NfsClient {
     /// `[.. SAVEFH src-dir, .., RENAME]`; RENAME uses the saved fh as the
     /// source directory and the current fh as the destination directory.
     pub fn renamev_path_compound(&mut self, pairs: &[PathRenamePair]) -> vfsi_core::EachResult<()> {
-        self.rename_path_results(pairs, false)
+        self.rename_path_results(pairs, false, vfsi_core::api::RenameMode::Replace)
             .map(|(results, _)| results)
     }
 
@@ -4894,6 +4915,7 @@ impl NfsClient {
         &mut self,
         pairs: &[PathRenamePair],
         repair_ancestors: bool,
+        mode: vfsi_core::api::RenameMode,
     ) -> vfsi_core::IoResult<PathMutationRun<()>> {
         self.path_mutation_results(
             b"renamev1",
@@ -4920,7 +4942,7 @@ impl NfsClient {
                 let (target, target_ops) = cursor
                     .set_current_parent(compound, &pair.dst)
                     .expect("validated target");
-                compound.rename(source, target);
+                compound.rename_with(source, target, mode);
                 Ok(source_ops + target_ops + 1)
             },
             |_, _, _| Ok(()),
@@ -4935,6 +4957,7 @@ impl NfsClient {
                         nfs_opnum4_NFS4_OP_LOOKUP
                             | nfs_opnum4_NFS4_OP_LOOKUPP
                             | nfs_opnum4_NFS4_OP_RENAME
+                            | nfs_opnum4_NFS4_OP_RENAME2
                     )
             },
             |_| Ok(()),

@@ -1078,6 +1078,8 @@ bitflags::bitflags! {
         const DIRECTORY_HANDLES = 1 << 8;
         /// Can remove directory contents anchored to retained directory identity.
         const ANCHORED_REMOVAL = 1 << 9;
+        /// Can condition replacement and exchange on destination identity.
+        const RENAME_CONDITIONAL = 1 << 10;
     }
 }
 

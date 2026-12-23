@@ -19,9 +19,46 @@ pub use crate::{
 pub use crate::{
     EachResult, FailureState, IndexedError, IoProgress, IoResult, OpError, OpResult, VResult,
 };
+/// Opaque identity of a destination entry, captured by [Vfsi::rename_guard].
+/// Use only with the issuing filesystem. A guard identifies the object,
+/// not its contents or the history of names referring to it.
+#[derive(PartialEq, Eq)]
+pub struct RenameGuard {
+    identity: Box<[u8]>,
+    directory: bool,
+}
+
+impl std::fmt::Debug for RenameGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenameGuard")
+            .field("directory", &self.directory)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RenameGuard {
+    #[doc(hidden)]
+    pub fn from_backend(identity: Box<[u8]>, directory: bool) -> Self {
+        Self {
+            identity,
+            directory,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn identity(&self) -> &[u8] {
+        &self.identity
+    }
+
+    /// Whether the observed destination was a directory.
+    pub fn is_dir(&self) -> bool {
+        self.directory
+    }
+}
+
 /// Per-pair rename semantics requested by [`Vfsi::vrename_each`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RenameMode {
+pub enum RenameMode<'a> {
     /// Replace a destination according to ordinary filesystem rename semantics.
     #[default]
     Replace,
@@ -31,6 +68,10 @@ pub enum RenameMode {
     /// Both paths must exist. This is available only on backends that provide
     /// native exchange semantics; it is never emulated as multiple operations.
     Exchange,
+    /// Replace only if the destination still names the observed object.
+    ReplaceIf(&'a RenameGuard),
+    /// Exchange only if the destination still names the observed object.
+    ExchangeIf(&'a RenameGuard),
 }
 pub use std::io::ErrorKind;
 pub use std::ops::ControlFlow;

@@ -3,6 +3,10 @@
 use super::*;
 
 impl<F: VectorBackend> FsClient<F> {
+    pub(crate) fn observe_rename(&self, path: &Path) -> IoResult<vfsi_core::api::RenameGuard> {
+        self.lock()?.rename_guard_impl(path)
+    }
+
     /// Rename independent source/destination pairs in one vector phase.
     /// Requested atomic destination semantics are applied per pair; the vector
     /// is not transactional. Unsupported semantics are never emulated.

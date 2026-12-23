@@ -736,7 +736,7 @@ pub fn mutation_result_size(operation: nfs_opnum4) -> Option<usize> {
         nfs_opnum4_NFS4_OP_OPEN => 56,
         nfs_opnum4_NFS4_OP_CREATE => 32,
         nfs_opnum4_NFS4_OP_COPY => 32,
-        nfs_opnum4_NFS4_OP_RENAME => 40,
+        nfs_opnum4_NFS4_OP_RENAME | nfs_opnum4_NFS4_OP_RENAME2 => 40,
         nfs_opnum4_NFS4_OP_LINK
         | nfs_opnum4_NFS4_OP_REMOVE
         | nfs_opnum4_NFS4_OP_SETXATTR
@@ -1809,6 +1809,12 @@ pub(crate) unsafe fn lock_owner(owner: &state_owner4) -> Result<&[u8], nfsstat4>
 unsafe fn putfh(op: &nfs_argop4) -> Result<crate::export::WireHandle, nfsstat4> {
     // SAFETY: The caller checked the opcode and retains its decoded argument.
     let fh = unsafe { op.nfs_argop4_u.opputfh.object };
+    // SAFETY: PUTFH's decoded argument remains live through the copy.
+    unsafe { decode_handle(fh) }
+}
+
+// SAFETY: The caller retains a live decoded filehandle.
+unsafe fn decode_handle(fh: nfs_fh4) -> Result<crate::export::WireHandle, nfsstat4> {
     if fh.nfs_fh4_len as usize != WIRE_HANDLE_SIZE {
         return Err(nfsstat4_NFS4ERR_BADHANDLE);
     }
@@ -3536,11 +3542,42 @@ pub unsafe fn execute(
                 export.remove(directory, name).map_err(status)?;
                 change_info(out, &before, export, directory)?;
             }
-            nfs_opnum4_NFS4_OP_RENAME => {
+            nfs_opnum4_NFS4_OP_RENAME | nfs_opnum4_NFS4_OP_RENAME2 => {
+                if op.argop == nfs_opnum4_NFS4_OP_RENAME2 {
+                    let args = op.nfs_argop4_u.oprename2;
+                    if args.flags == VNFS_RENAME_PROBE_V1
+                        && current.handle.is_none()
+                        && current.saved.is_none()
+                        && args.names.oldname.utf8string_len == 0
+                        && args.names.newname.utf8string_len == 0
+                        && args.expected.nfs_fh4_len == 0
+                    {
+                        return Err(nfsstat4_NFS4ERR_SAME);
+                    }
+                }
                 let target = current.handle()?;
                 require_writable(export)?;
                 let (source, _) = current.saved.ok_or(nfsstat4_NFS4ERR_NOFILEHANDLE)?;
-                let rename = op.nfs_argop4_u.oprename;
+                let (rename, flags, expected) = if op.argop == nfs_opnum4_NFS4_OP_RENAME2 {
+                    let args = op.nfs_argop4_u.oprename2;
+                    let check = args.flags & VNFS_RENAME_MATCH != 0;
+                    let flags = match args.flags & !VNFS_RENAME_MATCH {
+                        0 => 0,
+                        VNFS_RENAME_NOREPLACE if !check => libc::RENAME_NOREPLACE,
+                        VNFS_RENAME_EXCHANGE => libc::RENAME_EXCHANGE,
+                        _ => return Err(nfsstat4_NFS4ERR_INVAL),
+                    };
+                    let expected = if check {
+                        Some(decode_handle(args.expected)?)
+                    } else if args.expected.nfs_fh4_len == 0 {
+                        None
+                    } else {
+                        return Err(nfsstat4_NFS4ERR_INVAL);
+                    };
+                    (args.names, flags, expected)
+                } else {
+                    (op.nfs_argop4_u.oprename, 0, None)
+                };
                 let old = filename(rename.oldname, op, export.enforce_utf8_validation)?;
                 let new = filename(rename.newname, op, export.enforce_utf8_validation)?;
                 let target_dir = export.directory(target).map_err(status)?;
@@ -3556,9 +3593,20 @@ pub unsafe fn execute(
                     .and_then(|f| f.metadata())
                     .map_err(status)?;
                 let target_before = target_dir.metadata().map_err(status)?;
+                // Compare before recalling delegations. A mismatch must leave
+                // unrelated clients alone. The export stays exclusively locked.
+                if let Some(expected) = expected
+                    && export.rename_destination(target, new).map_err(status)? != expected
+                {
+                    return Err(nfsstat4_NFS4ERR_NOT_SAME);
+                }
                 current.recall_named(export, source, old, false)?;
-                current.recall_named(export, target, new, true)?;
-                export.rename(source, old, target, new).map_err(status)?;
+                if flags != libc::RENAME_NOREPLACE {
+                    current.recall_named(export, target, new, flags != libc::RENAME_EXCHANGE)?;
+                }
+                export
+                    .rename(source, old, target, new, flags)
+                    .map_err(status)?;
                 change_info(out, &source_before, export, source)?;
                 change_info(out, &target_before, export, target)?;
             }

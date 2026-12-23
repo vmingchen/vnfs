@@ -2387,7 +2387,7 @@ fn live_native_rename_preserves_sparse_preparation_errors_and_failed_statuses() 
         let fault = Arc::new(FaultScript::new([]));
         fs.set_fault_injector(fault.clone());
         let results = if phased {
-            fs.renamev_phased(&pairs)
+            fs.renamev_phased(&pairs, vfsi_core::api::RenameMode::Replace)
         } else {
             fs.vrename_nfs(&pairs)
         }

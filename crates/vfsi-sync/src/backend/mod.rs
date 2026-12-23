@@ -665,6 +665,14 @@ pub trait VectorBackend: HandleBackend {
         unsupported_vector(pairs.len())
     }
 
+    /// Observe a destination for a conditional rename, retaining final symlink identity.
+    fn rename_guard_impl(
+        &mut self,
+        _path: &std::path::Path,
+    ) -> std::io::Result<vfsi_core::api::RenameGuard> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
     /// Native atomic rename policy; never emulate no-replace with an existence check.
     fn vrename_with_options_impl(
         &mut self,

@@ -10849,6 +10849,24 @@ const _: () = {
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct RENAME2_4args {
+    pub names: RENAME4args,
+    pub flags: u32,
+    pub expected: nfs_fh4,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of RENAME2_4args"][::std::mem::size_of::<RENAME2_4args>() - 56usize];
+    ["Alignment of RENAME2_4args"][::std::mem::align_of::<RENAME2_4args>() - 8usize];
+    ["Offset of field: RENAME2_4args::names"]
+        [::std::mem::offset_of!(RENAME2_4args, names) - 0usize];
+    ["Offset of field: RENAME2_4args::flags"]
+        [::std::mem::offset_of!(RENAME2_4args, flags) - 32usize];
+    ["Offset of field: RENAME2_4args::expected"]
+        [::std::mem::offset_of!(RENAME2_4args, expected) - 40usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct RENAME4resok {
     pub source_cinfo: change_info4,
     pub target_cinfo: change_info4,
@@ -14609,6 +14627,11 @@ pub const nfs_opnum4_NFS4_OP_GETXATTR: nfs_opnum4 = 72;
 pub const nfs_opnum4_NFS4_OP_SETXATTR: nfs_opnum4 = 73;
 pub const nfs_opnum4_NFS4_OP_LISTXATTR: nfs_opnum4 = 74;
 pub const nfs_opnum4_NFS4_OP_REMOVEXATTR: nfs_opnum4 = 75;
+pub const VNFS_RENAME_NOREPLACE: u32 = 1;
+pub const VNFS_RENAME_EXCHANGE: u32 = 2;
+pub const VNFS_RENAME_MATCH: u32 = 4;
+pub const VNFS_RENAME_PROBE_V1: u32 = 1447952385;
+pub const nfs_opnum4_NFS4_OP_RENAME2: nfs_opnum4 = 128;
 pub const nfs_opnum4_NFS4_OP_ILLEGAL: nfs_opnum4 = 10044;
 pub type nfs_opnum4 = ::std::os::raw::c_uint;
 #[repr(C)]
@@ -14642,6 +14665,7 @@ pub union nfs_argop4__bindgen_ty_1 {
     pub opreaddir: READDIR4args,
     pub opremove: REMOVE4args,
     pub oprename: RENAME4args,
+    pub oprename2: RENAME2_4args,
     pub oprenew: RENEW4args,
     pub opsecinfo: SECINFO4args,
     pub opsetattr: SETATTR4args,

@@ -12,6 +12,11 @@ cargo run -p vnfs-test-server -- /absolute/path/to/export
 cargo run -p vnfs-test-server -- --rw /absolute/path/to/export 127.0.0.1:12050
 ```
 
+Use `--rw --rename2` for [experimental NFSv4.2 RENAME2](../../docs/NFS_EXTENSIONS.md).
+Enable it explicitly on the client too. For conditional updates, route all
+namespace changes through this one server. Failure and delay rules for `RENAME2`
+count the connection probe. Reply-drop rules count successful operations.
+
 See the [v4.1 and v4.2 operation matrix and Ganesha differences](PARITY.md).
 This example enables only session-based minor versions and injects one
 callback control failure.
