@@ -5,23 +5,23 @@ schema_version = 1
 [platform]
 canonical = "https://github.com/vmingchen/vnfs"
 mirror = "https://github.com/vfsi/vfsi"
-code_revision = "7ed6c3ea2b69a1802cbabf8d876062124ea30ced"
+code_revision = "3d62e56432cdaa50017c7d387c7ced5db160d435"
 
 [rust]
-nfsv41-sys = { version = "0.1.28", revision = "7ed6c3ea2b69a1802cbabf8d876062124ea30ced" }
-vfsi-core = { version = "0.8.5", revision = "7ed6c3ea2b69a1802cbabf8d876062124ea30ced" }
-vfsi-nfs = { version = "0.8.5", revision = "7ed6c3ea2b69a1802cbabf8d876062124ea30ced" }
-vfsi-posix = { version = "0.8.5", revision = "7ed6c3ea2b69a1802cbabf8d876062124ea30ced" }
-vfsi-smb = { version = "0.8.5", revision = "7ed6c3ea2b69a1802cbabf8d876062124ea30ced" }
-vfsi-sync = { version = "0.8.5", revision = "7ed6c3ea2b69a1802cbabf8d876062124ea30ced" }
-vfsi-uring = { version = "0.8.5", revision = "7ed6c3ea2b69a1802cbabf8d876062124ea30ced" }
-vnfs = { version = "0.0.56", revision = "7ed6c3ea2b69a1802cbabf8d876062124ea30ced" }
+nfsv41-sys = { version = "0.1.29", revision = "3d62e56432cdaa50017c7d387c7ced5db160d435" }
+vfsi-core = { version = "0.8.6", revision = "3d62e56432cdaa50017c7d387c7ced5db160d435" }
+vfsi-nfs = { version = "0.8.6", revision = "3d62e56432cdaa50017c7d387c7ced5db160d435" }
+vfsi-posix = { version = "0.8.6", revision = "3d62e56432cdaa50017c7d387c7ced5db160d435" }
+vfsi-smb = { version = "0.8.6", revision = "3d62e56432cdaa50017c7d387c7ced5db160d435" }
+vfsi-sync = { version = "0.8.6", revision = "3d62e56432cdaa50017c7d387c7ced5db160d435" }
+vfsi-uring = { version = "0.8.6", revision = "3d62e56432cdaa50017c7d387c7ced5db160d435" }
+vnfs = { version = "0.0.57", revision = "3d62e56432cdaa50017c7d387c7ced5db160d435" }
 
 [c]
 package = "vfsi-c"
-version = "0.3.40"
+version = "0.3.41"
 abi = 3
-revision = "7ed6c3ea2b69a1802cbabf8d876062124ea30ced"
+revision = "3d62e56432cdaa50017c7d387c7ced5db160d435"
 # First implementation commit; shipped in vfsi-c 0.3.11 while preserving ABI v3.
 scoped_identity_revision = "037759665d9857e216702b6a92d53e37ff8f4fb5"
 scoped_identity_published = true
@@ -33,7 +33,7 @@ vsmb = { version = "0.1.18", revision = "38db574dd4a16b5cde72966c3a8b460834ea6cb
 vsmbfs = { version = "0.1.17", revision = "38db574dd4a16b5cde72966c3a8b460834ea6cb7" }
 
 [ports]
-coreutils = "c377d2f3e9e88709dc4cfefb1be3b3227a79dcef"
-findutils = "e66e440f0aa5c1d50f7d3e432b3e66c6170af5ec"
-git = "b2c555b7242b06ad743a555c3a9c5c7fdcfde8be"
-rsync = "5dc12d99ad6032e37b30150ab3af453517245879"
+coreutils = "41ff1f5aae96906604adcc402ce67402b851353d"
+findutils = "5ac81d9115309072390322ef19b0d209d8066ebd"
+git = "0398c6a15e5b9d48d59e47f69eb46148fc2e2798"
+rsync = "0adf474fcbbaab24cf379e7d3987bcf1a9658a88"
