@@ -5,7 +5,7 @@ use vnfs::directory::{TreeCreateMode, TreeEntry, TreeOptions};
 use vnfs::error::ErrorKind;
 use vnfs::files::Vfsi;
 use vnfs::files::VfsiExt;
-use vnfs::helpers::TreeBuilder;
+
 use vnfs::posix::Posix;
 
 #[test]
@@ -15,7 +15,7 @@ fn public_tree_writer_publishes_the_complete_tree_at_finish() {
     let temp = tempfile::tempdir().unwrap();
     let fs = Posix::new(temp.path()).unwrap();
     let root = temp.path().join("release");
-    fs.create_tree("source", [TreeEntry::file("data", b"sample")])
+    fs.build_tree("source", [TreeEntry::file("data", b"sample")])
         .unwrap();
 
     let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
@@ -36,83 +36,37 @@ fn public_tree_writer_publishes_the_complete_tree_at_finish() {
 }
 
 #[test]
-fn duplicate_directories_do_not_consume_planned_entry_slots() {
+fn duplicate_directories_and_limit_errors_retain_input_indices() {
     let temp = tempfile::tempdir().unwrap();
     let client = Posix::new(temp.path()).unwrap();
-    TreeBuilder::new()
-        .max_entries(1)
-        .add_directory("a")
-        .add_directory("./a")
-        .add_directory("a/")
-        .create(&client, "/one")
-        .unwrap();
-    assert!(client.attrs("/one/a").unwrap().is_dir());
-    // Deduplication must not change the stored file position used for writes.
-    TreeBuilder::new()
-        .max_entries(2)
-        .add_directory("a")
-        .add_directory("./a")
-        .add_file("a/file", "payload")
-        .create(&client, "/with-file")
-        .unwrap();
-    assert_eq!(
-        client
-            .vread_ops(
-                [vnfs::files::ReadOp::whole("/with-file/a/file")],
-                vnfs::files::ReadOptions::default()
-            )
-            .unwrap()
-            .remove(0)
-            .data()
-            .unwrap(),
-        b"payload"
-    );
-}
-
-#[test]
-fn duplicate_directories_do_not_consume_path_storage_budget() {
-    let temp = tempfile::tempdir().unwrap();
-    let client = Posix::new(temp.path()).unwrap();
-    let mut builder = TreeBuilder::new().max_total_bytes("/fixture/a".len());
-    for _ in 0..32 {
-        builder = builder.add_directory("./a");
-    }
-    builder.create(&client, "/fixture").unwrap();
-    assert!(client.attrs("/fixture/a").unwrap().is_dir());
-}
-
-#[test]
-fn original_error_indices_include_suppressed_directory_declarations() {
-    let temp = tempfile::tempdir().unwrap();
-    let client = Posix::new(temp.path()).unwrap();
-    let builders = [
+    let plan = || client.tree_builder("fixture");
+    for (builder, expected) in [
+        (plan().add_directory("a").add_directory("a"), 1),
         (
-            TreeBuilder::new()
+            plan()
                 .add_directory("a")
-                .add_directory("./a")
-                .add_file("../invalid", ""),
+                .add_directory("b")
+                .add_file("../invalid", b""),
             2,
         ),
         (
-            TreeBuilder::new()
+            plan()
                 .add_directory("a")
-                .add_directory("./a")
-                .add_file("a/file", "first")
-                .add_file("a/file", "second"),
+                .add_directory("b")
+                .add_file("c", b"one")
+                .add_file("c", b"two"),
             3,
         ),
         (
-            TreeBuilder::new()
-                .max_entries(1)
+            plan()
+                .with_options(TreeOptions::new().with_max_entries(1))
                 .add_directory("a")
-                .add_directory("./a")
                 .add_directory("b"),
-            2,
+            1,
         ),
-    ];
-    for (builder, expected_index) in builders {
-        let error = builder.create(&client, "/fixture").unwrap_err();
-        assert_eq!(error.index(), Some(expected_index));
+    ] {
+        let error = builder.build().unwrap_err();
+        assert_eq!(error.index(), Some(expected));
         assert!(!temp.path().join("fixture").exists());
     }
 }
@@ -121,16 +75,16 @@ fn original_error_indices_include_suppressed_directory_declarations() {
 fn builds_nested_binary_empty_and_directory_entries_without_implicit_cleanup() {
     let temp = tempfile::tempdir().unwrap();
     let client = Posix::new(temp.path()).unwrap();
-    let tree = TreeBuilder::new()
-        .batch_size(std::num::NonZeroUsize::new(2).expect("nonzero tuning value"))
-        .add_file("config/./app.conf", "host = localhost")
-        .add_file("data/blob", [0, 255, 10])
+    client
+        .tree_builder("/fixture")
+        .with_options(TreeOptions::new().with_batch_size(std::num::NonZeroUsize::new(2).unwrap()))
+        .add_file("config/app.conf", b"host = localhost")
+        .add_file("data/blob", vec![0, 255, 10])
         .add_empty_file("logs/app.log")
         .add_directory("data/raw")
         .add_directory("data")
-        .create(&client, "/fixture")
+        .build()
         .unwrap();
-    assert_eq!(tree.root(), std::path::Path::new("/fixture"));
     assert_eq!(
         client
             .vread_ops(
@@ -168,7 +122,6 @@ fn builds_nested_binary_empty_and_directory_entries_without_implicit_cleanup() {
             .is_empty()
     );
     assert!(client.attrs("/fixture/data/raw").unwrap().is_dir());
-    drop(tree);
     assert!(temp.path().join("fixture/config/app.conf").exists());
     client.remove_tree("/fixture").unwrap();
     assert!(!temp.path().join("fixture").exists());
@@ -188,29 +141,39 @@ fn rejects_invalid_paths_and_collisions_before_creating_root() {
         "file/",
         "file/.",
     ] {
-        let error = TreeBuilder::new()
-            .add_file("valid", "ok")
-            .add_file(path, "bad")
-            .create(&client, "/fixture")
+        let error = client
+            .tree_builder("/fixture")
+            .add_file("valid", b"ok")
+            .add_file(path, b"bad")
+            .build()
             .unwrap_err();
         assert_eq!(error.cause().kind(), ErrorKind::InvalidInput, "{path:?}");
         assert_eq!(error.index(), Some(1));
         assert!(!temp.path().join("fixture").exists());
     }
     for builder in [
-        TreeBuilder::new()
-            .add_file("a", "one")
-            .add_file("./a", "two"),
-        TreeBuilder::new().add_file("a", "one").add_directory("a"),
-        TreeBuilder::new().add_directory("a").add_file("a", "one"),
-        TreeBuilder::new()
-            .add_file("a", "one")
-            .add_file("a/b", "two"),
-        TreeBuilder::new()
-            .add_file("a/b", "one")
-            .add_file("a", "two"),
+        client
+            .tree_builder("/fixture")
+            .add_file("a", b"one")
+            .add_file("./a", b"two"),
+        client
+            .tree_builder("/fixture")
+            .add_file("a", b"one")
+            .add_directory("a"),
+        client
+            .tree_builder("/fixture")
+            .add_directory("a")
+            .add_file("a", b"one"),
+        client
+            .tree_builder("/fixture")
+            .add_file("a", b"one")
+            .add_file("a/b", b"two"),
+        client
+            .tree_builder("/fixture")
+            .add_file("a/b", b"one")
+            .add_file("a", b"two"),
     ] {
-        let error = builder.create(&client, "/fixture").unwrap_err();
+        let error = builder.build().unwrap_err();
         assert_eq!(error.cause().kind(), ErrorKind::InvalidInput);
         assert_eq!(error.index(), Some(1));
         assert!(!temp.path().join("fixture").exists());
@@ -218,25 +181,36 @@ fn rejects_invalid_paths_and_collisions_before_creating_root() {
 }
 
 #[test]
-fn budgets_include_implicit_directories_payloads_and_planned_path_bytes() {
+fn budgets_bound_depth_payloads_and_explicit_path_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let client = Posix::new(temp.path()).unwrap();
     let builders = [
-        TreeBuilder::new().max_entries(2).add_file("a/b/c", ""),
-        TreeBuilder::new().max_total_bytes(5).add_file("f", "12345"),
-        TreeBuilder::new().max_total_bytes(10).add_file("a/b", ""),
-        TreeBuilder::new()
+        client
+            .tree_builder("/fixture")
+            .with_options(TreeOptions::new().with_max_depth(2))
+            .add_file("a/b/c", b""),
+        client
+            .tree_builder("/fixture")
+            .with_options(TreeOptions::new().with_max_bytes(4))
+            .add_file("f", b"12345"),
+        client
+            .tree_builder("/fixture")
+            .with_options(TreeOptions::new().with_max_path_bytes(2))
+            .add_file("a/b", b""),
+        client
+            .tree_builder("/fixture")
             .add_directory(std::iter::repeat_n("x", 129).collect::<Vec<_>>().join("/")),
     ];
     for builder in builders {
-        assert!(builder.create(&client, "/fixture").is_err());
+        assert!(builder.build().is_err());
         assert!(!temp.path().join("fixture").exists());
     }
     // Exact final path+payload budget succeeds.
-    TreeBuilder::new()
-        .max_total_bytes("/fixture/f".len() + 3)
-        .add_file("f", "123")
-        .create(&client, "/fixture")
+    client
+        .tree_builder("/fixture")
+        .with_options(TreeOptions::new().with_max_path_bytes(1).with_max_bytes(3))
+        .add_file("f", b"123")
+        .build()
         .unwrap();
     assert_eq!(
         client
@@ -262,9 +236,11 @@ fn existing_root_is_not_overwritten_or_cleaned_up_even_if_it_is_a_symlink() {
     symlink("existing", temp.path().join("link")).unwrap();
     for root in ["/existing", "/link"] {
         assert!(
-            TreeBuilder::new()
-                .add_file("keep", "replacement")
-                .create(&client, root)
+            client
+                .tree_builder(root)
+                .with_mode(TreeCreateMode::Fresh)
+                .add_file("keep", b"replacement")
+                .build()
                 .is_err()
         );
         assert_eq!(
@@ -286,11 +262,17 @@ fn existing_root_is_not_overwritten_or_cleaned_up_even_if_it_is_a_symlink() {
 fn empty_tree_and_missing_root_parent_have_explicit_semantics() {
     let temp = tempfile::tempdir().unwrap();
     let client = Posix::new(temp.path()).unwrap();
-    TreeBuilder::new().create(&client, "/empty").unwrap();
+    client
+        .tree_builder("/empty")
+        .with_mode(TreeCreateMode::Fresh)
+        .build()
+        .unwrap();
     assert!(client.list("/empty").unwrap().is_empty());
-    let error = TreeBuilder::new()
-        .add_file("f", "payload")
-        .create(&client, "/missing/root")
+    let error = client
+        .tree_builder("/missing/root")
+        .with_mode(TreeCreateMode::Fresh)
+        .add_file("f", b"payload")
+        .build()
         .unwrap_err();
     assert_eq!(error.cause().kind(), ErrorKind::NotFound);
     assert!(!temp.path().join("missing").exists());
@@ -347,10 +329,11 @@ fn bulk_directory_creation_preserves_error_context_and_independent_successes() {
 fn routed_client_supports_the_same_builder_and_directory_preflight() {
     let temp = tempfile::tempdir().unwrap();
     let client = vnfs::mounted::Auto::new(temp.path()).unwrap();
-    let tree = TreeBuilder::new()
-        .add_file("a/file", "a")
-        .add_file("b/file", "b")
-        .create(&client, "/fixture")
+    client
+        .tree_builder("/fixture")
+        .add_file("a/file", b"a")
+        .add_file("b/file", b"b")
+        .build()
         .unwrap();
     assert_eq!(
         client
@@ -387,5 +370,93 @@ fn routed_client_supports_the_same_builder_and_directory_preflight() {
     client
         .vmkdir_ops_each(&[] as &[vfsi_core::CreateDirOp<&str>])
         .unwrap();
-    client.remove_tree(tree.root()).unwrap();
+    client.remove_tree("/fixture").unwrap();
+}
+
+#[test]
+fn plan_defers_io_and_copies_before_consuming_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    fs.write("/source", b"original").unwrap();
+    let mut input = &b"abc"[..];
+    let mut plan = fs
+        .tree_builder("report")
+        .with_options(
+            TreeOptions::new()
+                .with_mode(TreeCreateMode::Fresh)
+                .with_batch_size(std::num::NonZeroUsize::MIN),
+        )
+        .add_rename("moved", "/source")
+        .add_copy("docs/a", "/source")
+        .add_reader("notes", &mut input);
+    plan.push(TreeEntry::copy("docs/b", "/source"));
+    assert!(!temp.path().join("report").exists());
+    assert!(temp.path().join("source").exists());
+    plan.build().unwrap();
+    assert!(input.is_empty());
+    assert!(!temp.path().join("source").exists());
+    assert_eq!(
+        fs.vread(&[
+            "report/docs/a",
+            "report/docs/b",
+            "report/moved",
+            "report/notes"
+        ])
+        .unwrap(),
+        [
+            b"original".to_vec(),
+            b"original".to_vec(),
+            b"original".to_vec(),
+            b"abc".to_vec()
+        ]
+    );
+}
+
+#[test]
+fn failed_copy_keeps_source_and_staged_rename_never_starts() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    fs.write("source", b"source").unwrap();
+    fs.mkdir("existing").unwrap();
+    fs.write("existing/target", b"keep").unwrap();
+    let e = fs
+        .tree_builder("existing")
+        .add_copy("target", "source")
+        .add_rename("moved", "source")
+        .build()
+        .unwrap_err();
+    assert_eq!(e.index(), Some(0));
+    assert_eq!(fs.read("existing/target").unwrap(), b"keep");
+    for mode in [TreeCreateMode::Atomic, TreeCreateMode::Replace] {
+        assert!(
+            fs.tree_builder("out")
+                .with_mode(mode)
+                .add_rename("target", "source")
+                .build()
+                .is_err()
+        );
+        assert!(!temp.path().join("out").exists());
+    }
+    assert_eq!(fs.read("source").unwrap(), b"source");
+}
+
+#[test]
+fn abandoned_and_invalid_plans_preserve_existing_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Posix::new(temp.path()).unwrap();
+    fs.mkdir("out").unwrap();
+    fs.write("out/data", b"keep").unwrap();
+    drop(
+        fs.tree_builder("out")
+            .with_mode(TreeCreateMode::Replace)
+            .add_empty_file("data"),
+    );
+    assert!(
+        fs.tree_builder("out")
+            .with_mode(TreeCreateMode::Replace)
+            .add_copy("copy", "out/data")
+            .build()
+            .is_err()
+    );
+    assert_eq!(fs.read("out/data").unwrap(), b"keep");
 }

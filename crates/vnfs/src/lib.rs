@@ -104,7 +104,7 @@ pub mod files {
 /// or [`VfsiExt::tree_with`] to request metadata with each entry.
 /// Use [`directory::ListDirOptions`] to also set limits or require fields.
 ///
-/// Write a tree with [`VfsiExt::create_tree`] or [`VfsiExt::tree_writer`].
+/// Write a tree with [`VfsiExt::build_tree`] or [`VfsiExt::tree_writer`].
 /// [`directory::TreeOptions`] selects the [`directory::TreeCreateMode`] and limits.
 #[doc = include_str!("guides/create_tree.md")]
 #[cfg_attr(
@@ -117,8 +117,9 @@ pub mod directory {
     pub use vfsi_core::api::{
         AttrsOptions, CreateDirOp, CursorListing, DepthLimit, DirHandle, DirectoryCursor,
         DirectoryListing, DirectoryPage, ListDirControl, ListDirOptions, RemoveMode, RemoveOptions,
-        RenameMode, SetAttrs, SetAttrsOp, TraversalCompletion, TreeCreateMode, TreeEntry, TreeFile,
-        TreeOptions, TreeWriter, WalkControl, WalkEvent, WalkEventKind, WalkOptions,
+        RenameMode, SetAttrs, SetAttrsOp, TraversalCompletion, TreeBuilder, TreeCreateMode,
+        TreeEntry, TreeFile, TreeOptions, TreeWriter, WalkControl, WalkEvent, WalkEventKind,
+        WalkOptions,
     };
     pub use vfsi_core::{
         AttrMask as Attributes, Attrs, DirEntry, FsObjId, Permissions, VfType as FileType,

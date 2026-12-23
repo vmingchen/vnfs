@@ -2,6 +2,11 @@
 
 Use Windows I/O Ring to batch file reads, independent positioned writes and explicit flushes. Calls wait for results and return them in input order. Keep one client open to reuse the ring. No async runtime or WSL is required.
 
+See the full client API for
+[batch operations (VfsiExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.VfsiExt.html),
+[low-level operations (Vfsi)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.Vfsi.html)
+and [single-file helpers (ScalarExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.ScalarExt.html).
+
 ## Add the dependency
 
 Use Rust 1.88 or newer on Windows 11 with I/O Ring support. The executable imports the ring read API at load time. On a system missing that API the executable may fail to start. This crate is unpublished. Keep the repository checkout intact and add this one entry to your application's `Cargo.toml`, adjusting the checkout path as needed.
@@ -56,7 +61,15 @@ In a fresh project the manifest succeeds and `optional.txt` reports a missing fi
 
 ## Create a directory tree
 
-Use `VfsiExt::create_tree` for a batch or `VfsiExt::tree_writer` for entries
+Use `fs.tree_builder(root)` to queue directories, byte slices, readers,
+copies and moves. Call `build()` once to create missing parents and batch
+independent entries. For a new tree under an existing parent, select
+`TreeCreateMode::Fresh`. It writes directly and can leave partial output.
+Only destinations are relative to the root. Both `add_copy(destination, source)`
+and `add_rename(destination, source)` require an unused name. Moves also
+require no-replace rename support.
+
+Use `VfsiExt::build_tree` for a batch or `VfsiExt::tree_writer` for entries
 that arrive one at a time. Import `TreeEntry`, `TreeOptions` and `TreeCreateMode`
 from `api`. Choose distinct names even after case folding.
 

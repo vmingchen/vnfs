@@ -215,7 +215,7 @@ fn concurrent_append_offsets_identify_each_record() {
 }
 
 #[test]
-fn create_tree_mode_replace_preflight_protects_existing_data() {
+fn build_tree_mode_replace_preflight_protects_existing_data() {
     use std::fs;
     use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt};
     let tmp = support::TempDir::new().unwrap();
@@ -231,21 +231,21 @@ fn create_tree_mode_replace_preflight_protects_existing_data() {
     ] {
         let entries = [TreeEntry::file("x", b"new"), bad];
         let err = client
-            .create_tree_each_with("out", entries, opts)
+            .build_tree_each_with("out", entries, opts)
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(!dir.join("x").exists());
     }
     std::os::windows::fs::symlink_dir("out", tmp.0.join("alias")).unwrap();
     for root in ["alias", "alias/", "alias/.", "/", "."] {
-        assert!(client.create_tree_with(root, [], opts).is_err(), "{root}");
+        assert!(client.build_tree_with(root, [], opts).is_err(), "{root}");
         assert!(client.tree_writer(root, opts).is_err(), "{root}");
     }
     assert_eq!(fs::read(dir.join("keep")).unwrap(), b"original");
 }
 
 #[test]
-fn create_tree_modes_windows() {
+fn build_tree_modes_windows() {
     use std::fs;
     use vfsi_sync::{TreeCreateMode::*, TreeEntry, TreeOptions, VfsiExt};
     let tmp = support::TempDir::new().unwrap();
@@ -264,7 +264,7 @@ fn create_tree_modes_windows() {
                 w.write(path, data)?;
                 w.finish()
             } else {
-                fs.create_tree_with(root, [TreeEntry::file(path, data)], opts(mode))
+                fs.build_tree_with(root, [TreeEntry::file(path, data)], opts(mode))
                     .map_err(vfsi_sync::IndexedError::into_cause)
             }
         };
@@ -284,19 +284,19 @@ fn create_tree_modes_windows() {
         run(Replace, "new", b"new").unwrap();
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         assert_eq!(fs::read(dir.join("new")).unwrap(), b"new");
-        fs.create_tree_with(root, [], opts(Replace)).unwrap();
+        fs.build_tree_with(root, [], opts(Replace)).unwrap();
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     }
 }
 
 #[test]
-fn create_tree_and_stream_windows() {
+fn build_tree_and_stream_windows() {
     use std::{fs, io::Write};
     use vfsi_sync::{FailureState, TreeEntry, TreeOptions, VfsiExt};
     let temp = support::TempDir::new().unwrap();
     let client = rooted_client(&temp.0).unwrap();
     client
-        .create_tree(
+        .build_tree(
             "out",
             [
                 TreeEntry::file("docs/a", b"original"),
@@ -309,7 +309,7 @@ fn create_tree_and_stream_windows() {
     assert!(out.join("empty").is_dir());
     assert_eq!(fs::metadata(out.join("zero")).unwrap().len(), 0);
     let results = client
-        .create_tree_each(
+        .build_tree_each(
             "out",
             [
                 TreeEntry::file("docs/a", b"bad"),
@@ -342,7 +342,7 @@ fn create_tree_and_stream_windows() {
 }
 
 #[test]
-fn create_tree_does_not_follow_directory_links() {
+fn build_tree_does_not_follow_directory_links() {
     use vfsi_sync::{TreeEntry, TreeOptions, VfsiExt};
     let temp = support::TempDir::new().unwrap();
     let client = rooted_client(&temp.0).unwrap();
@@ -351,7 +351,7 @@ fn create_tree_does_not_follow_directory_links() {
     std::os::windows::fs::symlink_dir("real", out.join("alias")).unwrap();
     assert!(
         client
-            .create_tree("out", [TreeEntry::file("alias/x", b"x")])
+            .build_tree("out", [TreeEntry::file("alias/x", b"x")])
             .is_err()
     );
     let mut writer = client.tree_writer("out", TreeOptions::new()).unwrap();
@@ -361,20 +361,20 @@ fn create_tree_does_not_follow_directory_links() {
 }
 
 #[test]
-fn create_tree_unified_windows() {
+fn build_tree_unified_windows() {
     let temp = support::TempDir::new().unwrap();
     let client = rooted_client(&temp.0).unwrap();
     public_tree_sources(&client);
 }
 
 #[test]
-fn create_tree_atomic_windows() {
+fn build_tree_atomic_windows() {
     let tmp = support::TempDir::new().unwrap();
     public_atomic_trees(&rooted_client(&tmp.0).unwrap());
 }
 
 #[test]
-fn create_tree_retry_windows() {
+fn build_tree_retry_windows() {
     use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt};
     let tmp = support::TempDir::new().unwrap();
     let client = rooted_client(&tmp.0).unwrap();
@@ -382,7 +382,7 @@ fn create_tree_retry_windows() {
     let alias = || [TreeEntry::file("a", b"1"), TreeEntry::file("A", b"2")];
     assert!(
         client
-            .create_tree_with(
+            .build_tree_with(
                 "out",
                 alias(),
                 TreeOptions::new().with_mode(TreeCreateMode::Replace)
@@ -391,7 +391,7 @@ fn create_tree_retry_windows() {
     );
     assert!(
         client
-            .create_tree_with(
+            .build_tree_with(
                 "out",
                 [
                     TreeEntry::file("parent", b"a"),
@@ -403,7 +403,7 @@ fn create_tree_retry_windows() {
     );
     assert_eq!(std::fs::read(tmp.0.join("out/taken")).unwrap(), b"winner");
     let results = client
-        .create_tree_each_with(
+        .build_tree_each_with(
             "alias",
             alias(),
             TreeOptions::new().with_mode(TreeCreateMode::MergeOverwrite),

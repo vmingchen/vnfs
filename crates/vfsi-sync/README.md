@@ -7,21 +7,35 @@ backend or use an existing one.
 
 [API documentation](https://docs.rs/vfsi-sync/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-sync)
 
+See the full client API for
+[batch operations (VfsiExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.VfsiExt.html),
+[low-level operations (Vfsi)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.Vfsi.html)
+and [single-file helpers (ScalarExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.ScalarExt.html).
+
 ## Create a directory tree
+
+Use `fs.tree_builder(root)` to queue directories, byte slices, readers,
+copies and moves. Call `build()` once to create missing parents and batch
+independent entries. For a new tree under an existing parent, select
+`TreeCreateMode::Fresh`. It writes directly and can leave partial output.
+Only destinations are relative to the root. Both `add_copy(destination, source)`
+and `add_rename(destination, source)` require an unused name. Moves also
+require no-replace rename support.
 
 ### Destination policy
 
-Pass the same options to `create_tree_with`, `create_tree_each_with`, or
+Pass the same options to `build_tree_with`, `build_tree_each_with`, or
 `tree_writer`. Choose a mode according to what readers should see.
 
 | Mode | Root | When files become visible |
 | --- | --- | --- |
+| `Fresh` | Must be absent under an existing parent | Write directly without staging |
 | `Atomic` | Must be absent, even an empty directory conflicts | One no-replace directory rename publishes everything |
 | `Merge` (default) | Reuse or create | Publish completed files individually, preserving existing names |
 | `MergeOverwrite` | Reuse or create | Atomically replace existing regular files for byte and reader entries |
 | `Replace` | Replace all contents | Linux POSIX and io_uring publish the whole tree atomically. Other backends clear the root and write directly. |
 
-Check `Capabilities::RENAME_NOREPLACE` before relying on these examples.
+Check `Capabilities::RENAME_NOREPLACE` before relying on atomic publication.
 Direct NFS and SMB lack the no-replace rename needed to publish new files
 in merge modes and whole trees in atomic mode.
 
@@ -52,7 +66,7 @@ use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt, VResult};
 
 fn export(fs: &impl VfsiExt) -> VResult<()> {
     let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
-    fs.create_tree_with("export", [TreeEntry::file("data", b"hello")], options)
+    fs.build_tree_with("export", [TreeEntry::file("data", b"hello")], options)
 }
 ```
 
@@ -82,7 +96,7 @@ fn unpack(fs: &impl VfsiExt, mut input: impl Read) -> io::Result<()> {
 
 ### Batch creation
 
-Pass an array, vector or iterator **by value** to `create_tree`. A manifest owns its entries,
+Pass an array, vector or iterator **by value** to `build_tree`. A manifest owns its entries,
 so a reader may borrow a stream or own it. The planner collects the entries
 before running any writes. It borrows byte slices and streams one reader at a
 time through a reusable 64 KiB buffer. Use `TreeWriter::add` to supply
@@ -104,7 +118,7 @@ A lost publication reply blocks that writer. Inspect the destination before
 starting another writer. Replacement files request private permissions
 (`0o600` where supported). Existing permissions and ACLs are not copied.
 
-For batch retries, use `create_tree_each` to identify definitively failed entries.
+For batch retries, use `build_tree_each` to identify definitively failed entries.
 Supply fresh readers for those entries. Replaying completed files under
 `Merge` returns `AlreadyExists`. For an aborted `Atomic` build, retry the
 whole manifest after confirming the root is absent. A lost rename reply
@@ -122,8 +136,8 @@ at the backend.
 
 ```toml
 [dependencies]
-vfsi-sync = "0.8.5"
-vfsi-posix = "0.8.5"
+vfsi-sync = "0.8.6"
+vfsi-posix = "0.8.6"
 ```
 
 ```rust,no_run

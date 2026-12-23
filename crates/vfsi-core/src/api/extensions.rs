@@ -77,8 +77,8 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// Start with [`Self::vread`] for whole files, [`Self::vread_each`] to keep
 /// successful siblings, or [`Self::vread_ops`] to mix paths and ranges.
 /// Use [`Self::tree`] to collect descendants or [`Self::walk`] to visit them.
-/// To write a tree, use [`Self::create_tree`] for a manifest or [`Self::tree_writer`]
-/// when entries arrive one at a time.
+/// To write a tree, use [`Self::build_tree`] for a manifest or [`Self::tree_builder`]
+/// to assemble a plan. Use [`Self::tree_writer`] for short-lived streams.
 /// Import [`ScalarExt`] explicitly for individual calls such as [`ScalarExt::read`].
 ///
 /// | Form | Meaning |
@@ -103,17 +103,18 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// ## Create a tree
 ///
 /// Pass an iterator of [`TreeEntry`](crate::TreeEntry) values or add one entry
-/// at a time. Both APIs create missing parents. The default
+/// at a time. Missing parents below the root are inferred. The default
 /// [`Merge`](crate::TreeCreateMode::Merge) policy needs atomic no-replace
-/// rename to publish new files. Choose a
-/// [`TreeCreateMode`](crate::TreeCreateMode) before opening the writer.
+/// rename to publish new files. Use [`Fresh`](crate::TreeCreateMode::Fresh)
+/// for a new root under an existing parent on direct NFS.
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`create_tree`](Self::create_tree) | Create files and directories below a trusted root, including missing parents. |
-/// | [`create_tree_each`](Self::create_tree_each) | Like [create_tree](Self::create_tree), with one result per original entry. |
-/// | [`create_tree_with`](Self::create_tree_with) | Create a tree with explicit destination policy and limits. |
-/// | [`create_tree_each_with`](Self::create_tree_each_with) | Apply tree options and retain results in input order. |
+/// | [`build_tree`](Self::build_tree) | Create files and directories below a trusted root, including missing parents. |
+/// | [`build_tree_each`](Self::build_tree_each) | Like [build_tree](Self::build_tree), with one result per original entry. |
+/// | [`build_tree_with`](Self::build_tree_with) | Create a tree with explicit destination policy and limits. |
+/// | [`build_tree_each_with`](Self::build_tree_each_with) | Apply tree options and retain results in input order. |
+/// | [`tree_builder`](Self::tree_builder) | Plan a tree incrementally, then submit all entries together. |
 /// | [`tree_writer`](Self::tree_writer) | Write entries as they arrive and finish the tree explicitly. |
 ///
 /// ## Read file contents
@@ -126,8 +127,8 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | [`vread_each`](Self::vread_each) | Read whole files and keep each successful file alongside any errors. |
 /// | [`vread_each_with`](Self::vread_each_with) | Read whole files with one outcome per path under a shared byte limit. |
 /// | [`vread_with`](Self::vread_with) | Read multiple complete files under a shared byte budget. |
-/// | [`vread_to_string`](Self::vread_to_string) | Read multiple complete files as UTF-8 text in input order. |
-/// | [`vread_to_string_with`](Self::vread_to_string_with) | Read multiple UTF-8 files under a shared byte budget. |
+/// | [`vread_to_strings`](Self::vread_to_strings) | Read multiple complete files as UTF-8 text in input order. |
+/// | [`vread_to_strings_with`](Self::vread_to_strings_with) | Read multiple UTF-8 files under a shared byte budget. |
 /// | [`vread_ops`](Self::vread_ops) | Mix whole files, byte ranges, and reads into caller-provided buffers. |
 ///
 /// ## Write and replace files
@@ -331,7 +332,7 @@ pub trait VfsiExt: Vfsi {
     /// ```
     /// use vfsi_core::{TreeEntry, VfsiExt, VResult};
     /// fn install(fs: &impl VfsiExt) -> VResult<()> {
-    ///     fs.create_tree("out", [
+    ///     fs.build_tree("out", [
     ///         TreeEntry::dir("empty"),
     ///         TreeEntry::file("docs/a", b"hello"),
     ///         TreeEntry::reader("notes", std::io::empty()),
@@ -340,15 +341,15 @@ pub trait VfsiExt: Vfsi {
     ///     ])
     /// }
     /// ```
-    fn create_tree<'a>(
+    fn build_tree<'a>(
         &self,
         root: impl AsRef<Path>,
         entries: impl IntoIterator<Item = crate::TreeEntry<'a>>,
     ) -> VResult<()> {
-        self.create_tree_with(root, entries, crate::TreeOptions::new())
+        self.build_tree_with(root, entries, crate::TreeOptions::new())
     }
 
-    /// Like [create_tree](Self::create_tree), with one result per original entry.
+    /// Like [build_tree](Self::build_tree), with one result per original entry.
     /// Invalid entries, later duplicates and children of failed directories are
     /// not attempted. An explicit file takes precedence over descendants.
     /// A batch limit or root setup failure is returned as an outer error.
@@ -357,7 +358,7 @@ pub trait VfsiExt: Vfsi {
     /// use vfsi_core::{TreeEntry, VfsiExt, IoResult};
     /// fn report(fs: &impl VfsiExt) -> IoResult<()> {
     ///     let entries = [TreeEntry::dir("logs"), TreeEntry::file("config", b"")];
-    ///     for (i, result) in fs.create_tree_each("app", entries)?.into_iter().enumerate() {
+    ///     for (i, result) in fs.build_tree_each("app", entries)?.into_iter().enumerate() {
     ///         if let Err(error) = result {
     ///             eprintln!("entry {i}: {}", error.cause());
     ///         }
@@ -365,28 +366,28 @@ pub trait VfsiExt: Vfsi {
     ///     Ok(())
     /// }
     /// ```
-    fn create_tree_each<'a>(
+    fn build_tree_each<'a>(
         &self,
         root: impl AsRef<Path>,
         entries: impl IntoIterator<Item = crate::TreeEntry<'a>>,
     ) -> crate::EachResult<()> {
-        self.create_tree_each_with(root, entries, crate::TreeOptions::new())
+        self.build_tree_each_with(root, entries, crate::TreeOptions::new())
     }
 
     /// Create a tree with explicit destination policy and limits.
     ///
     /// Review [`crate::TreeCreateMode`] before choosing a policy. In particular,
     /// `Replace` clears the root before writing on backends without exchange.
-    /// See [`Self::create_tree_each_with`] for per-entry errors and cancellation.
+    /// See [`Self::build_tree_each_with`] for per-entry errors and cancellation.
     ///
     /// ```
     /// use vfsi_core::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt, VResult};
     /// fn install(fs: &impl VfsiExt) -> VResult<()> {
     ///     let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
-    ///     fs.create_tree_with("out", [TreeEntry::dir("logs")], options)
+    ///     fs.build_tree_with("out", [TreeEntry::dir("logs")], options)
     /// }
     /// ```
-    fn create_tree_with<'a>(
+    fn build_tree_with<'a>(
         &self,
         root: impl AsRef<Path>,
         entries: impl IntoIterator<Item = crate::TreeEntry<'a>>,
@@ -403,17 +404,37 @@ pub trait VfsiExt: Vfsi {
     /// as outer errors before deleting anything.
     /// Root errors and known-size limit violations are outer errors. Reader failures,
     /// including exceeding the remaining budget, belong to the reader slot. An empty manifest
-    /// creates the root in Atomic mode or clears it in Replace mode.
+    /// creates the root in Fresh or Atomic mode or clears it in Replace mode.
     /// With whole-tree staging a failed entry cancels publication for its siblings. Those slots
     /// report cancellation. Directory publication failures are outer errors.
     /// See [TreeCreateMode](crate::TreeCreateMode) for the destination policies.
-    fn create_tree_each_with<'a>(
+    fn build_tree_each_with<'a>(
         &self,
         root: impl AsRef<Path>,
         entries: impl IntoIterator<Item = crate::TreeEntry<'a>>,
         options: crate::TreeOptions,
     ) -> crate::EachResult<()> {
         tree::create(self, root.as_ref(), entries, options, true)
+    }
+
+    /// Plan a tree without touching the destination until [build](crate::TreeBuilder::build).
+    ///
+    /// Use [Self::build_tree] for an existing manifest or [Self::tree_writer]
+    /// when a source must be consumed before the next entry becomes available.
+    ///
+    /// ```
+    /// use vfsi_core::{VfsiExt, VResult, TreeCreateMode};
+    /// fn report(fs: &impl VfsiExt) -> VResult<()> {
+    ///     fs.tree_builder("report")
+    ///         .with_mode(TreeCreateMode::Fresh)
+    ///         .add_directory("images")
+    ///         .add_file("docs/title", b"Summary")
+    ///         .add_reader("rows.csv", &b"id,value\n"[..])
+    ///         .build()
+    /// }
+    /// ```
+    fn tree_builder(&self, root: impl AsRef<Path>) -> crate::TreeBuilder<'_, Self> {
+        tree::TreeBuilder::borrowed(self, root.as_ref())
     }
 
     /// Write entries as they arrive and finish the tree explicitly.
@@ -530,21 +551,21 @@ pub trait VfsiExt: Vfsi {
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, VfsiExt};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
-    /// let configs = fs.vread_to_string(&["/defaults.toml", "/local.toml"])?;
+    /// let configs = fs.vread_to_strings(&["/defaults.toml", "/local.toml"])?;
     /// for config in configs {
     ///     println!("{config}");
     /// }
     /// # Ok(())
     /// # }
     /// ```
-    fn vread_to_string(&self, paths: &[impl AsRef<Path>]) -> VResult<Vec<String>> {
-        self.vread_to_string_with(paths, crate::api::ReadOptions::default())
+    fn vread_to_strings(&self, paths: &[impl AsRef<Path>]) -> VResult<Vec<String>> {
+        self.vread_to_strings_with(paths, crate::api::ReadOptions::default())
     }
 
     /// Read multiple UTF-8 files under a shared byte budget.
     ///
     /// The limit counts bytes across all files, including every byte of a
-    /// multibyte character. Error handling matches [`Self::vread_to_string`].
+    /// multibyte character. Error handling matches [`Self::vread_to_strings`].
     ///
     /// ```no_run
     /// use std::num::NonZeroUsize;
@@ -552,18 +573,18 @@ pub trait VfsiExt: Vfsi {
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let limit = NonZeroUsize::new(4096).unwrap();
     /// let options = ReadOptions::new().with_max_total_bytes(limit);
-    /// let configs = fs.vread_to_string_with(&["/defaults", "/local"], options)?;
+    /// let configs = fs.vread_to_strings_with(&["/defaults", "/local"], options)?;
     /// # let _ = configs;
     /// # Ok(())
     /// # }
     /// ```
-    fn vread_to_string_with(
+    fn vread_to_strings_with(
         &self,
         paths: &[impl AsRef<Path>],
         options: crate::api::ReadOptions,
     ) -> VResult<Vec<String>> {
         reads::read_files(self, paths, options, |index, bytes| {
-            reads::decode_utf8(bytes, "vread_to_string", &paths[index])
+            reads::decode_utf8(bytes, "vread_to_strings", &paths[index])
         })
     }
 

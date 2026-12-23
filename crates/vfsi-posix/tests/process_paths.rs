@@ -45,8 +45,8 @@ fn process_paths_follow_cwd_and_kernel_component_order() -> Result<(), Box<dyn s
         Path::new("absolute"),
     ];
     let expected = ["second", "first", "second", "first"];
-    assert_eq!(posix::vread_to_string(&paths)?, expected);
-    assert_eq!(client.vread_to_string(&paths)?, expected);
+    assert_eq!(posix::vread_to_strings(&paths)?, expected);
+    assert_eq!(client.vread_to_strings(&paths)?, expected);
     assert_eq!(
         client.vattrs(&[posix::api::Target::File(&handles[0])])?[0].len(),
         Some(5)
@@ -75,4 +75,25 @@ fn process_paths_follow_cwd_and_kernel_component_order() -> Result<(), Box<dyn s
     assert!(!second.join("nested").exists());
     env::set_current_dir(original)?;
     Ok(())
+}
+
+#[test]
+fn standalone_tree_uses_absolute_root_without_client() {
+    use posix::api::{TreeCreateMode, TreeEntry, TreeOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("report");
+    posix::tree_builder(&root)
+        .with_mode(TreeCreateMode::Fresh)
+        .add_file("docs/title", b"Summary")
+        .build()
+        .unwrap();
+    assert_eq!(fs::read(root.join("docs/title")).unwrap(), b"Summary");
+    let copy = dir.path().join("copy");
+    posix::build_tree_with(
+        &copy,
+        [TreeEntry::copy("title", root.join("docs/title"))],
+        TreeOptions::new().with_mode(TreeCreateMode::Fresh),
+    )
+    .unwrap();
+    assert_eq!(fs::read(copy.join("title")).unwrap(), b"Summary");
 }

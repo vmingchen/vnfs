@@ -3092,12 +3092,14 @@ fn tree_rejects_misplaced_writes_and_closes_the_batch() {
     let temp = tempfile::tempdir().unwrap();
     let fs = Harness::new(temp.path());
     fs.fault.set(Fault::WrongWriteOffset);
-    let error = TreeBuilder::new()
+    let error = fs
+        .tree_builder("/tree")
+        .with_mode(vnfs::directory::TreeCreateMode::Fresh)
         .add_file("z", b"last")
         .add_file("a", b"first")
-        .create(&fs, "/tree")
+        .build()
         .unwrap_err();
-    assert_eq!(error.index(), Some(1));
+    assert_eq!(error.index(), Some(0));
     assert_eq!(
         vfsi_core::transport_kind(error.cause()),
         Some(TransportKind::InvalidReply)

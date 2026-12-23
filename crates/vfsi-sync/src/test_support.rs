@@ -2045,7 +2045,7 @@ pub fn public_tree_sources(fs: &impl Vfsi) {
         TreeEntry::copy("files/copied", "template"),
         TreeEntry::file("note", b"hello"),
     ];
-    fs.create_tree("out", entries).unwrap();
+    fs.build_tree("out", entries).unwrap();
     assert_eq!(input.position(), payload.len() as u64);
     assert_eq!(fs.read("out/files/stream").unwrap(), payload[3..]);
     for path in ["out/files/moved", "out/files/backup"] {
@@ -2060,7 +2060,7 @@ pub fn public_tree_sources(fs: &impl Vfsi) {
 
     let mut untouched = Cursor::new(b"bad");
     let outcomes = fs
-        .create_tree_each(
+        .build_tree_each(
             "out",
             [
                 TreeEntry::copy("files/moved", "template"),
@@ -2116,11 +2116,11 @@ pub fn public_tree_sources(fs: &impl Vfsi) {
 
     let opts = TreeOptions::new().with_mode(TreeCreateMode::Replace);
     assert!(
-        fs.create_tree_with("out", [TreeEntry::rename("fresh", "out/note")], opts)
+        fs.build_tree_with("out", [TreeEntry::rename("fresh", "out/note")], opts)
             .is_err()
     );
     assert!(
-        fs.create_tree_with(
+        fs.build_tree_with(
             "out",
             [TreeEntry::copy("fresh", "template")],
             opts.with_max_bytes(5)
@@ -2161,18 +2161,18 @@ pub fn public_atomic_trees(fs: &impl Vfsi) {
     assert_eq!(fs.read("release/a").unwrap(), b"abc");
     assert!(fs.tree_writer("release", opts(Atomic)).is_err());
     fs.mkdir("empty").unwrap();
-    assert!(fs.create_tree_with("empty", [], opts(Atomic)).is_err());
-    fs.create_tree_with("new-empty", [], opts(Atomic)).unwrap();
+    assert!(fs.build_tree_with("empty", [], opts(Atomic)).is_err());
+    fs.build_tree_with("new-empty", [], opts(Atomic)).unwrap();
     assert!(fs.list("new-empty").unwrap().is_empty());
 
     let before = fs.list("/").unwrap().len();
     let error = fs
-        .create_tree_with("failed", [TreeEntry::dir("ok"), broken()], opts(Atomic))
+        .build_tree_with("failed", [TreeEntry::dir("ok"), broken()], opts(Atomic))
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(error.into_cause().to_string(), "broken source");
     let results = fs
-        .create_tree_each_with(
+        .build_tree_each_with(
             "failed",
             [TreeEntry::file("ok", b"a"), broken()],
             opts(Atomic),
@@ -2189,7 +2189,7 @@ pub fn public_atomic_trees(fs: &impl Vfsi) {
     assert!(w.finish().is_err());
     absent("failed");
     assert!(
-        fs.create_tree_with(
+        fs.build_tree_with(
             "failed",
             [TreeEntry::rename("moved", "source")],
             opts(Atomic)
@@ -2215,12 +2215,12 @@ pub fn public_atomic_trees(fs: &impl Vfsi) {
     assert!(race.finish().is_err());
     assert!(fs.list("race").unwrap().is_empty());
 
-    assert!(fs.create_tree("merge", [broken()]).is_err());
+    assert!(fs.build_tree("merge", [broken()]).is_err());
     assert!(fs.list("merge").unwrap().is_empty());
-    fs.create_tree("merge", [TreeEntry::reader("data", &b"retry"[..])])
+    fs.build_tree("merge", [TreeEntry::reader("data", &b"retry"[..])])
         .unwrap();
     assert!(
-        fs.create_tree_with("merge", [broken()], opts(MergeOverwrite))
+        fs.build_tree_with("merge", [broken()], opts(MergeOverwrite))
             .is_err()
     );
     assert_eq!(fs.read("merge/data").unwrap(), b"retry");
@@ -2247,7 +2247,7 @@ pub fn public_atomic_trees(fs: &impl Vfsi) {
     assert_eq!(fs.list("merge").unwrap().len(), 2);
 
     assert!(
-        fs.create_tree_with("direct", [broken()], opts(Replace))
+        fs.build_tree_with("direct", [broken()], opts(Replace))
             .is_err()
     );
     assert_eq!(fs.read("direct/data").unwrap(), b"prefix");
@@ -2259,10 +2259,10 @@ pub fn public_tree_retries(fs: &impl Vfsi) {
     use std::io::Write;
     fs.write("source", b"original").unwrap();
     fs.write("unrelated", b"other").unwrap();
-    fs.create_tree("out", [TreeEntry::file("taken", b"winner")])
+    fs.build_tree("out", [TreeEntry::file("taken", b"winner")])
         .unwrap();
     let results = fs
-        .create_tree_each(
+        .build_tree_each(
             "out",
             [
                 TreeEntry::rename("moved", "source"),
@@ -2280,7 +2280,7 @@ pub fn public_tree_retries(fs: &impl Vfsi) {
     assert_eq!(fs.read("source").unwrap(), b"original");
     assert_eq!(fs.read("out/taken").unwrap(), b"winner");
     assert_eq!(fs.read("out/ok").unwrap(), b"other");
-    fs.create_tree(
+    fs.build_tree(
         "out",
         [
             TreeEntry::copy("backup", "source"),
@@ -2348,7 +2348,7 @@ pub fn public_tree_exchange(fs: &impl Vfsi, base: &Path) {
     drop(aborted);
     let bad = TreeEntry::reader("bad", &b"too large"[..]);
     assert!(
-        fs.create_tree_with("/release", [bad], opts.with_max_bytes(1))
+        fs.build_tree_with("/release", [bad], opts.with_max_bytes(1))
             .is_err()
     );
     assert_eq!(
@@ -2356,7 +2356,7 @@ pub fn public_tree_exchange(fs: &impl Vfsi, base: &Path) {
         b"replacement"
     );
     assert_eq!(local::read_dir(base).unwrap().count(), 1);
-    fs.create_tree_with("/release", [], opts).unwrap();
+    fs.build_tree_with("/release", [], opts).unwrap();
     assert_eq!(local::read_dir(&root).unwrap().count(), 0);
     let mut race = fs.tree_writer("/new", opts).unwrap();
     race.mkdir("staged").unwrap();

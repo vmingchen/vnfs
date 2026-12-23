@@ -236,7 +236,7 @@ Pass arrays or vectors directly to `vread_ops`, `vread_ops_each`, `vwrite_ops`, 
 and also accept iterators. Writes borrow the payloads and also accept slices.
 Pass `ops.as_slice()` to reuse a vector of write operations after the call.
 
-`vread` and `vread_to_string` retain opened file identities through EOF
+`vread` and `vread_to_strings` retain opened file identities through EOF
 and batch OPEN, READ, and CLOSE across paths.
 `vwrite` batches OPEN, WRITE, and CLOSE. `vread` inherits a 16 MiB
 aggregate allocation limit by default. `vclose` batches closes for
@@ -555,7 +555,7 @@ the synchronous core does not depend on Tokio.
 
 ## Resource-bounded reads
 
-Use `VfsiExt::vread` for bytes or `VfsiExt::vread_to_string` for UTF-8
+Use `VfsiExt::vread` for bytes or `VfsiExt::vread_to_strings` for UTF-8
 text. Both return complete files in input order. Invalid UTF-8 fails the
 text batch with `InvalidData`, the file index, and the path. Use
 `Vfsi::vread_ops_each` with `ReadOp::whole` to keep per-file outcomes or combine
@@ -565,7 +565,7 @@ These methods and `ScalarExt::read_to_string` inherit a 16 MiB client budget
 by default. To change the limit for one call, pass a `NonZeroUsize` to
 `ReadOptions::with_max_total_bytes`. Pass the resulting options to
 `vread_ops_each`, `vread_with`, `read_to_string_with`, or
-`vread_to_string_with`.
+`vread_to_strings_with`.
 
 Native backend whole-file collection uses
 the separate `ReadAllOptions` type on `VectorBackend::vread_all_with_options_impl`.

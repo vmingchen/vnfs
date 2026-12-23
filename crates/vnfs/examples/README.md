@@ -26,7 +26,7 @@ the directory exists; it never pre-deletes an existing tree. Use a trusted
 parent without concurrent renames or symlink substitution. Failed cleanup can
 leave the example's directory behind. The other examples are read-only.
 
-For declarative tree creation, see `vnfs::helpers::TreeBuilder` and its compiled
+For declarative tree creation, see `vnfs::VfsiExt::tree_builder` and its compiled
 documentation example. For mount discovery, use
 `vnfs::nfs::Nfs::from_mount("/absolute/mount/project")?`; this opens a separate
 direct NFS connection, not a cache-coherent kernel handle. `Posix` always

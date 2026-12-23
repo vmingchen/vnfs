@@ -9025,14 +9025,14 @@ fn namespace_rejections_preserve_preflight_errors_and_skip_empty_dispatch() {
 }
 
 #[test]
-fn create_tree_mode_sync_dispatch() {
+fn build_tree_mode_sync_dispatch() {
     use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions};
     let backend = NamespaceProbe::default();
     let calls = backend.calls.clone();
     let client = FsClient::new(backend);
     let opts = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
     client
-        .create_tree_with("out", [TreeEntry::dir("sub")], opts)
+        .build_tree_with("out", [TreeEntry::dir("sub")], opts)
         .unwrap();
     client.tree_writer("other", opts).unwrap().finish().unwrap();
     // Two staging mkdirs, one child mkdir and two no-replace publications.
@@ -9040,13 +9040,13 @@ fn create_tree_mode_sync_dispatch() {
 }
 
 #[test]
-fn create_tree_batches_siblings_and_skips_failed_subtrees() {
+fn build_tree_batches_siblings_and_skips_failed_subtrees() {
     use vfsi_sync::{FailureState, TreeEntry};
     let backend = NamespaceProbe::default();
     let calls = backend.calls.clone();
     let client = FsClient::new(backend);
     let results = client
-        .create_tree_each(
+        .build_tree_each(
             "out",
             [
                 TreeEntry::dir("a"),

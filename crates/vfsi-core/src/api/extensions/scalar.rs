@@ -44,7 +44,7 @@ pub trait ScalarExt: Vfsi {
     /// Read one complete file as UTF-8 text.
     ///
     /// Invalid UTF-8 returns [`InvalidData`](std::io::ErrorKind::InvalidData).
-    /// For several files, use [`VfsiExt::vread_to_string`].
+    /// For several files, use [`VfsiExt::vread_to_strings`].
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
@@ -61,7 +61,7 @@ pub trait ScalarExt: Vfsi {
     /// Read one UTF-8 file with a custom byte budget.
     ///
     /// [`ReadOptions::new`](crate::api::ReadOptions::new) inherits the client limit.
-    /// For several files, use [`VfsiExt::vread_to_string_with`].
+    /// For several files, use [`VfsiExt::vread_to_strings_with`].
     ///
     /// ```no_run
     /// use std::num::NonZeroUsize;

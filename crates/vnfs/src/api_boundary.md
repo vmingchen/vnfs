@@ -503,8 +503,8 @@ TransferOptions::new().with_chunk_size(0);
 ```
 
 ```compile_fail
-use vnfs::helpers::TreeBuilder;
-TreeBuilder::new().batch_size(0);
+use vnfs::directory::TreeOptions;
+TreeOptions::new().with_batch_size(0);
 ```
 
 ```compile_fail,E0308

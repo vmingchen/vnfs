@@ -15,11 +15,16 @@ Connect directly to the server from Rust without a kernel mount.
 The vector API builds on the FAST'17 paper
 [vNFS: Maximizing NFS Performance with Compounds and Vectorized I/O][fast].
 
+See the full client API for
+[batch operations (VfsiExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.VfsiExt.html),
+[low-level operations (Vfsi)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.Vfsi.html)
+and [single-file helpers (ScalarExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.ScalarExt.html).
+
 ## Try it
 
 ```toml
 [dependencies]
-vnfs = "0.0.56"
+vnfs = "0.0.57"
 ```
 
 On Ubuntu 24.04 or newer, install the Linux native build prerequisites:
@@ -63,7 +68,7 @@ and call `read`. A single root can drive a whole traversal, so `tree`, `walk`,
 | Task | Multiple paths | One path |
 | --- | --- | --- |
 | Read bytes | `vread` | `read` |
-| Read UTF-8 text | `vread_to_string` | `read_to_string` |
+| Read UTF-8 text | `vread_to_strings` | `read_to_string` |
 | Write directly to files | `vwrite` | `write` |
 | Publish each file by atomic rename | `vreplace` | `replace` |
 | Read file attributes (`stat(2)`) | `vattrs` | `attrs` |
@@ -129,13 +134,25 @@ the underlying vector operations. Both are in `vnfs::prelude::*`. See the
 
 ## Create a directory tree
 
-Use `VfsiExt::create_tree` for a batch of files and directories. Use
-`VfsiExt::tree_writer` for an archive or generated data that arrives one
-entry at a time. Import `TreeEntry`, `TreeOptions` and `TreeCreateMode` from
-`vnfs::directory`. Finish each open file, then finish the writer.
+Use `fs.tree_builder(root)` to plan entries and `build()` to submit the whole
+tree. Missing parents below the root are inferred. Pass a complete manifest
+to `fs.build_tree`. Use `fs.tree_writer` for short-lived streams.
 
-The default merge needs atomic no-replace rename to publish new files.
-For a fresh tree of in-memory files on direct NFS, use `helpers::TreeBuilder`.
+```rust
+use vnfs::directory::TreeCreateMode;
+use vnfs::prelude::*;
+
+fn report(fs: &impl Vfsi) -> VResult<()> {
+    fs.tree_builder("report")
+        .with_mode(TreeCreateMode::Fresh)
+        .add_file("docs/title", b"Summary")
+        .add_directory("images")
+        .build()
+}
+```
+
+`Fresh` requires a missing root under an existing parent. It works on direct
+NFS, where the default merge lacks no-replace rename support for new files.
 On that backend, `Replace` clears an existing tree as soon as the writer opens.
 See the [examples and destination policies](https://github.com/vmingchen/vnfs/blob/main/crates/vnfs/src/guides/create_tree.md).
 

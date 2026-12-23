@@ -46,7 +46,7 @@ and call `read`. A single root can drive a whole traversal, so `tree`, `walk`,
 | Task | Multiple paths | One path |
 | --- | --- | --- |
 | [Read bytes](files/index.html#bulk-files) | [`vread`](VfsiExt::vread) | [`read`](ScalarExt::read) |
-| Read UTF-8 text | [`vread_to_string`](VfsiExt::vread_to_string) | [`read_to_string`](ScalarExt::read_to_string) |
+| Read UTF-8 text | [`vread_to_strings`](VfsiExt::vread_to_strings) | [`read_to_string`](ScalarExt::read_to_string) |
 | Write directly to files | [`vwrite`](VfsiExt::vwrite) | [`write`](ScalarExt::write) |
 | Publish each file by atomic rename | [`vreplace`](VfsiExt::vreplace) | [`replace`](ScalarExt::replace) |
 | Read file attributes (`stat(2)`) | [`vattrs`](VfsiExt::vattrs) | [`attrs`](ScalarExt::attrs) |
@@ -75,11 +75,12 @@ and call `read`. A single root can drive a whole traversal, so `tree`, `walk`,
 
 ### Create a directory tree
 
-Use [`VfsiExt::create_tree`] to batch [`directory::TreeEntry`] values or
+Use [`VfsiExt::build_tree`] to batch [`directory::TreeEntry`] values or
 [`VfsiExt::tree_writer`] when entries arrive one at a time. Both create missing
 parents. [Choose a publication mode](directory/index.html#creating-a-tree)
 before writing. The default merge needs atomic no-replace rename for new files.
-On direct NFS, use [`helpers::TreeBuilder`] for a fresh tree of in-memory files.
+On direct NFS, start with [`VfsiExt::tree_builder`] and select
+[`directory::TreeCreateMode::Fresh`] for an absent root under an existing parent.
 
 ### Reading method names
 
@@ -150,7 +151,7 @@ and options, [`directory`] for metadata and traversal, and [`error`] for errors.
 
 ## Working with batches
 
-- By default, [`VfsiExt::vread`], [`VfsiExt::vread_to_string`], and
+- By default, [`VfsiExt::vread`], [`VfsiExt::vread_to_strings`], and
   [`Vfsi::vread_ops_each`] can read up to 16 MiB per batch. [Set a different limit](nfs/index.html#bound-allocations)
   or [stream large files](nfs/index.html#large-files-and-parallelism).
 - A batch can succeed in part. [`VfsiExt::vread`] returns

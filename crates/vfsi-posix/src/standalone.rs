@@ -48,9 +48,9 @@ functions! {
     /// Read whole files with one outcome per path under a shared byte limit.
     VfsiExt::vread_each_with(paths: &[impl AsRef<Path>], options: ReadOptions) -> EachResult<Vec<u8>>;
     /// Read multiple complete files as UTF-8 text in input order.
-    VfsiExt::vread_to_string(paths: &[impl AsRef<Path>]) -> VResult<Vec<String>>;
+    VfsiExt::vread_to_strings(paths: &[impl AsRef<Path>]) -> VResult<Vec<String>>;
     /// Read multiple UTF-8 files under a shared byte budget.
-    VfsiExt::vread_to_string_with(paths: &[impl AsRef<Path>], options: ReadOptions) -> VResult<Vec<String>>;
+    VfsiExt::vread_to_strings_with(paths: &[impl AsRef<Path>], options: ReadOptions) -> VResult<Vec<String>>;
     /// Write several files directly from `(path, contents)` pairs.
     VfsiExt::vwrite(entries: &[(impl AsRef<Path>, impl AsRef<[u8]>)]) -> VResult<()>;
     /// Write whole files and report each open, write, or close failure by input.
@@ -154,4 +154,26 @@ pub fn vwalk_pages_each<C: Into<ListDirControl>>(
     callback: impl FnMut(usize, DirectoryListing) -> IoResult<C>,
 ) -> EachResult<TraversalCompletion> {
     local().vwalk_pages_each(paths, options, callback)
+}
+
+/// Plan entries relative to a local root. Only [TreeBuilder::build] performs I/O.
+pub fn tree_builder<'a>(root: impl AsRef<Path>) -> TreeBuilder<'a, crate::Local> {
+    TreeBuilder::from_client(local(), root)
+}
+
+/// Build a local tree from a complete manifest. See [VfsiExt::build_tree].
+pub fn build_tree<'a>(
+    root: impl AsRef<Path>,
+    entries: impl IntoIterator<Item = TreeEntry<'a>>,
+) -> VResult<()> {
+    local().build_tree(root, entries)
+}
+
+/// Build a local tree with explicit publication and resource limits.
+pub fn build_tree_with<'a>(
+    root: impl AsRef<Path>,
+    entries: impl IntoIterator<Item = TreeEntry<'a>>,
+    options: TreeOptions,
+) -> VResult<()> {
+    local().build_tree_with(root, entries, options)
 }

@@ -45,18 +45,18 @@ fn public_outcomes_are_isolated_across_clients() {
 }
 
 #[test]
-fn create_tree_mode_mixed_ring_outcomes() {
+fn build_tree_mode_mixed_ring_outcomes() {
     use vfsi_sync::{TreeCreateMode, TreeEntry, TreeOptions, VfsiExt};
     let temp = support::tempdir().unwrap();
     let (client, _) = rooted_client(temp.path(), Options::default()).unwrap();
     client
-        .create_tree(
+        .build_tree(
             "out",
             [TreeEntry::dir("dir"), TreeEntry::file("old", b"long")],
         )
         .unwrap();
     let results = client
-        .create_tree_each_with(
+        .build_tree_each_with(
             "out",
             [
                 TreeEntry::file("dir", b"bad"),
@@ -73,12 +73,12 @@ fn create_tree_mode_mixed_ring_outcomes() {
 }
 
 #[test]
-fn create_tree_and_stream_through_ring() {
+fn build_tree_and_stream_through_ring() {
     use vfsi_sync::{TreeEntry, TreeOptions, VfsiExt};
     let root = support::tempdir().unwrap();
     let (client, stats) = rooted_client(root.path(), Options::default()).unwrap();
     client
-        .create_tree(
+        .build_tree(
             "out",
             [
                 TreeEntry::file("a/x", b"one"),
@@ -103,21 +103,21 @@ fn create_tree_and_stream_through_ring() {
 }
 
 #[test]
-fn create_tree_unified_ring() {
+fn build_tree_unified_ring() {
     let root = support::tempdir().unwrap();
     let (client, _) = rooted_client(root.path(), Options::default()).unwrap();
     test_support::public_tree_sources(&client);
 }
 
 #[test]
-fn create_tree_atomic_ring() {
+fn build_tree_atomic_ring() {
     let tmp = support::tempdir().unwrap();
     let (client, _) = rooted_client(tmp.path(), Options::default()).unwrap();
     test_support::public_atomic_trees(&client);
 }
 
 #[test]
-fn create_tree_retry_ring() {
+fn build_tree_retry_ring() {
     let tmp = support::tempdir().unwrap();
     let (client, _) = rooted_client(tmp.path(), Options::default()).unwrap();
     test_support::public_tree_retries(&client);

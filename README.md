@@ -14,6 +14,11 @@ For local files on Windows, [choose a native Rust backend](#choosing-a-windows-b
 The project builds on my FAST ’17 paper,
 [vNFS: Maximizing NFS Performance with Compounds and Vectorized I/O](https://www.usenix.org/conference/fast17/technical-sessions/presentation/chen).
 
+See the full client API for
+[batch operations (VfsiExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.VfsiExt.html),
+[low-level operations (Vfsi)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.Vfsi.html)
+and [single-file helpers (ScalarExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.ScalarExt.html).
+
 ## Read three files in one round trip
 
 The [vNFS paper’s home-directory example](https://www.usenix.org/sites/default/files/fast17_full_proceedings.pdf#page=313)
@@ -63,9 +68,9 @@ on a single flat directory.
 
 ## Create a directory tree
 
-Batch known entries with `VfsiExt::create_tree` or stream entries through
-`VfsiExt::tree_writer`. For a fresh tree of in-memory files on direct NFS,
-use `vnfs::helpers::TreeBuilder`. See [tree creation and publication modes](crates/vnfs/src/guides/create_tree.md).
+Use `fs.tree_builder(root)` to plan files, readers, copies and moves, then
+call `build()` once. Pass a complete manifest to `fs.build_tree`. For new trees
+on direct NFS, select `TreeCreateMode::Fresh`. See [tree creation and publication modes](crates/vnfs/src/guides/create_tree.md).
 
 ## Libraries and ports
 

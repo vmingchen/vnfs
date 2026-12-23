@@ -43,7 +43,9 @@ pub use handles::{DirHandle, FileHandle};
 mod vfsi;
 pub use vfsi::Vfsi;
 mod extensions;
-pub use extensions::tree::{TreeCreateMode, TreeEntry, TreeFile, TreeOptions, TreeWriter};
+pub use extensions::tree::{
+    TreeBuilder, TreeCreateMode, TreeEntry, TreeFile, TreeOptions, TreeWriter,
+};
 pub use extensions::{ScalarExt, VfsiExt};
 mod metadata;
 pub use metadata::{AttrsOptions, SetAttrs, SetAttrsOp};

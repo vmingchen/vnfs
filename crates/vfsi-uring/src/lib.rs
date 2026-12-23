@@ -1,5 +1,9 @@
 //! Linux io_uring execution of independent descriptor reads, writes and fsyncs.
 //!
+//! Assemble a tree with [`VfsiExt::tree_builder`] and execute the plan with
+//! [`api::TreeBuilder::build`]. Select [`api::TreeCreateMode::Fresh`] to
+//! create an absent root under an existing parent without staging.
+//!
 //! [`new()`] returns a client implementing [`Vfsi`] and [`VfsiExt`].
 //! Relative paths use the process working directory at lookup time.
 //! Absolute paths start at the system root. Use [`Options::build`] to tune batching.
@@ -23,7 +27,7 @@
 //!
 //! # Write a directory tree
 //!
-//! Use [`VfsiExt::create_tree`] for a batch of [`api::TreeEntry`] values or
+//! Use [`VfsiExt::build_tree`] for a batch of [`api::TreeEntry`] values or
 //! [`VfsiExt::tree_writer`] to supply entries one at a time.
 //! Reuse a client from [`new()`] or [`Options::build`]. A single file is written
 //! sequentially. Use a batch for independent files that can be written together.

@@ -5,6 +5,18 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+## 2026-12-23 — vnfs 0.0.57, VFSI 0.8.6, nfsv41-sys 0.1.29 and vfsi-c 0.3.41
+
+- Replace `helpers::TreeBuilder::new().create(fs, root)` with
+  `fs.tree_builder(root).with_mode(TreeCreateMode::Fresh).build()`.
+  Pass byte slices or vectors. Use unique relative names without dot
+  components. Configure separate content and name budgets with `TreeOptions`.
+- Rename `create_tree*` to `build_tree*`. Both the builder and batch API
+  default to Merge. Use `tree_writer` for short-lived, sequential streams.
+- Rename `vread_to_string` and `vread_to_string_with` to
+  `vread_to_strings` and `vread_to_strings_with`.
+- The C SDK retains ABI v3.
+
 ## 2026-12-22 — vnfs 0.0.56, VFSI 0.8.5, nfsv41-sys 0.1.28 and vfsi-c 0.3.40
 
 - **Behavior change.** `create` and `vcreate` now fail if the destination

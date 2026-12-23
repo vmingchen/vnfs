@@ -1,7 +1,11 @@
 //! Protocol-neutral vectorized filesystem contracts for the VFSI workspace.
 //!
+//! Assemble a tree with [`VfsiExt::tree_builder`] and execute the plan with
+//! [`api::TreeBuilder::build`]. Select [`api::TreeCreateMode::Fresh`] to
+//! create an absent root under an existing parent without staging.
+//!
 //! [`Vfsi`] provides native vector execution. [`VfsiExt`] adds batch helpers
-//! and traversal. Use [`VfsiExt::create_tree`] to batch [`TreeEntry`] values or
+//! and traversal. Use [`VfsiExt::build_tree`] to batch [`TreeEntry`] values or
 //! [`VfsiExt::tree_writer`] to stream a tree. [`TreeCreateMode`] controls publication.
 //! Import [`ScalarExt`] explicitly for single-file operations.
 //! Portable requests, results, options, and imports live in [`api`].
@@ -49,5 +53,5 @@ pub use types::*;
 pub mod api;
 pub use api::{
     AsTarget, CreateDirOp, DirHandle, FileHandle, ScalarExt, SetAttrs, SetAttrsOp, Target,
-    TreeCreateMode, TreeEntry, TreeFile, TreeOptions, TreeWriter, Vfsi, VfsiExt,
+    TreeBuilder, TreeCreateMode, TreeEntry, TreeFile, TreeOptions, TreeWriter, Vfsi, VfsiExt,
 };

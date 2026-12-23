@@ -106,7 +106,7 @@ pub(super) fn preflight(
         }
     }
     let options = crate::api::AttrsOptions::nofollow(crate::api::Attributes::stat());
-    for batch in sources.chunks(BATCH_SIZE) {
+    for batch in sources.chunks(budget.batch) {
         let paths = batch.iter().map(|&(_, p)| p).collect::<Vec<_>>();
         let replies = vec_result_slots(fs.vattrs_each(&paths, options), paths.len());
         for (&(i, _), reply) in batch.iter().zip(replies) {
@@ -241,7 +241,10 @@ pub(super) fn transfer(
         }
         return;
     }
-    let direct = matches!(mode, TreeCreateMode::Atomic | TreeCreateMode::Replace);
+    let direct = matches!(
+        mode,
+        TreeCreateMode::Atomic | TreeCreateMode::Replace | TreeCreateMode::Fresh
+    );
     // Avoid copying a large payload when a collision is already known. The
     // no-replace rename below remains authoritative if the name appears later.
     let mut candidates = Vec::new();

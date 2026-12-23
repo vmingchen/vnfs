@@ -384,7 +384,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn create_tree_replace_uses_directory_exchange() {
+    fn build_tree_replace_uses_directory_exchange() {
         let (root, backend) = fs("replace-exchange");
         vfsi_sync::test_support::public_tree_exchange(&FsClient::new(backend), &root.0);
     }

@@ -2,7 +2,7 @@
 
 ## Bound allocations
 
-A `vread`, `vread_to_string`, or `vread_ops_each` batch can return up to 16 MiB
+A `vread`, `vread_to_strings`, or `vread_ops_each` batch can return up to 16 MiB
 by default. Use `ReadOptions` to set a different limit for one call.
 The following batch can read up to 32 MiB across both files.
 

@@ -1,7 +1,7 @@
 #![cfg(feature = "nfs")]
 
 use vnfs::files::VfsiExt;
-use vnfs::helpers::TreeBuilder;
+
 use vnfs::nfs::{Nfs, NfsVersion};
 
 /// Optional live coverage; set VFSI_NFS_SERVER and VFSI_NFS_EXPORT. CI can
@@ -30,23 +30,47 @@ fn tree_creation_batches_compounds_on_nfsv41_and_nfsv42() {
             .unwrap()
             .as_nanos();
         let root = format!("/tree-helper-{}-{nonce}", std::process::id());
-        let mut builder = TreeBuilder::new();
+        let mut builder = client
+            .tree_builder(&root)
+            .with_mode(vnfs::directory::TreeCreateMode::Fresh);
         for index in 0..16 {
-            builder = builder.add_file(format!("dir-{index}/file"), format!("payload-{index}"));
+            builder = builder.add_file(
+                format!("dir-{index}/file"),
+                format!("payload-{index}").into_bytes(),
+            );
         }
         vnfs::diagnostics::take_and_reset();
-        let created = builder.create(&client, &root);
+        let created = builder.build();
         let stats = vnfs::diagnostics::take_and_reset();
-        let tree = created.unwrap();
+        created.unwrap();
         eprintln!(
             "{version:?}: {} compounds for 16 directories + 16 files",
             stats.compounds
         );
         let paths: Vec<_> = (0..16).map(|i| format!("{root}/dir-{i}/file")).collect();
         let contents = client.vread(&paths);
+        // Direct NFS has exclusive creates but no atomic no-replace rename.
+        let copy = client
+            .tree_builder(format!("{root}/copy"))
+            .with_mode(vnfs::directory::TreeCreateMode::Fresh)
+            .add_copy("nested/data", &paths[0])
+            .add_reader("reader", &b"stream"[..])
+            .build()
+            .and_then(|()| {
+                client.vread(&[
+                    format!("{root}/copy/nested/data"),
+                    format!("{root}/copy/reader"),
+                ])
+            });
+        let moved = client
+            .tree_builder(format!("{root}/move"))
+            .with_mode(vnfs::directory::TreeCreateMode::Fresh)
+            .add_rename("out", &paths[0])
+            .build();
+        let after = client.vread(&paths[..1]);
         // Clean the successfully created fixture before assertions, including
         // when verification failed. Never remove a root we failed to create.
-        let cleanup = client.remove_tree(tree.root());
+        let cleanup = client.remove_tree(&root);
         assert_eq!(
             contents.unwrap(),
             (0..16)
@@ -54,16 +78,28 @@ fn tree_creation_batches_compounds_on_nfsv41_and_nfsv42() {
                 .collect::<Vec<_>>()
         );
         cleanup.unwrap();
+        assert_eq!(copy.unwrap(), [b"payload-0".to_vec(), b"stream".to_vec()]);
+        assert_eq!(
+            moved.unwrap_err().cause().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        assert_eq!(after.unwrap(), [b"payload-0".to_vec()]);
         let serial_root = format!("{root}-serial");
-        let mut serial = TreeBuilder::new()
-            .batch_size(std::num::NonZeroUsize::new(1).expect("nonzero tuning value"));
+        let mut serial = client.tree_builder(&serial_root).with_options(
+            vnfs::directory::TreeOptions::new()
+                .with_mode(vnfs::directory::TreeCreateMode::Fresh)
+                .with_batch_size(std::num::NonZeroUsize::new(1).unwrap()),
+        );
         for index in 0..16 {
-            serial = serial.add_file(format!("dir-{index}/file"), format!("payload-{index}"));
+            serial = serial.add_file(
+                format!("dir-{index}/file"),
+                format!("payload-{index}").into_bytes(),
+            );
         }
         vnfs::diagnostics::take_and_reset();
-        let tree = serial.create(&client, &serial_root).unwrap();
+        serial.build().unwrap();
         let serial_stats = vnfs::diagnostics::take_and_reset();
-        client.remove_tree(tree.root()).unwrap();
+        client.remove_tree(&serial_root).unwrap();
         eprintln!(
             "{version:?}: {} compounds with batch_size=1",
             serial_stats.compounds

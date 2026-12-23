@@ -187,7 +187,7 @@ pub trait Vfsi {
     /// from an open file, or `ReadOp::into` to fill your own buffer. If you only
     /// need complete files and all must succeed, use
     /// [`VfsiExt::vread`](super::VfsiExt::vread) for bytes or
-    /// [`VfsiExt::vread_to_string`](super::VfsiExt::vread_to_string) for UTF-8 text.
+    /// [`VfsiExt::vread_to_strings`](super::VfsiExt::vread_to_strings) for UTF-8 text.
     ///
     /// An outer error rejects the batch before dispatch. Otherwise the results
     /// follow input order, even if the backend groups requests by read type.

@@ -18,7 +18,7 @@ fn reusable_ring_resolves_process_paths_at_lookup() -> Result<(), Box<dyn std::e
     let absolute = root.path().join("data");
     let paths = [Path::new("data"), &absolute, Path::new("../data")];
     for fs in [&client, &measured] {
-        assert_eq!(fs.vread_to_string(&paths)?, ["second", "first", "first"]);
+        assert_eq!(fs.vread_to_strings(&paths)?, ["second", "first", "first"]);
     }
     assert!(counters.snapshot().submissions > 0);
     env::set_current_dir(original)?;

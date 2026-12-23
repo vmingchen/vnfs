@@ -1463,7 +1463,7 @@ fn text_batch_reuses_file_buffers_in_one_vector_read() {
     let paths = ["/file"; 128];
     let (_, byte_allocations, _) = allocation::measure(|| fs.vread(&paths).unwrap());
     let (strings, text_allocations, _) =
-        allocation::measure(|| fs.vread_to_string(&paths).unwrap());
+        allocation::measure(|| fs.vread_to_strings(&paths).unwrap());
     assert_eq!(fs.reads.get(), 2);
     assert_eq!(strings.len(), paths.len());
     for (index, text) in strings.iter().enumerate() {
@@ -1802,7 +1802,7 @@ fn extensions_reject_malformed_results_and_do_not_replay_transport_failures() {
         let before = fs.reads.get();
         let paths = ["/a", "/b"];
         let error = fs.vread(&paths).unwrap_err();
-        let text_error = fs.vread_to_string(&paths).unwrap_err();
+        let text_error = fs.vread_to_strings(&paths).unwrap_err();
         assert_eq!(text_error.index(), error.index());
         assert_eq!(
             vfsi_core::transport_kind(text_error.cause()),
@@ -2803,12 +2803,12 @@ fn whole_file_writes_reject_inconsistent_failure_progress() {
 }
 
 #[test]
-fn create_tree_mode_unknown_metadata_never_opens_files() {
+fn build_tree_mode_unknown_metadata_never_opens_files() {
     let fs = PortableFs::default();
     fs.shape.set(90);
     let opts = TreeOptions::new().with_mode(TreeCreateMode::MergeOverwrite);
     let entries = [TreeEntry::file("a", b""), TreeEntry::file("b", b"")];
-    let results = fs.create_tree_each_with("out", entries, opts).unwrap();
+    let results = fs.build_tree_each_with("out", entries, opts).unwrap();
     assert_eq!(results.len(), 2);
     assert!(
         results
@@ -2823,7 +2823,7 @@ fn create_tree_mode_unknown_metadata_never_opens_files() {
 }
 
 #[test]
-fn create_tree_mode_limits_before_root_setup() {
+fn build_tree_mode_limits_before_root_setup() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
     assert_eq!(TreeOptions::new().mode(), TreeCreateMode::Merge);
@@ -2831,22 +2831,22 @@ fn create_tree_mode_limits_before_root_setup() {
         .with_mode(TreeCreateMode::Replace)
         .with_max_bytes(1);
     assert!(
-        fs.create_tree_each_with("out", [TreeEntry::file("x", b"xx")], options)
+        fs.build_tree_each_with("out", [TreeEntry::file("x", b"xx")], options)
             .is_err()
     );
     assert_eq!(fs.mkdirs.get(), 0);
     let options = TreeOptions::new().with_mode(TreeCreateMode::Atomic);
-    fs.create_tree_with("out", [], options).unwrap();
+    fs.build_tree_with("out", [], options).unwrap();
     assert_eq!(fs.mkdirs.get(), 1);
 }
 
 #[test]
-fn create_tree_batches_and_preserves_slots() {
+fn build_tree_batches_and_preserves_slots() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
     fs.shape.set(25);
     let results = fs
-        .create_tree_each(
+        .build_tree_each(
             "out",
             [
                 TreeEntry::file("a/b", b"x"),
@@ -2874,7 +2874,7 @@ fn create_tree_batches_and_preserves_slots() {
 }
 
 #[test]
-fn create_tree_rejects_bad_names_before_io() {
+fn build_tree_rejects_bad_names_before_io() {
     let fs = PortableFs::default();
     for name in [
         "",
@@ -2887,15 +2887,15 @@ fn create_tree_rejects_bad_names_before_io() {
         "a\0b",
         r"..\escape",
     ] {
-        let err = fs.create_tree("out", [TreeEntry::dir(name)]).unwrap_err();
+        let err = fs.build_tree("out", [TreeEntry::dir(name)]).unwrap_err();
         assert_eq!(err.index(), Some(0), "{name}");
     }
-    fs.create_tree("out", []).unwrap();
+    fs.build_tree("out", []).unwrap();
     assert_eq!(fs.mkdirs.get(), 0);
 }
 
 #[test]
-fn create_tree_stream_close_and_limits() {
+fn build_tree_stream_close_and_limits() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
     use std::io::Write;
@@ -2923,7 +2923,7 @@ fn create_tree_stream_close_and_limits() {
 }
 
 #[test]
-fn create_tree_preserves_parent_diagnostics_and_uncertainty() {
+fn build_tree_preserves_parent_diagnostics_and_uncertainty() {
     let fs = PortableFs::default();
     fs.tree.set(true);
     for make in [OpError::not_attempted as fn(Error) -> OpError, |e| {
@@ -2939,7 +2939,7 @@ fn create_tree_preserves_parent_diagnostics_and_uncertainty() {
         None,
     )));
     let results = fs
-        .create_tree_each("/", [TreeEntry::dir("a"), TreeEntry::file("a/b/c", b"x")])
+        .build_tree_each("/", [TreeEntry::dir("a"), TreeEntry::file("a/b/c", b"x")])
         .unwrap();
     assert_eq!(
         results[0].as_ref().unwrap_err().state(),
@@ -2952,7 +2952,7 @@ fn create_tree_preserves_parent_diagnostics_and_uncertainty() {
 }
 
 #[test]
-fn create_tree_stream_handles_short_writes_and_interruptions() {
+fn build_tree_stream_handles_short_writes_and_interruptions() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
     use std::io::Write;
@@ -2977,7 +2977,7 @@ fn create_tree_stream_handles_short_writes_and_interruptions() {
 }
 
 #[test]
-fn create_tree_writer_rejections_do_not_consume_entry_limits() {
+fn build_tree_writer_rejections_do_not_consume_entry_limits() {
     let fs = PortableFs::default();
     let mut w = fs
         .tree_writer(
@@ -2999,7 +2999,7 @@ fn create_tree_writer_rejections_do_not_consume_entry_limits() {
 }
 
 #[test]
-fn create_tree_keeps_slots_across_batch_boundaries() {
+fn build_tree_keeps_slots_across_batch_boundaries() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
     fs.shape.set(25);
@@ -3007,7 +3007,7 @@ fn create_tree_keeps_slots_across_batch_boundaries() {
         .map(|i| TreeEntry::file(format!("d{i}/f"), b"x"))
         .collect::<Vec<_>>();
     entries.insert(128, TreeEntry::dir("d0/f"));
-    let results = fs.create_tree_each("out", entries).unwrap();
+    let results = fs.build_tree_each("out", entries).unwrap();
     assert_eq!(results.len(), 130);
     assert!(results[128].is_err());
     assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 129);
@@ -3024,7 +3024,7 @@ fn create_tree_keeps_slots_across_batch_boundaries() {
 }
 
 #[test]
-fn create_tree_reader_limits_errors_and_progress() {
+fn build_tree_reader_limits_errors_and_progress() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
     use std::io::{self, Read};
@@ -3042,7 +3042,7 @@ fn create_tree_reader_limits_errors_and_progress() {
         TreeEntry::reader("empty", io::empty()),
     ];
     let results = fs
-        .create_tree_each_with("out", entries, TreeOptions::new().with_max_bytes(2))
+        .build_tree_each_with("out", entries, TreeOptions::new().with_max_bytes(2))
         .unwrap();
     let err = results[0].as_ref().unwrap_err();
     assert_eq!(err.cause().to_string(), "broken input");
@@ -3060,7 +3060,7 @@ fn create_tree_reader_limits_errors_and_progress() {
 }
 
 #[test]
-fn create_tree_consumes_bounded_iterator_before_setup() {
+fn build_tree_consumes_bounded_iterator_before_setup() {
     let fs = PortableFs::default();
     let mut count = 0;
     let iter = std::iter::from_fn(|| {
@@ -3068,7 +3068,7 @@ fn create_tree_consumes_bounded_iterator_before_setup() {
         Some(TreeEntry::reader(format!("f{count}"), std::io::empty()))
     });
     assert!(
-        fs.create_tree_with("out", iter, TreeOptions::new().with_max_entries(2))
+        fs.build_tree_with("out", iter, TreeOptions::new().with_max_entries(2))
             .is_err()
     );
     assert_eq!(count, 3);
@@ -3076,13 +3076,13 @@ fn create_tree_consumes_bounded_iterator_before_setup() {
 }
 
 #[test]
-fn create_tree_atomic_cleanup_requires_definitive_ownership() {
+fn build_tree_atomic_cleanup_requires_definitive_ownership() {
     for (shape, cleanup) in [(51, 0), (52, 1)] {
         let fs = PortableFs::default();
         fs.publishing.set(true);
         fs.shape.set(shape);
         let err = fs
-            .create_tree_with(
+            .build_tree_with(
                 "out",
                 [TreeEntry::dir("d")],
                 TreeOptions::new().with_mode(TreeCreateMode::Atomic),
@@ -3106,14 +3106,14 @@ fn create_tree_atomic_cleanup_requires_definitive_ownership() {
 }
 
 #[test]
-fn create_tree_atomic_close_failure_never_publishes() {
+fn build_tree_atomic_close_failure_never_publishes() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
     fs.shape.set(58);
     for mode in [TreeCreateMode::Merge, TreeCreateMode::Atomic] {
         let entry = TreeEntry::file("file", b"abc");
         assert!(
-            fs.create_tree_with("out", [entry], TreeOptions::new().with_mode(mode))
+            fs.build_tree_with("out", [entry], TreeOptions::new().with_mode(mode))
                 .is_err()
         );
     }
@@ -3122,7 +3122,7 @@ fn create_tree_atomic_close_failure_never_publishes() {
 }
 
 #[test]
-fn create_tree_uncertain_publication_is_not_retried_or_unlinked() {
+fn build_tree_uncertain_publication_is_not_retried_or_unlinked() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
     fs.shape.set(53);
@@ -3140,7 +3140,7 @@ fn create_tree_uncertain_publication_is_not_retried_or_unlinked() {
 }
 
 #[test]
-fn create_tree_retries_definite_close_and_rename_failures() {
+fn build_tree_retries_definite_close_and_rename_failures() {
     for shape in [52, 58] {
         let fs = PortableFs::default();
         fs.publishing.set(true);
@@ -3165,13 +3165,13 @@ fn create_tree_retries_definite_close_and_rename_failures() {
 }
 
 #[test]
-fn create_tree_unwind_during_rename_does_not_delete_a_reused_name() {
+fn build_tree_unwind_during_rename_does_not_delete_a_reused_name() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     let fs = PortableFs::default();
     fs.publishing.set(true);
     fs.shape.set(54);
     let err = catch_unwind(AssertUnwindSafe(|| {
-        fs.create_tree_with(
+        fs.build_tree_with(
             "out",
             [],
             TreeOptions::new().with_mode(TreeCreateMode::Atomic),
@@ -3183,7 +3183,7 @@ fn create_tree_unwind_during_rename_does_not_delete_a_reused_name() {
 }
 
 #[test]
-fn create_tree_reader_unwind_blocks_atomic_finish() {
+fn build_tree_reader_unwind_blocks_atomic_finish() {
     struct Broken;
     impl std::io::Read for Broken {
         fn read(&mut self, _: &mut [u8]) -> IoResult<usize> {
@@ -3205,12 +3205,12 @@ fn create_tree_reader_unwind_blocks_atomic_finish() {
 }
 
 #[test]
-fn create_tree_overwrite_uses_private_exclusive_staging() {
+fn build_tree_overwrite_uses_private_exclusive_staging() {
     let fs = PortableFs::default();
     fs.publishing.set(true);
     fs.shape.set(55);
     let opts = TreeOptions::new().with_mode(TreeCreateMode::MergeOverwrite);
-    fs.create_tree_with(
+    fs.build_tree_with(
         "out",
         [
             TreeEntry::file("a", b"abc"),
@@ -3227,7 +3227,7 @@ fn create_tree_overwrite_uses_private_exclusive_staging() {
 }
 
 #[test]
-fn create_tree_replace_exchange_owns_only_the_staging_name() {
+fn build_tree_replace_exchange_owns_only_the_staging_name() {
     let opts = TreeOptions::new().with_mode(TreeCreateMode::Replace);
     for (exists, shape, cleanup) in [
         (true, 0, 1),
@@ -3264,7 +3264,7 @@ fn create_tree_replace_exchange_owns_only_the_staging_name() {
 }
 
 #[test]
-fn create_tree_replace_exchange_cancels_batch_and_writer_on_failure() {
+fn build_tree_replace_exchange_cancels_batch_and_writer_on_failure() {
     let fs = PortableFs {
         exchange: true,
         existing_root: true,
@@ -3275,7 +3275,7 @@ fn create_tree_replace_exchange_cancels_batch_and_writer_on_failure() {
         .with_mode(TreeCreateMode::Replace)
         .with_max_bytes(0);
     let results = fs
-        .create_tree_each_with(
+        .build_tree_each_with(
             "out",
             [TreeEntry::dir("ok"), TreeEntry::reader("bad", &b"x"[..])],
             opts,
@@ -3290,6 +3290,6 @@ fn create_tree_replace_exchange_cancels_batch_and_writer_on_failure() {
     assert!(writer.finish().is_err());
     assert_eq!(fs.publications.get(), 0);
     assert_eq!(fs.removals.borrow().len(), 3);
-    fs.create_tree_with("out", [], opts).unwrap();
+    fs.build_tree_with("out", [], opts).unwrap();
     assert_eq!(fs.publications.get(), 1);
 }

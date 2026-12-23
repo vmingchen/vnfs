@@ -9,6 +9,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+mod builder;
+pub use builder::TreeBuilder;
 mod publication;
 use publication::Stage;
 mod sources;
@@ -31,7 +33,7 @@ pub struct TreeEntry<'a> {
 
 enum Kind<'a> {
     Directory,
-    Bytes(&'a [u8]),
+    Bytes(std::borrow::Cow<'a, [u8]>),
     Reader(Box<dyn Read + 'a>),
     Copy(PathBuf),
     Rename(PathBuf),
@@ -75,11 +77,11 @@ impl<'a> TreeEntry<'a> {
     pub fn file(path: impl Into<PathBuf>, data: &'a [u8]) -> Self {
         Self {
             path: path.into(),
-            kind: Kind::Bytes(data),
+            kind: Kind::Bytes(data.into()),
         }
     }
     /// Read from the current position through EOF using bounded storage.
-    /// A read error or byte limit can leave a partial destination in direct Replace mode.
+    /// A read error or byte limit can leave partial output in Fresh or direct Replace mode.
     pub fn reader(path: impl Into<PathBuf>, reader: impl Read + 'a) -> Self {
         Self {
             path: path.into(),
@@ -116,6 +118,11 @@ impl<'a> TreeEntry<'a> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TreeCreateMode {
+    /// Create a new root under an existing parent and write files exclusively.
+    /// No publication rename is needed for files or copies. Useful on direct NFS.
+    /// Readers may see partial output and failures do not roll back the tree.
+    /// A rename entry still requires no-replace rename support.
+    Fresh,
     /// Require an absent, named root and publish the entire tree by one atomic
     /// no-replace directory rename. Missing ancestors may be created. Consuming
     /// rename entries are rejected to protect their sources on rollback.
@@ -154,6 +161,7 @@ pub struct TreeOptions {
     depth: usize,
     bytes: u64,
     paths: usize,
+    batch: usize,
 }
 impl Default for TreeOptions {
     fn default() -> Self {
@@ -169,6 +177,7 @@ impl TreeOptions {
             depth: 128,
             bytes: 16 << 30,
             paths: 64 << 20,
+            batch: BATCH_SIZE,
         }
     }
     /// Choose the destination policy. Defaults to [TreeCreateMode::Merge].
@@ -179,6 +188,12 @@ impl TreeOptions {
     /// Return the destination policy.
     pub const fn mode(self) -> TreeCreateMode {
         self.mode
+    }
+    /// Bound the number of independent operations per batch. Backends can split
+    /// batches further to respect protocol and resource limits.
+    pub const fn with_batch_size(mut self, size: std::num::NonZeroUsize) -> Self {
+        self.batch = size.get();
+        self
     }
     /// Limit explicit entries.
     pub const fn with_max_entries(mut self, n: usize) -> Self {
@@ -295,7 +310,7 @@ fn setup(fs: &(impl Vfsi + ?Sized), root: &Path, mode: TreeCreateMode) -> IoResu
     }
     if root.file_name().is_none() {
         return match mode {
-            TreeCreateMode::Atomic => Err(ErrorKind::AlreadyExists.into()),
+            TreeCreateMode::Atomic | TreeCreateMode::Fresh => Err(ErrorKind::AlreadyExists.into()),
             TreeCreateMode::Replace => Err(invalid()),
             _ => check_dir(fs, root),
         };
@@ -307,6 +322,9 @@ fn setup(fs: &(impl Vfsi + ?Sized), root: &Path, mode: TreeCreateMode) -> IoResu
             .pop()
             .unwrap()
     };
+    if mode == TreeCreateMode::Fresh {
+        return create_root().map_err(OpError::into_cause);
+    }
     let outcome = match create_root() {
         Err(e)
             if e.state() == crate::FailureState::Failed
@@ -370,7 +388,7 @@ pub(super) fn create<'a>(
             Ok(())
         });
         if result.is_ok()
-            && let Kind::Bytes(data) = e.kind
+            && let Kind::Bytes(data) = &e.kind
         {
             budget.bytes = budget
                 .bytes
@@ -379,32 +397,62 @@ pub(super) fn create<'a>(
         }
         results.push(result.map_err(OpError::not_attempted));
     }
-    sources::preflight(fs, root, &entries, &mut results, &mut budget)?;
-    if matches!(
-        budget.mode,
-        TreeCreateMode::Replace | TreeCreateMode::Atomic
-    ) {
-        // A malformed manifest must never erase a previously valid tree.
-        if results.iter().any(Result::is_err)
-            || names.keys().any(|path| {
-                path.ancestors()
-                    .skip(1)
-                    .any(|p| names.get(p).is_some_and(|&i| entries[i].kind.is_file()))
-            })
-        {
-            return Err(invalid());
+    // Per-entry merge can still apply independent siblings. Whole-tree
+    // policies and single-result builds reject manifest conflicts up front.
+    let strict = !report_cancelled
+        || matches!(
+            budget.mode,
+            TreeCreateMode::Replace | TreeCreateMode::Atomic | TreeCreateMode::Fresh
+        );
+    if strict {
+        for (path, &i) in &names {
+            for parent in path.ancestors().skip(1) {
+                if let Some(&j) = names.get(parent)
+                    && entries[j].kind.is_file()
+                {
+                    results[i.max(j)] = Err(OpError::not_attempted(invalid()));
+                    break;
+                }
+            }
         }
-    } else if results.iter().all(Result::is_err) {
+    }
+    if !strict || results.iter().all(Result::is_ok) {
+        sources::preflight(fs, root, &entries, &mut results, &mut budget)?;
+    }
+    if strict && results.iter().any(Result::is_err) {
+        if report_cancelled {
+            // No entry ran. Preserve the preflight cause (for example a
+            // missing copy source) instead of reporting a generic conflict.
+            return Err(results
+                .into_iter()
+                .find_map(Result::err)
+                .unwrap()
+                .into_cause());
+        }
         return Ok(results);
     }
-    let stage = Stage::root(
-        fs,
-        root,
+    if !strict && results.iter().all(Result::is_err) {
+        return Ok(results);
+    }
+    if matches!(
         budget.mode,
-        entries
-            .iter()
-            .any(|entry| matches!(entry.kind, Kind::Rename(_))),
-    )?;
+        TreeCreateMode::Merge | TreeCreateMode::MergeOverwrite
+    ) && entries.is_empty()
+    {
+        return Ok(results);
+    }
+    let consumes_source = entries
+        .iter()
+        .any(|entry| matches!(entry.kind, Kind::Rename(_)));
+    if consumes_source
+        && budget.mode == TreeCreateMode::Fresh
+        && !fs
+            .capabilities()?
+            .contains(crate::Capabilities::RENAME_NOREPLACE)
+    {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    let stage = Stage::root(fs, root, budget.mode, consumes_source)?;
     let root = stage.path.as_path();
     // Borrow prefixes from the manifest. At each level only independent names are submitted.
     let mut levels = Vec::<Vec<(&Path, &Path)>>::new();
@@ -445,14 +493,18 @@ pub(super) fn create<'a>(
                 dirs.push((path, original));
             }
         }
-        for batch in dirs.chunks(BATCH_SIZE) {
+        for batch in dirs.chunks(budget.batch) {
             let paths = batch
                 .iter()
                 .map(|(_, original)| root.join(original))
                 .collect::<Vec<_>>();
             let outcomes = crate::internal::vec_result_slots(fs.vmkdir_each(&paths), paths.len());
             for ((&(path, _), full), outcome) in batch.iter().zip(&paths).zip(outcomes) {
-                let result = directory_result(fs, full, outcome);
+                let result = if budget.mode == TreeCreateMode::Fresh {
+                    outcome
+                } else {
+                    directory_result(fs, full, outcome)
+                };
                 if let Err(mut e) = result {
                     blocked.insert(path, share_op_cause(&mut e));
                     if let Some(&i) = names.get(path) {
@@ -467,12 +519,12 @@ pub(super) fn create<'a>(
         if e.kind.is_file() && results[i].is_ok() {
             if let Some(cause) = blocked.get(key(i).parent().unwrap()) {
                 results[i] = Err(OpError::not_attempted(from_shared(cause)));
-            } else if let Kind::Bytes(data) = e.kind {
-                files.push((i, &e.path, data));
+            } else if let Kind::Bytes(data) = &e.kind {
+                files.push((i, &e.path, data.as_ref()));
             }
         }
     }
-    for batch in files.chunks(BATCH_SIZE) {
+    for batch in files.chunks(budget.batch) {
         publication::write_batch(fs, root, budget.mode, batch, &mut results);
     }
     let mut buffer = Vec::new();
@@ -509,7 +561,7 @@ pub(super) fn create<'a>(
             _ => {}
         }
     }
-    for batch in copies.chunks(BATCH_SIZE) {
+    for batch in copies.chunks(budget.batch) {
         transfer(fs, root, batch, true, budget.mode, &mut results);
     }
     // A rename consumes its source. Preserve it when a dependent copy still
@@ -529,7 +581,7 @@ pub(super) fn create<'a>(
             }
             true
         });
-        for batch in moves.chunks(BATCH_SIZE) {
+        for batch in moves.chunks(budget.batch) {
             transfer(fs, root, batch, false, budget.mode, &mut results);
         }
     }
@@ -541,7 +593,7 @@ pub(super) fn create<'a>(
     Ok(results)
 }
 
-// Keep cancellation separate from the original entry failures so create_tree_with
+// Keep cancellation separate from the original entry failures so build_tree_with
 // can report the real failure index even if an earlier sibling was cancelled.
 fn report_atomic_cancellation(results: &mut [crate::OpResult<()>]) {
     if results.iter().any(Result::is_err) {
@@ -569,7 +621,7 @@ enum WriterState {
 /// Use [`Self::write`] for bytes, [`Self::add`] for any [`TreeEntry`], or
 /// [`Self::create_file`] for a producer that writes chunks. The writer retains
 /// entry names for duplicate checks and reuses a 64 KiB buffer for readers.
-/// For a known batch, [`VfsiExt::create_tree`](crate::VfsiExt::create_tree)
+/// For a known batch, [`VfsiExt::build_tree`](crate::VfsiExt::build_tree)
 /// can group independent operations.
 ///
 /// Finish each [`TreeFile`] before adding another entry. Then call [`Self::finish`]
@@ -668,7 +720,7 @@ impl<'a, F: Vfsi + ?Sized> TreeWriter<'a, F> {
         }
         match kind {
             Kind::Directory => self.mkdir(path),
-            Kind::Bytes(data) => self.write(path, data),
+            Kind::Bytes(data) => self.write(path, &data),
             Kind::Reader(mut reader) => {
                 let (target, mut available) = self.prepare(&path)?;
                 // A caller-provided reader can unwind. Leave the writer blocked
@@ -684,8 +736,10 @@ impl<'a, F: Vfsi + ?Sized> TreeWriter<'a, F> {
                 self.state = WriterState::Ready;
                 if result.as_ref().err().is_none_or(|e| {
                     e.state() == crate::FailureState::Unknown
-                        || (available.mode == TreeCreateMode::Replace
-                            && e.state() == crate::FailureState::Failed)
+                        || (matches!(
+                            available.mode,
+                            TreeCreateMode::Replace | TreeCreateMode::Fresh
+                        ) && e.state() == crate::FailureState::Failed)
                 }) {
                     self.record(&path, available);
                 }

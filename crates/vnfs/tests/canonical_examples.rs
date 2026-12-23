@@ -128,7 +128,6 @@ fn directory_example_propagates_cohort_and_tree_failures() -> IoResult<()> {
 #[test]
 #[ignore = "requires VFSI_NFS_SERVER and a writable VFSI_NFS_EXPORT"]
 fn canonical_workflows_on_nfsv41_and_nfsv42() -> IoResult<()> {
-    use vnfs::helpers::TreeBuilder;
     use vnfs::nfs::{Nfs, NfsVersion};
     let host = std::env::var("VFSI_NFS_SERVER").expect("set VFSI_NFS_SERVER");
     let export = std::env::var("VFSI_NFS_EXPORT").expect("set VFSI_NFS_EXPORT");
@@ -149,11 +148,12 @@ fn canonical_workflows_on_nfsv41_and_nfsv42() -> IoResult<()> {
             .as_nanos();
         let root = format!("/canonical-example-{}-{nonce}", std::process::id());
         let bytes = 2 * 1024 * 1024 + 7;
-        let tree = TreeBuilder::new()
+        fs.tree_builder(&root)
+            .with_mode(vnfs::directory::TreeCreateMode::Fresh)
             .add_empty_file("empty")
             .add_file("large", vec![37; bytes])
             .add_file("sub/file", b"hello")
-            .create(&fs, &root)
+            .build()
             .map_err(vfsi_core::IndexedError::into_cause)?;
         let result = (|| -> IoResult<()> {
             assert_eq!(
@@ -198,7 +198,7 @@ fn canonical_workflows_on_nfsv41_and_nfsv42() -> IoResult<()> {
             );
             Ok(())
         })();
-        let cleanup = fs.remove_tree(tree.root());
+        let cleanup = fs.remove_tree(&root);
         result?;
         cleanup?;
     }

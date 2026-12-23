@@ -1,5 +1,9 @@
 //! Batch local filesystem operations using ordered POSIX syscalls.
 //!
+//! Assemble a tree with [`VfsiExt::tree_builder`] and execute the plan with
+//! [`api::TreeBuilder::build`]. Select [`api::TreeCreateMode::Fresh`] to
+//! create an absent root under an existing parent without staging.
+//!
 //! Call [`vread`], [`vwrite`] or [`vlist`] directly. Relative paths use the
 //! process working directory. Absolute paths start at the system root.
 //! The OS resolves symlinks and parent components in traversal order.
@@ -16,7 +20,7 @@
 //!
 //! # Write a directory tree
 //!
-//! Use [`VfsiExt::create_tree`] for a batch of [`api::TreeEntry`] values or
+//! Use [`VfsiExt::build_tree`] for a batch of [`api::TreeEntry`] values or
 //! [`VfsiExt::tree_writer`] to supply entries one at a time.
 //! Keep the [`local()`] client alive for the lifetime of the writer.
 //!

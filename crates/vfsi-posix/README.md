@@ -5,10 +5,15 @@ Call the functions directly with the same paths you would pass to `std::fs`.
 
 [API documentation](https://docs.rs/vfsi-posix/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-posix)
 
+See the full client API for
+[batch operations (VfsiExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.VfsiExt.html),
+[low-level operations (Vfsi)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.Vfsi.html)
+and [single-file helpers (ScalarExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.ScalarExt.html).
+
 ## Read two files from the current directory
 
 ```sh
-cargo add vfsi-posix@0.8.5
+cargo add vfsi-posix@0.8.6
 ```
 
 ```rust,no_run
@@ -30,56 +35,34 @@ when another file is missing.
 
 ## Write a directory tree
 
-Use `create_tree` for a known batch or `tree_writer` when entries arrive
-one at a time. The writer borrows the client, so bind `local()` to a
-variable before calling `tree_writer`.
-
-The following Linux example creates a new `report` directory. If the name
-already exists, publication fails without replacing it. Run it from a
-trusted, writable directory on a filesystem with no-replace rename.
+Plan a new tree under an existing directory and execute it in one call.
 
 ```rust,no_run
-use std::io::{self, Write};
-use vfsi_posix::api::{TreeCreateMode, TreeEntry, TreeOptions};
-use vfsi_posix::VfsiExt;
+use vfsi_posix::api::TreeCreateMode;
 
-fn main() -> io::Result<()> {
-    let fs = vfsi_posix::local();
-    let options = TreeOptions::new()
-        .with_mode(TreeCreateMode::Atomic)
-        .with_max_bytes(64 * 1024 * 1024);
-    let mut tree = fs.tree_writer("report", options)?;
-    tree.mkdir("images")?;
-    tree.write("docs/title", b"Summary")?;
-    tree.add(TreeEntry::reader("notes", &b"Draft"[..]))?;
-
-    let mut file = tree.create_file("rows.csv")?;
-    writeln!(file, "id,value")?;
-    writeln!(file, "1,42")?;
-    file.finish()?;
-    tree.finish()
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    vfsi_posix::tree_builder("report")
+        .with_mode(TreeCreateMode::Fresh)
+        .add_file("docs/title", b"Summary")
+        .add_directory("images")
+        .build()?;
+    Ok(())
 }
 ```
 
-Entry names are relative to `report`. Missing parents such as `docs` are
-created automatically. Use `write` for a complete byte slice, `add` to read
-a stream through EOF, and `create_file` to write chunks as you generate
-them. The byte limit applies across all files.
-
-For existing files, pass `TreeEntry::copy(destination, source)` or
-`TreeEntry::rename(destination, source)` to `add`. Only the destination
-is relative to the tree root. A relative source uses the process working
-directory. Keep sources separate from outputs.
-
-Finish each open file to check close errors before starting the next entry.
-Finish the writer to publish the staged tree. Dropping it attempts cleanup.
-Neither call guarantees crash durability. If publication has an unknown
-outcome, inspect the destination before retrying.
+The builder creates `report/docs` automatically. Use `add_reader` for streams,
+`add_copy(destination, source)` to retain a source and `add_rename(destination, source)`
+to move it. Only destinations are relative to the tree. A relative source
+uses the process working directory. Moves require no-replace rename support.
+Use `build_tree` for a complete manifest or the
+[streaming writer](https://docs.rs/vfsi-posix/latest/vfsi_posix/#write-a-directory-tree)
+when each entry must be consumed immediately.
 
 ### Choose a Linux destination policy
 
 | `TreeCreateMode` | Effect |
 | --- | --- |
+| `Fresh` | Exclusively create the root under an existing parent. Partial output can be visible. |
 | `Merge` (default) | Reuse directories and publish each finished file separately. Existing names are preserved. |
 | `MergeOverwrite` | Also replace regular files for byte, reader and streamed writes. Copies and moves still need unused names. |
 | `Atomic` | Publish the entire tree at a new name with `RENAME_NOREPLACE`. |
@@ -102,26 +85,23 @@ Absolute paths start at the system root. Symlinks and `..` follow operating
 system rules. Changing the working directory affects other threads too.
 Use absolute paths if the working directory can change during a batch.
 
-Use `local()` for generic code, custom limits or operations on open files.
-Keep the same client for the lifetime of its handles. For example, open two
-files and request their metadata even if another process renames them.
+To query file sizes by path, call `vattrs` directly.
 
 ```rust,no_run
-use vfsi_posix::{VfsiExt, api::Target};
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let fs = vfsi_posix::local();
-    let files = fs.vopen(&["Cargo.toml", "README.md"])?;
-    let targets = files.iter().map(Target::file).collect::<Vec<_>>();
-    for attrs in fs.vattrs(&targets)? {
+    let paths = ["Cargo.toml", "README.md"];
+    for (path, attrs) in paths.iter().zip(vfsi_posix::vattrs(&paths)?) {
         if let Some(bytes) = attrs.len() {
-            println!("{bytes} bytes");
+            println!("{path}: {bytes} bytes");
         }
     }
-    fs.vclose(files)?;
     Ok(())
 }
 ```
+
+For generic code, custom limits or open handles, use `local()`. Keep the
+same client for the lifetime of its handles. To query the original files
+even after a rename, pass their open handles to `VfsiExt::vattrs`.
 
 Writes are buffered. Use `VfsiExt::vfsync` on open files for durability.
 Directory traversal uses held descriptors. On Linux, descriptor paths

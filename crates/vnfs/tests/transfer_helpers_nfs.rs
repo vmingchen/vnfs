@@ -26,16 +26,18 @@ fn transfers_and_statistics_on_nfsv41_and_nfsv42() {
             .unwrap()
             .as_nanos();
         let root = format!("/transfer-{}-{nonce}", std::process::id());
-        TreeBuilder::new()
+        fs.tree_builder(&root)
+            .with_mode(vnfs::directory::TreeCreateMode::Fresh)
             .add_directory("source/nested")
-            .create(&fs, &root)
+            .build()
             .unwrap();
         let operation = (|| -> IoResult<()> {
             let src = format!("{root}/source");
-            TreeBuilder::new()
+            fs.tree_builder(format!("{src}/nested/files"))
+                .with_mode(vnfs::directory::TreeCreateMode::Fresh)
                 .add_file("a", vec![19; 97])
                 .add_file("b", b"second")
-                .create(&fs, format!("{src}/nested/files"))
+                .build()
                 .map_err(vfsi_core::IndexedError::into_cause)?;
             let destination = format!("{root}/no-replace");
             let error = fs
@@ -97,13 +99,13 @@ fn transfers_and_statistics_on_nfsv41_and_nfsv42() {
                 fs.attrs(format!("{root}/descriptor")).unwrap_err().kind(),
                 std::io::ErrorKind::NotFound
             );
-            let mut builder = TreeBuilder::new();
-            for i in 0..16 {
-                builder = builder.add_file(format!("f-{i}"), format!("payload-{i}"));
-            }
             let batchsrc = format!("{root}/batch-source");
+            let mut builder = fs.tree_builder(&batchsrc).with_mode(TreeCreateMode::Fresh);
+            for i in 0..16 {
+                builder = builder.add_file(format!("f-{i}"), format!("payload-{i}").into_bytes());
+            }
             builder
-                .create(&fs, &batchsrc)
+                .build()
                 .map_err(vfsi_core::IndexedError::into_cause)?;
             vnfs::diagnostics::take_and_reset();
             copy_tree(

@@ -6,11 +6,16 @@ to reduce network round trips.
 
 [API documentation](https://docs.rs/vfsi-nfs/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-nfs)
 
+See the full client API for
+[batch operations (VfsiExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.VfsiExt.html),
+[low-level operations (Vfsi)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.Vfsi.html)
+and [single-file helpers (ScalarExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.ScalarExt.html).
+
 ## Read two files from an export
 
 ```toml
 [dependencies]
-vfsi-nfs = "0.8.5"
+vfsi-nfs = "0.8.6"
 ```
 
 ```rust,no_run
@@ -34,7 +39,15 @@ when the other is missing.
 
 ## Creating a directory tree
 
-Use `VfsiExt::create_tree_with` for a batch or `VfsiExt::tree_writer` for
+Use `fs.tree_builder(root)` to queue directories, byte slices, readers,
+copies and moves. Call `build()` once to create missing parents and batch
+independent entries. For a new tree under an existing parent, select
+`TreeCreateMode::Fresh`. It writes directly and can leave partial output.
+Only destinations are relative to the root. Both `add_copy(destination, source)`
+and `add_rename(destination, source)` require an unused name. Moves also
+require no-replace rename support.
+
+Use `VfsiExt::build_tree_with` for a batch or `VfsiExt::tree_writer` for
 incremental input. Import `TreeEntry`, `TreeOptions` and `TreeCreateMode` from
 `vfsi_nfs::api`. This backend lacks the no-replace rename needed to publish
 new files in merge modes and whole trees in atomic mode.

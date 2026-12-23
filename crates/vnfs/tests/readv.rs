@@ -309,14 +309,14 @@ fn text_batches_share_a_byte_budget_and_preserve_order() {
     fs.write("/text", "é".as_bytes()).unwrap();
     fs.write("/empty", b"").unwrap();
     fs.write("/other", b"x").unwrap();
-    assert!(fs.vread_to_string(&[] as &[&str]).unwrap().is_empty());
+    assert!(fs.vread_to_strings(&[] as &[&str]).unwrap().is_empty());
     let paths = ["/text", "/empty", "/other"];
-    let error = fs.vread_to_string(&paths).unwrap_err();
+    let error = fs.vread_to_strings(&paths).unwrap_err();
     assert_eq!(error.index(), Some(2));
     assert_eq!(error.cause().kind(), ErrorKind::FileTooLarge);
     let options = ReadOptions::new().with_max_total_bytes(std::num::NonZeroUsize::new(3).unwrap());
     assert_eq!(
-        fs.vread_to_string_with(&paths, options).unwrap(),
+        fs.vread_to_strings_with(&paths, options).unwrap(),
         ["é", "", "x"]
     );
 }
@@ -328,7 +328,7 @@ fn text_batches_report_the_first_read_or_decoding_error() {
     fs.write("/valid", b"ok").unwrap();
     fs.write("/invalid", &[0xff]).unwrap();
     let error = fs
-        .vread_to_string(&["/valid", "/invalid", "/missing"])
+        .vread_to_strings(&["/valid", "/invalid", "/missing"])
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(error.cause().kind(), ErrorKind::InvalidData);
@@ -336,7 +336,7 @@ fn text_batches_report_the_first_read_or_decoding_error() {
         vfsi_core::internal::errors::path(error.cause()),
         Some(std::path::Path::new("/invalid"))
     );
-    let error = fs.vread_to_string(&["/missing", "/invalid"]).unwrap_err();
+    let error = fs.vread_to_strings(&["/missing", "/invalid"]).unwrap_err();
     assert_eq!(error.index(), Some(0));
     assert_eq!(error.cause().kind(), ErrorKind::NotFound);
 }

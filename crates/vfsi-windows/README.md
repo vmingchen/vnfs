@@ -2,6 +2,11 @@
 
 Read, write and manage batches of files with native Windows calls. Use a free function for one batch or keep a client for open files, directory handles and a working directory. No async runtime or WSL is required.
 
+See the full client API for
+[batch operations (VfsiExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.VfsiExt.html),
+[low-level operations (Vfsi)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.Vfsi.html)
+and [single-file helpers (ScalarExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.ScalarExt.html).
+
 ## Add the dependency
 
 Use Rust 1.88 or newer on Windows. This crate is unpublished. Keep the repository checkout intact and add this one entry to your application's `Cargo.toml`, adjusting the checkout path as needed.
@@ -16,17 +21,14 @@ vfsi-windows = { path = "C:/dev/vnfs/crates/vfsi-windows" }
 Save this as `src/main.rs` and run `cargo run` from your application directory. It prints the size of your manifest without changing any files.
 
 ```rust
-use vfsi_windows::{local, VfsiExt};
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = local();
-    let files = client.vread(&["Cargo.toml"])?;
+    let files = vfsi_windows::vread(&["Cargo.toml"])?;
     println!("Cargo.toml contains {} bytes", files[0].len());
     Ok(())
 }
 ```
 
-`local()` is infallible. For a one-off call, `vfsi_windows::vread(&["Cargo.toml"])?` gives the same result without a trait import. Import `VfsiExt` for batch methods such as `vread` and `vwrite`, `ScalarExt` for single-file helpers and `api` for request types.
+Standalone calls need no trait import. Use `local()` to keep handles across calls.
 
 ## Choose a root and handle partial failure
 
@@ -55,7 +57,15 @@ In a fresh project the manifest succeeds and `optional.txt` reports a missing fi
 
 ## Create a directory tree
 
-Use `VfsiExt::create_tree` for a batch or `VfsiExt::tree_writer` for entries
+Use `vfsi_windows::tree_builder(root)` to queue directories, byte slices, readers,
+copies and moves. Call `build()` once to create missing parents and batch
+independent entries. For a new tree under an existing parent, select
+`TreeCreateMode::Fresh`. It writes directly and can leave partial output.
+Only destinations are relative to the root. Both `add_copy(destination, source)`
+and `add_rename(destination, source)` require an unused name. Moves also
+require no-replace rename support.
+
+Use `VfsiExt::build_tree` for a batch or `VfsiExt::tree_writer` for entries
 that arrive one at a time. Import `TreeEntry`, `TreeOptions` and `TreeCreateMode`
 from `api`. Choose distinct names even after case folding.
 

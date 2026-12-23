@@ -7,10 +7,15 @@ required.
 
 [API documentation](https://docs.rs/vfsi-uring/) · [Source](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-uring)
 
+See the full client API for
+[batch operations (VfsiExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.VfsiExt.html),
+[low-level operations (Vfsi)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.Vfsi.html)
+and [single-file helpers (ScalarExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.ScalarExt.html).
+
 ## Read two local files
 
 ```sh
-cargo add vfsi-uring@0.8.5
+cargo add vfsi-uring@0.8.6
 ```
 
 ```rust,no_run
@@ -46,7 +51,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Write a directory tree
 
-Reuse the client from `new()?`. Use `create_tree` when the entries are known
+Use `fs.tree_builder(root)` to queue directories, byte slices, readers,
+copies and moves. Call `build()` once to create missing parents and batch
+independent entries. For a new tree under an existing parent, select
+`TreeCreateMode::Fresh`. It writes directly and can leave partial output.
+Only destinations are relative to the root. Both `add_copy(destination, source)`
+and `add_rename(destination, source)` require an unused name. Moves also
+require no-replace rename support.
+
+Reuse the client from `new()?`. Use `build_tree` when the entries are known
 up front so the client can batch independent writes. A single open
 `TreeFile` accepts sequential chunks. Opening files and publishing names
 still use ordinary system calls.
@@ -97,6 +110,7 @@ outcome, inspect the destination before retrying.
 
 | `TreeCreateMode` | Effect |
 | --- | --- |
+| `Fresh` | Exclusively create the root under an existing parent. Partial output can be visible. |
 | `Merge` (default) | Reuse directories and publish each finished file separately. Existing names are preserved. |
 | `MergeOverwrite` | Also replace regular files for byte, reader and streamed writes. Copies and moves still need unused names. |
 | `Atomic` | Publish the entire tree at a new name with `RENAME_NOREPLACE`. |

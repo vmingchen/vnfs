@@ -1,7 +1,6 @@
 //! Create directory trees, copy or move files, and summarize directory contents.
 //!
-//! Use [`TreeBuilder`] for a new root with in-memory files. For readers, copies
-//! or incremental writes, see [tree creation](../directory/index.html#creating-a-tree).
+//! For planned or streamed trees, see [tree creation](../directory/index.html#creating-a-tree).
 //! Use [`copy_items`] or [`move_items`]
 //! to transfer existing paths, and [`tree_stats`] to count files and bytes.
 //! These helpers batch independent operations where possible. An error can
@@ -9,8 +8,8 @@
 
 #![cfg_attr(feature = "nfs", doc = include_str!("README.md"))]
 
+#[cfg(all(test, feature = "test-faults", feature = "auto", target_os = "linux"))]
 mod tree;
-pub use tree::{Tree, TreeBuilder};
 
 mod transfer;
 pub use transfer::{

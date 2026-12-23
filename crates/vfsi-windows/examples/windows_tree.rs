@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs.write("staged", b"finished")?;
 
         // Destinations are relative to release. Source paths use the client root.
-        fs.create_tree_with(
+        fs.build_tree_with(
             "release",
             [
                 TreeEntry::dir("cache"),
