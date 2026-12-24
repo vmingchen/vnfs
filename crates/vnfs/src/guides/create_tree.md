@@ -180,5 +180,24 @@ Other modes can leave visible changes. Inspect the destination after a
 lost publication reply. Success does not guarantee crash durability.
 
 Use a trusted, stable root and relative names such as `docs/index.html`.
-Validate archive paths separately. Concurrent symlink swaps can defeat
-path checks.
+Validate archive paths separately. For direct NFS copies with canonical
+paths, use a dedicated client to prevent symlink expansion during lookup
+and recovery.
+
+```no_run
+use vnfs::nfs::Nfs;
+
+let fs = Nfs::builder("files.example.org")
+    .reject_symlink_traversal(true)
+    .connect()?;
+# Ok::<(), std::io::Error>(())
+```
+
+This still permits reading the link itself. Keep other writers out of the
+tree during a build. A different directory or hard link can replace an
+entry without requiring symlink traversal.
+
+For per-entry diagnostics, use `build_tree_each_with`. When root permissions
+or times also fail after an unstaged entry error, the first failed entry
+retains its original cause and includes the root error. After a transport
+timeout, inspect any partial output before deciding what to retry.

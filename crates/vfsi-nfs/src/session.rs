@@ -58,7 +58,7 @@ pub struct Session {
     owns_clientid: bool,
     /// Set after an RPC error where it is unknowable whether the server
     /// consumed the slot sequence. A fresh session is required before reuse.
-    poisoned: bool,
+    poisoned: Option<Box<RpcError>>,
     /// Server-confirmed channel attributes from CREATE_SESSION: the
     /// negotiated maxima for compound request size and operation count.
     pub max_requestsize: usize,
@@ -162,7 +162,7 @@ impl Session {
             create_session_seqid: 1,
             session_created: false,
             owns_clientid: false,
-            poisoned: false,
+            poisoned: None,
             max_requestsize: 4 * 1024 * 1024,
             max_responsesize: 4 * 1024 * 1024,
             max_operations: 256,
@@ -296,9 +296,14 @@ impl Session {
     }
 
     pub(crate) fn ensure_usable(&self) -> RpcResult<()> {
-        if self.poisoned {
-            Err(RpcError::transport(
-                "NFS session is unusable after an ambiguous transport failure; reconnect",
+        if let Some(first) = &self.poisoned {
+            Err(RpcError::transport_with_kind(
+                first
+                    .transport_kind
+                    .unwrap_or(vfsi_core::TransportKind::Other),
+                format!(
+                    "NFS session is unusable after an ambiguous transport failure; reconnect ({first})"
+                ),
             ))
         } else {
             Ok(())
@@ -330,7 +335,7 @@ impl Session {
                 // guesses wrong when it did not; reusing the sequence with a
                 // new RPC XID guesses wrong when it did. Require reconnect
                 // rather than silently corrupting the slot sequence.
-                self.poisoned = true;
+                self.poisoned = Some(Box::new(e.clone()));
                 return Err(e);
             }
         };
@@ -344,11 +349,12 @@ impl Session {
                 || sequence.sr_sequenceid != self.slot_seqid
                 || sequence.sr_slotid != 0
             {
-                self.poisoned = true;
-                return Err(RpcError::transport_with_kind(
+                let error = RpcError::transport_with_kind(
                     vfsi_core::TransportKind::InvalidReply,
                     "SEQUENCE reply does not match the submitted session, sequence or slot",
-                ));
+                );
+                self.poisoned = Some(Box::new(error.clone()));
+                return Err(error);
             }
             // RFC 8881 section 2.10.6.1 requires MAX to wrap to zero.
             self.slot_seqid = self.slot_seqid.wrapping_add(1);

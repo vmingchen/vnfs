@@ -28,20 +28,49 @@ pub(super) fn directories(
     mut dirs: Vec<(usize, usize, PathBuf, SetAttrs)>,
     batch_size: usize,
     results: &mut [OpResult<()>],
+    primary: Option<usize>,
 ) {
+    let mut secondary = None;
     dirs.sort_unstable_by_key(|d| std::cmp::Reverse(d.0));
     for level in dirs.chunk_by(|a, b| a.0 == b.0) {
         for batch in level.chunks(batch_size) {
             let paths = batch.iter().map(|d| root.join(&d.2)).collect::<Vec<_>>();
-            attributes(
-                fs,
-                batch
-                    .iter()
-                    .zip(&paths)
-                    .map(|(d, p)| (d.1, p.as_path(), d.3)),
-                results,
-            );
+            if primary.is_some() {
+                // A single-result build already failed. Still restore all
+                // requested modes, retaining a bounded secondary diagnostic.
+                let mut outcomes = Vec::with_capacity(batch.len());
+                outcomes.resize_with(batch.len(), || Ok(()));
+                attributes(
+                    fs,
+                    batch
+                        .iter()
+                        .zip(&paths)
+                        .enumerate()
+                        .map(|(i, (d, p))| (i, p.as_path(), d.3)),
+                    &mut outcomes,
+                );
+                if secondary.is_none() {
+                    secondary = outcomes.into_iter().find_map(Result::err);
+                }
+            } else {
+                attributes(
+                    fs,
+                    batch
+                        .iter()
+                        .zip(&paths)
+                        .map(|(d, p)| (d.1, p.as_path(), d.3)),
+                    results,
+                );
+            }
         }
+    }
+    if let (Some(i), Some(error)) = (primary, secondary)
+        && let Err(cause) = &mut results[i]
+    {
+        cause.append_diagnostic(format!(
+            "directory finalization also failed: {}",
+            error.cause()
+        ));
     }
 }
 

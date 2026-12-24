@@ -410,6 +410,8 @@ pub trait VfsiExt: Vfsi {
     /// creates the root in Fresh or Atomic mode or clears it in Replace mode.
     /// With whole-tree staging a failed entry cancels publication for its siblings. Those slots
     /// report cancellation. Directory publication failures are outer errors.
+    /// If unstaged root metadata also fails after an entry error, its diagnostic
+    /// is attached to the first failed entry, preserving all entry outcomes.
     /// See [TreeBuildMode](crate::TreeBuildMode) for the destination policies.
     fn build_tree_each_with<'a>(
         &self,

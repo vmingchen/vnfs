@@ -262,6 +262,7 @@ impl NfsVecFs {
             merged_mode: MergedIoMode::Full,
             configured_max_compound_bytes: 0,
             read_only: false,
+            reject_symlinks: false,
             #[cfg(target_os = "linux")]
             mount_source: None,
             observer: None,
@@ -334,6 +335,7 @@ impl NfsVecFs {
             .nfs
             .prepare_reconnect(&self.nfs, self.connection.pin_server_owner)?;
         replacement.read_only = self.read_only;
+        replacement.reject_symlinks = self.reject_symlinks;
         if self.configured_max_compound_bytes != 0 {
             replacement.set_max_compound_bytes(self.configured_max_compound_bytes);
         }

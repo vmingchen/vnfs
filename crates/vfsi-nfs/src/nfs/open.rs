@@ -308,12 +308,15 @@ impl NfsVecFs {
         flags: &[i32],
         modes: &[u32],
         results: &mut [vfsi_core::OpResult<FileOperand>],
+        recover_links: bool,
     ) {
         for (index, result) in results.iter_mut().enumerate() {
             if !result.as_ref().err().is_some_and(|error| {
                 use vfsi_core::{FailureState, StatusCode::Nfs};
                 match (error.state(), vfsi_core::native_status(error.cause())) {
-                    (FailureState::Failed, Some(Nfs(nfsstat4_NFS4ERR_SYMLINK))) => true,
+                    (FailureState::Failed, Some(Nfs(nfsstat4_NFS4ERR_SYMLINK))) => {
+                        recover_links && !self.reject_symlinks
+                    }
                     (
                         FailureState::NotAttempted,
                         Some(Nfs(nfsstat4_NFS4ERR_REQ_TOO_BIG | nfsstat4_NFS4ERR_TOO_MANY_OPS)),
@@ -388,7 +391,7 @@ impl NfsVecFs {
         let mut results = self
             .openv_merged_with_attrs(paths, &flags, &modes, mask, &mut attrs)
             .map_err(vfsi_core::IndexedError::unattributed)?;
-        self.recover_path_opens(paths, &flags, &modes, &mut results);
+        self.recover_path_opens(paths, &flags, &modes, &mut results, true);
         let files = collect_raw_open_results(self, paths.len(), results)?;
 
         let mut indices = Vec::new();

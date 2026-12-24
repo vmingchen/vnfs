@@ -276,6 +276,15 @@ impl NfsBuilder {
         self
     }
 
+    /// Refuse to expand symlinks during NFS path resolution, including retries.
+    /// Use canonical paths on a dedicated session for recursive copies.
+    /// Explicit readlink and no-follow metadata requests still work. This
+    /// does not protect against replacement by another directory or hard link.
+    pub fn reject_symlink_traversal(mut self, reject: bool) -> Self {
+        self.inner = self.inner.reject_symlink_traversal(reject);
+        self
+    }
+
     /// Select RPC authentication explicitly. Default AUTH_SYS conveys Unix
     /// identity but provides no cryptographic peer authentication or encryption.
     /// An explicitly requested secure mode must succeed or fail; no downgrade.

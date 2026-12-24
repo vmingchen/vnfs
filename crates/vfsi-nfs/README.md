@@ -57,6 +57,15 @@ links. Readers can see partial data, including after a failed copy. Keep
 sources and destinations independent and stable. Direct tree copies batch
 opens and reuse newly created file handles for NFSv4.2 COPY when available.
 
+For canonical paths, set `NfsVecFs::builder(host).reject_symlink_traversal(true)`
+on a dedicated connection. It refuses symlink expansion during lookup and
+recovery. Other writers could still replace directories or hard links.
+
+The client adjusts batch sizes when a server repeatedly rejects compounds
+before executing any operation. After an ambiguous transport failure,
+later errors on that session include the original transport cause.
+Check for partial output before reconnecting and retrying.
+
 Use `VfsiExt::build_tree_with` for a batch or `VfsiExt::tree_builder` for
 incremental input. Import `TreeEntry`, `TreeOptions` and `TreeBuildMode` from
 `vfsi_nfs::api`. The default `MergeStrict` and `MergeSkip` publish completed

@@ -761,10 +761,28 @@ fn execute<'a, F: Vfsi + ?Sized>(
         copy_batch(fs, root, batch, budget.mode, &mut results);
     }
     finish::links(fs, root, links, &budget, &mut results);
-    finish::directories(fs, root, directories, budget.batch, &mut results);
+    // Directory entries often precede their children in the manifest. A
+    // failed final chmod must not become the single-result build's primary
+    // error just because the directory has a lower index than a failed copy.
+    let primary = if report_cancelled || directories.is_empty() {
+        None
+    } else {
+        results.iter().position(Result::is_err)
+    };
+    finish::directories(fs, root, directories, budget.batch, &mut results, primary);
     if let Some(stage) = new_stage {
         if !stage.staged() || results.iter().all(Result::is_ok) {
-            stage.publish().map_err(OpError::into_cause)?;
+            if let Err(finalization) = stage.publish() {
+                // Unstaged roots still need their final permissions on partial
+                // success. Preserve the entry index, state and original cause.
+                match results.iter_mut().find_map(|r| r.as_mut().err()) {
+                    Some(primary) => primary.append_diagnostic(format!(
+                        "root finalization also failed: {}",
+                        finalization.cause()
+                    )),
+                    None => return Err(finalization.into_cause()),
+                }
+            }
         } else if report_cancelled {
             report_atomic_cancellation(&mut results);
         }

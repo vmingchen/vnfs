@@ -606,11 +606,14 @@ impl NfsVecFs {
         } else {
             libc::O_RDONLY
         };
+        // Tree copies must not turn a rejected LOOKUP into a scalar OPEN
+        // through a substituted symlink, on either side of the transfer.
         let opened = copy_slots(
-            self.vopen_raw_impl(
+            self.open_paths(
                 &sources,
                 &vec![source_flags; pairs.len()],
                 &vec![0; pairs.len()],
+                destination == Destination::OpenOrCreate,
             ),
             pairs.len(),
         );
@@ -885,7 +888,12 @@ impl NfsVecFs {
             ),
         };
         let opened = copy_slots(
-            self.vopen_raw_impl(&paths, &vec![flags; paths.len()], &vec![mode; paths.len()]),
+            self.open_paths(
+                &paths,
+                &vec![flags; paths.len()],
+                &vec![mode; paths.len()],
+                destination == Destination::OpenOrCreate,
+            ),
             paths.len(),
         );
         let mut ready = Vec::new();

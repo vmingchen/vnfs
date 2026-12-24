@@ -74,6 +74,63 @@ fn open_adb_path(
 }
 
 impl NfsVecFs {
+    pub(super) fn open_paths(
+        &mut self,
+        paths: &[&Path],
+        flags: &[i32],
+        modes: &[u32],
+        recover_links: bool,
+    ) -> vfsi_core::EachResult<FileOperand> {
+        if paths.len() != flags.len() || paths.len() != modes.len() {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        }
+        self.drain_deferred_descriptor_closes()?;
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read_only = self.read_only;
+        let rejection = |index: usize| {
+            if read_only && open_flags_mutate(flags[index]) {
+                Some(libc::EROFS)
+            } else {
+                self.open_path_rejection(paths[index])
+            }
+        };
+        let mut results = if (0..paths.len()).any(|index| rejection(index).is_some()) {
+            let rejections: Vec<_> = (0..paths.len()).map(rejection).collect();
+            let indices: Vec<_> = (0..paths.len())
+                .filter(|&index| rejections[index].is_none())
+                .collect();
+            let pending: Vec<_> = indices.iter().map(|&index| paths[index]).collect();
+            let valid_flags: Vec<_> = indices.iter().map(|&index| flags[index]).collect();
+            let valid_modes: Vec<_> = indices.iter().map(|&index| modes[index]).collect();
+            let outcomes = if pending.is_empty() {
+                Ok(Vec::new())
+            } else {
+                self.openv_merged(&pending, &valid_flags, &valid_modes)
+            }
+            .unwrap_or_else(|cause| {
+                vfsi_core::internal::errors::fanout(cause, indices.len())
+                    .map(|cause| Err(vfsi_core::OpError::not_attempted(cause)))
+                    .collect()
+            });
+            let mut outcomes = outcomes.into_iter();
+            rejections
+                .into_iter()
+                .map(|rejection| match rejection {
+                    Some(errno) => Err(vfsi_core::OpError::not_attempted(
+                        std::io::Error::from_raw_os_error(errno),
+                    )),
+                    None => outcomes.next().expect("one outcome per admitted OPEN"),
+                })
+                .collect()
+        } else {
+            self.openv_merged(paths, flags, modes)?
+        };
+        self.recover_path_opens(paths, flags, modes, &mut results, recover_links);
+        Ok(results)
+    }
+
     fn listdir_budgeted_nfs(
         &mut self,
         dir: &Path,
@@ -213,54 +270,7 @@ impl VectorBackend for NfsVecFs {
         flags: &[i32],
         modes: &[u32],
     ) -> vfsi_core::EachResult<FileOperand> {
-        if paths.len() != flags.len() || paths.len() != modes.len() {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-        }
-        self.drain_deferred_descriptor_closes()?;
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        let read_only = self.read_only;
-        let rejection = |index: usize| {
-            if read_only && open_flags_mutate(flags[index]) {
-                Some(libc::EROFS)
-            } else {
-                self.open_path_rejection(paths[index])
-            }
-        };
-        let mut results = if (0..paths.len()).any(|index| rejection(index).is_some()) {
-            let rejections: Vec<_> = (0..paths.len()).map(rejection).collect();
-            let indices: Vec<_> = (0..paths.len())
-                .filter(|&index| rejections[index].is_none())
-                .collect();
-            let pending: Vec<_> = indices.iter().map(|&index| paths[index]).collect();
-            let valid_flags: Vec<_> = indices.iter().map(|&index| flags[index]).collect();
-            let valid_modes: Vec<_> = indices.iter().map(|&index| modes[index]).collect();
-            let outcomes = if pending.is_empty() {
-                Ok(Vec::new())
-            } else {
-                self.openv_merged(&pending, &valid_flags, &valid_modes)
-            }
-            .unwrap_or_else(|cause| {
-                vfsi_core::internal::errors::fanout(cause, indices.len())
-                    .map(|cause| Err(vfsi_core::OpError::not_attempted(cause)))
-                    .collect()
-            });
-            let mut outcomes = outcomes.into_iter();
-            rejections
-                .into_iter()
-                .map(|rejection| match rejection {
-                    Some(errno) => Err(vfsi_core::OpError::not_attempted(
-                        std::io::Error::from_raw_os_error(errno),
-                    )),
-                    None => outcomes.next().expect("one outcome per admitted OPEN"),
-                })
-                .collect()
-        } else {
-            self.openv_merged(paths, flags, modes)?
-        };
-        self.recover_path_opens(paths, flags, modes, &mut results);
-        Ok(results)
+        self.open_paths(paths, flags, modes, true)
     }
 
     fn before_open_cleanup(&mut self, _index: usize, _file: &FileOperand) -> IoResult<()> {

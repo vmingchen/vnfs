@@ -10,7 +10,7 @@ fn established_test_session(rpc: RpcClient, slot_seqid: u32) -> Session {
         create_session_seqid: 1,
         session_created: false,
         owns_clientid: false,
-        poisoned: false,
+        poisoned: None,
         max_requestsize: 4096,
         max_responsesize: 4096,
         max_operations: 16,
@@ -151,7 +151,7 @@ fn rejected_reused_identity_setup_does_not_destroy_original_client() {
         create_session_seqid: 1,
         session_created: false,
         owns_clientid: false,
-        poisoned: false,
+        poisoned: None,
         max_requestsize: 4 * 1024 * 1024,
         max_responsesize: 4 * 1024 * 1024,
         max_operations: 256,
@@ -243,7 +243,7 @@ fn session_sequence_reply_identity_must_match_before_advancing() {
             error.transport_kind,
             Some(vfsi_core::TransportKind::InvalidReply)
         );
-        assert!(session.poisoned);
+        assert!(session.poisoned.is_some());
         assert_eq!(session.slot_seqid, 17);
         assert!(session.compound(&mut Compound::new()).is_err());
         drop(session);

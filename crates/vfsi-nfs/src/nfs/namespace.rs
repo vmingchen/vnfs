@@ -503,6 +503,9 @@ impl NfsVecFs {
                     if !follow_final || ftype != nfs_ftype4_NF4LNK {
                         return checked(fh, ftype, directory_only);
                     }
+                    if self.reject_symlinks {
+                        return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+                    }
                     let target = self
                         .nfs
                         .readlink(&fh)
@@ -511,7 +514,7 @@ impl NfsVecFs {
                     path = self.resolve_target(&path, &target);
                     hops += 1;
                 }
-                Err(e) if e.status == nfsstat4_NFS4ERR_SYMLINK => {
+                Err(e) if !self.reject_symlinks && e.status == nfsstat4_NFS4ERR_SYMLINK => {
                     // An intermediate component is a symlink: walk component
                     // by component, following each link we encounter.
                     let comps = components_bytes(&path);
@@ -634,7 +637,7 @@ impl NfsVecFs {
             if st.ftype != VfType::Symlink {
                 return Ok(path_from_bytes(&current));
             }
-            if hops >= 40 {
+            if self.reject_symlinks || hops >= 40 {
                 return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
             }
             let target = self.readlink_raw_impl(&abs_path)?;

@@ -83,12 +83,17 @@ impl AdaptiveBatchSizer {
 /// A soft batching window for each compound shape in a session. These
 /// windows are not protocol maxima: CREATE_SESSION supplies the hard request,
 /// response, and operation limits, which dispatch enforces independently.
-/// RESOURCE feedback is transient backpressure, not evidence that the server
-/// advertised an incorrect limit. The COMPOUND tag isolates shapes so a
-/// large READ does not throttle unrelated metadata work.
+/// Partial RESOURCE replies affect only the corresponding COMPOUND tag.
+/// Repeated rejections before SEQUENCE also constrain the session temporarily
+/// because some servers use RESOURCE for a hard operation-count limit.
 #[derive(Debug)]
 pub(crate) struct AdaptiveCompoundLimits {
     negotiated_ops: usize,
+    // Some servers reject oversized requests with RESOURCE before SEQUENCE.
+    // Require corroboration, then share a soft ceiling across operation tags.
+    rejected: Option<usize>,
+    soft_cap: usize,
+    successes: usize,
     shapes: HashMap<Box<[u8]>, AdaptiveBatchSizer>,
 }
 
@@ -96,6 +101,9 @@ impl AdaptiveCompoundLimits {
     pub(crate) fn new(negotiated_ops: usize) -> Self {
         Self {
             negotiated_ops,
+            rejected: None,
+            soft_cap: negotiated_ops,
+            successes: 0,
             shapes: HashMap::new(),
         }
     }
@@ -115,13 +123,39 @@ impl AdaptiveCompoundLimits {
     }
 
     pub(crate) fn limit(&self, tag: &[u8]) -> usize {
-        self.shapes.get(tag).map_or_else(
-            || Self::starting_ops(tag, self.negotiated_ops).min(self.negotiated_ops),
-            |size| size.next(usize::MAX, 0),
-        )
+        self.shapes
+            .get(tag)
+            .map_or_else(
+                || Self::starting_ops(tag, self.negotiated_ops).min(self.negotiated_ops),
+                |size| size.next(usize::MAX, 0),
+            )
+            .min(self.soft_cap)
     }
 
     pub(crate) fn observe(&mut self, tag: &[u8], sent_ops: usize, status: u32, reply_ops: usize) {
+        // Never use a partial reply as evidence of a server-wide limit.
+        // Ignore tiny requests and allow occasional probes after recovery.
+        if status == nfsstat4_NFS4ERR_RESOURCE && reply_ops == 0 && sent_ops > 32 {
+            if let Some(previous) = self.rejected {
+                self.soft_cap = self.soft_cap.min(previous.min(sent_ops) - 1);
+            }
+            self.rejected = Some(sent_ops);
+            self.successes = 0;
+        } else if status == NFS_OK && self.rejected.is_some() {
+            if self.rejected.is_some_and(|n| sent_ops >= n) {
+                self.rejected = None;
+                self.soft_cap = self.negotiated_ops;
+            } else {
+                self.successes += 1;
+                if self.successes >= 4096 {
+                    self.successes = 0;
+                    self.soft_cap = (self.soft_cap + 8).min(self.negotiated_ops);
+                    if self.soft_cap == self.negotiated_ops {
+                        self.rejected = None;
+                    }
+                }
+            }
+        }
         if let Some(limit) = self.shapes.get_mut(tag) {
             Self::record(limit, sent_ops, status, reply_ops);
             return;

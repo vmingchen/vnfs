@@ -175,6 +175,7 @@ impl NfsConnectOptions {
 /// Builder for a completely configured NFS client.
 #[derive(Clone)]
 pub struct NfsClientBuilder {
+    reject_symlinks: bool,
     telemetry: Option<crate::telemetry::Telemetry>,
     host: Box<str>,
     options: NfsConnectOptions,
@@ -198,6 +199,7 @@ impl NfsClientBuilder {
     pub fn new(host: impl Into<String>) -> Self {
         Self {
             host: host.into().into_boxed_str(),
+            reject_symlinks: false,
             telemetry: None,
             options: NfsConnectOptions::default(),
             observer: None,
@@ -235,6 +237,15 @@ impl NfsClientBuilder {
 
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.options.connect_timeout = timeout;
+        self
+    }
+
+    /// Reject symlink expansion during NFS path resolution. Explicit readlink
+    /// and no-follow metadata operations can still address a link itself.
+    /// Use on dedicated sessions with canonical paths, including the root.
+    /// This does not pin names against directory or hard-link replacement.
+    pub fn reject_symlink_traversal(mut self, reject: bool) -> Self {
+        self.reject_symlinks = reject;
         self
     }
 
@@ -346,6 +357,7 @@ impl NfsClientBuilder {
         self.validate()?;
         let mut filesystem = NfsVecFs::connect_with_options(&self.host, self.options)?;
         filesystem.set_telemetry(self.telemetry);
+        filesystem.reject_symlinks = self.reject_symlinks;
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount {
             let identity = mount.verify(&mut filesystem)?;
@@ -475,6 +487,7 @@ pub struct NfsServerCopyStats {
 
 /// An NFSv4 client exposing the vectorized [`VectorBackend`] API.
 pub struct NfsVecFs {
+    reject_symlinks: bool,
     nfs: NfsClient,
     connection: ConnectionConfig,
     recovery_policy: NfsRecoveryPolicy,

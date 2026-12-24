@@ -72,6 +72,10 @@ impl OpError {
         self.cause = crate::internal::errors::with_context(self.cause, operation, path);
         self
     }
+    pub(crate) fn append_diagnostic(&mut self, message: String) {
+        let cause = std::mem::replace(&mut self.cause, std::io::ErrorKind::Other.into());
+        self.cause = crate::internal::errors::append_message(cause, message);
+    }
     pub fn cause(&self) -> &std::io::Error {
         &self.cause
     }
