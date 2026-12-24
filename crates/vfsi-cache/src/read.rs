@@ -279,15 +279,15 @@ impl Engine {
             }
             data.file.write_all_at(source, lo)
         };
+        // Account before writing. A concurrent producer's metadata probe
+        // can otherwise charge these blocks again as allocation overhead.
+        capacity.commit();
+        data.charge.fetch_add(bytes_needed, Relaxed);
         if write().is_err() {
-            capacity.commit();
-            data.charge.fetch_add(bytes_needed, Relaxed);
             self.retire(p.id, e);
             self.count(|s| s.errors += 1);
             return;
         }
-        capacity.commit();
-        data.charge.fetch_add(bytes_needed, Relaxed);
         let allocated = data.file.metadata().map(|m| m.blocks().saturating_mul(512));
         if let Ok(used) = allocated {
             let charged = data.charge.fetch_max(used, Relaxed);
@@ -304,22 +304,28 @@ impl Engine {
             return;
         }
         let mut map = e.blocks.lock().unwrap();
-        for b in first..=last {
-            let segment = b / 512;
-            if let std::collections::btree_map::Entry::Vacant(v) = map.valid.entry(segment) {
-                // Charge for the bitmap plus tree nodes and allocator rounding.
-                const COST: u64 = 256;
-                let Some(memory) = reserve(&store.memory, COST, self.0.config.memory) else {
-                    drop(map);
-                    self.retire(p.id, e);
-                    self.count(|s| s.pressure += 1);
-                    return;
-                };
-                memory.commit();
-                data.metadata.fetch_add(COST, Relaxed);
-                v.insert([0; 8]);
+        for segment in first / 512..=last / 512 {
+            use std::collections::btree_map::Entry;
+            let bits = match map.valid.entry(segment) {
+                Entry::Occupied(v) => v.into_mut(),
+                Entry::Vacant(v) => {
+                    // Charge for the bitmap plus tree nodes and allocator rounding.
+                    const COST: u64 = 256;
+                    let Some(memory) = reserve(&store.memory, COST, self.0.config.memory) else {
+                        drop(map);
+                        self.retire(p.id, e);
+                        self.count(|s| s.pressure += 1);
+                        return;
+                    };
+                    memory.commit();
+                    data.metadata.fetch_add(COST, Relaxed);
+                    v.insert([0; 8])
+                }
+            };
+            let base = segment * 512;
+            for b in first.max(base)..=last.min(base + 511) {
+                bits[(b % 512 / 64) as usize] |= 1 << (b % 64);
             }
-            map.valid.get_mut(&segment).unwrap()[(b % 512 / 64) as usize] |= 1 << (b % 64);
         }
         drop(map);
         self.count(|s| {

@@ -53,6 +53,9 @@ def test_native_sparse_cache(nfs_parameters):
             stats = fs.data_cache_stats()
             assert stats["source_reads"] == 2
             assert stats["hits"] >= 1
+            assert stats["objects"] == 2
+            assert stats["stored_bytes"] >= 8192
+            assert stats["scan_bypasses"] == 0
             with fs.open("a", "rb", cache_type="none") as f:
                 assert f.read(4096) == b"a" * 4096
             assert fs.data_cache_stats() == stats

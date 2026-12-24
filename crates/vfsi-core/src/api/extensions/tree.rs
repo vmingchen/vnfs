@@ -610,11 +610,12 @@ fn execute<'a, F: Vfsi + ?Sized>(
             }
         }
     }
-    let mut skipped = HashSet::new();
-    if !strict || results.iter().all(Result::is_ok) {
-        skipped = sources::preflight(fs, root, &entries, &mut results, &mut budget)
-            .map_err(|(_, error)| error)?;
-    }
+    let skipped = if !strict || results.iter().all(Result::is_ok) {
+        sources::preflight(fs, root, &entries, &mut results, &mut budget)
+            .map_err(|(_, error)| error)?
+    } else {
+        HashSet::new()
+    };
     if strict && results.iter().any(Result::is_err) {
         if report_cancelled {
             // No entry ran. Preserve the preflight cause (for example a

@@ -57,7 +57,12 @@ fn private_directory(path: &Path) -> Result<File> {
             Err(e) if e.kind() == ErrorKind::NotFound && parts.peek().is_none() => {
                 // SAFETY: Live parent and single component as above.
                 if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-                    return Err(io::Error::last_os_error());
+                    // Another opener can create the final component first.
+                    // Reopen it with O_NOFOLLOW and validate it as usual.
+                    let error = io::Error::last_os_error();
+                    if error.kind() != ErrorKind::AlreadyExists {
+                        return Err(error);
+                    }
                 }
                 open()?
             }
@@ -116,7 +121,10 @@ impl Store {
             inflight: 0.into(),
             limit: config.disk,
             free: config.free,
-            unit: config.block.max(fs.f_bsize as u64),
+            unit: u64::try_from(fs.f_bsize)
+                .ok()
+                .filter(|&n| n > 0)
+                .unwrap_or(config.block),
             enabled,
         }))
     }
@@ -212,6 +220,8 @@ impl Reservation<'_> {
 }
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(self.1, Relaxed);
+        if self.1 != 0 {
+            self.0.fetch_sub(self.1, Relaxed);
+        }
     }
 }

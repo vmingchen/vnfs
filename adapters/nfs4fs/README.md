@@ -339,6 +339,11 @@ for a fresh version. Volatile handles bypass the store. The store starts
 cold after restart and trusts local storage without checksums or synchronous
 flushes. A second owner bypasses a busy directory.
 
+For repeated scans, compare `data_cache_stats()["stored_bytes"]` (cumulative
+bytes written) with `disk_bytes` (current disk charge). `objects` counts
+backing files. When a sequential fill would displace resident data,
+`scan_bypasses` increases and the client still serves cached ranges.
+
 Use `cache_type="none"` on a direct read open to bypass both file buffering
 and the native data cache. Whole-file bulk calls keep their direct path.
 Use `fs.clear_data_cache(path)` to evict an object or omit the path to

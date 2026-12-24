@@ -519,3 +519,64 @@ fn oversized_buffer_does_not_make_a_small_file_a_scan() {
     assert_eq!(cache.stats().scan_bypasses, 0);
     assert_eq!(cache.stats().hits, 1);
 }
+
+#[test]
+fn large_cache_blocks_do_not_charge_small_files_for_unused_space() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("small");
+    fs::write(&path, [5; 4096]).unwrap();
+    let cache = builder(tmp.path())
+        .block_size(1 << 20)
+        .max_disk_bytes(128 << 10)
+        .build(vfsi_posix::local())
+        .unwrap();
+    let file = cache.open(path).unwrap();
+    for _ in 0..2 {
+        assert_eq!(range(&cache, &file, 0, 4096).data().unwrap(), [5; 4096]);
+    }
+    assert_eq!(cache.stats().hits, 1);
+    assert!(cache.stats().disk_bytes <= 128 << 10);
+}
+
+#[test]
+fn simultaneous_first_opens_share_one_directory_but_only_one_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gate = std::sync::Barrier::new(8);
+    let open = || {
+        gate.wait();
+        builder(tmp.path()).build(vfsi_posix::local()).unwrap()
+    };
+    let clients = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..8).map(|_| scope.spawn(open)).collect();
+        jobs.into_iter()
+            .map(|job| job.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        clients.iter().filter(|fs| !fs.stats().busy_store).count(),
+        1
+    );
+}
+
+#[test]
+fn fill_spanning_segments_marks_only_the_requested_blocks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("span");
+    fs::write(&path, vec![6; 1026 * 4096]).unwrap();
+    let cache = builder(tmp.path()).build(vfsi_posix::local()).unwrap();
+    let file = cache.open(path).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            range(&cache, &file, 511 * 4096, 514 * 4096).data().unwrap(),
+            vec![6; 514 * 4096]
+        );
+    }
+    for block in [510, 1025] {
+        assert_eq!(
+            range(&cache, &file, block * 4096, 4096).data().unwrap(),
+            [6; 4096]
+        );
+    }
+    assert_eq!(cache.stats().hits, 1);
+    assert_eq!(cache.stats().source_reads, 3);
+}
