@@ -5,6 +5,15 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Add [vfsi-cache](crates/vfsi-cache/) for opt-in sparse read caching on
+  Linux. Use immutable datasets with POSIX or close-to-open validation with
+  direct NFS. The [nfs4fs adapter](adapters/nfs4fs/README.md) exposes cache
+  configuration, counters and explicit eviction.
+- Rename Rust `FileHandle` and `DirHandle` to `OpenedFile` and `OpenedDir`,
+  and `Target::File` to `Target::Opened`. Replace `Target::file(&file)` with
+  `Target::opened(&file)`. Use `Target::Handle` for a captured `FsObjHandle`
+  from the same client. A handle can become stale.
+
 - Add opt-in NFSv4.2 [RENAME2](docs/NFS_EXTENSIONS.md) to vfsi-nfs and
   vnfs-test-server. TreeBuilder can publish new roots atomically and exchange
   existing roots after checking their identity. Stored `RenameMode<'a>` values

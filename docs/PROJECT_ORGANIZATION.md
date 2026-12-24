@@ -72,11 +72,15 @@ The canonical repository is organized by architectural responsibility:
 crates/
   vnfs/                 published NFS-focused application API
   vfsi-core/            shared operations, types, errors, paths, capabilities
+  vfsi-cache/           optional Linux sparse read cache for positional reads
   vfsi-sync/            scalar and vectorized synchronous interfaces
   vfsi-nfs/             NFSv4.1 and NFSv4.2 backend
   vfsi-smb/             optional SMB2 and SMB3 backend
   vfsi-posix/           local namespace, handles and ordered POSIX executor
   vfsi-uring/           bounded, batched Linux io_uring executor and factory
+  vfsi-windows/         Windows filesystem backend
+  vfsi-ioring/          Windows I/O Ring executor
+  vnfs-test-server/     Rust NFS test server and fault injection
   nfsv41-sys/           generated NFS protocol bindings
 bindings/
   c/                    vfsi-c package and checked-in public header
@@ -122,11 +126,12 @@ helpers shared between siblings are restricted to their owning parent module.
 `libntirpc-sys` is maintained independently in
 [`vmingchen/libntirpc-sys`](https://github.com/vmingchen/libntirpc-sys).
 VFSI consumes its published crates.io release; no maintained source copy lives
-in this repository. For coordinated local development on the VM, use an
-explicit Cargo override:
+in this repository. To test a local checkout in `~/gh/libntirpc-sys`,
+pass its path to Cargo for one command:
 
 ```sh
-cargo --config 'patch.crates-io.libntirpc-sys.path="/home/ubuntu/gh/libntirpc-sys"' test -p vfsi-nfs --lib --all-features
+cargo --config "patch.crates-io.libntirpc-sys.path='$HOME/gh/libntirpc-sys'" \
+  test -p vfsi-nfs --lib --all-features
 ```
 
 The repository's `scripts/test-libntirpc.sh` also tests an isolated, source-keyed cached
@@ -139,6 +144,7 @@ consumer, not from a package to its dependencies; they show major relationships,
 not every manifest dependency:
 
 ```text
+vfsi-core -> vfsi-cache -> vfsi-nfs (optional cache feature on Linux)
 vfsi-core -> vfsi-sync -> vfsi-nfs -> vnfs
                        -> vfsi-smb
                        -> vfsi-posix -> vfsi-uring

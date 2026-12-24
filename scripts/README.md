@@ -47,7 +47,7 @@ batching tests in CI and timing campaigns separate.
 After temporarily pointing the Rust ports' `vnfs` dependency at this checkout:
 
 ```sh
-bash scripts/test-ports-local.sh /home/ubuntu/gh
+bash scripts/test-ports-local.sh "$HOME/gh"
 ```
 
 The script verifies dependency resolution, runs shared helper regressions and
