@@ -6,6 +6,7 @@ rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Opt-in sparse read caching for vectorized filesystem clients"
 repository = "https://github.com/vmingchen/vnfs"
+keywords = ["filesystem", "cache", "sparse", "vectorized", "vfsi"]
 
 [dependencies]
 vfsi-core.workspace = true

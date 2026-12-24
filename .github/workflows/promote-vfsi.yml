@@ -80,7 +80,7 @@ jobs:
             git check-ref-format "refs/tags/$tag"
             case "$tag" in
               vnfs-v*|nfs4fs-v*|vsmb-v*|vsmbfs-v*|vfsi-fsspec-v*|\
-              nfsv41-sys-v*|vfsi-c-v*|vfsi-core-v*|vfsi-sync-v*|\
+              nfsv41-sys-v*|vfsi-c-v*|vfsi-core-v*|vfsi-cache-v*|vfsi-sync-v*|\
               vfsi-nfs-v*|vfsi-smb-v*|vfsi-local-v*|vfsi-posix-v*|vfsi-uring-v*) ;;
               *) echo "unsupported release tag: $tag" >&2; exit 1 ;;
             esac

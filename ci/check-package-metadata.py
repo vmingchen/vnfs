@@ -14,6 +14,7 @@ PUBLIC_RUST_PACKAGES = (
     "crates/vnfs/Cargo.toml",
     "crates/nfsv41-sys/Cargo.toml",
     "crates/vfsi-core/Cargo.toml",
+    "crates/vfsi-cache/Cargo.toml",
     "crates/vfsi-sync/Cargo.toml",
     "crates/vfsi-nfs/Cargo.toml",
     "crates/vfsi-smb/Cargo.toml",

@@ -1491,6 +1491,29 @@ if kind != "missing" or pair == 0:
         self.assertEqual(self.paired.comparison([2, 2, 2])['bootstrap_95_percent_interval'], [2, 2])
 
 
+class RustPackageCoverageTests(unittest.TestCase):
+    def test_publishable_members_have_metadata_archive_and_mirror_checks(self):
+        import runpy
+
+        root = Path(__file__).resolve().parents[1]
+        metadata = runpy.run_path(str(root / "ci/check-package-metadata.py"))
+        load = metadata["load"]
+        workflow = (root / ".github/workflows/ci.yml").read_text()
+        archive = workflow.split("<<'PACKAGES'", 1)[1].split("PACKAGES", 1)[0]
+        packages = dict(row.split() for row in archive.splitlines() if row.strip())
+        promotion = (root / ".github/workflows/promote-vfsi.yml").read_text()
+        for member in load("Cargo.toml")["workspace"]["members"]:
+            path = f"{member}/Cargo.toml"
+            package = load(path)["package"]
+            if package.get("publish") is False:
+                continue
+            name = package["name"]
+            with self.subTest(package=name):
+                self.assertIn(path, metadata["PUBLIC_RUST_PACKAGES"])
+                self.assertEqual(packages.get(name), path)
+                self.assertRegex(promotion, rf"(?:^|[|\s]){re.escape(name)}-v\*(?:[|)])")
+
+
 class PythonPackageMetadataTests(unittest.TestCase):
     def check_with_override(self, relative_path, section, key, change, expected=1):
         import contextlib

@@ -292,7 +292,7 @@ jobs:
           ring='vfsi-uring|io-uring'
           reject_dependencies "$smb" -p vnfs
           reject_dependencies "vfsi-posix|$ring" -p vnfs --no-default-features --features nfs
-          for package in vfsi-core vfsi-sync; do
+          for package in vfsi-core vfsi-sync vfsi-cache; do
             reject_dependencies "vfsi-posix|$ring|$nfs|$smb" -p "$package"
           done
           reject_dependencies "$ring|$nfs|$smb" -p vfsi-posix
