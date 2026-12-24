@@ -52,8 +52,20 @@ fn open_path(fs: &vfsi_fs, path: &Path, mut flags: c_int) -> IoResult<(PathBuf, 
 
 fn open_impl(fs: &vfsi_fs, path: &std::path::Path, flags: c_int, mode: u32) -> IoResult<i32> {
     let (vpath, flags) = open_path(fs, path, flags)?;
+    let destructive = flags & (libc::O_CREAT | libc::O_TRUNC) != 0;
     let file = CFile {
-        file: lock_or_io(&fs.fs)?.open_raw_impl(&vpath, flags, mode)?,
+        file: {
+            let mut backend = lock_or_io(&fs.fs)?;
+            let file = fs
+                .cache
+                .mutate_one(destructive, || backend.open_raw_impl(&vpath, flags, mode))?;
+            let finish = fs
+                .cache
+                .prepare(&mut **backend, std::slice::from_ref(&file), &[flags]);
+            drop(backend);
+            finish();
+            file
+        },
         append: flags & libc::O_APPEND != 0,
     };
     let (error, unregistered) = match lock_or_io(&fs.files) {
@@ -64,6 +76,7 @@ fn open_impl(fs: &vfsi_fs, path: &std::path::Path, flags: c_int, mode: u32) -> I
         Err(error) => (error, file),
     };
     if let Ok(mut backend) = lock_or_io(&fs.fs) {
+        fs.cache.forget(std::slice::from_ref(&unregistered.file));
         let _ = backend.close_impl(&unregistered.file);
     }
     Err(error)
@@ -97,9 +110,15 @@ pub unsafe extern "C" fn vfsi_open(
 }
 
 fn close_impl(fs: &vfsi_fs, fd: i32) -> IoResult<()> {
+    let _lease = fs
+        .cache
+        .leases
+        .write()
+        .map_err(|_| std::io::Error::other("close lease poisoned"))?;
     let file = lock_or_io(&fs.files)?
         .remove(&fd)
         .ok_or_else(|| std::io::Error::from_raw_os_error((ERR_EBADF) as i32))?;
+    fs.cache.forget(std::slice::from_ref(&file.file));
     lock_or_io(&fs.fs)?.close_impl(&file.file)
 }
 
@@ -184,6 +203,9 @@ pub unsafe extern "C" fn vfsi_openv(
             modes.push(mode);
         }
         let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let destructive = flags
+            .iter()
+            .any(|f| f & (libc::O_CREAT | libc::O_TRUNC) != 0);
         let open_flags = &flags;
         let opened = {
             let mut backend = match lock_or_io(&fs.fs) {
@@ -198,12 +220,20 @@ pub unsafe extern "C" fn vfsi_openv(
             // The shared collector validates the count and handle identities
             // and closes confirmed handles on failure before returning.
             match catch_submitted(results, move || {
-                let outcomes = backend.vopen_raw_impl(&refs, open_flags, &modes)?;
-                Ok(vfsi_sync::backend::helpers::collect_raw_open_results(
+                let outcomes = fs.cache.mutate(destructive, || {
+                    backend.vopen_raw_impl(&refs, open_flags, &modes)
+                })?;
+                let collected = vfsi_sync::backend::helpers::collect_raw_open_results(
                     &mut **backend,
                     count,
                     outcomes,
-                ))
+                );
+                if let Ok(files) = &collected {
+                    let finish = fs.cache.prepare(&mut **backend, files, open_flags);
+                    drop(backend);
+                    finish();
+                }
+                Ok(collected)
             }) {
                 Ok(Ok(Ok(opened))) => opened,
                 Err(failure) => return failure,
@@ -241,6 +271,7 @@ pub unsafe extern "C" fn vfsi_openv(
                 }
             }
             if let Ok(mut backend) = fs.fs.lock() {
+                fs.cache.forget(&opened);
                 let _ = backend.vclose_owned_impl(opened);
             }
             fail_batch!(results, vfsi_result::from_indexed(error), true);
@@ -289,6 +320,7 @@ pub unsafe extern "C" fn vfsi_closev(
         // SAFETY: the C contract supplies count aligned, live array elements; mutable
         // arrays are exclusively borrowed for this call.
         let fds = unsafe { std::slice::from_raw_parts(fds, count) };
+        let _lease = fs.cache.leases.write().unwrap();
         let files = {
             let table = match lock_or_io(&fs.files) {
                 Ok(table) => table,
@@ -315,6 +347,7 @@ pub unsafe extern "C" fn vfsi_closev(
             Err(error) => fail_batch!(results, vfsi_result::from_error(error), false),
         };
         let (_backend, outcomes) = match catch_submitted(results, move || {
+            fs.cache.forget(&files);
             let outcomes = backend.vclose_impl(&files);
             (backend, outcomes)
         }) {

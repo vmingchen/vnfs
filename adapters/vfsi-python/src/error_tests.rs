@@ -269,7 +269,7 @@ fn positioned_python_writes_honor_append_handles_without_false_errors() {
         std::fs::write(root.0.join("position"), b"uvw").unwrap();
         let client = prr_test_support::client(vfsi_posix::backend(&root.0).unwrap());
         let fd = client
-            .open(py, "/append".into(), "ab", None, false)
+            .open(py, "/append".into(), "ab", None, false, false)
             .unwrap();
         client.fseek(py, fd, 1, 0).unwrap();
         assert_eq!(client.pwrite(py, fd, b"x".to_vec(), 0).unwrap(), 1);
@@ -281,6 +281,7 @@ fn positioned_python_writes_honor_append_handles_without_false_errors() {
                 py,
                 vec!["/append".into(), "/position".into()],
                 vec!["ab".into(), "r+b".into()],
+                false,
             )
             .unwrap();
         client.fseek(py, fds[0], 1, 0).unwrap();

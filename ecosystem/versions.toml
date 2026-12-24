@@ -7,6 +7,10 @@ canonical = "https://github.com/vmingchen/vnfs"
 mirror = "https://github.com/vfsi/vfsi"
 code_revision = "3d62e56432cdaa50017c7d387c7ced5db160d435"
 
+# Move each crate to [rust] with its version and revision on first publication.
+[unreleased]
+rust = ["vfsi-cache"]
+
 [rust]
 nfsv41-sys = { version = "0.1.29", revision = "3d62e56432cdaa50017c7d387c7ced5db160d435" }
 vfsi-core = { version = "0.8.6", revision = "3d62e56432cdaa50017c7d387c7ced5db160d435" }

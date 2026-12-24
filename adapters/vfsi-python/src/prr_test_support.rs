@@ -573,6 +573,10 @@ impl BindingBackend for FaultBackend {
 }
 pub(crate) fn client(backend: impl BindingBackend + Send + 'static) -> NfsClient {
     NfsClient {
+        #[cfg(all(feature = "nfs", target_os = "linux"))]
+        leases: Default::default(),
+        #[cfg(all(feature = "nfs", target_os = "linux"))]
+        cache: Default::default(),
         owner_pid: std::process::id(),
         fs: Mutex::new(Some(Box::new(backend))),
         append_fds: Mutex::new(HashSet::new()),

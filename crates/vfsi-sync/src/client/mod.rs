@@ -124,6 +124,27 @@ impl<F: HandleBackend> FsClient<F> {
         self.inner.lock().map_err(|_| poisoned())
     }
 
+    #[doc(hidden)]
+    pub fn cache_observations(
+        &self,
+        files: &[&OpenFile<F>],
+    ) -> IoResult<Vec<Option<crate::backend::CacheEvidence>>>
+    where
+        F: VectorBackend,
+    {
+        let operands = files
+            .iter()
+            .enumerate()
+            .map(|(i, file)| {
+                self.validate_owner(file, i)?;
+                file.file
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+            })
+            .collect::<IoResult<Vec<_>>>()?;
+        Ok(self.lock()?.cache_observations(&operands))
+    }
+
     pub fn into_inner(self) -> Result<F, Self> {
         if self.drain_cleanup().is_err() {
             return Err(self);

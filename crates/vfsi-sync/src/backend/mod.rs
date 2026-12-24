@@ -28,6 +28,15 @@
 //! use vfsi_sync::backend_helpers;
 //! ```
 
+/// Private admission evidence. Deliberately neither printable nor serializable.
+#[doc(hidden)]
+pub struct CacheEvidence {
+    pub id: vfsi_core::FsObjId,
+    pub size: u64,
+    pub change: u64,
+    pub incarnation: Box<[u8]>,
+}
+
 /// Shared execution defaults for backend implementers.
 #[doc(hidden)]
 pub mod helpers;
@@ -279,6 +288,17 @@ pub trait HandleBackend {
 /// This trait is object-safe for C/Python dispatch. No blanket implementation
 /// synthesizes a complete backend from scalar methods.
 pub trait VectorBackend: HandleBackend {
+    /// Optional incarnation proof for an already validated open. Never performs I/O.
+    #[doc(hidden)]
+    fn cache_identity(&self, _file: &FileOperand) -> IoResult<Option<Box<[u8]>>> {
+        Ok(None)
+    }
+
+    #[doc(hidden)]
+    fn cache_observations(&mut self, files: &[&FileOperand]) -> Vec<Option<CacheEvidence>> {
+        files.iter().map(|_| None).collect()
+    }
+
     /// Capture backend-scoped references. Never substitute a saved pathname.
     fn vobject_handles_impl(
         &mut self,

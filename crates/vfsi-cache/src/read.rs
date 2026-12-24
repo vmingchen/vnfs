@@ -1,0 +1,525 @@
+use crate::engine::{Admission, Blocks, Engine, Entry, Version};
+use crate::store::reserve;
+use std::io;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::sync::{Arc, atomic::Ordering::Relaxed};
+use std::time::Duration;
+use vfsi_core::api::*;
+
+/// A caller-authorized positional request. None forces direct I/O.
+#[derive(Clone, Copy)]
+pub struct Demand<'a> {
+    pub admission: Option<&'a Admission>,
+    pub offset: u64,
+    pub length: usize,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Miss {
+    pub slot: usize,
+    pub offset: u64,
+    pub length: usize,
+}
+
+impl Blocks {
+    fn valid(&self, n: u64) -> bool {
+        self.valid
+            .get(&(n / 512))
+            .is_some_and(|bits| bits[(n % 512 / 64) as usize] & (1 << (n % 64)) != 0)
+    }
+}
+
+struct Plan {
+    id: FsObjId,
+    entry: Arc<Entry>,
+    reserved: Vec<u64>,
+    local: Vec<(u64, u64)>,
+    misses: std::ops::Range<usize>,
+    wait: bool,
+}
+
+impl Plan {
+    fn release(&mut self) {
+        if self.reserved.is_empty() {
+            return;
+        }
+        let mut blocks = self.entry.blocks.lock().unwrap();
+        for block in self.reserved.drain(..) {
+            blocks.filling.remove(&block);
+        }
+        drop(blocks);
+        self.entry.ready.notify_all();
+    }
+}
+impl Drop for Plan {
+    fn drop(&mut self) {
+        self.release()
+    }
+}
+
+fn direct(slot: usize, d: &Demand<'_>) -> Miss {
+    Miss {
+        slot,
+        offset: d.offset,
+        length: d.length,
+    }
+}
+
+impl Engine {
+    fn dispatch(
+        &self,
+        requests: &[Miss],
+        fetch: &mut impl FnMut(&[Miss]) -> EachResult<ReadOutput>,
+    ) -> EachResult<ReadOutput> {
+        if requests.is_empty() {
+            return Ok(vec![]);
+        }
+        self.count(|s| {
+            s.source_batches += 1;
+            s.source_reads += requests.len() as u64
+        });
+        let rows = fetch(requests)?;
+        if rows.len() != requests.len() {
+            return Err(io::Error::other("wrong source result count"));
+        }
+        self.count(|s| {
+            s.source_bytes += rows
+                .iter()
+                .flatten()
+                .map(|r| r.bytes_read() as u64)
+                .sum::<u64>()
+        });
+        Ok(rows)
+    }
+    fn plan(
+        &self,
+        slot: usize,
+        d: &Demand<'_>,
+        misses: &mut Vec<Miss>,
+        extra: &mut u64,
+    ) -> Option<Plan> {
+        let admission = d.admission?;
+        let e = self.pin(admission)?;
+        let end = d.offset.checked_add(d.length as u64)?;
+        if d.length == 0 || end > i64::MAX as u64 {
+            return None;
+        }
+        let unit = self.0.config.block;
+        let mut start = d.offset;
+        let mut stop = end;
+        if *extra != 0 && end <= e.size {
+            let lo = start / unit * unit;
+            let hi = end.next_multiple_of(unit).min(e.size);
+            let cost = (start - lo) + (hi - end);
+            if cost <= *extra {
+                start = lo;
+                stop = hi;
+                *extra -= cost
+            }
+        }
+        let mut p = Plan {
+            id: admission.id,
+            entry: e,
+            reserved: vec![],
+            local: vec![],
+            misses: misses.len()..misses.len(),
+            wait: false,
+        };
+        let mut blocks = p.entry.blocks.lock().unwrap();
+        let mut pos = start;
+        while pos < stop {
+            let block = pos / unit;
+            let edge = ((block + 1) * unit).min(stop);
+            let full = pos.is_multiple_of(unit)
+                && edge >= ((block + 1) * unit).min(p.entry.size)
+                && pos < p.entry.size;
+            if pos < p.entry.size
+                && edge <= p.entry.size
+                && (blocks.valid(block) || blocks.filling.contains(&block))
+            {
+                p.wait |= !blocks.valid(block);
+                let lo = pos.max(d.offset);
+                let hi = edge.min(end);
+                if let Some((_, last)) = p.local.last_mut()
+                    && *last == lo
+                {
+                    *last = hi
+                } else {
+                    p.local.push((lo, hi))
+                }
+            } else {
+                if full && !blocks.valid(block) && blocks.filling.insert(block) {
+                    p.reserved.push(block)
+                }
+                if let Some(last) = misses.last_mut()
+                    && last.slot == slot
+                    && last.offset + last.length as u64 == pos
+                {
+                    last.length += (edge - pos) as usize;
+                } else {
+                    misses.push(Miss {
+                        slot,
+                        offset: pos,
+                        length: (edge - pos) as usize,
+                    })
+                }
+            }
+            pos = edge;
+        }
+        p.misses.end = misses.len();
+        drop(blocks);
+        Some(p)
+    }
+
+    fn publish(&self, p: &Plan, offset: u64, bytes: &[u8]) {
+        let unit = self.0.config.block;
+        let end = offset + bytes.len() as u64;
+        let e = &p.entry;
+        let start = p.reserved.partition_point(|&block| block * unit < offset);
+        let mut blocks = p.reserved[start..]
+            .iter()
+            .copied()
+            .take_while(|&b| ((b + 1) * unit).min(e.size) <= end);
+        let Some(first) = blocks.next() else { return };
+        let last = blocks.last().unwrap_or(first);
+        let lo = first * unit;
+        let hi = ((last + 1) * unit).min(e.size);
+        let store = &self.0.store;
+        let bytes_needed = (hi - lo).next_multiple_of(store.unit);
+        if !self.current(p.id, e) {
+            return;
+        }
+        if !self.make_room(bytes_needed, false) || !store.room(bytes_needed) {
+            self.count(|s| s.pressure += 1);
+            return;
+        }
+        let Some(capacity) = reserve(&store.bytes, bytes_needed, store.limit) else {
+            self.count(|s| s.pressure += 1);
+            return;
+        };
+        // Only one producer owns each unit. A generation stays pinned and
+        // its quota stays charged until all local writes have drained.
+        let source = &bytes[(lo - offset) as usize..(hi - offset) as usize];
+        let write = || {
+            #[cfg(test)]
+            {
+                let errno = e.write_fault.swap(0, Relaxed);
+                if errno != 0 {
+                    e.data.file.write_all_at(&source[..source.len() / 2], lo)?;
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+            }
+            e.data.file.write_all_at(source, lo)
+        };
+        if write().is_err() {
+            capacity.commit();
+            e.data.charge.fetch_add(bytes_needed, Relaxed);
+            self.retire(p.id, e);
+            self.count(|s| s.errors += 1);
+            return;
+        }
+        capacity.commit();
+        e.data.charge.fetch_add(bytes_needed, Relaxed);
+        let allocated = e
+            .data
+            .file
+            .metadata()
+            .map(|m| m.blocks().saturating_mul(512));
+        if let Ok(used) = allocated {
+            let charged = e.data.charge.fetch_max(used, Relaxed);
+            if used > charged {
+                store.bytes.fetch_add(used - charged, Relaxed);
+            }
+        }
+        if allocated.is_err() || store.bytes.load(Relaxed) > store.limit {
+            self.retire(p.id, e);
+            self.count(|s| s.errors += 1);
+            return;
+        }
+        if !self.current(p.id, e) {
+            return;
+        }
+        let mut map = e.blocks.lock().unwrap();
+        for b in first..=last {
+            let segment = b / 512;
+            if let std::collections::btree_map::Entry::Vacant(v) = map.valid.entry(segment) {
+                // Charge for the bitmap plus tree nodes and allocator rounding.
+                const COST: u64 = 256;
+                let Some(memory) = reserve(&store.memory, COST, self.0.config.memory) else {
+                    drop(map);
+                    self.retire(p.id, e);
+                    self.count(|s| s.pressure += 1);
+                    return;
+                };
+                memory.commit();
+                e.data.metadata.fetch_add(COST, Relaxed);
+                v.insert([0; 8]);
+            }
+            map.valid.get_mut(&segment).unwrap()[(b % 512 / 64) as usize] |= 1 << (b % 64);
+        }
+        drop(map);
+        self.count(|s| {
+            s.fills += 1;
+            s.stored_bytes += hi - lo;
+            s.peak_metadata_bytes = s.peak_metadata_bytes.max(store.memory.load(Relaxed))
+        });
+    }
+
+    fn local(&self, p: &Plan, d: &Demand<'_>, out: &mut [u8]) -> bool {
+        let unit = self.0.config.block;
+        let e = &p.entry;
+        if !self.current(p.id, e) {
+            return false;
+        }
+        if p.wait {
+            self.count(|s| s.waits += 1);
+            let needs = |m: &mut Blocks| {
+                p.local.iter().any(|&(l, h)| {
+                    (l / unit..h.div_ceil(unit)).any(|b| m.filling.contains(&b) && !m.valid(b))
+                })
+            };
+            let (m, _) = e
+                .ready
+                .wait_timeout_while(e.blocks.lock().unwrap(), Duration::from_millis(50), needs)
+                .unwrap();
+            if p.local
+                .iter()
+                .any(|&(l, h)| (l / unit..h.div_ceil(unit)).any(|b| !m.valid(b)))
+            {
+                return false;
+            }
+        }
+        for &(lo, hi) in &p.local {
+            let dest = &mut out[(lo - d.offset) as usize..(hi - d.offset) as usize];
+            if e.data.file.read_exact_at(dest, lo).is_err() {
+                self.retire(p.id, e);
+                self.count(|s| s.errors += 1);
+                return false;
+            }
+            self.count(|s| {
+                s.local_reads += 1;
+                s.local_read_bytes += hi - lo
+            });
+        }
+        if !self.current(p.id, e) {
+            return false;
+        }
+        self.count(|s| {
+            s.hit_bytes += p.local.iter().map(|(a, b)| b - a).sum::<u64>();
+            if p.misses.is_empty() {
+                s.hits += 1
+            }
+        });
+        true
+    }
+
+    pub fn read(
+        &self,
+        requests: &[Demand<'_>],
+        budget: usize,
+        fetch: impl FnMut(&[Miss]) -> EachResult<ReadOutput>,
+    ) -> EachResult<ReadOutput> {
+        self.read_inner(requests, budget, false, fetch)
+    }
+
+    /// Native bindings expose confirmed prefixes on error. A fragment's
+    /// prefix is not progress from the start of the caller's request.
+    pub fn read_native(
+        &self,
+        requests: &[Demand<'_>],
+        budget: usize,
+        fetch: impl FnMut(&[Miss]) -> EachResult<ReadOutput>,
+    ) -> EachResult<ReadOutput> {
+        self.read_inner(requests, budget, true, fetch)
+    }
+    fn read_inner(
+        &self,
+        requests: &[Demand<'_>],
+        budget: usize,
+        native: bool,
+        mut fetch: impl FnMut(&[Miss]) -> EachResult<ReadOutput>,
+    ) -> EachResult<ReadOutput> {
+        let total = requests
+            .iter()
+            .try_fold(0usize, |n, d| n.checked_add(d.length))
+            .filter(|n| *n <= budget)
+            .ok_or_else(vfsi_core::internal::errors::file_too_large)?;
+        let all = || {
+            requests
+                .iter()
+                .enumerate()
+                .map(|(i, d)| direct(i, d))
+                .collect::<Vec<_>>()
+        };
+        let cfg = &self.0.config;
+        let mut extra = if native {
+            0
+        } else {
+            cfg.speculative.min((budget - total) as u64)
+        };
+        let scratch = (total as u64)
+            .saturating_mul(2)
+            .saturating_add((requests.len() as u64).saturating_mul(512));
+        let store = &self.0.store;
+        let Some(_memory) = reserve(&store.inflight, scratch, cfg.inflight) else {
+            self.count(|s| s.pressure += 1);
+            return self.dispatch(&all(), &mut fetch);
+        };
+        let _prefetch = reserve(&store.inflight, extra, cfg.inflight);
+        if _prefetch.is_none() {
+            extra = 0
+        }
+        let mut misses = Vec::new();
+        let mut plans = Vec::with_capacity(requests.len());
+        for (slot, d) in requests.iter().enumerate() {
+            let index = misses.len();
+            let mut plan = self.plan(slot, d, &mut misses, &mut extra);
+            if plan.as_ref().is_some_and(|p| {
+                p.misses.len() > 128 || (native && !p.local.is_empty() && !p.misses.is_empty())
+            }) {
+                misses.truncate(index);
+                plan = None;
+            }
+            if plan.is_none() {
+                misses.push(direct(slot, d));
+                self.count(|s| s.bypasses += 1);
+            }
+            plans.push((index, plan));
+        }
+        let dispatched = match self.dispatch(&misses, &mut fetch) {
+            Ok(rows) => rows,
+            Err(e)
+                if misses.len() == requests.len()
+                    && misses.iter().enumerate().all(|(i, m)| {
+                        m.slot == i
+                            && m.offset == requests[i].offset
+                            && m.length == requests[i].length
+                    }) =>
+            {
+                return Err(e);
+            }
+            Err(e) => misses
+                .iter()
+                .map(|_| {
+                    Err(OpError::not_attempted(io::Error::new(
+                        e.kind(),
+                        e.to_string(),
+                    )))
+                })
+                .collect(),
+        };
+        let mut rows = dispatched.into_iter().map(Some).collect::<Vec<_>>();
+        for (_, plan) in &mut plans {
+            let Some(p) = plan else { continue };
+            for i in p.misses.clone() {
+                let m = misses[i];
+                let Some(Ok(r)) = &rows[i] else { continue };
+                if r.offset() != m.offset || r.bytes_read() > m.length || r.data().is_none() {
+                    continue;
+                }
+                let end = m.offset + r.bytes_read() as u64;
+                if (r.bytes_read() > 0 && end > p.entry.size) || (r.eof() && end < p.entry.size) {
+                    self.retire(p.id, &p.entry);
+                } else {
+                    self.publish(p, m.offset, r.data().unwrap());
+                }
+            }
+            p.release();
+        }
+        let mut results = Vec::with_capacity(requests.len());
+        let mut retry = Vec::new();
+        for (slot, (index, plan)) in plans.into_iter().enumerate() {
+            let d = &requests[slot];
+            let Some(mut p) = plan else {
+                results.push(rows[index].take());
+                continue;
+            };
+            if p.local.is_empty()
+                && p.misses.len() == 1
+                && misses[index].offset == d.offset
+                && misses[index].length == d.length
+            {
+                results.push(rows[index].take());
+                continue;
+            }
+            if let Some(Ok(first)) = &rows.get(index).and_then(Option::as_ref)
+                && !p.misses.is_empty()
+                && misses[index].offset == d.offset
+                && first.offset() == d.offset
+                && first.bytes_read() < misses[index].length
+                && first.bytes_read() <= d.length
+            {
+                results.push(rows[index].take());
+                continue;
+            }
+            let mut data = vec![0; d.length];
+            let mut complete = true;
+            let mut failed = None;
+            for i in p.misses.clone() {
+                let m = misses[i];
+                let r = match rows[i].take().unwrap() {
+                    Ok(r) => r,
+                    Err(error) => {
+                        // A speculative edge may fail outside the requested span.
+                        if m.offset >= d.offset
+                            && m.offset + m.length as u64 <= d.offset + d.length as u64
+                        {
+                            failed = Some(error);
+                        }
+                        complete = false;
+                        break;
+                    }
+                };
+                if r.offset() != m.offset || r.bytes_read() > m.length || r.data().is_none() {
+                    complete = false;
+                    break;
+                }
+                let lo = m.offset.max(d.offset);
+                let hi = (m.offset + r.bytes_read() as u64).min(d.offset + d.length as u64);
+                if hi <= lo {
+                    complete = false;
+                    break;
+                }
+                data[(lo - d.offset) as usize..(hi - d.offset) as usize].copy_from_slice(
+                    &r.data().unwrap()[(lo - m.offset) as usize..(hi - m.offset) as usize],
+                );
+                if r.bytes_read() < m.length {
+                    // Preserve contiguous progress, including a resident prefix.
+                    // Later ranges cannot fill the gap or turn it into an error.
+                    data.truncate((hi - d.offset) as usize);
+                    p.local.retain(|&(_, end)| end <= hi);
+                    break;
+                }
+            }
+            if let Some(error) = failed {
+                results.push(Some(Err(error)));
+                continue;
+            }
+            if complete && self.local(&p, d, &mut data) {
+                let eof = matches!(p.entry.version, Version::Change(..))
+                    && d.offset + data.len() as u64 == p.entry.size;
+                results.push(Some(Ok(ReadOutput::owned(d.offset, data, eof))))
+            } else {
+                retry.push(direct(slot, d));
+                results.push(None)
+            }
+        }
+        if !retry.is_empty() {
+            match self.dispatch(&retry, &mut fetch) {
+                Ok(values) => {
+                    for (m, value) in retry.iter().zip(values) {
+                        results[m.slot] = Some(value)
+                    }
+                }
+                Err(e) => {
+                    for m in retry {
+                        results[m.slot] = Some(Err(OpError::not_attempted(io::Error::new(
+                            e.kind(),
+                            e.to_string(),
+                        ))))
+                    }
+                }
+            }
+        }
+        Ok(results.into_iter().map(Option::unwrap).collect())
+    }
+}

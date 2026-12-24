@@ -59,9 +59,9 @@ use super::{OpenedDir, OpenedFile};
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`vobject_handles_each`](Self::vobject_handles_each) | Capture references to objects and retain per-target failures. |
-/// | [`vopen_handles_each_with`](Self::vopen_handles_each_with) | Reopen files by object handle with shared access options. |
 /// | [`vopen_ops_each`](Self::vopen_ops_each) | Open files with individual options and keep every successful handle. |
+/// | [`vobject_handles_each`](Self::vobject_handles_each) | Capture client-scoped object handles from paths, opened files or existing handles. |
+/// | [`vopen_handles_each_with`](Self::vopen_handles_each_with) | Reopen existing regular files, with one outcome per object handle. |
 /// | [`vclose_each`](Self::vclose_each) | Close file handles in place and report each outcome. |
 /// | [`vstream_each`](Self::vstream_each) | Deliver bounded chunks by callback and track progress for each file. |
 ///

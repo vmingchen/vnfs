@@ -279,3 +279,15 @@ and `failure_state` (`VFSI_IO_*`). The operation's `got`/`wrote` field is
 the sole confirmed byte count, including failed prefixes. Only `offset_known`
 authorizes using the returned actual offset. Failed append prefixes do not
 invent a position, and `Unknown` never authorizes mutation replay.
+
+### Optional Linux NFS read cache
+
+Call `vfsi_nfs_enable_read_cache(fs, directory, max_bytes, 4096)` once on a
+new, exclusively owned NFS client before opening any files. Check its errno
+return value. The private local disk directory must be owned by the caller
+with mode 0700. Use `vfsi_pread`, `vfsi_preadv` or `vfsi_preadv_ex` on
+read-only descriptors. Each open checks access and validates persistent
+filehandle and version evidence. Stream and path reads bypass this cache.
+Concurrent external writes can yield mixed data until reopen. The store
+starts cold on every session, trusts local storage and has no checksums.
+See [vfsi-cache](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-cache).

@@ -78,6 +78,7 @@ pub(super) fn make_fs(
 ) -> *mut vfsi_fs {
     let namespace_id = identity::namespace_id(fs.identity_namespace().as_deref());
     Box::into_raw(Box::new(vfsi_fs {
+        cache: Default::default(),
         fs: Mutex::new(fs),
         files: Mutex::new(std::collections::HashMap::new()),
         next_fd: AtomicI32::new(1),

@@ -1441,9 +1441,58 @@ impl NfsMetrics {
     }
 }
 
+#[cfg(all(feature = "nfs", target_os = "linux"))]
+#[pyclass(frozen)]
+struct NativeReadCache(vfsi_cache::integration::Engine);
+
+#[cfg(all(feature = "nfs", target_os = "linux"))]
+#[pymethods]
+impl NativeReadCache {
+    #[new]
+    fn new(py: Python<'_>, directory: PathBuf, max_bytes: u64, block_size: u64) -> PyResult<Self> {
+        py.detach(move || {
+            vfsi_cache::Cache::builder()
+                .directory(directory)
+                .max_disk_bytes(max_bytes)
+                .block_size(block_size)
+                .consistency(vfsi_cache::Consistency::CloseToOpen)
+                .nfs_engine()
+                .map(Self)
+                .map_err(|e| to_py_err(e, None, None))
+        })
+    }
+    fn evict(&self, fs_id: u128, file_id: u64) {
+        self.0.evict(Some(vfsi_core::FsObjId::new(fs_id, file_id)));
+    }
+    fn clear(&self) {
+        self.0.evict(None);
+    }
+    fn stats(&self) -> HashMap<&'static str, u64> {
+        let s = self.0.stats();
+        HashMap::from([
+            ("hits", s.hits),
+            ("hit_bytes", s.hit_bytes),
+            ("validations", s.validations),
+            ("source_reads", s.source_reads),
+            ("source_bytes", s.source_bytes),
+            ("disk_bytes", s.disk_bytes),
+            ("evictions", s.evictions),
+            ("errors", s.errors),
+            ("missing_evidence", s.missing_evidence),
+            ("busy_store", s.busy_store as u64),
+        ])
+    }
+}
+
 /// One vectorized filesystem client behind a mutex.
 #[pyclass]
 struct NfsClient {
+    // Always take this lease before the backend mutex. A shared lease pins
+    // the entire open table while the planner releases the backend mutex.
+    #[cfg(all(feature = "nfs", target_os = "linux"))]
+    leases: std::sync::RwLock<()>,
+    #[cfg(all(feature = "nfs", target_os = "linux"))]
+    cache: std::sync::OnceLock<vfsi_nfs::nfs::cache::Session>,
     owner_pid: u32,
     fs: Mutex<Option<Box<dyn BindingBackend + Send>>>,
     // Updated only while holding fs, including descriptor reuse and cleanup.
@@ -1489,6 +1538,10 @@ impl NfsClient {
     fn forget_closed(&self, descriptors: impl IntoIterator<Item = i64>) -> PyResult<()> {
         let mut append = self.append_fds.lock().map_err(lock_err)?;
         for fd in descriptors {
+            #[cfg(all(feature = "nfs", target_os = "linux"))]
+            if let Some(c) = self.cache.get() {
+                c.forget([fd as i32]);
+            }
             append.remove(&fd);
         }
         Ok(())
@@ -1520,6 +1573,48 @@ impl NfsClient {
         })
     }
 
+    fn with_mutation<T: Send>(
+        &self,
+        py: Python<'_>,
+        _mutating: bool,
+        op: impl FnOnce(&mut (dyn BindingBackend + Send)) -> PyResult<T> + Send,
+    ) -> PyResult<T> {
+        self.with_open(py, _mutating, move |fs| op(fs).map(|value| move || value))
+    }
+
+    fn with_open<T: Send, Finish: FnOnce() -> T + Send>(
+        &self,
+        py: Python<'_>,
+        _mutating: bool,
+        op: impl FnOnce(&mut (dyn BindingBackend + Send)) -> PyResult<Finish> + Send,
+    ) -> PyResult<T> {
+        self.check_process()?;
+        #[cfg(all(feature = "nfs", target_os = "linux"))]
+        let guard = self
+            .cache
+            .get()
+            .filter(|_| _mutating)
+            .map(|c| c.engine.fence(None));
+        let result = self.with_fs_then(py, op);
+        #[cfg(all(feature = "nfs", target_os = "linux"))]
+        if let Some(guard) = guard {
+            // Inspect errors after releasing the backend lock. A definite
+            // rejection must not permanently disable admissions.
+            let uncertain = result.as_ref().is_err_and(|error| {
+                let value = error.value(py);
+                error.is_instance_of::<PyConnectionError>(py)
+                    || error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py)
+                    || value.getattr("transport_kind").is_ok()
+                    || value
+                        .getattr("failure_state")
+                        .and_then(|v| v.extract::<String>())
+                        .is_ok_and(|state| state == "unknown")
+            });
+            guard.resolve(true, uncertain);
+        }
+        result
+    }
+
     /// Run Rust-only client work without keeping the Python interpreter
     /// attached. This is required for blocking network I/O and also prevents
     /// deadlocks when another Python thread is waiting on the client mutex.
@@ -1528,13 +1623,27 @@ impl NfsClient {
         T: Send,
         F: FnOnce(&mut (dyn BindingBackend + Send)) -> PyResult<T> + Send,
     {
+        self.with_fs_then(py, move |fs| operation(fs).map(|value| move || value))
+    }
+
+    // Keep the descriptor lease through admission, but release the connection
+    // before any local file creation, eviction or store I/O.
+    fn with_fs_then<T: Send, Finish: FnOnce() -> T + Send>(
+        &self,
+        py: Python<'_>,
+        operation: impl FnOnce(&mut (dyn BindingBackend + Send)) -> PyResult<Finish> + Send,
+    ) -> PyResult<T> {
         self.check_process()?;
         py.detach(|| {
-            let mut fs = self.fs.lock().map_err(lock_err)?;
-            let fs = fs
+            #[cfg(all(feature = "nfs", target_os = "linux"))]
+            let _lease = self.leases.write().map_err(lock_err)?;
+            let mut guard = self.fs.lock().map_err(lock_err)?;
+            let fs = guard
                 .as_deref_mut()
                 .ok_or_else(|| PyValueError::new_err("native client is closed"))?;
-            operation(fs)
+            let finish = operation(fs)?;
+            drop(guard);
+            Ok(finish())
         })
     }
 }
@@ -1573,22 +1682,38 @@ impl NfsClient {
         path: PathBuf,
         flags: i32,
         permissions: Option<u32>,
+        _bypass: bool,
     ) -> PyResult<i64> {
-        let fd = self.with_fs(py, move |fs| {
-            let permissions = permissions.unwrap_or_else(|| {
-                if fs.smb_dialect().is_some() {
-                    0o666
-                } else {
-                    0o644
-                }
-            });
-            let f = fs
-                .open_raw_impl(&path, flags, permissions)
-                .map_err(|e| to_py_err(e, Some(path.as_path()), None))?;
-            let fd = descriptor("open", &f)?;
-            self.remember_open_flags([(fd, flags)])?;
-            Ok(fd)
-        })?;
+        let fd = self.with_open(
+            py,
+            flags & (libc::O_CREAT | libc::O_TRUNC) != 0,
+            move |fs| {
+                let permissions = permissions.unwrap_or_else(|| {
+                    if fs.smb_dialect().is_some() {
+                        0o666
+                    } else {
+                        0o644
+                    }
+                });
+                let f = fs
+                    .open_raw_impl(&path, flags, permissions)
+                    .map_err(|e| to_py_err(e, Some(path.as_path()), None))?;
+                let fd = descriptor("open", &f)?;
+                #[cfg(all(feature = "nfs", target_os = "linux"))]
+                let pending = self
+                    .cache
+                    .get()
+                    .and_then(|c| c.prepare(fs, std::slice::from_ref(&f), &[flags], _bypass));
+                self.remember_open_flags([(fd, flags)])?;
+                Ok(move || {
+                    #[cfg(all(feature = "nfs", target_os = "linux"))]
+                    if let Some(finish) = pending {
+                        finish()
+                    }
+                    fd
+                })
+            },
+        )?;
         self.check_open_signals(py, &[fd])?;
         Ok(fd)
     }
@@ -1598,30 +1723,48 @@ impl NfsClient {
         py: Python<'_>,
         paths: Vec<PathBuf>,
         flags: Vec<i32>,
+        _bypass: bool,
     ) -> PyResult<Vec<i64>> {
-        let descriptors = self.with_fs(py, move |fs| {
-            let permissions = if fs.smb_dialect().is_some() {
-                0o666
-            } else {
-                0o644
-            };
-            let modes: Vec<u32> = vec![permissions; paths.len()];
-            let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-            let files = vfsi_sync::backend::helpers::open_raw_batch(fs, &refs, &flags, &modes)
-                .map_err(|e| map_err_with_path(e, &paths))?;
-            if files.len() != paths.len() {
-                return Err(contract_error(
-                    "open_many",
-                    format!("expected {} results, received {}", paths.len(), files.len()),
-                ));
-            }
-            let descriptors = files
-                .into_iter()
-                .map(|file| descriptor("open_many", &file))
-                .collect::<PyResult<Vec<_>>>()?;
-            self.remember_open_flags(descriptors.iter().copied().zip(flags))?;
-            Ok(descriptors)
-        })?;
+        let descriptors = self.with_open(
+            py,
+            flags
+                .iter()
+                .any(|f| f & (libc::O_CREAT | libc::O_TRUNC) != 0),
+            move |fs| {
+                let permissions = if fs.smb_dialect().is_some() {
+                    0o666
+                } else {
+                    0o644
+                };
+                let modes: Vec<u32> = vec![permissions; paths.len()];
+                let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+                let files = vfsi_sync::backend::helpers::open_raw_batch(fs, &refs, &flags, &modes)
+                    .map_err(|e| map_err_with_path(e, &paths))?;
+                if files.len() != paths.len() {
+                    return Err(contract_error(
+                        "open_many",
+                        format!("expected {} results, received {}", paths.len(), files.len()),
+                    ));
+                }
+                #[cfg(all(feature = "nfs", target_os = "linux"))]
+                let pending = self
+                    .cache
+                    .get()
+                    .and_then(|c| c.prepare(fs, &files, &flags, _bypass));
+                let descriptors = files
+                    .into_iter()
+                    .map(|file| descriptor("open_many", &file))
+                    .collect::<PyResult<Vec<_>>>()?;
+                self.remember_open_flags(descriptors.iter().copied().zip(flags))?;
+                Ok(move || {
+                    #[cfg(all(feature = "nfs", target_os = "linux"))]
+                    if let Some(finish) = pending {
+                        finish()
+                    }
+                    descriptors
+                })
+            },
+        )?;
         self.check_open_signals(py, &descriptors)?;
         Ok(descriptors)
     }
@@ -1636,7 +1779,7 @@ impl NfsClient {
             .iter()
             .map(|path| FileOperand::from_os_path(path.as_path()))
             .collect();
-        self.with_fs(py, move |fs| {
+        self.with_mutation(py, true, move |fs| {
             let results = match directories {
                 Some(expected) => fs.remove_typed(&files, expected),
                 None => fs.vremove_impl(&files),
@@ -1738,6 +1881,33 @@ impl NfsClient {
         })
     }
 
+    #[cfg(all(feature = "nfs", target_os = "linux"))]
+    fn cached_reads(
+        &self,
+        py: Python<'_>,
+        cache: &vfsi_nfs::nfs::cache::Session,
+        ops: &[ReadOp],
+    ) -> PyResult<Vec<vfsi_core::OpResult<ReadOutput>>> {
+        self.check_process()?;
+        py.detach(|| {
+            let _lease = self.leases.read().map_err(lock_err)?;
+            if self.fs.lock().map_err(lock_err)?.is_none() {
+                return Err(PyValueError::new_err("native client is closed"));
+            }
+            cache
+                .read(ops, usize::MAX, |batch| {
+                    let mut fs = self
+                        .fs
+                        .lock()
+                        .map_err(|_| std::io::Error::other("poisoned NFS client"))?;
+                    fs.as_deref_mut()
+                        .ok_or_else(|| std::io::Error::other("closed NFS client"))?
+                        .vread_impl(batch)
+                })
+                .map_err(|error| to_py_err(error, None, None))
+        })
+    }
+
     fn positioned_reads(
         &self,
         py: Python<'_>,
@@ -1756,50 +1926,68 @@ impl NfsClient {
             .zip(lengths)
             .map(|((fd, offset), length)| Ok(ReadOp::at(file_operand_from_fd(fd)?, offset, length)))
             .collect::<PyResult<_>>()?;
-        self.with_fs(py, move |fs| {
-            let outcomes = fs
-                .vread_impl(&ops)
-                .map_err(|error| to_py_err(error, None, None))?;
-            if outcomes.len() != ops.len() {
-                return Ok(ops
-                    .iter()
-                    .map(|_| {
-                        Err(vfsi_core::OpError::unknown(
-                            vfsi_core::internal::errors::invalid_reply(
-                                "invalid read outcome count",
-                            ),
-                            None,
-                        ))
-                    })
-                    .collect());
-            }
-            Ok(outcomes
-                .into_iter()
-                .enumerate()
-                .map(|(index, outcome)| match outcome {
-                    Ok(read)
-                        if validate_read_completion("preadv", index, &ops[index], &read)
-                            .is_ok()
-                            && (ops[index].length == 0 || !read.data.is_empty() || read.eof) =>
-                    {
-                        Ok(read)
-                    }
-                    Ok(_) => Err(vfsi_core::OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply("invalid read completion"),
+        let direct = || {
+            self.with_fs(py, |fs| {
+                fs.vread_impl(&ops)
+                    .map_err(|error| to_py_err(error, None, None))
+            })
+        };
+        #[cfg(all(feature = "nfs", target_os = "linux"))]
+        let outcomes = if let Some(c) = self.cache.get() {
+            self.cached_reads(py, c, &ops)?
+        } else {
+            direct()?
+        };
+        #[cfg(not(all(feature = "nfs", target_os = "linux")))]
+        let outcomes = direct()?;
+        if outcomes.len() != ops.len() {
+            return Ok(ops
+                .iter()
+                .map(|_| {
+                    Err(vfsi_core::OpError::unknown(
+                        vfsi_core::internal::errors::invalid_reply("invalid read outcome count"),
                         None,
-                    )),
-                    Err(error) if valid_read_failure(&error, &ops[index]) => Err(error),
-                    Err(_) => Err(vfsi_core::OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply("invalid read failure progress"),
-                        None,
-                    )),
+                    ))
                 })
-                .collect())
-        })
+                .collect());
+        }
+        Ok(outcomes
+            .into_iter()
+            .enumerate()
+            .map(|(index, outcome)| match outcome {
+                Ok(read)
+                    if validate_read_completion("preadv", index, &ops[index], &read).is_ok()
+                        && (ops[index].length == 0 || !read.data.is_empty() || read.eof) =>
+                {
+                    Ok(read)
+                }
+                Ok(_) => Err(vfsi_core::OpError::unknown(
+                    vfsi_core::internal::errors::invalid_reply("invalid read completion"),
+                    None,
+                )),
+                Err(error) if valid_read_failure(&error, &ops[index]) => Err(error),
+                Err(_) => Err(vfsi_core::OpError::unknown(
+                    vfsi_core::internal::errors::invalid_reply("invalid read failure progress"),
+                    None,
+                )),
+            })
+            .collect())
     }
 }
 #[pymethods]
 impl NfsClient {
+    #[cfg(all(feature = "nfs", target_os = "linux"))]
+    fn _attach_cache(&self, py: Python<'_>, cache: &NativeReadCache) -> PyResult<()> {
+        self.with_fs(py, |fs| {
+            if self.cache.get().is_some() || !fs.attach_read_cache(cache.0.clone()) {
+                return Err(PyValueError::new_err("cache requires a fresh NFS client"));
+            }
+            self.cache
+                .set(vfsi_nfs::nfs::cache::Session::new(cache.0.clone()))
+                .map_err(|_| PyValueError::new_err("already configured"))
+        })
+    }
+
     /// Connect to an NFS server (`backend="nfs"`, default), an SMB2/3 share
     /// (`backend="smb"`), or a local directory (`backend="dummy"`).
     #[new]
@@ -1990,6 +2178,10 @@ impl NfsClient {
             }
         })?;
         Ok(NfsClient {
+            #[cfg(all(feature = "nfs", target_os = "linux"))]
+            leases: Default::default(),
+            #[cfg(all(feature = "nfs", target_os = "linux"))]
+            cache: Default::default(),
             owner_pid: std::process::id(),
             fs: Mutex::new(Some(fs)),
             append_fds: Mutex::new(HashSet::new()),
@@ -2006,6 +2198,8 @@ impl NfsClient {
     fn shutdown(&self, py: Python<'_>) -> PyResult<()> {
         self.check_process()?;
         py.detach(|| {
+            #[cfg(all(feature = "nfs", target_os = "linux"))]
+            let _lease = self.leases.write().map_err(lock_err)?;
             if let Some(fs) = self.take_backend()? {
                 fs.shutdown_backend()
                     .map_err(|error| to_py_err(error, None, None))?;
@@ -2121,7 +2315,7 @@ impl NfsClient {
     }
 
     /// Open a file; returns the backend descriptor (an int).
-    #[pyo3(signature = (path, mode, *, permissions=None, _defer_truncate=false))]
+    #[pyo3(signature = (path, mode, *, permissions=None, _defer_truncate=false, _bypass=false))]
     fn open(
         &self,
         py: Python<'_>,
@@ -2129,16 +2323,17 @@ impl NfsClient {
         mode: &str,
         permissions: Option<u32>,
         _defer_truncate: bool,
+        _bypass: bool,
     ) -> PyResult<i64> {
         let mut flags = mode_to_flags(mode)?;
         if _defer_truncate {
             flags &= !libc::O_TRUNC;
         }
-        self.open_with_flags(py, path, flags, permissions)
+        self.open_with_flags(py, path, flags, permissions, _bypass)
     }
 
     fn _open_nonblocking(&self, py: Python<'_>, path: PathBuf) -> PyResult<i64> {
-        self.open_with_flags(py, path, libc::O_RDONLY | libc::O_NONBLOCK, None)
+        self.open_with_flags(py, path, libc::O_RDONLY | libc::O_NONBLOCK, None, true)
     }
 
     /// Open a write destination without truncating or waiting for a FIFO peer.
@@ -2148,12 +2343,17 @@ impl NfsClient {
             path,
             libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK,
             None,
+            true,
         )
     }
 
     fn close(&self, py: Python<'_>, fd: i64) -> PyResult<()> {
         self.with_fs(py, move |fs| {
             let file = file_operand_from_fd(fd)?;
+            #[cfg(all(feature = "nfs", target_os = "linux"))]
+            if let Some(c) = self.cache.get() {
+                c.forget([fd as i32]);
+            }
             fs.close_impl(&file).map_err(|e| to_py_err(e, None, None))?;
             self.forget_closed([fd])
         })
@@ -2194,6 +2394,16 @@ impl NfsClient {
 
     /// Read `length` bytes at an absolute offset (does not move the position).
     fn pread(&self, py: Python<'_>, fd: i64, length: usize, offset: u64) -> PyResult<Vec<u8>> {
+        #[cfg(all(feature = "nfs", target_os = "linux"))]
+        if let Some(c) = self.cache.get() {
+            let op = ReadOp::at(file_operand_from_fd(fd)?, offset, length);
+            return Ok(one_read_result(
+                "pread",
+                &op,
+                Ok(self.cached_reads(py, c, std::slice::from_ref(&op))?),
+            )?
+            .data);
+        }
         self.with_fs(py, move |fs| {
             let op = ReadOp::new(file_operand_from_fd(fd)?, VfOffset::At(offset), length);
             let outcomes = fs.vread_impl(std::slice::from_ref(&op));
@@ -2799,7 +3009,7 @@ impl NfsClient {
                 if truncate { op.with_truncate() } else { op }
             })
             .collect();
-        self.with_fs(py, move |fs| {
+        self.with_mutation(py, true, move |fs| {
             let mut outcomes = fs
                 .vwrite_impl(
                     &ops.iter()
@@ -2899,11 +3109,13 @@ impl NfsClient {
     }
 
     /// Open many files through `VectorBackend::vopen_raw_impl`; returns descriptors.
+    #[pyo3(signature=(paths,modes,*,_bypass=false))]
     fn open_many(
         &self,
         py: Python<'_>,
         paths: Vec<PathBuf>,
         modes: Vec<String>,
+        _bypass: bool,
     ) -> PyResult<Vec<i64>> {
         if paths.len() != modes.len() {
             return Err(PyValueError::new_err("paths and modes length must match"));
@@ -2912,27 +3124,61 @@ impl NfsClient {
             .iter()
             .map(|m| mode_to_flags(m))
             .collect::<PyResult<_>>()?;
-        self.open_many_with_flags(py, paths, flags)
+        self.open_many_with_flags(py, paths, flags, _bypass)
     }
 
     /// Open readers and return metadata from the opened objects.
     #[cfg(feature = "nfs")]
+    #[pyo3(signature=(paths,_bypass=false))]
     fn _open_read_many_with_attrs(
         &self,
         py: Python<'_>,
         paths: Vec<PathBuf>,
+        _bypass: bool,
     ) -> PyResult<(Vec<i64>, Vec<Py<PyDict>>)> {
-        let (descriptors, attrs) = self.with_fs(py, move |fs| {
+        self.check_process()?;
+        let (descriptors, attrs) = py.detach(move || {
+            #[cfg(target_os = "linux")]
+            let _lease = self.leases.write().map_err(lock_err)?;
+            let mask = AttrMask::SIZE | AttrMask::identity();
+            #[cfg(target_os = "linux")]
+            let ticket = self
+                .cache
+                .get()
+                .filter(|_| !_bypass)
+                .and_then(|c| c.engine.begin_open());
+            #[cfg(target_os = "linux")]
+            let mask = if ticket.is_some() {
+                mask | AttrMask::CHANGE
+            } else {
+                mask
+            };
+            let mut guard = self.fs.lock().map_err(lock_err)?;
+            let fs = guard
+                .as_deref_mut()
+                .ok_or_else(|| PyValueError::new_err("native client is closed"))?;
             let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
             let (files, attrs) = fs
-                .open_readers_with_attrs(&refs, AttrMask::SIZE | AttrMask::identity())
+                .open_readers_with_attrs(&refs, mask)
                 .map_err(|error| map_err_with_path(error, &paths))?;
             let fds = files
                 .iter()
                 .map(|file| descriptor("_open_read_many_with_attrs", file))
                 .collect::<PyResult<Vec<_>>>()?;
             self.remember_open_flags(fds.iter().copied().map(|fd| (fd, libc::O_RDONLY)))?;
-            Ok((fds, attrs))
+            #[cfg(target_os = "linux")]
+            if let Some(c) = self.cache.get() {
+                c.forget(files.iter().filter_map(FileOperand::fd));
+                if let Some(ticket) = ticket {
+                    let identities = files
+                        .iter()
+                        .map(|f| fs.cache_identity(f).ok().flatten())
+                        .collect();
+                    drop(guard);
+                    c.register_observed(ticket, &attrs, identities);
+                }
+            }
+            Ok::<_, PyErr>((fds, attrs))
         })?;
         let attrs = attrs
             .iter()
@@ -2946,7 +3192,7 @@ impl NfsClient {
     /// Open a cohort of read descriptors without waiting on a local FIFO.
     fn _open_many_nonblocking(&self, py: Python<'_>, paths: Vec<PathBuf>) -> PyResult<Vec<i64>> {
         let flags = vec![libc::O_RDONLY | libc::O_NONBLOCK; paths.len()];
-        self.open_many_with_flags(py, paths, flags)
+        self.open_many_with_flags(py, paths, flags, true)
     }
 
     /// Close many descriptors through the backend vector engine.
@@ -2957,6 +3203,10 @@ impl NfsClient {
             .map(|&fd| file_operand_from_fd(fd))
             .collect::<PyResult<_>>()?;
         self.with_fs(py, move |fs| {
+            #[cfg(all(feature = "nfs", target_os = "linux"))]
+            if let Some(c) = self.cache.get() {
+                c.forget(files.iter().filter_map(FileOperand::fd));
+            }
             // Only the owning pool uses this cleanup path, after a failed
             // close may already have transferred ownership into the backend.
             let mut outcomes = if _deferred {
@@ -3184,7 +3434,7 @@ impl NfsClient {
             .iter()
             .map(|(a, b)| (FileOperand::from_os_path(a), FileOperand::from_os_path(b)))
             .collect();
-        self.with_fs(py, move |fs| {
+        self.with_mutation(py, true, move |fs| {
             check_namespace_outcomes(
                 "rename_many",
                 pairs.iter().map(|(source, _)| source.as_path()),
@@ -3221,7 +3471,7 @@ impl NfsClient {
         let max_total_bytes = self.read_all_max_total_bytes;
         let max_directory_entries = self.directory_max_entries;
         let max_directory_path_bytes = self.directory_max_path_bytes;
-        self.with_fs(py, move |fs| {
+        self.with_mutation(py, true, move |fs| {
             #[cfg(feature = "smb")]
             if let Some(result) =
                 fs.copy_whole_files(&sources, &dests, copy_fast_path_budget(max_total_bytes))
@@ -3540,7 +3790,7 @@ impl NfsClient {
         dst: PathBuf,
         symlinks: bool,
     ) -> PyResult<()> {
-        self.with_fs(py, move |fs| {
+        self.with_mutation(py, true, move |fs| {
             fs.copy_tree_impl(&src, &dst, symlinks, false)
                 .map_err(|e| to_py_err(e, Some(src.as_path()), None))
         })
@@ -3548,7 +3798,7 @@ impl NfsClient {
 
     /// Remove paths, recursively when requested.
     fn rm(&self, py: Python<'_>, paths: Vec<PathBuf>, recursive: bool) -> PyResult<()> {
-        self.with_fs(py, move |fs| {
+        self.with_mutation(py, true, move |fs| {
             let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
             check_namespace_outcomes(
                 "rm",
@@ -3585,6 +3835,8 @@ fn rpc_stats_py() -> (u64, u64) {
 /// Register the shared native API in one protocol package's extension module.
 pub fn register(m: &Bound<'_, PyModule>, version: &str) -> PyResult<()> {
     m.add_class::<NfsClient>()?;
+    #[cfg(all(feature = "nfs", target_os = "linux"))]
+    m.add_class::<NativeReadCache>()?;
     #[cfg(feature = "nfs")]
     {
         m.add_class::<MountConfiguration>()?;
@@ -3605,6 +3857,10 @@ pub fn register(m: &Bound<'_, PyModule>, version: &str) -> PyResult<()> {
 
 // Protocol inspection belongs to the bindings, outside the native operation contracts.
 trait BindingBackend: vfsi_sync::backend::VectorBackend {
+    #[cfg(all(feature = "nfs", target_os = "linux"))]
+    fn attach_read_cache(&mut self, _: vfsi_cache::integration::Engine) -> bool {
+        false
+    }
     fn shutdown_backend(self: Box<Self>) -> IoResult<()> {
         Ok(())
     }
@@ -3703,6 +3959,11 @@ impl BindingBackend for PosixBackend {
 }
 #[cfg(feature = "nfs")]
 impl BindingBackend for vfsi_nfs::NfsVecFs {
+    #[cfg(all(feature = "nfs", target_os = "linux"))]
+    fn attach_read_cache(&mut self, engine: vfsi_cache::integration::Engine) -> bool {
+        self.attach_cache(engine);
+        true
+    }
     fn attach_metrics(&mut self, metrics: vfsi_nfs::telemetry::Telemetry) {
         self.set_telemetry(Some(metrics));
     }
@@ -4986,6 +5247,10 @@ mod fork_tests {
             let client = Py::new(
                 py,
                 NfsClient {
+                    #[cfg(all(feature = "nfs", target_os = "linux"))]
+                    leases: Default::default(),
+                    #[cfg(all(feature = "nfs", target_os = "linux"))]
+                    cache: Default::default(),
                     owner_pid: std::process::id(),
                     fs: Mutex::new(None),
                     append_fds: Mutex::new(HashSet::new()),

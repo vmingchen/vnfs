@@ -79,7 +79,9 @@ pub unsafe extern "C" fn vfsi_remove(fs: *mut vfsi_fs, path: *const c_char) -> c
         };
         let result: IoResult<()> = (|| {
             let path = namespace_path(fs, &path)?;
-            lock_or_io(&fs.fs)?.unlink_impl(&path)
+
+            fs.cache
+                .mutate_one(true, || lock_or_io(&fs.fs)?.unlink_impl(&path))
         })();
         match result {
             Ok(()) => 0,
@@ -111,7 +113,9 @@ pub unsafe extern "C" fn vfsi_rename(
         };
         let result: IoResult<()> = (|| {
             let (old, new) = rename_paths(fs, &old, &new)?;
-            lock_or_io(&fs.fs)?.rename_impl(&old, &new)
+
+            fs.cache
+                .mutate_one(true, || lock_or_io(&fs.fs)?.rename_impl(&old, &new))
         })();
         match result {
             Ok(()) => 0,
@@ -161,9 +165,12 @@ pub unsafe extern "C" fn vfsi_copy(
             dst_offset,
             (!to_eof).then_some(length),
         );
+
         match lock_or_io(&fs.fs).and_then(|mut backend| {
             vfsi_sync::internal::collect_vec_result(
-                backend.vcopy_impl(&[pair], vfsi_sync::CopyOptions::new()),
+                fs.cache.mutate(true, || {
+                    backend.vcopy_impl(&[pair], vfsi_sync::CopyOptions::new())
+                }),
                 1,
             )
             .map_err(vfsi_core::IndexedError::into_cause)
@@ -284,8 +291,9 @@ pub unsafe extern "C" fn vfsi_removev(
             };
             files.push(FileOperand::from_path_buf(path));
         }
+
         dispatch_unit_results(fs, "remove", results, |backend| {
-            backend.vremove_impl(&files)
+            fs.cache.mutate(true, || backend.vremove_impl(&files))
         })
     })
 }
@@ -347,8 +355,9 @@ pub unsafe extern "C" fn vfsi_renamev(
                 FileOperand::from_path_buf(newpath),
             ));
         }
+
         dispatch_unit_results(fs, "rename", results, |backend| {
-            backend.vrename_impl(&pairs)
+            fs.cache.mutate(true, || backend.vrename_impl(&pairs))
         })
     })
 }
@@ -428,8 +437,11 @@ pub unsafe extern "C" fn vfsi_copyv(
                 )
             });
         }
+
         dispatch_unit_results(fs, "copy", results, |backend| {
-            backend.vcopy_impl(&pairs, vfsi_sync::CopyOptions::new())
+            fs.cache.mutate(true, || {
+                backend.vcopy_impl(&pairs, vfsi_sync::CopyOptions::new())
+            })
         })
     })
 }

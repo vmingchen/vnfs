@@ -48,14 +48,10 @@ unsafe fn initialize_io_results<'a>(
 /// Return exactly one outcome per submitted input. A malformed reply cannot
 /// be matched to any input, even when it contains some successful results.
 fn dispatch_io<T>(
-    fs: &vfsi_fs,
     count: usize,
-    submit: impl FnOnce(&mut dyn BindingBackend) -> vfsi_sync::EachResult<T>,
+    submit: impl FnOnce() -> vfsi_sync::EachResult<T>,
 ) -> IoResult<impl Iterator<Item = Result<T, OpError>>> {
-    let mut backend = lock_or_io(&fs.fs)?;
-    // Move the guard inside the unwind boundary so a panic poisons the mutex.
-    let dispatched =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || submit(&mut **backend)));
+    let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(submit));
     let mut outcomes = match dispatched {
         Ok(result) => Some(result?.into_iter()),
         Err(_) => None,
@@ -111,6 +107,7 @@ pub unsafe extern "C" fn vfsi_preadv_ex(
         if let Some(index) = ops.iter().position(|op| op.len > 0 && op.buf.is_null()) {
             return vfsi_result::invalid(index, "null payload");
         }
+        let _lease = fs.cache.leases.read().unwrap();
         let table = match lock_or_io(&fs.files) {
             Ok(t) => t,
             Err(e) => return vfsi_result::from_error(e),
@@ -132,11 +129,10 @@ pub unsafe extern "C" fn vfsi_preadv_ex(
         if requests.is_empty() {
             return vfsi_result::success(count);
         }
-        let outcomes =
-            match dispatch_io(fs, requests.len(), |backend| backend.vread_impl(&requests)) {
-                Ok(outcomes) => outcomes,
-                Err(error) => return vfsi_result::from_error(error),
-            };
+        let outcomes = match dispatch_io(requests.len(), || cache::read(fs, &requests)) {
+            Ok(outcomes) => outcomes,
+            Err(error) => return vfsi_result::from_error(error),
+        };
         for (local, (index, outcome)) in indices.into_iter().zip(outcomes).enumerate() {
             let outcome = outcome.and_then(|value| {
                 super::io::validate_c_read_results(
@@ -294,11 +290,12 @@ pub unsafe extern "C" fn vfsi_pwritev_ex(
                 )
             })
             .collect();
-        let outcomes =
-            match dispatch_io(fs, requests.len(), |backend| backend.vwrite_impl(&requests)) {
-                Ok(outcomes) => outcomes,
-                Err(error) => return vfsi_result::from_error(error),
-            };
+        let outcomes = match dispatch_io(requests.len(), || {
+            lock_or_io(&fs.fs)?.vwrite_impl(&requests)
+        }) {
+            Ok(outcomes) => outcomes,
+            Err(error) => return vfsi_result::from_error(error),
+        };
         for (local, (index, outcome)) in indices.into_iter().zip(outcomes).enumerate() {
             let outcome = outcome.and_then(|value| {
                 super::io::validate_c_write_results(

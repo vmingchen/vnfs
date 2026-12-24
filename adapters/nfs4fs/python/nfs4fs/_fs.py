@@ -107,6 +107,12 @@ class Nfs4FileSystem(_VfsiFileSystem):
                 raise ValueError(
                     f"URL authority {url_host!r} does not match filesystem host {host!r}"
                 )
+        if ("cache_dir" in kwargs or "cache_max_bytes" in kwargs) and (
+            "cache_dir" not in inspect.signature(_VfsiFileSystem.__init__).parameters
+        ):
+            raise ImportError(
+                "native data caching requires matching vfsi-fsspec support"
+            )
         self.mount = None
         self.read_only = False
         if mount is not None:

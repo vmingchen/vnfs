@@ -1738,7 +1738,15 @@ class _ResilientClient:
         }
     )
 
-    def __init__(self, native_module, factory_args, auto_reconnect=True, observer=None):
+    def __init__(
+        self,
+        native_module,
+        factory_args,
+        auto_reconnect=True,
+        observer=None,
+        read_cache=None,
+    ):
+        self._read_cache = read_cache
         self._observer = observer
         self._native_module = native_module
         self._factory_args = factory_args
@@ -1766,6 +1774,12 @@ class _ResilientClient:
                 raise OSError(
                     errno.ESTALE, "NFS server identity changed during reconnect"
                 )
+            if self._read_cache is not None:
+                if not identity:
+                    raise ValueError("native cache requires verified server identity")
+                if current is not None:
+                    self._read_cache.clear()
+                native._attach_cache(self._read_cache)
             observer = self._observer
             candidate = observer.prepare(native) if observer is not None else None
             try:
@@ -1968,8 +1982,12 @@ class _ClientPool:
         size=1,
         auto_reconnect=True,
         observer_factory=None,
+        read_cache=None,
     ):
         # Allocate the pool before opening any native resources.
+        # Only the compound open API carries the per-file caching decision.
+        # Mixed-mode and recovery opens stay direct, including after retries.
+        self._direct_open_options = {"_bypass": True} if read_cache is not None else {}
         self._clients = [None] * size
         self._auto_reconnect = auto_reconnect
         self._native_has_open_attrs = hasattr(
@@ -2010,6 +2028,7 @@ class _ClientPool:
                     native_module,
                     factory_args,
                     auto_reconnect=False,
+                    read_cache=read_cache,
                     observer=observer_factory() if observer_factory else None,
                 )
             identities = {client._session.identity for client in self._clients}
@@ -2413,7 +2432,9 @@ class _ClientPool:
             elif _nonblocking:
                 fd = client._call_session(session, "_open_nonblocking", path)
             else:
-                fd = client._call_session(session, "open", path, mode, **kwargs)
+                fd = client._call_session(
+                    session, "open", path, mode, **kwargs, **self._direct_open_options
+                )
             return self._register_opened(owner, (fd,), session)[0]
 
     def open_many(self, paths, modes, *, _nonblocking=False):
@@ -2430,11 +2451,13 @@ class _ClientPool:
             fds = (
                 client._call_session(session, "_open_many_nonblocking", paths)
                 if _nonblocking
-                else client._call_session(session, "open_many", paths, modes)
+                else client._call_session(
+                    session, "open_many", paths, modes, **self._direct_open_options
+                )
             )
             return self._register_opened(owner, fds, session)
 
-    def _open_read_many_with_attrs(self, paths):
+    def _open_read_many_with_attrs(self, paths, bypass=False):
         self.ensure_ready()
         self._retry_deferred_closes()
         owner = self._choose_owner()
@@ -2442,7 +2465,10 @@ class _ClientPool:
             client = self._active_client(owner)
             session = client._session
             fds, attrs = client._call_session(
-                session, "_open_read_many_with_attrs", paths
+                session,
+                "_open_read_many_with_attrs",
+                paths,
+                *([True] if bypass else []),
             )
             return self._register_opened(owner, fds, session), attrs
 
@@ -5735,6 +5761,10 @@ class VfsiFileSystem(AbstractFileSystem):
         auth=None,
         service_principal=None,
         connection_pool_size=1,
+        cache_dir=None,
+        cache_max_bytes=None,
+        cache_block_size=4096,
+        cache_consistency="close_to_open",
         _mount_config=None,
         **kwargs,
     ):
@@ -5934,10 +5964,26 @@ class VfsiFileSystem(AbstractFileSystem):
         self._native_has_typed_remove = backend == "dummy" and hasattr(
             native_module.NfsClient, "_remove_many_typed"
         )
+        self._read_cache = None
+        if cache_dir is not None or cache_max_bytes is not None:
+            if backend != "nfs" or not hasattr(native_module, "NativeReadCache"):
+                raise ValueError("native data cache requires direct NFS on Linux")
+            if (
+                cache_dir is None
+                or cache_max_bytes is None
+                or cache_consistency != "close_to_open"
+            ):
+                raise ValueError(
+                    "provide cache_dir and cache_max_bytes with close_to_open consistency"
+                )
+            self._read_cache = native_module.NativeReadCache(
+                cache_dir, cache_max_bytes, cache_block_size
+            )
         self._client = _ClientPool(
             native_module,
             factory_args,
             size=self.connection_pool_size,
+            read_cache=self._read_cache,
             observer_factory=self._observer_factory,
             auto_reconnect=self.auto_reconnect,
         )
@@ -5950,6 +5996,28 @@ class VfsiFileSystem(AbstractFileSystem):
         self._dircache_fill_generation = 0
         self._persistent_cache_refs = []
         self._client._filesystem_ref = weakref.ref(self)
+
+    def data_cache_stats(self):
+        """Return native sparse cache counters, or an empty dict when disabled."""
+        return self._read_cache.stats() if self._read_cache is not None else {}
+
+    def clear_data_cache(self, path=None):
+        """Evict native data separately from listings and Python file buffers."""
+        if self._read_cache is None:
+            return
+        if path is not None:
+            try:
+                identity = _handle_identity(
+                    self._client.stat(
+                        self._native_path(self._checked_strip_protocol(path))
+                    )
+                )
+            except OSError:
+                identity = None
+            if identity is not None:
+                self._read_cache.evict(*identity)
+                return
+        self._read_cache.clear()
 
     def _reset_cache_locks(self):
         self._dircache_lock = threading.RLock()
@@ -5980,6 +6048,8 @@ class VfsiFileSystem(AbstractFileSystem):
             if not self._client.closed or self._client._closing_clients:
                 self._client.shutdown()
         finally:
+            if self._client.closed:
+                self._read_cache = None
             # _ClientPool.shutdown() invalidates the pool before releasing
             # native sessions. If cleanup then raises, this object is still
             # unusable and must not remain available from fsspec's cache.
@@ -9024,6 +9094,11 @@ class VfsiFileSystem(AbstractFileSystem):
                 signature.bind(block_size, None, 0, **options)
         return block_size, cache_type, options
 
+    def _open_readers(self, paths, cache_type):
+        if self._read_cache is not None and cache_type == "none":
+            return self._client._open_read_many_with_attrs(paths, bypass=True)
+        return self._client._open_read_many_with_attrs(paths)
+
     def _use_compound_open_attrs(self):
         return self.backend == "nfs" and getattr(
             self._client, "_native_has_open_attrs", False
@@ -9111,8 +9186,8 @@ class VfsiFileSystem(AbstractFileSystem):
                     and internal != "/"
                     and self._use_compound_open_attrs()
                 ):
-                    fds, metadata = self._client._open_read_many_with_attrs(
-                        [self._native_path(internal)]
+                    fds, metadata = self._open_readers(
+                        [self._native_path(internal)], cache_type
                     )
                     fd = fds[0]
                     attrs = metadata[0]
@@ -9368,7 +9443,7 @@ class VfsiFileSystem(AbstractFileSystem):
                     and self._use_compound_open_attrs()
                     and all(modes[index] == "rb" for index in indices)
                 ):
-                    opened, attrs = self._client._open_read_many_with_attrs(native)
+                    opened, attrs = self._open_readers(native, effective_cache_type)
                     fds.extend(opened)
                 else:
                     with (

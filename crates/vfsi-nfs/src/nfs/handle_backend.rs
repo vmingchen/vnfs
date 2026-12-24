@@ -33,6 +33,34 @@ fn open_after_create_probe<T>(
     }
 }
 
+impl NfsVecFs {
+    pub(super) fn populate_object_ids(&mut self, files: &[&FileOperand]) -> IoResult<()> {
+        // RFC 8881 section 9.11: unequal filehandles can refer to one object.
+        // Query complete IDs once per live descriptor, in a vector, then cache
+        // only immutable identity. Close/reuse and reconnect invalidate it.
+        let mut seen = std::collections::HashSet::new();
+        let mut attrs = Vec::new();
+        for file in files {
+            let fd = file.fd().unwrap();
+            if !self.open_object_ids.contains_key(&fd) && seen.insert(fd) {
+                attrs.push(VfAttrs {
+                    file: (*file).clone(),
+                    masks: AttrMask::identity(),
+                    ..Default::default()
+                });
+            }
+        }
+        vfsi_core::internal::collect_vec_result(self.vgetattrs_impl(&mut attrs), attrs.len())
+            .map_err(vfsi_core::IndexedError::into_cause)?;
+        for attr in attrs {
+            let fd = attr.file.fd().unwrap();
+            self.open_object_ids
+                .insert(fd, vfsi_core::metadata_from_attrs(attr).fs_obj_id());
+        }
+        Ok(())
+    }
+}
+
 impl HandleBackend for NfsVecFs {
     fn normalizes_symlink_targets_lexically(&self) -> bool {
         true
@@ -60,29 +88,7 @@ impl HandleBackend for NfsVecFs {
         if same {
             return Ok(());
         }
-        // RFC 8881 section 9.11: unequal filehandles can refer to one object.
-        // Query complete IDs once per live descriptor, in a vector, then cache
-        // only immutable identity. Close/reuse and reconnect invalidate it.
-        let mut seen = std::collections::HashSet::new();
-        let mut attrs = Vec::new();
-        for file in files {
-            let fd = file.fd().unwrap();
-            if !self.open_object_ids.contains_key(&fd) && seen.insert(fd) {
-                attrs.push(VfAttrs {
-                    file: (*file).clone(),
-                    masks: AttrMask::identity(),
-                    ..Default::default()
-                });
-            }
-        }
-        vfsi_core::internal::collect_vec_result(self.vgetattrs_impl(&mut attrs), attrs.len())
-            .map_err(vfsi_core::IndexedError::into_cause)?;
-        for attr in attrs {
-            let fd = attr.file.fd().unwrap();
-            self.open_object_ids
-                .insert(fd, vfsi_core::metadata_from_attrs(attr).fs_obj_id());
-        }
-        Ok(())
+        self.populate_object_ids(files)
     }
 
     fn open_object_ref(
@@ -413,6 +419,7 @@ impl HandleBackend for NfsVecFs {
             return Err(error);
         }
         let open = NfsOpenState {
+            persistent: false,
             fh: fh.clone(),
             stateid,
             cur_offset: 0,

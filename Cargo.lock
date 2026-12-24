@@ -1361,11 +1361,22 @@ dependencies = [
  "libc",
  "libntirpc-sys",
  "tempfile",
+ "vfsi-cache",
  "vfsi-core",
  "vfsi-nfs",
  "vfsi-posix",
  "vfsi-smb",
  "vfsi-sync",
+]
+
+[[package]]
+name = "vfsi-cache"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "vfsi-core",
+ "vfsi-posix",
 ]
 
 [[package]]
@@ -1396,6 +1407,8 @@ dependencies = [
  "libntirpc-sys",
  "nfsv41-sys",
  "proptest",
+ "tempfile",
+ "vfsi-cache",
  "vfsi-core",
  "vfsi-sync",
 ]

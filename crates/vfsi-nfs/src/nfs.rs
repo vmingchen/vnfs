@@ -48,6 +48,7 @@ use vfsi_sync::*;
 /// is a portable open-instance ID.
 #[derive(Debug, Clone)]
 struct NfsOpenState {
+    persistent: bool,
     fh: NfsFh,
     stateid: stateid4,
     cur_offset: u64,
@@ -487,6 +488,8 @@ pub struct NfsServerCopyStats {
 
 /// An NFSv4 client exposing the vectorized [`VectorBackend`] API.
 pub struct NfsVecFs {
+    #[cfg(all(feature = "cache", target_os = "linux"))]
+    cache: Option<cache::Attachment>,
     reject_symlinks: bool,
     nfs: NfsClient,
     connection: ConnectionConfig,
@@ -732,3 +735,34 @@ mod directory_open_results_tests;
 
 #[cfg(all(test, feature = "test-faults"))]
 mod paging_results_tests;
+
+#[cfg(all(feature = "cache", target_os = "linux"))]
+impl NfsVecFs {
+    /// Own this connection in a private read cache. Every reopen is authorized
+    /// and validated against the opened object. Volatile handles bypass caching.
+    pub fn cached(
+        mut self,
+        builder: vfsi_cache::Builder,
+    ) -> IoResult<vfsi_cache::Cached<FsClient<Self>>> {
+        let engine = builder.nfs_engine()?;
+        self.cache = Some(cache::Attachment {
+            engine: engine.clone(),
+            raw: false,
+        });
+        Ok(vfsi_cache::Cached::with_adapter(
+            FsClient::new(self),
+            engine,
+            |fs, files| {
+                Ok(fs
+                    .cache_observations(files)?
+                    .into_iter()
+                    .map(|row| row.map(cache::observation))
+                    .collect())
+            },
+        ))
+    }
+}
+
+#[doc(hidden)]
+#[cfg(all(feature = "cache", target_os = "linux"))]
+pub mod cache;

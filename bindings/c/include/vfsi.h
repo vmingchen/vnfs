@@ -924,6 +924,18 @@ struct vfsi_result vfsi_setattrv(struct vfsi_fs *fs,
                                  struct vfsi_result *item_results);
 
 /**
+ * Enable a private Linux NFS close-to-open data cache before opening files.
+ * Returns an errno, or zero on success. The directory must be private (0700).
+ *
+ * # Safety
+ * Supply an exclusively owned live filesystem and a NUL-terminated directory.
+ */
+int vfsi_nfs_enable_read_cache(struct vfsi_fs *fs,
+                               const char *directory,
+                               uint64_t max_bytes,
+                               uint64_t block_size);
+
+/**
  * Read up to `len` bytes at `offset` into `buf`; writes the actual count to
  * `*got` when non-NULL.
  *

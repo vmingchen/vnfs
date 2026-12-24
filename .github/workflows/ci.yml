@@ -161,6 +161,7 @@ jobs:
           vfsi-core crates/vfsi-core/Cargo.toml
           vfsi-sync crates/vfsi-sync/Cargo.toml
           vfsi-posix crates/vfsi-posix/Cargo.toml
+          vfsi-cache crates/vfsi-cache/Cargo.toml
           vfsi-uring crates/vfsi-uring/Cargo.toml
           vfsi-nfs crates/vfsi-nfs/Cargo.toml
           vfsi-smb crates/vfsi-smb/Cargo.toml

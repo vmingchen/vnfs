@@ -1020,6 +1020,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vfsi-cache"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "vfsi-core",
+]
+
+[[package]]
 name = "vfsi-core"
 version = "0.8.6"
 dependencies = [
@@ -1035,6 +1043,7 @@ dependencies = [
  "libc",
  "libntirpc-sys",
  "nfsv41-sys",
+ "vfsi-cache",
  "vfsi-core",
  "vfsi-sync",
 ]
@@ -1054,6 +1063,7 @@ version = "0.1.14"
 dependencies = [
  "libc",
  "pyo3",
+ "vfsi-cache",
  "vfsi-core",
  "vfsi-nfs",
  "vfsi-posix",

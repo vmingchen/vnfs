@@ -1,0 +1,21 @@
+[package]
+name = "vfsi-cache"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Opt-in sparse read caching for vectorized filesystem clients"
+repository = "https://github.com/vmingchen/vnfs"
+
+[dependencies]
+vfsi-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+vfsi-posix.workspace = true
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

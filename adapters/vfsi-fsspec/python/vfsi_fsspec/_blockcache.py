@@ -1772,6 +1772,8 @@ def _install_fsspec_blockcache_wrappers():
         # fsspec sets the instance stripper after resolving its target. That
         # resolution can import the first adapter partway through __init__.
         compatible = _is_compatible_backend(cache_fs)
+        if compatible and getattr(cache_fs.fs, "_read_cache", None) is not None:
+            raise ValueError("do not stack persistent fsspec and native data caches")
         blockcache = type(cache_fs) is CachingFileSystem and compatible
         if compatible and type(cache_fs) in (
             CachingFileSystem,

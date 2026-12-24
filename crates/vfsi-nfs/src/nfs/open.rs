@@ -210,10 +210,20 @@ impl NfsVecFs {
         }
         #[cfg(feature = "test-faults")]
         self.inject_open_fault(OpenFaultPoint::BeforeDispatch { chunk: 0 })?;
+        let mut persistent = Vec::new();
         let outcomes = if attrs.is_empty() {
             self.nfs.openv_path_compound(&ops)?
         } else {
             let ids = super::metadata::request_mask_to_attr_list(&mask);
+            #[cfg(all(feature = "cache", target_os = "linux"))]
+            let ids = if self.cache.is_some() && mask.contains(AttrMask::CHANGE) {
+                persistent.resize(paths.len(), false);
+                let mut ids = ids;
+                ids.insert(1, FATTR4_FH_EXPIRE_TYPE);
+                ids
+            } else {
+                ids
+            };
             self.nfs
                 .openv_path_with_attrs(&ops, &ids, |index, reply, op| {
                     let (bitmap, bytes) = reply.getattr_view(op);
@@ -223,6 +233,9 @@ impl NfsVecFs {
                             ..VfAttrs::default()
                         };
                         super::metadata::apply_attrs(&mut metadata, &values);
+                        if let Some(proof) = persistent.get_mut(index) {
+                            *proof = values.persistent && values.ftype == Some(nfs_ftype4_NF4REG);
+                        }
                         attrs[index] = Some(metadata);
                     }
                 })?
@@ -270,6 +283,7 @@ impl NfsVecFs {
                 continue;
             }
             let open = NfsOpenState {
+                persistent: persistent.get(index).copied().unwrap_or(false),
                 fh: fh.clone(),
                 stateid,
                 cur_offset: 0,

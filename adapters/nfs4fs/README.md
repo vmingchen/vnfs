@@ -310,6 +310,42 @@ A failed buffered flush makes the writer unusable, including semantic errors
 such as a full server. Close it to release its descriptor; `close()` reports the
 failed writer without replaying any bytes that might already have been written.
 
+## Reuse data across opens
+
+With matching native and vfsi-fsspec builds, opt into a Linux disk cache for
+repeated positional reads. Leave it disabled for one-pass scans.
+
+```python
+import fsspec
+
+with fsspec.filesystem(
+    "nfs4", host="nfs.example.com", auth="auth_sys",
+    cache_dir="/var/cache/my-app/nfs",
+    cache_max_bytes=10 * 1024**3,
+    cache_block_size=4096,
+    cache_consistency="close_to_open",
+) as fs:
+    for _ in range(2):
+        with fs.open("/data/records", "rb") as f:
+            f.seek(8192)
+            print(len(f.read(4096)))
+    print(fs.data_cache_stats())
+```
+
+Use a private local disk directory (0700). Sessions in the same pool share
+entries. Each new open checks access and validates the server's persistent
+filehandle, change ID and size. A file may change during a read. Reopen
+for a fresh version. Volatile handles bypass the store. The store starts
+cold after restart and trusts local storage without checksums or synchronous
+flushes. A second owner bypasses a busy directory.
+
+Use `cache_type="none"` on a direct read open to bypass both file buffering
+and the native data cache. Whole-file bulk calls keep their direct path.
+Use `fs.clear_data_cache(path)` to evict an object or omit the path to
+clear all entries. This is independent of listing invalidation and bytes
+already buffered in an open Python file. Choose either native caching or a
+persistent fsspec cache wrapper for each filesystem.
+
 ## Directory listing cache
 
 Directory listing caching is disabled by default so that NFS namespaces

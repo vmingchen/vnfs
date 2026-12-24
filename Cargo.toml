@@ -2,6 +2,7 @@
 members = [
     "crates/vnfs",
     "crates/vfsi-core",
+    "crates/vfsi-cache",
     "crates/vfsi-sync",
     "crates/vfsi-nfs",
     "crates/vfsi-smb",
@@ -21,6 +22,7 @@ libc = "0.2.191"
 libntirpc-sys = "0.3.9"
 nfsv41-sys = { path = "crates/nfsv41-sys", version = "0.1.29" }
 vfsi-core = { path = "crates/vfsi-core", version = "0.8.6" }
+vfsi-cache = { path = "crates/vfsi-cache", version = "0.1.0" }
 vfsi-posix = { path = "crates/vfsi-posix", version = "0.8.6" }
 vfsi-uring = { path = "crates/vfsi-uring", version = "0.8.6" }
 vfsi-nfs = { path = "crates/vfsi-nfs", version = "0.8.6" }

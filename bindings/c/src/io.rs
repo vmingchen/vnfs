@@ -102,11 +102,23 @@ pub(super) fn validate_c_write_results(
 }
 
 fn pread_impl(fs: &vfsi_fs, fd: i32, buffer: &mut [u8], offset: u64) -> IoResult<usize> {
+    let _lease = fs.cache.leases.read().unwrap();
     let file = lock_or_io(&fs.files)?
         .get(&fd)
         .map(|file| file.file.clone())
         .ok_or_else(|| std::io::Error::from_raw_os_error((ERR_EBADF) as i32))?;
     let request = ReadOp::at(file, offset, buffer.len());
+    if fs.cache.enabled() {
+        let rows = vfsi_sync::internal::collect_vec_result(
+            cache::read(fs, std::slice::from_ref(&request)),
+            1,
+        )
+        .map_err(vfsi_core::IndexedError::into_cause)?;
+        validate_c_read_results(std::slice::from_ref(&request), &rows)?;
+        let data = &rows[0].data;
+        buffer[..data.len()].copy_from_slice(data);
+        return Ok(data.len());
+    }
     let result = lock_or_io(&fs.fs)?.read_into_impl(&request, buffer)?;
     Ok(result.bytes_read)
 }
@@ -162,6 +174,7 @@ fn pwrite_impl(fs: &vfsi_fs, fd: i32, data: &[u8], offset: u64) -> IoResult<usiz
         vfsi_sync::VfOffset::At(offset)
     };
     let request = WriteOp::new(&file.file, offset, data);
+
     let result = lock_or_io(&fs.fs)?.write_impl(request)?;
     validate_c_write_results(
         std::slice::from_ref(&request),
@@ -241,6 +254,7 @@ pub unsafe extern "C" fn vfsi_preadv(
                 false
             );
         }
+        let _lease = fs.cache.leases.read().unwrap();
         let table = match lock_or_io(&fs.files) {
             Ok(table) => table,
             Err(error) => {
@@ -274,14 +288,8 @@ pub unsafe extern "C" fn vfsi_preadv(
             reads.push(ReadOp::at(file.file, offset, len));
         }
         drop(table);
-        let mut backend = match lock_or_io(&fs.fs) {
-            Ok(backend) => backend,
-            Err(error) => {
-                fail_batch!(item_results, vfsi_result::from_error(error), false)
-            }
-        };
         let read_ops = &reads;
-        let outcomes = match catch_submitted(item_results, move || backend.vread_impl(read_ops)) {
+        let outcomes = match catch_submitted(item_results, move || cache::read(fs, read_ops)) {
             Ok(Ok(outcomes)) => outcomes,
             Ok(Err(error)) => fail_batch!(item_results, vfsi_result::from_error(error), false),
             Err(failure) => return failure,
@@ -427,6 +435,7 @@ pub unsafe extern "C" fn vfsi_pwritev(
                 WriteOp::new(&file.file, offset, data)
             })
             .collect();
+
         let mut backend = match lock_or_io(&fs.fs) {
             Ok(backend) => backend,
             Err(error) => {

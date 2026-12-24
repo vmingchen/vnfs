@@ -89,7 +89,15 @@ class BackendLibraryCoverageTests(unittest.TestCase):
         stubs = """
 start_server() { :; }
 stop_server() { :; }
-as_user() { echo "$minor ${binary##*/}"; }
+work=/tmp/fixture
+test_binary=/bin/cache-abc
+as_user() {
+    if [[ "$*" == *"$test_binary"* ]]; then
+        echo "$minor ${test_binary##*/}"
+    else
+        echo "$minor ${binary##*/}"
+    fi
+}
 """
         result = subprocess.run(
             ["bash", "-euc", stubs + body, "fixture", *([""] * 13),
@@ -97,7 +105,7 @@ as_user() { echo "$minor ${binary##*/}"; }
             capture_output=True, text=True, check=True,
         )
         self.assertEqual(result.stdout.splitlines(),
-                         ["1 nfs-abc", "2 nfs-abc", "2 prr_rust20_round12-def"])
+                         ["1 cache-abc", "1 nfs-abc", "2 nfs-abc", "2 prr_rust20_round12-def"])
 
     def test_nfs_fault_options_are_validated_before_starting_a_fixture(self):
         local = self.root / "scripts/test-ci-local.sh"
@@ -441,7 +449,7 @@ class RustRunnerTests(unittest.TestCase):
         self.assertEqual(calls.count("scripts/test-ci-scripts.py"), 1)
         self.assertEqual(calls.count("native-tests"), 1)
         common = next(call for call in calls if call.startswith("test -p vfsi-core "))
-        for package in ("vfsi-core", "vfsi-sync", "vfsi-posix"):
+        for package in ("vfsi-core", "vfsi-sync", "vfsi-posix", "vfsi-cache"):
             self.assertIn("-p " + package, common)
         self.assertNotIn("--lib", shlex.split(common))
         for feature in ("vfsi-core/test-faults", "vfsi-sync/test-faults",
@@ -752,6 +760,7 @@ class RustRunnerTests(unittest.TestCase):
             ("vfsi-core", "test-faults"),
             ("vfsi-sync", "test-faults test-support"),
             ("vfsi-posix", "test-faults"),
+            ("vfsi-cache", ""),
             ("vfsi-uring", ""),
             ("vnfs", "posix test-faults"),
             ("vfsi-nfs", None),
@@ -1566,6 +1575,16 @@ class EcosystemBaselineTests(unittest.TestCase):
 
     def test_current_baseline_validates(self):
         self.checker.main()
+
+    def test_unreleased_crates_must_be_distinct_new_workspace_packages(self):
+        path = self.root / 'ecosystem/versions.toml'
+        import re
+        original = re.sub(r'(?m)^\[unreleased\]\nrust = .*$', '', path.read_text())
+        for entry in ('"vnfs"', '"unknown-crate"', '"new", "new"'):
+            with self.subTest(entry=entry):
+                path.write_text(original + f'\n[unreleased]\nrust = [{entry}]\n')
+                with self.assertRaisesRegex(SystemExit, 'unreleased Rust packages'):
+                    self.checker.main()
 
     def test_baseline_versions_require_three_numeric_components(self):
         import re

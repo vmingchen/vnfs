@@ -226,10 +226,10 @@ impl<T> AsMut<[T]> for Scratch<T> {
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`vobject_handles`](Self::vobject_handles) | Capture file or directory references that survive renames. |
-/// | [`vopen_handles`](Self::vopen_handles) | Open captured regular files for reading. |
-/// | [`vopen_handles_each`](Self::vopen_handles_each) | Keep individual read-only open outcomes. |
-/// | [`vopen_handles_with`](Self::vopen_handles_with) | Choose access flags for all captured files. |
+/// | [`vobject_handles`](Self::vobject_handles) | Capture opaque references to files or directories without keeping an I/O stream open. |
+/// | [`vopen_handles_each`](Self::vopen_handles_each) | Reopen regular files for reading, retaining independent outcomes. |
+/// | [`vopen_handles`](Self::vopen_handles) | Reopen regular files for reading without resolving their original names. |
+/// | [`vopen_handles_with`](Self::vopen_handles_with) | Acquire new open instances with the requested read, write or append access. |
 /// | [`vopen`](Self::vopen) | Open existing files for reading and return handles in input order. |
 /// | [`vopen_each`](Self::vopen_each) | Open files for reading and keep each successful handle even on partial failure. |
 /// | [`vopen_each_with`](Self::vopen_each_with) | Open files with common options and return one outcome per input. |

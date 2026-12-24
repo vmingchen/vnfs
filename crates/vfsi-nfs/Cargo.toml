@@ -11,6 +11,7 @@ keywords = ["nfs", "nfs4", "filesystem", "vectorized", "vfsi"]
 
 [features]
 default = ["ffi"]
+cache = ["ffi", "dep:vfsi-cache"]
 ffi = ["dep:libc", "dep:libntirpc-sys", "dep:nfsv41-sys"]
 server-copy = ["ffi"]
 rpcsec-gss = ["ffi", "libntirpc-sys/rpcsec-gss"]
@@ -18,6 +19,7 @@ test-faults = ["vfsi-core/test-faults", "vfsi-sync/test-faults"]
 fuzzing = ["ffi"]
 
 [dependencies]
+vfsi-cache = { workspace = true, optional = true }
 bitfields = { workspace = true }
 libc = { workspace = true, optional = true }
 libntirpc-sys = { workspace = true, optional = true }
@@ -26,6 +28,7 @@ vfsi-core = { workspace = true }
 vfsi-sync = { workspace = true }
 
 [dev-dependencies]
+tempfile = "3.27.0"
 proptest = "1.12.0"
 vfsi-sync = { workspace = true, features = ["test-support"] }
 

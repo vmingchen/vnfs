@@ -108,3 +108,40 @@ RPCSEC_GSS authentication. On Ubuntu, install `libkrb5-dev` for `rpcsec-gss`.
 Use the `client` module for low-level NFS sessions and RPCs. For an application
 that also needs automatic routing through Linux mounts, see
 [vnfs](https://docs.rs/vnfs/).
+
+## Reuse positional reads on Linux
+
+Enable the `cache` feature and add `vfsi-cache`. Give each connection a private
+local disk directory. Use the returned client for both opens and I/O.
+
+```rust,no_run
+# #[cfg(all(feature = "cache", target_os = "linux"))]
+# mod example {
+use vfsi_cache::{Cache, Consistency};
+use vfsi_nfs::{NfsVecFs, VfsiExt, api::ReadOp};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = NfsVecFs::connect("nfs.example.com")?.cached(
+        Cache::builder()
+            .directory("/var/cache/my-app/nfs")
+            .max_disk_bytes(10 << 30)
+            .consistency(Consistency::CloseToOpen),
+    )?;
+    let files = client.vopen(&["/data/a", "/data/b"])?;
+    let ranges = files.iter().map(|f| ReadOp::range(f, 0, 4096));
+    let data = client.vread_ops(ranges, Default::default())?;
+    client.vclose(files)?;
+    println!("{} ranges", data.len());
+    Ok(())
+}
+# }
+```
+
+Each open checks access and validates the opened object's persistent filehandle,
+filesystem and file IDs, change attribute and size. Missing evidence or
+volatile handles bypass caching. Validation can add a batched GETATTR pass.
+Complete hits issue no READ or GETATTR. A changed version or reconnect retires
+previous entries. An external write during an open can produce a mixed view.
+Reopen to observe changes. Use direct reads for stronger freshness requirements.
+See [vfsi-cache](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-cache)
+for storage risks and limits.

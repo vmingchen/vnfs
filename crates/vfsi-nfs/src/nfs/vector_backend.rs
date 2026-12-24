@@ -245,6 +245,19 @@ impl NfsVecFs {
 }
 
 impl VectorBackend for NfsVecFs {
+    fn cache_identity(&self, file: &FileOperand) -> IoResult<Option<Box<[u8]>>> {
+        let open = file
+            .fd()
+            .and_then(|fd| self.open_files.get(&fd))
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EBADF))?;
+        Ok(open.persistent.then(|| open.fh.as_bytes().into()))
+    }
+    fn cache_observations(
+        &mut self,
+        files: &[&FileOperand],
+    ) -> Vec<Option<vfsi_sync::backend::CacheEvidence>> {
+        self.observe_opens(files)
+    }
     fn vobject_handles_impl(
         &mut self,
         files: &[FileOperand],
@@ -326,6 +339,7 @@ impl VectorBackend for NfsVecFs {
             for (offset, open) in wave.opened.into_iter().enumerate() {
                 let Some((fh, stateid)) = open else { continue };
                 let state = NfsOpenState {
+                    persistent: false,
                     fh: fh.clone(),
                     stateid,
                     cur_offset: 0,
@@ -424,7 +438,14 @@ impl VectorBackend for NfsVecFs {
         &mut self,
         writes: &[WriteOp<&FileOperand, &[u8]>],
     ) -> vfsi_core::EachResult<WriteOutput> {
-        self.write_results(writes)
+        #[cfg(all(target_os = "linux", feature = "cache"))]
+        let guard = self.fence_raw(writes.iter().map(|op| op.file()));
+        let result = self.write_results(writes);
+        #[cfg(all(target_os = "linux", feature = "cache"))]
+        if let Some(guard) = guard {
+            guard.finish(&result);
+        }
+        result
     }
 
     fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_core::EachResult<()> {
@@ -447,11 +468,25 @@ impl VectorBackend for NfsVecFs {
     }
 
     fn vsetattrs_raw_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
-        self.vsetattrs_nfs(attrs, true)
+        #[cfg(all(target_os = "linux", feature = "cache"))]
+        let guard = self.fence_raw(attrs.iter().map(|a| &a.file));
+        let result = self.vsetattrs_nfs(attrs, true);
+        #[cfg(all(target_os = "linux", feature = "cache"))]
+        if let Some(guard) = guard {
+            guard.finish(&result);
+        }
+        result
     }
 
     fn vsetattrs_raw_nofollow_impl(&mut self, attrs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
-        self.vsetattrs_nfs(attrs, false)
+        #[cfg(all(target_os = "linux", feature = "cache"))]
+        let guard = self.fence_raw(attrs.iter().map(|a| &a.file));
+        let result = self.vsetattrs_nfs(attrs, false);
+        #[cfg(all(target_os = "linux", feature = "cache"))]
+        if let Some(guard) = guard {
+            guard.finish(&result);
+        }
+        result
     }
 
     fn listdir_impl(

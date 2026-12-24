@@ -1,0 +1,324 @@
+use super::{Builder, Consistency, integration::*};
+use std::{io, sync::atomic::Ordering::Relaxed};
+use vfsi_core::api::*;
+
+fn engine() -> (tempfile::TempDir, Engine) {
+    let temp = tempfile::tempdir().unwrap();
+    // Keep the directory named while anonymous inodes are created.
+    let path = temp.path().join("store");
+    let engine = Builder::default()
+        .consistency(Consistency::CloseToOpen)
+        .directory(&path)
+        .allow_tmpfs_for_tests()
+        .max_disk_bytes(16 << 20)
+        .engine()
+        .unwrap();
+    (temp, engine)
+}
+fn obs(change: u64, token: u8) -> Option<Observation> {
+    Some(Observation {
+        id: FsObjId::new(0, 0),
+        size: 8192,
+        change: Some(change),
+        incarnation: Some(Box::new([token])),
+    })
+}
+fn attach(e: &Engine, v: u64) -> Admission {
+    e.admit(e.begin_open().unwrap(), obs(v, 1)).unwrap()
+}
+fn demand(a: &Admission) -> Demand<'_> {
+    Demand {
+        admission: Some(a),
+        offset: 0,
+        length: 4096,
+    }
+}
+fn fetch(m: &[Miss], byte: u8) -> EachResult<ReadOutput> {
+    Ok(m.iter()
+        .map(|m| Ok(ReadOutput::owned(m.offset, vec![byte; m.length], false)))
+        .collect())
+}
+fn read(e: &Engine, a: &Admission, b: u8) -> u8 {
+    e.read(&[demand(a)], 4096, |m| fetch(m, b))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap()
+        .data()
+        .unwrap()[0]
+}
+
+#[test]
+fn token_and_version_are_independent_and_late_admission_cannot_replace_newer() {
+    let (_dir, e) = engine();
+    let first = attach(&e, 0);
+    assert_eq!(read(&e, &first, 1), 1);
+    let matching = attach(&e, 0);
+    assert_eq!(read(&e, &matching, 2), 1);
+    let late = e.begin_open().unwrap();
+    let next = e.admit(e.begin_open().unwrap(), obs(0, 2)).unwrap();
+    assert_eq!(read(&e, &next, 2), 2);
+    assert!(e.admit(late, obs(0, 1)).is_none());
+    assert_eq!(read(&e, &next, 3), 2);
+    let changed = e.admit(e.begin_open().unwrap(), obs(3, 2)).unwrap();
+    assert_eq!(read(&e, &changed, 3), 3);
+    for token in [None, Some(Box::<[u8]>::default())] {
+        let mut missing = obs(3, 2).unwrap();
+        missing.incarnation = token;
+        assert!(e.admit(e.begin_open().unwrap(), Some(missing)).is_none());
+    }
+    assert_eq!(read(&e, &changed, 5), 5);
+}
+
+#[test]
+fn suspended_fill_cannot_publish_after_invalidation() {
+    let (_dir, e) = engine();
+    let first = attach(&e, 7);
+    let result = e
+        .read(&[demand(&first)], 4096, |m| {
+            let old = e.begin_open().unwrap();
+            let w1 = e.fence(Some(vec![first.id]));
+            let w2 = e.fence(Some(vec![first.id]));
+            assert!(e.begin_open().is_none());
+            w1.resolve(true, false);
+            assert!(e.begin_open().is_none());
+            w2.resolve(false, false);
+            assert!(e.admit(old, obs(7, 1)).is_none());
+            let new = attach(&e, 7);
+            assert_eq!(read(&e, &new, 4), 4);
+            fetch(m, 2)
+        })
+        .unwrap();
+    assert_eq!(result[0].as_ref().unwrap().data().unwrap()[0], 2);
+    assert_eq!(read(&e, &attach(&e, 7), 5), 4);
+    assert_eq!(e.stats().fills, 1);
+    assert_eq!(e.stats().inflight_bytes, 0);
+}
+#[test]
+fn cancelled_producer_releases_reservations_and_waiter_uses_own_open() {
+    let (_dir, e) = engine();
+    let a = attach(&e, 1);
+    let b = attach(&e, 1);
+    let result = std::panic::catch_unwind(|| e.read(&[demand(&a)], 4096, |_| panic!("cancel")));
+    assert!(result.is_err());
+    let mut calls = 0;
+    let rows = e
+        .read(&[demand(&a), demand(&b)], 8192, |misses| {
+            assert_eq!(misses.len(), 1);
+            assert_eq!(misses[0].slot, calls);
+            calls += 1;
+            if calls == 1 {
+                Ok(vec![Err(OpError::failed(
+                    io::Error::from_raw_os_error(libc::ESTALE),
+                    None,
+                ))])
+            } else {
+                fetch(misses, 9)
+            }
+        })
+        .unwrap();
+    assert!(rows[0].is_err());
+    assert_eq!(rows[1].as_ref().unwrap().data().unwrap()[0], 9);
+    assert_eq!(e.stats().inflight_bytes, 0);
+    assert_eq!(read(&e, &b, 5), 5);
+    assert_eq!(read(&e, &a, 6), 5);
+}
+#[test]
+fn incomplete_local_writes_and_late_errors_do_not_poison_source() {
+    let (_dir, e) = engine();
+    for errno in [libc::ENOSPC, libc::EIO] {
+        let a = attach(&e, 1);
+        e.pin(&a).unwrap().write_fault.store(errno, Relaxed);
+        assert_eq!(read(&e, &a, 1), 1);
+        assert_eq!(read(&e, &a, 2), 2);
+        assert!(e.pin(&a).is_none());
+    }
+    let a = attach(&e, 1);
+    assert_eq!(read(&e, &a, 7), 7);
+    e.pin(&a).unwrap().data.file.set_len(0).unwrap();
+    assert_eq!(read(&e, &a, 4), 4);
+    let b = attach(&e, 1);
+    assert_eq!(read(&e, &b, 8), 8);
+    e.storage_error(Some(&b));
+    assert_eq!(read(&e, &b, 9), 9);
+    e.storage_error(None);
+    assert!(e.begin_open().is_none());
+}
+#[test]
+fn short_reads_and_bad_source_progress_never_publish_partial_units() {
+    let (_dir, e) = engine();
+    let a = attach(&e, 1);
+    let rows = e
+        .read(&[demand(&a)], 4096, |_| {
+            Ok(vec![Ok(ReadOutput::owned(0, vec![2; 10], false))])
+        })
+        .unwrap();
+    assert_eq!(rows[0].as_ref().unwrap().bytes_read(), 10);
+    assert_eq!(e.stats().fills, 0);
+    assert_eq!(read(&e, &a, 3), 3);
+    let mut suffix = demand(&a);
+    suffix.offset = 4096;
+    let rows = e
+        .read(&[demand(&a), suffix], 8192, |_| {
+            Err(io::Error::other("rejected misses"))
+        })
+        .unwrap();
+    assert!(rows[0].is_ok());
+    assert!(rows[1].is_err());
+    e.read(&[suffix], 4096, |_| {
+        Ok(vec![Ok(ReadOutput::owned(4096, vec![], true))])
+    })
+    .unwrap();
+    assert_eq!(read(&e, &a, 4), 4);
+}
+#[test]
+fn denied_mutation_keeps_clean_data_but_unknown_completion_blocks_reuse() {
+    let (_dir, e) = engine();
+    let a = attach(&e, 1);
+    assert_eq!(read(&e, &a, 1), 1);
+    e.fence(None)
+        .finish::<()>(&Err(ErrorKind::PermissionDenied.into()));
+    assert_eq!(read(&e, &a, 2), 1);
+    let active = e.fence(Some(vec![a.id]));
+    assert_eq!(read(&e, &a, 2), 2);
+    active.finish::<()>(&Ok(vec![Err(OpError::unknown(
+        ErrorKind::TimedOut.into(),
+        None,
+    ))]));
+    assert!(e.admit(e.begin_open().unwrap(), obs(2, 1)).is_none());
+    assert_eq!(read(&e, &a, 3), 3);
+}
+
+#[test]
+fn native_partial_hit_preserves_original_failure_offset() {
+    let (_dir, e) = engine();
+    let a = attach(&e, 1);
+    assert_eq!(read(&e, &a, 2), 2);
+    let d = Demand {
+        length: 8192,
+        ..demand(&a)
+    };
+    let rows = e
+        .read_native(&[d], 8192, |m| {
+            assert_eq!(m.len(), 1);
+            assert_eq!((m[0].offset, m[0].length), (0, 8192));
+            Ok(vec![Err(OpError::failed(
+                ErrorKind::Other.into(),
+                Some(IoProgress::Read(ReadOutput::owned(0, vec![2; 7], false))),
+            ))])
+        })
+        .unwrap();
+    assert!(
+        matches!(rows[0].as_ref().unwrap_err().progress(),Some(IoProgress::Read(r)) if r.bytes_read()==7 && r.offset()==0)
+    );
+    assert_eq!(e.stats().inflight_bytes, 0);
+}
+
+#[test]
+fn evicted_producer_cannot_overwrite_replacement() {
+    let (_dir, e) = engine();
+    let a = attach(&e, 1);
+    let start = std::sync::Barrier::new(2);
+    let finish = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let producer = scope.spawn(|| {
+            e.read(&[demand(&a)], 4096, |m| {
+                start.wait();
+                finish.wait();
+                fetch(m, 1)
+            })
+        });
+        start.wait();
+        e.evict(Some(a.id));
+        let b = attach(&e, 1);
+        let value = read(&e, &b, 2);
+        finish.wait();
+        assert_eq!(value, 2);
+        assert_eq!(
+            producer.join().unwrap().unwrap()[0]
+                .as_ref()
+                .unwrap()
+                .data()
+                .unwrap()[0],
+            1
+        );
+        assert_eq!(read(&e, &b, 3), 2);
+    });
+    assert_eq!(e.stats().objects, 1);
+    assert_eq!(e.stats().inflight_bytes, 0);
+}
+
+#[test]
+fn mixed_reads_do_not_retry_a_short_leading_miss() {
+    let (_dir, e) = engine();
+    let a = attach(&e, 1);
+    let suffix = Demand {
+        offset: 4096,
+        ..demand(&a)
+    };
+    e.read(&[suffix], 4096, |m| fetch(m, 3)).unwrap();
+    let mut calls = 0;
+    let rows = e
+        .read(
+            &[Demand {
+                length: 8192,
+                ..demand(&a)
+            }],
+            8192,
+            |m| {
+                calls += 1;
+                assert_eq!((m.len(), m[0].length), (1, 4096));
+                Ok(vec![Ok(ReadOutput::owned(0, vec![4; 23], false))])
+            },
+        )
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(rows[0].as_ref().unwrap().data().unwrap(), [4; 23]);
+}
+
+#[test]
+fn short_miss_after_cached_prefix_keeps_progress_without_replay() {
+    let (_dir, e) = engine();
+    let a = attach(&e, 1);
+    assert_eq!(read(&e, &a, 7), 7);
+    let rows = e
+        .read(
+            &[Demand {
+                length: 8192,
+                ..demand(&a)
+            }],
+            8192,
+            |m| {
+                assert_eq!((m.len(), m[0].offset, m[0].length), (1, 4096, 4096));
+                Ok(vec![Ok(ReadOutput::owned(4096, vec![9; 17], false))])
+            },
+        )
+        .unwrap();
+    let output = rows[0].as_ref().unwrap();
+    assert_eq!(
+        output.data().unwrap(),
+        [vec![7; 4096], vec![9; 17]].concat()
+    );
+    assert!(!output.eof());
+    assert_eq!(e.stats().fills, 1);
+}
+
+#[test]
+fn failed_mutation_can_truncate_without_confirmed_write_progress() {
+    let (_dir, e) = engine();
+    let a = attach(&e, 1);
+    assert_eq!(read(&e, &a, 1), 1);
+    e.fence(None)
+        .finish::<()>(&Ok(vec![Err(OpError::not_attempted(
+            ErrorKind::PermissionDenied.into(),
+        ))]));
+    assert_eq!(read(&e, &a, 2), 1);
+    e.fence(None).finish::<()>(&Ok(vec![Err(OpError::failed(
+        ErrorKind::WriteZero.into(),
+        None,
+    ))]));
+    assert_eq!(read(&e, &a, 2), 2);
+    // A known failure is resolved. Fresh authorizations may cache again.
+    assert_eq!(read(&e, &attach(&e, 2), 3), 3);
+    assert_eq!(read(&e, &attach(&e, 2), 4), 3);
+}

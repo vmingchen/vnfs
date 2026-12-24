@@ -42,7 +42,7 @@ if [[ -n "$package$target$filter" ]]; then
     vfsi-sync) focused+=(--features 'test-faults test-support') ;;
     vnfs) focused+=(--features 'posix test-faults') ;;
     vfsi-nfs) focused+=(--all-features) ;;
-    vfsi-smb|vfsi-uring|nfsv41-sys|vfsi-c) ;;
+    vfsi-cache|vfsi-smb|vfsi-uring|nfsv41-sys|vfsi-c) ;;
     *) bad_args "Unknown root-workspace package: $package (use cargo directly for detached adapters)" ;;
   esac
   if [[ "$target" == --lib ]]; then focused+=(--lib); else focused+=(--test "$target"); fi
@@ -119,7 +119,7 @@ run python3 scripts/test-ci-scripts.py
 # sets, and the live NFS/SMB integration suites run in their dedicated jobs.
 # Enable deterministic fault injection in these suites too; otherwise
 # cfg(feature = "test-faults") regressions are silently omitted.
-run cargo test -p vfsi-core -p vfsi-sync -p vfsi-posix \
+run cargo test -p vfsi-core -p vfsi-sync -p vfsi-posix -p vfsi-cache \
   --features "vfsi-core/test-faults vfsi-sync/test-faults vfsi-sync/test-support vfsi-posix/test-faults"
 run cargo test -p vfsi-nfs --lib --all-features
 run cargo test -p vfsi-smb --lib

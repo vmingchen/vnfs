@@ -137,6 +137,8 @@ mod handles;
 pub use handles::{vfsi_close, vfsi_closev, vfsi_open, vfsi_openv};
 mod metadata;
 pub use metadata::{vfsi_setattrv, vfsi_stat, vfsi_statv};
+mod cache;
+pub use cache::vfsi_nfs_enable_read_cache;
 mod io;
 mod io_outcomes;
 pub use io::{
@@ -158,6 +160,7 @@ pub use namespace::{
 
 /// Opaque filesystem handle owned by C.
 pub struct vfsi_fs {
+    cache: cache::Cache,
     fs: Mutex<Box<dyn BindingBackend>>,
     files: Mutex<std::collections::HashMap<i32, CFile>>,
     next_fd: AtomicI32,
@@ -825,6 +828,8 @@ pub type vfsi_walk_cb =
 
 // Protocol inspection belongs to the bindings, outside the native operation contracts.
 trait BindingBackend: vfsi_sync::backend::VectorBackend {
+    #[cfg(target_os = "linux")]
+    fn attach_read_cache(&mut self, _: vfsi_cache::integration::Engine) {}
     fn identity_namespace(&self) -> Option<std::borrow::Cow<'_, str>> {
         None
     }
@@ -852,6 +857,10 @@ impl BindingBackend for PosixBackend {
     }
 }
 impl BindingBackend for NfsVecFs {
+    #[cfg(target_os = "linux")]
+    fn attach_read_cache(&mut self, e: vfsi_cache::integration::Engine) {
+        self.attach_cache(e)
+    }
     fn identity_namespace(&self) -> Option<std::borrow::Cow<'_, str>> {
         Some(format!("nfs:{}", NfsVecFs::identity_namespace(self)).into())
     }

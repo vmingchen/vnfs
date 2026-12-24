@@ -80,6 +80,7 @@ The [experimental NFS extensions](docs/NFS_EXTENSIONS.md) include guarded tree p
 - [Rust](crates/vnfs/) · NFSv4.1 and NFSv4.2, with local executors and a
   separate [SMB backend](crates/vfsi-smb/). Start with the
   [Rust API guide](docs/RUST_API.md) and [compiled examples](crates/vnfs/examples/).
+- [Linux read cache](crates/vfsi-cache/) · Reuse positional reads across opens on immutable POSIX datasets or direct NFS.
 - [Native Windows](#choosing-a-windows-backend) · [vfsi-windows](crates/vfsi-windows/) for general file I/O and
   [vfsi-ioring](crates/vfsi-ioring/) for Windows I/O Ring batches.
 - [Python](docs/PROJECT_ORGANIZATION.md) · [nfs4fs](adapters/nfs4fs/) for

@@ -13,6 +13,7 @@ pub(super) struct AttrValues {
     pub(super) ftype: Option<u32>,
     // Only successfully decoded/mapped attributes are present. TYPE is kept
     // separately because it has no AttrMask bit and is fetched independently.
+    pub(super) persistent: bool,
     present: AttrMask,
     change: u64,
     mode: u32,
@@ -32,6 +33,76 @@ pub(super) struct AttrValues {
     ctime_sec: i64,
     ctime_nsec: u32,
     has_named_attr: bool,
+}
+
+impl NfsVecFs {
+    pub(super) fn observe_opens(
+        &mut self,
+        files: &[&FileOperand],
+    ) -> Vec<Option<vfsi_sync::backend::CacheEvidence>> {
+        let mut rows: Vec<_> = files.iter().map(|_| None).collect();
+        let mut ops = Vec::new();
+        let mut slots = Vec::new();
+        for (i, file) in files.iter().enumerate() {
+            let Some(fd) = file.fd() else { continue };
+            let Some(open) = self.open_files.get_mut(&fd) else {
+                continue;
+            };
+            open.persistent = false;
+            if open
+                .reopen
+                .as_ref()
+                .is_none_or(|r| r.flags & libc::O_ACCMODE != libc::O_RDONLY)
+            {
+                continue;
+            }
+            ops.push(crate::client::GetattrOp {
+                fh: open.fh.clone(),
+                attrs: vec![
+                    FATTR4_TYPE,
+                    FATTR4_FH_EXPIRE_TYPE,
+                    FATTR4_CHANGE,
+                    FATTR4_SIZE,
+                    FATTR4_FSID,
+                    FATTR4_FILEID,
+                ],
+            });
+            slots.push((i, fd));
+        }
+        if ops.is_empty() {
+            return rows;
+        }
+        if let Ok(results) = self.nfs.getattr_many_with_bitmap(&ops)
+            && results.len() == slots.len()
+        {
+            for ((i, fd), result) in slots.into_iter().zip(results) {
+                let Ok((bitmap, bytes)) = result else {
+                    continue;
+                };
+                let Ok(v) = parse_metadata_attrs(&bitmap, &bytes) else {
+                    continue;
+                };
+                if !v.persistent
+                    || v.ftype != Some(nfs_ftype4_NF4REG)
+                    || !v.present.contains(
+                        AttrMask::FS_ID | AttrMask::FILEID | AttrMask::CHANGE | AttrMask::SIZE,
+                    )
+                {
+                    continue;
+                }
+                self.open_files.get_mut(&fd).unwrap().persistent = true;
+                if let Ok(Some(incarnation)) = self.cache_identity(files[i]) {
+                    rows[i] = Some(vfsi_sync::backend::CacheEvidence {
+                        id: FsObjId::new(v.fs_id, v.fileid),
+                        size: v.size,
+                        change: v.change,
+                        incarnation,
+                    });
+                }
+            }
+        }
+        rows
+    }
 }
 
 pub(super) fn request_mask_to_attr_list(masks: &AttrMask) -> Vec<u32> {
@@ -69,14 +140,14 @@ pub(super) fn parse_returned_attrs(bitmap: &bitmap4, list: &[u8]) -> IoResult<At
     if bitmap.bitmap4_len as usize > bitmap.map.len() {
         return Err(attr_decode_error());
     }
-    let mut ids = [0; READDIR_ATTRS.len()];
+    let mut ids = [0; READDIR_ATTRS.len() + 1];
     let mut count = 0;
     for (word, &bits) in bitmap.map[..bitmap.bitmap4_len as usize].iter().enumerate() {
         let mut bits = bits;
         while bits != 0 {
             let bit = bits.trailing_zeros();
             let id = word as u32 * 32 + bit;
-            if !READDIR_ATTRS.contains(&id) {
+            if id != FATTR4_FH_EXPIRE_TYPE && !READDIR_ATTRS.contains(&id) {
                 return Err(attr_decode_error());
             }
             ids[count] = id;
@@ -103,6 +174,10 @@ pub(super) fn parse_attr_list(ids: &[u32], list: &[u8]) -> IoResult<AttrValues> 
         let field = match *id {
             FATTR4_TYPE => {
                 v.ftype = Some(read_u32(list, &mut off)?);
+                continue;
+            }
+            FATTR4_FH_EXPIRE_TYPE => {
+                v.persistent = read_u32(list, &mut off)? == 0;
                 continue;
             }
             FATTR4_CHANGE => {

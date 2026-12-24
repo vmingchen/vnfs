@@ -67,6 +67,8 @@ transfer_test_binary=''
 if [[ $mode == client-suites ]]; then
     # These client/server tests start private loopback exports on ephemeral ports.
     cargo test -p vnfs-test-server --locked --test rename2
+    test_binary=$(build_test_binary -p vfsi-nfs --features cache --test cache)
+    test -x "$test_binary"
     nfs_binaries=$(build_test_binary -p vfsi-nfs --features "server-copy test-faults" \
         --test nfs --test prr_exclusive_symlinks --test prr_session_identity \
         --test prr_rust20_round11 --test prr_rust20_round12)
@@ -99,6 +101,9 @@ if [[ $mode == copy-clients ]]; then
     cargo build -p vfsi-c --locked
     cc -Wall -Wextra -Werror -I bindings/c/include bindings/c/tests/smoke.c \
         -L "$CARGO_TARGET_DIR/debug" -lvfsi_c -ldl -o "$work/vfsi-smoke"
+    cc -Wall -Wextra -Werror -I bindings/c/include bindings/c/tests/read-cache.c \
+        -L "$CARGO_TARGET_DIR/debug" -lvfsi_c -o "$work/read-cache"
+    python3 -c 'import sys; open(sys.argv[1], "wb").write(b"a" * 4096)' "$work/export/cfixture"
     mkdir "$work/export/git"
 fi
 python3 - "$work/export/data" <<'PY'
@@ -195,6 +200,11 @@ fi
 if [[ $mode == client-suites ]]; then
     for minor in 1 2; do
         start_server client-suites --rw --sec-type sys
+        # The cache suite exercises both minor versions on the same export.
+        if [[ $minor == 1 ]]; then
+            as_user env VFSI_NFS_SERVER=127.0.0.1:12049 VFSI_CACHE_EXPORT="$work/export" \
+                timeout -k 5 120 "$test_binary" --ignored --test-threads=1
+        fi
         for binary in "${@:14}"; do
             # This COPY suite always negotiates v4.2, regardless of VFSI_NFS_MINOR.
             if [[ $minor == 1 && ${binary##*/} == prr_rust20_round12-* ]]; then
@@ -265,6 +275,12 @@ if [[ $mode == copy-clients ]]; then
     minor=2
     endpoint=127.0.0.1:12049
     start_server initial --rw
+    store=$(as_user mktemp -d "$CARGO_TARGET_DIR/cache-test.XXXXXXXX")
+    as_user env LD_LIBRARY_PATH="$CARGO_TARGET_DIR/debug" "$work/read-cache" "$endpoint" "$store"
+    as_user rmdir "$store"
+    as_user env VFSI_NFS_SERVER="$endpoint" VFSI_NFS_MINOR="$minor" \
+        VFSI_NFS_REQUIRED=1 VFSI_CACHE_TEST_DISK="$CARGO_TARGET_DIR" "$python_test" -m pytest -q \
+        adapters/nfs4fs/tests/test_sparse_cache.py
     as_user env LD_LIBRARY_PATH="$CARGO_TARGET_DIR/debug" VFSI_REQUIRE_SERVER_COPY=1 \
         "$work/vfsi-smoke" --nfs "$endpoint" "$minor"
     as_user env VFSI_NFS_SERVER="$endpoint" VFSI_NFS_MINOR="$minor" \

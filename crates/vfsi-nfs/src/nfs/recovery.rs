@@ -251,6 +251,8 @@ impl NfsVecFs {
             recovery_in_progress: false,
             cwd,
             next_fd: 0,
+            #[cfg(all(feature = "cache", target_os = "linux"))]
+            cache: None,
             open_files: std::collections::HashMap::new(),
             open_object_ids: std::collections::HashMap::new(),
             object_refs_are_same_fh: false,
@@ -392,6 +394,7 @@ impl NfsVecFs {
                     replacement.open_files.insert(
                         *old_fd,
                         NfsOpenState {
+                            persistent: false,
                             fh,
                             stateid,
                             cur_offset: *offset,
@@ -425,6 +428,10 @@ impl NfsVecFs {
         // Publish pending lifecycle events with the new session; a failed
         // reopen must leave them in the old backend for delivery on unlock.
         replacement.pending_events = std::mem::take(&mut self.pending_events);
+        #[cfg(all(feature = "cache", target_os = "linux"))]
+        {
+            replacement.cache = self.cache.take();
+        }
         std::mem::swap(self, &mut replacement);
         // `replacement` now owns the dead session and its obsolete open
         // state. Do not turn successful recovery into several close/destroy
@@ -445,6 +452,10 @@ impl NfsVecFs {
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount_source {
             mount.check_credentials()?;
+        }
+        #[cfg(all(feature = "cache", target_os = "linux"))]
+        if let Some(cache) = &self.cache {
+            cache.engine.evict(None);
         }
         self.notify(NfsEvent::ReconnectStarted);
         let started = std::time::Instant::now();
