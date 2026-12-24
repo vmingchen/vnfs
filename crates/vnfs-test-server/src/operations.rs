@@ -1304,6 +1304,11 @@ pub struct Current {
 }
 
 impl Current {
+    pub fn saved_parent(&self) -> bool {
+        self.saved
+            .is_some_and(|(handle, _)| self.handle == Some(handle))
+    }
+
     pub fn new(minor: u32) -> Self {
         Self {
             minor,

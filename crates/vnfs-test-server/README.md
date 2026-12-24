@@ -151,6 +151,16 @@ CREATE and regular-file OPEN creation accept numeric ownership and timestamps
 with the requested mode. EXCLUSIVE4_1 accepts mode, size, and ownership.
 Use SETATTR to set timestamps after an exclusive create.
 
+For repeated exclusive creates in one directory, the server can prepare up
+to 32 unnamed files at a time. This lets the filesystem combine journal
+writes. Only OPENs with no explicit creation attributes that restore the same
+saved directory qualify. Persistent recovery, setgid directories and default
+ACLs disable preparation. Each OPEN still checks the destination name and
+verifier in order. If the parent change time differs across preparation, the
+server discards the prepared files. It also releases them before retrying a
+lookup, pin or link that failed for lack of descriptors, space or quota.
+Aborting a compound drops any unused unnamed files.
+
 The server syncs the exclusive-create verifier and initial attributes before
 linking each file. In NFSv4.1 and v4.2 compounds, consecutive exclusive
 creates can share a parent directory sync across handle navigation and

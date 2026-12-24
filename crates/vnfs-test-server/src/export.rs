@@ -49,11 +49,42 @@ type FileIdentity = [u8; ID_SIZE];
 #[derive(Default)]
 pub(crate) struct CreateSync {
     pub batch: bool,
+    // Only plan empty-attribute creates that restore the same parent.
+    pub future: Vec<[u8; 8]>,
+    prepared: std::collections::VecDeque<(Handle, [u8; 8], File)>,
     parents: HashMap<Handle, File>,
 }
 
 impl CreateSync {
+    pub fn can_prepare(&self) -> bool {
+        self.prepared.is_empty()
+    }
+
+    fn discard_prepared(&mut self) {
+        self.prepared.clear();
+        self.future.clear();
+    }
+
+    // Only retry operations that have no side effects on these errors.
+    // Never retry a failed sync or a successful publication.
+    fn with_headroom<T>(&mut self, mut op: impl FnMut() -> IoResult<T>) -> IoResult<T> {
+        match op() {
+            Err(error)
+                if !self.prepared.is_empty()
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(libc::EMFILE | libc::ENFILE | libc::ENOSPC | libc::EDQUOT)
+                    ) =>
+            {
+                self.discard_prepared();
+                op()
+            }
+            result => result,
+        }
+    }
+
     pub fn finish(&mut self) -> IoResult<()> {
+        self.discard_prepared();
         for (_, directory) in self.parents.drain() {
             directory.sync_all()?;
         }
@@ -1298,9 +1329,10 @@ impl Export {
         requested: [u32; 3],
         sync: &mut CreateSync,
     ) -> IoResult<(Handle, Option<File>, [u32; 3])> {
+        let name_c = component(name)?;
         let existing = |export: &mut Self| -> IoResult<(Handle, Option<File>, [u32; 3])> {
             // A fresh exclusive create normally misses. Avoid speculative stat.
-            let pin = open_component(export.directory(parent)?, &component(name)?)?;
+            let pin = open_component(export.directory(parent)?, &name_c)?;
             let handle = export.register_file(parent, pin)?;
             let node = export.node(handle)?;
             if node.kind.is_dir() {
@@ -1335,46 +1367,46 @@ impl Export {
             }
             Ok((handle, None, applied))
         };
-        match existing(self) {
-            result @ Ok(_) => return result,
+        match sync.with_headroom(|| existing(self)) {
+            result @ Ok(_) => {
+                // A replay consumes an OPEN without consuming an inode.
+                sync.discard_prepared();
+                return result;
+            }
             Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
             Err(error) => return Err(error),
         }
         self.ensure_handle_capacity()?;
-        let name_c = component(name)?;
         // Both O_TMPFILE and linkat route failures through creation_error,
         // which checks for a removed parent only on the error path.
-        let directory = self.directory(parent)?.as_raw_fd();
-        // Owner write permission lets us set the verifier before applying the
-        // requested mode and publishing the name.
-        // SAFETY: O_TMPFILE creates an unnamed inode in the pinned directory.
-        let file = owned(unsafe {
-            libc::openat(
-                directory,
-                c".".as_ptr(),
-                libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
-                0o600,
-            )
-        })
-        .map_err(|error| self.creation_error(parent, error))?;
-        let mut stored = [0; 20];
-        stored[..8].copy_from_slice(&verifier);
-        for (bytes, word) in stored[8..].as_chunks_mut::<4>().0.iter_mut().zip(requested) {
-            bytes.copy_from_slice(&word.to_be_bytes());
-        }
-        // SAFETY: The file and xattr name are live and stored is an initialized buffer.
-        checked(unsafe {
-            libc::fsetxattr(
-                file.as_raw_fd(),
-                EXCLUSIVE_VERIFIER.as_ptr(),
-                stored.as_ptr().cast(),
-                stored.len(),
-                0,
-            )
-        })?;
-        attrs.apply(&file, false)?;
-        file.sync_all()?;
+        let parent_file = self.directory(parent)?;
+        let directory = parent_file.as_raw_fd();
         let defer = sync.batch && self.recovery.is_none();
+        let parent_change = if (!sync.future.is_empty() || !sync.prepared.is_empty())
+            && requested == [0; 3]
+            && attrs.mode == (0o600 & !self.umask)
+        {
+            plain_parent_change(parent_file)
+        } else {
+            None
+        };
+        if parent_change.is_none() {
+            sync.discard_prepared();
+        }
+        let prepared = sync
+            .prepared
+            .pop_front()
+            .filter(|(dir, v, _)| *dir == parent && *v == verifier);
+        let file = if let Some((_, _, file)) = prepared {
+            file
+        } else {
+            sync.prepared.clear();
+            prepare_exclusive(directory, attrs, verifier, requested)
+                .map_err(|error| self.creation_error(parent, error))?
+        };
+        // Reserve the pin and sync descriptor for this OPEN before using
+        // any spare descriptors to prepare later operations.
+        let pin = sync.with_headroom(|| pin_open(&file))?;
         // Open before publication so failure cannot leave an unsynced name.
         // The final create can share a pending barrier even without a successor.
         let barrier = if sync.parents.contains_key(&parent) {
@@ -1389,7 +1421,31 @@ impl Export {
                 )
             })?)
         };
-        match link_file(&file, directory, &name_c) {
+        // The inodes remain anonymous. Give the filesystem an opportunity
+        // to commit several verifier writes together, but still sync and
+        // publish each file in order. On resource pressure, free the whole
+        // speculative group and leave later operations to run normally.
+        if defer && !sync.future.is_empty() {
+            let plain = CreationAttrs {
+                mode: attrs.mode,
+                ..CreationAttrs::default()
+            };
+            for &next in &sync.future {
+                let Ok(next_file) = prepare_exclusive(directory, plain, next, [0; 3]) else {
+                    sync.prepared.clear();
+                    break;
+                };
+                sync.prepared.push_back((parent, next, next_file));
+            }
+            // A transient setgid or default ACL change during preparation
+            // can affect a future inode even if removed before its OPEN.
+            if plain_parent_change(self.directory(parent)?) != parent_change {
+                sync.prepared.clear();
+            }
+        }
+        sync.future.clear();
+        file.sync_all()?;
+        match sync.with_headroom(|| link_file(&file, directory, &name_c)) {
             Ok(()) => {
                 if let Some(barrier) = barrier {
                     if defer {
@@ -1398,9 +1454,14 @@ impl Export {
                         barrier.sync_all()?;
                     }
                 }
-                Ok((self.register_created(parent, &file)?, Some(file), requested))
+                Ok((self.register_file(parent, pin)?, Some(file), requested))
             }
-            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => existing(self),
+            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
+                // Release the losing inode and its descriptors before replay.
+                sync.discard_prepared();
+                drop((file, pin, barrier));
+                existing(self)
+            }
             Err(error) => Err(self.creation_error(parent, error)),
         }
     }
@@ -3031,6 +3092,63 @@ impl Export {
     }
 }
 
+// Do not prepare or consume speculative inodes when the directory has
+// group or ACL inheritance. Any uncertainty falls back to ordinary create.
+fn plain_parent_change(parent: &File) -> Option<FileTime> {
+    let md = parent.metadata().ok()?;
+    if md.mode() & libc::S_ISGID != 0 {
+        return None;
+    }
+    let path = proc_fd_path(parent);
+    // SAFETY: Both strings are terminated. A zero-size query needs no buffer.
+    let size = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            c"system.posix_acl_default".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (size < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA))
+        .then_some((md.ctime(), md.ctime_nsec()))
+}
+
+fn prepare_exclusive(
+    directory: i32,
+    attrs: CreationAttrs<'_>,
+    verifier: [u8; 8],
+    requested: [u32; 3],
+) -> IoResult<File> {
+    // Owner write permission lets us set the verifier before applying the
+    // requested mode and publishing the name.
+    // SAFETY: O_TMPFILE creates an unnamed inode in the pinned directory.
+    let file = owned(unsafe {
+        libc::openat(
+            directory,
+            c".".as_ptr(),
+            libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+            0o600,
+        )
+    })?;
+    let mut stored = [0; 20];
+    stored[..8].copy_from_slice(&verifier);
+    for (bytes, word) in stored[8..].as_chunks_mut::<4>().0.iter_mut().zip(requested) {
+        bytes.copy_from_slice(&word.to_be_bytes());
+    }
+    // SAFETY: The file and xattr name are live and stored is an initialized buffer.
+    checked(unsafe {
+        libc::fsetxattr(
+            file.as_raw_fd(),
+            EXCLUSIVE_VERIFIER.as_ptr(),
+            stored.as_ptr().cast(),
+            stored.len(),
+            0,
+        )
+    })?;
+    attrs.apply(&file, false)?;
+    Ok(file)
+}
+
 fn is_unlinked(file: &File) -> bool {
     file.metadata().is_ok_and(|metadata| metadata.nlink() == 0)
 }
@@ -3684,6 +3802,116 @@ mod tests {
             .unwrap();
         assert!(created.is_none());
         assert!(sync.parents.is_empty());
+    }
+
+    #[test]
+    fn resource_pressure_releases_prepared_files_before_retry() {
+        let fixture = Fixture::new();
+        let mut sync = CreateSync::default();
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOSPC,
+            libc::EDQUOT,
+            libc::EIO,
+        ] {
+            let file = File::open(&fixture.0).unwrap();
+            let fd = file.as_raw_fd();
+            sync.prepared.push_back((ROOT, *b"verifier", file));
+            let mut attempts = 0;
+            let result = sync.with_headroom(|| {
+                attempts += 1;
+                Err::<(), _>(io::Error::from_raw_os_error(code))
+            });
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+            if code == libc::EIO {
+                assert_eq!(attempts, 1);
+                assert_eq!(sync.prepared[0].2.as_raw_fd(), fd);
+            } else {
+                assert_eq!(attempts, 2);
+                assert!(sync.prepared.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_verifiers_stay_private_until_their_open() {
+        let fixture = Fixture::new();
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let mut sync = CreateSync {
+            batch: true,
+            future: vec![*b"verifier", *b"unused!!"],
+            ..CreateSync::default()
+        };
+        let attrs = CreationAttrs {
+            mode: 0o600,
+            ..CreationAttrs::default()
+        };
+        export
+            .create_exclusive(ROOT, b"a", attrs, *b"original", [0; 3], &mut sync)
+            .unwrap();
+        assert_eq!(sync.prepared.len(), 2);
+        let inode = sync.prepared[0].2.metadata().unwrap();
+        assert_eq!(inode.nlink(), 0);
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 1);
+        let (_, created, _) = export
+            .create_exclusive(ROOT, b"b", attrs, *b"verifier", [0; 3], &mut sync)
+            .unwrap();
+        assert_eq!(created.unwrap().metadata().unwrap().ino(), inode.ino());
+        assert_eq!(sync.prepared.len(), 1);
+        // Simulate an error before the next OPEN. Only the successful prefix
+        // can be visible, and its verifier must survive a restart.
+        sync.finish().unwrap();
+        assert!(sync.prepared.is_empty());
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 2);
+        let mut reopened = Export::open(&fixture.0, true).unwrap();
+        let (_, created, _) = reopened
+            .create_exclusive(ROOT, b"b", attrs, *b"verifier", [0; 3], &mut sync)
+            .unwrap();
+        assert!(created.is_none());
+    }
+
+    #[test]
+    fn prepared_create_respects_replacement_and_inheritance_changes() {
+        let fixture = Fixture::new();
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let mut sync = CreateSync {
+            batch: true,
+            future: vec![*b"verifier", *b"lastfile"],
+            ..CreateSync::default()
+        };
+        let attrs = CreationAttrs {
+            mode: 0o600,
+            ..CreationAttrs::default()
+        };
+        export
+            .create_exclusive(ROOT, b"a", attrs, *b"original", [0; 3], &mut sync)
+            .unwrap();
+        let pin = sync.prepared[0].2.try_clone().unwrap();
+        std::fs::set_permissions(&fixture.0, std::fs::Permissions::from_mode(0o2700)).unwrap();
+        export
+            .create_exclusive(ROOT, b"b", attrs, *b"verifier", [0; 3], &mut sync)
+            .unwrap();
+        assert_eq!(pin.metadata().unwrap().nlink(), 0);
+        assert!(sync.prepared.is_empty());
+        sync.finish().unwrap();
+
+        std::fs::set_permissions(&fixture.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        sync.future.push(*b"lastfile");
+        export
+            .create_exclusive(ROOT, b"c", attrs, *b"another!", [0; 3], &mut sync)
+            .unwrap();
+        assert_eq!(sync.prepared.len(), 1);
+        std::fs::write(fixture.0.join("d"), b"winner").unwrap();
+        assert_eq!(
+            export
+                .create_exclusive(ROOT, b"d", attrs, *b"lastfile", [0; 3], &mut sync)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EEXIST)
+        );
+        sync.finish().unwrap();
+        assert_eq!(std::fs::read(fixture.0.join("d")).unwrap(), b"winner");
     }
 
     #[test]

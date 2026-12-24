@@ -864,6 +864,30 @@ unsafe fn exclusive_create(op: &nfs_argop4) -> bool {
     }
 }
 
+// SAFETY: The caller supplies live decoded operations.
+#[allow(non_upper_case_globals)]
+unsafe fn plain_verifier(op: &nfs_argop4) -> Option<[u8; 8]> {
+    // SAFETY: Check each discriminant before accessing a union member.
+    unsafe {
+        if !exclusive_create(op) {
+            return None;
+        }
+        let how = &op.nfs_argop4_u.opopen.openhow.openflag4_u.how;
+        let verifier = match how.mode {
+            createmode4_EXCLUSIVE4 => how.createhow4_u.createverf,
+            createmode4_EXCLUSIVE4_1 => {
+                let create = &how.createhow4_u.ch_createboth;
+                if create.cva_attrs.attrmask.map != [0; 3] {
+                    return None;
+                }
+                create.cva_verf
+            }
+            _ => return None,
+        };
+        Some(verifier.map(|byte| byte.to_ne_bytes()[0]))
+    }
+}
+
 #[allow(non_upper_case_globals)]
 unsafe fn sequence_compound(
     req: *mut svc_req,
@@ -1036,6 +1060,32 @@ unsafe fn sequence_compound(
                                 tail.iter().find(|next| !handle_navigation(next.argop))
                             })
                             .is_some_and(|next| exclusive_create(next));
+                        if current.create_sync.batch
+                            && current.saved_parent()
+                            && current.create_sync.can_prepare()
+                            && plain_verifier(op).is_some()
+                        {
+                            // GETFH, RESTOREFH, OPEN keeps selecting this saved parent.
+                            current.create_sync.future.clear();
+                            // Keep descriptor pressure bounded even on long compounds.
+                            const WINDOW: usize = 32;
+                            for group in prefix[position..]
+                                .as_chunks::<3>()
+                                .0
+                                .iter()
+                                .take(WINDOW - 1)
+                            {
+                                if group[0].argop != nfs_opnum4_NFS4_OP_GETFH
+                                    || group[1].argop != nfs_opnum4_NFS4_OP_RESTOREFH
+                                {
+                                    break;
+                                }
+                                let Some(verifier) = plain_verifier(&group[2]) else {
+                                    break;
+                                };
+                                current.create_sync.future.push(verifier);
+                            }
+                        }
                     } else if !handle_navigation(op.argop) {
                         finish_creates_or_stop(&mut current);
                     }
