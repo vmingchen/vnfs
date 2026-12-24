@@ -650,6 +650,7 @@ def test_walk_pruning_defers_child_listing(tmp_path, monkeypatch):
     path, dirs, files = next(iterator)
     assert path == root
     assert dirs == ["blocked"]
+    assert files == []
     dirs.clear()
     assert list(iterator) == []
     assert visited == [root]

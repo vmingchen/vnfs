@@ -38,12 +38,15 @@ def inventory(folder, package, revision):
             variants.add("source")
             continue
         with zipfile.ZipFile(path) as wheel:
+            names = wheel.namelist()
+            if len(names) != len(set(names)):
+                raise ValueError("duplicate wheel member in " + name)
             metadata = wheel.read(f"{prefix}-{match[1]}.dist-info/WHEEL").decode()
             if re.findall(r"^Tag: (.+)$", metadata, re.MULTILINE) != [match[2][1:-4]]:
                 raise ValueError("wheel metadata tag does not match filename")
             native = {
                 item: digest(wheel.read(item))
-                for item in wheel.namelist()
+                for item in names
                 if re.search(r"\.so(?:\.|$)", item)
             }
         if package == "vfsi-fsspec":
@@ -92,6 +95,8 @@ def reconcile(record, urls):
 
 def verify_index(record, url):
     for attempt in range(6):
+        if attempt:
+            time.sleep(5)
         try:
             with urllib.request.urlopen(url, timeout=30) as response:
                 reconcile(record, json.load(response)["urls"])
@@ -101,7 +106,6 @@ def verify_index(record, url):
                 raise
         except (LookupError, urllib.error.URLError, TimeoutError):
             pass
-        time.sleep(5)
     raise SystemExit("index verification incomplete")
 
 

@@ -4,6 +4,7 @@ import os
 import runpy
 import tempfile
 import unittest
+import urllib.error
 import zipfile
 from contextlib import chdir
 from pathlib import Path
@@ -44,6 +45,28 @@ class Release(unittest.TestCase):
         wheel("nfs4fs-1.2.3", tag + ".any")
         with self.assertRaises(ValueError):
             gate["inventory"](Path("dist"), "nfs4fs", "test")
+
+    def test_duplicate_wheel_members_are_rejected(self):
+        Path("dist/vfsi_fsspec-1.2.3.tar.gz").touch()
+        path = wheel("vfsi_fsspec-1.2.3", "py3-none-any")
+        with zipfile.ZipFile(path, "a") as archive:
+            archive.writestr("vfsi_fsspec/__init__.py", "first")
+            with self.assertWarns(UserWarning):
+                archive.writestr("vfsi_fsspec/__init__.py", "second")
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            gate["inventory"](Path("dist"), "vfsi-fsspec", "test")
+
+    def test_index_sleeps_only_between_attempts(self):
+        with (
+            patch(
+                "urllib.request.urlopen", side_effect=urllib.error.URLError("offline")
+            ) as fetch,
+            patch("time.sleep") as sleep,
+            self.assertRaisesRegex(SystemExit, "incomplete"),
+        ):
+            gate["verify_index"]({}, "https://example.invalid/")
+        self.assertEqual(fetch.call_count, 6)
+        self.assertEqual(sleep.call_count, 5)
 
     def test_approval(self):
         revision = "1" * 40
