@@ -768,11 +768,28 @@ fn delay_operation(operation: nfs_opnum4, delay: std::time::Duration) {
 }
 
 fn operation_fault(operation: nfs_opnum4) -> Option<nfsstat4> {
+    apply_fault(operation).0
+}
+
+fn compound_fault(
+    current: &mut operations::Current,
+    previous: nfs_opnum4,
+    operation: nfs_opnum4,
+) -> Option<nfsstat4> {
+    let (failure, delayed) = apply_fault(operation);
+    // Delayed GETATTR must see changes made during the injected pause.
+    current.after_lookup = operation == nfs_opnum4_NFS4_OP_GETATTR
+        && previous == nfs_opnum4_NFS4_OP_LOOKUP
+        && !delayed;
+    failure
+}
+
+fn apply_fault(operation: nfs_opnum4) -> (Option<nfsstat4>, bool) {
     let (failure, delay) = operation_faults(operation);
     if let Some(delay) = delay {
         delay_operation(operation, delay);
     }
-    failure
+    (failure, delay.is_some())
 }
 
 unsafe fn drop_operation_reply(req: *mut svc_req, op: nfs_opnum4, cached: bool) {
@@ -1329,7 +1346,9 @@ unsafe fn sequence_compound(
                                 exclusive = Some(export.write().unwrap());
                             }
                             result
-                        } else if let Some(status) = operation_fault(op.argop) {
+                        } else if let Some(status) =
+                            compound_fault(&mut current, ops[position - 1].argop, op.argop)
+                        {
                             faults::reject(op, status, &mut body)
                         } else if op.argop == nfs_opnum4_NFS4_OP_COPY {
                             operations::execute_copy(

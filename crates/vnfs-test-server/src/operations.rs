@@ -234,6 +234,113 @@ fn check_readable_attrs(bitmap: bitmap4, minor: u32) -> Result<(), nfsstat4> {
     Ok(())
 }
 
+fn file_kind(mode: u32) -> u32 {
+    match mode & libc::S_IFMT {
+        libc::S_IFDIR => nfs_ftype4_NF4DIR,
+        libc::S_IFLNK => nfs_ftype4_NF4LNK,
+        libc::S_IFCHR => nfs_ftype4_NF4CHR,
+        libc::S_IFBLK => nfs_ftype4_NF4BLK,
+        libc::S_IFIFO => nfs_ftype4_NF4FIFO,
+        libc::S_IFSOCK => nfs_ftype4_NF4SOCK,
+        _ => nfs_ftype4_NF4REG,
+    }
+}
+
+// These attributes need only a single no-follow stat. Keep the subset in
+// wire order and leave ACLs, file handles and delegated fields to attrs().
+fn basic_request(requested: bitmap4) -> bool {
+    let available = mask(
+        [
+            FATTR4_TYPE,
+            FATTR4_SIZE,
+            FATTR4_FSID,
+            FATTR4_RDATTR_ERROR,
+            FATTR4_FILEID,
+            FATTR4_MODE,
+            FATTR4_NUMLINKS,
+            FATTR4_MOUNTED_ON_FILEID,
+        ]
+        .into_iter(),
+    );
+    requested
+        .map
+        .into_iter()
+        .zip(available)
+        .all(|(asked, allowed)| asked & !allowed == 0)
+}
+
+struct BasicAttrs {
+    mode: u32,
+    size: u64,
+    fsid: (u64, u64),
+    inode: u64,
+    links: u32,
+}
+
+impl BasicAttrs {
+    fn encode(&self, out: &mut Words, requested: bitmap4) {
+        out.bitmap(requested.map);
+        let offset = out.0.len();
+        out.word(0);
+        if requests(requested, FATTR4_TYPE) {
+            out.word(file_kind(self.mode));
+        }
+        if requests(requested, FATTR4_SIZE) {
+            out.wide(self.size);
+        }
+        if requests(requested, FATTR4_FSID) {
+            encode_fsid(out, self.fsid, None);
+        }
+        if requests(requested, FATTR4_RDATTR_ERROR) {
+            out.word(nfsstat4_NFS4_OK);
+        }
+        if requests(requested, FATTR4_FILEID) {
+            out.wide(self.inode);
+        }
+        if requests(requested, FATTR4_MODE) {
+            out.word(self.mode & 0o7777);
+        }
+        if requests(requested, FATTR4_NUMLINKS) {
+            out.word(self.links);
+        }
+        if requests(requested, FATTR4_MOUNTED_ON_FILEID) {
+            out.wide(self.inode);
+        }
+        let size = (out.0.len() - offset - 4) as u32;
+        out.0[offset..offset + 4].copy_from_slice(&size.to_be_bytes());
+    }
+
+    fn child(
+        directory_fd: std::os::fd::RawFd,
+        name: &CStr,
+        device: u64,
+        fsid: (u64, u64),
+    ) -> Option<Self> {
+        let mut stat = std::mem::MaybeUninit::uninit();
+        // SAFETY: The directory and terminated dirent name are live, and
+        // fstatat initializes the stat buffer on success.
+        let st = unsafe {
+            if libc::fstatat(
+                directory_fd,
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+            ) != 0
+            {
+                return None;
+            }
+            stat.assume_init()
+        };
+        (st.st_dev == device).then_some(Self {
+            mode: st.st_mode,
+            size: st.st_size as u64,
+            fsid,
+            inode: st.st_ino,
+            links: st.st_nlink as u32,
+        })
+    }
+}
+
 fn attrs(
     out: &mut Words,
     meta: &Metadata,
@@ -340,15 +447,7 @@ fn attribute_values(
                 EXCLUSIVE_CREATE_ATTRS,
                 features.posix_acl,
             ))),
-            FATTR4_TYPE => values.word(match meta.mode() & libc::S_IFMT {
-                libc::S_IFDIR => nfs_ftype4_NF4DIR,
-                libc::S_IFLNK => nfs_ftype4_NF4LNK,
-                libc::S_IFCHR => nfs_ftype4_NF4CHR,
-                libc::S_IFBLK => nfs_ftype4_NF4BLK,
-                libc::S_IFIFO => nfs_ftype4_NF4FIFO,
-                libc::S_IFSOCK => nfs_ftype4_NF4SOCK,
-                _ => nfs_ftype4_NF4REG,
-            }),
+            FATTR4_TYPE => values.word(file_kind(meta.mode())),
             FATTR4_FH_EXPIRE_TYPE => values.word(
                 if handle[24..28] == [0xff; 4] || handle[52..] == [0xff; 4] {
                     FH4_VOLATILE_ANY
@@ -615,7 +714,22 @@ fn readdir(
     };
     let needs_attrs = features.referrals
         || readable_attributes(features).any(|attr| requests(request.attr_request, attr));
-    let mut entries = DirectoryStream::open(file, offset).map_err(status)?;
+    let basic = needs_attrs && !features.referrals && basic_request(request.attr_request);
+    let fsid = export.filesystem_id(metadata.dev());
+    let directory_fd = file.as_raw_fd();
+    // Reopen even on a hit to recheck permission. Only reuse buffered
+    // names, never child attributes, and only on an unchanged directory.
+    let fresh = DirectoryStream::open(file, offset).map_err(status)?;
+    let change = (metadata.ctime(), metadata.ctime_nsec());
+    let cached = export.continuation.get_mut().unwrap().take().filter(|c| {
+        basic
+            && request.cookie != 0
+            && c.handle == handle
+            && c.cookie == request.cookie
+            && c.change == change
+    });
+    let mut entries = cached.map_or(fresh, |c| c.stream);
+    let mut cookie = request.cookie;
     out.0.extend(verifier);
     let mut eof = true;
     let mut entry = Words::default();
@@ -626,7 +740,7 @@ fn readdir(
         inode,
         kind,
         name,
-    }) = entries.next().map_err(status)?
+    }) = entries.peek().map_err(status)?
     {
         if count == export.readdir_max_entries {
             eof = false;
@@ -636,13 +750,15 @@ fn readdir(
         entry.0.clear();
         entry.word(1);
         entry.wide(offset + 3);
-        entry.opaque(name);
+        entry.opaque(name.to_bytes());
         // dircount covers the cookie and name, excluding the list marker.
         let directory_bytes = entry.0.len() - 4;
-        if needs_attrs {
+        if basic && let Some(info) = BasicAttrs::child(directory_fd, name, metadata.dev(), fsid) {
+            info.encode(&mut entry, requested);
+        } else if needs_attrs {
             match export.directory_entry(
                 handle,
-                name,
+                name.to_bytes(),
                 handles,
                 requested,
                 features.referrals && asks_referral_location(requested),
@@ -689,7 +805,10 @@ fn readdir(
                         ..features
                     },
                 ),
-                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => continue,
+                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
+                    entries.advance();
+                    continue;
+                }
                 Err(error) => {
                     // A readable directory can expose its native entries even if
                     // search permission prevents looking up a child.
@@ -720,8 +839,18 @@ fn readdir(
             break;
         }
         out.0.extend_from_slice(&entry.0);
+        entries.advance();
+        cookie = offset + 3;
         dir_bytes += directory_bytes;
         count += 1;
+    }
+    if basic && !eof {
+        *export.continuation.get_mut().unwrap() = Some(crate::export::Continuation {
+            handle,
+            cookie,
+            change,
+            stream: entries,
+        });
     }
     out.word(0);
     out.word(u32::from(eof));
@@ -1291,6 +1420,7 @@ pub(crate) fn status(error: io::Error) -> nfsstat4 {
 
 #[derive(Default)]
 pub struct Current {
+    pub after_lookup: bool,
     pub create_sync: crate::export::CreateSync,
     pub handle: Option<Handle>,
     minor: u32,
@@ -1372,7 +1502,14 @@ impl Current {
             out.opaque(&[]);
             return Ok(());
         }
-        let (file, metadata) = export.attributes(handle).map_err(status)?;
+        let (file, metadata) = if self.after_lookup
+            && !export.has_delegations()
+            && let Some(attrs) = export.lookup_attributes(handle)
+        {
+            attrs
+        } else {
+            export.attributes(handle).map_err(status)?
+        };
         if export.referrals && referral::is_marker(&metadata) {
             let location = if asks_referral_location(requested) {
                 export.referral_location(file)
@@ -1390,6 +1527,20 @@ impl Current {
                 mounted_on_fileid,
                 export.filesystem_id(metadata.dev()),
             );
+        }
+        if delegated.is_none()
+            && !requests(requested, FATTR4_MOUNTED_ON_FILEID)
+            && basic_request(requested)
+        {
+            BasicAttrs {
+                mode: metadata.mode(),
+                size: metadata.len(),
+                fsid: export.filesystem_id(metadata.dev()),
+                inode: metadata.ino(),
+                links: metadata.nlink() as u32,
+            }
+            .encode(out, requested);
+            return Ok(());
         }
         let filesystem = filesystem_attrs(file, requested)?;
         let acl = posix_acl::read_requested(file, &metadata, requested, export.posix_acl)
@@ -3755,5 +3906,137 @@ fn map_link_and_descriptor_limits_to_nfs_status() {
         (libc::EIO, nfsstat4_NFS4ERR_IO),
     ] {
         assert_eq!(status(io::Error::from_raw_os_error(errno)), expected);
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    use crate::export::tests::Fixture;
+
+    fn page(export: &mut Export, request: READDIR4args, fast: bool) -> Vec<u8> {
+        let current = Current::new(2);
+        let mut features = current.attribute_features(export);
+        // Referral detection forces the full descriptor-based path for
+        // ordinary entries too, giving a reference encoding for comparison.
+        features.referrals = !fast;
+        let mut out = Words::default();
+        readdir(export, ROOT, request, &mut out, 4096, features).unwrap();
+        out.0
+    }
+
+    fn request(map: [u32; 3]) -> READDIR4args {
+        READDIR4args {
+            cookie: 0,
+            cookieverf: [0; 8],
+            dircount: 0,
+            maxcount: 4096,
+            attr_request: bitmap4 {
+                bitmap4_len: 3,
+                map,
+            },
+        }
+    }
+
+    #[test]
+    fn basic_readdir_matches_full_encoding_without_following_symlinks() {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.0.join("file"), b"contents").unwrap();
+        std::os::unix::fs::symlink("file", fixture.0.join("link")).unwrap();
+        std::fs::create_dir(fixture.0.join("dir")).unwrap();
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let fields = [
+            FATTR4_TYPE,
+            FATTR4_SIZE,
+            FATTR4_FSID,
+            FATTR4_RDATTR_ERROR,
+            FATTR4_FILEID,
+            FATTR4_MODE,
+            FATTR4_NUMLINKS,
+            FATTR4_MOUNTED_ON_FILEID,
+        ];
+        for bits in 1..(1 << fields.len()) {
+            let req = request(mask(
+                fields
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, f)| (bits & (1 << i) != 0).then_some(f)),
+            ));
+            assert!(basic_request(req.attr_request));
+            assert_eq!(
+                page(&mut export, req, true),
+                page(&mut export, req, false),
+                "subset {bits}"
+            );
+        }
+        for extra in [
+            FATTR4_FILEHANDLE,
+            FATTR4_ACL,
+            FATTR4_NAMED_ATTR,
+            FATTR4_CHANGE,
+        ] {
+            assert!(!basic_request(
+                request(mask([FATTR4_TYPE, extra].into_iter())).attr_request
+            ));
+        }
+    }
+
+    #[test]
+    fn continuation_resumes_at_first_unreturned_name_and_restats_children() {
+        let fixture = Fixture::new();
+        let names = ["one", "two", "three"];
+        for name in names {
+            std::fs::write(fixture.0.join(name), b"a").unwrap();
+        }
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        export.readdir_max_entries = 1;
+        let mut req = request(mask([FATTR4_TYPE, FATTR4_SIZE, FATTR4_MODE].into_iter()));
+        let mut reference_export = Export::open(&fixture.0, true).unwrap();
+        reference_export.readdir_max_entries = 1;
+        reference_export.readdir_verifier = crate::export::ReaddirVerifier::None;
+        export.readdir_verifier = crate::export::ReaddirVerifier::None;
+        for i in 0..3 {
+            if i > 0 {
+                assert!(export.continuation.get_mut().unwrap().is_some());
+            }
+            let reference = page(&mut reference_export, req, false);
+            let actual = page(&mut export, req, true);
+            assert_eq!(actual, reference);
+            assert_eq!(actual.last(), Some(&u8::from(i == 2)));
+            req.cookie = u64::from_be_bytes(actual[12..20].try_into().unwrap());
+            for name in names {
+                std::fs::write(fixture.0.join(name), vec![1; i + 3]).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn getattr_refreshes_after_an_external_write_and_a_new_lookup() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("file");
+        std::fs::write(&path, b"a").unwrap();
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let handle = export.lookup(ROOT, b"file").unwrap();
+        let size = |export: &Export, after_lookup| {
+            let mut current = Current::new(2);
+            current.after_lookup = after_lookup;
+            let mut out = Words::default();
+            current
+                .getattr(
+                    export,
+                    handle,
+                    request(mask([FATTR4_SIZE].into_iter())).attr_request,
+                    None,
+                    &mut out,
+                )
+                .unwrap();
+            u64::from_be_bytes(out.0[12..].try_into().unwrap())
+        };
+        assert_eq!(size(&export, true), 1);
+        std::fs::write(&path, b"longer").unwrap();
+        assert_eq!(size(&export, false), 6);
+        std::fs::write(&path, b"new").unwrap();
+        assert_eq!(export.lookup(ROOT, b"file").unwrap(), handle);
+        assert_eq!(size(&export, true), 3);
     }
 }

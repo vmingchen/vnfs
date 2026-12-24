@@ -348,10 +348,28 @@ pub(crate) struct Dirent<'a> {
     pub offset: u64,
     pub inode: u64,
     pub kind: u8,
-    pub name: &'a [u8],
+    pub name: &'a CStr,
 }
 
-pub struct DirectoryStream(NonNull<libc::DIR>);
+pub struct DirectoryStream {
+    stream: NonNull<libc::DIR>,
+    // Owned by libc until the next readdir or closedir. A page can end
+    // before we have space to return the entry we just examined.
+    pending: Option<NonNull<libc::dirent>>,
+}
+
+// SAFETY: The stream owns its DIR, has no thread affinity on Linux and
+// requires exclusive access for readdir. No borrowed dirent can outlive it.
+unsafe impl Send for DirectoryStream {}
+
+// One continuation per export bounds descriptor and buffer use. A miss
+// always resumes from the client's cookie using a fresh directory stream.
+pub(crate) struct Continuation {
+    pub handle: Handle,
+    pub cookie: u64,
+    pub change: FileTime,
+    pub stream: DirectoryStream,
+}
 
 impl DirectoryStream {
     pub fn open(directory: &File, offset: libc::off_t) -> IoResult<Self> {
@@ -374,33 +392,61 @@ impl DirectoryStream {
             let stream = NonNull::new(libc::fdopendir(file.as_raw_fd()))
                 .ok_or_else(io::Error::last_os_error)?;
             let _ = file.into_raw_fd();
-            Ok(Self(stream))
+            Ok(Self {
+                stream,
+                pending: None,
+            })
         }
     }
 
     pub(crate) fn next(&mut self) -> IoResult<Option<Dirent<'_>>> {
-        // SAFETY: We own the stream. readdir supplies a terminated name valid
-        // until the next call, so the returned borrow is tied to &mut self.
+        self.read_entry(false)
+    }
+
+    pub(crate) fn advance(&mut self) {
+        self.pending = None;
+    }
+
+    pub(crate) fn peek(&mut self) -> IoResult<Option<Dirent<'_>>> {
+        self.read_entry(true)
+    }
+
+    fn read_entry(&mut self, keep_pending: bool) -> IoResult<Option<Dirent<'_>>> {
+        // SAFETY: The stream is uniquely owned and never repositioned.
+        // A pending pointer stays valid until the next readdir, which
+        // cannot run while the returned name borrows this stream.
         unsafe {
             loop {
-                let errno = libc::__errno_location();
-                *errno = 0;
-                let Some(entry) = libc::readdir(self.0.as_ptr()).as_ref() else {
-                    return if *errno == 0 {
-                        Ok(None)
-                    } else {
-                        Err(io::Error::last_os_error())
+                let raw = if let Some(entry) = self.pending.take() {
+                    entry
+                } else {
+                    let errno = libc::__errno_location();
+                    *errno = 0;
+                    let Some(entry) = NonNull::new(libc::readdir(self.stream.as_ptr())) else {
+                        return if *errno == 0 {
+                            Ok(None)
+                        } else {
+                            Err(io::Error::last_os_error())
+                        };
                     };
+                    entry
                 };
-                let name = std::ffi::CStr::from_ptr(entry.d_name.as_ptr()).to_bytes();
-                if name == b"." || name == b".." {
+                // d_reclen may be smaller than sizeof(dirent). Read only
+                // the fixed header and the actual NUL-terminated name.
+                let entry = raw.as_ptr();
+                let name = CStr::from_ptr((&raw const (*entry).d_name).cast());
+                if name == c"." || name == c".." {
                     continue;
                 }
-                let offset = u64::try_from(entry.d_off).map_err(io::Error::other)?;
+                if name.is_empty() || name.to_bytes().contains(&b'/') {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                let offset = u64::try_from((*entry).d_off).map_err(io::Error::other)?;
+                self.pending = keep_pending.then_some(raw);
                 return Ok(Some(Dirent {
                     offset,
-                    inode: entry.d_ino,
-                    kind: entry.d_type,
+                    inode: (*entry).d_ino,
+                    kind: (*entry).d_type,
                     name,
                 }));
             }
@@ -411,7 +457,7 @@ impl DirectoryStream {
 impl Drop for DirectoryStream {
     fn drop(&mut self) {
         // SAFETY: This is the unique owner of the directory stream.
-        unsafe { libc::closedir(self.0.as_ptr()) };
+        unsafe { libc::closedir(self.stream.as_ptr()) };
     }
 }
 
@@ -495,6 +541,7 @@ pub struct Export {
     pub xattrs_supported: bool,
     pub write_verifier: [u8; 8],
     pub readdir_verifier: ReaddirVerifier,
+    pub(crate) continuation: Mutex<Option<Continuation>>,
     pub readdir_reply_bytes: usize,
     pub readdir_max_entries: usize,
     pub attribute_cache_ttl: Duration,
@@ -580,6 +627,7 @@ impl Export {
             xattrs_supported,
             write_verifier,
             readdir_verifier: ReaddirVerifier::default(),
+            continuation: Mutex::new(None),
             readdir_reply_bytes: READDIR_REPLY_BYTES,
             readdir_max_entries: READDIR_MAX_ENTRIES,
             attribute_cache_ttl: Duration::from_secs(ATTRIBUTE_CACHE_SECONDS.into()),
@@ -891,7 +939,7 @@ impl Export {
         let name = path.file_name()?.as_bytes();
         let mut entries = DirectoryStream::open(self.objects.file(&parent.object).ok()?, 0).ok()?;
         while let Some(entry) = entries.next().ok()? {
-            if entry.name == name {
+            if entry.name.to_bytes() == name {
                 return Some(entry.inode);
             }
         }
@@ -1041,6 +1089,16 @@ impl Export {
         } else {
             Err(io::Error::from_raw_os_error(libc::EXDEV))
         }
+    }
+
+    // LOOKUP always refreshed last_attrs from the live name or a newly
+    // pinned descriptor. Only its immediate GETATTR may reuse that observation
+    // under the same exclusive export lock.
+    pub fn lookup_attributes(&self, handle: Handle) -> Option<(&File, Metadata)> {
+        let node = self.nodes.get(&handle)?;
+        let last = node.cache.last_attrs.lock().unwrap();
+        let (_, metadata) = last.as_ref()?;
+        Some((self.objects.file(&node.object).ok()?, metadata.clone()))
     }
 
     pub fn attributes(&self, handle: Handle) -> IoResult<(&File, Metadata)> {
@@ -1243,6 +1301,10 @@ impl Export {
     }
 
     fn evict_handle(&mut self, handle: Handle) {
+        let continuation = self.continuation.get_mut().unwrap();
+        if continuation.as_ref().is_some_and(|c| c.handle == handle) {
+            *continuation = None;
+        }
         let node = self.nodes.remove(&handle).unwrap();
         let device = u64::from_be_bytes(node.identity[..8].try_into().unwrap());
         let inode = u64::from_be_bytes(node.identity[8..16].try_into().unwrap());
@@ -1259,8 +1321,7 @@ impl Export {
                 path.pop();
                 continue;
             };
-            let name = component(name)?;
-            let file = match open_component(directory, &name) {
+            let file = match open_component(directory, name) {
                 Ok(file) => file,
                 Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::EACCES)) => {
                     continue;
@@ -3433,13 +3494,13 @@ fn link_file(source: &File, target: libc::c_int, name: &std::ffi::CStr) -> IoRes
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    struct Fixture(std::path::PathBuf);
+    pub(crate) struct Fixture(pub(crate) std::path::PathBuf);
 
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let mut path = *b"/tmp/vnfs-export-test.XXXXXX\0";
             // SAFETY: mkdtemp has a mutable, terminated template with six placeholders.
             let result = unsafe { libc::mkdtemp(path.as_mut_ptr().cast()) };
@@ -3452,6 +3513,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn next_consumes_the_peeked_directory_entry_once() {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.0.join("only"), b"").unwrap();
+        let directory = File::open(&fixture.0).unwrap();
+        let mut stream = DirectoryStream::open(&directory, 0).unwrap();
+        let offset = stream.peek().unwrap().unwrap().offset;
+        assert_eq!(stream.peek().unwrap().unwrap().offset, offset);
+        let entry = stream.next().unwrap().unwrap();
+        assert_eq!(entry.name, c"only");
+        assert_eq!(entry.offset, offset);
+        assert!(stream.next().unwrap().is_none());
     }
 
     #[test]
