@@ -459,6 +459,9 @@ pub struct Export {
     next_handle: Handle,
     identities: HashMap<(u64, u64), Handle>,
     opens: HashMap<StateKey, OpenFile>,
+    // Share reservations and owner upgrades only interact on the same file.
+    // Keep keys here so downgrades and reopens update one authoritative state.
+    open_keys: HashMap<Handle, Vec<StateKey>>,
     locks: HashMap<StateKey, LockState>,
     lock_waiters: Vec<LockWaiter>,
     pub layouts: crate::pnfs::Layouts,
@@ -546,6 +549,7 @@ impl Export {
             objects,
             identities: HashMap::from([((metadata.dev(), metadata.ino()), ROOT)]),
             opens: HashMap::new(),
+            open_keys: HashMap::new(),
             locks: HashMap::new(),
             lock_waiters: Vec::new(),
             layouts: crate::pnfs::Layouts::default(),
@@ -1216,7 +1220,7 @@ impl Export {
         }
         let mut pinned = HashSet::from([ROOT]);
         pinned.extend(self.nodes.values().map(|node| node.parent));
-        pinned.extend(self.opens.values().map(|state| state.handle));
+        pinned.extend(self.open_keys.keys().copied());
         pinned.extend(self.delegations.keys().copied());
         pinned.extend(self.layouts.pinned());
         let mut scannable = HashMap::new();
@@ -1743,8 +1747,15 @@ impl Export {
     }
 
     fn has_file_state(&self, handle: Handle) -> bool {
-        self.delegations.contains_key(&handle)
-            || self.opens.values().any(|open| open.handle == handle)
+        self.delegations.contains_key(&handle) || self.open_keys.contains_key(&handle)
+    }
+
+    fn opens_for(&self, handle: Handle) -> impl Iterator<Item = (StateKey, &OpenFile)> {
+        self.open_keys
+            .get(&handle)
+            .into_iter()
+            .flatten()
+            .map(|key| (*key, &self.opens[key]))
     }
 
     fn forget_unlinked(&mut self, handle: Handle) {
@@ -1801,9 +1812,11 @@ impl Export {
         let file = Arc::new(file);
         let read = (share.access & 1 != 0).then(|| Arc::clone(&file));
         let write = (share.access & 2 != 0).then_some(file);
-        if let Some((key, state)) = self.opens.iter_mut().find(|(_, state)| {
-            state.client == client && state.handle == handle && state.owner.as_ref() == owner
-        }) {
+        let existing = self.opens_for(handle).find_map(|(key, state)| {
+            (state.client == client && state.owner.as_ref() == owner).then_some(key)
+        });
+        if let Some(key) = existing {
+            let state = self.opens.get_mut(&key).unwrap();
             if read.is_some() {
                 state.read = read;
             }
@@ -1812,7 +1825,7 @@ impl Export {
             }
             state.shares |= shares;
             state.sequence = state.sequence.wrapping_add(1).max(1);
-            return Ok((*key, state.sequence));
+            return Ok((key, state.sequence));
         }
 
         let limit = self.max_open_states_per_client as usize;
@@ -1832,6 +1845,7 @@ impl Export {
         let mut key = [0; 12];
         key[..8].copy_from_slice(&client.to_be_bytes());
         key[8..].copy_from_slice(&self.open_counter.to_be_bytes());
+        self.open_keys.entry(handle).or_default().push(key);
         self.opens.insert(
             key,
             OpenFile {
@@ -1936,9 +1950,8 @@ impl Export {
     }
 
     pub fn allow_layout_io(&self, client: u64, handle: Handle, write: bool) -> bool {
-        self.opens.values().any(|open| {
+        self.opens_for(handle).any(|(_, open)| {
             open.client == client
-                && open.handle == handle
                 && if write {
                     open.write.is_some()
                 } else {
@@ -1961,10 +1974,9 @@ impl Export {
     }
 
     pub fn check_share(&self, handle: Handle, share: Share) -> Result<(), nfsstat4> {
-        let conflict = self.opens.values().any(|open| {
+        let conflict = self.opens_for(handle).any(|(_, open)| {
             let held = Share::combined(open.shares);
-            open.handle == handle
-                && (share.access & held.deny != 0 || share.deny & held.access != 0)
+            share.access & held.deny != 0 || share.deny & held.access != 0
         });
         if conflict {
             Err(nfsstat4_NFS4ERR_SHARE_DENIED)
@@ -2513,9 +2525,8 @@ impl Export {
             || self.delegations.contains_key(&handle)
             || self.delegations.len() + self.revoked_delegations.len() >= MAX_HANDLES
             || self
-                .opens
-                .values()
-                .any(|state| state.handle == handle && state.client != client)
+                .opens_for(handle)
+                .any(|(_, state)| state.client != client)
         {
             return None;
         }
@@ -2528,9 +2539,8 @@ impl Export {
         };
         if write.is_none()
             && self
-                .opens
-                .values()
-                .any(|other| other.handle == handle && other.write.is_some())
+                .opens_for(handle)
+                .any(|(_, other)| other.write.is_some())
         {
             return None;
         }
@@ -2987,7 +2997,20 @@ impl Export {
             true
         });
         for handle in handles {
+            self.prune_open_keys(handle);
             self.forget_unlinked(handle);
+        }
+    }
+
+    fn prune_open_keys(&mut self, handle: Handle) {
+        if let Some(keys) = self.open_keys.get_mut(&handle) {
+            keys.retain(|key| self.opens.contains_key(key));
+            if keys.is_empty() {
+                self.open_keys.remove(&handle);
+            } else if keys.capacity() > 4 * keys.len() {
+                // Avoid retaining the peak owner count on every long-lived file.
+                keys.shrink_to_fit();
+            }
         }
     }
 
@@ -3002,14 +3025,17 @@ impl Export {
         }
         self.locks.retain(|_, lock| lock.open != key);
         self.lock_waiters.retain(|waiter| waiter.open != key);
-        wake_lock_notifier();
-        if let Some(open) = self.opens.remove(&key)
-            && !self
-                .opens
-                .values()
-                .any(|other| other.client == open.client && other.handle == handle)
-        {
-            self.layouts.close(open.client, handle);
+        if !self.lock_waiters.is_empty() {
+            wake_lock_notifier();
+        }
+        if let Some(open) = self.opens.remove(&key) {
+            self.prune_open_keys(open.handle);
+            if !self
+                .opens_for(open.handle)
+                .any(|(_, other)| other.client == open.client)
+            {
+                self.layouts.close(open.client, open.handle);
+            }
         }
         self.forget_unlinked(handle);
         Ok(())
@@ -3033,10 +3059,8 @@ impl Export {
                 // COMMIT does not carry a stateid. A live descriptor can
                 // still flush data even when a new OPEN would be stale.
                 let live = self
-                    .opens
-                    .values()
-                    .filter(|open| open.handle == handle)
-                    .find_map(|open| open.write.as_deref().or(open.read.as_deref()))
+                    .opens_for(handle)
+                    .find_map(|(_, open)| open.write.as_deref().or(open.read.as_deref()))
                     .or_else(|| {
                         self.delegations.get(&handle).map(|delegation| {
                             delegation.write.as_deref().unwrap_or(&delegation.read)
@@ -3615,6 +3639,49 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    #[test]
+    fn open_index_tracks_upgrades_downgrades_expiry_and_last_close() {
+        let fixture = Fixture::new();
+        for name in ["file", "other"] {
+            std::fs::write(fixture.0.join(name), b"payload").unwrap();
+        }
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let file = export.lookup(ROOT, b"file").unwrap();
+        let other = export.lookup(ROOT, b"other").unwrap();
+        let read = Share { access: 1, deny: 0 };
+        let write = Share { access: 2, deny: 0 };
+        let deny_write = Share { access: 1, deny: 2 };
+        let register = |export: &mut Export, client, share: Share| {
+            let fd = export.open_data(file, true, false).unwrap();
+            export
+                .register_open(client, b"owner", file, share, fd, None)
+                .unwrap()
+        };
+        let (first, _) = register(&mut export, 1, read);
+        assert_eq!(register(&mut export, 1, deny_write), (first, 2));
+        assert_eq!(export.opens_for(file).count(), 1);
+        assert_eq!(
+            export.check_share(file, write),
+            Err(nfsstat4_NFS4ERR_SHARE_DENIED)
+        );
+        export.check_share(other, write).unwrap();
+        export.downgrade(first, read).unwrap();
+        export.check_share(file, write).unwrap();
+
+        let (second, _) = register(&mut export, 2, deny_write);
+        export.remove(ROOT, b"file").unwrap();
+        export.expire_clients(&[1]);
+        assert_eq!(export.opens_for(file).count(), 1);
+        assert_eq!(
+            export.check_share(file, write),
+            Err(nfsstat4_NFS4ERR_SHARE_DENIED)
+        );
+        assert!(export.nodes.contains_key(&file));
+        export.close_state(file, second).unwrap();
+        assert!(!export.has_file_state(file));
+        assert!(!export.nodes.contains_key(&file));
     }
 
     #[test]
