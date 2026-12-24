@@ -3,7 +3,7 @@ use vnfs::ScalarExt;
 use vnfs::files::{Vfsi, VfsiExt};
 
 pub fn check<C: Vfsi>(fs: &C, other: &C, namespace: &impl Vfsi, verify: &impl Vfsi) {
-    use vnfs::directory::{DirHandle, RemoveOptions};
+    use vnfs::directory::{OpenedDir, RemoveOptions};
     assert!(fs.vopen_dirs_each(&[] as &[&str]).unwrap().is_empty());
     assert!(
         fs.vempty_open_dirs_each(&[], RemoveOptions::default())

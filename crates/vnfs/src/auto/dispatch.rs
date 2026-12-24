@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::ScalarExt;
+use vfsi_core::FsObjHandle;
 
 // Project caller-owned operands once before routing. Fallback and error
 // reporting must use the same names as the initial resolution.
@@ -12,7 +13,93 @@ fn pair_paths<P: AsRef<Path>, Q: AsRef<Path>>(pairs: &[(P, Q)]) -> Vec<(&Path, &
         .collect()
 }
 
+struct RoutedObject {
+    owner: Arc<()>,
+    route: Route,
+    inner: FsObjHandle,
+}
+
 impl Auto {
+    fn routed_object<'a>(&self, handle: &'a FsObjHandle) -> IoResult<&'a RoutedObject> {
+        let object = handle
+            .backend_ref::<RoutedObject>()
+            .filter(|object| Arc::ptr_eq(&object.owner, &self.owner))
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        object.route.check_credentials(Path::new(""))?;
+        Ok(object)
+    }
+
+    pub(crate) fn capture_objects(
+        &self,
+        inputs: &[impl vfsi_core::AsTarget<AutoFile>],
+    ) -> vfsi_core::EachResult<FsObjHandle> {
+        self.query_targets(
+            inputs,
+            "vobject_handles",
+            |batch| self.mounted.vobject_handles_each(batch),
+            |client, batch| client.vobject_handles_each(batch),
+            |inner, route| {
+                FsObjHandle::from_backend(RoutedObject {
+                    owner: self.owner.clone(),
+                    route: route.clone(),
+                    inner,
+                })
+            },
+        )
+    }
+
+    pub(crate) fn reopen_objects(
+        &self,
+        handles: &[FsObjHandle],
+        options: vfsi_core::api::OpenOptions,
+    ) -> vfsi_core::EachResult<AutoFile> {
+        if handles.is_empty() {
+            return Ok(Vec::new());
+        }
+        vfsi_core::internal::reopen_flags(options)?;
+        let mut output = Vec::with_capacity(handles.len());
+        let mut objects = handles.iter().map(|h| self.routed_object(h)).peekable();
+        while let Some(result) = objects.next() {
+            let first = match result {
+                Ok(o) => o,
+                Err(error) => {
+                    output.push(Err(vfsi_core::OpError::not_attempted(error)));
+                    continue;
+                }
+            };
+            let mut batch = vec![first.inner.clone()];
+            while let Some(Ok(next)) =
+                objects.next_if(|r| r.as_ref().is_ok_and(|o| first.route.same_backend(&o.route)))
+            {
+                batch.push(next.inner.clone());
+            }
+            macro_rules! route {
+                ($client:expr,$variant:ident) => {
+                    route_results(
+                        $client.vopen_handles_each_with(&batch, options),
+                        batch.len(),
+                    )
+                    .into_iter()
+                    .map(|r| {
+                        r.map(|file| {
+                            AutoFile::new(
+                                PathBuf::new(),
+                                first.route.clone(),
+                                AutoFileInner::$variant(file),
+                                &self.owner,
+                            )
+                        })
+                    })
+                };
+            }
+            match &first.route {
+                Route::Posix => output.extend(route!(self.mounted, Posix)),
+                Route::Nfs(c) => output.extend(route!(c.client, Nfs)),
+            }
+        }
+        Ok(output)
+    }
+
     pub(crate) fn limits_impl(&self) -> ResourceLimits {
         self.limits
     }
@@ -306,6 +393,7 @@ impl Auto {
             "vstatfs",
             |batch| self.mounted.vfilesystem_stats_each(batch),
             |client, batch| client.vfilesystem_stats_each(batch),
+            |v, _| v,
         )
     }
 
@@ -323,9 +411,9 @@ impl Auto {
         let mut resolved = Vec::with_capacity(updates.len());
         let mut admitted = Vec::with_capacity(updates.len());
         for (index, op) in updates.iter().enumerate() {
-            let target = op.target().as_target();
+            let mut target = op.target().as_target();
             let valid = (|| {
-                if let Target::File(file) = target {
+                if let Target::Opened(file) = target {
                     self.check_owner(file, index)?;
                     if file.is_closed() {
                         return Err(std::io::Error::from_raw_os_error(libc::EBADF));
@@ -336,7 +424,8 @@ impl Auto {
             if let Err(cause) = valid {
                 let path = match target {
                     Target::Path(path) => path,
-                    Target::File(file) => file.path.as_path(),
+                    Target::Opened(file) => file.path.as_path(),
+                    Target::Handle(_) => Path::new(""),
                 };
                 slots[index] = Some(Err(
                     OpError::not_attempted(cause).with_context("vsetattrs", path)
@@ -344,11 +433,24 @@ impl Auto {
                 continue;
             }
             let route = match target {
+                Target::Handle(handle) => match self.routed_object(handle) {
+                    Ok(object) => {
+                        target = Target::Handle(&object.inner);
+                        Resolved {
+                            route: object.route.clone(),
+                            path: PathBuf::new(),
+                        }
+                    }
+                    Err(error) => {
+                        slots[index] = Some(Err(OpError::not_attempted(error)));
+                        continue;
+                    }
+                },
                 Target::Path(path) => self.resolve(
                     path,
                     mounts.get_or_insert_with(|| self.routing_mounts(false)),
                 ),
-                Target::File(file) => Resolved {
+                Target::Opened(file) => Resolved {
                     route: file.route.clone(),
                     path: file.path.clone(),
                 },
@@ -366,8 +468,9 @@ impl Auto {
                             let op = &admitted[index].1;
                             let target = match *op.target() {
                                 Target::Path(_) => Target::Path(resolved[index].path.as_path()),
-                                Target::File(file) => match &file.inner {
-                                    AutoFileInner::$variant(inner) => Target::File(inner),
+                                Target::Handle(h) => Target::Handle(h),
+                                Target::Opened(file) => match &file.inner {
+                                    AutoFileInner::$variant(inner) => Target::Opened(inner),
                                     _ => unreachable!("validated route"),
                                 },
                             };
@@ -386,7 +489,8 @@ impl Auto {
             {
                 let path = match *op.target() {
                     Target::Path(path) => path,
-                    Target::File(file) => file.path.as_path(),
+                    Target::Opened(file) => file.path.as_path(),
+                    Target::Handle(_) => Path::new(""),
                 };
                 slots[*index] = Some(result.map_err(|error| error.with_context("vsetattrs", path)));
             }
@@ -427,6 +531,7 @@ impl Auto {
             "vgetattrs",
             |batch| self.mounted.vattrs_each(batch, options),
             |client, batch| client.vattrs_each(batch, options),
+            |v, _| v,
         )
     }
 
@@ -438,6 +543,7 @@ impl Auto {
         operation: &'static str,
         local: impl Fn(&[vfsi_core::Target<'_, OpenFile<PosixBackend>>]) -> vfsi_core::EachResult<T>,
         direct: impl Fn(&NfsClient, &[vfsi_core::Target<'_, NfsFile>]) -> vfsi_core::EachResult<T>,
+        wrap: impl Fn(T, &Route) -> T,
     ) -> vfsi_core::EachResult<T> {
         use vfsi_core::{OpError, Target};
         let mut output: Vec<Option<vfsi_core::OpResult<T>>> =
@@ -450,13 +556,26 @@ impl Auto {
         let mut resolved = Vec::with_capacity(inputs.len());
         let mut indices = Vec::with_capacity(inputs.len());
         for (index, input) in inputs.iter().enumerate() {
-            let target = input.as_target();
+            let mut target = input.as_target();
             let route = match target {
+                Target::Handle(handle) => match self.routed_object(handle) {
+                    Ok(object) => {
+                        target = Target::Handle(&object.inner);
+                        Resolved {
+                            route: object.route.clone(),
+                            path: PathBuf::new(),
+                        }
+                    }
+                    Err(error) => {
+                        output[index] = Some(Err(OpError::not_attempted(error)));
+                        continue;
+                    }
+                },
                 Target::Path(path) => self.resolve(
                     path,
                     mounts.get_or_insert_with(|| self.routing_mounts(false)),
                 ),
-                Target::File(file) => {
+                Target::Opened(file) => {
                     let valid = self.check_owner(file, index).and_then(|()| {
                         if file.is_closed() {
                             Err(std::io::Error::from_raw_os_error(libc::EBADF))
@@ -489,8 +608,9 @@ impl Auto {
                     (start..end)
                         .map(|index| match targets[index] {
                             Target::Path(_) => Target::Path(resolved[index].path.as_path()),
-                            Target::File(file) => match &file.inner {
-                                AutoFileInner::$variant(inner) => Target::File(inner),
+                            Target::Handle(h) => Target::Handle(h),
+                            Target::Opened(file) => match &file.inner {
+                                AutoFileInner::$variant(inner) => Target::Opened(inner),
                                 _ => unreachable!("validated route"),
                             },
                         })
@@ -519,13 +639,18 @@ impl Auto {
             };
             for (local, result) in results.into_iter().enumerate() {
                 let index = start + local;
-                output[indices[index]] = Some(result.map_err(|error| {
-                    let path = match targets[index] {
-                        Target::Path(path) => path,
-                        Target::File(file) => file.path.as_path(),
-                    };
-                    error.with_context(operation, path)
-                }));
+                output[indices[index]] = Some(
+                    result
+                        .map(|v| wrap(v, &resolved[index].route))
+                        .map_err(|error| {
+                            let path = match targets[index] {
+                                Target::Path(path) => path,
+                                Target::Opened(file) => file.path.as_path(),
+                                Target::Handle(_) => Path::new(""),
+                            };
+                            error.with_context(operation, path)
+                        }),
+                );
             }
             start = end;
         }

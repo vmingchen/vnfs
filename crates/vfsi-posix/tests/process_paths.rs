@@ -48,7 +48,7 @@ fn process_paths_follow_cwd_and_kernel_component_order() -> Result<(), Box<dyn s
     assert_eq!(posix::vread_to_strings(&paths)?, expected);
     assert_eq!(client.vread_to_strings(&paths)?, expected);
     assert_eq!(
-        client.vattrs(&[posix::api::Target::File(&handles[0])])?[0].len(),
+        client.vattrs(&[posix::api::Target::Opened(&handles[0])])?[0].len(),
         Some(5)
     );
     client.vclose(handles)?;

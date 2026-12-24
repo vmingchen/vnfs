@@ -77,11 +77,13 @@ pub fn native_metadata_impl_default<F: VectorBackend + ?Sized>(
 ) -> IoResult<VfAttrs> {
     let file = match target {
         Target::Path(path) => FileOperand::from_os_path(path),
-        Target::File(file) => file.clone(),
+        Target::Opened(file) => file.clone(),
+        Target::Handle(h) => FileOperand::Object(h.clone()),
     };
     let path = match target {
         Target::Path(path) => Some(path),
-        Target::File(file) => file.path(),
+        Target::Opened(file) => file.path(),
+        Target::Handle(_) => None,
     };
     query_attributes(
         backend,
@@ -127,7 +129,8 @@ fn native_attrs_update(op: &SetAttrsOp<Target<'_, FileOperand>>) -> IoResult<VfA
     let mut attrs = VfAttrs {
         file: match op.target() {
             Target::Path(path) => FileOperand::from_os_path(path),
-            Target::File(file) => (*file).clone(),
+            Target::Opened(file) => (*file).clone(),
+            Target::Handle(h) => FileOperand::Object((*h).clone()),
         },
         ..VfAttrs::default()
     };
@@ -166,7 +169,7 @@ pub fn vsetattrs_typed_default<F: VectorBackend + ?Sized>(
     let mut slots = (0..updates.len()).map(|_| None).collect::<Vec<_>>();
     // Final-symlink policy applies to paths, never to an already-open object.
     let effective_follow = |op: &SetAttrsOp<Target<'_, FileOperand>>| {
-        op.follow_final_symlink() || matches!(op.target(), Target::File(_))
+        op.follow_final_symlink() || !matches!(op.target(), Target::Path(_))
     };
     let mut start = 0;
     while start < updates.len() {
@@ -208,7 +211,8 @@ pub fn vsetattrs_typed_default<F: VectorBackend + ?Sized>(
                 .map_err(|error| {
                     let path = match op.target() {
                         Target::Path(path) => Some(*path),
-                        Target::File(file) => file.path(),
+                        Target::Opened(file) => file.path(),
+                        Target::Handle(_) => None,
                     };
                     match path {
                         Some(path) => error.with_context("vsetattrs", path),

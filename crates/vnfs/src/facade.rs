@@ -13,6 +13,16 @@ macro_rules! owned_client {
             pub(crate) inner: vfsi_sync::FsClient<$backend>,
         }
         impl $client {
+            pub(crate) fn native_target(
+                target: &impl vfsi_core::AsTarget<$file>,
+            ) -> Target<'_, vfsi_sync::OpenFile<$backend>> {
+                match target.as_target() {
+                    Target::Path(path) => Target::Path(path),
+                    Target::Opened(file) => Target::Opened(&file.inner),
+                    Target::Handle(h) => Target::Handle(h),
+                }
+            }
+
             /// Query paths and retained handles through the native metadata vector.
             pub(crate) fn vgetattrs_impl<P: vfsi_core::AsTarget<$file>>(
                 &self,
@@ -23,10 +33,7 @@ macro_rules! owned_client {
                     targets,
                     options.fields(),
                     options.follow_final_symlink(),
-                    |target| match target.as_target() {
-                        Target::Path(path) => Target::Path(path),
-                        Target::File(file) => Target::File(&file.inner),
-                    },
+                    Self::native_target,
                 )
             }
             pub(crate) fn vfsync_impl(
@@ -42,20 +49,14 @@ macro_rules! owned_client {
                 targets: &[P],
             ) -> vfsi_core::EachResult<FilesystemStats> {
                 self.inner
-                    .vstatfs_projected_native(targets, |target| match target.as_target() {
-                        Target::Path(path) => Target::Path(path),
-                        Target::File(file) => Target::File(&file.inner),
-                    })
+                    .vstatfs_projected_native(targets, Self::native_target)
             }
             pub(crate) fn vsetattrs_impl<P: vfsi_core::AsTarget<$file>>(
                 &self,
                 updates: &[SetAttrsOp<P>],
             ) -> vfsi_core::EachResult<()> {
                 self.inner
-                    .vsetattrs_projected_native(updates, |target| match target.as_target() {
-                        Target::Path(path) => Target::Path(path),
-                        Target::File(file) => Target::File(&file.inner),
-                    })
+                    .vsetattrs_projected_native(updates, Self::native_target)
             }
 
             /// Create symbolic links, retaining each target's original text.
@@ -171,6 +172,21 @@ macro_rules! owned_client {
                         .collect()
                 })
             }
+            pub(crate) fn reopen_objects(
+                &self,
+                handles: &[vfsi_core::FsObjHandle],
+                options: vfsi_core::api::OpenOptions,
+            ) -> vfsi_core::EachResult<$file> {
+                self.inner
+                    .vopen_handles_each_with(handles, options)
+                    .map(|outcomes| {
+                        outcomes
+                            .into_iter()
+                            .map(|result| result.map(|inner| $file { inner }))
+                            .collect()
+                    })
+            }
+
             pub(crate) fn vopen_dirs_impl<P: AsRef<Path>>(
                 &self,
                 paths: &[P],

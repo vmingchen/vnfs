@@ -173,27 +173,109 @@ impl<F: HandleBackend> FsClient<F> {
 }
 
 impl<F: VectorBackend> FsClient<F> {
+    /// Project facade inputs once, before taking the backend lock.
+    #[doc(hidden)]
+    pub fn vobject_handles_projected_native<'a, P>(
+        &self,
+        targets: &'a [P],
+        project: impl Fn(&'a P) -> vfsi_core::Target<'a, OpenFile<F>>,
+    ) -> vfsi_core::EachResult<vfsi_core::FsObjHandle>
+    where
+        F: 'a,
+    {
+        use vfsi_core::{OpError, Target};
+        let mut rejected = Vec::new();
+        let mut operands = Vec::with_capacity(targets.len());
+        for (index, input) in targets.iter().enumerate() {
+            let operand = match project(input) {
+                Target::Path(path) if path.as_os_str().is_empty() => {
+                    Err(std::io::ErrorKind::NotFound.into())
+                }
+                Target::Path(path) => Ok(FileOperand::from_os_path(path)),
+                Target::Opened(f) => self
+                    .validate_owner(f, index)
+                    .and_then(|()| f.raw().cloned()),
+                Target::Handle(h) => Ok(FileOperand::Object(h.clone())),
+            };
+            match operand {
+                Ok(file) => operands.push(file),
+                Err(error) => rejected.push((index, OpError::not_attempted(error))),
+            }
+        }
+        let results = if operands.is_empty() {
+            Ok(Vec::new())
+        } else {
+            self.lock()?.vobject_handles_impl(&operands)
+        };
+        if rejected.is_empty() {
+            return results
+                .map(|slots| vfsi_core::internal::vec_result_slots(Ok(slots), targets.len()));
+        }
+        let mut results =
+            vfsi_core::internal::vec_result_slots(results, operands.len()).into_iter();
+        let mut rejected = rejected.into_iter().peekable();
+        Ok((0..targets.len())
+            .map(|index| {
+                if let Some((_, error)) = rejected.next_if(|(i, _)| *i == index) {
+                    Err(error)
+                } else {
+                    results.next().expect("one outcome per admitted input")
+                }
+            })
+            .collect())
+    }
+
+    pub(crate) fn reopen_objects(
+        &self,
+        handles: &[vfsi_core::FsObjHandle],
+        options: vfsi_core::api::OpenOptions,
+    ) -> vfsi_core::EachResult<OpenFile<F>> {
+        if handles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let flags = vfsi_core::internal::reopen_flags(options)?;
+        let outcomes = self.lock()?.vopen_handles_impl(handles, flags)?;
+        self.own_open_results(
+            handles.len(),
+            |_| (Path::new(""), options.flags()),
+            outcomes,
+        )
+    }
+
     /// Acquire one independent owned handle per successful input.
     pub(crate) fn vopen_native(&self, requests: &[OpenOp]) -> vfsi_core::EachResult<OpenFile<F>> {
-        use vfsi_core::OpError;
         vfsi_core::internal::validate_open_requests(requests)?;
         if requests.is_empty() {
             return Ok(Vec::new());
         }
         let mut filesystem = self.lock()?;
-        let mut outcomes = filesystem.vopen_impl(requests)?;
+        let outcomes = filesystem.vopen_impl(requests)?;
+        drop(filesystem);
+        self.own_open_results(
+            requests.len(),
+            |i| (requests[i].path(), requests[i].flags()),
+            outcomes,
+        )
+    }
+
+    fn own_open_results<'a>(
+        &self,
+        count: usize,
+        request: impl Fn(usize) -> (&'a Path, OpenFlags),
+        mut outcomes: Vec<vfsi_core::OpResult<FileOperand>>,
+    ) -> vfsi_core::EachResult<OpenFile<F>> {
+        use vfsi_core::OpError;
         let own = |file, index: usize| OpenFile {
             inner: Arc::clone(&self.inner),
             file: Some(file),
-            append: requests
-                .get(index)
-                .is_some_and(|request| request.flags().contains(OpenFlags::APPEND)),
-            path: requests
-                .get(index)
-                .map(|request| request.path().to_path_buf())
-                .unwrap_or_default(),
+            append: index < count && request(index).1.contains(OpenFlags::APPEND),
+            path: if index < count {
+                request(index).0.to_path_buf()
+            } else {
+                PathBuf::new()
+            },
         };
-        if outcomes.len() > requests.len() {
+        if outcomes.len() > count {
             let mut seen = HashSet::new();
             for (index, file) in outcomes
                 .into_iter()
@@ -204,17 +286,15 @@ impl<F: VectorBackend> FsClient<F> {
                     drop(own(file, index));
                 }
             }
-            let output = requests
-                .iter()
-                .map(|request| {
+            let output = (0..count)
+                .map(|index| {
                     Err(OpError::unknown(
                         vfsi_core::internal::errors::invalid_reply("too many open outcomes"),
                         None,
                     )
-                    .with_context("vopen", request.path()))
+                    .with_context("vopen", request(index).0))
                 })
                 .collect();
-            drop(filesystem);
             return Ok(output);
         }
         // Native allocators normally return increasing descriptor slots.
@@ -259,7 +339,7 @@ impl<F: VectorBackend> FsClient<F> {
                 }
             }
         }
-        outcomes.resize_with(requests.len(), || {
+        outcomes.resize_with(count, || {
             Err(OpError::unknown(
                 vfsi_core::internal::errors::invalid_reply("missing open outcome"),
                 None,
@@ -285,10 +365,9 @@ impl<F: VectorBackend> FsClient<F> {
                     )),
                     Err(error) => Err(error),
                 }
-                .map_err(|error| error.with_context("vopen", requests[index].path()))
+                .map_err(|error| error.with_context("vopen", request(index).0))
             })
             .collect();
-        drop(filesystem);
         Ok(output)
     }
 

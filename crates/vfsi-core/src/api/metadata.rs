@@ -87,7 +87,7 @@ impl AttrsOptions {
     }
 }
 
-/// Metadata changes shared by one or more paths or open files.
+/// Metadata changes shared by one or more paths, opened files, or object handles.
 ///
 /// Only selected fields are changed. Paths follow the final symlink by default.
 /// Use [`VfsiExt::vset_attrs`](super::VfsiExt::vset_attrs) to
@@ -110,7 +110,7 @@ impl SetAttrs {
     }
 
     /// Follow the final path symlink when true, or modify the link itself when
-    /// false. Opened objects retain their identity regardless of this setting.
+    /// false. This setting has no effect on opened files or object handles.
     pub fn with_follow_final_symlink(self, follow: bool) -> Self {
         Self(self.0.with_follow_final_symlink(follow))
     }
@@ -151,7 +151,7 @@ impl SetAttrs {
     }
 }
 
-/// One attribute update for a path or opened object.
+/// One attribute update for a path, opened file, or object handle.
 ///
 /// Paths can be supplied directly. Use [`super::Target`] for handles
 /// or mixed path/handle batches. Unspecified fields are unchanged; construction
@@ -187,13 +187,13 @@ impl<T> SetAttrsOp<T> {
     }
 
     /// Follow the final path symlink when true, or modify the link itself when
-    /// false. Opened objects retain their identity regardless of this setting.
+    /// false. This setting has no effect on opened files or object handles.
     pub fn with_follow_final_symlink(mut self, follow: bool) -> Self {
         self.flags.set_follow(follow);
         self
     }
 
-    /// The path or opened-object operand.
+    /// The borrowed or owned target.
     pub fn target(&self) -> &T {
         &self.target
     }
@@ -311,7 +311,7 @@ impl<'a, F> SetAttrsOp<super::Target<'a, F>> {
     /// # }
     /// ```
     pub fn file(file: &'a F) -> Self {
-        Self::new(super::Target::File(file))
+        Self::new(super::Target::Opened(file))
     }
 }
 

@@ -343,7 +343,7 @@ pub(super) fn decode_filesystem_stats(bitmap: bitmap4, bytes: &[u8]) -> IoResult
 /// symlink before mutation. NVERIFY can enforce this within the same compound.
 pub(super) fn path_setattrs_require_type_resolution(attrs: &[VfAttrs], follow: bool) -> bool {
     attrs.iter().any(|attrs| {
-        !attrs.file.is_fd()
+        !matches!(attrs.file, FileOperand::Fd(_) | FileOperand::Object(_))
             && (attrs.masks.intersects(AttrMask::MODE | AttrMask::SIZE)
                 || (follow && attrs.masks.intersects(AttrMask::ATIME | AttrMask::MTIME)))
     })
@@ -386,6 +386,8 @@ impl NfsVecFs {
     fn prepare_setattr_target(&self, attr: &VfAttrs) -> IoResult<crate::client::FileRef> {
         if !attr.masks.difference(SETTABLE).is_empty() {
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        } else if let FileOperand::Object(handle) = &attr.file {
+            self.object_fh(handle).map(crate::client::FileRef::Handle)
         } else if let Some(fd) = attr.file.fd() {
             self.setattr_handle(fd, attr.masks)
                 .map(|open| crate::client::FileRef::Handle(open.fh.clone()))
@@ -760,6 +762,9 @@ impl NfsVecFs {
         let mut indices = Vec::with_capacity(attrs.len());
         for (index, attr) in attrs.iter().enumerate() {
             let file = match &attr.file {
+                FileOperand::Object(handle) => {
+                    self.object_fh(handle).map(crate::client::FileRef::Handle)
+                }
                 FileOperand::Fd(fd) => self
                     .open_files
                     .get(fd)

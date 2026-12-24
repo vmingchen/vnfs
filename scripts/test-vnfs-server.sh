@@ -71,7 +71,7 @@ if [[ $mode == client-suites ]]; then
         --test nfs --test prr_exclusive_symlinks --test prr_session_identity \
         --test prr_rust20_round11 --test prr_rust20_round12)
     vnfs_binaries=$(build_test_binary -p vnfs --features test-faults \
-        --test ordered_directory_nfs --test tree_builder_nfs --test transfer_helpers_nfs)
+        --test object_handles --test ordered_directory_nfs --test tree_builder_nfs --test transfer_helpers_nfs)
     mapfile -t mode_args <<<"$nfs_binaries"$'
 '"$vnfs_binaries"
     for binary in "${mode_args[@]}"; do

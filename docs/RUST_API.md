@@ -38,7 +38,7 @@ Connect directly to the destination NFS server/export to access a referred tree.
 
 ### Application traits
 
-`vfsi_core::api` owns `Vfsi`, `VfsiExt`, `ScalarExt`, `FileHandle`, and their portable
+`vfsi_core::api` owns `Vfsi`, `VfsiExt`, `ScalarExt`, `OpenedFile`, and their portable
 requests, results, options, and traversal helpers. It depends on no backend,
 RPC library, or async runtime. `vnfs` re-exports these same types; its concrete
 NFS and mounted clients implement the core contract. `vfsi-sync` implements
@@ -327,7 +327,7 @@ from their [generation and metageneration metadata](https://docs.cloud.google.co
 
 #### Open instances, operands, and routing
 
-Application code imports `FileHandle` and `Target` from `vnfs::files`, `DirHandle`
+Application code imports `OpenedFile`, `FsObjHandle`, and `Target` from `vnfs::files`, `OpenedDir`
 from `vnfs::directory`, and concrete owned wrappers from the selected backend
 module, such as `vnfs::nfs::NfsFile`. Native operands and protocol records
 belong to backend implementation layers. Their inclusion in this reference
@@ -335,14 +335,15 @@ does not make them the preferred application API.
 
 | vNFS type | Role and ownership | Linux equivalent | GCS equivalent / analogy | NFSv4 equivalent |
 |---|---|---|---|---|
-| `FileHandle`; `vfsi_sync::OpenFile<F>`; wrappers such as `NfsFile`, `PosixFile`, `UringFile`, `AutoFile` | Portable owned-open contract, generic implementation, and application wrappers. Own cleanup of one open instance. | An owning wrapper around an fd referencing an open file description (`struct file`). | Client-side reader/writer state; no general POSIX-style server OPEN descriptor. | Client-owned open resource backed by a filehandle and OPEN state. |
+| `FsObjHandle` | Cloneable object reference scoped to its issuing client and clones. Has no cursor. | Pinned `O_PATH` descriptor on Linux. | Version-qualified key if supported by an adapter. | Opaque filehandle without OPEN state. |
+| `OpenedFile`; `vfsi_sync::OpenFile<F>`; wrappers such as `NfsFile`, `PosixFile`, `UringFile`, `AutoFile` | Portable owned-open contract, generic implementation, and application wrappers. Own cleanup of one open instance. | An owning wrapper around an fd referencing an open file description (`struct file`). | Client-side reader/writer state; no general POSIX-style server OPEN descriptor. | Client-owned open resource backed by a filehandle and OPEN state. |
 | `Fd` (`vfsi_core`) | Backend-assigned numeric file descriptor, represented as a C `int`. Scoped to its owning backend; the number does not own cleanup. | Numeric process fd is the nearest analogy, but a vNFS `Fd` is not necessarily an OS fd. | Client-side handle-table index, if an adapter provides one. | Client descriptor-table slot, not a wire field. |
-| `Target<'a, F>` | Borrowed application operation target: a path or an open file reference. Does not transfer cleanup ownership. | Path operand or borrowed fd. | Object resource key or borrowed client reader/writer. | Resolved to path lookup or the open instance's retained reference. |
-| `FileOperand`; `FileOperand::Fd(fd)` (`vfsi_core`) | Native backend operand: path, numeric descriptor, or special directory target. Cloning it neither duplicates an open nor owns cleanup. | Path/fd/current-directory operand. | Resource key or client handle-table lookup. | Client resolves it to a protocol object reference and, when needed, open state. |
+| `Target<'a, F>` | Borrowed application operation target: a path, opened file, or object handle. Does not transfer cleanup ownership. | Path operand or borrowed fd. | Object resource key or borrowed client reader/writer. | Resolved to path lookup or the open instance's retained reference. |
+| `FileOperand`; `FileOperand::Fd(fd)` (`vfsi_core`) | Native backend operand: path, object handle, numeric descriptor, or special directory target. Cloning it neither duplicates an open nor owns cleanup. | Path/fd/current-directory operand. | Resource key or client handle-table lookup. | Client resolves it to a protocol object reference and, when needed, open state. |
 | `vfsi_nfs::client::NfsFh` | Opaque bytes addressing an NFS object independently of OPEN state. Cloning copies the reference, not an open. | Closest analogy is an exportfs filehandle, not an fd or inode number. | Version-qualified object resource key is the nearest analogy. | `nfs_fh4`, used by operations such as `PUTFH`. |
 | Private `NfsOpenState` | Filehandle, `stateid4`, cursor, append policy, and optional retained open policy. Not a public portable identifier. | Backend bookkeeping around an open file description. | Client stream/upload bookkeeping; not an object generation. | OPEN state plus client bookkeeping. A stateid is not an object ID or a globally unique open-instance ID. |
 | `vfsi_sync::backend::OpenObjectRef` | Borrowed scheduler grouping reference: `Id(FsObjId)` or `Opaque(&[u8])`. Describes object aliasing, not OPEN state. | Comparison of the opened objects' identities. | A canonical, version-qualified key could serve this role; no implementation exists here. | Complete FSID/FILEID or a suitable opaque filehandle reference; never a stateid. |
-| `DirHandle`; `vfsi_sync::FsDir<F>`; directory wrappers | Owned directory resource for handle-rooted operations; its saved pathname is diagnostic. | Owning directory fd. | No general POSIX directory-fd equivalent; a listing prefix is not an owned directory handle. | Retained directory filehandle/client resource, not regular-file OPEN state. |
+| `OpenedDir`; `vfsi_sync::FsDir<F>`; directory wrappers | Owned directory resource for handle-rooted operations; its saved pathname is diagnostic. | Owning directory fd. | No general POSIX directory-fd equivalent; a listing prefix is not an owned directory handle. | Retained directory filehandle/client resource, not regular-file OPEN state. |
 | `AutoRoute`, `NfsMount`, `MountInfo`, `NfsMountSession` | Mount discovery and route/connection selection. Not an object's identity. | Mount ID and mount namespace select a path route. | Configured bucket/endpoint/prefix is the nearest routing analogy. | Server/export/session selection; server FSID is distinct from a Linux client mount ID. |
 
 Linux distinguishes a descriptor from its
@@ -653,7 +654,7 @@ including `list_from_cursor`. The `tree`
 helpers and `walk_ordered` always recurse within the configured limits.
 Other walks honor the recursion flag.
 `vattrs_each` accepts paths and retained handles through `AsTarget`, including
-mixed vectors of `Target::path(...)` and `Target::file(...)`. Handle queries
+mixed vectors of `Target::path(...)`, `Target::opened(...)`, and `Target::handle(...)`. Handle queries
 retain object identity; unsupported backends return an error instead of
 resolving the original path. `vfsync_each` batches retained handles with
 `SyncMode::Data` or `SyncMode::All`; scalar `sync_data` and `sync_all` delegate
@@ -831,7 +832,7 @@ batch can still create files at other paths.
 use explicit options. Omit `.with_create(true)` to require an existing file.
 
 ```rust
-use vfsi_core::api::{FileHandle, IndexedError, OpenOptions, ScalarExt, Vfsi, VfsiExt, VResult};
+use vfsi_core::api::{OpenedFile, IndexedError, OpenOptions, ScalarExt, Vfsi, VfsiExt, VResult};
 
 fn reset_outputs(fs: &impl Vfsi) -> VResult<()> {
     let options = OpenOptions::new()

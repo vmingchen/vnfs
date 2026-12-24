@@ -4,7 +4,7 @@ use crate::api::{
 };
 use std::path::Path;
 
-use super::{DirHandle, FileHandle};
+use super::{OpenedDir, OpenedFile};
 
 /// Vectorized filesystem operations with one outcome per input.
 ///
@@ -41,8 +41,8 @@ use super::{DirHandle, FileHandle};
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`vattrs_each`](Self::vattrs_each) | Read selected metadata for each path or open file. |
-/// | [`vfilesystem_stats_each`](Self::vfilesystem_stats_each) | Query the containing filesystem for each path or open file. |
+/// | [`vattrs_each`](Self::vattrs_each) | Read selected metadata for each path, opened file, or object handle. |
+/// | [`vfilesystem_stats_each`](Self::vfilesystem_stats_each) | Query the containing filesystem for each path, opened file, or object handle. |
 ///
 /// ## List and traverse directories
 ///
@@ -59,6 +59,8 @@ use super::{DirHandle, FileHandle};
 ///
 /// | Method | Purpose |
 /// | --- | --- |
+/// | [`vobject_handles_each`](Self::vobject_handles_each) | Capture references to objects and retain per-target failures. |
+/// | [`vopen_handles_each_with`](Self::vopen_handles_each_with) | Reopen files by object handle with shared access options. |
 /// | [`vopen_ops_each`](Self::vopen_ops_each) | Open files with individual options and keep every successful handle. |
 /// | [`vclose_each`](Self::vclose_each) | Close file handles in place and report each outcome. |
 /// | [`vstream_each`](Self::vstream_each) | Deliver bounded chunks by callback and track progress for each file. |
@@ -89,7 +91,7 @@ use super::{DirHandle, FileHandle};
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`vset_attrs_ops_each`](Self::vset_attrs_ops_each) | Apply selected changes to each path or open handle. |
+/// | [`vset_attrs_ops_each`](Self::vset_attrs_ops_each) | Apply selected changes to each path, opened file, or object handle. |
 /// | [`vsymlink_each`](Self::vsymlink_each) | Create symbolic links from `(target text, link path)` pairs. |
 /// | [`vread_link_each`](Self::vread_link_each) | Read the target of each symbolic link without following it. |
 /// | [`vhard_link_each`](Self::vhard_link_each) | Create hard links from `(existing source, new link path)` pairs. |
@@ -137,6 +139,10 @@ use super::{DirHandle, FileHandle};
 /// A leading `/` refers to the client's configured root. This maps paths
 /// without providing security confinement. Use handles from the same
 /// connection as the client that issues the request.
+/// [`super::Target::Opened`] borrows a live file instance. On clients that
+/// advertise [`crate::Capabilities::OBJECT_HANDLES`], [`super::Target::Handle`]
+/// borrows a captured object reference that can outlive the original open.
+/// Captured handles can become stale. Their use never retries by pathname.
 ///
 /// # Results and partial failures
 ///
@@ -162,10 +168,10 @@ pub trait Vfsi {
     // File and directory handles belong to the client that opened them.
 
     /// An open file handle owned by this client.
-    type File: FileHandle + 'static;
+    type File: OpenedFile + 'static;
 
     /// A directory handle that retains its identity across renames.
-    type Dir: DirHandle + 'static;
+    type Dir: OpenedDir + 'static;
 
     /// Look up one child without following symlinks in the parent or leaf.
     /// Return None only if the portable parent-page fallback is needed.
@@ -222,7 +228,7 @@ pub trait Vfsi {
     /// ```
     ///
     /// ```no_run
-    /// use vfsi_core::api::{Vfsi, ScalarExt, VfsiExt, FileHandle, ReadOp};
+    /// use vfsi_core::api::{Vfsi, ScalarExt, VfsiExt, OpenedFile, ReadOp};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let file = fs.open("/large")?;
     /// let mut buffer = [0_u8; 4096];
@@ -302,7 +308,7 @@ pub trait Vfsi {
     // Query metadata --------------------------------------------------------------
     // Query individual objects or their containing filesystems.
 
-    /// Read selected metadata for each path or open file.
+    /// Read selected metadata for each path, opened file, or object handle.
     ///
     /// Final symlink handling applies to paths. Open handles keep their identity after rename
     /// or unlink. The backend validates handles before dispatch and reports invalid ones
@@ -333,7 +339,7 @@ pub trait Vfsi {
         options: crate::api::AttrsOptions,
     ) -> crate::EachResult<Attrs>;
 
-    /// Query the containing filesystem for each path or open file.
+    /// Query the containing filesystem for each path, opened file, or object handle.
     ///
     /// Path queries follow symlinks. Open handles retain their original identity. Unsupported
     /// fields are `None`.
@@ -482,7 +488,7 @@ pub trait Vfsi {
     /// [`VfsiExt::vopen_ops`](super::VfsiExt::vopen_ops) when all opens must succeed.
     ///
     /// ```no_run
-    /// use vfsi_core::api::{Vfsi, FileHandle, OpenFlags, OpenOp};
+    /// use vfsi_core::api::{Vfsi, OpenedFile, OpenFlags, OpenOp};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::api::IoResult<()> {
     /// let outcomes = fs.vopen_ops_each(&[
     ///     OpenOp::new("/file-1", OpenFlags::READ),
@@ -499,6 +505,33 @@ pub trait Vfsi {
     /// ```
     fn vopen_ops_each(&self, ops: &[OpenOp]) -> crate::EachResult<Self::File>;
 
+    /// Capture client-scoped object handles from paths, opened files or existing handles.
+    /// Paths follow symlinks. Check [`crate::Capabilities::OBJECT_HANDLES`] for support.
+    fn vobject_handles_each(
+        &self,
+        targets: &[impl AsTarget<Self::File>],
+    ) -> crate::EachResult<crate::FsObjHandle> {
+        if targets.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// Reopen existing regular files, with one outcome per object handle.
+    /// Creation and truncation flags are invalid. Use a separate truncate operation.
+    fn vopen_handles_each_with(
+        &self,
+        handles: &[crate::FsObjHandle],
+        _options: crate::api::OpenOptions,
+    ) -> crate::EachResult<Self::File> {
+        if handles.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
     /// Close file handles in place and report each outcome.
     ///
     /// A confirmed close disarms the handle even if another close fails. Already closed handles
@@ -512,7 +545,7 @@ pub trait Vfsi {
     /// transferred to the backend and remains pending until session teardown.
     ///
     /// ```no_run
-    /// use vfsi_core::api::{FileHandle, Vfsi};
+    /// use vfsi_core::api::{OpenedFile, Vfsi};
     /// # fn example<F: Vfsi>(fs: &F, files: &mut [F::File]) -> vfsi_core::IoResult<()> {
     /// let outcomes = fs.vclose_each(files)?;
     /// for (file, outcome) in files.iter().zip(outcomes) {
@@ -768,7 +801,7 @@ pub trait Vfsi {
     // Modify metadata and work with links -----------------------------------------
     // Update objects, create new links, or inspect symbolic link targets.
 
-    /// Apply selected changes to each path or open handle.
+    /// Apply selected changes to each path, opened file, or object handle.
     ///
     /// Unspecified fields stay unchanged. Each [`SetAttrsOp`] controls whether to follow the
     /// final symlink. Ancestors follow ordinary backend rules. Open handles retain their

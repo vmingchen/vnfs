@@ -47,32 +47,32 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     let renamed = format!("{directory}/renamed");
     fs.rename(&paths[0], &renamed).unwrap();
     let mixed = [
-        Target::File(&files[0]),
+        Target::Opened(&files[0]),
         Target::Path(std::path::Path::new(&paths[1])),
     ];
     let stats = fs.vfilesystem_stats(&mixed).unwrap();
     assert_eq!(stats[0].total_bytes(), stats[1].total_bytes());
     // A renamed handle must not reopen its missing original name.
-    check_stats(&fs.filesystem_stats(Target::File(&files[0])).unwrap());
+    check_stats(&fs.filesystem_stats(Target::Opened(&files[0])).unwrap());
     let error = fs.vfilesystem_stats(&[&paths[1], &paths[0]]).unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(test_native_code(error.cause()), libc::ENOENT as u32);
     let error = other
-        .vfilesystem_stats(&[Target::File(&files[1])])
+        .vfilesystem_stats(&[Target::Opened(&files[1])])
         .unwrap_err();
     assert_eq!(error.index(), Some(0));
     assert_eq!(error.cause().kind(), std::io::ErrorKind::InvalidInput);
     fs.vclose(&mut files[..1]).unwrap();
     let error = fs
-        .vfilesystem_stats(&[Target::File(&files[1]), Target::File(&files[0])])
+        .vfilesystem_stats(&[Target::Opened(&files[1]), Target::Opened(&files[0])])
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(test_native_code(error.cause()), libc::EBADF as u32);
     let outcomes = fs
         .vfilesystem_stats_each(&[
-            Target::File(&files[1]),
-            Target::File(&files[0]),
-            Target::File(&files[2]),
+            Target::Opened(&files[1]),
+            Target::Opened(&files[0]),
+            Target::Opened(&files[2]),
         ])
         .unwrap();
     assert_eq!(outcomes.len(), 3);

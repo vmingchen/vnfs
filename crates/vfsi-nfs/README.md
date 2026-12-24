@@ -83,6 +83,13 @@ The private [RENAME2 extension](https://github.com/vmingchen/vnfs/blob/main/docs
 enables `Atomic`, guarded `Replace` and no-replace file publication without
 hard links. Use a single server with exclusive control of namespace changes.
 
+## Keep references across renames
+
+Use `fs.vobject_handles(&paths)` to capture the server’s filehandles without
+keeping files open. On the same client, `fs.vattrs(&handles)` queries the
+objects and `fs.vopen_handles(&handles)` opens regular files for reading
+with `OPEN(CLAIM_FH)`. The server can reject stale handles or deny access.
+
 ## Build requirements
 
 The default `ffi` feature builds the native RPC and NFS dependencies on Linux.

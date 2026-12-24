@@ -101,6 +101,12 @@ Keep the parent stable and allow space for both trees during staging.
 A rejected exchange leaves the original directory intact.
 Cleanup of a displaced tree is best effort.
 
+## Keep references across renames
+
+Use `fs.vobject_handles(&paths)` to capture files or directories. Pass the
+handles to `fs.vattrs(&handles)` or reopen files with `fs.vopen_handles(&handles)`.
+Each capture pins a descriptor. Keep the same client and drop unused handles.
+
 ## When to use it
 
 The ring helps when several independent file operations can run together.

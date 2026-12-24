@@ -537,6 +537,20 @@ impl PosixBackend {
             }
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        if let FileOperand::Object(h) = &a.file {
+            let file = self.pinned(h)?;
+            let md = file.metadata()?;
+            let path = a
+                .masks
+                .contains(AttrMask::NAMED_ATTR)
+                .then(|| AnchoredPath {
+                    path: fd_path(file),
+                    anchor: None,
+                    nofollow_on_open: false,
+                });
+            return self.fill_attrs(a, path.as_ref(), &md);
+        }
         let lexical = self.tcfile_path(&a.file)?;
         if follow {
             let p = self.real_path(lexical)?;
@@ -553,12 +567,29 @@ impl PosixBackend {
     // Shared native outcome iterators. New vector dispatch must collect all
     // slots; the legacy collector below deliberately retains its stop-on-error
     // contract. No singleton frontend calls or additional outcome allocation.
+    fn check_object_owner(&self, operand: &FileOperand) -> vfsi_core::OpResult<()> {
+        if let FileOperand::Object(handle) = operand {
+            #[cfg(target_os = "linux")]
+            self.pinned(handle)
+                .map_err(vfsi_core::OpError::not_attempted)?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = handle;
+                return Err(vfsi_core::OpError::not_attempted(
+                    std::io::ErrorKind::Unsupported.into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn getattr_results<'a>(
         &'a mut self,
         attrs: &'a mut [VfAttrs],
         follow: bool,
     ) -> impl Iterator<Item = vfsi_core::OpResult<()>> + 'a {
         attrs.iter_mut().enumerate().map(move |(index, attr)| {
+            self.check_object_owner(&attr.file)?;
             self.getattr_one_impl(attr, index, follow)
                 .map_err(|error| vfsi_core::OpError::failed(error, None))
         })
@@ -570,6 +601,7 @@ impl PosixBackend {
         files: &'a [FileOperand],
     ) -> impl Iterator<Item = vfsi_core::OpResult<FilesystemStats>> + 'a {
         files.iter().enumerate().map(move |(index, file)| {
+            self.check_object_owner(file)?;
             self.statfs_one_impl(file, index)
                 .map_err(|error| vfsi_core::OpError::failed(error, None))
         })
@@ -580,7 +612,9 @@ impl PosixBackend {
         use std::os::fd::AsRawFd;
         let anchored;
         let process_file;
-        let fd = if let FileOperand::Fd(fd) = file {
+        let fd = if let FileOperand::Object(h) = file {
+            self.pinned(h)?.as_raw_fd()
+        } else if let FileOperand::Fd(fd) = file {
             self.open_files
                 .get(fd)
                 .ok_or_else(|| std::io::Error::from_raw_os_error((ERR_EBADF) as i32))?
@@ -1509,6 +1543,16 @@ impl PosixBackend {
                 .get(fd)
                 .ok_or_else(|| std::io::Error::from_raw_os_error((ERR_EBADF) as i32))?;
             return Self::setattr_file(open.file.as_ref(), a, i, || Ok(()));
+        }
+        #[cfg(target_os = "linux")]
+        if let FileOperand::Object(h) = &a.file {
+            let file = self.pinned(h)?;
+            let path = AnchoredPath {
+                path: fd_path(file),
+                anchor: None,
+                nofollow_on_open: false,
+            };
+            return self.setattr_path(a, i, &path, true);
         }
         let p = self.real_path(self.tcfile_path(&a.file)?)?;
         if a.file
@@ -2733,7 +2777,10 @@ impl HandleBackend for PosixBackend {
             | Capabilities::DIRECTORY_HANDLES
             | Capabilities::ANCHORED_REMOVAL;
         #[cfg(target_os = "linux")]
-        let caps = caps | Capabilities::RENAME_NOREPLACE | Capabilities::RENAME_EXCHANGE;
+        let caps = caps
+            | Capabilities::OBJECT_HANDLES
+            | Capabilities::RENAME_NOREPLACE
+            | Capabilities::RENAME_EXCHANGE;
         caps
     }
 
@@ -2950,7 +2997,131 @@ impl HandleBackend for PosixBackend {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct PinnedObject {
+    owner: u64,
+    file: File,
+}
+
+#[cfg(target_os = "linux")]
+impl PosixBackend {
+    fn pinned<'a>(&self, handle: &'a vfsi_core::FsObjHandle) -> IoResult<&'a File> {
+        handle
+            .backend_ref::<PinnedObject>()
+            .filter(|p| p.owner == self.dir_owner)
+            .map(|p| &p.file)
+            .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
+    }
+
+    fn capture_object(&self, operand: &FileOperand) -> IoResult<vfsi_core::FsObjHandle> {
+        let pin = |path: &Path| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH)
+                .open(path)
+        };
+        let file = match operand {
+            FileOperand::Object(h) => {
+                self.pinned(h)?;
+                return Ok(h.clone());
+            }
+            FileOperand::Fd(fd) => {
+                let open = self
+                    .open_files
+                    .get(fd)
+                    .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EBADF))?;
+                pin(&fd_path(&open.file))?
+            }
+            _ => {
+                let path = self.real_path(self.tcfile_path(operand)?)?;
+                if path.nofollow_on_open {
+                    return Err(std::io::ErrorKind::NotFound.into());
+                }
+                let file = match path.anchor {
+                    Some(file) => file,
+                    None => pin(&path.path)?,
+                };
+                if operand
+                    .path()
+                    .is_some_and(vfsi_core::path::requires_directory)
+                    && !file.metadata()?.is_dir()
+                {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+                file
+            }
+        };
+        Ok(vfsi_core::FsObjHandle::from_backend(PinnedObject {
+            owner: self.dir_owner,
+            file,
+        }))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fd_path(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
 impl VectorBackend for PosixBackend {
+    #[cfg(target_os = "linux")]
+    fn vobject_handles_impl(
+        &mut self,
+        files: &[FileOperand],
+    ) -> vfsi_core::EachResult<vfsi_core::FsObjHandle> {
+        Ok(files
+            .iter()
+            .map(|f| {
+                self.check_object_owner(f)?;
+                self.capture_object(f)
+                    .map_err(|e| vfsi_core::OpError::failed(e, None))
+            })
+            .collect())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn vopen_handles_impl(
+        &mut self,
+        handles: &[vfsi_core::FsObjHandle],
+        flags: i32,
+    ) -> vfsi_core::EachResult<FileOperand> {
+        if flags & (libc::O_CREAT | libc::O_TRUNC | libc::O_EXCL) != 0 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(handles
+            .iter()
+            .map(|handle| {
+                use vfsi_core::OpError;
+                let pin = self.pinned(handle).map_err(OpError::not_attempted)?;
+                let md = pin.metadata().map_err(|e| OpError::failed(e, None))?;
+                if !md.is_file() {
+                    return Err(OpError::not_attempted(
+                        if md.is_dir() {
+                            std::io::ErrorKind::IsADirectory
+                        } else {
+                            std::io::ErrorKind::Unsupported
+                        }
+                        .into(),
+                    ));
+                }
+                // Reopen the pin, never the original name. dup would share the
+                // original access flags and file position.
+                let file = Self::open_options(flags)
+                    .open(fd_path(pin))
+                    .map_err(|e| OpError::failed(e, None))?;
+                self.insert_open_file(LocalOpen {
+                    file: Arc::new(file),
+                    identity: std::cell::Cell::new(Some((md.dev(), md.ino()))),
+                    path: PathBuf::new(),
+                    cur_offset: 0,
+                    append: flags & libc::O_APPEND != 0,
+                })
+                .map(FileOperand::from_fd)
+                .map_err(|e| OpError::failed(e, None))
+            })
+            .collect())
+    }
+
     fn positioned_io_open_flags(&self) -> i32 {
         libc::O_NONBLOCK
     }
@@ -3182,6 +3353,7 @@ impl VectorBackend for PosixBackend {
             .iter()
             .enumerate()
             .map(|(i, a)| {
+                self.check_object_owner(&a.file)?;
                 self.check_setattr_admission(a.masks)?;
                 self.setattr_one(a, i)
                     .map_err(|cause| vfsi_core::OpError::failed(cause, None))
@@ -3194,10 +3366,11 @@ impl VectorBackend for PosixBackend {
             .iter()
             .enumerate()
             .map(|(i, a)| {
+                self.check_object_owner(&a.file)?;
                 self.check_setattr_admission(a.masks)?;
                 let mut applying = false;
                 (|| {
-                    if a.file.is_fd() {
+                    if a.file.is_fd() || matches!(a.file, FileOperand::Object(_)) {
                         applying = true;
                         self.setattr_one(a, i)?;
                         return Ok(());

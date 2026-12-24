@@ -6580,7 +6580,7 @@ fn vsetattrs_many_nfs_files() {
     let updates: Vec<_> = files
         .iter()
         .map(|file| {
-            vnfs::directory::SetAttrsOp::new(Target::File(file))
+            vnfs::directory::SetAttrsOp::new(Target::Opened(file))
                 .len(4)
                 .uid(unsafe { libc::geteuid() })
                 .gid(unsafe { libc::getegid() })
@@ -6645,14 +6645,14 @@ fn nfs_setattrs_size_requires_a_writable_handle() {
             Some(vfsi_core::StatusCode::Errno(libc::EBADF as u32))
         );
         assert!(results[1].is_ok());
-        assert_eq!(fs.attrs(Target::file(&read_only)).unwrap().len(), Some(8));
-        assert_eq!(fs.attrs(Target::file(&writable)).unwrap().len(), Some(2));
+        assert_eq!(fs.attrs(Target::opened(&read_only)).unwrap().len(), Some(8));
+        assert_eq!(fs.attrs(Target::opened(&writable)).unwrap().len(), Some(2));
     }
 
-    fs.chmod(Target::file(&read_only), Permissions::from_mode(0o640))
+    fs.chmod(Target::opened(&read_only), Permissions::from_mode(0o640))
         .unwrap();
     assert_eq!(
-        fs.attrs(Target::file(&read_only))
+        fs.attrs(Target::opened(&read_only))
             .unwrap()
             .permissions()
             .unwrap()
@@ -6990,7 +6990,7 @@ fn filesystem_stats_nfs_vectors() {
     statfs_support::check(&fs, &other, &directory);
     let paths: Vec<_> = (1..64).map(|i| format!("{directory}/stats-{i}")).collect();
     let mut files = fs.vopen(&paths).unwrap();
-    let targets: Vec<_> = files.iter().map(vnfs::files::Target::File).collect();
+    let targets: Vec<_> = files.iter().map(vnfs::files::Target::Opened).collect();
     let _ = vfsi_nfs::compound::thread_compound_stats();
     let stats = fs.vfilesystem_stats(&targets).unwrap();
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;

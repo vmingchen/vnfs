@@ -15,8 +15,9 @@ use std::path::Path;
 /// Clients validate ownership before I/O and report positional progress.
 /// Standard-I/O adapters manage their own independent cursors. `ReadOp` borrows handles directly; constructing it does no I/O.
 /// A backend must retain ownership of live descriptors through cleanup failures.
-pub trait FileHandle {
-    /// Diagnostic name captured at open; not current path or object identity.
+pub trait OpenedFile {
+    /// Diagnostic name supplied at open. Empty for files reopened by object handle.
+    /// The name may point to a different object after a rename.
     fn path(&self) -> &Path;
     /// Close without surrendering cleanup ownership on failure. After an
     /// ambiguous failure, reconcile/close rather than resume ordinary I/O.
@@ -35,7 +36,7 @@ pub trait FileHandle {
 /// Owned directory retaining the opened object's identity after rename or path
 /// replacement. Paths are diagnostic only; clients validate ownership and live
 /// state before handle-rooted operations. Failed `try_close` retains cleanup ownership.
-pub trait DirHandle {
+pub trait OpenedDir {
     /// Diagnostic name captured at open, not current path or identity.
     fn path(&self) -> &Path;
     /// Close while retaining cleanup ownership on failure.

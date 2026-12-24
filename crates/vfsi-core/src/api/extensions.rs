@@ -4,7 +4,7 @@ use crate::api::{
 };
 use std::path::Path;
 
-use super::{FileHandle, Vfsi};
+use super::{OpenedFile, Vfsi};
 mod listings;
 mod metadata;
 mod reads;
@@ -14,14 +14,21 @@ pub(super) mod tree;
 mod writes;
 
 fn open_each<F: Vfsi + ?Sized>(fs: &F, requests: &[OpenOp<'_>]) -> crate::EachResult<F::File> {
-    let results = fs.vopen_ops_each(requests)?;
-    if results.len() > requests.len() {
+    checked_open_slots(fs, fs.vopen_ops_each(requests)?, requests.len())
+}
+
+fn checked_open_slots<F: Vfsi + ?Sized>(
+    fs: &F,
+    results: Vec<crate::OpResult<F::File>>,
+    expected: usize,
+) -> crate::EachResult<F::File> {
+    if results.len() > expected {
         // Excess replies make the mapping ambiguous. No handles can be transferred.
         let mut files: Vec<_> = results.into_iter().flatten().collect();
         if !files.is_empty() {
             let _ = fs.vclose_each(&mut files);
         }
-        return Ok((0..requests.len())
+        return Ok((0..expected)
             .map(|_| {
                 Err(crate::OpError::unknown(
                     crate::internal::errors::invalid_reply("excess open outcomes"),
@@ -30,10 +37,44 @@ fn open_each<F: Vfsi + ?Sized>(fs: &F, requests: &[OpenOp<'_>]) -> crate::EachRe
             })
             .collect());
     }
-    Ok(crate::internal::vec_result_slots(
-        Ok(results),
-        requests.len(),
-    ))
+    Ok(crate::internal::vec_result_slots(Ok(results), expected))
+}
+
+fn collect_open_files<F: Vfsi + ?Sized>(
+    fs: &F,
+    results: crate::EachResult<F::File>,
+    expected: usize,
+) -> VResult<Vec<F::File>> {
+    let outcomes = results.map_err(crate::IndexedError::unattributed)?;
+    let bad_count = outcomes.len() != expected;
+    if !bad_count && outcomes.iter().all(|result| result.is_ok()) {
+        return Ok(outcomes
+            .into_iter()
+            .map(|result| result.expect("checked successful open"))
+            .collect());
+    }
+    let mut files = Vec::new();
+    let mut first = None;
+    for (index, outcome) in outcomes.into_iter().enumerate() {
+        match outcome {
+            Ok(file) => files.push(file),
+            Err(error) if first.is_none() => {
+                first = Some(crate::IndexedError::at(index, error.into_cause()))
+            }
+            Err(_) => {}
+        }
+    }
+    let primary = if bad_count {
+        crate::IndexedError::unattributed(crate::internal::errors::invalid_reply(
+            "invalid vector outcome count",
+        ))
+    } else {
+        first.expect("failed open outcome")
+    };
+    if !files.is_empty() {
+        let _ = fs.vclose_each(&mut files);
+    }
+    Err(primary)
 }
 
 use listings::{ShallowListings, collect_shallow, complete_listing, shallow_pages};
@@ -154,7 +195,7 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | Method | Purpose |
 /// | --- | --- |
 /// | [`vattrs_nofollow`](Self::vattrs_nofollow) | Read standard metadata for multiple paths without following final symlinks. |
-/// | [`vattrs`](Self::vattrs) | Read standard metadata for multiple paths or open files. |
+/// | [`vattrs`](Self::vattrs) | Read standard metadata for multiple paths, opened files, or object handles. |
 /// | [`vattrs_with`](Self::vattrs_with) | Select metadata fields and symlink handling for multiple targets. |
 ///
 /// ## List and traverse directories
@@ -185,6 +226,10 @@ impl<T> AsMut<[T]> for Scratch<T> {
 ///
 /// | Method | Purpose |
 /// | --- | --- |
+/// | [`vobject_handles`](Self::vobject_handles) | Capture file or directory references that survive renames. |
+/// | [`vopen_handles`](Self::vopen_handles) | Open captured regular files for reading. |
+/// | [`vopen_handles_each`](Self::vopen_handles_each) | Keep individual read-only open outcomes. |
+/// | [`vopen_handles_with`](Self::vopen_handles_with) | Choose access flags for all captured files. |
 /// | [`vopen`](Self::vopen) | Open existing files for reading and return handles in input order. |
 /// | [`vopen_each`](Self::vopen_each) | Open files for reading and keep each successful handle even on partial failure. |
 /// | [`vopen_each_with`](Self::vopen_each_with) | Open files with common options and return one outcome per input. |
@@ -249,9 +294,9 @@ impl<T> AsMut<[T]> for Scratch<T> {
 /// | --- | --- |
 /// | [`vtouch`](Self::vtouch) | Set multiple files’ modification times to the same client timestamp. |
 /// | [`vtruncate`](Self::vtruncate) | Shrink or extend multiple files to the same length. |
-/// | [`vchmod`](Self::vchmod) | Apply the same permissions to multiple paths or open files. |
-/// | [`vchown`](Self::vchown) | Set the same owner, group, or both on multiple paths or open files. |
-/// | [`vset_attrs`](Self::vset_attrs) | Apply the same metadata changes to several paths or open files. |
+/// | [`vchmod`](Self::vchmod) | Apply the same permissions to multiple paths, opened files, or object handles. |
+/// | [`vchown`](Self::vchown) | Set the same owner, group, or both on multiple paths, opened files, or object handles. |
+/// | [`vset_attrs`](Self::vset_attrs) | Apply the same metadata changes to several paths, opened files, or object handles. |
 /// | [`vset_attrs_ops`](Self::vset_attrs_ops) | Apply individual metadata changes to multiple paths or handles. |
 ///
 /// ## Work with links
@@ -279,7 +324,7 @@ impl<T> AsMut<[T]> for Scratch<T> {
 ///
 /// | Method | Purpose |
 /// | --- | --- |
-/// | [`vfilesystem_stats`](Self::vfilesystem_stats) | Query the filesystem for each path or open file in input order. |
+/// | [`vfilesystem_stats`](Self::vfilesystem_stats) | Query the filesystem for each path, opened file, or object handle in input order. |
 ///
 /// # Batches and operation descriptors
 ///
@@ -721,7 +766,7 @@ pub trait VfsiExt: Vfsi {
         )
     }
 
-    /// Read standard metadata for multiple paths or open files.
+    /// Read standard metadata for multiple paths, opened files, or object handles.
     ///
     /// Use [`Self::vattrs_with`] to select fields or symlink behavior.
     fn vattrs(&self, targets: &[impl AsTarget<Self::File>]) -> VResult<Vec<Attrs>> {
@@ -1244,6 +1289,63 @@ pub trait VfsiExt: Vfsi {
         traversal::walk_ordered(self, root, options, order, descend, visitor)
     }
 
+    // Capture and reopen filesystem objects -------------------------------------
+
+    /// Capture opaque references to files or directories without keeping an I/O stream open.
+    /// Paths follow symlinks. Keep handles only as long as needed. They can pin resources.
+    /// Use [`Self::vattrs`] directly on the result or [`Self::vopen_handles`] for file I/O.
+    ///
+    /// ```no_run
+    /// use vfsi_core::api::{Target, Vfsi, VfsiExt, VResult};
+    /// # fn example(fs: &impl Vfsi) -> VResult<()> {
+    /// let objects = fs.vobject_handles(&["a", "b"])?;
+    /// let files = fs.vopen_handles(&objects)?;
+    /// let attrs = fs.vattrs(&[
+    ///     Target::path(&"a"),
+    ///     Target::opened(&files[0]),
+    ///     Target::handle(&objects[1]),
+    /// ])?;
+    /// fs.vclose(files)
+    /// # }
+    /// ```
+    fn vobject_handles(
+        &self,
+        targets: &[impl AsTarget<Self::File>],
+    ) -> VResult<Vec<crate::FsObjHandle>> {
+        crate::internal::collect_vec_result(self.vobject_handles_each(targets), targets.len())
+    }
+
+    /// Reopen regular files for reading, retaining independent outcomes.
+    fn vopen_handles_each(&self, handles: &[crate::FsObjHandle]) -> crate::EachResult<Self::File> {
+        checked_open_slots(
+            self,
+            self.vopen_handles_each_with(handles, OpenOptions::new().with_read(true))?,
+            handles.len(),
+        )
+    }
+
+    /// Reopen regular files for reading without resolving their original names.
+    fn vopen_handles(&self, handles: &[crate::FsObjHandle]) -> VResult<Vec<Self::File>> {
+        self.vopen_handles_with(handles, crate::api::OpenOptions::new().with_read(true))
+    }
+
+    /// Acquire new open instances with the requested read, write or append access.
+    /// The issuing client must still be available. Reopening can fail if access
+    /// has changed or the object is stale. Creation and truncation are rejected.
+    /// If any open fails, successful opens are closed before returning the first
+    /// error. Use [`Vfsi::vopen_handles_each_with`] to retain successful opens.
+    fn vopen_handles_with(
+        &self,
+        handles: &[crate::FsObjHandle],
+        options: impl Into<crate::api::OpenOptions>,
+    ) -> VResult<Vec<Self::File>> {
+        collect_open_files(
+            self,
+            self.vopen_handles_each_with(handles, options.into()),
+            handles.len(),
+        )
+    }
+
     // Open and close files --------------------------------------------------------
     // Use `open` to read an existing file and `create` to write a new file exclusively.
 
@@ -1327,38 +1429,7 @@ pub trait VfsiExt: Vfsi {
     /// Files already created or truncated stay that way. Use [`Vfsi::vopen_ops_each`]
     /// to keep each handle or error and decide how to proceed.
     fn vopen_ops(&self, ops: &[OpenOp]) -> VResult<Vec<Self::File>> {
-        let outcomes = self
-            .vopen_ops_each(ops)
-            .map_err(crate::IndexedError::unattributed)?;
-        let bad_count = outcomes.len() != ops.len();
-        if !bad_count && outcomes.iter().all(|result| result.is_ok()) {
-            return Ok(outcomes
-                .into_iter()
-                .map(|result| result.expect("checked successful open"))
-                .collect());
-        }
-        let mut files = Vec::new();
-        let mut first = None;
-        for (index, outcome) in outcomes.into_iter().enumerate() {
-            match outcome {
-                Ok(file) => files.push(file),
-                Err(error) if first.is_none() => {
-                    first = Some(crate::IndexedError::at(index, error.into_cause()))
-                }
-                Err(_) => {}
-            }
-        }
-        let primary = if bad_count {
-            crate::IndexedError::unattributed(crate::internal::errors::invalid_reply(
-                "invalid vector outcome count",
-            ))
-        } else {
-            first.expect("failed open outcome")
-        };
-        if !files.is_empty() {
-            let _ = self.vclose_each(&mut files);
-        }
-        Err(primary)
+        collect_open_files(self, self.vopen_ops_each(ops), ops.len())
     }
 
     /// Create new files for writing and fail on existing names.
@@ -1811,7 +1882,7 @@ pub trait VfsiExt: Vfsi {
         self.vset_attrs(targets, SetAttrs::new().len(len))
     }
 
-    /// Apply the same permissions to multiple paths or open files.
+    /// Apply the same permissions to multiple paths, opened files, or object handles.
     ///
     /// Paths follow the final symlink.
     /// Returns the first error in input order. Later changes may have succeeded.
@@ -1821,7 +1892,7 @@ pub trait VfsiExt: Vfsi {
     /// use vfsi_core::api::{Permissions, Target, Vfsi, VfsiExt};
     /// # fn example<F: Vfsi>(fs: &F, file: &F::File) -> vfsi_core::VResult<()> {
     /// let path = "/data/report.csv";
-    /// let targets = [Target::path(&path), Target::file(file)];
+    /// let targets = [Target::path(&path), Target::opened(file)];
     /// fs.vchmod(&targets, Permissions::from_mode(0o640))?;
     /// # Ok(())
     /// # }
@@ -1834,7 +1905,7 @@ pub trait VfsiExt: Vfsi {
         self.vset_attrs(targets, SetAttrs::new().permissions(permissions))
     }
 
-    /// Set the same owner, group, or both on multiple paths or open files.
+    /// Set the same owner, group, or both on multiple paths, opened files, or object handles.
     ///
     /// `None` leaves the corresponding ID unchanged. Use `None` instead of
     /// `u32::MAX`, which is invalid. Paths follow the final symlink.
@@ -1856,7 +1927,7 @@ pub trait VfsiExt: Vfsi {
         self.vset_attrs(targets, op)
     }
 
-    /// Apply the same metadata changes to several paths or open files.
+    /// Apply the same metadata changes to several paths, opened files, or object handles.
     ///
     /// This uses one vector call for a nonempty batch. Use [`Self::vset_attrs_ops`]
     /// for different changes per target and [`Vfsi::vset_attrs_ops_each`] for each outcome.
@@ -1950,7 +2021,7 @@ pub trait VfsiExt: Vfsi {
     // Filesystem information ------------------------------------------------------
     // Query capacity, free space, and limits of the containing filesystem.
 
-    /// Query the filesystem for each path or open file in input order.
+    /// Query the filesystem for each path, opened file, or object handle in input order.
     ///
     /// This returns the first error in input order. Use [`Vfsi::vfilesystem_stats_each`] to keep successful
     /// results alongside failures.

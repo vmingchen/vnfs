@@ -827,7 +827,7 @@ fn worker_main(
                                 fields |= AttrMask::SIZE;
                             }
                             let attrs = client.attrs_with(
-                                vfsi_core::Target::file(file),
+                                vfsi_core::Target::opened(file),
                                 AttrsOptions::new().with_fields(fields),
                             )?;
                             let size = if worker == 0 {

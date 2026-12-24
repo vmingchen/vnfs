@@ -429,7 +429,7 @@ fn tempfile_root() -> std::path::PathBuf {
 #[cfg(all(feature = "auto", target_os = "linux"))]
 #[test]
 fn one_generic_application_uses_mounted_auto_or_direct_nfs_without_backend_types() {
-    use vnfs::files::{FileHandle, Vfsi, VfsiExt};
+    use vnfs::files::{OpenedFile, Vfsi, VfsiExt};
     fn workflow<C: Vfsi>(client: &C, prefix: &str) -> vnfs::IoResult<()> {
         client.create_dir_all(prefix)?;
         let paths = [format!("{prefix}/a"), format!("{prefix}/b")];
@@ -776,7 +776,7 @@ fn filesystem_stats_local_and_routed_handles() {
     mounted.remove_file("/local/renamed").unwrap();
     assert_eq!(
         mounted
-            .filesystem_stats(Target::File(&file))
+            .filesystem_stats(Target::Opened(&file))
             .unwrap()
             .total_bytes(),
         stats.total_bytes()
@@ -800,7 +800,7 @@ fn filesystem_stats_local_and_routed_handles() {
 #[test]
 fn explicit_io_adapter_bounds_collecting_reads_and_preserves_retained_identity() {
     use std::io::{Read, Seek, SeekFrom, Write};
-    use vnfs::files::FileHandle;
+    use vnfs::files::OpenedFile;
     fn check<C: Vfsi>(fs: &C) {
         fs.write("/original", b"abcdef").unwrap();
         fs.write("/exact", b"abc").unwrap();
@@ -811,7 +811,7 @@ fn explicit_io_adapter_bounds_collecting_reads_and_preserves_retained_identity()
         let metadata = fs
             .vattrs_with(
                 &[
-                    vnfs::files::Target::file(&file),
+                    vnfs::files::Target::opened(&file),
                     vnfs::files::Target::Path(std::path::Path::new("/original")),
                 ],
                 vnfs::directory::AttrsOptions::new(),
@@ -823,7 +823,7 @@ fn explicit_io_adapter_bounds_collecting_reads_and_preserves_retained_identity()
         );
         let sparse = fs
             .attrs_with(
-                vnfs::files::Target::file(&file),
+                vnfs::files::Target::opened(&file),
                 vnfs::directory::AttrsOptions::new().with_fields(vnfs::directory::Attributes::MODE),
             )
             .unwrap();
@@ -878,8 +878,8 @@ fn explicit_io_adapter_bounds_collecting_reads_and_preserves_retained_identity()
         assert_eq!(
             fs.vattrs_with(
                 &[
-                    vnfs::files::Target::file(&file),
-                    vnfs::files::Target::file(&closed)
+                    vnfs::files::Target::opened(&file),
+                    vnfs::files::Target::opened(&closed)
                 ],
                 vnfs::directory::AttrsOptions::new()
             )
@@ -1044,7 +1044,7 @@ fn invalid_open_batch_cannot_create_or_truncate_earlier_files() {
 #[test]
 fn object_identity_and_open_instances_are_distinct_concepts() {
     use vnfs::directory::{Attributes, AttrsOptions};
-    use vnfs::files::{FileHandle, ReadOp, ReadOptions, Target};
+    use vnfs::files::{OpenedFile, ReadOp, ReadOptions, Target};
 
     fn check<C: Vfsi + VfsiExt>(fs: &C) {
         fs.write("/object", b"payload").unwrap();
@@ -1065,14 +1065,14 @@ fn object_identity_and_open_instances_are_distinct_concepts() {
         let first = fs.open("/object").unwrap();
         let second = fs.open("/alias").unwrap();
         let opened_obj_id = fs
-            .attrs_with(Target::file(&first), query())
+            .attrs_with(Target::opened(&first), query())
             .unwrap()
             .fs_obj_id()
             .unwrap();
         assert_eq!(object_id, opened_obj_id);
         assert_eq!(
             opened_obj_id,
-            fs.attrs_with(Target::file(&second), query())
+            fs.attrs_with(Target::opened(&second), query())
                 .unwrap()
                 .fs_obj_id()
                 .unwrap()
@@ -1081,7 +1081,7 @@ fn object_identity_and_open_instances_are_distinct_concepts() {
         fs.rename("/object", "/renamed").unwrap();
         assert_eq!(
             object_id,
-            fs.attrs_with(Target::file(&first), query())
+            fs.attrs_with(Target::opened(&first), query())
                 .unwrap()
                 .fs_obj_id()
                 .unwrap()
@@ -1108,7 +1108,7 @@ fn object_identity_and_open_instances_are_distinct_concepts() {
 fn canonical_open_descriptors_and_operands_preserve_ownership() {
     use vfsi_core::{AttrMask, FileOperand, Target};
     use vnfs::directory::AttrsOptions;
-    use vnfs::files::FileHandle;
+    use vnfs::files::OpenedFile;
 
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("file"), b"retained").unwrap();
@@ -1116,15 +1116,15 @@ fn canonical_open_descriptors_and_operands_preserve_ownership() {
     let mut file: vfsi_sync::OpenFile<_> = fs.open("/file").unwrap();
 
     // Canonical import paths expose the same borrowed descriptor contract.
-    let canonical: &dyn vnfs::files::FileHandle = &file;
-    let canonical: &dyn vfsi_core::FileHandle = canonical;
-    let canonical: &dyn vfsi_core::api::FileHandle = canonical;
-    let canonical: &dyn vfsi_core::api::prelude::FileHandle = canonical;
+    let canonical: &dyn vnfs::files::OpenedFile = &file;
+    let canonical: &dyn vfsi_core::OpenedFile = canonical;
+    let canonical: &dyn vfsi_core::api::OpenedFile = canonical;
+    let canonical: &dyn vfsi_core::api::prelude::OpenedFile = canonical;
     assert_eq!(canonical.path(), std::path::Path::new("/file"));
 
     let attrs = fs
         .attrs_with(
-            Target::file(&file),
+            Target::opened(&file),
             AttrsOptions::new().with_fields(AttrMask::identity()),
         )
         .unwrap();
@@ -1137,9 +1137,9 @@ fn canonical_open_descriptors_and_operands_preserve_ownership() {
     assert_eq!(operand.fd(), Some(7));
 
     // Borrowing through the trait does not acquire another cleanup owner.
-    FileHandle::try_close(&mut file).unwrap();
-    assert!(FileHandle::is_closed(&file));
-    let error = fs.attrs(Target::file(&file)).unwrap_err();
+    OpenedFile::try_close(&mut file).unwrap();
+    assert!(OpenedFile::is_closed(&file));
+    let error = fs.attrs(Target::opened(&file)).unwrap_err();
     assert_eq!(test_native_code(&(error)), libc::EBADF as u32);
 }
 

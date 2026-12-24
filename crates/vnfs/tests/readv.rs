@@ -1,7 +1,7 @@
 #![cfg(all(feature = "auto", target_os = "linux"))]
 use vnfs::ScalarExt;
 use vnfs::error::ErrorKind;
-use vnfs::files::{FileHandle, ReadOp, ReadOptions, ResourceLimits, Vfsi, VfsiExt};
+use vnfs::files::{OpenedFile, ReadOp, ReadOptions, ResourceLimits, Vfsi, VfsiExt};
 use vnfs::posix::Posix;
 
 fn mixed<C: Vfsi>(fs: &C) {

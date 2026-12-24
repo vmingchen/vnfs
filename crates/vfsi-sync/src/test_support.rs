@@ -1409,7 +1409,7 @@ pub fn read_vector_outcomes<F: VectorBackend>(fs: &mut F, directory: &Path) {
 /// Independent public read outcomes across mixed forms and invalid handles.
 pub fn public_read_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &str) {
     use vfsi_core::FailureState;
-    use vfsi_core::api::{FileHandle, ReadOp, ReadOptions, VfsiExt};
+    use vfsi_core::api::{OpenedFile, ReadOp, ReadOptions, VfsiExt};
     let one = format!("{directory}/one");
     let two = format!("{directory}/two");
     let missing = format!("{directory}/missing");
@@ -1503,7 +1503,7 @@ pub fn public_sync_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &s
     public_owned_open_outcomes(fs, directory);
     use vfsi_core::{
         FailureState,
-        api::{FileHandle, SyncMode, VfsiExt},
+        api::{OpenedFile, SyncMode, VfsiExt},
     };
     let paths = [
         format!("{directory}/sync-one"),
@@ -1553,7 +1553,7 @@ pub fn public_sync_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &s
 pub fn public_close_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &str) {
     use vfsi_core::{
         FailureState,
-        api::{FileHandle, VfsiExt},
+        api::{OpenedFile, VfsiExt},
     };
     let path = format!("{directory}/close");
     fs.write(&path, b"close").unwrap();
@@ -1601,7 +1601,7 @@ pub fn public_close_outcomes<F: vfsi_core::Vfsi>(fs: &F, other: &F, directory: &
 fn public_owned_open_outcomes<F: vfsi_core::Vfsi>(fs: &F, directory: &str) {
     use vfsi_core::{
         FailureState,
-        api::{FileHandle, OpenFlags, OpenOp, ReadOp, ReadOptions, VfsiExt},
+        api::{OpenFlags, OpenOp, OpenedFile, ReadOp, ReadOptions, VfsiExt},
     };
     let paths = [
         format!("{directory}/open-first"),
@@ -1757,7 +1757,7 @@ pub fn public_write_outcomes<F: vfsi_core::Vfsi>(
     directory: &str,
     read_only_state: FailureState,
 ) {
-    use vfsi_core::api::{FileHandle, OpenFlags, OpenOp, VfsiExt, WriteOp, WriteOptions};
+    use vfsi_core::api::{OpenFlags, OpenOp, OpenedFile, VfsiExt, WriteOp, WriteOptions};
     let one = format!("{directory}/one");
     let two = format!("{directory}/two");
     let protected = format!("{directory}/readonly");

@@ -113,7 +113,7 @@ impl Vfsi for Harness {
         assert!(
             targets
                 .iter()
-                .all(|op| matches!(op.target().as_target(), Target::File(_)))
+                .all(|op| matches!(op.target().as_target(), Target::Opened(_)))
         );
         self.calls.borrow_mut().attrs.push(targets.len());
         self.fs.vset_attrs_ops_each(targets)
@@ -2304,7 +2304,7 @@ fn standard_io_adapter_uses_vectors_and_has_an_independent_retained_cursor() {
     let mut bytes = Vec::new();
     io.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"abcdXY");
-    assert_eq!(fs.attrs(Target::file(&file)).unwrap().len(), Some(6));
+    assert_eq!(fs.attrs(Target::opened(&file)).unwrap().len(), Some(6));
     fs.sync_all(&file).unwrap();
     assert_eq!(fs.calls.borrow().syncs.last(), Some(&(SyncMode::All, 1)));
     let reads = fs.calls.borrow().reads;

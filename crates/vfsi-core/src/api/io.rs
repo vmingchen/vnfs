@@ -287,7 +287,7 @@ impl<C: Vfsi + ?Sized> Seek for StdIo<'_, C> {
                 let values = self
                     .client
                     .vattrs_with(
-                        &[Target::file(self.file)],
+                        &[Target::opened(self.file)],
                         AttrsOptions::new().with_fields(Attributes::SIZE),
                     )
                     .map_err(crate::IndexedError::into_cause)?;

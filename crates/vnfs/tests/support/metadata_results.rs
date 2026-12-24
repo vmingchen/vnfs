@@ -3,7 +3,7 @@ use vfsi_sync::test_support::test_native_code;
 use vnfs::ScalarExt;
 use vnfs::directory::{Attributes, AttrsOptions};
 use vnfs::error::FailureState;
-use vnfs::files::{FileHandle, OpenFlags, OpenOp, Target, Vfsi, VfsiExt};
+use vnfs::files::{OpenFlags, OpenOp, OpenedFile, Target, Vfsi, VfsiExt};
 
 pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     let one = format!("{directory}/one");
@@ -55,9 +55,9 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     let results = fs
         .vattrs_each(
             &[
-                Target::File(&files[0]),
+                Target::Opened(&files[0]),
                 Target::Path(Path::new(&missing)),
-                Target::File(&files[1]),
+                Target::Opened(&files[1]),
             ],
             options.with_follow_final_symlink(false),
         )
@@ -71,10 +71,10 @@ pub fn check<F: Vfsi>(fs: &F, other: &F, directory: &str) {
     let results = fs
         .vattrs_each(
             &[
-                Target::File(&files[0]),
-                Target::File(&files[1]),
+                Target::Opened(&files[0]),
+                Target::Opened(&files[1]),
                 Target::Path(Path::new(&two)),
-                Target::File(&foreign),
+                Target::Opened(&foreign),
             ],
             options,
         )

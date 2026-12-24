@@ -56,7 +56,7 @@ existing names. To create or truncate, pass
 to `open_with` or `vopen_with`. Truncation happens as soon as the open succeeds.
 
 ```no_run
-use vnfs::files::{FileHandle, OpenOptions, Vfsi, ScalarExt, VfsiExt};
+use vnfs::files::{OpenedFile, OpenOptions, Vfsi, ScalarExt, VfsiExt};
 # fn example(fs: &impl Vfsi) -> vnfs::IoResult<()> {
 let options = OpenOptions::new().with_read(true).with_write(true);
 let file = fs.open_with("/config", options)?;

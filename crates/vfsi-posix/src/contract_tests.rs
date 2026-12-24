@@ -531,15 +531,17 @@ mod tests {
         std::fs::write(root.0.join("file"), b"replacement").unwrap();
         let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_001);
         client
-            .vset_attrs_ops(&[vfsi_core::SetAttrsOp::new(vfsi_core::Target::File(&file))
-                .len(3)
-                .permissions(Permissions::from_mode(0o640))
-                .modified(modified)
-                .with_follow_final_symlink(false)])
+            .vset_attrs_ops(
+                &[vfsi_core::SetAttrsOp::new(vfsi_core::Target::Opened(&file))
+                    .len(3)
+                    .permissions(Permissions::from_mode(0o640))
+                    .modified(modified)
+                    .with_follow_final_symlink(false)],
+            )
             .unwrap();
         let attrs = client
             .attrs_with(
-                vfsi_core::Target::file(&file),
+                vfsi_core::Target::opened(&file),
                 vfsi_core::api::AttrsOptions::new().with_fields(
                     vfsi_core::AttrMask::MODE
                         | vfsi_core::AttrMask::SIZE
@@ -550,16 +552,18 @@ mod tests {
         assert_eq!(attrs.len(), Some(3));
         assert_eq!(attrs.modified(), Some(modified));
         assert_eq!(attrs.permissions().unwrap().mode() & 0o7777, 0o640);
-        client.truncate(vfsi_core::Target::file(&file), 5).unwrap();
+        client
+            .truncate(vfsi_core::Target::opened(&file), 5)
+            .unwrap();
         client
             .chmod(
-                vfsi_core::Target::file(&file),
+                vfsi_core::Target::opened(&file),
                 Permissions::from_mode(0o600),
             )
             .unwrap();
         assert_eq!(
             client
-                .attrs(vfsi_core::Target::file(&file))
+                .attrs(vfsi_core::Target::opened(&file))
                 .unwrap()
                 .len()
                 .unwrap(),
@@ -567,7 +571,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .attrs(vfsi_core::Target::file(&file))
+                .attrs(vfsi_core::Target::opened(&file))
                 .unwrap()
                 .permissions()
                 .unwrap()

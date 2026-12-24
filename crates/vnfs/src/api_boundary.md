@@ -119,7 +119,7 @@ explicitly for individual operations such as `open`, `write`, and `list`.
 Both extensions work with a single `Vfsi` bound.
 
 ```no_run
-use vnfs::files::{FileHandle, ScalarExt, Vfsi};
+use vnfs::files::{OpenedFile, ScalarExt, Vfsi};
 fn scalar_workflow(fs: &impl Vfsi) -> vnfs::IoResult<()> {
     fs.write("/file", b"data")?;
     let mut file = fs.open("/file")?;

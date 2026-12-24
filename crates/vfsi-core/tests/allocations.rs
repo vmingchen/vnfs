@@ -40,7 +40,7 @@ fn adb_planning_uses_constant_storage_even_for_huge_valid_counts() {
     );
 }
 
-impl FileHandle for File {
+impl OpenedFile for File {
     fn path(&self) -> &Path {
         Path::new("/file")
     }

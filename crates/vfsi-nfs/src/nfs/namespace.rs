@@ -228,6 +228,14 @@ impl NfsVecFs {
                 out[index] = Some(Err(OpError::not_attempted(error)));
                 continue;
             }
+            if let FileOperand::Object(handle) = file {
+                out[index] = Some(
+                    self.object_fh(handle)
+                        .map(|fh| (fh, 0))
+                        .map_err(OpError::not_attempted),
+                );
+                continue;
+            }
             if let Some(fd) = file.fd() {
                 out[index] = Some(
                     self.open_files
@@ -571,6 +579,7 @@ impl NfsVecFs {
 
     pub(super) fn resolve_tcfile(&mut self, f: &FileOperand, follow: bool) -> IoResult<NfsFh> {
         match f {
+            FileOperand::Object(handle) => self.object_fh(handle),
             FileOperand::Fd(fd) => self
                 .open_files
                 .get(fd)

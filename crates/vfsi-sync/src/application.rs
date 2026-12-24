@@ -655,15 +655,29 @@ pub fn visit_directory_pages<P: AsRef<Path>, C: Into<ListDirControl>>(
     Ok(completed)
 }
 
-impl<F: crate::backend::HandleBackend> FileHandle for crate::OpenFile<F> {
+impl<F: crate::backend::HandleBackend> OpenedFile for crate::OpenFile<F> {
     crate::__vfsi_file_methods!(crate::OpenFile<F>);
 }
 
-impl<F: crate::backend::VectorBackend> vfsi_core::api::DirHandle for crate::FsDir<F> {
+impl<F: crate::backend::VectorBackend> vfsi_core::api::OpenedDir for crate::FsDir<F> {
     crate::__vfsi_file_methods!(crate::FsDir<F>);
 }
 
 impl<F: crate::backend::VectorBackend + 'static> Vfsi for crate::FsClient<F> {
+    fn vobject_handles_each(
+        &self,
+        targets: &[impl vfsi_core::AsTarget<Self::File>],
+    ) -> vfsi_core::EachResult<vfsi_core::FsObjHandle> {
+        self.vobject_handles_projected_native(targets, |t| t.as_target())
+    }
+    fn vopen_handles_each_with(
+        &self,
+        handles: &[vfsi_core::FsObjHandle],
+        options: vfsi_core::api::OpenOptions,
+    ) -> vfsi_core::EachResult<Self::File> {
+        self.reopen_objects(handles, options)
+    }
+
     fn rename_guard(&self, path: impl AsRef<Path>) -> IoResult<RenameGuard> {
         self.observe_rename(path.as_ref())
     }

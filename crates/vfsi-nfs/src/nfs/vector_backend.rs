@@ -73,7 +73,21 @@ fn open_adb_path(
     }
 }
 
+// Keep native handles private. Only the issuing backend and its validated
+// replacement after session recovery share this owner.
+struct CapturedObject {
+    owner: u64,
+    fh: NfsFh,
+}
+
 impl NfsVecFs {
+    pub(super) fn object_fh(&self, h: &vfsi_core::FsObjHandle) -> IoResult<NfsFh> {
+        h.backend_ref::<CapturedObject>()
+            .filter(|p| p.owner == self.dir_owner)
+            .map(|p| p.fh.clone())
+            .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
+    }
+
     pub(super) fn open_paths(
         &mut self,
         paths: &[&Path],
@@ -231,6 +245,121 @@ impl NfsVecFs {
 }
 
 impl VectorBackend for NfsVecFs {
+    fn vobject_handles_impl(
+        &mut self,
+        files: &[FileOperand],
+    ) -> vfsi_core::EachResult<vfsi_core::FsObjHandle> {
+        let refs: Vec<_> = files.iter().collect();
+        let resolved = self.resolve_files_nfs(&refs, true)?;
+        Ok(resolved
+            .into_iter()
+            .zip(files)
+            .map(|(result, file)| {
+                let (fh, kind) = result?;
+                if kind != nfs_ftype4_NF4DIR
+                    && file.path().is_some_and(vfsi_core::path::requires_directory)
+                {
+                    return Err(vfsi_core::OpError::failed(
+                        std::io::Error::from_raw_os_error(libc::ENOTDIR),
+                        None,
+                    ));
+                }
+                Ok(vfsi_core::FsObjHandle::from_backend(CapturedObject {
+                    owner: self.dir_owner,
+                    fh,
+                }))
+            })
+            .collect())
+    }
+
+    fn vopen_handles_impl(
+        &mut self,
+        handles: &[vfsi_core::FsObjHandle],
+        flags: i32,
+    ) -> vfsi_core::EachResult<FileOperand> {
+        use vfsi_core::OpError;
+        if flags & (libc::O_CREAT | libc::O_TRUNC | libc::O_EXCL) != 0 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        if open_flags_mutate(flags) {
+            self.ensure_writable(handles.len())?;
+        }
+        self.drain_deferred_descriptor_closes()?;
+        let mut results: Vec<_> = (0..handles.len()).map(|_| None).collect();
+        let mut ops = Vec::with_capacity(handles.len());
+        let mut indices = Vec::with_capacity(handles.len());
+        for (i, h) in handles.iter().enumerate() {
+            match self.object_fh(h) {
+                Ok(fh) => {
+                    ops.push((fh, Self::flags_to_access(flags)));
+                    indices.push(i);
+                }
+                Err(e) => results[i] = Some(Err(OpError::not_attempted(e))),
+            }
+        }
+        let mut start = 0;
+        while start < ops.len() {
+            // Only resubmit the suffix after a definite failed operation.
+            // Bound preparation cost when many consecutive references are stale.
+            let end = (start + 128).min(ops.len());
+            let wave = match self.nfs.openv_handle_compound(&ops[start..end]) {
+                Ok(wave) => wave,
+                Err(error) => {
+                    let cause = vfsi_core::internal::errors::from_rpc(error);
+                    for (&index, cause) in
+                        indices[start..]
+                            .iter()
+                            .zip(vfsi_core::internal::errors::fanout(
+                                cause,
+                                ops.len() - start,
+                            ))
+                    {
+                        results[index] = Some(Err(if index > indices[end - 1] {
+                            OpError::not_attempted(cause)
+                        } else {
+                            OpError::unknown(cause, None)
+                        }));
+                    }
+                    break;
+                }
+            };
+            for (offset, open) in wave.opened.into_iter().enumerate() {
+                let Some((fh, stateid)) = open else { continue };
+                let state = NfsOpenState {
+                    fh: fh.clone(),
+                    stateid,
+                    cur_offset: 0,
+                    append: flags & libc::O_APPEND != 0,
+                    reopen: Some(ReopenFile {
+                        path: PathBuf::new(),
+                        flags,
+                    }),
+                };
+                let result = self
+                    .insert_open_file(state)
+                    .map(FileOperand::from_fd)
+                    .map_err(|e| {
+                        self.nfs
+                            .close_path_or_defer(vec![crate::client::CloseOp { fh, stateid }]);
+                        OpError::failed(e, None)
+                    });
+                results[indices[start + offset]] = Some(result);
+            }
+            if let Some((offset, status)) = wave.failed {
+                let cause =
+                    vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(status));
+                results[indices[start + offset]] = Some(Err(OpError::failed(cause, None)));
+                start += offset + 1;
+            } else {
+                start = end;
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|slot| slot.expect("one result per object"))
+            .collect())
+    }
+
     fn vopen_impl(&mut self, requests: &[OpenOp]) -> vfsi_core::EachResult<FileOperand> {
         use vfsi_sync::backend::helpers::vopen_typed_default;
         if self.recovery_in_progress

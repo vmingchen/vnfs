@@ -3,6 +3,22 @@
 use super::*;
 
 impl<F: HandleBackend> FsClient<F> {
+    // Query capabilities lazily, once per batch. Unsupported backends must
+    // never interpret an object token as an empty path or current directory.
+    fn object_support(&self) -> impl FnMut() -> IoResult<()> + '_ {
+        let mut supported = None;
+        move || {
+            if supported.is_none() {
+                supported = Some(self.capabilities()?.contains(Capabilities::OBJECT_HANDLES));
+            }
+            if supported == Some(true) {
+                Ok(())
+            } else {
+                Err(std::io::ErrorKind::Unsupported.into())
+            }
+        }
+    }
+
     /// Synchronize valid independent handles in one backend batch.
     pub(crate) fn vfsync_impl(
         &self,
@@ -93,10 +109,15 @@ impl<F: HandleBackend> FsClient<F> {
         let mut files = Vec::with_capacity(targets.len());
         let mut paths = Vec::with_capacity(targets.len());
         let mut indices = Vec::with_capacity(targets.len());
+        let mut check_object = self.object_support();
         for (index, target) in targets.iter().enumerate() {
             let (raw, path) = match project(target) {
                 Target::Path(path) => (Ok(FileOperand::from_os_path(path)), path),
-                Target::File(file) => {
+                Target::Handle(h) => (
+                    check_object().map(|()| FileOperand::Object(h.clone())),
+                    Path::new(""),
+                ),
+                Target::Opened(file) => {
                     let raw = self
                         .validate_owner(file, index)
                         .and_then(|()| file.raw().cloned())
@@ -166,19 +187,25 @@ impl<F: HandleBackend> FsClient<F> {
         let mut paths = Vec::with_capacity(updates.len());
         let mut attrs = Vec::with_capacity(updates.len());
         let mut indices = Vec::with_capacity(updates.len());
+        let mut check_object = self.object_support();
         for (index, op) in updates.iter().enumerate() {
             let target = project(op.target());
             let path = match target {
                 Target::Path(path) => path,
-                Target::File(file) => file.path.as_path(),
+                Target::Handle(_) => Path::new(""),
+                Target::Opened(file) => file.path.as_path(),
             };
             let raw = (|| {
                 vfsi_core::internal::validate_setattrs(op)?;
                 Ok(match target {
                     Target::Path(path) => Target::Path(path),
-                    Target::File(file) => {
+                    Target::Handle(h) => {
+                        check_object()?;
+                        Target::Handle(h)
+                    }
+                    Target::Opened(file) => {
                         self.validate_owner(file, index)?;
-                        Target::File(file.raw()?)
+                        Target::Opened(file.raw()?)
                     }
                 })
             })();
@@ -281,10 +308,16 @@ impl<F: VectorBackend> FsClient<F> {
         let mut paths = Vec::with_capacity(targets.len());
         let mut policies = Vec::with_capacity(targets.len());
         let mut indices = Vec::with_capacity(targets.len());
+        let mut check_object = self.object_support();
         for (index, target) in targets.iter().enumerate() {
             let (raw, path, policy) = match project(target) {
                 Target::Path(path) => (Ok(FileOperand::from_os_path(path)), path, follow),
-                Target::File(file) => (
+                Target::Handle(h) => (
+                    check_object().map(|()| FileOperand::Object(h.clone())),
+                    Path::new(""),
+                    true,
+                ),
+                Target::Opened(file) => (
                     self.validate_owner(file, index)
                         .and_then(|()| file.raw().cloned())
                         .map_err(|error| {

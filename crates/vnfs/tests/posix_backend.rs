@@ -1009,7 +1009,7 @@ fn standard_io_adapter_borrows_an_owned_raii_handle() {
             assert_eq!(&out, b"cde");
         }
         assert!(!file.is_closed());
-        assert_eq!(client.attrs(Target::file(&file)).unwrap().len(), Some(6));
+        assert_eq!(client.attrs(Target::opened(&file)).unwrap().len(), Some(6));
     }
     // Dropped handles release their ownership and allow deferred close to drain.
     assert!(client.into_inner().is_ok());
@@ -1240,20 +1240,22 @@ fn native_client_covers_idiomatic_file_and_namespace_workflows() {
     assert_eq!(&bytes, b"hallo");
     assert_eq!(
         client
-            .attrs(vfsi_core::Target::file(&file))
+            .attrs(vfsi_core::Target::opened(&file))
             .unwrap()
             .len()
             .unwrap(),
         5
     );
-    client.truncate(vfsi_core::Target::file(&file), 4).unwrap();
+    client
+        .truncate(vfsi_core::Target::opened(&file), 4)
+        .unwrap();
     client
         .chmod(
-            vfsi_core::Target::file(&file),
+            vfsi_core::Target::opened(&file),
             vnfs::directory::Permissions::from_mode(0o600),
         )
         .unwrap();
-    let metadata = client.attrs(vfsi_core::Target::file(&file)).unwrap();
+    let metadata = client.attrs(vfsi_core::Target::opened(&file)).unwrap();
     assert_eq!(metadata.len(), Some(4));
     assert_eq!(metadata.permissions().unwrap().mode(), 0o600);
     file.close().unwrap();

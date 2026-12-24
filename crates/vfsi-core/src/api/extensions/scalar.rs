@@ -172,7 +172,7 @@ pub trait ScalarExt: Vfsi {
     ///
     /// Paths follow the final symlink. Use [`Self::attrs_nofollow`] to inspect
     /// the link itself. To query a file after a rename, pass its open handle
-    /// with [`crate::api::Target::file`]. Missing fields return `None`.
+    /// with [`crate::api::Target::opened`]. Missing fields return `None`.
     ///
     /// ```no_run
     /// use vfsi_core::api::{Vfsi, ScalarExt};
@@ -298,7 +298,7 @@ pub trait ScalarExt: Vfsi {
     /// [`VfsiExt::vopen_ops`] to open several files together.
     ///
     /// ```no_run
-    /// use vfsi_core::api::{FileHandle, ReadOp, Vfsi, ScalarExt, VfsiExt};
+    /// use vfsi_core::api::{OpenedFile, ReadOp, Vfsi, ScalarExt, VfsiExt};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let file = fs.open("/config").map_err(vfsi_core::IndexedError::unattributed)?;
     /// let mut header = [0_u8; 128];
@@ -322,7 +322,7 @@ pub trait ScalarExt: Vfsi {
     /// Use [`VfsiExt::vopen_with`] to reuse these settings across paths.
     ///
     /// ```no_run
-    /// use vfsi_core::api::{FileHandle, OpenOptions, Vfsi, ScalarExt};
+    /// use vfsi_core::api::{OpenedFile, OpenOptions, Vfsi, ScalarExt};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::IoResult<()> {
     /// let options = OpenOptions::new()
     ///     .with_write(true)
@@ -345,7 +345,7 @@ pub trait ScalarExt: Vfsi {
     /// use [`Self::open_with`] with `WRITE | CREATE | TRUNCATE`.
     ///
     /// ```no_run
-    /// use vfsi_core::api::{Vfsi, ScalarExt, VfsiExt, FileHandle, WriteOp, WriteOptions};
+    /// use vfsi_core::api::{Vfsi, ScalarExt, VfsiExt, OpenedFile, WriteOp, WriteOptions};
     /// # fn example(fs: &impl Vfsi) -> vfsi_core::VResult<()> {
     /// let file = fs.create("/new-output")
     ///     .map_err(vfsi_core::IndexedError::unattributed)?;
@@ -628,7 +628,7 @@ pub trait ScalarExt: Vfsi {
 
     /// Set one existing file’s modification time to the client’s current time.
     ///
-    /// Accepts a path or an open file via [`Target::file`](crate::api::Target::file).
+    /// Accepts a path, [`crate::FsObjHandle`], or [`Target::opened`](crate::api::Target::opened).
     /// Follows symlinks, leaves access time unchanged and returns an error
     /// if the target is missing.
     ///
@@ -652,7 +652,7 @@ pub trait ScalarExt: Vfsi {
         scalar(self.vtruncate(&[target], len))
     }
 
-    /// Change the permissions of a path or open file.
+    /// Change the permissions of a path, opened file, or object handle.
     ///
     /// For multiple inputs, use [`VfsiExt::vchmod`].
     fn chmod(
@@ -663,7 +663,7 @@ pub trait ScalarExt: Vfsi {
         scalar(self.vchmod(&[target], permissions))
     }
 
-    /// Change the owner, group, or both for a path or open file.
+    /// Change the owner, group, or both for a path, opened file, or object handle.
     ///
     /// `None` leaves the corresponding owner/group unchanged. Use the vector with
     /// [`SetAttrsOp::with_follow_final_symlink(false)`](SetAttrsOp::with_follow_final_symlink)
@@ -679,7 +679,7 @@ pub trait ScalarExt: Vfsi {
         scalar(self.vchown(&[target], uid, gid))
     }
 
-    /// Apply several metadata changes to one path or open file.
+    /// Apply several metadata changes to one path, opened file, or object handle.
     ///
     /// Unspecified fields stay unchanged. Combining changes allows the backend
     /// to submit them together, without guaranteeing atomicity.
@@ -724,7 +724,7 @@ pub trait ScalarExt: Vfsi {
         scalar(self.vfsync(&[file], crate::api::SyncMode::All))
     }
 
-    /// Query the filesystem containing a path or open file.
+    /// Query the filesystem containing a path, opened file, or object handle.
     ///
     /// Use this for capacity, free space, and filesystem limits. For the size,
     /// permissions, or timestamps of the file itself, use [`Self::attrs`].

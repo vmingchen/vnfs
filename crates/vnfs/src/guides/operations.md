@@ -204,7 +204,28 @@ values are scoped to a backend identity namespace, not globally unique across
 unrelated servers or clients, and can be reused after deletion. A backend that cannot report both parts returns
 no `FsObjId`.
 
-`FileHandle` is the trait for an owned handle to one open instance. The
+Use `FsObjHandle` when you want to address the same object later, even if
+its original path has been replaced. Check `Capabilities::OBJECT_HANDLES`
+before relying on this optional feature. Capture files or directories with
+`vobject_handles`. Paths follow symlinks. Pass the resulting slice directly
+to `vattrs`, `vfilesystem_stats`, or metadata updates. To mix operand types,
+use `Target::Path`, `Target::Opened`, and `Target::Handle` in one vector.
+
+For file I/O, `vopen_handles` opens the captured regular files for reading.
+`vopen_handles_with` also supports write and append access. Each successful
+open has independent state and an empty diagnostic path. Permissions are
+checked again. A handle can become stale, and a failed reopen never falls
+back to the original name. Use `OpenedDir` for directory-relative operations.
+
+Keep handles within the client that issued them or its clones. On Linux,
+POSIX and io_uring pin one descriptor per capture and use `/proc/self/fd`
+to reopen it. Drop unused handles promptly. NFS retains the server filehandle
+and reopens with `OPEN(CLAIM_FH)`. `Auto` retains the original route.
+Handles cannot be serialized or used after restarting the process.
+Compare `FsObjId` to test object identity. Handle equality only identifies
+clones of a token.
+
+`OpenedFile` is the trait for an owned handle to one open instance. The
 generic concrete type is `vfsi_sync::OpenFile<F>`; `Fd` is a numeric backend
 slot, and `FileOperand::Fd` references that slot without owning cleanup. Opening the same
 object twice produces the same `FsObjId` and separate handles; closing one does

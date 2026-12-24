@@ -1136,7 +1136,7 @@ fn shared_attribute_ops_preserve_all_fields_at_the_raw_backend_boundary() {
         | AttrMask::MTIME;
     let attrs = native_metadata_impl_default(
         backend,
-        Target::File(&file),
+        Target::Opened(&file),
         vfsi_core::api::AttrsOptions::new()
             .with_fields(fields)
             .with_follow_final_symlink(false),
@@ -4236,7 +4236,7 @@ fn filesystem_statistics_validate_backend_shape_and_isolate_invalid_handles() {
     file.try_close().unwrap();
     let targets = [
         vfsi_sync::Target::Path(std::path::Path::new("/a")),
-        vfsi_sync::Target::File(&file),
+        vfsi_sync::Target::Opened(&file),
     ];
     assert_eq!(
         client.vfilesystem_stats(&targets).unwrap_err().index(),
@@ -4247,7 +4247,7 @@ fn filesystem_statistics_validate_backend_shape_and_isolate_invalid_handles() {
     let foreign = other.open("/foreign").unwrap();
     let targets = [
         vfsi_sync::Target::Path(std::path::Path::new("/a")),
-        vfsi_sync::Target::File(&foreign),
+        vfsi_sync::Target::Opened(&foreign),
     ];
     assert_eq!(
         client.vfilesystem_stats(&targets).unwrap_err().index(),
@@ -4267,9 +4267,9 @@ fn portable_handle_queries_and_sync_preserve_valid_siblings() {
     let mut b = fs.open("/b").unwrap();
     fs.vattrs_with(
         &[
-            Target::file(&a),
+            Target::opened(&a),
             Target::Path(std::path::Path::new("/path")),
-            Target::file(&b),
+            Target::opened(&b),
         ],
         AttrsOptions::new(),
     )
@@ -4279,9 +4279,9 @@ fn portable_handle_queries_and_sync_preserve_valid_siblings() {
     // No-follow applies to path operands, not retained objects.
     fs.vattrs_with(
         &[
-            Target::file(&a),
+            Target::opened(&a),
             Target::Path(std::path::Path::new("/link")),
-            Target::file(&b),
+            Target::opened(&b),
         ],
         AttrsOptions::new().with_follow_final_symlink(false),
     )
@@ -4303,7 +4303,7 @@ fn portable_handle_queries_and_sync_preserve_valid_siblings() {
     let before = queries.lock().unwrap().len();
     assert_eq!(
         fs.vattrs_with(
-            &[Target::file(&a), Target::file(&foreign)],
+            &[Target::opened(&a), Target::opened(&foreign)],
             AttrsOptions::new()
         )
         .unwrap_err()
@@ -4318,7 +4318,7 @@ fn portable_handle_queries_and_sync_preserve_valid_siblings() {
     );
     b.try_close().unwrap();
     assert_eq!(
-        fs.vattrs(&[Target::file(&a), Target::file(&b)])
+        fs.vattrs(&[Target::opened(&a), Target::opened(&b)])
             .unwrap_err()
             .index(),
         Some(1)

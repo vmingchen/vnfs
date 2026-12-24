@@ -279,6 +279,23 @@ pub trait HandleBackend {
 /// This trait is object-safe for C/Python dispatch. No blanket implementation
 /// synthesizes a complete backend from scalar methods.
 pub trait VectorBackend: HandleBackend {
+    /// Capture backend-scoped references. Never substitute a saved pathname.
+    fn vobject_handles_impl(
+        &mut self,
+        _files: &[FileOperand],
+    ) -> vfsi_core::EachResult<vfsi_core::FsObjHandle> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    /// Acquire a distinct descriptor for each successful object.
+    fn vopen_handles_impl(
+        &mut self,
+        _handles: &[vfsi_core::FsObjHandle],
+        _flags: i32,
+    ) -> vfsi_core::EachResult<FileOperand> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
     /// Maximum simultaneously pinned path handles for whole-file reads.
     #[doc(hidden)]
     fn pinned_path_batch_size(&self) -> usize {

@@ -104,8 +104,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 For generic code, custom limits or open handles, use `local()`. Keep the
-same client for the lifetime of its handles. To query the original files
-even after a rename, pass their open handles to `VfsiExt::vattrs`.
+same client for the lifetime of its handles. Use `Target::opened(&file)`
+to include an open file in a metadata query.
+
+On Linux, `fs.vobject_handles(&paths)` captures references that survive
+renames. Pass them to `fs.vattrs(&handles)` or reopen regular files with
+`fs.vopen_handles(&handles)`. Each capture pins a descriptor until its
+last clone is dropped.
 
 Writes are buffered. Use `VfsiExt::vfsync` on open files for durability.
 Directory traversal uses held descriptors. On Linux, descriptor paths

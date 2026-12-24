@@ -245,14 +245,14 @@ impl<F> vnfs::files::AsTarget<F> for ChangingTarget<'_, F> {
 
 fn stable_targets<C: Vfsi>(fs: &C, other: &C) {
     use vnfs::directory::SetAttrsOp;
-    use vnfs::files::{FileHandle, Target};
+    use vnfs::files::{OpenedFile, Target};
     let file = fs.create("/original").unwrap();
     fs.vwrite_ops([WriteOp::at(&file, 0, b"original")], Default::default())
         .unwrap();
     let foreign = other.create("/foreign").unwrap();
     let targets = [ChangingTarget::new(
-        Target::File(&file),
-        Target::File(&foreign),
+        Target::Opened(&file),
+        Target::Opened(&foreign),
     )];
     assert_eq!(fs.vattrs(&targets).unwrap()[0].len(), Some(8));
     assert_eq!(targets[0].calls.get(), 1);
@@ -260,8 +260,8 @@ fn stable_targets<C: Vfsi>(fs: &C, other: &C) {
     assert_eq!(fs.vfilesystem_stats(&targets).unwrap().len(), 1);
     assert_eq!(targets[0].calls.get(), 1);
     let updates = [SetAttrsOp::new(ChangingTarget::new(
-        Target::File(&file),
-        Target::File(&foreign),
+        Target::Opened(&file),
+        Target::Opened(&foreign),
     ))
     .len(2)];
     fs.vset_attrs_ops(&updates).unwrap();
@@ -273,7 +273,7 @@ fn stable_targets<C: Vfsi>(fs: &C, other: &C) {
     let missing = std::path::Path::new("/missing");
     let targets = [ChangingTarget::new(
         Target::Path(missing),
-        Target::File(&file),
+        Target::Opened(&file),
     )];
     let error = fs.vattrs(&targets).unwrap_err();
     assert_eq!(
@@ -290,7 +290,7 @@ fn stable_targets<C: Vfsi>(fs: &C, other: &C) {
     assert_eq!(targets[0].calls.get(), 1);
     let updates = [SetAttrsOp::new(ChangingTarget::new(
         Target::Path(missing),
-        Target::File(&file),
+        Target::Opened(&file),
     ))
     .len(0)];
     let error = fs.vset_attrs_ops(&updates).unwrap_err();

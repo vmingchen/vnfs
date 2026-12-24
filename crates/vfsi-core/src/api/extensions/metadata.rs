@@ -1,4 +1,4 @@
-use super::{AsTarget, Attrs, FileHandle, IoResult, SetAttrs, VResult, Vfsi, VfsiExt};
+use super::{AsTarget, Attrs, IoResult, OpenedFile, SetAttrs, VResult, Vfsi, VfsiExt};
 
 // Scalar callers pass a fixed-size slice. Fold away the other batch sizes.
 #[inline(always)]
@@ -28,7 +28,8 @@ pub(super) fn attrs_query<C: Vfsi + ?Sized>(
     let target = target.as_target();
     let path = match target {
         crate::Target::Path(path) => path,
-        crate::Target::File(file) => file.path(),
+        crate::Target::Opened(file) => file.path(),
+        crate::Target::Handle(_) => std::path::Path::new(""),
     };
     let result =
         crate::internal::collect_one(client.vattrs_each(&[target], options)).and_then(|attrs| {

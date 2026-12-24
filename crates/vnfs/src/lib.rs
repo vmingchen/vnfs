@@ -88,8 +88,8 @@ pub mod files {
         StreamCompletion, StreamOptions, SyncMode, WriteOp, WriteOptions, WriteOutput,
     };
     pub use vfsi_core::{
-        AsTarget, Capabilities, CopyOptions, FileHandle, FilesystemStats, OpenFlags, OpenOp,
-        ScalarExt, Target, Vfsi, VfsiExt,
+        AsTarget, Capabilities, CopyOptions, FilesystemStats, FsObjHandle, OpenFlags, OpenOp,
+        OpenedFile, ScalarExt, Target, Vfsi, VfsiExt,
     };
 }
 
@@ -115,13 +115,14 @@ pub mod files {
 pub mod directory {
     pub use std::ops::ControlFlow;
     pub use vfsi_core::api::{
-        AttrsOptions, CreateDirOp, CursorListing, DepthLimit, DirHandle, DirectoryCursor,
-        DirectoryListing, DirectoryPage, ListDirControl, ListDirOptions, RemoveMode, RemoveOptions,
+        AttrsOptions, CreateDirOp, CursorListing, DepthLimit, DirectoryCursor, DirectoryListing,
+        DirectoryPage, ListDirControl, ListDirOptions, OpenedDir, RemoveMode, RemoveOptions,
         RenameGuard, RenameMode, SetAttrs, SetAttrsOp, TraversalCompletion, TreeBuildMode,
         TreeBuilder, TreeEntry, TreeOptions, WalkControl, WalkEvent, WalkEventKind, WalkOptions,
     };
     pub use vfsi_core::{
-        AttrMask as Attributes, Attrs, DirEntry, FsObjId, Permissions, VfType as FileType,
+        AttrMask as Attributes, Attrs, DirEntry, FsObjHandle, FsObjId, Permissions,
+        VfType as FileType,
     };
 }
 
@@ -168,10 +169,10 @@ mod application;
     all(any(feature = "auto", feature = "uring"), target_os = "linux")
 ))]
 pub(crate) use vfsi_core::{
-    Capabilities, DirHandle, FileHandle, FilesystemStats, Target,
+    Capabilities, FilesystemStats, OpenedDir, OpenedFile, Target,
     api::{DirectoryListing, ReadOutput, ResourceLimits, SyncMode, WriteOutput},
 };
-pub use vfsi_core::{ScalarExt, Vfsi, VfsiExt};
+pub use vfsi_core::{FsObjHandle, ScalarExt, Vfsi, VfsiExt};
 #[cfg(any(
     feature = "nfs",
     all(feature = "posix", unix),

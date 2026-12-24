@@ -244,6 +244,8 @@ pub enum FileOperand {
     Cwd,
     /// Backend-assigned File Descriptor referring to an existing open instance.
     Fd(Fd),
+    /// Resolve an opaque object on the issuing backend without a pathname.
+    Object(FsObjHandle),
     /// A path; the [`VfPathBase`] records whether it is absolute or relative
     /// to the client's cwd. Note that the raw path (see
     /// [`path`](FileOperand::path)) does not itself record the base; the filesystem
@@ -683,13 +685,48 @@ impl Permissions {
     }
 }
 
+/// Opaque, cloneable reference for addressing an object after a rename.
+///
+/// Capture with [`VfsiExt::vobject_handles`](crate::VfsiExt::vobject_handles).
+/// Reuse on the same client or a clone. A handle has no I/O cursor, grants no
+/// new permissions and may become stale. Drop all clones to release its pin.
+/// There is no serialization or restart guarantee. Equality compares token
+/// instances (clones), not filesystem identity. Compare [`FsObjId`] for that.
+#[derive(Clone)]
+pub struct FsObjHandle(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl FsObjHandle {
+    /// Backend implementers must use a private payload and check its owner on use.
+    #[doc(hidden)]
+    pub fn from_backend<T: Send + Sync + 'static>(value: T) -> Self {
+        Self(std::sync::Arc::new(value))
+    }
+
+    #[doc(hidden)]
+    pub fn backend_ref<T: 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl std::fmt::Debug for FsObjHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FsObjHandle").finish_non_exhaustive()
+    }
+}
+impl PartialEq for FsObjHandle {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for FsObjHandle {}
+
 /// Filesystem-scoped identifier for an underlying filesystem object.
 ///
 /// This combines a filesystem ID and that filesystem's file ID. It is suitable
 /// for comparing objects reported by the same backend identity namespace; it
 /// is not a global ID across servers or unrelated backend clients. IDs can be
 /// reused after deletion, so this is not a durable globally unique identifier.
-/// It does not identify an open instance; see [`crate::api::FileHandle`] for that.
+/// It does not identify an open instance; see [`crate::api::OpenedFile`] for that.
 ///
 /// Request both components before comparing underlying objects:
 ///
@@ -1083,6 +1120,8 @@ bitflags::bitflags! {
         /// Can create a private destination exclusively during a tree copy.
         #[doc(hidden)]
         const EXCLUSIVE_COPY = 1 << 11;
+        /// Capture object references, query metadata and reopen regular files.
+        const OBJECT_HANDLES = 1 << 12;
     }
 }
 

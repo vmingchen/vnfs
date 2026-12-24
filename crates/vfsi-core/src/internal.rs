@@ -38,6 +38,14 @@ pub fn zeroed_read_buffer(length: usize) -> IoResult<Vec<u8>> {
     Ok(data)
 }
 
+/// Validate the shared access policy before routing a nonempty reopen batch.
+pub fn reopen_flags(options: crate::api::OpenOptions) -> IoResult<i32> {
+    if options.create() || options.create_new() || options.truncate() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    crate::open_flags_to_libc(options.flags())
+}
+
 /// Reject malformed open flags for the entire batch before routing or I/O.
 /// The native flag translator remains the single source of flag semantics.
 pub fn validate_open_requests(requests: &[crate::OpenOp]) -> IoResult<()> {

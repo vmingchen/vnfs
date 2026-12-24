@@ -1,10 +1,24 @@
 //! Concrete client implementations of the portable VFSI contracts.
 use crate::{
-    Attrs, DirectoryListing, FileHandle, IoResult, OpenOp, ResourceLimits, Vfsi, WriteOutput,
+    Attrs, DirectoryListing, IoResult, OpenOp, OpenedFile, ResourceLimits, Vfsi, WriteOutput,
 };
 use std::path::Path;
-macro_rules! forward_strict_child_attrs {
+macro_rules! forward_native_operations {
     () => {
+        fn vobject_handles_each(
+            &self,
+            targets: &[impl vfsi_core::AsTarget<Self::File>],
+        ) -> vfsi_core::EachResult<vfsi_core::FsObjHandle> {
+            self.inner
+                .vobject_handles_projected_native(targets, Self::native_target)
+        }
+        fn vopen_handles_each_with(
+            &self,
+            handles: &[vfsi_core::FsObjHandle],
+            options: vfsi_core::api::OpenOptions,
+        ) -> vfsi_core::EachResult<Self::File> {
+            self.reopen_objects(handles, options)
+        }
         fn strict_child_attrs(
             &self,
             parent: &Path,
@@ -52,7 +66,7 @@ macro_rules! client_methods {
 }
 
 #[cfg(feature = "nfs")]
-impl FileHandle for crate::NfsFile {
+impl OpenedFile for crate::NfsFile {
     vfsi_sync::__vfsi_file_methods!(crate::NfsFile);
 }
 #[cfg(feature = "nfs")]
@@ -61,7 +75,7 @@ impl Vfsi for crate::NfsClient {
         self.inner.rename_guard(path)
     }
 
-    forward_strict_child_attrs!();
+    forward_native_operations!();
 
     type File = crate::NfsFile;
     type Dir = crate::NfsDir;
@@ -73,16 +87,16 @@ impl Vfsi for crate::NfsClient {
 }
 
 #[cfg(all(feature = "uring", target_os = "linux"))]
-impl FileHandle for crate::uring::UringFile {
+impl OpenedFile for crate::uring::UringFile {
     vfsi_sync::__vfsi_file_methods!(crate::uring::UringFile);
 }
 #[cfg(all(feature = "uring", target_os = "linux"))]
-impl crate::DirHandle for crate::uring::UringDir {
+impl crate::OpenedDir for crate::uring::UringDir {
     vfsi_sync::__vfsi_file_methods!(crate::uring::UringDir);
 }
 #[cfg(all(feature = "uring", target_os = "linux"))]
 impl Vfsi for crate::Uring {
-    forward_strict_child_attrs!();
+    forward_native_operations!();
 
     fn check_transfer_mounts(
         &self,
@@ -101,10 +115,23 @@ impl Vfsi for crate::Uring {
 mod routed {
     use super::*;
     use vfsi_core::internal::ObservedObject;
-    impl FileHandle for crate::AutoFile {
+    impl OpenedFile for crate::AutoFile {
         vfsi_sync::__vfsi_file_methods!(crate::AutoFile);
     }
     impl Vfsi for crate::Auto {
+        fn vobject_handles_each(
+            &self,
+            targets: &[impl vfsi_core::AsTarget<Self::File>],
+        ) -> vfsi_core::EachResult<vfsi_core::FsObjHandle> {
+            self.capture_objects(targets)
+        }
+        fn vopen_handles_each_with(
+            &self,
+            handles: &[vfsi_core::FsObjHandle],
+            options: vfsi_core::api::OpenOptions,
+        ) -> vfsi_core::EachResult<Self::File> {
+            self.reopen_objects(handles, options)
+        }
         fn strict_child_attrs(
             &self,
             parent: &Path,
@@ -145,7 +172,7 @@ mod routed {
 
 #[cfg(all(feature = "posix", unix))]
 impl Vfsi for crate::Posix {
-    forward_strict_child_attrs!();
+    forward_native_operations!();
 
     fn check_transfer_mounts(
         &self,
@@ -160,7 +187,7 @@ impl Vfsi for crate::Posix {
     client_methods!(crate::Posix, std::convert::identity);
 }
 #[cfg(all(feature = "posix", unix))]
-impl FileHandle for crate::PosixFile {
+impl OpenedFile for crate::PosixFile {
     vfsi_sync::__vfsi_file_methods!(crate::PosixFile);
 }
 
@@ -168,14 +195,14 @@ impl FileHandle for crate::PosixFile {
 mod extension_tests;
 
 #[cfg(feature = "nfs")]
-impl crate::DirHandle for crate::NfsDir {
+impl crate::OpenedDir for crate::NfsDir {
     vfsi_sync::__vfsi_file_methods!(crate::NfsDir);
 }
 #[cfg(all(feature = "posix", unix))]
-impl crate::DirHandle for crate::PosixDir {
+impl crate::OpenedDir for crate::PosixDir {
     vfsi_sync::__vfsi_file_methods!(crate::PosixDir);
 }
 #[cfg(all(feature = "auto", target_os = "linux"))]
-impl crate::DirHandle for crate::AutoDir {
+impl crate::OpenedDir for crate::AutoDir {
     vfsi_sync::__vfsi_file_methods!(crate::AutoDir);
 }

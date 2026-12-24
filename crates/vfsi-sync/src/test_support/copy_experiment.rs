@@ -48,7 +48,7 @@ pub fn copy_new_files_batched<F: VectorBackend + ?Sized>(
             let updates: Vec<_> = destinations
                 .iter()
                 .zip(sizes)
-                .map(|(file, size)| SetAttrsOp::new(Target::File(file)).len(size))
+                .map(|(file, size)| SetAttrsOp::new(Target::Opened(file)).len(size))
                 .collect();
             vfsi_core::internal::collect_vec_result(
                 backend.vsetattrs_impl(&updates),

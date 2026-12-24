@@ -111,7 +111,8 @@ pub fn native_set_attributes_impl_default<F: HandleBackend + ?Sized>(
 ) -> IoResult<()> {
     let path = match update.target() {
         Target::Path(path) => Some(*path),
-        Target::File(file) => file.path(),
+        Target::Opened(file) => file.path(),
+        Target::Handle(_) => None,
     };
     let result = vfsi_core::internal::collect_vec_result(
         backend.vsetattrs_impl(std::slice::from_ref(update)),

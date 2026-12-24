@@ -13,8 +13,9 @@
 
 pub type Error = std::io::Error;
 pub use crate::{
-    AttrMask as Attributes, Attrs, Capabilities, CopyOptions, DirEntry, FilesystemStats, FsObjId,
-    OpenFlags, OpenOp, Permissions, RemoveOptions, StatusCode, TransportKind, VfType as FileType,
+    AttrMask as Attributes, Attrs, Capabilities, CopyOptions, DirEntry, FilesystemStats,
+    FsObjHandle, FsObjId, OpenFlags, OpenOp, Permissions, RemoveOptions, StatusCode, TransportKind,
+    VfType as FileType,
 };
 pub use crate::{
     EachResult, FailureState, IndexedError, IoProgress, IoResult, OpError, OpResult, VResult,
@@ -80,7 +81,7 @@ pub use io::SyncMode;
 mod open;
 pub use open::OpenOptions;
 mod handles;
-pub use handles::{DirHandle, FileHandle};
+pub use handles::{OpenedDir, OpenedFile};
 mod vfsi;
 pub use vfsi::Vfsi;
 mod extensions;
@@ -157,22 +158,26 @@ pub mod internal {
 /// Common imports for backend-independent application code.
 pub mod prelude {
     pub use super::{
-        AsTarget, Attributes, AttrsOptions, ControlFlow, CopyOptions, CreateDirOp, DirHandle,
-        EachResult, FileHandle, IoResult, ListDirControl, ListDirOptions, OpenFlags, OpenOp,
-        ReadOp, ReadOptions, ReadOutput, RemoveMode, RemoveOptions, RenameMode, ResourceLimits,
-        SetAttrsOp, StreamChunk, StreamOptions, SyncMode, Target, VResult, Vfsi, VfsiExt,
-        WalkOptions, WriteOp, WriteOptions,
+        AsTarget, Attributes, AttrsOptions, ControlFlow, CopyOptions, CreateDirOp, EachResult,
+        FsObjHandle, IoResult, ListDirControl, ListDirOptions, OpenFlags, OpenOp, OpenedDir,
+        OpenedFile, ReadOp, ReadOptions, ReadOutput, RemoveMode, RemoveOptions, RenameMode,
+        ResourceLimits, SetAttrsOp, StreamChunk, StreamOptions, SyncMode, Target, VResult, Vfsi,
+        VfsiExt, WalkOptions, WriteOp, WriteOptions,
     };
 }
 
-/// Borrowed filesystem operand: a path to resolve or an already-open object.
+/// Borrowed filesystem operand: a path, an open instance, or a captured object handle.
 /// Used by attribute updates, filesystem statistics, and scalar conveniences.
-/// Handle targets retain object identity across rename/unlink; path symlink
-/// policies do not change that identity. A target never owns or closes a handle.
+/// Only path targets apply symlink policies. Opened files and captured handles
+/// address the original object after a rename. A captured handle can go stale.
 #[derive(Debug)]
 pub enum Target<'a, F> {
+    /// Resolve the name when executing the request.
     Path(&'a std::path::Path),
-    File(&'a F),
+    /// Borrow an open file instance owned by this client.
+    Opened(&'a F),
+    /// A reference captured by the issuing client. Resolution can fail if stale.
+    Handle(&'a FsObjHandle),
 }
 impl<F> Copy for Target<'_, F> {}
 impl<F> Clone for Target<'_, F> {
@@ -184,8 +189,11 @@ impl<F> Target<'_, F> {
     pub fn path(path: &impl AsRef<std::path::Path>) -> Target<'_, F> {
         Target::Path(path.as_ref())
     }
-    pub fn file(file: &F) -> Target<'_, F> {
-        Target::File(file)
+    pub fn opened(file: &F) -> Target<'_, F> {
+        Target::Opened(file)
+    }
+    pub fn handle(handle: &FsObjHandle) -> Target<'_, F> {
+        Target::Handle(handle)
     }
 }
 /// Borrow a target for metadata queries, attribute updates or filesystem statistics.
@@ -200,11 +208,22 @@ impl<F, P: AsRef<std::path::Path>> AsTarget<F> for P {
         Target::Path(self.as_ref())
     }
 }
+impl<F> AsTarget<F> for FsObjHandle {
+    fn as_target(&self) -> Target<'_, F> {
+        Target::Handle(self)
+    }
+}
+impl<F> AsTarget<F> for &FsObjHandle {
+    fn as_target(&self) -> Target<'_, F> {
+        Target::Handle(self)
+    }
+}
 impl<F> AsTarget<F> for Target<'_, F> {
     fn as_target(&self) -> Target<'_, F> {
         match self {
             Self::Path(path) => Target::Path(path),
-            Self::File(file) => Target::File(file),
+            Self::Opened(file) => Target::Opened(file),
+            Self::Handle(handle) => Target::Handle(handle),
         }
     }
 }
@@ -219,9 +238,9 @@ mod target_tests {
             (value, value)
         }
         let file = NonClone;
-        let (first, second) = copy(Target::file(&file));
+        let (first, second) = copy(Target::opened(&file));
         for target in [first, second.as_target()] {
-            assert!(matches!(target, Target::File(actual) if std::ptr::eq(actual, &file)));
+            assert!(matches!(target, Target::Opened(actual) if std::ptr::eq(actual, &file)));
         }
         let (first, second) = copy(
             SetAttrsOp::file(&file)
@@ -231,7 +250,7 @@ mod target_tests {
         for op in [first, second] {
             assert_eq!(op.requested_len(), Some(0));
             assert!(!op.follow_final_symlink());
-            assert!(matches!(op.target(), Target::File(actual) if std::ptr::eq(*actual, &file)));
+            assert!(matches!(op.target(), Target::Opened(actual) if std::ptr::eq(*actual, &file)));
         }
         let path = std::path::Path::new("/file");
         let direct: Target<'_, NonClone> = path.as_target();

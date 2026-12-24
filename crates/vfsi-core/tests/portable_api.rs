@@ -12,7 +12,7 @@ use vfsi_core::{Vfsi, VfsiExt};
 
 #[derive(Debug)]
 struct TestFile;
-impl FileHandle for TestFile {
+impl OpenedFile for TestFile {
     fn path(&self) -> &Path {
         Path::new("/file")
     }
@@ -27,8 +27,26 @@ impl FileHandle for TestFile {
     }
 }
 
+#[test]
+fn object_handles_are_optional() {
+    let fs = PortableFs::default();
+    assert!(fs.vobject_handles(&[] as &[&str]).unwrap().is_empty());
+    assert!(fs.vopen_handles(&[]).unwrap().is_empty());
+    assert_eq!(
+        fs.vobject_handles_each(&["a"]).unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    let object = FsObjHandle::from_backend(());
+    assert_eq!(
+        fs.vopen_handles_each(&[object]).unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    assert_eq!(fs.opens.get(), 0);
+}
+
 #[derive(Default)]
 struct PortableFs {
+    handle_replies: RefCell<Option<Vec<vfsi_core::OpResult<TestFile>>>>,
     fail_second: bool,
     opens: Cell<usize>,
     expected_open_flags: Cell<Option<OpenFlags>>,
@@ -197,7 +215,8 @@ impl Vfsi for PortableFs {
                 tree_entry(
                     match path.as_target() {
                         Target::Path(path) => path,
-                        Target::File(file) => FileHandle::path(file),
+                        Target::Opened(file) => OpenedFile::path(file),
+                        Target::Handle(_) => panic!("unexpected object handle"),
                     },
                     true,
                 )
@@ -207,6 +226,18 @@ impl Vfsi for PortableFs {
             .map(Ok)
             .collect())
     }
+    fn vopen_handles_each_with(
+        &self,
+        handles: &[FsObjHandle],
+        _: OpenOptions,
+    ) -> vfsi_core::EachResult<TestFile> {
+        match self.handle_replies.take() {
+            Some(results) => Ok(results),
+            None if handles.is_empty() => Ok(Vec::new()),
+            None => Err(ErrorKind::Unsupported.into()),
+        }
+    }
+
     fn vopen_ops_each(&self, requests: &[OpenOp]) -> vfsi_core::EachResult<TestFile> {
         self.opens.set(self.opens.get() + 1);
         if let Some(flags) = self.expected_open_flags.get() {
@@ -758,7 +789,7 @@ fn combined_metadata_preserves_all_fields_in_one_vector() {
         .accessed(std::time::UNIX_EPOCH)
         .modified(std::time::UNIX_EPOCH)
         .with_follow_final_symlink(false);
-    let targets = [Target::Path(Path::new("a")), Target::file(&file)];
+    let targets = [Target::Path(Path::new("a")), Target::opened(&file)];
     fs.vset_attrs(&targets[..0], changes).unwrap();
     fs.vset_attrs(&targets, changes).unwrap();
     fs.set_attrs("one", changes).unwrap();
@@ -795,7 +826,7 @@ fn uniform_metadata_changes_use_one_vector_per_call() {
     let file = TestFile;
     let targets = [
         Target::Path(Path::new("a")),
-        Target::file(&file),
+        Target::opened(&file),
         Target::Path(Path::new("b")),
     ];
     let mode = Permissions::from_mode(0o640);
@@ -1859,18 +1890,18 @@ fn consuming_reads_release_caller_buffers_and_owned_counts_are_derived() {
     assert_eq!(owned.bytes_read(), owned.data().unwrap().len());
 }
 
-impl DirHandle for TestFile {
+impl OpenedDir for TestFile {
     fn path(&self) -> &Path {
-        FileHandle::path(self)
+        OpenedFile::path(self)
     }
     fn try_close(&mut self) -> IoResult<()> {
-        FileHandle::try_close(self)
+        OpenedFile::try_close(self)
     }
     fn is_closed(&self) -> bool {
-        FileHandle::is_closed(self)
+        OpenedFile::is_closed(self)
     }
     fn close(self) -> IoResult<()> {
-        FileHandle::close(self)
+        OpenedFile::close(self)
     }
 }
 
@@ -2581,7 +2612,7 @@ fn exclusive_create_shortcuts_send_only_write_and_create_new() {
     let fs = PortableFs::default();
     fs.expected_open_flags
         .set(Some(OpenFlags::WRITE | OpenFlags::CREATE_NEW));
-    FileHandle::close(fs.create("one").unwrap()).unwrap();
+    OpenedFile::close(fs.create("one").unwrap()).unwrap();
     fs.vclose(fs.vcreate(&["two", "three"]).unwrap()).unwrap();
     assert_eq!(fs.opens.get(), 2);
     assert_eq!(fs.metadata.get(), 0);
@@ -2679,7 +2710,7 @@ fn each_with_legacy_names_forward_to_the_same_operations() {
     let files = fs.vopen_with_each(&paths, options).unwrap();
     assert_eq!(files.len(), 2);
     for file in files {
-        FileHandle::close(file.unwrap()).unwrap();
+        OpenedFile::close(file.unwrap()).unwrap();
     }
     assert_eq!((fs.reads.get(), fs.opens.get()), (1, 1));
 }
@@ -2700,10 +2731,40 @@ fn exclusive_create_partial_failure_transfers_or_closes_successes() {
         ErrorKind::PermissionDenied
     );
     assert_eq!(fs.closed.get(), 0);
-    FileHandle::close(results.pop().unwrap().unwrap()).unwrap();
+    OpenedFile::close(results.pop().unwrap().unwrap()).unwrap();
     assert_eq!(fs.vcreate(&paths).unwrap_err().index(), Some(1));
     assert_eq!(fs.closed.get(), 1);
     assert_eq!(fs.opens.get(), 2);
+}
+
+#[test]
+fn reopen_closes_untransferred_files_and_checks_reply_counts() {
+    let fs = PortableFs::default();
+    let handles = [FsObjHandle::from_backend(()), FsObjHandle::from_backend(())];
+    fs.handle_replies.replace(Some(vec![
+        Ok(TestFile),
+        Err(vfsi_core::OpError::not_attempted(
+            ErrorKind::PermissionDenied.into(),
+        )),
+    ]));
+    assert_eq!(fs.vopen_handles(&handles).unwrap_err().index(), Some(1));
+    assert_eq!(fs.closed.get(), 1);
+
+    fs.handle_replies
+        .replace(Some(vec![Ok(TestFile), Ok(TestFile)]));
+    let results = fs.vopen_handles_each(&handles[..1]).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_err());
+    assert_eq!(fs.closed.get(), 3);
+
+    fs.handle_replies.replace(Some(vec![Ok(TestFile)]));
+    let results = fs.vopen_handles_each(&handles).unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results[0].is_ok() && results[1].is_err());
+    assert_eq!(fs.closed.get(), 3);
+    fs.vclose(vec![results.into_iter().next().unwrap().unwrap()])
+        .unwrap();
+    assert_eq!(fs.closed.get(), 4);
 }
 
 #[test]
@@ -2716,7 +2777,7 @@ fn open_each_transfers_successes_while_aggregate_open_cleans_them_up() {
     let mut results = fs.vopen_each(&paths).unwrap();
     assert_eq!(fs.closed.get(), 0);
     assert!(results.pop().unwrap().is_err());
-    FileHandle::close(results.pop().unwrap().unwrap()).unwrap();
+    OpenedFile::close(results.pop().unwrap().unwrap()).unwrap();
     assert_eq!(fs.vopen(&paths).unwrap_err().index(), Some(1));
     assert_eq!(fs.closed.get(), 1);
 }

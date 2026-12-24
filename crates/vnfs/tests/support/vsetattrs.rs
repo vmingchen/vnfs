@@ -204,7 +204,7 @@ fn check_mixed_policies(fs: &impl Vfsi, directory: &str) {
 
 /// Open objects remain targets even when their original names are reused.
 pub fn check_handles(fs: &impl Vfsi, directory: &str) {
-    use vnfs::files::{FileHandle, OpenFlags, OpenOp, Target};
+    use vnfs::files::{OpenFlags, OpenOp, OpenedFile, Target};
     let paths: Vec<_> = (0..64).map(|i| format!("{directory}/handle-{i}")).collect();
     fs.vwrite(
         &paths
@@ -232,16 +232,16 @@ pub fn check_handles(fs: &impl Vfsi, directory: &str) {
         .iter()
         .enumerate()
         .map(|(i, file)| {
-            vnfs::directory::SetAttrsOp::new(Target::File(file))
+            vnfs::directory::SetAttrsOp::new(Target::Opened(file))
                 .len(i as u64)
                 .permissions(Permissions::from_mode(0o640))
                 .with_follow_final_symlink(false)
         })
         .collect();
     // Touch the renamed open file and its replacement in one vector.
-    let handle = Target::file(&files[0]);
+    let handle = Target::opened(&files[0]);
     let replacement = Target::path(&paths[0]);
-    fs.touch(Target::file(&files[0])).unwrap();
+    fs.touch(Target::opened(&files[0])).unwrap();
     fs.vtouch(&[handle, replacement]).unwrap();
     let times = fs
         .vattrs_with(
@@ -254,31 +254,31 @@ pub fn check_handles(fs: &impl Vfsi, directory: &str) {
     // no-follow must still address the opened objects.
     fs.vset_attrs_ops(&updates).unwrap();
     for (i, file) in files.iter().enumerate() {
-        let attrs = fs.attrs(Target::file(file)).unwrap();
+        let attrs = fs.attrs(Target::opened(file)).unwrap();
         assert_eq!(attrs.len(), Some(i as u64));
         assert_eq!(attrs.permissions().unwrap().mode() & 0o7777, 0o640);
         assert_eq!(fs.attrs(&paths[i]).unwrap().len().unwrap(), 11);
     }
     fs.vset_attrs_ops(&[
-        vnfs::directory::SetAttrsOp::new(Target::File(&files[0])).len(13),
+        vnfs::directory::SetAttrsOp::new(Target::Opened(&files[0])).len(13),
         vnfs::directory::SetAttrsOp::new(Target::Path(std::path::Path::new(&paths[0]))).len(17),
     ])
     .unwrap();
     assert_eq!(
-        fs.attrs(Target::file(&files[0])).unwrap().len().unwrap(),
+        fs.attrs(Target::opened(&files[0])).unwrap().len().unwrap(),
         13
     );
     assert_eq!(fs.attrs(&paths[0]).unwrap().len().unwrap(), 17);
-    fs.vset_attrs_ops(&[vnfs::directory::SetAttrsOp::new(Target::File(&files[0])).len(19)])
+    fs.vset_attrs_ops(&[vnfs::directory::SetAttrsOp::new(Target::Opened(&files[0])).len(19)])
         .unwrap();
-    fs.chmod(Target::File(&files[0]), Permissions::from_mode(0o600))
+    fs.chmod(Target::Opened(&files[0]), Permissions::from_mode(0o600))
         .unwrap();
     assert_eq!(
-        fs.attrs(Target::file(&files[0])).unwrap().len().unwrap(),
+        fs.attrs(Target::opened(&files[0])).unwrap().len().unwrap(),
         19
     );
     assert_eq!(
-        fs.attrs(Target::file(&files[0]))
+        fs.attrs(Target::opened(&files[0]))
             .unwrap()
             .permissions()
             .unwrap()
@@ -286,7 +286,7 @@ pub fn check_handles(fs: &impl Vfsi, directory: &str) {
             & 0o7777,
         0o600
     );
-    let mixed = [Target::file(&files[0]), Target::path(&paths[0])];
+    let mixed = [Target::opened(&files[0]), Target::path(&paths[0])];
     fs.vtruncate(&mixed, 0).unwrap();
     fs.vchmod(&mixed, Permissions::from_mode(0o644)).unwrap();
     for item in fs.vattrs(&[&renamed[0], &paths[0]]).unwrap() {
@@ -295,11 +295,14 @@ pub fn check_handles(fs: &impl Vfsi, directory: &str) {
     }
     files[1].try_close().unwrap();
     let error = fs
-        .vtruncate(&[Target::file(&files[0]), Target::file(&files[1])], 5)
+        .vtruncate(&[Target::opened(&files[0]), Target::opened(&files[1])], 5)
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(test_native_code(error.cause()), libc::EBADF as u32);
-    assert_eq!(fs.attrs(Target::file(&files[0])).unwrap().len().unwrap(), 5);
+    assert_eq!(
+        fs.attrs(Target::opened(&files[0])).unwrap().len().unwrap(),
+        5
+    );
     for file in &mut files {
         if !file.is_closed() {
             file.try_close().unwrap();
@@ -308,7 +311,7 @@ pub fn check_handles(fs: &impl Vfsi, directory: &str) {
 }
 
 pub fn check_foreign<F: Vfsi>(fs: &F, other: &F, path: &str) {
-    use vnfs::files::{FileHandle, OpenFlags, OpenOp, Target};
+    use vnfs::files::{OpenFlags, OpenOp, OpenedFile, Target};
     fs.vwrite(&[(path, b"original".as_slice())]).unwrap();
     let mut own = fs
         .vopen_ops(&[OpenOp::new(path, OpenFlags::READ | OpenFlags::WRITE)])
@@ -320,13 +323,13 @@ pub fn check_foreign<F: Vfsi>(fs: &F, other: &F, path: &str) {
         .remove(0);
     let error = fs
         .vset_attrs_ops(&[
-            vnfs::directory::SetAttrsOp::new(Target::File(&own)).len(3),
-            vnfs::directory::SetAttrsOp::new(Target::File(&foreign)).len(3),
+            vnfs::directory::SetAttrsOp::new(Target::Opened(&own)).len(3),
+            vnfs::directory::SetAttrsOp::new(Target::Opened(&foreign)).len(3),
         ])
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(error.cause().kind(), std::io::ErrorKind::InvalidInput);
-    assert_eq!(fs.attrs(Target::file(&own)).unwrap().len().unwrap(), 3);
+    assert_eq!(fs.attrs(Target::opened(&own)).unwrap().len().unwrap(), 3);
     own.try_close().unwrap();
     foreign.try_close().unwrap();
 }
@@ -378,7 +381,7 @@ pub fn check_ownership(fs: &impl Vfsi, directory: &str) {
     let updates: Vec<_> = files
         .iter()
         .map(|file| {
-            vnfs::directory::SetAttrsOp::new(Target::File(file))
+            vnfs::directory::SetAttrsOp::new(Target::Opened(file))
                 .uid(uid)
                 .gid(gid)
                 .permissions(Permissions::from_mode(0o640))
@@ -386,22 +389,22 @@ pub fn check_ownership(fs: &impl Vfsi, directory: &str) {
         })
         .collect();
     fs.vset_attrs_ops(&updates).unwrap();
-    let targets: Vec<_> = files.iter().map(Target::file).collect();
+    let targets: Vec<_> = files.iter().map(Target::opened).collect();
     for attrs in fs.vattrs_with(&targets, options).unwrap() {
         assert_eq!(attrs.uid(), Some(uid));
         assert_eq!(attrs.gid(), Some(gid));
         assert_eq!(attrs.permissions().unwrap().mode() & 0o7777, 0o640);
     }
-    fs.chown(Target::File(&files[0]), Some(new_uid), None)
+    fs.chown(Target::Opened(&files[0]), Some(new_uid), None)
         .unwrap();
     assert_eq!(
-        fs.attrs_with(Target::file(&files[0]), options)
+        fs.attrs_with(Target::opened(&files[0]), options)
             .unwrap()
             .uid(),
         Some(new_uid)
     );
     assert_eq!(
-        fs.attrs_with(Target::file(&files[0]), options)
+        fs.attrs_with(Target::opened(&files[0]), options)
             .unwrap()
             .gid(),
         Some(gid)
@@ -418,7 +421,7 @@ pub fn check_ownership(fs: &impl Vfsi, directory: &str) {
         .unwrap();
     assert_eq!(attrs(&link, false).uid(), Some(new_uid));
     assert_eq!(attrs(&paths[1], true).uid(), Some(uid));
-    let mixed = [Target::file(&files[0]), Target::path(&paths[0])];
+    let mixed = [Target::opened(&files[0]), Target::path(&paths[0])];
     fs.vchown(&mixed, Some(uid), Some(gid)).unwrap();
     for item in fs.vattrs_with(&mixed, options).unwrap() {
         assert_eq!((item.uid(), item.gid()), (Some(uid), Some(gid)));
@@ -428,14 +431,17 @@ pub fn check_ownership(fs: &impl Vfsi, directory: &str) {
     assert_eq!(attrs(&link, false).uid(), Some(new_uid));
     let error = fs
         .vset_attrs_ops(&[
-            vnfs::directory::SetAttrsOp::new(Target::File(&files[0])).len(2),
+            vnfs::directory::SetAttrsOp::new(Target::Opened(&files[0])).len(2),
             vnfs::directory::SetAttrsOp::new(Target::Path(std::path::Path::new(&paths[0])))
                 .uid(u32::MAX),
         ])
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(error.cause().kind(), std::io::ErrorKind::InvalidInput);
-    assert_eq!(fs.attrs(Target::file(&files[0])).unwrap().len().unwrap(), 2);
+    assert_eq!(
+        fs.attrs(Target::opened(&files[0])).unwrap().len().unwrap(),
+        2
+    );
     let missing = format!("{directory}/owner-missing");
     let error = fs
         .vset_attrs_ops(&[

@@ -48,7 +48,7 @@ fn metadata_updates_follow_handles_after_rename() -> io::Result<()> {
     fs::write(&a, "second")?;
     let timestamp = UNIX_EPOCH + Duration::new(1700000000, 300);
     backend.set_attributes_impl(
-        &SetAttrsOp::new(Target::<FileOperand>::File(&f))
+        &SetAttrsOp::new(Target::<FileOperand>::Opened(&f))
             .len(2)
             .modified(timestamp),
     )?;

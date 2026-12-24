@@ -96,17 +96,17 @@ fn auto_metadata_routes_only_admitted_path_operands() {
     let before = reads.get();
 
     client
-        .vattrs_each(&[Target::file(&file)], AttrsOptions::new())
+        .vattrs_each(&[Target::opened(&file)], AttrsOptions::new())
         .unwrap()[0]
         .as_ref()
         .unwrap();
     client
-        .vfilesystem_stats_each(&[Target::file(&file)])
+        .vfilesystem_stats_each(&[Target::opened(&file)])
         .unwrap()[0]
         .as_ref()
         .unwrap();
     client
-        .vset_attrs_ops_each(&[SetAttrsOp::new(Target::file(&file)).len(5)])
+        .vset_attrs_ops_each(&[SetAttrsOp::new(Target::opened(&file)).len(5)])
         .unwrap()[0]
         .as_ref()
         .unwrap();
@@ -125,7 +125,7 @@ fn auto_metadata_routes_only_admitted_path_operands() {
         .vset_attrs_ops_each(&[
             SetAttrsOp::new(Target::path(&"/file")).len(3),
             invalid,
-            SetAttrsOp::new(Target::file(&file)).len(2),
+            SetAttrsOp::new(Target::opened(&file)).len(2),
         ])
         .unwrap();
     assert!(results[0].is_ok() && results[2].is_ok());
