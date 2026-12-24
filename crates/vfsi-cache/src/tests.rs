@@ -135,7 +135,13 @@ fn incomplete_local_writes_and_late_errors_do_not_poison_source() {
     }
     let a = attach(&e, 1);
     assert_eq!(read(&e, &a, 7), 7);
-    e.pin(&a).unwrap().data.file.set_len(0).unwrap();
+    e.pin(&a)
+        .unwrap()
+        .sparse()
+        .unwrap()
+        .file
+        .set_len(0)
+        .unwrap();
     assert_eq!(read(&e, &a, 4), 4);
     let b = attach(&e, 1);
     assert_eq!(read(&e, &b, 8), 8);
@@ -321,4 +327,60 @@ fn failed_mutation_can_truncate_without_confirmed_write_progress() {
     // A known failure is resolved. Fresh authorizations may cache again.
     assert_eq!(read(&e, &attach(&e, 2), 3), 3);
     assert_eq!(read(&e, &attach(&e, 2), 4), 3);
+}
+
+#[test]
+fn concurrent_first_fills_share_one_sparse_file() {
+    let (_dir, e) = engine();
+    let a = attach(&e, 1);
+    let gate = std::sync::Barrier::new(2);
+    let fill = |offset, byte| {
+        let request = Demand {
+            offset,
+            ..demand(&a)
+        };
+        let result = e
+            .read(&[request], 4096, |m| {
+                gate.wait();
+                fetch(m, byte)
+            })
+            .unwrap();
+        assert_eq!(result[0].as_ref().unwrap().data().unwrap()[0], byte);
+    };
+    assert_eq!(e.0.store.files.load(Relaxed), 0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| fill(0, 1));
+        scope.spawn(|| fill(4096, 2));
+    });
+    assert_eq!(e.0.store.files.load(Relaxed), 1);
+    let both = Demand {
+        length: 8192,
+        ..demand(&a)
+    };
+    let result = e
+        .read(&[both], 8192, |_| panic!("expected a full hit"))
+        .unwrap();
+    let data = result[0].as_ref().unwrap().data().unwrap();
+    assert_eq!(&data[..4096], &[1; 4096]);
+    assert_eq!(&data[4096..], &[2; 4096]);
+}
+
+#[test]
+fn scan_bypass_still_retires_an_unexpected_eof() {
+    let (_dir, e) = engine();
+    let mut file = obs(1, 1).unwrap();
+    file.size = 17 << 20;
+    let a = e.admit(e.begin_open().unwrap(), Some(file)).unwrap();
+    let scan = Demand {
+        length: 17 << 20,
+        ..demand(&a)
+    };
+    let result = e
+        .read(&[scan], 17 << 20, |_| {
+            Ok(vec![Ok(ReadOutput::owned(0, vec![1; 4096], true))])
+        })
+        .unwrap();
+    assert_eq!(result[0].as_ref().unwrap().bytes_read(), 4096);
+    assert_eq!(e.stats().scan_bypasses, 1);
+    assert!(e.pin(&a).is_none());
 }

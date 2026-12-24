@@ -54,7 +54,8 @@ and CloseToOpen policy.
   The builder can create the last directory. Ancestors must exist and cannot
   be symlinks. Use a disk filesystem supporting sparse files and O_TMPFILE.
   The first client locks the directory. Other sessions bypass a busy store.
-- Each resident generation has an anonymous inode. Its logical size matches
+- Opening a file records its identity without creating a store file. The first
+  complete fill creates an anonymous inode. Its logical size matches
   the source. A segmented validity bitmap records fully written blocks,
   including valid zero data. Closing a source handle leaves the entry eligible
   for reuse. Eviction detaches live opens until they reopen. The kernel
@@ -67,6 +68,17 @@ and CloseToOpen policy.
   reserved on disk. The disk budget tracks charged allocations. Filesystem
   overhead and concurrent writers can temporarily exceed it. Use filesystem
   quotas for hard isolation.
+- New entries start on probation. A local hit promotes an entry. When space
+  runs low, the cache evicts unpinned probationary entries before reused
+  entries, oldest first within each group. Disk eviction skips empty entries.
+  The object limit also bounds entries that have no store file yet.
+- A read of at least 256 KiB from offset zero or a contiguous run reaching
+  256 KiB is treated as a scan. Only bytes within the observed file size
+  count toward this threshold. Scan misses that would displace resident
+  data go directly to the source. Hits remain usable. If the working set
+  changes completely, clear the cache to make room for a new large scan.
+  `stats().scan_bypasses` counts skipped scan fills and `stats().objects`
+  counts allocated store files.
 - Cache failures fall back to the authorized source. The cache trusts full
   local reads. It performs no checksums or synchronous disk flushes. Undetected
   local corruption or delayed writeback errors can return incorrect bytes.

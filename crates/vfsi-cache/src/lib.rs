@@ -87,7 +87,9 @@ impl Builder {
         self.inflight = n;
         self
     }
-    /// One anonymous descriptor per resident generation plus the directory.
+    /// Limit admitted generations, including those awaiting their first fill.
+    /// The same limit applies separately to anonymous backing files, including
+    /// those still held by in-flight reads after eviction.
     pub fn max_objects(mut self, n: usize) -> Self {
         self.objects = n;
         self

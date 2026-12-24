@@ -392,3 +392,130 @@ fn sparse_offsets_do_not_charge_holes_or_alias_low_blocks() {
     assert!(stats.disk_bytes <= 8 << 20);
     assert!(stats.metadata_bytes <= 4096);
 }
+
+#[test]
+fn disk_pressure_preserves_unfilled_opens_and_prefers_probation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = (0..4)
+        .map(|i| tmp.path().join(i.to_string()))
+        .collect::<Vec<_>>();
+    for (i, path) in paths.iter().enumerate() {
+        fs::write(path, [i as u8; 4096]).unwrap();
+    }
+    let cache = builder(tmp.path())
+        .max_disk_bytes(8192)
+        .build(vfsi_posix::local())
+        .unwrap();
+    let files = cache.vopen(&paths).unwrap();
+    assert_eq!(cache.stats().objects, 0);
+    range(&cache, &files[0], 0, 512);
+    assert_eq!(cache.stats().objects, 0);
+    // Protect file 1 with a real hit. File 2 has only been filled.
+    for i in [1, 1, 2, 3] {
+        assert_eq!(
+            range(&cache, &files[i], 0, 4096).data().unwrap(),
+            [i as u8; 4096]
+        );
+    }
+    assert_eq!(cache.stats().objects, 2);
+    assert_eq!(cache.stats().evictions, 1);
+    let before = cache.stats();
+    range(&cache, &files[1], 0, 4096);
+    assert_eq!(cache.stats().hits, before.hits + 1);
+    // The older empty entry retained its admission throughout eviction.
+    range(&cache, &files[0], 0, 4096);
+    range(&cache, &files[0], 0, 4096);
+    assert_eq!(cache.stats().hits, before.hits + 2);
+    assert_eq!(cache.stats().evictions, 2);
+}
+
+#[test]
+fn oversized_scan_keeps_resident_hits_without_refilling_on_reopen() {
+    const N: usize = 1 << 20;
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = (0..6)
+        .map(|i| tmp.path().join(i.to_string()))
+        .collect::<Vec<_>>();
+    for (i, path) in paths.iter().enumerate() {
+        fs::write(path, vec![i as u8; N]).unwrap();
+    }
+    let cache = builder(tmp.path())
+        .max_disk_bytes(2 * N as u64)
+        .build(vfsi_posix::local())
+        .unwrap();
+    for pass in 0..3 {
+        let files = cache.vopen(&paths).unwrap();
+        // The first pass plans every miss before any fill is charged.
+        if pass == 0 {
+            let results = cache
+                .vread_ops(
+                    files.iter().map(|f| ReadOp::range(f, 0, N)),
+                    Default::default(),
+                )
+                .unwrap();
+            for (i, row) in results.iter().enumerate() {
+                assert_eq!(row.data().unwrap(), vec![i as u8; N]);
+            }
+        } else {
+            for (i, f) in files.iter().enumerate() {
+                assert_eq!(range(&cache, f, 0, N).data().unwrap(), vec![i as u8; N]);
+            }
+        }
+        cache.vclose(files).unwrap();
+        let stats = cache.stats();
+        assert_eq!(stats.hits, pass * 2);
+        assert_eq!(stats.evictions, 0);
+        assert_eq!(stats.stored_bytes, 2 * N as u64);
+        assert_eq!(stats.objects, 2);
+        assert_eq!(stats.scan_bypasses, 4 * (pass + 1));
+        assert_eq!(stats.inflight_bytes, 0);
+    }
+}
+
+#[test]
+fn contiguous_reads_bypass_pressure_but_random_misses_can_still_fill() {
+    const N: usize = 64 << 10;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("scan");
+    let resident = tmp.path().join("resident");
+    fs::write(&path, vec![9; 12 * N]).unwrap();
+    fs::write(&resident, vec![7; N]).unwrap();
+    let cache = builder(tmp.path())
+        .max_disk_bytes(4 * N as u64)
+        .build(vfsi_posix::local())
+        .unwrap();
+    let f = cache.open(path).unwrap();
+    let h = cache.open(resident).unwrap();
+    range(&cache, &h, 0, N);
+    for i in 0..6 {
+        assert_eq!(
+            range(&cache, &f, (i * N) as u64, N).data().unwrap(),
+            vec![9; N]
+        );
+    }
+    assert_eq!(cache.stats().scan_bypasses, 3);
+    assert_eq!(cache.stats().evictions, 0);
+    assert_eq!(range(&cache, &h, 0, N).data().unwrap(), vec![7; N]);
+    // Noncontiguous demand can displace the resident entry.
+    for _ in 0..2 {
+        range(&cache, &f, (10 * N) as u64, N);
+    }
+    assert_eq!(cache.stats().evictions, 1);
+    assert_eq!(cache.stats().hits, 2);
+}
+
+#[test]
+fn oversized_buffer_does_not_make_a_small_file_a_scan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("small");
+    fs::write(&path, [3; 4096]).unwrap();
+    let cache = builder(tmp.path())
+        .max_disk_bytes(4096)
+        .build(vfsi_posix::local())
+        .unwrap();
+    let file = cache.open(path).unwrap();
+    assert_eq!(range(&cache, &file, 0, 1 << 20).data().unwrap(), [3; 4096]);
+    range(&cache, &file, 0, 4096);
+    assert_eq!(cache.stats().scan_bypasses, 0);
+    assert_eq!(cache.stats().hits, 1);
+}

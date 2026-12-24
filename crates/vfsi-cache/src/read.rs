@@ -21,6 +21,23 @@ pub struct Miss {
 }
 
 impl Blocks {
+    // Check [first, end) by bitmap word, including unaligned edge words.
+    fn all_valid(&self, mut first: u64, end: u64) -> bool {
+        while first < end {
+            let Some(segment) = self.valid.get(&(first / 512)) else {
+                return false;
+            };
+            let word = segment[(first / 64 % 8) as usize];
+            let shift = first % 64;
+            let count = (end - first).min(64 - shift);
+            if (word >> shift).trailing_ones() < count as u32 {
+                return false;
+            }
+            first += count;
+        }
+        true
+    }
+
     fn valid(&self, n: u64) -> bool {
         self.valid
             .get(&(n / 512))
@@ -35,6 +52,7 @@ struct Plan {
     local: Vec<(u64, u64)>,
     misses: std::ops::Range<usize>,
     wait: bool,
+    scan: bool,
 }
 
 impl Plan {
@@ -104,18 +122,6 @@ impl Engine {
             return None;
         }
         let unit = self.0.config.block;
-        let mut start = d.offset;
-        let mut stop = end;
-        if *extra != 0 && end <= e.size {
-            let lo = start / unit * unit;
-            let hi = end.next_multiple_of(unit).min(e.size);
-            let cost = (start - lo) + (hi - end);
-            if cost <= *extra {
-                start = lo;
-                stop = hi;
-                *extra -= cost
-            }
-        }
         let mut p = Plan {
             id: admission.id,
             entry: e,
@@ -123,8 +129,57 @@ impl Engine {
             local: vec![],
             misses: misses.len()..misses.len(),
             wait: false,
+            scan: false,
         };
+        // Track contiguous demand, excluding speculative expansion. This is a
+        // hint only. Interleaved readers can reset it without changing results.
         let mut blocks = p.entry.blocks.lock().unwrap();
+        // A large caller buffer can cover a very small file.
+        let length = end.min(p.entry.size).saturating_sub(d.offset);
+        blocks.run_bytes = if d.offset == blocks.run_end {
+            blocks.run_bytes + length
+        } else {
+            length
+        };
+        const SCAN_THRESHOLD: u64 = 256 * 1024;
+        p.scan =
+            blocks.run_bytes >= SCAN_THRESHOLD && (d.offset == 0 || d.offset == blocks.run_end);
+        blocks.run_end = end;
+        let store = &self.0.store;
+        if p.scan
+            && blocks.valid.is_empty()
+            && blocks.filling.is_empty()
+            && store.bytes.load(Relaxed).saturating_add(length) > store.limit
+        {
+            drop(blocks);
+            // Skip block reservations, but retain the plan so an unexpected
+            // EOF or growth still retires this generation after dispatch.
+            misses.push(direct(slot, d));
+            p.misses.end = misses.len();
+            self.count(|s| {
+                s.scan_bypasses += 1;
+                s.bypasses += 1;
+            });
+            return Some(p);
+        }
+        // A complete hit needs neither speculative edges nor a per-block plan.
+        if end <= p.entry.size && blocks.all_valid(d.offset / unit, end.div_ceil(unit)) {
+            drop(blocks);
+            p.local.push((d.offset, end));
+            return Some(p);
+        }
+        let mut start = d.offset;
+        let mut stop = end;
+        if *extra != 0 && end <= p.entry.size {
+            let lo = start / unit * unit;
+            let hi = end.next_multiple_of(unit).min(p.entry.size);
+            let cost = (start - lo) + (hi - end);
+            if cost <= *extra {
+                start = lo;
+                stop = hi;
+                *extra -= cost
+            }
+        }
         let mut pos = start;
         while pos < stop {
             let block = pos / unit;
@@ -188,12 +243,26 @@ impl Engine {
         if !self.current(p.id, e) {
             return;
         }
-        if !self.make_room(bytes_needed, false) || !store.room(bytes_needed) {
+        // Recheck at publication because other requests in this vector can
+        // consume the remaining budget after planning.
+        if p.scan && store.bytes.load(Relaxed).saturating_add(bytes_needed) > store.limit {
+            self.count(|s| s.scan_bypasses += 1);
+            return;
+        }
+        if (!p.scan && !self.make_room(bytes_needed)) || !store.room(bytes_needed) {
             self.count(|s| s.pressure += 1);
             return;
         }
         let Some(capacity) = reserve(&store.bytes, bytes_needed, store.limit) else {
             self.count(|s| s.pressure += 1);
+            return;
+        };
+        let Some(data) = e
+            .data
+            .get_or_init(|| store.create(e.size, self.0.config.objects).ok())
+        else {
+            self.retire(p.id, e);
+            self.count(|s| s.errors += 1);
             return;
         };
         // Only one producer owns each unit. A generation stays pinned and
@@ -204,28 +273,24 @@ impl Engine {
             {
                 let errno = e.write_fault.swap(0, Relaxed);
                 if errno != 0 {
-                    e.data.file.write_all_at(&source[..source.len() / 2], lo)?;
+                    data.file.write_all_at(&source[..source.len() / 2], lo)?;
                     return Err(io::Error::from_raw_os_error(errno));
                 }
             }
-            e.data.file.write_all_at(source, lo)
+            data.file.write_all_at(source, lo)
         };
         if write().is_err() {
             capacity.commit();
-            e.data.charge.fetch_add(bytes_needed, Relaxed);
+            data.charge.fetch_add(bytes_needed, Relaxed);
             self.retire(p.id, e);
             self.count(|s| s.errors += 1);
             return;
         }
         capacity.commit();
-        e.data.charge.fetch_add(bytes_needed, Relaxed);
-        let allocated = e
-            .data
-            .file
-            .metadata()
-            .map(|m| m.blocks().saturating_mul(512));
+        data.charge.fetch_add(bytes_needed, Relaxed);
+        let allocated = data.file.metadata().map(|m| m.blocks().saturating_mul(512));
         if let Ok(used) = allocated {
-            let charged = e.data.charge.fetch_max(used, Relaxed);
+            let charged = data.charge.fetch_max(used, Relaxed);
             if used > charged {
                 store.bytes.fetch_add(used - charged, Relaxed);
             }
@@ -251,7 +316,7 @@ impl Engine {
                     return;
                 };
                 memory.commit();
-                e.data.metadata.fetch_add(COST, Relaxed);
+                data.metadata.fetch_add(COST, Relaxed);
                 v.insert([0; 8]);
             }
             map.valid.get_mut(&segment).unwrap()[(b % 512 / 64) as usize] |= 1 << (b % 64);
@@ -283,14 +348,16 @@ impl Engine {
                 .unwrap();
             if p.local
                 .iter()
-                .any(|&(l, h)| (l / unit..h.div_ceil(unit)).any(|b| !m.valid(b)))
+                .any(|&(l, h)| !m.all_valid(l / unit, h.div_ceil(unit)))
             {
                 return false;
             }
         }
         for &(lo, hi) in &p.local {
             let dest = &mut out[(lo - d.offset) as usize..(hi - d.offset) as usize];
-            if e.data.file.read_exact_at(dest, lo).is_err() {
+            if e.sparse()
+                .is_none_or(|data| data.file.read_exact_at(dest, lo).is_err())
+            {
                 self.retire(p.id, e);
                 self.count(|s| s.errors += 1);
                 return false;
@@ -302,6 +369,9 @@ impl Engine {
         }
         if !self.current(p.id, e) {
             return false;
+        }
+        if !p.local.is_empty() {
+            e.protected.store(true, Relaxed);
         }
         self.count(|s| {
             s.hit_bytes += p.local.iter().map(|(a, b)| b - a).sum::<u64>();
@@ -521,5 +591,21 @@ impl Engine {
             }
         }
         Ok(results.into_iter().map(Option::unwrap).collect())
+    }
+}
+
+#[test]
+fn complete_hit_checks_both_edges_and_each_bitmap_segment() {
+    let mut blocks = Blocks::default();
+    blocks.valid.insert(0, [u64::MAX; 8]);
+    assert!(!blocks.all_valid(63, 513));
+    blocks.valid.insert(1, [u64::MAX; 8]);
+    assert!(blocks.all_valid(63, 513));
+    for hole in [62, 63, 64, 300, 511, 512, 513] {
+        let word = (hole / 64 % 8) as usize;
+        let bit = 1u64 << (hole % 64);
+        blocks.valid.get_mut(&(hole / 512)).unwrap()[word] &= !bit;
+        assert_eq!(blocks.all_valid(63, 513), !(63..513).contains(&hole));
+        blocks.valid.get_mut(&(hole / 512)).unwrap()[word] |= bit;
     }
 }

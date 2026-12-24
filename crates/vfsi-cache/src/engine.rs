@@ -4,8 +4,8 @@ use crate::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{
-    Arc, Condvar, Mutex, Weak,
-    atomic::{AtomicU64, Ordering::Relaxed},
+    Arc, Condvar, Mutex, OnceLock, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
 use vfsi_core::api::*;
 
@@ -28,6 +28,8 @@ pub struct Stats {
     pub missing_evidence: u64,
     pub busy_store: bool,
     pub pressure: u64,
+    /// Sequential fills skipped to preserve resident data.
+    pub scan_bypasses: u64,
     pub errors: u64,
     pub evictions: u64,
     pub invalidations: u64,
@@ -35,6 +37,7 @@ pub struct Stats {
     pub revocations: u64,
     pub waits: u64,
     pub disk_bytes: u64,
+    /// Allocated backing files, excluding admissions awaiting their first fill.
     pub objects: u64,
     pub metadata_bytes: u64,
     pub peak_metadata_bytes: u64,
@@ -70,7 +73,10 @@ pub(crate) enum Version {
 pub(crate) struct Entry {
     pub(crate) version: Version,
     pub size: u64,
-    pub data: Sparse,
+    // Initialized once by the first complete fill. A creation failure retires
+    // this generation so concurrent producers cannot publish different files.
+    pub data: OnceLock<Option<Sparse>>,
+    pub protected: AtomicBool,
     #[cfg(test)]
     pub write_fault: std::sync::atomic::AtomicI32,
     pub touched: AtomicU64,
@@ -79,6 +85,8 @@ pub(crate) struct Entry {
 }
 #[derive(Default)]
 pub(crate) struct Blocks {
+    pub run_end: u64,
+    pub run_bytes: u64,
     pub valid: BTreeMap<u64, [u64; 8]>,
     pub filling: std::collections::BTreeSet<u64>,
 }
@@ -112,7 +120,26 @@ impl Observation {
     }
 }
 
+impl Entry {
+    pub fn sparse(&self) -> Option<&Sparse> {
+        self.data.get().and_then(Option::as_ref)
+    }
+}
+
 impl Registry {
+    // Two logical LRU queues. Admission starts on probation. Only a served
+    // hit promotes an entry, so opening a batch cannot promote a cold scan.
+    fn victim(&self, disk: bool) -> Option<FsObjId> {
+        self.entries
+            .iter()
+            .filter(|(_, e)| {
+                Arc::strong_count(e) == 1
+                    && (!disk || e.sparse().is_some_and(|f| f.charge.load(Relaxed) != 0))
+            })
+            .min_by_key(|(_, e)| (e.protected.load(Relaxed), e.touched.load(Relaxed)))
+            .map(|(&id, _)| id)
+    }
+
     fn blocked(&self, id: FsObjId) -> bool {
         self.disabled
             || self.global != 0
@@ -203,7 +230,6 @@ impl Engine {
         if obs.size > i64::MAX as u64 || self.0.store.is_local(id) {
             return None;
         }
-        let mut candidate = None;
         loop {
             let mut r = self.0.registry.lock().unwrap();
             if r.barrier != t.barrier || r.blocked(id) {
@@ -213,7 +239,6 @@ impl Engine {
                 && e.size == obs.size
                 && e.version == version
             {
-                e.touched.store(self.0.clock.fetch_add(1, Relaxed), Relaxed);
                 let entry = Arc::downgrade(e);
                 r.newest = r.newest.max(t.serial);
                 drop(r);
@@ -233,62 +258,59 @@ impl Engine {
                 drop(old);
                 continue;
             }
-            if let Some(data) = candidate.take() {
-                let e = Arc::new(Entry {
-                    data,
-                    #[cfg(test)]
-                    write_fault: 0.into(),
-                    version,
-                    size: obs.size,
-                    touched: self.0.clock.fetch_add(1, Relaxed).into(),
-                    blocks: Mutex::default(),
-                    ready: Condvar::new(),
-                });
-                let entry = Arc::downgrade(&e);
-                r.entries.insert(id, e);
-                drop(r);
-                self.count(|s| s.admissions += 1);
-                return Some(Admission { id, entry });
-            }
-            drop(r);
-            if !self.make_room(0, true) {
-                self.count(|s| s.pressure += 1);
-                return None;
-            }
-            match self.0.store.create(obs.size, self.0.config.objects) {
-                Ok(file) => candidate = Some(file),
-                Err(_) => {
-                    self.count(|s| s.errors += 1);
+            if r.entries.len() >= self.0.config.objects {
+                let Some(victim) = r.victim(false) else {
+                    drop(r);
+                    self.count(|s| s.pressure += 1);
                     return None;
-                }
+                };
+                let removed = r.entries.remove(&victim);
+                drop(r);
+                drop(removed);
+                self.count(|s| s.evictions += 1);
+                continue;
             }
+            let e = Arc::new(Entry {
+                data: OnceLock::new(),
+                protected: false.into(),
+                #[cfg(test)]
+                write_fault: 0.into(),
+                version,
+                size: obs.size,
+                touched: self.0.clock.fetch_add(1, Relaxed).into(),
+                blocks: Mutex::default(),
+                ready: Condvar::new(),
+            });
+            let entry = Arc::downgrade(&e);
+            r.entries.insert(id, e);
+            drop(r);
+            self.count(|s| s.admissions += 1);
+            return Some(Admission { id, entry });
         }
     }
-    pub(crate) fn make_room(&self, bytes: u64, new_file: bool) -> bool {
+    pub(crate) fn make_room(&self, bytes: u64) -> bool {
         let store = &self.0.store;
         if bytes > store.limit {
             return false;
         }
-        let count = self.0.config.objects as u64;
         let mut target = store.limit;
-        while store.bytes.load(Relaxed) > target.saturating_sub(bytes)
-            || (new_file && store.files.load(Relaxed) >= count)
-        {
+        while store.bytes.load(Relaxed) > target.saturating_sub(bytes) {
             let mut r = self.0.registry.lock().unwrap();
-            let oldest = r
-                .entries
-                .iter()
-                .filter(|(_, e)| Arc::strong_count(e) == 1)
-                .min_by_key(|(_, e)| e.touched.load(Relaxed))
-                .map(|(&id, _)| id);
-            let Some(id) = oldest else { return false };
+            let Some(id) = r.victim(true) else {
+                return store.bytes.load(Relaxed) <= store.limit - bytes;
+            };
+            // The low watermark is optional. Never sacrifice a reused entry
+            // solely to build headroom for a future request.
+            if r.entries[&id].protected.load(Relaxed)
+                && store.bytes.load(Relaxed) <= store.limit - bytes
+            {
+                break;
+            }
             let removed = r.entries.remove(&id);
             drop(r);
             drop(removed);
             self.count(|s| s.evictions += 1);
-            if bytes > 0 {
-                target = (store.limit - store.limit / 8).max(bytes)
-            }
+            target = (store.limit - store.limit / 8).max(bytes);
         }
         true
     }
