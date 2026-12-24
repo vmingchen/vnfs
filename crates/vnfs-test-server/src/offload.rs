@@ -75,13 +75,38 @@ fn copy_bytes(
     if range.count == 0 {
         return Ok(0);
     }
-    let mut buffer = vec![0; range.count.min(BUFFER_SIZE as u64) as usize];
+    let mut buffer = Vec::new();
     let mut copied = 0;
     while copied < range.count {
         if !progress(copied) {
             return Err(nfsstat4_NFS4ERR_OFFLOAD_DENIED);
         }
-        let length = (range.count - copied).min(buffer.len() as u64) as usize;
+        let length = (range.count - copied).min(BUFFER_SIZE as u64) as usize;
+        // OPEN state may also be serving other requests. Never use sendfile
+        // or implicit offsets on those descriptors. Keep cancellation bounded
+        // to the same work unit as the buffered path.
+        if buffer.is_empty() {
+            match vfsi_posix::linux::copy_range_at(
+                reader,
+                range.source + copied,
+                writer,
+                range.destination + copied,
+                length,
+            )
+            .map_err(crate::operations::status)?
+            {
+                Some(n) if n > 0 => {
+                    copied += n as u64;
+                    if !progress(copied) {
+                        return Err(nfsstat4_NFS4ERR_OFFLOAD_DENIED);
+                    }
+                    continue;
+                }
+                // Confirm apparent EOF by reading. Some filesystems report
+                // zero for an unsupported range even when data is available.
+                _ => buffer.resize(length, 0),
+            }
+        }
         let read = reader
             .read_at(&mut buffer[..length], range.source + copied)
             .map_err(crate::operations::status)?;

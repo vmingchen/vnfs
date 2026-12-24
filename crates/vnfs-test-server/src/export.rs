@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::fs::{File, FileType, Metadata, OpenOptions};
+use std::fs::{File, FileType, Metadata};
 use std::io::Result as IoResult;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
@@ -19,6 +19,10 @@ use crate::locking::{
     wake_lock_notifier,
 };
 use nfsv41_sys::*;
+use vfsi_posix::{
+    api::{FsObjHandle, OpenFlags},
+    linux::{ObjectHandles, open_component, open_directory, pin_open},
+};
 
 use crate::recall::{Callback, CallbackStatus, Getattr, GetattrResult, Recall};
 
@@ -39,6 +43,23 @@ pub const READDIR_MAX_ENTRIES: usize = 1024 * 1024;
 pub const WIRE_HANDLE_SIZE: usize = 2 * ID_SIZE;
 pub type WireHandle = [u8; WIRE_HANDLE_SIZE];
 type FileIdentity = [u8; ID_SIZE];
+
+/// Parent directory barriers shared only by exclusive creates within one
+/// session compound. Never defer verifier writes or cross a recovery checkpoint.
+#[derive(Default)]
+pub(crate) struct CreateSync {
+    pub batch: bool,
+    parents: HashMap<Handle, File>,
+}
+
+impl CreateSync {
+    pub fn finish(&mut self) -> IoResult<()> {
+        for (_, directory) in self.parents.drain() {
+            directory.sync_all()?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct CreationAttrs<'a> {
@@ -112,12 +133,14 @@ impl FileCache {
 }
 
 struct Node {
+    // Performance hint only. Never trust it without rechecking the name.
+    lookup_hints: u64,
     stale: AtomicBool,
     cache: Arc<FileCache>,
     server_unlinked: bool,
     ctime: Option<ReportedCtime>,
     link_target: Option<Box<[u8]>>,
-    file: File,
+    object: FsObjHandle,
     kind: FileType,
     parent: Handle,
     identity: FileIdentity,
@@ -397,6 +420,7 @@ impl DelegationPolicy {
 }
 
 pub struct Export {
+    objects: ObjectHandles,
     root_device: u64,
     pub filesystem_id_override: Option<(u64, u64)>,
     nodes: HashMap<Handle, Node>,
@@ -445,17 +469,11 @@ pub struct Export {
 
 impl Export {
     pub fn open(path: &Path, writable: bool) -> IoResult<Self> {
-        let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-        // SAFETY: path is terminated. On success open returns a new owned
-        // directory descriptor. The final component cannot be a symlink.
-        let root = owned(unsafe {
-            libc::open(
-                path.as_ptr(),
-                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            )
-        })?;
-        let metadata = root.metadata()?;
-        let root_path = proc_fd_path(&root);
+        let objects = ObjectHandles::default();
+        let root = open_directory(path)?;
+        let (root_handle, metadata) = objects.observe(root)?;
+        let root = objects.file(&root_handle)?;
+        let root_path = proc_fd_path(root);
         // SAFETY: The path and attribute name are terminated. A zero size
         // probes the attribute without a buffer or a filesystem mutation.
         let probe = unsafe {
@@ -480,12 +498,13 @@ impl Export {
             nodes: HashMap::from([(
                 ROOT,
                 Node {
+                    lookup_hints: 0,
                     ctime: None,
                     link_target: None,
                     cache: Arc::new(FileCache::new(Instant::now(), metadata.clone())),
                     stale: AtomicBool::new(false),
                     server_unlinked: false,
-                    file: root,
+                    object: root_handle,
                     kind: metadata.file_type(),
                     parent: ROOT,
                     identity,
@@ -493,6 +512,7 @@ impl Export {
             )]),
             stale_handles: Mutex::new(Vec::new()),
             next_handle: ROOT + 1,
+            objects,
             identities: HashMap::from([((metadata.dev(), metadata.ino()), ROOT)]),
             opens: HashMap::new(),
             locks: HashMap::new(),
@@ -780,7 +800,7 @@ impl Export {
     }
 
     pub fn file(&self, handle: Handle) -> IoResult<&File> {
-        Ok(&self.node(handle)?.file)
+        self.objects.file(&self.node(handle)?.object)
     }
 
     pub fn return_layouts(
@@ -830,11 +850,11 @@ impl Export {
 
         // Reading the parent returns the covered directory inode. Statting
         // the pinned node would instead return the mounted filesystem root.
-        let path = proc_fd_path(&node.file);
+        let path = proc_fd_path(self.objects.file(&node.object).ok()?);
         let path =
             std::fs::read_link(Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()))).ok()?;
         let name = path.file_name()?.as_bytes();
-        let mut entries = DirectoryStream::open(&parent.file, 0).ok()?;
+        let mut entries = DirectoryStream::open(self.objects.file(&parent.object).ok()?, 0).ok()?;
         while let Some(entry) = entries.next().ok()? {
             if entry.name == name {
                 return Some(entry.inode);
@@ -857,7 +877,7 @@ impl Export {
     pub fn directory(&self, handle: Handle) -> IoResult<&File> {
         let node = self.node(handle)?;
         if node.kind.is_dir() {
-            Ok(&node.file)
+            self.objects.file(&node.object)
         } else if node.kind.is_symlink() {
             Err(io::Error::from_raw_os_error(libc::ELOOP))
         } else {
@@ -867,23 +887,69 @@ impl Export {
 
     pub fn lookup(&mut self, parent: Handle, name: &[u8]) -> IoResult<Handle> {
         let name = component(name)?;
-        let file = open_component(self.directory(parent)?, &name)?;
-        self.register_file(parent, file)
+        let directory = self.directory(parent)?;
+        // A one-word filter avoids probing every cold name twice. Collisions,
+        // evictions and external renames can only cause an extra stat. The
+        // lookup itself always checks the live name without following symlinks.
+        let hint = 1u64
+            << (name
+                .to_bytes()
+                .iter()
+                .fold(0u8, |h, b| h.wrapping_mul(31).wrapping_add(*b))
+                % 64);
+        let node = self.node(parent)?;
+        if node.lookup_hints & hint != 0 {
+            let mut path = format!("/proc/self/fd/{}/", directory.as_raw_fd()).into_bytes();
+            path.extend_from_slice(name.to_bytes());
+            let observed = Instant::now();
+            if let Ok(metadata) = std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(&path))
+                && metadata.nlink() != 0
+                && metadata.dev().to_be_bytes() == node.identity[..8]
+                && let Some(&handle) = self.identities.get(&(metadata.dev(), metadata.ino()))
+            {
+                // The existing pin prevents inode reuse. Cross-device and cold
+                // entries still need a descriptor and its own mount validation.
+                self.refresh_observed(handle, parent, observed, metadata);
+                return Ok(handle);
+            }
+        }
+        let file = open_component(directory, &name)?;
+        let handle = self.register_file(parent, file)?;
+        self.nodes.get_mut(&parent).unwrap().lookup_hints |= hint;
+        Ok(handle)
     }
 
     fn register_file(&mut self, parent: Handle, file: File) -> IoResult<Handle> {
         let observed = Instant::now();
-        let metadata = file.metadata()?;
+        let (object, metadata) = self.objects.observe(file)?;
+        let file = self.objects.file(&object)?;
         let device = u64::from_be_bytes(self.node(parent)?.identity[..8].try_into().unwrap());
-        self.check_filesystem(device, &file, &metadata)?;
+        self.check_filesystem(device, file, &metadata)?;
         let identity = file_identity(&metadata, self.write_verifier);
-        self.register_observed(parent, file, observed, metadata, identity)
+        self.register_observed(parent, object, observed, metadata, identity)
+    }
+
+    fn refresh_observed(
+        &mut self,
+        handle: Handle,
+        parent: Handle,
+        observed: Instant,
+        metadata: Metadata,
+    ) {
+        let node = self.nodes.get_mut(&handle).unwrap();
+        if node.kind.is_dir() && handle != ROOT {
+            node.parent = parent;
+        }
+        let mut last = node.cache.last_attrs.lock().unwrap();
+        if last.as_ref().is_none_or(|(time, _)| *time <= observed) {
+            *last = Some((observed, metadata));
+        }
     }
 
     fn register_observed(
         &mut self,
         parent: Handle,
-        file: File,
+        object: FsObjHandle,
         observed: Instant,
         metadata: Metadata,
         identity: FileIdentity,
@@ -893,14 +959,7 @@ impl Export {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
         if let Some(handle) = self.identities.get(&key).copied() {
-            let node = self.nodes.get_mut(&handle).unwrap();
-            if node.kind.is_dir() && handle != ROOT {
-                node.parent = parent;
-            }
-            let mut last = node.cache.last_attrs.lock().unwrap();
-            if last.as_ref().is_none_or(|(time, _)| *time <= observed) {
-                *last = Some((observed, metadata));
-            }
+            self.refresh_observed(handle, parent, observed, metadata);
             return Ok(handle);
         }
         self.ensure_handle_capacity()?;
@@ -909,9 +968,10 @@ impl Export {
         self.nodes.insert(
             handle,
             Node {
+                lookup_hints: 0,
                 ctime: None,
                 link_target: None,
-                file,
+                object,
                 kind: metadata.file_type(),
                 parent,
                 identity,
@@ -951,12 +1011,13 @@ impl Export {
     pub fn attributes(&self, handle: Handle) -> IoResult<(&File, Metadata)> {
         let node = self.node(handle)?;
         let mut last = node.cache.last_attrs.lock().unwrap();
-        let metadata = node.file.metadata()?;
+        let file = self.objects.file(&node.object)?;
+        let metadata = file.metadata()?;
         if metadata.nlink() == 0 && !node.server_unlinked {
             if let Some((observed, cached)) = last.as_ref()
                 && observed.elapsed() < self.attribute_cache_ttl
             {
-                return Ok((&node.file, cached.clone()));
+                return Ok((file, cached.clone()));
             }
             // O_PATH retains the inode even when VFS could only load new
             // attributes through live open or delegation state.
@@ -965,7 +1026,7 @@ impl Export {
             }
         }
         *last = Some((Instant::now(), metadata.clone()));
-        Ok((&node.file, metadata))
+        Ok((file, metadata))
     }
 
     pub fn reported_ctime(&self, handle: Handle, metadata: &Metadata) -> FileTime {
@@ -997,7 +1058,7 @@ impl Export {
     }
 
     pub fn referral_location(&self, file: &File) -> Option<crate::referral::Location> {
-        crate::referral::Location::read(&self.nodes[&ROOT].file, file)
+        crate::referral::Location::read(self.file(ROOT).ok()?, file)
     }
 
     pub fn directory_entry(
@@ -1011,20 +1072,21 @@ impl Export {
     ) -> IoResult<DirectoryEntry> {
         let file = open_component(self.directory(parent)?, &component(name)?)?;
         let observed = Instant::now();
-        let metadata = file.metadata()?;
+        let (object, metadata) = self.objects.observe(file)?;
+        let file = self.objects.file(&object)?;
         let device = u64::from_be_bytes(self.node(parent)?.identity[..8].try_into().unwrap());
-        self.check_filesystem(device, &file, &metadata)?;
+        self.check_filesystem(device, file, &metadata)?;
         let filesystem = (filesystem_attrs && metadata.dev() != device)
-            .then(|| filesystem_info(&file))
+            .then(|| filesystem_info(file))
             .transpose()?;
         let identity = file_identity(&metadata, self.write_verifier);
         let wire = self.encode_handle(&identity);
         let has_named_attrs = self.xattrs_supported
             && crate::operations::requests(requested, FATTR4_NAMED_ATTR)
-            && has_named_xattrs(&file, &metadata);
-        let acl = crate::posix_acl::read_requested(&file, &metadata, requested, self.posix_acl)?;
+            && has_named_xattrs(file, &metadata);
+        let acl = crate::posix_acl::read_requested(file, &metadata, requested, self.posix_acl)?;
         let referral = if locate_referrals && crate::referral::is_marker(&metadata) {
-            self.referral_location(&file)
+            self.referral_location(file)
         } else {
             None
         };
@@ -1034,7 +1096,7 @@ impl Export {
             || (handles == DirectoryHandles::Recoverable
                 && (self.nodes.len() < TRIM_AT || identity[24..] == [0xff; 4]))
         {
-            self.register_observed(parent, file, observed, metadata.clone(), identity)?;
+            self.register_observed(parent, object, observed, metadata.clone(), identity)?;
         }
         Ok(DirectoryEntry {
             crossed_mount: metadata.dev() != device,
@@ -1054,7 +1116,12 @@ impl Export {
             let Ok(node) = self.node(directory) else {
                 return false;
             };
-            if !allows_access(&node.file, libc::R_OK | libc::X_OK).unwrap_or(false) {
+            if !self
+                .objects
+                .file(&node.object)
+                .and_then(|file| allows_access(file, libc::R_OK | libc::X_OK))
+                .unwrap_or(false)
+            {
                 return false;
             }
             if directory == ROOT {
@@ -1190,6 +1257,12 @@ impl Export {
         Err(io::Error::from_raw_os_error(libc::ESTALE))
     }
 
+    // Pin the created inode, even if another process has since replaced its name.
+    // An open data descriptor must not keep locks alive in the handle cache.
+    fn register_created(&mut self, parent: Handle, file: &File) -> IoResult<Handle> {
+        self.register_file(parent, pin_open(file)?)
+    }
+
     pub fn create_file(
         &mut self,
         parent: Handle,
@@ -1213,7 +1286,7 @@ impl Export {
             discard_created(self.directory(parent)?, &component, &file, 0);
             return Err(error);
         }
-        Ok((self.lookup(parent, name)?, file))
+        Ok((self.register_created(parent, &file)?, file))
     }
 
     pub fn create_exclusive(
@@ -1223,9 +1296,12 @@ impl Export {
         attrs: CreationAttrs<'_>,
         verifier: [u8; 8],
         requested: [u32; 3],
+        sync: &mut CreateSync,
     ) -> IoResult<(Handle, Option<File>, [u32; 3])> {
         let existing = |export: &mut Self| -> IoResult<(Handle, Option<File>, [u32; 3])> {
-            let handle = export.lookup(parent, name)?;
+            // A fresh exclusive create normally misses. Avoid speculative stat.
+            let pin = open_component(export.directory(parent)?, &component(name)?)?;
+            let handle = export.register_file(parent, pin)?;
             let node = export.node(handle)?;
             if node.kind.is_dir() {
                 return Err(io::Error::from_raw_os_error(libc::EISDIR));
@@ -1233,7 +1309,7 @@ impl Export {
             if !node.kind.is_file() {
                 return Err(io::Error::from_raw_os_error(libc::ELOOP));
             }
-            let path = proc_fd_path(&node.file);
+            let path = proc_fd_path(export.objects.file(&node.object)?);
             let mut stored = [0u8; 20];
             // SAFETY: The proc path refers to a live file. The buffer is writable.
             let length = unsafe {
@@ -1266,12 +1342,9 @@ impl Export {
         }
         self.ensure_handle_capacity()?;
         let name_c = component(name)?;
-        let directory = self.directory(parent)?;
-        if is_unlinked(directory) {
-            self.evict_handle(parent);
-            return Err(io::Error::from_raw_os_error(libc::ESTALE));
-        }
-        let directory = directory.as_raw_fd();
+        // Both O_TMPFILE and linkat route failures through creation_error,
+        // which checks for a removed parent only on the error path.
+        let directory = self.directory(parent)?.as_raw_fd();
         // Owner write permission lets us set the verifier before applying the
         // requested mode and publishing the name.
         // SAFETY: O_TMPFILE creates an unnamed inode in the pinned directory.
@@ -1301,18 +1374,31 @@ impl Export {
         })?;
         attrs.apply(&file, false)?;
         file.sync_all()?;
+        let defer = sync.batch && self.recovery.is_none();
+        // Open before publication so failure cannot leave an unsynced name.
+        // The final create can share a pending barrier even without a successor.
+        let barrier = if sync.parents.contains_key(&parent) {
+            None
+        } else {
+            // SAFETY: The pinned directory and constant path remain live.
+            Some(owned(unsafe {
+                libc::openat(
+                    directory,
+                    c".".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            })?)
+        };
         match link_file(&file, directory, &name_c) {
             Ok(()) => {
-                // SAFETY: Open the pinned directory for fsync after publishing the inode.
-                owned(unsafe {
-                    libc::openat(
-                        directory,
-                        c".".as_ptr(),
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                    )
-                })?
-                .sync_all()?;
-                Ok((self.lookup(parent, name)?, Some(file), requested))
+                if let Some(barrier) = barrier {
+                    if defer {
+                        sync.parents.insert(parent, barrier);
+                    } else {
+                        barrier.sync_all()?;
+                    }
+                }
+                Ok((self.register_created(parent, &file)?, Some(file), requested))
             }
             Err(error) if error.raw_os_error() == Some(libc::EEXIST) => existing(self),
             Err(error) => Err(self.creation_error(parent, error)),
@@ -1320,7 +1406,11 @@ impl Export {
     }
 
     pub fn validate_setattr_target(&mut self, handle: Handle) -> IoResult<()> {
-        if self.file(handle)?.metadata()?.nlink() == 0 && !self.has_data_reference(handle) {
+        let node = self.node(handle)?;
+        if !node.has_cached_data()
+            && self.objects.file(&node.object)?.metadata()?.nlink() == 0
+            && !self.has_file_state(handle)
+        {
             self.evict_handle(handle);
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
@@ -1344,7 +1434,7 @@ impl Export {
 
     pub fn set_mode(&self, handle: Handle, mode: u32) -> IoResult<()> {
         let file = self.file(handle)?;
-        if file.metadata()?.is_symlink() {
+        if self.file_type(handle)?.is_symlink() {
             return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         }
         set_pinned_mode(file, mode & !self.umask)
@@ -1455,7 +1545,7 @@ impl Export {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
         if node.link_target.is_none() {
-            node.link_target = Some(read_link_target(&node.file)?);
+            node.link_target = Some(read_link_target(self.objects.file(&node.object)?)?);
         }
         Ok(node.link_target.as_deref().unwrap())
     }
@@ -1467,10 +1557,10 @@ impl Export {
         let name = component(name)?;
         let source = self.node(source)?;
         let directory = self.directory(parent)?;
-        link_file(&source.file, directory.as_raw_fd(), &name).map_err(|error| {
+        let file = self.objects.file(&source.object)?;
+        link_file(file, directory.as_raw_fd(), &name).map_err(|error| {
             if error.raw_os_error() == Some(libc::ENOENT)
-                && (is_unlinked(directory)
-                    || (!source.has_cached_data() && is_unlinked(&source.file)))
+                && (is_unlinked(directory) || (!source.has_cached_data() && is_unlinked(file)))
             {
                 io::Error::from_raw_os_error(libc::ESTALE)
             } else {
@@ -1485,18 +1575,7 @@ impl Export {
         if crosses_mount {
             return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
         }
-        let parent = self.directory(parent)?.as_raw_fd();
-        // SAFETY: The name is terminated and the descriptor remains open.
-        let result = checked(unsafe { libc::unlinkat(parent, name.as_ptr(), 0) });
-        if result
-            .as_ref()
-            .is_err_and(|err| err.raw_os_error() == Some(libc::EISDIR))
-        {
-            // SAFETY: Same inputs as above, this time removing an empty directory.
-            checked(unsafe { libc::unlinkat(parent, name.as_ptr(), libc::AT_REMOVEDIR) })?;
-        } else {
-            result?;
-        }
+        vfsi_posix::linux::remove_component(self.directory(parent)?, &name)?;
         if let Some(handle) = cached {
             self.note_server_unlink(handle);
         }
@@ -1523,26 +1602,9 @@ impl Export {
         }
         let source_dir = self.directory(source)?;
         let target_dir = self.directory(destination)?;
-        // SAFETY: Both directory descriptors and terminated components are live.
-        let result = checked(unsafe {
-            if flags == 0 {
-                libc::renameat(
-                    source_dir.as_raw_fd(),
-                    old_name.as_ptr(),
-                    target_dir.as_raw_fd(),
-                    new_name.as_ptr(),
-                )
-            } else {
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    source_dir.as_raw_fd(),
-                    old_name.as_ptr(),
-                    target_dir.as_raw_fd(),
-                    new_name.as_ptr(),
-                    flags,
-                ) as i32
-            }
-        });
+        let result = vfsi_posix::linux::rename_component(
+            source_dir, &old_name, target_dir, &new_name, flags,
+        );
         result.map_err(|error| {
             if flags != 0 && error.raw_os_error() == Some(libc::ENOSYS) {
                 io::Error::from_raw_os_error(libc::EOPNOTSUPP)
@@ -1604,9 +1666,10 @@ impl Export {
 
     fn note_server_unlink(&mut self, handle: Handle) {
         if let Some(node) = self.nodes.get_mut(&handle)
-            && node
-                .file
-                .metadata()
+            && self
+                .objects
+                .file(&node.object)
+                .and_then(File::metadata)
                 .is_ok_and(|metadata| metadata.nlink() == 0)
         {
             node.server_unlinked = true;
@@ -1636,8 +1699,9 @@ impl Export {
     pub fn refresh_attributes(&self, handle: Handle) {
         if let Some(node) = self.nodes.get(&handle)
             && !node.server_unlinked
+            && let Ok(file) = self.objects.file(&node.object)
         {
-            node.cache.observe_attributes(&node.file);
+            node.cache.observe_attributes(file);
         }
     }
 
@@ -2932,7 +2996,7 @@ impl Export {
 
     pub fn open_data(&self, handle: Handle, read: bool, write: bool) -> IoResult<File> {
         let file = self.open_pinned_data(handle, read, write)?;
-        if file.metadata()?.nlink() == 0 && !self.node(handle)?.has_cached_data() {
+        if !self.node(handle)?.has_cached_data() && file.metadata()?.nlink() == 0 {
             if !self.has_file_state(handle) {
                 self.mark_stale(handle);
             }
@@ -2960,21 +3024,10 @@ impl Export {
             return Err(io::Error::from_raw_os_error(libc::EROFS));
         }
         let node = self.node(handle)?;
-        if node.kind.is_dir() {
-            return Err(io::Error::from_raw_os_error(libc::EISDIR));
-        }
-        if node.kind.is_symlink() {
-            return Err(io::Error::from_raw_os_error(libc::ELOOP));
-        }
-        if !node.kind.is_file() {
-            return Err(io::Error::from_raw_os_error(libc::ENODEV));
-        }
-        // The live O_PATH descriptor pins the inode and its file type.
-        // Reopening through proc avoids resolving the export name again.
-        OpenOptions::new()
-            .read(read)
-            .write(write)
-            .open(format!("/proc/self/fd/{}", node.file.as_raw_fd()))
+        let mut flags = OpenFlags::empty();
+        flags.set(OpenFlags::READ, read);
+        flags.set(OpenFlags::WRITE, write);
+        self.objects.reopen(&node.object, flags)
     }
 }
 
@@ -3049,18 +3102,6 @@ fn set_pinned_mode(file: &File, mode: u32) -> IoResult<()> {
         format!("/proc/self/fd/{}", file.as_raw_fd()),
         std::fs::Permissions::from_mode(mode),
     )
-}
-
-fn open_component(directory: &File, name: &std::ffi::CStr) -> IoResult<File> {
-    // SAFETY: The name is a terminated single component and the parent is live.
-    // O_NOFOLLOW pins links themselves and does not traverse their target.
-    owned(unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    })
 }
 
 fn sane_delegation_times(
@@ -3269,6 +3310,55 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn registration_after_create_cannot_capture_a_replacement() {
+        let fixture = Fixture::new();
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let name = fixture.0.join("created");
+        let moved = fixture.0.join("moved");
+        let file = File::create_new(&name).unwrap();
+        file.set_len(7).unwrap();
+        // Model an external rename between successful openat and registration.
+        std::fs::rename(&name, &moved).unwrap();
+        std::fs::write(&name, b"replacement").unwrap();
+        let handle = export.register_created(ROOT, &file).unwrap();
+        drop(file);
+        assert_eq!(export.lookup(ROOT, b"moved").unwrap(), handle);
+        assert_ne!(export.lookup(ROOT, b"created").unwrap(), handle);
+        let wire = export.wire_handle(handle).unwrap();
+        export
+            .open_data(handle, false, true)
+            .unwrap()
+            .set_len(3)
+            .unwrap();
+        assert_eq!(std::fs::metadata(&moved).unwrap().len(), 3);
+        assert_eq!(std::fs::read(&name).unwrap(), b"replacement");
+        drop(export);
+        let mut reopened = Export::open(&fixture.0, true).unwrap();
+        if wire[WIRE_HANDLE_SIZE - 4..] != NO_BIRTH_TIME {
+            let recovered = reopened.resolve_handle(wire).unwrap();
+            assert_eq!(reopened.lookup(ROOT, b"moved").unwrap(), recovered);
+        }
+    }
+
+    #[test]
+    fn unlinked_create_never_adopts_a_new_occupant() {
+        let fixture = Fixture::new();
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let name = fixture.0.join("file");
+        let file = File::create_new(&name).unwrap();
+        std::fs::remove_file(&name).unwrap();
+        std::fs::write(&name, b"replacement").unwrap();
+        assert_eq!(
+            export
+                .register_created(ROOT, &file)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ESTALE)
+        );
+        assert_eq!(export.nodes.len(), 1);
     }
 
     #[test]
@@ -3523,6 +3613,115 @@ mod tests {
     }
 
     #[test]
+    fn lookup_rechecks_cached_names_without_following_replacements() {
+        let fixture = Fixture::new();
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let path = fixture.0.join("file");
+        std::fs::write(&path, b"original").unwrap();
+        let original = export.lookup(ROOT, b"file").unwrap();
+        assert_eq!(export.lookup(ROOT, b"file").unwrap(), original);
+        std::fs::rename(&path, fixture.0.join("old")).unwrap();
+        assert_eq!(
+            export.lookup(ROOT, b"file").unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        std::os::unix::fs::symlink("old", &path).unwrap();
+        let link = export.lookup(ROOT, b"file").unwrap();
+        assert_ne!(link, original);
+        assert_eq!(export.lookup(ROOT, b"file").unwrap(), link);
+        assert_eq!(export.read_link(link).unwrap(), b"old");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        let new = export.lookup(ROOT, b"file").unwrap();
+        assert_ne!(new, original);
+        assert_eq!(export.lookup(ROOT, b"old").unwrap(), original);
+        export.evict_handle(new);
+        let repinned = export.lookup(ROOT, b"file").unwrap();
+        assert_ne!(repinned, new);
+        assert_eq!(export.attributes(repinned).unwrap().1.len(), 3);
+    }
+
+    #[test]
+    fn exclusive_create_shares_only_parent_barriers_and_preserves_successful_prefix() {
+        let fixture = Fixture::new();
+        std::fs::create_dir(fixture.0.join("sub")).unwrap();
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let sub = export.lookup(ROOT, b"sub").unwrap();
+        let mut sync = CreateSync {
+            batch: true,
+            ..CreateSync::default()
+        };
+        let attrs = CreationAttrs {
+            mode: 0o600,
+            ..CreationAttrs::default()
+        };
+        for (parent, name) in [(ROOT, b"a"), (ROOT, b"b"), (sub, b"c")] {
+            let (_, created, _) = export
+                .create_exclusive(parent, name, attrs, *b"verifier", [0; 3], &mut sync)
+                .unwrap();
+            assert!(created.is_some());
+        }
+        sync.batch = false;
+        let first_fd = sync.parents[&ROOT].as_raw_fd();
+        export
+            .create_exclusive(ROOT, b"last", attrs, *b"verifier", [0; 3], &mut sync)
+            .unwrap();
+        assert_eq!(sync.parents[&ROOT].as_raw_fd(), first_fd);
+        assert_eq!(sync.parents.len(), 2);
+        assert_eq!(
+            export
+                .create_exclusive(ROOT, b"a", attrs, *b"conflict", [0; 3], &mut sync,)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EEXIST)
+        );
+        assert_eq!(sync.parents.len(), 2);
+        sync.finish().unwrap();
+        assert!(sync.parents.is_empty());
+        let mut reopened = Export::open(&fixture.0, true).unwrap();
+        let (_, created, _) = reopened
+            .create_exclusive(ROOT, b"a", attrs, *b"verifier", [0; 3], &mut sync)
+            .unwrap();
+        assert!(created.is_none());
+        assert!(sync.parents.is_empty());
+    }
+
+    #[test]
+    fn failed_directory_barrier_is_reported() {
+        let fixture = Fixture::new();
+        let mut sync = CreateSync::default();
+        // O_PATH pins support lookup but deliberately cannot be synced.
+        sync.parents
+            .insert(ROOT, open_directory(&fixture.0).unwrap());
+        assert_eq!(sync.finish().unwrap_err().raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[test]
+    fn exclusive_create_rejects_removed_parent() {
+        let fixture = Fixture::new();
+        std::fs::create_dir(fixture.0.join("sub")).unwrap();
+        let mut export = Export::open(&fixture.0, true).unwrap();
+        let sub = export.lookup(ROOT, b"sub").unwrap();
+        std::fs::remove_dir(fixture.0.join("sub")).unwrap();
+        let mut sync = CreateSync {
+            batch: true,
+            ..CreateSync::default()
+        };
+        let error = export
+            .create_exclusive(
+                sub,
+                b"file",
+                CreationAttrs::default(),
+                *b"verifier",
+                [0; 3],
+                &mut sync,
+            )
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ESTALE));
+        assert!(sync.parents.is_empty());
+    }
+
+    #[test]
     fn exclusive_verifier_survives_reopening_the_export() {
         let fixture = Fixture::new();
         let verifier = *b"verifier";
@@ -3540,6 +3739,7 @@ mod tests {
                     },
                     verifier,
                     requested,
+                    &mut CreateSync::default(),
                 )
                 .unwrap();
             assert!(file.is_some());
@@ -3562,6 +3762,7 @@ mod tests {
                 },
                 verifier,
                 [0; 3],
+                &mut CreateSync::default(),
             )
             .unwrap();
         assert!(file.is_none());
@@ -3580,6 +3781,7 @@ mod tests {
                 },
                 *b"newverif",
                 [0; 3],
+                &mut CreateSync::default(),
             )
             .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EEXIST));

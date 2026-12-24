@@ -76,6 +76,8 @@ std::thread_local! {
 }
 
 pub mod io;
+#[cfg(target_os = "linux")]
+pub mod linux;
 mod posix;
 mod removal;
 pub use posix::{PosixIo, backend};
@@ -2998,19 +3000,15 @@ impl HandleBackend for PosixBackend {
 }
 
 #[cfg(target_os = "linux")]
-struct PinnedObject {
-    owner: u64,
-    file: File,
-}
-
-#[cfg(target_os = "linux")]
 impl PosixBackend {
+    fn objects(&self) -> linux::ObjectHandles {
+        linux::ObjectHandles {
+            owner: self.dir_owner,
+        }
+    }
+
     fn pinned<'a>(&self, handle: &'a vfsi_core::FsObjHandle) -> IoResult<&'a File> {
-        handle
-            .backend_ref::<PinnedObject>()
-            .filter(|p| p.owner == self.dir_owner)
-            .map(|p| &p.file)
-            .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
+        self.objects().file(handle)
     }
 
     fn capture_object(&self, operand: &FileOperand) -> IoResult<vfsi_core::FsObjHandle> {
@@ -3030,7 +3028,7 @@ impl PosixBackend {
                     .open_files
                     .get(fd)
                     .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EBADF))?;
-                pin(&fd_path(&open.file))?
+                linux::pin_open(&open.file)?
             }
             _ => {
                 let path = self.real_path(self.tcfile_path(operand)?)?;
@@ -3051,10 +3049,7 @@ impl PosixBackend {
                 file
             }
         };
-        Ok(vfsi_core::FsObjHandle::from_backend(PinnedObject {
-            owner: self.dir_owner,
-            file,
-        }))
+        Ok(self.objects().retain(file, None))
     }
 }
 
@@ -3104,10 +3099,7 @@ impl VectorBackend for PosixBackend {
                         .into(),
                     ));
                 }
-                // Reopen the pin, never the original name. dup would share the
-                // original access flags and file position.
-                let file = Self::open_options(flags)
-                    .open(fd_path(pin))
+                let file = linux::reopen_file(pin, md.file_type(), flags)
                     .map_err(|e| OpError::failed(e, None))?;
                 self.insert_open_file(LocalOpen {
                     file: Arc::new(file),
@@ -3548,20 +3540,13 @@ impl VectorBackend for PosixBackend {
                             vfsi_core::api::RenameMode::Replace => unreachable!(),
                             _ => return Err(std::io::ErrorKind::Unsupported.into()),
                         };
-                        // SAFETY: both NUL-terminated path buffers and their directory anchors
-                        // stay live; flags are supported renameat2 constants.
-                        let result = unsafe {
-                            libc::syscall(
-                                libc::SYS_renameat2,
-                                libc::AT_FDCWD,
-                                source_name.as_ptr(),
-                                libc::AT_FDCWD,
-                                destination_name.as_ptr(),
-                                flags,
-                            )
-                        };
-                        if result < 0 {
-                            let error = std::io::Error::last_os_error();
+                        if let Err(error) = linux::rename_at(
+                            libc::AT_FDCWD,
+                            &source_name,
+                            libc::AT_FDCWD,
+                            &destination_name,
+                            flags,
+                        ) {
                             let source_is_directory = std::fs::symlink_metadata(&source)
                                 .map(|metadata| metadata.is_dir())
                                 .unwrap_or(false);

@@ -110,6 +110,15 @@ unsafe fn rpc_principal(req: &svc_req) -> Result<session::Principal, nfsstat4> {
     }
 }
 
+fn finish_creates_or_stop(current: &mut operations::Current) {
+    if let Err(error) = current.create_sync.finish() {
+        // As with recovery persistence, earlier OPENs already changed state.
+        // Never cache or send a successful prefix of uncertain durability.
+        eprintln!("could not persist NFS creates: {error}");
+        std::process::exit(1);
+    }
+}
+
 fn save_recovery_or_stop(export: &mut export::Export) {
     if let Err(error) = export.save_recovery() {
         // The ledger may already have been published. Close the transports
@@ -824,6 +833,38 @@ fn encode_sequence(
 }
 
 #[allow(non_upper_case_globals)]
+fn handle_navigation(op: nfs_opnum4) -> bool {
+    matches!(
+        op,
+        nfs_opnum4_NFS4_OP_PUTFH
+            | nfs_opnum4_NFS4_OP_PUTROOTFH
+            | nfs_opnum4_NFS4_OP_GETFH
+            | nfs_opnum4_NFS4_OP_SAVEFH
+            | nfs_opnum4_NFS4_OP_RESTOREFH
+            | nfs_opnum4_NFS4_OP_LOOKUP
+            | nfs_opnum4_NFS4_OP_GETATTR
+    )
+}
+
+// SAFETY: The caller supplies live, decoded XDR operations.
+#[allow(non_upper_case_globals)]
+unsafe fn exclusive_create(op: &nfs_argop4) -> bool {
+    if op.argop != nfs_opnum4_NFS4_OP_OPEN {
+        return false;
+    }
+    // SAFETY: The opcode and opentype select the active union members.
+    unsafe {
+        let open = &op.nfs_argop4_u.opopen;
+        open.claim.claim == open_claim_type4_CLAIM_NULL
+            && open.openhow.opentype == opentype4_OPEN4_CREATE
+            && matches!(
+                open.openhow.openflag4_u.how.mode,
+                createmode4_EXCLUSIVE4 | createmode4_EXCLUSIVE4_1
+            )
+    }
+}
+
+#[allow(non_upper_case_globals)]
 unsafe fn sequence_compound(
     req: *mut svc_req,
     args: &COMPOUND4args,
@@ -983,6 +1024,21 @@ unsafe fn sequence_compound(
                 let mut destroyed_session = false;
                 let mut body = operations::Words::default();
                 for (position, op) in ops.iter().enumerate().skip(1) {
+                    // Keep a pending barrier only across handle navigation
+                    // and exclusive creates. COPY and session operations can
+                    // drop the export lock. Other OPENs can truncate files.
+                    if exclusive_create(op) {
+                        // prefix excludes SEQUENCE, so position indexes the
+                        // *next* operation. Never look beyond the session limit.
+                        current.create_sync.batch = prefix
+                            .get(position..)
+                            .and_then(|tail| {
+                                tail.iter().find(|next| !handle_navigation(next.argop))
+                            })
+                            .is_some_and(|next| exclusive_create(next));
+                    } else if !handle_navigation(op.argop) {
+                        finish_creates_or_stop(&mut current);
+                    }
                     let at_operation_limit = position == operation_limit;
                     let next_executes = position < prefix.len();
                     body.0.clear();
@@ -1300,6 +1356,8 @@ unsafe fn sequence_compound(
                         drop_reply = Some((op.argop, cacheable));
                     }
                 }
+                // Also flush the successful prefix after a later operation fails.
+                finish_creates_or_stop(&mut current);
                 response.0[count_offset..count_offset + 4].copy_from_slice(&count.to_be_bytes());
                 response.0[..4].copy_from_slice(&final_status.to_be_bytes());
                 pending_offloads = current.pending_offloads;
@@ -1897,4 +1955,30 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
+}
+
+#[test]
+fn only_exclusive_creates_can_share_a_directory_sync() {
+    // SAFETY: zero initializes this C union. Set the discriminants before
+    // inspecting the corresponding members. No pointer fields are accessed.
+    unsafe {
+        let mut op: nfs_argop4 = std::mem::zeroed();
+        op.argop = nfs_opnum4_NFS4_OP_OPEN;
+        op.nfs_argop4_u.opopen.claim.claim = open_claim_type4_CLAIM_NULL;
+        op.nfs_argop4_u.opopen.openhow.opentype = opentype4_OPEN4_CREATE;
+        for (mode, expected) in [
+            (createmode4_EXCLUSIVE4, true),
+            (createmode4_EXCLUSIVE4_1, true),
+            (createmode4_GUARDED4, false),
+            (createmode4_UNCHECKED4, false),
+        ] {
+            op.nfs_argop4_u.opopen.openhow.openflag4_u.how.mode = mode;
+            assert_eq!(exclusive_create(&op), expected);
+        }
+        op.nfs_argop4_u.opopen.openhow.opentype = opentype4_OPEN4_NOCREATE;
+        assert!(!exclusive_create(&op));
+    }
+    assert!(handle_navigation(nfs_opnum4_NFS4_OP_GETFH));
+    assert!(!handle_navigation(nfs_opnum4_NFS4_OP_COPY));
+    assert!(!handle_navigation(nfs_opnum4_NFS4_OP_RENAME));
 }

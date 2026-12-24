@@ -45,27 +45,17 @@ impl Method {
         if count == 0 {
             return Ok(None);
         }
-        let input = src.as_raw_fd();
-        let output = dst.as_raw_fd();
         loop {
-            // SAFETY: both descriptors remain open. Null offsets use the
-            // private file cursors and no userspace buffer is accessed.
-            let n = unsafe {
-                match self {
-                    Self::Range => libc::syscall(
-                        libc::SYS_copy_file_range,
-                        input,
-                        ptr::null_mut::<i64>(),
-                        output,
-                        ptr::null_mut::<i64>(),
-                        count,
-                        0u32,
-                    ),
-                    Self::Sendfile => {
-                        libc::sendfile(output, input, ptr::null_mut(), count) as libc::c_long
+            let n = match self {
+                Self::Range => range(src, dst, None, count),
+                Self::Sendfile => {
+                    // SAFETY: both descriptors remain open and use private file cursors.
+                    unsafe {
+                        libc::sendfile(dst.as_raw_fd(), src.as_raw_fd(), ptr::null_mut(), count)
+                            as libc::c_long
                     }
-                    Self::Buffered => return Ok(None),
                 }
+                Self::Buffered => return Ok(None),
             };
             if n >= 0 {
                 return Ok(Some(n as u64));
@@ -73,15 +63,7 @@ impl Method {
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
                 Some(libc::EINTR) => continue,
-                Some(
-                    libc::ENOSYS
-                    | libc::EOPNOTSUPP
-                    | libc::EXDEV
-                    | libc::EINVAL
-                    | libc::EPERM
-                    | libc::EOVERFLOW
-                    | libc::EAGAIN,
-                ) => {
+                _ if unsupported(&error) => {
                     *self = match self {
                         Self::Range => Self::Sendfile,
                         _ => Self::Buffered,
@@ -89,6 +71,70 @@ impl Method {
                 }
                 _ => return Err(error),
             }
+        }
+    }
+}
+
+fn unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::ENOSYS
+                | libc::EOPNOTSUPP
+                | libc::EXDEV
+                | libc::EINVAL
+                | libc::EPERM
+                | libc::EOVERFLOW
+                | libc::EAGAIN,
+        )
+    )
+}
+
+fn range(src: &File, dst: &File, mut offsets: Option<(i64, i64)>, count: usize) -> libc::c_long {
+    let (from, to) = match offsets.as_mut() {
+        Some((from, to)) => (ptr::from_mut(from), ptr::from_mut(to)),
+        None => (ptr::null_mut(), ptr::null_mut()),
+    };
+    // SAFETY: Both descriptors remain live. Non-null offsets point to distinct
+    // writable loff_t values on the stack for the duration of the call.
+    unsafe {
+        libc::syscall(
+            libc::SYS_copy_file_range,
+            src.as_raw_fd(),
+            from,
+            dst.as_raw_fd(),
+            to,
+            count,
+            0u32,
+        )
+    }
+}
+
+/// Try a single positioned kernel copy without changing either file cursor.
+/// A successful copy may be short. `None` requests a buffered fallback at
+/// the same offsets. The caller is responsible for durability.
+pub fn copy_range_at(
+    src: &File,
+    from: u64,
+    dst: &File,
+    to: u64,
+    count: usize,
+) -> IoResult<Option<usize>> {
+    let offsets = (
+        i64::try_from(from).map_err(|_| io::ErrorKind::InvalidInput)?,
+        i64::try_from(to).map_err(|_| io::ErrorKind::InvalidInput)?,
+    );
+    loop {
+        let n = range(src, dst, Some(offsets), count);
+        if n >= 0 {
+            return Ok(Some(n as usize));
+        }
+        let err = io::Error::last_os_error();
+        if unsupported(&err) {
+            return Ok(None);
+        }
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
         }
     }
 }

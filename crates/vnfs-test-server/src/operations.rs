@@ -1291,6 +1291,7 @@ pub(crate) fn status(error: io::Error) -> nfsstat4 {
 
 #[derive(Default)]
 pub struct Current {
+    pub create_sync: crate::export::CreateSync,
     pub handle: Option<Handle>,
     minor: u32,
     pub backchannel: Option<(SEQUENCE4args, Route)>,
@@ -1883,6 +1884,7 @@ pub unsafe fn execute_shared(
             nfs_opnum4_NFS4_OP_GETFH => {
                 let handle = current.handle()?;
                 if export.referrals
+                    && export.file_type(handle).map_err(status)?.is_dir()
                     && referral::is_marker(
                         &export
                             .file(handle)
@@ -2098,19 +2100,8 @@ pub(crate) fn execute_copy<'a>(
     }
     let (source, _) = current.saved.ok_or(nfsstat4_NFS4ERR_NOFILEHANDLE)?;
     let destination = current.handle()?;
-    for handle in [destination, source] {
-        let metadata = export
-            .file(handle)
-            .and_then(File::metadata)
-            .map_err(status)?;
-        if !metadata.is_file() {
-            return Err(if metadata.is_dir() {
-                nfsstat4_NFS4ERR_ISDIR
-            } else {
-                nfsstat4_NFS4ERR_INVAL
-            });
-        }
-    }
+    require_regular_file(export, destination)?;
+    require_regular_file(export, source)?;
     if source == destination {
         return Err(nfsstat4_NFS4ERR_INVAL);
     }
@@ -2610,6 +2601,7 @@ pub unsafe fn execute(
                                     attrs.creation(0o600, export.umask),
                                     verifier.map(|byte| byte.to_ne_bytes()[0]),
                                     attrs.bitmap,
+                                    &mut current.create_sync,
                                 )
                                 .map_err(status)?;
                             applied = bitmap;

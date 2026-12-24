@@ -112,6 +112,12 @@ renames. Pass them to `fs.vattrs(&handles)` or reopen regular files with
 `fs.vopen_handles(&handles)`. Each capture pins a descriptor until its
 last clone is dropped.
 
+Linux filesystem servers that already own directory descriptors can use
+[`linux::ObjectHandles`](https://docs.rs/vfsi-posix/latest/vfsi_posix/linux/struct.ObjectHandles.html)
+to retain and reopen objects. Each store has its own handle namespace.
+`linux::open_component` pins the final symlink itself. For applications,
+`VfsiExt::vobject_handles` follows symlinks.
+
 Writes are buffered. Use `VfsiExt::vfsync` on open files for durability.
 Directory traversal uses held descriptors. On Linux, descriptor paths
 require procfs and strict symlink checks use `openat2` (Linux 5.6+).

@@ -10,6 +10,7 @@ publish = false
 rpcsec-gss = ["libntirpc-sys/rpcsec-gss", "vfsi-nfs/rpcsec-gss"]
 
 [dependencies]
+vfsi-posix.workspace = true
 libc.workspace = true
 libntirpc-sys.workspace = true
 nfsv41-sys.workspace = true

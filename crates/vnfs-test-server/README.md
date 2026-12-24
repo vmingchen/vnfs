@@ -64,6 +64,20 @@ NFSv4.0 uses sessionless compounds, client registration and renewal, and
 separate open-owner and lock-owner replay state. Its duplicate request
 cache also handles retransmissions after a TCP reconnect.
 
+Each export uses the Linux descriptor operations in `vfsi-posix`. A cached
+node holds an export-scoped `FsObjHandle` backed by an `O_PATH` descriptor.
+LOOKUP pins the final component itself, including symlinks. Regular-file
+creation pins the inode returned by the kernel, so replacing its name cannot
+redirect an OPEN.
+Reopening a regular file uses `/proc/self/fd` and checks access again.
+RENAME and REMOVE operate relative to pinned parent directories.
+COPY uses positioned Linux `copy_file_range` through `vfsi-posix` where
+available, falling back to buffered I/O at the first uncopied byte. Both paths
+preserve shared file offsets, cancellation checks and the final data sync.
+
+The server maintains its own NFS wire handles, OPEN state, locks and replay
+records. It never sends a process-local `FsObjHandle` to a client.
+
 The server keeps a bounded descriptor cache and evicts older inactive
 handles. Live opens, cached ancestors, and cached handles below directories the
 daemon cannot enumerate stay pinned. Resolving an evicted handle, including
@@ -136,6 +150,23 @@ removal, and updates to mode, size, numeric ownership, and timestamps.
 CREATE and regular-file OPEN creation accept numeric ownership and timestamps
 with the requested mode. EXCLUSIVE4_1 accepts mode, size, and ownership.
 Use SETATTR to set timestamps after an exclusive create.
+
+The server syncs the exclusive-create verifier and initial attributes before
+linking each file. In NFSv4.1 and v4.2 compounds, consecutive exclusive
+creates can share a parent directory sync across handle navigation and
+GETATTR. The server drains pending syncs before other OPENs and mutations,
+before releasing the export lock and before caching or sending a reply,
+including on a later operation error. With persistent recovery enabled, it
+syncs each publication before recording OPEN state. If a deferred directory
+sync fails, the server stops without acknowledging the ambiguous result,
+as it does for recovery failures.
+COPY still syncs each destination before reporting FILE_SYNC.
+
+Repeated LOOKUPs can reuse a pinned descriptor. A per-directory hint only
+selects when to try this shortcut. The server checks the current name without
+following the final symlink and matches the device and inode to a live pin.
+A miss falls back to descriptor-relative lookup.
+
 Creating character and block devices requires the daemon's OS credentials
 to have permission to create device nodes. GETATTR exposes
 filesystem capacity and free space. NFSv4.2 supports ALLOCATE, DEALLOCATE,
