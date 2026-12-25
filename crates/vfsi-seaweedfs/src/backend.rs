@@ -97,6 +97,17 @@ struct Cursor {
 }
 
 impl VectorBackend for SeaweedFs {
+    fn vsymlink_impl(&mut self, targets: &[&Path], links: &[&Path]) -> EachResult<()> {
+        if targets.len() != links.len() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(targets
+            .iter()
+            .zip(links)
+            .map(|(target, link)| self.symlink_one(target, link))
+            .collect())
+    }
+
     fn vreadlink_impl(&mut self, paths: &[&Path]) -> EachResult<Vec<u8>> {
         let files = paths
             .iter()

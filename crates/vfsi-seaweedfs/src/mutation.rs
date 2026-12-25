@@ -5,6 +5,7 @@ const MAX_WRITE: u64 = 64 << 20;
 
 enum Content<'a> {
     Directory,
+    Symlink(&'a str),
     Replace(u64, &'a [u8]),
     Patch(u64, &'a [u8]),
 }
@@ -93,7 +94,7 @@ impl SeaweedFs {
     ) -> OpResult<Option<Entry>> {
         self.require_writable().map_err(OpError::not_attempted)?;
         let (at, data, retain) = match content {
-            Content::Directory => (0, &[][..], false),
+            Content::Directory | Content::Symlink(_) => (0, &[][..], false),
             Content::Replace(at, bytes) => (at, bytes, false),
             Content::Patch(at, bytes) => (at, bytes, true),
         };
@@ -149,6 +150,10 @@ impl SeaweedFs {
             entry.chunks.clear();
         }
         let a = entry.attributes.as_mut().unwrap();
+        if let Content::Symlink(target) = content {
+            a.file_mode |= 1 << 27;
+            a.symlink_target = target.to_owned();
+        }
         a.mtime = now.as_secs() as i64;
         a.mtime_ns = now.subsec_nanos() as i32;
         a.ctime = a.mtime;
@@ -224,6 +229,16 @@ impl SeaweedFs {
             .metadata_event
             .and_then(|m| m.event_notification)
             .and_then(|n| n.new_entry))
+    }
+
+    pub(super) fn symlink_one(&mut self, target: &Path, link: &Path) -> OpResult<()> {
+        let path = self.mutable_path(link).map_err(OpError::not_attempted)?;
+        let target = target
+            .to_str()
+            .filter(|s| !s.is_empty() && s.len() <= 4095 && !s.contains('\0'))
+            .ok_or_else(|| OpError::not_attempted(ErrorKind::InvalidInput.into()))?;
+        self.publish(&path, None, 0o777, Content::Symlink(target))
+            .map(drop)
     }
 
     pub(super) fn create_dir(&mut self, path: &str, mode: u32) -> OpResult<()> {

@@ -75,7 +75,47 @@ tests or benchmark seed command against production.
 
 Import `VfsiExt` for application batches, `Vfsi` for low-level operations
 and `ScalarExt` for single paths. Use `cargo doc -p vfsi-seaweedfs --open`
-to browse the API. The backend reports LSTAT and RENAME_NOREPLACE.
+to browse the API. All clients report LSTAT. Writable clients also
+report RENAME_NOREPLACE.
+
+### Build a directory tree
+
+On a writable test cluster, combine files, generated output and copies
+under one root. The builder creates missing subdirectories. Call
+`build()` to finish and check the result. A stream or writer can run
+as soon as you add it.
+
+```rust
+use vfsi_seaweedfs::{SeaweedFs, VfsiExt};
+
+fn report() -> Result<(), Box<dyn std::error::Error>> {
+    let fs = SeaweedFs::connect("127.0.0.1:18888")?;
+    fs.tree_builder("report")
+        .add_file("docs/title", b"Summary")
+        .add_copy("docs/data", "input")
+        .add_writer("index", |out| out.write_all(b"docs/title"))
+        .add_symlink("latest", "docs/data")
+        .build()?;
+    Ok(())
+}
+```
+
+| Build mode | SeaweedFS behavior |
+| --- | --- |
+| `MergeStrict` (default) | Reuse directories and reject existing files. |
+| `MergeSkip` | Skip known regular files before consuming producers. |
+| `MergeReplace` | Stage each file and rename it over the destination. |
+| `MergeOverwrite` | Truncate and write in place. A failure can leave partial bytes. |
+| `Fresh` | Create a new root under an existing parent and write directly. |
+| `Atomic` | Stage a sibling and use one no-replace directory rename. |
+| `Replace` | Clear the destination first. SeaweedFS has no exchange operation. |
+
+Use `Atomic` only when the filer store guarantees a transaction covering
+the entire move. The client cannot detect that property. Other stores
+can expose partial moves. Use a stable namespace and coordinate writers.
+New symbolic links store up to 4,095 bytes of literal UTF-8 text. This client never follows them,
+but a different mount can. Hard links and explicit attribute updates
+are unsupported. The write limits below also apply to streamed files.
 
 ### Encrypted transport
 
@@ -345,7 +385,7 @@ strict freshness.
   gzip chunks are supported. For gzip, even a range read streams and
   verifies all gzip members, retaining only the requested bytes. Both
   encoded and decoded chunks must fit within 64 MiB for gzip. Mixed inline
-  and chunk data, remote chunks, symlink traversal, link creation and
+  and chunk data, remote chunks, symlink traversal, hard-link creation and
   attribute updates are outside this version.
   Root metadata for `/` is synthetic. Each read or write transfers at most
   64 MiB. Use ranges for larger files. Ordinary chunk-backed files support

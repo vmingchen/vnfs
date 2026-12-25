@@ -44,6 +44,7 @@ fn read_only_clients_reject_mutations_and_allow_mixed_reads() -> Result {
     assert_eq!(ranges.pop().unwrap().into_data().unwrap(), b"igin");
     reader.vclose([file])?;
     assert!(reader.clone().write("source", b"overwrite").is_err());
+    assert!(reader.symlink("source", "link").is_err());
     assert!(reader.mkdir("new").is_err());
     assert!(reader.copy("source", "copy").is_err());
     assert!(reader.rename("source", "new").is_err());
@@ -652,5 +653,82 @@ fn parallel_upload_preserves_order_across_groups() -> Result {
         ReadOptions::new().with_max_total_bytes(std::num::NonZeroUsize::new(bytes.len()).unwrap());
     assert!(fs.read_with(&path, opts)? == bytes);
     fs.remove_tree(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a live filer"]
+fn tree_modes_producers_and_cleanup() -> Result {
+    let (_, root) = fixture("tree-policies");
+    let fs = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+        .root(&root)
+        .connect()?;
+    fs.write("input", b"copied")?;
+    fs.tree_builder("report")
+        .add_reader("read", &b"old"[..])
+        .add_empty_file("empty")
+        .add_writer("generated", |w| {
+            w.write_all(b"first")?;
+            w.write_all(b" second")
+        })
+        .add_symlink("nested/ref", "../read")
+        .build()?;
+    assert_eq!(fs.read("report/generated")?, b"first second");
+    assert_eq!(
+        fs.read_link("report/nested/ref")?,
+        std::path::Path::new("../read")
+    );
+    assert!(fs.read("report/nested/ref").is_err());
+    assert_eq!(
+        fs.symlink("é".repeat(2048), "too-long").unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        fs.attrs_nofollow("too-long").unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    assert!(fs.symlink("other", "report/read").is_err());
+    fs.tree_builder("report")
+        .with_mode(TreeBuildMode::MergeSkip)
+        .add_writer("generated", |_| panic!("skipped producer called"))
+        .add_copy("read", "input")
+        .build()?;
+    assert_eq!(fs.read("report/read")?, b"old");
+    fs.tree_builder("report")
+        .with_mode(TreeBuildMode::MergeOverwrite)
+        .add_file("generated", b"x")
+        .add_copy("read", "input")
+        .build()?;
+    assert_eq!(fs.read("report/generated")?, b"x");
+    assert_eq!(fs.read("report/read")?, b"copied");
+    assert!(
+        fs.tree_builder("report")
+            .with_mode(TreeBuildMode::MergeReplace)
+            .add_writer("read", |w| {
+                w.write_all(b"oops")?;
+                Err(std::io::Error::other("producer"))
+            })
+            .build()
+            .is_err()
+    );
+    assert_eq!(fs.read("report/read")?, b"copied");
+    assert_eq!(fs.list("report")?.len(), 4);
+    assert!(
+        fs.tree_builder("broken")
+            .with_mode(TreeBuildMode::Atomic)
+            .add_writer("generated", |_| Err(std::io::Error::other("producer")))
+            .build()
+            .is_err()
+    );
+    assert_eq!(fs.attrs("broken").unwrap_err().kind(), ErrorKind::NotFound);
+    assert_eq!(fs.list("/")?.len(), 2);
+    fs.tree_builder("report")
+        .with_mode(TreeBuildMode::Replace)
+        .add_stream("new", &b"only"[..])
+        .build()?;
+    assert_eq!(fs.list("report")?.len(), 1);
+    assert_eq!(fs.read("report/new")?, b"only");
+    let admin = SeaweedFs::connect(std::env::var("VFSI_SEAWEEDFS")?)?;
+    admin.remove_tree(root)?;
     Ok(())
 }
