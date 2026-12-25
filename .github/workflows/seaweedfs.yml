@@ -1,0 +1,103 @@
+name: SeaweedFS qualification
+
+on:
+  push:
+    branches: [main]
+    paths: ['crates/vfsi-seaweedfs/**', 'adapters/vseaweedfs/**', 'adapters/vfsi-python/**', 'adapters/vfsi-fsspec/**', '.github/workflows/seaweedfs.yml', 'Cargo.*']
+  pull_request:
+    paths: ['crates/vfsi-seaweedfs/**', 'adapters/vseaweedfs/**', 'adapters/vfsi-python/**', 'adapters/vfsi-fsspec/**', '.github/workflows/seaweedfs.yml', 'Cargo.*']
+  schedule:
+    - cron: '27 3 * * *'
+  workflow_dispatch:
+    inputs:
+      stress:
+        description: Include stress and short soak
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 105
+    env:
+      VNFS: ${{ github.workspace }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      LIVE_TESTS: '1'
+      PARITY_ROUNDS: '1'
+      RUNS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: vfsi/vfsi-infra-seaweedfs
+          ref: 99a62ba4bc60343ff7e2db3b01c10f9183f0b420
+          path: seaweed
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: seaweed/go.mod
+          cache-dependency-path: seaweed/go.sum
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Build the read-only Python adapter
+        run: |
+          python -m pip install pytest ./adapters/vfsi-fsspec
+          python -m pip install ./adapters/vseaweedfs
+          echo "VFSI_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+      - name: Live Rust, Python and Go parity
+        working-directory: seaweed
+        run: |
+          test/vfsi/run.sh > "$RUNNER_TEMP/parity.csv"
+          test "$(wc -l < "$RUNNER_TEMP/parity.csv")" -eq 13
+      - name: Verify the SeaweedFS feature on the minimum Rust version
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          cargo +1.88.0 check --locked -p vnfs --no-default-features --features seaweedfs
+      - name: Nightly replica loss, TLS, authorization and differential checks
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        working-directory: seaweed
+        run: |
+          python -B test/vfsi/failover.py
+          python -B test/vfsi/tls_fixture.py
+          python -B test/vfsi/differential.py --no-fuse --seed 1729
+          if [[ $(date -u +%u) == 7 ]]; then echo 'WEEKLY=1' >> "$GITHUB_ENV"; fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        with:
+          repository: seaweedfs/seaweedfs
+          ref: 60e76eee9075655a9020b59f1251431b2241f40a
+          path: release459
+          persist-credentials: false
+      - name: SeaweedFS 4.59 compatibility
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          (cd release459 && go build -o "$RUNNER_TEMP/weed459" ./weed)
+          VFSI_WEED="$RUNNER_TEMP/weed459" seaweed/test/vfsi/run.sh > "$RUNNER_TEMP/release.csv"
+      - name: Weekly stress and 10-minute soak
+        if: env.WEEKLY == '1' || inputs.stress
+        working-directory: seaweed
+        run: |
+          for seed in 71 241 931; do
+            python -B test/vfsi/differential.py --no-fuse --seed "$seed" --random-files 64
+          done
+          VFSI_SOAK_SECONDS=600 test/vfsi/run.sh > "$RUNNER_TEMP/soak.csv"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: seaweed-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/parity.csv
+            ${{ runner.temp }}/release.csv
+            ${{ runner.temp }}/soak.csv
