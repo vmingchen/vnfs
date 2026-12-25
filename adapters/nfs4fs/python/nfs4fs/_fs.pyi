@@ -49,6 +49,8 @@ class Nfs4FileSystem(_VfsiFileSystem):
         cache_max_bytes: Optional[int] = None,
         cache_block_size: int = 4096,
         cache_consistency: str = "close_to_open",
+        cache_engine: str = "python",
+        cache_memory_bytes: int = 67_108_864,
         *,
         mount: Optional[Union[str, PathLike[str]]] = None,
         metrics: bool = False,

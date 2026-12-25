@@ -33,9 +33,12 @@ from stringprep import in_table_b1, map_table_b2
 from unicodedata import normalize, unidata_version
 from urllib.parse import unquote, urlsplit
 
+from fsspec import caching as fsspec_caching
 from fsspec import compression as fsspec_compression
 from fsspec.caching import (
     AllBytes,
+    FirstChunkCache,
+    BaseCache,
     BlockCache,
     BytesCache,
     KnownPartsOfAFile,
@@ -49,7 +52,12 @@ from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
 from fsspec.transaction import Transaction
 from fsspec.utils import seek_delimiter
 
-from ._caching import _BACKGROUND_PREFETCH, _Nfs4BackgroundCache, _Nfs4MMapCache
+from ._caching import (
+    _NativeBackgroundBlocks,
+    _BACKGROUND_PREFETCH,
+    _Nfs4BackgroundCache,
+    _Nfs4MMapCache,
+)
 
 __all__ = ["VfsiFile", "VfsiFileSystem"]
 
@@ -63,8 +71,341 @@ _ERR_UNSUPPORTED = 0xFFFF_FFFE
 _NFS_RETRY_UNCACHED_REP = 10068
 
 
+class _NativeReadAhead(BaseCache):
+    """fsspec read interface over a single Rust-owned open window."""
+
+    name = "readahead"
+
+    def __init__(self, file):
+        self.file = file
+        super().__init__(file.blocksize, file._fetch_range, file.size)
+        # Whole-file reads bypass the window, including grouped opens.
+        self.pool = None
+        self.window = None
+
+    @property
+    def cache(self):
+        return (self.window.data or b"") if self.window is not None else b""
+
+    def _fetch(self, start, end):
+        # The fork hook replaces the pool before a child can read.
+        file = self.file
+        if self.pool is not file.fs._memory_cache:
+            self.pool = file.fs._memory_cache
+            self.window = self.pool.window()
+        # VfsiFile.read already clamps the range and checks the allocation.
+        limit = file._raw._read_limit
+        if self.name == "adaptive":
+            limit = min(limit, max(end - start, self.maximum))
+        prefix, lo, hi = self.window.plan(
+            start, end, self.size, self.blocksize, limit, file.fs._cache_alignment
+        )
+        if lo == hi:
+            self.hit_count += 1
+            return prefix
+        self.miss_count += 1
+        self.total_requested_bytes += hi - lo
+        skip = max(0, start - lo)
+        try:
+            data = file._fetch_range(lo, hi)
+        except (OSError, NotImplementedError) as error:
+            confirmed = getattr(error, "read_prefix", b"")
+            if getattr(error, "read_offset", lo) != lo:
+                raise
+            if (
+                skip
+                and 0 < len(confirmed) <= skip
+                and not _is_transport_error(error)
+                and not getattr(error, "read_eof", False)
+            ):
+                # The aligned prefix failed before reaching any requested byte.
+                return file._fetch_range(start, end)
+            if confirmed or prefix:
+                partial = (prefix or b"") + confirmed[skip:]
+                if self.name != "adaptive" and hi > end and len(partial) >= end - start:
+                    return partial[: end - start]
+                error.read_offset = start
+                error.read_prefix = partial[: end - start]
+                if partial and getattr(error, "failure_state", None) == "not_attempted":
+                    error.failure_state = "failed"
+            elif skip:
+                error.read_offset = start
+            raise
+        # Retain one actual window. Large one-shot reads go straight through.
+        if len(data) <= min(limit, max(2 * self.blocksize, 1 << 20)):
+            self.window.fill(lo, data)
+        return (prefix or b"") + data[skip : end - lo]
+
+    def close(self):
+        self.file = None
+        self.fetcher = None
+        self.window = None
+
+
+class _NativeAdaptive(_NativeReadAhead):
+    """Run one speculative read per sequential stream on its pinned descriptor."""
+
+    name = "adaptive"
+
+    def __init__(self, file):
+        super().__init__(file)
+        options = file._cache_options
+        bound = options.get("max_prefetch_size")
+        self.maximum = min(
+            file._raw._read_limit,
+            1 << 20 if bound is None else max(0, operator.index(bound)),
+        )
+        self.enabled = operator.index(options.get("concurrency", 4)) > 0
+        self._thread_executor = ThreadPoolExecutor(max_workers=1)
+        self.pending = None
+        self.previous = None
+
+    def _prefetch(self, pool, lo, hi):
+        token = _BACKGROUND_PREFETCH.set(True)
+        try:
+            data = self.file._fetch_range(lo, hi)
+            window = pool.window()
+            window.fill(lo, data)
+            return window
+        except (OSError, NotImplementedError):
+            # Only a foreground read may recover or surface an error.
+            return None
+        finally:
+            _BACKGROUND_PREFETCH.reset(token)
+
+    def _fetch(self, start, end):
+        if self.pending is not None:
+            lo, hi, future = self.pending
+            if lo <= start < hi:
+                self.pending = None
+                window = future.result()
+                if window is not None and window.covers(start, min(end, hi)):
+                    self.window = window
+            elif self.previous != start or start >= hi:
+                if future.cancel() or future.done():
+                    self.pending = None
+        data = super()._fetch(start, end)
+        if self.enabled and self.previous == start and self.pending is None:
+            plan = self.window.prefetch(end, self.size, self.maximum)
+            if plan is not None:
+                lo, hi = plan
+                self.pending = (
+                    lo,
+                    hi,
+                    self._thread_executor.submit(self._prefetch, self.pool, lo, hi),
+                )
+        self.previous = start + len(data)
+        return data
+
+    def close(self):
+        self._thread_executor.shutdown(wait=True, cancel_futures=True)
+        self.pending = None
+        super().close()
+
+
+class _NativeRangeCache(_NativeReadAhead):
+    """A sliding byte window or a fixed first block."""
+
+    name = "bytes"
+    header = False
+    required_end = 0
+
+    def _fetch(self, start, end):
+        file = self.file
+        if self.pool is not file.fs._memory_cache:
+            self.pool = file.fs._memory_cache
+            self.window = self.pool.window()
+        part, lo, hi, self.required_end = self.window.range_plan(
+            start, end, self.size, self.blocksize, file._raw._read_limit, self.header
+        )
+        if lo == hi:
+            self.hit_count += 1
+            return part
+        self.miss_count += 1
+        self.total_requested_bytes += hi - lo
+        prefix = part if lo > start else b""
+        suffix = part if hi < end else b""
+        skip = max(0, start - lo)
+        try:
+            data = file._fetch_range(lo, hi)
+            if len(data) < self.required_end - lo:
+                error = OSError(errno.EIO, "short read while filling cache", file.path)
+                error.read_eof = True
+                _prepend_read_prefix(error, data, lo)
+                raise error
+        except (OSError, NotImplementedError) as error:
+            if getattr(error, "read_offset", lo) == lo:
+                error.read_prefix = getattr(error, "read_prefix", b"")[skip : end - lo]
+                _prepend_read_prefix(error, prefix, start)
+            raise
+        self.window.fill_range(
+            lo, data, self.blocksize, self.header, file._cache_options.get("trim", True)
+        )
+        return prefix + data[skip : end - lo] + suffix
+
+
+class _NativeHeaderCache(_NativeRangeCache):
+    name = "first"
+    header = True
+
+
+class _NativeRegionsCache(_NativeReadAhead):
+    """Immutable whole-file snapshots or caller-supplied known parts."""
+
+    def __init__(self, file):
+        super().__init__(file)
+        self.name = file.cache_type
+        self.regions = None
+
+    def initialize(self):
+        options = self.file._cache_options
+        data = options.get("data")
+        self.available = self.size
+        if self.name == "all":
+            if data is None:
+                self.miss_count += 1
+                self.total_requested_bytes += self.size
+                group = self.file._buffer_group
+                if group is not None and self.file.fs.vectorized_buffering:
+                    data = group.read_all(self.file)
+                else:
+                    data = self.file._fetch_range(0, self.size) if self.size else b""
+            self.available = len(data)
+            entries = [((0, len(data)), data)]
+        else:
+            entries = list((data or {}).items())
+        self.regions = self.file.fs._memory_cache.regions(
+            entries, options.get("strict", False)
+        )
+
+    def _fetch(self, start, end):
+        try:
+            result = self.regions.read(start, min(end, self.available))
+        except ValueError:
+            self.miss_count += 1
+            raise
+        self.hit_count += 1
+        return result
+
+    def close(self):
+        self.regions = None
+        super().close()
+
+
+class _NativeListings(MutableMapping):
+    """Expose the native listing store through fsspec's directory mapping."""
+
+    def __init__(self, pool, original):
+        self.use_listings_cache = original.use_listings_cache
+        self.listings_expiry_time = original.listings_expiry_time
+        self.max_paths = original.max_paths
+        self._store = pool.listings(self.max_paths or None, self.listings_expiry_time)
+
+    def names(self, key):
+        entry = self._store.get(os.fsencode(key))
+        return None if entry is None else list(entry[1])
+
+    def __getitem__(self, key):
+        value = self._store.get(os.fsencode(key))
+        if value is None:
+            raise KeyError(key)
+        return value[0]
+
+    def __setitem__(self, key, value):
+        if self.use_listings_cache:
+            # Keep a compact projection for repeated ls(detail=False).
+            names = tuple(info["name"] for info in value)
+            self._store.put(os.fsencode(key), (value, names))
+
+    def __delitem__(self, key):
+        if not self._store.remove(os.fsencode(key)):
+            raise KeyError(key)
+
+    def __iter__(self):
+        return map(os.fsdecode, self._store.keys())
+
+    def __len__(self):
+        return self._store.live_count()
+
+    def clear(self):
+        self._store.clear()
+
+
+class _NativeBlockCache(_NativeReadAhead):
+    """Fetch complete blocks on demand. Each open has a separate native LRU."""
+
+    name = "blockcache"
+
+    def __init__(self, file):
+        super().__init__(file)
+        self.maxblocks = file._cache_options.get("maxblocks", 32)
+        if self.maxblocks is not None:
+            self.maxblocks = max(0, self.maxblocks)
+
+    @property
+    def cache(self):
+        return self.window
+
+    def cache_info(self):
+        return _NativeBackgroundBlocks.CacheInfo(
+            self.hit_count,
+            self.miss_count,
+            self.maxblocks,
+            self.window.live_count() if self.window is not None else 0,
+        )
+
+    def _fetch(self, start, end):
+        file = self.file
+        if self.pool is not file.fs._memory_cache:
+            self.pool = file.fs._memory_cache
+            self.window = self.pool.blocks(self.maxblocks)
+        parts = []
+        for offset in range(
+            start // self.blocksize * self.blocksize, end, self.blocksize
+        ):
+            data = self.window.get(offset)
+            stop = min(offset + self.blocksize, self.size)
+            skip = max(0, start - offset)
+            if data is None:
+                self.miss_count += 1
+                self.total_requested_bytes += stop - offset
+                try:
+                    data = file._fetch_range(offset, stop)
+                except (OSError, NotImplementedError) as error:
+                    if getattr(error, "read_offset", offset) != offset:
+                        raise
+                    error.read_prefix = getattr(error, "read_prefix", b"")[
+                        skip : end - offset
+                    ]
+                    _prepend_read_prefix(error, b"".join(parts), start)
+                    raise
+                self.window.fill(offset, data)
+            else:
+                self.hit_count += 1
+            parts.append(data[skip : end - offset])
+        return b"".join(parts)
+
+
+_NATIVE_WINDOWS = {
+    "readahead": (ReadAheadCache, set(), _NativeReadAhead),
+    "blockcache": (BlockCache, {"maxblocks"}, _NativeBlockCache),
+    "first": (FirstChunkCache, set(), _NativeHeaderCache),
+    "bytes": (BytesCache, {"trim"}, _NativeRangeCache),
+    "parts": (KnownPartsOfAFile, {"data", "strict"}, _NativeRegionsCache),
+    "all": (AllBytes, {"data"}, _NativeRegionsCache),
+}
+
+
+if hasattr(fsspec_caching, "AdaptiveReadaheadCache"):
+    _NATIVE_WINDOWS["adaptive"] = (
+        fsspec_caching.AdaptiveReadaheadCache,
+        {"concurrency", "max_prefetch_size"},
+        _NativeAdaptive,
+    )
+
+
 def _allows_partial_fetch(cache, start, end, requested_end):
-    if type(cache) is ReadAheadCache:
+    if type(cache) in (ReadAheadCache, _NativeReadAhead):
         return True
     # BytesCache can extend a prefix, but prepending must bridge the
     # entire gap before the existing range to preserve its offsets.
@@ -182,7 +523,7 @@ def _prepend_read_prefix(error, prefix, offset):
     error.read_offset = offset
     if not hasattr(error, "read_eof"):
         error.read_eof = False
-    if getattr(error, "failure_state", None) == "not_attempted":
+    if error.read_prefix and getattr(error, "failure_state", None) == "not_attempted":
         error.failure_state = "failed"
 
 
@@ -2060,11 +2401,15 @@ class _ClientPool:
         self._client_locks = [threading.RLock() for _ in self._client_locks]
         for raw in self._raw_files:
             raw._reset_open_lock()
-        for group in self._buffer_groups:
-            group._reset_after_fork()
         fs = self._filesystem_ref() if self._filesystem_ref is not None else None
         if fs is not None:
             fs._reset_cache_locks()
+            if getattr(fs, "_memory_cache", None) is not None:
+                fs._memory_cache = fs._native_module.NativeMemoryCache(
+                    fs.cache_memory_bytes
+                )
+        for group in self._buffer_groups:
+            group._reset_after_fork()
 
     @property
     def generation(self):
@@ -3230,10 +3575,26 @@ class VfsiFile(AbstractBufferedFile):
                 else None
             )
             self._background_quiesced = False
+            self._native_window = None
+            if self._buffered_read and getattr(fs, "cache_engine", None) == "native":
+                entry = _NATIVE_WINDOWS.get(cache_type)
+                if entry is not None:
+                    factory, options, native = entry
+                    if (
+                        caches.get(cache_type) is factory
+                        and self._cache_options.keys() <= options
+                    ):
+                        self._native_window = native
+                        if native is _NativeAdaptive:
+                            self._background_cache_pid = os.getpid()
             self._deferred_cache_type = (
                 cache_type
                 if self._buffered_read
-                and (defer_cache or cache_type in ("mmap", "background"))
+                and (
+                    defer_cache
+                    or self._native_window
+                    or cache_type in ("mmap", "background")
+                )
                 else None
             )
             effective_block_size = block_size or self.DEFAULT_BLOCK_SIZE
@@ -3315,6 +3676,14 @@ class VfsiFile(AbstractBufferedFile):
         if self._deferred_cache_type is not None:
             cache_type = self._deferred_cache_type
             self._deferred_cache_type = None
+            if self._native_window:
+                self.cache = self._native_window(self)
+                if (
+                    isinstance(self.cache, _NativeRegionsCache)
+                    and self._buffer_group is None
+                ):
+                    self.cache.initialize()
+                return
             if cache_type == "mmap":
                 factory = _Nfs4MMapCache
             elif cache_type == "background":
@@ -3327,6 +3696,10 @@ class VfsiFile(AbstractBufferedFile):
                 self.size,
                 **self._cache_options,
             )
+            if cache_type == "background" and self.fs._memory_cache is not None:
+                self.cache._fetch_block_cached = _NativeBackgroundBlocks(
+                    self.cache, self.fs._memory_cache
+                )
 
     def _attach_group(self, group):
         self._buffer_group = group
@@ -3391,7 +3764,7 @@ class VfsiFile(AbstractBufferedFile):
             # Only the header is reused at a fixed boundary.
             required_end = min(end, cache.blocksize)
         elif (
-            isinstance(cache, (BlockCache, _Nfs4BackgroundCache))
+            isinstance(cache, (BlockCache, _NativeBlockCache, _Nfs4BackgroundCache))
             or self.cache_type == "adaptive"
             or (
                 type(cache) is BytesCache
@@ -3598,7 +3971,7 @@ class VfsiFile(AbstractBufferedFile):
             and self._background_cache_pid != os.getpid()
         ):
             # Inherited futures and executor locks belong to the parent.
-            self._deferred_cache_type = "background"
+            self._deferred_cache_type = self.cache_type
             self._initialize_read_cache()
             self._background_cache_pid = os.getpid()
         if size is not None:
@@ -3638,11 +4011,23 @@ class VfsiFile(AbstractBufferedFile):
         self._raw._check_file_read(max(0, requested_end - self.loc))
         if requested_end <= self.loc:
             return b""
-        read_limit = self._raw._read_limit
         self._requested_read_end = requested_end
         try:
+            if isinstance(self.cache, _NativeReadAhead) or (
+                isinstance(self.cache, _Nfs4BackgroundCache)
+                and self.fs._memory_cache is not None
+            ):
+                data = self.cache._fetch(self.loc, requested_end)
+                self.loc += len(data)
+                return data
+            read_limit = self._raw._read_limit
             if isinstance(self.cache, _Nfs4MMapCache):
-                data = self.cache._fetch(self.loc, requested_end, max_bytes=read_limit)
+                data = self.cache._fetch(
+                    self.loc,
+                    requested_end,
+                    max_bytes=read_limit,
+                    planner=self.fs._memory_cache,
+                )
                 self.loc += len(data)
                 return data
             cold_header = (
@@ -4130,13 +4515,31 @@ class _BufferGroup:
         self._finalized = False
         self._finalization_error = None
         fs._client._buffer_groups.add(self)
+        self._native_group = None
         for file in self.files:
             file._attach_group(self)
+        # Eager reads can prefetch siblings only after all windows are attached.
+        if fs._memory_cache is not None:
+            for file in self.files:
+                if isinstance(getattr(file, "cache", None), _NativeRegionsCache):
+                    file.cache.initialize()
+
+    def _use_native_group(self, current):
+        # A persistent wrapper attaches mmap after opening its raw files.
+        if self.fs._memory_cache is None or not isinstance(
+            current.cache, (_NativeReadAhead, _Nfs4MMapCache, _Nfs4BackgroundCache)
+        ):
+            return False
+        if self._native_group is None:
+            self._native_group = self.fs._memory_cache.group()
+        return True
 
     def _reset_after_fork(self):
         self._lock = threading.RLock()
         self._reading_vector = False
         self._finalizing_wrappers = False
+        if self._native_group is not None:
+            self._native_group = self.fs._memory_cache.group()
         self._ranges.clear()
         self._whole_files.clear()
         self._speculative_order.clear()
@@ -4592,6 +4995,19 @@ class _BufferGroup:
         if end <= start:
             return b""  # mmap may request an empty block exactly at EOF.
         with self._lock:
+            if self._use_native_group(current):
+                demand = current._requested_read_end
+                required = (
+                    min(end, demand)
+                    if demand is not None and type(current.cache) is _NativeReadAhead
+                    else end
+                )
+                if demand is not None and isinstance(current.cache, _NativeRangeCache):
+                    required = max(current.cache.required_end, min(end, demand))
+                cached = self._native_group.take(id(current), start, required, end)
+                if cached is not None:
+                    return cached
+                return self._read_batch(current, start, end)
             key = (id(current), start, end)
             prefetched = self._take_speculative(False, key)
             if prefetched is not None:
@@ -4626,6 +5042,13 @@ class _BufferGroup:
             # need neither a READ nor a speculative entry to remember EOF.
             if current.size == 0:
                 return b""
+            if self._use_native_group(current):
+                cached = self._native_group.take(
+                    id(current), 0, current.size, current.size
+                )
+                if cached is not None:
+                    return cached
+                return self._read_batch(current, 0, None)
             prefetched = self._take_speculative(True, id(current))
             if prefetched is not None:
                 return prefetched
@@ -4636,10 +5059,87 @@ class _BufferGroup:
                 self._take_speculative(False, key)
             return self._read_batch(current, 0, None)
 
+    def _needs_prefetch(self, file, start, end):
+        cache = file.cache
+        if isinstance(cache, _NativeRegionsCache):
+            return (
+                cache.name == "all"
+                and cache.regions is None
+                and file._cache_options.get("data") is None
+                and file.size <= file._raw._read_limit
+            )
+        if isinstance(cache, _Nfs4MMapCache):
+            return start // file.blocksize not in cache.blocks
+        if isinstance(cache, _Nfs4BackgroundCache):
+            return not cache._fetch_block_cached.is_key_cached(start // file.blocksize)
+        return (
+            cache.window is None
+            or cache.pool is not self.fs._memory_cache
+            or not cache.window.covers(
+                start,
+                min(
+                    file.size,
+                    start + file.blocksize,
+                    end if end is not None else file.size,
+                ),
+            )
+        )
+
     def _read_batch(self, current, start, end):
         """Read the required file first, then at most one block per sibling."""
         whole = end is None
         budget = min(self.fs.max_batch_bytes, self.fs.read_all_max_total_bytes)
+        native = self._use_native_group(current)
+        if native:
+            candidates = (
+                (file, id(file), file.size, file.loc)
+                for file in self._active_readers(current)
+                if file is current or self._needs_prefetch(file, start, end)
+            )
+            # Eager snapshots consume every sibling in this group on open.
+            block = (
+                budget
+                if whole and isinstance(current.cache, _NativeRegionsCache)
+                else current.blocksize
+            )
+            files, lengths = self._native_group.plan(
+                candidates, start, end, block, budget, self.fs.batch_size
+            )
+        else:
+            files, lengths = self._python_batch(current, start, end, budget)
+
+        data, errors = self._pread_many(
+            files, [start] * len(files), lengths, required=current
+        )
+        if current.closed:
+            raise ValueError("I/O operation on closed file")
+        current_data = None
+        for index, (file, length, value) in enumerate(zip(files, lengths, data)):
+            if index in errors:
+                if file is current:
+                    raise _oserror(
+                        errors[index], current.path, index=self._file_index(current)
+                    )
+                continue
+            value = value or b""
+            if file is current:
+                current_data = value
+            elif len(value) == length:
+                # Never mark a short speculative prefix as a full block.
+                if native:
+                    self._native_group.retain(id(file), start, value, budget)
+                elif whole and length == file.size:
+                    self._store_speculative(True, id(file), value)
+                else:
+                    self._store_speculative(
+                        False, (id(file), start, start + length), value
+                    )
+        if current_data is None:
+            raise OSError(errno.EIO, "buffered read returned no data", current.path)
+        return current_data
+
+    def _python_batch(self, current, start, end, budget):
+        whole = end is None
         files = []
         lengths = []
         total = 0
@@ -4663,34 +5163,7 @@ class _BufferGroup:
                 or (not whole and end - start > 2 * current.blocksize)
             ):
                 break
-
-        data, errors = self._pread_many(
-            files, [start] * len(files), lengths, required=current
-        )
-        if current.closed:
-            raise ValueError("I/O operation on closed file")
-        current_data = None
-        for index, (file, length, value) in enumerate(zip(files, lengths, data)):
-            if index in errors:
-                if file is current:
-                    raise _oserror(
-                        errors[index], current.path, index=self._file_index(current)
-                    )
-                continue
-            value = value or b""
-            if file is current:
-                current_data = value
-            elif len(value) == length:
-                # Never mark a short speculative prefix as a full block.
-                if whole and length == file.size:
-                    self._store_speculative(True, id(file), value)
-                else:
-                    self._store_speculative(
-                        False, (id(file), start, start + length), value
-                    )
-        if current_data is None:
-            raise OSError(errno.EIO, "buffered read returned no data", current.path)
-        return current_data
+        return files, lengths
 
     def flush_files(self, files):
         pending = []
@@ -5085,6 +5558,7 @@ class _BufferGroup:
                 raise local_error
             self._group_closed = True
             self._release_open_file_chains()
+            self._native_group = None
             self._ranges.clear()
             self._whole_files.clear()
             self._speculative_order.clear()
@@ -5765,6 +6239,8 @@ class VfsiFileSystem(AbstractFileSystem):
         cache_max_bytes=None,
         cache_block_size=4096,
         cache_consistency="close_to_open",
+        cache_engine="python",
+        cache_memory_bytes=64 << 20,
         _mount_config=None,
         **kwargs,
     ):
@@ -5964,6 +6440,27 @@ class VfsiFileSystem(AbstractFileSystem):
         self._native_has_typed_remove = backend == "dummy" and hasattr(
             native_module.NfsClient, "_remove_many_typed"
         )
+        if cache_engine not in ("auto", "python", "native"):
+            raise ValueError("cache_engine must be auto, python or native")
+        if type(cache_memory_bytes) is not int or not 0 < cache_memory_bytes < 1 << 64:
+            raise ValueError("cache_memory_bytes must be a positive uint64")
+        available = backend == "nfs" and hasattr(native_module, "NativeMemoryCache")
+        if cache_engine == "native" and not available:
+            raise ValueError(
+                "native buffering requires direct NFS on Linux with matching bindings"
+            )
+        self.cache_engine = (
+            "native" if available and cache_engine != "python" else "python"
+        )
+        self.cache_memory_bytes = cache_memory_bytes
+        self._memory_cache = (
+            native_module.NativeMemoryCache(cache_memory_bytes)
+            if self.cache_engine == "native"
+            else None
+        )
+        if self._memory_cache is not None and use_listings_cache:
+            self.dircache = _NativeListings(self._memory_cache, self.dircache)
+        self._cache_alignment = cache_block_size if cache_dir is not None else 1
         self._read_cache = None
         if cache_dir is not None or cache_max_bytes is not None:
             if backend != "nfs" or not hasattr(native_module, "NativeReadCache"):
@@ -5996,6 +6493,10 @@ class VfsiFileSystem(AbstractFileSystem):
         self._dircache_fill_generation = 0
         self._persistent_cache_refs = []
         self._client._filesystem_ref = weakref.ref(self)
+
+    def buffer_stats(self):
+        """Return native per-open window and grouped prefetch counters."""
+        return self._memory_cache.stats() if self._memory_cache is not None else {}
 
     def data_cache_stats(self):
         """Return native sparse cache counters, or an empty dict when disabled."""
@@ -7204,6 +7705,12 @@ class VfsiFileSystem(AbstractFileSystem):
                 else [info["name"] for info in infos]
             )
         if not refresh:
+            if not detail and isinstance(self.dircache, _NativeListings):
+                self._sync_dircache_generation()
+                with self._dircache_lock:
+                    names = self.dircache.names(internal)
+                if names is not None:
+                    return names
             cached = self._cached_listing(internal)
             if cached is not None:
                 if detail:

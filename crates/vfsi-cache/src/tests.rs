@@ -207,15 +207,15 @@ fn native_partial_hit_preserves_original_failure_offset() {
     let rows = e
         .read_native(&[d], 8192, |m| {
             assert_eq!(m.len(), 1);
-            assert_eq!((m[0].offset, m[0].length), (0, 8192));
+            assert_eq!((m[0].offset, m[0].length), (4096, 4096));
             Ok(vec![Err(OpError::failed(
                 ErrorKind::Other.into(),
-                Some(IoProgress::Read(ReadOutput::owned(0, vec![2; 7], false))),
+                Some(IoProgress::Read(ReadOutput::owned(4096, vec![3; 7], false))),
             ))])
         })
         .unwrap();
     assert!(
-        matches!(rows[0].as_ref().unwrap_err().progress(),Some(IoProgress::Read(r)) if r.bytes_read()==7 && r.offset()==0)
+        matches!(rows[0].as_ref().unwrap_err().progress(),Some(IoProgress::Read(r)) if r.bytes_read()==4103 && r.offset()==0 && r.data().unwrap()[4095..]==[2,3,3,3,3,3,3,3])
     );
     assert_eq!(e.stats().inflight_bytes, 0);
 }
@@ -383,4 +383,115 @@ fn scan_bypass_still_retires_an_unexpected_eof() {
     assert_eq!(result[0].as_ref().unwrap().bytes_read(), 4096);
     assert_eq!(e.stats().scan_bypasses, 1);
     assert!(e.pin(&a).is_none());
+}
+
+#[test]
+fn native_disjoint_holes_and_cached_islands_preserve_order_and_progress() {
+    let (_dir, e) = engine();
+    let mut file = obs(1, 1).unwrap();
+    file.size = 5 * 4096;
+    let a = e.admit(e.begin_open().unwrap(), Some(file)).unwrap();
+    let req = |offset, length| Demand {
+        offset,
+        length,
+        ..demand(&a)
+    };
+    e.read_native(&[req(4096, 4096), req(12288, 4096)], 8192, |m| fetch(m, 2))
+        .unwrap()
+        .into_iter()
+        .for_each(|r| {
+            r.unwrap();
+        });
+    let rows = e
+        .read_native(&[req(0, 20480)], 20480, |m| {
+            assert_eq!(
+                m.iter().map(|m| (m.offset, m.length)).collect::<Vec<_>>(),
+                [(0, 4096), (8192, 4096), (16384, 4096)]
+            );
+            Ok(vec![
+                Ok(ReadOutput::owned(0, vec![1; 4096], false)),
+                Err(OpError::unknown(
+                    ErrorKind::TimedOut.into(),
+                    Some(IoProgress::Read(ReadOutput::owned(8192, vec![3; 5], false))),
+                )),
+                Ok(ReadOutput::owned(16384, vec![4; 4096], true)),
+            ])
+        })
+        .unwrap();
+    let error = rows[0].as_ref().unwrap_err();
+    assert_eq!(error.state(), FailureState::Unknown);
+    let Some(IoProgress::Read(prefix)) = error.progress() else {
+        panic!()
+    };
+    assert_eq!(
+        prefix.data().unwrap(),
+        [vec![1; 4096], vec![2; 4096], vec![3; 5]].concat()
+    );
+    let rows = e
+        .read_native(&[req(0, 20480)], 20480, |m| {
+            assert_eq!((m.len(), m[0].offset, m[0].length), (1, 8192, 4096));
+            fetch(m, 3)
+        })
+        .unwrap();
+    let row = rows[0].as_ref().unwrap();
+    assert!(row.eof());
+    assert_eq!(
+        row.data().unwrap(),
+        [1, 2, 3, 2, 4].map(|v| vec![v; 4096]).concat()
+    );
+}
+
+#[test]
+fn native_mixed_invalidation_during_fetch_never_combines_generations() {
+    let (_dir, e) = engine();
+    let a = attach(&e, 1);
+    read(&e, &a, 1);
+    let result = e
+        .read_native(
+            &[Demand {
+                length: 8192,
+                ..demand(&a)
+            }],
+            8192,
+            |m| {
+                assert_eq!(m[0].offset, 4096);
+                e.evict(None);
+                fetch(m, 2)
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        result[0].as_ref().unwrap_err().cause().raw_os_error(),
+        Some(libc::ESTALE)
+    );
+    assert_eq!(e.stats().inflight_bytes, 0);
+}
+
+#[test]
+fn native_mixed_short_suffix_stops_without_replay() {
+    for eof in [false, true] {
+        let (_dir, e) = engine();
+        let a = attach(&e, 1);
+        read(&e, &a, 7);
+        let mut calls = 0;
+        let result = e
+            .read_native(
+                &[Demand {
+                    offset: 4090,
+                    length: 100,
+                    ..demand(&a)
+                }],
+                100,
+                |m| {
+                    calls += 1;
+                    assert_eq!((m[0].offset, m[0].length), (4096, 94));
+                    Ok(vec![Ok(ReadOutput::owned(4096, vec![8; 3], eof))])
+                },
+            )
+            .unwrap();
+        let row = result[0].as_ref().unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(row.eof(), eof);
+        assert_eq!(row.data().unwrap(), [7, 7, 7, 7, 7, 7, 8, 8, 8]);
+    }
 }

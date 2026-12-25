@@ -5,6 +5,7 @@ by registered VFSI adapters. They can be removed after the supported fsspec
 floor contains equivalent generation and mmap-boundary fixes.
 """
 
+import errno
 import fcntl
 import hashlib
 import inspect
@@ -23,7 +24,7 @@ from glob import has_magic
 
 from fsspec import core as fsspec_core
 from fsspec import registry
-from fsspec.caching import MMapCache
+from fsspec.caching import BaseCache, MMapCache
 from fsspec.core import OpenFile, OpenFiles, get_compression
 from fsspec.exceptions import BlocksizeMismatchError
 from fsspec.implementations.cache_mapper import HashCacheMapper
@@ -143,24 +144,41 @@ def _copy_cache_records(records):
     return result
 
 
-def _load_json_metadata(filename, *, seed_versions=None, snapshot=None):
-    # fsspec versions that still support Python 3.9 can fall back to pickle.
+def _native_store(cache_fs):
+    if type(cache_fs) is CachingFileSystem:
+        fields = object.__getattribute__(cache_fs, "__dict__")
+        return getattr(
+            fields.get("fs", fields.get("_vfsi_initial_target")), "_memory_cache", None
+        )
+    return None
+
+
+def _load_json_metadata(filename, *, seed_versions=None, snapshot=None, store=None):
+    # Always use JSON, including on versions of fsspec that accept pickle.
     try:
-        with open(filename, encoding="utf-8") as file:
-            text = file.read()
-            if snapshot is not None:
-                if len(text) > _MAX_SNAPSHOT_CHARS:
-                    snapshot.clear()
-                    snapshot = None
-                elif snapshot.get("text") != text:
-                    snapshot.clear()
-                elif (cached := snapshot.get("records")) is not None:
-                    return _copy_cache_records(cached)
-            records = json.loads(text)
-            if snapshot is None:
-                del text
-            if seed_versions is not None and filename in seed_versions:
-                seed_versions[filename] = _metadata_version(os.fstat(file.fileno()))
+        seed = seed_versions is not None and filename in seed_versions
+        if store is not None:
+            data, version = store.read_index(filename)
+            text = data.decode("utf-8")
+            del data
+        else:
+            with open(filename, encoding="utf-8") as file:
+                text = file.read()
+                if seed:
+                    version = _metadata_version(os.fstat(file.fileno()))
+        if snapshot is not None:
+            if len(text) > _MAX_SNAPSHOT_CHARS:
+                snapshot.clear()
+                snapshot = None
+            elif snapshot.get("text") != text:
+                snapshot.clear()
+            elif (cached := snapshot.get("records")) is not None:
+                return _copy_cache_records(cached)
+        records = json.loads(text)
+        if snapshot is None:
+            del text
+        if seed:
+            seed_versions[filename] = version
         if not isinstance(records, dict):
             raise ValueError("Cache metadata must map paths to records")
         names = set()
@@ -216,9 +234,43 @@ def _load_json_metadata(filename, *, seed_versions=None, snapshot=None):
     return records
 
 
-def _save_json_metadata(records, filename):
-    """Encode ordinary cache entries whole and stream large block lists."""
+def _index_chunks(records):
+    """Preserve fsspec JSON and bound the encoder for large sparse indexes."""
     encoder = json.JSONEncoder(separators=(",", ":"))
+    if len(records) <= _MAX_FAST_JSON_RECORDS and all(
+        (blocks := detail.get("blocks")) is True
+        or (type(blocks) is list and len(blocks) <= _MAX_BLOCKS_PER_SMALL_RECORD)
+        for detail in records.values()
+    ):
+        yield encoder.encode(records)
+        return
+    yield "{"
+    for index, (path, detail) in enumerate(records.items()):
+        if index:
+            yield ","
+        yield encoder.encode(path)
+        yield ":"
+        blocks = detail.get("blocks")
+        if isinstance(blocks, list) and len(blocks) > _MAX_FAST_JSON_BLOCKS:
+            # Keep writes to the extension bounded without a call per integer.
+            pieces = []
+            for piece in encoder.iterencode(detail):
+                pieces.append(piece)
+                if len(pieces) == 1024:
+                    yield "".join(pieces)
+                    pieces.clear()
+            if pieces:
+                yield "".join(pieces)
+        else:
+            yield encoder.encode(detail)
+    yield "}"
+
+
+def _save_json_metadata(records, filename, *, store=None):
+    chunks = _index_chunks(records)
+    if store is not None:
+        store.save_index(filename, (piece.encode("utf-8") for piece in chunks))
+        return
     file = tempfile.NamedTemporaryFile(
         mode="w",
         encoding="utf-8",
@@ -229,29 +281,7 @@ def _save_json_metadata(records, filename):
     try:
         with ExitStack() as stack:
             stack.push(partial(_close_reader_on_exit, file))
-            # Bound the one-shot encoder and stream large block lists.
-            if len(records) <= _MAX_FAST_JSON_RECORDS and all(
-                (blocks := detail.get("blocks")) is True
-                or (
-                    type(blocks) is list and len(blocks) <= _MAX_BLOCKS_PER_SMALL_RECORD
-                )
-                for detail in records.values()
-            ):
-                file.write(encoder.encode(records))
-            else:
-                file.write("{")
-                separator = ""
-                for path, detail in records.items():
-                    file.write(separator)
-                    file.write(encoder.encode(path))
-                    file.write(":")
-                    blocks = detail.get("blocks")
-                    if isinstance(blocks, list) and len(blocks) > _MAX_FAST_JSON_BLOCKS:
-                        file.writelines(encoder.iterencode(detail))
-                    else:
-                        file.write(encoder.encode(detail))
-                    separator = ","
-                file.write("}")
+            file.writelines(chunks)
         os.replace(file.name, filename)
     except BaseException as primary:
         try:
@@ -326,8 +356,7 @@ def _persisted_backing_paths(cache_fs):
     """Read durable references without filtering records that share a backing."""
     storage = cache_fs.storage[-1]
     try:
-        with open(os.path.join(storage, "cache"), encoding="utf-8") as file:
-            records = json.load(file)
+        records = _read_document(cache_fs, os.path.join(storage, "cache"))
         if not isinstance(records, dict) or any(
             not isinstance(record, dict) or not isinstance(record.get("fn"), str)
             for record in records.values()
@@ -351,11 +380,19 @@ def _seed_invalidations_path(cache_fs):
     return os.path.join(cache_fs.storage[-1], _SEED_INVALIDATIONS_NAME)
 
 
+def _read_document(cache_fs, filename):
+    store = _native_store(cache_fs)
+    if store is not None:
+        data, _ = store.read_index(filename)
+        return json.loads(data.decode("utf-8"))
+    with open(filename, encoding="utf-8") as file:
+        return json.load(file)
+
+
 def _load_seed_invalidations(cache_fs):
     filename = _seed_invalidations_path(cache_fs)
     try:
-        with open(filename, encoding="utf-8") as file:
-            records = json.load(file)
+        records = _read_document(cache_fs, filename)
     except FileNotFoundError:
         return {}
     try:
@@ -411,7 +448,12 @@ def _publish_generations(cache_fs, records, previous):
     created = []
     writing_metadata = False
     try:
+        store = _native_store(cache_fs)
         for record in records:
+            if store is not None:
+                store.create_backing(record["filename"], record["detail"]["size"])
+                created.append(record["filename"])
+                continue
             with open(record["filename"], "xb") as file:
                 created.append(record["filename"])
                 file.truncate(record["detail"]["size"])
@@ -566,15 +608,19 @@ def _check_cache_identity(cache_fs, detail, file, path, *, index=None):
     expected = detail.get("identity")
     if raw is not None and expected is not None and tuple(expected) != raw._identity:
         error = _oserror(_stale_handle_error(path), path, index=index)
-        if cache_fs._metadata.cached_files[-1].get(path) is detail:
-            # Keep the backing for open readers. The next lookup will
-            # rotate this exact generation even with check_files disabled.
-            detail[_CACHE_FORMAT_KEY] = _INVALID_CACHE_FORMAT
-            try:
-                _save_writable_metadata(cache_fs)
-            except OSError as cleanup:
-                raise error from cleanup
-        raise error
+        _reject_stale_generation(cache_fs, path, detail, error)
+
+
+def _reject_stale_generation(cache_fs, path, detail, error):
+    if cache_fs._metadata.cached_files[-1].get(path) is detail:
+        # Keep the backing for open readers. The next lookup will
+        # rotate this exact generation even with check_files disabled.
+        detail[_CACHE_FORMAT_KEY] = _INVALID_CACHE_FORMAT
+        try:
+            _save_writable_metadata(cache_fs)
+        except OSError as cleanup:
+            raise error from cleanup
+    raise error
 
 
 def _mmap_blocks(cache_fs, path, detail, blocks=None):
@@ -595,6 +641,61 @@ def _mmap_blocks(cache_fs, path, detail, blocks=None):
         return blocks
     live.update(blocks)
     return live
+
+
+class _NativeSparseCache(_Nfs4MMapCache):
+    """Keep the fsspec block map while Rust pins the sparse inode."""
+
+    def __init__(self, cache_fs, path, file, filename, detail, *, index=None):
+        # OPEN already supplied descriptor attributes. Calling file.size
+        # before attaching a cache would issue a fresh GETATTR per reader.
+        size = file._buffer_size
+        if size != detail["size"]:
+            error = OSError(
+                errno.ESTALE, "source size changed during cache open", file.path
+            )
+            if index is not None:
+                error = _oserror(error, path, index=index)
+            _reject_stale_generation(cache_fs, path, detail, error)
+        BaseCache.__init__(self, file.blocksize, file._fetch_range, size)
+        self.blocks = detail["blocks"]
+        self.location = filename
+        self.multi_fetcher = file._fetch_ranges
+        self.cache = _native_store(cache_fs).open_backing(filename, size)
+
+
+def _open_native_partial(
+    cache_fs,
+    path,
+    detail,
+    filename,
+    mode="rb",
+    block_size=None,
+    autocommit=True,
+    cache_options=None,
+    **kwargs,
+):
+    kwargs.pop("size", None)
+    kwargs.pop("cache_type", None)
+    file = cache_fs.fs._open(
+        path,
+        mode=mode,
+        block_size=block_size,
+        autocommit=autocommit,
+        cache_type="none",
+        cache_options=cache_options,
+        **kwargs,
+    )
+    close = file.close
+    try:
+        file.cache = _NativeSparseCache(cache_fs, path, file, filename, detail)
+        file.cache_type = "mmap"
+        _mark_compatible_cache(cache_fs, path, file)
+        file.close = lambda: cache_fs.close_and_update(file, close)
+        return file
+    except BaseException as error:
+        _close_failed_cache_reader(file, close, type(error), error, error.__traceback__)
+        raise
 
 
 def _mark_compatible_cache(cache_fs, path, file):
@@ -875,7 +976,11 @@ def _invalidate_registered_paths(
                     detail[_CACHE_FORMAT_KEY] = _INVALID_CACHE_FORMAT
                     changed = True
         if seed_changed:
-            _save_json_metadata(persisted, _seed_invalidations_path(cache_fs))
+            _save_json_metadata(
+                persisted,
+                _seed_invalidations_path(cache_fs),
+                store=_native_store(cache_fs),
+            )
         if changed:
             _save_writable_metadata(cache_fs)
 
@@ -1146,8 +1251,16 @@ def _discard_unpublished_scalar_backing(cache_fs, path, filename, exc_type, erro
 
 
 def _open_complete_generation(cache_fs, path, detail, filename):
+    store = _native_store(cache_fs)
     try:
-        file = open(filename, "rb")
+        if store is None:
+            file = open(filename, "rb")
+        else:
+            file = open(
+                filename,
+                "rb",
+                opener=lambda name, flags: store.open_complete(name, detail["size"]),
+            )
     except FileNotFoundError:
         layer, _ = _record_backing_path(cache_fs, path, detail, filename)
         if layer == len(cache_fs.storage) - 1:
@@ -1169,7 +1282,11 @@ def _open_complete_generation(cache_fs, path, detail, filename):
                     if versions.get(metadata) == version:
                         current = detail
                     else:
-                        current = _load_json_metadata(metadata).get(path)
+                        current = (
+                            _load_json_metadata(metadata, store=store)
+                            if store is not None
+                            else _load_json_metadata(metadata)
+                        ).get(path)
                 except FileNotFoundError:
                     current = None
                 if (
@@ -1356,13 +1473,18 @@ def _open_many_with_cache(cache_fs, open_files):
                     blocksize = cache_fs.fs.block_size
                 cohorts.setdefault(blocksize, []).append(index)
             indexed_files = {}
+            store = _native_store(cache_fs)
             for blocksize, indices in cohorts.items():
                 try:
                     opened = cache_fs.fs.open_many(
                         [open_files[index] for index in indices],
                         block_size=blocksize,
                         cache_type="none",
-                        sizes=[records[index]["detail"]["size"] for index in indices],
+                        sizes=(
+                            None
+                            if store is not None
+                            else [records[index]["detail"]["size"] for index in indices]
+                        ),
                     )
                 except Exception as error:
                     _rebase_error(error, indices, [paths[index] for index in indices])
@@ -1387,12 +1509,23 @@ def _open_many_with_cache(cache_fs, open_files):
                 detail["blocks"] = _mmap_blocks(
                     cache_fs, paths[index], detail, detail["blocks"]
                 )
-                file.cache = _Nfs4MMapCache(
-                    file.blocksize,
-                    file._fetch_range,
-                    file.size,
-                    records[index]["filename"],
-                    detail["blocks"],
+                file.cache = (
+                    _NativeSparseCache(
+                        cache_fs,
+                        paths[index],
+                        file,
+                        records[index]["filename"],
+                        detail,
+                        index=index,
+                    )
+                    if store is not None
+                    else _Nfs4MMapCache(
+                        file.blocksize,
+                        file._fetch_range,
+                        file.size,
+                        records[index]["filename"],
+                        detail["blocks"],
+                    )
                 )
                 file.cache_type = "mmap"
                 file._vfsi_cache_initial_blocks = len(file.cache.blocks)
@@ -1661,17 +1794,30 @@ def _install_fsspec_blockcache_wrappers():
     def load_cache_locked(cache_fs, fields):
         metadata = cache_fs._metadata
         versions = fields.get("_vfsi_seed_versions")
-        if metadata._load is not fields.get("_vfsi_json_loader"):
+        store = _native_store(cache_fs)
+        if metadata._load is not fields.get(
+            "_vfsi_json_loader"
+        ) or store is not fields.get("_vfsi_index_store"):
+            fields["_vfsi_index_store"] = store
+            loader = (
+                partial(_load_json_metadata, store=store)
+                if store is not None
+                else _load_json_metadata
+            )
             if len(cache_fs.storage) > 1:
                 versions = fields["_vfsi_seed_versions"] = dict.fromkeys(
                     os.path.join(storage, "cache") for storage in cache_fs.storage[:-1]
                 )
-                metadata._load = partial(_load_json_metadata, seed_versions=versions)
+                metadata._load = partial(loader, seed_versions=versions)
             else:
                 snapshot = fields["_vfsi_json_snapshot"] = {}
-                metadata._load = partial(_load_json_metadata, snapshot=snapshot)
+                metadata._load = partial(loader, snapshot=snapshot)
             fields["_vfsi_json_loader"] = metadata._load
-            metadata._save = _save_json_metadata
+            metadata._save = (
+                partial(_save_json_metadata, store=store)
+                if store is not None
+                else _save_json_metadata
+            )
         elif versions is not None:
             for filename in versions:
                 versions[filename] = None
@@ -1759,7 +1905,12 @@ def _install_fsspec_blockcache_wrappers():
         ):
             # fsspec loads metadata before assigning cache_fs.fs.
             cache_fs._vfsi_metadata_is_json = True
-        original_init(cache_fs, *args, **kwargs)
+        fields = object.__getattribute__(cache_fs, "__dict__")
+        fields["_vfsi_initial_target"] = arguments.get("fs")
+        try:
+            original_init(cache_fs, *args, **kwargs)
+        finally:
+            fields.pop("_vfsi_initial_target", None)
 
     original_setattr = CachingFileSystem.__setattr__
 
@@ -1798,7 +1949,9 @@ def _install_fsspec_blockcache_wrappers():
             value = strip_authority
         original_setattr(cache_fs, name, value)
         if blockcache:
-            if not fields.get("_vfsi_metadata_is_json"):
+            if not fields.get("_vfsi_metadata_is_json") or fields.get(
+                "_vfsi_index_store"
+            ) is not _native_store(cache_fs):
                 fields["_vfsi_metadata_is_json"] = True
                 cache_fs.load_cache()
             _register_cache(cache_fs)
@@ -1889,6 +2042,15 @@ def _install_fsspec_blockcache_wrappers():
                 if file is not None:
                     return file
                 detail, filename = _reset_stale_generation(cache_fs, normalized)
+            if _native_store(cache_fs) is not None and "b" in mode:
+                if detail is None:
+                    record = _prepare_cache_records(cache_fs, [normalized])[0]
+                    detail, filename = record["detail"], record["filename"]
+                if detail["blocks"] is not True:
+                    args, kwargs = _reuse_generation_blocksize(detail, args, kwargs)
+                    return _open_native_partial(
+                        cache_fs, normalized, detail, filename, *args, **kwargs
+                    )
             new_backing = None
             if (
                 type(cache_fs) is CachingFileSystem

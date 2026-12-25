@@ -1,6 +1,8 @@
 """Read caches with bounded fills and explicit prefetch ownership."""
 
 import errno
+import weakref
+from collections import namedtuple
 from contextvars import ContextVar
 
 from fsspec.caching import BackgroundBlockCache, MMapCache
@@ -10,6 +12,39 @@ _BACKGROUND_PREFETCH = ContextVar("vfsi_background_prefetch", default=False)
 
 class _DiscardedPrefetch(Exception):
     pass
+
+
+class _NativeBackgroundBlocks:
+    """Retain completed blocks in the same pool as foreground reads."""
+
+    CacheInfo = namedtuple("CacheInfo", "hits misses maxsize currsize")
+
+    def __init__(self, cache, pool):
+        self.owner = weakref.ref(cache)
+        self.capacity = cache.maxblocks
+        self.blocks = pool.blocks(self.capacity)
+        self.hits = self.misses = 0
+
+    def __call__(self, block):
+        data = self.blocks.get(block)
+        if data is not None:
+            self.hits += 1
+            return data
+        self.misses += 1
+        data = self.owner()._fetch_block(block)
+        self.add_key(data, block)
+        return data
+
+    def add_key(self, data, block):
+        self.blocks.fill(block, data)
+
+    def is_key_cached(self, block):
+        return self.blocks.covers(block, block + 1)
+
+    def cache_info(self):
+        return self.CacheInfo(
+            self.hits, self.misses, self.capacity, self.blocks.live_count()
+        )
 
 
 class _Nfs4BackgroundCache(BackgroundBlockCache):
@@ -87,7 +122,7 @@ class _Nfs4MMapCache(MMapCache):
         if close is not None:
             close()
 
-    def _fetch(self, start, end, *, max_bytes=None):
+    def _fetch(self, start, end, *, max_bytes=None, planner=None):
         if start is None:
             start = 0
         if end is None or end > self.size:
@@ -95,33 +130,43 @@ class _Nfs4MMapCache(MMapCache):
         if start >= self.size or start >= end:
             return b""
 
-        start_block = start // self.blocksize
-        end_block = (end - 1) // self.blocksize
-        requested = range(start_block, end_block + 1)
-        ranges = []
-        run_start = None
-        missing = 0
-        for block in requested:
-            if block in self.blocks:
-                if run_start is not None:
-                    ranges.append((run_start, block * self.blocksize))
-                    run_start = None
-            else:
-                missing += 1
-                if run_start is None:
-                    run_start = block * self.blocksize
-        if run_start is not None:
-            ranges.append((run_start, min((end_block + 1) * self.blocksize, self.size)))
-        self.hit_count += len(requested) - missing
+        if planner is not None and isinstance(self.blocks, set):
+            ranges, hits, fill_blocks = planner.sparse_plan(
+                start, end, self.size, self.blocksize, max_bytes, self.blocks
+            )
+            self.hit_count += hits
+            if not ranges:
+                return self.cache[start:end]
+        else:
+            start_block = start // self.blocksize
+            end_block = (end - 1) // self.blocksize
+            requested = range(start_block, end_block + 1)
+            ranges = []
+            run_start = None
+            missing = 0
+            for block in requested:
+                if block in self.blocks:
+                    if run_start is not None:
+                        ranges.append((run_start, block * self.blocksize))
+                        run_start = None
+                else:
+                    missing += 1
+                    if run_start is None:
+                        run_start = block * self.blocksize
+            if run_start is not None:
+                ranges.append(
+                    (run_start, min((end_block + 1) * self.blocksize, self.size))
+                )
+            self.hit_count += len(requested) - missing
 
-        fill_blocks = (
-            max_bytes is None
-            or sum(stop - begin for begin, stop in ranges) <= max_bytes
-        )
-        if not fill_blocks:
-            # Keep established block geometry and warm data. Read only the
-            # slices the caller asked for and leave these blocks unfilled.
-            ranges = [(max(start, begin), min(end, stop)) for begin, stop in ranges]
+            fill_blocks = (
+                max_bytes is None
+                or sum(stop - begin for begin, stop in ranges) <= max_bytes
+            )
+            if not fill_blocks:
+                # Keep established block geometry and warm data. Read only the
+                # slices the caller asked for and leave these blocks unfilled.
+                ranges = [(max(start, begin), min(end, stop)) for begin, stop in ranges]
 
         multi_fetcher = getattr(self, "multi_fetcher", None)
         if multi_fetcher is not None and len(ranges) > 1:

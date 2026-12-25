@@ -5,6 +5,14 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Opt into Rust read-ahead, header, byte-range, snapshot, block and listing
+  caches on direct Linux NFS
+  with `cache_engine="native"` and
+  matching nfs4fs and vfsi-fsspec builds. Configure `cache_memory_bytes`
+  and inspect `buffer_stats()`. Sparse reads now fetch only missing ranges
+  when cached fragments can be safely reused. Native persistent blockcache
+  reads and writes the same backing files and JSON index as the Python engine.
+
 - Add [vfsi-cache](crates/vfsi-cache/) for opt-in sparse read caching on
   Linux. Use immutable datasets with POSIX or close-to-open validation with
   direct NFS. The [nfs4fs adapter](adapters/nfs4fs/README.md) exposes cache

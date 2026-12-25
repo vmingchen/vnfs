@@ -107,6 +107,12 @@ class Nfs4FileSystem(_VfsiFileSystem):
                 raise ValueError(
                     f"URL authority {url_host!r} does not match filesystem host {host!r}"
                 )
+        if (
+            "cache_engine" in kwargs or "cache_memory_bytes" in kwargs
+        ) and "cache_engine" not in inspect.signature(
+            _VfsiFileSystem.__init__
+        ).parameters:
+            raise ImportError("cache_engine requires matching vfsi-fsspec support")
         if ("cache_dir" in kwargs or "cache_max_bytes" in kwargs) and (
             "cache_dir" not in inspect.signature(_VfsiFileSystem.__init__).parameters
         ):

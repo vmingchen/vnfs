@@ -53,6 +53,7 @@ struct Plan {
     misses: std::ops::Range<usize>,
     wait: bool,
     scan: bool,
+    native_local: Option<OpResult<Vec<u8>>>,
 }
 
 impl Plan {
@@ -80,6 +81,70 @@ fn direct(slot: usize, d: &Demand<'_>) -> Miss {
         offset: d.offset,
         length: d.length,
     }
+}
+
+// Native misses never include speculative edges. Each intervening local
+// span was read successfully before the source vector was submitted.
+fn merge_native(
+    d: &Demand<'_>,
+    mut data: Vec<u8>,
+    mut eof: bool,
+    fragments: impl Iterator<Item = (Miss, OpResult<ReadOutput>)>,
+) -> OpResult<ReadOutput> {
+    let invalid = || {
+        OpError::unknown(
+            vfsi_core::internal::errors::invalid_reply("invalid partial cache response"),
+            None,
+        )
+    };
+    for (m, row) in fragments {
+        let at = (m.offset - d.offset) as usize;
+        let read = match row {
+            Ok(read) => read,
+            Err(error) => {
+                let (cause, state, progress) = error.into_parts();
+                data.truncate(at);
+                let mut prefix_eof = false;
+                if let Some(progress) = progress {
+                    let IoProgress::Read(prefix) = progress else {
+                        return Err(invalid());
+                    };
+                    if state == FailureState::NotAttempted
+                        || prefix.offset() != m.offset
+                        || prefix.bytes_read() > m.length
+                    {
+                        return Err(invalid());
+                    }
+                    data.extend_from_slice(prefix.data().ok_or_else(invalid)?);
+                    prefix_eof = prefix.eof();
+                }
+                let progress = (!data.is_empty())
+                    .then(|| IoProgress::Read(ReadOutput::owned(d.offset, data, prefix_eof)));
+                return Err(match state {
+                    FailureState::Unknown => OpError::unknown(cause, progress),
+                    FailureState::NotAttempted if progress.is_none() => {
+                        OpError::not_attempted(cause)
+                    }
+                    _ => OpError::failed(cause, progress),
+                });
+            }
+        };
+        if read.offset() != m.offset
+            || read.bytes_read() > m.length
+            || (read.bytes_read() == 0 && !read.eof())
+        {
+            return Err(invalid());
+        }
+        let bytes = read.data().ok_or_else(invalid)?;
+        let end = at + bytes.len();
+        data[at..end].copy_from_slice(bytes);
+        if read.eof() || bytes.len() < m.length || end == data.len() {
+            data.truncate(end);
+            eof = read.eof();
+            break;
+        }
+    }
+    Ok(ReadOutput::owned(d.offset, data, eof))
 }
 
 impl Engine {
@@ -130,6 +195,7 @@ impl Engine {
             misses: misses.len()..misses.len(),
             wait: false,
             scan: false,
+            native_local: None,
         };
         // Track contiguous demand, excluding speculative expansion. This is a
         // hint only. Interleaved readers can reset it without changing results.
@@ -449,8 +515,24 @@ impl Engine {
         for (slot, d) in requests.iter().enumerate() {
             let index = misses.len();
             let mut plan = self.plan(slot, d, &mut misses, &mut extra);
-            if plan.as_ref().is_some_and(|p| {
-                p.misses.len() > 128 || (native && !p.local.is_empty() && !p.misses.is_empty())
+            if plan.as_mut().is_some_and(|p| {
+                if p.misses.len() > 128 {
+                    return true;
+                }
+                if native && !p.local.is_empty() && !p.misses.is_empty() {
+                    // Read local fragments before dispatch so an I/O failure
+                    // cannot force replay of any confirmed remote prefix. A
+                    // pending fill might itself belong to this batch.
+                    if p.wait {
+                        return true;
+                    }
+                    let mut data = vec![0; d.length];
+                    if !self.local(p, d, &mut data) {
+                        return true;
+                    }
+                    p.native_local = Some(Ok(data));
+                }
+                false
             }) {
                 misses.truncate(index);
                 plan = None;
@@ -486,6 +568,17 @@ impl Engine {
         let mut rows = dispatched.into_iter().map(Some).collect::<Vec<_>>();
         for (_, plan) in &mut plans {
             let Some(p) = plan else { continue };
+            // Source I/O ran without the registry lock. Do not join a
+            // preloaded span to bytes from a different generation. Check
+            // before publication so a local store failure remains harmless.
+            if p.native_local.is_some() && !self.current(p.id, &p.entry) {
+                p.native_local = Some(Err(OpError::failed(
+                    io::Error::from_raw_os_error(libc::ESTALE),
+                    None,
+                )));
+                p.release();
+                continue;
+            }
             for i in p.misses.clone() {
                 let m = misses[i];
                 let Some(Ok(r)) = &rows[i] else { continue };
@@ -509,6 +602,26 @@ impl Engine {
                 results.push(rows[index].take());
                 continue;
             };
+            if let Some(local) = p.native_local.take() {
+                let data = match local {
+                    Ok(data) => data,
+                    Err(error) => {
+                        results.push(Some(Err(error)));
+                        continue;
+                    }
+                };
+                let eof = matches!(p.entry.version, Version::Change(..))
+                    && d.offset + d.length as u64 == p.entry.size;
+                results.push(Some(merge_native(
+                    d,
+                    data,
+                    eof,
+                    p.misses
+                        .clone()
+                        .map(|i| (misses[i], rows[i].take().unwrap())),
+                )));
+                continue;
+            }
             if p.local.is_empty()
                 && p.misses.len() == 1
                 && misses[index].offset == d.offset

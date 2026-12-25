@@ -105,6 +105,8 @@ class VfsiFileSystem(AbstractFileSystem):
     transaction_spool_threshold: int
     block_size: int
     cache_type: Optional[str]
+    cache_engine: str
+    cache_memory_bytes: int
     cache_options: dict[str, Any]
     write_buffering: bool
     vectorized_buffering: bool
@@ -154,6 +156,8 @@ class VfsiFileSystem(AbstractFileSystem):
         cache_max_bytes: Optional[int] = None,
         cache_block_size: int = 4096,
         cache_consistency: str = "close_to_open",
+        cache_engine: str = "python",
+        cache_memory_bytes: int = 67_108_864,
         **kwargs: Any,
     ) -> None: ...
     @property
@@ -170,6 +174,7 @@ class VfsiFileSystem(AbstractFileSystem):
         refresh: bool = False,
         **kwargs: Any,
     ) -> Union[list[str], list[dict[str, Any]]]: ...
+    def buffer_stats(self) -> dict[str, int]: ...
     def data_cache_stats(self) -> dict[str, int]: ...
     def clear_data_cache(self, path: Optional[Path] = None) -> None: ...
     def invalidate_cache(self, path: Optional[Path] = None) -> None: ...

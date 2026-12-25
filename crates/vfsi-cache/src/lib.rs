@@ -7,7 +7,11 @@ use vfsi_core::api::Vfsi;
 
 mod decorator;
 mod engine;
+pub mod lru;
+pub mod memory;
+pub mod persistent;
 mod read;
+pub mod sparse;
 mod store;
 pub use decorator::{Cache, Cached, CachedFile};
 pub use engine::Stats;

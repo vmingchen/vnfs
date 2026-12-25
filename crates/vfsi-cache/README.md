@@ -5,6 +5,73 @@ in private sparse files on local disk. It helps when you repeatedly read the
 same ranges from a slow source. Start with uncached measurements for local
 SSDs and one-pass scans.
 
+## Buffer a single open without disk storage
+
+Use a shared [memory::MemoryPool] to bound retained bytes. Give each open
+its own [memory::ReadWindow] and use [memory::ReadGroup] for speculative
+sibling data. The planner owns buffers and never opens files or performs
+I/O. Supply a nonempty demand within the known size and read limit.
+Consume any resident prefix before replacing the window. Record the actual
+length received, including short fills.
+
+```rust
+use vfsi_cache::memory::{MemoryPool, ReadWindow};
+
+let pool = MemoryPool::new(1 << 20);
+let mut window = ReadWindow::new(&pool);
+let plan = window.plan(0..128, 8192, 4096, 8192, 1);
+assert_eq!(plan.fetch, 0..4096);
+let data = vec![7u8; 4096]; // Simulated source response.
+window.fill(plan.fetch.start, data.len(), data);
+let again = window.plan(0..128, 8192, 4096, 8192, 1);
+assert!(again.fetch.is_empty());
+assert_eq!(&window.data().unwrap()[again.prefix], &[7; 128]);
+```
+
+For asynchronous read-ahead, use [memory::ReadWindow::prefetch] after
+sequential access to plan one bounded fill. Keep the current window until
+the next one is needed. A failed speculative read must leave demand reads
+free to retry.
+
+Use [memory::policy::RangePolicy] to retain only the first block or to
+extend a contiguous range in either direction. Check the source response
+against [memory::policy::RangePlan::required_end] before joining adjacent
+data. A short prepend would shift the resident bytes to the wrong offsets.
+For an immutable snapshot or a set of known ranges, [memory::policy::Regions]
+indexes caller-owned buffers. Initialize the destination with zeros before
+visiting a non-strict range and discard the result if coverage fails.
+
+## Reuse blocks and listings
+
+Use [lru::Lru::blocks] for random access. The per-open block count and
+shared payload budget both apply. Insert only complete responses and
+charge the actual byte length. Use [lru::Lru::listings] for directory
+contents with a separate path limit and monotonic expiry. A hit updates
+eviction order and preserves the original expiry time. Invalidate affected
+listings after mutations.
+
+For a sparse file with an existing validity map, [sparse::SparsePlan::plan]
+combines adjacent missing blocks. When full fills would exceed the read
+budget, it clips gaps to the demand and disables publication. The caller
+owns validation, storage and synchronization.
+
+## Back an existing persistent index
+
+The [persistent] module supports wrappers that already maintain their own
+index, such as fsspec blockcache. It is separate from the session-only
+[Cache] store. Use [persistent::Backing] to create a new sparse generation
+or open one at the validated length. The descriptor stays pinned even if
+a later generation replaces the path. Publish only ranges whose fills
+succeeded completely. Open completed generations with
+[persistent::open_complete].
+
+Serialize writers under the wrapper's storage lock. Use [persistent::IndexWriter]
+to stream the encoded index and commit it with an atomic rename. Dropping
+an uncommitted writer removes its temporary file. [persistent::read_index]
+returns bytes and file metadata from the same descriptor. The caller owns
+source validation, private directory permissions, file naming, accounting
+and recovery after a crash. These helpers do not sync data to durable storage.
+
 ## Read an immutable dataset
 
 Use a dataset with fixed contents and stable filesystem and file IDs for the

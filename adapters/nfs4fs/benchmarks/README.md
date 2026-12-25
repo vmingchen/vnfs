@@ -1,5 +1,25 @@
 # nfs4fs benchmarks
 
+## Compare read cache engines
+
+Run `python adapters/nfs4fs/benchmarks/cache_engines.py --host 127.0.0.1:2049 --repeat 100`
+against a writable private export with matching Linux builds. Use `--root` to
+select a pre-existing subdirectory and `--minor 1` to test NFSv4.1. Each
+engine reads the same eight files. The driver alternates engine order,
+discards two warmups, verifies returned data and prints median wall times
+and RPC counts as JSON lines. Negative changes mean lower native latency.
+The in-memory cases include repeated header reads, sliding and adaptive
+scans, grouped whole-file opens, random reads of supplied parts, block reads
+and directory listings. Adaptive scans run when fsspec provides that cache.
+Use `--case readahead/scan --case blockcache/random` to select individual workloads.
+Use `--persistent-only` for cold and warm grouped and scalar reads plus a
+complete local hit. Cold trials clear the private cache outside the timed
+interval. Warm trials reopen the previous generation with source validation
+enabled. Timings and RPC counts include opening and closing handles.
+The benchmark uses a unique temporary directory and removes it afterward.
+
+## Compare with a kernel mount
+
 These drivers compare nfs4fs's direct NFSv4 client with fsspec's
 `LocalFileSystem` on a Linux kernel NFS mount of the **same export**. They
 report JSON timings and nfs4fs's reset-on-read compound/RPC counters; they do

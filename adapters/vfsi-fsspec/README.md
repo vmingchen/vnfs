@@ -5,6 +5,18 @@ and transaction engine shared by the `nfs4fs` and `vsmbfs` distributions. Most
 users should install one of those protocol packages rather than this package
 directly.
 
+## Read buffering
+
+Use `cache_engine="native"` on Linux with direct NFS to compare Rust
+read-ahead, fixed headers, sliding byte windows, whole files, known parts,
+block retention, sparse range planning and listing storage
+with the default `"python"` engine. Python coordinates open files, vector
+dispatch, background workers, JSON encoding, source validation and recovery.
+The native persistent wrapper uses Rust for backing-file I/O and atomic index
+replacement. Its directory remains readable by the Python engine.
+See [nfs4fs buffering](../nfs4fs/README.md#file-buffering) for memory
+limits, bypass and counters.
+
 ## Batching files
 
 With a configured `nfs4fs` or `vsmbfs` filesystem, pass the paths together

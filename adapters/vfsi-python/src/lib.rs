@@ -5,6 +5,8 @@
 //! through vectorized calls here, so round trips scale with batches and
 //! directories rather than files.
 
+#[cfg(all(feature = "nfs", target_os = "linux"))]
+mod window;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -3840,6 +3842,10 @@ pub fn register(m: &Bound<'_, PyModule>, version: &str) -> PyResult<()> {
     m.add_class::<NfsClient>()?;
     #[cfg(all(feature = "nfs", target_os = "linux"))]
     m.add_class::<NativeReadCache>()?;
+    #[cfg(all(feature = "nfs", target_os = "linux"))]
+    {
+        m.add_class::<window::NativeMemoryCache>()?;
+    }
     #[cfg(feature = "nfs")]
     {
         m.add_class::<MountConfiguration>()?;

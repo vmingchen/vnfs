@@ -213,7 +213,9 @@ covers pandas, PyArrow, PyTorch and Dask.
 
 ## File buffering
 
-Read handles use fsspec's standard per-open caches by default. The default
+The default `cache_engine="python"` keeps fsspec's read caches. To compare
+them with Rust on Linux, change only `cache_engine` to `"native"`. Both
+engines work without a disk cache directory. The default
 1 MiB block size matches the VFSI range-I/O path and can be changed per
 filesystem or per direct `fs.open()` call:
 
@@ -224,6 +226,7 @@ fs = fsspec.filesystem(
     auth="auth_sys",
     block_size=256 * 1024,
     cache_type="readahead",
+    cache_engine="native",
 )
 
 with fs.open("/large.parquet", "rb", cache_type="blockcache") as file:
@@ -231,6 +234,40 @@ with fs.open("/large.parquet", "rb", cache_type="blockcache") as file:
     file.seek(-8192, 2)
     footer = file.read()
 ```
+
+Native buffering requires matching nfs4fs and vfsi-fsspec builds. Use
+`cache_engine="auto"` to prefer native support where available and fall
+back to Python elsewhere. The optional disk cache below is independent
+of this choice.
+
+| Setting | Native behavior |
+| --- | --- |
+| `cache_type="readahead"` | One window per open. Sequential reads grow the window and a seek resets growth. |
+| `cache_type="adaptive"` | After sequential reads, one worker fetches the next window while Rust retains completed data. Requires fsspec with adaptive cache support. |
+| `cache_type="first"` | Reuse the first block. An incomplete header raises an I/O error. |
+| `cache_type="bytes"` | Extend a contiguous range in either direction. Set `cache_options={"trim": False}` to allow growth up to the shared memory limit. |
+| `cache_type="all"` | Load a snapshot on open, batching grouped readers. Supplying `cache_options={"data": payload}` skips the read. |
+| `cache_type="parts"` | Read caller-supplied nonoverlapping byte ranges. A read must start in a known region. Missing bytes after that are zero-filled unless `strict=True` in `cache_options`. |
+| `cache_type="blockcache"` | Each open keeps its most recently used blocks. Set `cache_options={"maxblocks": 16}` to keep up to 16. |
+| `cache_type="background"` | Rust retains completed blocks. The Python worker still runs asynchronous reads. |
+| `cache_type="mmap"` | Rust plans missing ranges and sibling reads for the fsspec memory map. |
+| Persistent `blockcache` wrapper | Rust opens and fills sparse files and atomically replaces the JSON index. Python validates source identities and manages the fsspec metadata schema. |
+| `use_listings_cache=True` | Rust retains directory listings and enforces expiry and path capacity. |
+
+For adaptive reads, `max_prefetch_size` caps speculation (default 1 MiB).
+A positive `concurrency` allows one outstanding speculative read per open.
+Set it to zero to disable the worker. A failed speculative read is retried
+only when requested. Other registered caches and custom factories continue
+to use fsspec.
+Use `cache_memory_bytes` to bound native read windows, retained blocks
+and sibling prefetch together (64 MiB per filesystem by default). Listings,
+memory maps, explicit whole-file snapshots, caller-supplied regions,
+in-flight reads and returned data are separate. Eager reads still obey
+the per-file read limit. Under pressure
+reads still proceed and the cache can decline to retain the result.
+`fs.buffer_stats()` reports retained bytes, hits, misses, sibling hits,
+cumulative prefetched bytes and rejected allocations (`pressure`).
+It returns an empty dictionary with the Python engine.
 
 All cache types registered by fsspec are accepted. Use `cache_type="none"`
 for unbuffered reads, especially when another client can modify an already
@@ -251,11 +288,24 @@ import nfs4fs  # Register the adapter and its cache support before construction.
 cached = fsspec.filesystem(
     "blockcache",
     target_protocol="nfs4",
-    target_options={"host": "nfs.example", "auth": "auth_sys"},
+    target_options={
+        "host": "nfs.example",
+        "auth": "auth_sys",
+        "cache_engine": "native",
+    },
     cache_storage="/var/tmp/nfs4fs-cache",
     check_files=True,
 )
 ```
+
+The engine setting belongs on the target filesystem. You can switch between
+`"python"` and `"native"` across opens without rebuilding the wrapper's cache
+directory. Both engines use the same JSON index and sparse files. The native
+engine uses positional I/O for partial hits, validates the backing length on
+open and rejects symlinks and multiply linked writable files. A short local
+read fails without advancing the cursor. Keep storage private and discard a
+damaged cache after stopping all users. Atomic index replacement protects
+readers from partial JSON, but does not guarantee durability after a crash.
 
 With `check_files=True`, each open compares the saved source identity with
 nfs4fs's `ukey()` and starts a fresh local cache generation when it changes.
@@ -332,6 +382,10 @@ with fsspec.filesystem(
     print(fs.data_cache_stats())
 ```
 
+With native read-ahead, small reads can fill aligned disk blocks even
+when the requested range starts inside a block. A partial hit reads the
+missing ranges and combines them with local bytes in request order.
+
 Use a private local disk directory (0700). Sessions in the same pool share
 entries. Each new open checks access and validates the server's persistent
 filehandle, change ID and size. A file may change during a read. Reopen
@@ -348,7 +402,7 @@ Use `cache_type="none"` on a direct read open to bypass both file buffering
 and the native data cache. Whole-file bulk calls keep their direct path.
 Use `fs.clear_data_cache(path)` to evict an object or omit the path to
 clear all entries. This is independent of listing invalidation and bytes
-already buffered in an open Python file. Choose either native caching or a
+already buffered in an open Python file. Choose either the native disk store or a
 persistent fsspec cache wrapper for each filesystem.
 
 ## Directory listing cache
@@ -370,8 +424,8 @@ fs = fsspec.filesystem(
 ```
 
 `listings_expiry_time` is the TTL in seconds and `max_paths` bounds the number
-of directory paths tracked by fsspec's `DirCache`; it does not bound the number
-of entries inside one directory. `ls(..., refresh=True)` bypasses the cached
+of directory paths tracked by the selected engine. A single directory can
+still contain many entries. `ls(..., refresh=True)` bypasses the cached
 listing. Native vectorized walks populate the cache for the complete subtree,
 so repeated `walk`, `find`, `glob`, and `du` operations can reuse it without
 turning a miss into one request per directory.
