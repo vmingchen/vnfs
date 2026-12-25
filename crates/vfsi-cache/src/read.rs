@@ -620,15 +620,7 @@ impl Engine {
             {
                 return Err(e);
             }
-            Err(e) => misses
-                .iter()
-                .map(|_| {
-                    Err(OpError::not_attempted(io::Error::new(
-                        e.kind(),
-                        e.to_string(),
-                    )))
-                })
-                .collect(),
+            Err(e) => vfsi_core::internal::vec_result_slots(Err(e), misses.len()),
         };
         // Local writeback failures must not invalidate confirmed source
         // reads, so check mixed plans before any local writeback.
@@ -787,18 +779,12 @@ impl Engine {
             }
         }
         if !retry.is_empty() {
-            match self.dispatch(requests, &retry, &mut fetch) {
-                Ok(values) => {
-                    for ((m, value), attempted) in retry.iter().zip(values).zip(prior_attempt) {
-                        results[m.slot] = Some(value.map_err(|e| after_attempt(e, attempted)))
-                    }
-                }
-                Err(e) => {
-                    for (m, attempted) in retry.into_iter().zip(prior_attempt) {
-                        let error = OpError::not_attempted(io::Error::new(e.kind(), e.to_string()));
-                        results[m.slot] = Some(Err(after_attempt(error, attempted)))
-                    }
-                }
+            let values = vfsi_core::internal::vec_result_slots(
+                self.dispatch(requests, &retry, &mut fetch),
+                retry.len(),
+            );
+            for ((m, value), attempted) in retry.iter().zip(values).zip(prior_attempt) {
+                results[m.slot] = Some(value.map_err(|e| after_attempt(e, attempted)))
             }
         }
         Ok(results.into_iter().map(Option::unwrap).collect())

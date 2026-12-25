@@ -174,11 +174,18 @@ fn short_reads_and_bad_source_progress_never_publish_partial_units() {
     suffix.offset = 4096;
     let rows = e
         .read(&[demand(&a), suffix], 8192, |_| {
-            Err(io::Error::other("rejected misses"))
+            Err(vfsi_core::internal::errors::from_status(
+                vfsi_core::StatusCode::Nfs(13),
+            ))
         })
         .unwrap();
     assert!(rows[0].is_ok());
-    assert!(rows[1].is_err());
+    let error = rows[1].as_ref().unwrap_err();
+    assert_eq!(error.state(), FailureState::NotAttempted);
+    assert_eq!(
+        vfsi_core::native_status(error.cause()),
+        Some(vfsi_core::StatusCode::Nfs(13))
+    );
     e.read(&[suffix], 4096, |_| {
         Ok(vec![Ok(ReadOutput::owned(4096, vec![], true))])
     })
@@ -703,13 +710,22 @@ fn speculative_retry_accounts_for_every_dispatched_miss() {
                         ]);
                     }
                     if outer {
-                        Err(ErrorKind::PermissionDenied.into())
+                        Err(vfsi_core::internal::errors::transport(
+                            vfsi_core::TransportKind::Connection,
+                            "retry unavailable",
+                        ))
                     } else {
                         Ok(vec![skipped()])
                     }
                 })
                 .unwrap();
             assert_eq!(calls, if later_unknown { 1 } else { 2 });
+            if outer && !later_unknown {
+                assert_eq!(
+                    vfsi_core::transport_kind(rows[0].as_ref().unwrap_err().cause()),
+                    Some(vfsi_core::TransportKind::Connection)
+                );
+            }
             assert_eq!(
                 rows[0].as_ref().unwrap_err().state(),
                 if later_unknown {
