@@ -106,16 +106,19 @@ def main() -> None:
             raise SystemExit(f'{name}: baseline version exceeds source')
 
     check_version(sdk['name'], baseline['c']['version'], sdk['version'])
-    # Cargo must be able to package new workspace dependencies together
-    # before their first release. Keep them out of published provenance.
-    pending = baseline.get('unreleased', {}).get('rust', [])
-    if (not isinstance(pending, list) or not all(isinstance(name, str) for name in pending)
-            or len(set(pending)) != len(pending) or set(pending) & baseline['rust'].keys()
-            or set(pending) - versions['rust'].keys()):
-        raise SystemExit('invalid unreleased Rust packages')
-    for name in pending:
-        numeric_version(name, versions['rust'].pop(name))
+    # New packages can be built together before their first publication.
+    # Keep them out of the published provenance table.
+    unreleased = baseline.get('unreleased', {})
+    if not isinstance(unreleased, dict) or set(unreleased) - versions.keys():
+        raise SystemExit('invalid unreleased package groups')
     for language, expected in versions.items():
+        pending = unreleased.get(language, [])
+        if (not isinstance(pending, list) or not all(isinstance(name, str) for name in pending)
+                or len(set(pending)) != len(pending) or set(pending) & baseline[language].keys()
+                or set(pending) - expected.keys()):
+            raise SystemExit(f'invalid unreleased {language.title()} packages')
+        for name in pending:
+            numeric_version(name, expected.pop(name))
         if set(baseline[language]) != set(expected):
             raise SystemExit(f'baseline {language} packages differ from manifests')
         for name, version in expected.items():

@@ -13,7 +13,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use vfsi_seaweedfs::{SeaweedFs, VfsiExt, api::ReadOptions};
 
     let args: Vec<_> = std::env::args().collect();
-    let [_, address, root, reference, names @ ..] = args.as_slice() else {
+    let (tls, operands) = match &args[1..] {
+        [flag, ca, cert, key, token, rest @ ..] if flag == "--mtls" => {
+            let token = std::fs::read_to_string(token)?;
+            let tls = vfsi_seaweedfs::Tls::mutual(
+                std::fs::read(ca)?,
+                std::fs::read(cert)?,
+                std::fs::read(key)?,
+            )?
+            .with_filer_token(token.trim_end_matches(['\r', '\n']))?;
+            (Some(tls), rest)
+        }
+        [flag, rest @ ..] if flag == "--plaintext" => (None, rest),
+        _ => return Err("choose --mtls CA CERT KEY TOKEN_FILE or --plaintext explicitly".into()),
+    };
+    let [address, root, reference, names @ ..] = operands else {
         return Err("expected GRPC_ADDRESS FILER_ROOT LOCAL_ROOT FILE...".into());
     };
     if names.is_empty()
@@ -26,17 +40,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("supply one or more relative file names without parent components".into());
     }
-    let fs = SeaweedFs::builder(address)
-        .root(root)
-        .read_only()
-        .connect()?;
+    let mut builder = SeaweedFs::builder(address).root(root).read_only();
+    if let Some(tls) = tls {
+        builder = builder.tls(tls);
+    }
+    let fs = builder.connect()?;
     let options = ReadOptions::new().with_max_total_bytes(NonZeroUsize::new(64 << 20).unwrap());
     let attrs = fs.vattrs(names)?;
     let data = fs.vread_with(names, options)?;
     for ((name, attr), bytes) in names.iter().zip(attrs).zip(data) {
         let mut file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
             .open(Path::new(reference).join(name))?;
         if !file.metadata()?.is_file() {
             return Err(format!("{name}: expected a regular reference file").into());

@@ -38,3 +38,7 @@ coreutils = "aab060630b40daa3b5906389e51ce58e1e212e81"
 findutils = "117e0841a79aed6dd1fce0289e3a422e2d8f14b5"
 git = "776ca134d5e446c417c0078fe7af89a991492bea"
 rsync = "8c96d6852ffb21e3f2ac70533a42060f91e31bb0"
+
+[unreleased]
+rust = ["vfsi-seaweedfs"]
+python = ["vseaweedfs"]

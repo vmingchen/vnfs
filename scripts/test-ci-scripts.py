@@ -1502,6 +1502,10 @@ class RustPackageCoverageTests(unittest.TestCase):
         archive = workflow.split("<<'PACKAGES'", 1)[1].split("PACKAGES", 1)[0]
         packages = dict(row.split() for row in archive.splitlines() if row.strip())
         promotion = (root / ".github/workflows/promote-vfsi.yml").read_text()
+        for manifest in metadata["PYTHON_PACKAGES"]:
+            name = load(manifest)["project"]["name"]
+            with self.subTest(package=name):
+                self.assertRegex(promotion, rf"(?:^|[|\s]){re.escape(name)}-v\*(?:[|)])")
         for member in load("Cargo.toml")["workspace"]["members"]:
             path = f"{member}/Cargo.toml"
             package = load(path)["package"]
@@ -1599,15 +1603,22 @@ class EcosystemBaselineTests(unittest.TestCase):
     def test_current_baseline_validates(self):
         self.checker.main()
 
-    def test_unreleased_crates_must_be_distinct_new_workspace_packages(self):
+    def test_unreleased_packages_must_be_distinct_new_source_packages(self):
         path = self.root / 'ecosystem/versions.toml'
         import re
-        original = re.sub(r'(?m)^\[unreleased\]\nrust = .*$', '', path.read_text())
-        for entry in ('"vnfs"', '"unknown-crate"', '"new", "new"'):
-            with self.subTest(entry=entry):
-                path.write_text(original + f'\n[unreleased]\nrust = [{entry}]\n')
-                with self.assertRaisesRegex(SystemExit, 'unreleased Rust packages'):
-                    self.checker.main()
+        original = path.read_text()
+        for language, released in [('rust', 'vnfs'), ('python', 'nfs4fs')]:
+            for entry in (f'"{released}"', '"unknown-package"', '"new", "new"'):
+                with self.subTest(language=language, entry=entry):
+                    # Preserve the other pending group when one or both
+                    # backends have reached their first publication.
+                    text = re.sub(rf'(?m)^{language} = .*$', '', original)
+                    if '[unreleased]' not in text:
+                        text += '\n[unreleased]\n'
+                    path.write_text(text.replace(
+                        '[unreleased]', f'[unreleased]\n{language} = [{entry}]'))
+                    with self.assertRaisesRegex(SystemExit, f'unreleased {language.title()} packages'):
+                        self.checker.main()
 
     def test_baseline_versions_require_three_numeric_components(self):
         import re

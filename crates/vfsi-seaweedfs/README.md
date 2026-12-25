@@ -37,6 +37,9 @@ default features to omit NFS and its native build dependencies.
 
 ## Read-only pilot
 
+Follow the [migration and qualification guide](PILOT.md) before deployment.
+For Python, use the [read-only fsspec adapter](https://github.com/vmingchen/vnfs/tree/main/adapters/vseaweedfs).
+
 Start with an immutable sample on a trusted network. Use a **server-side
 read-only identity or export** where available. The client guard applies to
 this connection and its clones. It rejects write opens and mutations locally.
@@ -49,7 +52,7 @@ selected batch within 64 MiB.
 
 ```sh
 cargo run --locked -p vfsi-seaweedfs --example verify_reads -- \
-  127.0.0.1:18888 /datasets /mnt/reference train/a train/b
+  --plaintext 127.0.0.1:18888 /datasets /mnt/reference train/a train/b
 ```
 
 Include empty, inline, sparse and multi-chunk files. Repeat across filer
@@ -331,7 +334,7 @@ strict freshness.
 
 ## Deployment limits
 
-- Tested with SeaweedFS [8eb6bf603](https://github.com/seaweedfs/seaweedfs/commit/8eb6bf603492d81c787660841faf3802811eb7c5).
+- Tested with SeaweedFS 4.59 and [8eb6bf603](https://github.com/seaweedfs/seaweedfs/commit/8eb6bf603492d81c787660841faf3802811eb7c5).
   Use a trusted, homogeneous cluster with batch lookups
   and reachable volume servers. Writable clients also require IF_ENTRY_EQUAL,
   metadata events, unencrypted storage and rename-noreplace support. The client checks the cipher

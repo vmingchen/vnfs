@@ -1,6 +1,38 @@
 # SeaweedFS client comparison
 
-## Uncached performance after tuning
+## Replicated read-only pilot
+
+Linux arm64, two volume servers with verified replicas, two filers sharing
+SQLite, one active client endpoint. Each cell below is median microseconds
+per batch across four rounds of 31 measured iterations, after three warmups
+per process. The matrix alternates client order. Metadata uses one request
+per batch. Reads use concurrency 32. Warm refers to the Rust client cache.
+
+| Batch | Rust | Native Go | Warm Rust |
+| --- | ---: | ---: | ---: |
+| 128 file attributes | 622 | 4316 | 63 |
+| 1024 directory entries | 2892 | 2952 | 120 |
+| 128 × 4 KiB | 7180 | 7604 | 80 |
+| 16 × 1 MiB | 6224 | 6411 | 1683 |
+| 16 scattered 4 KiB windows | 640 | 774 | 656 |
+| Same 16 windows repeatedly | 620 | 788 | 21 |
+| 16 adjacent 128 KiB windows | 1425 | 1370 | 1344 |
+
+With 1 ms of injected loopback RTT, the first sequential comparison was
+2179 versus 2050.5 µs. A longer isolated repeat with 808 samples per
+client measured 2034 versus 1967 µs. Rust p95 was 2468 versus 2695 µs
+and p99 was 3875 versus 3124 µs. Treat the tail as an open tuning issue.
+The delay affects server traffic as well. These are local fixtures, not
+predictions for a distributed deployment.
+
+Reproduce with [the companion matrix](https://github.com/vfsi/vfsi-infra-seaweedfs/tree/vfsi/test/vfsi)
+using `--runs 31 --rounds 4 --widths 8 32`. For the longer run use
+`--operations sequential --runs 101 --rounds 8 --widths 32 --rtt-us 1000`
+after configuring the isolated delay. The RTT option labels the CSV.
+Use `summarize.py` to compute throughput, percentiles, process CPU, peak RSS
+and requests per batch.
+
+## Earlier single-server measurements
 
 On a four-CPU Linux arm64 host, the biggest gains came from running
 independent filer requests concurrently and reading disjoint chunks of
