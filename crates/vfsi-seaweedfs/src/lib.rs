@@ -1,5 +1,6 @@
 //! Direct synchronous access to a SeaweedFS filer and its volume servers.
 //! Use [SeaweedFs::builder] and import [VfsiExt] for batched calls.
+//! For verified read-only connections use [Builder::tls] with [Tls::mutual].
 //! This experimental backend targets trusted Linux clusters. See the README
 //! for the supported storage formats and consistency limitations.
 //!
@@ -24,6 +25,8 @@ mod gzip;
 mod mutation;
 mod plan;
 mod remote;
+mod tls;
+pub use tls::Tls;
 
 use pb::{Entry, FuseAttributes};
 use remote::{Object, Remote, check_file, server_error, size, split, status};
@@ -114,6 +117,7 @@ impl ReadPolicy {
 
 /// Configure a filer connection. Absolute and relative paths start at the selected root.
 pub struct Builder {
+    tls: Option<Tls>,
     read_only: bool,
     address: String,
     fallbacks: Vec<String>,
@@ -160,7 +164,13 @@ impl Builder {
         self.root = path.as_ref().to_owned();
         self
     }
-    /// Connect to a plaintext filer gRPC address and check the root directory.
+    /// Verify the filer over TLS and require HTTPS for all volume reads.
+    /// Requires [Self::read_only]. The default uses plaintext on both transports.
+    pub fn tls(mut self, config: Tls) -> Self {
+        self.tls = Some(config);
+        self
+    }
+    /// Connect to a filer gRPC address and check the root directory.
     pub fn connect(self) -> IoResult<Client> {
         let root = normalize(Path::new("/"), &self.root)?;
         let driver = Driver::new()?;
@@ -170,6 +180,7 @@ impl Builder {
             self.read_only,
             self.fallbacks,
             policy,
+            self.tls.as_ref(),
         ))?;
         let directory = driver.run(remote.object(&root))?;
         if !directory.entry.is_directory {
@@ -261,6 +272,7 @@ impl SeaweedFs {
         Builder {
             read_only: false,
             address: address.into(),
+            tls: None,
             fallbacks: Vec::new(),
             policy: ReadPolicy::default(),
             cache: None,

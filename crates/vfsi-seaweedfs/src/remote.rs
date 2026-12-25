@@ -78,13 +78,17 @@ async fn filer_response<T>(
 pub(crate) const MAX_READ: usize = 64 << 20;
 
 fn volume_request(
+    client: &Volumes,
     addr: &str,
     id: &str,
     token: Option<&String>,
     compressed: bool,
 ) -> IoResult<http::request::Builder> {
     let uri = http::Uri::builder()
-        .scheme("http")
+        .scheme(match client {
+            Volumes::Plain(_) => "http",
+            Volumes::Secure(_) => "https",
+        })
         .authority(addr)
         .path_and_query(format!("/{id}"))
         .build()
@@ -122,15 +126,45 @@ fn check_response<T>(resp: &http::Response<T>, compressed: bool, range: bool) ->
     Ok(())
 }
 
-type Volumes = HttpClient<HttpConnector, Empty<Bytes>>;
+#[derive(Clone)]
+enum Volumes {
+    Plain(HttpClient<HttpConnector, Empty<Bytes>>),
+    Secure(HttpClient<hyper_rustls::HttpsConnector<HttpConnector>, Empty<Bytes>>),
+}
+impl Volumes {
+    fn new(buffer: usize, tls: Option<&Tls>) -> Self {
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        let mut builder = HttpClient::builder(TokioExecutor::new());
+        builder
+            .pool_timer(hyper_util::rt::TokioTimer::new())
+            .pool_idle_timeout(Duration::from_secs(60))
+            .http1_read_buf_exact_size(buffer);
+        if let Some(tls) = tls {
+            connector.enforce_http(false);
+            let https = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config(tls.volume.clone())
+                .https_only()
+                .enable_http1()
+                .wrap_connector(connector);
+            Self::Secure(builder.build(https))
+        } else {
+            Self::Plain(builder.build(connector))
+        }
+    }
+    fn request(
+        &self,
+        req: http::Request<Empty<Bytes>>,
+    ) -> hyper_util::client::legacy::ResponseFuture {
+        match self {
+            Self::Plain(client) => client.request(req),
+            Self::Secure(client) => client.request(req),
+        }
+    }
+}
+#[cfg(test)]
 fn volumes(buffer: usize) -> Volumes {
-    let mut connector = HttpConnector::new();
-    connector.set_nodelay(true);
-    HttpClient::builder(TokioExecutor::new())
-        .pool_timer(hyper_util::rt::TokioTimer::new())
-        .pool_idle_timeout(Duration::from_secs(60))
-        .http1_read_buf_exact_size(buffer)
-        .build(connector)
+    Volumes::new(buffer, None)
 }
 
 #[derive(Clone)]
@@ -393,12 +427,21 @@ impl Remote {
     async fn single(
         address: &str,
         read_only: bool,
+        tls: Option<&Tls>,
     ) -> IoResult<(Self, pb::GetFilerConfigurationResponse)> {
-        let endpoint = Endpoint::from_shared(format!("http://{address}"))
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let endpoint = Endpoint::from_shared(format!("{scheme}://{address}"))
             .map_err(IoError::other)?
             .connect_timeout(Duration::from_secs(5))
             .timeout(RPC_TIMEOUT)
             .tcp_nodelay(true);
+        let endpoint = if let Some(tls) = tls {
+            endpoint
+                .tls_config(tls.filer.clone())
+                .map_err(IoError::other)?
+        } else {
+            endpoint
+        };
         let filer = SeaweedFilerClient::new(endpoint.connect().await.map_err(IoError::other)?)
             .max_decoding_message_size(64 << 20);
         let config = filer_response(
@@ -433,8 +476,8 @@ impl Remote {
                 policy: ReadPolicy::default(),
                 filer,
                 http,
-                small: volumes(8192),
-                bulk: volumes(128 << 10),
+                small: Volumes::new(8192, tls),
+                bulk: Volumes::new(128 << 10, tls),
             },
             config,
         ))
@@ -884,7 +927,7 @@ impl Remote {
         tokio::time::timeout(RPC_TIMEOUT, async {
             let b = a + dst.len() as u64;
             let request = |range: bool| async move {
-                let mut req = volume_request(addr, id, token, compressed)?;
+                let mut req = volume_request(client, addr, id, token, compressed)?;
                 if range {
                     req = req.header("Range", format!("bytes={a}-{}", b - 1));
                 }
@@ -1073,6 +1116,7 @@ mod tests {
             true,
             vec![],
             ReadPolicy::default(),
+            None,
         ))?;
         let mut pinned = driver.run(remote.object(&path))?;
         assert!(!pinned.entry.chunks.is_empty());

@@ -66,6 +66,31 @@ Import `VfsiExt` for application batches, `Vfsi` for low-level operations
 and `ScalarExt` for single paths. Use `cargo doc -p vfsi-seaweedfs --open`
 to browse the API. The backend reports LSTAT and RENAME_NOREPLACE.
 
+### Encrypted transport
+
+A read-only client can require TLS on every filer and volume request.
+For standard SeaweedFS gRPC servers use a CA bundle and client identity.
+The certificate must also be accepted by the volume servers.
+
+```rust
+use std::fs::read;
+use vfsi_seaweedfs::{SeaweedFs, Tls};
+
+let tls = Tls::mutual(read("ca.pem")?, read("client.pem")?, read("client.key")?)?;
+let fs = SeaweedFs::builder("filer.example.org:18888")
+    .read_only()
+    .tls(tls)
+    .connect()?;
+# Ok::<(), std::io::Error>(())
+```
+
+Use `Tls::new(ca)` only with endpoints that permit server-only TLS.
+The client validates the names or IPs used to reach each filer and
+each advertised volume. Configure those certificate subject alternative
+names before deployment. Each endpoint must accept the same trust bundle.
+A TLS failure never triggers plaintext fallback. Reconnect to load new
+credentials. Only the read-only client supports TLS in this version.
+
 ### Read-only failover
 
 Use `SeaweedFs::builder(primary).read_only().fallback_filer(backup).connect()?`
@@ -190,12 +215,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Deployment limits
 
 - Tested with SeaweedFS [8eb6bf603](https://github.com/seaweedfs/seaweedfs/commit/8eb6bf603492d81c787660841faf3802811eb7c5).
-  Use a homogeneous, trusted, unencrypted cluster with batch lookups
+  Use a trusted, homogeneous cluster with unencrypted storage, batch lookups
   and reachable volume servers. Writable clients also require IF_ENTRY_EQUAL,
   metadata events and rename-noreplace support. The client checks the cipher
   setting and, for writable clients, the rename capability at connection time. Both
-  gRPC and HTTP use plaintext. The root selects a namespace. Enforce
-  access controls separately.
+  transports default to plaintext. Set `Builder::tls` to require encryption.
+  The root selects a namespace. Enforce access controls separately.
 - Use ordinary files and directories. Inline files, plain chunks and
   gzip chunks are supported. For gzip, even a range read streams and
   verifies all gzip members, retaining only the requested bytes. Both

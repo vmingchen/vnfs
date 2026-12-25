@@ -56,7 +56,14 @@ impl Remote {
         read_only: bool,
         fallbacks: Vec<String>,
         policy: ReadPolicy,
+        tls: Option<&Tls>,
     ) -> IoResult<Self> {
+        if tls.is_some() && !read_only {
+            return Err(IoError::new(
+                ErrorKind::InvalidInput,
+                "TLS currently requires read_only",
+            ));
+        }
         if fallbacks.len() > 7 || (!fallbacks.is_empty() && !read_only) {
             return Err(IoError::new(
                 ErrorKind::InvalidInput,
@@ -67,18 +74,22 @@ impl Remote {
         if !fallbacks.iter().all(|s| endpoints.insert(s.as_str())) {
             return Err(IoError::new(ErrorKind::InvalidInput, "duplicate filer"));
         }
-        let (mut remote, config) =
-            tokio::time::timeout(policy.metadata_timeout, Self::single(&address, read_only))
-                .await
-                .map_err(|_| ErrorKind::TimedOut)??;
+        let (mut remote, config) = tokio::time::timeout(
+            policy.metadata_timeout,
+            Self::single(&address, read_only, tls),
+        )
+        .await
+        .map_err(|_| ErrorKind::TimedOut)??;
         remote.policy = policy;
         if !fallbacks.is_empty() {
             let mut peers = vec![remote.filer.clone()];
             for endpoint in fallbacks {
-                let (peer, other) =
-                    tokio::time::timeout(policy.metadata_timeout, Self::single(&endpoint, true))
-                        .await
-                        .map_err(|_| ErrorKind::TimedOut)??;
+                let (peer, other) = tokio::time::timeout(
+                    policy.metadata_timeout,
+                    Self::single(&endpoint, true, tls),
+                )
+                .await
+                .map_err(|_| ErrorKind::TimedOut)??;
                 verify(&config, &other)?;
                 peers.push(peer.filer);
             }
@@ -182,7 +193,7 @@ mod tests {
         admin.write(&file, b"abc")?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         Driver::new()?.run(async {
-            let (mut remote, config) = Remote::single(&addr, true).await?;
+            let (mut remote, config) = Remote::single(&addr, true, None).await?;
             let mut obj = remote.object(&file).await?;
             obj.routes = Default::default();
             let stalled = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))

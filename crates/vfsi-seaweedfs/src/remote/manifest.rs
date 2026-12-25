@@ -44,7 +44,7 @@ async fn fetch(
     token: Option<&String>,
     compressed: bool,
 ) -> IoResult<Vec<u8>> {
-    let req = volume_request(addr, id, token, compressed)?;
+    let req = volume_request(client, addr, id, token, compressed)?;
     let resp = client
         .request(req.body(Empty::new()).map_err(IoError::other)?)
         .await
