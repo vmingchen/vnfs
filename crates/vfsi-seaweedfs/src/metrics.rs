@@ -1,22 +1,124 @@
-//! Per-client counters without file names, addresses, or credentials.
+//! Per-client measurements without file names, addresses, or credentials.
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering::Relaxed},
+    mpsc::SyncSender,
 };
 
-#[derive(Default, Debug)]
-struct Counters {
-    filer: AtomicU64,
-    volume: AtomicU64,
+/// One completed backend read batch. No user code runs on I/O workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReadEvent {
+    /// Number of requested items.
+    pub items: usize,
+    /// Count of failed inputs.
+    pub errors: usize,
+    /// Bytes returned across successful items.
+    pub bytes: u64,
+    /// Elapsed time including lookup and retries.
+    pub duration: std::time::Duration,
 }
 
-/// Cloneable counters shared by all connections configured with this instance.
-/// Counts include initialization, retries and background subscriptions.
-/// A streaming RPC counts once. Individual counters are sampled independently.
+/// Cumulative counters. Fields can advance independently during sampling.
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Snapshot {
+    /// Outbound filer RPCs, including setup.
+    pub filer: u64,
+    /// HTTP GETs submitted to volume servers.
+    pub volume: u64,
+    /// Completed backend batches of range or whole-file reads.
+    pub read_batches: u64,
+    /// Total number of inputs across completed read batches.
+    pub read_items: u64,
+    /// Failed read items, including all inputs on a batch-wide failure.
+    pub read_errors: u64,
+    /// Bytes returned to read callers, including hits and sparse zeros.
+    pub read_bytes: u64,
+    /// Cumulative read batch latency in microseconds, including metadata.
+    pub read_micros: u64,
+    /// File contents or attributes supplied by the path cache.
+    pub path_hits: u64,
+    /// Directory listings supplied by the cache.
+    pub listing_hits: u64,
+    /// Exact partial windows served from the range cache.
+    pub range_hits: u64,
+    /// Manifest expansions served from the cache.
+    pub manifest_hits: u64,
+    /// Additional replica attempts after the first, including manifests.
+    pub volume_retries: u64,
+    /// Attempts to refresh routes while retaining the original file version.
+    pub route_refreshes: u64,
+    /// Successful calls through a fallback after a failed filer attempt.
+    pub filer_failovers: u64,
+    /// Metadata notifications triggering cache invalidation.
+    pub invalidations: u64,
+    /// Detected interruptions of an established metadata subscription.
+    pub watch_gaps: u64,
+    /// Events discarded because the receiver was unavailable or full.
+    pub dropped_events: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Counters {
+    pub filer: AtomicU64,
+    pub volume: AtomicU64,
+    pub read_batches: AtomicU64,
+    pub read_items: AtomicU64,
+    pub read_errors: AtomicU64,
+    pub read_bytes: AtomicU64,
+    pub read_micros: AtomicU64,
+    pub path_hits: AtomicU64,
+    pub listing_hits: AtomicU64,
+    pub range_hits: AtomicU64,
+    pub manifest_hits: AtomicU64,
+    pub volume_retries: AtomicU64,
+    pub route_refreshes: AtomicU64,
+    pub filer_failovers: AtomicU64,
+    pub invalidations: AtomicU64,
+    pub watch_gaps: AtomicU64,
+    pub dropped_events: AtomicU64,
+
+    events: Option<SyncSender<ReadEvent>>,
+}
+
+/// Cloneable counters shared by the connections configured with this instance.
+/// Initialization, retries and background subscriptions count. A streaming
+/// RPC counts once. Individual counters are sampled independently.
 #[derive(Clone, Default, Debug)]
-pub struct Metrics(Arc<Counters>);
+pub struct Metrics(pub(crate) Arc<Counters>);
 
 impl Metrics {
+    /// Try to deliver each completed read batch without waiting for a consumer.
+    /// A slow or disconnected consumer increments [Snapshot::dropped_events].
+    pub fn with_events(events: SyncSender<ReadEvent>) -> Self {
+        Self(Arc::new(Counters {
+            events: Some(events),
+            ..Default::default()
+        }))
+    }
+    /// Sample all counters without resetting them.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            filer: self.0.filer.load(Relaxed),
+            volume: self.0.volume.load(Relaxed),
+            read_batches: self.0.read_batches.load(Relaxed),
+            read_items: self.0.read_items.load(Relaxed),
+            read_errors: self.0.read_errors.load(Relaxed),
+            read_bytes: self.0.read_bytes.load(Relaxed),
+            read_micros: self.0.read_micros.load(Relaxed),
+            path_hits: self.0.path_hits.load(Relaxed),
+            listing_hits: self.0.listing_hits.load(Relaxed),
+            range_hits: self.0.range_hits.load(Relaxed),
+            manifest_hits: self.0.manifest_hits.load(Relaxed),
+            volume_retries: self.0.volume_retries.load(Relaxed),
+            route_refreshes: self.0.route_refreshes.load(Relaxed),
+            filer_failovers: self.0.filer_failovers.load(Relaxed),
+            invalidations: self.0.invalidations.load(Relaxed),
+            watch_gaps: self.0.watch_gaps.load(Relaxed),
+            dropped_events: self.0.dropped_events.load(Relaxed),
+        }
+    }
     /// Number of outbound filer gRPC calls attempted.
     pub fn filer_calls(&self) -> u64 {
         self.0.filer.load(Relaxed)
@@ -30,5 +132,61 @@ impl Metrics {
     }
     pub(crate) fn volume(&self) {
         self.0.volume.fetch_add(1, Relaxed);
+    }
+    pub(crate) fn completed<T>(
+        &self,
+        started: std::time::Instant,
+        items: usize,
+        result: &super::EachResult<T>,
+        len: impl Fn(&T) -> usize,
+    ) {
+        let duration = started.elapsed();
+        let mut errors = items;
+        let mut bytes = 0;
+        if let Ok(rows) = result {
+            for row in rows.iter().flatten() {
+                errors = errors.saturating_sub(1);
+                bytes += len(row) as u64;
+            }
+        }
+        self.0.read_items.fetch_add(items as u64, Relaxed);
+        self.0.read_bytes.fetch_add(bytes, Relaxed);
+        self.0.read_errors.fetch_add(errors as u64, Relaxed);
+        self.0
+            .read_micros
+            .fetch_add(duration.as_micros() as u64, Relaxed);
+        self.0.read_batches.fetch_add(1, Relaxed);
+        if let Some(events) = &self.0.events
+            && events
+                .try_send(ReadEvent {
+                    items,
+                    errors,
+                    bytes,
+                    duration,
+                })
+                .is_err()
+        {
+            self.0.dropped_events.fetch_add(1, Relaxed);
+        }
+    }
+}
+pub(crate) fn count(metrics: &Option<Metrics>, field: impl Fn(&Counters) -> &AtomicU64) {
+    if let Some(m) = metrics {
+        field(&m.0).fetch_add(1, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failure_events_never_wait_for_a_receiver() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let m = Metrics::with_events(tx);
+        let result: crate::EachResult<Vec<u8>> = Err(std::io::ErrorKind::TimedOut.into());
+        m.completed(std::time::Instant::now(), 3, &result, Vec::len);
+        assert!(rx.try_recv().is_err());
+        let s = m.snapshot();
+        assert_eq!((s.read_items, s.read_errors, s.dropped_events), (3, 3, 1));
     }
 }

@@ -25,7 +25,7 @@ mod cache;
 use cache::{Cache, Use};
 mod gzip;
 mod metrics;
-pub use metrics::Metrics;
+pub use metrics::{Metrics, ReadEvent, Snapshot};
 mod mutation;
 mod plan;
 mod remote;
@@ -402,6 +402,7 @@ impl SeaweedFs {
                         if matches!(usage, Use::Attrs | Use::Read)
                             && let Some(hit) = self.cache.as_mut().and_then(|c| c.file(&p, usage))
                         {
+                            metrics::count(&self.remote.metrics, |c| &c.path_hits);
                             Ok(hit)
                         } else {
                             paths.push(p);

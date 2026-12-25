@@ -84,9 +84,11 @@ impl Remote {
                         || !event.log_file_refs.is_empty()
                         || !event.directory.is_empty()
                     {
+                        metrics::count(&remote.metrics, |c| &c.invalidations);
                         sender.send_replace(true);
                     }
                 }
+                metrics::count(&remote.metrics, |c| &c.watch_gaps);
                 sender.send_replace(false);
                 drop(stream);
                 let mut delay = Duration::from_millis(250);

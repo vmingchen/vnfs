@@ -284,6 +284,35 @@ Pass `.metrics(metrics.clone())` on the builder with a
 a workload to measure batching, retries and cache savings. Initialization
 and background subscriptions also count.
 
+Use `metrics.snapshot()` to inspect read errors, delivered bytes, cumulative
+latency, cache hits, replica retries, route refreshes and subscription gaps.
+For latency histograms consume one event per backend batch. A high-level
+operation can split into several batches. A full or disconnected queue
+increments `dropped_events` without blocking reads.
+
+```rust,no_run
+use std::sync::mpsc::sync_channel;
+use vfsi_seaweedfs::{Metrics, SeaweedFs, VfsiExt};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (tx, rx) = sync_channel(256);
+    let metrics = Metrics::with_events(tx);
+    let fs = SeaweedFs::builder("localhost:18888")
+        .read_only()
+        .metrics(metrics.clone())
+        .connect()?;
+    let _rows = fs.vread_each(&["index", "labels"])?;
+    for event in rx.try_iter() {
+        println!("{} items in {:?}", event.items, event.duration);
+    }
+    println!("{:?}", metrics.snapshot());
+    Ok(())
+}
+```
+
+Counters and events contain no paths, credentials or server names.
+Use a separate collector per deployment or tenant if isolation matters.
+
 ### Notice edits before expiry
 
 Add `.watch_metadata()` before `.connect()` in the read-only cache example

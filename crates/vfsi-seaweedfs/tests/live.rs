@@ -551,7 +551,8 @@ fn request_counters_exclude_cache_hits() -> Result {
     let (admin, root) = fixture("counts");
     admin.write(format!("{root}/first"), b"1")?;
     admin.write(format!("{root}/second"), b"2")?;
-    let metrics = vfsi_seaweedfs::Metrics::default();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let metrics = vfsi_seaweedfs::Metrics::with_events(tx);
     let fs = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
         .read_only()
         .root(&root)
@@ -564,6 +565,42 @@ fn request_counters_exclude_cache_hits() -> Result {
         assert_eq!(metrics.filer_calls() - before, 1);
         assert_eq!(metrics.volume_gets(), 2);
     }
+    let first = rx.try_recv()?;
+    assert_eq!((first.items, first.errors, first.bytes), (2, 0, 2));
+    let snapshot = metrics.snapshot();
+    assert_eq!(
+        (
+            snapshot.read_bytes,
+            snapshot.read_items,
+            snapshot.path_hits,
+            snapshot.dropped_events
+        ),
+        (4, 4, 2, 1)
+    );
+    let rows = fs.vread_each(&["first", "missing"])?;
+    assert!(rows[1].is_err());
+    let event = rx.try_recv()?;
+    assert_eq!((event.items, event.errors, event.bytes), (2, 1, 1));
+    drop(rx);
+    assert_eq!(
+        fs.vread_ops(
+            [ReadOp::range(&fs.open("first")?, 0, 1)],
+            Default::default()
+        )?[0]
+            .data()
+            .unwrap(),
+        b"1"
+    );
+    let snapshot = metrics.snapshot();
+    assert_eq!(
+        (
+            snapshot.read_batches,
+            snapshot.read_errors,
+            snapshot.read_bytes,
+            snapshot.dropped_events
+        ),
+        (4, 1, 6, 2)
+    );
     admin.remove_tree(root)?;
     Ok(())
 }

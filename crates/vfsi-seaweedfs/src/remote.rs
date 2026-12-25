@@ -202,6 +202,7 @@ fn volumes(buffer: usize) -> Volumes {
 #[derive(Clone)]
 pub(crate) struct Remote {
     pub(super) cache: Option<Cache>,
+    pub(super) metrics: Option<Metrics>,
     pub(super) policy: ReadPolicy,
     pub filer: pool::Filer,
     pool: Option<Arc<pool::Pool>>,
@@ -532,6 +533,7 @@ impl Remote {
             Self {
                 cache: None,
                 pool: None,
+                metrics: metrics.cloned(),
                 policy: ReadPolicy::default(),
                 filer,
                 http,
@@ -821,6 +823,7 @@ impl Remote {
                 if !self.policy.backoff.is_zero() {
                     tokio::time::sleep(self.policy.backoff * (1u32 << attempt)).await;
                 }
+                metrics::count(&self.metrics, |c| &c.route_refreshes);
                 // The stock filer bypasses its route cache only in validation
                 // mode. Convert a miss to stale, never switch generations.
                 let keys = [path.to_owned()];
@@ -963,6 +966,7 @@ impl Remote {
             None
         };
         if slot.as_ref().is_some_and(|s| s.read(dst)) {
+            metrics::count(&client.metrics, |c| &c.range_hits);
             return Ok(());
         }
         let volume = id.split_once(',').unwrap().0;
@@ -973,6 +977,9 @@ impl Remote {
         let token = routes.token(&id);
         let mut last_error = None;
         for (i, loc) in transfer.replicas(locations).iter().enumerate() {
+            if i > 0 {
+                metrics::count(&client.metrics, |c| &c.volume_retries);
+            }
             let result = transfer
                 .attempt(
                     &loc.url,

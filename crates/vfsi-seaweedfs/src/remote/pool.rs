@@ -163,6 +163,7 @@ impl Remote {
                 Err(e) if transient(&e) => last = Some(e),
                 other => {
                     if offset > 0 && other.is_ok() {
+                        metrics::count(&self.metrics, |c| &c.filer_failovers);
                         pool.preferred.store(index, Ordering::Relaxed);
                     }
                     return other;

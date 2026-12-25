@@ -279,6 +279,7 @@ impl Remote {
                     && let Some(children) = slot.manifest(&mut budget, &mut remaining)?
                 {
                     check_ancestors(&children, &id, &ancestors)?;
+                    metrics::count(&self.metrics, |c| &c.manifest_hits);
                     ancestors.push(id);
                     stack.extend(
                         children
@@ -297,6 +298,9 @@ impl Remote {
                     .ok_or(ErrorKind::StaleNetworkFileHandle)?;
                 let mut result = Err(ErrorKind::StaleNetworkFileHandle.into());
                 for (i, loc) in transfer.replicas(locations).iter().enumerate() {
+                    if i > 0 {
+                        metrics::count(&client.metrics, |c| &c.volume_retries);
+                    }
                     result = transfer
                         .attempt(
                             &loc.url,

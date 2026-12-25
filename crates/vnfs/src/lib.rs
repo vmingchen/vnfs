@@ -52,7 +52,9 @@ pub mod nfs {
 /// ```
 #[cfg(all(feature = "seaweedfs", target_os = "linux"))]
 pub mod seaweedfs {
-    pub use vfsi_seaweedfs::{Builder, Client, Metrics, ReadPolicy, SeaweedFs, Tls};
+    pub use vfsi_seaweedfs::{
+        Builder, Client, Metrics, ReadEvent, ReadPolicy, SeaweedFs, Snapshot, Tls,
+    };
 }
 
 /// Access Linux paths through the kernel or route supported NFS mounts directly.
