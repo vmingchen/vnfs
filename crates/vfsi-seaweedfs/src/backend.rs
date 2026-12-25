@@ -91,7 +91,8 @@ impl HandleBackend for SeaweedFs {
 
 struct Cursor {
     path: String,
-    pending: std::collections::VecDeque<Entry>,
+    pending: Arc<Vec<Entry>>,
+    index: usize,
     after: Option<String>,
 }
 
@@ -383,10 +384,11 @@ impl VectorBackend for SeaweedFs {
             Cursor {
                 path: path.clone(),
                 pending: Default::default(),
+                index: 0,
                 after: Some(String::new()),
             }
         };
-        if state.pending.is_empty() {
+        if state.index == state.pending.len() {
             let after = state.after.take().ok_or(ErrorKind::InvalidInput)?;
             let first = after.is_empty();
             // Keep the public page small while amortizing metadata RPCs.
@@ -402,41 +404,39 @@ impl VectorBackend for SeaweedFs {
             } else {
                 None
             };
-            let first_cached = cached.is_some();
-            let mut rows = if let Some(rows) = cached {
+            state.pending = if let Some(rows) = cached {
                 rows
-            } else if first {
-                // ListEntries alone cannot distinguish a missing path from an empty directory.
-                let rows = self.driver.run(async {
+            } else {
+                let mut rows = self.driver.run(async {
                     let rows = self.remote.list(&path, after, limit).await?;
-                    if rows.is_empty() {
+                    // An empty ListEntries reply can also indicate a missing directory.
+                    if first && rows.is_empty() {
                         self.remote.check_directory(&path).await?;
                     }
                     Ok(rows)
                 })?;
-                if rows.len() <= fetch
+                if rows.len() > fetch {
+                    rows.pop();
+                    state.after = Some(rows.last().unwrap().name.clone());
+                } else if first && self.cache.is_some() {
+                    rows.shrink_to_fit();
+                }
+                let rows = Arc::new(rows);
+                if first
+                    && state.after.is_none()
                     && let Some(cache) = &mut self.cache
                 {
                     cache.store_listing(&path, &rows);
                 }
                 rows
-            } else {
-                self.driver.run(self.remote.list(&path, after, limit))?
             };
-            if rows.len() == fetch + 1 && !first_cached {
-                rows.pop();
-                state.after = Some(rows.last().unwrap().name.clone());
-            }
-            state.pending = rows.into();
+            state.index = 0;
         }
-        let attrs = listing_attrs(
-            dir,
-            masks,
-            state.pending.drain(..count.min(state.pending.len())),
-        )?;
-        let next =
-            (!state.pending.is_empty() || state.after.is_some()).then(|| DirPageCursor::new(state));
-
+        let end = (state.index + count).min(state.pending.len());
+        let attrs = listing_attrs(dir, masks, &state.pending[state.index..end])?;
+        state.index = end;
+        let next = (state.index < state.pending.len() || state.after.is_some())
+            .then(|| DirPageCursor::new(state));
         Ok((attrs, next))
     }
 
@@ -496,17 +496,14 @@ impl VectorBackend for SeaweedFs {
     }
 }
 
-fn listing_attrs(
-    dir: &Path,
-    masks: AttrMask,
-    entries: impl Iterator<Item = Entry>,
-) -> IoResult<Vec<VfAttrs>> {
+fn listing_attrs(dir: &Path, masks: AttrMask, entries: &[Entry]) -> IoResult<Vec<VfAttrs>> {
     entries
+        .iter()
         .map(|e| {
             attributes(
                 FileOperand::from_path_buf(dir.join(&e.name)),
                 masks,
-                &e,
+                e,
                 false,
             )
         })
