@@ -207,17 +207,7 @@ pub(super) fn namespace_results<T>(
     operation: &'static str,
 ) -> vfsi_core::EachResult<T> {
     use vfsi_core::OpError;
-    let mut outcomes = result?;
-    // A missing row could shift a success onto an unrelated path. In
-    // particular, tree builders rely on these outcomes to authorize writes.
-    if outcomes.len() != paths.len() {
-        let cause = vfsi_core::internal::errors::invalid_reply(format!(
-            "incorrect number of {operation} outcomes"
-        ));
-        outcomes = vfsi_core::internal::errors::fanout(cause, paths.len())
-            .map(|cause| Err(OpError::unknown(cause, None)))
-            .collect();
-    }
+    let outcomes = vfsi_core::internal::ownership_slots(Ok(result?), paths.len());
     Ok(outcomes
         .into_iter()
         .zip(paths)

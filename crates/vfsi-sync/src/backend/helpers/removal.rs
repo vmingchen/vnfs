@@ -29,7 +29,7 @@ fn directory_stage_results(
     count: usize,
 ) -> Vec<vfsi_core::OpResult<()>> {
     use vfsi_core::OpError;
-    let mut results = vfsi_core::internal::vec_result_slots(result, count);
+    let mut results = vfsi_core::internal::ownership_slots(result, count);
     for result in &mut results {
         if result
             .as_ref()

@@ -196,7 +196,7 @@ pub fn vsetattrs_typed_default<F: VectorBackend + ?Sized>(
             } else {
                 backend.vsetattrs_raw_nofollow_impl(&attrs)
             };
-            let results = vfsi_core::internal::vec_result_slots(result, attrs.len());
+            let results = vfsi_core::internal::ownership_slots(result, attrs.len());
             for (index, result) in indices.into_iter().zip(results) {
                 slots[index] = Some(result);
             }

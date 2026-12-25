@@ -946,6 +946,7 @@ fn consolidated_write_dispatch_retries_only_successful_short_writes_without_copy
 struct AttrsBackend {
     removals: usize,
     mixed_remove: bool,
+    short_mutation: bool,
     metadata_calls: MetadataCalls,
     metadata_failure: Option<usize>,
     metadata_error_progress: Option<vfsi_core::IoProgress>,
@@ -958,6 +959,10 @@ handle_contract!(AttrsBackend);
 impl VectorBackend for AttrsBackend {
     fn vremove_impl(&mut self, files: &[FileOperand]) -> vfsi_core::EachResult<()> {
         self.removals += files.len();
+        if self.short_mutation {
+            assert_eq!(files.len(), 2);
+            return Ok(vec![Ok(())]);
+        }
         if self.mixed_remove && files.len() == 2 {
             return Ok(vec![
                 Err(vfsi_core::OpError::failed(
@@ -1068,6 +1073,9 @@ impl VectorBackend for AttrsBackend {
 impl AttrsBackend {
     fn record_attrs(&mut self, follow: bool, attrs: &[VfAttrs]) -> vfsi_core::EachResult<()> {
         self.calls.push((follow, attrs.to_vec()));
+        if self.short_mutation && attrs.len() == 2 {
+            return Ok(vec![Ok(())]);
+        }
         if self
             .failure
             .as_ref()
@@ -8986,5 +8994,43 @@ fn malformed_metadata_batches_do_not_authorize_a_prefix() {
                 Some(vfsi_core::TransportKind::InvalidReply)
             );
         }
+    }
+}
+
+#[test]
+fn short_mutation_results_invalidate_only_the_dispatched_subgroup() {
+    use vfsi_core::FailureState;
+    use vfsi_sync::backend::helpers::{
+        remove_paths_with_options_impl_default, vsetattrs_typed_default,
+    };
+    let mut backend = AttrsBackend {
+        short_mutation: true,
+        ..Default::default()
+    };
+    let ops = [
+        SetAttrsOp::new(Target::Path("/a".as_ref())).len(1),
+        SetAttrsOp::new(Target::Path("/b".as_ref())).len(2),
+        SetAttrsOp::new(Target::Path("/c".as_ref()))
+            .len(3)
+            .with_follow_final_symlink(false),
+    ];
+    let attrs = vsetattrs_typed_default(&mut backend, &ops).unwrap();
+    assert_eq!(attrs.len(), 3);
+    assert!(attrs[2].is_ok());
+    let removed = remove_paths_with_options_impl_default(
+        &mut backend,
+        &["/a".as_ref(), "".as_ref(), "/b".as_ref()],
+        vfsi_core::api::RemoveMode::File,
+        vfsi_sync::RemoveOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(backend.removals, 2);
+    assert_eq!(removed.len(), 3);
+    assert_eq!(
+        removed[1].as_ref().unwrap_err().state(),
+        FailureState::NotAttempted
+    );
+    for result in [&attrs[0], &attrs[1], &removed[0], &removed[2]] {
+        assert_eq!(result.as_ref().unwrap_err().state(), FailureState::Unknown);
     }
 }

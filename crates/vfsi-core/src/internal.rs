@@ -524,6 +524,20 @@ pub(crate) fn collect_checked<T, U>(
         .collect()
 }
 
+/// A missing row could shift ownership or permission to publish to a
+/// different name. Discard a short vector before filling in unknown results.
+pub fn ownership_slots<T>(
+    mut result: crate::EachResult<T>,
+    expected: usize,
+) -> Vec<crate::OpResult<T>> {
+    if let Ok(rows) = &mut result
+        && rows.len() < expected
+    {
+        rows.clear();
+    }
+    vec_result_slots(result, expected)
+}
+
 /// Normalize an accepted subgroup to exactly one slot per input. Preserve known
 /// slots, quarantine ambiguous excess output, and classify an outer rejection
 /// as unattempted work. Whole-call structural rejection stays with the caller.
