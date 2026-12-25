@@ -14,15 +14,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if n == 0 || size == 0 || repeats == 0 || repeats.checked_add(3).is_none() {
         return Err("expected positive count, size, and repeat count with room for warmups".into());
     }
-    let (fs, method) = if action == "cached" {
-        (
-            SeaweedFs::builder(address)
+    let builder = SeaweedFs::builder(address);
+    let (fs, method) = match action.as_str() {
+        "seed" => (builder.connect()?, "rust"),
+        "bench" => (builder.read_only().connect()?, "rust"),
+        "cached" => (
+            builder
+                .read_only()
                 .cache(64 << 20, std::time::Duration::from_secs(30))
                 .connect()?,
             "cached",
-        )
-    } else {
-        (SeaweedFs::connect(address)?, "rust")
+        ),
+        _ => return Err("expected seed, bench or cached".into()),
     };
     let paths: Vec<_> = (0..n).map(|i| format!("{dir}/f{i:05}")).collect();
     let data: Vec<Vec<u8>> = (0..n)
@@ -33,7 +36,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs.vwrite(&paths.iter().zip(&data).collect::<Vec<_>>())?;
         return Ok(());
     }
-    assert!(action == "bench" || action == "cached");
     for op in ["attrs", "list", "read"] {
         for r in 0..repeats + 3 {
             let now = Instant::now();

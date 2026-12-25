@@ -14,12 +14,9 @@ use vfsi_seaweedfs::{SeaweedFs, VfsiExt};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fs = SeaweedFs::builder("127.0.0.1:18888")
         .root("/datasets")
+        .read_only()
         .connect()?;
     let files = fs.vread(&["train/a", "train/b"])?;
-    fs.tree_builder("report")
-        .add_file("docs/title", b"Summary")
-        .add_copy("sample", "train/a")
-        .build()?;
     println!("Read {} files", files.len());
     Ok(())
 }
@@ -29,6 +26,30 @@ Use the **filer gRPC port** (normally HTTP port + 10000). The root must
 already exist. Both absolute and relative names start there. Use UTF-8
 paths without parent components, trailing slashes or a final `/.`.
 The root itself accepts `/`. Use a dedicated OS thread from async programs.
+
+## Read-only pilot
+
+Start with an immutable sample on a trusted network. Use a **server-side
+read-only identity or export** where available. The client guard applies to
+this connection and its clones. It rejects write opens and mutations locally.
+Connections remain writable by default. Keep the cache off for the first run.
+
+Compare existing files with independent, trusted local copies. Both roots
+must contain the same relative names. This example checks sizes and every
+byte, fails on the first discrepancy and never creates fixtures. Keep the
+selected batch within 64 MiB.
+
+```sh
+cargo run --locked -p vfsi-seaweedfs --example verify_reads -- \
+  127.0.0.1:18888 /datasets /mnt/reference train/a train/b
+```
+
+Include empty, inline, sparse and multi-chunk files. Repeat across filer
+and volume restarts in staging. Check tail latency, resident memory and
+per-file errors under the intended concurrency. Stop on any unexplained
+mismatch. A batch is not a snapshot. Repeat with the proposed cache TTL
+only when the workload tolerates stale reads. Do not run the fixture
+tests or benchmark seed command against production.
 
 ## What works
 
@@ -77,6 +98,7 @@ use vfsi_seaweedfs::SeaweedFs;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _fs = SeaweedFs::builder("127.0.0.1:18888")
+        .read_only()
         .cache(64 << 20, Duration::from_secs(5))
         .connect()?;
     Ok(())
@@ -99,16 +121,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Deployment limits
 
 - Tested with SeaweedFS [8eb6bf603](https://github.com/seaweedfs/seaweedfs/commit/8eb6bf603492d81c787660841faf3802811eb7c5).
-  Use a homogeneous, trusted, unencrypted cluster with batch lookups,
-  IF_ENTRY_EQUAL, metadata events and rename-noreplace support. The client
-  checks the cipher setting and rename capability at connection time. Both
-  gRPC and HTTP use plaintext. Volume addresses must be reachable. The
-  selected root is a naming convenience, not an authorization boundary.
+  Use a homogeneous, trusted, unencrypted cluster with batch lookups
+  and reachable volume servers. Writable clients also require IF_ENTRY_EQUAL,
+  metadata events and rename-noreplace support. The client checks the cipher
+  setting and, for writable clients, the rename capability at connection time. Both
+  gRPC and HTTP use plaintext. The root selects a namespace. Enforce
+  access controls separately.
 - Use ordinary files and directories. Inline and plain chunk data are
-  supported. Encrypted, compressed, manifest and remote chunks, symlink
+  supported separately. Mixed inline and chunk data, encrypted objects,
+  compressed, manifest and remote chunks, symlink
   traversal, link creation and attribute updates are outside this version.
   Root metadata for `/` is synthetic. A single read request or resulting
   write is limited to 64 MiB. Use smaller ranges to read larger files.
+- Read-side filer requests, directory stream consumption and each volume attempt
+  have separate 30-second limits. A batch can take longer. A missing volume
+  route or a missing chunk on a volume indicates stale data access, not
+  absence of the path. Reopen stale handles. A valid range response must
+  match the requested interval and chunk size.
 - Mutations execute in order. Conditional updates compare the previous
   entry, and creates use exclusive publication. Batches are not transactions.
   A failed publication may leave unreferenced uploads. Check state after an

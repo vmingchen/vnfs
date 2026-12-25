@@ -42,6 +42,11 @@ pub(super) fn project(e: &Entry) -> Entry {
 fn charge(e: &Entry) -> usize {
     std::mem::size_of::<Entry>() + prost::Message::encoded_len(e)
 }
+// The LRU keeps the key in the value map, the eviction order and the
+// expiry index. Charge fixed storage even for empty directory listings.
+fn overhead(path: &str) -> usize {
+    std::mem::size_of::<Value>() + 3 * (std::mem::size_of::<Key>() + path.len())
+}
 impl Cache {
     pub fn new(limit: usize, ttl: Duration) -> Self {
         Self {
@@ -67,7 +72,7 @@ impl Cache {
     }
     pub fn store(&mut self, path: String, e: &Entry, data: Option<&Vec<u8>>) {
         let entry = project(e);
-        let bytes = charge(&entry) + 2 * path.len() + data.map_or(0, Vec::len);
+        let bytes = charge(&entry) + overhead(&path) + data.map_or(0, Vec::len);
         if bytes <= self.limit {
             self.lru.insert(
                 Key::File(path),
@@ -84,10 +89,14 @@ impl Cache {
         Some(entries.clone())
     }
     pub fn store_listing(&mut self, path: &str, entries: &[Entry]) {
-        let rows = entries.to_vec();
-        let bytes = 2 * path.len() + rows.iter().map(charge).sum::<usize>();
-        self.lru
-            .insert(Key::Listing(path.into()), Value::Listing(rows), bytes);
+        let bytes = overhead(path) + entries.iter().map(charge).sum::<usize>();
+        if bytes <= self.limit {
+            self.lru.insert(
+                Key::Listing(path.into()),
+                Value::Listing(entries.to_vec()),
+                bytes,
+            );
+        }
     }
 }
 
@@ -101,7 +110,7 @@ mod tests {
             ..Default::default()
         };
         let data = vec![1; 1024];
-        let mut cache = Cache::new(charge(&e) + 1024 + 2, Duration::from_secs(60));
+        let mut cache = Cache::new(charge(&e) + 1024 + overhead("a"), Duration::from_secs(60));
         cache.store("a".into(), &e, Some(&data));
         assert!(cache.file("a", Use::Read).is_some());
         cache.store("b".into(), &e, Some(&data));
@@ -114,6 +123,17 @@ mod tests {
         assert!(cache.file("b", Use::Read).is_none());
     }
 
+    #[test]
+    fn empty_listings_consume_budget() {
+        let mut cache = Cache::new(overhead("/a"), Duration::from_secs(60));
+        cache.store_listing("/a", &[]);
+        assert!(cache.listing("/a").is_some());
+        cache.store_listing("/larger", &[]);
+        assert!(cache.listing("/larger").is_none());
+        cache.store_listing("/b", &[]);
+        assert!(cache.listing("/a").is_none());
+        assert!(cache.listing("/b").is_some());
+    }
     #[test]
     fn attrs_never_supply_data() {
         let mut cache = Cache::new(65536, Duration::from_secs(60));

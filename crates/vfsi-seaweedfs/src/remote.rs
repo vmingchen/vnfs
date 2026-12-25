@@ -12,6 +12,22 @@ use std::time::Duration;
 use tonic::codegen::{Bytes, http};
 use tonic::transport::{Channel, Endpoint};
 
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+// The channel timeout covers response headers. Also bound decoding the
+// body so a stalled filer cannot hold the synchronous client indefinitely.
+async fn filer_response<T>(
+    rpc: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+) -> IoResult<T> {
+    Ok(tokio::time::timeout(RPC_TIMEOUT, rpc)
+        .await
+        .map_err(|_| ErrorKind::TimedOut)?
+        .map_err(status)?
+        .into_inner())
+}
+
+pub(crate) const MAX_READ: usize = 64 << 20;
+
 type Volumes = HttpClient<HttpConnector, Empty<Bytes>>;
 fn volumes(buffer: usize) -> Volumes {
     let mut connector = HttpConnector::new();
@@ -113,11 +129,27 @@ pub(crate) fn check_file(e: &Entry) -> IoResult<()> {
     if !a.symlink_target.is_empty()
         || a.file_mode & (1 << 27 | 1 << 26 | 1 << 25 | 1 << 24 | 1 << 19) != 0
         || e.remote_entry.is_some()
+        // SeaweedFS can mark SSE at entry level even for inline data.
+        || e.extended.keys().any(|key| {
+            let key = key.to_ascii_lowercase();
+            key.starts_with("x-seaweedfs-sse-") || key.starts_with("x-amz-server-side-encryption")
+        })
+        || (!e.content.is_empty() && !e.chunks.is_empty())
         || e.chunks.iter().any(|c| {
-            c.is_chunk_manifest || !c.cipher_key.is_empty() || c.sse_type != 0 || c.is_compressed
+            c.is_chunk_manifest
+                || !c.cipher_key.is_empty()
+                || c.sse_type != 0
+                || !c.sse_metadata.is_empty()
+                || c.is_compressed
         })
     {
         return Err(ErrorKind::Unsupported.into());
+    }
+    if e.chunks
+        .iter()
+        .any(|c| c.offset < 0 || (c.offset as u64).checked_add(c.size).is_none())
+    {
+        return Err(ErrorKind::InvalidData.into());
     }
     Ok(())
 }
@@ -155,33 +187,38 @@ fn disjoint(chunks: &[FileChunk]) -> bool {
 }
 
 impl Remote {
-    pub async fn connect(address: String) -> IoResult<Self> {
-        let timeout = Duration::from_secs(30);
+    pub async fn connect(address: String, read_only: bool) -> IoResult<Self> {
         let endpoint = Endpoint::from_shared(format!("http://{address}"))
             .map_err(IoError::other)?
             .connect_timeout(Duration::from_secs(5))
-            .timeout(timeout)
+            .timeout(RPC_TIMEOUT)
             .tcp_nodelay(true);
         let filer = SeaweedFilerClient::new(endpoint.connect().await.map_err(IoError::other)?)
             .max_decoding_message_size(64 << 20);
-        let config = filer
-            .clone()
-            .get_filer_configuration(pb::GetFilerConfigurationRequest {})
-            .await
-            .map_err(status)?
-            .into_inner();
+        let config = filer_response(
+            filer
+                .clone()
+                .get_filer_configuration(pb::GetFilerConfigurationRequest {}),
+        )
+        .await?;
         // Older servers can silently ignore no-replace flags. Cipher clusters
         // also require a different upload format, even for newly created files.
-        if config.cipher || !config.capabilities.iter().any(|s| s == "rename-noreplace") {
+        if config.cipher {
             return Err(IoError::new(
                 ErrorKind::Unsupported,
-                "requires an unencrypted filer with rename-noreplace",
+                "requires an unencrypted filer",
+            ));
+        }
+        if !read_only && !config.capabilities.iter().any(|s| s == "rename-noreplace") {
+            return Err(IoError::new(
+                ErrorKind::Unsupported,
+                "writable clients require rename-noreplace",
             ));
         }
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
+            .timeout(RPC_TIMEOUT)
             .build()
             .map_err(IoError::other)?;
         Ok(Self {
@@ -256,15 +293,13 @@ impl Remote {
         let reply = if n == 0 {
             Default::default()
         } else {
-            self.filer
-                .clone()
-                .lookup_directory_entries(pb::LookupDirectoryEntriesRequest {
+            filer_response(self.filer.clone().lookup_directory_entries(
+                pb::LookupDirectoryEntriesRequest {
                     requests,
                     ..Default::default()
-                })
-                .await
-                .map_err(status)?
-                .into_inner()
+                },
+            ))
+            .await?
         };
         if reply.results.len() != n {
             return Err(ErrorKind::InvalidData.into());
@@ -314,19 +349,14 @@ impl Remote {
             return Ok(());
         }
         let (directory, name) = split(path)?;
-        let e = self
-            .filer
-            .clone()
-            .lookup_directory_entry(Key {
-                directory,
-                name,
-                ..Default::default()
-            })
-            .await
-            .map_err(status)?
-            .into_inner()
-            .entry
-            .ok_or(ErrorKind::NotFound)?;
+        let e = filer_response(self.filer.clone().lookup_directory_entry(Key {
+            directory,
+            name,
+            ..Default::default()
+        }))
+        .await?
+        .entry
+        .ok_or(ErrorKind::NotFound)?;
         if !e.is_directory {
             return Err(ErrorKind::NotADirectory.into());
         }
@@ -344,22 +374,18 @@ impl Remote {
         limit: u32,
     ) -> IoResult<Vec<Entry>> {
         let inclusive = expected.is_some();
-        let mut response = self
-            .filer
-            .clone()
-            .list_entries(pb::ListEntriesRequest {
+        let mut response =
+            filer_response(self.filer.clone().list_entries(pb::ListEntriesRequest {
                 directory: path.into(),
                 start_from_file_name: after.clone(),
                 inclusive_start_from: inclusive,
                 limit,
                 omit_chunks: true,
                 ..Default::default()
-            })
-            .await
-            .map_err(status)?
-            .into_inner();
+            }))
+            .await?;
         let mut rows: Vec<Entry> = Vec::with_capacity(limit as usize);
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(RPC_TIMEOUT, async {
             while let Some(row) = response.message().await.map_err(status)? {
                 let e = row.entry.ok_or(ErrorKind::InvalidData)?;
                 let last = rows
@@ -418,18 +444,27 @@ impl Remote {
         if n == 0 {
             return Ok(Vec::new());
         }
-        if n > 64 << 20 {
+        if n > MAX_READ {
             return Err(ErrorKind::FileTooLarge.into());
         }
         if let Some(data) = &obj.cached {
-            return Ok(data[start as usize..start as usize + n].to_vec());
-        }
-        if !e.content.is_empty() {
-            return Ok(e
-                .content
-                .get(start as usize..start as usize + n)
+            let offset = usize::try_from(start).map_err(|_| ErrorKind::InvalidData)?;
+            return Ok(data
+                .get(offset..)
+                .and_then(|tail| tail.get(..n))
                 .ok_or(ErrorKind::InvalidData)?
                 .to_vec());
+        }
+        if !e.content.is_empty() {
+            // Like filer.WriteInlineContent, return zeros past the inline
+            // prefix up to the declared EOF, even for a range in the hole.
+            let mut data = vec![0; n];
+            if start < e.content.len() as u64 {
+                let tail = &e.content[start as usize..];
+                let count = n.min(tail.len());
+                data[..count].copy_from_slice(&tail[..count]);
+            }
+            return Ok(data);
         }
         let mut buf = vec![0; n];
         if parallel > 1 && e.chunks.len() > 1 && disjoint(&e.chunks) {
@@ -488,7 +523,11 @@ impl Remote {
     ) -> IoResult<()> {
         let id = fid(c)?;
         let volume = id.split_once(',').unwrap().0;
-        let locations = routes.locations.get(volume).ok_or(ErrorKind::NotFound)?;
+        // A missing replica is a data-plane failure, not a missing path.
+        let locations = routes
+            .locations
+            .get(volume)
+            .ok_or(ErrorKind::StaleNetworkFileHandle)?;
         let token = routes.tokens.get(&id);
         let mut last_error = None;
         for loc in &locations.locations {
@@ -508,7 +547,7 @@ impl Remote {
                 Err(e) => last_error = Some(e),
             }
         }
-        Err(last_error.unwrap_or_else(|| IoError::other("no readable replica")))
+        Err(last_error.unwrap_or_else(|| ErrorKind::StaleNetworkFileHandle.into()))
     }
     #[allow(clippy::too_many_arguments)]
     async fn fetch(
@@ -521,7 +560,7 @@ impl Remote {
         size: u64,
         mut dst: &mut [u8],
     ) -> IoResult<()> {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(RPC_TIMEOUT, async {
             let uri = http::Uri::builder()
                 .scheme("http")
                 .authority(addr)
@@ -539,6 +578,23 @@ impl Remote {
                 .request(req.body(Empty::new()).map_err(IoError::other)?)
                 .await
                 .map_err(IoError::other)?;
+            // HTTP framing alone cannot tell us whether the bytes are
+            // the original file. Reject transformed bodies and stale ranges.
+            match resp.status().as_u16() {
+                401 | 403 => return Err(ErrorKind::PermissionDenied.into()),
+                404 | 410 => return Err(ErrorKind::StaleNetworkFileHandle.into()),
+                408 | 504 => return Err(ErrorKind::TimedOut.into()),
+                429 | 503 => return Err(ErrorKind::WouldBlock.into()),
+                _ => {}
+            }
+            if resp
+                .headers()
+                .get_all("Content-Encoding")
+                .iter()
+                .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+            {
+                return Err(ErrorKind::InvalidData.into());
+            }
             if a == 0 && b == size && resp.status() != 200 {
                 return Err(ErrorKind::InvalidData.into());
             }
@@ -672,6 +728,143 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replica_failures_never_return_partial_or_encoded_data() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            for response in [
+                "403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+                "206 Partial Content\r\nContent-Range: bytes 0-2/5\r\nContent-Length: 3\r\n\r\nbad",
+                "206 Partial Content\r\nContent-Range: bytes 1-3/5\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nbad",
+                "206 Partial Content\r\nContent-Range: bytes 1-3/5\r\nContent-Length: 3\r\n\r\nxx",
+                "206 Partial Content\r\nContent-Range: bytes 1-3/5\r\nContent-Length: 3\r\n\r\nyes",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|l| !l.is_empty())
+                    .collect::<Vec<_>>();
+                assert!(
+                    headers
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case("range: bytes=1-3"))
+                );
+                write!(stream, "HTTP/1.1 {response}").unwrap();
+            }
+        });
+        let driver = Driver::new().unwrap();
+        let client = volumes(8192);
+        let mut routes = Routes::default();
+        let chunk = FileChunk {
+            file_id: "1,0100000000".into(),
+            size: 5,
+            ..Default::default()
+        };
+        let mut data = [0; 3];
+        let read = |routes: &Routes, dst: &mut [u8]| {
+            driver.run(Remote::read_chunk(&client, routes, &chunk, 1, dst))
+        };
+        assert_eq!(
+            read(&routes, &mut data).unwrap_err().kind(),
+            ErrorKind::StaleNetworkFileHandle
+        );
+        routes.locations.insert("1".into(), Default::default());
+        assert_eq!(
+            read(&routes, &mut data).unwrap_err().kind(),
+            ErrorKind::StaleNetworkFileHandle
+        );
+        let loc = pb::Location {
+            url,
+            ..Default::default()
+        };
+        routes.locations.insert(
+            "1".into(),
+            pb::Locations {
+                locations: vec![loc.clone()],
+            },
+        );
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::InvalidData,
+            ErrorKind::InvalidData,
+        ] {
+            assert_eq!(read(&routes, &mut data).unwrap_err().kind(), kind);
+        }
+        routes.locations.get_mut("1").unwrap().locations.push(loc);
+        read(&routes, &mut data).unwrap();
+        assert_eq!(&data, b"yes");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn inline_holes_are_zero_filled_until_eof() {
+        let obj = Object {
+            entry: Entry {
+                attributes: Some(FuseAttributes {
+                    file_size: 10,
+                    ..Default::default()
+                }),
+                content: b"abc".to_vec(),
+                ..Default::default()
+            },
+            cached: None,
+            routes: Default::default(),
+        };
+        let driver = Driver::new().unwrap();
+        let client = volumes(8192);
+        for (start, len, expected) in [(1, 4, &b"bc\0\0"[..]), (7, 10, b"\0\0\0"), (10, 1, b"")] {
+            assert_eq!(
+                driver
+                    .run(Remote::read_from(&client, &obj, start, len, 1))
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_inline_layouts_are_never_served_as_plaintext() {
+        let mut entry = Entry {
+            attributes: Some(Default::default()),
+            content: vec![1],
+            ..Default::default()
+        };
+        for key in ["X-Amz-Server-Side-Encryption", "x-seaweedfs-sse-s3-key"] {
+            entry.extended.insert(key.into(), vec![1]);
+            assert_eq!(
+                check_file(&entry).unwrap_err().kind(),
+                ErrorKind::Unsupported
+            );
+            entry.extended.clear();
+        }
+        entry.chunks.push(FileChunk::default());
+        assert_eq!(
+            check_file(&entry).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+    #[test]
+    fn invalid_extents_cannot_appear_as_eof() {
+        for (offset, size) in [(-1, 1), (1, u64::MAX)] {
+            let entry = Entry {
+                attributes: Some(Default::default()),
+                chunks: vec![FileChunk {
+                    offset,
+                    size,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert_eq!(
+                check_file(&entry).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+        }
+    }
     #[test]
     fn size_covers_sparse_chunks_and_trailing_holes() {
         let mut e = Entry {

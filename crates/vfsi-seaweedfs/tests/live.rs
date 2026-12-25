@@ -12,6 +12,50 @@ fn fixture(case: &str) -> (vfsi_seaweedfs::Client, String) {
 }
 #[test]
 #[ignore = "requires a live filer"]
+fn read_only_clients_reject_mutations_and_allow_mixed_reads() -> Result {
+    use vfsi_seaweedfs::Vfsi;
+    let (admin, root) = fixture("read-only");
+    let source = format!("{root}/source");
+    admin.write(&source, b"original")?;
+    let reader = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+        .root(&root)
+        .read_only()
+        .cache(1 << 20, std::time::Duration::from_secs(30))
+        .connect()?;
+    assert_eq!(reader.read("source")?, b"original");
+    assert_eq!(reader.attrs("source")?.len(), Some(8));
+    let mut opened = reader
+        .vopen_ops_each(&[
+            OpenOp::new("source", OpenFlags::WRITE | OpenFlags::TRUNCATE),
+            OpenOp::new("source", OpenFlags::READ),
+            OpenOp::new("created", OpenFlags::WRITE | OpenFlags::CREATE),
+        ])?
+        .into_iter();
+    assert_eq!(
+        opened.next().unwrap().err().unwrap().cause().kind(),
+        ErrorKind::ReadOnlyFilesystem
+    );
+    let file = opened.next().unwrap().map_err(|e| e.into_cause())?;
+    assert_eq!(
+        opened.next().unwrap().err().unwrap().cause().kind(),
+        ErrorKind::ReadOnlyFilesystem
+    );
+    let mut ranges = reader.vread_ops([ReadOp::range(&file, 2, 4)], Default::default())?;
+    assert_eq!(ranges.pop().unwrap().into_data().unwrap(), b"igin");
+    reader.vclose([file])?;
+    assert!(reader.clone().write("source", b"overwrite").is_err());
+    assert!(reader.mkdir("new").is_err());
+    assert!(reader.copy("source", "copy").is_err());
+    assert!(reader.rename("source", "new").is_err());
+    assert!(reader.remove("source").is_err());
+    assert!(reader.remove_tree("/").is_err());
+    assert_eq!(admin.read(&source)?, b"original");
+    assert_eq!(admin.list(&root)?.len(), 1);
+    admin.remove_tree(root)?;
+    Ok(())
+}
+#[test]
+#[ignore = "requires a live filer"]
 fn ordered_batches_and_handles() -> Result {
     let (fs, root) = fixture("io");
     let paths = ["a", "empty", "b"].map(|n| format!("{root}/{n}"));

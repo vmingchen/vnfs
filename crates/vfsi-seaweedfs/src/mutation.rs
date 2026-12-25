@@ -71,6 +71,7 @@ impl SeaweedFs {
         data: &[u8],
         is_dir: bool,
     ) -> OpResult<Option<Entry>> {
+        self.require_writable().map_err(OpError::not_attempted)?;
         if data.len() as u64 > MAX_WRITE {
             return Err(OpError::not_attempted(ErrorKind::FileTooLarge.into()));
         }
@@ -266,6 +267,7 @@ impl SeaweedFs {
     }
 
     pub(super) fn write_one(&mut self, w: &WriteOp<&FileOperand, &[u8]>) -> OpResult<WriteOutput> {
+        self.require_writable().map_err(OpError::not_attempted)?;
         let f = w.file();
         let path = self.operand(f).map_err(failed)?;
         let (old, cur, append) = if let Some(fd) = f.fd() {

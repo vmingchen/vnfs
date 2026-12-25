@@ -11,7 +11,11 @@ pub(super) fn offset(at: VfOffset, current: u64, end: u64) -> IoResult<u64> {
 }
 impl HandleBackend for SeaweedFs {
     fn capabilities(&self) -> Capabilities {
-        Capabilities::RENAME_NOREPLACE | Capabilities::LSTAT
+        if self.read_only {
+            Capabilities::LSTAT
+        } else {
+            Capabilities::RENAME_NOREPLACE | Capabilities::LSTAT
+        }
     }
     fn open_impl(&mut self, op: &OpenOp) -> IoResult<FileOperand> {
         helpers::native_open_impl_default(self, op)
@@ -80,6 +84,7 @@ impl HandleBackend for SeaweedFs {
         helpers::native_metadata_impl_default(self, target, options)
     }
     fn set_attributes_impl(&mut self, _: &SetAttrsOp<Target<'_, FileOperand>>) -> IoResult<()> {
+        self.require_writable()?;
         Err(unsupported())
     }
 }
@@ -104,18 +109,30 @@ impl VectorBackend for SeaweedFs {
         modes: &[u32],
     ) -> EachResult<FileOperand> {
         self.vopen_preflight_impl(paths, flags, modes)?;
+        let read_only = self.read_only;
+        let denied = |f: i32| {
+            read_only && f & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND) != 0
+        };
         let files = paths
             .iter()
-            .map(|p| FileOperand::from_os_path(p))
+            .zip(flags)
+            .filter(|(_, f)| !denied(**f))
+            .map(|(p, _)| FileOperand::from_os_path(p))
             .collect::<Vec<_>>();
-        let objects = self.objects(Use::Fresh, files.iter())?;
+        let mut objects = self.objects(Use::Fresh, files.iter())?.into_iter();
         let mut seen = std::collections::HashSet::new();
-        Ok(objects
-            .into_iter()
+        Ok(flags
+            .iter()
+            .copied()
             .enumerate()
-            .map(|(i, old)| {
+            .map(|(i, flags)| {
+                if denied(flags) {
+                    return Err(OpError::not_attempted(IoError::from_raw_os_error(
+                        libc::EROFS,
+                    )));
+                }
+                let old = objects.next().unwrap();
                 let path = self.path(paths[i]).map_err(OpError::not_attempted)?;
-                let flags = flags[i];
                 let old = if seen.contains(&path) {
                     self.driver.run(self.remote.object(&path))
                 } else {
@@ -239,6 +256,11 @@ impl VectorBackend for SeaweedFs {
                     return Err(invalid_fd());
                 }
                 let n = usize::try_from(size(&obj.entry)).map_err(|_| ErrorKind::FileTooLarge)?;
+                // A request that cannot run must not consume the budget
+                // of a later healthy sibling.
+                if n > remote::MAX_READ {
+                    return Err(ErrorKind::FileTooLarge.into());
+                }
                 left = left.checked_sub(n).ok_or(ErrorKind::FileTooLarge)?;
                 Ok((obj, 0, n))
             })
@@ -407,6 +429,9 @@ impl VectorBackend for SeaweedFs {
         mode: api::RemoveMode,
         options: RemoveOptions,
     ) -> EachResult<()> {
+        if !objs.is_empty() {
+            self.require_writable()?;
+        }
         let saved = self.cache.take();
         let result = helpers::remove_paths_with_options_impl_default(self, objs, mode, options);
         self.cache = saved;

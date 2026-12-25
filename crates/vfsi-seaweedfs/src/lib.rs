@@ -6,7 +6,7 @@
 //! ```no_run
 //! use vfsi_seaweedfs::{SeaweedFs, VfsiExt};
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let fs = SeaweedFs::connect("127.0.0.1:18888")?;
+//! let fs = SeaweedFs::builder("127.0.0.1:18888").read_only().connect()?;
 //! let contents = fs.vread(&["docs/title", "docs/body"])?;
 //! # Ok(())
 //! # }
@@ -40,6 +40,7 @@ use vfsi_sync::{
 
 /// Backend wrapped by [FsClient]. Each connection owns a distinct handle table.
 pub struct SeaweedFs {
+    read_only: bool,
     remote: Remote,
     driver: Driver,
     cache: Option<Cache>,
@@ -59,11 +60,20 @@ struct Handle {
 
 /// Configure a filer connection. Absolute and relative paths start at the selected root.
 pub struct Builder {
+    read_only: bool,
     address: String,
     cache: Option<Cache>,
     root: PathBuf,
 }
 impl Builder {
+    /// Reject write opens and filesystem mutations locally, including on clones.
+    /// This client-side guard does not change the server's access controls.
+    /// Read-only connections do not require rename support.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
     /// Reuse path metadata, complete reads and single-page listings for up to
     /// `ttl`. The byte budget covers file payloads and estimated metadata.
     /// Zero for either argument disables caching (the default). Other clients'
@@ -81,12 +91,13 @@ impl Builder {
     pub fn connect(self) -> IoResult<Client> {
         let root = normalize(Path::new("/"), &self.root)?;
         let driver = Driver::new()?;
-        let remote = driver.run(Remote::connect(self.address))?;
+        let remote = driver.run(Remote::connect(self.address, self.read_only))?;
         let directory = driver.run(remote.object(&root))?;
         if !directory.entry.is_directory {
             return Err(ErrorKind::NotADirectory.into());
         }
         Ok(FsClient::new(SeaweedFs {
+            read_only: self.read_only,
             remote,
             driver,
             cache: self.cache,
@@ -168,6 +179,7 @@ impl SeaweedFs {
     /// Address is the filer gRPC endpoint, usually `host:18888`.
     pub fn builder(address: impl Into<String>) -> Builder {
         Builder {
+            read_only: false,
             address: address.into(),
             cache: None,
             root: "/".into(),
@@ -193,7 +205,14 @@ impl SeaweedFs {
             _ => self.path(file.path().ok_or_else(unsupported)?),
         }
     }
+    fn require_writable(&self) -> IoResult<()> {
+        if self.read_only {
+            return Err(IoError::from_raw_os_error(libc::EROFS));
+        }
+        Ok(())
+    }
     fn mutable_path(&self, p: &Path) -> IoResult<String> {
+        self.require_writable()?;
         let path = self.path(p)?;
         if Path::new(&path) == self.root {
             return Err(ErrorKind::PermissionDenied.into());
