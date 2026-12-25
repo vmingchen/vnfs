@@ -17,10 +17,7 @@ pub fn check<C: Vfsi>(fs: &C, other: &C, namespace: &impl Vfsi, verify: &impl Vf
             vnfs::directory::CreateDirOp::new("/outside", 0o755),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-        })
+        .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 3).map(|_| ()))
         .unwrap();
     namespace.write("/a/file", b"original").unwrap();
     namespace.write("/b/file", b"second").unwrap();

@@ -67,8 +67,7 @@ impl BenchmarkFs {
                     })
                     .collect();
                 let results = fs.vwrite_impl(&operations).and_then(|outcomes| {
-                    let count = outcomes.len();
-                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), operations.len())
                         .map_err(vfsi_core::IndexedError::into_cause)
                 })?;
                 if results.len() != paths.len()
@@ -103,8 +102,7 @@ impl BenchmarkFs {
                     .collect();
                 fs.vread_impl(&operations)
                     .and_then(|outcomes| {
-                        let count = outcomes.len();
-                        vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                        vfsi_sync::internal::collect_vec_result(Ok(outcomes), operations.len())
                             .map_err(vfsi_core::IndexedError::into_cause)
                     })?
                     .into_iter()

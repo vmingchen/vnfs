@@ -172,11 +172,10 @@ impl<F: HandleBackend> std::ops::DerefMut for BackendGuard<'_, F> {
 }
 impl<F: HandleBackend> BackendGuard<'_, F> {
     pub(super) fn drain_cleanup(&mut self) -> IoResult<()> {
-        let outcomes = self.drain_cleanup_outcomes();
-        let count = outcomes.len();
-        vfsi_core::internal::collect_vec_result(Ok(outcomes), count)
-            .map_err(vfsi_core::IndexedError::into_cause)
-            .map(|_| ())
+        self.drain_cleanup_outcomes()
+            .into_iter()
+            .collect::<Result<(), _>>()
+            .map_err(vfsi_core::OpError::into_cause)
     }
 
     pub(super) fn drain_cleanup_outcomes(&mut self) -> Vec<vfsi_core::OpResult<()>> {

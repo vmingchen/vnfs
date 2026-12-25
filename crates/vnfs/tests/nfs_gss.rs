@@ -63,16 +63,14 @@ fn supported_rpcsec_gss_protection_levels_access_the_export() {
         .with_creation()
         .with_truncate()]))
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1)
                     .map_err(vfsi_core::IndexedError::into_cause)
             })
             .unwrap_or_else(|error| panic!("write using {name}: {error}"));
         let result = fs
             .vread_impl(&[ReadOp::from_path(&path, VfOffset::At(0), payload.len())])
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1)
                     .map_err(vfsi_core::IndexedError::into_cause)
             })
             .unwrap_or_else(|error| panic!("read using {name}: {error}"));
@@ -134,8 +132,7 @@ fn renewable_ticket_allows_reconnect_after_ticket_expiry() {
     .with_creation()
     .with_truncate()]))
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+            vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1)
                 .map_err(vfsi_core::IndexedError::into_cause)
         })
         .expect("initial authenticated write");
@@ -166,8 +163,7 @@ fn renewable_ticket_allows_reconnect_after_ticket_expiry() {
     let read = fs
         .vread_impl(&[ReadOp::from_path(&path, VfOffset::At(0), payload.len())])
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+            vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1)
                 .map_err(vfsi_core::IndexedError::into_cause)
         })
         .expect("read after GSS reconnect");

@@ -1431,8 +1431,7 @@ mod tests {
                 ReadOp::at(vfsi_core::FileOperand::from_fd(i32::MAX), 0, 1),
             ])
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2)
                     .map_err(vfsi_core::IndexedError::into_cause)
             })
             .unwrap_err();
@@ -2041,8 +2040,7 @@ mod tests {
                     },
                 ])
                 .and_then(|outcomes| {
-                    let count = outcomes.len();
-                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2)
                         .map_err(vfsi_core::IndexedError::into_cause)
                 })
                 .unwrap();
@@ -2082,8 +2080,7 @@ mod tests {
             let result = fs
                 .vread_impl(&[ReadOp::new(file.clone(), VfOffset::Cur, 10)])
                 .and_then(|outcomes| {
-                    let count = outcomes.len();
-                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1)
                         .map_err(vfsi_core::IndexedError::into_cause)
                 })
                 .unwrap()
@@ -2105,8 +2102,7 @@ mod tests {
                     &mut [&mut buffer],
                 )
                 .and_then(|outcomes| {
-                    let count = outcomes.len();
-                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1)
                         .map_err(vfsi_core::IndexedError::into_cause)
                 })
                 .unwrap()
@@ -2121,8 +2117,7 @@ mod tests {
                 let result = fs
                     .vread_impl(&[ReadOp::at(file.clone(), 10, length)])
                     .and_then(|outcomes| {
-                        let count = outcomes.len();
-                        vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                        vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1)
                             .map_err(vfsi_core::IndexedError::into_cause)
                     })
                     .unwrap()
@@ -2133,8 +2128,7 @@ mod tests {
                 let result = fs
                     .vread_into_impl(&[ReadOp::at(file.clone(), 10, length)], &mut [&mut buffer])
                     .and_then(|outcomes| {
-                        let count = outcomes.len();
-                        vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                        vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1)
                             .map_err(vfsi_core::IndexedError::into_cause)
                     })
                     .unwrap()
@@ -2263,8 +2257,7 @@ mod tests {
         let results = fs
             .vread_impl(&[read.clone(), read])
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2)
                     .map_err(vfsi_core::IndexedError::into_cause)
             })
             .unwrap();
@@ -2278,8 +2271,7 @@ mod tests {
         };
         fs.vread_impl(&[positional])
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1)
                     .map_err(vfsi_core::IndexedError::into_cause)
             })
             .unwrap();
@@ -2298,8 +2290,7 @@ mod tests {
         let results = fs
             .vwrite_impl(&[WriteOp::new(&append, VfOffset::At(0), b"xy".as_slice())])
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1)
                     .map_err(vfsi_core::IndexedError::into_cause)
             })
             .unwrap();

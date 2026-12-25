@@ -2557,8 +2557,8 @@ impl NfsClient {
         offsets: Vec<u64>,
         datas: Vec<Vec<u8>>,
     ) -> PyResult<Vec<usize>> {
+        let count = fds.len();
         let outcomes = self.vector_writes(py, fds, Some(offsets), datas)?;
-        let count = outcomes.len();
         vfsi_core::internal::collect_vec_result(Ok(outcomes), count)
             .map(|writes| {
                 writes

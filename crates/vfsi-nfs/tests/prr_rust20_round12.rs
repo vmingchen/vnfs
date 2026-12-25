@@ -61,8 +61,7 @@ fn chained(hardlink: bool, missing_intermediate: bool) {
         fs.vhardlink_impl(&[Path::new(&b)], &[Path::new(&alias)])
             .map_err(vfsi_core::IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+                vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ())
             })
             .unwrap();
     }
@@ -559,8 +558,7 @@ fn fanout(hardlink: bool) {
         fs.vhardlink_impl(&[Path::new(&a)], &[Path::new(&alias)])
             .map_err(vfsi_core::IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+                vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ())
             })
             .unwrap();
     }

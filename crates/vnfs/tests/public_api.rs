@@ -1202,10 +1202,7 @@ fn complete_writes_order_hardlinks_and_renamed_open_instances() {
             second.write_request_at(2, b"BBBB"),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
         assert_eq!(fs.read("/alias").unwrap(), b"AABBBB");
     }

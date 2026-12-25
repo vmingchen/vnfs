@@ -777,8 +777,7 @@ fn vector_walk_budgets_count_entries_not_listing_containers() {
         crate::CreateDirOp::new("/b", 0o777),
     ])
     .and_then(|outcomes| {
-        let count = outcomes.len();
-        vfsi_core::internal::collect_vec_result(Ok(outcomes), count)
+        vfsi_core::internal::collect_vec_result(Ok(outcomes), 2)
             .map(|_| ())
             .map_err(vfsi_core::IndexedError::into_cause)
     })
@@ -846,8 +845,7 @@ fn vector_walk_visitors_charge_root_paths_once_and_honor_cancellation() {
         crate::CreateDirOp::new("/b", 0o777),
     ])
     .and_then(|outcomes| {
-        let count = outcomes.len();
-        vfsi_core::internal::collect_vec_result(Ok(outcomes), count)
+        vfsi_core::internal::collect_vec_result(Ok(outcomes), 2)
             .map(|_| ())
             .map_err(vfsi_core::IndexedError::into_cause)
     })

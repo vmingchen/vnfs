@@ -63,8 +63,7 @@ fn mixed_append(mode: &str) {
             let results = fs
                 .vwrite_impl(&vfsi_sync::test_support::borrow_writes(&requests))
                 .and_then(|outcomes| {
-                    let count = outcomes.len();
-                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), requests.len())
                         .map_err(vfsi_core::IndexedError::into_cause)
                 })
                 .unwrap();
@@ -726,8 +725,7 @@ fn ordinary_mixed_vectors_keep_one_merged_compound() {
     let result = fs
         .vwrite_impl(&vfsi_sync::test_support::borrow_writes(&requests))
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+            vfsi_sync::internal::collect_vec_result(Ok(outcomes), requests.len())
                 .map_err(vfsi_core::IndexedError::into_cause)
         })
         .unwrap();
@@ -778,8 +776,7 @@ fn mixed_append_queries_size_only_once_per_independent_descriptor() {
         let _ = vfsi_nfs::compound::thread_compound_stats();
         fs.vwrite_impl(&vfsi_sync::test_support::borrow_writes(&requests))
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), requests.len())
                     .map_err(vfsi_core::IndexedError::into_cause)
             })
             .unwrap();
@@ -941,8 +938,7 @@ fn mixed_append_respects_later_path_truncation_boundaries() {
                 if alias {
                     fs.vhardlink_impl(&[Path::new(&first)], &[Path::new(&link)])
                         .and_then(|outcomes| {
-                            let count = outcomes.len();
-                            vfsi_core::internal::collect_vec_result(Ok(outcomes), count)
+                            vfsi_core::internal::collect_vec_result(Ok(outcomes), 1)
                                 .map(|_| ())
                                 .map_err(vfsi_core::IndexedError::into_cause)
                         })
@@ -962,8 +958,7 @@ fn mixed_append_respects_later_path_truncation_boundaries() {
                 }
                 fs.vwrite_impl(&vfsi_sync::test_support::borrow_writes(&requests))
                     .and_then(|outcomes| {
-                        let count = outcomes.len();
-                        vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                        vfsi_sync::internal::collect_vec_result(Ok(outcomes), requests.len())
                             .map_err(vfsi_core::IndexedError::into_cause)
                     })
                     .unwrap();

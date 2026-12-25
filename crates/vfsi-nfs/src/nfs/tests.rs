@@ -1568,10 +1568,7 @@ fn live_path_write_close_failure_never_replays_data_and_retains_cleanup_owner() 
                 .with_creation()
                 .with_truncate()])
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
             .unwrap();
         let stats = crate::compound::thread_compound_stats();
         assert_eq!(written[0].bytes_written, b"written-once".len());
@@ -1650,10 +1647,7 @@ fn live_path_close_recovery_resumes_only_unwritten_bytes_and_preserves_later_fla
                     .with_truncate(),
             ])
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
             .unwrap();
         let stats = crate::compound::thread_compound_stats();
         assert_eq!(written.len(), 2);
@@ -1715,10 +1709,7 @@ fn live_path_write_minimal_budget_preserves_cleanup_and_completes_without_replay
             .with_creation()
             .with_truncate()])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     let stats = crate::compound::thread_compound_stats();
     assert_eq!(stats.0, 2, "one WRITE compound and one close-only compound");
@@ -1777,8 +1768,7 @@ fn live_readlink_retains_other_parent_cohorts_after_lookup_reply_loss() {
     fs.vsymlink_impl(&targets, &refs)
         .map_err(vfsi_core::IndexedError::unattributed)
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+            vfsi_core::internal::collect_vec_result(Ok(outcomes), targets.len()).map(|_| ())
         })
         .unwrap();
     let bad = refs[0].join(".");

@@ -1321,8 +1321,7 @@ mod tests {
             .vwrite_impl(&borrow_writes(&writes))
             .map_err(vfsi_core::IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), writes.len())
             })
             .unwrap();
         let mut attrs: Vec<_> = [

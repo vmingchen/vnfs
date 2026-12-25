@@ -68,10 +68,7 @@ fn client_policy_applies_to_scalar_vector_and_into_reads_before_dispatch() {
         client
             .vread_native(&[file.read_request_at(0, 4)])
             .map_err(IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| { vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1) })
             .is_err()
     );
     let mut buffer = [0; 4];
@@ -79,20 +76,14 @@ fn client_policy_applies_to_scalar_vector_and_into_reads_before_dispatch() {
         client
             .vread_into_native(&mut [file.read_request_at_into(0, &mut buffer)])
             .map_err(IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| { vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1) })
             .is_err()
     );
     assert_eq!(read_calls.load(Ordering::SeqCst), before);
     let result = client
         .vread_into_with_limit_native(&mut [file.read_request_at_into(0, &mut buffer)], 4)
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     assert_eq!(result[0].bytes_read, 4);
     assert_eq!(&buffer, b"abcd");
@@ -102,10 +93,7 @@ fn client_policy_applies_to_scalar_vector_and_into_reads_before_dispatch() {
         client
             .vread_into_with_limit_native(&mut [file.read_request_at_into(0, &mut buffer)], 3)
             .map_err(IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| { vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1) })
             .is_err()
     );
     assert_eq!(read_calls.load(Ordering::SeqCst), before);
@@ -847,10 +835,7 @@ fn shared_write_operations_keep_storage_borrowed_through_dynamic_vector_dispatch
     let results = backend
         .vwrite_impl(&writes)
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), writes.len()))
         .unwrap();
     assert_eq!(results.len(), 2);
     assert_eq!(results[0].file, *storage[0].file());
@@ -912,10 +897,7 @@ fn consolidated_write_dispatch_retries_only_successful_short_writes_without_copy
         let result = client
             .vwrite_all_native(&ops)
             .map_err(IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            });
+            .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), ops.len()));
         let calls = calls.lock().unwrap();
         if let Some((index, transport)) = expected {
             let actual = result.unwrap_err();
@@ -1763,8 +1745,7 @@ fn shared_workflows_keep_dynamic_backend_overrides_reachable() {
             .vread_all_impl(&files)
             .map_err(IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), files.len())
             })
             .unwrap(),
         [b"override".to_vec()]
@@ -1876,10 +1857,7 @@ fn minimal_backend_defaults_are_object_safe_bounded_and_terminate() {
             vfsi_sync::ReadAllOptions::new().with_max_total_bytes(6),
         )
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), files.len()))
         .unwrap();
     assert_eq!(data, [b"abcdef".to_vec()]);
     assert_eq!(
@@ -1890,8 +1868,7 @@ fn minimal_backend_defaults_are_object_safe_bounded_and_terminate() {
             )
             .map_err(IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), files.len())
             })
             .unwrap_err()
             .cause()
@@ -1914,10 +1891,7 @@ fn minimal_backend_defaults_are_object_safe_bounded_and_terminate() {
     let result = backend
         .vread_into_impl(&[ReadOp::at(files[0].clone(), 2, 3)], &mut [&mut buffer])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     assert_eq!(buffer, *b"cde");
     assert_eq!(result[0].bytes_read, 3);
@@ -1961,10 +1935,7 @@ fn minimal_backend_defaults_are_object_safe_bounded_and_terminate() {
         backend
             .vwrite_impl(&[WriteOp::new(&files[0], VfOffset::At(0), b"x")])
             .map_err(IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| { vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1) })
             .unwrap_err()
             .cause()
             .kind(),
@@ -2608,10 +2579,7 @@ fn readv_and_writev_reject_wrong_result_counts() {
             files[1].read_request_at(0, 1),
         ])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap_err();
     assert!(vfsi_core::transport_kind(read_error.cause()).is_some());
     assert_eq!(read_error.index(), Some(1));
@@ -2622,10 +2590,7 @@ fn readv_and_writev_reject_wrong_result_counts() {
             files[1].write_request_at(0, b"b"),
         ])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap_err();
     assert!(vfsi_core::transport_kind(write_error.cause()).is_some());
     assert_eq!(write_error.index(), Some(1));
@@ -2645,10 +2610,7 @@ fn owned_vector_reads_reject_oversized_batches_before_backend_io() {
     let error = client
         .vread_with_limit_native(&[file.read_request_at(0, 3), file.read_request_at(3, 3)], 5)
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap_err();
     assert_eq!(error.index(), None);
     assert_eq!(
@@ -2664,10 +2626,7 @@ fn owned_vector_reads_reject_oversized_batches_before_backend_io() {
     let error = client
         .vread_native(&[file.read_request_at(0, vfsi_sync::DEFAULT_READV_MAX_TOTAL_BYTES + 1)])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap_err();
     assert_eq!(
         vfsi_core::internal::errors::to_errno(error.cause()) as u32,
@@ -2678,10 +2637,7 @@ fn owned_vector_reads_reject_oversized_batches_before_backend_io() {
     let results = client
         .vread_with_limit_native(&[file.read_request_at(0, 3)], 3)
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     assert_eq!(results[0].data, b"abc");
 }
@@ -2704,10 +2660,7 @@ fn write_allv_dependency_schedule_visits_requests_only_when_ready() {
             *request
         })
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), requests.len()))
         .unwrap();
     assert!(results.iter().all(|result| result.bytes_written == 1));
     let calls = calls.lock().unwrap();
@@ -2749,10 +2702,7 @@ fn write_allv_dependency_schedule_orders_newly_ready_and_partial_requests() {
     let results = client
         .vwrite_all_native(&requests)
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), requests.len()))
         .unwrap();
     assert_eq!(
         results
@@ -2805,10 +2755,7 @@ fn write_allv_dependency_schedule_treats_validated_empty_requests_as_complete() 
             file.write_request_at(20, independent),
         ])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 6))
         .unwrap();
     assert_eq!(
         results
@@ -2834,10 +2781,7 @@ fn write_allv_dependency_schedule_treats_validated_empty_requests_as_complete() 
             append.write_request_at(7, b""),
         ])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
     assert_eq!(
         results
@@ -2952,8 +2896,7 @@ fn write_allv_dependency_schedule_matches_reference_waves() {
             .vwrite_all_native(&requests)
             .map_err(IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), requests.len())
             })
             .unwrap();
         for (result, &(_, append, offset, length)) in results.iter().zip(&specifications) {
@@ -3051,10 +2994,7 @@ fn write_allv_retries_short_writes_in_vector_waves() {
             file.write_request_at(10, b"VWXYZ"),
         ])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
     assert_eq!(
         results
@@ -3086,10 +3026,7 @@ fn write_allv_preserves_order_for_overlapping_short_writes() {
             file.write_request_at(2, b"BBBB"),
         ])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
     assert_eq!(
         results
@@ -3118,10 +3055,7 @@ fn write_allv_waits_for_every_earlier_overlapping_request() {
             file.write_request_at(4, b"CCCC"),
         ])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 3))
         .unwrap();
     drop(file);
     assert_eq!(client.into_inner().unwrap().data, b"AAAACCCC");
@@ -3139,10 +3073,7 @@ fn write_allv_rejects_zero_progress() {
     let error = client
         .vwrite_all_native(&[file.write_request_at(0, b"data")])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap_err();
     assert_eq!(
         vfsi_core::internal::errors::to_errno(error.cause()) as u32,
@@ -3171,10 +3102,7 @@ fn strict_write_all_collection_does_not_suppress_a_healthy_sibling() {
             foreign_file.write_request_at(0, b"invalid"),
         ])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(write_calls.load(Ordering::SeqCst), 1);
@@ -3203,10 +3131,7 @@ fn vector_results_must_match_their_requests_and_io_limits() {
         let error = client
             .vread_native(&[file.read_request_at(0, 1)])
             .map_err(IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
             .unwrap_err();
         assert!(vfsi_core::transport_kind(error.cause()).is_some());
         assert_eq!(error.index(), Some(0));
@@ -3227,10 +3152,7 @@ fn vector_results_must_match_their_requests_and_io_limits() {
     let error = client
         .vwrite_native(&[file.write_request_at(0, b"x")])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap_err();
     assert!(vfsi_core::transport_kind(error.cause()).is_some());
     assert_eq!(error.index(), Some(0));
@@ -3354,10 +3276,7 @@ fn stream_callback_errors_keep_nested_operation_indices_and_close_the_stream() {
     let expected = client
         .vread_native(&nested)
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), nested.len()))
         .unwrap_err();
     assert_eq!(expected.index(), Some(2));
     assert_eq!(
@@ -3377,8 +3296,7 @@ fn stream_callback_errors_keep_nested_operation_indices_and_close_the_stream() {
                         .vread_native(&nested)
                         .map_err(IndexedError::unattributed)
                         .and_then(|outcomes| {
-                            let count = outcomes.len();
-                            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                            vfsi_sync::internal::collect_vec_result(Ok(outcomes), nested.len())
                         })
                         .map_err(IndexedError::into_cause)?;
                 }
@@ -3971,10 +3889,7 @@ fn native_read_into_dispatches_without_owned_read_results() {
             file.read_request_at_into(3, &mut second),
         ])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
     assert_eq!(
         lengths
@@ -4059,10 +3974,7 @@ fn native_read_into_rejects_malformed_backend_results() {
     let error = client
         .vread_into_native(&mut [file.read_request_at_into(0, &mut buffer)])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap_err();
     assert!(vfsi_core::transport_kind(error.cause()).is_some());
     assert_eq!(error.index(), Some(0));
@@ -4079,10 +3991,7 @@ fn native_read_into_rejects_malformed_backend_results() {
     let error = client
         .vread_into_native(&mut [file.read_request_at_into(0, &mut buffer)])
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap_err();
     assert!(vfsi_core::transport_kind(error.cause()).is_some());
     assert_eq!(error.index(), Some(0));
@@ -4965,8 +4874,7 @@ fn write_allv_orders_aliases_and_unknown_objects_across_short_writes() {
             .vwrite_all_native(&requests)
             .map_err(IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), requests.len())
             })
             .unwrap();
         let waves = calls.lock().unwrap();
@@ -5013,8 +4921,7 @@ fn indexed_write_frontier_stops_at_late_short_write_failure_without_replay() {
             .vwrite_all_native(&requests)
             .map_err(IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), requests.len())
             })
             .unwrap_err();
         assert_eq!(
@@ -5120,10 +5027,7 @@ fn projected_io_errors_allow_client_reentry() {
             request
         })
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), reads.len()))
         .unwrap_err();
     assert_eq!(error.index(), None);
     assert_eq!(error.cause().kind(), std::io::ErrorKind::Unsupported);
@@ -5137,10 +5041,7 @@ fn projected_io_errors_allow_client_reentry() {
             *request
         })
         .map_err(IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), writes.len()))
         .unwrap_err();
     assert_eq!(
         vfsi_core::internal::errors::to_errno(error.cause()) as u32,
@@ -5184,8 +5085,7 @@ fn complete_write_projection_can_reenter_during_alias_planning() {
             })
             .map_err(IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), writes.len())
             })
             .unwrap();
         assert!(results.iter().all(|result| result.bytes_written == 3));
@@ -5277,8 +5177,7 @@ fn generic_path_conversion_can_reenter_namespace_operations() {
         fs.vmkdir_ops_each(&[vfsi_core::api::CreateDirOp::new(path("/dir"), 0o777)])
             .map_err(IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+                vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ())
             })
             .is_err()
     );
@@ -5289,10 +5188,7 @@ fn generic_path_conversion_can_reenter_namespace_operations() {
     assert!(
         fs.read_files_native(&[path("/file")], Default::default())
             .map_err(IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| { vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1) })
             .is_err()
     );
     assert!(fs.ensure_empty_dir(path("/dir")).is_err());
@@ -5429,8 +5325,7 @@ fn mapped_io_projects_each_operand_once_on_success_and_invalid_replies() {
             })
             .map_err(IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), reads.len())
             });
         assert_eq!(calls.get(), 2);
         if invalid_reply {
@@ -5451,8 +5346,7 @@ fn mapped_io_projects_each_operand_once_on_success_and_invalid_replies() {
             })
             .map_err(IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), writes.len())
             });
         assert_eq!(calls.get(), 2);
         if invalid_reply {

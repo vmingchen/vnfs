@@ -136,10 +136,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
     let wr = &fs
         .vwrite_impl(&borrow_writes(&[w]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            crate::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
         .expect("writev")[0];
     assert_eq!(wr.bytes_written, payload.len());
     let error = fs
@@ -150,10 +147,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
     let r = &fs
         .vread_impl(&[ReadOp::from_path(&f, VfOffset::At(0), payload.len())])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            crate::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
         .expect("readv")[0];
     assert_eq!(r.data, payload);
     // eof is the backend's EOF signal: NFS reports it for an exact-to-EOF
@@ -168,10 +162,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
         WriteOp::at(FileOperand::from_path(&whole_b), 0, b"def".to_vec()).with_creation(),
     ]))
     .map_err(vfsi_core::IndexedError::unattributed)
-    .and_then(|outcomes| {
-        let count = outcomes.len();
-        crate::internal::collect_vec_result(Ok(outcomes), count)
-    })
+    .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 2))
     .unwrap();
     let whole_files = [
         FileOperand::from_path(&whole_a),
@@ -184,10 +175,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
             ReadOp::at(whole_files[0].clone(), 0, 3),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            crate::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
     assert_eq!(ranges.len(), 2);
     for (result, (file, data)) in ranges
@@ -202,8 +190,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
         fs.vread_all_with_options_impl(&whole_files, ReadAllOptions::new().with_max_total_bytes(6))
             .map_err(vfsi_core::IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                crate::internal::collect_vec_result(Ok(outcomes), count)
+                crate::internal::collect_vec_result(Ok(outcomes), whole_files.len())
             })
             .unwrap(),
         [b"abc".to_vec(), b"def".to_vec()]
@@ -211,10 +198,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
     let error = fs
         .vread_all_with_options_impl(&whole_files, ReadAllOptions::new().with_max_total_bytes(5))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            crate::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), whole_files.len()))
         .unwrap_err();
     assert_eq!(
         (
@@ -265,10 +249,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
         )
         .with_creation()]))
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                crate::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
             .unwrap();
         let mut b = VfAttrs {
             file: FileOperand::from_path(&big),
@@ -323,19 +304,13 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
         b"hello".to_vec(),
     )]))
     .map_err(vfsi_core::IndexedError::unattributed)
-    .and_then(|outcomes| {
-        let count = outcomes.len();
-        crate::internal::collect_vec_result(Ok(outcomes), count)
-    })
+    .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
     .expect("writev fd");
     assert_eq!(fs.seek_raw_impl(&tf, 0, SeekFrom::Set).unwrap(), 0);
     let r = &fs
         .vread_impl(&[ReadOp::from_fd(tf.fd().unwrap(), VfOffset::Cur, 5)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            crate::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
         .expect("readv fd")[0];
     assert_eq!(r.data, b"hello");
     fs.close_impl(&tf).expect("close");
@@ -383,8 +358,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
         fs.vhardlink_impl(&[Path::new(&f)], &[Path::new(&hard)])
             .map_err(vfsi_core::IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+                vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ())
             })
             .expect("hardlinkv");
         assert_eq!(
@@ -515,10 +489,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            crate::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     fs.vwrite_impl(&borrow_writes(&[WriteOp::at(
         FileOperand::from_path(&long),
@@ -527,10 +498,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            crate::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     {
         let copy_pairs = &[ExtentPair::new(&short, 0, &long, 0, None)];
@@ -599,10 +567,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
                 1
             )])
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                crate::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| { crate::internal::collect_vec_result(Ok(outcomes), 1) })
             .unwrap_err()
             .cause()
         ) as u32,
@@ -619,10 +584,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
             ReadOp::at(FileOperand::from_path(&copy), 0, 2),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            crate::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
     assert_eq!(mixed[0].data.len(), 2);
     assert_eq!(mixed[1].data.len(), 2);
@@ -641,10 +603,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
             ReadOp::new(bad, VfOffset::At(0), 1),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            crate::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap_err();
     assert_eq!(
         (
@@ -666,8 +625,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
         )
         .map_err(vfsi_core::IndexedError::unattributed)
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+            vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ())
         })
         .is_err(),
         "hardlink of a missing source"
@@ -688,10 +646,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            crate::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     assert!(
         {
@@ -731,10 +686,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
     w = w.with_creation();
     fs.vwrite_impl(&borrow_writes(&[w]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            crate::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     if symlinks {
         fs.symlink_raw_impl(
@@ -821,10 +773,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
         b"ab".to_vec(),
     )]))
     .map_err(vfsi_core::IndexedError::unattributed)
-    .and_then(|outcomes| {
-        let count = outcomes.len();
-        crate::internal::collect_vec_result(Ok(outcomes), count)
-    })
+    .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
     .unwrap();
     fs.vwrite_impl(&borrow_writes(&[WriteOp::new(
         afd.clone(),
@@ -832,10 +781,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
         b"cd".to_vec(),
     )]))
     .map_err(vfsi_core::IndexedError::unattributed)
-    .and_then(|outcomes| {
-        let count = outcomes.len();
-        crate::internal::collect_vec_result(Ok(outcomes), count)
-    })
+    .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
     .unwrap();
     let got = fs
         .read_raw_impl(&FileOperand::from_path(&app), 0, 8)
@@ -850,10 +796,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
             b"e".to_vec(),
         )]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            crate::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     assert_eq!(w0[0].offset, 4, "append write reports the real offset");
     assert_eq!(fs.seek_raw_impl(&afd, 0, SeekFrom::Cur).unwrap(), 5);
@@ -876,10 +819,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
         )
         .with_creation()]))
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                crate::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
             .unwrap();
         let rel_name = std::path::Path::new(&dup_target)
             .file_name()
@@ -955,10 +895,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
         b"ar".to_vec(),
     )]))
     .map_err(vfsi_core::IndexedError::unattributed)
-    .and_then(|outcomes| {
-        let count = outcomes.len();
-        crate::internal::collect_vec_result(Ok(outcomes), count)
-    })
+    .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
     .unwrap();
     fs.close_impl(&f2).unwrap();
     assert_eq!(
@@ -981,10 +918,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
             )
             .with_creation()]))
                 .map_err(vfsi_core::IndexedError::unattributed)
-                .and_then(|outcomes| {
-                    let count = outcomes.len();
-                    crate::internal::collect_vec_result(Ok(outcomes), count)
-                })
+                .and_then(|outcomes| { crate::internal::collect_vec_result(Ok(outcomes), 1) })
                 .unwrap_err()
                 .cause()
         ) as u32,
@@ -1008,10 +942,7 @@ pub fn run_suite(fs: &mut impl VectorBackend, base: &str) {
         )
         .with_creation()]))
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                crate::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 1))
             .unwrap();
     }
     let mut sort = |_dir: &Path, attrs: &mut Vec<VfAttrs>| {
@@ -1130,8 +1061,7 @@ pub fn run_pruning_suite(
         )
         .map_err(vfsi_core::IndexedError::unattributed)
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+            vfsi_core::internal::collect_vec_result(Ok(outcomes), children.len()).map(|_| ())
         })
         .unwrap();
     fixture_fs
@@ -1298,10 +1228,7 @@ pub fn read_vector_outcomes<F: VectorBackend>(fs: &mut F, directory: &Path) {
             .with_truncate(),
     ]))
     .map_err(vfsi_core::IndexedError::unattributed)
-    .and_then(|outcomes| {
-        let count = outcomes.len();
-        crate::internal::collect_vec_result(Ok(outcomes), count)
-    })
+    .and_then(|outcomes| crate::internal::collect_vec_result(Ok(outcomes), 2))
     .unwrap();
     let outcomes = fs
         .vread_impl(&[

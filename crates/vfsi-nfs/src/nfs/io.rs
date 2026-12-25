@@ -3146,10 +3146,7 @@ mod descriptor_outcome_tests {
             .with_creation()
             .with_truncate()]))
                 .map_err(vfsi_core::IndexedError::unattributed)
-                .and_then(|outcomes| {
-                    let count = outcomes.len();
-                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-                })
+                .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
                 .unwrap();
             let file = fs
                 .open_raw_impl(Path::new(&path), libc::O_RDONLY, 0)
@@ -3270,16 +3267,12 @@ mod descriptor_outcome_tests {
                 .with_truncate(),
         ]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
         fs.vsymlink_impl(&[Path::new(&b)], &[Path::new(&link)])
             .map_err(vfsi_core::IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+                vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ())
             })
             .unwrap();
         let file = fs.open_raw_impl(Path::new(&a), libc::O_RDONLY, 0).unwrap();

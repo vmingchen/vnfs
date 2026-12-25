@@ -286,10 +286,7 @@ fn bulk_directory_creation_preserves_error_context_and_independent_successes() {
             vnfs::directory::CreateDirOp::new("/last", 0o777),
         ])
         .map_err(vnfs::error::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-        })
+        .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 3).map(|_| ()))
         .unwrap_err();
     assert_eq!(error.cause().kind(), ErrorKind::AlreadyExists);
     assert_eq!(error.index(), Some(1));
@@ -307,8 +304,7 @@ fn bulk_directory_creation_preserves_error_context_and_independent_successes() {
             ])
             .map_err(vnfs::error::IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+                vfsi_core::internal::collect_vec_result(Ok(outcomes), 2).map(|_| ())
             })
             .is_err()
     );
@@ -354,8 +350,7 @@ fn routed_client_supports_the_same_builder_and_directory_preflight() {
             ])
             .map_err(vnfs::error::IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+                vfsi_core::internal::collect_vec_result(Ok(outcomes), 2).map(|_| ())
             })
             .is_err()
     );

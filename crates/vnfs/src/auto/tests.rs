@@ -319,8 +319,7 @@ fn live_retained_directory_cursor_rechecks_filesystem_credentials() {
     remote
         .vmkdir_ops_each(&[crate::CreateDirOp::new(&path, 0o700)])
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count)
+            vfsi_core::internal::collect_vec_result(Ok(outcomes), 1)
                 .map(|_| ())
                 .map_err(vfsi_core::IndexedError::into_cause)
         })

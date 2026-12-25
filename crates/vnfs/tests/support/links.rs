@@ -25,8 +25,7 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
     fs.vmkdir_ops_each(&directories)
         .map_err(vfsi_core::IndexedError::unattributed)
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+            vfsi_core::internal::collect_vec_result(Ok(outcomes), directories.len()).map(|_| ())
         })
         .unwrap();
     let paths: Vec<_> = directories.iter().map(|op| op.path()).collect();
@@ -234,10 +233,7 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
             vnfs::directory::CreateDirOp::new(directories[0].path(), 0o755),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-        })
+        .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 2).map(|_| ()))
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(error.cause().kind(), std::io::ErrorKind::AlreadyExists);
@@ -252,10 +248,7 @@ pub fn check_links_and_modes(fs: &impl Vfsi, directory: &str) {
             vnfs::directory::CreateDirOp::new(&duplicate, 0o755),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-        })
+        .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 2).map(|_| ()))
         .unwrap_err();
     assert_eq!(error.index(), Some(1));
     assert_eq!(

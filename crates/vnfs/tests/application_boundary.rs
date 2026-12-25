@@ -129,10 +129,7 @@ fn stream_bookkeeping_allocations_do_not_scale_with_rounds() {
                 backend
                     .vread_impl(&[vfsi_sync::ReadOp::at(file.clone(), offset as u64, 1)])
                     .map_err(vfsi_core::IndexedError::unattributed)
-                    .and_then(|outcomes| {
-                        let count = outcomes.len();
-                        vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-                    })
+                    .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
                     .unwrap();
             }
         });
@@ -172,8 +169,7 @@ fn owned_collection_saves_only_right_sized_small_output_allocations() {
             helpers::vread_all_with_options_impl_default(&mut backend, &files, options)
                 .map_err(vfsi_core::IndexedError::unattributed)
                 .and_then(|outcomes| {
-                    let count = outcomes.len();
-                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), files.len())
                 })
                 .unwrap()
         });
@@ -185,10 +181,7 @@ fn owned_collection_saves_only_right_sized_small_output_allocations() {
                 std::num::NonZeroUsize::new(1).unwrap(),
             )
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), files.len()))
             .unwrap()
         });
         assert_eq!(owned, borrowed);

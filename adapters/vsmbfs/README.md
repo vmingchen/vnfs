@@ -12,14 +12,14 @@ import os
 import fsspec
 import vsmbfs
 
-fs = fsspec.filesystem(
+with fsspec.filesystem(
     "vsmbfs",
     host="files.example",
     share="data",
     username=os.environ["SMB_USER"],
     password=os.environ["SMB_PASSWORD"],
-)
-files = fs.cat(["/reports/january.csv", "/reports/february.csv"])
+) as fs:
+    files = fs.cat(["/reports/january.csv", "/reports/february.csv"])
 for path, data in files.items():
     print(path, len(data))
 ```

@@ -574,19 +574,13 @@ fn read_allv_default_rejects_more_than_sixteen_mibibytes() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
 
     let error = fs
         .vread_all_impl(&[path])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap_err();
     assert_eq!(error.index(), Some(0));
     assert_eq!(test_native_code(error.cause()), libc::EFBIG as u32);
@@ -610,10 +604,7 @@ fn dummy_errors_on_missing_file() {
     let res = fs
         .vread_impl(&[ReadOp::from_path("/data/missing", VfOffset::At(0), 8)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        });
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1));
     match res {
         Err(e) => {
             assert_eq!(e.index(), Some(0));
@@ -662,10 +653,7 @@ fn non_utf8_filenames_roundtrip() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     let listed = fs
         .listdir_impl(Path::new("/"), vfsi_sync::AttrMask::stat(), 0, false)
@@ -682,10 +670,7 @@ fn non_utf8_filenames_roundtrip() {
     let r = &fs
         .vread_impl(&[ReadOp::from_os_path(&path, VfOffset::At(0), 4)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap()[0];
     assert_eq!(r.data, b"data");
 }
@@ -720,10 +705,7 @@ fn rm_contents_keeps_the_directory() {
         )
         .with_creation()]))
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
             .unwrap();
     }
     fs.remove_dir_contents_path_impl(Path::new("/keep"))
@@ -753,10 +735,7 @@ fn rm_contents_rejects_a_symlink_to_a_directory() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     fs.symlink_raw_impl(Path::new("target"), Path::new("link"))
         .unwrap();
@@ -779,10 +758,7 @@ fn recursive_rm_removes_a_symlink_not_its_target() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     fs.symlink_raw_impl(Path::new("target"), Path::new("link"))
         .unwrap();
@@ -819,10 +795,7 @@ fn ensure_empty_dir_creates_empties_and_rejects_files() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     fs.ensure_empty_dir_impl(Path::new("/full")).unwrap();
     assert!(
@@ -838,10 +811,7 @@ fn ensure_empty_dir_creates_empties_and_rejects_files() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     assert!(fs.ensure_empty_dir_impl(Path::new("/afile")).is_err());
     assert!(fs.exists_impl(Path::new("/afile")).unwrap());
@@ -859,10 +829,7 @@ fn open_dir_handle_empties_contents() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     fs.vwrite_impl(&borrow_writes(&[vfsi_sync::WriteOp::from_path(
         "/d/sub/b",
@@ -871,10 +838,7 @@ fn open_dir_handle_empties_contents() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
 
     let handle = fs.open_dir_impl(Path::new("/d")).unwrap();
@@ -942,10 +906,7 @@ fn generic_remover_rejects_options_it_cannot_honor() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     let handle = fs.open_dir_impl(Path::new("/d")).unwrap();
     for options in [
@@ -1094,18 +1055,12 @@ fn owned_client_supports_multiple_live_files_and_typed_requests() {
             second.write_request_at(0, b"two"),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
     let read_results = client
         .vread_native(&[first.read_request_at(0, 3), second.read_request_at(0, 3)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
     assert_eq!(read_results[0].data, b"one");
     assert_eq!(read_results[1].data, b"two");
@@ -1117,10 +1072,7 @@ fn owned_client_supports_multiple_live_files_and_typed_requests() {
             second.read_request_at_into(0, &mut two_buffer),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
     assert_eq!(
         lengths
@@ -1137,10 +1089,7 @@ fn owned_client_supports_multiple_live_files_and_typed_requests() {
         (other_client
             .vread_native(&[first.read_request_at(0, 1)])
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| { vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1) })
             .unwrap_err()
             .cause())
         .kind(),
@@ -1325,10 +1274,7 @@ fn native_vector_operations_are_composable() {
             files[1].write_request_at(0, b"two"),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
     assert_eq!(writes.len(), 2);
 
@@ -1338,10 +1284,7 @@ fn native_vector_operations_are_composable() {
             files[1].read_request_at(0, 3),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
     let values = reads;
     assert_eq!(values[0].data, b"one");
@@ -1456,10 +1399,7 @@ fn openv_cleanup_fault_does_not_mask_primary_error_or_leak_handles() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     let script = Arc::new(FaultScript::one(
         OpenFaultPoint::BeforeCleanup { index: 0 },
@@ -1497,10 +1437,7 @@ fn recursive_remove_propagates_type_lookup_failure_without_unlinking() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     let script = Arc::new(FaultScript::one(
         OpenFaultPoint::BeforeRemoveType { index: 0 },
@@ -1567,10 +1504,7 @@ fn strict_collection_selects_failure_without_rollback_or_prefix_guarantee() {
         vfsi_sync::WriteOp::from_path("/third", VfOffset::At(0), Vec::new()).with_creation(),
     ]))
     .map_err(vfsi_core::IndexedError::unattributed)
-    .and_then(|outcomes| {
-        let count = outcomes.len();
-        vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-    })
+    .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
     .unwrap();
     let error = {
         let remove_files = &[
@@ -1635,10 +1569,7 @@ fn allocating_directory_apis_enforce_entry_path_and_depth_limits() {
         WriteOp::from_path("/tree/two", VfOffset::At(0), Vec::new()).with_creation(),
     ]))
     .map_err(vfsi_core::IndexedError::unattributed)
-    .and_then(|outcomes| {
-        let count = outcomes.len();
-        vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-    })
+    .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
     .unwrap();
 
     let error = fs

@@ -44,10 +44,7 @@ fn reject_final_symlink(target_exists: bool, looping: bool) {
         &[Path::new(&link)],
     )
     .map_err(vfsi_core::IndexedError::unattributed)
-    .and_then(|outcomes| {
-        let count = outcomes.len();
-        vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-    })
+    .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ()))
     .unwrap();
     #[cfg(feature = "test-faults")]
     let _ = vfsi_nfs::compound::thread_compound_stats();
@@ -126,10 +123,7 @@ fn ordinary_create_still_follows_dangling_final_symlink() {
     fs.ensure_dir_impl(Path::new(&root), 0o755).unwrap();
     fs.vsymlink_impl(&[Path::new("target")], &[Path::new(&link)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-        })
+        .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ()))
         .unwrap();
     let file = fs
         .open_raw_impl(Path::new(&link), libc::O_CREAT | libc::O_WRONLY, 0o640)
@@ -167,10 +161,7 @@ fn exclusive_create_still_follows_intermediate_symlink() {
     fs.ensure_dir_impl(Path::new(&dir), 0o755).unwrap();
     fs.vsymlink_impl(&[Path::new("dir")], &[Path::new(&link)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-        })
+        .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ()))
         .unwrap();
     let file = fs
         .open_raw_impl(
@@ -212,10 +203,7 @@ fn ordinary_create_still_follows_intermediate_symlink() {
     fs.ensure_dir_impl(Path::new(&dir), 0o755).unwrap();
     fs.vsymlink_impl(&[Path::new("dir")], &[Path::new(&link)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-        })
+        .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ()))
         .unwrap();
     let result = fs.open_raw_impl(Path::new(&leaf), libc::O_CREAT | libc::O_WRONLY, 0o640);
     if let Ok(file) = &result {
@@ -264,10 +252,7 @@ fn grouped_remove_error(prefix: bool, earlier_in_group: bool, missing_parent: bo
     fs.ensure_dir_impl(Path::new(&zdir), 0o755).unwrap();
     fs.vsymlink_impl(&[Path::new("zdir")], &[Path::new(&zlink)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-        })
+        .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ()))
         .unwrap();
     let create = |fs: &mut NfsVecFs, path: &str| {
         let file = fs
@@ -348,10 +333,7 @@ fn grouped_remove_keeps_same_parent_names_batched() {
     fs.ensure_dir_impl(Path::new(&dir), 0o755).unwrap();
     fs.vsymlink_impl(&[Path::new("dir")], &[Path::new(&link)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-        })
+        .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ()))
         .unwrap();
     let files: Vec<_> = (0..16)
         .map(|index| {

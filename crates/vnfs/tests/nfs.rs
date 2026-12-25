@@ -248,10 +248,7 @@ fn builder_root_confines_absolute_and_parent_paths() {
             WriteOp::from_path("../../clamped", VfOffset::At(0), b"b".to_vec()).with_creation(),
         ]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
     assert!(
         admin
@@ -269,10 +266,7 @@ fn builder_root_confines_absolute_and_parent_paths() {
     let linked = confined
         .vread_impl(&[ReadOp::from_path("/absolute-link", VfOffset::At(0), 1)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     assert_eq!(linked[0].data, b"a");
     confined
@@ -281,10 +275,7 @@ fn builder_root_confines_absolute_and_parent_paths() {
     let linked = confined
         .vread_impl(&[ReadOp::from_path("/relative-link", VfOffset::At(0), 1)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     assert_eq!(linked[0].data, b"b");
     let descriptor = confined
@@ -294,10 +285,7 @@ fn builder_root_confines_absolute_and_parent_paths() {
     let reopened = confined
         .vread_impl(&[ReadOp::new(descriptor.clone(), VfOffset::At(0), 1)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     assert_eq!(reopened[0].data, b"a");
     confined.close_impl(&descriptor).unwrap();
@@ -1722,10 +1710,7 @@ fn openv_append_writes_at_end() {
             b"ab".to_vec(),
         )]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
         c.vwrite_impl(&borrow_writes(&[WriteOp::new(
             f.clone(),
@@ -1733,10 +1718,7 @@ fn openv_append_writes_at_end() {
             b"cd".to_vec(),
         )]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     }
     assert!(
@@ -1813,20 +1795,14 @@ fn readv_eof() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
 
     // Ask for more than exists: must not fail and must hit EOF.
     let r = &c
         .vread_impl(&[ReadOp::from_path(&f, VfOffset::At(0), 100)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .expect("readv")[0];
     assert_eq!(r.data.len(), payload.len());
     assert!(r.eof, "short read must set eof");
@@ -1863,10 +1839,7 @@ fn make_file(path: &str, content: &[u8]) -> NfsVecFs {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     c
 }
@@ -2152,10 +2125,7 @@ fn getattrsv() {
         )
         .with_creation()]))
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
             .unwrap();
         attrs.push(VfAttrs {
             file: FileOperand::from_path(&f),
@@ -2270,10 +2240,7 @@ fn listdir_recursive() {
         )
         .with_creation()]))
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
             .unwrap();
     }
     let contents = c
@@ -2307,10 +2274,7 @@ fn bounded_walk_limits_nfs_accumulation() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
 
     let error = c
@@ -2406,10 +2370,7 @@ fn unlinkv() {
         )
         .with_creation()]))
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
             .unwrap();
     }
     c.vunlink_impl(&refs).expect("unlinkv");
@@ -2430,10 +2391,7 @@ fn removev() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     {
         let remove_files = &[FileOperand::from_path(&f)];
@@ -2460,10 +2418,7 @@ fn mkdirv() {
         ..VfAttrs::default()
     }])
     .map_err(vfsi_core::IndexedError::unattributed)
-    .and_then(|outcomes| {
-        let count = outcomes.len();
-        vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-    })
+    .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ()))
     .expect("mkdirv");
     let st = c.stat_impl(Path::new(&d)).expect("stat dir");
     assert_eq!(st.ftype, VfType::Directory, "NF4DIR");
@@ -2506,8 +2461,7 @@ fn symlinkv_readlinkv() {
     c.vsymlink_impl(&old_refs, &new_refs)
         .map_err(vfsi_core::IndexedError::unattributed)
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+            vfsi_core::internal::collect_vec_result(Ok(outcomes), old_refs.len()).map(|_| ())
         })
         .expect("symlinkv");
     let targets =
@@ -2572,10 +2526,7 @@ fn path_readv_is_batched() {
     let res = c
         .vread_impl(&ops)
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), ops.len()))
         .unwrap();
     assert_eq!(res.len(), 5);
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
@@ -2601,10 +2552,7 @@ fn writev_path_is_one_compound_per_dir() {
     let res = c
         .vwrite_impl(&borrow_writes(&ops))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), ops.len()))
         .unwrap();
     assert_eq!(res.len(), 5);
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
@@ -2639,10 +2587,7 @@ fn readv_path_is_one_compound_per_dir() {
     let res = c
         .vread_impl(&ops)
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), ops.len()))
         .unwrap();
     assert_eq!(res.len(), 5);
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
@@ -2673,10 +2618,7 @@ fn writev_path_openwrite_form_is_two_compounds() {
     let res = c
         .vwrite_impl(&borrow_writes(&ops))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), ops.len()))
         .unwrap();
     assert_eq!(res.len(), 5);
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
@@ -2695,10 +2637,7 @@ fn writev_path_openwrite_form_is_two_compounds() {
                 .collect::<Vec<_>>(),
         )
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), paths.len()))
         .unwrap();
     for (r, d) in back.iter().zip(&payloads) {
         assert_eq!(&r.data, d);
@@ -2733,10 +2672,7 @@ fn phased_create_batch_continues_after_missing_middle_lookup() {
     let results = c
         .vwrite_impl(&borrow_writes(&writes))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), writes.len()))
         .expect("mixed existence create batch");
     assert_eq!(results.len(), paths.len());
 
@@ -2748,10 +2684,7 @@ fn phased_create_batch_continues_after_missing_middle_lookup() {
     let roundtrip = c
         .vread_impl(&reads)
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), reads.len()))
         .expect("read mixed existence batch");
     for (result, expected) in roundtrip.iter().zip(&payloads) {
         assert_eq!(&result.data, expected);
@@ -2777,10 +2710,7 @@ fn readv_path_openwrite_form_is_two_compounds() {
     let res = c
         .vread_impl(&ops)
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), ops.len()))
         .unwrap();
     assert_eq!(res.len(), 5);
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
@@ -2970,10 +2900,7 @@ fn path_writev_follows_final_symlink() {
         b"via-link".to_vec(),
     )]))
     .map_err(vfsi_core::IndexedError::unattributed)
-    .and_then(|outcomes| {
-        let count = outcomes.len();
-        vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-    })
+    .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
     .unwrap();
     assert_eq!(
         c.read_raw_impl(&FileOperand::from_path(&target), 0, 8)
@@ -2984,10 +2911,7 @@ fn path_writev_follows_final_symlink() {
     let r = c
         .vread_impl(&[ReadOp::at(FileOperand::from_path(&link), 0, 8)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     assert_eq!(r[0].data, b"via-link");
 }
@@ -3053,10 +2977,7 @@ fn writev_path_compresses_shared_prefix() {
             WriteOp::at(FileOperand::from_path(&f2), 0, b"2".to_vec()).with_creation(),
         ]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 3))
         .unwrap();
     assert_eq!(res.len(), 3);
     let (compounds, ops, _, _) = vfsi_nfs::compound::thread_compound_stats();
@@ -3095,10 +3016,7 @@ fn readv_writev_mixes_descriptors_and_paths() {
             WriteOp::at(FileOperand::from_path(&fpath), 0, b"path-data".to_vec()).with_creation(),
         ]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
     assert_eq!(w.len(), 2);
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
@@ -3111,10 +3029,7 @@ fn readv_writev_mixes_descriptors_and_paths() {
             ReadOp::at(FileOperand::from_path(&fpath), 0, 9),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap();
     assert_eq!(r[0].data, b"fd-data");
     assert_eq!(r[1].data, b"path-data");
@@ -3141,10 +3056,7 @@ fn writev_respects_compound_size_limit() {
     let res = c
         .vwrite_impl(&borrow_writes(&ops))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), ops.len()))
         .unwrap();
     assert_eq!(res.len(), 4);
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
@@ -3174,10 +3086,7 @@ fn writev_partial_failure_reports_failing_index() {
             WriteOp::at(FileOperand::from_path(&f2), 0, b"z".to_vec()).with_creation(),
         ]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 3))
         .unwrap_err();
     assert_eq!(
         e.index(),
@@ -3541,10 +3450,7 @@ fn confirmed_write_chunk_advances_descriptor_after_later_failure() {
             vec![b'a'; 8192],
         )]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap_err();
     assert!(vfsi_core::transport_kind(error.cause()).is_some());
     assert!(script.is_consumed());
@@ -3555,18 +3461,12 @@ fn confirmed_write_chunk_advances_descriptor_after_later_failure() {
             vec![b'b'],
         )]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     let read = client
         .vread_impl(&[ReadOp::new(file.clone(), VfOffset::At(4096), 1)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     assert_eq!(read[0].data, b"b");
     client.close_impl(&file).unwrap();
@@ -3655,10 +3555,7 @@ fn recursive_remove_propagates_type_lookup_transport_failure() {
         )
         .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     let script = Arc::new(FaultScript::one(
         OpenFaultPoint::BeforeRemoveType { index: 0 },
@@ -3765,10 +3662,7 @@ fn open_many_later_failure_closes_successful_prefix() {
             ..VfAttrs::default()
         }])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-        })
+        .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ()))
         .unwrap();
 
     let before = client.test_open_handle_count();
@@ -3778,10 +3672,7 @@ fn open_many_later_failure_closes_successful_prefix() {
             WriteOp::at(FileOperand::from_path(&directory), 0, b"y".to_vec()).with_creation(),
         ]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .unwrap_err();
 
     assert_eq!(error.index(), Some(1), "the directory OPEN should fail");
@@ -4035,10 +3926,7 @@ fn directory_visit_does_not_replay_after_delivering_an_entry() {
     admin
         .vwrite_impl(&borrow_writes(&writes))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), writes.len()))
         .unwrap();
 
     let proxy = DropReplyProxy::start(reply_loss_target());
@@ -4270,10 +4158,7 @@ fn large_writev_readv_roundtrip() {
         )
         .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     assert_eq!(w[0].bytes_written, data.len());
     assert_eq!(
@@ -4285,10 +4170,7 @@ fn large_writev_readv_roundtrip() {
     let r = c
         .vread_impl(&[ReadOp::at(FileOperand::from_path(&p), 0, data.len())])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     assert_eq!(r[0].data, data);
     assert_eq!(
@@ -4316,10 +4198,7 @@ fn read_allv_is_no_stat_whole_file_read() {
         )
         .with_creation()]))
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
             .unwrap();
         files.push((p, data));
     }
@@ -4331,10 +4210,7 @@ fn read_allv_is_no_stat_whole_file_read() {
     let out = c
         .vread_all_impl(&refs)
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), refs.len()))
         .unwrap();
     for (i, (_, data)) in files.iter().enumerate() {
         assert_eq!(&out[i], data);
@@ -4364,10 +4240,7 @@ fn read_allv_many_files_respects_aggregate_reply_budget() {
     let out = c
         .vread_all_impl(&files)
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), files.len()))
         .expect("read_allv many files");
     assert_eq!(out.len(), files.len());
     assert!(out.iter().all(|contents| contents == &data));
@@ -4391,8 +4264,7 @@ fn mkdirv_batches_parent_resolution() {
     c.vmkdir_impl(&attrs)
         .map_err(vfsi_core::IndexedError::unattributed)
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+            vfsi_core::internal::collect_vec_result(Ok(outcomes), attrs.len()).map(|_| ())
         })
         .unwrap();
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
@@ -4429,8 +4301,7 @@ fn mkdirv_partial_failure_applies_modes_to_all_confirmed_creates() {
         .vmkdir_impl(&attrs)
         .map_err(vfsi_core::IndexedError::unattributed)
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+            vfsi_core::internal::collect_vec_result(Ok(outcomes), attrs.len()).map(|_| ())
         })
         .unwrap_err();
     assert_eq!(e.index(), Some(1), "EEXIST on the pre-created directory");
@@ -4459,8 +4330,7 @@ fn symlinkv_readlinkv_hardlinkv_batch_resolution() {
     c.vsymlink_impl(&t_refs, &l_refs)
         .map_err(vfsi_core::IndexedError::unattributed)
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+            vfsi_core::internal::collect_vec_result(Ok(outcomes), t_refs.len()).map(|_| ())
         })
         .unwrap();
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
@@ -4487,8 +4357,7 @@ fn symlinkv_readlinkv_hardlinkv_batch_resolution() {
     c.vhardlink_impl(&l_refs, &h_refs)
         .map_err(vfsi_core::IndexedError::unattributed)
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+            vfsi_core::internal::collect_vec_result(Ok(outcomes), l_refs.len()).map(|_| ())
         })
         .unwrap();
     let compounds = vfsi_nfs::compound::thread_compound_stats().0;
@@ -4563,8 +4432,7 @@ fn hardlinkv() {
     c.vhardlink_impl(&olds, &news)
         .map_err(vfsi_core::IndexedError::unattributed)
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+            vfsi_core::internal::collect_vec_result(Ok(outcomes), olds.len()).map(|_| ())
         })
         .expect("hardlinkv");
     assert!(c.exists_impl(Path::new(&dst)).unwrap());
@@ -4607,10 +4475,7 @@ fn rm_recursive_api() {
         )
         .with_creation()]))
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
             .unwrap();
     }
     assert!(
@@ -5075,10 +4940,7 @@ fn rm_nonrecursive_keeps_subdirs() {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
     // Non-recursive removal of the directory fails because it is not empty.
     let r = {
@@ -5108,10 +4970,7 @@ fn write_file(c: &mut NfsVecFs, path: &Path, data: &[u8]) {
     )
     .with_creation()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap();
 }
 
@@ -5120,10 +4979,7 @@ fn read_all(c: &mut NfsVecFs, path: &Path) -> Vec<u8> {
     let r = &c
         .vread_impl(&[ReadOp::from_os_path(path, VfOffset::At(0), size)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .expect("readv")[0];
     assert_eq!(r.data.len(), size, "read full file");
     r.data.clone()
@@ -5180,10 +5036,7 @@ fn fseek_set_cur_end() {
         payload,
     )]))
     .map_err(vfsi_core::IndexedError::unattributed)
-    .and_then(|outcomes| {
-        let count = outcomes.len();
-        vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-    })
+    .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
     .unwrap();
     assert_eq!(c.seek_raw_impl(&tf, 0, SeekFrom::End).unwrap(), 10);
 
@@ -5192,10 +5045,7 @@ fn fseek_set_cur_end() {
     let r = &c
         .vread_impl(&[ReadOp::from_fd(tf.fd().unwrap(), VfOffset::Cur, 6)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap()[0];
     assert_eq!(r.data, b"456789", "read at current offset after fseek");
 
@@ -5204,10 +5054,7 @@ fn fseek_set_cur_end() {
     let r = &c
         .vread_impl(&[ReadOp::from_fd(tf.fd().unwrap(), VfOffset::Cur, 4)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .unwrap()[0];
     assert_eq!(r.data, b"6789");
 
@@ -5341,10 +5188,7 @@ fn copyv_extent_semantics_and_server_telemetry() {
     .with_creation()
     .with_truncate()]))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
         .expect("create sparse source");
     let sparse_copy = format!("{dir}/sparse-copy");
 
@@ -5618,10 +5462,7 @@ fn write_adb_blocknums_and_pattern() {
         let bn = &c
             .vread_impl(&[ReadOp::from_path(&f, VfOffset::At(base), 8)])
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
             .unwrap()[0];
         assert_eq!(
             u64::from_be_bytes(bn.data[0..8].try_into().unwrap()),
@@ -5632,10 +5473,7 @@ fn write_adb_blocknums_and_pattern() {
         let pt = &c
             .vread_impl(&[ReadOp::from_path(&f, VfOffset::At(base + 8), 3)])
             .map_err(vfsi_core::IndexedError::unattributed)
-            .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-            })
+            .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1))
             .unwrap()[0];
         assert_eq!(pt.data, b"PAT", "pattern of block {}", i);
     }
@@ -5777,10 +5615,7 @@ fn batched_readv_writev_many_files() {
     let wres = c
         .vwrite_impl(&borrow_writes(&writes))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), writes.len()))
         .expect("batched writev");
     for (i, w) in wres.iter().enumerate() {
         assert_eq!(w.bytes_written, 3, "write {} wrote 3 bytes", i);
@@ -5793,10 +5628,7 @@ fn batched_readv_writev_many_files() {
     let rres = c
         .vread_impl(&reads)
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), reads.len()))
         .expect("batched readv");
     for (i, r) in rres.iter().enumerate() {
         let expect = vec![b'a' + i as u8; 3];
@@ -5868,10 +5700,7 @@ fn batch_exceeds_compound_op_limit() {
     let _ = vfsi_nfs::compound::thread_compound_stats();
     c.vwrite_impl(&borrow_writes(&writes))
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), writes.len()))
         .expect("batched writev (10 files)");
     let (count, _, _, max_ops) = vfsi_nfs::compound::thread_compound_stats();
     assert!(count > 1, "WRITE must split across compounds");
@@ -5902,10 +5731,7 @@ fn batch_exceeds_compound_op_limit() {
     let rres = c
         .vread_impl(&reads)
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), reads.len()))
         .expect("batched readv (10 files)");
     for (i, r) in rres.iter().enumerate() {
         assert_eq!(r.data, vec![b'a' + i as u8; 2], "read {} content", i);
@@ -6047,8 +5873,7 @@ fn directory_page_collection_preserves_batching_empty_roots_and_ordered_cancella
     )
     .map_err(vfsi_core::IndexedError::unattributed)
     .and_then(|outcomes| {
-        let count = outcomes.len();
-        vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+        vfsi_core::internal::collect_vec_result(Ok(outcomes), roots.len()).map(|_| ())
     })
     .unwrap();
     let files: Vec<_> = roots
@@ -6200,17 +6025,11 @@ fn directory_replacement_is_not_followed(mode: DirectoryVisit, replacement: Repl
         vnfs::directory::CreateDirOp::new(&target, 0o777),
     ])
     .map_err(vfsi_core::IndexedError::unattributed)
-    .and_then(|outcomes| {
-        let count = outcomes.len();
-        vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-    })
+    .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 2).map(|_| ()))
     .unwrap();
     fs.vmkdir_ops_each(&[vnfs::directory::CreateDirOp::new(&child, 0o777)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-        })
+        .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ()))
         .unwrap();
     let retained_path = format!("{child}/retained");
     fs.write(&retained_path, b"original directory").unwrap();
@@ -6219,8 +6038,7 @@ fn directory_replacement_is_not_followed(mode: DirectoryVisit, replacement: Repl
         fs.vmkdir_ops_each(&[vnfs::directory::CreateDirOp::new(&target_child, 0o777)])
             .map_err(vfsi_core::IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+                vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ())
             })
             .unwrap();
         target_child
@@ -6386,8 +6204,7 @@ fn recursive_directory_pages_keep_linear_deep_tree_compound_counts() {
         fs.vmkdir_ops_each(&[vnfs::directory::CreateDirOp::new(path, 0o777)])
             .map_err(vfsi_core::IndexedError::unattributed)
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+                vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ())
             })
             .unwrap();
     }
@@ -6447,10 +6264,7 @@ fn recursive_directory_pages_retain_the_parent_handle_after_rename() {
     let children: Vec<_> = (0..4).map(|i| format!("{tree}/child{i}")).collect();
     fs.vmkdir_ops_each(&[vnfs::directory::CreateDirOp::new(&tree, 0o777)])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
-        })
+        .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ()))
         .unwrap();
     fs.vmkdir_ops_each(
         &children
@@ -6460,8 +6274,7 @@ fn recursive_directory_pages_retain_the_parent_handle_after_rename() {
     )
     .map_err(vfsi_core::IndexedError::unattributed)
     .and_then(|outcomes| {
-        let count = outcomes.len();
-        vfsi_core::internal::collect_vec_result(Ok(outcomes), count).map(|_| ())
+        vfsi_core::internal::collect_vec_result(Ok(outcomes), children.len()).map(|_| ())
     })
     .unwrap();
     fs.vwrite(

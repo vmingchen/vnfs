@@ -63,10 +63,7 @@ fn read_recovers_after_server_restart_and_reopens_live_descriptor() {
             .with_truncate(),
     ]))
     .map_err(vfsi_core::IndexedError::unattributed)
-    .and_then(|outcomes| {
-        let count = outcomes.len();
-        vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-    })
+    .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
     .expect("create recovery files");
     let files = fs
         .vopen_raw_simple_impl(
@@ -93,10 +90,7 @@ fn read_recovers_after_server_restart_and_reopens_live_descriptor() {
             ReadOp::new(files[1].clone(), VfOffset::Cur, 4),
         ])
         .map_err(vfsi_core::IndexedError::unattributed)
-        .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-        })
+        .and_then(|outcomes| vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2))
         .expect("read should recover after restart");
     assert_eq!(result[0].data, b"cde");
     assert_eq!(result[1].data, b"vwxy");

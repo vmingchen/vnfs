@@ -831,8 +831,7 @@ fn live_raw_and_compound_reads_retain_prefix_after_later_chunk_failure() {
         .with_creation()
         .with_truncate()]))
             .and_then(|outcomes| {
-                let count = outcomes.len();
-                vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+                vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1)
                     .map_err(vfsi_core::IndexedError::into_cause)
             })
             .unwrap();
@@ -945,8 +944,7 @@ fn live_vector_read_results_preserve_missing_and_invalid_siblings() {
     .with_creation()
     .with_truncate()]))
         .and_then(|outcomes| {
-            let count = outcomes.len();
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
+            vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1)
                 .map_err(vfsi_core::IndexedError::into_cause)
         })
         .unwrap();

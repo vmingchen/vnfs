@@ -48,10 +48,7 @@ fn stable_owner_reconnect_preserves_independent_opens_and_shutdown() {
         assert_eq!(
             fs.vread_impl(&[ReadOp::new(first.clone(), VfOffset::Cur, 1)])
                 .map_err(vfsi_core::IndexedError::unattributed)
-                .and_then(|outcomes| {
-                    let count = outcomes.len();
-                    vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
-                })
+                .and_then(|outcomes| { vfsi_sync::internal::collect_vec_result(Ok(outcomes), 1) })
                 .unwrap()[0]
                 .data,
             expected
