@@ -1,21 +1,41 @@
-//! Per-client snapshots. Keep only projected metadata and complete file bytes.
+//! Per-client snapshots and immutable ranges share one bounded cache.
 //! Never retain a batch's routes, credentials or other paths through an entry.
 use super::*;
-use std::time::Duration;
+use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use vfsi_cache::{lru::Lru, memory::MemoryPool};
 
 #[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
     File(String),
     Listing(String),
+    Range(Arc<Extent>),
 }
 enum Value {
     File(Arc<Entry>, Option<Arc<Vec<u8>>>),
     Listing(Arc<Vec<Entry>>),
+    Bytes(Arc<[u8]>),
+    Manifest {
+        chunks: Arc<[pb::FileChunk]>,
+        encoded: usize,
+        count: usize,
+    },
 }
 
+#[derive(Hash, PartialEq, Eq, PartialOrd, Ord)]
+struct Extent {
+    id: String,
+    compressed: bool,
+    size: u64,
+    offset: u64,
+    len: usize, // zero distinguishes a manifest
+}
+
+#[derive(Clone)]
 pub(super) struct Cache {
-    lru: Lru<Key, Value>,
+    lru: Arc<Mutex<Lru<Key, Value>>>,
+    last: Arc<Mutex<Option<(String, u64)>>>,
+    flights: Arc<Mutex<BTreeMap<Key, Flight>>>,
     limit: usize,
 }
 
@@ -55,14 +75,21 @@ impl Cache {
     pub fn new(limit: usize, ttl: Duration) -> Self {
         Self {
             limit,
-            lru: Lru::expiring_blocks(&MemoryPool::new(limit as u64), Some(16384), ttl),
+            lru: Arc::new(Mutex::new(Lru::expiring_blocks(
+                &MemoryPool::new(limit as u64),
+                Some(16384),
+                ttl,
+            ))),
+            last: Default::default(),
+            flights: Default::default(),
         }
     }
     pub fn clear(&mut self) {
-        self.lru.clear()
+        self.lru.lock().unwrap().clear()
     }
     pub fn file(&mut self, path: &str, usage: Use) -> Option<Object> {
-        let Value::File(entry, bytes) = self.lru.get(&Key::File(path.into()))? else {
+        let mut lru = self.lru.lock().unwrap();
+        let Value::File(entry, bytes) = lru.get(&Key::File(path.into()))? else {
             return None;
         };
         if usage == Use::Read && bytes.is_none() {
@@ -85,7 +112,7 @@ impl Cache {
             + overhead(&path)
             + data.map_or(0, |v| v.len() + SHARED_VEC_STORAGE);
         if bytes <= self.limit {
-            self.lru.insert(
+            self.lru.lock().unwrap().insert(
                 Key::File(path),
                 Value::File(Arc::new(entry), data.map(|v| Arc::new(v.clone()))),
                 bytes,
@@ -93,7 +120,8 @@ impl Cache {
         }
     }
     pub fn listing(&mut self, path: &str) -> Option<Arc<Vec<Entry>>> {
-        let Value::Listing(entries) = self.lru.get(&Key::Listing(path.into()))? else {
+        let mut lru = self.lru.lock().unwrap();
+        let Value::Listing(entries) = lru.get(&Key::Listing(path.into()))? else {
             return None;
         };
         // Never mix cached and live pages in one traversal.
@@ -109,9 +137,150 @@ impl Cache {
             + unused
             + entries.iter().map(charge).sum::<usize>();
         if bytes <= self.limit {
-            self.lru.insert(
+            self.lru.lock().unwrap().insert(
                 Key::Listing(path.into()),
                 Value::Listing(entries.clone()),
+                bytes,
+            );
+        }
+    }
+}
+
+// Simultaneous readers share one fill. A failed or cancelled leader
+// releases the async lock so the next waiter may try its own replica.
+#[derive(Default)]
+struct Flight {
+    lock: Arc<AsyncMutex<()>>,
+    callers: usize,
+}
+
+struct Registration<'a> {
+    cache: &'a Cache,
+    key: Key,
+}
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        let mut flights = self.cache.flights.lock().unwrap();
+        let flight = flights.get_mut(&self.key).unwrap();
+        flight.callers -= 1;
+        if flight.callers == 0 {
+            flights.remove(&self.key);
+        }
+    }
+}
+
+pub(super) struct Slot<'a> {
+    registration: Registration<'a>,
+    overhead: usize,
+    admit: bool,
+    _guard: OwnedMutexGuard<()>,
+}
+impl Cache {
+    pub(super) async fn acquire(
+        &self,
+        id: &str,
+        chunk: &pb::FileChunk,
+        offset: u64,
+        len: usize,
+    ) -> Option<Slot<'_>> {
+        if !chunk.cipher_key.is_empty() || len > 65536 {
+            return None;
+        }
+        let cost = overhead("") + std::mem::size_of::<Extent>() + id.len() + 2 * ARC_HEADER;
+        if cost + len > self.limit {
+            return None;
+        }
+        let key = Key::Range(Arc::new(Extent {
+            id: id.into(),
+            compressed: chunk.is_compressed,
+            size: chunk.size,
+            offset,
+            len,
+        }));
+        // A forward scan can reuse existing entries without displacing
+        // hot random reads. Only the first window of a run is admitted.
+        let admit = if len == 0 {
+            true
+        } else {
+            let mut last = self.last.lock().unwrap();
+            let sequential = last
+                .as_ref()
+                .is_some_and(|(prev, end)| prev == id && *end == offset);
+            *last = Some((id.to_owned(), offset.saturating_add(len as u64)));
+            !sequential
+        };
+        let flight = {
+            let mut active = self.flights.lock().unwrap();
+            let flight = active.entry(key.clone()).or_default();
+            flight.callers += 1;
+            flight.lock.clone()
+        };
+        let registration = Registration { cache: self, key };
+        let guard = flight.lock_owned().await;
+        Some(Slot {
+            registration,
+            overhead: cost,
+            admit,
+            _guard: guard,
+        })
+    }
+}
+
+impl Slot<'_> {
+    pub fn read(&self, dst: &mut [u8]) -> bool {
+        let mut cache = self.registration.cache.lru.lock().unwrap();
+        let Some(Value::Bytes(data)) = cache.get(&self.registration.key) else {
+            return false;
+        };
+        dst.copy_from_slice(data);
+        true
+    }
+    pub fn store(&self, data: &[u8]) {
+        if !self.admit {
+            return;
+        }
+        self.registration.cache.lru.lock().unwrap().insert(
+            self.registration.key.clone(),
+            Value::Bytes(Arc::from(data)),
+            self.overhead + data.len(),
+        );
+    }
+    pub fn manifest(
+        &self,
+        budget: &mut usize,
+        remaining: &mut usize,
+    ) -> IoResult<Option<Arc<[pb::FileChunk]>>> {
+        let mut cache = self.registration.cache.lru.lock().unwrap();
+        let Some(Value::Manifest {
+            chunks,
+            encoded,
+            count,
+        }) = cache.get(&self.registration.key)
+        else {
+            return Ok(None);
+        };
+        *budget = budget.checked_sub(*encoded).ok_or(ErrorKind::InvalidData)?;
+        *remaining = remaining
+            .checked_sub(*count)
+            .ok_or(ErrorKind::InvalidData)?;
+        Ok(Some(chunks.clone()))
+    }
+    pub fn store_manifest(&self, chunks: &[pb::FileChunk], encoded: usize, count: usize) {
+        if chunks
+            .iter()
+            .any(|c| c.is_chunk_manifest || !c.cipher_key.is_empty())
+        {
+            return;
+        }
+        let bytes = self.overhead + encoded + std::mem::size_of_val(chunks);
+        if bytes <= self.registration.cache.limit {
+            self.registration.cache.lru.lock().unwrap().insert(
+                self.registration.key.clone(),
+                Value::Manifest {
+                    chunks: Arc::from(chunks),
+                    encoded,
+                    count,
+                },
                 bytes,
             );
         }
@@ -121,6 +290,74 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_range_fill_is_cancel_safe_and_skips_forward_scans() {
+        let cache = Cache::new(4096, Duration::from_secs(1));
+        let chunk = pb::FileChunk {
+            size: 100,
+            ..Default::default()
+        };
+        Driver::new()
+            .unwrap()
+            .run(async {
+                let acquire = |at| cache.acquire("1,0100000000", &chunk, at, 3);
+                let leader = acquire(4).await.unwrap();
+                let mut waiter = std::pin::pin!(acquire(4));
+                assert!(futures_util::poll!(&mut waiter).is_pending());
+                leader.store(b"abc");
+                drop(leader);
+                let mut data = [0; 3];
+                assert!(waiter.await.unwrap().read(&mut data));
+                assert_eq!(&data, b"abc");
+                acquire(7).await.unwrap().store(b"def");
+                assert!(!acquire(7).await.unwrap().read(&mut data));
+                let cancel = acquire(40).await.unwrap();
+                {
+                    let mut pending = std::pin::pin!(acquire(40));
+                    assert!(futures_util::poll!(&mut pending).is_pending());
+                }
+                drop(cancel);
+                assert!(cache.flights.lock().unwrap().is_empty());
+                assert!(!acquire(40).await.unwrap().read(&mut data));
+                assert!(
+                    cache
+                        .acquire("1,0100000000", &chunk, 8, 65537)
+                        .await
+                        .is_none()
+                );
+                assert!(
+                    !cache
+                        .acquire("2,0100000000", &chunk, 4, 3)
+                        .await
+                        .unwrap()
+                        .read(&mut data)
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn cached_manifests_consume_the_original_expansion_budget() {
+        let cache = Cache::new(4096, Duration::from_secs(1));
+        let chunk = pb::FileChunk {
+            size: 100,
+            is_chunk_manifest: true,
+            ..Default::default()
+        };
+        Driver::new()
+            .unwrap()
+            .run(async {
+                let slot = cache.acquire("1,0100000000", &chunk, 0, 0).await.unwrap();
+                slot.store_manifest(&[pb::FileChunk::default()], 77, 3);
+                let (mut budget, mut count) = (100, 4);
+                assert_eq!(slot.manifest(&mut budget, &mut count)?.unwrap().len(), 1);
+                assert_eq!((budget, count), (23, 1));
+                assert!(slot.manifest(&mut budget, &mut count).is_err());
+                Ok(())
+            })
+            .unwrap();
+    }
     #[test]
     fn malformed_rows_never_enter_cache() {
         let mut cache = Cache::new(1 << 20, Duration::from_secs(60));

@@ -27,6 +27,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .cache(16 << 20, Duration::from_secs(180))
         .connect()?;
     assert_eq!(cached.read("/probe/data")?, expected);
+    let pinned = cached.open("/probe/data")?;
+    let hot = || cached.vread_ops([ReadOp::range(&pinned, 73, 128)], Default::default());
+    assert_eq!(hot()?[0].data().unwrap(), &expected[73..201]);
     for line in io::stdin().lock().lines() {
         let cmd = line?;
         match cmd.as_str() {
@@ -41,6 +44,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 assert!(parts[0].eof());
             }
             "no-data" => {
+                assert_eq!(hot()?[0].data().unwrap(), &expected[73..201]);
+                assert!(
+                    cached
+                        .vread_ops([ReadOp::range(&pinned, 701, 128)], Default::default())
+                        .is_err()
+                );
                 let error = fs
                     .vread_ops([ReadOp::range(&file, 0, 128)], Default::default())
                     .unwrap_err();

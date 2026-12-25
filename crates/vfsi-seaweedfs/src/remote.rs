@@ -18,6 +18,7 @@ use tonic::codegen::{Bytes, http};
 use tonic::transport::{Channel, Endpoint};
 
 struct Transfer {
+    blocks: Option<Cache>,
     deadline: Instant,
     stalled: std::sync::Mutex<std::collections::HashSet<String>>,
 }
@@ -26,6 +27,7 @@ impl Transfer {
     fn new(deadline: Instant) -> Self {
         Self {
             deadline,
+            blocks: None,
             stalled: Default::default(),
         }
     }
@@ -185,6 +187,7 @@ fn volumes(buffer: usize) -> Volumes {
 
 #[derive(Clone)]
 pub(crate) struct Remote {
+    pub(super) cache: Option<Cache>,
     pub(super) policy: ReadPolicy,
     pub filer: pool::Filer,
     pool: Option<Arc<pool::Pool>>,
@@ -511,6 +514,7 @@ impl Remote {
             .map_err(IoError::other)?;
         Ok((
             Self {
+                cache: None,
                 pool: None,
                 policy: ReadPolicy::default(),
                 filer,
@@ -781,7 +785,11 @@ impl Remote {
             return Err(ErrorKind::FileTooLarge.into());
         }
         let deadline = Instant::now() + self.policy.timeout;
-        let transfer = &Transfer::new(deadline);
+        let mut transfer = Transfer::new(deadline);
+        if len <= 65536 && (start != 0 || (len as u64) < size(&obj.entry)) {
+            transfer.blocks = self.cache.clone();
+        }
+        let transfer = &transfer;
         tokio::time::timeout_at(deadline, async {
             let mut result = self
                 .read_once(client, obj, start, len, parallel, transfer)
@@ -932,6 +940,14 @@ impl Remote {
             return Err(ErrorKind::InvalidData.into());
         }
         let id = fid(c)?;
+        let slot = if let Some(cache) = &transfer.blocks {
+            cache.acquire(&id, c, offset, dst.len()).await
+        } else {
+            None
+        };
+        if slot.as_ref().is_some_and(|s| s.read(dst)) {
+            return Ok(());
+        }
         let volume = id.split_once(',').unwrap().0;
         // A missing replica is a data-plane failure, not a missing path.
         let locations = routes
@@ -949,7 +965,12 @@ impl Remote {
                 )
                 .await;
             match result {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if let Some(s) = slot {
+                        s.store(dst);
+                    }
+                    return Ok(());
+                }
                 Err(e) => last_error = Some(e),
             }
         }

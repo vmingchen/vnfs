@@ -256,8 +256,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   stream from the filer. Errors and missing paths are never cached.
 - Hits do not extend expiry. Writes and namespace changes flush the
   client cache before publication. Opens and handle reads bypass the
-  path cache. Changes made by other clients can remain invisible until
-  expiry. Leave caching disabled when immediate visibility is required.
+  path cache.
+- Read-only clients share that budget with validated leaf manifests and
+  exact partial reads of up to 64 KiB. Concurrent requests for an identical
+  window can reuse the first successful fill. Consecutive forward windows
+  skip insertion to protect hot ranges. Range and manifest keys use immutable
+  volume file IDs. Encrypted chunks bypass this layer. Manifest hits still
+  count against expansion budgets. Live handles continue to refer to their
+  original chunks until closed. Changes made by other clients can remain
+  invisible until expiry. Leave caching disabled when immediate visibility is required.
 
 ## Deployment limits
 

@@ -82,6 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let fs = base
         .root(format!("/buckets/vfsi-diff/{producer}"))
+        .cache(8 << 20, std::time::Duration::from_secs(60))
         .read_only()
         .connect()?;
     let names = names.iter().map(std::path::Path::new).collect::<Vec<_>>();

@@ -57,18 +57,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let case = std::env::var("VFSI_CASE").unwrap_or_default();
-    if matches!(case.as_str(), "random" | "sequential") {
+    if matches!(case.as_str(), "random" | "sequential" | "hot") {
         use vfsi_seaweedfs::api::ReadOp;
         if n != 1 || size != 16 << 20 {
             return Err("range fixture requires a single 16 MiB file".into());
         }
         let file = fs.open(&paths[0])?;
-        let len = if case == "random" { 4096 } else { 128 << 10 };
+        let len = if case != "sequential" {
+            4096
+        } else {
+            128 << 10
+        };
         for r in 0..repeats + 3 {
             let offsets: Vec<_> = (0..16)
                 .map(|j| {
-                    let index = (16 * r + j) % (size / len);
-                    len * if case == "random" {
+                    let index = if case == "hot" {
+                        j
+                    } else {
+                        (16 * r + j) % (size / len)
+                    };
+                    len * if case != "sequential" {
                         (index * 1367 + 37) % (size / len)
                     } else {
                         index

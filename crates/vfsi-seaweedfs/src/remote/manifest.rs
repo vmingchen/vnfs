@@ -41,6 +41,33 @@ pub(super) fn decode(
     Ok(message.chunks)
 }
 
+fn check_ancestors(children: &[FileChunk], id: &str, ancestors: &[String]) -> IoResult<()> {
+    for child in children {
+        let fid = fid(child)?;
+        if fid == id || ancestors.contains(&fid) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(())
+}
+
+fn checked_children(
+    data: &[u8],
+    parent: &FileChunk,
+    id: &str,
+    ancestors: &[String],
+    remaining: &mut usize,
+    slot: Option<&cache::Slot<'_>>,
+) -> IoResult<Vec<FileChunk>> {
+    let before = *remaining;
+    let children = decode(data, parent, remaining)?;
+    check_ancestors(&children, id, ancestors)?;
+    if let Some(slot) = slot {
+        slot.store_manifest(&children, data.len(), before - *remaining);
+    }
+    Ok(children)
+}
+
 // Authenticate the complete needle before exposing even a one-byte range.
 // SeaweedFS util.Encrypt prepends a 12-byte nonce and appends the GCM tag.
 fn decrypt(data: &mut Vec<u8>, key: &[u8]) -> IoResult<()> {
@@ -243,6 +270,25 @@ impl Remote {
                 if depth >= 16 || count > 256 || ancestors.contains(&id) {
                     return Err(ErrorKind::InvalidData.into());
                 }
+                let slot = if let Some(cache) = &self.cache {
+                    cache.acquire(&id, &chunk, offset, 0).await
+                } else {
+                    None
+                };
+                if let Some(slot) = &slot
+                    && let Some(children) = slot.manifest(&mut budget, &mut remaining)?
+                {
+                    check_ancestors(&children, &id, &ancestors)?;
+                    ancestors.push(id);
+                    stack.extend(
+                        children
+                            .iter()
+                            .rev()
+                            .cloned()
+                            .map(|child| (child, depth + 1)),
+                    );
+                    continue;
+                }
                 self.resolve_volumes(&mut routes, std::slice::from_ref(&chunk), deadline)
                     .await?;
                 let volume = id.split_once(',').unwrap().0;
@@ -263,7 +309,14 @@ impl Remote {
                             budget = budget
                                 .checked_sub(data.len())
                                 .ok_or(ErrorKind::InvalidData)?;
-                            decode(&data, &chunk, &mut remaining)
+                            checked_children(
+                                &data,
+                                &chunk,
+                                &id,
+                                &ancestors,
+                                &mut remaining,
+                                slot.as_ref(),
+                            )
                         });
                     if result.is_ok() {
                         break;
@@ -390,6 +443,67 @@ mod tests {
         ));
         thread.join().unwrap();
         assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn reject_invalid_replicas_before_caching_children() {
+        let cache = Cache::new(4096, Duration::from_secs(1));
+        let parent = FileChunk {
+            size: 3,
+            is_chunk_manifest: true,
+            ..Default::default()
+        };
+        let pack = |id: &str| {
+            pb::FileChunkManifest {
+                chunks: vec![FileChunk {
+                    size: 3,
+                    file_id: id.into(),
+                    ..Default::default()
+                }],
+            }
+            .encode_to_vec()
+        };
+        let id = "1,0100000000";
+        let ancestors = vec!["2,0100000000".to_owned()];
+        Driver::new()
+            .unwrap()
+            .run(async {
+                for bad in ["bad", id, &ancestors[0]] {
+                    let slot = cache.acquire(id, &parent, 0, 0).await.unwrap();
+                    assert!(
+                        checked_children(&pack(bad), &parent, id, &ancestors, &mut 5, Some(&slot))
+                            .is_err()
+                    );
+                    assert!(slot.manifest(&mut 1024, &mut 5)?.is_none());
+                }
+                let slot = cache.acquire(id, &parent, 0, 0).await.unwrap();
+                let nested = vec!["3,0100000000".to_owned()];
+                assert!(
+                    checked_children(
+                        &pack("3,0100000000"),
+                        &parent,
+                        id,
+                        &nested,
+                        &mut 5,
+                        Some(&slot)
+                    )
+                    .is_err()
+                );
+                let good = checked_children(
+                    &pack("3,0100000000"),
+                    &parent,
+                    id,
+                    &ancestors,
+                    &mut 5,
+                    Some(&slot),
+                )?;
+                let hit = slot.manifest(&mut 1024, &mut 5)?.unwrap();
+                assert_eq!(hit.as_ref(), good);
+                check_ancestors(&hit, id, &[])?;
+                assert!(check_ancestors(&hit, id, &nested).is_err());
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

@@ -136,7 +136,8 @@ impl Builder {
         self
     }
 
-    /// Reuse path metadata, complete reads and single-page listings for up to
+    /// Reuse metadata, complete reads, and single-page listings. Read-only
+    /// clients also cache manifests and small partial reads for up to
     /// `ttl`. The byte budget covers file payloads and estimated metadata.
     /// Zero for either argument disables caching (the default). Other clients'
     /// changes may be stale until expiry. Local mutations flush the cache.
@@ -177,13 +178,16 @@ impl Builder {
         let root = normalize(Path::new("/"), &self.root)?;
         let driver = Driver::new()?;
         let policy = self.policy.validate()?;
-        let remote = driver.run(Remote::connect(
+        let mut remote = driver.run(Remote::connect(
             self.address,
             self.read_only,
             self.fallbacks,
             policy,
             self.tls.as_ref(),
         ))?;
+        if self.read_only {
+            remote.cache = self.cache.clone();
+        }
         let directory = driver.run(remote.object(&root))?;
         if !directory.entry.is_directory {
             return Err(ErrorKind::NotADirectory.into());
