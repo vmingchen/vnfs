@@ -158,6 +158,7 @@ fn merge_native(
 impl Engine {
     fn dispatch(
         &self,
+        demands: &[Demand<'_>],
         requests: &[Miss],
         fetch: &mut impl FnMut(&[Miss]) -> EachResult<ReadOutput>,
     ) -> EachResult<ReadOutput> {
@@ -179,6 +180,40 @@ impl Engine {
                 .map(|r| r.bytes_read() as u64)
                 .sum::<u64>()
         });
+        // Pressure bypass and direct retries also supply size evidence.
+        // Never take an inherited registry lock in a forked child.
+        if self.0.store.pid == std::process::id() {
+            // A later response can invalidate an earlier mixed read of the
+            // same generation. Inspect the entire vector before publishing any
+            // fills, including confirmed progress attached to an error.
+            for (m, row) in requests.iter().zip(&rows) {
+                let Some(a) = demands[m.slot].admission else {
+                    continue;
+                };
+                if m.length == 0 {
+                    continue;
+                }
+                let r = match row {
+                    Ok(r) => r,
+                    Err(e) => match e.progress() {
+                        Some(IoProgress::Read(r)) => r,
+                        _ => continue,
+                    },
+                };
+                if r.offset() != m.offset || r.bytes_read() > m.length {
+                    continue;
+                }
+                let Some(end) = m.offset.checked_add(r.bytes_read() as u64) else {
+                    continue;
+                };
+                let Some(entry) = a.entry.upgrade() else {
+                    continue;
+                };
+                if (r.bytes_read() > 0 && end > entry.size) || (r.eof() && end < entry.size) {
+                    self.retire(a.id, &entry);
+                }
+            }
+        }
         Ok(rows)
     }
     fn plan(
@@ -514,7 +549,7 @@ impl Engine {
         let store = &self.0.store;
         let Some(_memory) = reserve(&store.inflight, scratch, cfg.inflight) else {
             self.count(|s| s.pressure += 1);
-            return self.dispatch(&all(), &mut fetch);
+            return self.dispatch(requests, &all(), &mut fetch);
         };
         let _prefetch = reserve(&store.inflight, extra, cfg.inflight);
         if _prefetch.is_none() {
@@ -559,7 +594,7 @@ impl Engine {
             }
             plans.push((index, plan));
         }
-        let dispatched = match self.dispatch(&misses, &mut fetch) {
+        let dispatched = match self.dispatch(requests, &misses, &mut fetch) {
             Ok(rows) => rows,
             Err(e)
                 if misses.len() == requests.len()
@@ -581,26 +616,6 @@ impl Engine {
                 })
                 .collect(),
         };
-        // A later response can invalidate an earlier mixed read of the
-        // same generation. Inspect the entire vector before publishing any
-        // fills, including confirmed progress attached to an error.
-        for (m, row) in misses.iter().zip(&dispatched) {
-            let Some(p) = &plans[m.slot].1 else { continue };
-            let r = match row {
-                Ok(r) => r,
-                Err(e) => match e.progress() {
-                    Some(IoProgress::Read(r)) => r,
-                    _ => continue,
-                },
-            };
-            if r.offset() != m.offset || r.bytes_read() > m.length {
-                continue;
-            }
-            let end = m.offset + r.bytes_read() as u64;
-            if (r.bytes_read() > 0 && end > p.entry.size) || (r.eof() && end < p.entry.size) {
-                self.retire(p.id, &p.entry);
-            }
-        }
         // Local writeback failures must not invalidate confirmed source
         // reads, so check mixed plans before any local writeback.
         for (_, plan) in &mut plans {
@@ -608,10 +623,15 @@ impl Engine {
                 && p.native_local.is_some()
                 && !self.current(p.id, &p.entry)
             {
-                p.native_local = Some(Err(OpError::failed(
-                    io::Error::from_raw_os_error(libc::ESTALE),
-                    None,
-                )));
+                let stale = io::Error::from_raw_os_error(libc::ESTALE);
+                let uncertain = dispatched[p.misses.clone()]
+                    .iter()
+                    .any(|row| matches!(row, Err(error) if error.state() == FailureState::Unknown));
+                p.native_local = Some(Err(if uncertain {
+                    OpError::unknown(stale, None)
+                } else {
+                    OpError::failed(stale, None)
+                }));
             }
         }
         for (_, plan) in &mut plans {
@@ -753,7 +773,7 @@ impl Engine {
             }
         }
         if !retry.is_empty() {
-            match self.dispatch(&retry, &mut fetch) {
+            match self.dispatch(requests, &retry, &mut fetch) {
                 Ok(values) => {
                     for ((m, value), attempted) in retry.iter().zip(values).zip(prior_attempt) {
                         results[m.slot] = Some(value.map_err(|e| after_attempt(e, attempted)))

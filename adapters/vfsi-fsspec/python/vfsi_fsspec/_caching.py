@@ -221,12 +221,20 @@ class _Nfs4MMapCache(MMapCache):
                 if getattr(error, "read_offset", lo) == lo:
                     parts = []
                     cursor = start
-                    for (begin, stop), data in zip(ranges, fetched):
-                        parts.extend(
-                            (self.cache[cursor:begin], data[max(0, start - begin) :])
-                        )
-                        cursor = stop
-                    parts.append(self.cache[cursor:lo])
+                    try:
+                        for (begin, stop), data in zip(ranges, fetched):
+                            if cursor < begin:
+                                parts.append(self.cache[cursor:begin])
+                            parts.append(data[max(0, start - begin) :])
+                            cursor = stop
+                        if cursor < lo:
+                            parts.append(self.cache[cursor:lo])
+                    except OSError as local_error:
+                        # The remote error still owns the failure state. Stop
+                        # before the unreadable island, even on a remote EOF.
+                        _prepend_read_prefix(error, b"".join(parts), start, b"")
+                        error.read_eof = False
+                        raise error from local_error
                     partial = getattr(error, "read_prefix", b"")[
                         max(0, start - lo) : min(end, hi) - lo
                     ]

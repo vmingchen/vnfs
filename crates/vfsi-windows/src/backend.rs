@@ -185,6 +185,25 @@ fn entry(f: &FileOperand) -> IoResult<&Path> {
     vfsi_core::path::validate_entry_operand(f)?;
     f.path().ok_or_else(|| ErrorKind::InvalidInput.into())
 }
+fn checked_reads<T>(rows: Vec<OpResult<T>>, expected: usize) -> std::vec::IntoIter<OpResult<T>> {
+    if rows.len() == expected {
+        return rows.into_iter();
+    }
+    // Only submitted jobs consume an outcome. Never relabel a sibling's
+    // bytes or advance its cursor if the descriptor engine omitted a row.
+    (0..expected)
+        .map(|_| Err(invalid_read()))
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+fn invalid_read() -> OpError {
+    OpError::unknown(
+        vfsi_core::internal::errors::invalid_reply("invalid descriptor READ completion"),
+        None,
+    )
+}
+
 fn failed(e: io::Error) -> OpError {
     OpError::failed(e, None)
 }
@@ -1446,19 +1465,18 @@ impl<E: DescriptorIo> VectorBackend for WindowsBackend<E> {
             } else {
                 jobs.as_mut_slice()
             };
-            let mut results = if ordered {
+            let expected = jobs.len();
+            let results = if ordered {
                 WindowsIo.read_into(jobs)
             } else {
                 self.io.read_into(jobs)
-            }
-            .into_iter();
+            };
+            let mut results = checked_reads(results, expected);
             for (r, pos) in batch.iter().zip(positions) {
                 out.push(pos.and_then(|offset| {
-                    let bytes_read = results
-                        .next()
-                        .ok_or_else(|| failed(ErrorKind::InvalidData.into()))??;
+                    let bytes_read = results.next().ok_or_else(invalid_read)??;
                     if bytes_read > r.length {
-                        return Err(failed(ErrorKind::InvalidData.into()));
+                        return Err(invalid_read());
                     }
                     if r.offset == VfOffset::Cur
                         && let Some(id) = r.file.fd()
@@ -1501,19 +1519,18 @@ impl<E: DescriptorIo> VectorBackend for WindowsBackend<E> {
                     })
                 })
                 .collect();
-            let mut results = if ordered {
+            let expected = ops.len();
+            let results = if ordered {
                 WindowsIo.read_outcomes(ops)
             } else {
                 self.io.read_outcomes(ops)
-            }
-            .into_iter();
+            };
+            let mut results = checked_reads(results, expected);
             for (r, pos) in batch.iter().zip(positions) {
                 out.push(pos.and_then(|offset| {
-                    let data = results
-                        .next()
-                        .ok_or_else(|| failed(ErrorKind::InvalidData.into()))??;
+                    let data = results.next().ok_or_else(invalid_read)??;
                     if data.len() > r.length {
-                        return Err(failed(ErrorKind::InvalidData.into()));
+                        return Err(invalid_read());
                     }
                     if r.offset == VfOffset::Cur
                         && let Some(id) = r.file.fd()

@@ -470,3 +470,51 @@ fn malformed_write_completions_are_unknown_after_dispatch() {
         b.close_impl(&file).unwrap();
     }
 }
+
+#[test]
+fn malformed_read_batches_do_not_relabel_sibling_bytes() {
+    use vfsi_sync::{
+        ReadOp,
+        backend::{HandleBackend, VectorBackend},
+    };
+    struct Broken(usize);
+    impl vfsi_windows::DescriptorIo for Broken {
+        fn read(&mut self, ops: Vec<vfsi_windows::Read>) -> Vec<std::io::Result<Vec<u8>>> {
+            assert_eq!(ops.len(), 2);
+            (0..self.0).map(|_| Ok(vec![42])).collect()
+        }
+        fn read_into(
+            &mut self,
+            ops: &mut [vfsi_windows::ReadInto<'_>],
+        ) -> Vec<vfsi_sync::OpResult<usize>> {
+            assert_eq!(ops.len(), 2);
+            (0..self.0).map(|_| Ok(1)).collect()
+        }
+    }
+    let root = support::TempDir::new().unwrap();
+    let path = root.0.join("reads");
+    std::fs::write(&path, b"ab").unwrap();
+    for count in [1, 3] {
+        let mut b = vfsi_windows::WindowsBackend::process(Broken(count));
+        let file = b.open_raw_impl(&path, libc::O_RDONLY, 0).unwrap();
+        let ops = [
+            ReadOp::at(file.clone(), 0, 1),
+            ReadOp::at(file.clone(), 1, 1),
+        ];
+        let owned = b.vread_impl(&ops).unwrap();
+        let buffered = b
+            .vread_into_impl(&ops, &mut [&mut [0u8], &mut [0u8]])
+            .unwrap();
+        for i in 0..2 {
+            assert_eq!(
+                owned[i].as_ref().unwrap_err().state(),
+                FailureState::Unknown
+            );
+            assert_eq!(
+                buffered[i].as_ref().unwrap_err().state(),
+                FailureState::Unknown
+            );
+        }
+        b.close_impl(&file).unwrap();
+    }
+}

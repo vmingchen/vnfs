@@ -129,3 +129,35 @@ def test_sparse_partial_failure_keeps_cached_island(tmp_path, limit):
         assert blocks == {1}
     finally:
         cache.close()
+
+
+def test_sparse_backing_failure_preserves_remote_error_and_contiguous_prefix(tmp_path):
+    class BrokenBacking:
+        def __getitem__(self, key):
+            assert key == slice(4, 8)
+            raise OSError("damaged local block")
+
+    def fetch_many(ranges):
+        yield b"abcd"
+        error = TimeoutError("remote read")
+        error.failure_state = "unknown"
+        error.read_offset = 8
+        error.read_prefix = b"i"
+        error.read_eof = True
+        raise error
+
+    cache = _Nfs4MMapCache(4, None, 12, str(tmp_path / "blocks"), {1})
+    backing = cache.cache
+    cache.cache = BrokenBacking()
+    cache.multi_fetcher = fetch_many
+    try:
+        with pytest.raises(TimeoutError) as caught:
+            cache._fetch(0, 12)
+        assert str(caught.value.__cause__) == "damaged local block"
+        assert caught.value.failure_state == "unknown"
+        assert caught.value.read_prefix == b"abcd"
+        assert caught.value.read_offset == 0
+        assert not caught.value.read_eof
+    finally:
+        cache.cache = backing
+        cache.close()

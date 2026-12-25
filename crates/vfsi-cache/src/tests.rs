@@ -7,11 +7,14 @@ fn engine() -> (tempfile::TempDir, Engine) {
 }
 
 fn engine_with_speculation(extra: u64) -> (tempfile::TempDir, Engine) {
+    configured_engine(Builder::default().max_speculative_bytes(extra))
+}
+
+fn configured_engine(builder: Builder) -> (tempfile::TempDir, Engine) {
     let temp = tempfile::tempdir().unwrap();
     // Keep the directory named while anonymous inodes are created.
     let path = temp.path().join("store");
-    let engine = Builder::default()
-        .max_speculative_bytes(extra)
+    let engine = builder
         .consistency(Consistency::CloseToOpen)
         .directory(&path)
         .allow_tmpfs_for_tests()
@@ -771,4 +774,46 @@ fn local_invalidation_after_short_miss_does_not_replay_uncertain_suffix() {
         })
         .unwrap();
     assert_eq!(rows[0].as_ref().unwrap_err().state(), FailureState::Unknown);
+}
+
+#[test]
+fn pressure_bypass_retires_a_truncated_generation() {
+    let (_dir, e) = configured_engine(Builder::default().max_inflight_bytes(10000));
+    let a = attach(&e, 1);
+    assert_eq!(read(&e, &a, 1), 1);
+    let full = Demand {
+        length: 8192,
+        ..demand(&a)
+    };
+    let rows = e
+        .read(&[full], 8192, |m| {
+            assert_eq!(m[0].offset, 0);
+            Ok(vec![Ok(ReadOutput::owned(0, vec![], true))])
+        })
+        .unwrap();
+    assert!(rows[0].as_ref().unwrap().eof());
+    assert_eq!(e.stats().pressure, 1);
+    assert_eq!(read(&e, &a, 2), 2);
+}
+
+#[test]
+fn invalidated_native_read_retains_uncertainty_without_stale_bytes() {
+    let (_dir, e) = engine();
+    let a = attach(&e, 1);
+    read(&e, &a, 7);
+    let req = |length| Demand {
+        length,
+        ..demand(&a)
+    };
+    let rows = e
+        .read_native(&[req(8192), req(12288)], 20480, |m| {
+            let mut rows = fetch(m, 8)?;
+            rows[0] = Err(OpError::unknown(ErrorKind::TimedOut.into(), None));
+            Ok(rows)
+        })
+        .unwrap();
+    let error = rows[0].as_ref().unwrap_err();
+    assert_eq!(error.state(), FailureState::Unknown);
+    assert!(error.progress().is_none());
+    assert_eq!(rows[1].as_ref().unwrap().bytes_read(), 12288);
 }
