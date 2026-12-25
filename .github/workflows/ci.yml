@@ -166,6 +166,7 @@ jobs:
           vfsi-uring crates/vfsi-uring/Cargo.toml
           vfsi-nfs crates/vfsi-nfs/Cargo.toml
           vfsi-smb crates/vfsi-smb/Cargo.toml
+          vfsi-seaweedfs crates/vfsi-seaweedfs/Cargo.toml
           nfsv41-sys crates/nfsv41-sys/Cargo.toml
           vnfs crates/vnfs/Cargo.toml
           vfsi-c bindings/c/Cargo.toml
@@ -291,7 +292,9 @@ jobs:
           nfs='vfsi-nfs|nfsv41-sys|libntirpc-sys'
           smb='vfsi-smb|smb2|tokio|futures-util'
           ring='vfsi-uring|io-uring'
-          reject_dependencies "$smb" -p vnfs
+          reject_dependencies "vfsi-seaweedfs|$smb" -p vnfs
+          reject_dependencies "$nfs|vfsi-smb|vfsi-posix|$ring" -p vnfs --no-default-features --features seaweedfs
+          cargo test --locked -p vnfs --no-default-features --features seaweedfs --doc
           reject_dependencies "vfsi-posix|$ring" -p vnfs --no-default-features --features nfs
           for package in vfsi-core vfsi-sync vfsi-cache; do
             reject_dependencies "vfsi-posix|$ring|$nfs|$smb" -p "$package"

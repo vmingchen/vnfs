@@ -185,7 +185,11 @@ paths, use a dedicated client to prevent symlink expansion during lookup
 and recovery.
 
 ```no_run
+# #[cfg(not(feature = "nfs"))]
+# fn main() {}
+# #[cfg(feature = "nfs")]
 use vnfs::nfs::Nfs;
+# #[cfg(feature = "nfs")]
 
 fn main() -> vnfs::IoResult<()> {
     let _fs = Nfs::builder("files.example.org")

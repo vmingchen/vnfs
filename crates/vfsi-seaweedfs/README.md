@@ -27,6 +27,14 @@ already exist. Both absolute and relative names start there. Use UTF-8
 paths without parent components, trailing slashes or a final `/.`.
 The root itself accepts `/`. Use a dedicated OS thread from async programs.
 
+For coordinated releases, publish `vfsi-seaweedfs` after its VFSI dependencies
+and before `vnfs`. Cargo resolves optional dependencies even for consumers
+that leave the feature off.
+
+On Linux the workspace also provides these types under `vnfs::seaweedfs`.
+Enable the `seaweedfs` feature and import `vnfs::VfsiExt`. You can disable
+default features to omit NFS and its native build dependencies.
+
 ## Read-only pilot
 
 Start with an immutable sample on a trusted network. Use a **server-side

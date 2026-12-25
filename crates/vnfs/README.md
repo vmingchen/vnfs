@@ -20,6 +20,11 @@ See the full client API for
 [low-level operations (Vfsi)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.Vfsi.html)
 and [single-file helpers (ScalarExt)](https://docs.rs/vfsi-core/latest/vfsi_core/api/trait.ScalarExt.html).
 
+For direct SeaweedFS access on Linux, enable the experimental
+`seaweedfs` feature in a source checkout. Use `default-features = false`
+for SeaweedFS alone. See the [backend guide](https://github.com/vmingchen/vnfs/tree/main/crates/vfsi-seaweedfs)
+for read-only configuration, TLS and cache behavior.
+
 ## Try it
 
 ```toml

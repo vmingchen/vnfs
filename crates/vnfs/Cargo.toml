@@ -17,6 +17,7 @@ all-features = true
 default = ["nfs", "server-copy", "auto"]
 nfs = ["dep:nfsv41-sys", "dep:vfsi-nfs"]
 posix = ["dep:vfsi-posix"]
+seaweedfs = ["dep:vfsi-seaweedfs"]
 uring = ["dep:vfsi-uring", "dep:vfsi-posix"]
 auto = ["nfs", "posix"]
 server-copy = ["vfsi-nfs?/server-copy"]
@@ -38,6 +39,7 @@ vfsi-nfs = { workspace = true, optional = true }
 vfsi-sync = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+vfsi-seaweedfs = { workspace = true, optional = true }
 vfsi-uring = { workspace = true, optional = true }
 
 [dev-dependencies]

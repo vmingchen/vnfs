@@ -36,6 +36,25 @@ pub mod nfs {
     pub mod mount;
 }
 
+/// Read directly from a SeaweedFS filer and its volume servers on Linux.
+///
+/// Enable the experimental `seaweedfs` feature. Use the filer's gRPC port.
+/// The low-level builder defaults to writable access, so select read-only
+/// explicitly. Use [Tls](seaweedfs::Tls) and a scoped identity outside a trusted test cluster.
+///
+/// ```no_run
+/// use vnfs::{VfsiExt, seaweedfs::SeaweedFs};
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let fs = SeaweedFs::builder("127.0.0.1:18888")
+///     .read_only().root("/reports").connect()?;
+/// let files = fs.vread(&["index", "summary"])?;
+/// # Ok(()) }
+/// ```
+#[cfg(all(feature = "seaweedfs", target_os = "linux"))]
+pub mod seaweedfs {
+    pub use vfsi_seaweedfs::{Builder, Client, Metrics, ReadPolicy, SeaweedFs, Tls};
+}
+
 /// Access Linux paths through the kernel or route supported NFS mounts directly.
 ///
 /// [`mounted::Auto`] selects a route for each operation. Use

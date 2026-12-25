@@ -27,6 +27,7 @@ vfsi-cache = { path = "crates/vfsi-cache", version = "0.1.1" }
 vfsi-posix = { path = "crates/vfsi-posix", version = "0.8.7" }
 vfsi-uring = { path = "crates/vfsi-uring", version = "0.8.7" }
 vfsi-nfs = { path = "crates/vfsi-nfs", version = "0.8.7" }
+vfsi-seaweedfs = { path = "crates/vfsi-seaweedfs", version = "0.1.0" }
 vfsi-smb = { path = "crates/vfsi-smb", version = "0.8.7" }
 vfsi-sync = { path = "crates/vfsi-sync", version = "0.8.7" }
 
