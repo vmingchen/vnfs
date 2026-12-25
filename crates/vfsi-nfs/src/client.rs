@@ -4884,7 +4884,12 @@ impl NfsClient {
             {
                 continue;
             }
-            let failed = first_failed_range(&res, &map).map_err(|e| (e, count))?;
+            let failed = first_failed_range(&res, &map).map_err(|e| {
+                // A verified compound-level rejection precedes every OPEN.
+                // A malformed reply leaves the whole submitted wave uncertain.
+                let uncertain = if e.transport_kind.is_some() { count } else { 0 };
+                (e, uncertain)
+            })?;
             let opened = map
                 .ranges
                 .iter()

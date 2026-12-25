@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import copy
-from functools import partial
+from functools import partial, wraps
 from glob import has_magic
 from ipaddress import IPv6Address
 from itertools import chain, count, groupby, islice
@@ -3493,6 +3493,22 @@ class _RawVfsiFile(io.RawIOBase):
         return self._size()
 
 
+def _serialize_group_writer(method):
+    """Keep staging and drain offsets atomic with respect to group finish."""
+
+    @wraps(method)
+    def synchronized(self, *args, **kwargs):
+        group = self._buffer_group
+        if group is None or not self._buffered_write:
+            return method(self, *args, **kwargs)
+        with group._lock:
+            if group._draining:
+                raise ValueError("reentrant I/O during grouped flush")
+            return method(self, *args, **kwargs)
+
+    return synchronized
+
+
 class VfsiFile(AbstractBufferedFile):
     """fsspec-compatible buffered facade over a native VFSI descriptor.
 
@@ -3944,15 +3960,19 @@ class VfsiFile(AbstractBufferedFile):
             return
         if self._write_spool is None:
             raise RuntimeError("grouped writer has no staging spool")
+        group = self._buffer_group
+        draining = group._draining
+        group._draining = True
         try:
             self._write_spool.seek(0, io.SEEK_END)
             _write_fully(self._write_spool, self.buffer.getvalue())
             self.buffer = io.BytesIO()
-            if self._buffer_group is not None:
-                self._buffer_group.enforce_memory_limit()
+            group.enforce_memory_limit()
         except BaseException as error:
             self._fail_staging(error)
             raise
+        finally:
+            group._draining = draining
 
     def read(self, size=-1):
         if self.closed or self._raw._read_shutting_down:
@@ -4165,6 +4185,7 @@ class VfsiFile(AbstractBufferedFile):
     def writelines(self, lines, /):
         _write_lines(self, lines)
 
+    @_serialize_group_writer
     def write(self, data):
         if self.closed:
             raise ValueError("I/O operation on closed file")
@@ -4254,6 +4275,7 @@ class VfsiFile(AbstractBufferedFile):
                 raise
         raise io.UnsupportedOperation("not writable")
 
+    @_serialize_group_writer
     def flush(self, force=False):
         if self.closed:
             raise ValueError("I/O operation on closed file")
@@ -4322,6 +4344,7 @@ class VfsiFile(AbstractBufferedFile):
             return self._raw.seekable()
         return super().seekable()
 
+    @_serialize_group_writer
     def close(self):
         group = self._buffer_group
         if group is not None and group._finalizing_wrappers:
@@ -4502,6 +4525,7 @@ class _BufferGroup:
         self.files = list(files)
         self._lock = threading.RLock()
         self._reading_vector = False
+        self._draining = False
         self._ranges = {}
         self._whole_files = {}
         self._speculative_order = OrderedDict()
@@ -4536,6 +4560,7 @@ class _BufferGroup:
     def _reset_after_fork(self):
         self._lock = threading.RLock()
         self._reading_vector = False
+        self._draining = False
         self._finalizing_wrappers = False
         if self._native_group is not None:
             self._native_group = self.fs._memory_cache.group()
@@ -5165,6 +5190,15 @@ class _BufferGroup:
         return files, lengths
 
     def flush_files(self, files):
+        # RLock allows encoder close to flush its sink. Once native writes
+        # start, callbacks must not replay a wave or stage new bytes.
+        self._draining = True
+        try:
+            self._drain_files(files)
+        finally:
+            self._draining = False
+
+    def _drain_files(self, files):
         pending = []
         first_error = None
         initial_offsets = []
@@ -5376,6 +5410,8 @@ class _BufferGroup:
     def finish(self):
         """Finalize encoders once, drain bounded write waves, then close all."""
         with self._lock:
+            if self._draining or self._finalizing_wrappers:
+                raise ValueError("reentrant group finalization")
             if not self._finalized:
                 try:
                     if self._wrapped_files is not None:
@@ -5384,6 +5420,7 @@ class _BufferGroup:
                             self._finalization_error, Exception
                         ):
                             raise self._finalization_error
+                    self._draining = True
                     buffered = []
                     for file in self.files:
                         if not file._buffered_write or file.closed:
@@ -5398,7 +5435,7 @@ class _BufferGroup:
                             )
                         else:
                             buffered.append(file)
-                    self.flush_files(buffered)
+                    self._drain_files(buffered)
                 except BaseException as error:
                     self._finalization_error = _prefer_group_write_error(
                         self._finalization_error, error
@@ -5411,6 +5448,7 @@ class _BufferGroup:
                     for file in self.files:
                         if file._raw.writable():
                             file._closed = True
+                    self._draining = False
             try:
                 self.close_all()
             except BaseException as cleanup_error:

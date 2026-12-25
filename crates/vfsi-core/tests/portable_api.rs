@@ -258,7 +258,7 @@ impl Vfsi for PortableFs {
                 .map(|item| item.map(|()| TestFile))
                 .collect());
         }
-        if self.shape.get() >= 60 {
+        if (60..=65).contains(&self.shape.get()) {
             let mut paths = self.replacement_paths.borrow_mut();
             assert!(paths.is_empty(), "one open vector");
             for request in requests {
@@ -356,7 +356,7 @@ impl Vfsi for PortableFs {
             55 | 58 => (0, 3),
             25 => (0, 1),
             26 => return Err(ErrorKind::PermissionDenied.into()),
-            22 | 57 => {
+            22 | 57 | 66 => {
                 return Ok(vec![Err(OpError::failed(
                     std::io::Error::from(ErrorKind::Interrupted),
                     Some(if self.shape.get() == 57 {
@@ -393,6 +393,9 @@ impl Vfsi for PortableFs {
         self.closed.set(self.closed.get() + files.len());
         if self.fail_second && files.len() == 2 {
             return Ok(mixed_units());
+        }
+        if self.shape.get() == 66 {
+            return Ok(vec![Err(OpError::unknown(ErrorKind::Other.into(), None))]);
         }
         if matches!(self.shape.get(), 58 | 62) {
             return Err(ErrorKind::Other.into());
@@ -456,7 +459,7 @@ impl Vfsi for PortableFs {
                 })
                 .collect());
         }
-        if self.shape.get() >= 60 {
+        if (60..=65).contains(&self.shape.get()) {
             assert_eq!(
                 self.shape.get(),
                 64,
@@ -2843,6 +2846,24 @@ fn whole_write_each_retains_progress_and_closes_after_failures() {
     assert_eq!(fs.writes.get(), 4);
     assert!(fs.vwrite_each(&[entries[0], entries[0]]).is_err());
     assert_eq!(fs.opens.get(), 4);
+}
+
+#[test]
+fn uncertain_close_preserves_partial_write_cause_and_progress() {
+    let fs = PortableFs::default();
+    fs.shape.set(66);
+    let failure = fs
+        .vwrite_each(&[("file", b"abc")])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(failure.state(), vfsi_core::FailureState::Unknown);
+    assert_eq!(failure.cause().kind(), ErrorKind::Interrupted);
+    assert_eq!(
+        failure.progress(),
+        Some(&IoProgress::Write { bytes_written: 2 })
+    );
 }
 
 #[test]

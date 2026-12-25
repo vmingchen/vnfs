@@ -1675,6 +1675,27 @@ impl VectorBackend for ReplacingPathReader {
 }
 
 #[test]
+fn pinned_whole_paths_reject_short_open_before_reading() {
+    let mut backend = ScalarOnly {
+        vector_result_limit: Arc::new(Mutex::new(Some(1))),
+        ..Default::default()
+    };
+    let paths = ["/first", "/second"].map(FileOperand::from_path);
+    let outcomes = vfsi_sync::backend::helpers::read_all_pinned_paths(
+        &mut backend,
+        &paths,
+        vfsi_sync::ReadAllOptions::new().with_max_total_bytes(8),
+        |pending, _| (pending, 2),
+    )
+    .unwrap();
+    assert_eq!(outcomes.len(), 2);
+    for row in outcomes {
+        assert_eq!(row.unwrap_err().state(), vfsi_core::FailureState::Unknown);
+    }
+    assert_eq!(backend.close_observed.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn pinned_whole_paths_reject_all_slots_with_a_duplicate_descriptor() {
     let mut backend = ReplacingPathReader::default();
     let paths = ["/changing", "/healthy", "/alias"].map(FileOperand::from_path);

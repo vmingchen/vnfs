@@ -206,15 +206,15 @@ fn read_all_path_cohort<F: VectorBackend + ?Sized>(
     };
     let mut owners = HashSet::new();
     let raw = match raw {
-        Ok(excess) if excess.len() > requests.len() => {
-            let opened: Vec<_> = excess
+        Ok(rows) if rows.len() != requests.len() => {
+            let opened: Vec<_> = rows
                 .into_iter()
                 .filter_map(Result::ok)
                 .filter(|file| file.fd().is_some_and(|fd| fd >= 0 && owners.insert(fd)))
                 .collect();
             let _ = backend.vclose_owned_impl(opened);
             let malformed =
-                || OpError::unknown(invalid_reply("excess whole-file OPEN outcomes"), None);
+                || OpError::unknown(invalid_reply("invalid whole-file OPEN outcome count"), None);
             Ok((0..requests.len()).map(|_| Err(malformed())).collect())
         }
         result => result,

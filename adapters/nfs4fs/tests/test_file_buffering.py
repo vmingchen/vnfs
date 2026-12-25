@@ -3738,3 +3738,76 @@ def test_finalized_binary_writer_refuses_new_bytes_while_close_pending(
     fs.commit_many(files)
     assert fs.cat_file("/data") == b"abc"
     assert not fs._client._fds
+
+
+@pytest.mark.parametrize("mode", ["wb", "ab"])
+def test_group_finish_serializes_pending_writes(dummy_fs, monkeypatch, mode):
+    fs = dummy_fs
+    fs.write_buffering = True
+    paths = ["/first", "/second"]
+    fs.pipe(dict.fromkeys(paths, b""))
+    opened = _open_files(fs, paths, mode)
+    files = opened.__enter__()
+    first, second = files
+    first.write(b"abc")
+    entered = threading.Event()
+    resume = threading.Event()
+    started = threading.Event()
+    method = "appendv" if mode == "ab" else "pwritev"
+    original = getattr(fs._client, method)
+
+    def paused(*args, **kwargs):
+        result = original(*args, **kwargs)
+        with pytest.raises(ValueError, match="reentrant"):
+            second.write(b"lost")
+        entered.set()
+        assert resume.wait(5)
+        return result
+
+    def concurrent():
+        started.set()
+        if mode == "ab":
+            fs.commit_many(files)
+        else:
+            second.write(b"lost")
+
+    monkeypatch.setattr(fs._client, method, paused)
+    with ThreadPoolExecutor(2) as pool:
+        drain = pool.submit(
+            first.flush if mode == "ab" else lambda: fs.commit_many(files)
+        )
+        try:
+            assert entered.wait(5)
+            other = pool.submit(concurrent)
+            assert started.wait(5)
+        finally:
+            resume.set()
+        drain.result(timeout=5)
+        if mode == "ab":
+            other.result(timeout=5)
+        else:
+            with pytest.raises(ValueError, match="closed"):
+                other.result(timeout=5)
+    opened.__exit__(None, None, None)
+    assert [fs.cat_file(path) for path in paths] == [b"abc", b""]
+
+
+def test_group_staging_rejects_reentrant_writes(dummy_fs, monkeypatch):
+    fs = dummy_fs
+    fs.write_buffering = True
+    paths = ["/first", "/second"]
+    with _open_files(fs, paths, "wb") as (first, second):
+        first.write(b"abc")
+        second.write(b"123")
+        original = second._write_spool.write
+        calls = []
+
+        def stage(data):
+            with pytest.raises(ValueError, match="reentrant"):
+                first.write(b"lost")
+            calls.append(bytes(data))
+            return original(data)
+
+        monkeypatch.setattr(second._write_spool, "write", stage)
+    assert calls == [b"123"]
+    assert [fs.cat_file(path) for path in paths] == [b"abc", b"123"]

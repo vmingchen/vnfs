@@ -1907,7 +1907,18 @@ fn live_handle_open_only_marks_submitted_wave_unknown() {
         fh: fs.nfs.root().clone(),
     });
     let handles = vec![handle; 3];
-    fs.nfs.max_ops = 3;
+    for limit in [2, 3] {
+        fs.nfs.max_ops = limit;
+        if limit == 3 {
+            fs.nfs.inject_resource_rejection_once(b"reopenfh");
+        }
+        let rejected = fs.vopen_handles_impl(&handles, libc::O_RDONLY).unwrap();
+        assert_eq!(rejected.len(), handles.len());
+        for row in rejected {
+            assert_eq!(row.unwrap_err().state(), FailureState::NotAttempted);
+        }
+        assert!(!fs.nfs.resource_rejection_pending());
+    }
     let peer = crate::client::uncached_reply_tests::uncached_peer(&mut fs.nfs);
     let rows = fs.vopen_handles_impl(&handles, libc::O_RDONLY).unwrap();
     assert_eq!(rows.len(), 3);

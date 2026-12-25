@@ -165,9 +165,16 @@ pub(super) fn write_opened_each<F: Vfsi + ?Sized>(
     drop(writes);
     let closes = vec_result_slots(fs.vclose_each(&mut files), files.len());
     for ((index, bytes_written), close) in indices.into_iter().zip(closes) {
-        if let Err(error) = close
-            && results[index].is_ok()
-        {
+        if let Err(error) = close {
+            if let Err(primary) = &mut results[index] {
+                // Keep the write cause and confirmed prefix, including when
+                // CLOSE adds uncertainty to an otherwise definite failure.
+                if error.state() == FailureState::Unknown {
+                    let (cause, _, progress) = std::mem::replace(primary, error).into_parts();
+                    *primary = OpError::unknown(cause, progress);
+                }
+                continue;
+            }
             let progress = Some(IoProgress::Write { bytes_written });
             results[index] = Err(if error.state() == FailureState::Unknown {
                 OpError::unknown(error.into_cause(), progress)
