@@ -746,6 +746,23 @@ impl Remote {
         Ok(rows)
     }
 
+    fn cached_range(&self, obj: &Object, data: &[u8], start: u64, len: usize) -> IoResult<Vec<u8>> {
+        self.check_read(&obj.entry)?;
+        let n = size(&obj.entry).saturating_sub(start).min(len as u64);
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if n > self.policy.max_bytes as u64 {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        let offset = usize::try_from(start).map_err(|_| ErrorKind::InvalidData)?;
+        Ok(data
+            .get(offset..)
+            .and_then(|tail| tail.get(..n as usize))
+            .ok_or(ErrorKind::InvalidData)?
+            .to_vec())
+    }
+
     pub async fn read(&self, obj: &Object, start: u64, len: usize) -> IoResult<Vec<u8>> {
         self.read_with(&self.small, obj, start, len, 1).await
     }
@@ -757,6 +774,9 @@ impl Remote {
         len: usize,
         parallel: usize,
     ) -> IoResult<Vec<u8>> {
+        if let Some(data) = &obj.cached {
+            return self.cached_range(obj, data, start, len);
+        }
         if size(&obj.entry).saturating_sub(start).min(len as u64) > self.policy.max_bytes as u64 {
             return Err(ErrorKind::FileTooLarge.into());
         }
@@ -808,7 +828,7 @@ impl Remote {
         parallel: usize,
         transfer: &Transfer,
     ) -> IoResult<Vec<u8>> {
-        if obj.cached.is_none() && obj.entry.chunks.iter().any(|c| c.is_chunk_manifest) {
+        if obj.entry.chunks.iter().any(|c| c.is_chunk_manifest) {
             self.check_read(&obj.entry)?;
             let n = size(&obj.entry).saturating_sub(start).min(len as u64);
             if n == 0 {
@@ -839,14 +859,6 @@ impl Remote {
         }
         if n > MAX_READ {
             return Err(ErrorKind::FileTooLarge.into());
-        }
-        if let Some(data) = &obj.cached {
-            let offset = usize::try_from(start).map_err(|_| ErrorKind::InvalidData)?;
-            return Ok(data
-                .get(offset..)
-                .and_then(|tail| tail.get(..n))
-                .ok_or(ErrorKind::InvalidData)?
-                .to_vec());
         }
         if !e.content.is_empty() {
             // Like filer.WriteInlineContent, return zeros past the inline
@@ -1053,6 +1065,21 @@ impl Remote {
         static DATA: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
         let max_len = jobs.iter().flatten().map(|(_, _, n)| *n).max().unwrap_or(0);
         let large = max_len > 64 << 10;
+        // A hot small batch needs neither async scheduling nor replica timers.
+        if !large
+            && jobs
+                .iter()
+                .flatten()
+                .all(|(obj, _, _)| obj.cached.is_some())
+        {
+            return jobs
+                .into_iter()
+                .map(|job| {
+                    let (obj, start, len) = job?;
+                    self.cached_range(&obj, obj.cached.as_deref().unwrap(), start, len)
+                })
+                .collect();
+        }
         // Allow a wider window for small responses. Divide the larger
         // transfer window between files and independent chunks.
         let width = self
