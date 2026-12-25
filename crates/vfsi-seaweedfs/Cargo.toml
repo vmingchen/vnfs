@@ -9,6 +9,7 @@ description = "Synchronous vector filesystem access to the SeaweedFS filer"
 repository = "https://github.com/vmingchen/vnfs"
 
 [dependencies]
+flate2 = "1"
 vfsi-sync.workspace = true
 vfsi-cache.workspace = true
 vfsi-core.workspace = true

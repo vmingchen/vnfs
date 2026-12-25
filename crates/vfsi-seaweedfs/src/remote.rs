@@ -140,7 +140,6 @@ pub(crate) fn check_file(e: &Entry) -> IoResult<()> {
                 || !c.cipher_key.is_empty()
                 || c.sse_type != 0
                 || !c.sse_metadata.is_empty()
-                || c.is_compressed
         })
     {
         return Err(ErrorKind::Unsupported.into());
@@ -471,7 +470,7 @@ impl Remote {
         if e.chunks.len() > 1 && !disjoint(&e.chunks) {
             // Read only winning bytes. Fetching every overlapping chunk can
             // make a live read fail when an obsolete replica is unavailable.
-            for span in plan::visible(&e.chunks, start..end) {
+            for span in plan::reads(&e.chunks, start..end) {
                 let a = span.range.start;
                 let b = span.range.end;
                 Self::read_chunk(
@@ -537,8 +536,8 @@ impl Remote {
                 &id,
                 token,
                 offset,
-                offset + dst.len() as u64,
                 c.size,
+                c.is_compressed,
                 dst,
             )
             .await;
@@ -556,11 +555,13 @@ impl Remote {
         id: &str,
         token: Option<&String>,
         a: u64,
-        b: u64,
         size: u64,
+        compressed: bool,
         mut dst: &mut [u8],
     ) -> IoResult<()> {
         tokio::time::timeout(RPC_TIMEOUT, async {
+            let b = a + dst.len() as u64;
+            let encoding = if compressed { "gzip" } else { "identity" };
             let uri = http::Uri::builder()
                 .scheme("http")
                 .authority(addr)
@@ -568,7 +569,7 @@ impl Remote {
                 .build()
                 .map_err(IoError::other)?;
             let request = |range: bool| async move {
-                let mut req = http::Request::get(uri).header("Accept-Encoding", "identity");
+                let mut req = http::Request::get(uri).header("Accept-Encoding", encoding);
                 if let Some(t) = token {
                     req = req.header("Authorization", format!("Bearer {t}"));
                 }
@@ -580,12 +581,13 @@ impl Remote {
                     .await
                     .map_err(IoError::other)
             };
-            let mut range = a != 0 || b != size;
+            let mut range = !compressed && (a != 0 || b != size);
             let mut resp = request.clone()(range).await?;
             // TruncateChunks can shorten a logical chunk without replacing
             // the physical needle. Require a complete response for the visible
             // bytes, never accept the prefix of a failed or abandoned GET.
-            if !range
+            if !compressed
+                && !range
                 && resp.status() == 200
                 && resp
                     .headers()
@@ -606,6 +608,20 @@ impl Remote {
                 408 | 504 => return Err(ErrorKind::TimedOut.into()),
                 429 | 503 => return Err(ErrorKind::WouldBlock.into()),
                 _ => {}
+            }
+            if compressed {
+                if resp.status() != 200
+                    || resp.headers().contains_key("Content-Range")
+                    || !resp
+                        .headers()
+                        .get_all("Content-Encoding")
+                        .iter()
+                        .map(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"))
+                        .eq([true])
+                {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                return gzip::read(resp.into_body(), a, size, dst).await;
             }
             if resp
                 .headers()
@@ -788,7 +804,7 @@ mod tests {
                 None,
                 0,
                 3,
-                3,
+                false,
                 &mut buf,
             ))
             .unwrap();

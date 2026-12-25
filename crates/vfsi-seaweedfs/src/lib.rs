@@ -20,6 +20,7 @@ mod pb {
 mod backend;
 mod cache;
 use cache::{Cache, Use};
+mod gzip;
 mod mutation;
 mod plan;
 mod remote;
@@ -379,10 +380,6 @@ mod tests {
         };
         assert!(check_file(&e).is_ok());
         for chunk in [
-            pb::FileChunk {
-                is_compressed: true,
-                ..Default::default()
-            },
             pb::FileChunk {
                 cipher_key: vec![1],
                 ..Default::default()

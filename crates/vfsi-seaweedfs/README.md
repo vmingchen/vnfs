@@ -128,9 +128,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   setting and, for writable clients, the rename capability at connection time. Both
   gRPC and HTTP use plaintext. The root selects a namespace. Enforce
   access controls separately.
-- Use ordinary files and directories. Inline and plain chunk data are
-  supported separately. Mixed inline and chunk data, encrypted objects,
-  compressed, manifest and remote chunks, symlink
+- Use ordinary files and directories. Inline files, plain chunks and
+  gzip chunks are supported. For gzip, even a range read streams and
+  verifies all gzip members, retaining only the requested bytes. Both
+  encoded and decoded chunks must fit within 64 MiB for gzip. Mixed inline and chunk data, encrypted objects,
+  manifest and remote chunks, symlink
   traversal, link creation and attribute updates are outside this version.
   Root metadata for `/` is synthetic. A single read request or resulting
   write is limited to 64 MiB. Use smaller ranges to read larger files.

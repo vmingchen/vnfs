@@ -7,11 +7,31 @@ use std::ops::Range;
 
 #[derive(Debug)]
 pub(super) struct Span<'a> {
+    index: usize,
     pub chunk: &'a FileChunk,
     pub range: Range<u64>,
 }
 
-pub(super) fn visible(chunks: &[FileChunk], window: Range<u64>) -> Vec<Span<'_>> {
+// Gzip requires a complete GET. Merge its visible pieces and apply
+// winners oldest first, so all gaps between pieces are overwritten
+// by the newer winners. Plain chunks can still use precise byte ranges.
+pub(super) fn reads(chunks: &[FileChunk], window: Range<u64>) -> Vec<Span<'_>> {
+    let mut spans = visible(chunks, window);
+    if spans.iter().any(|s| s.chunk.is_compressed) {
+        spans.sort_unstable_by_key(|s| (s.chunk.modified_ts_ns, s.index, s.range.start));
+        spans.dedup_by(|next, prev| {
+            if next.index == prev.index && next.chunk.is_compressed {
+                prev.range.end = next.range.end;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    spans
+}
+
+fn visible(chunks: &[FileChunk], window: Range<u64>) -> Vec<Span<'_>> {
     let mut events = Vec::new();
     for (index, c) in chunks.iter().enumerate() {
         let offset = c.offset as u64;
@@ -39,6 +59,7 @@ pub(super) fn visible(chunks: &[FileChunk], window: Range<u64>) -> Vec<Span<'_>>
                 last.range.end = at;
             } else {
                 spans.push(Span {
+                    index: i,
                     chunk,
                     range: pos..at,
                 });
@@ -58,6 +79,30 @@ pub(super) fn visible(chunks: &[FileChunk], window: Range<u64>) -> Vec<Span<'_>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gzip_base_downloaded_once_before_newer_patches() {
+        let chunk = |offset, size, modified_ts_ns| FileChunk {
+            offset,
+            size,
+            modified_ts_ns,
+            is_compressed: true,
+            ..Default::default()
+        };
+        let chunks = [
+            chunk(2, 2, 3),
+            chunk(0, 10, 1),
+            chunk(1, 5, 2),
+            chunk(7, 1, 1),
+        ];
+        let spans = reads(&chunks, 0..10);
+        assert_eq!(spans.len(), 4);
+        let mut out = [0; 10];
+        for s in spans {
+            out[s.range.start as usize..s.range.end as usize].fill(s.index);
+        }
+        assert_eq!(out, [1, 2, 0, 0, 2, 2, 1, 3, 1, 1]);
+    }
 
     #[test]
     fn hidden_chunks_are_not_scheduled() {
