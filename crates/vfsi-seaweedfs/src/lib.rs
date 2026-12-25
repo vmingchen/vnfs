@@ -64,6 +64,7 @@ struct Handle {
 pub struct Builder {
     read_only: bool,
     address: String,
+    fallbacks: Vec<String>,
     cache: Option<Cache>,
     root: PathBuf,
 }
@@ -84,6 +85,17 @@ impl Builder {
         self.cache = (bytes != 0 && !ttl.is_zero()).then(|| Cache::new(bytes, ttl));
         self
     }
+    /// Add a read-only failover endpoint. Repeat for up to seven backups.
+    ///
+    /// All filers must be online during connection and share a metadata store,
+    /// master set and namespace configuration. Transient transport failures
+    /// retry the current lookup or complete page on a verified peer. A successful
+    /// fallback becomes preferred. Path errors never trigger failover.
+    pub fn fallback_filer(mut self, address: impl Into<String>) -> Self {
+        self.fallbacks.push(address.into());
+        self
+    }
+
     /// Choose an existing directory on the filer.
     pub fn root(mut self, path: impl AsRef<Path>) -> Self {
         self.root = path.as_ref().to_owned();
@@ -93,7 +105,11 @@ impl Builder {
     pub fn connect(self) -> IoResult<Client> {
         let root = normalize(Path::new("/"), &self.root)?;
         let driver = Driver::new()?;
-        let remote = driver.run(Remote::connect(self.address, self.read_only))?;
+        let remote = driver.run(Remote::connect(
+            self.address,
+            self.read_only,
+            self.fallbacks,
+        ))?;
         let directory = driver.run(remote.object(&root))?;
         if !directory.entry.is_directory {
             return Err(ErrorKind::NotADirectory.into());
@@ -183,6 +199,7 @@ impl SeaweedFs {
         Builder {
             read_only: false,
             address: address.into(),
+            fallbacks: Vec::new(),
             cache: None,
             root: "/".into(),
         }

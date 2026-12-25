@@ -1,5 +1,6 @@
 use super::*;
 mod manifest;
+mod pool;
 use futures_util::{StreamExt, stream};
 use http_body_util::{BodyExt, Empty};
 use hyper_util::{
@@ -88,6 +89,7 @@ fn volumes(buffer: usize) -> Volumes {
 #[derive(Clone)]
 pub(crate) struct Remote {
     pub filer: SeaweedFilerClient<Channel>,
+    pool: Option<Arc<pool::Pool>>,
     http: reqwest::Client,
     small: Volumes,
     bulk: Volumes,
@@ -126,6 +128,14 @@ pub(crate) fn status(e: tonic::Status) -> IoError {
         Code::PermissionDenied | Code::Unauthenticated => ErrorKind::PermissionDenied,
         Code::InvalidArgument => ErrorKind::InvalidInput,
         Code::Unimplemented => ErrorKind::Unsupported,
+        Code::Unavailable => ErrorKind::NotConnected,
+        // Locally generated tonic statuses retain the source transport
+        // error. A remote application cancellation carries no source.
+        Code::Cancelled | Code::Unknown | Code::Internal
+            if std::error::Error::source(&e).is_some() =>
+        {
+            ErrorKind::ConnectionAborted
+        }
         Code::DeadlineExceeded => ErrorKind::TimedOut,
         _ => return server_error(e.message()),
     };
@@ -266,7 +276,10 @@ fn disjoint(chunks: &[FileChunk]) -> bool {
 }
 
 impl Remote {
-    pub async fn connect(address: String, read_only: bool) -> IoResult<Self> {
+    async fn single(
+        address: &str,
+        read_only: bool,
+    ) -> IoResult<(Self, pb::GetFilerConfigurationResponse)> {
         let endpoint = Endpoint::from_shared(format!("http://{address}"))
             .map_err(IoError::other)?
             .connect_timeout(Duration::from_secs(5))
@@ -300,12 +313,16 @@ impl Remote {
             .timeout(RPC_TIMEOUT)
             .build()
             .map_err(IoError::other)?;
-        Ok(Self {
-            filer,
-            http,
-            small: volumes(8192),
-            bulk: volumes(128 << 10),
-        })
+        Ok((
+            Self {
+                pool: None,
+                filer,
+                http,
+                small: volumes(8192),
+                bulk: volumes(128 << 10),
+            },
+            config,
+        ))
     }
 
     pub async fn resolve(&self, paths: &[String], usage: Use) -> IoResult<Vec<IoResult<Object>>> {
@@ -349,12 +366,16 @@ impl Remote {
                 })
                 .collect());
         }
-        self.lookup_group(paths).await
+        self.with_filer(|peer| Self::lookup_group(peer, paths))
+            .await
     }
     pub async fn lookup(&self, paths: &[String]) -> IoResult<Vec<IoResult<Object>>> {
         self.resolve(paths, Use::Fresh).await
     }
-    async fn lookup_group(&self, group: &[String]) -> IoResult<Vec<IoResult<Object>>> {
+    async fn lookup_group(
+        mut peer: pool::Filer,
+        group: &[String],
+    ) -> IoResult<Vec<IoResult<Object>>> {
         let mut out = Vec::with_capacity(group.len());
         let requests = group
             .iter()
@@ -372,12 +393,12 @@ impl Remote {
         let reply = if n == 0 {
             Default::default()
         } else {
-            filer_response(self.filer.clone().lookup_directory_entries(
-                pb::LookupDirectoryEntriesRequest {
+            filer_response(
+                peer.lookup_directory_entries(pb::LookupDirectoryEntriesRequest {
                     requests,
                     ..Default::default()
-                },
-            ))
+                }),
+            )
             .await?
         };
         if reply.results.len() != n {
@@ -428,15 +449,19 @@ impl Remote {
         if path == "/" {
             return Ok(());
         }
-        let (directory, name) = split(path)?;
-        let e = filer_response(self.filer.clone().lookup_directory_entry(Key {
-            directory,
-            name,
-            ..Default::default()
-        }))
-        .await?
-        .entry
-        .ok_or(ErrorKind::NotFound)?;
+        let e = self
+            .with_filer(|mut peer| async move {
+                let (directory, name) = split(path)?;
+                filer_response(peer.lookup_directory_entry(Key {
+                    directory,
+                    name,
+                    ..Default::default()
+                }))
+                .await
+            })
+            .await?
+            .entry
+            .ok_or(ErrorKind::NotFound)?;
         if !e.is_directory {
             return Err(ErrorKind::NotADirectory.into());
         }
@@ -453,26 +478,33 @@ impl Remote {
         expected: Option<&[String]>,
         limit: u32,
     ) -> IoResult<Vec<Entry>> {
+        self.with_filer(|peer| Self::scan_once(peer, path, &after, expected, limit))
+            .await
+    }
+    async fn scan_once(
+        mut peer: pool::Filer,
+        path: &str,
+        after: &str,
+        expected: Option<&[String]>,
+        limit: u32,
+    ) -> IoResult<Vec<Entry>> {
         let inclusive = expected.is_some();
-        let mut response =
-            filer_response(self.filer.clone().list_entries(pb::ListEntriesRequest {
-                directory: path.into(),
-                start_from_file_name: after.clone(),
-                inclusive_start_from: inclusive,
-                limit,
-                omit_chunks: true,
-                ..Default::default()
-            }))
-            .await?;
+        let mut response = filer_response(peer.list_entries(pb::ListEntriesRequest {
+            directory: path.into(),
+            start_from_file_name: after.to_owned(),
+            inclusive_start_from: inclusive,
+            limit,
+            omit_chunks: true,
+            ..Default::default()
+        }))
+        .await?;
         let mut rows: Vec<Entry> = Vec::with_capacity(limit as usize);
         tokio::time::timeout(RPC_TIMEOUT, async {
             while let Some(row) = response.message().await.map_err(status)? {
                 let e = row.entry.ok_or(ErrorKind::InvalidData)?;
                 let last = rows
                     .last()
-                    .map_or(if inclusive { "" } else { after.as_str() }, |e| {
-                        e.name.as_str()
-                    });
+                    .map_or(if inclusive { "" } else { after }, |e| e.name.as_str());
                 if e.name.as_str() <= last
                     || e.name.contains(['/', '\0'])
                     || matches!(e.name.as_str(), "." | "..")

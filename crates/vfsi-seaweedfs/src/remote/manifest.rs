@@ -97,7 +97,11 @@ impl Remote {
             let request = pb::LookupVolumeRequest {
                 volume_ids: missing.into_iter().collect(),
             };
-            let reply = filer_response(self.filer.clone().lookup_volume(request))
+            let reply = self
+                .with_filer(|mut peer| {
+                    let request = request.clone();
+                    async move { filer_response(peer.lookup_volume(request)).await }
+                })
                 .await
                 .map_err(|e| {
                     if e.kind() == ErrorKind::NotFound {

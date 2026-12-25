@@ -400,3 +400,86 @@ fn mixed_size_reads_across_threads() -> Result {
         });
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a live filer"]
+fn failover_after_primary_connection_loss() -> Result {
+    failover(false)?;
+    failover(true)
+}
+
+fn failover(during_listing: bool) -> Result {
+    use std::{
+        io::{Read, Write},
+        net::{Shutdown, TcpListener, TcpStream},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
+    let (admin, root) = fixture("failover");
+    let file = format!("{root}/a");
+    admin.write(&file, b"persist")?;
+    let address = std::env::var("VFSI_SEAWEEDFS")?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let primary = listener.local_addr()?.to_string();
+    let backend = address.clone();
+    let (stop, done) = std::sync::mpsc::channel();
+    let armed = Arc::new(AtomicBool::new(false));
+    let drop_reply = armed.clone();
+    let reset = stop.clone();
+    // Proxy exactly one gRPC connection, then close both halves and stop
+    // accepting. Both addresses are verified against the same real store.
+    let proxy = std::thread::spawn(move || -> std::io::Result<()> {
+        let (client, _) = listener.accept()?;
+        drop(listener);
+        let server = TcpStream::connect(backend)?;
+        let mut src = client.try_clone()?;
+        let mut dst = server.try_clone()?;
+        let up = std::thread::spawn(move || std::io::copy(&mut src, &mut dst));
+        let mut src = server.try_clone()?;
+        let mut dst = client.try_clone()?;
+        let down = std::thread::spawn(move || -> std::io::Result<()> {
+            let mut buf = [0; 8192];
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                if drop_reply.load(Ordering::Acquire) {
+                    let _ = reset.send(());
+                    return Ok(());
+                }
+                dst.write_all(&buf[..n])?;
+            }
+        });
+        let _ = done.recv_timeout(Duration::from_secs(60));
+        let _ = client.shutdown(Shutdown::Both);
+        let _ = server.shutdown(Shutdown::Both);
+        let _ = up.join().unwrap();
+        let _ = down.join().unwrap();
+        Ok(())
+    });
+    let reader = SeaweedFs::builder(primary)
+        .read_only()
+        .fallback_filer(address)
+        .root(&root)
+        .connect()?;
+    assert_eq!(reader.read("a")?, b"persist");
+    if during_listing {
+        armed.store(true, Ordering::Release);
+        assert_eq!(reader.list("/")?.len(), 1);
+    } else {
+        stop.send(())?;
+    }
+    proxy.join().unwrap()?;
+    assert_eq!(reader.read("a")?, b"persist");
+    assert_eq!(reader.list("/")?.len(), 1);
+    assert_eq!(
+        reader.attrs("missing").unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    admin.remove_tree(&root)?;
+    Ok(())
+}

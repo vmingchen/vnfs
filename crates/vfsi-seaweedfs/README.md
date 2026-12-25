@@ -66,6 +66,23 @@ Import `VfsiExt` for application batches, `Vfsi` for low-level operations
 and `ScalarExt` for single paths. Use `cargo doc -p vfsi-seaweedfs --open`
 to browse the API. The backend reports LSTAT and RENAME_NOREPLACE.
 
+### Read-only failover
+
+Use `SeaweedFs::builder(primary).read_only().fallback_filer(backup).connect()?`
+to retry failed metadata reads on another filer. Add up to seven backups.
+Connection checks all endpoints, so configure them while healthy. The
+filers must share a nonzero metadata store signature, master set, cluster
+ID when supplied, filer group, bucket root, collection, cipher and digest
+settings. Keep endpoint assignments stable. These checks detect configuration
+mistakes and assume trusted servers.
+
+The per-peer deadline divides 30 seconds by the number of configured filers
+plus one, leaving time for retries within manifest expansion. A timeout
+or unavailable transport retries a lookup or an entire page
+on the next verified peer. The first successful backup becomes preferred.
+A missing path and denied access remain errors. No mutation is retried.
+The client does not provide snapshot isolation across pages.
+
 ### Uncached access
 
 The client resolves paths in groups of up to 256 with at most four
