@@ -3,6 +3,7 @@ mod endpoint;
 mod manifest;
 pub(super) use endpoint::valid_endpoint;
 mod pool;
+mod watch;
 use futures_util::{StreamExt, stream};
 use http_body_util::{BodyExt, Empty};
 use hyper_util::{
@@ -16,6 +17,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tonic::codegen::{Bytes, http};
 use tonic::transport::{Channel, Endpoint};
+pub(super) use watch::Watch;
 
 struct Transfer {
     blocks: Option<Cache>,

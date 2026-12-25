@@ -266,6 +266,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   original chunks until closed. Changes made by other clients can remain
   invisible until expiry. Leave caching disabled when immediate visibility is required.
 
+### Notice edits before expiry
+
+Add `.watch_metadata()` before `.connect()` in the read-only cache example
+to subscribe to filer changes under the selected root. The first event or
+idle heartbeat must arrive within the metadata request budget. Allow time
+for an idle heartbeat on each fallback attempt. This requires permission
+for Ping and SubscribeMetadata.
+
+One background worker per watched client invalidates the entire cache on
+the next operation after a change. While reconnecting after a detected
+disconnect or 20 seconds of silence, reads bypass the cache. The new
+subscription starts with an empty cache. Existing handles and directory
+cursors keep their original view. Notifications can be delayed or missed,
+especially across filers. Keep the TTL short and use uncached reads for
+strict freshness.
+
 ## Deployment limits
 
 - Tested with SeaweedFS [8eb6bf603](https://github.com/seaweedfs/seaweedfs/commit/8eb6bf603492d81c787660841faf3802811eb7c5).

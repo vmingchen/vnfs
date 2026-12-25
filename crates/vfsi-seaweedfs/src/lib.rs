@@ -47,6 +47,7 @@ use vfsi_sync::{
 
 /// Backend wrapped by [FsClient]. Each connection owns a distinct handle table.
 pub struct SeaweedFs {
+    watch: Option<remote::Watch>,
     removing: bool,
     read_only: bool,
     remote: Remote,
@@ -119,12 +120,13 @@ impl ReadPolicy {
 
 /// Configure a filer connection. Absolute and relative paths start at the selected root.
 pub struct Builder {
+    watch: bool,
     tls: Option<Tls>,
     read_only: bool,
     address: String,
     fallbacks: Vec<String>,
     policy: ReadPolicy,
-    cache: Option<Cache>,
+    cache: Option<(usize, std::time::Duration)>,
     root: PathBuf,
 }
 impl Builder {
@@ -142,9 +144,20 @@ impl Builder {
     /// Zero for either argument disables caching (the default). Other clients'
     /// changes may be stale until expiry. Local mutations flush the cache.
     pub fn cache(mut self, bytes: usize, ttl: std::time::Duration) -> Self {
-        self.cache = (bytes != 0 && !ttl.is_zero()).then(|| Cache::new(bytes, ttl));
+        self.cache = (bytes != 0 && !ttl.is_zero()).then_some((bytes, ttl));
         self
     }
+    /// Invalidate cached data on filer metadata notifications.
+    ///
+    /// Requires [Self::read_only], a nonzero [Self::cache], and access to
+    /// Ping and SubscribeMetadata. A background worker discards cached data
+    /// after changes and bypasses the cache while reconnecting. Delivery is
+    /// asynchronous. Keep a short TTL and disable caching for strict freshness.
+    pub fn watch_metadata(mut self) -> Self {
+        self.watch = true;
+        self
+    }
+
     /// Bound reads and metadata requests. Invalid limits fail at connect time.
     pub fn read_policy(mut self, policy: ReadPolicy) -> Self {
         self.policy = policy;
@@ -176,7 +189,22 @@ impl Builder {
     /// Connect to a filer gRPC address and check the root directory.
     pub fn connect(self) -> IoResult<Client> {
         let root = normalize(Path::new("/"), &self.root)?;
-        let driver = Driver::new()?;
+        if self.watch && (!self.read_only || self.cache.is_none()) {
+            return Err(IoError::new(
+                ErrorKind::InvalidInput,
+                "watch_metadata requires read_only and a nonzero cache",
+            ));
+        }
+        let driver = if self.watch {
+            Driver(Some(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()?,
+            ))
+        } else {
+            Driver::new()?
+        };
         let policy = self.policy.validate()?;
         let mut remote = driver.run(Remote::connect(
             self.address,
@@ -185,19 +213,26 @@ impl Builder {
             policy,
             self.tls.as_ref(),
         ))?;
-        if self.read_only {
-            remote.cache = self.cache.clone();
-        }
         let directory = driver.run(remote.object(&root))?;
         if !directory.entry.is_directory {
             return Err(ErrorKind::NotADirectory.into());
         }
+        let watch = if self.watch {
+            Some(driver.run(remote.watch(root.clone(), self.cache.unwrap()))?)
+        } else {
+            None
+        };
+        let cache = self.cache.map(|(bytes, ttl)| Cache::new(bytes, ttl));
+        if self.read_only {
+            remote.cache = cache.clone();
+        }
         Ok(FsClient::new(SeaweedFs {
+            watch,
             removing: false,
             read_only: self.read_only,
             remote,
             driver,
-            cache: self.cache,
+            cache,
             root: root.into(),
             handles: HashMap::new(),
             next: 1,
@@ -278,6 +313,7 @@ impl SeaweedFs {
     /// Address is the filer gRPC endpoint, usually `host:18888`.
     pub fn builder(address: impl Into<String>) -> Builder {
         Builder {
+            watch: false,
             read_only: false,
             address: address.into(),
             tls: None,
@@ -290,6 +326,16 @@ impl SeaweedFs {
     /// Connect with the filer root as the client's root.
     pub fn connect(address: impl Into<String>) -> IoResult<Client> {
         Self::builder(address).connect()
+    }
+    fn sync_cache(&mut self) {
+        if let Some(watch) = &mut self.watch
+            && let Some(replacement) = watch.poll()
+        {
+            // Switch generations. A late completion on the previous cache
+            // cannot repopulate the replacement.
+            self.remote.cache = replacement.clone();
+            self.cache = replacement;
+        }
     }
     fn path(&self, path: &Path) -> IoResult<String> {
         normalize(&self.root, path)
@@ -328,6 +374,7 @@ impl SeaweedFs {
         usage: Use,
         files: impl Iterator<Item = &'a FileOperand>,
     ) -> IoResult<Vec<IoResult<Object>>> {
+        self.sync_cache();
         let mut paths = Vec::with_capacity(files.size_hint().0);
         // The common all-path batch already comes back in input order.
         // Allocate a position map only for handles, invalid paths or hits.

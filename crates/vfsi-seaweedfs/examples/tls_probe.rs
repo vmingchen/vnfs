@@ -58,6 +58,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     assert_eq!(small?[0].data().unwrap(), &data[31..159]);
+    let watched = SeaweedFs::builder("127.0.0.1:28897")
+        .read_only()
+        .root("/probe")
+        .tls(scoped()?.with_volume_endpoints(["127.0.0.1:18097"])?)
+        .cache(1 << 20, std::time::Duration::from_secs(5))
+        .watch_metadata()
+        .connect()?;
+    assert_eq!(watched.list("/")?.len(), 2);
+    drop(watched);
     let text = b"record-1\n".repeat(32768);
     assert_eq!(reader.read("log.txt")?, text);
     let part = reader.vread_ops(

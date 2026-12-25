@@ -517,3 +517,30 @@ fn policy_limits_are_per_file_and_preserve_batch_order() -> Result {
     admin.remove_tree(root)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a live filer"]
+fn metadata_watch_invalidates_complete_reads_and_listings() -> Result {
+    use std::time::{Duration, Instant};
+    let (admin, root) = fixture("watch");
+    let source = format!("{root}/data");
+    admin.write(&source, b"original")?;
+    let fs = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+        .read_only()
+        .root(&root)
+        .cache(1 << 20, Duration::from_secs(300))
+        .watch_metadata()
+        .connect()?;
+    assert_eq!(fs.read("data")?, b"original");
+    assert_eq!(fs.list("/")?.len(), 1);
+    admin.write(&source, b"new")?;
+    admin.write(format!("{root}/other"), b"second")?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while fs.read("data")? != b"new" || fs.list("/")?.len() != 2 {
+        assert!(Instant::now() < deadline, "metadata changes not observed");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(fs);
+    admin.remove_tree(root)?;
+    Ok(())
+}

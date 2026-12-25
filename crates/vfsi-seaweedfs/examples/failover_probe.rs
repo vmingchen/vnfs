@@ -30,18 +30,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pinned = cached.open("/probe/data")?;
     let hot = || cached.vread_ops([ReadOp::range(&pinned, 73, 128)], Default::default());
     assert_eq!(hot()?[0].data().unwrap(), &expected[73..201]);
+    let watched = SeaweedFs::builder("127.0.0.1:28891")
+        .fallback_filer("127.0.0.1:28892")
+        .read_only()
+        .root("/probe")
+        .cache(1 << 20, Duration::from_secs(300))
+        .watch_metadata()
+        .connect()?;
+    assert_eq!(watched.read("marker")?, b"before");
     for line in io::stdin().lock().lines() {
         let cmd = line?;
         match cmd.as_str() {
             "healthy" | "degraded" => {
                 assert_eq!(fs.read("data")?, expected);
-                assert_eq!(fs.list("/")?.len(), 1);
+                assert_eq!(fs.list("/")?.len(), 2);
                 let parts = fs.vread_ops(
                     [ReadOp::range(&file, 23, expected.len())],
                     Default::default(),
                 )?;
                 assert_eq!(parts[0].data().unwrap(), &expected[23..]);
                 assert!(parts[0].eof());
+            }
+            "changed" | "again" => {
+                let until = std::time::Instant::now() + Duration::from_secs(23);
+                while watched.read("marker")? != cmd.as_bytes() {
+                    assert!(std::time::Instant::now() < until, "stale after failover");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
             "no-data" => {
                 assert_eq!(hot()?[0].data().unwrap(), &expected[73..201]);

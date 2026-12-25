@@ -371,6 +371,7 @@ impl VectorBackend for SeaweedFs {
         let path = self.path(dir)?;
         // The filer resolves literal keys and does not expand symlinks. Never
         // substitute the target of a link, even when ordinary lookup permits it.
+        self.sync_cache();
         let count = page_size.min(512);
         // The portable visitor starts with a one-entry probe. Amortize that
         // round trip over a bounded filer page, retaining only projected rows.
