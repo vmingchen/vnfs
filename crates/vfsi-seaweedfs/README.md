@@ -364,7 +364,9 @@ strict freshness.
   absence of the path. Reopen stale handles. A valid range response must
   match the requested interval. The stored bytes may extend past the
   logical end of a truncated chunk. Discarded bytes are never returned.
-- Mutations execute in order. Conditional updates compare the previous
+- Mutations execute in order. A single write uploads up to four independent
+  4 MiB chunks concurrently and waits for the whole group before continuing.
+  Publication follows successful upload of every chunk. Conditional updates compare the previous
   entry, and creates use exclusive publication. Batches are not transactions.
   A failed publication may leave unreferenced uploads. Check state after an
   ambiguous failure before retrying. Preserve backups for destructive tests.

@@ -157,12 +157,11 @@ impl SeaweedFs {
         entry.content.clear();
         entry.commit_ts_ns = 0;
         let mut chunk_auth = HashMap::new();
-        for (i, part) in data.chunks(4 << 20).enumerate() {
-            let (mut chunk, auth) = self
-                .driver
-                .run(self.remote.upload(path, part, ts))
-                .map_err(failed)?;
-            chunk.offset = (at + ((i as u64) << 22)) as i64;
+        for (chunk, auth) in self
+            .driver
+            .run(self.remote.upload_parts(path, data, ts, at))
+            .map_err(failed)?
+        {
             if !auth.is_empty() {
                 chunk_auth.insert(chunk.file_id.clone(), auth);
             }

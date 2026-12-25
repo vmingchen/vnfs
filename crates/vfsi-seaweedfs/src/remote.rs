@@ -1190,7 +1190,33 @@ impl Remote {
         results.into_iter().map(Option::unwrap).collect()
     }
 
-    pub async fn upload(&self, path: &str, bytes: &[u8], ts: i64) -> IoResult<(FileChunk, String)> {
+    pub(super) async fn upload_parts(
+        &self,
+        path: &str,
+        data: &[u8],
+        ts: i64,
+        at: u64,
+    ) -> IoResult<Vec<(FileChunk, String)>> {
+        const PART: usize = 4 << 20;
+        const WIDTH: usize = 4;
+        let mut uploaded = Vec::with_capacity(data.len().div_ceil(PART));
+        // Finish a bounded group before submitting the next. This caps
+        // in-flight request bodies at 16 MiB and keeps offsets deterministic.
+        for group in data.chunks(WIDTH * PART) {
+            let results = futures_util::future::join_all(
+                group.chunks(PART).map(|part| self.upload(path, part, ts)),
+            )
+            .await;
+            for result in results {
+                let (mut chunk, auth) = result?;
+                chunk.offset = (at + (uploaded.len() * PART) as u64) as i64;
+                uploaded.push((chunk, auth));
+            }
+        }
+        Ok(uploaded)
+    }
+
+    async fn upload(&self, path: &str, bytes: &[u8], ts: i64) -> IoResult<(FileChunk, String)> {
         let a = self
             .filer
             .clone()

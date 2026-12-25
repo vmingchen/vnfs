@@ -637,3 +637,20 @@ fn patch_keeps_unmodified_chunks_and_sparse_holes() -> Result {
     admin.remove_tree(root)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a live filer"]
+fn parallel_upload_preserves_order_across_groups() -> Result {
+    let (fs, root) = fixture("parallel");
+    let path = format!("{root}/file");
+    let mut bytes = vec![0; (16 << 20) + 11];
+    for (index, part) in bytes.chunks_mut(4 << 20).enumerate() {
+        part.fill(index as u8 + 1);
+    }
+    fs.write(&path, &bytes)?;
+    let opts =
+        ReadOptions::new().with_max_total_bytes(std::num::NonZeroUsize::new(bytes.len()).unwrap());
+    assert!(fs.read_with(&path, opts)? == bytes);
+    fs.remove_tree(root)?;
+    Ok(())
+}
