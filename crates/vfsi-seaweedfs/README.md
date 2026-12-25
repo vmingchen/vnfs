@@ -107,7 +107,9 @@ let reader = SeaweedFs::builder("filer:18888").read_only().read_policy(ReadPolic
 
 ### Replica and credential refresh
 
-The reader tries the advertised replicas. If they fail with a missing
+The reader tries the advertised replicas in order. Each attempt gets a
+share of the remaining deadline so a stalled server leaves time for peers.
+Subsequent chunks in the same transfer prefer responsive servers. If they fail with a missing
 chunk, denied request, transport failure, timeout or temporary overload,
 by default it repeats the exact filer lookup once to obtain current volume locations
 and read tokens. Top-level volumes are checked with the master.
@@ -226,6 +228,9 @@ From the vNFS checkout, run the offline tests and optionally exercise a
 VFSI_SEAWEEDFS=127.0.0.1:28888 cargo test --locked -p vfsi-seaweedfs --lib -- --ignored
 VFSI_SEAWEEDFS=127.0.0.1:28888 ./scripts/test-rust.sh --package vfsi-seaweedfs --test live
 ```
+
+The companion fork's `test/vfsi/failover.py` exercises process stalls,
+replica loss and filer failover with the `failover_probe` example on Linux.
 
 See [benchmarks](BENCHMARK.md) for measured results and reproduction steps.
 The pinned [filer schema](proto/filer.proto) comes from

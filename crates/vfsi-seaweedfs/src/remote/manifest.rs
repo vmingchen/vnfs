@@ -126,8 +126,10 @@ impl Remote {
         client: &Volumes,
         obj: &Object,
         window: Range<u64>,
+        transfer: &Transfer,
     ) -> IoResult<Object> {
-        tokio::time::timeout(RPC_TIMEOUT, async {
+        let deadline = transfer.deadline.min(Instant::now() + RPC_TIMEOUT);
+        tokio::time::timeout_at(deadline, async {
             let mut remaining = MAX_CHUNKS
                 .checked_sub(obj.entry.chunks.len())
                 .ok_or(ErrorKind::InvalidData)?;
@@ -169,21 +171,27 @@ impl Remote {
                     .locations_for(volume)
                     .ok_or(ErrorKind::StaleNetworkFileHandle)?;
                 let mut result = Err(ErrorKind::StaleNetworkFileHandle.into());
-                for loc in &locations.locations {
-                    result = fetch(
-                        client,
-                        &loc.url,
-                        &id,
-                        routes.token(&id),
-                        chunk.is_compressed,
-                    )
-                    .await
-                    .and_then(|data| {
-                        budget = budget
-                            .checked_sub(data.len())
-                            .ok_or(ErrorKind::InvalidData)?;
-                        decode(&data, &chunk, &mut remaining)
-                    });
+                for (i, loc) in transfer.replicas(locations).iter().enumerate() {
+                    result = transfer
+                        .attempt(
+                            &loc.url,
+                            deadline,
+                            locations.locations.len() - i,
+                            fetch(
+                                client,
+                                &loc.url,
+                                &id,
+                                routes.token(&id),
+                                chunk.is_compressed,
+                            ),
+                        )
+                        .await
+                        .and_then(|data| {
+                            budget = budget
+                                .checked_sub(data.len())
+                                .ok_or(ErrorKind::InvalidData)?;
+                            decode(&data, &chunk, &mut remaining)
+                        });
                     if result.is_ok() {
                         break;
                     }

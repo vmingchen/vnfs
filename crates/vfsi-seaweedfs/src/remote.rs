@@ -11,9 +11,56 @@ use pb::{
     Entry, FileChunk, LookupDirectoryEntryRequest as Key, seaweed_filer_client::SeaweedFilerClient,
 };
 use std::time::Duration;
+use tokio::time::Instant;
 use tonic::codegen::{Bytes, http};
 use tonic::transport::{Channel, Endpoint};
 
+struct Transfer {
+    deadline: Instant,
+    stalled: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl Transfer {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            stalled: Default::default(),
+        }
+    }
+    fn replicas<'a>(&self, locations: &'a pb::Locations) -> std::borrow::Cow<'a, [pb::Location]> {
+        let peers = &locations.locations;
+        if peers.len() > 1 {
+            let stalled = self.stalled.lock().unwrap();
+            if !stalled.is_empty() && peers.iter().any(|loc| stalled.contains(&loc.url)) {
+                let mut ordered = peers.clone();
+                ordered.sort_by_key(|p| stalled.contains(&p.url));
+                return std::borrow::Cow::Owned(ordered);
+            }
+        }
+        std::borrow::Cow::Borrowed(peers)
+    }
+    // Preserve a share for later replicas and avoid repeatedly waiting
+    // for a stalled server on each chunk of the same file.
+    async fn attempt<T>(
+        &self,
+        addr: &str,
+        deadline: Instant,
+        left: usize,
+        request: impl Future<Output = IoResult<T>>,
+    ) -> IoResult<T> {
+        if left <= 1 {
+            return request.await;
+        }
+        let share = deadline.saturating_duration_since(Instant::now()) / left as u32;
+        let result = tokio::time::timeout(share, request)
+            .await
+            .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()));
+        if matches!(&result, Err(e) if e.kind() == ErrorKind::TimedOut) {
+            self.stalled.lock().unwrap().insert(addr.to_owned());
+        }
+        result
+    }
+}
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 // The channel timeout covers response headers. Also bound decoding the
@@ -590,8 +637,12 @@ impl Remote {
         if size(&obj.entry).saturating_sub(start).min(len as u64) > self.policy.max_bytes as u64 {
             return Err(ErrorKind::FileTooLarge.into());
         }
-        tokio::time::timeout(self.policy.timeout, async {
-            let mut result = self.read_once(client, obj, start, len, parallel).await;
+        let deadline = Instant::now() + self.policy.timeout;
+        let transfer = &Transfer::new(deadline);
+        tokio::time::timeout_at(deadline, async {
+            let mut result = self
+                .read_once(client, obj, start, len, parallel, transfer)
+                .await;
             for attempt in 0..self.policy.max_refreshes {
                 let (Err(error), Some(path)) = (&result, obj.refresh_path.as_deref()) else {
                     break;
@@ -616,7 +667,9 @@ impl Remote {
                     }
                     other => other?,
                 };
-                result = self.read_once(client, &fresh, start, len, parallel).await;
+                result = self
+                    .read_once(client, &fresh, start, len, parallel, transfer)
+                    .await;
             }
             result
         })
@@ -630,6 +683,7 @@ impl Remote {
         start: u64,
         len: usize,
         parallel: usize,
+        transfer: &Transfer,
     ) -> IoResult<Vec<u8>> {
         if obj.cached.is_none() && obj.entry.chunks.iter().any(|c| c.is_chunk_manifest) {
             check_file(&obj.entry)?;
@@ -640,10 +694,10 @@ impl Remote {
             if n > MAX_READ as u64 {
                 return Err(ErrorKind::FileTooLarge.into());
             }
-            let flat = self.expand(client, obj, start..start + n).await?;
-            Self::read_from(client, &flat, start, len, parallel).await
+            let flat = self.expand(client, obj, start..start + n, transfer).await?;
+            Self::read_from(client, &flat, start, len, parallel, transfer).await
         } else {
-            Self::read_from(client, obj, start, len, parallel).await
+            Self::read_from(client, obj, start, len, parallel, transfer).await
         }
     }
     async fn read_from(
@@ -652,6 +706,7 @@ impl Remote {
         start: u64,
         len: usize,
         parallel: usize,
+        transfer: &Transfer,
     ) -> IoResult<Vec<u8>> {
         let e = &obj.entry;
         check_file(e)?;
@@ -695,6 +750,7 @@ impl Remote {
                     span.chunk,
                     a - span.chunk.offset as u64,
                     &mut buf[(a - start) as usize..(b - start) as usize],
+                    transfer,
                 )
                 .await?;
             }
@@ -716,7 +772,7 @@ impl Remote {
                 let (dst, rest) = tail[(a - pos) as usize..].split_at_mut((b - a) as usize);
                 tail = rest;
                 pos = b;
-                let read = Self::read_chunk(client, &obj.routes, c, a - base, dst);
+                let read = Self::read_chunk(client, &obj.routes, c, a - base, dst, transfer);
                 if group.len() == 1 {
                     read.await?;
                 } else {
@@ -735,6 +791,7 @@ impl Remote {
         c: &FileChunk,
         offset: u64,
         dst: &mut [u8],
+        transfer: &Transfer,
     ) -> IoResult<()> {
         if c.is_chunk_manifest {
             return Err(ErrorKind::InvalidData.into());
@@ -747,18 +804,24 @@ impl Remote {
             .ok_or(ErrorKind::StaleNetworkFileHandle)?;
         let token = routes.token(&id);
         let mut last_error = None;
-        for loc in &locations.locations {
-            let result = Self::fetch(
-                client,
-                &loc.url,
-                &id,
-                token,
-                offset,
-                c.size,
-                c.is_compressed,
-                dst,
-            )
-            .await;
+        for (i, loc) in transfer.replicas(locations).iter().enumerate() {
+            let result = transfer
+                .attempt(
+                    &loc.url,
+                    transfer.deadline,
+                    locations.locations.len() - i,
+                    Self::fetch(
+                        client,
+                        &loc.url,
+                        &id,
+                        token,
+                        offset,
+                        c.size,
+                        c.is_compressed,
+                        dst,
+                    ),
+                )
+                .await;
             match result {
                 Ok(()) => return Ok(()),
                 Err(e) => last_error = Some(e),
@@ -1162,7 +1225,14 @@ mod tests {
         };
         let mut data = [0; 3];
         let read = |routes: &Routes, dst: &mut [u8]| {
-            driver.run(Remote::read_chunk(&client, routes, &chunk, 1, dst))
+            driver.run(Remote::read_chunk(
+                &client,
+                routes,
+                &chunk,
+                1,
+                dst,
+                &Transfer::new(Instant::now() + RPC_TIMEOUT),
+            ))
         };
         assert_eq!(
             read(&routes, &mut data).unwrap_err().kind(),
@@ -1218,7 +1288,14 @@ mod tests {
         for (start, len, expected) in [(1, 4, &b"bc\0\0"[..]), (7, 10, b"\0\0\0"), (10, 1, b"")] {
             assert_eq!(
                 driver
-                    .run(Remote::read_from(&client, &obj, start, len, 1))
+                    .run(Remote::read_from(
+                        &client,
+                        &obj,
+                        start,
+                        len,
+                        1,
+                        &Transfer::new(Instant::now() + RPC_TIMEOUT)
+                    ))
                     .unwrap(),
                 expected
             );
