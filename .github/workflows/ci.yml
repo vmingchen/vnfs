@@ -79,12 +79,13 @@ jobs:
           archive=$(find target/ubsan/x86_64-unknown-linux-gnu/debug/build -name libnfsv41.a -print -quit)
           test -n "$archive"
           nm -u "$archive" | grep '__ubsan_handle_' > /dev/null
-      - name: Smoke-test NFS libFuzzer targets
+      - name: Smoke-test filesystem libFuzzer targets
         run: |
           cargo install cargo-fuzz --version 0.13.2 --locked
           cargo fuzz run nfs_compound_response -- -runs=5000
           cargo fuzz run nfs_attribute_list -- -runs=5000
           cargo fuzz run libntirpc_rpc_xdr -- -runs=5000
+          cargo fuzz run seaweed_metadata -- -runs=5000
 
   rust:
     runs-on: ubuntu-26.04

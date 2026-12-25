@@ -8,6 +8,9 @@ license = "MIT OR Apache-2.0"
 description = "Synchronous vector filesystem access to the SeaweedFS filer"
 repository = "https://github.com/vmingchen/vnfs"
 
+[features]
+fuzzing = []
+
 [dependencies]
 aws-lc-rs = { version = "1.18", default-features = false, features = ["non-fips"] }
 flate2 = "1"

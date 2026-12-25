@@ -9,6 +9,7 @@ cargo install cargo-fuzz --locked
 cargo +nightly fuzz run nfs_compound_response
 cargo +nightly fuzz run nfs_attribute_list
 cargo +nightly fuzz run libntirpc_rpc_xdr
+cargo +nightly fuzz run seaweed_metadata  # Linux
 ```
 
 `libntirpc_rpc_xdr` drives `libntirpc`'s `xdr_ncallmsg`, `xdr_nreplymsg`, and
@@ -17,6 +18,9 @@ Normal native builds produce a static Release archive and do not automatically
 inherit cargo-fuzz's C sanitizer-coverage instrumentation. The Rust boundary
 is instrumented; a deeper native campaign needs an explicitly instrumented
 ntirpc build and a corpus seeded with well-formed messages.
+
+The Linux SeaweedFS target exercises endpoint and file identifier parsing,
+manifest decoding, and overlapping chunk planning without network access.
 
 CI runs a bounded smoke campaign. Longer local campaigns can add
 `-- -max_total_time=600` (or another libFuzzer option). Corpus and crash

@@ -71,6 +71,12 @@ impl Remote {
                 "up to seven fallback filers are supported on read-only connections",
             ));
         }
+        if !valid_endpoint(&address) || !fallbacks.iter().all(|s| valid_endpoint(s)) {
+            return Err(IoError::new(
+                ErrorKind::InvalidInput,
+                "expected filer host:port",
+            ));
+        }
         let mut endpoints = std::collections::HashSet::from([address.as_str()]);
         if !fallbacks.iter().all(|s| endpoints.insert(s.as_str())) {
             return Err(IoError::new(ErrorKind::InvalidInput, "duplicate filer"));

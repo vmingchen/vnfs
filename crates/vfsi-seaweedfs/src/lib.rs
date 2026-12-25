@@ -491,6 +491,15 @@ fn attributes(file: FileOperand, masks: AttrMask, e: &Entry, follow: bool) -> Io
     })
 }
 
+/// Exercise untrusted endpoint, file identifier and manifest parsing without I/O.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_metadata(data: &[u8]) {
+    if data.len() <= 65536 {
+        remote::fuzz_input(data);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,7 +616,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(remote::fid(&c).unwrap(), "9,01230000000f");
-        for id in ["12", "9,123", "9,deadbeef00/..", "a,0123456789"] {
+        for id in [
+            "+1,0123456789",
+            "1,0123456789012345678901234",
+            "12",
+            "9,123",
+            "9,deadbeef00/..",
+            "a,0123456789",
+        ] {
             c.file_id = id.into();
             assert!(remote::fid(&c).is_err());
         }

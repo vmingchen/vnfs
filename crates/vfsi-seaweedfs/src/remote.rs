@@ -1,5 +1,7 @@
 use super::*;
+mod endpoint;
 mod manifest;
+pub(super) use endpoint::valid_endpoint;
 mod pool;
 use futures_util::{StreamExt, stream};
 use http_body_util::{BodyExt, Empty};
@@ -84,10 +86,18 @@ fn volume_request(
     token: Option<&String>,
     compressed: bool,
 ) -> IoResult<http::request::Builder> {
+    if !valid_endpoint(addr) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    if let Volumes::Secure(_, Some(allowed)) = client
+        && !allowed.contains(addr)
+    {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
     let uri = http::Uri::builder()
         .scheme(match client {
             Volumes::Plain(_) => "http",
-            Volumes::Secure(_) => "https",
+            Volumes::Secure(..) => "https",
         })
         .authority(addr)
         .path_and_query(format!("/{id}"))
@@ -132,7 +142,10 @@ fn check_response<T>(resp: &http::Response<T>, compressed: bool, range: bool) ->
 #[derive(Clone)]
 enum Volumes {
     Plain(HttpClient<HttpConnector, Empty<Bytes>>),
-    Secure(HttpClient<hyper_rustls::HttpsConnector<HttpConnector>, Empty<Bytes>>),
+    Secure(
+        HttpClient<hyper_rustls::HttpsConnector<HttpConnector>, Empty<Bytes>>,
+        Option<Arc<std::collections::HashSet<String>>>,
+    ),
 }
 impl Volumes {
     fn new(buffer: usize, tls: Option<&Tls>) -> Self {
@@ -150,7 +163,7 @@ impl Volumes {
                 .https_only()
                 .enable_http1()
                 .wrap_connector(connector);
-            Self::Secure(builder.build(https))
+            Self::Secure(builder.build(https), tls.allowed.clone())
         } else {
             Self::Plain(builder.build(connector))
         }
@@ -161,7 +174,7 @@ impl Volumes {
     ) -> hyper_util::client::legacy::ResponseFuture {
         match self {
             Self::Plain(client) => client.request(req),
-            Self::Secure(client) => client.request(req),
+            Self::Secure(client, _) => client.request(req),
         }
     }
 }
@@ -343,6 +356,9 @@ pub(crate) fn split(path: &str) -> IoResult<(String, String)> {
     Ok((if d.is_empty() { "/" } else { d }.into(), n.into()))
 }
 pub(crate) fn fid(c: &FileChunk) -> IoResult<String> {
+    if c.file_id.len() > 35 {
+        return Err(ErrorKind::InvalidData.into());
+    }
     let id = if !c.file_id.is_empty() {
         c.file_id.clone()
     } else {
@@ -351,7 +367,12 @@ pub(crate) fn fid(c: &FileChunk) -> IoResult<String> {
         format!("{},{:0width$x}{:08x}", f.volume_id, f.file_key, f.cookie)
     };
     let (vol, key) = id.split_once(',').ok_or(ErrorKind::InvalidData)?;
-    if vol.parse::<u32>().is_err() || key.len() < 9 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !vol.bytes().all(|b| b.is_ascii_digit())
+        || vol.len() > 10
+        || vol.parse::<u32>().is_err()
+        || !(9..=24).contains(&key.len())
+        || !key.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err(ErrorKind::InvalidData.into());
     }
     Ok(id)
@@ -437,7 +458,7 @@ fn disjoint(chunks: &[FileChunk]) -> bool {
 
 impl Remote {
     pub(crate) fn check_read(&self, e: &Entry) -> IoResult<()> {
-        validate(e, matches!(self.small, Volumes::Secure(_)))
+        validate(e, matches!(self.small, Volumes::Secure(..)))
     }
     async fn single(
         address: &str,
@@ -811,7 +832,7 @@ impl Remote {
         transfer: &Transfer,
     ) -> IoResult<Vec<u8>> {
         let e = &obj.entry;
-        validate(e, matches!(client, Volumes::Secure(_)))?;
+        validate(e, matches!(client, Volumes::Secure(..)))?;
         let n = size(e).saturating_sub(start).min(len as u64) as usize;
         if n == 0 {
             return Ok(Vec::new());
@@ -939,7 +960,11 @@ impl Remote {
                 if size > MAX_READ as u64 {
                     return Err(ErrorKind::FileTooLarge.into());
                 }
-                let data = manifest::fetch(client, addr, id, token, chunk).await?;
+                let (data, _permit) = manifest::fetch(client, addr, id, token, chunk).await?;
+                if compressed {
+                    return gzip::read(http_body_util::Full::new(Bytes::from(data)), a, size, dst)
+                        .await;
+                }
                 if (data.len() as u64) < size {
                     return Err(ErrorKind::InvalidData.into());
                 }
@@ -1089,7 +1114,10 @@ impl Remote {
         if !a.error.is_empty() {
             return Err(server_error(&a.error));
         }
-        let loc = a.location.ok_or(ErrorKind::InvalidData)?;
+        let loc = a
+            .location
+            .filter(|loc| valid_endpoint(&loc.url))
+            .ok_or(ErrorKind::InvalidData)?;
         let chunk = FileChunk {
             file_id: a.file_id,
             size: bytes.len() as u64,
@@ -1109,16 +1137,45 @@ impl Remote {
             .await
             .and_then(|r| r.error_for_status())
             .map_err(IoError::other)?;
-        let result = resp
-            .json::<serde_json::Value>()
-            .await
-            .map_err(IoError::other)?;
+        let mut resp = resp;
+        let mut reply = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(IoError::other)? {
+            if chunk.len() > 65536 - reply.len() {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            reply.extend_from_slice(&chunk);
+        }
+        let result = serde_json::from_slice::<serde_json::Value>(&reply)
+            .map_err(|_| ErrorKind::InvalidData)?;
         if result["size"].as_u64() != Some(bytes.len() as u64)
             || result["error"].as_str().is_some_and(|e| !e.is_empty())
         {
             return Err(IoError::other("volume rejected upload"));
         }
         Ok((chunk, a.assign_auth))
+    }
+}
+
+#[cfg(feature = "fuzzing")]
+pub(super) fn fuzz_input(data: &[u8]) {
+    if let Ok(text) = std::str::from_utf8(data) {
+        let _ = valid_endpoint(text);
+        let _ = fid(&FileChunk {
+            file_id: text.to_string(),
+            ..Default::default()
+        });
+    }
+    let parent = FileChunk {
+        size: u64::MAX,
+        ..Default::default()
+    };
+    let mut remaining = 256;
+    if let Ok(chunks) = manifest::decode(data, &parent, &mut remaining) {
+        for span in plan::reads(&chunks, 0..u64::MAX) {
+            assert!(span.range.start < span.range.end);
+            assert!(span.range.start >= span.chunk.offset as u64);
+            assert!(span.range.end <= span.chunk.offset as u64 + span.chunk.size);
+        }
     }
 }
 

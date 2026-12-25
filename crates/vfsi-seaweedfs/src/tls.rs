@@ -9,6 +9,7 @@ use tonic::transport::{Certificate, ClientTlsConfig, Identity};
 /// certificate. No system roots, insecure mode or plaintext fallback are
 /// used. Reconnect with a new configuration to rotate credentials.
 pub struct Tls {
+    pub(super) allowed: Option<Arc<std::collections::HashSet<String>>>,
     pub(super) auth: FilerAuth,
     pub(super) filer: ClientTlsConfig,
     pub(super) volume: rustls::ClientConfig,
@@ -36,6 +37,24 @@ impl Tls {
     /// Reconnect before expiry. Volumes receive only their own per-file tokens.
     pub fn with_filer_token(mut self, token: &str) -> IoResult<Self> {
         self.auth = FilerAuth(Some(filer_bearer(token)?));
+        Ok(self)
+    }
+
+    /// Restrict HTTPS requests to these exact advertised host:port pairs.
+    /// An empty list denies all volume requests. This does not pin DNS answers.
+    pub fn with_volume_endpoints(
+        mut self,
+        endpoints: impl IntoIterator<Item = impl Into<String>>,
+    ) -> IoResult<Self> {
+        let mut allowed = std::collections::HashSet::new();
+        for s in endpoints {
+            let addr = s.into();
+            if !remote::valid_endpoint(&addr) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            allowed.insert(addr);
+        }
+        self.allowed = Some(Arc::new(allowed));
         Ok(self)
     }
 
@@ -73,6 +92,7 @@ impl Tls {
         Ok(Self {
             filer,
             volume,
+            allowed: None,
             auth: FilerAuth::default(),
         })
     }
@@ -99,7 +119,7 @@ fn filer_bearer(token: &str) -> IoResult<tonic::metadata::AsciiMetadataValue> {
 }
 
 pub(super) fn bearer(token: &str) -> IoResult<String> {
-    if token.is_empty() || !token.bytes().all(|c| c.is_ascii_graphic()) {
+    if token.len() > 8192 || token.is_empty() || !token.bytes().all(|c| c.is_ascii_graphic()) {
         return Err(ErrorKind::InvalidInput.into());
     }
     Ok(format!("Bearer {token}"))
@@ -114,6 +134,7 @@ mod tests {
         for token in ["", "Bearer abc", "x\r\ny", "x\t"] {
             assert!(bearer(token).is_err());
         }
+        assert!(bearer(&"a".repeat(8193)).is_err());
         let mut auth = FilerAuth(Some(filer_bearer("test.token").unwrap()));
         let request = auth.call(tonic::Request::new(())).unwrap();
         let header = &request.metadata().get("authorization").unwrap();

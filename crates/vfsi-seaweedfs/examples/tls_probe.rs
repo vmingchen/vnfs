@@ -36,7 +36,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::io::ErrorKind::PermissionDenied
         );
     }
-    let reader = connect(identity()?.with_filer_token(&token)?)?;
+    let scoped = || identity()?.with_filer_token(&token);
+    let restricted = connect(scoped()?.with_volume_endpoints(["127.0.0.1:1"])?)?;
+    assert_eq!(restricted.list("/")?.len(), 2);
+    assert_eq!(
+        restricted.read("data").unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let reader = connect(scoped()?.with_volume_endpoints(["127.0.0.1:18097"])?)?;
     assert_eq!(reader.list("/")?.len(), 2);
     let data = std::fs::read("expected.bin")?;
     let file = reader.open("data")?;

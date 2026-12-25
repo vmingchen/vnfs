@@ -46,6 +46,8 @@ pub(super) async fn read(
         decoded: 0,
     });
     let mut remaining = MAX_READ;
+    let mut last_yield = 0;
+    let mut encoded_since_yield = 0;
     while let Some(frame) = body.frame().await {
         let Ok(data) = frame
             .map_err(|e| IoError::new(ErrorKind::ConnectionAborted, e))?
@@ -56,9 +58,21 @@ pub(super) async fn read(
         remaining = remaining
             .checked_sub(data.len())
             .ok_or(ErrorKind::InvalidData)?;
-        decoder
-            .write_all(&data)
-            .map_err(|_| ErrorKind::InvalidData)?;
+        // A full authenticated needle may arrive in one frame. Allow the
+        // runtime to check deadlines even for highly compressed ranges.
+        for slice in data.chunks(4096) {
+            decoder
+                .write_all(slice)
+                .map_err(|_| ErrorKind::InvalidData)?;
+            encoded_since_yield += slice.len();
+            if encoded_since_yield >= 64 << 10
+                || decoder.get_ref().decoded - last_yield >= 256 << 10
+            {
+                encoded_since_yield = 0;
+                last_yield = decoder.get_ref().decoded;
+                tokio::task::yield_now().await;
+            }
+        }
     }
     // Always check the trailer, even when the requested slice was filled
     // early. A truncated logical chunk may have a longer physical payload.
@@ -79,6 +93,43 @@ mod tests {
     use flate2::{Compression, write::GzEncoder};
     use http_body_util::Full;
 
+    #[test]
+    fn empty_members_still_yield_on_encoded_input() {
+        let mut data = GzEncoder::new(Vec::new(), Compression::fast())
+            .finish()
+            .unwrap()
+            .repeat(3300);
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(b"x").unwrap();
+        data.extend(encoder.finish().unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut out = [0];
+        rt.block_on(async {
+            let mut range = std::pin::pin!(read(Full::new(Bytes::from(data)), 0, 1, &mut out));
+            assert!(futures_util::poll!(&mut range).is_pending());
+            range.await.unwrap();
+        });
+        assert_eq!(out, *b"x");
+    }
+
+    #[test]
+    fn large_single_frame_yields_before_completing_a_tiny_range() {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&vec![42; 2 << 20]).unwrap();
+        let input = Full::new(Bytes::from(encoder.finish().unwrap()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut out = [0];
+        rt.block_on(async {
+            let mut range = std::pin::pin!(read(input, 999, 2 << 20, &mut out));
+            assert!(futures_util::poll!(&mut range).is_pending());
+            range.await.unwrap();
+        });
+        assert_eq!(out, [42]);
+    }
     #[test]
     fn ranges_require_a_complete_valid_member() {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());

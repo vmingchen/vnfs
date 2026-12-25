@@ -98,6 +98,15 @@ Each configured filer receives this token. Volume requests use the
 separate per-file read tokens returned by the filer. Reconnect before
 expiry to rotate credentials and discard previously cached data.
 
+Use `tls.with_volume_endpoints(["volume-a.example.org:8080"])?` to
+restrict HTTPS requests to a fixed set of advertised addresses. Include
+each replica. The check matches exact host and port strings before
+connecting. An empty set denies every volume. By default the client
+trusts the filer to select endpoints. Limit network egress separately
+and use trusted DNS. Addresses must be host:port pairs, with brackets
+around IPv6 literals. Use decimal ports from 1 to 65535 without leading
+zeros. Filer and volume tokens are limited to 8192 visible ASCII bytes.
+
 ### Enforcing read-only access
 
 On a compatible cluster configure `jwt.filer_signing.grpc_key` and

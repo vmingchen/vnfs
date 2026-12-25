@@ -7,7 +7,11 @@ use std::{collections::BTreeSet, io::Read, ops::Range};
 const MAX_BYTES: usize = 1 << 20;
 const MAX_CHUNKS: usize = 65536;
 
-fn decode(bytes: &[u8], parent: &FileChunk, remaining: &mut usize) -> IoResult<Vec<FileChunk>> {
+pub(super) fn decode(
+    bytes: &[u8],
+    parent: &FileChunk,
+    remaining: &mut usize,
+) -> IoResult<Vec<FileChunk>> {
     let mut input = bytes;
     let mut message = pb::FileChunkManifest::default();
     // Count entries before growing the vector. Tiny or empty protobuf
@@ -53,6 +57,9 @@ fn decrypt(data: &mut Vec<u8>, key: &[u8]) -> IoResult<()> {
     Ok(())
 }
 
+// Keep the reservation until the last use of the authenticated payload.
+type Payload = (Vec<u8>, Option<tokio::sync::SemaphorePermit<'static>>);
+
 // Both manifests and encrypted data require the entire stored object.
 pub(super) async fn fetch(
     client: &Volumes,
@@ -60,8 +67,8 @@ pub(super) async fn fetch(
     id: &str,
     token: Option<&String>,
     chunk: &FileChunk,
-) -> IoResult<Vec<u8>> {
-    if !chunk.cipher_key.is_empty() && !matches!(client, Volumes::Secure(_)) {
+) -> IoResult<Payload> {
+    if !chunk.cipher_key.is_empty() && !matches!(client, Volumes::Secure(..)) {
         return Err(ErrorKind::Unsupported.into());
     }
     let req = volume_request(
@@ -86,7 +93,7 @@ pub(super) async fn fetch(
 async fn collect<B>(
     response: impl Future<Output = IoResult<http::Response<B>>>,
     chunk: &FileChunk,
-) -> IoResult<Vec<u8>>
+) -> IoResult<Payload>
 where
     B: BodyExt<Data = Bytes> + Unpin,
     B::Error: std::error::Error + Send + Sync + 'static,
@@ -113,7 +120,7 @@ where
     const UNIT: usize = 64 << 10;
     static SLOTS: tokio::sync::Semaphore =
         tokio::sync::Semaphore::const_new(2 * (MAX_READ + 28).div_ceil(UNIT));
-    let _permit = if encrypted {
+    let permit = if encrypted {
         Some(
             SLOTS
                 .acquire_many(expected.div_ceil(UNIT) as u32)
@@ -143,8 +150,8 @@ where
     if encrypted {
         decrypt(&mut data, &chunk.cipher_key)?;
     }
-    if !chunk.is_compressed {
-        return Ok(data);
+    if !chunk.is_compressed || !chunk.is_chunk_manifest {
+        return Ok((data, permit));
     }
     let mut decoded = Vec::new();
     flate2::read::MultiGzDecoder::new(&data[..])
@@ -153,7 +160,7 @@ where
     if decoded.len() > limit {
         return Err(ErrorKind::InvalidData.into());
     }
-    Ok(decoded)
+    Ok((decoded, permit))
 }
 
 impl Remote {
@@ -252,7 +259,7 @@ impl Remote {
                             fetch(client, &loc.url, &id, routes.token(&id), &chunk),
                         )
                         .await
-                        .and_then(|data| {
+                        .and_then(|(data, _permit)| {
                             budget = budget
                                 .checked_sub(data.len())
                                 .ok_or(ErrorKind::InvalidData)?;
@@ -352,7 +359,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-            assert_eq!(result, b"hello");
+            assert_eq!(result.0, b"hello");
         });
     }
     #[test]
