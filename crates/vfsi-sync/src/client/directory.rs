@@ -181,7 +181,7 @@ impl<F: VectorBackend> FsClient<F> {
                 })
             })
             .collect();
-        let output = super::namespace::ownership_results(Ok(owned), &paths, "vopen_dirs");
+        let output = super::namespace::namespace_results(Ok(owned), &paths, "vopen_dirs");
         drop(backend);
         output
     }

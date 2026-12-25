@@ -501,29 +501,42 @@ fn concurrent_write_preflight_keeps_distinct_files_vectorized() {
     let root = PathBuf::from(format!("/vfsi-smb-identities-{}", std::process::id()));
     cleanup_test_tree(&root);
     client.mkdir_raw_impl(&root, 0o777).unwrap();
-    let first = root.join("first");
-    let second = root.join("second");
-    client
-        .vwrite_impl(&borrow_writes(&[
-            WriteOp::from_os_path(&first, VfOffset::At(0), b"0000".to_vec()).with_creation(),
-            WriteOp::from_os_path(&second, VfOffset::At(0), b"0000".to_vec()).with_creation(),
-        ]))
-        .and_then(|outcomes| {
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2)
-                .map_err(vfsi_core::IndexedError::into_cause)
-        })
-        .unwrap();
-    client
-        .vwrite_impl(&borrow_writes(&[
-            WriteOp::from_os_path(&first, VfOffset::At(0), b"1111".to_vec()),
-            WriteOp::from_os_path(&second, VfOffset::At(0), b"2222".to_vec()),
-        ]))
-        .and_then(|outcomes| {
-            vfsi_sync::internal::collect_vec_result(Ok(outcomes), 2)
-                .map_err(vfsi_core::IndexedError::into_cause)
-        })
-        .unwrap();
+    // Cross two in-flight boundaries with a distinct length and payload per file.
+    let paths = (0..67)
+        .map(|i| root.join(i.to_string()))
+        .collect::<Vec<_>>();
+    let create = paths
+        .iter()
+        .map(|path| WriteOp::from_os_path(path, VfOffset::At(0), vec![0]).with_creation())
+        .collect::<Vec<_>>();
+    vfsi_sync::internal::collect_vec_result(
+        client.vwrite_impl(&borrow_writes(&create)),
+        paths.len(),
+    )
+    .unwrap();
+    let writes = paths
+        .iter()
+        .enumerate()
+        .map(|(i, path)| WriteOp::from_os_path(path, VfOffset::At(0), vec![(i + 1) as u8; i + 1]))
+        .collect::<Vec<_>>();
+    let results = vfsi_sync::internal::collect_vec_result(
+        client.vwrite_impl(&borrow_writes(&writes)),
+        paths.len(),
+    )
+    .unwrap();
     assert!(client.test_last_writev_was_concurrent());
+    let reads = paths
+        .iter()
+        .enumerate()
+        .map(|(i, path)| ReadOp::at(FileOperand::from_os_path(path), 0, i + 2))
+        .collect::<Vec<_>>();
+    let data =
+        vfsi_sync::internal::collect_vec_result(client.vread_impl(&reads), paths.len()).unwrap();
+    for (i, (written, read)) in results.iter().zip(data).enumerate() {
+        assert_eq!(written.bytes_written, i + 1);
+        assert_eq!(read.data, writes[i].data());
+        assert!(read.eof);
+    }
     cleanup_test_tree(&root);
     client.shutdown().unwrap();
 }

@@ -31,7 +31,7 @@ impl<F: VectorBackend> FsClient<F> {
                 )
             })
             .collect();
-        ownership_results(
+        namespace_results(
             self.lock()?.vrename_with_options_impl(&requests, options),
             &paths,
             "vrename",
@@ -84,7 +84,7 @@ impl<F: VectorBackend> FsClient<F> {
         }
         let targets: Vec<_> = pairs.iter().map(|(target, _)| target.as_ref()).collect();
         let links: Vec<_> = pairs.iter().map(|(_, link)| link.as_ref()).collect();
-        ownership_results(
+        namespace_results(
             self.lock()?.vsymlink_impl(&targets, &links),
             &links,
             "vsymlink",
@@ -118,7 +118,7 @@ impl<F: VectorBackend> FsClient<F> {
         }
         let sources: Vec<_> = pairs.iter().map(|(source, _)| source.as_ref()).collect();
         let links: Vec<_> = pairs.iter().map(|(_, link)| link.as_ref()).collect();
-        ownership_results(
+        namespace_results(
             self.lock()?.vhardlink_impl(&sources, &links),
             &links,
             "vhardlink",
@@ -158,10 +158,7 @@ impl<F: VectorBackend> FsClient<F> {
         }
         let paths: Vec<_> = extents.iter().map(|pair| pair.dst_path.as_path()).collect();
         dispatch_namespace(&paths, "vcopy", rejected, || {
-            vfsi_core::internal::ownership_results(
-                self.lock()?.vcopy_impl(&extents, options),
-                paths.len(),
-            )
+            self.lock()?.vcopy_impl(&extents, options)
         })
     }
 }
@@ -202,18 +199,6 @@ pub(super) fn dispatch_namespace_slots(
     ))
 }
 
-pub(super) fn ownership_results<T>(
-    result: vfsi_core::EachResult<T>,
-    paths: &[&Path],
-    operation: &'static str,
-) -> vfsi_core::EachResult<T> {
-    namespace_results(
-        vfsi_core::internal::ownership_results(result, paths.len()),
-        paths,
-        operation,
-    )
-}
-
 // COPY can confirm a written prefix. Other namespace and metadata operations
 // cannot report byte progress. Preserve validated siblings and caller paths.
 pub(super) fn namespace_results<T>(
@@ -223,19 +208,16 @@ pub(super) fn namespace_results<T>(
 ) -> vfsi_core::EachResult<T> {
     use vfsi_core::OpError;
     let mut outcomes = result?;
-    if outcomes.len() > paths.len() {
-        let cause =
-            vfsi_core::internal::errors::invalid_reply(format!("too many {operation} outcomes"));
+    // A missing row could shift a success onto an unrelated path. In
+    // particular, tree builders rely on these outcomes to authorize writes.
+    if outcomes.len() != paths.len() {
+        let cause = vfsi_core::internal::errors::invalid_reply(format!(
+            "incorrect number of {operation} outcomes"
+        ));
         outcomes = vfsi_core::internal::errors::fanout(cause, paths.len())
             .map(|cause| Err(OpError::unknown(cause, None)))
             .collect();
     }
-    outcomes.resize_with(paths.len(), || {
-        Err(OpError::unknown(
-            vfsi_core::internal::errors::invalid_reply(format!("missing {operation} outcome")),
-            None,
-        ))
-    });
     Ok(outcomes
         .into_iter()
         .zip(paths)

@@ -880,9 +880,16 @@ impl<F: Vfsi + ?Sized> Write for Sink<'_, F> {
     }
 }
 
-fn ownership_slots<T>(result: crate::EachResult<T>, expected: usize) -> Vec<crate::OpResult<T>> {
-    crate::internal::vec_result_slots(
-        crate::internal::ownership_results(result, expected),
-        expected,
-    )
+// A missing row could shift ownership or permission to publish to a
+// different name. Discard a short vector before filling in unknown results.
+fn ownership_slots<T>(
+    mut result: crate::EachResult<T>,
+    expected: usize,
+) -> Vec<crate::OpResult<T>> {
+    if let Ok(rows) = &mut result
+        && rows.len() < expected
+    {
+        rows.clear();
+    }
+    crate::internal::vec_result_slots(result, expected)
 }

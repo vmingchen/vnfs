@@ -3,12 +3,11 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-
+from pathlib import Path
 
 LIBRARY_NAME = "libvfsi_c.dylib" if sys.platform == "darwin" else "libvfsi_c.so"
 

@@ -7255,6 +7255,9 @@ handle_contract!(
     }
 );
 impl VectorBackend for NamespaceProbe {
+    fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_sync::EachResult<()> {
+        self.respond(attrs.len(), || ())
+    }
     fn vgetattrs_nofollow_impl(&mut self, attrs: &mut [VfAttrs]) -> vfsi_sync::EachResult<()> {
         Ok(attrs
             .iter()
@@ -7388,13 +7391,11 @@ fn readlink_results_preserve_siblings_validate_shape_and_never_replay() {
         }
         let results = result.unwrap();
         assert_eq!(results.len(), 3);
-        if shape != 2 {
+        if shape == 0 || shape == 3 {
             assert_eq!(
                 results[0].as_ref().unwrap().as_os_str().as_encoded_bytes(),
                 LINK_TARGET
             );
-        }
-        if shape == 0 || shape == 3 {
             assert!(results[2].is_ok());
             let error = results[1].as_ref().unwrap_err();
             assert_eq!(
@@ -7412,9 +7413,8 @@ fn readlink_results_preserve_siblings_validate_shape_and_never_replay() {
             );
             assert!(error.progress().is_none());
         } else {
-            let start = usize::from(shape == 1);
             assert!(
-                results[start..]
+                results
                     .iter()
                     .all(|result| result.as_ref().unwrap_err().state() == FailureState::Unknown)
             );
@@ -7546,10 +7546,8 @@ fn directory_results_isolate_duplicates_and_preserve_shape_and_context() {
         }
         let results = results.unwrap();
         assert_eq!(results.len(), 3);
-        if shape != 2 {
-            assert!(results[0].is_ok());
-        }
         if shape == 0 || shape == 3 {
+            assert!(results[0].is_ok());
             assert!(results[2].is_ok());
             let error = results[1].as_ref().unwrap_err();
             assert_eq!(
@@ -7568,7 +7566,7 @@ fn directory_results_isolate_duplicates_and_preserve_shape_and_context() {
             assert!(error.progress().is_none());
         } else {
             assert!(
-                results[usize::from(shape == 1)..]
+                results
                     .iter()
                     .all(|result| result.as_ref().unwrap_err().state() == FailureState::Unknown)
             );
@@ -7660,7 +7658,6 @@ fn setattrs_results_validate_shapes_project_once_and_preserve_nonprefix_successe
             let expected = match shape {
                 0 if index == 1 => Some(FailureState::Failed),
                 0 => None,
-                1 if index == 0 => None,
                 1 | 2 => Some(FailureState::Unknown),
                 3 if index == 1 => Some(FailureState::Unknown),
                 3 => None,
@@ -8015,10 +8012,8 @@ fn removal_results_validate_shapes_and_preserve_siblings_in_one_dispatch() {
             }
             let results = results.unwrap();
             assert_eq!(results.len(), 3);
-            if shape != 2 {
-                assert!(results[0].is_ok());
-            }
             if shape == 0 || shape == 3 {
+                assert!(results[0].is_ok());
                 assert!(results[2].is_ok());
                 let error = results[1].as_ref().unwrap_err();
                 assert_eq!(
@@ -8036,9 +8031,8 @@ fn removal_results_validate_shapes_and_preserve_siblings_in_one_dispatch() {
                 );
                 assert!(error.progress().is_none());
             } else {
-                let start = usize::from(shape == 1);
                 assert!(
-                    results[start..]
+                    results
                         .iter()
                         .all(|r| r.as_ref().unwrap_err().state() == FailureState::Unknown)
                 );
@@ -8967,6 +8961,29 @@ fn build_tree_batches_siblings_and_skips_failed_subtrees() {
             assert_eq!(
                 results[i + 2].as_ref().unwrap_err().state(),
                 FailureState::NotAttempted
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_metadata_batches_do_not_authorize_a_prefix() {
+    use vfsi_core::api::{AttrsOptions, Vfsi};
+    for shape in [1, 2] {
+        let fs = FsClient::new(NamespaceProbe {
+            shape,
+            ..Default::default()
+        });
+        let outcomes = fs
+            .vattrs_each(&["/a", "/b", "/c"], AttrsOptions::new())
+            .unwrap();
+        assert_eq!(outcomes.len(), 3);
+        for outcome in outcomes {
+            let error = outcome.unwrap_err();
+            assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
+            assert_eq!(
+                vfsi_core::transport_kind(error.cause()),
+                Some(vfsi_core::TransportKind::InvalidReply)
             );
         }
     }

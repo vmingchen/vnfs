@@ -4,6 +4,10 @@ use futures_util::{StreamExt, stream};
 // Bound queued credit waits and owned write payloads per batch.
 const MAX_IN_FLIGHT: usize = 32;
 
+async fn bounded_io<F: std::future::Future>(jobs: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+    stream::iter(jobs).buffered(MAX_IN_FLIGHT).collect().await
+}
+
 impl SmbVecFs {
     fn read_whole_paths(
         &mut self,
@@ -1238,7 +1242,7 @@ impl SmbVecFs {
                 Err(cause) => output[index] = Some(Err(OpError::not_attempted(cause))),
             }
         }
-        let results = self.runtime.block_on(join_all(jobs));
+        let results = self.runtime.block_on(bounded_io(jobs));
         queue_deferred_closes(&results, &mut self.deferred_closes, |id| {
             DeferredClose::new(self.tree.clone(), id)
         });
@@ -1358,9 +1362,7 @@ impl SmbVecFs {
                 let jobs = prepared.iter().map(|(_, create, _, _)| {
                     concurrent_file_identity(connection.clone(), tree.clone(), create.clone())
                 });
-                let outcomes: Vec<_> = self
-                    .runtime
-                    .block_on(stream::iter(jobs).buffered(MAX_IN_FLIGHT).collect());
+                let outcomes: Vec<_> = self.runtime.block_on(bounded_io(jobs));
                 queue_deferred_closes(&outcomes, &mut self.deferred_closes, |state| {
                     DeferredClose::new(self.tree.clone(), state)
                 });
@@ -1382,9 +1384,7 @@ impl SmbVecFs {
                         data.to_vec(),
                     )
                 });
-                let outcomes: Vec<_> = self
-                    .runtime
-                    .block_on(stream::iter(jobs).buffered(MAX_IN_FLIGHT).collect());
+                let outcomes: Vec<_> = self.runtime.block_on(bounded_io(jobs));
                 queue_deferred_closes(&outcomes, &mut self.deferred_closes, |state| {
                     DeferredClose::new(self.tree.clone(), state)
                 });
