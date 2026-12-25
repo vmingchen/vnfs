@@ -73,8 +73,8 @@ def main():
         # handle must surface that failure, and shutdown consumes the client.
         try:
             client.shutdown()
-        except ConnectionError as error:
-            assert error.transport_kind == "other", error
+        except (ConnectionError, TimeoutError) as error:
+            assert error.transport_kind == outcomes[0].transport_kind, error
             assert "ambiguous transport failure" in str(error), error
         else:
             raise AssertionError("shutdown hid the unusable NFS session")

@@ -117,8 +117,9 @@ def check(minor, case):
             assert error.value.transport_kind == "timeout"
             assert fs.stats()["transport_errors"]
             # Shutdown must report the unusable session as well.
-            with pytest.raises(ConnectionError):
+            with pytest.raises(TimeoutError) as shutdown:
                 fs.close()
+            assert shutdown.value.transport_kind == error.value.transport_kind
         else:
             raise ValueError(case)
         print(minor, case, fs.stats())
