@@ -36,7 +36,7 @@ use std::{
     collections::HashMap,
     future::Future,
     io::{ErrorKind, SeekFrom as Seek},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 pub use vfsi_sync::{FsClient, ScalarExt, Vfsi, VfsiExt, api};
@@ -231,32 +231,34 @@ impl Drop for Driver {
 }
 
 fn normalize(root: &Path, p: &Path) -> IoResult<String> {
-    if p.as_os_str().is_empty() {
+    let raw = p.to_str().ok_or(ErrorKind::InvalidInput)?;
+    if raw.is_empty() {
         return Err(ErrorKind::NotFound.into());
     }
-    // Path::components drops final directory markers. Never turn a
-    // directory-only spelling into a regular file mutation.
-    let raw = p.as_os_str().as_encoded_bytes();
-    if raw.ends_with(b"/.") || (raw.ends_with(b"/") && raw.iter().any(|&b| b != b'/')) {
+    // A trailing directory marker must never become a regular file mutation.
+    if raw.contains('\0')
+        || raw.ends_with("/.")
+        || (raw.ends_with('/') && !raw.trim_matches('/').is_empty())
+    {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let mut out = PathBuf::with_capacity(root.as_os_str().len() + raw.len() + 1);
-    out.push(root);
-    for c in p.components() {
-        match c {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(name) => out.push(name),
-            _ => return Err(ErrorKind::InvalidInput.into()),
+    // Root is already normalized. Both absolute and relative names start there.
+    let root = root.to_str().ok_or(ErrorKind::InvalidInput)?;
+    let mut out = String::with_capacity(root.len() + raw.len() + 1);
+    out.push_str(root);
+    for part in raw.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => return Err(ErrorKind::InvalidInput.into()),
+            name => {
+                if out.len() != 1 {
+                    out.push('/');
+                }
+                out.push_str(name);
+            }
         }
     }
-    let s = out
-        .into_os_string()
-        .into_string()
-        .map_err(|_| ErrorKind::InvalidInput)?;
-    if s.contains('\0') {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    Ok(s)
+    Ok(out)
 }
 fn invalid_fd() -> IoError {
     IoError::from_raw_os_error(libc::EBADF)
@@ -389,7 +391,10 @@ impl SeaweedFs {
             .zip(found)
             .map(|(a, o)| {
                 let obj = o.map_err(failed)?;
-                *a = attributes(a.file.clone(), a.masks, &obj.entry, follow).map_err(failed)?;
+                let mut result =
+                    attributes(FileOperand::Cwd, a.masks, &obj.entry, follow).map_err(failed)?;
+                result.file = std::mem::take(&mut a.file);
+                *a = result;
                 Ok(())
             })
             .collect())
@@ -597,6 +602,11 @@ mod tests {
     #[test]
     fn rooted_names() {
         let root = Path::new("/base");
+        assert_eq!(
+            normalize(Path::new("/"), Path::new("///a//./b")).unwrap(),
+            "/a/b"
+        );
+        assert_eq!(normalize(root, Path::new("///")).unwrap(), "/base");
         for p in ["name", "/name", "./name"] {
             assert_eq!(normalize(root, Path::new(p)).unwrap(), "/base/name");
         }
