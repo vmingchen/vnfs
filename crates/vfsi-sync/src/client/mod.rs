@@ -296,21 +296,24 @@ impl<F: VectorBackend> FsClient<F> {
                 PathBuf::new()
             },
         };
-        if outcomes.len() > count {
+        if outcomes.len() != count {
             let mut seen = HashSet::new();
+            let mut cleanup = Vec::new();
             for (index, file) in outcomes
                 .into_iter()
                 .enumerate()
                 .filter_map(|(index, outcome)| outcome.ok().map(|file| (index, file)))
             {
                 if file.fd().is_some_and(|fd| fd >= 0 && seen.insert(fd)) {
-                    drop(own(file, index));
+                    cleanup.push(own(file, index));
                 }
             }
+            // Failed closes stay owned and are queued for retry on drop.
+            let _ = self.vclose_native(&mut cleanup);
             let output = (0..count)
                 .map(|index| {
                     Err(OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply("too many open outcomes"),
+                        vfsi_core::internal::errors::invalid_reply("invalid open outcome count"),
                         None,
                     )
                     .with_context("vopen", request(index).0))
@@ -360,12 +363,6 @@ impl<F: VectorBackend> FsClient<F> {
                 }
             }
         }
-        outcomes.resize_with(count, || {
-            Err(OpError::unknown(
-                vfsi_core::internal::errors::invalid_reply("missing open outcome"),
-                None,
-            ))
-        });
         let output = outcomes
             .into_iter()
             .enumerate()

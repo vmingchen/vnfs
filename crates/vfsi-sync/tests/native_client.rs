@@ -2563,8 +2563,8 @@ fn openv_rejects_wrong_result_count_and_cleans_returned_handles() {
         ])
         .unwrap_err();
     assert!(vfsi_core::transport_kind(error.cause()).is_some());
-    assert_eq!(error.index(), Some(1));
-    assert!(error.to_string().contains("missing open outcome"));
+    assert_eq!(error.index(), Some(0));
+    assert!(error.to_string().contains("invalid open outcome count"));
     assert!(!client.into_inner().unwrap().open);
 }
 
@@ -5197,8 +5197,8 @@ fn malformed_open_results_retain_failed_cleanup_for_retry() {
             ])
             .unwrap_err();
         assert!(vfsi_core::transport_kind(error.cause()).is_some());
-        assert_eq!(error.index(), Some(1));
-        assert!(error.to_string().contains("missing open outcome"));
+        assert_eq!(error.index(), Some(0));
+        assert!(error.to_string().contains("invalid open outcome count"));
         assert_eq!(observed.load(Ordering::SeqCst), 1);
         for _ in 1..failures {
             assert!(client.drain_cleanup().is_err());
@@ -6737,7 +6737,7 @@ fn owned_open_validates_shapes_and_never_creates_duplicate_cleanup_owners() {
     use vfsi_core::{FailureState, IoProgress, OpError};
     let fd = FileOperand::from_fd;
     let cases = [
-        (vec![Ok(fd(1))], vec![true, false, false], 1),
+        (vec![Ok(fd(1))], vec![false; 3], 1),
         (
             vec![Ok(fd(1)), Ok(fd(2)), Ok(fd(3)), Ok(fd(4))],
             vec![false; 3],

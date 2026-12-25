@@ -4791,73 +4791,112 @@ impl NfsClient {
         )
     }
 
-    /// Batched OPENs addressing retained objects, with one independent owner
-    /// per open instance. Confirmed prefixes remain owned on any failure.
+    /// Reconnect must retain or clean up the entire confirmed prefix.
     pub(crate) fn openv_handle_compound(
         &mut self,
         ops: &[(NfsFh, u32)],
     ) -> RpcResult<PathOpenOutcome> {
-        let owners: Vec<_> = (0..ops.len())
+        let mut opened = Vec::with_capacity(ops.len());
+        while opened.len() < ops.len() {
+            let start = opened.len();
+            match self.open_handle_wave(&ops[start..]) {
+                Ok(wave) => {
+                    opened.extend(wave.opened);
+                    if let Some((offset, status)) = wave.failed {
+                        opened.resize_with(ops.len(), || None);
+                        return Ok(PathOpenOutcome {
+                            opened,
+                            failed: Some((start + offset, status)),
+                        });
+                    }
+                }
+                Err((error, _)) => {
+                    let closes = opened
+                        .into_iter()
+                        .flatten()
+                        .map(|(fh, stateid)| CloseOp { fh, stateid })
+                        .collect();
+                    self.close_path_or_defer(closes);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(PathOpenOutcome {
+            opened,
+            failed: None,
+        })
+    }
+
+    /// Submit at most one compound, apart from definite resource rejections.
+    /// On transport failure report the exact number of potentially sent OPENs.
+    pub(crate) fn open_handle_wave(
+        &mut self,
+        ops: &[(NfsFh, u32)],
+    ) -> Result<PathOpenOutcome, (RpcError, usize)> {
+        let capacity = ops
+            .len()
+            .min(self.op_budget_for(b"reopenfh", 3).merged_limit(0, 2) / 2);
+        let owners: Vec<_> = (0..capacity)
             .map(|_| self.next_public_open_owner_name())
             .collect();
-        let mut opened = (0..ops.len()).map(|_| None).collect::<Vec<_>>();
-        let mut global = 0;
-        let mut max_items = usize::MAX;
-        let attempt = (|| -> RpcResult<Option<(usize, u32)>> {
-            while global < ops.len() {
-                let budget = self.op_budget_for(b"reopenfh", 3).merged_limit(0, 2);
-                let start = global;
-                let mut map = ExecutionMap::new();
-                let mut c = Compound::new();
-                c.tag(b"reopenfh");
-                while global < ops.len() && map.ranges.len() < max_items && map.next + 2 <= budget {
-                    map.begin(global);
-                    c.putfh(&ops[global].0.as_nfs_fh());
-                    c.open_claim_fh(ops[global].1, self.session.clientid, &owners[global]);
-                    map.note_ops(2);
-                    map.end();
-                    global += 1;
+        let mut max_items = capacity;
+        loop {
+            let budget = self.op_budget_for(b"reopenfh", 3).merged_limit(0, 2);
+            let mut map = ExecutionMap::new();
+            let mut c = Compound::new();
+            c.tag(b"reopenfh");
+            for (i, owner) in owners.iter().take(max_items).enumerate() {
+                if map.next + 2 > budget {
+                    break;
                 }
-                if map.ranges.is_empty() {
-                    return Ok(Some((start, nfsstat4_NFS4ERR_TOO_MANY_OPS)));
-                }
-                if self.merged_paths_need_repack(b"reopenfh", 3, &c, map.ranges.len())? {
-                    max_items = map.ranges.len() - 1;
-                    global = start;
-                    continue;
-                }
-                let res = self.call_compound_with_safety(&mut c, RequestSafety::Mutation)?;
-                if resource_rejected_before_mutation(&res)
-                    && self.can_retry_merged_resource(b"reopenfh", &res, budget, 0, 2)
-                {
-                    global = start;
-                    continue;
-                }
-                let failed = first_failed_range(&res, &map)?;
-                for &(caller, begin, _) in &map.ranges {
+                map.begin(i);
+                c.putfh(&ops[i].0.as_nfs_fh());
+                c.open_claim_fh(ops[i].1, self.session.clientid, owner);
+                map.note_ops(2);
+                map.end();
+            }
+            let count = map.ranges.len();
+            if count == 0 {
+                return Err((RpcError::op(0, nfsstat4_NFS4ERR_TOO_MANY_OPS), 0));
+            }
+            if self
+                .merged_paths_need_repack(b"reopenfh", 3, &c, count)
+                .map_err(|e| (e, 0))?
+            {
+                max_items = count - 1;
+                continue;
+            }
+            let before = self.dispatch_count;
+            let res = self
+                .call_compound_with_safety(&mut c, RequestSafety::Mutation)
+                .map_err(|e| {
+                    (
+                        e,
+                        if self.dispatch_count == before {
+                            0
+                        } else {
+                            count
+                        },
+                    )
+                })?;
+            if resource_rejected_before_mutation(&res)
+                && self.can_retry_merged_resource(b"reopenfh", &res, budget, 0, 2)
+            {
+                continue;
+            }
+            let failed = first_failed_range(&res, &map).map_err(|e| (e, count))?;
+            let opened = map
+                .ranges
+                .iter()
+                .map(|&(caller, begin, _)| {
                     if failed.is_some_and(|(index, _)| caller >= index) {
-                        break;
+                        None
+                    } else {
+                        Some((ops[caller].0.clone(), res.open(begin + 1).stateid))
                     }
-                    opened[caller] = Some((ops[caller].0.clone(), res.open(begin + 1).stateid));
-                }
-                if failed.is_some() {
-                    return Ok(failed);
-                }
-                max_items = usize::MAX;
-            }
-            Ok(None)
-        })();
-        match attempt {
-            Ok(failed) => Ok(PathOpenOutcome { opened, failed }),
-            Err(error) => {
-                let closes = opened
-                    .into_iter()
-                    .flatten()
-                    .map(|(fh, stateid)| CloseOp { fh, stateid })
-                    .collect();
-                self.close_path_or_defer(closes);
-                Err(error)
-            }
+                })
+                .collect();
+            return Ok(PathOpenOutcome { opened, failed });
         }
     }
 
@@ -6557,4 +6596,4 @@ mod remove_results_tests;
 mod readdir_results_tests;
 
 #[cfg(all(test, feature = "test-faults"))]
-mod uncached_reply_tests;
+pub(crate) mod uncached_reply_tests;

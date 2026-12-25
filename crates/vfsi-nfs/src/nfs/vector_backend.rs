@@ -315,9 +315,9 @@ impl VectorBackend for NfsVecFs {
             // Only resubmit the suffix after a definite failed operation.
             // Bound preparation cost when many consecutive references are stale.
             let end = (start + 128).min(ops.len());
-            let wave = match self.nfs.openv_handle_compound(&ops[start..end]) {
+            let wave = match self.nfs.open_handle_wave(&ops[start..end]) {
                 Ok(wave) => wave,
-                Err(error) => {
+                Err((error, submitted)) => {
                     let cause = vfsi_core::internal::errors::from_rpc(error);
                     for (&index, cause) in
                         indices[start..]
@@ -327,15 +327,18 @@ impl VectorBackend for NfsVecFs {
                                 ops.len() - start,
                             ))
                     {
-                        results[index] = Some(Err(if index > indices[end - 1] {
-                            OpError::not_attempted(cause)
-                        } else {
-                            OpError::unknown(cause, None)
-                        }));
+                        results[index] = Some(Err(
+                            if submitted == 0 || index > indices[start + submitted - 1] {
+                                OpError::not_attempted(cause)
+                            } else {
+                                OpError::unknown(cause, None)
+                            },
+                        ));
                     }
                     break;
                 }
             };
+            let submitted = wave.opened.len();
             for (offset, open) in wave.opened.into_iter().enumerate() {
                 let Some((fh, stateid)) = open else { continue };
                 let state = NfsOpenState {
@@ -365,7 +368,7 @@ impl VectorBackend for NfsVecFs {
                 results[indices[start + offset]] = Some(Err(OpError::failed(cause, None)));
                 start += offset + 1;
             } else {
-                start = end;
+                start += submitted;
             }
         }
         Ok(results
@@ -1885,4 +1888,42 @@ mod listing_error_tests {
             Some(TransportKind::InvalidReply)
         );
     }
+}
+
+#[cfg(all(test, feature = "test-faults"))]
+#[test]
+fn live_handle_open_only_marks_submitted_wave_unknown() {
+    use vfsi_core::FailureState;
+    let Some(server) = crate::live_test_server() else {
+        return;
+    };
+    let minor = std::env::var("VFSI_NFS_MINOR")
+        .unwrap_or_else(|_| "1".into())
+        .parse()
+        .unwrap();
+    let mut fs = NfsVecFs::connect_minor(&server, minor).unwrap();
+    let handle = vfsi_core::FsObjHandle::from_backend(CapturedObject {
+        owner: fs.dir_owner,
+        fh: fs.nfs.root().clone(),
+    });
+    let handles = vec![handle; 3];
+    fs.nfs.max_ops = 3;
+    let peer = crate::client::uncached_reply_tests::uncached_peer(&mut fs.nfs);
+    let rows = fs.vopen_handles_impl(&handles, libc::O_RDONLY).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].as_ref().unwrap_err().state(), FailureState::Unknown);
+    for row in &rows[1..] {
+        assert_eq!(
+            row.as_ref().unwrap_err().state(),
+            FailureState::NotAttempted
+        );
+    }
+    // The quarantined session must reject the next call before dispatch.
+    let rows = fs.vopen_handles_impl(&handles, libc::O_RDONLY).unwrap();
+    for row in rows {
+        assert_eq!(row.unwrap_err().state(), FailureState::NotAttempted);
+    }
+    fs.nfs.abandon();
+    drop(fs);
+    assert_eq!(peer.join().unwrap(), 1);
 }

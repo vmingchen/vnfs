@@ -3714,3 +3714,27 @@ def test_short_block_fill_reports_contiguous_demand_progress(
         assert caught.value.read_offset == reader.tell() == 2
         assert caught.value.read_prefix == b"cdef"
         assert caught.value.read_eof
+
+
+def test_finalized_binary_writer_refuses_new_bytes_while_close_pending(
+    dummy_fs, monkeypatch
+):
+    fs = dummy_fs
+    fs.write_buffering = True
+    files = _open_files(fs, ["/data"], "wb").__enter__()
+    writer = files[0]
+    assert writer.write(b"abc") == 3
+
+    def reject(fds):
+        raise ConnectionError("injected close failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fs._client, "close_many", reject)
+        with pytest.raises(ConnectionError, match="injected close failure"):
+            fs.commit_many(files)
+    assert writer.closed and not writer.writable()
+    with pytest.raises(ValueError):
+        writer.write(b"xyz")
+    fs.commit_many(files)
+    assert fs.cat_file("/data") == b"abc"
+    assert not fs._client._fds

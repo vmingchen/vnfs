@@ -2675,7 +2675,7 @@ fn aggregate_names_select_the_failed_input_while_each_keeps_siblings() {
 }
 
 #[test]
-fn excess_open_replies_close_all_handles_before_reporting_unknown() {
+fn malformed_open_replies_close_all_handles_before_reporting_unknown() {
     let fs = PortableFs::default();
     fs.shape.set(59);
     assert_eq!(
@@ -2694,6 +2694,15 @@ fn excess_open_replies_close_all_handles_before_reporting_unknown() {
         vfsi_core::FailureState::Unknown
     );
     assert_eq!(fs.closed.get(), 4);
+    // Two handles for three inputs cannot safely be mapped to any paths.
+    let rows = fs
+        .vwrite_each(&[("a", "x"), ("b", "y"), ("c", "z")])
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(row.unwrap_err().state(), vfsi_core::FailureState::Unknown);
+    }
+    assert_eq!(fs.closed.get(), 6);
 }
 
 #[test]
@@ -2760,10 +2769,11 @@ fn reopen_closes_untransferred_files_and_checks_reply_counts() {
     fs.handle_replies.replace(Some(vec![Ok(TestFile)]));
     let results = fs.vopen_handles_each(&handles).unwrap();
     assert_eq!(results.len(), 2);
-    assert!(results[0].is_ok() && results[1].is_err());
-    assert_eq!(fs.closed.get(), 3);
-    fs.vclose(vec![results.into_iter().next().unwrap().unwrap()])
-        .unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|r| r.as_ref().unwrap_err().state() == vfsi_core::FailureState::Unknown)
+    );
     assert_eq!(fs.closed.get(), 4);
 }
 

@@ -17,7 +17,7 @@ fn live_client() -> Option<NfsClient> {
 
 /// Echo the submitted SEQUENCE, then the protocol's synthetic uncached-reply
 /// failure on PUTFH. The original compound's actual results are unavailable.
-fn uncached_peer(client: &mut NfsClient) -> thread::JoinHandle<usize> {
+pub(crate) fn uncached_peer(client: &mut NfsClient) -> thread::JoinHandle<usize> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
     let peer = thread::spawn(move || {

@@ -22,8 +22,8 @@ fn checked_open_slots<F: Vfsi + ?Sized>(
     results: Vec<crate::OpResult<F::File>>,
     expected: usize,
 ) -> crate::EachResult<F::File> {
-    if results.len() > expected {
-        // Excess replies make the mapping ambiguous. No handles can be transferred.
+    if results.len() != expected {
+        // Missing or excess replies make the mapping ambiguous. No handles can be transferred.
         let mut files: Vec<_> = results.into_iter().flatten().collect();
         if !files.is_empty() {
             let _ = fs.vclose_each(&mut files);
@@ -31,7 +31,7 @@ fn checked_open_slots<F: Vfsi + ?Sized>(
         return Ok((0..expected)
             .map(|_| {
                 Err(crate::OpError::unknown(
-                    crate::internal::errors::invalid_reply("excess open outcomes"),
+                    crate::internal::errors::invalid_reply("invalid open outcome count"),
                     None,
                 ))
             })

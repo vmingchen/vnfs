@@ -5406,12 +5406,11 @@ class _BufferGroup:
                 finally:
                     self._finalized = True
                     self._release_open_file_chains()
-                    if self._wrapped_files is not None:
-                        # Encoders have finished even when native CLOSE needs a
-                        # retry. Reject new writes; retain descriptors for cleanup.
-                        for file in self.files:
-                            if file._raw.writable():
-                                file._closed = True
+                    # No writer will be drained again, even when native
+                    # CLOSE needs a retry. Retain only cleanup ownership.
+                    for file in self.files:
+                        if file._raw.writable():
+                            file._closed = True
             try:
                 self.close_all()
             except BaseException as cleanup_error:
