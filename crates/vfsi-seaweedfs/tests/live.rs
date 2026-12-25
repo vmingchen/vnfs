@@ -1,0 +1,358 @@
+#![cfg(target_os = "linux")]
+use std::io::ErrorKind;
+use vfsi_seaweedfs::{ScalarExt, SeaweedFs, VfsiExt, api::*};
+type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+fn fixture(case: &str) -> (vfsi_seaweedfs::Client, String) {
+    let address = std::env::var("VFSI_SEAWEEDFS")
+        .expect("set VFSI_SEAWEEDFS to a disposable filer gRPC endpoint");
+    let fs = SeaweedFs::connect(address).unwrap();
+    let path = format!("/vfsi-{case}-{}", std::process::id());
+    fs.mkdir(&path).unwrap();
+    (fs, path)
+}
+#[test]
+#[ignore = "requires a live filer"]
+fn ordered_batches_and_handles() -> Result {
+    let (fs, root) = fixture("io");
+    let paths = ["a", "empty", "b"].map(|n| format!("{root}/{n}"));
+    let [a, empty, b] = &paths;
+    fs.vwrite(&[(a, "hello"), (empty, ""), (b, "world")])?;
+    let got = fs.vread(&paths)?;
+    assert_eq!(got, [b"hello".to_vec(), vec![], b"world".to_vec()]);
+    let attrs = fs.vattrs(&paths)?;
+    assert_eq!(attrs[0].len(), Some(5));
+    let missing = format!("{root}/missing");
+    let mixed = fs.vread_each(&[b, &missing, a, b])?;
+    assert_eq!(
+        mixed[1].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(mixed[3].as_ref().unwrap(), b"world");
+    assert!(fs.vread(&["../escape"]).is_err());
+    let files = fs.vopen_with(&[a], OpenOptions::new().with_read(true).with_write(true))?;
+    let moved = format!("{root}/moved");
+    fs.rename(a, &moved)?;
+    fs.vwrite_ops([WriteOp::at(&files[0], 1, b"i")], Default::default())?;
+    let mut range = fs.vread_ops([ReadOp::range(&files[0], 1, 3)], Default::default())?;
+    assert_eq!(range.pop().unwrap().into_data().unwrap(), b"ill");
+    fs.vclose(files)?;
+    assert_eq!(fs.read(&moved)?, b"hillo");
+    assert!(fs.rename_with(&moved, b, RenameMode::NoReplace).is_err());
+    assert_eq!(fs.read(b)?, b"world");
+    fs.remove_tree(root)?;
+    Ok(())
+}
+#[test]
+#[ignore = "requires a live filer"]
+fn rename_does_not_rebind_a_replaced_empty_file() -> Result {
+    let (fs, root) = fixture("rebind");
+    let a = format!("{root}/a");
+    let b = format!("{root}/b");
+    fs.write(&a, b"")?;
+    let handles = fs.vopen_with(&[&a], OpenOptions::new().with_write(true))?;
+    let other = SeaweedFs::connect(std::env::var("VFSI_SEAWEEDFS")?)?;
+    other.remove(&a)?;
+    other.write(&a, b"")?;
+    fs.rename(&a, &b)?;
+    assert!(
+        fs.vwrite_ops([WriteOp::at(&handles[0], 0, b"x")], Default::default())
+            .is_err()
+    );
+    fs.vclose(handles)?;
+    assert!(fs.read(&b)?.is_empty());
+    fs.remove_tree(root)?;
+    Ok(())
+}
+#[test]
+#[ignore = "requires a live filer"]
+fn extent_copy_drops_the_old_tail_and_keeps_the_prefix() -> Result {
+    use vfsi_sync::{ExtentPair, backend::VectorBackend};
+    let (fs, root) = fixture("extent");
+    let src = format!("{root}/src");
+    let dst = format!("{root}/dst");
+    fs.write(&src, b"abc")?;
+    fs.write(&dst, b"0123456789")?;
+    let mut backend = fs.into_inner().ok().unwrap();
+    let pair = ExtentPair::new(&src, 1, &dst, 3, Some(4));
+    backend
+        .vcopy_data_impl(&[pair])?
+        .pop()
+        .unwrap()
+        .map_err(|e| e.into_cause())?;
+    let fs = SeaweedFs::connect(std::env::var("VFSI_SEAWEEDFS")?)?;
+    assert_eq!(fs.read(&dst)?, b"012bc");
+    fs.remove_tree(root)?;
+    Ok(())
+}
+#[test]
+#[ignore = "requires a live filer"]
+fn tree_copy_and_paging() -> Result {
+    let (_, root) = fixture("tree");
+    let fs = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+        .root(root.clone())
+        .connect()?;
+    fs.write("src", b"copied")?;
+    fs.tree_builder("report")
+        .add_directory("empty")
+        .add_file("docs/title", b"hello")
+        .add_copy("docs/copied", "src")
+        .add_stream("stream", &b"abc"[..])
+        .build()?;
+    assert_eq!(fs.read("report/docs/copied")?, b"copied");
+    assert_eq!(fs.read("/report/stream")?, b"abc");
+    assert_eq!(fs.tree("report")?.len(), 3);
+    let dirs = fs.vlist_with(
+        &["report/docs", "report"],
+        ListDirOptions::new().with_page_size(std::num::NonZeroUsize::MIN),
+    )?;
+    assert_eq!(dirs[0].entries.len(), 2);
+    assert_eq!(dirs[1].entries.len(), 3);
+    fs.copy("src", "copy")?;
+    assert_eq!(fs.read("copy")?, b"copied");
+    assert!(
+        fs.tree_builder("report")
+            .add_file("stream", b"x")
+            .build()
+            .is_err()
+    );
+    fs.tree_builder("report")
+        .with_mode(TreeBuildMode::MergeSkip)
+        .add_file("stream", b"x")
+        .build()?;
+    assert_eq!(fs.read("report/stream")?, b"abc");
+    fs.tree_builder("report")
+        .with_mode(TreeBuildMode::MergeReplace)
+        .add_file("stream", b"new")
+        .build()?;
+    assert_eq!(fs.read("report/stream")?, b"new");
+    assert!(fs.remove_tree("/").is_err());
+    SeaweedFs::connect(std::env::var("VFSI_SEAWEEDFS")?)?.remove_tree(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a live filer"]
+fn ranges_and_concurrent_replacement() -> Result {
+    let (fs, root) = fixture("chunks");
+    let path = format!("{root}/data");
+    let n = 4 << 20;
+    let data: Vec<_> = (0..n + 25).map(|i| (i + i / n) as u8).collect();
+    fs.write(&path, &data)?;
+    assert_eq!(fs.read(&path)?, data);
+    assert!(
+        fs.vread_with(
+            &[&path],
+            ReadOptions::new().with_max_total_bytes(std::num::NonZeroUsize::MIN)
+        )
+        .is_err()
+    );
+    assert!(fs.remove(format!("{path}/.")).is_err());
+    assert!(fs.remove(format!("{path}/")).is_err());
+    let files = fs.vopen_with(
+        &[&path],
+        OpenOptions::new().with_read(true).with_write(true),
+    )?;
+    let mut ranges = fs.vread_ops(
+        [
+            ReadOp::range(&files[0], n as u64 - 100_000, 200_000),
+            ReadOp::range(&files[0], n as u64 - 3, 10),
+            ReadOp::range(&files[0], n as u64 + 21, 10),
+        ],
+        Default::default(),
+    )?;
+    assert_eq!(ranges.pop().unwrap().into_data().unwrap(), data[n + 21..]);
+    assert_eq!(
+        ranges.pop().unwrap().into_data().unwrap(),
+        data[n - 3..n + 7]
+    );
+    assert_eq!(
+        ranges.pop().unwrap().into_data().unwrap(),
+        data[n - 100_000..]
+    );
+    let other = SeaweedFs::connect(std::env::var("VFSI_SEAWEEDFS")?)?;
+    other.write(&path, b"replacement")?;
+    assert!(
+        fs.vwrite_ops([WriteOp::at(&files[0], 0, b"x")], Default::default())
+            .is_err()
+    );
+    fs.vclose(files)?;
+    assert_eq!(fs.read(&path)?, b"replacement");
+    for (name, mode) in [
+        ("fresh", TreeBuildMode::Fresh),
+        ("atomic", TreeBuildMode::Atomic),
+    ] {
+        fs.tree_builder(format!("{root}/{name}"))
+            .with_mode(mode)
+            .add_file("a/b", b"file")
+            .build()?;
+        assert_eq!(fs.read(format!("{root}/{name}/a/b"))?, b"file");
+    }
+    fs.remove_tree(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a live filer"]
+fn cached_reads_and_namespace_changes() -> Result {
+    use std::time::Duration;
+    let (other, root) = fixture("cache");
+    let fs = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+        .root(&root)
+        .cache(1 << 20, Duration::from_secs(60))
+        .connect()?;
+    fs.write("a", b"old")?;
+    assert_eq!(fs.read("a")?, b"old");
+    assert_eq!(fs.list(".")?.len(), 1);
+    other.write(format!("{root}/a"), b"external")?;
+    other.write(format!("{root}/b"), b"sibling")?;
+    let mixed = fs.vread_each(&["a", "missing", "b", "/a"])?;
+    assert_eq!(mixed[0].as_ref().unwrap(), b"old");
+    assert_eq!(
+        mixed[1].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(mixed[2].as_ref().unwrap(), b"sibling");
+    assert_eq!(mixed[3].as_ref().unwrap(), b"old");
+    assert_eq!(fs.attrs("a")?.len(), Some(3));
+    assert_eq!(fs.list(".")?.len(), 1);
+    assert!(
+        fs.vread_with(
+            &["a"],
+            ReadOptions::new().with_max_total_bytes(std::num::NonZeroUsize::MIN)
+        )
+        .is_err()
+    );
+    let opened = fs.open("a")?;
+    let mut result = fs.vread_ops([ReadOp::range(&opened, 0, 20)], Default::default())?;
+    assert_eq!(result.pop().unwrap().into_data().unwrap(), b"external");
+    fs.vclose([opened])?;
+    fs.clone().write("a", b"new")?;
+    assert_eq!(fs.read("a")?, b"new");
+    assert_eq!(fs.list(".")?.len(), 2);
+    fs.rename("a", "renamed")?;
+    assert!(fs.read("a").is_err());
+    assert_eq!(fs.read("renamed")?, b"new");
+    fs.remove("renamed")?;
+    assert!(fs.read("renamed").is_err());
+    fs.mkdir("dir")?;
+    assert!(fs.list("dir")?.is_empty());
+    other.write(format!("{root}/dir/extra"), b"late")?;
+    fs.remove_tree("dir")?;
+    assert!(other.attrs(format!("{root}/dir")).is_err());
+    other.remove_tree(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a live filer"]
+fn cursor_crosses_filer_page() -> Result {
+    let (fs, root) = fixture("pages");
+    let names: Vec<_> = (0..519).map(|i| format!("{root}/f{i:03}")).collect();
+    fs.vwrite(&names.iter().map(|p| (p, b"")).collect::<Vec<_>>())?;
+    let attrs = fs.vattrs(&names)?;
+    assert_eq!(attrs.len(), 519);
+    assert!(attrs.iter().all(|a| a.len() == Some(0)));
+    let mut mixed = names.clone();
+    for i in [0, 255, 256, 511, 512] {
+        mixed[i].push_str("-missing");
+    }
+    mixed.insert(10, "../escape".to_string());
+    let result = fs.vread_each(&mixed)?;
+    assert_eq!(result.len(), mixed.len());
+    for (path, r) in mixed.iter().zip(result) {
+        if path.ends_with("-missing") {
+            assert_eq!(r.unwrap_err().cause().kind(), ErrorKind::NotFound);
+        } else if path == "../escape" {
+            assert!(r.is_err());
+        } else {
+            assert!(r.unwrap().is_empty());
+        }
+    }
+    for n in [1, 7, 128, 256] {
+        let rows = fs.list_with(
+            &root,
+            ListDirOptions::new().with_page_size(std::num::NonZeroUsize::new(n).unwrap()),
+        )?;
+        assert_eq!(rows.len(), names.len());
+        for (row, name) in rows.iter().zip(&names) {
+            assert_eq!(row.path(), std::path::Path::new(name));
+        }
+    }
+    fs.remove_tree(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a live filer"]
+fn sibling_metadata_and_directory_errors() -> Result {
+    let (fs, root) = fixture("siblings");
+    let names: Vec<_> = (0..20).map(|i| format!("{root}/f{i:03}")).collect();
+    let data: Vec<_> = (0..20).map(|i| vec![i as u8; i + 1]).collect();
+    fs.vwrite(&names.iter().zip(&data).collect::<Vec<_>>())?;
+    for indexes in [
+        (4..16).collect::<Vec<_>>(),
+        (0..20).step_by(2).collect(),
+        vec![1, 1, 4, 3, 5, 8, 7, 19],
+    ] {
+        let paths = indexes.iter().map(|&i| &names[i]).collect::<Vec<_>>();
+        let attrs = fs.vattrs(&paths)?;
+        for (attr, i) in attrs.iter().zip(indexes) {
+            assert_eq!(attr.len(), Some(i as u64 + 1));
+        }
+    }
+    let mut mixed = names.clone();
+    mixed[7] = format!("{root}/f007-missing");
+    let attrs = fs.vattrs_each(&mixed, Default::default())?;
+    assert_eq!(
+        attrs[7].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(attrs[8].as_ref().unwrap().len(), Some(9));
+    assert_eq!(fs.attrs(&mixed[7]).unwrap_err().kind(), ErrorKind::NotFound);
+    assert_eq!(fs.attrs(&names[7])?.len(), Some(8));
+    assert_eq!(fs.list(&mixed[7]).unwrap_err().kind(), ErrorKind::NotFound);
+    assert_eq!(
+        fs.list(&names[0]).unwrap_err().kind(),
+        ErrorKind::NotADirectory
+    );
+    fs.mkdir(format!("{root}/empty"))?;
+    assert!(fs.list(format!("{root}/empty"))?.is_empty());
+    fs.remove_tree(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a live filer"]
+fn mixed_size_reads_across_threads() -> Result {
+    let (fs, root) = fixture("handoff");
+    let small = format!("{root}/small");
+    let large = format!("{root}/large");
+    let bytes = vec![42; 1 << 20];
+    fs.write(&small, b"first")?;
+    fs.write(&large, &bytes)?;
+    assert_eq!(fs.read(&small)?, b"first");
+    let other = fs.clone();
+    let paths = [&small, &large, &small];
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            assert_eq!(
+                other.vread(&paths).unwrap(),
+                [b"first".to_vec(), bytes.clone(), b"first".to_vec()]
+            )
+        })
+        .join()
+        .unwrap();
+    });
+    fs.write(&small, b"last")?;
+    assert_eq!(fs.read(&small)?, b"last");
+    assert_eq!(fs.read(&large)?, bytes);
+    fs.remove_tree(root)?;
+    tokio::runtime::Builder::new_current_thread()
+        .build()?
+        .block_on(async move {
+            assert!(fs.read("missing").is_err());
+            drop(other);
+            drop(fs);
+        });
+    Ok(())
+}

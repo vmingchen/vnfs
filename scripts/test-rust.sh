@@ -42,7 +42,7 @@ if [[ -n "$package$target$filter" ]]; then
     vfsi-sync) focused+=(--features 'test-faults test-support') ;;
     vnfs) focused+=(--features 'posix test-faults') ;;
     vfsi-nfs) focused+=(--all-features) ;;
-    vfsi-cache|vfsi-smb|vfsi-uring|nfsv41-sys|vfsi-c) ;;
+    vfsi-cache|vfsi-smb|vfsi-seaweedfs|vfsi-uring|nfsv41-sys|vfsi-c) ;;
     *) bad_args "Unknown root-workspace package: $package (use cargo directly for detached adapters)" ;;
   esac
   if [[ "$target" == --lib ]]; then focused+=(--lib); else focused+=(--test "$target"); fi
@@ -56,13 +56,16 @@ if [[ -n "$package$target$filter" ]]; then
       export VFSI_NFS_REQUIRED=1 ;;
     vnfs:uring)
       focused+=(--features uring) ;;
+    vfsi-seaweedfs:live)
+      [[ -n "${VFSI_SEAWEEDFS:-}" ]] || bad_args 'Set VFSI_SEAWEEDFS to a disposable filer gRPC endpoint'
+      focused+=(-- --include-ignored --test-threads=1 --nocapture) ;;
     vfsi-smb:smb)
       [[ -n "${VFSI_SMB_SERVER:-}" && -n "${VFSI_SMB_SHARE:-}" ]] ||
         bad_args 'Set VFSI_SMB_SERVER and VFSI_SMB_SHARE for live SMB tests'
       export VFSI_SMB_REQUIRED=1
       focused+=(--features test-faults) ;;
   esac
-  focused+=(-- --nocapture)
+  if [[ "$package:$target" != vfsi-seaweedfs:live ]]; then focused+=(-- --nocapture); fi
 fi
 
 timings=${VFSI_TEST_TIMINGS:-$repo_root/target/test-timings.tsv}
@@ -124,6 +127,8 @@ run cargo test -p vfsi-core -p vfsi-sync -p vfsi-posix -p vfsi-cache \
 run cargo test -p vfsi-nfs --lib --all-features
 run cargo test -p vfsi-nfs --doc --all-features
 run cargo test -p vfsi-smb --lib
+run cargo test -p vfsi-seaweedfs --lib
+run cargo test -p vfsi-seaweedfs --doc
 run cargo test -p nfsv41-sys
 run ./scripts/test-libntirpc.sh
 # Share the fault-enabled POSIX/facade build across library and public targets.

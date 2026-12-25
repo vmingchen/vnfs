@@ -45,6 +45,13 @@ impl<K: Clone + Hash + Ord, T> Lru<K, T> {
         cache.pool = Some(pool.clone());
         cache
     }
+    /// Bound retained payloads by a shared byte budget and expire them
+    /// after a fixed lifetime from insertion. Hits do not extend the lifetime.
+    pub fn expiring_blocks(pool: &MemoryPool, capacity: Option<usize>, ttl: Duration) -> Self {
+        let mut cache = Self::blocks(pool, capacity);
+        cache.ttl = Some(ttl);
+        cache
+    }
     /// Remove one key and release its memory charge.
     pub fn remove(&mut self, key: &K) -> bool {
         let Some(entry) = self.entries.remove(key) else {
@@ -173,6 +180,16 @@ impl<K: Clone + Hash + Ord, T> Drop for Lru<K, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expired_blocks_release_shared_memory() {
+        let pool = MemoryPool::new(8);
+        let mut cache = Lru::expiring_blocks(&pool, None, Duration::from_secs(1));
+        cache.insert_at(1, 1, 8, Instant::now() - Duration::from_secs(2));
+        assert_eq!(cache.get(&1), None);
+        assert_eq!(pool.stats().retained_bytes, 0);
+        cache.insert(2, 2, 8);
+        assert_eq!(cache.get(&2), Some(&2));
+    }
     #[test]
     fn eviction_promotes_hits_and_releases_charges() {
         let pool = MemoryPool::new(8);

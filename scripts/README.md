@@ -148,6 +148,9 @@ The runner records timings in `target/test-timings.tsv` (or `VFSI_TEST_TIMINGS`)
 and rejects selections that execute no tests or report missing-fixture skips.
 Direct `cargo test` commands do not update this timing report.
 
+The focused `vfsi-seaweedfs --test live` selection needs `VFSI_SEAWEEDFS` set
+to a disposable filer gRPC address. See the [backend guide](../crates/vfsi-seaweedfs/README.md).
+
 The focused `vfsi-smb --test smb` integration selection enables
 `test-faults`. Its `--lib` selection uses default features. To run an
 individual fault-enabled library test against a live share, pass the feature

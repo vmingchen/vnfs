@@ -1,0 +1,438 @@
+use super::*;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_WRITE: u64 = 64 << 20;
+
+fn unknown(e: IoError) -> OpError {
+    OpError::unknown(e, None)
+}
+fn rpc_error(s: tonic::Status) -> OpError {
+    let err = status(s);
+    match err.kind() {
+        ErrorKind::AlreadyExists
+        | ErrorKind::PermissionDenied
+        | ErrorKind::NotFound
+        | ErrorKind::InvalidInput
+        | ErrorKind::DirectoryNotEmpty
+        | ErrorKind::NotADirectory
+        | ErrorKind::IsADirectory
+        | ErrorKind::Unsupported => failed(err),
+        _ => unknown(err),
+    }
+}
+fn existing(old: IoResult<Object>) -> IoResult<Option<Object>> {
+    match old {
+        Ok(o) => Ok(Some(o)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// Create events and lookups may use different protobuf encodings for a FID.
+fn same_version(a: &Entry, b: &Entry) -> bool {
+    a.attributes == b.attributes
+        && a.content == b.content
+        && a.chunks.len() == b.chunks.len()
+        && a.chunks.iter().zip(&b.chunks).all(|(x, y)| {
+            x.offset == y.offset
+                && x.size == y.size
+                && x.modified_ts_ns == y.modified_ts_ns
+                && matches!((remote::fid(x), remote::fid(y)), (Ok(l),Ok(r)) if l==r)
+        })
+}
+impl SeaweedFs {
+    pub(super) fn invalidate(&mut self) {
+        if let Some(c) = &mut self.cache {
+            c.clear()
+        }
+    }
+    fn parent(&self, path: &str) -> IoResult<(String, String)> {
+        if Path::new(path) == self.root {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let (dir, name) = split(path)?;
+        // CreateEntry can otherwise implicitly create missing parents.
+        if dir != "/"
+            && !self
+                .driver
+                .run(self.remote.object(&dir))?
+                .entry
+                .is_directory
+        {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+        Ok((dir, name))
+    }
+    fn publish(
+        &mut self,
+        path: &str,
+        old: Option<&Object>,
+        mode: u32,
+        data: &[u8],
+        is_dir: bool,
+    ) -> OpResult<Option<Entry>> {
+        if data.len() as u64 > MAX_WRITE {
+            return Err(OpError::not_attempted(ErrorKind::FileTooLarge.into()));
+        }
+        let (directory, name) = self.parent(path).map_err(failed)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| failed(IoError::other(e)))?;
+        let mut entry = if let Some(o) = old {
+            check_file(&o.entry).map_err(failed)?;
+            if !o.entry.hard_link_id.is_empty() || o.entry.worm_enforced_at_ts_ns != 0 {
+                return Err(failed(unsupported()));
+            }
+            o.entry.clone()
+        } else {
+            Entry {
+                name,
+                is_directory: is_dir,
+                attributes: Some(FuseAttributes {
+                    file_mode: (mode & 0o777) | if is_dir { 1 << 31 } else { 0 },
+                    crtime: now.as_secs() as i64,
+                    crtime_ns: now.subsec_nanos() as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+        let a = entry.attributes.as_mut().unwrap();
+        a.mtime = now.as_secs() as i64;
+        a.mtime_ns = now.subsec_nanos() as i32;
+        a.ctime = a.mtime;
+        a.ctime_ns = a.mtime_ns;
+        a.file_size = data.len() as u64;
+        a.md5.clear();
+        entry.content.clear();
+        entry.chunks.clear();
+        entry.commit_ts_ns = 0;
+        let mut chunk_auth = HashMap::new();
+        for (i, part) in data.chunks(4 << 20).enumerate() {
+            let (mut chunk, auth) = self
+                .driver
+                .run(self.remote.upload(path, part, now.as_nanos() as i64))
+                .map_err(failed)?;
+            chunk.offset = (i << 22) as i64;
+            if !auth.is_empty() {
+                chunk_auth.insert(chunk.file_id.clone(), auth);
+            }
+            entry.chunks.push(chunk)
+        }
+        let condition = old.map(|o| pb::WriteCondition {
+            clauses: vec![pb::write_condition::Clause {
+                kind: pb::write_condition::Kind::IfEntryEqual as i32,
+                expected_entry: Some(o.entry.clone()),
+                ..Default::default()
+            }],
+        });
+        let req = pb::CreateEntryRequest {
+            directory,
+            entry: Some(entry),
+            condition,
+            o_excl: old.is_none(),
+            chunk_auth,
+            fsync: true,
+            ..Default::default()
+        };
+        self.invalidate();
+        let response = self
+            .driver
+            .run(async { Ok(self.remote.filer.clone().create_entry(req).await) })
+            .map_err(OpError::not_attempted)?
+            .map_err(rpc_error)?
+            .into_inner();
+        use pb::FilerError::{
+            EntryAlreadyExists, ExistingIsDirectory, ExistingIsFile, ParentIsFile,
+            PreconditionFailed, ReadOnly,
+        };
+        let kind = match response.error_code() {
+            pb::FilerError::Ok if response.error.is_empty() && response.error_code == 0 => {
+                return Ok(response
+                    .metadata_event
+                    .and_then(|m| m.event_notification)
+                    .and_then(|n| n.new_entry));
+            }
+            EntryAlreadyExists | ExistingIsFile => ErrorKind::AlreadyExists,
+            ExistingIsDirectory => ErrorKind::IsADirectory,
+            ParentIsFile => ErrorKind::NotADirectory,
+            PreconditionFailed => ErrorKind::WouldBlock,
+            ReadOnly => ErrorKind::PermissionDenied,
+            _ => return Err(unknown(server_error(&response.error))),
+        };
+        Err(failed(IoError::new(kind, response.error)))
+    }
+
+    pub(super) fn create_dir(&mut self, path: &str, mode: u32) -> OpResult<()> {
+        if Path::new(path) == self.root {
+            return Err(failed(ErrorKind::AlreadyExists.into()));
+        }
+        self.publish(path, None, mode, &[], true).map(drop)
+    }
+    fn store(
+        &mut self,
+        path: &str,
+        old: Option<&Object>,
+        mode: u32,
+        data: &[u8],
+    ) -> OpResult<Object> {
+        let committed = self
+            .publish(path, old, mode, data, false)?
+            .ok_or_else(|| unknown(IoError::other("missing create event")))?;
+        // Use the filer's canonical entry for subsequent conditional updates.
+        let fresh = self.driver.run(self.remote.object(path)).map_err(unknown)?;
+        if !same_version(&committed, &fresh.entry) {
+            return Err(unknown(IoError::other("file changed after publication")));
+        }
+        for h in self
+            .handles
+            .values_mut()
+            .filter(|h| h.path.as_deref() == Some(path))
+        {
+            if old.is_some_and(|o| o.entry == h.object.entry) {
+                h.object = fresh.clone();
+            } else {
+                h.path = None;
+            }
+        }
+        Ok(fresh)
+    }
+    pub(super) fn open_object(
+        &mut self,
+        path: &str,
+        old: IoResult<Object>,
+        flags: i32,
+        mode: u32,
+    ) -> OpResult<Object> {
+        // Reject unsupported open semantics before a create or truncate.
+        if flags & (libc::O_DIRECTORY | libc::O_PATH | libc::O_DIRECT) != 0
+            || flags & libc::O_ACCMODE == libc::O_ACCMODE
+        {
+            return Err(failed(unsupported()));
+        }
+        let create = flags & libc::O_CREAT != 0;
+        let trunc = flags & libc::O_TRUNC != 0;
+        if trunc && flags & libc::O_ACCMODE == libc::O_RDONLY {
+            return Err(failed(ErrorKind::InvalidInput.into()));
+        }
+        match existing(old).map_err(failed)? {
+            Some(_) if create && flags & libc::O_EXCL != 0 => {
+                Err(failed(ErrorKind::AlreadyExists.into()))
+            }
+            Some(o) => {
+                check_file(&o.entry).map_err(failed)?;
+                if trunc {
+                    self.store(path, Some(&o), mode, &[])
+                } else {
+                    Ok(o)
+                }
+            }
+            None if create => self.store(path, None, mode, &[]),
+            None => Err(failed(ErrorKind::NotFound.into())),
+        }
+    }
+    fn overwrite(
+        &mut self,
+        path: &str,
+        old: Option<&Object>,
+        mode: u32,
+        at: u64,
+        bytes: &[u8],
+        truncate: bool,
+    ) -> OpResult<()> {
+        let end = at
+            .checked_add(bytes.len() as u64)
+            .filter(|&n| n <= MAX_WRITE)
+            .ok_or_else(|| failed(ErrorKind::FileTooLarge.into()))?;
+        if truncate && at == 0 {
+            return self.store(path, old, mode, bytes).map(drop);
+        }
+        let mut buf = match old {
+            Some(o) if !truncate => {
+                if size(&o.entry) > MAX_WRITE {
+                    return Err(failed(ErrorKind::FileTooLarge.into()));
+                }
+                self.driver
+                    .run(self.remote.read(o, 0, size(&o.entry) as usize))
+                    .map_err(failed)?
+            }
+            _ => vec![],
+        };
+        if !bytes.is_empty() {
+            buf.resize(buf.len().max(end as usize), 0);
+            buf[at as usize..end as usize].copy_from_slice(bytes);
+        }
+        self.store(path, old, mode, &buf).map(drop)
+    }
+
+    pub(super) fn write_one(&mut self, w: &WriteOp<&FileOperand, &[u8]>) -> OpResult<WriteOutput> {
+        let f = w.file();
+        let path = self.operand(f).map_err(failed)?;
+        let (old, cur, append) = if let Some(fd) = f.fd() {
+            let h = self.handles.get(&fd).ok_or_else(|| failed(invalid_fd()))?;
+            if h.flags & libc::O_ACCMODE == libc::O_RDONLY {
+                return Err(failed(invalid_fd()));
+            }
+            (
+                Some(h.object.clone()),
+                h.offset,
+                h.flags & libc::O_APPEND != 0,
+            )
+        } else {
+            let old = existing(self.driver.run(self.remote.object(&path))).map_err(failed)?;
+            if old.is_none() && !w.creates() {
+                return Err(failed(ErrorKind::NotFound.into()));
+            }
+            (old, 0, false)
+        };
+        let end = old.as_ref().map_or(0, |o| size(&o.entry));
+        if let Some(o) = &old {
+            check_file(&o.entry).map_err(failed)?;
+        }
+        let at = if append {
+            end
+        } else {
+            backend::offset(w.offset(), cur, end).map_err(failed)?
+        };
+        if !w.data().is_empty() || w.truncates() || old.is_none() {
+            self.overwrite(&path, old.as_ref(), 0o644, at, w.data(), w.truncates())?;
+        }
+        if w.offset() == VfOffset::Cur
+            && let Some(fd) = f.fd()
+        {
+            self.handles.get_mut(&fd).unwrap().offset = at + w.data().len() as u64;
+        }
+        Ok(WriteOutput {
+            file: f.clone(),
+            offset: at,
+            bytes_written: w.data().len(),
+            stable: true,
+        })
+    }
+
+    pub(super) fn copy_one(&mut self, pair: &ExtentPair, opts: CopyOptions) -> OpResult<()> {
+        let src = self.path(&pair.src_path).map_err(failed)?;
+        let dst = self.mutable_path(&pair.dst_path).map_err(failed)?;
+        if src == dst {
+            return Err(failed(ErrorKind::InvalidInput.into()));
+        }
+        let mut both = self
+            .driver
+            .run(self.remote.lookup(&[src, dst.clone()]))
+            .map_err(failed)?;
+        let old = existing(both.pop().unwrap()).map_err(failed)?;
+        if opts.exclusive_destination() && old.is_some() {
+            return Err(failed(ErrorKind::AlreadyExists.into()));
+        }
+        if opts.reserved_destination() && old.is_none() {
+            return Err(failed(ErrorKind::NotFound.into()));
+        }
+        let source = both.pop().unwrap().map_err(failed)?;
+        let n = size(&source.entry)
+            .saturating_sub(pair.src_offset)
+            .min(pair.length.unwrap_or(u64::MAX));
+        if pair.dst_offset > MAX_WRITE || n > MAX_WRITE - pair.dst_offset {
+            return Err(failed(ErrorKind::FileTooLarge.into()));
+        }
+        let bytes = self
+            .driver
+            .run(self.remote.read(&source, pair.src_offset, n as usize))
+            .map_err(failed)?;
+        // Like the POSIX backend, keep the prefix and truncate at the
+        // actual end of the copy, even when the source ends early.
+        if pair.dst_offset == 0 {
+            return self.store(&dst, old.as_ref(), 0o644, &bytes).map(drop);
+        }
+        let at = pair.dst_offset as usize;
+        let mut data = match &old {
+            Some(o) => self
+                .driver
+                .run(self.remote.read(o, 0, at))
+                .map_err(failed)?,
+            None => Vec::new(),
+        };
+        data.resize(at, 0);
+        data.extend_from_slice(&bytes);
+        self.store(&dst, old.as_ref(), 0o644, &data).map(drop)
+    }
+
+    pub(super) fn remove_one(&mut self, file: &FileOperand) -> OpResult<()> {
+        let path = self
+            .mutable_path(file.path().ok_or_else(|| failed(unsupported()))?)
+            .map_err(failed)?;
+        let (directory, name) = split(&path).map_err(failed)?;
+        self.driver.run(self.remote.object(&path)).map_err(failed)?;
+        let req = pb::DeleteEntryRequest {
+            directory,
+            name,
+            is_delete_data: true,
+            ..Default::default()
+        };
+        self.invalidate();
+        let reply = self
+            .driver
+            .run(async { Ok(self.remote.filer.clone().delete_entry(req).await) })
+            .map_err(OpError::not_attempted)?
+            .map_err(rpc_error)?
+            .into_inner();
+        if !reply.error.is_empty() {
+            return Err(failed(server_error(&reply.error)));
+        }
+        for h in self
+            .handles
+            .values_mut()
+            .filter(|h| h.path.as_deref() == Some(&path))
+        {
+            h.path = None;
+        }
+        Ok(())
+    }
+    pub(super) fn rename_one(
+        &mut self,
+        a: &FileOperand,
+        b: &FileOperand,
+        exclusive: bool,
+    ) -> OpResult<()> {
+        let path = |f: &FileOperand| self.mutable_path(f.path().ok_or_else(unsupported)?);
+        let src = path(a).map_err(failed)?;
+        let dst = path(b).map_err(failed)?;
+        let (old_directory, old_name) = split(&src).map_err(failed)?;
+        let (new_directory, new_name) = self.parent(&dst).map_err(failed)?;
+        let req = pb::AtomicRenameEntryRequest {
+            old_directory,
+            old_name,
+            new_directory,
+            new_name,
+            fail_if_target_exists: exclusive,
+            ..Default::default()
+        };
+        self.invalidate();
+        self.driver
+            .run(async { Ok(self.remote.filer.clone().atomic_rename_entry(req).await) })
+            .map_err(OpError::not_attempted)?
+            .map_err(rpc_error)?;
+        for h in self.handles.values_mut() {
+            if let Some(p) = &h.path {
+                if let Ok(rest) = Path::new(p).strip_prefix(&src) {
+                    let new = if rest.as_os_str().is_empty() {
+                        dst.clone()
+                    } else {
+                        format!("{dst}/{}", rest.to_str().unwrap())
+                    };
+                    // The rename already succeeded. Detach on failed refresh
+                    // or replacement, and still process all other handles.
+                    h.path = None;
+                    if let Ok(obj) = self.driver.run(self.remote.object(&new))
+                        && same_version(&obj.entry, &h.object.entry)
+                    {
+                        h.path = Some(new);
+                        h.object = obj;
+                    }
+                } else if Path::new(p).starts_with(&dst) {
+                    h.path = None
+                }
+            }
+        }
+        Ok(())
+    }
+}

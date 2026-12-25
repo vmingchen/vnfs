@@ -45,7 +45,8 @@ visiting a non-strict range and discard the result if coverage fails.
 
 Use [lru::Lru::blocks] for random access. The per-open block count and
 shared payload budget both apply. Insert only complete responses and
-charge the actual byte length. Use [lru::Lru::listings] for directory
+charge the actual byte length. Use [lru::Lru::expiring_blocks] when the
+same byte budget also needs a fixed lifetime for every entry. Use [lru::Lru::listings] for directory
 contents with a separate path limit and monotonic expiry. A hit updates
 eviction order and preserves the original expiry time. Invalidate affected
 listings after mutations.

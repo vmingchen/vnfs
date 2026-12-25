@@ -6,6 +6,7 @@ members = [
     "crates/vfsi-sync",
     "crates/vfsi-nfs",
     "crates/vfsi-smb",
+    "crates/vfsi-seaweedfs",
     "crates/vfsi-windows",
     "crates/vfsi-ioring",
     "crates/vfsi-posix",

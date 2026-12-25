@@ -1,0 +1,31 @@
+[package]
+name = "vfsi-seaweedfs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Synchronous vector filesystem access to the SeaweedFS filer"
+repository = "https://github.com/vmingchen/vnfs"
+
+[dependencies]
+vfsi-sync.workspace = true
+vfsi-cache.workspace = true
+vfsi-core.workspace = true
+libc.workspace = true
+hyper-util = { version = "0.1", features = ["client-legacy","http1","tokio"] }
+http-body-util = "0.1"
+prost = "0.14"
+tonic = { version = "0.14", features = ["transport"] }
+tonic-prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+futures-util = "0.3"
+serde_json = "1"
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+protoc-bin-vendored = "3"
+
+[lints]
+workspace = true
