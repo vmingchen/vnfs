@@ -88,6 +88,7 @@ fn volumes(buffer: usize) -> Volumes {
 
 #[derive(Clone)]
 pub(crate) struct Remote {
+    pub(super) policy: ReadPolicy,
     pub filer: SeaweedFilerClient<Channel>,
     pool: Option<Arc<pool::Pool>>,
     http: reqwest::Client,
@@ -127,6 +128,7 @@ fn refreshable(kind: ErrorKind) -> bool {
     matches!(
         kind,
         ErrorKind::StaleNetworkFileHandle
+            | ErrorKind::NotConnected
             | ErrorKind::PermissionDenied
             | ErrorKind::ConnectionAborted
             | ErrorKind::TimedOut
@@ -342,6 +344,7 @@ impl Remote {
         Ok((
             Self {
                 pool: None,
+                policy: ReadPolicy::default(),
                 filer,
                 http,
                 small: volumes(8192),
@@ -584,23 +587,41 @@ impl Remote {
         len: usize,
         parallel: usize,
     ) -> IoResult<Vec<u8>> {
-        let result = self.read_once(client, obj, start, len, parallel).await;
-        let (Err(error), Some(path)) = (&result, obj.refresh_path.as_deref()) else {
-            return result;
-        };
-        if !refreshable(error.kind()) {
-            return result;
+        if size(&obj.entry).saturating_sub(start).min(len as u64) > self.policy.max_bytes as u64 {
+            return Err(ErrorKind::FileTooLarge.into());
         }
-        // Discard the entire failed attempt, even if earlier ranges succeeded.
-        // The stock filer bypasses its route cache only in cache-validation
-        // mode. Convert any resulting miss to a stale handle immediately.
-        let keys = [path.to_owned()];
-        let refreshed = self
-            .with_filer(|peer| Self::lookup_group(peer, &keys, true))
-            .await
-            .and_then(|mut entries| entries.pop().ok_or(ErrorKind::InvalidData)?);
-        let fresh = pin_refresh(&obj.entry, refreshed)?;
-        self.read_once(client, &fresh, start, len, parallel).await
+        tokio::time::timeout(self.policy.timeout, async {
+            let mut result = self.read_once(client, obj, start, len, parallel).await;
+            for attempt in 0..self.policy.max_refreshes {
+                let (Err(error), Some(path)) = (&result, obj.refresh_path.as_deref()) else {
+                    break;
+                };
+                if !refreshable(error.kind()) && !pool::transient(error) {
+                    break;
+                }
+                if !self.policy.backoff.is_zero() {
+                    tokio::time::sleep(self.policy.backoff * (1u32 << attempt)).await;
+                }
+                // The stock filer bypasses its route cache only in validation
+                // mode. Convert a miss to stale, never switch generations.
+                let keys = [path.to_owned()];
+                let refreshed = self
+                    .with_filer(|peer| Self::lookup_group(peer, &keys, true))
+                    .await
+                    .and_then(|mut entries| entries.pop().ok_or(ErrorKind::InvalidData)?);
+                let fresh = match pin_refresh(&obj.entry, refreshed) {
+                    Err(e) if pool::transient(&e) => {
+                        result = Err(e);
+                        continue;
+                    }
+                    other => other?,
+                };
+                result = self.read_once(client, &fresh, start, len, parallel).await;
+            }
+            result
+        })
+        .await
+        .map_err(|_| ErrorKind::TimedOut)?
     }
     async fn read_once(
         &self,
@@ -838,7 +859,10 @@ impl Remote {
         let large = max_len > 64 << 10;
         // Allow a wider window for small responses. Divide the larger
         // transfer window between files and independent chunks.
-        let width = if max_len <= 8192 { 64 } else { 32 };
+        let width = self
+            .policy
+            .concurrency
+            .min(if max_len <= 8192 { 64 } else { 32 });
         if large
             && DATA.get().is_none()
             && let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
@@ -940,10 +964,35 @@ mod tests {
         let path = format!("{dir}/file");
         admin.write(&path, b"old")?;
         let driver = Driver::new()?;
-        let remote = driver.run(Remote::connect(address, true, vec![]))?;
+        let mut remote = driver.run(Remote::connect(
+            address,
+            true,
+            vec![],
+            ReadPolicy::default(),
+        ))?;
         let mut pinned = driver.run(remote.object(&path))?;
         assert!(!pinned.entry.chunks.is_empty());
         pinned.routes = Default::default();
+        remote.policy.max_refreshes = 0;
+        assert_eq!(
+            driver.run(remote.read(&pinned, 0, 3)).unwrap_err().kind(),
+            ErrorKind::StaleNetworkFileHandle
+        );
+        remote.policy.max_refreshes = 1;
+        remote.policy.timeout = Duration::from_millis(10);
+        remote.policy.backoff = Duration::from_secs(1);
+        assert_eq!(
+            driver.run(remote.read(&pinned, 0, 3)).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        remote.policy = ReadPolicy::default();
+        remote.policy.max_bytes = 2;
+        assert_eq!(
+            driver.run(remote.read(&pinned, 0, 3)).unwrap_err().kind(),
+            ErrorKind::FileTooLarge
+        );
+        assert_eq!(driver.run(remote.read(&pinned, 1, 3))?, b"ld");
+        remote.policy = ReadPolicy::default();
         assert_eq!(driver.run(remote.read(&pinned, 0, 3))?, b"old");
         admin.write(&path, b"new")?;
         assert_eq!(

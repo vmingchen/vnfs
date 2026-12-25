@@ -76,18 +76,40 @@ ID when supplied, filer group, bucket root, collection, cipher and digest
 settings. Keep endpoint assignments stable. These checks detect configuration
 mistakes and assume trusted servers.
 
-The per-peer deadline divides 30 seconds by the number of configured filers
+The per-peer deadline divides the metadata timeout by the number of configured filers
 plus one, leaving time for retries within manifest expansion. A timeout
 or unavailable transport retries a lookup or an entire page
 on the next verified peer. The first successful backup becomes preferred.
 A missing path and denied access remain errors. No mutation is retried.
 The client does not provide snapshot isolation across pages.
 
+### Read budgets
+
+Use `Builder::read_policy` to bound work for each file and metadata request.
+The defaults allow 90 seconds for one data read including refresh, 30 seconds
+per metadata operation (including setup per endpoint), one refresh after 20 ms, up to 64 concurrent data
+requests per batch and 64 MiB per read. A file timeout starts after its
+initial lookup when the read starts executing. Queuing and later batches
+take additional time. The limits do not bound the sum of all returned bytes.
+Use `api::ReadOptions::with_max_total_bytes` with `vread_with` for that.
+
+```rust
+use std::time::Duration;
+use vfsi_seaweedfs::{ReadPolicy, SeaweedFs};
+
+let reader = SeaweedFs::builder("filer:18888").read_only().read_policy(ReadPolicy {
+    timeout: Duration::from_secs(10),
+    concurrency: 8,
+    max_refreshes: 0,
+    ..Default::default()
+});
+```
+
 ### Replica and credential refresh
 
 The reader tries the advertised replicas. If they fail with a missing
 chunk, denied request, transport failure, timeout or temporary overload,
-it repeats the exact filer lookup once to obtain current volume locations
+by default it repeats the exact filer lookup once to obtain current volume locations
 and read tokens. Top-level volumes are checked with the master.
 For children inside manifests the separate LookupVolume RPC can still
 return a stale route from the filer's cache. The entire read restarts only if the complete file entry
@@ -179,7 +201,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   manifest must fit in 1 MiB before and after decompression. Expansion
   has a 30-second deadline. Missing child volume routes require LookupVolume.
 - Read-side filer requests, directory stream consumption and each volume attempt
-  have separate 30-second limits. A batch can take longer. A missing volume
+  have separate 30-second upper bounds. A batch can take longer. A missing volume
   route or a missing chunk on a volume indicates stale data access, not
   absence of the path. Reopen stale handles. A valid range response must
   match the requested interval. The stored bytes may extend past the

@@ -483,3 +483,37 @@ fn failover(during_listing: bool) -> Result {
     admin.remove_tree(&root)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a live filer"]
+fn policy_limits_are_per_file_and_preserve_batch_order() -> Result {
+    use vfsi_seaweedfs::ReadPolicy;
+    let (admin, root) = fixture("budgets");
+    admin.vwrite(&[
+        (format!("{root}/big"), b"long".as_slice()),
+        (format!("{root}/ok"), b"ok".as_slice()),
+    ])?;
+    let fs = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+        .root(&root)
+        .read_only()
+        .read_policy(ReadPolicy {
+            max_bytes: 2,
+            concurrency: 1,
+            max_refreshes: 3,
+            ..Default::default()
+        })
+        .connect()?;
+    let results = fs.vread_each(&["big", "ok", "missing", "ok"])?;
+    assert_eq!(
+        results[0].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::FileTooLarge
+    );
+    assert_eq!(results[1].as_ref().unwrap(), b"ok");
+    assert_eq!(
+        results[2].as_ref().unwrap_err().cause().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(results[3].as_ref().unwrap(), b"ok");
+    admin.remove_tree(root)?;
+    Ok(())
+}

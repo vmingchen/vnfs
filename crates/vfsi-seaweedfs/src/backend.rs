@@ -278,7 +278,7 @@ impl VectorBackend for SeaweedFs {
                 let n = usize::try_from(size(&obj.entry)).map_err(|_| ErrorKind::FileTooLarge)?;
                 // A request that cannot run must not consume the budget
                 // of a later healthy sibling.
-                if n > remote::MAX_READ {
+                if n > self.remote.policy.max_bytes {
                     return Err(ErrorKind::FileTooLarge.into());
                 }
                 left = left.checked_sub(n).ok_or(ErrorKind::FileTooLarge)?;

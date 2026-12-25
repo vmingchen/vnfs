@@ -39,7 +39,7 @@ fn verify(
     Ok(())
 }
 
-fn transient(error: &IoError) -> bool {
+pub(super) fn transient(error: &IoError) -> bool {
     matches!(
         error.kind(),
         ErrorKind::ConnectionAborted
@@ -55,6 +55,7 @@ impl Remote {
         address: String,
         read_only: bool,
         fallbacks: Vec<String>,
+        policy: ReadPolicy,
     ) -> IoResult<Self> {
         if fallbacks.len() > 7 || (!fallbacks.is_empty() && !read_only) {
             return Err(IoError::new(
@@ -66,11 +67,18 @@ impl Remote {
         if !fallbacks.iter().all(|s| endpoints.insert(s.as_str())) {
             return Err(IoError::new(ErrorKind::InvalidInput, "duplicate filer"));
         }
-        let (mut remote, config) = Self::single(&address, read_only).await?;
+        let (mut remote, config) =
+            tokio::time::timeout(policy.metadata_timeout, Self::single(&address, read_only))
+                .await
+                .map_err(|_| ErrorKind::TimedOut)??;
+        remote.policy = policy;
         if !fallbacks.is_empty() {
             let mut peers = vec![remote.filer.clone()];
             for endpoint in fallbacks {
-                let (peer, other) = Self::single(&endpoint, true).await?;
+                let (peer, other) =
+                    tokio::time::timeout(policy.metadata_timeout, Self::single(&endpoint, true))
+                        .await
+                        .map_err(|_| ErrorKind::TimedOut)??;
                 verify(&config, &other)?;
                 peers.push(peer.filer);
             }
@@ -87,6 +95,15 @@ impl Remote {
         &self,
         op: impl Fn(Filer) -> F,
     ) -> IoResult<T> {
+        tokio::time::timeout(self.policy.metadata_timeout, self.try_filers(op))
+            .await
+            .map_err(|_| ErrorKind::TimedOut)?
+    }
+
+    async fn try_filers<T, F: Future<Output = IoResult<T>>>(
+        &self,
+        op: impl Fn(Filer) -> F,
+    ) -> IoResult<T> {
         let Some(pool) = &self.pool else {
             return op(self.filer.clone()).await;
         };
@@ -96,7 +113,7 @@ impl Remote {
             let index = (first + offset) % pool.peers.len();
             let mut peer = pool.peers[index].clone();
             // Leave time for failover inside a manifest expansion deadline.
-            let attempt = RPC_TIMEOUT / (pool.peers.len() as u32 + 1);
+            let attempt = self.policy.metadata_timeout / (pool.peers.len() as u32 + 1);
             let result = tokio::time::timeout(attempt, async {
                 if offset > 0 {
                     let config = filer_response(
@@ -126,6 +143,22 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn metadata_deadline_bounds_stalled_setup() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let now = std::time::Instant::now();
+        let err = SeaweedFs::builder(listener.local_addr().unwrap().to_string())
+            .read_only()
+            .read_policy(ReadPolicy {
+                metadata_timeout: Duration::from_millis(100),
+                ..Default::default()
+            })
+            .connect()
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(now.elapsed() < Duration::from_secs(3));
+    }
     #[test]
     fn application_errors_are_terminal() {
         for error in [

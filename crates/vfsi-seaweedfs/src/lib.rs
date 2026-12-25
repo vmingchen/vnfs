@@ -60,11 +60,63 @@ struct Handle {
     offset: u64,
 }
 
+/// Resource and retry limits for reads. Use struct update syntax with
+/// [Default] to override only the settings your workload needs.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadPolicy {
+    /// Deadline per file after initial lookup, including retries. Positive, at most one hour. Default 90 s.
+    pub timeout: std::time::Duration,
+    /// Deadline per endpoint setup or metadata operation including failover. From 10 ms to 30 s (default).
+    pub metadata_timeout: std::time::Duration,
+    /// Number of fresh route lookups per failed file read, from 0 to 4.
+    pub max_refreshes: u8,
+    /// Delay before the first refresh, at most 30 s. Doubles for each subsequent attempt.
+    pub backoff: std::time::Duration,
+    /// Maximum concurrent data requests in a batch, from 1 to 64.
+    pub concurrency: usize,
+    /// Maximum bytes returned per read, from 1 to 64 MiB.
+    pub max_bytes: usize,
+}
+impl Default for ReadPolicy {
+    fn default() -> Self {
+        Self {
+            timeout: std::time::Duration::from_secs(90),
+            metadata_timeout: std::time::Duration::from_secs(30),
+            max_refreshes: 1,
+            backoff: std::time::Duration::from_millis(20),
+            concurrency: 64,
+            max_bytes: remote::MAX_READ,
+        }
+    }
+}
+
+impl ReadPolicy {
+    fn validate(self) -> IoResult<Self> {
+        use std::time::Duration;
+        if !(1..=64).contains(&self.concurrency)
+            || !(1..=remote::MAX_READ).contains(&self.max_bytes)
+            || self.max_refreshes > 4
+            || self.timeout.is_zero()
+            || self.timeout > Duration::from_secs(3600)
+            || !(Duration::from_millis(10)..=Duration::from_secs(30))
+                .contains(&self.metadata_timeout)
+            || self.backoff > Duration::from_secs(30)
+        {
+            return Err(IoError::new(
+                ErrorKind::InvalidInput,
+                "invalid SeaweedFS read policy",
+            ));
+        }
+        Ok(self)
+    }
+}
+
 /// Configure a filer connection. Absolute and relative paths start at the selected root.
 pub struct Builder {
     read_only: bool,
     address: String,
     fallbacks: Vec<String>,
+    policy: ReadPolicy,
     cache: Option<Cache>,
     root: PathBuf,
 }
@@ -85,6 +137,12 @@ impl Builder {
         self.cache = (bytes != 0 && !ttl.is_zero()).then(|| Cache::new(bytes, ttl));
         self
     }
+    /// Bound reads and metadata requests. Invalid limits fail at connect time.
+    pub fn read_policy(mut self, policy: ReadPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
     /// Add a read-only failover endpoint. Repeat for up to seven backups.
     ///
     /// All filers must be online during connection and share a metadata store,
@@ -105,10 +163,12 @@ impl Builder {
     pub fn connect(self) -> IoResult<Client> {
         let root = normalize(Path::new("/"), &self.root)?;
         let driver = Driver::new()?;
+        let policy = self.policy.validate()?;
         let remote = driver.run(Remote::connect(
             self.address,
             self.read_only,
             self.fallbacks,
+            policy,
         ))?;
         let directory = driver.run(remote.object(&root))?;
         if !directory.entry.is_directory {
@@ -200,6 +260,7 @@ impl SeaweedFs {
             read_only: false,
             address: address.into(),
             fallbacks: Vec::new(),
+            policy: ReadPolicy::default(),
             cache: None,
             root: "/".into(),
         }
@@ -463,6 +524,45 @@ mod tests {
         assert!(attributes(FileOperand::Cwd, AttrMask::all(), &e, false).is_err());
     }
 
+    #[test]
+    fn read_policy_rejects_invalid_limits_before_connecting() {
+        for policy in [
+            ReadPolicy {
+                timeout: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+            ReadPolicy {
+                metadata_timeout: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+            ReadPolicy {
+                concurrency: 0,
+                ..Default::default()
+            },
+            ReadPolicy {
+                max_bytes: remote::MAX_READ + 1,
+                ..Default::default()
+            },
+            ReadPolicy {
+                max_refreshes: 5,
+                ..Default::default()
+            },
+            ReadPolicy {
+                backoff: std::time::Duration::MAX,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                SeaweedFs::builder("unused")
+                    .read_policy(policy)
+                    .connect()
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+    }
     #[test]
     fn rooted_names() {
         let root = Path::new("/base");
