@@ -38,9 +38,11 @@ and all cleanup errors. Retire a failed writer and its session.
 For buffered groups, `commit_many` can finish writing some files before a
 sibling or the final close fails. The byte counts describe the bytes confirmed
 during that drain. Retrying cleanup never resubmits the writes. If the drain
-itself failed, the group keeps reporting the original write error with its
-original counts. Count that progress once. If only close failed, a new close
-error on retry carries no additional write progress.
+itself failed, the group normally reports the original write error again
+with its original counts. Count that progress once. Cancellation during
+close (for example, `KeyboardInterrupt`) takes priority over an ordinary
+write error. Check the exception chain for that earlier failure. If only
+close failed, a new close error on retry carries no additional write progress.
 
 | Operation | Visibility and identity | Failure and recovery | Evidence |
 |---|---|---|---|
