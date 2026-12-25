@@ -1,0 +1,135 @@
+{
+  "schema": 1,
+  "configurations": [
+    {
+      "id": "local-fork",
+      "os": "Linux",
+      "architecture": "arm64",
+      "client": "candidate",
+      "runtime": "Rust 1.88+ and Python 3.14",
+      "server": "fork",
+      "store": "sqlite",
+      "replicas": 2,
+      "topology": "isolated-loopback",
+      "transport": "plaintext",
+      "identity": "disposable",
+      "layout": "native",
+      "cache": "watched",
+      "capabilities": {
+        "rust": "experimental",
+        "rust-cache": "experimental",
+        "python": "experimental",
+        "python-cache": "experimental",
+        "writes": "experimental",
+        "tree": "experimental"
+      }
+    },
+    {
+      "id": "local-stock",
+      "os": "Linux",
+      "architecture": "arm64",
+      "client": "candidate",
+      "runtime": "Rust 1.88+ and Python 3.14",
+      "server": "stock459",
+      "store": "sqlite",
+      "replicas": 2,
+      "topology": "isolated-loopback",
+      "transport": "plaintext",
+      "identity": "disposable",
+      "layout": "native",
+      "cache": "watched",
+      "capabilities": {
+        "rust": "experimental",
+        "rust-cache": "experimental",
+        "python": "experimental",
+        "python-cache": "experimental",
+        "writes": "experimental",
+        "tree": "experimental"
+      }
+    },
+    {
+      "id": "hosted-amd64-fork",
+      "os": "Linux",
+      "architecture": "amd64",
+      "client": "candidate",
+      "runtime": "Rust stable and Python 3.12",
+      "server": "fork",
+      "store": "default",
+      "replicas": 1,
+      "topology": "isolated-loopback",
+      "transport": "plaintext",
+      "identity": "disposable",
+      "layout": "native",
+      "cache": "ttl",
+      "capabilities": {
+        "rust": "experimental",
+        "python": "experimental",
+        "rust-cache": "experimental",
+        "python-cache": "experimental"
+      }
+    },
+    {
+      "id": "hosted-amd64-stock459",
+      "os": "Linux",
+      "architecture": "amd64",
+      "client": "candidate",
+      "runtime": "Rust stable and Python 3.12",
+      "server": "stock459",
+      "store": "default",
+      "replicas": 1,
+      "topology": "isolated-loopback",
+      "transport": "plaintext",
+      "identity": "disposable",
+      "layout": "native",
+      "cache": "ttl",
+      "capabilities": {
+        "rust": "experimental",
+        "python": "experimental",
+        "rust-cache": "experimental",
+        "python-cache": "experimental"
+      }
+    },
+    {
+      "id": "hosted-arm64-fork",
+      "os": "Linux",
+      "architecture": "arm64",
+      "client": "candidate",
+      "runtime": "Rust stable and Python 3.12",
+      "server": "fork",
+      "store": "default",
+      "replicas": 1,
+      "topology": "isolated-loopback",
+      "transport": "plaintext",
+      "identity": "disposable",
+      "layout": "native",
+      "cache": "ttl",
+      "capabilities": {
+        "rust": "experimental",
+        "python": "experimental",
+        "rust-cache": "experimental",
+        "python-cache": "experimental"
+      }
+    },
+    {
+      "id": "hosted-arm64-stock459",
+      "os": "Linux",
+      "architecture": "arm64",
+      "client": "candidate",
+      "runtime": "Rust stable and Python 3.12",
+      "server": "stock459",
+      "store": "default",
+      "replicas": 1,
+      "topology": "isolated-loopback",
+      "transport": "plaintext",
+      "identity": "disposable",
+      "layout": "native",
+      "cache": "ttl",
+      "capabilities": {
+        "rust": "experimental",
+        "python": "experimental",
+        "rust-cache": "experimental",
+        "python-cache": "experimental"
+      }
+    }
+  ]
+}

@@ -24,6 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
+        server: [fork, stock459]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 105
     env:
@@ -41,8 +42,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: vfsi/vfsi-infra-seaweedfs
-          ref: 669e88884a7db467852ee7287f9ced3f2999c1b7
+          ref: 4a75109e610c180ecad0ec00637111796c85a8c2
           path: seaweed
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: matrix.server == 'stock459'
+        with:
+          repository: seaweedfs/seaweedfs
+          ref: 60e76eee9075655a9020b59f1251431b2241f40a
+          path: release459
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
@@ -53,12 +61,24 @@ jobs:
           python-version: '3.12'
       - name: Build the read-only Python adapter
         run: |
-          python -m pip install pytest ./adapters/vfsi-fsspec
-          python -m pip install ./adapters/vseaweedfs
+          python -m pip install pytest
+          python -m pip wheel --no-deps -w "$RUNNER_TEMP" ./adapters/vfsi-fsspec
+          python -m pip install "$RUNNER_TEMP"/vfsi_fsspec*.whl
+          python -m pip wheel --no-deps -w "$RUNNER_TEMP" ./adapters/vseaweedfs
+          python -m pip install "$RUNNER_TEMP"/vseaweedfs*.whl
           echo "VFSI_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+      - name: Build and pin one server for every fixture
+        run: |
+          python3 -B crates/vfsi-seaweedfs/qualification/support.py crates/vfsi-seaweedfs/qualification/matrix.json > "$RUNNER_TEMP/support.json"
+          source=seaweed
+          if [[ "${{ matrix.server }}" == stock459 ]]; then source=release459; fi
+          (cd "$source" && go build -tags sqlite -o "$RUNNER_TEMP/weed" ./weed)
+          python3 -B seaweed/test/vfsi/candidate.py "$RUNNER_TEMP/weed" --source "$source" \
+            --version 4.59 --engine "$RUNNER_TEMP"/vfsi_fsspec*.whl --wheel "$RUNNER_TEMP"/vseaweedfs*.whl --output "$RUNNER_TEMP/candidate.json"
       - name: Live Rust, Python and Go parity
         working-directory: seaweed
         run: |
+          exec 2> >(tee -a "$RUNNER_TEMP/qualification.log" >&2)
           test/vfsi/run.sh > "$RUNNER_TEMP/parity.csv"
           test "$(wc -l < "$RUNNER_TEMP/parity.csv")" -eq 13
       - name: Verify the SeaweedFS feature on the minimum Rust version
@@ -69,35 +89,29 @@ jobs:
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         working-directory: seaweed
         run: |
+          exec 2> >(tee -a "$RUNNER_TEMP/qualification.log" >&2)
           python -B test/vfsi/failover.py
           python -B test/vfsi/tls_fixture.py
           python -B test/vfsi/differential.py --no-fuse --seed 1729
           if [[ $(date -u +%u) == 7 ]]; then echo 'WEEKLY=1' >> "$GITHUB_ENV"; fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        with:
-          repository: seaweedfs/seaweedfs
-          ref: 60e76eee9075655a9020b59f1251431b2241f40a
-          path: release459
-          persist-credentials: false
-      - name: SeaweedFS 4.59 compatibility
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: |
-          (cd release459 && go build -o "$RUNNER_TEMP/weed459" ./weed)
-          VFSI_WEED="$RUNNER_TEMP/weed459" seaweed/test/vfsi/run.sh > "$RUNNER_TEMP/release.csv"
       - name: Weekly stress and 10-minute soak
         if: env.WEEKLY == '1' || inputs.stress
         working-directory: seaweed
         run: |
+          exec 2> >(tee -a "$RUNNER_TEMP/qualification.log" >&2)
           for seed in 71 241 931; do
             python -B test/vfsi/differential.py --no-fuse --seed "$seed" --random-files 64
           done
-          VFSI_SOAK_SECONDS=600 test/vfsi/run.sh > "$RUNNER_TEMP/soak.csv"
+          VFSI_SOAK_SECONDS=600 test/vfsi/run.sh > "$RUNNER_TEMP/soak.csv" 2> "$RUNNER_TEMP/soak.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: seaweed-${{ matrix.os }}
+          name: seaweed-${{ matrix.os }}-${{ matrix.server }}
           path: |
             ${{ runner.temp }}/parity.csv
-            ${{ runner.temp }}/release.csv
+            ${{ runner.temp }}/candidate.json
+            ${{ runner.temp }}/support.json
+            ${{ runner.temp }}/qualification.log
+            ${{ runner.temp }}/endurance/
             ${{ runner.temp }}/soak.csv
+            ${{ runner.temp }}/soak.log

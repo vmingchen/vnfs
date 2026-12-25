@@ -76,10 +76,10 @@ again. Never retry an entire batch blindly when some inputs succeeded.
 - Require successful plaintext, TLS, format, authorization, failover,
   mixed-error and recovery tests. Validate a healthy secondary server
   version. Check the deployment's exact schema and storage modes.
-- Run the [companion soak](https://github.com/vfsi/vfsi-infra-seaweedfs/tree/vfsi/test/vfsi)
-  for 259200 continuous seconds. Preserve the log and check for growth
-  after warmup. Repeat on representative staging infrastructure. A short
-  workflow run only validates the harness.
+- Run the [qualification stages](QUALIFICATION.md) for 5, 10 and 20 minutes
+  on the same candidate. Preserve watchdog samples, failure evidence and
+  recovery measurements. The existing ten-minute smoke test alone cannot
+  qualify a release. Monitor longer trends during rollout.
 - Review [the benchmark methodology](BENCHMARK.md) and retain raw samples.
   The local pilot target is median sequential latency within 5% and random
   latency within 10% of Go, with a clear benefit on repeated cached reads.
