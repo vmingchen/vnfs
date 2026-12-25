@@ -662,7 +662,7 @@ def test_persistent_cache_across_processes(nfs_parameters, tmp_path):
         from nfs4fs import _native
         host,minor,root,directory,expected=sys.argv[1:]
         fs=fsspec.filesystem("blockcache",target_protocol="nfs4",
-            target_options=dict(host=host,auth="auth_sys",minor_version=int(minor),
+            target_options=dict(host=host,auth="auth_sys",minor_version=int(minor) if minor else None,
                 root=root,cache_engine="native",block_size=4096,skip_instance_cache=True),
             cache_storage=directory,check_files=True,skip_instance_cache=True)
         assert fs._metadata._save.keywords["store"] is fs.fs._memory_cache
@@ -711,7 +711,7 @@ def test_persistent_cache_across_processes(nfs_parameters, tmp_path):
                         "-c",
                         script,
                         host,
-                        str(minor),
+                        str(minor) if minor is not None else "",
                         root,
                         str(tmp_path),
                         expected,
