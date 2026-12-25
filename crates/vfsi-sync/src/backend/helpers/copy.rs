@@ -14,73 +14,8 @@ pub fn vcopy_impl_default<F: VectorBackend + ?Sized>(
     backend.vcopy_data_impl(pairs)
 }
 
-/// Compatibility adapter for scalar copy strategies; traversal uses native pages.
-pub fn copy_tree_with<F: VectorBackend + ?Sized>(
-    backend: &mut F,
-    source: &Path,
-    destination: &Path,
-    symlinks: bool,
-    masks: AttrMask,
-    mut copy_file: impl FnMut(&mut F, &ExtentPair) -> IoResult<()>,
-    map_error: impl Fn(std::io::Error) -> std::io::Error,
-) -> IoResult<()> {
-    copy_tree_batches_with(
-        backend,
-        source,
-        destination,
-        symlinks,
-        masks,
-        |backend, pairs| {
-            for pair in pairs {
-                copy_file(backend, pair)?;
-            }
-            Ok(())
-        },
-        map_error,
-    )
-}
-
-/// Preserve a backend-specific legacy listing policy without duplicating traversal.
-#[allow(clippy::too_many_arguments)]
-pub fn copy_tree_with_listdir<F: VectorBackend + ?Sized>(
-    backend: &mut F,
-    source: &Path,
-    destination: &Path,
-    symlinks: bool,
-    masks: AttrMask,
-    mut list_directory: impl FnMut(&mut F, &Path, AttrMask) -> IoResult<Vec<VfAttrs>>,
-    mut copy_file: impl FnMut(&mut F, &ExtentPair) -> IoResult<()>,
-    map_error: impl Fn(std::io::Error) -> std::io::Error,
-) -> IoResult<()> {
-    copy_tree_batches_with_pages(
-        backend,
-        source,
-        destination,
-        symlinks,
-        masks,
-        |backend, path, masks, cursor| {
-            let mut entries = match cursor {
-                Some(cursor) => cursor.into_state::<std::vec::IntoIter<VfAttrs>>()?,
-                None => list_directory(backend, path, masks)?.into_iter(),
-            };
-            let page: Vec<_> = entries.by_ref().take(256).collect();
-            let children = (0..page.len()).map(|_| None).collect();
-            let next = (entries.len() != 0).then(|| DirPageCursor::new(entries));
-            Ok((page, next, children))
-        },
-        |backend, pairs| {
-            for pair in pairs {
-                copy_file(backend, pair)?;
-            }
-            Ok(())
-        },
-        map_error,
-    )
-}
-
 /// Copy with bounded native directory pages and contiguous file-copy vectors.
-/// Child seeds retain native directory identity; scalar strategies can use
-/// copy_tree_with. Failed copy vectors are never replayed.
+/// Child seeds retain native directory identity. Failed vectors are never replayed.
 pub fn copy_tree_batches_with<F: VectorBackend + ?Sized>(
     backend: &mut F,
     source: &Path,
@@ -98,7 +33,14 @@ pub fn copy_tree_batches_with<F: VectorBackend + ?Sized>(
         masks,
         |backend, path, masks, cursor| {
             let mut pages = vfsi_core::internal::collect_vec_result(
-                backend.vlistdir_pages_impl(&[path], masks, vec![cursor], 256, usize::MAX, true),
+                backend.vlistdir_pages_impl(
+                    &[path],
+                    masks,
+                    vec![cursor],
+                    256,
+                    usize::MAX,
+                    DirectorySymlinkPolicy::Follow,
+                ),
                 1,
             )
             .map_err(vfsi_core::IndexedError::into_cause)?;

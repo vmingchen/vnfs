@@ -6,6 +6,7 @@ use crate::{ScalarExt, VfsiExt};
 use std::io::Read;
 use vfsi_nfs::mount::decode_mount_field;
 use vfsi_sync::DEFAULT_READ_ALLV_MAX_TOTAL_BYTES;
+use vfsi_sync::backend::DirectorySymlinkPolicy;
 
 #[test]
 fn auto_projects_mutation_paths_once_even_on_failure() {
@@ -202,7 +203,7 @@ fn child_seeds_recheck_routing_and_keep_owner_validation() {
                     vec![None],
                     1,
                     10,
-                    true,
+                    DirectorySymlinkPolicy::Follow,
                 ),
                 page_inputs.len(),
             )
@@ -221,7 +222,7 @@ fn child_seeds_recheck_routing_and_keep_owner_validation() {
                 vec![Some(seed)],
                 1,
                 10,
-                true,
+                DirectorySymlinkPolicy::Follow,
             )
             .unwrap()
             .remove(0);
@@ -248,7 +249,7 @@ fn child_seeds_recheck_routing_and_keep_owner_validation() {
                 vec![None],
                 1,
                 10,
-                true,
+                DirectorySymlinkPolicy::Follow,
             ),
             page_inputs.len(),
         )
@@ -268,7 +269,7 @@ fn child_seeds_recheck_routing_and_keep_owner_validation() {
                     vec![Some(seed)],
                     1,
                     10,
-                    true,
+                    DirectorySymlinkPolicy::Follow,
                 ),
                 page_inputs.len(),
             )
@@ -392,7 +393,7 @@ fn live_retained_directory_cursor_rechecks_filesystem_credentials() {
                     vec![None],
                     1,
                     10,
-                    true,
+                    DirectorySymlinkPolicy::Follow,
                 ),
                 page_inputs.len(),
             )
@@ -423,8 +424,14 @@ fn live_retained_directory_cursor_rechecks_filesystem_credentials() {
         }
         paths.push(path.as_path());
         cursors.push(Some(cursor));
-        let result =
-            client.read_dir_pages_with_fields(&paths, Attributes::MODE, cursors, 1, 10, true);
+        let result = client.read_dir_pages_with_fields(
+            &paths,
+            Attributes::MODE,
+            cursors,
+            1,
+            10,
+            DirectorySymlinkPolicy::Follow,
+        );
         drop(previous);
         outcomes.push((
             changed,
@@ -502,7 +509,7 @@ fn routed_pages_enforce_public_budgets_and_pin_cursor_ownership() {
                 vec![None],
                 1,
                 10,
-                true,
+                DirectorySymlinkPolicy::Follow,
             ),
             page_inputs.len(),
         )
@@ -522,7 +529,7 @@ fn routed_pages_enforce_public_budgets_and_pin_cursor_ownership() {
                     vec![Some(cursor)],
                     1,
                     10,
-                    true,
+                    DirectorySymlinkPolicy::Follow,
                 ),
                 page_inputs.len(),
             )
@@ -542,7 +549,7 @@ fn routed_pages_enforce_public_budgets_and_pin_cursor_ownership() {
                 vec![None],
                 1,
                 10,
-                true,
+                DirectorySymlinkPolicy::Follow,
             ),
             page_inputs.len(),
         )
@@ -561,7 +568,7 @@ fn routed_pages_enforce_public_budgets_and_pin_cursor_ownership() {
                     vec![Some(cursor)],
                     1,
                     10,
-                    true,
+                    DirectorySymlinkPolicy::Follow,
                 ),
                 page_inputs.len(),
             )
@@ -581,7 +588,7 @@ fn routed_pages_enforce_public_budgets_and_pin_cursor_ownership() {
                 vec![None],
                 1,
                 10,
-                true,
+                DirectorySymlinkPolicy::Follow,
             ),
             page_inputs.len(),
         )
@@ -599,7 +606,7 @@ fn routed_pages_enforce_public_budgets_and_pin_cursor_ownership() {
                 vec![Some(cursor)],
                 1,
                 10,
-                true,
+                DirectorySymlinkPolicy::Follow,
             ),
             page_inputs.len(),
         )
@@ -618,7 +625,7 @@ fn routed_pages_enforce_public_budgets_and_pin_cursor_ownership() {
                     vec![Some(cursor)],
                     1,
                     10,
-                    true,
+                    DirectorySymlinkPolicy::Follow,
                 ),
                 page_inputs.len(),
             )
@@ -1431,7 +1438,14 @@ fn live_child_seed_retains_renamed_parent_on_the_same_mount() {
         let child = Path::new("parent/child");
         require_live_direct_route(&client, parent);
         let (_, _, mut children) = client
-            .read_dir_pages_with_fields(&[parent], Attributes::MODE, vec![None], 4, 4, false)
+            .read_dir_pages_with_fields(
+                &[parent],
+                Attributes::MODE,
+                vec![None],
+                4,
+                4,
+                DirectorySymlinkPolicy::NoFollow,
+            )
             .unwrap()
             .remove(0)
             .unwrap();
@@ -1450,7 +1464,14 @@ fn live_child_seed_retains_renamed_parent_on_the_same_mount() {
         }
 
         let (listing, _, _) = client
-            .read_dir_pages_with_fields(&[child], Attributes::MODE, vec![Some(seed)], 4, 4, false)
+            .read_dir_pages_with_fields(
+                &[child],
+                Attributes::MODE,
+                vec![Some(seed)],
+                4,
+                4,
+                DirectorySymlinkPolicy::NoFollow,
+            )
             .unwrap()
             .remove(0)
             .unwrap();
@@ -1501,7 +1522,7 @@ fn live_recursive_paging_follows_nfs_ancestors_only() {
 
     // Exercise the NFS open policy independently of traversal's metadata
     // preflight and force a continuation for the permitted ancestor link.
-    let symlinks = vfsi_sync::backend::DirectorySymlinkPolicy::FollowParents;
+    let symlinks = DirectorySymlinkPolicy::FollowParents;
     let mut results = connection
         .client
         .read_dir_pages_with_fields(

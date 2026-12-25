@@ -8,6 +8,11 @@ Start with the [Rust crate README](../crates/vnfs/README.md), its
 
 | Guide | Purpose |
 |---|---|
+| [Build a directory tree](../crates/vnfs/src/guides/create_tree.md) | Combine files, copies and streams, select a build mode and handle errors. |
+| [Cache repeated reads](RUST_API.md#reuse-positional-reads-on-linux) | Choose a cache for immutable local files or direct NFS. |
+| [Python on NFS](../adapters/nfs4fs/README.md) | Batch files with fsspec and tune read buffering. |
+| [Python on SMB](../adapters/vsmbfs/README.md) | Read batches with fsspec or use the [direct client](../adapters/vsmb/README.md). |
+| [C SDK](../bindings/c/README.md) | Build the SDK, use the ABI and keep the library optional at runtime. |
 | [NFS protocol extensions](NFS_EXTENSIONS.md) | Private opcodes, opt-in, wire formats and interoperability limits |
 | [Rust API architecture](RUST_API.md) | `Vfsi`/`VfsiExt`, object-reference mappings, ownership, errors, recovery, and resource budgets. |
 | [Backend implementation](BACKENDS.md) | Native execution traits, adapter responsibilities, and fault-testing requirements. |

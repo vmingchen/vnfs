@@ -139,7 +139,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
 }
 
 fn read_once(
-    client: &vnfs::nfs::NfsClient,
+    client: &vnfs::nfs::Nfs,
     path: &str,
     chunk_size: usize,
 ) -> Result<(Duration, u64, u64)> {

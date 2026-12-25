@@ -1,9 +1,5 @@
 //! Batch local filesystem operations using ordered POSIX syscalls.
 //!
-//! Assemble a tree with [`VfsiExt::tree_builder`] and execute the plan with
-//! [`api::TreeBuilder::build`]. Select [`api::TreeBuildMode::Fresh`] to
-//! create an absent root under an existing parent without staging.
-//!
 //! Call [`vread`], [`vwrite`] or [`vlist`] directly. Relative paths use the
 //! process working directory. Absolute paths start at the system root.
 //! The OS resolves symlinks and parent components in traversal order.
@@ -18,8 +14,10 @@
 //! Writes are buffered and report `stable = false`; request durability explicitly
 //! with `Vfsi::vfsync_each`.
 //!
-//! # Write a directory tree
+//! # Build a directory tree
 //!
+//! [`VfsiExt::tree_builder`] creates missing parent directories and batches
+//! independent work when you call [`api::TreeBuilder::build`].
 //! Use [`api::TreeBuilder::add_stream`] for short-lived readers and
 //! [`api::TreeBuilder::add_writer`] for generated chunks. Both run immediately.
 //! The example needs atomic no-replace rename support.
@@ -3427,26 +3425,9 @@ impl VectorBackend for PosixBackend {
         cursor: Option<DirPageCursor>,
         page_size: usize,
         _max_entries: usize,
-        follow_symlinks: bool,
-    ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
-        self.read_directory_page(dir, masks, cursor, page_size, follow_symlinks.into())
-    }
-
-    fn vlistdir_pages_with_policy_impl(
-        &mut self,
-        dirs: &[&Path],
-        masks: AttrMask,
-        cursors: Vec<Option<DirPageCursor>>,
-        page_size: usize,
-        _max_entries: usize,
         symlinks: vfsi_sync::backend::DirectorySymlinkPolicy,
-    ) -> vfsi_core::EachResult<BackendDirectoryPage> {
-        vfsi_sync::backend::helpers::collect_directory_pages(
-            dirs,
-            cursors,
-            page_size,
-            |dir, cursor| self.read_directory_page(dir, masks, cursor, page_size, symlinks),
-        )
+    ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
+        self.read_directory_page(dir, masks, cursor, page_size, symlinks)
     }
 
     fn listdir_budgeted_impl(

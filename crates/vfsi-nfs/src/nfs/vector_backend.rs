@@ -1,6 +1,7 @@
 //! VectorBackend dispatch and native vector execution.
 
 use super::*;
+use vfsi_sync::backend::DirectorySymlinkPolicy;
 
 /// Restore input order while retaining errors from request preparation.
 /// A batch rejection applies only to inputs that reached dispatch.
@@ -151,7 +152,7 @@ impl NfsVecFs {
         masks: AttrMask,
         budget: &mut vfsi_core::internal::TraversalBudget,
         budget_operation: Option<&'static str>,
-        follow_symlinks: bool,
+        symlinks: DirectorySymlinkPolicy,
     ) -> IoResult<Vec<VfAttrs>> {
         let mut collect = |client: &mut Self| {
             // This collector has no public callback until it has the whole
@@ -164,7 +165,7 @@ impl NfsVecFs {
                 dir,
                 &mut attempt,
                 budget_operation,
-                |limit, visit| client.visit_dir_nfs(dir, masks, limit, follow_symlinks, visit),
+                |limit, visit| client.visit_dir_nfs(dir, masks, limit, symlinks, visit),
             )?;
             *budget = attempt;
             Ok(entries)
@@ -181,7 +182,7 @@ impl NfsVecFs {
         dir: &Path,
         masks: AttrMask,
         max_entries: usize,
-        follow_symlinks: bool,
+        symlinks: DirectorySymlinkPolicy,
         cb: &mut dyn FnMut(&VfAttrs) -> bool,
     ) -> IoResult<()> {
         if !self.recovery_in_progress {
@@ -189,17 +190,16 @@ impl NfsVecFs {
             // after an entry was delivered would duplicate application work.
             let mut delivered = false;
             self.recovery_in_progress = true;
-            let first =
-                self.visit_dir_nfs(dir, masks, max_entries, follow_symlinks, &mut |attrs| {
-                    delivered = true;
-                    cb(attrs)
-                });
+            let first = self.visit_dir_nfs(dir, masks, max_entries, symlinks, &mut |attrs| {
+                delivered = true;
+                cb(attrs)
+            });
             self.recovery_in_progress = false;
             return match first {
                 Err(error) if !delivered && self.auto_reconnect && Self::needs_recovery(&error) => {
                     self.reconnect()?;
                     self.recovery_in_progress = true;
-                    let retry = self.visit_dir_nfs(dir, masks, max_entries, follow_symlinks, cb);
+                    let retry = self.visit_dir_nfs(dir, masks, max_entries, symlinks, cb);
                     self.recovery_in_progress = false;
                     retry
                 }
@@ -207,7 +207,7 @@ impl NfsVecFs {
             };
         }
         // Stream each READDIR page before requesting the next one.
-        let fh = self.resolve_directory_path(dir, follow_symlinks)?;
+        let fh = self.resolve_directory_path(dir, symlinks)?;
         let ids = request_mask_to_attr_list(&masks);
         let mut cookie = DirCookie::default();
         let mut seen_cookies = std::collections::HashSet::new();
@@ -516,7 +516,7 @@ impl VectorBackend for NfsVecFs {
         cursor: Option<DirPageCursor>,
         page_size: usize,
         _max_entries: usize,
-        follow_symlinks: bool,
+        symlinks: DirectorySymlinkPolicy,
     ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         if page_size == 0 {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
@@ -525,13 +525,13 @@ impl VectorBackend for NfsVecFs {
         // the application, a reconnect could invalidate the READDIR cookie.
         if !self.recovery_in_progress && cursor.is_none() {
             return self.read_with_recovery(|client| {
-                client.listdir_page_impl(dir, masks, None, page_size, _max_entries, follow_symlinks)
+                client.listdir_page_impl(dir, masks, None, page_size, _max_entries, symlinks)
             });
         }
         let mut state = match cursor {
             Some(cursor) => cursor.into_state::<NfsDirectoryCursor>()?,
             None => NfsDirectoryCursor {
-                fh: self.resolve_directory_path(dir, follow_symlinks)?,
+                fh: self.resolve_directory_path(dir, symlinks)?,
                 cookie: DirCookie::default(),
                 seen_cookies: std::collections::HashSet::new(),
                 buffered: VecDeque::new(),
@@ -584,19 +584,7 @@ impl VectorBackend for NfsVecFs {
         cursors: Vec<Option<DirPageCursor>>,
         page_size: usize,
         _max_entries: usize,
-        follow_symlinks: bool,
-    ) -> vfsi_core::EachResult<vfsi_sync::BackendDirectoryPage> {
-        self.vlistdir_pages_nfs(dirs, masks, cursors, page_size, follow_symlinks.into())
-    }
-
-    fn vlistdir_pages_with_policy_impl(
-        &mut self,
-        dirs: &[&Path],
-        masks: AttrMask,
-        cursors: Vec<Option<DirPageCursor>>,
-        page_size: usize,
-        _max_entries: usize,
-        symlinks: vfsi_sync::backend::DirectorySymlinkPolicy,
+        symlinks: DirectorySymlinkPolicy,
     ) -> vfsi_core::EachResult<vfsi_sync::BackendDirectoryPage> {
         self.vlistdir_pages_nfs(dirs, masks, cursors, page_size, symlinks)
     }
@@ -608,7 +596,13 @@ impl VectorBackend for NfsVecFs {
         budget: &mut vfsi_core::internal::TraversalBudget,
         budget_operation: Option<&'static str>,
     ) -> IoResult<Vec<VfAttrs>> {
-        self.listdir_budgeted_nfs(dir, masks, budget, budget_operation, true)
+        self.listdir_budgeted_nfs(
+            dir,
+            masks,
+            budget,
+            budget_operation,
+            DirectorySymlinkPolicy::Follow,
+        )
     }
 
     fn listdir_budgeted_nofollow_impl(
@@ -617,7 +611,7 @@ impl VectorBackend for NfsVecFs {
         masks: AttrMask,
         budget: &mut vfsi_core::internal::TraversalBudget,
     ) -> IoResult<Vec<VfAttrs>> {
-        self.listdir_budgeted_nfs(dir, masks, budget, None, false)
+        self.listdir_budgeted_nfs(dir, masks, budget, None, DirectorySymlinkPolicy::NoFollow)
     }
 
     fn visit_dir_impl(
@@ -627,7 +621,7 @@ impl VectorBackend for NfsVecFs {
         max_entries: usize,
         cb: &mut dyn FnMut(&VfAttrs) -> bool,
     ) -> IoResult<()> {
-        self.visit_dir_nfs(dir, masks, max_entries, true, cb)
+        self.visit_dir_nfs(dir, masks, max_entries, DirectorySymlinkPolicy::Follow, cb)
     }
 
     /// List many directories in a few compounds: the directories are

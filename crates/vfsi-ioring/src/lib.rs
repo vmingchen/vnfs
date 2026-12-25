@@ -26,8 +26,6 @@ pub use vfsi_windows::{FsClient, ScalarExt, Vfsi, VfsiExt, api, native_status, t
 
 /// Reusable synchronous client. Construct with [new], [rooted_client] or [Options::build].
 pub type Client = FsClient<WindowsBackend<RingIo>>;
-/// The client type returned by [local].
-pub type Local = Client;
 
 /// Limits and execution policies for a reusable ring.
 #[derive(Clone, Copy, Debug)]
@@ -121,10 +119,6 @@ impl Options {
 /// Open a client with the default queue and byte limits.
 pub fn new() -> io::Result<Client> {
     Options::default().build()
-}
-/// Alias for [new].
-pub fn local() -> io::Result<Local> {
-    new()
 }
 /// Anchor a client to an existing directory and return its [Telemetry].
 /// Both `/file` and `file` initially select a child of this directory.

@@ -4,6 +4,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use vfsi_core::ScalarExt;
+use vfsi_sync::backend::DirectorySymlinkPolicy;
 
 use vfsi_core::IndexedError;
 use vfsi_sync::api::{OpenOptions, ReadOptions};
@@ -314,7 +315,7 @@ impl VectorBackend for ScalarOnly {
         cursor: Option<DirPageCursor>,
         page_size: usize,
         max_entries: usize,
-        _follow_symlinks: bool,
+        _symlinks: DirectorySymlinkPolicy,
     ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         self.directory_fields.lock().unwrap().push(masks);
         self.directory_page_sizes.lock().unwrap().push(page_size);
@@ -519,7 +520,7 @@ struct DefaultBackend {
     vector_reads: usize,
 }
 
-type PageCall = (vfsi_sync::AttrMask, usize, usize, bool);
+type PageCall = (vfsi_sync::AttrMask, usize, usize, DirectorySymlinkPolicy);
 
 #[derive(Default)]
 struct PagedBackend {
@@ -702,21 +703,33 @@ fn legacy_directory_fallback_fails_closed_without_no_follow_support() {
     let mut backend = LegacyDirectoryBackend::default();
     let dir = std::path::Path::new("/tree");
     let page = backend
-        .vlistdir_pages_impl(&[dir], vfsi_sync::AttrMask::MODE, vec![None], 1, 4, true)
+        .vlistdir_pages_impl(
+            &[dir],
+            vfsi_sync::AttrMask::MODE,
+            vec![None],
+            1,
+            4,
+            DirectorySymlinkPolicy::Follow,
+        )
         .unwrap();
     assert!(page[0].as_ref().unwrap().0.is_empty());
     assert_eq!(backend.calls, 1);
-    let error = backend
-        .vlistdir_pages_impl(&[dir], vfsi_sync::AttrMask::MODE, vec![None], 1, 4, false)
-        .unwrap()
-        .remove(0)
-        .err()
-        .expect("legacy listing cannot provide no-follow guarantees");
-    assert_eq!(error.cause().kind(), std::io::ErrorKind::Unsupported);
-    assert_eq!(
-        backend.calls, 1,
-        "do not check and then call a following backend"
-    );
+    for policy in [
+        DirectorySymlinkPolicy::FollowParents,
+        DirectorySymlinkPolicy::NoFollow,
+    ] {
+        let error = backend
+            .vlistdir_pages_impl(&[dir], vfsi_sync::AttrMask::MODE, vec![None], 1, 4, policy)
+            .unwrap()
+            .remove(0)
+            .err()
+            .expect("legacy listing cannot provide no-follow guarantees");
+        assert_eq!(error.cause().kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(
+            backend.calls, 1,
+            "do not check and then call a following backend"
+        );
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1312,12 +1325,12 @@ impl VectorBackend for PagedBackend {
         cursor: Option<DirPageCursor>,
         page_size: usize,
         max_entries: usize,
-        follow_symlinks: bool,
+        symlinks: DirectorySymlinkPolicy,
     ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         self.page_calls
             .lock()
             .unwrap()
-            .push((masks, page_size, max_entries, follow_symlinks));
+            .push((masks, page_size, max_entries, symlinks));
         let start = cursor
             .map(|cursor| cursor.into_state::<usize>())
             .transpose()?
@@ -1405,33 +1418,43 @@ fn default_directory_pages_preserve_cursor_fields_and_bounds() {
             vfsi_sync::AttrMask::MODE | vfsi_sync::AttrMask::SIZE,
             2,
             3,
-            true
+            DirectorySymlinkPolicy::Follow
         )
     );
 }
 
 #[test]
-fn ordered_directory_root_uses_strict_legacy_paging() {
-    let concrete = PagedBackend::default();
-    let calls = concrete.page_calls.clone();
-    let client = FsClient::new(concrete);
-    let mut visited = 0;
-    client
-        .walk_ordered(
-            "/tree",
-            ListDirOptions::new(),
-            |_, _| std::cmp::Ordering::Equal,
-            |_| false,
-            |_, _| {
-                visited += 1;
-                Ok(vfsi_core::api::WalkControl::Continue)
-            },
-        )
-        .unwrap();
-    assert_eq!(visited, 1);
-    let calls = calls.lock().unwrap();
-    assert!(!calls.is_empty());
-    assert!(calls.iter().all(|(_, _, _, follows)| !follows));
+fn ordered_directory_root_preserves_ancestor_policy() {
+    for (options, expected) in [
+        (ListDirOptions::new(), DirectorySymlinkPolicy::FollowParents),
+        (
+            ListDirOptions::new().with_allow_symlink_components(false),
+            DirectorySymlinkPolicy::NoFollow,
+        ),
+    ] {
+        let concrete = PagedBackend::default();
+        let calls = concrete.page_calls.clone();
+        let client = FsClient::new(concrete);
+        let mut visited = 0;
+        client
+            .walk_ordered(
+                "/tree",
+                options,
+                |_, _| std::cmp::Ordering::Equal,
+                |_| false,
+                |_, _| {
+                    visited += 1;
+                    Ok(vfsi_core::api::WalkControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(visited, 1);
+        let calls = calls.lock().unwrap();
+        assert!(!calls.is_empty());
+        for call in calls.iter() {
+            assert_eq!(call.3, expected);
+        }
+    }
 }
 
 #[test]
@@ -1467,13 +1490,13 @@ fn default_directory_visitor_uses_native_pages_without_materializing_a_listing()
                 vfsi_sync::AttrMask::MODE | vfsi_sync::AttrMask::SIZE,
                 1,
                 4,
-                true
+                DirectorySymlinkPolicy::Follow
             ),
             (
                 vfsi_sync::AttrMask::MODE | vfsi_sync::AttrMask::SIZE,
                 3,
                 3,
-                true
+                DirectorySymlinkPolicy::Follow
             ),
         ]
     );

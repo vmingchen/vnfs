@@ -17,8 +17,9 @@ the type's private field and its API.
 
 Private fixed byte storage also uses boxed slices for compound backing
 payloads, adaptive compound tag keys, saved/opened path snapshots, generated
-OPEN-owner tokens, established client-owner IDs, namespace cache/group keys,
-retained directory cursor/removal names, and `TreeBuilder` file contents.
+OPEN-owner tokens, established client-owner IDs, namespace cache/group keys
+and retained directory cursor/removal names. `TreeBuilder::add_file` stores
+a `Cow<[u8]>`, so a plan can borrow a slice or take ownership of a vector.
 Compound payload allocations remain stable as the outer operation/buffer
 lists grow. Vectors remain for growing or reusable I/O/XDR/path buffers and
 for public byte-vector interfaces (including connect options and protocol

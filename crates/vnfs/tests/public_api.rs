@@ -17,6 +17,15 @@ use vnfs::files::{ScalarExt, VfsiExt};
 #[cfg(feature = "nfs")]
 use vnfs::nfs::{Nfs, NfsAuth, NfsBuilder};
 
+#[test]
+fn io_error_is_shared_across_the_public_api() {
+    use vnfs::prelude::*;
+    let error: vnfs::error::IoError = IoError::from_raw_os_error(42);
+    let portable: vfsi_core::api::prelude::IoError = error;
+    let standard: std::io::Error = portable;
+    assert_eq!(standard.raw_os_error(), Some(42));
+}
+
 #[cfg(all(feature = "posix", unix))]
 #[test]
 fn prelude_results_distinguish_aggregate_and_individual_failures() -> vnfs::IoResult<()> {
@@ -51,7 +60,6 @@ fn application_surface_is_small_and_typed() {
         let _: NfsBuilder = Nfs::builder("server.example.com")
             .root("/export")
             .auth(NfsAuth::AuthSys);
-        let _: Option<vnfs::nfs::NfsClient> = None::<Nfs>;
         let _: Option<vnfs::nfs::NfsFile> = None;
         let _: Option<vfsi_nfs::client::NfsFh> = None;
     }
@@ -75,7 +83,7 @@ fn concrete_and_extension_directory_visitors_borrow_entries_consistently() {
         assert!(event.entry.path().ends_with("file"));
         Ok(vnfs::directory::WalkControl::Continue)
     }
-    fn direct(fs: &vnfs::nfs::NfsClient) -> vnfs::IoResult<vnfs::directory::TraversalCompletion> {
+    fn direct(fs: &vnfs::nfs::Nfs) -> vnfs::IoResult<vnfs::directory::TraversalCompletion> {
         fs.walk("/dir", vnfs::directory::ListDirOptions::new(), callback)
     }
     let _ = direct; // Compile-check direct NFS without requiring a connection.
@@ -160,7 +168,7 @@ fn application_requests_results_and_errors_are_root_types() {
 #[cfg(feature = "nfs")]
 #[test]
 fn application_traversal_and_mutation_do_not_require_backend_imports() {
-    fn app(client: &vnfs::nfs::NfsClient) -> vnfs::IoResult<()> {
+    fn app(client: &vnfs::nfs::Nfs) -> vnfs::IoResult<()> {
         let fields = vnfs::directory::Attributes::MODE
             | vnfs::directory::Attributes::BLOCKS
             | vnfs::directory::Attributes::NLINK;
@@ -192,7 +200,7 @@ fn application_traversal_and_mutation_do_not_require_backend_imports() {
             .vremove(&["/a/copy"])
             .map_err(vfsi_core::IndexedError::into_cause)
     }
-    let _ = app as fn(&vnfs::nfs::NfsClient) -> vnfs::IoResult<()>;
+    let _ = app as fn(&vnfs::nfs::Nfs) -> vnfs::IoResult<()>;
 }
 
 #[test]
@@ -544,7 +552,7 @@ fn one_generic_application_uses_mounted_auto_or_direct_nfs_without_backend_types
         client.remove_tree(prefix)
     }
     // Compile the identical function against direct NFS without connecting.
-    let _ = workflow::<vnfs::nfs::NfsClient>;
+    let _ = workflow::<vnfs::nfs::Nfs>;
     let root = tempfile_root();
     let mounted = vnfs::posix::Posix::new(&root).unwrap();
     workflow(&mounted, "/mounted").unwrap();

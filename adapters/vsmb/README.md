@@ -1,8 +1,8 @@
 # vsmb
 
-`vsmb` is the low-level Python client for the VFSI SMB2/3 backend. It exposes
-both scalar operations and vector operations such as `stat_many`, `read_many`,
-`write_many`, `open_many`, and descriptor-vector I/O.
+Use `vsmb` to work directly with SMB2 and SMB3 shares from Python.
+One `stat_many` call gives you metadata for a batch of paths and identifies
+individual failures so you can keep the successful results.
 
 ```sh
 python -m pip install vsmb

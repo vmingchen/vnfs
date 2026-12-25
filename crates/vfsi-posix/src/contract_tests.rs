@@ -1,3 +1,4 @@
+use vfsi_sync::backend::DirectorySymlinkPolicy;
 use vfsi_sync::test_support::test_native_code;
 
 use std::path::{Path, PathBuf};
@@ -159,6 +160,41 @@ mod tests {
     }
 
     #[test]
+    fn directory_pages_distinguish_ancestor_and_final_symlinks() {
+        use DirectorySymlinkPolicy::{Follow, FollowParents, NoFollow};
+        let (root, mut backend) = fs("page-symlink-policy");
+        std::fs::create_dir_all(root.0.join("parent/child")).unwrap();
+        std::os::unix::fs::symlink("parent", root.0.join("alias")).unwrap();
+        std::os::unix::fs::symlink("parent/child", root.0.join("leaf")).unwrap();
+        let paths = [
+            Path::new("/alias/child"),
+            Path::new("/leaf"),
+            Path::new("/parent/child"),
+        ];
+        for (policy, expected) in [
+            (Follow, [true, true, true]),
+            (FollowParents, [true, false, true]),
+            (NoFollow, [false, false, true]),
+        ] {
+            let pages = backend
+                .vlistdir_pages_impl(
+                    &paths,
+                    AttrMask::MODE,
+                    vec![None, None, None],
+                    1,
+                    10,
+                    policy,
+                )
+                .unwrap();
+            assert_eq!(
+                pages.iter().map(Result::is_ok).collect::<Vec<_>>(),
+                expected,
+                "{policy:?}"
+            );
+        }
+    }
+
+    #[test]
     fn page_results_keep_valid_siblings_and_retained_directory_identity() {
         let (root, mut backend) = fs("page-results");
         for name in ["first", "last"] {
@@ -173,7 +209,14 @@ mod tests {
             Path::new("/last"),
         ];
         let pages = backend
-            .vlistdir_pages_impl(&dirs, AttrMask::MODE, vec![None, None, None], 1, 10, true)
+            .vlistdir_pages_impl(
+                &dirs,
+                AttrMask::MODE,
+                vec![None, None, None],
+                1,
+                10,
+                DirectorySymlinkPolicy::Follow,
+            )
             .unwrap();
         assert_eq!(pages.len(), 3);
         let mut pages = pages.into_iter();
@@ -191,7 +234,7 @@ mod tests {
                 vec![first, Some(DirPageCursor::new(())), last],
                 1,
                 10,
-                false,
+                DirectorySymlinkPolicy::NoFollow,
             )
             .unwrap();
         assert_eq!(pages.len(), 3);
@@ -216,13 +259,27 @@ mod tests {
         let calls = backend.directory_page_sizes.len();
         assert!(
             backend
-                .vlistdir_pages_impl(&[], AttrMask::MODE, vec![], 1, 0, false)
+                .vlistdir_pages_impl(
+                    &[],
+                    AttrMask::MODE,
+                    vec![],
+                    1,
+                    0,
+                    DirectorySymlinkPolicy::NoFollow
+                )
                 .unwrap()
                 .is_empty()
         );
         assert!(
             backend
-                .vlistdir_pages_impl(&dirs, AttrMask::MODE, vec![None, None, None], 0, 10, true)
+                .vlistdir_pages_impl(
+                    &dirs,
+                    AttrMask::MODE,
+                    vec![None, None, None],
+                    0,
+                    10,
+                    DirectorySymlinkPolicy::Follow
+                )
                 .is_err()
         );
         assert_eq!(
@@ -3462,7 +3519,7 @@ mod tests {
                             vec![cursor],
                             256,
                             usize::MAX,
-                            true,
+                            DirectorySymlinkPolicy::Follow,
                         ),
                         1,
                     )
@@ -3518,8 +3575,14 @@ mod tests {
             false,
             AttrMask::MODE,
             |backend, path, masks, cursor| {
-                let (mut entries, next) =
-                    backend.listdir_page_impl(path, masks, cursor, 256, usize::MAX, true)?;
+                let (mut entries, next) = backend.listdir_page_impl(
+                    path,
+                    masks,
+                    cursor,
+                    256,
+                    usize::MAX,
+                    DirectorySymlinkPolicy::Follow,
+                )?;
                 entries.sort_by(|a, b| a.file.path().cmp(&b.file.path()));
                 let seeds = (0..entries.len()).map(|_| None).collect();
                 Ok((entries, next, seeds))
@@ -3711,23 +3774,17 @@ mod tests {
         std::fs::write(root.0.join("source/sub/leaf"), b"child").unwrap();
         std::os::unix::fs::symlink("file", root.0.join("source/link")).unwrap();
         let mut copied = Vec::new();
-        vfsi_sync::backend::helpers::copy_tree_with(
+        vfsi_sync::backend::helpers::copy_tree_batches_with(
             &mut backend,
             Path::new("/source"),
             Path::new("/copy"),
             true,
             AttrMask::MODE | AttrMask::SIZE,
-            |backend, pair| {
-                copied.push(pair.src_path.clone());
-                {
-                    let copy_pairs = std::slice::from_ref(pair);
-                    vfsi_core::internal::collect_vec_result(
-                        backend.vcopy_data_impl(copy_pairs),
-                        copy_pairs.len(),
-                    )
+            |backend, pairs| {
+                copied.extend(pairs.iter().map(|pair| pair.src_path.clone()));
+                vfsi_core::internal::collect_vec_result(backend.vcopy_data_impl(pairs), pairs.len())
                     .map(|_| ())
                     .map_err(vfsi_core::IndexedError::into_cause)
-                }
             },
             std::convert::identity,
         )
@@ -3757,7 +3814,7 @@ mod tests {
         );
         for (destination, add_context) in [("/failed", false), ("/context", true)] {
             let mut calls = 0;
-            let error = vfsi_sync::backend::helpers::copy_tree_with(
+            let error = vfsi_sync::backend::helpers::copy_tree_batches_with(
                 &mut backend,
                 Path::new("/source"),
                 Path::new(destination),
@@ -4282,7 +4339,7 @@ mod tests {
                 None,
                 usize::MAX,
                 usize::MAX,
-                true,
+                DirectorySymlinkPolicy::Follow,
             )
             .unwrap();
         assert_eq!(entries.len(), 257);
@@ -4317,7 +4374,14 @@ mod tests {
             }
             let fields = AttrMask::FILEID | AttrMask::NAMED_ATTR;
             let (first, cursor) = backend
-                .listdir_page_impl(Path::new("/tree"), fields, None, 1, 10, true)
+                .listdir_page_impl(
+                    Path::new("/tree"),
+                    fields,
+                    None,
+                    1,
+                    10,
+                    DirectorySymlinkPolicy::Follow,
+                )
                 .unwrap();
             assert_eq!(first.len(), 1);
             assert!(first[0].has_named_attr);
@@ -4330,7 +4394,14 @@ mod tests {
                 }
             }
             let (rest, _) = backend
-                .listdir_page_impl(Path::new("/tree"), fields, Some(cursor), 128, 10, true)
+                .listdir_page_impl(
+                    Path::new("/tree"),
+                    fields,
+                    Some(cursor),
+                    128,
+                    10,
+                    DirectorySymlinkPolicy::Follow,
+                )
                 .unwrap();
             assert_eq!(rest.len(), 2);
             for entry in rest {

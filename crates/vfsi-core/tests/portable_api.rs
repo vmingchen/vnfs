@@ -10,6 +10,21 @@ use std::{
 use vfsi_core::api::*;
 use vfsi_core::{Vfsi, VfsiExt};
 
+#[test]
+fn unix_semantics_includes_all_unix_flags_and_excludes_server_copy() {
+    let unix = Capabilities::UNIX_SEMANTICS;
+    assert_eq!(unix.bits(), 0x3e);
+    assert!(!unix.contains(Capabilities::SERVER_COPY));
+    assert_eq!(
+        unix,
+        Capabilities::POSIX_METADATA
+            | Capabilities::SYMLINKS
+            | Capabilities::HARDLINKS
+            | Capabilities::NON_UTF8_PATHS
+            | Capabilities::LSTAT
+    );
+}
+
 #[derive(Debug)]
 struct TestFile;
 impl OpenedFile for TestFile {
@@ -2740,17 +2755,16 @@ fn malformed_open_replies_close_all_handles_before_reporting_unknown() {
 }
 
 #[test]
-#[allow(deprecated)]
-fn each_with_legacy_names_forward_to_the_same_operations() {
+fn each_with_applies_shared_options_in_one_batch() {
     let fs = PortableFs::default();
     let paths = ["a", "b"];
     let options = ReadOptions::default().with_max_total_bytes(std::num::NonZeroUsize::MIN);
-    let results = fs.vread_with_each(&paths, options).unwrap();
+    let results = fs.vread_each_with(&paths, options).unwrap();
     assert!(results[0].is_ok());
     assert!(results[1].is_err());
     let options = OpenOptions::new().with_write(true).with_create_new(true);
     fs.expected_open_flags.set(Some(options.flags()));
-    let files = fs.vopen_with_each(&paths, options).unwrap();
+    let files = fs.vopen_each_with(&paths, options).unwrap();
     assert_eq!(files.len(), 2);
     for file in files {
         OpenedFile::close(file.unwrap()).unwrap();
@@ -3070,7 +3084,7 @@ fn build_tree_stream_close_and_limits() {
     assert_eq!(fs.closed.get(), 1);
     assert!(
         plan()
-            .add_writer("dropped", |_| Err(Error::other("abort")))
+            .add_writer("dropped", |_| Err(IoError::other("abort")))
             .build()
             .is_err()
     );
@@ -3083,7 +3097,7 @@ fn build_tree_stream_close_and_limits() {
 fn build_tree_preserves_parent_diagnostics_and_uncertainty() {
     let fs = PortableFs::default();
     fs.tree.set(true);
-    for make in [OpError::not_attempted as fn(Error) -> OpError, |e| {
+    for make in [OpError::not_attempted as fn(IoError) -> OpError, |e| {
         OpError::unknown(e, None)
     }] {
         fs.mkdir_error
@@ -3097,7 +3111,7 @@ fn build_tree_preserves_parent_diagnostics_and_uncertainty() {
     }
     assert_eq!(fs.metadata.get(), 0);
     fs.mkdir_error.replace(Some(OpError::unknown(
-        Error::new(ErrorKind::AlreadyExists, "uncertain parent"),
+        IoError::new(ErrorKind::AlreadyExists, "uncertain parent"),
         None,
     )));
     let results = fs

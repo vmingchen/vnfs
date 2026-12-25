@@ -73,18 +73,16 @@ and call `read`. A single root can drive a whole traversal, so `tree`, `walk`,
 | Create hard links | [`vhard_link`](VfsiExt::vhard_link) | [`hard_link`](ScalarExt::hard_link) |
 | Query filesystem capacity and limits | [`vfilesystem_stats`](VfsiExt::vfilesystem_stats) | [`filesystem_stats`](ScalarExt::filesystem_stats) |
 
-### Create a directory tree
+### Build a directory tree
 
-Use [`VfsiExt::build_tree`] to batch [`directory::TreeEntry`] values or
-[`VfsiExt::tree_builder`] when entries arrive one at a time. Both create missing
-parents. [Choose a publication mode](directory/index.html#creating-a-tree)
-before writing. The default `MergeStrict` rejects conflicts. `MergeSkip` skips
-existing regular files. Both publish completed writes and copies using
-hard links on standard NFS when the export supports them.
-`MergeReplace` atomically replaces individual files, including copies.
-`MergeOverwrite` writes in place to preserve hard links and can leave partial data.
-On direct NFS, start with [`VfsiExt::tree_builder`] and select
-[`directory::TreeBuildMode::Fresh`] for an absent root under an existing parent.
+Use [`VfsiExt::tree_builder`] to describe a directory layout. Adding
+`docs/title` under `report` creates `report/docs` automatically. Call
+[`directory::TreeBuilder::build`] to batch independent work, or pass a
+complete manifest to [`VfsiExt::build_tree`].
+
+The default [`directory::TreeBuildMode::MergeStrict`] reports conflicts.
+[Choose a build mode](directory/index.html#choose-a-build-mode) to skip
+existing files, replace them or make a whole tree visible at once.
 
 ### Reading method names
 
@@ -134,7 +132,7 @@ The prelude exports three result types.
 
 | Return type | Example | What you get |
 | --- | --- | --- |
-| [`IoResult<T>`](IoResult) | `read` | A value or a standard I/O error. |
+| [`IoResult<T>`](IoResult) | `read` | A value or an [`IoError`] (`std::io::Error`). |
 | [`VResult<T>`](VResult) | `vread` | The combined result or one error with the input index when known. |
 | [`EachResult<T>`](EachResult) | `vread_each` | One outcome per input, or an I/O error if the call was rejected before dispatch. |
 

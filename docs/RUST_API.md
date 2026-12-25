@@ -60,7 +60,6 @@ Generic code needs only a `Vfsi` bound.
 | Open paths with shared options | `vopen_with` | `vopen_each_with` |
 
 Use `_each_with` when you need both per-input outcomes and shared options.
-The deprecated names `vread_with_each` and `vopen_with_each` accept the same arguments.
 
 Concrete clients do not duplicate these helpers as inherent methods. Native
 open and streaming execution hooks are private; directory collection uses the public page visitor. Method syntax
@@ -294,6 +293,35 @@ for one tree or `helpers::copy_items` for mixed sources going into one directory
 `vcopy_each` and `vremove_each` retain input-positioned outcomes without imposing execution
 order or promising transactionality.
 
+### Build a directory tree
+
+Use `fs.tree_builder("report")` to combine files, directories and copies.
+Adding `docs/title` creates its parent under `report`. Pass the destination
+first to `add_copy(destination, source)`. Only the destination is relative
+to the tree root. Use `build_tree` for a complete manifest or
+`build_tree_each` for one outcome per entry.
+
+`add_file`, `add_copy` and `add_reader` defer work to `build()`.
+`add_stream` and `add_writer` can start I/O immediately, so set the build
+mode before adding entries. The default `MergeStrict` rejects existing files.
+See the [build mode table](../crates/vnfs/src/guides/create_tree.md#choose-a-build-mode)
+for conflict handling, atomicity and backend requirements.
+
+### Reuse positional reads on Linux
+
+Use the same cache client to open files and read ranges. Each open checks
+access. A hit can avoid reading the same block from the source again.
+Whole-file path reads and streams bypass the disk cache.
+
+| Workload | Starting point |
+| --- | --- |
+| Immutable local dataset with stable file IDs | [vfsi-cache with vfsi-posix](../crates/vfsi-cache/README.md#read-an-immutable-dataset) and `Consistency::Immutable` |
+| Direct NFS with changes between opens | [vfsi-nfs with the cache feature](../crates/vfsi-nfs/README.md#reuse-positional-reads-on-linux) and `Consistency::CloseToOpen` |
+| One-pass scans or concurrent changes during an open | Start with uncached reads. Close-to-open validation does not provide a snapshot. |
+
+The `cache` feature belongs to `vfsi-nfs`. The `vnfs` facade does not enable
+a disk cache. Keep the cache directory private and separate from the dataset.
+
 ### Object IDs, open instances, and mount routes
 
 An **object ID**, an **open instance**, and an **operation target** answer
@@ -514,7 +542,7 @@ backend calls the corresponding `std::fs::File` synchronization method.
 
 A lost transport response leaves dispatched mutations indeterminate; they
 are not replayed automatically.
-`vnfs::Error` is `std::io::Error`; `vnfs::IoResult<T>` is the corresponding
+`vnfs::IoError` is `std::io::Error`; `vnfs::IoResult<T>` is the corresponding
 standard result. Match `kind()` for portable categories. Use
 `vnfs::error::native_status(&error)` for an optional typed errno/NFS/SMB status
 and `transport_kind(&error)` for known transport provenance. A local timeout
@@ -713,10 +741,28 @@ The SMB backend exposes `SmbConnectOptions` through
 separate deadlines; the request deadline is also applied to sends, response
 waiting, and SMB credit acquisition.
 
-Metadata options use with_follow_final_symlink: ancestor components retain
-ordinary resolution. Directory options use with_allow_symlink_components:
-false requires no symlinks in the directory path, including ancestors, and
-backends unable to provide that guarantee return Unsupported.
+Metadata queries use `AttrsOptions::with_follow_final_symlink` to control the
+last component. Ancestors retain ordinary resolution.
+
+Both `VectorBackend::listdir_page_impl` and `VectorBackend::vlistdir_pages_impl`
+take `vfsi_sync::backend::DirectorySymlinkPolicy`. The vector default forwards
+the policy to the single-directory hook for each input.
+
+| Policy | Ancestor symlinks | Final symlink |
+| --- | --- | --- |
+| `Follow` | Follow | Follow |
+| `FollowParents` | Follow | Reject |
+| `NoFollow` | Reject | Reject |
+
+Use `ListDirOptions::with_allow_symlink_components(false)` to require
+`NoFollow`. Recursive listings that allow ancestor symlinks use `FollowParents`
+for the root. A retained cursor continues on its original directory.
+SMB and the whole-listing fallback return `Unsupported` for fresh opens
+that require either no-follow guarantee.
+
+Backend authors can use `copy_tree_batches_with` to copy contiguous batches
+of files during paged traversal. Use `copy_tree_batches_with_pages` for a
+custom page reader. A failed copy batch is never replayed.
 
 ## Lifecycle and read results
 
@@ -769,9 +815,10 @@ retain separate caches; session reuse and staging do not establish coherence.
 
 ## Migrating existing applications
 
-| Former result type | Current result type |
+| Former type | Current type |
 | --- | --- |
 | `vnfs::Result<T>`, `vfsi_core::api::Result<T>`, `VfResult<T>` | `IoResult<T>` (an alias for `std::io::Result<T>`) |
+| `vnfs::Error`, `vnfs::error::Error`, `vfsi_core::api::Error` | `IoError` (a re-export of `std::io::Error`) |
 | `VfRes` | `IoResult<()>` |
 | `BatchResult<T>` | `VResult<T>` |
 | `VecResult<T>` | `EachResult<T>` |
@@ -786,6 +833,9 @@ Keep `tree`, `walk`, and `remove_tree` in the prelude.
 
 | Former call | Current call |
 | --- | --- |
+| `vread_with_each`, `vopen_with_each` | `vread_each_with`, `vopen_each_with` |
+| `Nfs::discover_mount(path)` | `vnfs::nfs::mount::NfsMount::discover(path)` on Linux |
+| `vfsi_ioring::local()`, `vfsi_ioring::Local` | `vfsi_ioring::new()`, `vfsi_ioring::Client` |
 | `read_files(paths)` | `vread(paths)` or `vread_each(paths)` to keep individual outcomes |
 | `read_batch(ops, options)` | `vread_ops(ops, options)` |
 | `vread(ops, options)` | `vread_ops_each(ops, options)` |
@@ -795,10 +845,28 @@ Keep `tree`, `walk`, and `remove_tree` in the prelude.
 | `list_dirs`, `list_dirs_each` | `vlist`, `vlist_each` |
 | `vclose`, `vsymlink`, `vfsync` | Append `_each` to preserve the old error handling even where the call still compiles. |
 
+Use typed flags such as `Capabilities::SERVER_COPY` and
+`Capabilities::UNIX_SEMANTICS` in place of Rust’s `VF_CAP_*` constants.
+Use `.contains(flag)` to test support and `flag.bits()` for a raw integer.
+C and Python keep their existing names and bit values.
+
+### Backend implementations
+
+Replace the boolean argument of `listdir_page_impl` and `vlistdir_pages_impl`
+with `DirectorySymlinkPolicy`. Move any `vlistdir_pages_with_policy_impl`
+override to `vlistdir_pages_impl`. A backend that pages one directory at a
+time can implement just `listdir_page_impl`. Preserve `FollowParents` as a
+distinct policy when opening a new directory.
+
+Replace `copy_tree_with` with `copy_tree_batches_with` and process the entire
+slice of copy requests in each callback. To migrate `copy_tree_with_listdir`,
+use `copy_tree_batches_with_pages` and return entries, a continuation cursor
+and one optional child cursor per entry.
+
 ### Client construction
 
-`Nfs::builder(...).connect()` now returns `Nfs`. The name `NfsClient` remains
-an alias. Replace any use of the old empty `Nfs` value or `Nfs::default()`
+Replace `vnfs::nfs::NfsClient` with `vnfs::nfs::Nfs`, the client returned
+by `Nfs::builder(...).connect()`. Replace any use of the old empty `Nfs` value or `Nfs::default()`
 with a connected client. Clone the client to share its session. On Linux,
 `session.paths()` borrows the same mapper used by `session.map` and
 `session.map_many`.

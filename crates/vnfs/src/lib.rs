@@ -22,7 +22,7 @@
 #[doc = include_str!("guides/authentication.md")]
 #[doc = include_str!("guides/operations.md")]
 pub mod nfs {
-    pub use crate::facade::{Nfs, NfsClient, NfsDir, NfsFile};
+    pub use crate::facade::{Nfs, NfsDir, NfsFile};
     pub use crate::native_nfs::{NfsBuilder, NfsClientPool, NfsVersion};
     #[cfg(feature = "rpcsec-gss")]
     pub use vfsi_nfs::RpcsecGssProtection;
@@ -141,7 +141,7 @@ pub mod directory {
 /// Use [`error::native_status`] for protocol details and
 /// [`error::transport_kind`] to classify connection errors.
 pub mod error {
-    pub use crate::{Error, IoResult};
+    pub use crate::{IoError, IoResult};
     pub use vfsi_core::api::ErrorKind;
     pub use vfsi_core::{
         EachResult, FailureState, IndexedError, IoProgress, OpError, OpResult, StatusCode,
@@ -149,9 +149,7 @@ pub mod error {
     };
 }
 
-/// The standard I/O error returned by filesystem operations.
-pub type Error = std::io::Error;
-pub use vfsi_core::{EachResult, IoResult, OpResult, VResult};
+pub use vfsi_core::{EachResult, IoError, IoResult, OpResult, VResult};
 
 #[cfg(any(
     feature = "nfs",
@@ -208,7 +206,7 @@ mod readme_examples {}
 mod facade;
 pub mod helpers;
 #[cfg(feature = "nfs")]
-pub(crate) use facade::{NfsClient, NfsDir, NfsFile};
+pub(crate) use facade::{Nfs, NfsDir, NfsFile};
 #[cfg(all(feature = "posix", unix))]
 pub(crate) use facade::{Posix, PosixDir, PosixFile};
 
@@ -319,7 +317,7 @@ pub(crate) use auto::{Auto, AutoDir, AutoFile};
 /// Import request types from [`files`] or [`directory`] and choose a client
 /// such as `vnfs::nfs::Nfs` separately.
 pub mod prelude {
-    pub use crate::{EachResult, Error, IoResult, VResult, Vfsi, VfsiExt};
+    pub use crate::{EachResult, IoError, IoResult, VResult, Vfsi, VfsiExt};
 }
 
 // Internal compatibility imports for implementation modules only. These are
@@ -340,8 +338,6 @@ pub(crate) use vfsi_core::{Attrs, OpenFlags, OpenOp, TransportKind};
 pub(crate) use vfsi_sync::ReadAllOptions;
 #[cfg(feature = "nfs")]
 mod native_nfs;
-#[cfg(all(feature = "auto", target_os = "linux"))]
-pub(crate) use facade::Nfs;
 #[cfg(all(feature = "auto", target_os = "linux"))]
 pub(crate) use native_nfs::NfsVersion;
 

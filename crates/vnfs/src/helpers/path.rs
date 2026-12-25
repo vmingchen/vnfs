@@ -1,12 +1,12 @@
 //! Backend-independent mapping from local paths into a rooted client namespace.
 
-use crate::{Error, IoResult};
+use crate::{IoError, IoResult};
 use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use vfsi_core::IndexedError;
 
-fn io_error(path: &Path, error: std::io::Error) -> Error {
+fn io_error(path: &Path, error: IoError) -> IoError {
     vfsi_core::internal::errors::with_context(error, "path mapper", path)
 }
 
@@ -42,7 +42,7 @@ impl ResolvePath {
         {
             operand.push(
                 base.file_name()
-                    .ok_or_else(|| Error::from_raw_os_error(libc::EINVAL))?,
+                    .ok_or_else(|| IoError::from_raw_os_error(libc::EINVAL))?,
             );
             base.pop();
         }
@@ -87,7 +87,7 @@ impl PathMapper {
             .map_err(|error| io_error(requested, error))?
             .is_dir()
         {
-            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+            return Err(IoError::from_raw_os_error(libc::ENOTDIR));
         }
         Ok(Self::from_validated_root(local_root))
     }
@@ -121,7 +121,7 @@ impl PathMapper {
     fn suffix<'p>(&self, absolute: &'p Path) -> IoResult<&'p Path> {
         absolute
             .strip_prefix(&self.local_root)
-            .map_err(|_| std::io::Error::from_raw_os_error(libc::EXDEV))
+            .map_err(|_| IoError::from_raw_os_error(libc::EXDEV))
     }
 
     fn map_terminal(&self, resolved: &Path, name: &OsStr) -> IoResult<PathBuf> {
@@ -187,7 +187,7 @@ impl PathMapper {
             let (parent, name) = terminal(path)?;
             let resolve = || {
                 let host = std::fs::canonicalize(parent).map_err(|e| io_error(parent, e))?;
-                Ok::<_, Error>(match host.strip_prefix(&self.local_root) {
+                Ok::<_, IoError>(match host.strip_prefix(&self.local_root) {
                     Ok(suffix) => Parent::Mapped(Path::new("/").join(suffix)),
                     Err(_) => Parent::Outside(host),
                 })
@@ -221,7 +221,7 @@ impl PathMapper {
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
         {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+            return Err(IoError::from(std::io::ErrorKind::InvalidInput));
         }
         // Path::strip_prefix normalizes away a final slash or dot. Remove
         // only the leading separators so the host still enforces ENOTDIR.
@@ -245,7 +245,7 @@ impl PathMapper {
 #[must_use]
 pub struct MappedPaths {
     valid: Vec<PathBuf>,
-    errors: Vec<(usize, Error)>,
+    errors: Vec<(usize, IoError)>,
 }
 
 impl MappedPaths {
@@ -310,13 +310,13 @@ impl<'a> OperandPaths<'a> {
         }
         let suffix = path
             .strip_prefix(self.root)
-            .map_err(|_| Error::from_raw_os_error(libc::EINVAL))?;
+            .map_err(|_| IoError::from_raw_os_error(libc::EINVAL))?;
         if suffix
             .components()
             .any(|part| !matches!(part, std::path::Component::Normal(_)))
             || suffix.as_os_str().as_encoded_bytes().contains(&0)
         {
-            return Err(Error::from_raw_os_error(libc::EINVAL));
+            return Err(IoError::from_raw_os_error(libc::EINVAL));
         }
         if suffix.as_os_str().is_empty() {
             return Ok(self.typed.to_owned());

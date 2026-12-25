@@ -1,12 +1,13 @@
 # nfsv41-sys
 
-Use `nfsv41-sys` to encode and decode NFSv4.1 protocol messages from Rust.
-It exposes C data types such as `COMPOUND4args`, `nfs_argop4`, and `nfs_resop4`
-and their XDR codecs through bindings to NFS-Ganesha's vendored `nfsv41.h`.
+Encode and decode NFSv4.1 requests and replies from Rust using the
+XDR codecs in NFS-Ganesha's vendored `nfsv41.h`. The bindings include
+`COMPOUND4args`, `nfs_argop4` and `nfs_resop4`, so protocol implementers
+can work directly with the wire types.
 
-This is a `-sys` crate: it exposes unsafe `extern` types and functions with
-manual memory management. Higher-level protocol wrappers live in `vfsi-nfs`;
-`vnfs` supplies the application API.
+The bindings are unsafe and require manual memory management. For a
+client that manages the protocol for you, see [vfsi-nfs](https://docs.rs/vfsi-nfs/)
+or the [vnfs application API](https://docs.rs/vnfs/).
 
 ## What's in the box
 

@@ -1,9 +1,9 @@
 # vfsi-cache
 
-Reuse positional reads across opens on Linux. The cache stores complete blocks
-in private sparse files on local disk. It helps when you repeatedly read the
-same ranges from a slow source. Start with uncached measurements for local
-SSDs and one-pass scans.
+Reuse bytes across repeated reads. Use an in-memory window for repeated
+reads on one open file, or share cached blocks across opens with private
+sparse files on Linux. Measure one-pass scans and local SSD workloads
+against uncached reads before enabling disk storage.
 
 ## Buffer a single open without disk storage
 

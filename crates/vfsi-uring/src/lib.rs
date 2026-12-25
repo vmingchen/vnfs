@@ -1,9 +1,5 @@
 //! Linux io_uring execution of independent descriptor reads, writes and fsyncs.
 //!
-//! Assemble a tree with [`VfsiExt::tree_builder`] and execute the plan with
-//! [`api::TreeBuilder::build`]. Select [`api::TreeBuildMode::Fresh`] to
-//! create an absent root under an existing parent without staging.
-//!
 //! [`new()`] returns a client implementing [`Vfsi`] and [`VfsiExt`].
 //! Relative paths use the process working directory at lookup time.
 //! Absolute paths start at the system root. Use [`Options::build`] to tune batching.
@@ -25,8 +21,10 @@
 //! Ring setup failures (including sandbox/seccomp restrictions) are returned;
 //! there is no silent fallback to a different backend.
 //!
-//! # Write a directory tree
+//! # Build a directory tree
 //!
+//! [`VfsiExt::tree_builder`] creates missing parent directories and batches
+//! independent work when you call [`api::TreeBuilder::build`].
 //! Use [`api::TreeBuilder::add_stream`] for short-lived readers and
 //! [`api::TreeBuilder::add_writer`] for generated chunks. Both run immediately.
 //! The example needs atomic no-replace rename support.
@@ -147,7 +145,7 @@ pub use engine::{Stats, Telemetry};
 pub type Client = FsClient<vfsi_posix::PosixBackend>;
 
 /// Create a ring with default limits. Setup failures are returned directly.
-/// See the [tree writing example](index.html#write-a-directory-tree).
+/// See the [tree builder example](index.html#build-a-directory-tree).
 pub fn new() -> IoResult<Client> {
     Options::default().build()
 }

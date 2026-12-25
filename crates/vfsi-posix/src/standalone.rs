@@ -6,7 +6,7 @@ pub type Local = FsClient<PosixBackend>;
 
 /// Obtain an independent handle owner without opening a directory.
 /// Use the same client for all operations on a given handle.
-/// See the [tree writing example](index.html#write-a-directory-tree).
+/// See the [tree builder example](index.html#build-a-directory-tree).
 ///
 /// ```
 /// use vfsi_posix::{local, VfsiExt};
@@ -17,12 +17,6 @@ pub type Local = FsClient<PosixBackend>;
 /// ```
 pub fn local() -> Local {
     FsClient::new(PosixBackend::process(PosixIo))
-}
-
-#[doc(hidden)]
-#[deprecated(note = "use vread_each_with instead")]
-pub fn vread_with_each(paths: &[impl AsRef<Path>], options: ReadOptions) -> EachResult<Vec<u8>> {
-    vread_each_with(paths, options)
 }
 
 // Forward whole batches, keeping validation, ordering, and error attribution

@@ -18,7 +18,7 @@ use vnfs::IoResult;
 use vfsi_nfs::NfsVecFs;
 use vfsi_sync::{ReadOp, VfOffset, WriteOp};
 use vnfs::files::{ReadOptions, VfsiExt};
-use vnfs::nfs::{Nfs, NfsClient, NfsVersion};
+use vnfs::nfs::{Nfs, NfsVersion};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -37,7 +37,7 @@ impl Api {
 }
 
 enum BenchmarkFs {
-    Public(NfsClient),
+    Public(Nfs),
     Backend(Box<NfsVecFs>),
 }
 impl BenchmarkFs {

@@ -1068,50 +1068,33 @@ impl DirEntry {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The trait
-// ---------------------------------------------------------------------------
-
-/// Capability bit returned by a backend's capability query when it will
-/// currently attempt a server-side copy operation (NFSv4.2 COPY or SMB
-/// FSCTL_SRV_COPYCHUNK).
-pub const VF_CAP_SERVER_COPY: u64 = 1 << 0;
-/// The backend reports and honors Unix mode/ownership/link-count metadata.
-pub const VF_CAP_POSIX_METADATA: u64 = 1 << 1;
-/// The backend can create, inspect, and copy symbolic links without following
-/// them.
-pub const VF_CAP_SYMLINKS: u64 = 1 << 2;
-/// The backend can create hard links and report their shared identity.
-pub const VF_CAP_HARDLINKS: u64 = 1 << 3;
-/// The backend accepts paths containing arbitrary non-UTF-8 Unix bytes.
-pub const VF_CAP_NON_UTF8_PATHS: u64 = 1 << 4;
-/// The backend implements no-follow metadata operations (`lstat` semantics).
-pub const VF_CAP_LSTAT: u64 = 1 << 5;
-
-/// Capabilities shared by the complete Unix-like NFS and dummy backends.
-pub const VF_CAP_UNIX_SEMANTICS: u64 = VF_CAP_POSIX_METADATA
-    | VF_CAP_SYMLINKS
-    | VF_CAP_HARDLINKS
-    | VF_CAP_NON_UTF8_PATHS
-    | VF_CAP_LSTAT;
-
 bitflags::bitflags! {
-    /// Typed backend capabilities. Unlike the legacy integer constants, this
-    /// rejects accidental mixing with unrelated bit fields.
+    /// Operations and metadata supported by a backend.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct Capabilities: u64 {
-        const SERVER_COPY = VF_CAP_SERVER_COPY;
-        const POSIX_METADATA = VF_CAP_POSIX_METADATA;
-        const SYMLINKS = VF_CAP_SYMLINKS;
-        const HARDLINKS = VF_CAP_HARDLINKS;
-        const NON_UTF8_PATHS = VF_CAP_NON_UTF8_PATHS;
-        const LSTAT = VF_CAP_LSTAT;
-        const UNIX_SEMANTICS = VF_CAP_UNIX_SEMANTICS;
+        /// Attempt NFSv4.2 COPY or SMB FSCTL_SRV_COPYCHUNK.
+        const SERVER_COPY = 1 << 0;
+        /// Report and honor Unix mode, ownership and link counts.
+        const POSIX_METADATA = 1 << 1;
+        /// Create, inspect and copy symbolic links without following them.
+        const SYMLINKS = 1 << 2;
+        /// Create hard links and report their shared identity.
+        const HARDLINKS = 1 << 3;
+        /// Accept arbitrary non-UTF-8 Unix path bytes.
+        const NON_UTF8_PATHS = 1 << 4;
+        /// Inspect metadata without following final symlinks.
+        const LSTAT = 1 << 5;
+        /// Unix metadata, links, path bytes and no-follow metadata.
+        const UNIX_SEMANTICS = Self::POSIX_METADATA.bits()
+            | Self::SYMLINKS.bits()
+            | Self::HARDLINKS.bits()
+            | Self::NON_UTF8_PATHS.bits()
+            | Self::LSTAT.bits();
         /// Will attempt native atomic no-replace rename; a filesystem may reject it.
         const RENAME_NOREPLACE = 1 << 6;
         /// Will attempt native atomic name exchange; a filesystem may reject it.
         const RENAME_EXCHANGE = 1 << 7;
-        /// Can retain genuine directory handles through vopen_dirs.
+        /// Can retain genuine directory handles through `Vfsi::vopen_dirs_each`.
         const DIRECTORY_HANDLES = 1 << 8;
         /// Can remove directory contents anchored to retained directory identity.
         const ANCHORED_REMOVAL = 1 << 9;

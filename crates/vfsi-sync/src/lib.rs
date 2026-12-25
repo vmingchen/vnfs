@@ -1,15 +1,13 @@
 //! Synchronous filesystem contracts.
 //!
-//! Assemble a tree with [`VfsiExt::tree_builder`] and execute the plan with
-//! [`api::TreeBuilder::build`]. Select [`api::TreeBuildMode::Fresh`] to
-//! create an absent root under an existing parent without staging.
-//!
 //! Application code uses [`Vfsi`] and [`VfsiExt`]. Backend implementers use
 //! [`backend::HandleBackend`] and [`backend::VectorBackend`]; shared defaults
 //! live in [`backend::helpers`].
 //!
 //! # Streaming a tree through an [`FsClient`]
 //!
+//! [`VfsiExt::tree_builder`] creates missing parent directories and batches
+//! independent work when you call [`api::TreeBuilder::build`].
 //! Use [`api::TreeBuilder::add_stream`] for short-lived readers and
 //! [`api::TreeBuilder::add_writer`] for generated chunks. Both run immediately.
 //! The example needs atomic no-replace rename support.

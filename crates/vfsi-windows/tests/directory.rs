@@ -1,5 +1,6 @@
 #![cfg(windows)]
 use std::{fs, io, num::NonZeroUsize};
+use vfsi_sync::backend::DirectorySymlinkPolicy;
 use vfsi_sync::{AttrMask, backend::VectorBackend};
 use vfsi_windows::{VfsiExt, WindowsBackend, WindowsIo, api::ListDirOptions, local};
 
@@ -64,21 +65,34 @@ fn cursor_and_strict_resolution() -> io::Result<()> {
         backend.listdir_page_impl(dir, AttrMask::SIZE, cursor, size, 0, follow)
     };
     assert_eq!(
-        page(root, None, 0, true).err().unwrap().kind(),
-        io::ErrorKind::InvalidInput
-    );
-    assert_eq!(page(root, None, 1, false)?.0.len(), 1);
-    let (first, more) = page(root, None, 2, true)?;
-    assert!(more.is_some());
-    let (last, done) = page(root, more, 2, true)?;
-    assert_eq!((first.len(), last.len()), (2, 2));
-    assert!(done.is_none());
-    let (_, cursor) = page(root, None, 1, true)?;
-    assert_eq!(
-        page(&root.join("other"), cursor, 1, true)
+        page(root, None, 0, DirectorySymlinkPolicy::Follow)
             .err()
             .unwrap()
             .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        page(root, None, 1, DirectorySymlinkPolicy::NoFollow)?
+            .0
+            .len(),
+        1
+    );
+    let (first, more) = page(root, None, 2, DirectorySymlinkPolicy::Follow)?;
+    assert!(more.is_some());
+    let (last, done) = page(root, more, 2, DirectorySymlinkPolicy::Follow)?;
+    assert_eq!((first.len(), last.len()), (2, 2));
+    assert!(done.is_none());
+    let (_, cursor) = page(root, None, 1, DirectorySymlinkPolicy::Follow)?;
+    assert_eq!(
+        page(
+            &root.join("other"),
+            cursor,
+            1,
+            DirectorySymlinkPolicy::Follow
+        )
+        .err()
+        .unwrap()
+        .kind(),
         io::ErrorKind::InvalidInput
     );
     Ok(())
@@ -129,12 +143,26 @@ fn recursive_and_renamed_directory() -> io::Result<()> {
     assert_eq!(tree.len(), 2);
     assert!(tree.iter().any(|d| d.path == child && d.entries.len() == 1));
     let mut backend = WindowsBackend::process(WindowsIo);
-    let (first, cursor) = backend.listdir_page_impl(&root, AttrMask::stat(), None, 1, 0, false)?;
+    let (first, cursor) = backend.listdir_page_impl(
+        &root,
+        AttrMask::stat(),
+        None,
+        1,
+        0,
+        DirectorySymlinkPolicy::NoFollow,
+    )?;
     let old = tmp.0.join("moved");
     fs::rename(&root, &old)?;
     fs::create_dir(&root)?;
     fs::write(root.join("replacement"), b"x")?;
-    let (last, next) = backend.listdir_page_impl(&root, AttrMask::stat(), cursor, 1, 0, false)?;
+    let (last, next) = backend.listdir_page_impl(
+        &root,
+        AttrMask::stat(),
+        cursor,
+        1,
+        0,
+        DirectorySymlinkPolicy::NoFollow,
+    )?;
     assert!(next.is_none());
     assert_eq!(first.len() + last.len(), 2);
     assert_ne!(
@@ -156,13 +184,21 @@ fn independent_root_cursors_and_recursive_limits() -> io::Result<()> {
     let mut backend = vfsi_windows::backend(&temp.0)?;
     let root = Path::new("/");
     let fields = AttrMask::stat();
-    let (first, cursor) = backend.listdir_page_impl(root, fields, None, 1, 0, false)?;
+    let (first, cursor) =
+        backend.listdir_page_impl(root, fields, None, 1, 0, DirectorySymlinkPolicy::NoFollow)?;
     assert_eq!(backend.listdir_impl(root, fields, 0, true)?.len(), 262);
     assert_eq!(backend.listdir_impl(root, fields, 3, true)?.len(), 3);
     let mut count = first.len();
     let mut next = cursor;
     while next.is_some() {
-        let (page, end) = backend.listdir_page_impl(root, fields, next, 300, 0, false)?;
+        let (page, end) = backend.listdir_page_impl(
+            root,
+            fields,
+            next,
+            300,
+            0,
+            DirectorySymlinkPolicy::NoFollow,
+        )?;
         count += page.len();
         next = end;
     }

@@ -98,11 +98,12 @@ pub const VFSI_CAP_ANCHORED_REMOVAL: u64 = 1 << 9;
 const _: () =
     assert!(VFSI_CAP_ANCHORED_REMOVAL == vfsi_sync::Capabilities::ANCHORED_REMOVAL.bits());
 
-const _: () = assert!(VFSI_CAP_POSIX_METADATA == vfsi_sync::VF_CAP_POSIX_METADATA);
-const _: () = assert!(VFSI_CAP_SYMLINKS == vfsi_sync::VF_CAP_SYMLINKS);
-const _: () = assert!(VFSI_CAP_HARDLINKS == vfsi_sync::VF_CAP_HARDLINKS);
-const _: () = assert!(VFSI_CAP_NON_UTF8_PATHS == vfsi_sync::VF_CAP_NON_UTF8_PATHS);
-const _: () = assert!(VFSI_CAP_LSTAT == vfsi_sync::VF_CAP_LSTAT);
+const _: () = assert!(VFSI_CAP_SERVER_COPY == vfsi_sync::Capabilities::SERVER_COPY.bits());
+const _: () = assert!(VFSI_CAP_POSIX_METADATA == vfsi_sync::Capabilities::POSIX_METADATA.bits());
+const _: () = assert!(VFSI_CAP_SYMLINKS == vfsi_sync::Capabilities::SYMLINKS.bits());
+const _: () = assert!(VFSI_CAP_HARDLINKS == vfsi_sync::Capabilities::HARDLINKS.bits());
+const _: () = assert!(VFSI_CAP_NON_UTF8_PATHS == vfsi_sync::Capabilities::NON_UTF8_PATHS.bits());
+const _: () = assert!(VFSI_CAP_LSTAT == vfsi_sync::Capabilities::LSTAT.bits());
 
 macro_rules! ffi_guard {
     ($fallback:expr, $body:block) => {{

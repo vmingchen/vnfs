@@ -1,4 +1,5 @@
 #![cfg(windows)]
+use vfsi_sync::backend::DirectorySymlinkPolicy;
 mod support;
 use std::{fs, io};
 use vfsi_sync::backend::VectorBackend;
@@ -64,7 +65,14 @@ fn strict_open_rejects_parent_escape_and_root_removal() -> io::Result<()> {
     let parent = nested.join("..");
     assert!(
         backend
-            .listdir_page_impl(&parent, vfsi_sync::AttrMask::MODE, None, 1, 0, false)
+            .listdir_page_impl(
+                &parent,
+                vfsi_sync::AttrMask::MODE,
+                None,
+                1,
+                0,
+                DirectorySymlinkPolicy::NoFollow
+            )
             .is_err()
     );
     Ok(())
@@ -112,7 +120,14 @@ fn check_tree_removal(
     let mut backend = WindowsBackend::process(WindowsIo);
     assert!(
         backend
-            .listdir_page_impl(&link, vfsi_sync::AttrMask::MODE, None, 1, 0, false)
+            .listdir_page_impl(
+                &link,
+                vfsi_sync::AttrMask::MODE,
+                None,
+                1,
+                0,
+                DirectorySymlinkPolicy::NoFollow
+            )
             .is_err()
     );
     vremove_tree(&[&root]).unwrap();

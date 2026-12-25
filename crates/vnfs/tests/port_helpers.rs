@@ -129,7 +129,7 @@ fn mount_discovery_and_auto_report_the_root_they_tried_to_resolve() {
             io::ErrorKind::InvalidInput
         };
         let root = Root(path, false.into());
-        let error = vnfs::nfs::Nfs::discover_mount(&root).unwrap_err();
+        let error = vnfs::nfs::mount::NfsMount::discover(&root).unwrap_err();
         assert_eq!(error.kind(), expected);
         assert_eq!(
             vfsi_core::internal::errors::path(&error),
@@ -145,7 +145,7 @@ fn local_path_setup_errors_retain_the_original_io_source() {
     for error in [
         PathMapper::new(&missing).unwrap_err(),
         vnfs::mounted::Auto::new(&missing).unwrap_err(),
-        vnfs::nfs::Nfs::discover_mount(&missing).unwrap_err(),
+        vnfs::nfs::mount::NfsMount::discover(&missing).unwrap_err(),
     ] {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert_eq!(

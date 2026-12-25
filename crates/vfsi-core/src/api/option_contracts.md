@@ -40,3 +40,25 @@ fn invalid(fs: &impl Vfsi) {
     }).unwrap();
 }
 ```
+
+```compile_fail,E0432
+use vfsi_core::api::Error;
+```
+
+```compile_fail,E0432
+use vfsi_core::VF_CAP_SERVER_COPY;
+```
+
+```compile_fail,E0599
+use vfsi_core::api::{Vfsi, VfsiExt, ReadOptions};
+fn old(fs: &impl Vfsi) {
+    let _ = fs.vread_with_each(&["a"], ReadOptions::default());
+}
+```
+
+```compile_fail,E0599
+use vfsi_core::api::{Vfsi, VfsiExt, OpenOptions};
+fn old(fs: &impl Vfsi) {
+    let _ = fs.vopen_with_each(&["a"], OpenOptions::default());
+}
+```

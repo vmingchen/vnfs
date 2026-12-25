@@ -1,6 +1,6 @@
 //! Explicit standard-I/O interoperability through the portable vector API.
 use super::{
-    Attributes, AttrsOptions, Error, ReadOp, ReadOptions, ScalarExt, Target, Vfsi, VfsiExt,
+    Attributes, AttrsOptions, IoError, ReadOp, ReadOptions, ScalarExt, Target, Vfsi, VfsiExt,
     WriteOp, WriteOptions,
 };
 use crate::IoResult;
@@ -116,7 +116,7 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
             }
         }
     }
-    fn invalid_write_reply(&mut self, message: &'static str) -> Error {
+    fn invalid_write_reply(&mut self, message: &'static str) -> IoError {
         self.cursor = Cursor::Unresolved(None);
         invalid(message)
     }
@@ -182,7 +182,7 @@ impl<'a, C: Vfsi + ?Sized> StdIo<'a, C> {
         Ok(value.bytes_written)
     }
 }
-fn invalid(message: &'static str) -> Error {
+fn invalid(message: &'static str) -> IoError {
     crate::internal::errors::transport(crate::TransportKind::InvalidReply, message)
 }
 impl<C: Vfsi + ?Sized> Read for StdIo<'_, C> {

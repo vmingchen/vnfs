@@ -1,5 +1,5 @@
 use super::*;
-use crate::{VfsiExt, local};
+use crate::VfsiExt;
 #[test]
 fn native_completions() -> io::Result<()> {
     let mut ring = RingIo::new()?;
@@ -17,7 +17,7 @@ fn native_completions() -> io::Result<()> {
         assert_eq!(results.next().unwrap()?, &data[..4]);
         assert!(results.next().unwrap()?.is_empty());
     }
-    let client = local()?;
+    let client = crate::new()?;
     assert_eq!(client.vread(&["Cargo.toml"]).unwrap(), vec![data]);
     Ok(())
 }

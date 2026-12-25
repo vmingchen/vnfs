@@ -54,11 +54,16 @@ pub enum OpenObjectRef<'a> {
 }
 
 /// Symlink resolution required when starting a native directory page.
-#[doc(hidden)]
+///
+/// Enforce the policy during lookup. Return [`std::io::ErrorKind::Unsupported`]
+/// if the backend cannot guarantee it. A continuation retains its open directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectorySymlinkPolicy {
+    /// Allow symlinks in all components.
     Follow,
+    /// Allow symlinks in ancestors but never follow the final component.
     FollowParents,
+    /// Never follow a symlink in any component.
     NoFollow,
 }
 
@@ -71,12 +76,6 @@ impl From<vfsi_core::api::ListDirOptions> for DirectorySymlinkPolicy {
         } else {
             Self::Follow
         }
-    }
-}
-
-impl From<bool> for DirectorySymlinkPolicy {
-    fn from(follow: bool) -> Self {
-        if follow { Self::Follow } else { Self::NoFollow }
     }
 }
 
@@ -466,9 +465,8 @@ pub trait VectorBackend: HandleBackend {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 
-    /// False requires resolving every component without following symlinks;
-    /// validate-and-then-follow is not sufficient. Continuations retain the
-    /// originally opened directory. Unsupported guarantees must fail closed.
+    /// Start a listing with [`DirectorySymlinkPolicy`] or resume a retained cursor.
+    /// A separate symlink check before opening cannot enforce the policy.
     fn listdir_page_impl(
         &mut self,
         dir: &Path,
@@ -476,7 +474,7 @@ pub trait VectorBackend: HandleBackend {
         cursor: Option<DirPageCursor>,
         page_size: usize,
         max_entries: usize,
-        follow_symlinks: bool,
+        symlinks: DirectorySymlinkPolicy,
     ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         crate::backend::helpers::listdir_page_impl_default(
             self,
@@ -485,7 +483,7 @@ pub trait VectorBackend: HandleBackend {
             cursor,
             page_size,
             max_entries,
-            follow_symlinks,
+            symlinks,
         )
     }
 
@@ -503,7 +501,7 @@ pub trait VectorBackend: HandleBackend {
         cursors: Vec<Option<DirPageCursor>>,
         page_size: usize,
         max_entries: usize,
-        follow_symlinks: bool,
+        symlinks: DirectorySymlinkPolicy,
     ) -> vfsi_core::EachResult<BackendDirectoryPage> {
         crate::backend::helpers::vlistdir_pages_impl_default(
             self,
@@ -512,30 +510,7 @@ pub trait VectorBackend: HandleBackend {
             cursors,
             page_size,
             max_entries,
-            follow_symlinks,
-        )
-    }
-
-    /// A legacy boolean hook can use strict resolution for ancestor-only
-    /// requests. Backends that support following only ancestors can override
-    /// this hook. An already-open cursor retains its original directory.
-    #[doc(hidden)]
-    fn vlistdir_pages_with_policy_impl(
-        &mut self,
-        dirs: &[&Path],
-        masks: AttrMask,
-        cursors: Vec<Option<DirPageCursor>>,
-        page_size: usize,
-        max_entries: usize,
-        symlinks: DirectorySymlinkPolicy,
-    ) -> vfsi_core::EachResult<BackendDirectoryPage> {
-        self.vlistdir_pages_impl(
-            dirs,
-            masks,
-            cursors,
-            page_size,
-            max_entries,
-            symlinks == DirectorySymlinkPolicy::Follow,
+            symlinks,
         )
     }
 
@@ -664,8 +639,14 @@ pub trait VectorBackend: HandleBackend {
                 let mut remaining = limit;
                 while remaining != 0 {
                     let page_size = remaining.min(256);
-                    let (entries, next) =
-                        self.listdir_page_impl(dir, masks, cursor, page_size, limit, false)?;
+                    let (entries, next) = self.listdir_page_impl(
+                        dir,
+                        masks,
+                        cursor,
+                        page_size,
+                        limit,
+                        DirectorySymlinkPolicy::NoFollow,
+                    )?;
                     if entries.len() > page_size || (entries.is_empty() && next.is_some()) {
                         return Err(vfsi_core::internal::errors::invalid_reply(
                             "invalid no-follow directory page",

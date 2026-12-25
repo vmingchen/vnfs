@@ -1,5 +1,6 @@
 use super::*;
 use futures_util::{StreamExt, stream};
+use vfsi_sync::backend::DirectorySymlinkPolicy;
 
 // Bound queued credit waits and owned write payloads per batch.
 const MAX_IN_FLIGHT: usize = 32;
@@ -69,9 +70,9 @@ impl SmbVecFs {
         masks: AttrMask,
         cursor: Option<DirPageCursor>,
         page_size: usize,
-        follow_symlinks: bool,
+        symlinks: DirectorySymlinkPolicy,
     ) -> vfsi_core::OpResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
-        if !follow_symlinks && cursor.is_none() {
+        if symlinks != DirectorySymlinkPolicy::Follow && cursor.is_none() {
             // Ordinary SMB path opens do not guarantee no-follow for every component.
             return Err(vfsi_core::OpError::not_attempted(
                 std::io::ErrorKind::Unsupported.into(),
@@ -669,9 +670,9 @@ impl VectorBackend for SmbVecFs {
         cursor: Option<DirPageCursor>,
         page_size: usize,
         _max_entries: usize,
-        follow_symlinks: bool,
+        symlinks: DirectorySymlinkPolicy,
     ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
-        self.listdir_page_outcome(dir, masks, cursor, page_size, follow_symlinks)
+        self.listdir_page_outcome(dir, masks, cursor, page_size, symlinks)
             .map_err(vfsi_core::OpError::into_cause)
     }
 
@@ -682,13 +683,13 @@ impl VectorBackend for SmbVecFs {
         cursors: Vec<Option<DirPageCursor>>,
         page_size: usize,
         _max_entries: usize,
-        follow_symlinks: bool,
+        symlinks: DirectorySymlinkPolicy,
     ) -> vfsi_core::EachResult<BackendDirectoryPage> {
         vfsi_sync::backend::helpers::collect_directory_page_outcomes(
             dirs,
             cursors,
             page_size,
-            |dir, cursor| self.listdir_page_outcome(dir, masks, cursor, page_size, follow_symlinks),
+            |dir, cursor| self.listdir_page_outcome(dir, masks, cursor, page_size, symlinks),
         )
     }
 

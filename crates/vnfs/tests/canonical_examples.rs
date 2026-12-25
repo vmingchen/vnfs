@@ -26,7 +26,7 @@ fn grouped_namespaces_use_the_same_application_types() {
     let _: vnfs::nfs::NfsBuilder = vnfs::nfs::Nfs::builder("server");
     let _: vnfs::files::ResourceLimits = vnfs::files::ResourceLimits::default();
     let _: vnfs::directory::ListDirOptions = vnfs::directory::ListDirOptions::new();
-    let _: vnfs::error::IoResult<()> = Ok::<(), vnfs::Error>(());
+    let _: vnfs::error::IoResult<()> = Ok::<(), vnfs::IoError>(());
     let _: vnfs::mounted::AutoRoute = vnfs::mounted::AutoRoute::Posix;
 }
 

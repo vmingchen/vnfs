@@ -33,7 +33,7 @@ impl TreeStats {
         Ok(())
     }
 }
-fn overflow() -> crate::Error {
+fn overflow() -> crate::IoError {
     std::io::Error::from_raw_os_error(libc::EOVERFLOW)
 }
 /// Fold bounded directory pages without collecting a tree or issuing per-entry stat.

@@ -11,12 +11,8 @@ fn each_with_standalone_reads_keep_mixed_results() {
     std::fs::write(&paths[1], b"ok").unwrap();
     let opts = vfsi_sync::ReadOptions::default();
     let results = vfsi_windows::vread_each_with(&paths, opts).unwrap();
-    #[allow(deprecated)]
-    let legacy = vfsi_windows::vread_with_each(&paths, opts).unwrap();
-    for outcomes in [results, legacy] {
-        assert!(outcomes[0].is_err());
-        assert_eq!(outcomes[1].as_ref().unwrap(), b"ok");
-    }
+    assert!(results[0].is_err());
+    assert_eq!(results[1].as_ref().unwrap(), b"ok");
 }
 
 #[test]

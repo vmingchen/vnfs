@@ -1,8 +1,9 @@
 # vfsi-python-native
 
-This private Rust crate shares PyO3 bindings between
-[nfs4fs](../nfs4fs/README.md) and [vsmb](../vsmb/README.md). To use the
-bindings from Python, install the corresponding adapter.
+Expose batched filesystem operations to Python with one set of PyO3
+bindings for NFS, SMB and local test backends. This private crate is
+for adapter authors. Python applications can install
+[nfs4fs](../nfs4fs/README.md) or [vsmb](../vsmb/README.md) directly.
 
 ## Choosing a backend
 

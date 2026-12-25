@@ -1,12 +1,6 @@
 use crate::{api::*, local};
 use std::path::{Path, PathBuf};
 
-#[doc(hidden)]
-#[deprecated(note = "use vread_each_with instead")]
-pub fn vread_with_each(paths: &[impl AsRef<Path>], options: ReadOptions) -> EachResult<Vec<u8>> {
-    vread_each_with(paths, options)
-}
-
 // Forward whole batches, keeping validation, ordering, and error attribution
 // in the portable implementation. No global client lock or cached cwd.
 macro_rules! functions {

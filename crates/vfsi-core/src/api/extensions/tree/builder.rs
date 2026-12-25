@@ -117,11 +117,11 @@ impl<'a, F: Vfsi + ?Sized> TreeBuilder<'a, F> {
             .get()
     }
 
-    /// Set limits and publication mode before adding any entries.
+    /// Set limits and build mode before adding any entries.
     pub fn with_options(mut self, options: TreeOptions) -> Self {
         if !self.entries.is_empty() {
             self.error.get_or_insert_with(|| {
-                IndexedError::unattributed(Error::new(
+                IndexedError::unattributed(IoError::new(
                     ErrorKind::InvalidInput,
                     "configure tree options before adding entries",
                 ))

@@ -18,6 +18,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use vfsi_smb::{SmbConnectOptions, SmbVecFs};
+use vfsi_sync::backend::DirectorySymlinkPolicy;
 use vfsi_sync::backend::{HandleBackend, VectorBackend};
 use vfsi_sync::test_support::borrow_writes;
 use vfsi_sync::*;
@@ -2077,7 +2078,7 @@ fn directory_pages_remain_bounded_and_retain_the_opened_directory_after_rename()
             None,
             7,
             usize::MAX,
-            true,
+            DirectorySymlinkPolicy::Follow,
         )
         .unwrap();
     assert_eq!(first.len(), 7);
@@ -2114,7 +2115,7 @@ fn directory_pages_remain_bounded_and_retain_the_opened_directory_after_rename()
                 cursor,
                 7,
                 usize::MAX,
-                true,
+                DirectorySymlinkPolicy::Follow,
             )
             .unwrap();
         assert!(page.len() <= 7);
@@ -2157,7 +2158,14 @@ fn directory_continuations_classify_original_children_after_rename_and_replaceme
     fs::set_permissions(&local, fs::Permissions::from_mode(0o777)).unwrap();
     let source = root.join("source");
     let (first, mut cursor) = backend
-        .listdir_page_impl(&source, AttrMask::MODE, None, 1, usize::MAX, true)
+        .listdir_page_impl(
+            &source,
+            AttrMask::MODE,
+            None,
+            1,
+            usize::MAX,
+            DirectorySymlinkPolicy::Follow,
+        )
         .unwrap();
     assert_eq!(first.len(), 1);
     assert!(cursor.is_some());
@@ -2188,7 +2196,7 @@ fn directory_continuations_classify_original_children_after_rename_and_replaceme
                 cursor.take(),
                 1,
                 usize::MAX,
-                true,
+                DirectorySymlinkPolicy::Follow,
             )?;
             assert!(page.len() <= 1);
             entries.extend(page);
@@ -2251,7 +2259,14 @@ fn directory_continuation_rejects_a_stale_probe_path_after_external_rename() {
     }
     let source = root.join("source");
     let (_, cursor) = backend
-        .listdir_page_impl(&source, AttrMask::MODE, None, 1, usize::MAX, true)
+        .listdir_page_impl(
+            &source,
+            AttrMask::MODE,
+            None,
+            1,
+            usize::MAX,
+            DirectorySymlinkPolicy::Follow,
+        )
         .unwrap();
     assert!(cursor.is_some());
     fs::rename(local.join("source"), local.join("moved")).unwrap();
@@ -2259,7 +2274,14 @@ fn directory_continuation_rejects_a_stale_probe_path_after_external_rename() {
     for child in ["one", "two", "three"] {
         std::os::unix::fs::symlink("../moved/one", local.join("source").join(child)).unwrap();
     }
-    let result = backend.listdir_page_impl(&source, AttrMask::MODE, cursor, 8, usize::MAX, true);
+    let result = backend.listdir_page_impl(
+        &source,
+        AttrMask::MODE,
+        cursor,
+        8,
+        usize::MAX,
+        DirectorySymlinkPolicy::Follow,
+    );
     cleanup_test_tree(&root);
     match result {
         // Servers that update handle names after an out-of-band rename can
@@ -2647,8 +2669,31 @@ fn native_page_vectors_keep_siblings_and_pinned_directory_cursors() {
     let missing = root.join("missing");
     let last = root.join("last");
     let dirs = [first.as_path(), missing.as_path(), last.as_path()];
+    for policy in [
+        DirectorySymlinkPolicy::FollowParents,
+        DirectorySymlinkPolicy::NoFollow,
+    ] {
+        let pages = backend
+            .vlistdir_pages_impl(&dirs, AttrMask::MODE, vec![None, None, None], 1, 10, policy)
+            .unwrap();
+        assert_eq!(pages.len(), dirs.len());
+        for page in pages {
+            let error = page
+                .err()
+                .expect("fresh SMB opens cannot enforce no-follow");
+            assert_eq!(error.state(), vfsi_core::FailureState::NotAttempted);
+            assert_eq!(error.cause().kind(), std::io::ErrorKind::Unsupported);
+        }
+    }
     let pages = backend
-        .vlistdir_pages_impl(&dirs, AttrMask::MODE, vec![None, None, None], 1, 10, true)
+        .vlistdir_pages_impl(
+            &dirs,
+            AttrMask::MODE,
+            vec![None, None, None],
+            1,
+            10,
+            DirectorySymlinkPolicy::Follow,
+        )
         .unwrap();
     assert_eq!(pages.len(), 3);
     let mut pages = pages.into_iter();
@@ -2675,7 +2720,7 @@ fn native_page_vectors_keep_siblings_and_pinned_directory_cursors() {
             vec![first_cursor, Some(DirPageCursor::new(())), last_cursor],
             1,
             10,
-            false,
+            DirectorySymlinkPolicy::NoFollow,
         )
         .unwrap();
     assert_eq!(pages.len(), 3);

@@ -4,6 +4,7 @@ use vfsi_core::{
     FailureState,
     internal::faults::{FaultScript, OpenFaultPoint},
 };
+use vfsi_sync::backend::DirectorySymlinkPolicy;
 
 fn backend() -> Option<NfsVecFs> {
     let server = crate::live_test_server()?;
@@ -41,7 +42,7 @@ fn native_page_results_keep_siblings_and_anchored_children_after_rename() {
             vec![None, None, None],
             1,
             10,
-            true,
+            DirectorySymlinkPolicy::Follow,
         )
         .unwrap();
     assert_eq!(results.len(), 3);
@@ -68,7 +69,7 @@ fn native_page_results_keep_siblings_and_anchored_children_after_rename() {
             vec![Some(seed), Some(DirPageCursor::new(())), Some(next)],
             1,
             10,
-            false,
+            DirectorySymlinkPolicy::NoFollow,
         )
         .unwrap();
     assert_eq!(results.len(), 3);
@@ -120,7 +121,7 @@ fn native_page_results_preserve_buffered_success_after_child_reply_loss() {
             vec![None, None],
             2,
             10,
-            true,
+            DirectorySymlinkPolicy::Follow,
         )
         .unwrap()
         .into_iter();
@@ -149,7 +150,14 @@ fn native_page_results_preserve_buffered_success_after_child_reply_loss() {
     ));
     fs.set_fault_injector(fault.clone());
     let results = fs
-        .vlistdir_pages_impl(&refs, AttrMask::MODE, cursors, 1, 10, true)
+        .vlistdir_pages_impl(
+            &refs,
+            AttrMask::MODE,
+            cursors,
+            1,
+            10,
+            DirectorySymlinkPolicy::Follow,
+        )
         .unwrap();
     assert_eq!(results.len(), 4);
     for result in &results[..2] {
@@ -214,7 +222,7 @@ fn fresh_page_recovery_retries_only_failed_and_untouched_directories() {
             (0..5).map(|_| None).collect(),
             1,
             10,
-            true,
+            DirectorySymlinkPolicy::Follow,
         )
         .unwrap();
     assert_eq!(results.len(), 5);

@@ -1679,10 +1679,23 @@ mod verifier_tests {
     ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         let masks = AttrMask::MODE | AttrMask::MTIME;
         if mode == "scalar" {
-            fs.listdir_page_impl(Path::new("/"), masks, Some(cursor), 1, 10, true)
+            fs.listdir_page_impl(
+                Path::new("/"),
+                masks,
+                Some(cursor),
+                1,
+                10,
+                vfsi_sync::backend::DirectorySymlinkPolicy::Follow,
+            )
         } else {
             let mut pages = vfsi_core::internal::collect_vec_result(
-                fs.vlistdir_pages_nfs(&[Path::new("/")], masks, vec![Some(cursor)], 1, true.into()),
+                fs.vlistdir_pages_nfs(
+                    &[Path::new("/")],
+                    masks,
+                    vec![Some(cursor)],
+                    1,
+                    vfsi_sync::backend::DirectorySymlinkPolicy::Follow,
+                ),
                 1,
             )
             .map_err(vfsi_core::IndexedError::into_cause)?;

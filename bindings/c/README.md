@@ -1,8 +1,8 @@
 # vfsi-c
 
-`vfsi-c` is a C API for the vectorized filesystem interface (`vfsi`). The
-functions expose the byte-oriented Unix path API to C consumers (e.g. `git`)
-using the Rust `vfsi-sync` contracts and NFS, SMB, and local backend crates.
+Use `vfsi-c` to batch file operations from C across local filesystems,
+NFS and SMB. The same API accepts Unix paths as bytes, so applications
+such as Git can pass filenames without converting them to UTF-8.
 
 The public header is checked in at `include/vfsi.h`. A build generates the
 same header under Cargo's `OUT_DIR`; it never modifies the source tree. Build

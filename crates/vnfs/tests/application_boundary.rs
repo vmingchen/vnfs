@@ -400,12 +400,12 @@ fn opaque_requests_preserve_owner_preflight_and_error_sources() {
 fn handles_remain_send_sync_and_clients_remain_cheaply_cloneable() {
     fn send_sync<T: Send + Sync>() {}
     fn cloneable<T: Clone>() {}
-    send_sync::<vnfs::nfs::NfsClient>();
+    send_sync::<vnfs::nfs::Nfs>();
     send_sync::<vnfs::nfs::NfsFile>();
     send_sync::<vnfs::nfs::NfsDir>();
     send_sync::<vnfs::posix::Posix>();
     send_sync::<vnfs::posix::PosixFile>();
-    cloneable::<vnfs::nfs::NfsClient>();
+    cloneable::<vnfs::nfs::Nfs>();
     cloneable::<vnfs::posix::Posix>();
     let root = tempfile::TempDir::new().unwrap();
     let client = Posix::new(root.path()).unwrap();

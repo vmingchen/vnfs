@@ -70,7 +70,7 @@ impl OpenedFile for crate::NfsFile {
     vfsi_sync::__vfsi_file_methods!(crate::NfsFile);
 }
 #[cfg(feature = "nfs")]
-impl Vfsi for crate::NfsClient {
+impl Vfsi for crate::Nfs {
     fn rename_guard(&self, path: impl AsRef<Path>) -> IoResult<vfsi_core::api::RenameGuard> {
         self.inner.rename_guard(path)
     }
@@ -83,7 +83,7 @@ impl Vfsi for crate::NfsClient {
         self.inner.normalizes_symlink_targets_lexically()
     }
 
-    client_methods!(crate::NfsClient, std::convert::identity);
+    client_methods!(crate::Nfs, std::convert::identity);
 }
 
 #[cfg(all(feature = "uring", target_os = "linux"))]

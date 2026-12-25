@@ -15,9 +15,9 @@ pub fn listdir_page_impl_default<F: VectorBackend + ?Sized>(
     cursor: Option<DirPageCursor>,
     page_size: usize,
     max_entries: usize,
-    follow_symlinks: bool,
+    symlinks: DirectorySymlinkPolicy,
 ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
-    if !follow_symlinks && cursor.is_none() {
+    if symlinks != DirectorySymlinkPolicy::Follow && cursor.is_none() {
         // The legacy whole-listing hook has no atomic no-follow contract.
         return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
     }
@@ -50,10 +50,10 @@ pub fn vlistdir_pages_impl_default<F: VectorBackend + ?Sized>(
     cursors: Vec<Option<DirPageCursor>>,
     page_size: usize,
     max_entries: usize,
-    follow_symlinks: bool,
+    symlinks: DirectorySymlinkPolicy,
 ) -> vfsi_core::EachResult<BackendDirectoryPage> {
     collect_directory_pages(dirs, cursors, page_size, |dir, cursor| {
-        backend.listdir_page_impl(dir, masks, cursor, page_size, max_entries, follow_symlinks)
+        backend.listdir_page_impl(dir, masks, cursor, page_size, max_entries, symlinks)
     })
 }
 
@@ -403,7 +403,7 @@ pub fn native_read_dir_page_with_fields_impl_default<F: VectorBackend + ?Sized>(
             cursor,
             page_size,
             max_entries,
-            true,
+            DirectorySymlinkPolicy::Follow,
         )
         .map_err(|error| vfsi_core::internal::errors::with_context(error, "visit_dir", path))?;
     if attributes.len() > page_size {

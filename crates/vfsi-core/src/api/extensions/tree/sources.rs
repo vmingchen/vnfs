@@ -36,7 +36,7 @@ fn validate_source(source: &Path) -> IoResult<()> {
 
 fn regular_len(attrs: crate::Attrs) -> IoResult<u64> {
     if !attrs.is_file() {
-        return Err(Error::new(
+        return Err(IoError::new(
             ErrorKind::InvalidInput,
             "tree source must be a regular file",
         ));
@@ -54,7 +54,7 @@ pub(super) fn preflight(
     entries: &[TreeEntry<'_>],
     results: &mut [OpResult<()>],
     budget: &mut TreeOptions,
-) -> Result<HashSet<usize>, (usize, Error)> {
+) -> Result<HashSet<usize>, (usize, IoError)> {
     let mut skipped = HashSet::new();
     if !entries.iter().any(|e| matches!(e.kind, Kind::Copy(_))) {
         return Ok(skipped);
@@ -115,7 +115,7 @@ pub(super) fn preflight(
         {
             return Err((
                 i,
-                Error::new(
+                IoError::new(
                     ErrorKind::InvalidInput,
                     "tree source overlaps a destructive destination",
                 ),

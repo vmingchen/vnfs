@@ -1,16 +1,18 @@
 # vnfs-test-server
 
-A standalone Linux test server for directory-backed NFSv4.0, NFSv4.1, and
-NFSv4.2 exports. The Rust server uses the bundled NTIRPC transport and XDR codecs.
-It defaults to a read-only export on loopback TCP port 12049 and requires no
-rpcbind service. Use `--rpcbind` with a dedicated local rpcbind fixture when
-a client relies on RPC service discovery. The server registers NFS program
-100003 version 4 and releases its registration on SIGTERM or SIGINT.
+Test an NFS client against a local directory on Linux. Inject delays,
+operation failures or lost replies to exercise recovery paths on demand.
+The server supports NFSv4.0, NFSv4.1 and NFSv4.2. It starts read-only on
+loopback port 12049 without rpcbind.
 
 ```sh
 cargo run -p vnfs-test-server -- /absolute/path/to/export
 cargo run -p vnfs-test-server -- --rw /absolute/path/to/export 127.0.0.1:12050
 ```
+
+Use `--rpcbind` with a dedicated local rpcbind fixture when
+a client relies on RPC service discovery. The server registers NFS program
+100003 version 4 and releases its registration on SIGTERM or SIGINT.
 
 Use `--rw --rename2` for [experimental NFSv4.2 RENAME2](../../docs/NFS_EXTENSIONS.md).
 Enable it explicitly on the client too. For conditional updates, route all

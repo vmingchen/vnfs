@@ -1,4 +1,4 @@
-//! Application-facing NFS constructor and concrete client aliases.
+//! Application-facing NFS client construction and mount discovery.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,7 +24,7 @@ pub enum NfsVersion {
 }
 
 impl TryFrom<Option<u32>> for NfsVersion {
-    type Error = crate::Error;
+    type Error = crate::IoError;
     fn try_from(value: Option<u32>) -> crate::IoResult<Self> {
         match value {
             None => Ok(Self::Auto),
@@ -72,12 +72,6 @@ impl NfsClientPool {
 }
 
 impl Nfs {
-    /// Inspect a supported Linux NFS mount without connecting. Applications
-    /// can group operands and translate paths without parsing /proc themselves.
-    #[cfg(target_os = "linux")]
-    pub fn discover_mount(path: impl AsRef<Path>) -> IoResult<NfsMount> {
-        NfsMount::discover(path)
-    }
     /// Connect directly using the configuration of a Linux NFS-mounted directory.
     /// Operations use the remote directory as their root, without sharing the
     /// kernel client's cache or falling back to mounted filesystem operations.
@@ -433,10 +427,10 @@ mod mount_tests {
         let child = tempfile::tempdir_in(&mount).unwrap();
         // The writable fixture can have nested bind mounts. Expand on the
         // read-only view of the same export, which has no nested mounts.
-        let writable = Nfs::discover_mount(child.path()).unwrap();
+        let writable = NfsMount::discover(child.path()).unwrap();
         // The separate kernel mount can briefly report EREMOTEIO on its
         // first root lookup with Ganesha. Only retry that read-only probe.
-        let mut root = Nfs::discover_mount(&read_only);
+        let mut root = NfsMount::discover(&read_only);
         for delay_ms in [5, 20, 100] {
             if !root.as_ref().is_err_and(|error| {
                 vfsi_core::native_status(error)
@@ -445,11 +439,11 @@ mod mount_tests {
                 break;
             }
             std::thread::sleep(Duration::from_millis(delay_ms));
-            root = Nfs::discover_mount(&read_only);
+            root = NfsMount::discover(&read_only);
         }
         let root = root.unwrap();
         let nested =
-            Nfs::discover_mount(Path::new(&read_only).join(child.path().file_name().unwrap()))
+            NfsMount::discover(Path::new(&read_only).join(child.path().file_name().unwrap()))
                 .unwrap();
         assert_ne!(nested, root);
         assert!(nested.same_mount(&root));
@@ -472,7 +466,7 @@ mod mount_tests {
     fn live_mount_builder_preserves_tuning_and_rejects_root_auth_or_version_changes() {
         let directory = std::env::var("VFSI_NFS_TEST_MOUNT").expect("mount fixture required");
         let directory = tempfile::tempdir_in(directory).unwrap();
-        let mount = Nfs::discover_mount(directory.path()).unwrap();
+        let mount = NfsMount::discover(directory.path()).unwrap();
         let limits = ResourceLimits::new().with_max_read_bytes(1024);
         let tuned = mount
             .builder()

@@ -5,6 +5,14 @@ This project follows [Semantic Versioning](https://semver.org/) for the
 
 ## Unreleased
 
+- Rename the Rust I/O error re-export to `IoError` alongside `IoResult`.
+  Use typed `Capabilities` flags, `vread_each_with`, `vopen_each_with`,
+  `Nfs`, `NfsMount::discover` and the Windows I/O Ring `Client` and `new()`.
+  The [Rust migration guide](docs/RUST_API.md#migrating-existing-applications)
+  lists the removed names. C and Python capability values are unchanged.
+- Use `DirectorySymlinkPolicy` for both single-directory and vector paging
+  hooks in `vfsi-sync`. Recursive copy helpers now take batched callbacks.
+
 - Opt into Rust read-ahead, header, byte-range, snapshot, block and listing
   caches on direct Linux NFS
   with `cache_engine="native"` and

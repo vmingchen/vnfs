@@ -1,5 +1,5 @@
 use crate::{
-    Attributes, Attrs, AttrsOptions, ControlFlow, DepthLimit, Error, IoResult, ListDirOptions,
+    Attributes, Attrs, AttrsOptions, ControlFlow, DepthLimit, IoError, IoResult, ListDirOptions,
     OpenFlags, OpenOp, ReadOp, ReadOptions, ScalarExt, SetAttrsOp, VResult, Vfsi, VfsiExt, WriteOp,
     WriteOptions,
 };
@@ -280,7 +280,7 @@ impl<'a> CopyState<'a> {
     }
 }
 
-fn invalid_cause(path: &Path) -> Error {
+fn invalid_cause(path: &Path) -> IoError {
     vfsi_core::internal::errors::with_context(
         std::io::ErrorKind::InvalidInput.into(),
         "transfer",
@@ -386,7 +386,7 @@ fn prepare_transfer<P: AsRef<Path>>(
         .unwrap_or(limits.max_directory_path_bytes());
     let mut budget = TraversalBudget::new(max_entries, max_path_bytes);
     if sources.len() > budget.remaining_entries() {
-        return Err(IndexedError::unattributed(Error::from_raw_os_error(
+        return Err(IndexedError::unattributed(IoError::from_raw_os_error(
             libc::EFBIG,
         )));
     }
@@ -2224,7 +2224,7 @@ fn move_run<P: AsRef<Path>>(
 fn prepare_rename_fallback(
     fs: &impl Vfsi,
     task: &Task,
-    failure: Error,
+    failure: IoError,
     copies: &mut Vec<Task>,
 ) -> VResult<()> {
     let tasks = std::slice::from_ref(task);

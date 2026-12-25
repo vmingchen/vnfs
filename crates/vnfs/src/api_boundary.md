@@ -1,15 +1,27 @@
 ## Application boundary
 
 Application clients and their handles are opaque. Backend construction and
-protocol conversions live under `vnfs::backend` or in the backend crates.
+protocol conversions live in `vfsi-sync` and the backend crates.
 There is no public backend extraction, lock access, or representation coercion.
 
-```compile_fail,E0599
-fn extract(client: vnfs::nfs::NfsClient) { let _ = client.into_inner(); }
+```compile_fail,E0432
+use vnfs::Error;
+```
+
+```compile_fail,E0432
+use vnfs::nfs::NfsClient;
 ```
 
 ```compile_fail,E0599
-fn construct(backend: vfsi_nfs::NfsVecFs) { let _ = vnfs::nfs::NfsClient::new(backend); }
+let _ = vnfs::nfs::Nfs::discover_mount("/mnt");
+```
+
+```compile_fail,E0599
+fn extract(client: vnfs::nfs::Nfs) { let _ = client.into_inner(); }
+```
+
+```compile_fail,E0599
+fn construct(backend: vfsi_nfs::NfsVecFs) { let _ = vnfs::nfs::Nfs::new(backend); }
 ```
 
 ```compile_fail,E0599
@@ -17,11 +29,11 @@ fn connect() { let _ = vnfs::nfs::Nfs::builder("server").connect_backend(); }
 ```
 
 ```compile_fail,E0616
-fn representation(client: vnfs::nfs::NfsClient) { let _ = client.inner; }
+fn representation(client: vnfs::nfs::Nfs) { let _ = client.inner; }
 ```
 
 ```compile_fail,E0599
-fn lock(client: &vnfs::nfs::NfsClient) { let _ = client.lock(); }
+fn lock(client: &vnfs::nfs::Nfs) { let _ = client.lock(); }
 ```
 
 ```compile_fail,E0432
@@ -45,7 +57,7 @@ fn conversion() { let _ = vnfs::directory::FileType::Regular.as_nfs(); }
 ```
 
 ```compile_fail,E0599
-fn conversion(error: vfsi_sync::RpcError) { let _ = vnfs::Error::from_rpc(error, None); }
+fn conversion(error: vfsi_sync::RpcError) { let _ = vnfs::IoError::from_rpc(error, None); }
 ```
 
 ```compile_fail,E0277
@@ -63,7 +75,7 @@ fn coercion(file: &vnfs::nfs::NfsFile) -> &vfsi_sync::OpenFile<vfsi_nfs::NfsVecF
 Explicit backend users can still opt into the low-level layer:
 
 ```compile_fail,E0308
-fn coercion(client: &vnfs::nfs::NfsClient) -> &vfsi_sync::FsClient<vfsi_nfs::NfsVecFs> { client }
+fn coercion(client: &vnfs::nfs::Nfs) -> &vfsi_sync::FsClient<vfsi_nfs::NfsVecFs> { client }
 ```
 
 ```compile_fail,E0277
@@ -84,7 +96,7 @@ fn borrowed(file: vnfs::nfs::NfsFile) {
 
 ```compile_fail,E0382
 use vnfs::files::Vfsi;
-fn consumed(client: &vnfs::nfs::NfsClient, file: &vnfs::nfs::NfsFile) {
+fn consumed(client: &vnfs::nfs::Nfs, file: &vnfs::nfs::NfsFile) {
     let ops = [vnfs::files::ReadOp::range(file, 0, 1)];
     let _ = client.vread_ops_each(ops, Default::default());
     let _ = client.vread_ops_each(ops, Default::default());
@@ -108,7 +120,7 @@ fn mounted(client: &vnfs::posix::Posix) -> &vfsi_sync::FsClient<vfsi_posix::Posi
 let backend = vfsi_nfs::NfsVecFs::connect("server")?;
 let client = vfsi_sync::FsClient::new(backend);
 let _ = client.into_inner();
-# Ok::<(), vnfs::Error>(())
+# Ok::<(), vnfs::IoError>(())
 ```
 
 ## Core versus extension methods
@@ -276,13 +288,13 @@ result.bytes_read = 100;
 Filesystem operations require the portable traits; internal dispatch is private.
 
 ```compile_fail
-fn read_without_trait(fs: &vnfs::nfs::NfsClient) {
+fn read_without_trait(fs: &vnfs::nfs::Nfs) {
     fs.vread_ops_each([vnfs::files::ReadOp::path("/file")], vnfs::files::ReadOptions::new());
 }
 ```
 
 ```compile_fail
-fn internal_dispatch(fs: &vnfs::nfs::NfsClient) {
+fn internal_dispatch(fs: &vnfs::nfs::Nfs) {
     fs.vopen_impl(&[]);
 }
 ```
@@ -291,7 +303,7 @@ Removal dispatch stays private; applications use `Vfsi::vremove_each`.
 
 ```compile_fail
 use vnfs::files::Vfsi;
-fn removal_backend(fs: &vnfs::nfs::NfsClient) {
+fn removal_backend(fs: &vnfs::nfs::Nfs) {
     fs.vremove_impl(&["/file"], false, Default::default());
 }
 ```
@@ -312,7 +324,7 @@ fn metadata_direct(file: &vnfs::nfs::NfsFile) { let _ = file.attrs(); }
 Destructive initialization is explicit.
 
 ```compile_fail
-fn empty(fs: &vnfs::nfs::NfsClient) { let _ = fs.ensure_empty_dir("/data"); }
+fn empty(fs: &vnfs::nfs::Nfs) { let _ = fs.ensure_empty_dir("/data"); }
 ```
 
 
@@ -481,12 +493,12 @@ Causes are standard I/O errors without input indices. Attribution belongs to
 the separate opaque indexed wrapper:
 
 ```compile_fail,E0616
-let mut error = vnfs::error::IndexedError::at(0, vnfs::Error::from_raw_os_error(2));
+let mut error = vnfs::error::IndexedError::at(0, vnfs::IoError::from_raw_os_error(2));
 error.index = Some(9);
 ```
 
 ```compile_fail,E0609
-let mut error = vnfs::Error::from_raw_os_error(2);
+let mut error = vnfs::IoError::from_raw_os_error(2);
 error.index = Some(9);
 ```
 

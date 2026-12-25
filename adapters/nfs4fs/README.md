@@ -5,12 +5,6 @@
 `fsspec` operations are translated into NFS compounds, reducing round trips
 for workloads with many small files.
 
-See the [production guide](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/docs/production/README.md)
-for cache consistency, write guarantees and recovery after a lost reply.
-
-See the [Python support policy](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/docs/production/support.md)
-and [release decisions](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/docs/production/releases.md) before upgrading.
-
 ## Install
 
 ```sh
@@ -20,19 +14,6 @@ python -m pip install nfs4fs
 Published wheels support standard CPython 3.9 and newer on Linux x86-64 and
 AArch64 with glibc 2.28 or newer. A separate wheel supports free-threaded
 CPython 3.14 on Linux x86-64 with the same glibc minimum.
-
-A source build additionally requires Rust, CMake, a C compiler, Clang,
-`pkg-config`, Kerberos/GSS development headers, and userspace-RCU development
-headers. Source and editable builds compile the pinned ntirpc source packaged
-in `libntirpc-sys` into a position-independent static archive. A system
-libntirpc is not required at build or runtime.
-
-Release wheels statically include the pinned ntirpc source revision.
-`auditwheel` copies the Kerberos libraries into `nfs4fs.libs/` and rewrites
-RPATH so the package can locate them. It also bundles userspace RCU there when
-the build links to it dynamically. CI checks that the wheel includes the
-declared Kerberos GSS and userspace-RCU shared libraries and rejects any wheel
-that dynamically links or bundles a second libntirpc.
 
 The package installs `fsspec.specs` entry points for both `nfs4` and `vfsi`, so
 normal use does not require `import nfs4fs` before calling `fsspec`.
@@ -213,9 +194,13 @@ covers pandas, PyArrow, PyTorch and Dask.
 
 ## File buffering
 
-The default `cache_engine="python"` keeps fsspec's read caches. To compare
-them with Rust on Linux, change only `cache_engine` to `"native"`. Both
-engines work without a disk cache directory. The default
+The default read buffers use Python's fsspec caches. For the published
+`nfs4fs` 0.3.25 and `vfsi-fsspec` 0.1.24 packages, omit `cache_engine`.
+
+**Development builds.** [Build both adapters from this checkout](#local-development)
+to compare the Python and Rust engines on direct NFS on Linux. Change only
+`cache_engine` from `"python"` to `"native"`. Both work without a disk
+cache directory. The default
 1 MiB block size matches the VFSI range-I/O path and can be changed per
 filesystem or per direct `fs.open()` call:
 
@@ -362,7 +347,7 @@ failed writer without replaying any bytes that might already have been written.
 
 ## Reuse data across opens
 
-With matching native and vfsi-fsspec builds, opt into a Linux disk cache for
+With [both packages built from this checkout](#local-development), use a Linux disk cache for
 repeated positional reads. Leave it disabled for one-pass scans.
 
 ```python
@@ -436,6 +421,12 @@ visible when the TTL expires or when the caller requests a refresh. Use
 `use_listings_cache=False` when any period of staleness is unacceptable.
 
 ## Production notes
+
+See the [production guide](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/docs/production/README.md)
+for cache consistency, write guarantees and recovery after a lost reply.
+
+See the [Python support policy](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/docs/production/support.md)
+and [release decisions](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/docs/production/releases.md) before upgrading.
 
 Use [the operations guide](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/docs/production/operations.md)
 for the read-only doctor, optional `metrics=True` counters, pool diagnostics
@@ -551,9 +542,25 @@ and resource budgets.
   committed prefix or uncertain completion. Close the handle and check the
   file's contents before reopening it.
 
+## Build from source
+
+A source build additionally requires Rust, CMake, a C compiler, Clang,
+`pkg-config`, Kerberos/GSS development headers, and userspace-RCU development
+headers. Source and editable builds compile the pinned ntirpc source packaged
+in `libntirpc-sys` into a position-independent static archive. A system
+libntirpc is not required at build or runtime.
+
+Release wheels statically include the pinned ntirpc source revision.
+`auditwheel` copies the Kerberos libraries into `nfs4fs.libs/` and rewrites
+RPATH so the package can locate them. It also bundles userspace RCU there when
+the build links to it dynamically. CI checks that the wheel includes the
+declared Kerberos GSS and userspace-RCU shared libraries and rejects any wheel
+that dynamically links or bundles a second libntirpc.
+
 ## Local development
 
-On Ubuntu/Debian:
+From the repository root on Ubuntu or Debian, install the build tools and
+both Python packages into a development environment.
 
 ```sh
 sudo apt-get install build-essential cmake clang libclang-dev pkg-config \
@@ -561,9 +568,9 @@ sudo apt-get install build-essential cmake clang libclang-dev pkg-config \
 python -m venv .venv
 .venv/bin/pip install hypothesis maturin fsspec pytest
 .venv/bin/pip install -e adapters/vfsi-fsspec
-cd adapters/nfs4fs
-../../.venv/bin/maturin develop --locked
-../../.venv/bin/python -m pytest tests
+VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --locked \
+  --manifest-path adapters/nfs4fs/Cargo.toml
+.venv/bin/python -m pytest adapters/nfs4fs/tests
 ```
 
 Tests use the local dummy backend unless NFS integration variables are

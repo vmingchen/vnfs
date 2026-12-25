@@ -311,8 +311,6 @@ mod nfs {
     use super::*;
     use std::path::Path;
     owned_client!(Nfs, NfsFile, NfsDir, vfsi_nfs::NfsVecFs);
-    /// Compatibility name for the connected NFS client.
-    pub use self::Nfs as NfsClient;
 }
 #[cfg(feature = "nfs")]
 pub use nfs::*;

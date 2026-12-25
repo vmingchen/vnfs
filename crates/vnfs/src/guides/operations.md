@@ -258,7 +258,7 @@ link and rename routing can select the kernel for both operands when either
 requires kernel path resolution on their shared mount. These operations keep
 the selected route through execution.
 
-`Nfs::discover_mount` inspects without connecting. `nfs::mount::NfsMountSession`
+`nfs::mount::NfsMount::discover` inspects without connecting. `nfs::mount::NfsMountSession`
 combines a connection with mapping host-local operands to remote paths.
 Neither discovery nor connection establishes coherence with kernel caches.
 

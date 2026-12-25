@@ -418,10 +418,9 @@ impl NfsVecFs {
     pub(super) fn resolve_directory_path(
         &mut self,
         dir: &Path,
-        symlinks: impl Into<vfsi_sync::backend::DirectorySymlinkPolicy>,
+        symlinks: vfsi_sync::backend::DirectorySymlinkPolicy,
     ) -> IoResult<NfsFh> {
         use vfsi_sync::backend::DirectorySymlinkPolicy;
-        let symlinks = symlinks.into();
         let path = self.server_path(dir);
         if symlinks != DirectorySymlinkPolicy::NoFollow {
             self.resolve_path(&path, symlinks == DirectorySymlinkPolicy::Follow)

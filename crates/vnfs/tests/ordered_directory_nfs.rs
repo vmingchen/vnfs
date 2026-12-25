@@ -5,7 +5,7 @@ use vnfs::directory::{Attributes, ListDirOptions, WalkControl, WalkEventKind, Wa
 use vnfs::files::VfsiExt;
 use vnfs::nfs::{Nfs, NfsVersion, Telemetry};
 
-fn clients() -> Vec<(NfsVersion, vnfs::nfs::NfsClient, Telemetry)> {
+fn clients() -> Vec<(NfsVersion, vnfs::nfs::Nfs, Telemetry)> {
     let Ok(host) = std::env::var("VFSI_NFS_SERVER") else {
         assert_ne!(std::env::var("VFSI_NFS_REQUIRED").as_deref(), Ok("1"));
         return Vec::new();

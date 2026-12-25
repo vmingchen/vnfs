@@ -1,5 +1,5 @@
 
-## Creating a tree
+## Build a directory tree
 
 Use `fs.tree_builder(root)` to assemble a plan and `build()` to execute it.
 The builder infers missing directories and batches independent work. If
@@ -20,10 +20,10 @@ fn report(fs: &impl Vfsi, rows: impl std::io::Read) -> VResult<()> {
 }
 ```
 
-This creates `report/docs` automatically and leaves `report/images` empty.
-This example defers all I/O until `build()`. Pass a
-borrowed slice or move a byte vector into the plan. Deferred readers must remain
-available until execution and are consumed in bounded chunks.
+The builder creates `report/docs` automatically and leaves `report/images` empty.
+Here all I/O waits until `build()`. Pass a borrowed slice or move a byte
+vector into the plan. Keep deferred readers available until execution.
+The builder consumes them in bounded chunks.
 
 To include existing regular files, put the destination first. The source
 stays in place and can supply multiple entries.
@@ -66,7 +66,7 @@ targets or targets outside the tree. Treat link text as untrusted when
 extracting archives. Link targets count toward the path budget.
 Use `TreeOptions::with_portable_names(true)` to restrict Unix names for
 cross-platform use. For regular files on different clients, use
-[copy_files_between](crate::helpers::copy_files_between) with existing destination parents.
+[`copy_files_between`](https://docs.rs/vnfs/latest/vnfs/helpers/fn.copy_files_between.html) with existing destination parents.
 
 Use `VfsiExt::vrename` separately to move existing files. With `MergeSkip`,
 a successful build can include skipped copies, so deleting all sources after
@@ -88,7 +88,7 @@ with `with_options` before adding entries. Limits count explicit entries
 and relative names separately from content bytes. The first failed slot
 is reported in declaration order. Independent entries may still succeed.
 
-### Choose when readers see changes
+### Choose a build mode
 
 | `TreeBuildMode` | What happens at the destination |
 | --- | --- |
@@ -98,7 +98,7 @@ is reported in declaration order. Independent entries may still succeed.
 | `MergeOverwrite` | Update regular files in place, preserving hard links. Failures can leave partial contents. |
 | `MergeSkip` | Reuse directories and skip existing regular files successfully. |
 | `Atomic` | Stage the whole tree beside an absent root. A single no-replace rename publishes the tree. |
-| `Replace` | On exchange-capable backends, stage and swap the whole tree. Otherwise clear the root immediately and write directly. |
+| `Replace` | On exchange-capable backends, stage and swap the whole tree. Otherwise clear the root when I/O starts and write directly. |
 
 When merging, the builder checks existing sibling directories together
 without following final symlinks. A file or link in place of a directory
@@ -187,10 +187,12 @@ and recovery.
 ```no_run
 use vnfs::nfs::Nfs;
 
-let fs = Nfs::builder("files.example.org")
-    .reject_symlink_traversal(true)
-    .connect()?;
-# Ok::<(), std::io::Error>(())
+fn main() -> vnfs::IoResult<()> {
+    let _fs = Nfs::builder("files.example.org")
+        .reject_symlink_traversal(true)
+        .connect()?;
+    Ok(())
+}
 ```
 
 This still permits reading the link itself. Keep other writers out of the

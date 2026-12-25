@@ -1,17 +1,7 @@
 //! SMB2/3 [`VectorBackend`] backend.
 //!
-//! Assemble a tree with [`VfsiExt::tree_builder`] and execute the plan with
-//! [`api::TreeBuilder::build`]. Select [`api::TreeBuildMode::Fresh`] to
-//! create an absent root under an existing parent without staging.
-//!
 //! Wrap a connected [`SmbVecFs`] in [`FsClient`] to use [`Vfsi`] and [`VfsiExt`].
 //! The [`api`] module provides portable requests, options, results, and errors.
-//!
-//! [`VfsiExt::tree_builder`] and [`VfsiExt::build_tree`] default to
-//! [`api::TreeBuildMode::MergeStrict`]. This backend lacks atomic no-replace rename,
-//! so publishing a new file in `MergeStrict` or `MergeSkip` or a tree in atomic mode
-//! can fail with `Unsupported`. [`api::TreeBuildMode::Replace`] clears an
-//! existing root immediately and writes directly. Use a disposable root.
 //!
 //! The backend talks to Samba (or any modern SMB server) with the pure-Rust
 //! `smb2` crate. Path-based stat, rename, delete, and small whole-file I/O use
@@ -21,6 +11,15 @@
 //! Independent small path operations and positional descriptor reads in a
 //! vector call are multiplexed. Cursor-based I/O and dependent mutations stay
 //! ordered.
+//!
+//! Build a directory tree with [`VfsiExt::tree_builder`]. It creates missing
+//! parents and batches independent entries. For a new root under an existing
+//! directory, select [`api::TreeBuildMode::Fresh`] to write directly.
+//! The builder and [`VfsiExt::build_tree`] default to
+//! [`api::TreeBuildMode::MergeStrict`]. This backend lacks atomic no-replace rename,
+//! so publishing a new file in `MergeStrict` or `MergeSkip` or a tree in atomic mode
+//! can fail with `Unsupported`. [`api::TreeBuildMode::Replace`] clears an
+//! existing root immediately and writes directly. Use a disposable root.
 //!
 //! SMB paths are Unicode. A `Path` containing non-UTF-8 bytes is rejected with
 //! `EILSEQ`; characters which are illegal in SMB names are reversibly mapped

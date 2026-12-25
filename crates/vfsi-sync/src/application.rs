@@ -760,7 +760,7 @@ pub(crate) fn read_backend<'a, F: crate::backend::VectorBackend + 'static>(
 // Keep low-level completion machinery private without leaking its historical
 // operation name through application errors. Preserve status, index, and path.
 #[doc(hidden)]
-pub fn public_write_error(error: vfsi_core::api::Error) -> vfsi_core::api::Error {
+pub fn public_write_error(error: vfsi_core::api::IoError) -> vfsi_core::api::IoError {
     if vfsi_core::internal::errors::operation(&(error)) == Some("vwrite_all_native")
         && let Some(path) =
             vfsi_core::internal::errors::path(&(error)).map(std::path::Path::to_path_buf)

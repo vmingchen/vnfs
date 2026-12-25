@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 #[cfg(feature = "test-faults")]
 use std::sync::Arc;
+use vfsi_sync::backend::DirectorySymlinkPolicy;
 use vfsi_sync::backend::{HandleBackend, VectorBackend};
 use vfsi_sync::test_support::borrow_writes;
 #[cfg(feature = "test-faults")]
@@ -1496,6 +1497,27 @@ fn symlinked_directories_work_for_mkdir_and_batched_listdir() {
         .and_then(|outcomes| vfsi_core::internal::collect_vec_result(Ok(outcomes), 1).map(|_| ()))
         .map_err(vfsi_core::IndexedError::into_cause)?;
 
+        let paths = [Path::new(&child), Path::new(&link), Path::new(&target)];
+        for (policy, expected) in [
+            (DirectorySymlinkPolicy::Follow, [true, true, true]),
+            (DirectorySymlinkPolicy::FollowParents, [true, false, true]),
+            (DirectorySymlinkPolicy::NoFollow, [false, false, true]),
+        ] {
+            let pages = fs.vlistdir_pages_impl(
+                &paths,
+                AttrMask::MODE,
+                vec![None, None, None],
+                1,
+                10,
+                policy,
+            )?;
+            assert_eq!(
+                pages.iter().map(Result::is_ok).collect::<Vec<_>>(),
+                expected,
+                "{policy:?}"
+            );
+        }
+
         let dirs = [Path::new(&link), Path::new(&target)];
         let mut listed = Vec::new();
         fs.vlistdirs_impl(&dirs, AttrMask::empty(), 0, false, &mut |entry, _dir| {
@@ -1565,8 +1587,14 @@ fn batched_symlink_resolution_preserves_transport_errors() {
                 injected,
             ));
             fs.set_fault_injector(fault.clone());
-            let actual =
-                fs.vlistdir_pages_impl(&dirs, AttrMask::MODE, vec![None, None], 1, 10, true);
+            let actual = fs.vlistdir_pages_impl(
+                &dirs,
+                AttrMask::MODE,
+                vec![None, None],
+                1,
+                10,
+                DirectorySymlinkPolicy::Follow,
+            );
             outcomes.push((expected, actual, fault.is_consumed()));
         }
     }
@@ -1632,7 +1660,7 @@ fn batched_symlink_resolution_recovers_after_a_transport_failure() {
         vec![None, None],
         1,
         10,
-        true,
+        DirectorySymlinkPolicy::Follow,
     );
     let resolutions = fault
         .visited()

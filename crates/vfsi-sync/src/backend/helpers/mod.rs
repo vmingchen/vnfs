@@ -1,7 +1,7 @@
 //! Shared native algorithms, grouped by operation family.
 //! Defaults call backend hooks rather than bypassing specialized overrides.
 
-use crate::backend::{HandleBackend, VectorBackend};
+use crate::backend::{DirectorySymlinkPolicy, HandleBackend, VectorBackend};
 use crate::*;
 
 use crate::backend::{bytes_to_path, metadata_mask, translate_open_flags};

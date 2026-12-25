@@ -1,5 +1,5 @@
 use crate::api::{
-    AsTarget, Attrs, CopyOptions, CreateDirOp, DirectoryListing, Error, IoResult, OpenOp,
+    AsTarget, Attrs, CopyOptions, CreateDirOp, DirectoryListing, IoError, IoResult, OpenOp,
     OpenOptions, SetAttrs, SetAttrsOp, VResult,
 };
 use std::path::Path;
@@ -535,16 +535,6 @@ pub trait VfsiExt: Vfsi {
         options: crate::api::ReadOptions,
     ) -> crate::EachResult<Vec<u8>> {
         reads::read_each(self, paths, options)
-    }
-
-    #[doc(hidden)]
-    #[deprecated(note = "use vread_each_with instead")]
-    fn vread_with_each(
-        &self,
-        paths: &[impl AsRef<Path>],
-        options: crate::api::ReadOptions,
-    ) -> crate::EachResult<Vec<u8>> {
-        self.vread_each_with(paths, options)
     }
 
     /// Read multiple complete files under a shared byte budget.
@@ -1188,7 +1178,7 @@ pub trait VfsiExt: Vfsi {
         root: impl AsRef<Path>,
         options: impl Into<crate::api::WalkOptions>,
         visitor: impl FnMut(&crate::api::WalkEvent) -> IoResult<crate::api::WalkControl>,
-        on_error: impl FnMut(&Path, usize, Error) -> IoResult<std::ops::ControlFlow<()>>,
+        on_error: impl FnMut(&Path, usize, IoError) -> IoResult<std::ops::ControlFlow<()>>,
     ) -> IoResult<crate::api::TraversalCompletion> {
         super::listdir::listdir_with_errors(self, root.as_ref(), options.into(), visitor, on_error)
     }
@@ -1384,16 +1374,6 @@ pub trait VfsiExt: Vfsi {
     ) -> crate::EachResult<Self::File> {
         let requests = Scratch::new(paths.len(), |i| options.request(paths[i].as_ref()));
         open_each(self, requests.as_slice())
-    }
-
-    #[doc(hidden)]
-    #[deprecated(note = "use vopen_each_with instead")]
-    fn vopen_with_each(
-        &self,
-        paths: &[impl AsRef<Path>],
-        options: OpenOptions,
-    ) -> crate::EachResult<Self::File> {
-        self.vopen_each_with(paths, options)
     }
 
     /// Open several files with the same flags and creation permissions.

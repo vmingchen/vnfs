@@ -1,21 +1,10 @@
 # vfsi-fsspec
 
-`vfsi-fsspec` is the backend-neutral buffering, batching, caching, callback,
-and transaction engine shared by the `nfs4fs` and `vsmbfs` distributions. Most
-users should install one of those protocol packages rather than this package
-directly.
-
-## Read buffering
-
-Use `cache_engine="native"` on Linux with direct NFS to compare Rust
-read-ahead, fixed headers, sliding byte windows, whole files, known parts,
-block retention, sparse range planning and listing storage
-with the default `"python"` engine. Python coordinates open files, vector
-dispatch, background workers, JSON encoding, source validation and recovery.
-The native persistent wrapper uses Rust for backing-file I/O and atomic index
-replacement. Its directory remains readable by the Python engine.
-See [nfs4fs buffering](../nfs4fs/README.md#file-buffering) for memory
-limits, bypass and counters.
+Give `fsspec` a list of paths and let the backend batch the work.
+`vfsi-fsspec` shares buffering, caching and transaction support between
+[nfs4fs](https://pypi.org/project/nfs4fs/) for NFS and
+[vsmbfs](https://pypi.org/project/vsmbfs/) for SMB. Install the package
+for your protocol to get this engine automatically.
 
 ## Batching files
 
@@ -33,6 +22,21 @@ range for every path. Results follow input order.
 ```python
 headers = fs.cat_ranges(paths, 0, 128, on_error="raise")
 ```
+
+## Read buffering
+
+Native buffering requires [development builds of both packages](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/README.md#local-development).
+With published `vfsi-fsspec` 0.1.24, omit `cache_engine`.
+
+On Linux with direct NFS, use `cache_engine="native"` to compare Rust
+read-ahead, fixed headers, sliding byte windows, whole files, known parts,
+block retention, sparse range planning and listing storage
+with the default `"python"` engine. Python coordinates open files, vector
+dispatch, background workers, JSON encoding, source validation and recovery.
+The native persistent wrapper uses Rust for backing-file I/O and atomic index
+replacement. Its directory remains readable by the Python engine.
+See [nfs4fs buffering](https://github.com/vmingchen/vnfs/blob/main/adapters/nfs4fs/README.md#file-buffering) for memory
+limits, bypass and counters.
 
 ## Read limits and transactions
 

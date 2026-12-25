@@ -122,6 +122,7 @@ run python3 scripts/test-ci-scripts.py
 run cargo test -p vfsi-core -p vfsi-sync -p vfsi-posix -p vfsi-cache \
   --features "vfsi-core/test-faults vfsi-sync/test-faults vfsi-sync/test-support vfsi-posix/test-faults"
 run cargo test -p vfsi-nfs --lib --all-features
+run cargo test -p vfsi-nfs --doc --all-features
 run cargo test -p vfsi-smb --lib
 run cargo test -p nfsv41-sys
 run ./scripts/test-libntirpc.sh

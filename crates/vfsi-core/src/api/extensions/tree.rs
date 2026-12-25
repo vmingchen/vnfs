@@ -1,5 +1,5 @@
 use crate::api::{
-    EachResult, Error, ErrorKind, IoResult, OpError, OpenOptions, ScalarExt, SetAttrs, Vfsi,
+    EachResult, ErrorKind, IoError, IoResult, OpError, OpenOptions, ScalarExt, SetAttrs, Vfsi,
     VfsiExt, WriteOp, WriteOptions,
 };
 use crate::internal::errors::{from_shared, share_op_cause, shared_source, suppress_interrupted};
@@ -154,7 +154,20 @@ impl<'a> TreeEntry<'a> {
     }
 }
 
-/// Destination policy for batch and streaming tree creation.
+/// Choose how to build a directory tree and handle existing files.
+///
+/// The default [`Self::MergeStrict`] reuses directories and reports file
+/// conflicts. Set the mode before adding entries to [`TreeBuilder`].
+///
+/// | Goal | Build mode |
+/// | --- | --- |
+/// | Write directly under a new root | [`Self::Fresh`] |
+/// | Make a new tree visible in one rename | [`Self::Atomic`] |
+/// | Discard the previous tree contents | [`Self::Replace`] |
+/// | Keep existing files and report conflicts | [`Self::MergeStrict`] |
+/// | Keep existing regular files and skip them successfully | [`Self::MergeSkip`] |
+/// | Replace regular files individually by rename | [`Self::MergeReplace`] |
+/// | Preserve existing file identities and hard links | [`Self::MergeOverwrite`] |
 ///
 /// [`Self::MergeStrict`] and [`Self::MergeSkip`] publish completed writes and
 /// copies using atomic no-replace rename or, on backends such as direct NFS
@@ -346,11 +359,11 @@ fn invalid_attrs(attrs: SetAttrs) -> bool {
     let op = attrs.with_target(());
     op.requested_len().is_some() || crate::internal::validate_setattrs(&op).is_err()
 }
-fn limit() -> Error {
-    Error::new(ErrorKind::InvalidInput, "tree creation limit exceeded")
+fn limit() -> IoError {
+    IoError::new(ErrorKind::InvalidInput, "tree creation limit exceeded")
 }
-fn invalid() -> Error {
-    Error::new(ErrorKind::InvalidInput, "invalid or duplicate tree entry")
+fn invalid() -> IoError {
+    IoError::new(ErrorKind::InvalidInput, "invalid or duplicate tree entry")
 }
 impl TreeOptions {
     fn validate(&self, path: &Path, fs: &(impl Vfsi + ?Sized)) -> IoResult<()> {
@@ -446,7 +459,7 @@ fn overwrite_checks(
         .into_iter()
         .map(|reply| match reply {
             Ok(attrs) if attrs.is_file() => Ok(true),
-            Ok(_) => Err(Error::new(
+            Ok(_) => Err(IoError::new(
                 ErrorKind::AlreadyExists,
                 "tree destination is not a regular file",
             )),
@@ -797,7 +810,7 @@ fn report_atomic_cancellation(results: &mut [crate::OpResult<()>]) {
         for outcome in results {
             if outcome.is_ok() {
                 *outcome = Err(OpError::failed(
-                    Error::other("atomic tree publication cancelled by another entry"),
+                    IoError::other("atomic tree publication cancelled by another entry"),
                     None,
                 ));
             }
@@ -814,8 +827,8 @@ struct Sink<'a, F: Vfsi + ?Sized> {
     offset: u64,
     failed: bool,
 }
-fn unfinished() -> Error {
-    Error::other("tree file write failed")
+fn unfinished() -> IoError {
+    IoError::other("tree file write failed")
 }
 impl<F: Vfsi + ?Sized> Drop for Sink<'_, F> {
     fn drop(&mut self) {

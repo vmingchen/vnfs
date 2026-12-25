@@ -960,7 +960,7 @@ impl<E: DescriptorIo> VectorBackend for WindowsBackend<E> {
         cursor: Option<DirPageCursor>,
         page_size: usize,
         _max_entries: usize,
-        follow_symlinks: bool,
+        symlinks: vfsi_sync::backend::DirectorySymlinkPolicy,
     ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         crate::directory::page(
             self.dirs.owner,
@@ -968,30 +968,9 @@ impl<E: DescriptorIo> VectorBackend for WindowsBackend<E> {
             masks,
             cursor,
             page_size,
-            follow_symlinks.into(),
-            || self.directory_file(dir, follow_symlinks.into()),
+            symlinks,
+            || self.directory_file(dir, symlinks),
         )
-    }
-    fn vlistdir_pages_with_policy_impl(
-        &mut self,
-        dirs: &[&Path],
-        masks: AttrMask,
-        cursors: Vec<Option<DirPageCursor>>,
-        page_size: usize,
-        _max_entries: usize,
-        policy: vfsi_sync::backend::DirectorySymlinkPolicy,
-    ) -> EachResult<BackendDirectoryPage> {
-        helpers::collect_directory_pages(dirs, cursors, page_size, |dir, cursor| {
-            crate::directory::page(
-                self.dirs.owner,
-                dir,
-                masks,
-                cursor,
-                page_size,
-                policy,
-                || self.directory_file(dir, policy),
-            )
-        })
     }
     fn visit_dir_impl(
         &mut self,

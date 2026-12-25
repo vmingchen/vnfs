@@ -29,7 +29,7 @@ impl<F: VectorBackend> FsClient<F> {
         }
         let symlinks = symlinks.into();
         let pages = super::namespace::namespace_results(
-            self.lock()?.vlistdir_pages_with_policy_impl(
+            self.lock()?.vlistdir_pages_impl(
                 paths,
                 fields | AttrMask::MODE,
                 cursors,

@@ -1,6 +1,6 @@
 //! Execution policies for the scalar directory visitor; all I/O uses Vfsi vectors.
 use super::{
-    AttrsOptions, ControlFlow, DirEntry, Error, IoResult, ListDirControl, ScalarExt,
+    AttrsOptions, ControlFlow, DirEntry, IoError, IoResult, ListDirControl, ScalarExt,
     TraversalCompletion, Vfsi, VfsiExt, WalkControl, WalkEvent, WalkEventKind,
 };
 use std::path::Path;
@@ -61,7 +61,7 @@ pub(super) fn listdir<F: Vfsi + ?Sized>(
     Ok(completions[0])
 }
 
-fn pruning_error(path: &Path) -> Error {
+fn pruning_error(path: &Path) -> IoError {
     crate::internal::errors::with_context(
         std::io::Error::from(std::io::ErrorKind::InvalidInput),
         "walk: SkipSiblings needs a depth-first walk, use with_enter_leave(true)",
@@ -69,7 +69,7 @@ fn pruning_error(path: &Path) -> Error {
     )
 }
 
-fn limit_error(path: &Path) -> Error {
+fn limit_error(path: &Path) -> IoError {
     crate::internal::errors::with_context(
         crate::internal::errors::file_too_large(),
         "listdir",
@@ -82,7 +82,7 @@ pub(super) fn listdir_with_errors<F: Vfsi + ?Sized>(
     root: &Path,
     presentation: super::WalkOptions,
     visitor: impl FnMut(&WalkEvent) -> IoResult<WalkControl>,
-    on_error: impl FnMut(&Path, usize, Error) -> IoResult<ControlFlow<()>>,
+    on_error: impl FnMut(&Path, usize, IoError) -> IoResult<ControlFlow<()>>,
 ) -> IoResult<TraversalCompletion> {
     buffered(fs, root, presentation, None, visitor, on_error)
 }
@@ -166,14 +166,14 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
     presentation: super::WalkOptions,
     mut order: Option<&mut Compare<'_>>,
     mut visitor: impl FnMut(&WalkEvent) -> IoResult<WalkControl>,
-    on_error: impl FnMut(&Path, usize, Error) -> IoResult<ControlFlow<()>>,
+    on_error: impl FnMut(&Path, usize, IoError) -> IoResult<ControlFlow<()>>,
 ) -> IoResult<TraversalCompletion> {
     let options = presentation.listing_options();
     let lifecycle = presentation.enter_leave();
     let include_root = lifecycle || presentation.include_root();
     let follow = presentation.follow_links();
     if !options.allow_symlink_components() && (follow || presentation.follow_root_links()) {
-        return Err(Error::new(
+        return Err(IoError::new(
             std::io::ErrorKind::InvalidInput,
             "link following conflicts with strict directory opens",
         ));
@@ -360,9 +360,9 @@ pub(super) fn buffered<F: Vfsi + ?Sized>(
                 if current.fs_obj_id() != Some(expected) {
                     return Err(crate::internal::errors::with_context(
                         #[cfg(not(windows))]
-                        Error::from_raw_os_error(libc::ESTALE),
+                        IoError::from_raw_os_error(libc::ESTALE),
                         #[cfg(windows)]
-                        Error::other("directory identity changed"),
+                        IoError::other("directory identity changed"),
                         "walk",
                         path,
                     ));

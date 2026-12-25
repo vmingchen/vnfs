@@ -498,7 +498,7 @@ mod tests {
                         vec![Some(stale), None],
                         1,
                         1,
-                        true,
+                        vfsi_sync::backend::DirectorySymlinkPolicy::Follow,
                     )
                     .unwrap();
                 assert_eq!(results.len(), 2);

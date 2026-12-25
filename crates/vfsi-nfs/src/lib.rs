@@ -1,13 +1,12 @@
 //! NFSv4.1 and NFSv4.2 backend for VFSI.
 //!
-//! Assemble a tree with [`VfsiExt::tree_builder`] and execute the plan with
-//! [`api::TreeBuilder::build`]. Select [`api::TreeBuildMode::Fresh`] to
-//! create an absent root under an existing parent without staging.
-//!
 //! Wrap a connected NFS backend in [`FsClient`] to use [`Vfsi`] and [`VfsiExt`].
 //! The [`api`] module provides portable requests, options, results, and errors.
 //!
-//! [`VfsiExt::tree_builder`] and [`VfsiExt::build_tree`] default to
+//! Build a directory tree with [`VfsiExt::tree_builder`]. It creates missing
+//! parents and batches independent entries. For a new root under an existing
+//! directory, select [`api::TreeBuildMode::Fresh`] to write directly.
+//! The builder and [`VfsiExt::build_tree`] default to
 //! [`api::TreeBuildMode::MergeStrict`]. This mode and `MergeSkip` publish
 //! completed writes and copies with hard links when the export permits them.
 //! On standard NFS, `Atomic` is unsupported and [`api::TreeBuildMode::Replace`]
@@ -18,7 +17,8 @@
 pub use vfsi_core::{ScalarExt, Vfsi, VfsiExt, api, native_status, transport_kind};
 pub use vfsi_sync::FsClient;
 
-#[cfg(all(doctest, feature = "ffi"))]
+// The README includes a Linux disk-cache example.
+#[cfg(all(doctest, feature = "cache", target_os = "linux"))]
 #[doc = include_str!("../README.md")]
 mod readme {}
 

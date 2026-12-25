@@ -25,8 +25,7 @@ use vfsi_core::{ERR_ACCES, ERR_NOENT};
 
 use vfsi_core::{
     AttrMask, Capabilities, ExtentPair, FileOperand, IndexedError, ReadOp, ReadOutput, SeekFrom,
-    VF_CAP_HARDLINKS, VF_CAP_LSTAT, VF_CAP_NON_UTF8_PATHS, VF_CAP_POSIX_METADATA,
-    VF_CAP_SERVER_COPY, VF_CAP_SYMLINKS, VfAttrs, VfOffset, VfType, WriteOp, WriteOutput,
+    VfAttrs, VfOffset, VfType, WriteOp, WriteOutput,
 };
 #[cfg(feature = "nfs-rpcsec-gss")]
 use vfsi_nfs::RpcsecGssProtection;
@@ -3854,12 +3853,12 @@ pub fn register(m: &Bound<'_, PyModule>, version: &str) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compound_stats_py, m)?)?;
     m.add_function(wrap_pyfunction!(rpc_stats_py, m)?)?;
     m.add("__version__", version)?;
-    m.add("CAP_SERVER_COPY", VF_CAP_SERVER_COPY)?;
-    m.add("CAP_POSIX_METADATA", VF_CAP_POSIX_METADATA)?;
-    m.add("CAP_SYMLINKS", VF_CAP_SYMLINKS)?;
-    m.add("CAP_HARDLINKS", VF_CAP_HARDLINKS)?;
-    m.add("CAP_NON_UTF8_PATHS", VF_CAP_NON_UTF8_PATHS)?;
-    m.add("CAP_LSTAT", VF_CAP_LSTAT)?;
+    m.add("CAP_SERVER_COPY", Capabilities::SERVER_COPY.bits())?;
+    m.add("CAP_POSIX_METADATA", Capabilities::POSIX_METADATA.bits())?;
+    m.add("CAP_SYMLINKS", Capabilities::SYMLINKS.bits())?;
+    m.add("CAP_HARDLINKS", Capabilities::HARDLINKS.bits())?;
+    m.add("CAP_NON_UTF8_PATHS", Capabilities::NON_UTF8_PATHS.bits())?;
+    m.add("CAP_LSTAT", Capabilities::LSTAT.bits())?;
     m.add("ERR_UNSUPPORTED", LEGACY_ERROR_UNSUPPORTED)?;
     Ok(())
 }
@@ -4120,6 +4119,26 @@ mod error_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_capability_bits_remain_compatible() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "_test").unwrap();
+            register(&module, "test").unwrap();
+            for (name, bits) in [
+                ("CAP_SERVER_COPY", 1),
+                ("CAP_POSIX_METADATA", 2),
+                ("CAP_SYMLINKS", 4),
+                ("CAP_HARDLINKS", 8),
+                ("CAP_NON_UTF8_PATHS", 16),
+                ("CAP_LSTAT", 32),
+            ] {
+                let value = module.getattr(name).unwrap().extract::<u64>().unwrap();
+                assert_eq!(value, bits, "{name}");
+            }
+        });
+    }
 
     #[test]
     #[ignore = "manual paired directory-sort performance control"]

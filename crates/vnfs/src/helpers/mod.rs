@@ -1,6 +1,6 @@
 //! Create directory trees, copy or move files, and summarize directory contents.
 //!
-//! For planned or streamed trees, see [tree creation](../directory/index.html#creating-a-tree).
+//! For planned or streamed trees, see [Build a directory tree](../directory/index.html#build-a-directory-tree).
 //! Use [`copy_items`] or [`move_items`]
 //! to transfer existing paths, and [`tree_stats`] to count files and bytes.
 //! These helpers batch independent operations where possible. An error can

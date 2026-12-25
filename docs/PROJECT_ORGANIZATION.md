@@ -72,7 +72,7 @@ The canonical repository is organized by architectural responsibility:
 crates/
   vnfs/                 published NFS-focused application API
   vfsi-core/            shared operations, types, errors, paths, capabilities
-  vfsi-cache/           optional Linux sparse read cache for positional reads
+  vfsi-cache/           Linux read buffers, range planning and sparse disk caching
   vfsi-sync/            scalar and vectorized synchronous interfaces
   vfsi-nfs/             NFSv4.1 and NFSv4.2 backend
   vfsi-smb/             optional SMB2 and SMB3 backend
@@ -148,6 +148,7 @@ vfsi-core -> vfsi-cache -> vfsi-nfs (optional cache feature on Linux)
 vfsi-core -> vfsi-sync -> vfsi-nfs -> vnfs
                        -> vfsi-smb
                        -> vfsi-posix -> vfsi-uring
+                       -> vfsi-windows -> vfsi-ioring
 
 vfsi-nfs + vfsi-posix + vfsi-smb ---> vfsi-c
 vfsi-python ----------------------> nfs4fs / vsmb (native bindings)
@@ -254,7 +255,7 @@ from the canonical repository. Package tags are namespace-qualified, using
 
 Release Rust packages in manifest dependency order, including `nfsv41-sys`
 before its NFS consumers and the separately maintained `libntirpc-sys` before
-updating its VFSI consumers. The main layering is `vfsi-core`, `vfsi-sync`,
+updating its VFSI consumers. The main layering is `vfsi-core`, then `vfsi-sync` and `vfsi-cache`,
 selected backends, `vnfs`, then `vfsi-c`; manifests, not this summary, determine
 the exact graph. Python packages are released in dependency order:
 `vfsi-fsspec`, `nfs4fs` and `vsmb`, then

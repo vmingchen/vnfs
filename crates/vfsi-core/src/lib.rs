@@ -1,12 +1,9 @@
 //! Protocol-neutral vectorized filesystem contracts for the VFSI workspace.
 //!
-//! Assemble a tree with [`VfsiExt::tree_builder`] and execute the plan with
-//! [`api::TreeBuilder::build`]. Select [`api::TreeBuildMode::Fresh`] to
-//! create an absent root under an existing parent without staging.
-//!
 //! [`Vfsi`] provides native vector execution. [`VfsiExt`] adds batch helpers
 //! and traversal. Use [`VfsiExt::build_tree`] to batch [`TreeEntry`] values or
-//! [`VfsiExt::tree_builder`] to stream a tree. [`TreeBuildMode`] controls publication.
+//! [`VfsiExt::tree_builder`] to add entries incrementally. [`TreeBuildMode`] controls how
+//! the builder handles existing files and directories.
 //! Import [`ScalarExt`] explicitly for single-file operations.
 //! Portable requests, results, options, and imports live in [`api`].
 //! No filesystem backend, RPC library, or async runtime is required.
@@ -28,6 +25,8 @@
 mod flags;
 mod error;
 mod outcome;
+/// The standard I/O error returned by individual filesystem operations.
+pub use std::io::Error as IoError;
 /// An I/O result for scalar calls and rejection before vector dispatch.
 pub type IoResult<T> = std::io::Result<T>;
 

@@ -9,16 +9,18 @@ use vnfs::directory::ListDirOptions;
 use vnfs::helpers::{TransferOptions, copy_items, tree_stats};
 use vnfs::nfs::Nfs;
 
-let fs = Nfs::connect("server.example.com")?;
-let options = TransferOptions::new()
-    .with_batch_size(NonZeroUsize::new(16).unwrap())
-    .with_chunk_size(NonZeroUsize::new(256 * 1024).unwrap());
-let sources = ["/input/images", "/input/config"];
-let result = copy_items(&fs, &sources, "/output", options)?;
-println!("copied {} files", result.files_copied);
-let stats = tree_stats(&fs, "/output", ListDirOptions::new())?;
-println!("{} files, {} logical bytes", stats.files, stats.file_bytes);
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let fs = Nfs::connect("server.example.com")?;
+    let options = TransferOptions::new()
+        .with_batch_size(NonZeroUsize::new(16).unwrap())
+        .with_chunk_size(NonZeroUsize::new(256 * 1024).unwrap());
+    let sources = ["/input/images", "/input/config"];
+    let result = copy_items(&fs, &sources, "/output", options)?;
+    println!("copied {} files", result.files_copied);
+    let stats = tree_stats(&fs, "/output", ListDirOptions::new())?;
+    println!("{} files, {} logical bytes", stats.files, stats.file_bytes);
+    Ok(())
+}
 ```
 
 `copy_items` accepts mixed file/directory roots and defaults to placing their
@@ -117,15 +119,17 @@ Use one session to inspect the mount and query metadata for a mapped path.
 use vnfs::directory::{Attributes, AttrsOptions};
 use vnfs::helpers::ResolvePath;
 use vnfs::nfs::mount::NfsMountSession;
-use vnfs::{ScalarExt, VfsiExt};
+use vnfs::ScalarExt;
 
-let session = NfsMountSession::from_mount("/mnt/nfs/project")?;
-let path = session.map("/mnt/nfs/project/README", ResolvePath::Follow)?;
-let options = AttrsOptions::follow(Attributes::MODE | Attributes::SIZE);
-let attrs = session.fs().attrs_with(path, options)?;
-println!("size: {:?}", attrs.len());
-println!("NFS server: {}", session.mount().host());
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let session = NfsMountSession::from_mount("/mnt/nfs/project")?;
+    let path = session.map("/mnt/nfs/project/README", ResolvePath::Follow)?;
+    let options = AttrsOptions::follow(Attributes::MODE | Attributes::SIZE);
+    let attrs = session.fs().attrs_with(path, options)?;
+    println!("size: {:?}", attrs.len());
+    println!("NFS server: {}", session.mount().host());
+    Ok(())
+}
 ```
 
 ## Choose directory traversal order
@@ -156,11 +160,13 @@ use vnfs::files::StreamOptions;
 use vnfs::helpers::{ResolvePath, copy_to_writer};
 use vnfs::nfs::mount::NfsMountSession;
 
-let session = NfsMountSession::from_mount("/mnt/data")?;
-let source = session.map("/mnt/data/input", ResolvePath::Follow)?;
-let mut output = std::fs::File::create("output")?;
-copy_to_writer(session.fs(), source, &mut output, StreamOptions::new())?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let session = NfsMountSession::from_mount("/mnt/data")?;
+    let source = session.map("/mnt/data/input", ResolvePath::Follow)?;
+    let mut output = std::fs::File::create("output")?;
+    copy_to_writer(session.fs(), source, &mut output, StreamOptions::new())?;
+    Ok(())
+}
 ```
 
 For multiple destinations, `helpers::copy_to_writers` streams files in input
@@ -185,10 +191,12 @@ Keep both namespaces stable during the copy.
 use vnfs::helpers::copy_files_between;
 use vnfs::nfs::Nfs;
 
-let source = Nfs::connect("source.example.com")?;
-let destination = Nfs::connect("archive.example.com")?;
-let pairs = [("reports/a", "backup/a"), ("reports/b", "backup/b")];
-let summary = copy_files_between(&source, &destination, &pairs)?;
-println!("Copied {} files", summary.files_copied);
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let source = Nfs::connect("source.example.com")?;
+    let destination = Nfs::connect("archive.example.com")?;
+    let pairs = [("reports/a", "backup/a"), ("reports/b", "backup/b")];
+    let summary = copy_files_between(&source, &destination, &pairs)?;
+    println!("Copied {} files", summary.files_copied);
+    Ok(())
+}
 ```

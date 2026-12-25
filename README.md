@@ -47,7 +47,7 @@ COMPOUND. The batch takes one network round trip after connection setup.
 See the [nfs4fs guide](adapters/nfs4fs/) and [vsmbfs guide](adapters/vsmbfs/)
 for installation and configuration.
 
-In the [Rust API on main](crates/vnfs/README.md), pass known paths together
+In the [Rust API](crates/vnfs/README.md), pass known paths together
 to let the client batch whole-file reads. Use `vread_each` to keep successful
 reads when another file is missing. Import `vnfs::ScalarExt` explicitly for
 single-file calls such as `read`.
@@ -66,14 +66,50 @@ round-trip latency, it used **81 vs. 4,668 RPCs** and took **157 ms vs. 5.75 s**
 compared with the same binary over a kernel NFS mount. The kernel was faster
 on a single flat directory.
 
-## Create a directory tree
+## Build a directory tree
 
-Use `fs.tree_builder(root)` to plan files, readers and copies, then
-call `build()` once. Use `add_stream` to consume a short-lived reader or
-`add_writer` to generate bytes. Both run immediately. Pass a complete
-manifest to `fs.build_tree`. For new trees
-on direct NFS, select `TreeBuildMode::Fresh`. See [tree creation and publication modes](crates/vnfs/src/guides/create_tree.md).
-The [experimental NFS extensions](docs/NFS_EXTENSIONS.md) include guarded tree publication with the test server.
+Describe the layout once and let `TreeBuilder` create missing directories
+and batch independent operations. Here, adding `docs/title` creates
+`report/docs` automatically. Only the empty `images` directory needs its
+own entry.
+
+```rust
+use vnfs::directory::TreeBuildMode;
+use vnfs::prelude::*;
+
+fn report(fs: &impl VfsiExt) -> VResult<()> {
+    fs.tree_builder("report")
+        .with_mode(TreeBuildMode::Fresh)
+        .add_file("docs/title", b"Summary")
+        .add_directory("images")
+        .build()
+}
+```
+
+This example queues the work until `build()`. Use `add_copy(destination, source)`
+to include an existing file or `add_reader` to read data at build time.
+For a short-lived input, `add_stream` consumes the reader immediately.
+Likewise, `add_writer` runs its callback immediately. Already have a list
+of entries? Pass it to `fs.build_tree`.
+
+### Choose a build mode
+
+Set the mode with `.with_mode(...)` before adding entries. The example uses
+`Fresh` because it builds a new report under an existing directory.
+
+| Goal | `TreeBuildMode` | What readers see |
+| --- | --- | --- |
+| Add files without replacing any | `MergeStrict` (default) | Each completed file appears separately. An existing file causes an error. |
+| Fill gaps | `MergeSkip` | Existing regular files stay untouched and count as successes. |
+| Update files one at a time | `MergeReplace` | Each old file stays visible until its replacement is ready. |
+| Preserve hard links | `MergeOverwrite` | Writes change the existing file in place. Partial data can be visible. |
+| Build a new tree directly | `Fresh` | The root must be absent under an existing parent. Files appear as work proceeds. |
+| Show a new tree all at once | `Atomic` | The root must be absent. One rename makes the finished tree visible. |
+| Replace the whole tree | `Replace` | Backends with directory exchange swap trees atomically. Others clear the root first and can leave partial output. |
+
+On standard NFS, `MergeStrict` and `MergeSkip` need hard links for writes
+and copies. `Atomic` requires the experimental [RENAME2 extension](https://github.com/vmingchen/vnfs/blob/main/docs/NFS_EXTENSIONS.md).
+See the [tree guide](crates/vnfs/src/guides/create_tree.md) for examples, backend support and recovery.
 
 ## Libraries and ports
 

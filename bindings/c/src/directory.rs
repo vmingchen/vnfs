@@ -243,7 +243,12 @@ unsafe fn cursor_snapshot<const IDS: bool>(
                 // SAFETY: preflight checked unique ownership; the input slot is now null.
                 unsafe { Box::from_raw(raw) }.state.take()
             };
-            pending.push_back((index, state, raw.is_null()));
+            let policy = if raw.is_null() {
+                vfsi_sync::backend::DirectorySymlinkPolicy::Follow
+            } else {
+                vfsi_sync::backend::DirectorySymlinkPolicy::NoFollow
+            };
+            pending.push_back((index, state, policy));
         }
         // Ordinary cursor users retain the compact Row layout; allocate IDs
         // separately only when the caller requested scoped identities.
@@ -258,11 +263,11 @@ unsafe fn cursor_snapshot<const IDS: bool>(
             let mut budget = ListingBudget::new(options);
             let mut indices = Vec::with_capacity(width.min(count));
             let mut refs = Vec::with_capacity(width.min(count));
-            while let Some(&(_, _, follow)) = pending.front() {
+            while let Some(&(_, _, policy)) = pending.front() {
                 indices.clear();
                 refs.clear();
                 let mut states = Vec::with_capacity(width.min(pending.len()));
-                while states.len() < width && pending.front().is_some_and(|(_, _, p)| *p == follow)
+                while states.len() < width && pending.front().is_some_and(|(_, _, p)| *p == policy)
                 {
                     let (index, state, _) = pending.pop_front().expect("pending front exists");
                     indices.push(index);
@@ -272,7 +277,7 @@ unsafe fn cursor_snapshot<const IDS: bool>(
                 let probe = budget.probe();
                 let page_size = probe.clamp(1, 256);
                 let pages = vfsi_sync::internal::collect_vec_result(
-                    backend.vlistdir_pages_impl(&refs, fields, states, page_size, probe, follow),
+                    backend.vlistdir_pages_impl(&refs, fields, states, page_size, probe, policy),
                     refs.len(),
                 )
                 .map_err(vfsi_core::IndexedError::into_cause)?;
@@ -316,7 +321,7 @@ unsafe fn cursor_snapshot<const IDS: bool>(
                         });
                     }
                     if let Some(next) = next {
-                        pending.push_back((index, Some(next), follow));
+                        pending.push_back((index, Some(next), policy));
                     }
                 }
             }

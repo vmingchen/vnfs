@@ -1,6 +1,7 @@
 # vsmbfs
 
-`vsmbfs` is the fsspec adapter for the low-level `vsmb` vector SMB2/3 client.
+Read a batch of files from an SMB share with one `fs.cat(paths)` call.
+`vsmbfs` brings the `vsmb` client to Python libraries that use `fsspec`.
 
 ```sh
 python -m pip install vsmbfs
