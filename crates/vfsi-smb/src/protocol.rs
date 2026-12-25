@@ -577,12 +577,16 @@ pub(super) fn finish_read_result(
     structural_error: Option<std::io::Error>,
     offset: u64,
     requested: usize,
-) -> OpResult<Vec<u8>> {
+    size: u64,
+) -> OpResult<(Vec<u8>, bool)> {
     let close = finish_cleanup(close, structural_error);
+    let result = result.map(|data| {
+        let eof = crate::io::read_eof(offset, requested, data.len(), size);
+        (data, eof)
+    });
     match (result, close) {
-        (Ok(data), Ok(())) => Ok(data),
-        (Ok(data), Err(error)) => {
-            let eof = requested > 0 && data.len() < requested;
+        (Ok(read), Ok(())) => Ok(read),
+        (Ok((data, eof)), Err(error)) => {
             let progress = Some(IoProgress::Read(vfsi_core::api::ReadOutput::owned(
                 offset, data, eof,
             )));
@@ -602,7 +606,7 @@ pub(super) async fn concurrent_compound_read(
     create: CreateRequest,
     offset: u64,
     length: usize,
-) -> CompoundOutcome<Vec<u8>, OpError> {
+) -> CompoundOutcome<(Vec<u8>, bool), OpError> {
     let mut deferred_close = None;
     let result = concurrent_compound_read_inner(
         connection,
@@ -626,7 +630,7 @@ pub(super) async fn concurrent_compound_read_inner(
     offset: u64,
     length: usize,
     deferred_close: &mut Option<CloseState>,
-) -> OpResult<Vec<u8>> {
+) -> OpResult<(Vec<u8>, bool)> {
     let tree_id = tree.tree_id;
     let read = ReadRequest {
         padding: 0x50,
@@ -653,6 +657,7 @@ pub(super) async fn concurrent_compound_read_inner(
         .execute_compound(&operations)
         .await
         .map_err(request_wire_error)?;
+    let mut size = 0;
     let OpenCompoundResponseState {
         file_id,
         operation_responses,
@@ -662,7 +667,11 @@ pub(super) async fn concurrent_compound_read_inner(
     } = decode_open_compound_responses(
         responses,
         operations.len(),
-        compound_file_id,
+        |frame| {
+            let opened = compound_create(frame)?;
+            size = opened.end_of_file;
+            Ok(opened.file_id)
+        },
         compound_close_status,
         smb_error,
         || tree.retire(),
@@ -684,6 +693,7 @@ pub(super) async fn concurrent_compound_read_inner(
         cardinality_error,
         offset,
         length,
+        size,
     )
 }
 

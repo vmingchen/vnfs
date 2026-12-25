@@ -50,23 +50,6 @@ def worker(kind, directory, server, minor):
         fs = fsspec.filesystem("file", skip_instance_cache=True)
     setup = time.perf_counter_ns() - start
 
-    print(
-        json.dumps(
-            dict(
-                setup_ns=setup,
-                hashes=(
-                    [
-                        hashlib.sha256(Path(m.__file__).read_bytes()).hexdigest()
-                        for m in (nfs4fs._native, vfsi_fsspec._fs)
-                    ]
-                    if native
-                    else []
-                ),
-            )
-        ),
-        flush=True,
-    )
-
     def path(k):
         return "/" + k if native else str(mount / k)
 
@@ -132,17 +115,34 @@ def worker(kind, directory, server, minor):
             return many(ORDER[:8]) + many(ORDER[8:])
         return many(KEYS)
 
-    if read("identity") != mount.name.encode():
-        raise ValueError("wrong export")
-    expected = dict(
-        small=list(DATA.values()),
-        training=[DATA[k] for k in ORDER],
-        stream=BIG,
-        ranges=[BIG[i : i + 1024] for i in OFFSETS],
-        parquet={"id": list(range(60, 64))},
-        mixed=(list(DATA.values()), BIG),
-    )
     try:
+        print(
+            json.dumps(
+                dict(
+                    setup_ns=setup,
+                    hashes=(
+                        [
+                            hashlib.sha256(Path(m.__file__).read_bytes()).hexdigest()
+                            for m in (nfs4fs._native, vfsi_fsspec._fs)
+                        ]
+                        if native
+                        else []
+                    ),
+                )
+            ),
+            flush=True,
+        )
+
+        if read("identity") != mount.name.encode():
+            raise ValueError("wrong export")
+        expected = dict(
+            small=list(DATA.values()),
+            training=[DATA[k] for k in ORDER],
+            stream=BIG,
+            ranges=[BIG[i : i + 1024] for i in OFFSETS],
+            parquet={"id": list(range(60, 64))},
+            mixed=(list(DATA.values()), BIG),
+        )
         for line in sys.stdin:
             case, i = json.loads(line)
             if native:
@@ -247,7 +247,9 @@ def main():
                     text=True,
                 )
             )
-            stack.callback(proc.stdin.close)
+            # On exceptional exit (including a shutdown timeout), stop
+            # live workers before Popen.__exit__ waits for them.
+            stack.callback(proc.kill)
             print(
                 json.dumps(
                     dict(

@@ -700,8 +700,8 @@ fn cleanup_errors_preserve_read_data_and_completion_certainty() {
         } else {
             vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Smb(0xc000_0022))
         };
-        let error =
-            finish_read_result(Ok(data), Err(wire_failure(cause, None)), None, 7, 4).unwrap_err();
+        let error = finish_read_result(Ok(data), Err(wire_failure(cause, None)), None, 7, 4, 10)
+            .unwrap_err();
         assert_eq!(
             error.state(),
             if transport {
@@ -728,6 +728,7 @@ fn cleanup_errors_preserve_read_data_and_completion_certainty() {
         None,
         4,
         9,
+        4,
     )
     .unwrap_err();
     let Some(IoProgress::Read(prefix)) = error.progress() else {
@@ -751,6 +752,7 @@ fn cleanup_errors_preserve_read_data_and_completion_certainty() {
         )),
         None,
         0,
+        2,
         2,
     )
     .unwrap_err();
@@ -913,13 +915,15 @@ fn truncated_compound_keeps_validated_read_bytes_while_reporting_structure_error
     else {
         panic!("READ payload missing");
     };
-    let error = finish_read_result(Ok(data), Ok(()), decoded.cardinality_error, 9, 4).unwrap_err();
+    let error =
+        finish_read_result(Ok(data), Ok(()), decoded.cardinality_error, 9, 4, 20).unwrap_err();
     assert_eq!(error.state(), FailureState::Unknown);
     assert!(vfsi_core::transport_kind(error.cause()).is_some());
     let Some(IoProgress::Read(prefix)) = error.progress() else {
         panic!("confirmed bytes lost")
     };
     assert_eq!(prefix.offset(), 9);
+    assert!(!prefix.eof());
     assert_eq!(prefix.data().unwrap(), &[1, 2, 3]);
 }
 

@@ -1151,7 +1151,7 @@ impl SmbVecFs {
                 )
                 .await
                 .map_err(after_prior_dispatch)?;
-                let eof = crate::io::descriptor_eof(offset, read.length, data.len(), size);
+                let eof = crate::io::read_eof(offset, read.length, data.len(), size);
                 Ok(ReadOutput {
                     file: read.file.clone(),
                     offset,
@@ -1261,14 +1261,14 @@ impl SmbVecFs {
                             }
                         })
                 }
-                result => result.map(|data| {
+                result => result.map(|(data, eof)| {
                     let VfOffset::At(offset) = read.offset else {
                         unreachable!()
                     };
                     ReadOutput {
                         file: read.file.clone(),
                         offset,
-                        eof: data.len() < read.length,
+                        eof,
                         data,
                     }
                 }),

@@ -409,8 +409,7 @@ fn check_reused_dirs(
         return;
     }
     let options = crate::api::AttrsOptions::nofollow(crate::api::Attributes::MODE);
-    let checks =
-        crate::internal::vec_result_slots(fs.vattrs_each(&existing, options), existing.len());
+    let checks = ownership_slots(fs.vattrs_each(&existing, options), existing.len());
     let conflicts = outcomes
         .iter_mut()
         .filter(|result| result.as_ref().is_err_and(already_exists));
@@ -442,7 +441,7 @@ fn overwrite_checks(
     paths: &[PathBuf],
 ) -> impl Iterator<Item = IoResult<bool>> {
     let options = crate::api::AttrsOptions::nofollow(crate::api::Attributes::MODE);
-    crate::internal::vec_result_slots(fs.vattrs_each(paths, options), paths.len())
+    ownership_slots(fs.vattrs_each(paths, options), paths.len())
         .into_iter()
         .map(|reply| match reply {
             Ok(attrs) if attrs.is_file() => Ok(true),
@@ -693,8 +692,7 @@ fn execute<'a, F: Vfsi + ?Sized>(
                     crate::api::CreateDirOp::new(path, if private { 0o700 } else { 0o777 })
                 })
                 .collect::<Vec<_>>();
-            let mut outcomes =
-                crate::internal::vec_result_slots(fs.vmkdir_ops_each(&ops), paths.len());
+            let mut outcomes = ownership_slots(fs.vmkdir_ops_each(&ops), paths.len());
             if budget.mode != TreeBuildMode::Fresh || started.is_some() {
                 check_reused_dirs(fs, &paths, &mut outcomes);
             }
@@ -880,4 +878,11 @@ impl<F: Vfsi + ?Sized> Write for Sink<'_, F> {
             Ok(())
         }
     }
+}
+
+fn ownership_slots<T>(result: crate::EachResult<T>, expected: usize) -> Vec<crate::OpResult<T>> {
+    crate::internal::vec_result_slots(
+        crate::internal::ownership_results(result, expected),
+        expected,
+    )
 }

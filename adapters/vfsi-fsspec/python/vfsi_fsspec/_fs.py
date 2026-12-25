@@ -37,10 +37,10 @@ from fsspec import caching as fsspec_caching
 from fsspec import compression as fsspec_compression
 from fsspec.caching import (
     AllBytes,
-    FirstChunkCache,
     BaseCache,
     BlockCache,
     BytesCache,
+    FirstChunkCache,
     KnownPartsOfAFile,
     ReadAheadCache,
     caches,
@@ -53,13 +53,13 @@ from fsspec.transaction import Transaction
 from fsspec.utils import seek_delimiter
 
 from ._caching import (
-    _clip_read_prefix,
-    _prepend_read_prefix,
-    _read_blocks,
-    _NativeBackgroundBlocks,
     _BACKGROUND_PREFETCH,
+    _clip_read_prefix,
+    _NativeBackgroundBlocks,
     _Nfs4BackgroundCache,
     _Nfs4MMapCache,
+    _prepend_read_prefix,
+    _read_blocks,
 )
 
 __all__ = ["VfsiFile", "VfsiFileSystem"]

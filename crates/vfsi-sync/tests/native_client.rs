@@ -7581,10 +7581,8 @@ fn link_results_keep_siblings_and_strict_helpers_dispatch_once() {
             }
             let results = results.unwrap();
             assert_eq!(results.len(), 3);
-            if shape != 2 {
-                assert!(results[0].is_ok());
-            }
             if shape == 0 || shape == 3 {
+                assert!(results[0].is_ok());
                 assert!(results[2].is_ok());
                 let error = results[1].as_ref().unwrap_err();
                 assert_eq!(
@@ -7602,8 +7600,7 @@ fn link_results_keep_siblings_and_strict_helpers_dispatch_once() {
                 let _: &std::io::Error = error.cause();
                 assert!(error.progress().is_none());
             } else {
-                let start = usize::from(shape == 1);
-                assert!(results[start..].iter().all(|result| result.as_ref().unwrap_err().state() == FailureState::Unknown));
+                assert!(results.iter().all(|result| result.as_ref().unwrap_err().state() == FailureState::Unknown));
             }
         }
     }
@@ -7869,11 +7866,8 @@ fn rename_results_preserve_siblings_validate_shape_and_dispatch_once() {
             );
             assert!(error.progress().is_none());
         } else {
-            if shape == 1 {
-                assert!(results[0].is_ok());
-            }
             assert!(
-                results[usize::from(shape == 1)..]
+                results
                     .iter()
                     .all(|result| result.as_ref().unwrap_err().state() == FailureState::Unknown)
             );
@@ -7973,11 +7967,8 @@ fn copy_results_preserve_siblings_validate_shape_and_dispatch_once() {
                 libc::EACCES
             );
         } else {
-            if shape == 1 {
-                assert!(results[0].is_ok());
-            }
             assert!(
-                results[usize::from(shape == 1)..]
+                results
                     .iter()
                     .all(|result| result.as_ref().unwrap_err().state() == FailureState::Unknown)
             );
@@ -8239,15 +8230,7 @@ fn directory_open_results_validate_owned_resources_and_preserve_known_siblings()
         assert_eq!(results.len(), 3);
         match shape {
             0 => assert!(results.iter().all(Result::is_ok)),
-            1 => {
-                assert!(results[0].is_ok());
-                assert!(
-                    results[1..]
-                        .iter()
-                        .all(|r| r.as_ref().unwrap_err().state() == FailureState::Unknown)
-                );
-            }
-            2 => assert!(
+            1 | 2 => assert!(
                 results
                     .iter()
                     .all(|r| r.as_ref().unwrap_err().state() == FailureState::Unknown)

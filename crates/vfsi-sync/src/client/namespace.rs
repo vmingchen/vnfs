@@ -31,7 +31,7 @@ impl<F: VectorBackend> FsClient<F> {
                 )
             })
             .collect();
-        namespace_results(
+        ownership_results(
             self.lock()?.vrename_with_options_impl(&requests, options),
             &paths,
             "vrename",
@@ -84,7 +84,7 @@ impl<F: VectorBackend> FsClient<F> {
         }
         let targets: Vec<_> = pairs.iter().map(|(target, _)| target.as_ref()).collect();
         let links: Vec<_> = pairs.iter().map(|(_, link)| link.as_ref()).collect();
-        namespace_results(
+        ownership_results(
             self.lock()?.vsymlink_impl(&targets, &links),
             &links,
             "vsymlink",
@@ -118,7 +118,7 @@ impl<F: VectorBackend> FsClient<F> {
         }
         let sources: Vec<_> = pairs.iter().map(|(source, _)| source.as_ref()).collect();
         let links: Vec<_> = pairs.iter().map(|(_, link)| link.as_ref()).collect();
-        namespace_results(
+        ownership_results(
             self.lock()?.vhardlink_impl(&sources, &links),
             &links,
             "vhardlink",
@@ -158,7 +158,10 @@ impl<F: VectorBackend> FsClient<F> {
         }
         let paths: Vec<_> = extents.iter().map(|pair| pair.dst_path.as_path()).collect();
         dispatch_namespace(&paths, "vcopy", rejected, || {
-            self.lock()?.vcopy_impl(&extents, options)
+            vfsi_core::internal::ownership_results(
+                self.lock()?.vcopy_impl(&extents, options),
+                paths.len(),
+            )
         })
     }
 }
@@ -197,6 +200,18 @@ pub(super) fn dispatch_namespace_slots(
         results.into_iter(),
         rejected,
     ))
+}
+
+pub(super) fn ownership_results<T>(
+    result: vfsi_core::EachResult<T>,
+    paths: &[&Path],
+    operation: &'static str,
+) -> vfsi_core::EachResult<T> {
+    namespace_results(
+        vfsi_core::internal::ownership_results(result, paths.len()),
+        paths,
+        operation,
+    )
 }
 
 // COPY can confirm a written prefix. Other namespace and metadata operations

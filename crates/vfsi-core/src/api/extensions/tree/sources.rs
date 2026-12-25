@@ -1,7 +1,7 @@
 //! Single-use sources for the tree planner and incremental writer.
 use super::*;
 use crate::api::{CopyOptions, FailureState, IoProgress, OpResult};
-use crate::internal::{errors::invalid_reply, vec_result_slots};
+use crate::internal::errors::invalid_reply;
 
 // Compare namespace-relative names too: rooted clients can interpret "/x" and
 // "x" identically. Backend-specific aliases still require stable caller inputs.
@@ -130,7 +130,7 @@ pub(super) fn preflight(
     let options = crate::api::AttrsOptions::nofollow(crate::api::Attributes::stat());
     for batch in sources.chunks(budget.batch) {
         let paths = batch.iter().map(|&(_, p)| p).collect::<Vec<_>>();
-        let replies = vec_result_slots(fs.vattrs_each(&paths, options), paths.len());
+        let replies = ownership_slots(fs.vattrs_each(&paths, options), paths.len());
         for (&(i, _), reply) in batch.iter().zip(replies) {
             match reply.map_err(OpError::into_cause).and_then(regular_len) {
                 Ok(len) => {
@@ -147,7 +147,7 @@ pub(super) fn preflight(
 }
 
 fn one<T>(result: EachResult<T>) -> OpResult<T> {
-    vec_result_slots(result, 1).pop().unwrap()
+    ownership_slots(result, 1).pop().unwrap()
 }
 
 pub(super) fn stream(
@@ -304,6 +304,8 @@ pub(super) fn copy_batch(
         && fs
             .capabilities()
             .is_ok_and(|c| c.contains(crate::Capabilities::EXCLUSIVE_COPY));
+    // Existing overwrite targets precede newly reserved paths in ready.
+    let existing = ready.len();
     let mut cleanup = Vec::new();
     if !exclusive && !candidates.is_empty() {
         let opts = OpenOptions::new()
@@ -311,7 +313,7 @@ pub(super) fn copy_batch(
             .with_create_new(true)
             .with_mode(0o600);
         let paths = candidates.iter().map(|&j| &temps[j]).collect::<Vec<_>>();
-        let opened = vec_result_slots(fs.vopen_each_with(&paths, opts), paths.len());
+        let opened = ownership_slots(fs.vopen_each_with(&paths, opts), paths.len());
         let mut handles = Vec::new();
         let mut owned = Vec::new();
         for (j, r) in candidates.drain(..).zip(opened) {
@@ -324,14 +326,14 @@ pub(super) fn copy_batch(
             }
         }
         if !handles.is_empty() {
-            let closes = vec_result_slots(fs.vclose_each(&mut handles), handles.len());
+            let closes = ownership_slots(fs.vclose_each(&mut handles), handles.len());
             drop(handles);
             for (j, r) in owned.into_iter().zip(closes) {
                 match r {
                     Ok(()) => ready.push(j),
                     Err(e) => {
                         cleanup.push(&temps[j]);
-                        results[batch[j].i] = Err(e);
+                        results[batch[j].i] = Err(finish::after_creation(e));
                     }
                 }
             }
@@ -346,18 +348,22 @@ pub(super) fn copy_batch(
             .iter()
             .map(|&j| (&batch[j].source, &temps[j]))
             .collect::<Vec<_>>();
-        let copied = vec_result_slots(
+        let copied = ownership_slots(
             fs.vcopy_each(&pairs, CopyOptions::for_tree(create)),
             pairs.len(),
         );
-        for (j, r) in indices.into_iter().zip(copied) {
+        for (position, (j, r)) in indices.into_iter().zip(copied).enumerate() {
             match r {
                 Ok(()) => publish.push(j),
                 Err(e) => {
                     if !direct && e.state() != FailureState::Unknown {
                         cleanup.push(&temps[j]);
                     }
-                    results[batch[j].i] = Err(e);
+                    results[batch[j].i] = Err(if !create && position >= existing {
+                        finish::after_creation(e)
+                    } else {
+                        e
+                    });
                 }
             }
         }

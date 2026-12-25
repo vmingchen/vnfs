@@ -2407,6 +2407,18 @@ fn native_write_hook_preserves_independent_smb_outcomes() {
         std::process::id()
     ));
     cleanup_test_tree(&root);
+    let missing = vfsi_core::FileOperand::from_os_path(&root.join("missing"));
+    let result = backend
+        .vwrite_impl(&[vfsi_core::WriteOp::new(
+            &missing,
+            vfsi_core::VfOffset::End,
+            b"x".as_slice(),
+        )])
+        .unwrap();
+    assert_eq!(
+        result[0].as_ref().unwrap_err().state(),
+        vfsi_core::FailureState::Failed
+    );
     common::write_vector_outcomes(&mut backend, &root, vfsi_sync::FailureState::NotAttempted);
     cleanup_test_tree(&root);
 }

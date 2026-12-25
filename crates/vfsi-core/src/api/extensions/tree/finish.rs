@@ -1,6 +1,14 @@
 //! Finalize files before publication, links after their primaries and directories last.
 use super::*;
-use crate::{OpResult, internal::vec_result_slots};
+use crate::OpResult;
+
+pub(super) fn after_creation(error: OpError) -> OpError {
+    if error.state() == crate::FailureState::NotAttempted {
+        OpError::failed(error.into_cause(), None)
+    } else {
+        error
+    }
+}
 
 pub(super) fn attributes<'p>(
     fs: &(impl Vfsi + ?Sized),
@@ -16,16 +24,10 @@ pub(super) fn attributes<'p>(
     }
     for (i, outcome) in indices
         .into_iter()
-        .zip(vec_result_slots(fs.vset_attrs_ops_each(&ops), ops.len()))
+        .zip(ownership_slots(fs.vset_attrs_ops_each(&ops), ops.len()))
     {
         // The entry already exists even if its attribute update was rejected.
-        results[i] = outcome.map_err(|error| {
-            if error.state() == crate::FailureState::NotAttempted {
-                OpError::failed(error.into_cause(), None)
-            } else {
-                error
-            }
-        });
+        results[i] = outcome.map_err(after_creation);
     }
 }
 
@@ -141,7 +143,7 @@ pub(super) fn links(
             for ((&j, (_, temp)), outcome) in ready
                 .iter()
                 .zip(&pairs)
-                .zip(vec_result_slots(outcomes, pairs.len()))
+                .zip(ownership_slots(outcomes, pairs.len()))
             {
                 if replace && outcome.is_ok() {
                     publish.push((j, temp));

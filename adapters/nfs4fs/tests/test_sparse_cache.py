@@ -419,8 +419,8 @@ def test_lru_and_listing_parity(nfs_parameters, engine):
     not hasattr(_native, "NativeMemoryCache"), reason="native Linux reads"
 )
 def test_listing_native_expiry_and_capacity(native_fs):
-    from vfsi_fsspec._fs import _NativeListings
     from fsspec.dircache import DirCache
+    from vfsi_fsspec._fs import _NativeListings
 
     pool = native_fs._memory_cache
     expired = _NativeListings(pool, DirCache(listings_expiry_time=0))
@@ -942,6 +942,7 @@ def test_native_partial_size_change_retires_generation(
     native_fs, nfs_parameters, tmp_path, grouped
 ):
     import errno
+
     from fsspec.core import OpenFiles
 
     fs = native_fs

@@ -22,7 +22,7 @@ pub(super) fn publish_files(
     }
     let caps = match fs.capabilities() {
         Ok(caps) => caps,
-        Err(e) => return vec_result_slots(Err(e), pairs.len()),
+        Err(e) => return publication_results(Err(e), pairs),
     };
     if caps.contains(Capabilities::RENAME_NOREPLACE) || !caps.contains(Capabilities::HARDLINKS) {
         return rename(fs, pairs, mode);
@@ -49,13 +49,13 @@ fn publication_results(
     results: EachResult<()>,
     pairs: &[(&PathBuf, &PathBuf)],
 ) -> Vec<OpResult<()>> {
-    vec_result_slots(results, pairs.len())
+    ownership_slots(results, pairs.len())
         .into_iter()
         .zip(pairs)
         .map(|(result, (_, target))| {
             result.map_err(|e| {
                 if e.state() != FailureState::Unknown && e.progress().is_none() {
-                    return e;
+                    return finish::after_creation(e);
                 }
                 let cause = crate::internal::errors::append_message(
                     suppress_interrupted(e.into_cause()),

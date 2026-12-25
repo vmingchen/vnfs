@@ -1,6 +1,6 @@
 """Type stubs for the Rust extension ``nfs4fs._native``."""
 
-from typing import Any, Dict, List, Optional, Tuple, Iterable
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 __version__: str
 CAP_SERVER_COPY: int

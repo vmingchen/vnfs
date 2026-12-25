@@ -51,6 +51,8 @@ struct PortableFs {
     opens: Cell<usize>,
     expected_open_flags: Cell<Option<OpenFlags>>,
     reject_attrs: Cell<bool>,
+    short_link: bool,
+    reject_copy: bool,
     mkdirs: Cell<usize>,
     mkdir_error: RefCell<Option<vfsi_core::OpError>>,
     reads: Cell<usize>,
@@ -107,6 +109,9 @@ impl Vfsi for PortableFs {
         &self,
         _: &[(impl AsRef<Path>, impl AsRef<Path>)],
     ) -> vfsi_core::EachResult<()> {
+        if self.short_link {
+            return Ok(vec![Ok(())]);
+        }
         assert!(self.fail_second);
         Ok(mixed_units())
     }
@@ -118,6 +123,13 @@ impl Vfsi for PortableFs {
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
     ) -> vfsi_core::EachResult<()> {
         assert!(self.hardlinks);
+        if self.short_link {
+            assert_eq!(pairs.len(), 2);
+            return Ok(vec![Err(OpError::failed(
+                ErrorKind::PermissionDenied.into(),
+                None,
+            ))]);
+        }
         self.link_batches.borrow_mut().push(
             pairs
                 .iter()
@@ -182,6 +194,20 @@ impl Vfsi for PortableFs {
         paths: &[impl AsTarget<Self::File>],
         options: AttrsOptions,
     ) -> vfsi_core::EachResult<Attrs> {
+        if let [path] = paths
+            && matches!(path.as_target(), Target::Path(p) if p == Path::new("src"))
+        {
+            let fields = vfsi_core::AttrMask::MODE | vfsi_core::AttrMask::SIZE;
+            return Ok(vec![Ok(vfsi_core::metadata_from_attrs(
+                vfsi_core::VfAttrs {
+                    file: vfsi_core::FileOperand::from_path("src"),
+                    masks: fields,
+                    returned: fields,
+                    ftype: vfsi_core::VfType::Regular,
+                    ..Default::default()
+                },
+            ))]);
+        }
         if self.exchange && self.existing_root {
             assert!(!options.follow_final_symlink());
             return Ok(paths
@@ -423,7 +449,8 @@ impl Vfsi for PortableFs {
         _pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         _: vfsi_core::api::CopyOptions,
     ) -> vfsi_core::EachResult<()> {
-        panic!("unexpected copy")
+        assert!(self.reject_copy, "unexpected copy");
+        Err(ErrorKind::PermissionDenied.into())
     }
     fn vrename_each(
         &self,
@@ -3545,4 +3572,78 @@ fn build_tree_replace_exchange_cancels_batch_and_writer_on_failure() {
     assert_eq!(fs.removals.borrow().len(), 3);
     fs.build_tree_with("out", [], opts).unwrap();
     assert_eq!(fs.publications.get(), 1);
+}
+
+#[test]
+fn short_publication_cannot_authorize_temporary_cleanup() {
+    let fs = PortableFs {
+        hardlinks: true,
+        short_link: true,
+        ..Default::default()
+    };
+    fs.publishing.set(true);
+    let outcomes = fs
+        .build_tree_each_with(
+            "out",
+            ["a", "b"].map(|name| TreeEntry::file(name, b"abc")),
+            TreeOptions::new(),
+        )
+        .unwrap();
+    assert_eq!(outcomes.len(), 2);
+    for outcome in outcomes {
+        let error = outcome.unwrap_err();
+        assert_eq!(error.state(), FailureState::Unknown);
+        assert!(error.to_string().contains("publication outcome unknown"));
+    }
+    assert!(fs.removals.borrow().is_empty());
+}
+
+#[test]
+fn rejected_copy_after_reservation_is_a_failed_entry() {
+    for reject_close in [false, true] {
+        let fs = PortableFs {
+            reject_copy: !reject_close,
+            ..Default::default()
+        };
+        fs.publishing.set(true);
+        if reject_close {
+            fs.shape.set(58);
+        }
+        let outcomes = fs
+            .build_tree_each_with(
+                "out",
+                [TreeEntry::copy("dst", "src")],
+                TreeOptions::new().with_mode(TreeBuildMode::Fresh),
+            )
+            .unwrap();
+        assert_eq!(fs.closed.get(), 1);
+        assert_eq!(
+            outcomes[0].as_ref().unwrap_err().state(),
+            FailureState::Failed
+        );
+    }
+}
+
+#[test]
+fn short_staged_symlink_reply_cannot_authorize_rename() {
+    let fs = PortableFs {
+        short_link: true,
+        ..Default::default()
+    };
+    fs.publishing.set(true);
+    let outcomes = fs
+        .build_tree_each_with(
+            "out",
+            ["a", "b"].map(|name| TreeEntry::symlink(name, "target")),
+            TreeOptions::new().with_mode(TreeBuildMode::MergeReplace),
+        )
+        .unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        outcomes
+            .iter()
+            .all(|r| r.as_ref().unwrap_err().state() == FailureState::Unknown)
+    );
+    assert_eq!(fs.publications.get(), 0);
+    assert!(fs.removals.borrow().is_empty());
 }

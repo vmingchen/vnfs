@@ -8,6 +8,9 @@ import socket
 import struct
 import threading
 
+if not __debug__:
+    raise RuntimeError("run without Python optimization to enable checks")
+
 SEQUENCE, PUTFH, GETATTR, GETFH, READ, WRITE = 53, 22, 9, 10, 25, 38
 COMMIT, LOOKUP, LOOKUPP, PUTROOTFH, REMOVE, RENAME, RESTOREFH, SAVEFH, COPY = (
     5,

@@ -3,7 +3,7 @@ use vfsi_core::{FailureState, IoProgress, OpError, OpResult};
 
 // QUERY_INFO gives a size snapshot. A short nonempty response before
 // that boundary is progress, not by itself evidence of EOF.
-pub(super) fn descriptor_eof(offset: u64, requested: usize, received: usize, size: u64) -> bool {
+pub(super) fn read_eof(offset: u64, requested: usize, received: usize, size: u64) -> bool {
     requested != 0 && (received == 0 || offset + received as u64 >= size)
 }
 
@@ -222,9 +222,9 @@ impl SmbVecFs {
         path: &str,
         offset: u64,
         length: usize,
-    ) -> OpResult<Vec<u8>> {
+    ) -> OpResult<(Vec<u8>, bool)> {
         if length == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         checked_offset(offset, length as u64).map_err(OpError::not_attempted)?;
         let max_read = self
@@ -233,10 +233,11 @@ impl SmbVecFs {
             .map(|params| params.max_read_size as usize)
             .unwrap_or(65_536);
         if length > max_read || length > u32::MAX as usize {
-            let file_id = self.open_response_outcome(path, libc::O_RDONLY)?.file_id;
+            let opened = self.open_response_outcome(path, libc::O_RDONLY)?;
+            let file_id = opened.file_id;
             let result = self.raw_read(file_id, offset, length);
             let close = self.close_temporary_handle_outcome(file_id);
-            return finish_read_result(result, close, None, offset, length);
+            return finish_read_result(result, close, None, offset, length, opened.end_of_file);
         }
         let create = self
             .open_request(path, libc::O_RDONLY)
@@ -333,7 +334,7 @@ impl SmbVecFs {
         length: usize,
         error: OpError,
         recovery: &mut connection::PathReadRecovery,
-    ) -> OpResult<Vec<u8>> {
+    ) -> OpResult<(Vec<u8>, bool)> {
         if !self.client.is_disconnected()
             || !self.path_read_reconnect_enabled()
             || !protocol::is_path_read_reconnect_error(error.cause())
@@ -431,9 +432,9 @@ impl SmbVecFs {
                 Ok(data) => Ok(data),
                 Err(error) => self.recover_path_read(&path, offset, op.length, error, recovery),
             };
-            let data = result.map_err(|error| {
-                if op.offset == VfOffset::End && error.state() == FailureState::NotAttempted {
-                    OpError::failed(error.into_cause(), None)
+            let (data, eof) = result.map_err(|error| {
+                if op.offset == VfOffset::End {
+                    after_prior_dispatch(error)
                 } else {
                     error
                 }
@@ -441,7 +442,7 @@ impl SmbVecFs {
             return Ok(ReadOutput {
                 file: op.file.clone(),
                 offset,
-                eof: op.length > 0 && data.len() < op.length,
+                eof,
                 data,
             });
         };
@@ -473,7 +474,7 @@ impl SmbVecFs {
             open.cur_offset = end;
         }
         let data = result?;
-        let eof = descriptor_eof(offset, op.length, data.len(), size);
+        let eof = read_eof(offset, op.length, data.len(), size);
         Ok(ReadOutput {
             file: op.file.clone(),
             offset,
@@ -513,13 +514,20 @@ impl SmbVecFs {
                 VfOffset::At(offset) => offset,
                 VfOffset::End => {
                     self.client_stat(&path)
-                        .map_err(OpError::not_attempted)?
+                        .map_err(|cause| OpError::failed(cause, None))?
                         .size
                 }
                 _ => unreachable!("prepared WRITE offset"),
             };
-            let written =
-                self.compound_write_path(&path, offset, op.data(), op.creates(), op.truncates())?;
+            let written = self
+                .compound_write_path(&path, offset, op.data(), op.creates(), op.truncates())
+                .map_err(|error| {
+                    if op.offset() == VfOffset::End {
+                        after_prior_dispatch(error)
+                    } else {
+                        error
+                    }
+                })?;
             return Ok(WriteOutput {
                 file: op.file().clone(),
                 offset,
@@ -610,10 +618,10 @@ impl SmbVecFs {
 }
 
 #[test]
-fn descriptor_eof_distinguishes_short_progress_from_end() {
-    assert!(!descriptor_eof(0, 6, 3, 8));
-    assert!(descriptor_eof(5, 6, 3, 8));
-    assert!(descriptor_eof(5, 3, 3, 8));
-    assert!(descriptor_eof(0, 6, 0, 8));
-    assert!(!descriptor_eof(8, 0, 0, 8));
+fn read_eof_distinguishes_short_progress_from_end() {
+    assert!(!read_eof(0, 6, 3, 8));
+    assert!(read_eof(5, 6, 3, 8));
+    assert!(read_eof(5, 3, 3, 8));
+    assert!(read_eof(0, 6, 0, 8));
+    assert!(!read_eof(8, 0, 0, 8));
 }

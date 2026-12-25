@@ -10,6 +10,8 @@ import fsspec
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("run without Python optimization to enable checks")
     exports = {"nfs4": "Nfs4FileSystem", "vfsi": "VfsiFileSystem"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("protocol", choices=tuple(exports))

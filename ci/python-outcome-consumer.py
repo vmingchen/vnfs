@@ -9,6 +9,8 @@ from nfs4fs._native import NfsClient
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("run without Python optimization to enable checks")
     host, minor = sys.argv[1], int(sys.argv[2])
     mode = os.environ["VFSI_OUTCOME_FAULT"]
     large = mode in ("later", "uncached-later")
