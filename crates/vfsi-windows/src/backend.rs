@@ -465,6 +465,43 @@ impl<E> WindowsBackend<E> {
         }
         Ok((file, offset))
     }
+    fn complete_read<T>(
+        &mut self,
+        request: &ReadOp,
+        offset: u64,
+        buffered: bool,
+        outcome: OpResult<T>,
+        length: impl FnOnce(&T) -> usize,
+    ) -> OpResult<T> {
+        let bytes = match &outcome {
+            Ok(data) => length(data),
+            Err(error) => match error.progress() {
+                None => return outcome,
+                Some(vfsi_core::IoProgress::Read(prefix))
+                    if error.state() != FailureState::NotAttempted
+                        && prefix.is_buffered() == buffered
+                        && vfsi_core::internal::valid_read_prefix(
+                            VfOffset::At(offset),
+                            request.length,
+                            prefix,
+                        ) =>
+                {
+                    prefix.bytes_read()
+                }
+                _ => return Err(invalid_read()),
+            },
+        };
+        if bytes > request.length {
+            return Err(invalid_read());
+        }
+        if request.offset == VfOffset::Cur
+            && let Some(id) = request.file.fd()
+        {
+            self.files.get_mut(&id).unwrap().cursor = offset + bytes as u64;
+        }
+        outcome
+    }
+
     // Repeated cursor reads must observe actual preceding byte counts.
     // Distinct descriptors can still share a single ring submission.
     fn read_plan(&self, rs: &[ReadOp]) -> (usize, bool)
@@ -1474,15 +1511,13 @@ impl<E: DescriptorIo> VectorBackend for WindowsBackend<E> {
             let mut results = checked_reads(results, expected);
             for (r, pos) in batch.iter().zip(positions) {
                 out.push(pos.and_then(|offset| {
-                    let bytes_read = results.next().ok_or_else(invalid_read)??;
-                    if bytes_read > r.length {
-                        return Err(invalid_read());
-                    }
-                    if r.offset == VfOffset::Cur
-                        && let Some(id) = r.file.fd()
-                    {
-                        self.files.get_mut(&id).unwrap().cursor = offset + bytes_read as u64;
-                    }
+                    let bytes_read = self.complete_read(
+                        r,
+                        offset,
+                        true,
+                        results.next().ok_or_else(invalid_read)?,
+                        |n| *n,
+                    )?;
                     Ok(ReadIntoResult {
                         file: r.file.clone(),
                         offset,
@@ -1528,15 +1563,13 @@ impl<E: DescriptorIo> VectorBackend for WindowsBackend<E> {
             let mut results = checked_reads(results, expected);
             for (r, pos) in batch.iter().zip(positions) {
                 out.push(pos.and_then(|offset| {
-                    let data = results.next().ok_or_else(invalid_read)??;
-                    if data.len() > r.length {
-                        return Err(invalid_read());
-                    }
-                    if r.offset == VfOffset::Cur
-                        && let Some(id) = r.file.fd()
-                    {
-                        self.files.get_mut(&id).unwrap().cursor = offset + data.len() as u64;
-                    }
+                    let data = self.complete_read(
+                        r,
+                        offset,
+                        false,
+                        results.next().ok_or_else(invalid_read)?,
+                        Vec::len,
+                    )?;
                     Ok(ReadOutput {
                         file: r.file.clone(),
                         offset,

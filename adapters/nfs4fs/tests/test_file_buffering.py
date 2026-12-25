@@ -3811,3 +3811,37 @@ def test_group_staging_rejects_reentrant_writes(dummy_fs, monkeypatch):
         monkeypatch.setattr(second._write_spool, "write", stage)
     assert calls == [b"123"]
     assert [fs.cat_file(path) for path in paths] == [b"abc", b"123"]
+
+
+@pytest.mark.parametrize("fail_drain", [False, True])
+def test_group_append_staging_failure_reports_sibling_progress(
+    dummy_fs, monkeypatch, fail_drain
+):
+    fs = dummy_fs
+    fs.write_buffering = True
+    paths = ["/a", "/b", "/c"]
+    fs.pipe(dict.fromkeys(paths, b""))
+    original = fs._client.appendv
+
+    def fail_stage(data):
+        raise OSError(errno.ENOSPC, "spool full")
+
+    def partial_drain(fds, datas):
+        error = OSError(errno.EIO, "append failed")
+        error.failure_state = "failed"
+        return [*original(fds[:1], datas[:1]), error]
+
+    if fail_drain:
+        monkeypatch.setattr(fs._client, "appendv", partial_drain)
+    with pytest.raises(OSError) as caught:
+        with _open_files(fs, paths, "ab") as files:
+            for file in files:
+                file.write(b"abc")
+            monkeypatch.setattr(files[0]._write_spool, "write", fail_stage)
+    assert caught.value.errno == errno.ENOSPC
+    assert caught.value.filename == "/a"
+    assert caught.value.index == 0
+    assert caught.value.bytes_written_by_index == (
+        {1: 3} if fail_drain else {1: 3, 2: 3}
+    )
+    assert fs.cat_file("/b") == b"abc"

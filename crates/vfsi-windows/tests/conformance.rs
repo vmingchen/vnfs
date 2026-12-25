@@ -518,3 +518,77 @@ fn malformed_read_batches_do_not_relabel_sibling_bytes() {
         b.close_impl(&file).unwrap();
     }
 }
+
+#[test]
+fn cursor_reads_advance_only_by_validated_failure_progress() {
+    use vfsi_core::{IoProgress, OpError, api::ReadOutput};
+    use vfsi_sync::{
+        ReadOp, VfOffset,
+        backend::{HandleBackend, VectorBackend},
+    };
+    struct Partial(bool);
+    impl Partial {
+        fn failure(&self, buffered: bool) -> OpError {
+            let offset = u64::from(self.0);
+            let prefix = if buffered {
+                ReadOutput::buffered(offset, 2, false)
+            } else {
+                ReadOutput::owned(offset, b"ab".to_vec(), false)
+            };
+            OpError::failed(
+                std::io::ErrorKind::Other.into(),
+                Some(IoProgress::Read(prefix)),
+            )
+        }
+    }
+    impl vfsi_windows::DescriptorIo for Partial {
+        fn read(&mut self, _: Vec<vfsi_windows::Read>) -> Vec<std::io::Result<Vec<u8>>> {
+            unreachable!()
+        }
+        fn read_outcomes(
+            &mut self,
+            _: Vec<vfsi_windows::Read>,
+        ) -> Vec<vfsi_sync::OpResult<Vec<u8>>> {
+            vec![Err(self.failure(false))]
+        }
+        fn read_into(
+            &mut self,
+            ops: &mut [vfsi_windows::ReadInto<'_>],
+        ) -> Vec<vfsi_sync::OpResult<usize>> {
+            ops[0].data[..2].copy_from_slice(b"ab");
+            vec![Err(self.failure(true))]
+        }
+    }
+    let root = support::TempDir::new().unwrap();
+    let path = root.0.join("partial");
+    std::fs::write(&path, b"abcd").unwrap();
+    for buffered in [true, false] {
+        for invalid in [true, false] {
+            let mut b = vfsi_windows::WindowsBackend::process(Partial(invalid));
+            let file = b.open_raw_impl(&path, libc::O_RDONLY, 0).unwrap();
+            let ops = [ReadOp::new(file.clone(), VfOffset::Cur, 4)];
+            let error = if buffered {
+                b.vread_into_impl(&ops, &mut [&mut [0u8; 4]])
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .unwrap_err()
+            } else {
+                b.vread_impl(&ops).unwrap().pop().unwrap().unwrap_err()
+            };
+            assert_eq!(
+                error.state(),
+                if invalid {
+                    FailureState::Unknown
+                } else {
+                    FailureState::Failed
+                }
+            );
+            assert_eq!(
+                b.seek_impl(&file, std::io::SeekFrom::Current(0)).unwrap(),
+                if invalid { 0 } else { 2 }
+            );
+            b.close_impl(&file).unwrap();
+        }
+    }
+}

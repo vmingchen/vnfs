@@ -5198,7 +5198,7 @@ class _BufferGroup:
         finally:
             self._draining = False
 
-    def _drain_files(self, files):
+    def _drain_files(self, files, prior_error=None):
         pending = []
         first_error = None
         initial_offsets = []
@@ -5380,6 +5380,8 @@ class _BufferGroup:
         if first_error is not None:
             self._report_flush_progress(first_error, initial_offsets, partial)
             raise first_error
+        if prior_error is not None:
+            self._report_flush_progress(prior_error, initial_offsets, partial)
 
     def _report_flush_progress(self, error, initial_offsets, partial):
         for file, previous in initial_offsets:
@@ -5407,6 +5409,17 @@ class _BufferGroup:
         for objects in chains:
             objects.clear()
 
+    def _record_finalization_error(self, file, error):
+        if isinstance(error, OSError):
+            error.index = self._file_index(file)
+            # Setting filename on a message-only exception (e.g. after
+            # fork) makes OSError.__str__ discard its diagnostic.
+            if error.errno is not None and error.filename is None:
+                error.filename = file.path
+        self._finalization_error = _prefer_group_write_error(
+            self._finalization_error, error
+        )
+
     def finish(self):
         """Finalize encoders once, drain bounded write waves, then close all."""
         with self._lock:
@@ -5430,16 +5443,17 @@ class _BufferGroup:
                                 file._raise_write_failure()
                             file._stage_buffer()
                         except Exception as error:
-                            self._finalization_error = _prefer_group_error(
-                                self._finalization_error, error
-                            )
+                            self._record_finalization_error(file, error)
                         else:
                             buffered.append(file)
-                    self._drain_files(buffered)
+                    self._drain_files(buffered, self._finalization_error)
                 except BaseException as error:
                     self._finalization_error = _prefer_group_write_error(
                         self._finalization_error, error
                     )
+                    progress = getattr(error, "bytes_written_by_index", None)
+                    if progress and self._finalization_error is not error:
+                        self._finalization_error.bytes_written_by_index = progress
                 finally:
                     self._finalized = True
                     self._release_open_file_chains()
@@ -5481,9 +5495,7 @@ class _BufferGroup:
                             if not stream.closed:
                                 stream.close()
                         except BaseException as error:
-                            self._finalization_error = _prefer_group_write_error(
-                                self._finalization_error, error
-                            )
+                            self._record_finalization_error(file, error)
                             file._write_failed = True
                             file._raw._broken = True
                 finally:
