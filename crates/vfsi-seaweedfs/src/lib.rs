@@ -381,11 +381,11 @@ mod tests {
         assert!(check_file(&e).is_ok());
         for chunk in [
             pb::FileChunk {
-                cipher_key: vec![1],
+                sse_type: 1,
                 ..Default::default()
             },
             pb::FileChunk {
-                is_chunk_manifest: true,
+                cipher_key: vec![1],
                 ..Default::default()
             },
         ] {

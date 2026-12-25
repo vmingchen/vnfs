@@ -132,10 +132,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   gzip chunks are supported. For gzip, even a range read streams and
   verifies all gzip members, retaining only the requested bytes. Both
   encoded and decoded chunks must fit within 64 MiB for gzip. Mixed inline and chunk data, encrypted objects,
-  manifest and remote chunks, symlink
+  remote chunks, symlink
   traversal, link creation and attribute updates are outside this version.
   Root metadata for `/` is synthetic. A single read request or resulting
   write is limited to 64 MiB. Use smaller ranges to read larger files.
+- Reads expand nested chunk manifests only for the requested range and
+  honor truncation at each level. A read allows 16 levels, 256 manifests,
+  65,536 chunk descriptors and 8 MiB of decoded manifest data. Each
+  manifest must fit in 1 MiB before and after decompression. Expansion
+  has a 30-second deadline. Missing child volume routes require LookupVolume.
 - Read-side filer requests, directory stream consumption and each volume attempt
   have separate 30-second limits. A batch can take longer. A missing volume
   route or a missing chunk on a volume indicates stale data access, not

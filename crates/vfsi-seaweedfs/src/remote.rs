@@ -1,4 +1,5 @@
 use super::*;
+mod manifest;
 use futures_util::{StreamExt, stream};
 use http_body_util::{BodyExt, Empty};
 use hyper_util::{
@@ -28,6 +29,51 @@ async fn filer_response<T>(
 
 pub(crate) const MAX_READ: usize = 64 << 20;
 
+fn volume_request(
+    addr: &str,
+    id: &str,
+    token: Option<&String>,
+    compressed: bool,
+) -> IoResult<http::request::Builder> {
+    let uri = http::Uri::builder()
+        .scheme("http")
+        .authority(addr)
+        .path_and_query(format!("/{id}"))
+        .build()
+        .map_err(IoError::other)?;
+    let mut req = http::Request::get(uri).header(
+        "Accept-Encoding",
+        if compressed { "gzip" } else { "identity" },
+    );
+    if let Some(t) = token {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    Ok(req)
+}
+fn check_response<T>(resp: &http::Response<T>, compressed: bool, range: bool) -> IoResult<()> {
+    match resp.status().as_u16() {
+        401 | 403 => return Err(ErrorKind::PermissionDenied.into()),
+        404 | 410 => return Err(ErrorKind::StaleNetworkFileHandle.into()),
+        408 | 504 => return Err(ErrorKind::TimedOut.into()),
+        429 | 503 => return Err(ErrorKind::WouldBlock.into()),
+        200 if !range => {}
+        206 if range => {}
+        _ => return Err(ErrorKind::InvalidData.into()),
+    }
+    let mut enc = resp.headers().get_all("Content-Encoding").iter();
+    let ok = match enc.next() {
+        None => !compressed,
+        Some(h) => {
+            h.as_bytes()
+                .eq_ignore_ascii_case(if compressed { b"gzip" } else { b"identity" })
+        }
+    };
+    if !ok || enc.next().is_some() || resp.headers().contains_key("Content-Range") != range {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
 type Volumes = HttpClient<HttpConnector, Empty<Bytes>>;
 fn volumes(buffer: usize) -> Volumes {
     let mut connector = HttpConnector::new();
@@ -48,8 +94,22 @@ pub(crate) struct Remote {
 }
 #[derive(Default)]
 pub(crate) struct Routes {
+    // A manifest read adds only newly resolved child volumes here.
+    parent: Option<Arc<Routes>>,
     pub locations: HashMap<String, pb::Locations>,
     pub tokens: HashMap<String, String>,
+}
+impl Routes {
+    fn locations_for(&self, volume: &str) -> Option<&pb::Locations> {
+        self.locations
+            .get(volume)
+            .or_else(|| self.parent.as_ref()?.locations.get(volume))
+    }
+    fn token(&self, id: &str) -> Option<&String> {
+        self.tokens
+            .get(id)
+            .or_else(|| self.parent.as_ref()?.tokens.get(id))
+    }
 }
 #[derive(Clone)]
 pub(crate) struct Object {
@@ -135,19 +195,17 @@ pub(crate) fn check_file(e: &Entry) -> IoResult<()> {
             key.starts_with("x-seaweedfs-sse-") || key.starts_with("x-amz-server-side-encryption")
         })
         || (!e.content.is_empty() && !e.chunks.is_empty())
-        || e.chunks.iter().any(|c| {
-            c.is_chunk_manifest
-                || !c.cipher_key.is_empty()
-                || c.sse_type != 0
-                || !c.sse_metadata.is_empty()
-        })
     {
         return Err(ErrorKind::Unsupported.into());
     }
-    if e.chunks
-        .iter()
-        .any(|c| c.offset < 0 || (c.offset as u64).checked_add(c.size).is_none())
-    {
+    e.chunks.iter().try_for_each(check_chunk)
+}
+
+fn check_chunk(c: &FileChunk) -> IoResult<()> {
+    if !c.cipher_key.is_empty() || c.sse_type != 0 || !c.sse_metadata.is_empty() {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    if c.offset < 0 || (c.offset as u64).checked_add(c.size).is_none() {
         return Err(ErrorKind::InvalidData.into());
     }
     Ok(())
@@ -304,6 +362,7 @@ impl Remote {
             return Err(ErrorKind::InvalidData.into());
         }
         let routes = Arc::new(Routes {
+            parent: None,
             locations: reply.locations_map,
             tokens: reply.read_auth,
         });
@@ -428,7 +487,30 @@ impl Remote {
     }
 
     pub async fn read(&self, obj: &Object, start: u64, len: usize) -> IoResult<Vec<u8>> {
-        Self::read_from(&self.small, obj, start, len, 1).await
+        self.read_with(&self.small, obj, start, len, 1).await
+    }
+    async fn read_with(
+        &self,
+        client: &Volumes,
+        obj: &Object,
+        start: u64,
+        len: usize,
+        parallel: usize,
+    ) -> IoResult<Vec<u8>> {
+        if obj.cached.is_none() && obj.entry.chunks.iter().any(|c| c.is_chunk_manifest) {
+            check_file(&obj.entry)?;
+            let n = size(&obj.entry).saturating_sub(start).min(len as u64);
+            if n == 0 {
+                return Ok(Vec::new());
+            }
+            if n > MAX_READ as u64 {
+                return Err(ErrorKind::FileTooLarge.into());
+            }
+            let flat = self.expand(client, obj, start..start + n).await?;
+            Self::read_from(client, &flat, start, len, parallel).await
+        } else {
+            Self::read_from(client, obj, start, len, parallel).await
+        }
     }
     async fn read_from(
         client: &Volumes,
@@ -520,14 +602,16 @@ impl Remote {
         offset: u64,
         dst: &mut [u8],
     ) -> IoResult<()> {
+        if c.is_chunk_manifest {
+            return Err(ErrorKind::InvalidData.into());
+        }
         let id = fid(c)?;
         let volume = id.split_once(',').unwrap().0;
         // A missing replica is a data-plane failure, not a missing path.
         let locations = routes
-            .locations
-            .get(volume)
+            .locations_for(volume)
             .ok_or(ErrorKind::StaleNetworkFileHandle)?;
-        let token = routes.tokens.get(&id);
+        let token = routes.token(&id);
         let mut last_error = None;
         for loc in &locations.locations {
             let result = Self::fetch(
@@ -561,18 +645,8 @@ impl Remote {
     ) -> IoResult<()> {
         tokio::time::timeout(RPC_TIMEOUT, async {
             let b = a + dst.len() as u64;
-            let encoding = if compressed { "gzip" } else { "identity" };
-            let uri = http::Uri::builder()
-                .scheme("http")
-                .authority(addr)
-                .path_and_query(format!("/{id}"))
-                .build()
-                .map_err(IoError::other)?;
             let request = |range: bool| async move {
-                let mut req = http::Request::get(uri).header("Accept-Encoding", encoding);
-                if let Some(t) = token {
-                    req = req.header("Authorization", format!("Bearer {t}"));
-                }
+                let mut req = volume_request(addr, id, token, compressed)?;
                 if range {
                     req = req.header("Range", format!("bytes={a}-{}", b - 1));
                 }
@@ -582,7 +656,7 @@ impl Remote {
                     .map_err(IoError::other)
             };
             let mut range = !compressed && (a != 0 || b != size);
-            let mut resp = request.clone()(range).await?;
+            let mut resp = request(range).await?;
             // TruncateChunks can shorten a logical chunk without replacing
             // the physical needle. Require a complete response for the visible
             // bytes, never accept the prefix of a failed or abandoned GET.
@@ -602,47 +676,18 @@ impl Remote {
             }
             // HTTP framing alone cannot tell us whether the bytes are
             // the original file. Reject transformed bodies and stale ranges.
-            match resp.status().as_u16() {
-                401 | 403 => return Err(ErrorKind::PermissionDenied.into()),
-                404 | 410 => return Err(ErrorKind::StaleNetworkFileHandle.into()),
-                408 | 504 => return Err(ErrorKind::TimedOut.into()),
-                429 | 503 => return Err(ErrorKind::WouldBlock.into()),
-                _ => {}
-            }
+            check_response(&resp, compressed, range)?;
             if compressed {
-                if resp.status() != 200
-                    || resp.headers().contains_key("Content-Range")
-                    || !resp
-                        .headers()
-                        .get_all("Content-Encoding")
-                        .iter()
-                        .map(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"))
-                        .eq([true])
-                {
-                    return Err(ErrorKind::InvalidData.into());
-                }
                 return gzip::read(resp.into_body(), a, size, dst).await;
             }
-            if resp
-                .headers()
-                .get_all("Content-Encoding")
-                .iter()
-                .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
-            {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            if !range {
-                if resp.status() != 200 || resp.headers().contains_key("Content-Range") {
-                    return Err(ErrorKind::InvalidData.into());
-                }
-            } else {
+            if range {
                 let total = resp
                     .headers()
                     .get("Content-Range")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.strip_prefix(&format!("bytes {a}-{}/", b - 1)))
                     .and_then(|v| v.parse::<u64>().ok());
-                if resp.status() != 206 || total.is_none_or(|n| n < size) {
+                if total.is_none_or(|n| n < size) {
                     return Err(ErrorKind::InvalidData.into());
                 }
             }
@@ -696,9 +741,11 @@ impl Remote {
                 let result = match (pool, job) {
                     (_, Err(e)) => Err(e),
                     (Some(rt), Ok((obj, start, len))) if len > 64 << 10 => {
-                        let client = self.bulk.clone();
+                        let remote = self.clone();
                         rt.spawn(async move {
-                            Self::read_from(&client, &obj, start, len, parallel).await
+                            remote
+                                .read_with(&remote.bulk, &obj, start, len, parallel)
+                                .await
                         })
                         .await
                         .unwrap_or_else(|e| Err(IoError::other(e)))
