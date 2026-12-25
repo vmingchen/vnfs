@@ -377,8 +377,11 @@ strict freshness.
 - Tested with SeaweedFS 4.59 and [8eb6bf603](https://github.com/seaweedfs/seaweedfs/commit/8eb6bf603492d81c787660841faf3802811eb7c5).
   Use a trusted, homogeneous cluster with batch lookups
   and reachable volume servers. Writable clients also require IF_ENTRY_EQUAL,
-  metadata events, unencrypted storage and rename-noreplace support. The client checks the cipher
-  setting and, for writable clients, the rename capability at connection time. Both
+  metadata events, unencrypted storage, rename-noreplace support and
+  enforcement of `require_no_ttl` on both `AssignVolume` and `CreateEntry`.
+  The client checks the cipher setting and, for writable clients, the rename
+  capability at connection time. Verify TTL enforcement separately before
+  allowing writes. Older filers can silently ignore these fields. Both
   transports default to plaintext. Set `Builder::tls` to require encryption.
   The root selects a namespace. Enforce access controls separately.
 - Use ordinary files and directories. Inline files, plain chunks and

@@ -32,6 +32,39 @@ after configuring the isolated delay. The RTT option labels the CSV.
 Use `summarize.py` to compute throughput, percentiles, process CPU, peak RSS
 and requests per batch.
 
+## Write profile on a disposable filer
+
+Build the release example and point it at a **disposable writable** gRPC
+endpoint. It creates a process-specific tree, verifies every result outside
+the timed interval and removes the tree on success.
+
+```sh
+VFSI_SEAWEEDFS=127.0.0.1:28888 cargo run --locked --release \
+  -p vfsi-seaweedfs --example seaweed_write_bench
+```
+
+Compare the same example against the pre-write client (177148ac) and
+the updated client in separate target directories. Alternate execution order
+on a single warmed filer. Discard the first four rows of each process.
+The table reports medians over 20 measured iterations per operation and
+client, from four processes each. All timings and request counts exclude
+verification, opening the patch handle and cleanup.
+
+| Operation | Median ms before → after | Filer RPCs before → after | Volume GETs before → after |
+| --- | ---: | ---: | ---: |
+| Replace 8 MiB | 11.39 → 6.73 | 9 → 9 | 0 → 0 |
+| Overwrite 4 KiB across two chunks | 16.64 → 2.52 | 5 → 4 | 2 → 0 |
+| Extend at the known EOF by 4 KiB (positional) | 18.51 → 2.79 | 6 → 4 | 2 → 0 |
+| Build a fresh tree with 16 files of 4 KiB | 47.65 → 45.69 | 115 → 115 | 0 → 0 |
+
+The counts come from one Linux arm64 loopback server with direct volume
+uploads. A separate `strace -f -c` run confirmed fewer receive calls across
+the whole workload, including verification. Do not use traced runs for timing.
+Batching small file creation is the remaining opportunity. A new server RPC
+would have to preserve per-file errors, exclusive creation and durability.
+No measured advantage over a client-side change yet justifies a protocol
+dependency. All calls here use existing SeaweedFS APIs.
+
 ## Earlier single-server measurements
 
 On a four-CPU Linux arm64 host, the biggest gains came from running

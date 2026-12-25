@@ -18,6 +18,17 @@ fn can_patch(e: &Entry, bytes: usize) -> bool {
         && !e.chunks.iter().any(|c| c.is_chunk_manifest)
 }
 
+fn retained_size(e: &Entry) -> IoResult<u64> {
+    let len = size(e);
+    if len > i64::MAX as u64 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    for chunk in &e.chunks {
+        remote::fid(chunk)?;
+    }
+    Ok(len)
+}
+
 fn rejected_publication(reply: &OpResult<pb::CreateEntryResponse>) -> Option<ErrorKind> {
     let response = reply.as_ref().ok()?;
     if response.metadata_event.is_some() {
@@ -136,7 +147,7 @@ impl SeaweedFs {
             i64::try_from(now.as_nanos()).map_err(|_| failed(ErrorKind::InvalidData.into()))?;
         let mut length = end;
         if retain {
-            length = length.max(size(&entry));
+            length = length.max(retained_size(&entry).map_err(failed)?);
             // Overlap resolution uses chunk timestamps, not insertion order.
             for chunk in &entry.chunks {
                 if chunk.modified_ts_ns >= ts {
@@ -534,6 +545,29 @@ impl SeaweedFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn validate_retained_chunks_before_upload() {
+        let mut entry = Entry {
+            chunks: vec![pb::FileChunk {
+                offset: i64::MAX - 1,
+                size: 1,
+                file_id: "bad".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            retained_size(&entry).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        entry.chunks[0].file_id = "1,0101234567".into();
+        assert_eq!(retained_size(&entry).unwrap(), i64::MAX as u64);
+        entry.chunks[0].size = 2;
+        assert_eq!(
+            retained_size(&entry).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
     #[test]
     fn only_clear_unambiguously_rejected_uploads() {
         for (code, kind) in [

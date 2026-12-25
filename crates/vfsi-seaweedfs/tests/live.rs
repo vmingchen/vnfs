@@ -628,6 +628,14 @@ fn patch_keeps_unmodified_chunks_and_sparse_holes() -> Result {
     }
     assert_eq!(metrics.volume_gets(), 0);
     assert!(admin.read(&path)? == data);
+    let append = fs.vopen_with(
+        &[&path],
+        OpenOptions::new().with_write(true).with_append(true),
+    )?;
+    fs.vwrite_ops([WriteOp::at(&append[0], 0, b"end")], Default::default())?;
+    fs.vclose(append)?;
+    data.extend_from_slice(b"end");
+    assert!(admin.read(&path)? == data);
     let far = 128_u64 << 20;
     fs.vwrite_ops([WriteOp::at(&opened[0], far, b"tail")], Default::default())?;
     assert_eq!(metrics.volume_gets(), 0);
