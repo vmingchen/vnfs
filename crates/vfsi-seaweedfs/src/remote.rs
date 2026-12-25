@@ -366,6 +366,10 @@ pub(crate) fn size(e: &Entry) -> u64 {
         })
 }
 pub(crate) fn check_file(e: &Entry) -> IoResult<()> {
+    validate(e, false)
+}
+
+fn validate(e: &Entry, secure: bool) -> IoResult<()> {
     if e.is_directory {
         return Err(ErrorKind::IsADirectory.into());
     }
@@ -381,11 +385,16 @@ pub(crate) fn check_file(e: &Entry) -> IoResult<()> {
     {
         return Err(ErrorKind::Unsupported.into());
     }
-    e.chunks.iter().try_for_each(check_chunk)
+    e.chunks.iter().try_for_each(|c| {
+        if !secure && !c.cipher_key.is_empty() {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        check_chunk(c)
+    })
 }
 
 fn check_chunk(c: &FileChunk) -> IoResult<()> {
-    if !c.cipher_key.is_empty() || c.sse_type != 0 || !c.sse_metadata.is_empty() {
+    if !matches!(c.cipher_key.len(), 0 | 32) || c.sse_type != 0 || !c.sse_metadata.is_empty() {
         return Err(ErrorKind::Unsupported.into());
     }
     if c.offset < 0 || (c.offset as u64).checked_add(c.size).is_none() {
@@ -427,6 +436,9 @@ fn disjoint(chunks: &[FileChunk]) -> bool {
 }
 
 impl Remote {
+    pub(crate) fn check_read(&self, e: &Entry) -> IoResult<()> {
+        validate(e, matches!(self.small, Volumes::Secure(_)))
+    }
     async fn single(
         address: &str,
         read_only: bool,
@@ -458,10 +470,10 @@ impl Remote {
         .await?;
         // Older servers can silently ignore no-replace flags. Cipher clusters
         // also require a different upload format, even for newly created files.
-        if config.cipher {
+        if config.cipher && (!read_only || tls.is_none()) {
             return Err(IoError::new(
                 ErrorKind::Unsupported,
-                "requires an unencrypted filer",
+                "encrypted filers require TLS and read-only mode",
             ));
         }
         if !read_only && !config.capabilities.iter().any(|s| s == "rename-noreplace") {
@@ -776,7 +788,7 @@ impl Remote {
         transfer: &Transfer,
     ) -> IoResult<Vec<u8>> {
         if obj.cached.is_none() && obj.entry.chunks.iter().any(|c| c.is_chunk_manifest) {
-            check_file(&obj.entry)?;
+            self.check_read(&obj.entry)?;
             let n = size(&obj.entry).saturating_sub(start).min(len as u64);
             if n == 0 {
                 return Ok(Vec::new());
@@ -799,7 +811,7 @@ impl Remote {
         transfer: &Transfer,
     ) -> IoResult<Vec<u8>> {
         let e = &obj.entry;
-        check_file(e)?;
+        validate(e, matches!(client, Volumes::Secure(_)))?;
         let n = size(e).saturating_sub(start).min(len as u64) as usize;
         if n == 0 {
             return Ok(Vec::new());
@@ -900,16 +912,7 @@ impl Remote {
                     &loc.url,
                     transfer.deadline,
                     locations.locations.len() - i,
-                    Self::fetch(
-                        client,
-                        &loc.url,
-                        &id,
-                        token,
-                        offset,
-                        c.size,
-                        c.is_compressed,
-                        dst,
-                    ),
+                    Self::fetch(client, &loc.url, &id, token, offset, c, dst),
                 )
                 .await;
             match result {
@@ -926,11 +929,26 @@ impl Remote {
         id: &str,
         token: Option<&String>,
         a: u64,
-        size: u64,
-        compressed: bool,
+        chunk: &FileChunk,
         mut dst: &mut [u8],
     ) -> IoResult<()> {
+        let size = chunk.size;
+        let compressed = chunk.is_compressed;
         tokio::time::timeout(RPC_TIMEOUT, async {
+            if !chunk.cipher_key.is_empty() {
+                if size > MAX_READ as u64 {
+                    return Err(ErrorKind::FileTooLarge.into());
+                }
+                let data = manifest::fetch(client, addr, id, token, chunk).await?;
+                if (data.len() as u64) < size {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                dst.copy_from_slice(
+                    data.get(a as usize..a as usize + dst.len())
+                        .ok_or(ErrorKind::InvalidData)?,
+                );
+                return Ok(());
+            }
             let b = a + dst.len() as u64;
             let request = |range: bool| async move {
                 let mut req = volume_request(client, addr, id, token, compressed)?;
@@ -1197,8 +1215,10 @@ mod tests {
                 "1,0100000000",
                 None,
                 0,
-                3,
-                false,
+                &FileChunk {
+                    size: 3,
+                    ..Default::default()
+                },
                 &mut buf,
             ))
             .unwrap();

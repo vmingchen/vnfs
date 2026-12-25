@@ -12,15 +12,16 @@ pub(super) struct Span<'a> {
     pub range: Range<u64>,
 }
 
-// Gzip requires a complete GET. Merge its visible pieces and apply
+// Gzip and authenticated chunks require a complete GET. Merge visible pieces and apply
 // winners oldest first, so all gaps between pieces are overwritten
 // by the newer winners. Plain chunks can still use precise byte ranges.
 pub(super) fn reads(chunks: &[FileChunk], window: Range<u64>) -> Vec<Span<'_>> {
     let mut spans = visible(chunks, window);
-    if spans.iter().any(|s| s.chunk.is_compressed) {
+    let full = |s: &Span| s.chunk.is_compressed || !s.chunk.cipher_key.is_empty();
+    if spans.iter().any(full) {
         spans.sort_unstable_by_key(|s| (s.chunk.modified_ts_ns, s.index, s.range.start));
         spans.dedup_by(|next, prev| {
-            if next.index == prev.index && next.chunk.is_compressed {
+            if next.index == prev.index && full(next) {
                 prev.range.end = next.range.end;
                 true
             } else {

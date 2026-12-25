@@ -221,7 +221,7 @@ impl SeaweedFs {
                 Err(failed(ErrorKind::AlreadyExists.into()))
             }
             Some(o) => {
-                check_file(&o.entry).map_err(failed)?;
+                self.remote.check_read(&o.entry).map_err(failed)?;
                 if trunc {
                     self.store(path, Some(&o), mode, &[])
                 } else {

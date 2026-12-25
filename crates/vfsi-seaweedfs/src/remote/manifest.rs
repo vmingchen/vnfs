@@ -37,18 +37,68 @@ fn decode(bytes: &[u8], parent: &FileChunk, remaining: &mut usize) -> IoResult<V
     Ok(message.chunks)
 }
 
-async fn fetch(
+// Authenticate the complete needle before exposing even a one-byte range.
+// SeaweedFS util.Encrypt prepends a 12-byte nonce and appends the GCM tag.
+fn decrypt(data: &mut Vec<u8>, key: &[u8]) -> IoResult<()> {
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let nonce = Nonce::try_assume_unique_for_key(data.get(..12).ok_or(ErrorKind::InvalidData)?)
+        .map_err(|_| ErrorKind::InvalidData)?;
+    let key =
+        LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).map_err(|_| ErrorKind::InvalidData)?);
+    let len = key
+        .open_within(nonce, Aad::empty(), data, 12..)
+        .map_err(|_| ErrorKind::InvalidData)?
+        .len();
+    data.truncate(len);
+    Ok(())
+}
+
+// Both manifests and encrypted data require the entire stored object.
+pub(super) async fn fetch(
     client: &Volumes,
     addr: &str,
     id: &str,
     token: Option<&String>,
-    compressed: bool,
+    chunk: &FileChunk,
 ) -> IoResult<Vec<u8>> {
-    let req = volume_request(client, addr, id, token, compressed)?;
-    let resp = client
-        .request(req.body(Empty::new()).map_err(IoError::other)?)
-        .await
-        .map_err(|e| IoError::new(ErrorKind::ConnectionAborted, e))?;
+    if !chunk.cipher_key.is_empty() && !matches!(client, Volumes::Secure(_)) {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    let req = volume_request(
+        client,
+        addr,
+        id,
+        token,
+        chunk.is_compressed && chunk.cipher_key.is_empty(),
+    )?;
+    let response = client.request(req.body(Empty::new()).map_err(IoError::other)?);
+    collect(
+        async {
+            response
+                .await
+                .map_err(|e| IoError::new(ErrorKind::ConnectionAborted, e))
+        },
+        chunk,
+    )
+    .await
+}
+
+async fn collect<B>(
+    response: impl Future<Output = IoResult<http::Response<B>>>,
+    chunk: &FileChunk,
+) -> IoResult<Vec<u8>>
+where
+    B: BodyExt<Data = Bytes> + Unpin,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let encrypted = !chunk.cipher_key.is_empty();
+    let limit = if chunk.is_chunk_manifest {
+        MAX_BYTES
+    } else {
+        MAX_READ
+    };
+    let compressed = chunk.is_compressed && !encrypted;
+    let resp = response.await?;
     check_response(&resp, compressed, false)?;
     // A close-delimited prefix can be a valid protobuf with missing children.
     let expected = resp
@@ -56,30 +106,51 @@ async fn fetch(
         .get("Content-Length")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0 && n <= MAX_BYTES)
+        .filter(|&n| n > 0 && n <= limit + if encrypted { 28 } else { 0 })
         .ok_or(ErrorKind::InvalidData)?;
-    let data = http_body_util::Limited::new(resp.into_body(), MAX_BYTES)
-        .collect()
-        .await
-        .map_err(|e| {
-            if e.is::<http_body_util::LengthLimitError>() {
-                IoError::from(ErrorKind::InvalidData)
-            } else {
-                IoError::new(ErrorKind::ConnectionAborted, e)
-            }
-        })?
-        .to_bytes();
+    // Don't hold scratch memory while waiting for DNS, TLS or response headers.
+    // Reserve by size so a small delayed body only holds a small share.
+    const UNIT: usize = 64 << 10;
+    static SLOTS: tokio::sync::Semaphore =
+        tokio::sync::Semaphore::const_new(2 * (MAX_READ + 28).div_ceil(UNIT));
+    let _permit = if encrypted {
+        Some(
+            SLOTS
+                .acquire_many(expected.div_ceil(UNIT) as u32)
+                .await
+                .map_err(|_| ErrorKind::Interrupted)?,
+        )
+    } else {
+        None
+    };
+    let mut data = Vec::with_capacity(expected);
+    let mut body = resp.into_body();
+    while let Some(frame) = body.frame().await {
+        let Ok(bytes) = frame
+            .map_err(|e| IoError::new(ErrorKind::ConnectionAborted, e))?
+            .into_data()
+        else {
+            continue;
+        };
+        if bytes.len() > expected - data.len() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        data.extend_from_slice(&bytes);
+    }
     if data.len() != expected {
         return Err(ErrorKind::InvalidData.into());
     }
-    if !compressed {
-        return Ok(data.to_vec());
+    if encrypted {
+        decrypt(&mut data, &chunk.cipher_key)?;
+    }
+    if !chunk.is_compressed {
+        return Ok(data);
     }
     let mut decoded = Vec::new();
     flate2::read::MultiGzDecoder::new(&data[..])
-        .take(MAX_BYTES as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut decoded)?;
-    if decoded.len() > MAX_BYTES {
+    if decoded.len() > limit {
         return Err(ErrorKind::InvalidData.into());
     }
     Ok(decoded)
@@ -178,13 +249,7 @@ impl Remote {
                             &loc.url,
                             deadline,
                             locations.locations.len() - i,
-                            fetch(
-                                client,
-                                &loc.url,
-                                &id,
-                                routes.token(&id),
-                                chunk.is_compressed,
-                            ),
+                            fetch(client, &loc.url, &id, routes.token(&id), &chunk),
                         )
                         .await
                         .and_then(|data| {
@@ -229,6 +294,68 @@ impl Remote {
 mod tests {
     use super::*;
     #[test]
+    fn authenticate_before_decoding() {
+        use aws_lc_rs::aead::{AES_256_GCM, Aad, RandomizedNonceKey};
+        let key = [7; 32];
+        let mut data = b"valid data".to_vec();
+        let nonce = RandomizedNonceKey::new(&AES_256_GCM, &key)
+            .unwrap()
+            .seal_in_place_append_tag(Aad::empty(), &mut data)
+            .unwrap();
+        let mut wire = [nonce.as_ref(), data.as_slice()].concat();
+        for n in 0..wire.len() {
+            assert!(decrypt(&mut wire[..n].to_vec(), &key).is_err());
+        }
+        assert!(decrypt(&mut wire.clone(), &[8; 32]).is_err());
+        let mut changed = wire.clone();
+        changed[12] ^= 1;
+        assert!(decrypt(&mut changed, &key).is_err());
+        decrypt(&mut wire, &key).unwrap();
+        assert_eq!(wire, b"valid data");
+    }
+
+    #[test]
+    fn stalled_headers_leave_scratch_available() {
+        use aws_lc_rs::aead::{AES_256_GCM, Aad, RandomizedNonceKey};
+        use http_body_util::Full;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let chunk = FileChunk {
+                cipher_key: vec![5; 32],
+                ..Default::default()
+            };
+            let stall = || {
+                collect(
+                    std::future::pending::<IoResult<http::Response<Full<Bytes>>>>(),
+                    &chunk,
+                )
+            };
+            let mut first = std::pin::pin!(stall());
+            let mut second = std::pin::pin!(stall());
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert!(futures_util::poll!(&mut second).is_pending());
+            let mut bytes = b"hello".to_vec();
+            let nonce = RandomizedNonceKey::new(&AES_256_GCM, &chunk.cipher_key)
+                .unwrap()
+                .seal_in_place_append_tag(Aad::empty(), &mut bytes)
+                .unwrap();
+            let data = [nonce.as_ref(), bytes.as_slice()].concat();
+            let resp = http::Response::builder()
+                .header("Content-Length", data.len())
+                .body(Full::new(Bytes::from(data)))
+                .unwrap();
+            let result =
+                tokio::time::timeout(Duration::from_secs(1), collect(async { Ok(resp) }, &chunk))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(result, b"hello");
+        });
+    }
+    #[test]
     fn reject_close_delimited_manifest_prefix() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -244,7 +371,16 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let result = rt.block_on(fetch(&volumes(8192), &addr, "1,0100000000", None, false));
+        let result = rt.block_on(fetch(
+            &volumes(8192),
+            &addr,
+            "1,0100000000",
+            None,
+            &FileChunk {
+                is_chunk_manifest: true,
+                ..Default::default()
+            },
+        ));
         thread.join().unwrap();
         assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
     }

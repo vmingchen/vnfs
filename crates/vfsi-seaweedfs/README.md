@@ -116,6 +116,19 @@ rejects mutations locally and cannot establish server enforcement.
 Keep caches disabled if authorization must be rechecked for each lookup.
 Discard open handles and cached data when revoking a grant.
 
+### Encrypted storage
+
+With TLS and read-only mode the client can read SeaweedFS files written
+with `-filer.encryptVolumeData`. The filer supplies the AES-256-GCM keys
+for individual chunks. A range read fetches and authenticates the entire
+encrypted chunk before decompressing or returning bytes. A failed
+authentication never returns partial data. Encrypted input buffers share a process-wide budget
+sized for two maximum-size chunks. The 64 MiB data and 1 MiB manifest
+limits apply before and after decompression, excluding nonce and tag.
+The optional read cache holds plaintext in memory. Disable it when that
+is inappropriate. S3 server-side encryption requires separate credentials
+and is unsupported.
+
 ### Read-only failover
 
 Use `SeaweedFs::builder(primary).read_only().fallback_filer(backup).connect()?`
@@ -240,18 +253,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Deployment limits
 
 - Tested with SeaweedFS [8eb6bf603](https://github.com/seaweedfs/seaweedfs/commit/8eb6bf603492d81c787660841faf3802811eb7c5).
-  Use a trusted, homogeneous cluster with unencrypted storage, batch lookups
+  Use a trusted, homogeneous cluster with batch lookups
   and reachable volume servers. Writable clients also require IF_ENTRY_EQUAL,
-  metadata events and rename-noreplace support. The client checks the cipher
+  metadata events, unencrypted storage and rename-noreplace support. The client checks the cipher
   setting and, for writable clients, the rename capability at connection time. Both
   transports default to plaintext. Set `Builder::tls` to require encryption.
   The root selects a namespace. Enforce access controls separately.
 - Use ordinary files and directories. Inline files, plain chunks and
   gzip chunks are supported. For gzip, even a range read streams and
   verifies all gzip members, retaining only the requested bytes. Both
-  encoded and decoded chunks must fit within 64 MiB for gzip. Mixed inline and chunk data, encrypted objects,
-  remote chunks, symlink
-  traversal, link creation and attribute updates are outside this version.
+  encoded and decoded chunks must fit within 64 MiB for gzip. Mixed inline
+  and chunk data, remote chunks, symlink traversal, link creation and
+  attribute updates are outside this version.
   Root metadata for `/` is synthetic. A single read request or resulting
   write is limited to 64 MiB. Use smaller ranges to read larger files.
 - Reads expand nested chunk manifests only for the requested range and

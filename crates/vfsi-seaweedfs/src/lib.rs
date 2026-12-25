@@ -1,6 +1,8 @@
 //! Direct synchronous access to a SeaweedFS filer and its volume servers.
 //! Use [SeaweedFs::builder] and import [VfsiExt] for batched calls.
 //! For verified read-only connections use [Builder::tls] with [Tls::mutual].
+//! TLS read-only clients can read native encrypted chunks. S3 server-side
+//! encryption is unsupported.
 //! This experimental backend targets trusted Linux clusters. See the README
 //! for the supported storage formats and consistency limitations.
 //!

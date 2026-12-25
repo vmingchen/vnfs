@@ -272,7 +272,7 @@ impl VectorBackend for SeaweedFs {
             .zip(objects)
             .map(|(file, obj)| {
                 let obj = obj?;
-                check_file(&obj.entry)?;
+                self.remote.check_read(&obj.entry)?;
                 if file
                     .fd()
                     .and_then(|fd| self.handles.get(&fd))

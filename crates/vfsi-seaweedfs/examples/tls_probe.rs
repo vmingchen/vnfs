@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let reader = connect(identity()?.with_filer_token(&token)?)?;
-    assert_eq!(reader.list("/")?.len(), 1);
+    assert_eq!(reader.list("/")?.len(), 2);
     let data = std::fs::read("expected.bin")?;
     let file = reader.open("data")?;
     let small = reader.vread_ops(
@@ -51,6 +51,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     assert_eq!(small?[0].data().unwrap(), &data[31..159]);
+    let text = b"record-1\n".repeat(32768);
+    assert_eq!(reader.read("log.txt")?, text);
+    let part = reader.vread_ops(
+        [vfsi_seaweedfs::api::ReadOp::range(
+            &reader.open("log.txt")?,
+            4091,
+            128,
+        )],
+        Default::default(),
+    )?;
+    assert_eq!(part[0].data().unwrap(), &text[4091..4219]);
     assert_eq!(reader.read("data")?, data);
     assert_eq!(reader.vread(&["data", "data"])?, [data.clone(), data]);
     println!("mutual TLS metadata, volume reads, identity checks and scoped tokens passed");
