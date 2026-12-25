@@ -1853,6 +1853,23 @@ fn positioned_descriptor_io_preserves_cursor_and_cursor_io_advances() {
                     .map_err(vfsi_core::IndexedError::into_cause)
             })?;
         assert_eq!(fs.seek_raw_impl(&fd, 0, SeekFrom::Cur)?, 3);
+        let end = fs
+            .vwrite_impl(&[WriteOp::new(&fd, VfOffset::End, b"!".as_slice())])?
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(end.offset, 6);
+        assert_eq!(fs.seek_raw_impl(&fd, 0, SeekFrom::Cur)?, 3);
+        let append = fs.open_raw_impl(&path, libc::O_RDWR | libc::O_APPEND, 0o666)?;
+        fs.seek_raw_impl(&append, 1, SeekFrom::Set)?;
+        let out = fs
+            .vwrite_impl(&[WriteOp::at(&append, 0, b"?".as_slice())])?
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.offset, 7);
+        assert_eq!(fs.seek_raw_impl(&append, 0, SeekFrom::Cur)?, 1);
+        fs.close_impl(&append)?;
         Ok(())
     })();
     let close = fs.close_impl(&fd);
@@ -1942,7 +1959,8 @@ fn ordinary_descriptor_writes_skip_size_queries_but_end_and_append_require_them(
             vfsi_sync::internal::collect_vec_result(Ok(outcomes), count)
                 .map_err(vfsi_core::IndexedError::into_cause)
         })?;
-        assert_eq!(fs.seek_raw_impl(&append, 0, SeekFrom::Cur)?, 7);
+        // Positioned writes append data but preserve the descriptor cursor.
+        assert_eq!(fs.seek_raw_impl(&append, 0, SeekFrom::Cur)?, 6);
         fs.close_impl(&append)?;
         let data = fs
             .vread_impl(&[ReadOp::at(fd.clone(), 0, 8)])

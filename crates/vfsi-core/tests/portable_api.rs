@@ -50,6 +50,7 @@ struct PortableFs {
     fail_second: bool,
     opens: Cell<usize>,
     expected_open_flags: Cell<Option<OpenFlags>>,
+    reject_attrs: Cell<bool>,
     mkdirs: Cell<usize>,
     mkdir_error: RefCell<Option<vfsi_core::OpError>>,
     reads: Cell<usize>,
@@ -165,6 +166,9 @@ impl Vfsi for PortableFs {
         self.updates
             .borrow_mut()
             .push(updates.iter().map(|op| op.with_target(())).collect());
+        if self.reject_attrs.get() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         Ok(updates.iter().map(|_| Ok(())).collect())
     }
 
@@ -3148,6 +3152,52 @@ fn build_tree_keeps_slots_across_batch_boundaries() {
             fs.closed.get()
         ),
         (3, 2, 2, 129)
+    );
+}
+
+#[test]
+fn tree_metadata_rejection_follows_confirmed_creation() {
+    let fs = PortableFs::default();
+    fs.shape.set(25);
+    fs.reject_attrs.set(true);
+    let attrs = SetAttrs::new().permissions(Permissions::from_mode(0o600));
+    let entries = [
+        TreeEntry::file("data", b"x").with_attrs(attrs),
+        TreeEntry::reader("stream", &b"x"[..]).with_attrs(attrs),
+    ];
+    let rows = fs
+        .build_tree_each_with(
+            "out",
+            entries,
+            TreeOptions::new().with_mode(TreeBuildMode::Fresh),
+        )
+        .unwrap();
+    assert_eq!(fs.closed.get(), 2);
+    for row in rows {
+        let error = row.unwrap_err();
+        assert_eq!(error.state(), FailureState::Failed);
+        assert_eq!(error.cause().kind(), ErrorKind::PermissionDenied);
+    }
+}
+
+#[test]
+fn tree_reader_preserves_failure_and_prefix_on_unknown_close() {
+    let fs = PortableFs::default();
+    fs.shape.set(66);
+    let entries = [TreeEntry::reader("stream", &b"abc"[..])];
+    let rows = fs
+        .build_tree_each_with(
+            "out",
+            entries,
+            TreeOptions::new().with_mode(TreeBuildMode::Fresh),
+        )
+        .unwrap();
+    let error = rows[0].as_ref().unwrap_err();
+    assert_eq!(error.state(), FailureState::Unknown);
+    assert_eq!(error.cause().kind(), ErrorKind::Interrupted);
+    assert_eq!(
+        error.progress(),
+        Some(&IoProgress::Write { bytes_written: 2 })
     );
 }
 

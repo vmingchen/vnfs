@@ -116,7 +116,7 @@ def check_xattr_reply_limits(export):
     root = words(PUTROOTFH)
     names = {str(i).encode() + b"x" * 99 for i in range(5)}
     value = bytes(range(256)) * 4
-    value_key = sorted(names)[0]
+    value_key = min(names)
 
     with tempfile.NamedTemporaryFile(prefix="xattr-reply-size-", dir=export) as file:
         path = Path(file.name)

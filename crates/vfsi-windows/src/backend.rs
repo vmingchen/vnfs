@@ -778,21 +778,25 @@ impl<E: DescriptorIo> HandleBackend for WindowsBackend<E> {
             .collect())
     }
     fn vfsync_impl(&mut self, fs: &[FileOperand], mode: api::SyncMode) -> EachResult<()> {
-        let mut files = Vec::new();
-        let slots: Vec<_> = fs
-            .iter()
-            .map(|f| self.handle(f).map(|h| files.push(h.file.clone())))
-            .collect();
-        let mut results = self.io.sync(&files, mode).into_iter();
-        Ok(slots
-            .into_iter()
-            .map(|slot| {
-                slot.map_err(failed)?;
-                results
-                    .next()
-                    .ok_or_else(|| failed(ErrorKind::InvalidData.into()))?
-            })
-            .collect())
+        let mut files = Vec::with_capacity(fs.len());
+        let mut rejected = Vec::new();
+        for (index, file) in fs.iter().enumerate() {
+            match self.handle(file) {
+                Ok(handle) => files.push(handle.file.clone()),
+                Err(error) => rejected.push((index, OpError::not_attempted(error))),
+            }
+        }
+        let results = if files.is_empty() {
+            Vec::new()
+        } else {
+            self.io.sync(&files, mode)
+        };
+        Ok(vfsi_core::internal::sync_result_slots(
+            Ok(results),
+            files.len(),
+            rejected,
+            |_, error| error,
+        ))
     }
     fn read_file_impl(&mut self, file: &FileOperand, max_bytes: usize) -> IoResult<Vec<u8>> {
         helpers::native_read_file_impl_default(self, file, max_bytes)

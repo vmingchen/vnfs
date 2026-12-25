@@ -18,7 +18,14 @@ pub(super) fn attributes<'p>(
         .into_iter()
         .zip(vec_result_slots(fs.vset_attrs_ops_each(&ops), ops.len()))
     {
-        results[i] = outcome;
+        // The entry already exists even if its attribute update was rejected.
+        results[i] = outcome.map_err(|error| {
+            if error.state() == crate::FailureState::NotAttempted {
+                OpError::failed(error.into_cause(), None)
+            } else {
+                error
+            }
+        });
     }
 }
 

@@ -1151,8 +1151,7 @@ impl SmbVecFs {
                 )
                 .await
                 .map_err(after_prior_dispatch)?;
-                let eof = (!data.is_empty() && offset + data.len() as u64 >= size)
-                    || data.len() < read.length;
+                let eof = crate::io::descriptor_eof(offset, read.length, data.len(), size);
                 Ok(ReadOutput {
                     file: read.file.clone(),
                     offset,

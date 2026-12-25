@@ -44,6 +44,7 @@ impl Cache {
     pub fn mutate<T>(
         &self,
         enabled: bool,
+        _expected: usize,
         operation: impl FnOnce() -> vfsi_sync::EachResult<T>,
     ) -> vfsi_sync::EachResult<T> {
         if !enabled {
@@ -54,7 +55,13 @@ impl Cache {
         let result = operation();
         #[cfg(target_os = "linux")]
         if let Some(guard) = guard {
-            guard.finish(&result);
+            if result.as_ref().is_ok_and(|rows| rows.len() != _expected) {
+                // An incomplete dispatch report cannot rule out mutation. Pass the
+                // original rows on so the OPEN collector can close every handle.
+                guard.resolve(true, true);
+            } else {
+                guard.finish(&result);
+            }
         }
         result
     }
@@ -140,4 +147,30 @@ pub unsafe extern "C" fn vfsi_nfs_enable_read_cache(
             libc::ENOTSUP
         }
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn malformed_mutations_revoke_cache_and_preserve_cleanup_rows() {
+    for count in 0..=2 {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = vfsi_cache::Cache::builder()
+            .directory(tmp.path().join("cache"))
+            .allow_tmpfs_for_tests()
+            .max_disk_bytes(16 << 20)
+            .consistency(vfsi_cache::Consistency::CloseToOpen)
+            .nfs_engine()
+            .unwrap();
+        let cache = Cache::default();
+        assert!(cache
+            .session
+            .set(vfsi_nfs::nfs::cache::Session::new(engine.clone()))
+            .is_ok());
+        assert!(engine.begin_open().is_some());
+        let rows = cache
+            .mutate(true, 1, || Ok((0..count).map(Ok).collect()))
+            .unwrap();
+        assert_eq!(rows.len(), count);
+        assert_eq!(engine.begin_open().is_some(), count == 1);
+    }
 }

@@ -168,7 +168,7 @@ pub unsafe extern "C" fn vfsi_copy(
 
         match lock_or_io(&fs.fs).and_then(|mut backend| {
             vfsi_sync::internal::collect_vec_result(
-                fs.cache.mutate(true, || {
+                fs.cache.mutate(true, 1, || {
                     backend.vcopy_impl(&[pair], vfsi_sync::CopyOptions::new())
                 }),
                 1,
@@ -293,7 +293,8 @@ pub unsafe extern "C" fn vfsi_removev(
         }
 
         dispatch_unit_results(fs, "remove", results, |backend| {
-            fs.cache.mutate(true, || backend.vremove_impl(&files))
+            fs.cache
+                .mutate(true, files.len(), || backend.vremove_impl(&files))
         })
     })
 }
@@ -357,7 +358,8 @@ pub unsafe extern "C" fn vfsi_renamev(
         }
 
         dispatch_unit_results(fs, "rename", results, |backend| {
-            fs.cache.mutate(true, || backend.vrename_impl(&pairs))
+            fs.cache
+                .mutate(true, pairs.len(), || backend.vrename_impl(&pairs))
         })
     })
 }
@@ -439,7 +441,7 @@ pub unsafe extern "C" fn vfsi_copyv(
         }
 
         dispatch_unit_results(fs, "copy", results, |backend| {
-            fs.cache.mutate(true, || {
+            fs.cache.mutate(true, pairs.len(), || {
                 backend.vcopy_impl(&pairs, vfsi_sync::CopyOptions::new())
             })
         })

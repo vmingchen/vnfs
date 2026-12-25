@@ -1491,6 +1491,51 @@ impl NfsVecFs {
             .collect())
     }
 
+    // Keep per-path errors aligned with descriptor siblings and return
+    // every temporary owner for the common deferred CLOSE path.
+    fn open_phased_paths<T>(
+        &mut self,
+        paths: &[PathBuf],
+        indices: Vec<usize>,
+        flags: &[i32],
+        mode: u32,
+        files: &mut [Option<FileOperand>],
+        output: &mut [Option<OpResult<T>>],
+    ) -> Vec<FileOperand> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let pending: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
+        let results = self.vopen_raw_impl(&pending, flags, &vec![mode; paths.len()]);
+        let results = match results {
+            Ok(rows) if rows.len() != paths.len() => {
+                // No slot mapping is trustworthy. Keep every owner for cleanup.
+                for index in indices {
+                    output[index] = Some(Err(OpError::unknown(
+                        vfsi_core::internal::errors::invalid_reply("invalid temporary OPEN count"),
+                        None,
+                    )));
+                }
+                return rows.into_iter().flatten().collect();
+            }
+            other => other,
+        };
+        let mut temporary = Vec::with_capacity(paths.len());
+        for (index, result) in indices
+            .into_iter()
+            .zip(vfsi_core::internal::vec_result_slots(results, paths.len()))
+        {
+            match result {
+                Ok(file) => {
+                    files[index] = Some(file.clone());
+                    temporary.push(file);
+                }
+                Err(error) => output[index] = Some(Err(error)),
+            }
+        }
+        temporary
+    }
+
     /// Read paths using separate resolve, probe, OPEN, READ, and CLOSE compounds.
     pub(super) fn phased_read_results(&mut self, reads: &[ReadOp]) -> EachResult<ReadOutput> {
         validate_read_lengths(reads)?;
@@ -1500,7 +1545,6 @@ impl NfsVecFs {
             (0..reads.len()).map(|_| None).collect::<Vec<_>>();
         let mut paths = Vec::new();
         let mut path_indices = Vec::new();
-        let mut temporary = Vec::new();
         for (index, read) in reads.iter().enumerate() {
             if let Some(fd) = read.file.fd() {
                 if self.open_files.contains_key(&fd) {
@@ -1536,26 +1580,14 @@ impl NfsVecFs {
                 Err(cause) => output[index] = Some(Err(OpError::not_attempted(cause))),
             }
         }
-        if !paths.is_empty() {
-            let pending: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
-            let count = paths.len();
-            let results = self
-                .vopen_raw_impl(&pending, &vec![libc::O_RDONLY; count], &vec![0; count])
-                .unwrap_or_else(|cause| {
-                    vfsi_core::internal::errors::fanout(cause, count)
-                        .map(|cause| Err(OpError::not_attempted(cause)))
-                        .collect()
-                });
-            for (index, result) in path_indices.into_iter().zip(results) {
-                match result {
-                    Ok(file) => {
-                        files[index] = Some(file.clone());
-                        temporary.push(file);
-                    }
-                    Err(error) => output[index] = Some(Err(error)),
-                }
-            }
-        }
+        let temporary = self.open_phased_paths(
+            &paths,
+            path_indices,
+            &vec![libc::O_RDONLY; paths.len()],
+            0,
+            &mut files,
+            &mut output,
+        );
         let indices: Vec<_> = files
             .iter()
             .enumerate()
@@ -1904,7 +1936,6 @@ impl NfsVecFs {
         let mut paths = Vec::new();
         let mut path_indices = Vec::new();
         let mut flags = Vec::new();
-        let mut temporary = Vec::new();
         for (index, write) in writes.iter().enumerate() {
             match self.prepare_phased_write(write) {
                 Ok(None) => files[index] = Some((*write.file()).clone()),
@@ -1920,25 +1951,8 @@ impl NfsVecFs {
                 Err(cause) => output[index] = Some(Err(OpError::not_attempted(cause))),
             }
         }
-        if !paths.is_empty() {
-            let pending: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
-            let results = self
-                .vopen_raw_impl(&pending, &flags, &vec![0o644; pending.len()])
-                .unwrap_or_else(|cause| {
-                    vfsi_core::internal::errors::fanout(cause, pending.len())
-                        .map(|cause| Err(OpError::not_attempted(cause)))
-                        .collect()
-                });
-            for (index, result) in path_indices.into_iter().zip(results) {
-                match result {
-                    Ok(file) => {
-                        files[index] = Some(file.clone());
-                        temporary.push(file);
-                    }
-                    Err(error) => output[index] = Some(Err(error)),
-                }
-            }
-        }
+        let temporary =
+            self.open_phased_paths(&paths, path_indices, &flags, 0o644, &mut files, &mut output);
         let indices: Vec<_> = files
             .iter()
             .enumerate()

@@ -922,7 +922,7 @@ impl DescriptorIo for Engine {
                 })
                 .collect();
         }
-        if self.options.flags.syscall_writes() && self.ring.is_some() {
+        if self.options.flags.syscall_writes() {
             let results = vfsi_posix::io::write_ordered(operations);
             self.telemetry.0.syscall_writes.fetch_add(
                 operations

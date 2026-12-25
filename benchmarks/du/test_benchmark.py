@@ -332,6 +332,11 @@ class BenchmarkTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'raw output parity'):
                     check()
                 del sample[field]
+            for name in ['../raw/run', str(raw / 'run'), '', '..', None]:
+                sample['raw'] = name
+                with self.assertRaisesRegex(ValueError, 'invalid raw sample name'):
+                    check()
+            sample['raw'] = 'run'
             report['samples'].append(dict(sample, pair=1))
             with self.assertRaisesRegex(ValueError, 'duplicate raw sample'):
                 check()
@@ -356,6 +361,11 @@ class BenchmarkTests(unittest.TestCase):
             data = report()
             data['samples'][0]['elapsed_ns'] = value
             with self.assertRaisesRegex(ValueError, 'invalid timing sample'):
+                table(data)
+        for count in [-1, True, None, 1.5]:
+            data = report()
+            data['samples'][-1]['wire']['rpc_calls'] = count
+            with self.assertRaisesRegex(ValueError, 'invalid RPC count'):
                 table(data)
         data = report()
         data['samples'][-1]['pair'] = 1

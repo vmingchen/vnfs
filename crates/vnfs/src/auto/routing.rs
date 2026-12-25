@@ -7,7 +7,7 @@ use std::os::fd::AsRawFd;
 use vfsi_core::FsObjId;
 use vfsi_core::internal::{ObservedObject, errors};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct MountSpec {
     pub(super) id: u64,
     pub(super) mount_point: PathBuf,

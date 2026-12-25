@@ -97,7 +97,7 @@ fn merge_native(
     d: &Demand<'_>,
     mut data: Vec<u8>,
     mut eof: bool,
-    fragments: impl Iterator<Item = (Miss, OpResult<ReadOutput>)>,
+    mut fragments: impl Iterator<Item = (Miss, OpResult<ReadOutput>)>,
 ) -> OpResult<ReadOutput> {
     let invalid = || {
         OpError::unknown(
@@ -105,7 +105,7 @@ fn merge_native(
             None,
         )
     };
-    for (m, row) in fragments {
+    while let Some((m, row)) = fragments.next() {
         let at = (m.offset - d.offset) as usize;
         let read = match row {
             Ok(read) => read,
@@ -128,6 +128,20 @@ fn merge_native(
                 }
                 let progress = (!data.is_empty())
                     .then(|| IoProgress::Read(ReadOutput::owned(d.offset, data, prefix_eof)));
+                // Every hole was dispatched in the same wave. Later outcomes
+                // affect certainty, but cannot extend the contiguous prefix.
+                let mut state = state;
+                for (_, later) in fragments {
+                    match later {
+                        Err(e) if e.state() == FailureState::Unknown => {
+                            state = FailureState::Unknown;
+                            break;
+                        }
+                        Err(e) if e.state() == FailureState::NotAttempted => {}
+                        _ if state == FailureState::NotAttempted => state = FailureState::Failed,
+                        _ => {}
+                    }
+                }
                 return Err(match state {
                     FailureState::Unknown => OpError::unknown(cause, progress),
                     FailureState::NotAttempted if progress.is_none() => {

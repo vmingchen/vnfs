@@ -3711,7 +3711,8 @@ class VfsiFile(AbstractBufferedFile):
                     self.cache, self.fs._memory_cache
                 )
 
-    def _attach_group(self, group):
+    def _attach_group(self, group, index):
+        self._group_index = index
         self._buffer_group = group
         self._initialize_read_cache()
         if self._buffered_write:
@@ -4566,8 +4567,8 @@ class _BufferGroup:
         self._finalization_error = None
         fs._client._buffer_groups.add(self)
         self._native_group = None
-        for file in self.files:
-            file._attach_group(self)
+        for index, file in enumerate(self.files):
+            file._attach_group(self, index)
         # Eager reads can prefetch siblings only after all windows are attached.
         if fs._memory_cache is not None:
             for file in self.files:
@@ -4669,9 +4670,6 @@ class _BufferGroup:
                             file._fail_staging(error)
                             raise
 
-    def _file_index(self, file):
-        return next(i for i, member in enumerate(self.files) if member is file)
-
     def _rebase_file_error(self, error, files):
         position = getattr(error, "index", None)
         if (
@@ -4680,7 +4678,7 @@ class _BufferGroup:
             and 0 <= position < len(files)
         ):
             file = files[position]
-            _oserror(error, file.path, index=self._file_index(file))
+            _oserror(error, file.path, index=file._group_index)
 
     @staticmethod
     def _split_read_outcomes(outcomes):
@@ -4712,7 +4710,7 @@ class _BufferGroup:
                 error = copy(setup_error)
                 error.__cause__ = setup_error
                 error.filename = file.path
-                error.index = self._file_index(file)
+                error.index = file._group_index
                 error.failure_state = "not_attempted"
                 outcomes.append(error)
                 continue
@@ -4910,9 +4908,7 @@ class _BufferGroup:
 
     def _read_error_matches_file(self, error, file):
         index = getattr(error, "index", None)
-        if index is not None and (
-            type(index) is not int or index != self._file_index(file)
-        ):
+        if index is not None and (type(index) is not int or index != file._group_index):
             return False
         filename = getattr(error, "filename", None)
         if filename is None:
@@ -5169,7 +5165,7 @@ class _BufferGroup:
             if index in errors:
                 if file is current:
                     raise _oserror(
-                        errors[index], current.path, index=self._file_index(current)
+                        errors[index], current.path, index=current._group_index
                     )
                 continue
             value = value or b""
@@ -5238,7 +5234,7 @@ class _BufferGroup:
             except OSError as error:
                 file._mark_write_failure(error)
                 first_error = first_error or _oserror(
-                    error, file.path, index=self.files.index(file)
+                    error, file.path, index=file._group_index
                 )
                 continue
             if file._spool_read_offset < end:
@@ -5268,7 +5264,7 @@ class _BufferGroup:
                 except OSError as error:
                     file._mark_write_failure(error)
                     first_error = first_error or _oserror(
-                        error, file.path, index=self.files.index(file)
+                        error, file.path, index=file._group_index
                     )
                     continue
                 except BaseException as error:
@@ -5284,7 +5280,7 @@ class _BufferGroup:
                     )
                     file._mark_write_failure(error)
                     first_error = first_error or _oserror(
-                        error, file.path, index=self.files.index(file)
+                        error, file.path, index=file._group_index
                     )
                     continue
                 wave.append(file)
@@ -5318,7 +5314,7 @@ class _BufferGroup:
                                 # A failed append prefix has no trustworthy actual
                                 # position. Retain its error and never replay it.
                                 file._mark_write_failure(result)
-                                index = self._file_index(file)
+                                index = file._group_index
                                 prefix = getattr(result, "bytes_written", 0)
                                 if (
                                     isinstance(prefix, int)
@@ -5345,7 +5341,7 @@ class _BufferGroup:
                                 )
                                 error.failure_state = "failed"
                                 error.bytes_written = written
-                                error.index = self._file_index(file)
+                                error.index = file._group_index
                                 file._mark_write_failure(error)
                                 first_error = _prefer_group_write_error(
                                     first_error, error
@@ -5416,7 +5412,7 @@ class _BufferGroup:
         for file, previous in initial_offsets:
             written = file._spool_read_offset - previous
             if written > 0:
-                index = self._file_index(file)
+                index = file._group_index
                 partial[index] = partial.get(index, 0) + written
         if partial:
             error.bytes_written_by_index = partial
@@ -5440,7 +5436,7 @@ class _BufferGroup:
 
     def _record_finalization_error(self, file, error):
         if isinstance(error, OSError):
-            error.index = self._file_index(file)
+            error.index = file._group_index
             # Setting filename on a message-only exception (e.g. after
             # fork) makes OSError.__str__ discard its diagnostic.
             if error.errno is not None and error.filename is None:
@@ -8753,11 +8749,10 @@ class VfsiFileSystem(AbstractFileSystem):
                 callback=callback,
                 **kwargs,
             )
-        elif isinstance(path, dict):
-            paths = [self._checked_strip_protocol(k) for k in path]
-            values = list(path.values())
-        else:
+        if not isinstance(path, dict):
             raise ValueError("path must be str or dict")
+        paths = [self._checked_strip_protocol(k) for k in path]
+        values = list(path.values())
         self._write_batch(
             paths,
             values,

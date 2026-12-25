@@ -592,3 +592,48 @@ fn cursor_reads_advance_only_by_validated_failure_progress() {
         }
     }
 }
+
+#[test]
+fn malformed_sync_outcomes_preserve_local_rejections() {
+    use vfsi_core::{IoProgress, OpError, api::SyncMode};
+    use vfsi_sync::{FileOperand, backend::HandleBackend};
+    struct Broken(usize);
+    impl vfsi_windows::DescriptorIo for Broken {
+        fn read(&mut self, _: Vec<vfsi_windows::Read>) -> Vec<std::io::Result<Vec<u8>>> {
+            unreachable!()
+        }
+        fn sync(
+            &mut self,
+            files: &[std::sync::Arc<std::fs::File>],
+            _: SyncMode,
+        ) -> Vec<vfsi_sync::OpResult<()>> {
+            assert_eq!(files.len(), 1);
+            if self.0 == 1 {
+                return vec![Err(OpError::failed(
+                    std::io::ErrorKind::Other.into(),
+                    Some(IoProgress::Write { bytes_written: 1 }),
+                ))];
+            }
+            (0..self.0).map(|_| Ok(())).collect()
+        }
+    }
+    let root = support::TempDir::new().unwrap();
+    let path = root.0.join("sync");
+    std::fs::write(&path, b"x").unwrap();
+    for count in 0..=2 {
+        let mut b = vfsi_windows::WindowsBackend::process(Broken(count));
+        let file = b.open_raw_impl(&path, libc::O_RDWR, 0).unwrap();
+        let rows = b
+            .vfsync_impl(&[FileOperand::from_fd(-1), file.clone()], SyncMode::All)
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].as_ref().unwrap_err().state(),
+            FailureState::NotAttempted
+        );
+        let error = rows[1].as_ref().unwrap_err();
+        assert_eq!(error.state(), FailureState::Unknown);
+        assert!(error.progress().is_none());
+        b.close_impl(&file).unwrap();
+    }
+}

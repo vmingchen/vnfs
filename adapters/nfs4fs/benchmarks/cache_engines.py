@@ -59,6 +59,15 @@ def main():
     args = parser.parse_args()
     if not args.host or args.repeat < 1:
         parser.error("provide --host and a positive --repeat")
+    cases = [
+        (mode, case)
+        for mode, case in cases
+        if (not args.persistent_only or mode == "persistent")
+        and (not args.case or f"{mode}/{case}" in args.case)
+    ]
+    modes = dict.fromkeys(
+        "readahead" if mode == "persistent" else mode for mode, _ in cases
+    )
     directory = "/cache-parity-" + uuid.uuid4().hex
     paths = [f"{directory}/file{i}" for i in range(8)]
     data = {p: bytes((j + i) % 251 for j in range(65536)) for i, p in enumerate(paths)}
@@ -80,20 +89,17 @@ def main():
                 )
             )
 
-        systems = {
-            (e, m): connect(e, m)
-            for e in ["python", "native"]
-            for m in dict.fromkeys(mode for mode, _ in cases if mode != "persistent")
-        }
-        for engine in ("python", "native"):
-            systems[engine, "persistent"] = fsspec.filesystem(
-                "blockcache",
-                fs=systems[engine, "readahead"],
-                cache_storage=stack.enter_context(tempfile.TemporaryDirectory()),
-                check_files=True,
-                skip_instance_cache=True,
-            )
-        writer = systems["python", "readahead"]
+        systems = {(e, m): connect(e, m) for e in ["python", "native"] for m in modes}
+        if any(mode == "persistent" for mode, _ in cases):
+            for engine in ("python", "native"):
+                systems[engine, "persistent"] = fsspec.filesystem(
+                    "blockcache",
+                    fs=systems[engine, "readahead"],
+                    cache_storage=stack.enter_context(tempfile.TemporaryDirectory()),
+                    check_files=True,
+                    skip_instance_cache=True,
+                )
+        writer = systems["python", next(iter(modes))]
         writer.mkdir(directory, create_parents=False)
         stack.callback(writer.rm, directory, recursive=True)
         writer.pipe(data)
@@ -103,30 +109,37 @@ def main():
             if case == "listing":
                 for _ in range(100):
                     names = fs.ls(directory, detail=False)
-                    assert sorted(n.rsplit("/", 1)[-1] for n in names) == [
+                    if sorted(n.rsplit("/", 1)[-1] for n in names) != [
                         f"file{i}" for i in range(8)
-                    ]
+                    ]:
+                        raise AssertionError("unexpected directory listing")
             elif case in ("scalar-cold", "scalar-warm", "complete"):
                 p = paths[0]
                 with fs.open(p, "rb") as f:
                     if case == "complete":
-                        assert f.read() == data[p]
+                        if f.read() != data[p]:
+                            raise AssertionError(f"unexpected result for {mode}/{case}")
                     else:
                         f.seek(4096)
-                        assert f.read(128) == data[p][4096:4224]
+                        if f.read(128) != data[p][4096:4224]:
+                            raise AssertionError(f"unexpected result for {mode}/{case}")
             elif case in ("reopen", "group-cold"):
                 entries = [OpenFile(fs, p, mode="rb") for p in paths]
                 with OpenFiles(entries, mode="rb", fs=fs) as files:
-                    assert len(files) == len(paths)
+                    if len(files) != len(paths):
+                        raise AssertionError(f"unexpected result for {mode}/{case}")
                     for f, p in zip(files, paths):
                         f.seek(4096)
-                        assert f.read(128) == data[p][4096:4224]
+                        if f.read(128) != data[p][4096:4224]:
+                            raise AssertionError(f"unexpected result for {mode}/{case}")
             elif case == "group":
                 files = fs.open_many([OpenFile(fs, p, mode="rb") for p in paths])
                 try:
-                    assert len(files) == len(paths)
+                    if len(files) != len(paths):
+                        raise AssertionError(f"unexpected result for {mode}/{case}")
                     for f, p in zip(files, paths):
-                        assert f.read(128) == data[p][:128]
+                        if f.read(128) != data[p][:128]:
+                            raise AssertionError(f"unexpected result for {mode}/{case}")
                 finally:
                     fs.commit_many(files)
             else:
@@ -137,19 +150,21 @@ def main():
                 with fs.open(p, "rb", cache_options=options) as f:
                     if case == "scan":
                         for off in range(0, 65536, 1024):
-                            assert f.read(1024) == data[p][off : off + 1024]
+                            if f.read(1024) != data[p][off : off + 1024]:
+                                raise AssertionError(
+                                    f"unexpected result for {mode}/{case}"
+                                )
                     else:
                         for i in range(256):
                             off = 0 if case == "header" else ((i * 13) % 8) * 4096 + 83
                             f.seek(off)
-                            assert f.read(128) == data[p][off : off + 128]
+                            if f.read(128) != data[p][off : off + 128]:
+                                raise AssertionError(
+                                    f"unexpected result for {mode}/{case}"
+                                )
             return _native.rpc_stats_py()[0]
 
         for mode, case in cases:
-            if args.persistent_only and mode != "persistent":
-                continue
-            if args.case and f"{mode}/{case}" not in args.case:
-                continue
             samples = {"python": [], "native": []}
             for i in range(args.repeat + 2):
                 for engine in list(samples)[:: 1 if i % 2 else -1]:

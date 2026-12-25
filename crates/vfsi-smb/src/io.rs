@@ -1,6 +1,12 @@
 use super::*;
 use vfsi_core::{FailureState, IoProgress, OpError, OpResult};
 
+// QUERY_INFO gives a size snapshot. A short nonempty response before
+// that boundary is progress, not by itself evidence of EOF.
+pub(super) fn descriptor_eof(offset: u64, requested: usize, received: usize, size: u64) -> bool {
+    requested != 0 && (received == 0 || offset + received as u64 >= size)
+}
+
 pub(super) async fn read_chunk_on(
     connection: &Connection,
     tree_id: TreeId,
@@ -467,7 +473,7 @@ impl SmbVecFs {
             open.cur_offset = end;
         }
         let data = result?;
-        let eof = !data.is_empty() && end >= size || op.length > 0 && data.len() < op.length;
+        let eof = descriptor_eof(offset, op.length, data.len(), size);
         Ok(ReadOutput {
             file: op.file.clone(),
             offset,
@@ -571,7 +577,7 @@ impl SmbVecFs {
                 _ => 0,
             },
         };
-        if (append || !matches!(op.offset(), VfOffset::At(_)))
+        if op.offset() == VfOffset::Cur
             && confirmed != 0
             && let Some(open) = self.open_files.get_mut(&fd)
         {
@@ -601,4 +607,13 @@ impl SmbVecFs {
             _ => Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
         }
     }
+}
+
+#[test]
+fn descriptor_eof_distinguishes_short_progress_from_end() {
+    assert!(!descriptor_eof(0, 6, 3, 8));
+    assert!(descriptor_eof(5, 6, 3, 8));
+    assert!(descriptor_eof(5, 3, 3, 8));
+    assert!(descriptor_eof(0, 6, 0, 8));
+    assert!(!descriptor_eof(8, 0, 0, 8));
 }

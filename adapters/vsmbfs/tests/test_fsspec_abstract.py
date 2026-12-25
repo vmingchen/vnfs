@@ -14,7 +14,7 @@ from fsspec.tests.abstract.put import AbstractPutTests
 class VsmbAbstractFixtures(AbstractFixtures):
     @pytest.fixture
     def fs(self, smb_fs):
-        yield smb_fs
+        return smb_fs
 
     @pytest.fixture
     def fs_join(self):

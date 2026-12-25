@@ -137,7 +137,7 @@ pub fn vwalk_pages_each<C: Into<ListDirControl>>(
     local().vwalk_pages_each(paths, options, callback)
 }
 
-/// Plan entries relative to a local root. Only [TreeBuilder::build] performs I/O.
+/// Plan entries relative to a local root. Streams run immediately. Call [TreeBuilder::build] to complete the tree.
 pub fn tree_builder<'a>(root: impl AsRef<Path>) -> TreeBuilder<'a, crate::Local> {
     TreeBuilder::from_client(local(), root)
 }

@@ -178,7 +178,7 @@ pub(super) fn stream(
             .ok()
             .map(|bytes_written| IoProgress::Write { bytes_written })
     };
-    let result = loop {
+    let mut result = loop {
         // Probe just one byte past the limit to distinguish exact EOF from overflow.
         let cap = budget.bytes.saturating_add(1).min(buffer.len() as u64) as usize;
         let n = match reader.read(&mut buffer[..cap]) {
@@ -232,19 +232,15 @@ pub(super) fn stream(
     };
     let mut file = guard.file.take().unwrap();
     let close = one(fs.vclose_each(std::slice::from_mut(&mut file)));
-    result?;
-    close.map_err(|e| {
-        if e.state() == FailureState::Unknown {
-            OpError::unknown(e.into_cause(), progress(offset))
-        } else {
-            OpError::failed(e.into_cause(), progress(offset))
-        }
-    })?;
+    super::super::writes::finish_write(&mut result, close, progress(offset));
     if let Some(attrs) = attrs {
-        one(fs.vset_attrs_ops_each(&[attrs
-            .with_follow_final_symlink(false)
-            .with_target(&stage.path)]))?;
+        finish::attributes(
+            fs,
+            std::iter::once((0, stage.path.as_path(), attrs)),
+            std::slice::from_mut(&mut result),
+        );
     }
+    result?;
     stage.publish()
 }
 

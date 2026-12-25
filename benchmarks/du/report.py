@@ -28,7 +28,10 @@ def verify(path):
         if key in keys:
             raise ValueError('duplicate sample')
         keys.add(key)
-        stem = raw / sample['raw']
+        name = sample['raw']
+        if not isinstance(name, str) or not name or name == '..' or Path(name).name != name:
+            raise ValueError('invalid raw sample name')
+        stem = raw / name
         if stem in stems:
             raise ValueError('duplicate raw sample')
         stems.add(stem)
@@ -76,6 +79,8 @@ def paired_medians(report, regime, field, variants):
         if any(type(ns) is not int or ns <= 0 for ns in timings):
             raise ValueError('invalid timing sample')
         counts = [s['wire']['rpc_calls'] for s in samples if s['phase'] == 'capture']
+        if any(type(n) is not int or n < 0 for n in counts):
+            raise ValueError('invalid RPC count')
         if len(timings) < 3 or not counts:
             raise ValueError('insufficient publishable samples')
         current = {(s['phase'], s['pair']) for s in samples}

@@ -104,10 +104,10 @@ fn main() {
     if !ntirpc_build_inc.is_empty() {
         bindgen = bindgen.clang_arg(format!("-I{}", ntirpc_build_inc));
     }
-    bindgen
+    let generated = bindgen
         .wrap_unsafe_ops(true)
         .blocklist_type("rpcblist")
-        // Following are unsupported because of usage u128
+        // Exclude long-double APIs that bindgen represents with unsupported u128 signatures.
         .blocklist_function("xdr_quadruple")
         .blocklist_function("strtold")
         .blocklist_type("_Float64x")
@@ -118,17 +118,15 @@ fn main() {
         .blocklist_function("qgcvt")
         .generate()
         .expect("Unable to generate bindings")
-        .write_to_file(out_dir.join("bindings.rs"))
-        .expect("Couldn't write bindings!");
+        .to_string();
 
     // Edition 2024 requires extern blocks to be `unsafe`; rewrite the
     // generated ones that bindgen still emits as plain `extern "C" {`,
     // leaving the blocks bindgen already marks `unsafe` untouched.
     let bindings_path = out_dir.join("bindings.rs");
-    let generated = std::fs::read_to_string(&bindings_path).expect("read bindings");
     let rewritten = generated
         .replace("unsafe extern \"C\" {", "\u{0}unsafe_extern\u{0}")
         .replace("extern \"C\" {", "unsafe extern \"C\" {")
         .replace("\u{0}unsafe_extern\u{0}", "unsafe extern \"C\" {");
-    std::fs::write(&bindings_path, document_raw_accessors(&rewritten)).expect("rewrite bindings");
+    std::fs::write(&bindings_path, document_raw_accessors(&rewritten)).expect("write bindings");
 }

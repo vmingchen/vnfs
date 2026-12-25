@@ -127,9 +127,10 @@ impl Auto {
                 .ok()
                 .into_iter()
                 .flat_map(|mounts| {
+                    let eligible: HashSet<_> = mounts.eligible.into_iter().collect();
                     active
                         .values()
-                        .filter(move |route| !mounts.eligible.contains(&route.spec))
+                        .filter(move |route| !eligible.contains(&route.spec))
                         .cloned()
                 })
                 .collect();

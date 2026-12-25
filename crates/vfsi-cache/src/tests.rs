@@ -817,3 +817,55 @@ fn invalidated_native_read_retains_uncertainty_without_stale_bytes() {
     assert!(error.progress().is_none());
     assert_eq!(rows[1].as_ref().unwrap().bytes_read(), 12288);
 }
+
+#[test]
+fn native_read_failure_accounts_for_dispatched_suffix() {
+    for uncertain in [false, true] {
+        let (_dir, e) = engine();
+        let mut file = obs(1, 1).unwrap();
+        file.size = 12288;
+        let a = e.admit(e.begin_open().unwrap(), Some(file)).unwrap();
+        let req = |offset, length| Demand {
+            offset,
+            length,
+            ..demand(&a)
+        };
+        e.read_native(&[req(4096, 4096)], 4096, |m| fetch(m, 1))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        let rows = e
+            .read_native(&[req(0, 12288)], 12288, |m| {
+                assert_eq!(m.len(), 2);
+                let denied = ErrorKind::PermissionDenied.into();
+                if uncertain {
+                    Ok(vec![
+                        Err(OpError::failed(
+                            denied,
+                            Some(IoProgress::Read(ReadOutput::owned(0, vec![2; 5], false))),
+                        )),
+                        Err(OpError::unknown(ErrorKind::TimedOut.into(), None)),
+                    ])
+                } else {
+                    Ok(vec![
+                        Err(OpError::not_attempted(denied)),
+                        Ok(ReadOutput::owned(8192, vec![3; 4096], true)),
+                    ])
+                }
+            })
+            .unwrap();
+        let err = rows[0].as_ref().unwrap_err();
+        assert_eq!(err.cause().kind(), ErrorKind::PermissionDenied);
+        if uncertain {
+            assert_eq!(err.state(), FailureState::Unknown);
+            let Some(IoProgress::Read(prefix)) = err.progress() else {
+                panic!()
+            };
+            assert_eq!(prefix.data().unwrap(), [2; 5]);
+        } else {
+            assert_eq!(err.state(), FailureState::Failed);
+            assert!(err.progress().is_none());
+        }
+    }
+}
