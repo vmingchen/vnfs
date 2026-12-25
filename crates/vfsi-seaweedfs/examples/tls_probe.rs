@@ -9,6 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ca = std::fs::read("ca.crt")?;
     let cert = std::fs::read("reader.crt")?;
     let key = std::fs::read("reader.key")?;
+    let token = std::fs::read_to_string("reader.token")?;
     let connect = |tls| {
         SeaweedFs::builder("127.0.0.1:28897")
             .read_only()
@@ -17,14 +18,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .connect()
     };
     assert!(
-        connect(Tls::new(&ca)?).is_err(),
+        connect(Tls::new(&ca)?.with_filer_token(&token)?).is_err(),
         "missing client identity accepted"
     );
     assert!(
-        connect(Tls::mutual(std::fs::read("other.crt")?, &cert, &key)?).is_err(),
+        connect(Tls::mutual(std::fs::read("other.crt")?, &cert, &key)?.with_filer_token(&token)?)
+            .is_err(),
         "unknown issuer accepted"
     );
-    let reader = connect(Tls::mutual(&ca, &cert, &key)?)?;
+    let identity = || Tls::mutual(&ca, &cert, &key);
+    for invalid in [identity()?, identity()?.with_filer_token("invalid")?] {
+        assert_eq!(
+            connect(invalid)
+                .map(|_| ())
+                .expect_err("missing or invalid bearer accepted")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    let reader = connect(identity()?.with_filer_token(&token)?)?;
     assert_eq!(reader.list("/")?.len(), 1);
     let data = std::fs::read("expected.bin")?;
     let file = reader.open("data")?;
@@ -41,6 +53,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(small?[0].data().unwrap(), &data[31..159]);
     assert_eq!(reader.read("data")?, data);
     assert_eq!(reader.vread(&["data", "data"])?, [data.clone(), data]);
-    println!("mutual TLS metadata, volume reads, missing identity and unknown CA passed");
+    println!("mutual TLS metadata, volume reads, identity checks and scoped tokens passed");
     Ok(())
 }

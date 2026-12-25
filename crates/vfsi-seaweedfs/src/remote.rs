@@ -98,7 +98,10 @@ fn volume_request(
         if compressed { "gzip" } else { "identity" },
     );
     if let Some(t) = token {
-        req = req.header("Authorization", format!("Bearer {t}"));
+        let mut header =
+            http::HeaderValue::from_str(&tls::bearer(t)?).map_err(|_| ErrorKind::InvalidData)?;
+        header.set_sensitive(true);
+        req = req.header("Authorization", header);
     }
     Ok(req)
 }
@@ -170,7 +173,7 @@ fn volumes(buffer: usize) -> Volumes {
 #[derive(Clone)]
 pub(crate) struct Remote {
     pub(super) policy: ReadPolicy,
-    pub filer: SeaweedFilerClient<Channel>,
+    pub filer: pool::Filer,
     pool: Option<Arc<pool::Pool>>,
     http: reqwest::Client,
     small: Volumes,
@@ -442,8 +445,11 @@ impl Remote {
         } else {
             endpoint
         };
-        let filer = SeaweedFilerClient::new(endpoint.connect().await.map_err(IoError::other)?)
-            .max_decoding_message_size(64 << 20);
+        let filer = SeaweedFilerClient::with_interceptor(
+            endpoint.connect().await.map_err(IoError::other)?,
+            tls.map(|cfg| cfg.auth.clone()).unwrap_or_default(),
+        )
+        .max_decoding_message_size(64 << 20);
         let config = filer_response(
             filer
                 .clone()

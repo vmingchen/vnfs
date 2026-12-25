@@ -2,7 +2,8 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub(super) type Filer = SeaweedFilerClient<Channel>;
+pub(super) type Filer =
+    SeaweedFilerClient<tonic::codegen::InterceptedService<Channel, tls::FilerAuth>>;
 
 pub(super) struct Pool {
     peers: Vec<Filer>,
@@ -202,7 +203,10 @@ mod tests {
             remote.pool = Some(Arc::new(Pool {
                 config,
                 preferred: AtomicUsize::new(0),
-                peers: vec![Filer::new(stalled), remote.filer.clone()],
+                peers: vec![
+                    SeaweedFilerClient::with_interceptor(stalled, tls::FilerAuth::default()),
+                    remote.filer.clone(),
+                ],
             }));
             remote.policy.timeout = Duration::from_secs(2);
             assert_eq!(remote.read(&obj, 0, 3).await?, b"abc");

@@ -91,6 +91,13 @@ names before deployment. Each endpoint must accept the same trust bundle.
 A TLS failure never triggers plaintext fallback. Reconnect to load new
 credentials. Only the read-only client supports TLS in this version.
 
+For a filer requiring a scoped JWT, pass
+`tls.with_filer_token(token.trim())?` to `Builder::tls`. Provide a raw
+token with a read grant for your root. Keep signing keys on the server.
+Each configured filer receives this token. Volume requests use the
+separate per-file read tokens returned by the filer. Reconnect before
+expiry to rotate credentials and discard previously cached data.
+
 ### Read-only failover
 
 Use `SeaweedFs::builder(primary).read_only().fallback_filer(backup).connect()?`

@@ -9,6 +9,7 @@ use tonic::transport::{Certificate, ClientTlsConfig, Identity};
 /// certificate. No system roots, insecure mode or plaintext fallback are
 /// used. Reconnect with a new configuration to rotate credentials.
 pub struct Tls {
+    pub(super) auth: FilerAuth,
     pub(super) filer: ClientTlsConfig,
     pub(super) volume: rustls::ClientConfig,
 }
@@ -28,6 +29,14 @@ impl Tls {
         key: impl AsRef<[u8]>,
     ) -> IoResult<Self> {
         Self::configure(ca.as_ref(), Some((cert.as_ref(), key.as_ref())))
+    }
+
+    /// Attach a scoped bearer token to each filer RPC, including failover
+    /// and configuration checks. Supply the raw token without a Bearer prefix.
+    /// Reconnect before expiry. Volumes receive only their own per-file tokens.
+    pub fn with_filer_token(mut self, token: &str) -> IoResult<Self> {
+        self.auth = FilerAuth(Some(filer_bearer(token)?));
+        Ok(self)
     }
 
     fn configure(ca: &[u8], identity: Option<(&[u8], &[u8])>) -> IoResult<Self> {
@@ -61,13 +70,57 @@ impl Tls {
         } else {
             client.with_no_client_auth()
         };
-        Ok(Self { filer, volume })
+        Ok(Self {
+            filer,
+            volume,
+            auth: FilerAuth::default(),
+        })
     }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct FilerAuth(Option<tonic::metadata::AsciiMetadataValue>);
+
+impl tonic::service::Interceptor for FilerAuth {
+    fn call(&mut self, mut req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
+        if let Some(auth) = &self.0 {
+            req.metadata_mut().insert("authorization", auth.clone());
+        }
+        Ok(req)
+    }
+}
+
+fn filer_bearer(token: &str) -> IoResult<tonic::metadata::AsciiMetadataValue> {
+    let mut header = bearer(token)?
+        .parse::<tonic::metadata::AsciiMetadataValue>()
+        .map_err(|_| ErrorKind::InvalidInput)?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+pub(super) fn bearer(token: &str) -> IoResult<String> {
+    if token.is_empty() || !token.bytes().all(|c| c.is_ascii_graphic()) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(format!("Bearer {token}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn protect_credentials() {
+        use tonic::service::Interceptor;
+        for token in ["", "Bearer abc", "x\r\ny", "x\t"] {
+            assert!(bearer(token).is_err());
+        }
+        let mut auth = FilerAuth(Some(filer_bearer("test.token").unwrap()));
+        let request = auth.call(tonic::Request::new(())).unwrap();
+        let header = &request.metadata().get("authorization").unwrap();
+        assert_eq!(header.to_str().unwrap(), "Bearer test.token");
+        assert!(header.is_sensitive());
+        assert!(!format!("{request:?}").contains("test.token"));
+    }
     #[test]
     fn reject_empty_or_invalid_trust_roots() {
         assert!(Tls::new([]).is_err());
