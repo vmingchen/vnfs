@@ -98,6 +98,24 @@ Each configured filer receives this token. Volume requests use the
 separate per-file read tokens returned by the filer. Reconnect before
 expiry to rotate credentials and discard previously cached data.
 
+### Enforcing read-only access
+
+On a compatible cluster configure `jwt.filer_signing.grpc_key` and
+`grpc_require_token = true` on every filer. Issue short-lived tokens with
+`read_prefixes` limited to the dataset and no `allowed_prefixes`.
+Configure `jwt.signing.read` for volume reads. Use a separate
+`jwt.signing.key` for volume writes or block direct write access at the
+network boundary. Apply separate controls to the filer HTTP and S3 APIs.
+Test internal clients and subscriptions before rollout. Requiring tokens
+also affects services that previously relied only on mutual TLS.
+
+Verify authorization in staging using a disposable dataset. Check a
+successful read, denied out-of-scope reads and denied creates and deletes
+with a native client using the same credentials. The Rust read-only guard
+rejects mutations locally and cannot establish server enforcement.
+Keep caches disabled if authorization must be rechecked for each lookup.
+Discard open handles and cached data when revoking a grant.
+
 ### Read-only failover
 
 Use `SeaweedFs::builder(primary).read_only().fallback_filer(backup).connect()?`
