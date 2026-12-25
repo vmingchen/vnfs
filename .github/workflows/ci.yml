@@ -117,7 +117,7 @@ jobs:
           DOCS_RS=1 RUSTDOCFLAGS="-D warnings" \
             cargo doc -p vnfs -p vfsi-nfs --all-features --no-deps
           test -f target/doc/vnfs/nfs/struct.Nfs.html
-          test -f target/doc/vnfs/nfs/struct.NfsClient.html
+          test -f target/doc/vnfs/nfs/struct.NfsBuilder.html
           for module in nfs files directory error uring; do
             test -f "target/doc/vnfs/$module/index.html"
           done
