@@ -24,6 +24,8 @@ mod backend;
 mod cache;
 use cache::{Cache, Use};
 mod gzip;
+mod metrics;
+pub use metrics::Metrics;
 mod mutation;
 mod plan;
 mod remote;
@@ -120,6 +122,7 @@ impl ReadPolicy {
 
 /// Configure a filer connection. Absolute and relative paths start at the selected root.
 pub struct Builder {
+    metrics: Option<Metrics>,
     watch: bool,
     tls: Option<Tls>,
     read_only: bool,
@@ -130,6 +133,11 @@ pub struct Builder {
     root: PathBuf,
 }
 impl Builder {
+    /// Count outgoing requests. Pass a clone to aggregate multiple clients.
+    pub fn metrics(mut self, metrics: Metrics) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
     /// Reject write opens and filesystem mutations locally, including on clones.
     /// This client-side guard does not change the server's access controls.
     /// Read-only connections do not require rename support.
@@ -212,6 +220,7 @@ impl Builder {
             self.fallbacks,
             policy,
             self.tls.as_ref(),
+            self.metrics.as_ref(),
         ))?;
         let directory = driver.run(remote.object(&root))?;
         if !directory.entry.is_directory {
@@ -314,6 +323,7 @@ impl SeaweedFs {
     pub fn builder(address: impl Into<String>) -> Builder {
         Builder {
             watch: false,
+            metrics: None,
             read_only: false,
             address: address.into(),
             tls: None,

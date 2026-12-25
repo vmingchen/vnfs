@@ -58,6 +58,7 @@ impl Remote {
         fallbacks: Vec<String>,
         policy: ReadPolicy,
         tls: Option<&Tls>,
+        metrics: Option<&Metrics>,
     ) -> IoResult<Self> {
         if tls.is_some() && !read_only {
             return Err(IoError::new(
@@ -83,7 +84,7 @@ impl Remote {
         }
         let (mut remote, config) = tokio::time::timeout(
             policy.metadata_timeout,
-            Self::single(&address, read_only, tls),
+            Self::single(&address, read_only, tls, metrics),
         )
         .await
         .map_err(|_| ErrorKind::TimedOut)??;
@@ -93,7 +94,7 @@ impl Remote {
             for endpoint in fallbacks {
                 let (peer, other) = tokio::time::timeout(
                     policy.metadata_timeout,
-                    Self::single(&endpoint, true, tls),
+                    Self::single(&endpoint, true, tls, metrics),
                 )
                 .await
                 .map_err(|_| ErrorKind::TimedOut)??;
@@ -200,7 +201,7 @@ mod tests {
         admin.write(&file, b"abc")?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         Driver::new()?.run(async {
-            let (mut remote, config) = Remote::single(&addr, true, None).await?;
+            let (mut remote, config) = Remote::single(&addr, true, None, None).await?;
             let mut obj = remote.object(&file).await?;
             obj.routes = Default::default();
             let stalled = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))

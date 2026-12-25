@@ -93,15 +93,15 @@ fn volume_request(
     if !valid_endpoint(addr) {
         return Err(ErrorKind::InvalidData.into());
     }
-    if let Volumes::Secure(_, Some(allowed)) = client
+    if let Transport::Secure(_, Some(allowed)) = &client.transport
         && !allowed.contains(addr)
     {
         return Err(ErrorKind::PermissionDenied.into());
     }
     let uri = http::Uri::builder()
-        .scheme(match client {
-            Volumes::Plain(_) => "http",
-            Volumes::Secure(..) => "https",
+        .scheme(match &client.transport {
+            Transport::Plain(_) => "http",
+            Transport::Secure(..) => "https",
         })
         .authority(addr)
         .path_and_query(format!("/{id}"))
@@ -144,7 +144,12 @@ fn check_response<T>(resp: &http::Response<T>, compressed: bool, range: bool) ->
 }
 
 #[derive(Clone)]
-enum Volumes {
+struct Volumes {
+    transport: Transport,
+    metrics: Option<Metrics>,
+}
+#[derive(Clone)]
+enum Transport {
     Plain(HttpClient<HttpConnector, Empty<Bytes>>),
     Secure(
         HttpClient<hyper_rustls::HttpsConnector<HttpConnector>, Empty<Bytes>>,
@@ -152,7 +157,7 @@ enum Volumes {
     ),
 }
 impl Volumes {
-    fn new(buffer: usize, tls: Option<&Tls>) -> Self {
+    fn new(buffer: usize, tls: Option<&Tls>, metrics: Option<&Metrics>) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         let mut builder = HttpClient::builder(TokioExecutor::new());
@@ -160,31 +165,38 @@ impl Volumes {
             .pool_timer(hyper_util::rt::TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(60))
             .http1_read_buf_exact_size(buffer);
-        if let Some(tls) = tls {
+        let transport = if let Some(tls) = tls {
             connector.enforce_http(false);
             let https = hyper_rustls::HttpsConnectorBuilder::new()
                 .with_tls_config(tls.volume.clone())
                 .https_only()
                 .enable_http1()
                 .wrap_connector(connector);
-            Self::Secure(builder.build(https), tls.allowed.clone())
+            Transport::Secure(builder.build(https), tls.allowed.clone())
         } else {
-            Self::Plain(builder.build(connector))
+            Transport::Plain(builder.build(connector))
+        };
+        Self {
+            transport,
+            metrics: metrics.cloned(),
         }
     }
     fn request(
         &self,
         req: http::Request<Empty<Bytes>>,
     ) -> hyper_util::client::legacy::ResponseFuture {
-        match self {
-            Self::Plain(client) => client.request(req),
-            Self::Secure(client, _) => client.request(req),
+        if let Some(metrics) = &self.metrics {
+            metrics.volume();
+        }
+        match &self.transport {
+            Transport::Plain(client) => client.request(req),
+            Transport::Secure(client, _) => client.request(req),
         }
     }
 }
 #[cfg(test)]
 fn volumes(buffer: usize) -> Volumes {
-    Volumes::new(buffer, None)
+    Volumes::new(buffer, None, None)
 }
 
 #[derive(Clone)]
@@ -195,6 +207,7 @@ pub(crate) struct Remote {
     pool: Option<Arc<pool::Pool>>,
     http: reqwest::Client,
     small: Volumes,
+    medium: Volumes,
     bulk: Volumes,
 }
 #[derive(Default)]
@@ -463,12 +476,13 @@ fn disjoint(chunks: &[FileChunk]) -> bool {
 
 impl Remote {
     pub(crate) fn check_read(&self, e: &Entry) -> IoResult<()> {
-        validate(e, matches!(self.small, Volumes::Secure(..)))
+        validate(e, matches!(self.small.transport, Transport::Secure(..)))
     }
     async fn single(
         address: &str,
         read_only: bool,
         tls: Option<&Tls>,
+        metrics: Option<&Metrics>,
     ) -> IoResult<(Self, pb::GetFilerConfigurationResponse)> {
         let scheme = if tls.is_some() { "https" } else { "http" };
         let endpoint = Endpoint::from_shared(format!("{scheme}://{address}"))
@@ -485,7 +499,7 @@ impl Remote {
         };
         let filer = SeaweedFilerClient::with_interceptor(
             endpoint.connect().await.map_err(IoError::other)?,
-            tls.map(|cfg| cfg.auth.clone()).unwrap_or_default(),
+            tls::FilerAuth::new(tls, metrics),
         )
         .max_decoding_message_size(64 << 20);
         let config = filer_response(
@@ -521,8 +535,9 @@ impl Remote {
                 policy: ReadPolicy::default(),
                 filer,
                 http,
-                small: Volumes::new(8192, tls),
-                bulk: Volumes::new(128 << 10, tls),
+                small: Volumes::new(8192, tls, metrics),
+                medium: Volumes::new(128 << 10, tls, metrics),
+                bulk: Volumes::new(128 << 10, tls, metrics),
             },
             config,
         ))
@@ -862,7 +877,7 @@ impl Remote {
         transfer: &Transfer,
     ) -> IoResult<Vec<u8>> {
         let e = &obj.entry;
-        validate(e, matches!(client, Volumes::Secure(..)))?;
+        validate(e, matches!(client.transport, Transport::Secure(..)))?;
         let n = size(e).saturating_sub(start).min(len as u64) as usize;
         if n == 0 {
             return Ok(Vec::new());
@@ -1082,12 +1097,19 @@ impl Remote {
         &self,
         jobs: Vec<IoResult<(Object, u64, usize)>>,
     ) -> Vec<IoResult<Vec<u8>>> {
-        // Avoid cross-thread dispatch on small batches. Keep the bulk
-        // sockets on their own runtime so they progress even during local
-        // reads, when only the caller's driver is polling the small pool.
+        // Keep narrow batches up to 128 KiB per job on the caller's driver.
+        // Medium reads need larger HTTP buffers to avoid extra round trips
+        // under network delay, but worker dispatch dominates locally.
+        // Keep bulk sockets on their own runtime so they also progress
+        // when only the caller's driver is polling the small pool.
         static DATA: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
         let max_len = jobs.iter().flatten().map(|(_, _, n)| *n).max().unwrap_or(0);
-        let large = max_len > 64 << 10;
+        let bulk_threshold = if self.policy.concurrency <= 8 {
+            128 << 10
+        } else {
+            64 << 10
+        };
+        let large = max_len > bulk_threshold;
         // A hot small batch needs neither async scheduling nor replica timers.
         if !large
             && jobs
@@ -1127,7 +1149,7 @@ impl Remote {
             .map(|(i, job)| async move {
                 let result = match (pool, job) {
                     (_, Err(e)) => Err(e),
-                    (Some(rt), Ok((obj, start, len))) if len > 64 << 10 => {
+                    (Some(rt), Ok((obj, start, len))) if len > bulk_threshold => {
                         let remote = self.clone();
                         rt.spawn(async move {
                             remote
@@ -1136,6 +1158,10 @@ impl Remote {
                         })
                         .await
                         .unwrap_or_else(|e| Err(IoError::other(e)))
+                    }
+                    (_, Ok((obj, start, len))) if len > 64 << 10 => {
+                        self.read_with(&self.medium, &obj, start, len, parallel)
+                            .await
                     }
                     (_, Ok((obj, start, len))) => self.read(&obj, start, len).await,
                 };
@@ -1247,6 +1273,7 @@ mod tests {
             true,
             vec![],
             ReadPolicy::default(),
+            None,
             None,
         ))?;
         let mut pinned = driver.run(remote.object(&path))?;

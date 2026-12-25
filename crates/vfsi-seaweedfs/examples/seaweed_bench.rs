@@ -6,7 +6,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use vfsi_seaweedfs::{ScalarExt, SeaweedFs, VfsiExt};
     let args: Vec<_> = std::env::args().collect();
     let [_, action, address, dir, n, size, repeats] = args.as_slice() else {
-        return Err("seed|bench|cached ADDRESS DIR COUNT SIZE REPEATS".into());
+        return Err("seed|bench|cached|watched ADDRESS DIR COUNT SIZE REPEATS".into());
     };
     let n = n.parse::<usize>()?;
     let size = size.parse::<usize>()?;
@@ -23,6 +23,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         SeaweedFs::builder(address)
     };
+    let metrics = vfsi_seaweedfs::Metrics::default();
+    let counts = std::env::var("VFSI_COUNTS").as_deref() == Ok("1");
+    let builder = if counts {
+        builder.metrics(metrics.clone())
+    } else {
+        builder
+    };
+    let snapshot = || (metrics.filer_calls(), metrics.volume_gets());
+    let suffix = |(f, v)| {
+        if counts {
+            format!(
+                ",{},{}",
+                metrics.filer_calls() - f,
+                metrics.volume_gets() - v
+            )
+        } else {
+            String::new()
+        }
+    };
     let (fs, method) = match action.as_str() {
         "seed" => (builder.connect()?, "rust"),
         "bench" => (builder.read_only().connect()?, "rust"),
@@ -33,7 +52,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .connect()?,
             "cached",
         ),
-        _ => return Err("expected seed, bench or cached".into()),
+        "watched" => (
+            builder
+                .read_only()
+                .cache(64 << 20, std::time::Duration::from_secs(30))
+                .watch_metadata()
+                .connect()?,
+            "watched",
+        ),
+        _ => return Err("expected seed, bench, cached or watched".into()),
     };
     let paths: Vec<_> = (0..n).map(|i| format!("{dir}/f{i:05}")).collect();
     let data: Vec<Vec<u8>> = (0..n)
@@ -83,6 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 })
                 .collect();
+            let before = snapshot();
             let now = Instant::now();
             let result = fs.vread_ops(
                 offsets
@@ -90,16 +118,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|&off| ReadOp::range(&file, off as u64, len)),
                 Default::default(),
             )?;
-            let elapsed = now.elapsed();
+            let (elapsed, counts_text) = (now.elapsed(), suffix(before));
             assert_eq!(result.len(), offsets.len());
             for (part, off) in result.iter().zip(offsets) {
                 assert_eq!(part.data().unwrap(), &data[0][off..off + len]);
             }
             if r >= 3 {
                 println!(
-                    "{method},{case},{n},{size},{},{}",
+                    "{method},{case},{n},{size},{},{}{}",
                     r - 3,
-                    elapsed.as_micros()
+                    elapsed.as_micros(),
+                    counts_text
                 );
             }
         }
@@ -113,18 +142,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         for r in 0..repeats + 3 {
+            let before = snapshot();
             let now = Instant::now();
-            let elapsed = match op {
+            let (elapsed, counts_text) = match op {
                 "attrs" => {
                     let a = fs.vattrs(&paths)?;
-                    let t = now.elapsed();
+                    let t = (now.elapsed(), suffix(before));
                     assert_eq!(a.len(), n);
                     assert!(a.iter().all(|v| v.len() == Some(size as u64)));
                     t
                 }
                 "list" => {
                     let d = fs.vlist(&[dir])?;
-                    let t = now.elapsed();
+                    let t = (now.elapsed(), suffix(before));
                     assert_eq!(d[0].entries.len(), n);
                     for (i, e) in d[0].entries.iter().enumerate() {
                         assert_eq!(
@@ -136,13 +166,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ => {
                     let result = fs.vread(&paths)?;
-                    let t = now.elapsed();
+                    let t = (now.elapsed(), suffix(before));
                     assert_eq!(result, data);
                     t
                 }
             };
             if r >= 3 {
-                println!("{method},{op},{n},{size},{},{}", r - 3, elapsed.as_micros());
+                println!(
+                    "{method},{op},{n},{size},{},{}{}",
+                    r - 3,
+                    elapsed.as_micros(),
+                    counts_text
+                );
             }
         }
     }

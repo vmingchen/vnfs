@@ -222,8 +222,10 @@ be visible when their parent entry is missing.
 Transport connections are reused independently of the optional cache.
 The synchronous client can move between OS threads. Small requests run
 on the calling thread. A batch of reads up to 8 KiB each allows 64
-concurrent requests. Larger batches allow 32. Reads over 64 KiB use
-separate volume connections on two shared workers when available.
+concurrent requests. Larger batches allow 32. At concurrency up to eight, batched reads over 64 KiB
+through 128 KiB use a larger HTTP buffer on the caller's runtime.
+Wider batches over 64 KiB and larger reads use separate volume connections on two shared workers
+when available.
 A batch with few files can use the remaining slots to read up to eight
 disjoint chunks per file in parallel. For overlapping chunks the newest timestamp wins.
 The later entry in the chunk list wins ties. Fully covered chunks need no
@@ -265,6 +267,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   count against expansion budgets. Live handles continue to refer to their
   original chunks until closed. Changes made by other clients can remain
   invisible until expiry. Leave caching disabled when immediate visibility is required.
+
+### Count requests
+
+Pass `.metrics(metrics.clone())` on the builder with a
+`vfsi_seaweedfs::Metrics::default()` instance. Compare
+`metrics.filer_calls()` and `metrics.volume_gets()` before and after
+a workload to measure batching, retries and cache savings. Initialization
+and background subscriptions also count.
 
 ### Notice edits before expiry
 

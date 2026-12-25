@@ -10,7 +10,7 @@ use tonic::transport::{Certificate, ClientTlsConfig, Identity};
 /// used. Reconnect with a new configuration to rotate credentials.
 pub struct Tls {
     pub(super) allowed: Option<Arc<std::collections::HashSet<String>>>,
-    pub(super) auth: FilerAuth,
+    pub(super) auth: Option<tonic::metadata::AsciiMetadataValue>,
     pub(super) filer: ClientTlsConfig,
     pub(super) volume: rustls::ClientConfig,
 }
@@ -36,7 +36,7 @@ impl Tls {
     /// and configuration checks. Supply the raw token without a Bearer prefix.
     /// Reconnect before expiry. Volumes receive only their own per-file tokens.
     pub fn with_filer_token(mut self, token: &str) -> IoResult<Self> {
-        self.auth = FilerAuth(Some(filer_bearer(token)?));
+        self.auth = Some(filer_bearer(token)?);
         Ok(self)
     }
 
@@ -93,16 +93,27 @@ impl Tls {
             filer,
             volume,
             allowed: None,
-            auth: FilerAuth::default(),
+            auth: None,
         })
     }
 }
 
 #[derive(Clone, Default)]
-pub(super) struct FilerAuth(Option<tonic::metadata::AsciiMetadataValue>);
+pub(super) struct FilerAuth(
+    Option<tonic::metadata::AsciiMetadataValue>,
+    Option<super::Metrics>,
+);
+impl FilerAuth {
+    pub(super) fn new(tls: Option<&Tls>, metrics: Option<&super::Metrics>) -> Self {
+        Self(tls.and_then(|cfg| cfg.auth.clone()), metrics.cloned())
+    }
+}
 
 impl tonic::service::Interceptor for FilerAuth {
     fn call(&mut self, mut req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
+        if let Some(metrics) = &self.1 {
+            metrics.filer();
+        }
         if let Some(auth) = &self.0 {
             req.metadata_mut().insert("authorization", auth.clone());
         }
@@ -135,7 +146,7 @@ mod tests {
             assert!(bearer(token).is_err());
         }
         assert!(bearer(&"a".repeat(8193)).is_err());
-        let mut auth = FilerAuth(Some(filer_bearer("test.token").unwrap()));
+        let mut auth = FilerAuth(Some(filer_bearer("test.token").unwrap()), None);
         let request = auth.call(tonic::Request::new(())).unwrap();
         let header = &request.metadata().get("authorization").unwrap();
         assert_eq!(header.to_str().unwrap(), "Bearer test.token");

@@ -544,3 +544,26 @@ fn metadata_watch_invalidates_complete_reads_and_listings() -> Result {
     admin.remove_tree(root)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a live filer"]
+fn request_counters_exclude_cache_hits() -> Result {
+    let (admin, root) = fixture("counts");
+    admin.write(format!("{root}/first"), b"1")?;
+    admin.write(format!("{root}/second"), b"2")?;
+    let metrics = vfsi_seaweedfs::Metrics::default();
+    let fs = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+        .read_only()
+        .root(&root)
+        .metrics(metrics.clone())
+        .cache(1024 * 1024, std::time::Duration::from_secs(60))
+        .connect()?;
+    let before = metrics.filer_calls();
+    for _ in 0..2 {
+        assert_eq!(fs.vread(&["first", "second"])?, [b"1", b"2"]);
+        assert_eq!(metrics.filer_calls() - before, 1);
+        assert_eq!(metrics.volume_gets(), 2);
+    }
+    admin.remove_tree(root)?;
+    Ok(())
+}

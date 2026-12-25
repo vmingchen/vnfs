@@ -95,7 +95,7 @@ pub(super) async fn fetch(
     token: Option<&String>,
     chunk: &FileChunk,
 ) -> IoResult<Payload> {
-    if !chunk.cipher_key.is_empty() && !matches!(client, Volumes::Secure(..)) {
+    if !chunk.cipher_key.is_empty() && !matches!(client.transport, Transport::Secure(..)) {
         return Err(ErrorKind::Unsupported.into());
     }
     let req = volume_request(
