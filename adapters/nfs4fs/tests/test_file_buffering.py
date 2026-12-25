@@ -3853,3 +3853,37 @@ def test_group_append_staging_failure_reports_sibling_progress(
         {1: 3} if fail_drain else {1: 3, 2: 3}
     )
     assert fs.cat_file("/b") == b"abc"
+
+
+def test_group_cleanup_keeps_original_append_failure_without_replay(
+    dummy_fs, monkeypatch
+):
+    fs = dummy_fs
+    fs.write_buffering = True
+    paths = ["/first", "/second"]
+    fs.pipe(dict.fromkeys(paths, b""))
+    files = _open_files(fs, paths, "ab").__enter__()
+    for file in files:
+        file.write(b"abc")
+    calls = _record_calls(monkeypatch, fs._client, "appendv")
+
+    def fail_stage(data):
+        raise OSError(errno.ENOSPC, "spool full")
+
+    def reject(fds):
+        raise ConnectionError("close rejected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(files[0]._write_spool, "write", fail_stage)
+        patch.setattr(fs._client, "close_many", reject)
+        with pytest.raises(OSError, match="spool full") as first:
+            fs.commit_many(files)
+    assert first.value.bytes_written_by_index == {1: 3}
+    assert isinstance(first.value.__cause__, ConnectionError)
+    with pytest.raises(OSError) as retry:
+        fs.commit_many(files)
+    assert retry.value is first.value
+    assert retry.value.bytes_written_by_index == {1: 3}
+    assert len(calls) == 1
+    assert [fs.cat_file(path) for path in paths] == [b"", b"abc"]
+    assert not fs._client._fds

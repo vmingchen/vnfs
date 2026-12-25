@@ -5424,8 +5424,8 @@ class _BufferGroup:
         with self._lock:
             if self._draining or self._finalizing_wrappers:
                 raise ValueError("reentrant group finalization")
-            # Only this attempt can confirm writes. A subsequent cleanup
-            # retry must neither drain again nor report those bytes twice.
+            # Only the first attempt drains writers. Keep progress on a
+            # retained write error, but never credit it to a new close error.
             drained = ()
             if not self._finalized:
                 try:

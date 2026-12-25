@@ -35,6 +35,13 @@ Missing fields, zero confirmed bytes and the first reported error say
 nothing about other effects. Preserve the first exception
 and all cleanup errors. Retire a failed writer and its session.
 
+For buffered groups, `commit_many` can finish writing some files before a
+sibling or the final close fails. The byte counts describe the bytes confirmed
+during that drain. Retrying cleanup never resubmits the writes. If the drain
+itself failed, the group keeps reporting the original write error with its
+original counts. Count that progress once. If only close failed, a new close
+error on retry carries no additional write progress.
+
 | Operation | Visibility and identity | Failure and recovery | Evidence |
 |---|---|---|---|
 | `open` | Outside a transaction, `wb` can truncate at open. `xb` requires a new entry. An open handle identifies an object, a path identifies its current name. | Never reopen a failed update handle with creation or truncation flags. Check the entry first. | [Contract](../../tests/test_production_contract.py), [restart](../../tests/test_nfs_integration.py) |
