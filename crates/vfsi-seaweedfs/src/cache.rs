@@ -10,7 +10,7 @@ enum Key {
     Listing(String),
 }
 enum Value {
-    File(Box<Entry>, Option<Arc<Vec<u8>>>),
+    File(Arc<Entry>, Option<Arc<Vec<u8>>>),
     Listing(Vec<Entry>),
 }
 
@@ -68,7 +68,7 @@ impl Cache {
         }
         Some(Object {
             refresh_path: None,
-            entry: entry.as_ref().clone(),
+            entry: entry.clone(),
             routes: Default::default(),
             cached: bytes.clone(),
         })
@@ -82,7 +82,7 @@ impl Cache {
         if bytes <= self.limit {
             self.lru.insert(
                 Key::File(path),
-                Value::File(Box::new(entry), data.map(|v| Arc::new(v.clone()))),
+                Value::File(Arc::new(entry), data.map(|v| Arc::new(v.clone()))),
                 bytes,
             );
         }

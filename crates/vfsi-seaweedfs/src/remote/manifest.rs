@@ -283,11 +283,11 @@ impl Remote {
             attrs.file_size = size(&obj.entry);
             Ok(Object {
                 refresh_path: None,
-                entry: Entry {
+                entry: Arc::new(Entry {
                     attributes: Some(attrs),
                     chunks: flat,
                     ..Default::default()
-                },
+                }),
                 cached: None,
                 routes: Arc::new(routes),
             })

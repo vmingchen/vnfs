@@ -109,7 +109,7 @@ impl VectorBackend for SeaweedFs {
                 if metadata(&entry).map_err(failed)?.1 != VfType::Symlink {
                     return Err(failed(ErrorKind::InvalidInput.into()));
                 }
-                let attrs = entry
+                let attrs = Arc::unwrap_or_clone(entry)
                     .attributes
                     .ok_or_else(|| failed(ErrorKind::InvalidData.into()))?;
                 Ok(attrs.symlink_target.into_bytes())

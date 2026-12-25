@@ -84,7 +84,7 @@ impl SeaweedFs {
             if !o.entry.hard_link_id.is_empty() || o.entry.worm_enforced_at_ts_ns != 0 {
                 return Err(failed(unsupported()));
             }
-            o.entry.clone()
+            o.entry.as_ref().clone()
         } else {
             Entry {
                 name,
@@ -123,7 +123,7 @@ impl SeaweedFs {
         let condition = old.map(|o| pb::WriteCondition {
             clauses: vec![pb::write_condition::Clause {
                 kind: pb::write_condition::Kind::IfEntryEqual as i32,
-                expected_entry: Some(o.entry.clone()),
+                expected_entry: Some(o.entry.as_ref().clone()),
                 ..Default::default()
             }],
         });

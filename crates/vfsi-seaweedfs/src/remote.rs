@@ -216,7 +216,7 @@ pub(crate) struct Object {
     // Only exact chunk lookups can refresh volume routes. Never used
     // for a cached read or a projected metadata row.
     pub refresh_path: Option<Arc<str>>,
-    pub entry: Entry,
+    pub entry: Arc<Entry>,
     pub cached: Option<Arc<Vec<u8>>>,
     pub routes: Arc<Routes>,
 }
@@ -239,7 +239,7 @@ fn refreshable(kind: ErrorKind) -> bool {
 // may change. Conservatively reject even a metadata-only change.
 fn pin_refresh(original: &Entry, refreshed: IoResult<Object>) -> IoResult<Object> {
     match refreshed {
-        Ok(fresh) if fresh.entry == *original => Ok(fresh),
+        Ok(fresh) if fresh.entry.as_ref() == original => Ok(fresh),
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Err(ErrorKind::StaleNetworkFileHandle.into()),
     }
@@ -313,7 +313,7 @@ fn failed_group(paths: &[String], error: IoError) -> Vec<IoResult<Object>> {
         .map(|path| {
             if path == "/" {
                 Ok(Object {
-                    entry: synthetic_root(),
+                    entry: Arc::new(synthetic_root()),
                     cached: None,
                     routes: Default::default(),
                     refresh_path: None,
@@ -557,7 +557,7 @@ impl Remote {
                 .map(|entry| {
                     Ok(Object {
                         refresh_path: None,
-                        entry,
+                        entry: Arc::new(entry),
                         routes: routes.clone(),
                         cached: None,
                     })
@@ -635,7 +635,7 @@ impl Remote {
             };
             out.push(entry.map(|entry| Object {
                 refresh_path: (!entry.chunks.is_empty()).then(|| Arc::from(p.as_str())),
-                entry,
+                entry: Arc::new(entry),
                 routes: routes.clone(),
                 cached: None,
             }));
@@ -1286,14 +1286,14 @@ mod tests {
     #[test]
     fn refresh_only_replaces_routes_for_the_pinned_entry() {
         let obj = Object {
-            entry: Entry {
+            entry: Arc::new(Entry {
                 chunks: vec![FileChunk {
                     file_id: "42,0100000000".into(),
                     size: 8,
                     ..Default::default()
                 }],
                 ..Default::default()
-            },
+            }),
             routes: Default::default(),
             refresh_path: Some("/file".into()),
             cached: None,
@@ -1304,7 +1304,7 @@ mod tests {
         fresh.routes = Arc::new(routes);
         let next = pin_refresh(&obj.entry, Ok(fresh.clone())).unwrap();
         assert_eq!(next.routes.token("42,0100000000").unwrap(), "new");
-        fresh.entry.chunks[0].file_id = "42,0100000001".into();
+        Arc::make_mut(&mut fresh.entry).chunks[0].file_id = "42,0100000001".into();
         for result in [Ok(fresh), Err(ErrorKind::NotFound.into())] {
             assert_eq!(
                 pin_refresh(&obj.entry, result).err().unwrap().kind(),
@@ -1456,14 +1456,14 @@ mod tests {
     fn inline_holes_are_zero_filled_until_eof() {
         let obj = Object {
             refresh_path: None,
-            entry: Entry {
+            entry: Arc::new(Entry {
                 attributes: Some(FuseAttributes {
                     file_size: 10,
                     ..Default::default()
                 }),
                 content: b"abc".to_vec(),
                 ..Default::default()
-            },
+            }),
             cached: None,
             routes: Default::default(),
         };
