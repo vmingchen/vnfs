@@ -21,6 +21,7 @@ mod backend;
 mod cache;
 use cache::{Cache, Use};
 mod mutation;
+mod plan;
 mod remote;
 
 use pb::{Entry, FuseAttributes};

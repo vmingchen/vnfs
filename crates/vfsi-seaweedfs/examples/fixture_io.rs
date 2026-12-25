@@ -37,6 +37,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if action != "verify" {
         return Err("invalid fixture action".into());
     }
+    if producer == "native" {
+        let reader = SeaweedFs::builder("127.0.0.1:28888")
+            .root("/buckets/vfsi-diff")
+            .read_only()
+            .connect()?;
+        let offset = (1u64 << 32) + 17;
+        assert_eq!(reader.attrs("sparse")?.len(), Some(offset + 8));
+        let file = reader.open("sparse")?;
+        let parts = reader.vread_ops(
+            [
+                ReadOp::range(&file, offset - 4, 20),
+                ReadOp::range(&file, offset + 8, 8),
+            ],
+            Default::default(),
+        )?;
+        assert_eq!(parts[0].data().unwrap(), b"\0\0\0\0mark\0\0\0\0");
+        assert!(parts[0].eof() && parts[1].eof() && parts[1].data().unwrap().is_empty());
+        reader.vclose([file])?;
+    }
     let fs = base
         .root(format!("/buckets/vfsi-diff/{producer}"))
         .read_only()

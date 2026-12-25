@@ -467,50 +467,50 @@ impl Remote {
             return Ok(data);
         }
         let mut buf = vec![0; n];
-        if parallel > 1 && e.chunks.len() > 1 && disjoint(&e.chunks) {
-            // Borrow non-overlapping portions of the output. Gaps remain
-            // zero, and no second file-sized transfer buffer is needed.
-            let mut tail = &mut buf[..];
-            let mut pos = start;
-            for group in e.chunks.chunks(parallel) {
-                let mut pending = Vec::with_capacity(group.len());
-                for c in group {
-                    let base = c.offset as u64;
-                    let a = start.max(base);
-                    let b = (start + n as u64).min(base + c.size);
-                    if b <= a {
-                        continue;
-                    }
-                    let (dst, rest) = tail[(a - pos) as usize..].split_at_mut((b - a) as usize);
-                    tail = rest;
-                    pos = b;
-                    pending.push(Self::read_chunk(client, &obj.routes, c, a - base, dst));
-                }
-                futures_util::future::try_join_all(pending).await?;
+        let end = start + n as u64;
+        if e.chunks.len() > 1 && !disjoint(&e.chunks) {
+            // Read only winning bytes. Fetching every overlapping chunk can
+            // make a live read fail when an obsolete replica is unavailable.
+            for span in plan::visible(&e.chunks, start..end) {
+                let a = span.range.start;
+                let b = span.range.end;
+                Self::read_chunk(
+                    client,
+                    &obj.routes,
+                    span.chunk,
+                    a - span.chunk.offset as u64,
+                    &mut buf[(a - start) as usize..(b - start) as usize],
+                )
+                .await?;
             }
             return Ok(buf);
         }
-        let mut order = Vec::new();
-        if !e.chunks.is_sorted_by_key(|c| c.modified_ts_ns) {
-            order.extend(0..e.chunks.len());
-            order.sort_by_key(|&i| e.chunks[i].modified_ts_ns);
-        }
-        for i in 0..e.chunks.len() {
-            let c = &e.chunks[order.get(i).copied().unwrap_or(i)];
-            let base = u64::try_from(c.offset).map_err(|_| ErrorKind::InvalidData)?;
-            let a = start.max(base);
-            let b = (start + n as u64).min(base.checked_add(c.size).ok_or(ErrorKind::InvalidData)?);
-            if b <= a {
-                continue;
+
+        // Ordered disjoint extents need no sort or per-chunk plan.
+        let mut tail = &mut buf[..];
+        let mut pos = start;
+        for group in e.chunks.chunks(parallel) {
+            let mut pending = Vec::new();
+            for c in group {
+                let base = c.offset as u64;
+                let a = start.max(base);
+                let b = end.min(base + c.size);
+                if b <= a {
+                    continue;
+                }
+                let (dst, rest) = tail[(a - pos) as usize..].split_at_mut((b - a) as usize);
+                tail = rest;
+                pos = b;
+                let read = Self::read_chunk(client, &obj.routes, c, a - base, dst);
+                if group.len() == 1 {
+                    read.await?;
+                } else {
+                    pending.push(read);
+                }
             }
-            Self::read_chunk(
-                client,
-                &obj.routes,
-                c,
-                a - base,
-                &mut buf[(a - start) as usize..(b - start) as usize],
-            )
-            .await?;
+            if !pending.is_empty() {
+                futures_util::future::try_join_all(pending).await?;
+            }
         }
         Ok(buf)
     }
@@ -567,17 +567,37 @@ impl Remote {
                 .path_and_query(format!("/{id}"))
                 .build()
                 .map_err(IoError::other)?;
-            let mut req = http::Request::get(uri).header("Accept-Encoding", "identity");
-            if let Some(t) = token {
-                req = req.header("Authorization", format!("Bearer {t}"));
+            let request = |range: bool| async move {
+                let mut req = http::Request::get(uri).header("Accept-Encoding", "identity");
+                if let Some(t) = token {
+                    req = req.header("Authorization", format!("Bearer {t}"));
+                }
+                if range {
+                    req = req.header("Range", format!("bytes={a}-{}", b - 1));
+                }
+                client
+                    .request(req.body(Empty::new()).map_err(IoError::other)?)
+                    .await
+                    .map_err(IoError::other)
+            };
+            let mut range = a != 0 || b != size;
+            let mut resp = request.clone()(range).await?;
+            // TruncateChunks can shorten a logical chunk without replacing
+            // the physical needle. Require a complete response for the visible
+            // bytes, never accept the prefix of a failed or abandoned GET.
+            if !range
+                && resp.status() == 200
+                && resp
+                    .headers()
+                    .get("Content-Length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|n| n > size)
+            {
+                drop(resp);
+                range = true;
+                resp = request(range).await?;
             }
-            if a != 0 || b != size {
-                req = req.header("Range", format!("bytes={a}-{}", b - 1));
-            }
-            let mut resp = client
-                .request(req.body(Empty::new()).map_err(IoError::other)?)
-                .await
-                .map_err(IoError::other)?;
             // HTTP framing alone cannot tell us whether the bytes are
             // the original file. Reject transformed bodies and stale ranges.
             match resp.status().as_u16() {
@@ -595,18 +615,20 @@ impl Remote {
             {
                 return Err(ErrorKind::InvalidData.into());
             }
-            if a == 0 && b == size && resp.status() != 200 {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            if (a != 0 || b != size)
-                && (resp.status() != 206
-                    || resp
-                        .headers()
-                        .get("Content-Range")
-                        .and_then(|h| h.to_str().ok())
-                        != Some(&format!("bytes {a}-{}/{size}", b - 1)))
-            {
-                return Err(ErrorKind::InvalidData.into());
+            if !range {
+                if resp.status() != 200 || resp.headers().contains_key("Content-Range") {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+            } else {
+                let total = resp
+                    .headers()
+                    .get("Content-Range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix(&format!("bytes {a}-{}/", b - 1)))
+                    .and_then(|v| v.parse::<u64>().ok());
+                if resp.status() != 206 || total.is_none_or(|n| n < size) {
+                    return Err(ErrorKind::InvalidData.into());
+                }
             }
             while let Some(frame) = resp.body_mut().frame().await {
                 let Ok(data) = frame.map_err(IoError::other)?.into_data() else {
@@ -728,6 +750,52 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn logical_truncate_requires_a_complete_range_response() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            for (range, response) in [
+                (false, "200 OK\r\nContent-Length: 100\r\n\r\nbadtail"),
+                (
+                    true,
+                    "206 Partial Content\r\nContent-Range: bytes 0-2/100\r\nContent-Length: 3\r\n\r\nyes",
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&socket)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    range,
+                    headers
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case("range: bytes=0-2"))
+                );
+                write!(socket, "HTTP/1.1 {response}").unwrap();
+            }
+        });
+        let driver = Driver::new().unwrap();
+        let mut buf = [0; 3];
+        driver
+            .run(Remote::fetch(
+                &volumes(8192),
+                &addr,
+                "1,0100000000",
+                None,
+                0,
+                3,
+                3,
+                &mut buf,
+            ))
+            .unwrap();
+        assert_eq!(&buf, b"yes");
+        server.join().unwrap();
+    }
+
     #[test]
     fn replica_failures_never_return_partial_or_encoded_data() {
         use std::io::{BufRead, BufReader, Write};

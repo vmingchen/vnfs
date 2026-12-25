@@ -85,8 +85,9 @@ on the calling thread. A batch of reads up to 8 KiB each allows 64
 concurrent requests. Larger batches allow 32. Reads over 64 KiB use
 separate volume connections on two shared workers when available.
 A batch with few files can use the remaining slots to read up to eight
-disjoint chunks per file in parallel. Overlapping chunks still apply in
-timestamp order.
+disjoint chunks per file in parallel. For overlapping chunks the newest timestamp wins.
+The later entry in the chunk list wins ties. Fully covered chunks need no
+volume request, and sparse holes return zeros.
 
 ## Cache repeated reads
 
@@ -137,7 +138,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   have separate 30-second limits. A batch can take longer. A missing volume
   route or a missing chunk on a volume indicates stale data access, not
   absence of the path. Reopen stale handles. A valid range response must
-  match the requested interval and chunk size.
+  match the requested interval. The stored bytes may extend past the
+  logical end of a truncated chunk. Discarded bytes are never returned.
 - Mutations execute in order. Conditional updates compare the previous
   entry, and creates use exclusive publication. Batches are not transactions.
   A failed publication may leave unreferenced uploads. Check state after an
