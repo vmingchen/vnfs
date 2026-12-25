@@ -35,6 +35,8 @@ use vfsi_nfs::compound::{compound_stats, rpc_stats};
 use vfsi_nfs::{NfsAuth, NfsClientBuilder};
 #[cfg(any(test, feature = "dummy"))]
 use vfsi_posix::PosixBackend;
+#[cfg(feature = "seaweedfs")]
+mod seaweed;
 #[cfg(feature = "smb")]
 use vfsi_smb::{SmbConnectOptions, SmbVecFs};
 use vfsi_sync::{ListDirOptions, ReadAllOptions};
@@ -1995,7 +1997,7 @@ impl NfsClient {
     /// Connect to an NFS server (`backend="nfs"`, default), an SMB2/3 share
     /// (`backend="smb"`), or a local directory (`backend="dummy"`).
     #[new]
-    #[pyo3(signature = (host, backend="nfs", root=None, compound_size_limit=None, minor_version=None, share=None, username="", password="", domain="", connect_timeout=10.0, request_timeout=5.0, read_all_max_total_bytes=16777216, directory_max_entries=100000, directory_max_path_bytes=16777216, walk_max_depth=128, auth=None, service_principal=None, mount_config=None, auto_reconnect=true))]
+    #[pyo3(signature = (host, backend="nfs", root=None, compound_size_limit=None, minor_version=None, share=None, username="", password="", domain="", connect_timeout=10.0, request_timeout=5.0, read_all_max_total_bytes=16777216, directory_max_entries=100000, directory_max_path_bytes=16777216, walk_max_depth=128, auth=None, service_principal=None, mount_config=None, auto_reconnect=true, seaweed_options=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -2018,7 +2020,17 @@ impl NfsClient {
         service_principal: Option<String>,
         mount_config: Option<Py<MountConfiguration>>,
         auto_reconnect: bool,
+        seaweed_options: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        if seaweed_options.is_some() && backend != "seaweedfs" {
+            return Err(PyValueError::new_err(
+                "seaweed_options require backend='seaweedfs'",
+            ));
+        }
+        #[cfg(feature = "seaweedfs")]
+        let seaweed_options = seaweed_options
+            .map(|value| value.extract::<seaweed::Options>())
+            .transpose()?;
         checked_depth(walk_max_depth)?;
         let mount_config = mount_config.map(|config| config.borrow(py).clone());
         if mount_config.is_some() && (backend != "nfs" || root.is_some()) {
@@ -2130,6 +2142,29 @@ impl NfsClient {
                         });
                     }
                     Ok(Box::new(nfs))
+                }
+                #[cfg(feature = "seaweedfs")]
+                "seaweedfs" => {
+                    if share.is_some()
+                        || !username.is_empty()
+                        || !password.is_empty()
+                        || !domain.is_empty()
+                        || minor_version.is_some()
+                        || compound_size_limit.is_some()
+                        || root.is_some()
+                        || service_principal.is_some()
+                        || !matches!(auth, None | Some("auth_sys"))
+                    {
+                        return Err(PyValueError::new_err(
+                            "unsupported SeaweedFS connection options",
+                        ));
+                    }
+                    let opts = seaweed_options
+                        .ok_or_else(|| PyValueError::new_err("missing SeaweedFS configuration"))?;
+                    let backend = opts
+                        .connect(host, request_timeout)
+                        .map_err(|e| to_py_err(e, Some(Path::new(host)), None))?;
+                    Ok(Box::new(backend))
                 }
                 #[cfg(feature = "smb")]
                 "smb" => {

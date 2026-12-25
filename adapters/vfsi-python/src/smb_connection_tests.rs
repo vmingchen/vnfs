@@ -51,6 +51,7 @@ fn smb_constructor_honors_explicit_setup_deadlines() {
             None,
             None,
             false,
+            None,
         )
         .err()
         .expect("a stalled SMB handshake must fail")

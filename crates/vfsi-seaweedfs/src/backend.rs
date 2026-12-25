@@ -321,6 +321,15 @@ impl VectorBackend for SeaweedFs {
     fn vwrite_impl(&mut self, writes: &[WriteOp<&FileOperand, &[u8]>]) -> EachResult<WriteOutput> {
         Ok(writes.iter().map(|w| self.write_one(w)).collect())
     }
+    fn listdir_budgeted_impl(
+        &mut self,
+        dir: &Path,
+        masks: AttrMask,
+        budget: &mut vfsi_core::internal::TraversalBudget,
+        operation: Option<&'static str>,
+    ) -> IoResult<Vec<VfAttrs>> {
+        helpers::collect_streamed_directory_entries(self, dir, masks, budget, operation)
+    }
     fn visit_dir_impl(
         &mut self,
         dir: &Path,

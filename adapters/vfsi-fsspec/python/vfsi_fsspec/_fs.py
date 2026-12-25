@@ -6239,7 +6239,7 @@ class VfsiFileSystem(AbstractFileSystem):
         security boundary: server-side symlink resolution can leave the
         prefix. Use a server export rooted at the intended directory for
         isolation.
-    backend: "nfs", "smb", or "dummy"
+    backend: Protocol selected by the adapter, e.g. "nfs", "smb", or "dummy"
         ``dummy`` uses a local-directory implementation of the same vectorized
         API. ``smb`` connects to the SMB2/3 share named by ``share``.
     dummy_root: str or None
@@ -6278,6 +6278,7 @@ class VfsiFileSystem(AbstractFileSystem):
     root_marker = "/"
     transaction_type = _VfsiTransaction
     _native_module = None
+    _backend_options = None
     _observer_factory = None
     _supported_backends = frozenset({"nfs", "smb", "dummy"})
     _default_dir_mode = 0o755
@@ -6463,6 +6464,10 @@ class VfsiFileSystem(AbstractFileSystem):
             self.auth,
             self.service_principal,
         )
+        if self._backend_options is not None:
+            if _mount_config is not None or backend in ("nfs", "smb", "dummy"):
+                raise ValueError("unexpected extension options")
+            factory_args += (None, self.auto_reconnect, self._backend_options)
         disable_native_recovery = backend in ("nfs", "smb") and not self.auto_reconnect
         if _mount_config is not None or disable_native_recovery:
             factory_args += (_mount_config,)

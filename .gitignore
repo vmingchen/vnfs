@@ -14,6 +14,7 @@
 Cargo.lock
 !adapters/nfs4fs/Cargo.lock
 !adapters/vsmb/Cargo.lock
+!adapters/vseaweedfs/Cargo.lock
 !adapters/vfsi-python/Cargo.lock
 !fuzz/Cargo.lock
 !benchmarks/du/Cargo.lock

@@ -28,6 +28,7 @@ PRIVATE_RUST_PACKAGES = (
     "adapters/nfs4fs/Cargo.toml",
     "adapters/vfsi-python/Cargo.toml",
     "adapters/vsmb/Cargo.toml",
+    "adapters/vseaweedfs/Cargo.toml",
 )
 
 PYTHON_PACKAGES = (
@@ -35,6 +36,7 @@ PYTHON_PACKAGES = (
     "adapters/vfsi-fsspec/pyproject.toml",
     "adapters/vsmb/pyproject.toml",
     "adapters/vsmbfs/pyproject.toml",
+    "adapters/vseaweedfs/pyproject.toml",
 )
 
 
@@ -104,7 +106,7 @@ def main() -> int:
         if "vfsi" not in keywords:
             errors.append(f"{relative_path}: [project].keywords must include 'vfsi'")
 
-    for package in ("nfs4fs", "vsmb"):
+    for package in ("nfs4fs", "vsmb", "vseaweedfs"):
         native = load(f"adapters/{package}/Cargo.toml")["package"]
         if projects[package]["version"] != native["version"]:
             errors.append(f"{package}: Python and native package versions must match")

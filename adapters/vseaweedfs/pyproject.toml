@@ -1,0 +1,24 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "vseaweedfs"
+version = "0.1.0"
+description = "Read-only vectorized access to SeaweedFS with fsspec"
+keywords = ["vfsi","seaweedfs","fsspec"]
+requires-python = ">=3.9"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
+dependencies = ["vfsi-fsspec>=0.1.25,<0.2"]
+
+[project.entry-points."fsspec.specs"]
+vseaweedfs = "vseaweedfs:SeaweedFileSystem"
+
+[tool.maturin]
+python-source = "python"
+module-name = "vseaweedfs._native"
+
+[tool.black]
+target-version = ["py39"]

@@ -1103,6 +1103,10 @@ impl Remote {
         // Keep bulk sockets on their own runtime so they also progress
         // when only the caller's driver is polling the small pool.
         static DATA: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        // A reconnected Python session after fork cannot use the parent's
+        // worker threads. Claim the PID before any OnceLock initialization
+        // so a child also avoids waiting on an inherited initializer.
+        static OWNER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let max_len = jobs.iter().flatten().map(|(_, _, n)| *n).max().unwrap_or(0);
         let bulk_threshold = if self.policy.concurrency <= 8 {
             128 << 10
@@ -1131,7 +1135,12 @@ impl Remote {
             .policy
             .concurrency
             .min(if max_len <= 8192 { 64 } else { 32 });
-        if large
+        let use_workers = large && {
+            use std::sync::atomic::Ordering::Relaxed;
+            let pid = std::process::id();
+            OWNER.load(Relaxed) == pid || OWNER.compare_exchange(0, pid, Relaxed, Relaxed).is_ok()
+        };
+        if use_workers
             && DATA.get().is_none()
             && let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -1142,7 +1151,7 @@ impl Remote {
             other.shutdown_background();
         }
         let parallel = (width / jobs.len().max(1)).clamp(1, 8);
-        let pool = if large { DATA.get() } else { None };
+        let pool = if use_workers { DATA.get() } else { None };
         // Keep the transport busy even when an early request is slow.
         let mut results: Vec<_> = (0..jobs.len()).map(|_| None).collect();
         let mut pending = stream::iter(jobs.into_iter().enumerate())
