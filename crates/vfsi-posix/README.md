@@ -13,7 +13,7 @@ and [single-file helpers (ScalarExt)](https://docs.rs/vfsi-core/latest/vfsi_core
 ## Read two files from the current directory
 
 ```sh
-cargo add vfsi-posix@0.8.6
+cargo add vfsi-posix@0.8.7
 ```
 
 ```rust,no_run

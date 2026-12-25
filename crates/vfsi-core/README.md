@@ -176,7 +176,7 @@ at the backend.
 
 ```toml
 [dependencies]
-vfsi-core = "0.8.6"
+vfsi-core = "0.8.7"
 ```
 
 ```rust,no_run

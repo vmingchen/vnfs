@@ -15,7 +15,7 @@ and [single-file helpers (ScalarExt)](https://docs.rs/vfsi-core/latest/vfsi_core
 
 ```toml
 [dependencies]
-vfsi-smb = "0.8.6"
+vfsi-smb = "0.8.7"
 ```
 
 ```rust,no_run

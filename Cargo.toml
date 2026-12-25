@@ -20,14 +20,14 @@ resolver = "2"
 bitfields = "3.2.4"
 libc = "0.2.191"
 libntirpc-sys = "0.3.9"
-nfsv41-sys = { path = "crates/nfsv41-sys", version = "0.1.29" }
-vfsi-core = { path = "crates/vfsi-core", version = "0.8.6" }
-vfsi-cache = { path = "crates/vfsi-cache", version = "0.1.0" }
-vfsi-posix = { path = "crates/vfsi-posix", version = "0.8.6" }
-vfsi-uring = { path = "crates/vfsi-uring", version = "0.8.6" }
-vfsi-nfs = { path = "crates/vfsi-nfs", version = "0.8.6" }
-vfsi-smb = { path = "crates/vfsi-smb", version = "0.8.6" }
-vfsi-sync = { path = "crates/vfsi-sync", version = "0.8.6" }
+nfsv41-sys = { path = "crates/nfsv41-sys", version = "0.1.30" }
+vfsi-core = { path = "crates/vfsi-core", version = "0.8.7" }
+vfsi-cache = { path = "crates/vfsi-cache", version = "0.1.1" }
+vfsi-posix = { path = "crates/vfsi-posix", version = "0.8.7" }
+vfsi-uring = { path = "crates/vfsi-uring", version = "0.8.7" }
+vfsi-nfs = { path = "crates/vfsi-nfs", version = "0.8.7" }
+vfsi-smb = { path = "crates/vfsi-smb", version = "0.8.7" }
+vfsi-sync = { path = "crates/vfsi-sync", version = "0.8.7" }
 
 # Unsafe functions still require explicit blocks for their unsafe operations.
 # Production blocks/impls need SAFETY comments, including in unit-test builds.

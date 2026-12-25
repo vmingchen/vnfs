@@ -13,6 +13,11 @@ This project follows [Semantic Versioning](https://semver.org/) for the
   when cached fragments can be safely reused. Native persistent blockcache
   reads and writes the same backing files and JSON index as the Python engine.
 
+## 2026-12-25 — vnfs 0.0.58, VFSI 0.8.7, vfsi-cache 0.1.1, nfsv41-sys 0.1.30 and vfsi-c 0.3.42
+
+- Preserve native errors during cached reads and reject ambiguous mutation
+  results before publishing tree entries. Bound concurrent SMB path I/O
+  and preserve the cursor on positioned writes.
 - Add [vfsi-cache](crates/vfsi-cache/) for opt-in sparse read caching on
   Linux. Use immutable datasets with POSIX or close-to-open validation with
   direct NFS. The [nfs4fs adapter](adapters/nfs4fs/README.md) exposes cache

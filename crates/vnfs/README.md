@@ -24,7 +24,7 @@ and [single-file helpers (ScalarExt)](https://docs.rs/vfsi-core/latest/vfsi_core
 
 ```toml
 [dependencies]
-vnfs = "0.0.57"
+vnfs = "0.0.58"
 ```
 
 On Ubuntu 24.04 or newer, install the Linux native build prerequisites:
