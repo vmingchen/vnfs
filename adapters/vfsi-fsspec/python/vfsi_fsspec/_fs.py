@@ -8557,10 +8557,15 @@ class VfsiFileSystem(AbstractFileSystem):
             try:
                 yield open_tracked
             except BaseException as primary:
-                for owner in transactions:
-                    for file in opened:
-                        if file in owner.files:
-                            owner.files.remove(file)
+                if opened:
+                    rolled_back = {id(file) for file in opened}
+                    for owner in transactions:
+                        queue = owner.files
+                        retained = [
+                            file for file in queue if id(file) not in rolled_back
+                        ]
+                        queue.clear()
+                        queue.extend(retained)
                 try:
                     _DeferredWriteFile.discard_many(opened)
                     # A surrounding callback scope may share this ownership list.

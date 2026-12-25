@@ -77,6 +77,15 @@ pub(super) fn paths_are_independent<'a>(
     {
         return false;
     }
+    // Keep small batches allocation-free. In component order, ancestors
+    // precede all their descendants, even with a sibling like "a-b".
+    if paths.size_hint().0 > 8 {
+        let mut folded = paths
+            .map(|p| PathBuf::from(p.as_os_str().to_ascii_lowercase()))
+            .collect::<Vec<_>>();
+        folded.sort_unstable_by(|a, b| a.components().cmp(b.components()));
+        return !folded.windows(2).any(|pair| pair[1].starts_with(&pair[0]));
+    }
     while let Some(path) = paths.next() {
         if paths
             .clone()

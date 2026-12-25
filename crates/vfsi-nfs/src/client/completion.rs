@@ -80,6 +80,23 @@ pub(crate) fn finish_slots<T>(
         .collect()
 }
 
+// Only a rejection before the first dispatch can be a whole-call error.
+fn reject_remaining<R>(
+    mut out: Vec<OpResult<R>>,
+    total: usize,
+    dispatched: bool,
+    cause: std::io::Error,
+) -> vfsi_core::EachResult<R> {
+    if !dispatched {
+        return Err(cause);
+    }
+    out.extend(
+        vfsi_core::internal::errors::fanout(cause, total - out.len())
+            .map(|cause| Err(OpError::not_attempted(cause))),
+    );
+    Ok(out)
+}
+
 impl super::NfsClient {
     /// Pack independent fixed-width logical operations without discarding established
     /// outcomes or replaying successful inputs after a server-side failure.
@@ -112,14 +129,7 @@ impl super::NfsClient {
                 Ok(capacity) => capacity.min(max_items).min(read_limit),
                 Err(error) => {
                     let cause = vfsi_core::internal::errors::from_rpc(error);
-                    if !dispatched {
-                        return Err(cause);
-                    }
-                    out.extend(
-                        vfsi_core::internal::errors::fanout(cause, (start..ops.len()).len())
-                            .map(|cause| Err(OpError::not_attempted(cause))),
-                    );
-                    break;
+                    return reject_remaining(out, ops.len(), dispatched, cause);
                 }
             };
             let mut end = start;
@@ -136,14 +146,7 @@ impl super::NfsClient {
                 let cause = vfsi_core::internal::errors::from_status(vfsi_core::StatusCode::Nfs(
                     nfsv41_sys::nfsstat4_NFS4ERR_REP_TOO_BIG,
                 ));
-                if !dispatched {
-                    return Err(cause);
-                }
-                out.extend(
-                    vfsi_core::internal::errors::fanout(cause, (start..ops.len()).len())
-                        .map(|cause| Err(OpError::not_attempted(cause))),
-                );
-                break;
+                return reject_remaining(out, ops.len(), dispatched, cause);
             }
             let mut compound = super::Compound::new();
             compound.tag(tag);
@@ -183,26 +186,12 @@ impl super::NfsClient {
                 }
                 Err(error) => {
                     let cause = vfsi_core::internal::errors::from_rpc(error);
-                    if !dispatched {
-                        return Err(cause);
-                    }
-                    out.extend(
-                        vfsi_core::internal::errors::fanout(cause, (start..ops.len()).len())
-                            .map(|cause| Err(OpError::not_attempted(cause))),
-                    );
-                    break;
+                    return reject_remaining(out, ops.len(), dispatched, cause);
                 }
             }
             if let Err(error) = self.ensure_usable() {
                 let cause = vfsi_core::internal::errors::from_rpc(error);
-                if !dispatched {
-                    return Err(cause);
-                }
-                out.extend(
-                    vfsi_core::internal::errors::fanout(cause, (start..ops.len()).len())
-                        .map(|cause| Err(OpError::not_attempted(cause))),
-                );
-                break;
+                return reject_remaining(out, ops.len(), dispatched, cause);
             }
             #[cfg(feature = "test-faults")]
             if let Some(injector) = &self.fault_injector
@@ -230,14 +219,7 @@ impl super::NfsClient {
                 }
                 && let Err(cause) = injector.check(&point)
             {
-                if !dispatched {
-                    return Err(cause);
-                }
-                out.extend(
-                    vfsi_core::internal::errors::fanout(cause, (start..ops.len()).len())
-                        .map(|cause| Err(OpError::not_attempted(cause))),
-                );
-                break;
+                return reject_remaining(out, ops.len(), dispatched, cause);
             }
             dispatched = true;
             let reply = match self.call_compound_with_safety(&mut compound, safety) {

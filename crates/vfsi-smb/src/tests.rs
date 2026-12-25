@@ -543,6 +543,13 @@ fn concurrent_writes_require_distinct_server_file_identities() {
 
 #[test]
 fn smb_path_dependencies_include_case_aliases_and_serialize_unicode_batches() {
+    let mut batch = (0..12)
+        .map(|i| PathBuf::from(format!("/a-{i}")))
+        .collect::<Vec<_>>();
+    batch.push(PathBuf::from("/a"));
+    assert!(paths_are_independent(&batch));
+    batch.push(PathBuf::from("/A/b"));
+    assert!(!paths_are_independent(&batch));
     assert!(!paths_are_independent(&[
         PathBuf::from("/a"),
         PathBuf::from("/A")

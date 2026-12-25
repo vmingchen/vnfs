@@ -113,11 +113,10 @@ pub(super) fn replace_files<F: Vfsi + ?Sized, P: AsRef<Path>, B: AsRef<[u8]>>(
     let mut destinations = Vec::with_capacity(entries.len());
     for (i, (path, _)) in entries.iter().enumerate() {
         let path = path.as_ref();
-        // with_file_name would silently discard a trailing slash or "/.".
+        // with_file_name would silently discard a trailing separator or terminal dot.
         let bytes = path.as_os_str().as_encoded_bytes();
         if path.file_name().is_none()
-            || bytes.ends_with(b"/")
-            || bytes.ends_with(b"/.")
+            || crate::path::requires_directory(path)
             || bytes.contains(&0)
             || (entries.len() > 1 && !seen.insert(path))
         {

@@ -69,41 +69,38 @@ impl<F: VectorBackend> FsClient<F> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        let results = if reads.is_empty() {
-            Vec::new()
+        let outcomes = if reads.is_empty() {
+            Ok(Vec::new())
         } else {
             // The backend contract permits an outer error only before dispatch.
             let outcomes = self
                 .lock()
                 .and_then(|mut backend| backend.vread_impl(&reads));
-            let outcomes = if rejected.is_empty() {
+            if rejected.is_empty() {
                 Ok(outcomes?)
             } else {
                 outcomes
-            };
-            vfsi_core::internal::vec_result_slots(outcomes, reads.len())
-                .into_iter()
-                .zip(&reads)
-                .map(|(outcome, request)| {
-                    outcome
-                        .and_then(|result| {
-                            validate_read_results(
-                                "vread_native",
-                                std::slice::from_ref(request),
-                                std::slice::from_ref(&result),
-                            )
-                            .map_err(vfsi_core::IndexedError::into_cause)
-                            .map_err(|error| OpError::unknown(error, None))?;
-                            Ok(read_result(result))
-                        })
-                        .map_err(|error| {
-                            validate_range_read_error(request.offset, request.length, error, true)
-                        })
-                })
-                .collect()
+            }
         };
-        let results = results
+        let results = vfsi_core::internal::vec_result_slots(outcomes, reads.len())
             .into_iter()
+            .zip(&reads)
+            .map(|(outcome, request)| {
+                outcome
+                    .and_then(|result| {
+                        validate_read_results(
+                            "vread_native",
+                            std::slice::from_ref(request),
+                            std::slice::from_ref(&result),
+                        )
+                        .map_err(vfsi_core::IndexedError::into_cause)
+                        .map_err(|error| OpError::unknown(error, None))?;
+                        Ok(read_result(result))
+                    })
+                    .map_err(|error| {
+                        validate_range_read_error(request.offset, request.length, error, true)
+                    })
+            })
             .zip(paths)
             .map(|(result, path)| result.map_err(|error| error.with_context("vread_native", path)));
         Ok(vfsi_core::internal::merge_rejected(results, rejected))
@@ -161,8 +158,8 @@ impl<F: VectorBackend> FsClient<F> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        let results: Vec<vfsi_core::OpResult<FsReadIntoResult>> = if reads.is_empty() {
-            Vec::new()
+        let outcomes = if reads.is_empty() {
+            Ok(Vec::new())
         } else {
             let outcomes = {
                 let mut skipped = rejected.iter().peekable();
@@ -175,39 +172,39 @@ impl<F: VectorBackend> FsClient<F> {
                 self.lock()
                     .and_then(|mut backend| backend.vread_into_impl(&reads, &mut buffers))
             };
-            let outcomes = if rejected.is_empty() {
+            if rejected.is_empty() {
                 Ok(outcomes?)
             } else {
                 outcomes
-            };
-            vfsi_core::internal::vec_result_slots(outcomes, reads.len())
-                .into_iter()
-                .zip(&reads)
-                .map(|(outcome, request)| {
-                    outcome
-                        .and_then(|result| {
-                            validate_read_into_results(
-                                "vread_into_native",
-                                std::slice::from_ref(request),
-                                std::slice::from_ref(&result),
-                            )
-                            .map_err(vfsi_core::IndexedError::into_cause)
-                            .map_err(|error| OpError::unknown(error, None))?;
-                            Ok(FsReadIntoResult {
-                                offset: result.offset,
-                                bytes_read: result.bytes_read,
-                                eof: result.eof,
-                            })
-                        })
-                        .map_err(|error| {
-                            validate_range_read_error(request.offset, request.length, error, false)
-                        })
-                })
-                .collect()
+            }
         };
-        let results = results.into_iter().zip(paths).map(|(result, path)| {
-            result.map_err(|error| error.with_context("vread_into_native", path))
-        });
+        let results = vfsi_core::internal::vec_result_slots(outcomes, reads.len())
+            .into_iter()
+            .zip(&reads)
+            .map(|(outcome, request)| {
+                outcome
+                    .and_then(|result| {
+                        validate_read_into_results(
+                            "vread_into_native",
+                            std::slice::from_ref(request),
+                            std::slice::from_ref(&result),
+                        )
+                        .map_err(vfsi_core::IndexedError::into_cause)
+                        .map_err(|error| OpError::unknown(error, None))?;
+                        Ok(FsReadIntoResult {
+                            offset: result.offset,
+                            bytes_read: result.bytes_read,
+                            eof: result.eof,
+                        })
+                    })
+                    .map_err(|error| {
+                        validate_range_read_error(request.offset, request.length, error, false)
+                    })
+            })
+            .zip(paths)
+            .map(|(result, path)| {
+                result.map_err(|error| error.with_context("vread_into_native", path))
+            });
         Ok(vfsi_core::internal::merge_rejected(results, rejected))
     }
 }

@@ -3647,3 +3647,24 @@ fn short_staged_symlink_reply_cannot_authorize_rename() {
     assert_eq!(fs.publications.get(), 0);
     assert!(fs.removals.borrow().is_empty());
 }
+
+#[test]
+fn replacement_rejects_directory_spellings_before_staging_any_sibling() {
+    for suffix in [
+        "/",
+        "/.",
+        #[cfg(windows)]
+        "\\",
+        #[cfg(windows)]
+        "\\.",
+    ] {
+        let fs = PortableFs::default();
+        let invalid = format!("dir/b{suffix}");
+        let error = fs
+            .vreplace(&[("dir/a", b"aa"), (&invalid, b"bb")])
+            .unwrap_err();
+        assert_eq!(error.index(), Some(1));
+        assert_eq!(error.cause().kind(), ErrorKind::InvalidInput);
+        assert_eq!(fs.opens.get(), 0);
+    }
+}

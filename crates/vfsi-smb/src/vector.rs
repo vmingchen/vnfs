@@ -1,4 +1,8 @@
 use super::*;
+use futures_util::{StreamExt, stream};
+
+// Bound queued credit waits and owned write payloads per batch.
+const MAX_IN_FLIGHT: usize = 32;
 
 impl SmbVecFs {
     fn read_whole_paths(
@@ -1113,7 +1117,6 @@ impl SmbVecFs {
         &self,
         reads: &[ReadOp],
     ) -> Vec<vfsi_core::OpResult<ReadOutput>> {
-        use futures_util::{StreamExt, stream};
         use vfsi_core::OpError;
 
         let connection = self.client.connection();
@@ -1125,7 +1128,7 @@ impl SmbVecFs {
             .unwrap_or(1);
         // Keep queued jobs and their per-request credit waits bounded, even
         // when the caller supplies a large vector of small ranges.
-        let concurrency = usize::from(connection.credits() / charge).clamp(1, 32);
+        let concurrency = usize::from(connection.credits() / charge).clamp(1, MAX_IN_FLIGHT);
         let jobs = reads.iter().map(|read| {
             let prepared = (|| {
                 let VfOffset::At(offset) = read.offset else {
@@ -1355,7 +1358,9 @@ impl SmbVecFs {
                 let jobs = prepared.iter().map(|(_, create, _, _)| {
                     concurrent_file_identity(connection.clone(), tree.clone(), create.clone())
                 });
-                let outcomes = self.runtime.block_on(join_all(jobs));
+                let outcomes: Vec<_> = self
+                    .runtime
+                    .block_on(stream::iter(jobs).buffered(MAX_IN_FLIGHT).collect());
                 queue_deferred_closes(&outcomes, &mut self.deferred_closes, |state| {
                     DeferredClose::new(self.tree.clone(), state)
                 });
@@ -1377,7 +1382,9 @@ impl SmbVecFs {
                         data.to_vec(),
                     )
                 });
-                let outcomes = self.runtime.block_on(join_all(jobs));
+                let outcomes: Vec<_> = self
+                    .runtime
+                    .block_on(stream::iter(jobs).buffered(MAX_IN_FLIGHT).collect());
                 queue_deferred_closes(&outcomes, &mut self.deferred_closes, |state| {
                     DeferredClose::new(self.tree.clone(), state)
                 });

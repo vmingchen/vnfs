@@ -1124,6 +1124,7 @@ def test_cached_transaction_group_failure_removes_only_its_writers(tmp_path, own
         with fs.transaction as transaction:
             with fs.open("/earlier", "wb") as file:
                 file.write(b"keep")
+            queue = transaction.files
             with pytest.raises(FileNotFoundError):
                 cached.open_many(
                     [
@@ -1131,6 +1132,7 @@ def test_cached_transaction_group_failure_removes_only_its_writers(tmp_path, own
                         OpenFile(cached, "/missing", "rb"),
                     ]
                 )
+            assert transaction.files is queue
             assert [file.path for file in transaction.files] == ["/earlier"]
             assert not target.exists("/unopened")
             assert not target.exists("/earlier")
