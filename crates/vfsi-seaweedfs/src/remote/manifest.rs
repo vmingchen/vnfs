@@ -48,7 +48,7 @@ async fn fetch(
     let resp = client
         .request(req.body(Empty::new()).map_err(IoError::other)?)
         .await
-        .map_err(IoError::other)?;
+        .map_err(|e| IoError::new(ErrorKind::ConnectionAborted, e))?;
     check_response(&resp, compressed, false)?;
     // A close-delimited prefix can be a valid protobuf with missing children.
     let expected = resp
@@ -61,7 +61,13 @@ async fn fetch(
     let data = http_body_util::Limited::new(resp.into_body(), MAX_BYTES)
         .collect()
         .await
-        .map_err(|_| ErrorKind::InvalidData)?
+        .map_err(|e| {
+            if e.is::<http_body_util::LengthLimitError>() {
+                IoError::from(ErrorKind::InvalidData)
+            } else {
+                IoError::new(ErrorKind::ConnectionAborted, e)
+            }
+        })?
         .to_bytes();
     if data.len() != expected {
         return Err(ErrorKind::InvalidData.into());
@@ -195,6 +201,7 @@ impl Remote {
             let mut attrs = obj.entry.attributes.clone().ok_or(ErrorKind::InvalidData)?;
             attrs.file_size = size(&obj.entry);
             Ok(Object {
+                refresh_path: None,
                 entry: Entry {
                     attributes: Some(attrs),
                     chunks: flat,

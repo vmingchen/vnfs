@@ -47,7 +47,10 @@ pub(super) async fn read(
     });
     let mut remaining = MAX_READ;
     while let Some(frame) = body.frame().await {
-        let Ok(data) = frame.map_err(IoError::other)?.into_data() else {
+        let Ok(data) = frame
+            .map_err(|e| IoError::new(ErrorKind::ConnectionAborted, e))?
+            .into_data()
+        else {
             continue;
         };
         remaining = remaining

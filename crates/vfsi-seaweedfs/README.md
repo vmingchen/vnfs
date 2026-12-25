@@ -83,6 +83,18 @@ on the next verified peer. The first successful backup becomes preferred.
 A missing path and denied access remain errors. No mutation is retried.
 The client does not provide snapshot isolation across pages.
 
+### Replica and credential refresh
+
+The reader tries the advertised replicas. If they fail with a missing
+chunk, denied request, transport failure, timeout or temporary overload,
+it repeats the exact filer lookup once to obtain current volume locations
+and read tokens. Top-level volumes are checked with the master.
+For children inside manifests the separate LookupVolume RPC can still
+return a stale route from the filer's cache. The entire read restarts only if the complete file entry
+is unchanged. A replacement, deletion or even a metadata-only change
+returns a stale-handle error. The retry applies to this read only.
+An invalid payload never supplies bytes to the cache.
+
 ### Uncached access
 
 The client resolves paths in groups of up to 256 with at most four
@@ -189,6 +201,7 @@ From the vNFS checkout, run the offline tests and optionally exercise a
 
 ```sh
 ./scripts/test-rust.sh --package vfsi-seaweedfs --lib
+VFSI_SEAWEEDFS=127.0.0.1:28888 cargo test --locked -p vfsi-seaweedfs --lib -- --ignored
 VFSI_SEAWEEDFS=127.0.0.1:28888 ./scripts/test-rust.sh --package vfsi-seaweedfs --test live
 ```
 

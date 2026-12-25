@@ -66,6 +66,7 @@ impl Cache {
             return None;
         }
         Some(Object {
+            refresh_path: None,
             entry: entry.as_ref().clone(),
             routes: Default::default(),
             cached: bytes.clone(),

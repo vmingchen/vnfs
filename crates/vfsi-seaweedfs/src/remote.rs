@@ -115,9 +115,35 @@ impl Routes {
 }
 #[derive(Clone)]
 pub(crate) struct Object {
+    // Only exact chunk lookups can refresh volume routes. Never used
+    // for a cached read or a projected metadata row.
+    pub refresh_path: Option<Arc<str>>,
     pub entry: Entry,
     pub cached: Option<Arc<Vec<u8>>>,
     pub routes: Arc<Routes>,
+}
+
+fn refreshable(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::StaleNetworkFileHandle
+            | ErrorKind::PermissionDenied
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::TimedOut
+            | ErrorKind::WouldBlock
+            | ErrorKind::UnexpectedEof
+    )
+}
+
+// Compare the complete entry, including chunk IDs, offsets, logical sizes,
+// timestamps, flags and immutable metadata. Only locations and credentials
+// may change. Conservatively reject even a metadata-only change.
+fn pin_refresh(original: &Entry, refreshed: IoResult<Object>) -> IoResult<Object> {
+    match refreshed {
+        Ok(fresh) if fresh.entry == *original => Ok(fresh),
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Err(ErrorKind::StaleNetworkFileHandle.into()),
+    }
 }
 
 pub(crate) fn status(e: tonic::Status) -> IoError {
@@ -359,6 +385,7 @@ impl Remote {
                 .into_iter()
                 .map(|entry| {
                     Ok(Object {
+                        refresh_path: None,
                         entry,
                         routes: routes.clone(),
                         cached: None,
@@ -366,7 +393,7 @@ impl Remote {
                 })
                 .collect());
         }
-        self.with_filer(|peer| Self::lookup_group(peer, paths))
+        self.with_filer(|peer| Self::lookup_group(peer, paths, false))
             .await
     }
     pub async fn lookup(&self, paths: &[String]) -> IoResult<Vec<IoResult<Object>>> {
@@ -375,6 +402,7 @@ impl Remote {
     async fn lookup_group(
         mut peer: pool::Filer,
         group: &[String],
+        authoritative: bool,
     ) -> IoResult<Vec<IoResult<Object>>> {
         let mut out = Vec::with_capacity(group.len());
         let requests = group
@@ -396,7 +424,7 @@ impl Remote {
             filer_response(
                 peer.lookup_directory_entries(pb::LookupDirectoryEntriesRequest {
                     requests,
-                    ..Default::default()
+                    unavailable_volume_is_miss: authoritative,
                 }),
             )
             .await?
@@ -433,6 +461,7 @@ impl Remote {
                 }
             };
             out.push(entry.map(|entry| Object {
+                refresh_path: (!entry.chunks.is_empty()).then(|| Arc::from(p.as_str())),
                 entry,
                 routes: routes.clone(),
                 cached: None,
@@ -442,7 +471,10 @@ impl Remote {
     }
 
     pub async fn object(&self, path: &str) -> IoResult<Object> {
-        self.lookup(&[path.to_owned()]).await?.pop().unwrap()
+        self.resolve_group(&[path.to_owned()], Use::Fresh)
+            .await?
+            .pop()
+            .unwrap()
     }
 
     pub async fn check_directory(&self, path: &str) -> IoResult<()> {
@@ -545,6 +577,32 @@ impl Remote {
         self.read_with(&self.small, obj, start, len, 1).await
     }
     async fn read_with(
+        &self,
+        client: &Volumes,
+        obj: &Object,
+        start: u64,
+        len: usize,
+        parallel: usize,
+    ) -> IoResult<Vec<u8>> {
+        let result = self.read_once(client, obj, start, len, parallel).await;
+        let (Err(error), Some(path)) = (&result, obj.refresh_path.as_deref()) else {
+            return result;
+        };
+        if !refreshable(error.kind()) {
+            return result;
+        }
+        // Discard the entire failed attempt, even if earlier ranges succeeded.
+        // The stock filer bypasses its route cache only in cache-validation
+        // mode. Convert any resulting miss to a stale handle immediately.
+        let keys = [path.to_owned()];
+        let refreshed = self
+            .with_filer(|peer| Self::lookup_group(peer, &keys, true))
+            .await
+            .and_then(|mut entries| entries.pop().ok_or(ErrorKind::InvalidData)?);
+        let fresh = pin_refresh(&obj.entry, refreshed)?;
+        self.read_once(client, &fresh, start, len, parallel).await
+    }
+    async fn read_once(
         &self,
         client: &Volumes,
         obj: &Object,
@@ -708,7 +766,7 @@ impl Remote {
                 client
                     .request(req.body(Empty::new()).map_err(IoError::other)?)
                     .await
-                    .map_err(IoError::other)
+                    .map_err(|e| IoError::new(ErrorKind::ConnectionAborted, e))
             };
             let mut range = !compressed && (a != 0 || b != size);
             let mut resp = request(range).await?;
@@ -748,7 +806,10 @@ impl Remote {
                 }
             }
             while let Some(frame) = resp.body_mut().frame().await {
-                let Ok(data) = frame.map_err(IoError::other)?.into_data() else {
+                let Ok(data) = frame
+                    .map_err(|e| IoError::new(ErrorKind::ConnectionAborted, e))?
+                    .into_data()
+                else {
                     continue;
                 };
                 if data.len() > dst.len() {
@@ -870,6 +931,33 @@ impl Remote {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires a live disposable filer"]
+    fn live_stale_routes_refresh_only_for_original_entry() -> IoResult<()> {
+        let address = std::env::var("VFSI_SEAWEEDFS").unwrap();
+        let admin = SeaweedFs::connect(address.clone())?;
+        let dir = format!("/vfsi-route-refresh-{}", std::process::id());
+        admin.mkdir(&dir)?;
+        let path = format!("{dir}/file");
+        admin.write(&path, b"old")?;
+        let driver = Driver::new()?;
+        let remote = driver.run(Remote::connect(address, true, vec![]))?;
+        let mut pinned = driver.run(remote.object(&path))?;
+        assert!(!pinned.entry.chunks.is_empty());
+        pinned.routes = Default::default();
+        assert_eq!(driver.run(remote.read(&pinned, 0, 3))?, b"old");
+        admin.write(&path, b"new")?;
+        assert_eq!(
+            driver.run(remote.read(&pinned, 0, 3)).unwrap_err().kind(),
+            ErrorKind::StaleNetworkFileHandle
+        );
+        admin.remove_tree(&dir)?;
+        assert_eq!(
+            driver.run(remote.read(&pinned, 0, 3)).unwrap_err().kind(),
+            ErrorKind::StaleNetworkFileHandle
+        );
+        Ok(())
+    }
+    #[test]
     fn logical_truncate_requires_a_complete_range_response() {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -913,6 +1001,39 @@ mod tests {
             .unwrap();
         assert_eq!(&buf, b"yes");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn refresh_only_replaces_routes_for_the_pinned_entry() {
+        let obj = Object {
+            entry: Entry {
+                chunks: vec![FileChunk {
+                    file_id: "42,0100000000".into(),
+                    size: 8,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            routes: Default::default(),
+            refresh_path: Some("/file".into()),
+            cached: None,
+        };
+        let mut fresh = obj.clone();
+        let mut routes = Routes::default();
+        routes.tokens.insert("42,0100000000".into(), "new".into());
+        fresh.routes = Arc::new(routes);
+        let next = pin_refresh(&obj.entry, Ok(fresh.clone())).unwrap();
+        assert_eq!(next.routes.token("42,0100000000").unwrap(), "new");
+        fresh.entry.chunks[0].file_id = "42,0100000001".into();
+        for result in [Ok(fresh), Err(ErrorKind::NotFound.into())] {
+            assert_eq!(
+                pin_refresh(&obj.entry, result).err().unwrap().kind(),
+                ErrorKind::StaleNetworkFileHandle
+            );
+        }
+        assert!(refreshable(ErrorKind::PermissionDenied));
+        assert!(!refreshable(ErrorKind::InvalidData));
+        assert!(!refreshable(ErrorKind::NotFound));
     }
 
     #[test]
@@ -974,7 +1095,12 @@ mod tests {
                         .iter()
                         .any(|h| h.eq_ignore_ascii_case("range: bytes=1-3"))
                 );
-                write!(stream, "HTTP/1.1 {response}").unwrap();
+                let (status, headers) = response.split_once("\r\n").unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nConnection: close\r\n{headers}"
+                )
+                .unwrap();
             }
         });
         let driver = Driver::new().unwrap();
@@ -1026,6 +1152,7 @@ mod tests {
     #[test]
     fn inline_holes_are_zero_filled_until_eof() {
         let obj = Object {
+            refresh_path: None,
             entry: Entry {
                 attributes: Some(FuseAttributes {
                     file_size: 10,
