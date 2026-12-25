@@ -70,7 +70,7 @@ tests or benchmark seed command against production.
 | `vattrs_nofollow`, `vread_link` | Inspect symlink metadata and read the stored targets in batches. Targets are returned literally, including absolute paths and `..` components. The client never traverses them. |
 | `vlist`, `tree`, `walk` | Fetch up to 1,024 entries plus a lookahead row per RPC and return at most 512 per page. The cursor resumes after the last name. Concurrent edits can change later pages. |
 | `vopen`, `vread_ops`, `vwrite_ops`, `vclose` | Client-local handles, offsets and append. Cursor-dependent operations run in order. |
-| `vwrite`, `copy` | Upload new 4 MiB chunks and publish through CreateEntry. Partial updates reconstruct the file in memory. Copies transfer bytes through the client. |
+| `vwrite`, `copy` | Upload new 4 MiB chunks and publish through CreateEntry. Offset writes reuse untouched chunks and preserve sparse holes. Copies transfer bytes through the client. |
 | `tree_builder`, rename, recursive removal | Default strict merge, skip, replace, fresh trees and no-replace rename. Directory publication inherits the filer's storage and transaction guarantees. |
 
 Import `VfsiExt` for application batches, `Vfsi` for low-level operations
@@ -347,8 +347,12 @@ strict freshness.
   encoded and decoded chunks must fit within 64 MiB for gzip. Mixed inline
   and chunk data, remote chunks, symlink traversal, link creation and
   attribute updates are outside this version.
-  Root metadata for `/` is synthetic. A single read request or resulting
-  write is limited to 64 MiB. Use smaller ranges to read larger files.
+  Root metadata for `/` is synthetic. Each read or write transfers at most
+  64 MiB. Use ranges for larger files. Ordinary chunk-backed files support
+  append and positional writes without reading existing data. A partial
+  update involving inline content, manifests or more than 4,096 descriptors
+  rebuilds the file and requires both sizes to fit within 64 MiB. Copies
+  also have a 64 MiB destination limit.
 - Reads expand nested chunk manifests only for the requested range and
   honor truncation at each level. A read allows 16 levels, 256 manifests,
   65,536 chunk descriptors and 8 MiB of decoded manifest data. Each

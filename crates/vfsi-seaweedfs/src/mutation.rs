@@ -3,6 +3,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_WRITE: u64 = 64 << 20;
 
+enum Content<'a> {
+    Directory,
+    Replace(u64, &'a [u8]),
+    Patch(u64, &'a [u8]),
+}
+
+// Leave ample room below the read-side expansion budget, including
+// manifests the filer may introduce when folding the next write.
+fn can_patch(e: &Entry, bytes: usize) -> bool {
+    e.content.is_empty()
+        && e.chunks.len().saturating_add(bytes.div_ceil(4 << 20)) <= 4096
+        && !e.chunks.iter().any(|c| c.is_chunk_manifest)
+}
+
 fn unknown(e: IoError) -> OpError {
     OpError::unknown(e, None)
 }
@@ -68,10 +82,19 @@ impl SeaweedFs {
         path: &str,
         old: Option<&Object>,
         mode: u32,
-        data: &[u8],
-        is_dir: bool,
+        content: Content<'_>,
     ) -> OpResult<Option<Entry>> {
         self.require_writable().map_err(OpError::not_attempted)?;
+        let (at, data, retain) = match content {
+            Content::Directory => (0, &[][..], false),
+            Content::Replace(at, bytes) => (at, bytes, false),
+            Content::Patch(at, bytes) => (at, bytes, true),
+        };
+        let is_dir = matches!(content, Content::Directory);
+        let end = at
+            .checked_add(data.len() as u64)
+            .filter(|&x| x <= i64::MAX as u64)
+            .ok_or_else(|| failed(ErrorKind::FileTooLarge.into()))?;
         if data.len() as u64 > MAX_WRITE {
             return Err(OpError::not_attempted(ErrorKind::FileTooLarge.into()));
         }
@@ -98,23 +121,48 @@ impl SeaweedFs {
                 ..Default::default()
             }
         };
+        let mut ts =
+            i64::try_from(now.as_nanos()).map_err(|_| failed(ErrorKind::InvalidData.into()))?;
+        let mut length = end;
+        if retain {
+            length = length.max(size(&entry));
+            // Overlap resolution uses chunk timestamps, not insertion order.
+            for chunk in &entry.chunks {
+                if chunk.modified_ts_ns >= ts {
+                    ts = chunk
+                        .modified_ts_ns
+                        .checked_add(1)
+                        .ok_or_else(|| failed(ErrorKind::InvalidData.into()))?;
+                }
+            }
+        } else {
+            entry.chunks.clear();
+        }
         let a = entry.attributes.as_mut().unwrap();
         a.mtime = now.as_secs() as i64;
         a.mtime_ns = now.subsec_nanos() as i32;
         a.ctime = a.mtime;
         a.ctime_ns = a.mtime_ns;
-        a.file_size = data.len() as u64;
+        a.file_size = length;
         a.md5.clear();
+        // Keep this in sync with filer_pb.S3ContentDigestKeys.
+        for key in [
+            "Seaweed-X-Amz-ETag",
+            "x-seaweedfs-checksum-algorithm",
+            "x-seaweedfs-checksum-value",
+            "x-seaweedfs-checksum-type",
+        ] {
+            entry.extended.remove(key);
+        }
         entry.content.clear();
-        entry.chunks.clear();
         entry.commit_ts_ns = 0;
         let mut chunk_auth = HashMap::new();
         for (i, part) in data.chunks(4 << 20).enumerate() {
             let (mut chunk, auth) = self
                 .driver
-                .run(self.remote.upload(path, part, now.as_nanos() as i64))
+                .run(self.remote.upload(path, part, ts))
                 .map_err(failed)?;
-            chunk.offset = (i << 22) as i64;
+            chunk.offset = (at + ((i as u64) << 22)) as i64;
             if !auth.is_empty() {
                 chunk_auth.insert(chunk.file_id.clone(), auth);
             }
@@ -168,7 +216,7 @@ impl SeaweedFs {
         if Path::new(path) == self.root {
             return Err(failed(ErrorKind::AlreadyExists.into()));
         }
-        self.publish(path, None, mode, &[], true).map(drop)
+        self.publish(path, None, mode, Content::Directory).map(drop)
     }
     fn store(
         &mut self,
@@ -177,8 +225,17 @@ impl SeaweedFs {
         mode: u32,
         data: &[u8],
     ) -> OpResult<Object> {
+        self.store_content(path, old, mode, Content::Replace(0, data))
+    }
+    fn store_content(
+        &mut self,
+        path: &str,
+        old: Option<&Object>,
+        mode: u32,
+        content: Content<'_>,
+    ) -> OpResult<Object> {
         let committed = self
-            .publish(path, old, mode, data, false)?
+            .publish(path, old, mode, content)?
             .ok_or_else(|| unknown(IoError::other("missing create event")))?;
         // Use the filer's canonical entry for subsequent conditional updates.
         let fresh = self.driver.run(self.remote.object(path)).map_err(unknown)?;
@@ -241,28 +298,34 @@ impl SeaweedFs {
         bytes: &[u8],
         truncate: bool,
     ) -> OpResult<()> {
-        let end = at
-            .checked_add(bytes.len() as u64)
-            .filter(|&n| n <= MAX_WRITE)
-            .ok_or_else(|| failed(ErrorKind::FileTooLarge.into()))?;
-        if truncate && at == 0 {
+        let Some(o) = old.filter(|_| !truncate) else {
+            let offset = if bytes.is_empty() { 0 } else { at };
+            return self
+                .store_content(path, old, mode, Content::Replace(offset, bytes))
+                .map(drop);
+        };
+        let len = size(&o.entry);
+        if at == 0 && bytes.len() as u64 >= len {
             return self.store(path, old, mode, bytes).map(drop);
         }
-        let mut buf = match old {
-            Some(o) if !truncate => {
-                if size(&o.entry) > MAX_WRITE {
-                    return Err(failed(ErrorKind::FileTooLarge.into()));
-                }
-                self.driver
-                    .run(self.remote.read(o, 0, size(&o.entry) as usize))
-                    .map_err(failed)?
-            }
-            _ => vec![],
-        };
-        if !bytes.is_empty() {
-            buf.resize(buf.len().max(end as usize), 0);
-            buf[at as usize..end as usize].copy_from_slice(bytes);
+        // Inline bytes cannot coexist with chunks. Manifest descendants
+        // can have newer timestamps than their parent, so an overlapping
+        // patch needs the bounded reconstruction path below.
+        if can_patch(&o.entry, bytes.len()) {
+            return self
+                .store_content(path, old, mode, Content::Patch(at, bytes))
+                .map(drop);
         }
+        let end = at
+            .checked_add(bytes.len() as u64)
+            .filter(|&n| n.max(len) <= MAX_WRITE)
+            .ok_or_else(|| failed(ErrorKind::FileTooLarge.into()))?;
+        let mut buf = self
+            .driver
+            .run(self.remote.read(o, 0, len as usize))
+            .map_err(failed)?;
+        buf.resize(buf.len().max(end as usize), 0);
+        buf[at as usize..end as usize].copy_from_slice(bytes);
         self.store(path, old, mode, &buf).map(drop)
     }
 
@@ -436,5 +499,22 @@ impl SeaweedFs {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn compact_before_descriptor_exhaustion() {
+        let mut e = Entry {
+            chunks: vec![pb::FileChunk::default(); 4095],
+            ..Default::default()
+        };
+        assert!(can_patch(&e, 1));
+        assert!(!can_patch(&e, (4 << 20) + 1));
+        e.chunks.truncate(1);
+        e.chunks[0].is_chunk_manifest = true;
+        assert!(!can_patch(&e, 1));
     }
 }

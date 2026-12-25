@@ -604,3 +604,36 @@ fn request_counters_exclude_cache_hits() -> Result {
     admin.remove_tree(root)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a live filer"]
+fn patch_keeps_unmodified_chunks_and_sparse_holes() -> Result {
+    let (admin, root) = fixture("patch");
+    let path = format!("{root}/data");
+    let metrics = vfsi_seaweedfs::Metrics::default();
+    let fs = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+        .metrics(metrics.clone())
+        .connect()?;
+    let mut data = vec![1; (4 << 20) + 4];
+    fs.write(&path, &data)?;
+    let opened = fs.vopen_with(
+        &[&path],
+        OpenOptions::new().with_read(true).with_write(true),
+    )?;
+    let at = (4 << 20) - 2;
+    for bytes in [b"abcd", b"efgh"] {
+        fs.vwrite_ops([WriteOp::at(&opened[0], at, bytes)], Default::default())?;
+        data[at as usize..][..4].copy_from_slice(bytes);
+    }
+    assert_eq!(metrics.volume_gets(), 0);
+    assert!(admin.read(&path)? == data);
+    let far = 128_u64 << 20;
+    fs.vwrite_ops([WriteOp::at(&opened[0], far, b"tail")], Default::default())?;
+    assert_eq!(metrics.volume_gets(), 0);
+    assert_eq!(admin.attrs(&path)?.len(), Some(far + 4));
+    let mut reads = fs.vread_ops([ReadOp::range(&opened[0], far - 2, 10)], Default::default())?;
+    assert_eq!(reads.pop().unwrap().into_data().unwrap(), b"\0\0tail");
+    fs.vclose(opened)?;
+    admin.remove_tree(root)?;
+    Ok(())
+}
