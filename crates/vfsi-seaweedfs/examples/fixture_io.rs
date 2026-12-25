@@ -1,0 +1,93 @@
+//! Internal interoperability probe for test/vfsi in vfsi-infra-seaweedfs.
+//! Only run inside the harness's disposable loopback cluster.
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    panic!("Linux is required");
+}
+#[cfg(target_os = "linux")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use vfsi_seaweedfs::{ScalarExt, SeaweedFs, VfsiExt, api::ReadOp};
+    let args: Vec<_> = std::env::args().collect();
+    let [_, action, producer] = args.as_slice() else {
+        return Err("expected seed|verify producer".into());
+    };
+    let mut names = std::fs::read_dir("reference")?
+        .map(|e| e.map(|f| f.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort();
+    if names.is_empty() {
+        return Err("empty fixture".into());
+    }
+    let expected = names
+        .iter()
+        .map(|n| std::fs::read(std::path::Path::new("reference").join(n)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let base = SeaweedFs::builder("127.0.0.1:28888");
+    if action == "seed" && producer == "rust" {
+        let fs = base.root("/buckets/vfsi-diff").connect()?;
+        fs.mkdir("rust")?;
+        let inputs = names
+            .iter()
+            .map(|n| std::path::Path::new("rust").join(n))
+            .zip(&expected)
+            .collect::<Vec<_>>();
+        fs.vwrite(&inputs)?;
+        return Ok(());
+    }
+    if action != "verify" {
+        return Err("invalid fixture action".into());
+    }
+    let fs = base
+        .root(format!("/buckets/vfsi-diff/{producer}"))
+        .read_only()
+        .connect()?;
+    let names = names.iter().map(std::path::Path::new).collect::<Vec<_>>();
+    let listing = fs.list("/")?;
+    let listed: Vec<_> = listing
+        .iter()
+        .map(|e| std::path::Path::new(e.path().file_name().unwrap()))
+        .collect();
+    assert_eq!(listed, names);
+    let results = fs.vread(&names)?;
+    use vfsi_seaweedfs::api::{Attributes, AttrsOptions};
+    let fields =
+        Attributes::MODE | Attributes::SIZE | Attributes::UID | Attributes::GID | Attributes::MTIME;
+    let attrs = fs.vattrs_with(&names, AttrsOptions::follow(fields).require_all())?;
+    let handles = fs.vopen(&names)?;
+    let tails = fs.vread_ops(
+        handles
+            .iter()
+            .zip(&expected)
+            .map(|(file, bytes)| ReadOp::range(file, bytes.len().saturating_sub(7) as u64, 11)),
+        Default::default(),
+    )?;
+    fs.vclose(handles)?;
+    assert_eq!(
+        fs.read("missing").unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    for (i, name) in names.iter().enumerate() {
+        let bytes = &expected[i];
+        assert!(results[i] == *bytes, "content mismatch {name:?}");
+        assert!(
+            tails[i].eof() && tails[i].data() == Some(&bytes[bytes.len().saturating_sub(7)..]),
+            "EOF mismatch {name:?}"
+        );
+        let a = &attrs[i];
+        let mtime = a
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)?;
+        println!(
+            "{} {} {} {} {} {} {}",
+            name.display(),
+            a.len().unwrap(),
+            a.mode().unwrap() & 0o777,
+            a.uid().unwrap(),
+            a.gid().unwrap(),
+            mtime.as_secs(),
+            mtime.subsec_nanos()
+        );
+    }
+    Ok(())
+}
