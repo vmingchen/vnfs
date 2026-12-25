@@ -83,6 +83,14 @@ fn direct(slot: usize, d: &Demand<'_>) -> Miss {
     }
 }
 
+fn after_attempt(error: OpError, attempted: bool) -> OpError {
+    if attempted && error.state() == FailureState::NotAttempted {
+        OpError::failed(error.into_cause(), None)
+    } else {
+        error
+    }
+}
+
 // Native misses never include speculative edges. Each intervening local
 // span was read successfully before the source vector was submitted.
 fn merge_native(
@@ -162,7 +170,7 @@ impl Engine {
         });
         let rows = fetch(requests)?;
         if rows.len() != requests.len() {
-            return Err(io::Error::other("wrong source result count"));
+            return Ok(crate::integration::invalid_outcomes(requests.len()));
         }
         self.count(|s| {
             s.source_bytes += rows
@@ -460,7 +468,9 @@ impl Engine {
         budget: usize,
         fetch: impl FnMut(&[Miss]) -> EachResult<ReadOutput>,
     ) -> EachResult<ReadOutput> {
-        self.read_inner(requests, budget, false, fetch)
+        vfsi_core::api::internal::public_read_results(
+            self.read_inner(requests, budget, false, fetch),
+        )
     }
 
     /// Native bindings expose confirmed prefixes on error. A fragment's
@@ -621,6 +631,7 @@ impl Engine {
         let mut rows = dispatched.into_iter().map(Some).collect::<Vec<_>>();
         let mut results = Vec::with_capacity(requests.len());
         let mut retry = Vec::new();
+        let mut prior_attempt = Vec::new();
         for (slot, (index, plan)) in plans.into_iter().enumerate() {
             let d = &requests[slot];
             let Some(mut p) = plan else {
@@ -668,14 +679,19 @@ impl Engine {
             let mut data = vec![0; d.length];
             let mut complete = true;
             let mut failed = None;
+            let mut attempted = false;
             for i in p.misses.clone() {
                 let m = misses[i];
                 let r = match rows[i].take().unwrap() {
                     Ok(r) => r,
                     Err(error) => {
-                        // A speculative edge may fail outside the requested span.
-                        if m.offset >= d.offset
-                            && m.offset + m.length as u64 <= d.offset + d.length as u64
+                        attempted |= error.state() != FailureState::NotAttempted;
+                        // A speculative edge can fail outside the requested
+                        // span. Never replay uncertain or interrupted I/O.
+                        if (m.offset >= d.offset
+                            && m.offset + m.length as u64 <= d.offset + d.length as u64)
+                            || error.state() == FailureState::Unknown
+                            || error.cause().kind() == io::ErrorKind::Interrupted
                         {
                             failed = Some(error);
                         }
@@ -683,6 +699,7 @@ impl Engine {
                         break;
                     }
                 };
+                attempted = true;
                 if r.offset() != m.offset || r.bytes_read() > m.length || r.data().is_none() {
                     complete = false;
                     break;
@@ -704,32 +721,48 @@ impl Engine {
                     break;
                 }
             }
-            if let Some(error) = failed {
-                results.push(Some(Err(error)));
-                continue;
-            }
             if complete && self.local(&p, d, &mut data) {
                 let eof = matches!(p.entry.version, Version::Change(..))
                     && d.offset + data.len() as u64 == p.entry.size;
                 results.push(Some(Ok(ReadOutput::owned(d.offset, data, eof))))
             } else {
+                // All misses were submitted together, even when assembly
+                // stopped early. Account for the rest before deciding to retry.
+                for row in rows[p.misses.clone()].iter_mut().filter_map(Option::take) {
+                    match row {
+                        Err(e) if e.state() == FailureState::NotAttempted => {}
+                        Err(e) if e.state() == FailureState::Unknown => {
+                            attempted = true;
+                            failed = Some(e);
+                            break;
+                        }
+                        Err(e) if e.cause().kind() == io::ErrorKind::Interrupted => {
+                            attempted = true;
+                            failed.get_or_insert(e);
+                        }
+                        _ => attempted = true,
+                    }
+                }
+                if let Some(error) = failed {
+                    results.push(Some(Err(after_attempt(error, attempted))));
+                    continue;
+                }
                 retry.push(direct(slot, d));
+                prior_attempt.push(attempted);
                 results.push(None)
             }
         }
         if !retry.is_empty() {
             match self.dispatch(&retry, &mut fetch) {
                 Ok(values) => {
-                    for (m, value) in retry.iter().zip(values) {
-                        results[m.slot] = Some(value)
+                    for ((m, value), attempted) in retry.iter().zip(values).zip(prior_attempt) {
+                        results[m.slot] = Some(value.map_err(|e| after_attempt(e, attempted)))
                     }
                 }
                 Err(e) => {
-                    for m in retry {
-                        results[m.slot] = Some(Err(OpError::not_attempted(io::Error::new(
-                            e.kind(),
-                            e.to_string(),
-                        ))))
+                    for (m, attempted) in retry.into_iter().zip(prior_attempt) {
+                        let error = OpError::not_attempted(io::Error::new(e.kind(), e.to_string()));
+                        results[m.slot] = Some(Err(after_attempt(error, attempted)))
                     }
                 }
             }

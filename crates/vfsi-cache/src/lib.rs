@@ -19,6 +19,20 @@ pub use engine::Stats;
 pub mod integration {
     pub use crate::engine::{Admission, Engine, Mutation, Observation, Ticket};
     pub use crate::read::{Demand, Miss};
+
+    /// A dispatched vector of the wrong size has no reliable slot mapping.
+    pub fn invalid_outcomes<T>(expected: usize) -> Vec<vfsi_core::OpResult<T>> {
+        (0..expected)
+            .map(|_| {
+                Err(vfsi_core::OpError::unknown(
+                    vfsi_core::internal::errors::invalid_reply(
+                        "invalid cache source outcome count",
+                    ),
+                    None,
+                ))
+            })
+            .collect()
+    }
 }
 
 /// An explicit source consistency contract. No policy is inferred from a path.

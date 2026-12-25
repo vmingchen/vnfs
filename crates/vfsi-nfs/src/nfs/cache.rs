@@ -174,9 +174,7 @@ impl Session {
                 .collect::<Vec<_>>();
             let rows = fetch(&batch)?;
             if rows.len() != batch.len() {
-                return Err(vfsi_core::internal::errors::invalid_reply(
-                    "cache read count",
-                ));
+                return Ok(vfsi_cache::integration::invalid_outcomes(batch.len()));
             }
             Ok(rows
                 .into_iter()

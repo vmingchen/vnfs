@@ -405,6 +405,18 @@ pub struct Mutation {
     active: bool,
 }
 impl Mutation {
+    /// Validate cardinality before trusting a dispatched mutation's outcomes.
+    /// Callers owning returned handles must arrange cleanup before discarding them.
+    pub fn finish_batch<T>(self, expected: usize, result: EachResult<T>) -> EachResult<T> {
+        if result.as_ref().is_ok_and(|rows| rows.len() != expected) {
+            self.resolve(true, true);
+            return Ok(crate::integration::invalid_outcomes(expected));
+        }
+        self.finish(&result);
+        result
+    }
+
+    /// Resolve a batch whose outcome count has already been checked.
     pub fn finish<T>(mut self, result: &EachResult<T>) {
         let Ok(slots) = result else {
             self.complete(false, false);

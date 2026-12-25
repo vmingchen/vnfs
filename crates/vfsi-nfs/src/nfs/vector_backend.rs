@@ -446,7 +446,7 @@ impl VectorBackend for NfsVecFs {
         let result = self.write_results(writes);
         #[cfg(all(target_os = "linux", feature = "cache"))]
         if let Some(guard) = guard {
-            guard.finish(&result);
+            return guard.finish_batch(writes.len(), result);
         }
         result
     }
@@ -476,7 +476,7 @@ impl VectorBackend for NfsVecFs {
         let result = self.vsetattrs_nfs(attrs, true);
         #[cfg(all(target_os = "linux", feature = "cache"))]
         if let Some(guard) = guard {
-            guard.finish(&result);
+            return guard.finish_batch(attrs.len(), result);
         }
         result
     }
@@ -487,7 +487,7 @@ impl VectorBackend for NfsVecFs {
         let result = self.vsetattrs_nfs(attrs, false);
         #[cfg(all(target_os = "linux", feature = "cache"))]
         if let Some(guard) = guard {
-            guard.finish(&result);
+            return guard.finish_batch(attrs.len(), result);
         }
         result
     }

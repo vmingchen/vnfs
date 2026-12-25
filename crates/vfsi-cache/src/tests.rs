@@ -3,10 +3,15 @@ use std::{io, sync::atomic::Ordering::Relaxed};
 use vfsi_core::api::*;
 
 fn engine() -> (tempfile::TempDir, Engine) {
+    engine_with_speculation(0)
+}
+
+fn engine_with_speculation(extra: u64) -> (tempfile::TempDir, Engine) {
     let temp = tempfile::tempdir().unwrap();
     // Keep the directory named while anonymous inodes are created.
     let path = temp.path().join("store");
     let engine = Builder::default()
+        .max_speculative_bytes(extra)
         .consistency(Consistency::CloseToOpen)
         .directory(&path)
         .allow_tmpfs_for_tests()
@@ -602,4 +607,168 @@ fn direct_overlap_can_invalidate_a_mixed_sibling() {
     );
     assert_eq!(rows[1].as_ref().unwrap().bytes_read(), 12288);
     assert!(e.pin(&a).is_none());
+}
+
+#[test]
+fn malformed_mutations_revoke_admission_even_without_reported_effects() {
+    for count in [0, 2] {
+        let (_dir, e) = engine();
+        let a = attach(&e, 1);
+        assert_eq!(read(&e, &a, 1), 1);
+        e.fence(None).finish_batch::<()>(0, Ok(vec![])).unwrap();
+        assert_eq!(read(&e, &a, 2), 1);
+        let rows = (0..count)
+            .map(|_| Err(OpError::not_attempted(ErrorKind::Interrupted.into())))
+            .collect();
+        let errors = e
+            .fence(Some(vec![a.id]))
+            .finish_batch::<()>(1, Ok(rows))
+            .unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors[0].as_ref().unwrap_err().state(),
+            FailureState::Unknown
+        );
+        assert_eq!(read(&e, &a, 3), 3);
+        assert!(e.admit(e.begin_open().unwrap(), obs(2, 1)).is_none());
+    }
+}
+
+#[test]
+fn malformed_read_count_keeps_hits_and_reports_dispatched_misses_as_unknown() {
+    for count in [0, 2] {
+        let (_dir, e) = engine();
+        let a = attach(&e, 1);
+        let hit = demand(&a);
+        let miss = Demand {
+            offset: 4096,
+            ..hit
+        };
+        assert_eq!(read(&e, &a, 1), 1);
+        for requests in [&[miss][..], &[hit, miss][..]] {
+            let rows = e
+                .read(requests, 8192, |m| {
+                    assert_eq!(m.len(), 1);
+                    fetch(&vec![m[0]; count], 2)
+                })
+                .unwrap();
+            assert_eq!(rows.len(), requests.len());
+            assert_eq!(
+                rows.last().unwrap().as_ref().unwrap_err().state(),
+                FailureState::Unknown
+            );
+            if rows.len() == 2 {
+                assert_eq!(rows[0].as_ref().unwrap().data().unwrap()[0], 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn speculative_retry_accounts_for_every_dispatched_miss() {
+    for later_unknown in [true, false] {
+        for outer in [true, false] {
+            let (_dir, e) = engine_with_speculation(4096);
+            let mut file = obs(1, 1).unwrap();
+            file.size = 12288;
+            let a = e.admit(e.begin_open().unwrap(), Some(file)).unwrap();
+            let req = |offset, length| Demand {
+                offset,
+                length,
+                ..demand(&a)
+            };
+            e.read(&[req(4096, 4096)], 4096, |m| fetch(m, 1))
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap();
+            let mut calls = 0;
+            let rows = e
+                .read(&[req(1, 12287)], 12288, |m| {
+                    calls += 1;
+                    let skipped =
+                        || Err(OpError::not_attempted(ErrorKind::PermissionDenied.into()));
+                    if calls == 1 {
+                        assert_eq!(m.len(), 2);
+                        return Ok(vec![
+                            Err(OpError::failed(ErrorKind::Other.into(), None)),
+                            if later_unknown {
+                                Err(OpError::unknown(ErrorKind::TimedOut.into(), None))
+                            } else {
+                                skipped()
+                            },
+                        ]);
+                    }
+                    if outer {
+                        Err(ErrorKind::PermissionDenied.into())
+                    } else {
+                        Ok(vec![skipped()])
+                    }
+                })
+                .unwrap();
+            assert_eq!(calls, if later_unknown { 1 } else { 2 });
+            assert_eq!(
+                rows[0].as_ref().unwrap_err().state(),
+                if later_unknown {
+                    FailureState::Unknown
+                } else {
+                    FailureState::Failed
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn public_speculative_read_does_not_retry_an_interrupted_prefix() {
+    let (_dir, e) = engine_with_speculation(4096);
+    let a = attach(&e, 1);
+    let req = Demand {
+        offset: 1,
+        length: 4095,
+        ..demand(&a)
+    };
+    let mut calls = 0;
+    let rows = e
+        .read(&[req], 4096, |m| {
+            calls += 1;
+            assert_eq!(m[0].offset, 0);
+            Ok(vec![Err(OpError::failed(
+                ErrorKind::Interrupted.into(),
+                Some(IoProgress::Read(ReadOutput::owned(0, vec![1; 5], false))),
+            ))])
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+    let err = rows[0].as_ref().unwrap_err();
+    assert_eq!(err.cause().kind(), ErrorKind::Interrupted);
+    assert!(err.progress().is_none());
+}
+
+#[test]
+fn local_invalidation_after_short_miss_does_not_replay_uncertain_suffix() {
+    let (_dir, e) = engine();
+    let mut file = obs(1, 1).unwrap();
+    file.size = 4 * 4096;
+    let a = e.admit(e.begin_open().unwrap(), Some(file)).unwrap();
+    let req = |offset, length| Demand {
+        offset,
+        length,
+        ..demand(&a)
+    };
+    let hits = [req(0, 4096), req(8192, 4096)];
+    for outcome in e.read(&hits, 8192, |m| fetch(m, 1)).unwrap() {
+        outcome.unwrap();
+    }
+    let rows = e
+        .read(&[req(0, 16384)], 16384, |m| {
+            assert_eq!(m.len(), 2);
+            e.evict(Some(a.id));
+            Ok(vec![
+                Ok(ReadOutput::owned(4096, vec![2; 5], false)),
+                Err(OpError::unknown(ErrorKind::TimedOut.into(), None)),
+            ])
+        })
+        .unwrap();
+    assert_eq!(rows[0].as_ref().unwrap_err().state(), FailureState::Unknown);
 }

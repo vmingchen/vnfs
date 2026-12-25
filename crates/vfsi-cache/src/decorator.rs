@@ -109,7 +109,17 @@ impl<F: Vfsi> Cached<F> {
         } else {
             self.engine.begin_open()
         };
-        let result = open();
+        let result = match open() {
+            Ok(rows) if rows.len() != flags.len() => {
+                let mut files = rows.into_iter().flatten().collect::<Vec<_>>();
+                if !files.is_empty() {
+                    let _ = self.source.vclose_each(&mut files);
+                }
+                // Dropping the fence treats the destructive OPEN as uncertain.
+                return Ok(crate::integration::invalid_outcomes(flags.len()));
+            }
+            result => result,
+        };
         if let Some(f) = fence {
             f.finish(&result)
         }
@@ -179,11 +189,9 @@ impl<F: Vfsi> Cached<F> {
         };
         self.engine.fence(scope)
     }
-    fn mutate<T>(&self, op: impl FnOnce() -> EachResult<T>) -> EachResult<T> {
+    fn mutate<T>(&self, expected: usize, op: impl FnOnce() -> EachResult<T>) -> EachResult<T> {
         let fence = self.engine.fence(None);
-        let result = op();
-        fence.finish(&result);
-        result
+        fence.finish_batch(expected, op())
     }
 }
 
@@ -313,8 +321,7 @@ impl<F: Vfsi> Vfsi for Cached<F> {
                 .collect::<Vec<_>>(),
         );
         let result = self.source.vwrite_ops_each(writes, options);
-        fence.finish(&result);
-        result
+        fence.finish_batch(ops.len(), result)
     }
     fn vset_attrs_ops_each(&self, ops: &[SetAttrsOp<impl AsTarget<Self::File>>]) -> EachResult<()> {
         let targets = ops
@@ -328,8 +335,7 @@ impl<F: Vfsi> Vfsi for Cached<F> {
             .collect::<Vec<_>>();
         let fence = self.fence_targets(&targets);
         let result = self.source.vset_attrs_ops_each(&mapped);
-        fence.finish(&result);
-        result
+        fence.finish_batch(ops.len(), result)
     }
     fn vattrs_each(
         &self,
@@ -410,7 +416,7 @@ impl<F: Vfsi> Vfsi for Cached<F> {
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: CopyOptions,
     ) -> EachResult<()> {
-        self.mutate(|| self.source.vcopy_each(pairs, options))
+        self.mutate(pairs.len(), || self.source.vcopy_each(pairs, options))
     }
     fn rename_guard(&self, path: impl AsRef<Path>) -> IoResult<RenameGuard> {
         self.source.rename_guard(path)
@@ -420,17 +426,19 @@ impl<F: Vfsi> Vfsi for Cached<F> {
         pairs: &[(impl AsRef<Path>, impl AsRef<Path>)],
         options: RenameMode,
     ) -> EachResult<()> {
-        self.mutate(|| self.source.vrename_each(pairs, options))
+        self.mutate(pairs.len(), || self.source.vrename_each(pairs, options))
     }
     fn vremove_each(
         &self,
         paths: &[impl AsRef<Path>],
         options: impl Into<RemoveOptions>,
     ) -> EachResult<()> {
-        self.mutate(|| self.source.vremove_each(paths, options))
+        self.mutate(paths.len(), || self.source.vremove_each(paths, options))
     }
     fn vempty_open_dirs_each(&self, dirs: &[&Self::Dir], options: RemoveOptions) -> EachResult<()> {
-        self.mutate(|| self.source.vempty_open_dirs_each(dirs, options))
+        self.mutate(dirs.len(), || {
+            self.source.vempty_open_dirs_each(dirs, options)
+        })
     }
     fn vsymlink_each(&self, pairs: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> EachResult<()> {
         self.source.vsymlink_each(pairs)
