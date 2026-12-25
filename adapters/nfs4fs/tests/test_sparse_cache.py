@@ -896,14 +896,19 @@ def test_adaptive_speculation_is_bounded_and_retryable(native_fs, grouped, monke
     or "adaptive" not in fsspec.caching.caches,
     reason="requires native Linux reads and fsspec adaptive cache",
 )
-def test_native_adaptive_short_read_rejects_partial_fill(native_fs, monkeypatch):
+@pytest.mark.parametrize("size, eof", [(3, False), (4, True)])
+def test_native_adaptive_short_read_rejects_partial_fill(
+    native_fs, monkeypatch, size, eof
+):
     fs = native_fs
     fs.pipe_file("/a", b"x" * 32)
     with fs.open("/a", "rb", cache_type="adaptive", block_size=16) as f:
         monkeypatch.setattr(f, "_read_cache_range", lambda start, end: b"xxxx")
         with pytest.raises(OSError) as exc:
-            f.read(3)
-        assert exc.value.read_eof
+            f.read(size)
+        # The fill reached EOF at byte four. A shorter demand did not.
+        assert exc.value.read_prefix == b"x" * size
+        assert exc.value.read_eof is eof
         assert f.tell() == 0
         assert not fs.buffer_stats()["retained_bytes"]
 
