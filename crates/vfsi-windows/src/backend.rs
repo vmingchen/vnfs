@@ -1227,18 +1227,29 @@ impl<E: DescriptorIo> VectorBackend for WindowsBackend<E> {
                         jobs.as_slice()
                     };
                     let results = self.io.write(jobs);
+                    let invalid = || {
+                        OpError::unknown(
+                            vfsi_core::internal::errors::invalid_reply(
+                                "invalid descriptor WRITE completion",
+                            ),
+                            None,
+                        )
+                    };
                     if results.len() != rs.len() {
-                        return Err(ErrorKind::InvalidData.into());
+                        return Ok(rs.iter().map(|_| Err(invalid())).collect());
                     }
                     return Ok(rs
                         .iter()
                         .zip(jobs)
                         .zip(results)
                         .map(|((r, job), result)| {
-                            let bytes_written = result?;
-                            if bytes_written > job.data.len() {
-                                return Err(failed(ErrorKind::InvalidData.into()));
-                            }
+                            let bytes_written = match result {
+                                Ok(n) if n > job.data.len() => return Err(invalid()),
+                                Err(ref e) if e.progress().is_some_and(|p| !matches!(p,
+                                    vfsi_core::IoProgress::Write { bytes_written } if *bytes_written <= job.data.len()
+                                )) => return Err(invalid()),
+                                value => value?,
+                            };
                             Ok(WriteOutput {
                                 file: r.file().clone(),
                                 offset: job.offset,
@@ -1253,7 +1264,17 @@ impl<E: DescriptorIo> VectorBackend for WindowsBackend<E> {
         Ok(rs
             .iter()
             .map(|r| {
-                self.validate_io(r.file(), r.offset(), r.data().len())
+                // Append ignores the caller's position. write_one checks
+                // the actual EOF and length before issuing the write.
+                let offset = if !r.data().is_empty()
+                    && r.file().fd().is_some()
+                    && self.handle(r.file()).is_ok_and(|h| h.append)
+                {
+                    VfOffset::End
+                } else {
+                    r.offset()
+                };
+                self.validate_io(r.file(), offset, r.data().len())
                     .map_err(OpError::not_attempted)?;
                 let output = self.write_one(r)?;
                 #[cfg(feature = "test-faults")]

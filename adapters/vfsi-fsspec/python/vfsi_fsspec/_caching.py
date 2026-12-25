@@ -10,6 +10,17 @@ from fsspec.caching import BackgroundBlockCache, MMapCache
 _BACKGROUND_PREFETCH = ContextVar("vfsi_background_prefetch", default=False)
 
 
+def _prepend_read_prefix(error, prefix, offset, partial=None):
+    if partial is None:
+        partial = getattr(error, "read_prefix", b"")
+    error.read_prefix = bytes(prefix) + partial
+    error.read_offset = offset
+    if not hasattr(error, "read_eof"):
+        error.read_eof = False
+    if error.read_prefix and getattr(error, "failure_state", None) == "not_attempted":
+        error.failure_state = "failed"
+
+
 class _DiscardedPrefetch(Exception):
     pass
 
@@ -90,14 +101,7 @@ class _Nfs4BackgroundCache(BackgroundBlockCache):
             else:
                 self._fetch_block_cached.add_key(data, ahead)
 
-        # Assemble the demand read in one pass even when its block count
-        # exceeds the LRU capacity. The next block belongs only to prefetch.
-        pieces = []
-        for block in range(first, last + 1):
-            offset = block * self.blocksize
-            data = self._fetch_block_cached(block)
-            pieces.append(data[max(0, start - offset) : end - offset])
-        self.hit_count += 1
+        data = _read_blocks(self, start, end)
 
         ahead = last + 1
         with self._fetch_future_lock:
@@ -111,7 +115,26 @@ class _Nfs4BackgroundCache(BackgroundBlockCache):
                 )
                 self._fetch_future_block_number = ahead
 
-        return b"".join(pieces)
+        return data
+
+
+def _read_blocks(cache, start, end):
+    """Assemble once, even if the demand exceeds the LRU capacity."""
+    pieces = []
+    unit = cache.blocksize
+    for block in range(start // unit, (end - 1) // unit + 1):
+        offset = block * unit
+        skip = max(0, start - offset)
+        try:
+            data = cache._fetch_block_cached(block)
+        except (OSError, NotImplementedError) as error:
+            if getattr(error, "read_offset", offset) == offset:
+                partial = getattr(error, "read_prefix", b"")[skip : end - offset]
+                _prepend_read_prefix(error, b"".join(pieces), start, partial)
+            raise
+        pieces.append(data[skip : end - offset])
+    cache.hit_count += 1
+    return b"".join(pieces)
 
 
 class _Nfs4MMapCache(MMapCache):
@@ -169,21 +192,50 @@ class _Nfs4MMapCache(MMapCache):
                 ranges = [(max(start, begin), min(end, stop)) for begin, stop in ranges]
 
         multi_fetcher = getattr(self, "multi_fetcher", None)
-        if multi_fetcher is not None and len(ranges) > 1:
-            fetched = list(multi_fetcher(ranges))
+        fetched = []
+        try:
+            source = (
+                multi_fetcher(ranges)
+                if multi_fetcher is not None and len(ranges) > 1
+                else (self.fetcher(lo, hi) for lo, hi in ranges)
+            )
+            for data in source:
+                if len(fetched) >= len(ranges):
+                    raise OSError(
+                        errno.EIO, "block cache returned the wrong range count"
+                    )
+                lo, hi = ranges[len(fetched)]
+                if len(data) != hi - lo:
+                    error = OSError(errno.EIO, "short read while filling block cache")
+                    if len(data) < hi - lo:
+                        error.read_prefix = data
+                        error.read_eof = True
+                    raise error
+                fetched.append(data)
             if len(fetched) != len(ranges):
                 raise OSError(errno.EIO, "block cache returned the wrong range count")
-        else:
-            fetched = [
-                self.fetcher(range_start, range_end)
-                for range_start, range_end in ranges
-            ]
+        except (OSError, NotImplementedError) as error:
+            # Include only the contiguous demand prefix before the failed gap.
+            if len(fetched) < len(ranges):
+                lo, hi = ranges[len(fetched)]
+                if getattr(error, "read_offset", lo) == lo:
+                    parts = []
+                    cursor = start
+                    for (begin, stop), data in zip(ranges, fetched):
+                        parts.extend(
+                            (self.cache[cursor:begin], data[max(0, start - begin) :])
+                        )
+                        cursor = stop
+                    parts.append(self.cache[cursor:lo])
+                    partial = getattr(error, "read_prefix", b"")[
+                        max(0, start - lo) : min(end, hi) - lo
+                    ]
+                    _prepend_read_prefix(error, b"".join(parts), start, partial)
+            raise
 
         pieces = []
         cursor = start
         for (range_start, range_end), data in zip(ranges, fetched):
-            if len(data) != range_end - range_start:
-                raise OSError(errno.EIO, "short read while filling block cache")
             first = range_start // self.blocksize
             stop = (range_end - 1) // self.blocksize + 1
             self.miss_count += stop - first

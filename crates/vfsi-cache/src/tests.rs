@@ -489,9 +489,117 @@ fn native_mixed_short_suffix_stops_without_replay() {
                 },
             )
             .unwrap();
-        let row = result[0].as_ref().unwrap();
         assert_eq!(calls, 1);
-        assert_eq!(row.eof(), eof);
+        if eof {
+            assert_eq!(
+                result[0].as_ref().unwrap_err().cause().raw_os_error(),
+                Some(libc::ESTALE)
+            );
+            assert!(e.pin(&a).is_none());
+            continue;
+        }
+        let row = result[0].as_ref().unwrap();
+        assert!(!row.eof());
         assert_eq!(row.data().unwrap(), [7, 7, 7, 7, 7, 7, 8, 8, 8]);
     }
+}
+
+#[test]
+fn later_growth_rejects_earlier_mixed_data_without_replay() {
+    let (_dir, e) = engine();
+    let a = attach(&e, 1);
+    read(&e, &a, 7);
+    let mut calls = 0;
+    let result = e
+        .read_native(
+            &[
+                Demand {
+                    length: 8192,
+                    ..demand(&a)
+                },
+                Demand {
+                    offset: 8192,
+                    length: 1,
+                    ..demand(&a)
+                },
+            ],
+            8193,
+            |m| {
+                calls += 1;
+                assert_eq!(m.len(), 2);
+                fetch(m, 8)
+            },
+        )
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(
+        result[0].as_ref().unwrap_err().cause().raw_os_error(),
+        Some(libc::ESTALE)
+    );
+    assert_eq!(result[1].as_ref().unwrap().data().unwrap(), [8]);
+    assert!(e.pin(&a).is_none());
+}
+
+#[test]
+fn earlier_local_write_failure_does_not_reject_a_mixed_read() {
+    let (_dir, e) = engine();
+    let mut file = obs(1, 1).unwrap();
+    file.size = 12288;
+    let a = e.admit(e.begin_open().unwrap(), Some(file)).unwrap();
+    read(&e, &a, 7);
+    e.pin(&a).unwrap().write_fault.store(libc::ENOSPC, Relaxed);
+    let rows = e
+        .read_native(
+            &[
+                Demand {
+                    offset: 8192,
+                    ..demand(&a)
+                },
+                Demand {
+                    length: 8192,
+                    ..demand(&a)
+                },
+            ],
+            12288,
+            |m| fetch(m, 8),
+        )
+        .unwrap();
+    assert!(rows[0].is_ok());
+    assert_eq!(
+        rows[1].as_ref().unwrap().data().unwrap(),
+        [vec![7; 4096], vec![8; 4096]].concat()
+    );
+    assert!(e.pin(&a).is_none());
+}
+
+#[test]
+fn direct_overlap_can_invalidate_a_mixed_sibling() {
+    let (_dir, e) = engine();
+    let a = attach(&e, 1);
+    read(&e, &a, 7);
+    let rows = e
+        .read_native(
+            &[
+                Demand {
+                    length: 8192,
+                    ..demand(&a)
+                },
+                Demand {
+                    length: 12288,
+                    ..demand(&a)
+                },
+            ],
+            20480,
+            |m| {
+                assert_eq!((m[1].offset, m[1].length), (0, 12288));
+                fetch(m, 8)
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        rows[0].as_ref().unwrap_err().cause().raw_os_error(),
+        Some(libc::ESTALE)
+    );
+    assert_eq!(rows[1].as_ref().unwrap().bytes_read(), 12288);
+    assert!(e.pin(&a).is_none());
 }

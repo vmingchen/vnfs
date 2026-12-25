@@ -53,6 +53,8 @@ from fsspec.transaction import Transaction
 from fsspec.utils import seek_delimiter
 
 from ._caching import (
+    _prepend_read_prefix,
+    _read_blocks,
     _NativeBackgroundBlocks,
     _BACKGROUND_PREFETCH,
     _Nfs4BackgroundCache,
@@ -516,15 +518,6 @@ def _is_uncertain_mutation(error):
             and getattr(error, "status_code", None) == _NFS_RETRY_UNCACHED_REP
         )
     )
-
-
-def _prepend_read_prefix(error, prefix, offset):
-    error.read_prefix = bytes(prefix) + getattr(error, "read_prefix", b"")
-    error.read_offset = offset
-    if not hasattr(error, "read_eof"):
-        error.read_eof = False
-    if error.read_prefix and getattr(error, "failure_state", None) == "not_attempted":
-        error.failure_state = "failed"
 
 
 def _can_reconnect(error):
@@ -4013,6 +4006,12 @@ class VfsiFile(AbstractBufferedFile):
             return b""
         self._requested_read_end = requested_end
         try:
+            if type(self.cache) is BlockCache and hasattr(
+                self.cache, "_fetch_block_cached"
+            ):
+                data = _read_blocks(self.cache, self.loc, requested_end)
+                self.loc += len(data)
+                return data
             if isinstance(self.cache, _NativeReadAhead) or (
                 isinstance(self.cache, _Nfs4BackgroundCache)
                 and self.fs._memory_cache is not None

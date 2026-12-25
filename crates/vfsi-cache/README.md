@@ -146,7 +146,10 @@ and CloseToOpen policy.
   changes completely, clear the cache to make room for a new large scan.
   `stats().scan_bypasses` counts skipped scan fills and `stats().objects`
   counts allocated store files.
-- Cache failures fall back to the authorized source. The cache trusts full
+- A native read that combines cached and remote ranges can fail with
+  `ESTALE` if the source generation changes during the batch. Reopen the
+  file before retrying. The cache does not replay a partially completed read.
+- Local cache failures fall back to the authorized source. The cache trusts full
   local reads. It performs no checksums or synchronous disk flushes. Undetected
   local corruption or delayed writeback errors can return incorrect bytes.
   Never use cached data as a backup. Treat the local disk as sensitive.

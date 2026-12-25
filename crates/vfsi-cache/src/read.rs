@@ -535,9 +535,15 @@ impl Engine {
                 false
             }) {
                 misses.truncate(index);
-                plan = None;
-            }
-            if plan.is_none() {
+                // Keep the generation pin so even bypassed replies can
+                // invalidate sibling reads. Release all fill reservations.
+                let p = plan.as_mut().unwrap();
+                p.release();
+                p.local.clear();
+                p.misses = index..index + 1;
+                misses.push(direct(slot, d));
+                self.count(|s| s.bypasses += 1);
+            } else if plan.is_none() {
                 misses.push(direct(slot, d));
                 self.count(|s| s.bypasses += 1);
             }
@@ -565,35 +571,54 @@ impl Engine {
                 })
                 .collect(),
         };
-        let mut rows = dispatched.into_iter().map(Some).collect::<Vec<_>>();
+        // A later response can invalidate an earlier mixed read of the
+        // same generation. Inspect the entire vector before publishing any
+        // fills, including confirmed progress attached to an error.
+        for (m, row) in misses.iter().zip(&dispatched) {
+            let Some(p) = &plans[m.slot].1 else { continue };
+            let r = match row {
+                Ok(r) => r,
+                Err(e) => match e.progress() {
+                    Some(IoProgress::Read(r)) => r,
+                    _ => continue,
+                },
+            };
+            if r.offset() != m.offset || r.bytes_read() > m.length {
+                continue;
+            }
+            let end = m.offset + r.bytes_read() as u64;
+            if (r.bytes_read() > 0 && end > p.entry.size) || (r.eof() && end < p.entry.size) {
+                self.retire(p.id, &p.entry);
+            }
+        }
+        // Local writeback failures must not invalidate confirmed source
+        // reads, so check mixed plans before any local writeback.
         for (_, plan) in &mut plans {
-            let Some(p) = plan else { continue };
-            // Source I/O ran without the registry lock. Do not join a
-            // preloaded span to bytes from a different generation. Check
-            // before publication so a local store failure remains harmless.
-            if p.native_local.is_some() && !self.current(p.id, &p.entry) {
+            if let Some(p) = plan
+                && p.native_local.is_some()
+                && !self.current(p.id, &p.entry)
+            {
                 p.native_local = Some(Err(OpError::failed(
                     io::Error::from_raw_os_error(libc::ESTALE),
                     None,
                 )));
-                p.release();
-                continue;
             }
+        }
+        for (_, plan) in &mut plans {
+            let Some(p) = plan else { continue };
             for i in p.misses.clone() {
                 let m = misses[i];
-                let Some(Ok(r)) = &rows[i] else { continue };
-                if r.offset() != m.offset || r.bytes_read() > m.length || r.data().is_none() {
-                    continue;
-                }
-                let end = m.offset + r.bytes_read() as u64;
-                if (r.bytes_read() > 0 && end > p.entry.size) || (r.eof() && end < p.entry.size) {
-                    self.retire(p.id, &p.entry);
-                } else {
-                    self.publish(p, m.offset, r.data().unwrap());
+                if let Ok(r) = &dispatched[i]
+                    && r.offset() == m.offset
+                    && r.bytes_read() <= m.length
+                    && let Some(data) = r.data()
+                {
+                    self.publish(p, m.offset, data);
                 }
             }
             p.release();
         }
+        let mut rows = dispatched.into_iter().map(Some).collect::<Vec<_>>();
         let mut results = Vec::with_capacity(requests.len());
         let mut retry = Vec::new();
         for (slot, (index, plan)) in plans.into_iter().enumerate() {

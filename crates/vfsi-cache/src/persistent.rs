@@ -123,15 +123,21 @@ pub struct IndexWriter {
 impl IndexWriter {
     /// Start a new generation in the target directory.
     pub fn new(path: &Path) -> io::Result<Self> {
-        if path.file_name().is_none() {
-            return Err(ErrorKind::InvalidInput.into());
-        }
+        let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+        // Use distinct punctuation even on case-insensitive filesystems.
+        let prefix = if name.as_encoded_bytes().starts_with(b".") {
+            "_"
+        } else {
+            "."
+        };
         let path = std::path::absolute(path)?;
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         for _ in 0..128 {
             let suffix = SERIAL.fetch_add(1, Ordering::Relaxed);
-            let temporary =
-                path.with_file_name(format!(".vfsi-index-{}-{suffix}", std::process::id()));
+            let temporary = path.with_file_name(format!(
+                "{prefix}vfsi-index-{}-{suffix}",
+                std::process::id()
+            ));
             match options().write(true).create_new(true).open(&temporary) {
                 Ok(file) => {
                     return Ok(Self {
@@ -205,6 +211,28 @@ mod tests {
         fs::remove_file(&alias)?;
         fs::hard_link(&p, &alias)?;
         assert!(Backing::open(&alias, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn index_target_cannot_be_its_own_temporary() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root
+            .path()
+            .join(format!(".vfsi-index-{}-0", std::process::id()));
+        let mut writer = IndexWriter::new(&target)?;
+        assert!(
+            writer
+                .temporary
+                .file_name()
+                .unwrap()
+                .as_encoded_bytes()
+                .starts_with(b"_")
+        );
+        writer.write_all(b"index")?;
+        assert!(!target.try_exists()?);
+        writer.commit()?;
+        assert_eq!(fs::read(target)?, b"index");
         Ok(())
     }
 

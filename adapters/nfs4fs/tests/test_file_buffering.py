@@ -3691,3 +3691,26 @@ def test_binary_writelines_buffered_and_staged(dummy_fs, transactional):
     assert fs.cat_file("/lines") == b"abcdef"
     with pytest.raises(ValueError):
         stream.writelines([])
+
+
+@pytest.mark.parametrize("cache_type", ["blockcache", "background", "mmap"])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_short_block_fill_reports_contiguous_demand_progress(
+    dummy_fs, cache_type, grouped
+):
+    fs = dummy_fs
+    fs.block_size = 4
+    fs.cache_type = cache_type
+    fs.pipe_file("/data", b"abcdefghijklmnop")
+    context = _open_files(fs, ["/data"], "rb") if grouped else fs.open("/data", "rb")
+    with context as opened:
+        reader = opened[0] if grouped else opened
+        reader.seek(2)
+        with fs.open("/data", "r+b") as writer:
+            writer.truncate(6)
+        with pytest.raises(OSError) as caught:
+            reader.read(7)
+        assert caught.value.errno == errno.EIO
+        assert caught.value.read_offset == reader.tell() == 2
+        assert caught.value.read_prefix == b"cdef"
+        assert caught.value.read_eof

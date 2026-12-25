@@ -5216,8 +5216,7 @@ mod tests {
                     assert_eq!(test_native_code(error.cause()), code as u32);
                 }
                 for index in [0, 2, 4] {
-                    let failed = case == 2
-                        || case == 1 && index != 0
+                    let failed = matches!(case, 1 | 2)
                         || case == 3 && index == 0
                         || [0, 4, 5].contains(&case) && index == 2;
                     if failed {

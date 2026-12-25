@@ -2381,7 +2381,9 @@ impl PosixBackend {
                 } else {
                     self.io.write(&operations)
                 };
-                let extra = results.len() > expected;
+                // Without a completion per submitted operation there is
+                // no way to identify which sibling a result belongs to.
+                let malformed = results.len() != expected;
                 let mut results = results.into_iter();
                 for (index, slot) in output.iter_mut().enumerate() {
                     if slot.is_some() {
@@ -2395,7 +2397,7 @@ impl PosixBackend {
                             None,
                         )
                     };
-                    let result = if extra {
+                    let result = if malformed {
                         Err(invalid())
                     } else {
                         results.next().unwrap_or_else(|| Err(invalid()))

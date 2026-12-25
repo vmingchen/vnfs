@@ -102,3 +102,30 @@ def test_bounded_fetch_counts_clipped_misses_without_filling_blocks(tmp_path):
         assert cache.total_requested_bytes == 2
     finally:
         cache.close()
+
+
+@pytest.mark.parametrize("limit", [None, 7])
+def test_sparse_partial_failure_keeps_cached_island(tmp_path, limit):
+    payload = b"abcdefghijkl"
+    backing = tmp_path / "sparse"
+    backing.write_bytes(payload)
+    blocks = {1}
+
+    def fetch_many(ranges):
+        first, second = ranges
+        yield payload[slice(*first)]
+        error = OSError("injected failure")
+        error.read_offset = second[0]
+        error.read_prefix = payload[second[0] : second[0] + 2]
+        raise error
+
+    cache = _Nfs4MMapCache(4, None, len(payload), str(backing), blocks)
+    cache.multi_fetcher = fetch_many
+    try:
+        with pytest.raises(OSError) as caught:
+            cache._fetch(3, 10, max_bytes=limit)
+        assert caught.value.read_offset == 3
+        assert caught.value.read_prefix == b"defghij"
+        assert blocks == {1}
+    finally:
+        cache.close()

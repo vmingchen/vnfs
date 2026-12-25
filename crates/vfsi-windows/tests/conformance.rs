@@ -162,12 +162,14 @@ fn append_after_truncate_uses_end_even_with_explicit_offset() {
         let writes = [
             WriteOp::new(&f, VfOffset::At(4), b"a".as_slice()),
             WriteOp::new(&f, VfOffset::At(0), b"b".as_slice()),
+            WriteOp::new(&f, VfOffset::At(u64::MAX), b"c".as_slice()),
         ];
         let results = b.vwrite_impl(&writes).unwrap();
         assert_eq!(results[0].as_ref().unwrap().offset, 0);
         assert_eq!(results[1].as_ref().unwrap().offset, 1);
+        assert_eq!(results[2].as_ref().unwrap().offset, 2);
         b.close_impl(&f).unwrap();
-        assert_eq!(std::fs::read(tmp.0.join("file")).unwrap(), b"ab");
+        assert_eq!(std::fs::read(tmp.0.join("file")).unwrap(), b"abc");
     }
 }
 
@@ -424,4 +426,47 @@ fn build_tree_retry_windows() {
         .unwrap();
     assert!(results[0].is_ok() && results[1].is_err());
     assert_eq!(std::fs::read(tmp.0.join("alias/a")).unwrap(), b"1");
+}
+
+#[test]
+fn malformed_write_completions_are_unknown_after_dispatch() {
+    use vfsi_sync::{
+        WriteOp,
+        backend::{HandleBackend, VectorBackend},
+    };
+    struct Broken(Vec<usize>);
+    impl vfsi_windows::DescriptorIo for Broken {
+        fn batch_depth(&self) -> Option<usize> {
+            Some(2)
+        }
+        fn read(&mut self, _: Vec<vfsi_windows::Read>) -> Vec<std::io::Result<Vec<u8>>> {
+            unreachable!()
+        }
+        fn write(&mut self, ops: &[vfsi_windows::Write<'_>]) -> Vec<vfsi_sync::OpResult<usize>> {
+            assert_eq!(ops.len(), 2);
+            self.0.iter().copied().map(Ok).collect()
+        }
+    }
+    let root = support::TempDir::new().unwrap();
+    let path = root.0.join("data");
+    std::fs::write(&path, b"ab").unwrap();
+    for counts in [vec![1], vec![1, 1, 1], vec![2, 1]] {
+        let oversized = counts.len() == 2;
+        let mut b = vfsi_windows::WindowsBackend::process(Broken(counts));
+        let file = b.open_raw_impl(&path, libc::O_RDWR, 0).unwrap();
+        let rows = b
+            .vwrite_impl(&[
+                WriteOp::at(&file, 0, b"x".as_slice()),
+                WriteOp::at(&file, 1, b"y".as_slice()),
+            ])
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].as_ref().unwrap_err().state(), FailureState::Unknown);
+        if oversized {
+            assert_eq!(rows[1].as_ref().unwrap().bytes_written, 1);
+        } else {
+            assert_eq!(rows[1].as_ref().unwrap_err().state(), FailureState::Unknown);
+        }
+        b.close_impl(&file).unwrap();
+    }
 }
