@@ -199,6 +199,16 @@ fn volumes(buffer: usize) -> Volumes {
     Volumes::new(buffer, None, None)
 }
 
+// Never derive Debug here. A grant can include a write credential.
+pub(super) struct Grant {
+    url: String,
+    token: String,
+}
+pub(super) struct Upload {
+    pub chunk: FileChunk,
+    pub auth: String,
+    pub grant: Grant,
+}
 #[derive(Clone)]
 pub(crate) struct Remote {
     pub(super) cache: Option<Cache>,
@@ -285,6 +295,20 @@ pub(crate) fn status(e: tonic::Status) -> IoError {
     };
     IoError::new(kind, e.message().to_owned())
 }
+pub(super) fn refusal(code: i32) -> Option<ErrorKind> {
+    use pb::FilerError::*;
+    Some(match pb::FilerError::try_from(code).ok()? {
+        EntryAlreadyExists | ExistingIsFile => ErrorKind::AlreadyExists,
+        ExistingIsDirectory => ErrorKind::IsADirectory,
+        ParentIsFile => ErrorKind::NotADirectory,
+        PreconditionFailed => ErrorKind::WouldBlock,
+        ReadOnly => ErrorKind::PermissionDenied,
+        TtlNotAllowed => ErrorKind::Unsupported,
+        EntryNameTooLong => ErrorKind::InvalidInput,
+        _ => return None,
+    })
+}
+
 pub(crate) fn server_error(s: &str) -> IoError {
     let msg = s.to_ascii_lowercase();
     let kind = if msg.contains("not empty") {
@@ -1196,7 +1220,7 @@ impl Remote {
         data: &[u8],
         ts: i64,
         at: u64,
-    ) -> IoResult<Vec<(FileChunk, String)>> {
+    ) -> IoResult<Vec<Upload>> {
         const PART: usize = 4 << 20;
         const WIDTH: usize = 4;
         let mut uploaded = Vec::with_capacity(data.len().div_ceil(PART));
@@ -1207,30 +1231,54 @@ impl Remote {
                 group.chunks(PART).map(|part| self.upload(path, part, ts)),
             )
             .await;
+            let mut failure = None;
             for result in results {
-                let (mut chunk, auth) = result?;
-                chunk.offset = (at + (uploaded.len() * PART) as u64) as i64;
-                uploaded.push((chunk, auth));
+                match result {
+                    Ok(mut part) => {
+                        part.chunk.offset = (at + (uploaded.len() * PART) as u64) as i64;
+                        uploaded.push(part);
+                    }
+                    Err(e) => {
+                        failure.get_or_insert(e);
+                    }
+                }
+            }
+            if let Some(e) = failure {
+                self.discard(uploaded.into_iter().map(|part| part.grant))
+                    .await;
+                return Err(e);
             }
         }
         Ok(uploaded)
     }
 
-    async fn upload(&self, path: &str, bytes: &[u8], ts: i64) -> IoResult<(FileChunk, String)> {
-        let a = self
-            .filer
-            .clone()
-            .assign_volume(pb::AssignVolumeRequest {
-                path: path.into(),
-                count: 1,
-                expected_data_size: bytes.len() as u64,
-                ..Default::default()
-            })
-            .await
-            .map_err(status)?
-            .into_inner();
-        if !a.error.is_empty() {
-            return Err(server_error(&a.error));
+    // Only consume fresh grants before submission or on an explicit
+    // filer refusal. Never clean up after an ambiguous CreateEntry.
+    pub(super) async fn discard(&self, grants: impl IntoIterator<Item = Grant>) {
+        let cleanup = stream::iter(grants).for_each_concurrent(4, |grant| async move {
+            let mut req = self.http.delete(grant.url);
+            if !grant.token.is_empty() {
+                req = req.bearer_auth(grant.token);
+            }
+            let _ = req.send().await;
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
+    }
+
+    async fn upload(&self, path: &str, bytes: &[u8], ts: i64) -> IoResult<Upload> {
+        let a = filer_response(self.filer.clone().assign_volume(pb::AssignVolumeRequest {
+            path: path.into(),
+            count: 1,
+            require_no_ttl: true,
+            expected_data_size: bytes.len() as u64,
+            ..Default::default()
+        }))
+        .await?;
+        if a.error_code != 0 || !a.error.is_empty() {
+            return Err(refusal(a.error_code).map_or_else(
+                || server_error(&a.error),
+                |kind| IoError::new(kind, a.error.clone()),
+            ));
         }
         let loc = a
             .location
@@ -1242,19 +1290,38 @@ impl Remote {
             modified_ts_ns: ts,
             ..Default::default()
         };
+        let grant = Grant {
+            url: format!("http://{}/{}", loc.url, fid(&chunk)?),
+            token: a.auth,
+        };
+        if let Err(e) = self.put_part(&grant, bytes).await {
+            self.discard([grant]).await;
+            return Err(e);
+        }
+        Ok(Upload {
+            chunk,
+            auth: a.assign_auth,
+            grant,
+        })
+    }
+
+    async fn put_part(&self, grant: &Grant, bytes: &[u8]) -> IoResult<()> {
         let mut req = self
             .http
-            .post(format!("http://{}/{}?fsync=true", loc.url, fid(&chunk)?))
+            .post(format!("{}?fsync=true", grant.url))
             .header("Content-Type", "application/octet-stream")
             .body(bytes.to_owned());
-        if !a.auth.is_empty() {
-            req = req.bearer_auth(a.auth)
+        if !grant.token.is_empty() {
+            req = req.bearer_auth(&grant.token)
         }
         let resp = req
             .send()
             .await
             .and_then(|r| r.error_for_status())
             .map_err(IoError::other)?;
+        if !resp.status().is_success() {
+            return Err(IoError::other("unexpected volume upload status"));
+        }
         let mut resp = resp;
         let mut reply = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(IoError::other)? {
@@ -1270,7 +1337,7 @@ impl Remote {
         {
             return Err(IoError::other("volume rejected upload"));
         }
-        Ok((chunk, a.assign_auth))
+        Ok(())
     }
 }
 
@@ -1300,6 +1367,33 @@ pub(super) fn fuzz_input(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a live disposable filer"]
+    fn live_discard_only_unpublished_uploads() -> IoResult<()> {
+        let address = std::env::var("VFSI_SEAWEEDFS").unwrap();
+        let driver = Driver::new()?;
+        let remote = driver.run(Remote::connect(
+            address,
+            false,
+            vec![],
+            ReadPolicy::default(),
+            None,
+            None,
+        ))?;
+        driver.run(async {
+            let upload = remote.upload("/vfsi-unpublished", b"pending", 1).await?;
+            let url = upload.grant.url.clone();
+            let get = || remote.http.get(&url).send();
+            let before = get().await.map_err(IoError::other)?.status();
+            remote.discard([upload.grant]).await;
+            assert!(before.is_success());
+            assert_eq!(
+                get().await.map_err(IoError::other)?.status(),
+                reqwest::StatusCode::NOT_FOUND
+            );
+            Ok(())
+        })
+    }
     #[test]
     #[ignore = "requires a live disposable filer"]
     fn live_stale_routes_refresh_only_for_original_entry() -> IoResult<()> {

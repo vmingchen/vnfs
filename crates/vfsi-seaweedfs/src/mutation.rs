@@ -17,6 +17,13 @@ fn can_patch(e: &Entry, bytes: usize) -> bool {
         && !e.chunks.iter().any(|c| c.is_chunk_manifest)
 }
 
+fn rejected_publication(reply: &OpResult<pb::CreateEntryResponse>) -> Option<ErrorKind> {
+    let response = reply.as_ref().ok()?;
+    if response.metadata_event.is_some() {
+        return None;
+    }
+    remote::refusal(response.error_code)
+}
 fn unknown(e: IoError) -> OpError {
     OpError::unknown(e, None)
 }
@@ -104,7 +111,10 @@ impl SeaweedFs {
             .map_err(|e| failed(IoError::other(e)))?;
         let mut entry = if let Some(o) = old {
             check_file(&o.entry).map_err(failed)?;
-            if !o.entry.hard_link_id.is_empty() || o.entry.worm_enforced_at_ts_ns != 0 {
+            if o.entry.attributes.as_ref().is_some_and(|a| a.ttl_sec != 0)
+                || !o.entry.hard_link_id.is_empty()
+                || o.entry.worm_enforced_at_ts_ns != 0
+            {
                 return Err(failed(unsupported()));
             }
             o.entry.as_ref().clone()
@@ -157,11 +167,13 @@ impl SeaweedFs {
         entry.content.clear();
         entry.commit_ts_ns = 0;
         let mut chunk_auth = HashMap::new();
-        for (chunk, auth) in self
+        let mut grants = Vec::new();
+        for remote::Upload { chunk, auth, grant } in self
             .driver
             .run(self.remote.upload_parts(path, data, ts, at))
             .map_err(failed)?
         {
+            grants.push(grant);
             if !auth.is_empty() {
                 chunk_auth.insert(chunk.file_id.clone(), auth);
             }
@@ -180,35 +192,38 @@ impl SeaweedFs {
             condition,
             o_excl: old.is_none(),
             chunk_auth,
+            require_no_ttl: true,
             fsync: true,
             ..Default::default()
         };
         self.invalidate();
         let response = self
             .driver
-            .run(async { Ok(self.remote.filer.clone().create_entry(req).await) })
-            .map_err(OpError::not_attempted)?
-            .map_err(rpc_error)?
-            .into_inner();
-        use pb::FilerError::{
-            EntryAlreadyExists, ExistingIsDirectory, ExistingIsFile, ParentIsFile,
-            PreconditionFailed, ReadOnly,
-        };
-        let kind = match response.error_code() {
-            pb::FilerError::Ok if response.error.is_empty() && response.error_code == 0 => {
-                return Ok(response
-                    .metadata_event
-                    .and_then(|m| m.event_notification)
-                    .and_then(|n| n.new_entry));
-            }
-            EntryAlreadyExists | ExistingIsFile => ErrorKind::AlreadyExists,
-            ExistingIsDirectory => ErrorKind::IsADirectory,
-            ParentIsFile => ErrorKind::NotADirectory,
-            PreconditionFailed => ErrorKind::WouldBlock,
-            ReadOnly => ErrorKind::PermissionDenied,
-            _ => return Err(unknown(server_error(&response.error))),
-        };
-        Err(failed(IoError::new(kind, response.error)))
+            .run(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    self.remote.filer.clone().create_entry(req),
+                )
+                .await
+                .map_err(|_| ErrorKind::TimedOut.into())
+            })
+            .map_err(unknown)
+            .and_then(|reply| reply.map(tonic::Response::into_inner).map_err(rpc_error));
+        if let Some(kind) = rejected_publication(&response) {
+            let _ = self.driver.run(async {
+                self.remote.discard(grants).await;
+                Ok(())
+            });
+            return Err(failed(IoError::new(kind, response?.error)));
+        }
+        let response = response?;
+        if response.error_code != 0 || !response.error.is_empty() {
+            return Err(unknown(server_error(&response.error)));
+        }
+        Ok(response
+            .metadata_event
+            .and_then(|m| m.event_notification)
+            .and_then(|n| n.new_entry))
     }
 
     pub(super) fn create_dir(&mut self, path: &str, mode: u32) -> OpResult<()> {
@@ -504,6 +519,33 @@ impl SeaweedFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_clear_unambiguously_rejected_uploads() {
+        for (code, kind) in [
+            (pb::FilerError::PreconditionFailed, ErrorKind::WouldBlock),
+            (pb::FilerError::ReadOnly, ErrorKind::PermissionDenied),
+            (pb::FilerError::TtlNotAllowed, ErrorKind::Unsupported),
+        ] {
+            let mut reply = pb::CreateEntryResponse {
+                error_code: code as i32,
+                ..Default::default()
+            };
+            assert_eq!(rejected_publication(&Ok(reply.clone())), Some(kind));
+            reply.metadata_event = Some(Default::default());
+            assert_eq!(rejected_publication(&Ok(reply)), None);
+        }
+        for kind in [ErrorKind::TimedOut, ErrorKind::ConnectionReset] {
+            assert_eq!(rejected_publication(&Err(unknown(kind.into()))), None);
+        }
+        assert_eq!(
+            rejected_publication(&Ok(pb::CreateEntryResponse {
+                error_code: 999,
+                ..Default::default()
+            })),
+            None
+        );
+        assert_eq!(rejected_publication(&Ok(Default::default())), None);
+    }
     #[test]
     fn compact_before_descriptor_exhaustion() {
         let mut e = Entry {

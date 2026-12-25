@@ -368,8 +368,14 @@ strict freshness.
   4 MiB chunks concurrently and waits for the whole group before continuing.
   Publication follows successful upload of every chunk. Conditional updates compare the previous
   entry, and creates use exclusive publication. Batches are not transactions.
-  A failed publication may leave unreferenced uploads. Check state after an
-  ambiguous failure before retrying. Preserve backups for destructive tests.
+  Writes require storage without TTL. The client attempts to delete only its
+  new uploads if a part fails or the filer explicitly rejects publication.
+  Cleanup is best effort. Crashes, unreachable replicas or an ambiguous
+  reply can leave orphaned data. After an unknown outcome, reopen the path
+  uncached, check its size and contents against the intended version and
+  reconcile other writers before retrying. Never blindly repeat an append
+  or delete assigned chunks that might already be visible. Use the cluster's
+  orphan reconciliation procedure after quiescing writes.
 - Handles track same-client renames when the client can verify the moved
   file. A failed refresh detaches the handle from the path so subsequent
   writes fail. Other clients can invalidate the
