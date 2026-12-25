@@ -3887,3 +3887,37 @@ def test_group_cleanup_keeps_original_append_failure_without_replay(
     assert len(calls) == 1
     assert [fs.cat_file(path) for path in paths] == [b"", b"abc"]
     assert not fs._client._fds
+
+
+@pytest.mark.parametrize("written", [0, 2])
+def test_short_group_write_reports_original_index_in_later_wave(
+    dummy_fs, monkeypatch, written
+):
+    fs = dummy_fs
+    fs.write_buffering = True
+    fs.batch_size = 2
+    paths = ["/a", "/b", "/c", "/d"]
+    pwritev = fs._client.pwritev
+    calls = 0
+
+    def short(fds, offsets, data):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            data = [data[0][:written], data[1]]
+        return pwritev(fds, offsets, data)
+
+    monkeypatch.setattr(fs._client, "pwritev", short)
+    with pytest.raises(OSError) as caught:
+        with _open_files(fs, paths, "wb") as files:
+            for file in files:
+                file.write(b"data")
+    assert caught.value.index == 2
+    assert caught.value.filename == "/c"
+    assert caught.value.bytes_written == written
+    expected = {0: 4, 1: 4, 3: 4}
+    if written:
+        expected[2] = written
+    assert caught.value.bytes_written_by_index == expected
+    assert fs.cat_file("/c") == b"data"[:written]
+    assert fs.cat_file("/d") == b"data"

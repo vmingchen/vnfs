@@ -10,6 +10,14 @@ from fsspec.caching import BackgroundBlockCache, MMapCache
 _BACKGROUND_PREFETCH = ContextVar("vfsi_background_prefetch", default=False)
 
 
+def _clip_read_prefix(error, skip, stop):
+    """EOF belongs to the end of the fetched prefix, not a shorter slice."""
+    data = getattr(error, "read_prefix", b"")
+    if len(data) > stop:
+        error.read_eof = False
+    return data[skip:stop]
+
+
 def _prepend_read_prefix(error, prefix, offset, partial=None):
     if partial is None:
         partial = getattr(error, "read_prefix", b"")
@@ -129,7 +137,7 @@ def _read_blocks(cache, start, end):
             data = cache._fetch_block_cached(block)
         except (OSError, NotImplementedError) as error:
             if getattr(error, "read_offset", offset) == offset:
-                partial = getattr(error, "read_prefix", b"")[skip : end - offset]
+                partial = _clip_read_prefix(error, skip, end - offset)
                 _prepend_read_prefix(error, b"".join(pieces), start, partial)
             raise
         pieces.append(data[skip : end - offset])
@@ -235,9 +243,9 @@ class _Nfs4MMapCache(MMapCache):
                         _prepend_read_prefix(error, b"".join(parts), start, b"")
                         error.read_eof = False
                         raise error from local_error
-                    partial = getattr(error, "read_prefix", b"")[
-                        max(0, start - lo) : min(end, hi) - lo
-                    ]
+                    partial = _clip_read_prefix(
+                        error, max(0, start - lo), min(end, hi) - lo
+                    )
                     _prepend_read_prefix(error, b"".join(parts), start, partial)
             raise
 

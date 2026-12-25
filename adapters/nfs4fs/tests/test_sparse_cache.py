@@ -1011,3 +1011,26 @@ def test_native_rejected_fill_preserves_failure_state(native_fs, monkeypatch, mo
         assert exc.value.failure_state == "not_attempted"
         assert exc.value.read_offset == f.tell() == 1
         assert exc.value.read_prefix == b""
+
+
+@pytest.mark.parametrize("cache_type", ["blockcache", "background", "mmap"])
+@pytest.mark.parametrize("engine", ["python", "native"])
+@pytest.mark.parametrize("start,expected,eof", [(4, b"e", False), (5, b"f", True)])
+def test_failed_fill_eof_follows_the_returned_prefix(
+    request, cache_type, engine, start, expected, eof
+):
+    if engine == "native" and not hasattr(_native, "NativeMemoryCache"):
+        pytest.skip("native Linux reads")
+    fs = request.getfixturevalue("native_fs" if engine == "native" else "dummy_fs")
+    fs.cache_type = cache_type
+    fs.block_size = 4
+    fs.pipe_file("/data", b"abcdefghijklmnop")
+    with fs.open("/data", "rb") as reader:
+        reader.seek(start)
+        with fs.open("/data", "r+b") as writer:
+            writer.truncate(6)
+        with pytest.raises(OSError) as caught:
+            reader.read(1)
+        assert caught.value.read_prefix == expected
+        assert caught.value.read_eof is eof
+        assert caught.value.read_offset == start

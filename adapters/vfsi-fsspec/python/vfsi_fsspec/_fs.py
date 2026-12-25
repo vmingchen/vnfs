@@ -53,6 +53,7 @@ from fsspec.transaction import Transaction
 from fsspec.utils import seek_delimiter
 
 from ._caching import (
+    _clip_read_prefix,
     _prepend_read_prefix,
     _read_blocks,
     _NativeBackgroundBlocks,
@@ -127,6 +128,8 @@ class _NativeReadAhead(BaseCache):
                 if self.name != "adaptive" and hi > end and len(partial) >= end - start:
                     return partial[: end - start]
                 error.read_offset = start
+                if len(partial) > end - start:
+                    error.read_eof = False
                 error.read_prefix = partial[: end - start]
                 if partial and getattr(error, "failure_state", None) == "not_attempted":
                     error.failure_state = "failed"
@@ -237,7 +240,7 @@ class _NativeRangeCache(_NativeReadAhead):
                 raise error
         except (OSError, NotImplementedError) as error:
             if getattr(error, "read_offset", lo) == lo:
-                error.read_prefix = getattr(error, "read_prefix", b"")[skip : end - lo]
+                error.read_prefix = _clip_read_prefix(error, skip, end - lo)
                 _prepend_read_prefix(error, prefix, start)
             raise
         self.window.fill_range(
@@ -376,9 +379,7 @@ class _NativeBlockCache(_NativeReadAhead):
                 except (OSError, NotImplementedError) as error:
                     if getattr(error, "read_offset", offset) != offset:
                         raise
-                    error.read_prefix = getattr(error, "read_prefix", b"")[
-                        skip : end - offset
-                    ]
+                    error.read_prefix = _clip_read_prefix(error, skip, end - offset)
                     _prepend_read_prefix(error, b"".join(parts), start)
                     raise
                 self.window.fill(offset, data)
@@ -5318,8 +5319,11 @@ class _BufferGroup:
                                 )
                                 error.failure_state = "failed"
                                 error.bytes_written = written
+                                error.index = self._file_index(file)
                                 file._mark_write_failure(error)
-                                first_error = first_error or error
+                                first_error = _prefer_group_write_error(
+                                    first_error, error
+                                )
                     elif wave[0]._base_mode == "a":
                         results = self.fs._client.append_many(fds, datas)
                         for file, data, (written, position) in zip(
