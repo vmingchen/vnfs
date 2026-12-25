@@ -35,6 +35,6 @@ vsmbfs = { version = "0.1.17", revision = "38db574dd4a16b5cde72966c3a8b460834ea6
 
 [ports]
 coreutils = "aab060630b40daa3b5906389e51ce58e1e212e81"
-findutils = "f9cbf1ad3721d8a2eebd74f09e4cb242012f9a85"
+findutils = "117e0841a79aed6dd1fce0289e3a422e2d8f14b5"
 git = "776ca134d5e446c417c0078fe7af89a991492bea"
 rsync = "8c96d6852ffb21e3f2ac70533a42060f91e31bb0"
