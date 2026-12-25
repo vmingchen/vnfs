@@ -291,13 +291,13 @@ fn cached_reads_and_namespace_changes() -> Result {
 #[ignore = "requires a live filer"]
 fn cursor_crosses_filer_page() -> Result {
     let (fs, root) = fixture("pages");
-    let names: Vec<_> = (0..519).map(|i| format!("{root}/f{i:03}")).collect();
+    let names: Vec<_> = (0..1031).map(|i| format!("{root}/f{i:04}")).collect();
     fs.vwrite(&names.iter().map(|p| (p, b"")).collect::<Vec<_>>())?;
     let attrs = fs.vattrs(&names)?;
-    assert_eq!(attrs.len(), 519);
+    assert_eq!(attrs.len(), names.len());
     assert!(attrs.iter().all(|a| a.len() == Some(0)));
     let mut mixed = names.clone();
-    for i in [0, 255, 256, 511, 512] {
+    for i in [0, 255, 256, 511, 512, 1023, 1024] {
         mixed[i].push_str("-missing");
     }
     mixed.insert(10, "../escape".to_string());

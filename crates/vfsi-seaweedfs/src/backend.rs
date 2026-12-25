@@ -361,7 +361,7 @@ impl VectorBackend for SeaweedFs {
         masks: AttrMask,
         cursor: Option<DirPageCursor>,
         page_size: usize,
-        _: usize,
+        max_entries: usize,
         _: DirectorySymlinkPolicy,
     ) -> IoResult<(Vec<VfAttrs>, Option<DirPageCursor>)> {
         if page_size == 0 {
@@ -389,9 +389,13 @@ impl VectorBackend for SeaweedFs {
         if state.pending.is_empty() {
             let after = state.after.take().ok_or(ErrorKind::InvalidInput)?;
             let first = after.is_empty();
-            // The first page often completes a short listing. Once the
-            // directory is known to be larger, amortize subsequent RPCs.
-            let fetch = if first { count.max(128) } else { 512 };
+            // Keep the public page small while amortizing metadata RPCs.
+            // Fetch one lookahead row to distinguish a complete listing.
+            let fetch = if max_entries == 0 {
+                1024
+            } else {
+                max_entries.clamp(1, 1024)
+            };
             let limit = fetch as u32 + 1;
             let cached = if first {
                 self.cache.as_mut().and_then(|c| c.listing(&path))
