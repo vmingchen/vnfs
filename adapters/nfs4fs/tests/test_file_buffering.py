@@ -3921,3 +3921,27 @@ def test_short_group_write_reports_original_index_in_later_wave(
     assert caught.value.bytes_written_by_index == expected
     assert fs.cat_file("/c") == b"data"[:written]
     assert fs.cat_file("/d") == b"data"
+
+
+@pytest.mark.parametrize("cache_type", ["first", "bytes", "readahead"])
+def test_stock_window_failure_includes_cached_prefix(dummy_fs, monkeypatch, cache_type):
+    fs = dummy_fs
+    fs.pipe_file("/data", b"abcdefghijklmnop")
+    with fs.open("/data", "rb", cache_type=cache_type, block_size=4) as reader:
+        assert reader.read(1) == b"a"
+        reader.seek(2)
+
+        def fail(start, end):
+            error = OSError(errno.EIO, "failed suffix")
+            error.read_offset = start
+            error.read_prefix = b"abcdefghijklmnop"[start : start + 1]
+            raise error
+
+        monkeypatch.setattr(reader, "_read_cache_range", fail)
+        with pytest.raises(OSError) as caught:
+            reader.read(6)
+        assert caught.value.read_offset == 2
+        assert caught.value.read_prefix == (
+            b"cde" if cache_type == "first" else b"cdef"
+        )
+        assert reader.tell() == 2

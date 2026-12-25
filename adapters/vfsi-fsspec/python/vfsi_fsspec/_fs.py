@@ -3765,6 +3765,32 @@ class VfsiFile(AbstractBufferedFile):
             if len(data) != length:
                 raise OSError(errno.EIO, "short background read", self.path)
             return data
+        try:
+            return self._fill_range(start, end)
+        except (OSError, NotImplementedError) as error:
+            cache = getattr(self, "cache", None)
+            if (
+                self._requested_read_end is not None
+                and type(cache) in (FirstChunkCache, BytesCache, ReadAheadCache)
+                and getattr(error, "read_offset", start) == start
+            ):
+                # Stock fsspec windows can fetch a header before the demand
+                # or only its missing suffix. Report the logical read instead.
+                base = 0 if type(cache) is FirstChunkCache else cache.start
+                prefix = b""
+                if start > self.loc:
+                    if base is None or base > self.loc or cache.cache is None:
+                        raise
+                    prefix = cache.cache[self.loc - base : start - base]
+                    if len(prefix) != start - self.loc:
+                        raise
+                partial = _clip_read_prefix(
+                    error, max(0, self.loc - start), self._requested_read_end - start
+                )
+                _prepend_read_prefix(error, prefix, self.loc, partial)
+            raise
+
+    def _fill_range(self, start, end):
         data = self._read_cache_range(start, end)
         # A short fill after truncation would shift subsequent blocks into
         # the gap. Adaptive prefetch also advances by the requested length.
