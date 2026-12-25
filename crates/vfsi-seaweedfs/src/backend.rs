@@ -96,6 +96,26 @@ struct Cursor {
 }
 
 impl VectorBackend for SeaweedFs {
+    fn vreadlink_impl(&mut self, paths: &[&Path]) -> EachResult<Vec<u8>> {
+        let files = paths
+            .iter()
+            .map(|p| FileOperand::from_path_buf(p.to_path_buf()))
+            .collect::<Vec<_>>();
+        Ok(self
+            .objects(Use::Attrs, files.iter())?
+            .into_iter()
+            .map(|result| {
+                let entry = result.map_err(failed)?.entry;
+                if metadata(&entry).map_err(failed)?.1 != VfType::Symlink {
+                    return Err(failed(ErrorKind::InvalidInput.into()));
+                }
+                let attrs = entry
+                    .attributes
+                    .ok_or_else(|| failed(ErrorKind::InvalidData.into()))?;
+                Ok(attrs.symlink_target.into_bytes())
+            })
+            .collect())
+    }
     fn vgetattrs_impl(&mut self, attrs: &mut [VfAttrs]) -> EachResult<()> {
         self.attrs(attrs, true)
     }

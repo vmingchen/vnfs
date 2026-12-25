@@ -42,6 +42,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .root("/buckets/vfsi-diff")
             .read_only()
             .connect()?;
+        use vfsi_seaweedfs::api::FileType;
+        let types = reader.list("types")?;
+        assert_eq!(
+            types.iter().map(|t| t.file_type()).collect::<Vec<_>>(),
+            [FileType::Symlink, FileType::Fifo]
+        );
+        let links = reader.vattrs_nofollow(&["types/link", "types/pipe"])?;
+        assert!(links[0].is_symlink());
+        assert_eq!(links[0].len(), Some(9));
+        assert_eq!(links[1].file_type(), FileType::Fifo);
+        assert_eq!(
+            reader.read_link("types/link")?,
+            std::path::Path::new("../sparse")
+        );
+        assert_eq!(
+            reader.read_link("types/pipe").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        for name in ["types/link", "types/pipe"] {
+            assert_eq!(
+                reader.read(name).unwrap_err().kind(),
+                std::io::ErrorKind::Unsupported
+            );
+        }
         let offset = (1u64 << 32) + 17;
         assert_eq!(reader.attrs("sparse")?.len(), Some(offset + 8));
         let file = reader.open("sparse")?;

@@ -151,6 +151,29 @@ pub(crate) fn server_error(s: &str) -> IoError {
     };
     IoError::new(kind, s.to_owned())
 }
+fn lookup_error(item: pb::LookupDirectoryEntryResult, routes: &Routes) -> IoError {
+    // The batch RPC can find a path but report a missing volume in its
+    // per-item error. Keep the filer diagnostic and distinguish this from
+    // a path miss or unrelated lookup failure.
+    if item.found
+        && item.entry.as_ref().is_some_and(|e| {
+            e.chunks.iter().any(|c| {
+                let Ok(id) = fid(c) else { return false };
+                let volume = id.split_once(',').unwrap().0;
+                routes
+                    .locations_for(volume)
+                    .is_some_and(|loc| loc.locations.is_empty())
+                    && item
+                        .error
+                        .starts_with(&format!("volume {volume} has no locations"))
+            })
+        })
+    {
+        IoError::new(ErrorKind::StaleNetworkFileHandle, item.error)
+    } else {
+        IoError::other(item.error)
+    }
+}
 pub(crate) fn split(path: &str) -> IoResult<(String, String)> {
     let (d, n) = path.rsplit_once('/').ok_or(ErrorKind::InvalidInput)?;
     if n.is_empty() {
@@ -186,8 +209,7 @@ pub(crate) fn check_file(e: &Entry) -> IoResult<()> {
         return Err(ErrorKind::IsADirectory.into());
     }
     let a = e.attributes.as_ref().ok_or(ErrorKind::InvalidData)?;
-    if !a.symlink_target.is_empty()
-        || a.file_mode & (1 << 27 | 1 << 26 | 1 << 25 | 1 << 24 | 1 << 19) != 0
+    if file_type(e.is_directory, a)?.0 != VfType::Regular
         || e.remote_entry.is_some()
         // SeaweedFS can mark SSE at entry level even for inline data.
         || e.extended.keys().any(|key| {
@@ -380,7 +402,7 @@ impl Remote {
             } else {
                 let item = results.next().unwrap();
                 if !item.error.is_empty() {
-                    Err(IoError::other(item.error))
+                    Err(lookup_error(item, &routes))
                 } else if !item.found {
                     Err(ErrorKind::NotFound.into())
                 } else {
@@ -474,6 +496,7 @@ impl Remote {
                 }
                 rows.push(Entry {
                     name: e.name,
+                    hard_link_counter: e.hard_link_counter,
                     is_directory: e.is_directory,
                     attributes: attrs,
                     ..Default::default()
@@ -681,13 +704,14 @@ impl Remote {
                 return gzip::read(resp.into_body(), a, size, dst).await;
             }
             if range {
-                let total = resp
-                    .headers()
-                    .get("Content-Range")
+                let mut values = resp.headers().get_all("Content-Range").iter();
+                let total = values
+                    .next()
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.strip_prefix(&format!("bytes {a}-{}/", b - 1)))
+                    .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
                     .and_then(|v| v.parse::<u64>().ok());
-                if total.is_none_or(|n| n < size) {
+                if values.next().is_some() || total.is_none_or(|n| n < size) {
                     return Err(ErrorKind::InvalidData.into());
                 }
             }
@@ -860,6 +884,38 @@ mod tests {
     }
 
     #[test]
+    fn missing_volume_in_native_batch_reply_is_stale() {
+        let item = pb::LookupDirectoryEntryResult {
+            found: true,
+            entry: Some(Entry {
+                chunks: vec![FileChunk {
+                    file_id: "1,0100000000".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            error: "volume 1 has no locations: master unavailable".into(),
+            ..Default::default()
+        };
+        let mut routes = Routes::default();
+        routes.locations.insert("1".into(), Default::default());
+        let err = lookup_error(item.clone(), &routes);
+        assert_eq!(err.kind(), ErrorKind::StaleNetworkFileHandle);
+        assert_eq!(err.to_string(), item.error);
+        assert_eq!(
+            lookup_error(
+                pb::LookupDirectoryEntryResult {
+                    error: "unrelated".into(),
+                    ..item
+                },
+                &routes
+            )
+            .kind(),
+            ErrorKind::Other
+        );
+    }
+
+    #[test]
     fn replica_failures_never_return_partial_or_encoded_data() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
@@ -868,6 +924,8 @@ mod tests {
         let server = std::thread::spawn(move || {
             for response in [
                 "403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+                "206 Partial Content\r\nContent-Range: bytes 1-3/+5\r\nContent-Length: 3\r\n\r\nbad",
+                "206 Partial Content\r\nContent-Range: bytes 1-3/5\r\nContent-Range: bytes 0-2/5\r\nContent-Length: 3\r\n\r\nbad",
                 "206 Partial Content\r\nContent-Range: bytes 0-2/5\r\nContent-Length: 3\r\n\r\nbad",
                 "206 Partial Content\r\nContent-Range: bytes 1-3/5\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nbad",
                 "206 Partial Content\r\nContent-Range: bytes 1-3/5\r\nContent-Length: 3\r\n\r\nxx",
@@ -920,6 +978,8 @@ mod tests {
         );
         for kind in [
             ErrorKind::PermissionDenied,
+            ErrorKind::InvalidData,
+            ErrorKind::InvalidData,
             ErrorKind::InvalidData,
             ErrorKind::InvalidData,
         ] {

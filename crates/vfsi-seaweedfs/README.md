@@ -56,6 +56,7 @@ tests or benchmark seed command against production.
 | Task | Behavior |
 | --- | --- |
 | `vattrs`, `vread`, `vread_each` | Up to 256 exact lookup keys per RPC, with shared volume routes. Sorted sibling attributes can use one directory scan. Whole-file and positioned batches adapt concurrency to the requested sizes. |
+| `vattrs_nofollow`, `vread_link` | Inspect symlink metadata and read the stored targets in batches. Targets are returned literally, including absolute paths and `..` components. The client never traverses them. |
 | `vlist`, `tree`, `walk` | Ordered filer pages of up to 512 entries. The cursor resumes after the last name. Concurrent edits can change later pages. |
 | `vopen`, `vread_ops`, `vwrite_ops`, `vclose` | Client-local handles, offsets and append. Cursor-dependent operations run in order. |
 | `vwrite`, `copy` | Upload new 4 MiB chunks and publish through CreateEntry. Partial updates reconstruct the file in memory. Copies transfer bytes through the client. |
@@ -72,6 +73,13 @@ groups in flight. For groups of at least eight sorted sibling paths,
 attribute requests start with a bounded scan at the first name. A
 mismatch stops the scan and triggers exact lookups for that group.
 Results preserve input order even across groups and local errors.
+
+Listings and attribute lookups report FIFOs, sockets and device types.
+Opening these for file I/O is unsupported. Link size counts UTF-8 bytes.
+Non-directory link counts use the stored hard-link count or one. Directory
+link counts are unavailable. When change time is absent it defaults to
+modification time. Access time reflects the filer value, without local
+mount updates.
 
 Listings treat a nonempty filer stream as evidence of a directory, as
 the native client does. An empty first page triggers a separate lookup

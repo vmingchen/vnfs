@@ -34,6 +34,7 @@ pub(super) fn project(e: &Entry) -> Entry {
     }
     Entry {
         name: e.name.clone(),
+        hard_link_counter: e.hard_link_counter,
         is_directory: e.is_directory,
         attributes,
         ..Default::default()
@@ -71,6 +72,9 @@ impl Cache {
         })
     }
     pub fn store(&mut self, path: String, e: &Entry, data: Option<&Vec<u8>>) {
+        if metadata(e).is_err() {
+            return;
+        }
         let entry = project(e);
         let bytes = charge(&entry) + overhead(&path) + data.map_or(0, Vec::len);
         if bytes <= self.limit {
@@ -89,6 +93,9 @@ impl Cache {
         Some(entries.clone())
     }
     pub fn store_listing(&mut self, path: &str, entries: &[Entry]) {
+        if entries.iter().any(|e| metadata(e).is_err()) {
+            return;
+        }
         let bytes = overhead(path) + entries.iter().map(charge).sum::<usize>();
         if bytes <= self.limit {
             self.lru.insert(
@@ -103,6 +110,39 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn malformed_rows_never_enter_cache() {
+        let mut cache = Cache::new(1 << 20, Duration::from_secs(60));
+        let good = Entry {
+            attributes: Some(Default::default()),
+            ..Default::default()
+        };
+        for row in [
+            Entry {
+                hard_link_counter: -1,
+                ..good.clone()
+            },
+            Entry {
+                attributes: Some(FuseAttributes {
+                    symlink_target: "a\0b".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Entry {
+                attributes: Some(FuseAttributes {
+                    atime_ns: 1_000_000_000,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ] {
+            cache.store("/a".into(), &row, None);
+            cache.store_listing("/", &[good.clone(), row]);
+            assert!(cache.file("/a", Use::Attrs).is_none());
+            assert!(cache.listing("/").is_none());
+        }
+    }
     #[test]
     fn budget_and_expiry() {
         let e = Entry {

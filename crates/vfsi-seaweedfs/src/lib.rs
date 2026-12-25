@@ -296,20 +296,55 @@ impl SeaweedFs {
     }
 }
 
-fn attributes(file: FileOperand, masks: AttrMask, e: &Entry, follow: bool) -> IoResult<VfAttrs> {
-    let a = e.attributes.as_ref().ok_or(ErrorKind::InvalidData)?;
-    let (ftype, kind) = if e.is_directory {
-        (VfType::Directory, libc::S_IFDIR)
-    } else if !a.symlink_target.is_empty() || a.file_mode & (1 << 27) != 0 {
-        if follow {
-            return Err(unsupported());
-        }
-        (VfType::Symlink, libc::S_IFLNK)
-    } else if a.file_mode & (1 << 25 | 1 << 24 | 1 << 26 | 1 << 19) != 0 {
-        return Err(unsupported());
-    } else {
-        (VfType::Regular, libc::S_IFREG)
+// Filer FileMode uses Go os.FileMode high type bits. Mounts also
+// persist the low Unix special permission bits directly.
+fn file_type(is_directory: bool, a: &FuseAttributes) -> IoResult<(VfType, u32)> {
+    let mode = a.file_mode;
+    if is_directory {
+        return Ok((VfType::Directory, libc::S_IFDIR));
+    }
+    if !a.symlink_target.is_empty() || mode & (1 << 27) != 0 {
+        return Ok((VfType::Symlink, libc::S_IFLNK));
+    }
+    let kind = match mode & (1 << 31 | 1 << 26 | 1 << 25 | 1 << 24 | 1 << 21 | 1 << 19) {
+        0 => (VfType::Regular, libc::S_IFREG),
+        m if m == 1 << 25 => (VfType::Fifo, libc::S_IFIFO),
+        m if m == 1 << 24 => (VfType::Socket, libc::S_IFSOCK),
+        m if m == 1 << 26 => (VfType::BlockDevice, libc::S_IFBLK),
+        m if m == 1 << 21 || m == (1 << 26 | 1 << 21) => (VfType::CharDevice, libc::S_IFCHR),
+        _ => return Err(unsupported()),
     };
+    Ok(kind)
+}
+
+fn metadata(e: &Entry) -> IoResult<(&FuseAttributes, VfType, u32)> {
+    let a = e.attributes.as_ref().ok_or(ErrorKind::InvalidData)?;
+    let (ftype, kind) = file_type(e.is_directory, a)?;
+    if ftype == VfType::Symlink && (a.symlink_target.is_empty() || a.symlink_target.contains('\0'))
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    if [a.mtime_ns, a.ctime_ns, a.atime_ns]
+        .iter()
+        .any(|ns| !(0..1_000_000_000).contains(ns))
+        || e.hard_link_counter < 0
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok((a, ftype, kind))
+}
+
+fn attributes(file: FileOperand, masks: AttrMask, e: &Entry, follow: bool) -> IoResult<VfAttrs> {
+    let (a, ftype, kind) = metadata(e)?;
+    if follow && ftype == VfType::Symlink {
+        return Err(unsupported());
+    }
+    let mut permissions = a.file_mode & 0o7777;
+    for (flag, bit) in [(1 << 23, 0o4000), (1 << 22, 0o2000), (1 << 20, 0o1000)] {
+        if a.file_mode & flag != 0 {
+            permissions |= bit;
+        }
+    }
     let mut available = AttrMask::MODE
         | AttrMask::SIZE
         | AttrMask::UID
@@ -317,6 +352,9 @@ fn attributes(file: FileOperand, masks: AttrMask, e: &Entry, follow: bool) -> Io
         | AttrMask::MTIME
         | AttrMask::CTIME
         | AttrMask::ATIME;
+    if !e.is_directory {
+        available |= AttrMask::NLINK;
+    }
     if a.inode != 0 {
         available |= AttrMask::FILEID
     }
@@ -325,8 +363,13 @@ fn attributes(file: FileOperand, masks: AttrMask, e: &Entry, follow: bool) -> Io
         masks,
         returned: masks & available,
         ftype,
-        mode: kind | (a.file_mode & 0o777),
-        size: size(e),
+        mode: kind | permissions,
+        size: if ftype == VfType::Symlink {
+            a.symlink_target.len() as u64
+        } else {
+            size(e)
+        },
+        nlink: e.hard_link_counter.max(1) as u32,
         uid: a.uid,
         gid: a.gid,
         fileid: a.inode,
@@ -334,8 +377,16 @@ fn attributes(file: FileOperand, masks: AttrMask, e: &Entry, follow: bool) -> Io
         mtime_nsec: a.mtime_ns as u32,
         atime_sec: a.atime,
         atime_nsec: a.atime_ns as u32,
-        ctime_sec: a.ctime,
-        ctime_nsec: a.ctime_ns as u32,
+        ctime_sec: if a.ctime == 0 && a.ctime_ns == 0 {
+            a.mtime
+        } else {
+            a.ctime
+        },
+        ctime_nsec: if a.ctime == 0 && a.ctime_ns == 0 {
+            a.mtime_ns
+        } else {
+            a.ctime_ns
+        } as u32,
         ..Default::default()
     })
 }
@@ -343,6 +394,57 @@ fn attributes(file: FileOperand, masks: AttrMask, e: &Entry, follow: bool) -> Io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn special_metadata_survives_projection_without_permitting_data_reads() {
+        for (mode, kind) in [
+            (1 << 25, VfType::Fifo),
+            (1 << 24, VfType::Socket),
+            (1 << 26, VfType::BlockDevice),
+            (1 << 21, VfType::CharDevice),
+            (1 << 21 | 1 << 26, VfType::CharDevice),
+            (1 << 27, VfType::Symlink),
+        ] {
+            let e = Entry {
+                hard_link_counter: 2,
+                attributes: Some(FuseAttributes {
+                    file_mode: mode | 0o1750 | (1 << 23) | (1 << 22),
+                    mtime: 3,
+                    mtime_ns: 5,
+                    symlink_target: if kind == VfType::Symlink {
+                        "../é".into()
+                    } else {
+                        String::new()
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(check_file(&e).is_err());
+            let a = attributes(
+                FileOperand::Cwd,
+                AttrMask::all(),
+                &cache::project(&e),
+                false,
+            )
+            .unwrap();
+            assert_eq!(a.ftype, kind);
+            assert_eq!(a.mode & 0o7777, 0o7750);
+            assert_eq!(a.nlink, 2);
+            assert_eq!((a.ctime_sec, a.ctime_nsec), (3, 5));
+            if kind == VfType::Symlink {
+                assert_eq!(a.size, 5);
+            }
+        }
+        let e = Entry {
+            attributes: Some(FuseAttributes {
+                mtime_ns: -1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(attributes(FileOperand::Cwd, AttrMask::all(), &e, false).is_err());
+    }
 
     #[test]
     fn rooted_names() {

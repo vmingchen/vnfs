@@ -22,9 +22,6 @@ fn decode(bytes: &[u8], parent: &FileChunk, remaining: &mut usize) -> IoResult<V
             .merge_field(tag, wire, &mut input, Default::default())
             .map_err(|_| ErrorKind::InvalidData)?;
     }
-    if message.chunks.is_empty() {
-        return Err(ErrorKind::InvalidData.into());
-    }
     let end = parent.offset as u64 + parent.size;
     for c in &mut message.chunks {
         check_chunk(c)?;
@@ -34,6 +31,9 @@ fn decode(bytes: &[u8], parent: &FileChunk, remaining: &mut usize) -> IoResult<V
         c.size = c.size.min(end.saturating_sub(c.offset as u64));
     }
     message.chunks.retain(|c| c.size != 0);
+    if message.chunks.is_empty() {
+        return Err(ErrorKind::InvalidData.into());
+    }
     Ok(message.chunks)
 }
 
@@ -259,6 +259,8 @@ mod tests {
         let mut n = 8;
         assert!(decode(&[], &parent, &mut n).is_err());
         assert!(decode(&[10, 2, 0], &parent, &mut n).is_err());
+        c.offset = 17;
+        assert!(decode(&pack(vec![c.clone()]), &parent, &mut n).is_err());
         c.offset = 9;
         assert!(decode(&pack(vec![c.clone()]), &parent, &mut n).is_err());
         c.offset = 10;
