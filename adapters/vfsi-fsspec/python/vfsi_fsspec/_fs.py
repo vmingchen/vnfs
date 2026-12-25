@@ -5198,7 +5198,7 @@ class _BufferGroup:
         finally:
             self._draining = False
 
-    def _drain_files(self, files, prior_error=None):
+    def _drain_files(self, files):
         pending = []
         first_error = None
         initial_offsets = []
@@ -5380,8 +5380,7 @@ class _BufferGroup:
         if first_error is not None:
             self._report_flush_progress(first_error, initial_offsets, partial)
             raise first_error
-        if prior_error is not None:
-            self._report_flush_progress(prior_error, initial_offsets, partial)
+        return initial_offsets
 
     def _report_flush_progress(self, error, initial_offsets, partial):
         for file, previous in initial_offsets:
@@ -5425,6 +5424,9 @@ class _BufferGroup:
         with self._lock:
             if self._draining or self._finalizing_wrappers:
                 raise ValueError("reentrant group finalization")
+            # Only this attempt can confirm writes. A subsequent cleanup
+            # retry must neither drain again nor report those bytes twice.
+            drained = ()
             if not self._finalized:
                 try:
                     if self._wrapped_files is not None:
@@ -5446,7 +5448,11 @@ class _BufferGroup:
                             self._record_finalization_error(file, error)
                         else:
                             buffered.append(file)
-                    self._drain_files(buffered, self._finalization_error)
+                    drained = self._drain_files(buffered)
+                    if self._finalization_error is not None:
+                        self._report_flush_progress(
+                            self._finalization_error, drained, {}
+                        )
                 except BaseException as error:
                     self._finalization_error = _prefer_group_write_error(
                         self._finalization_error, error
@@ -5475,6 +5481,8 @@ class _BufferGroup:
                     if primary.__cause__ is None:
                         raise primary from cleanup_error
                     raise primary
+                if drained:
+                    self._report_flush_progress(cleanup_error, drained, {})
                 if not isinstance(cleanup_error, Exception):
                     self._finalization_error = cleanup_error
                 raise
