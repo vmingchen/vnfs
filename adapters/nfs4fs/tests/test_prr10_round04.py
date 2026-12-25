@@ -74,10 +74,10 @@ def test_commit_group_failure_still_finalizes_other_groups(fs, monkeypatch):
     second = writers(fs, ["/second"])
     failure = OSError(errno.ENOSPC, "injected first group failure")
 
-    def fail_flush(files):
+    def fail_drain(files):
         raise failure
 
-    monkeypatch.setattr(first[0]._buffer_group, "flush_files", fail_flush)
+    monkeypatch.setattr(first[0]._buffer_group, "_drain_files", fail_drain)
     with pytest.raises(OSError) as error:
         fs.commit_many(first + second)
     assert error.value is failure
