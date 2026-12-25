@@ -95,13 +95,26 @@ impl Remote {
         &self,
         op: impl Fn(Filer) -> F,
     ) -> IoResult<T> {
-        tokio::time::timeout(self.policy.metadata_timeout, self.try_filers(op))
+        self.with_filer_until(Instant::now() + self.policy.metadata_timeout, op)
+            .await
+    }
+
+    pub(super) async fn with_filer_until<T, F: Future<Output = IoResult<T>>>(
+        &self,
+        deadline: Instant,
+        op: impl Fn(Filer) -> F,
+    ) -> IoResult<T> {
+        let available = deadline
+            .saturating_duration_since(Instant::now())
+            .min(self.policy.metadata_timeout);
+        tokio::time::timeout(available, self.try_filers(available, op))
             .await
             .map_err(|_| ErrorKind::TimedOut)?
     }
 
     async fn try_filers<T, F: Future<Output = IoResult<T>>>(
         &self,
+        available: Duration,
         op: impl Fn(Filer) -> F,
     ) -> IoResult<T> {
         let Some(pool) = &self.pool else {
@@ -113,13 +126,14 @@ impl Remote {
             let index = (first + offset) % pool.peers.len();
             let mut peer = pool.peers[index].clone();
             // Leave time for failover inside a manifest expansion deadline.
-            let attempt = self.policy.metadata_timeout / (pool.peers.len() as u32 + 1);
+            let attempt = available / (pool.peers.len() as u32 + 1);
             let result = tokio::time::timeout(attempt, async {
                 if offset > 0 {
                     let config = filer_response(
                         peer.get_filer_configuration(pb::GetFilerConfigurationRequest {}),
                     )
-                    .await?;
+                    .await
+                    .map_err(batch_error)?;
                     verify(&pool.config, &config)?;
                 }
                 op(peer).await
@@ -159,6 +173,35 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::TimedOut);
         assert!(now.elapsed() < Duration::from_secs(3));
     }
+    #[test]
+    #[ignore = "requires a live disposable filer"]
+    fn live_refresh_reserves_time_for_backup() -> IoResult<()> {
+        let addr = std::env::var("VFSI_SEAWEEDFS").unwrap();
+        let admin = SeaweedFs::connect(addr.clone())?;
+        let file = format!("/vfsi-refresh-stall-{}", std::process::id());
+        admin.write(&file, b"abc")?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        Driver::new()?.run(async {
+            let (mut remote, config) = Remote::single(&addr, true).await?;
+            let mut obj = remote.object(&file).await?;
+            obj.routes = Default::default();
+            let stalled = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))
+                .unwrap()
+                .connect_lazy();
+            remote.pool = Some(Arc::new(Pool {
+                config,
+                preferred: AtomicUsize::new(0),
+                peers: vec![Filer::new(stalled), remote.filer.clone()],
+            }));
+            remote.policy.timeout = Duration::from_secs(2);
+            assert_eq!(remote.read(&obj, 0, 3).await?, b"abc");
+            assert_eq!(remote.pool.unwrap().preferred.load(Ordering::Relaxed), 1);
+            Ok(())
+        })?;
+        admin.remove(&file)?;
+        Ok(())
+    }
+
     #[test]
     fn application_errors_are_terminal() {
         for error in [

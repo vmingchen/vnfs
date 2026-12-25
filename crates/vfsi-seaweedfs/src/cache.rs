@@ -22,6 +22,7 @@ pub(super) struct Cache {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Use {
     Fresh,
+    ReadOnlyOpen,
     Attrs,
     Read,
 }

@@ -236,6 +236,45 @@ pub(crate) fn server_error(s: &str) -> IoError {
     };
     IoError::new(kind, s.to_owned())
 }
+fn synthetic_root() -> Entry {
+    Entry {
+        is_directory: true,
+        attributes: Some(pb::FuseAttributes {
+            file_mode: 0o755,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+// Only a per-key negative response can establish a missing file.
+fn batch_error(error: IoError) -> IoError {
+    if error.kind() == ErrorKind::NotFound {
+        IoError::other(error)
+    } else {
+        error
+    }
+}
+fn failed_group(paths: &[String], error: IoError) -> Vec<IoResult<Object>> {
+    let kind = error.kind();
+    let cause = Arc::new(error);
+    paths
+        .iter()
+        .map(|path| {
+            if path == "/" {
+                Ok(Object {
+                    entry: synthetic_root(),
+                    cached: None,
+                    routes: Default::default(),
+                    refresh_path: None,
+                })
+            } else {
+                Err(IoError::new(kind, cause.clone()))
+            }
+        })
+        .collect()
+}
+
 fn lookup_error(item: pb::LookupDirectoryEntryResult, routes: &Routes) -> IoError {
     // The batch RPC can find a path but report a missing volume in its
     // per-item error. Keep the filer diagnostic and distinguish this from
@@ -443,8 +482,16 @@ impl Remote {
                 })
                 .collect());
         }
-        self.with_filer(|peer| Self::lookup_group(peer, paths, false))
-            .await
+        let reply = self
+            .with_filer(|peer| Self::lookup_group(peer, paths, false))
+            .await;
+        // Once a read group is submitted, its failure belongs only to
+        // that group. Keep local, cached and successful remote siblings.
+        // Mutation preflight must still abort before submitting any writes.
+        match reply {
+            Err(e) if usage != Use::Fresh => Ok(failed_group(paths, e)),
+            other => other,
+        }
     }
     pub async fn lookup(&self, paths: &[String]) -> IoResult<Vec<IoResult<Object>>> {
         self.resolve(paths, Use::Fresh).await
@@ -477,7 +524,8 @@ impl Remote {
                     unavailable_volume_is_miss: authoritative,
                 }),
             )
-            .await?
+            .await
+            .map_err(batch_error)?
         };
         if reply.results.len() != n {
             return Err(ErrorKind::InvalidData.into());
@@ -490,14 +538,7 @@ impl Remote {
         let mut results = reply.results.into_iter();
         for p in group {
             let entry = if p == "/" {
-                Ok(Entry {
-                    is_directory: true,
-                    attributes: Some(pb::FuseAttributes {
-                        file_mode: 0o755,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
+                Ok(synthetic_root())
             } else {
                 let item = results.next().unwrap();
                 if !item.error.is_empty() {
@@ -657,7 +698,7 @@ impl Remote {
                 // mode. Convert a miss to stale, never switch generations.
                 let keys = [path.to_owned()];
                 let refreshed = self
-                    .with_filer(|peer| Self::lookup_group(peer, &keys, true))
+                    .with_filer_until(deadline, |peer| Self::lookup_group(peer, &keys, true))
                     .await
                     .and_then(|mut entries| entries.pop().ok_or(ErrorKind::InvalidData)?);
                 let fresh = match pin_refresh(&obj.entry, refreshed) {
@@ -1146,6 +1187,22 @@ mod tests {
         assert!(refreshable(ErrorKind::PermissionDenied));
         assert!(!refreshable(ErrorKind::InvalidData));
         assert!(!refreshable(ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn group_errors_preserve_root_and_duplicate_positions() {
+        let paths = ["/a".to_owned(), "/".to_owned(), "/a".to_owned()];
+        for (source, kind) in [
+            (ErrorKind::NotFound, ErrorKind::Other),
+            (ErrorKind::TimedOut, ErrorKind::TimedOut),
+        ] {
+            let rows = failed_group(&paths, batch_error(source.into()));
+            assert_eq!(rows.len(), 3);
+            assert!(rows[1].as_ref().unwrap().entry.is_directory);
+            for i in [0, 2] {
+                assert_eq!(rows[i].as_ref().err().unwrap().kind(), kind);
+            }
+        }
     }
 
     #[test]

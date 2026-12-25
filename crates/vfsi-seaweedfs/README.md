@@ -76,7 +76,8 @@ ID when supplied, filer group, bucket root, collection, cipher and digest
 settings. Keep endpoint assignments stable. These checks detect configuration
 mistakes and assume trusted servers.
 
-The per-peer deadline divides the metadata timeout by the number of configured filers
+The per-peer deadline divides the smaller of the metadata timeout and
+the remaining read budget by the number of configured filers
 plus one, leaving time for retries within manifest expansion. A timeout
 or unavailable transport retries a lookup or an entire page
 on the next verified peer. The first successful backup becomes preferred.
@@ -126,6 +127,12 @@ groups in flight. For groups of at least eight sorted sibling paths,
 attribute requests start with a bounded scan at the first name. A
 mismatch stops the scan and triggers exact lookups for that group.
 Results preserve input order even across groups and local errors.
+
+For per-item batch APIs, an exhausted read lookup fails only the
+positions in that request group. Other groups, valid open handles,
+cache hits and local validation errors keep their positions. A failed
+batch RPC cannot establish a path miss. Writable open and removal preflight still
+abort on a lookup RPC failure before starting mutations.
 
 Listings and attribute lookups report FIFOs, sockets and device types.
 Opening these for file I/O is unsupported. Link size counts UTF-8 bytes.

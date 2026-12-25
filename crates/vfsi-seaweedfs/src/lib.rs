@@ -42,6 +42,7 @@ use vfsi_sync::{
 
 /// Backend wrapped by [FsClient]. Each connection owns a distinct handle table.
 pub struct SeaweedFs {
+    removing: bool,
     read_only: bool,
     remote: Remote,
     driver: Driver,
@@ -175,6 +176,7 @@ impl Builder {
             return Err(ErrorKind::NotADirectory.into());
         }
         Ok(FsClient::new(SeaweedFs {
+            removing: false,
             read_only: self.read_only,
             remote,
             driver,
@@ -320,7 +322,7 @@ impl SeaweedFs {
                 _ => match self.operand(f) {
                     Err(e) => Err(e),
                     Ok(p) => {
-                        if usage != Use::Fresh
+                        if matches!(usage, Use::Attrs | Use::Read)
                             && let Some(hit) = self.cache.as_mut().and_then(|c| c.file(&p, usage))
                         {
                             Ok(hit)
@@ -361,7 +363,13 @@ impl SeaweedFs {
             .collect())
     }
     fn attrs(&mut self, attrs: &mut [VfAttrs], follow: bool) -> EachResult<()> {
-        let found = self.objects(Use::Attrs, attrs.iter().map(|a| &a.file))?;
+        // Removal preflight must abort as a whole if one lookup group fails.
+        let usage = if self.removing {
+            Use::Fresh
+        } else {
+            Use::Attrs
+        };
+        let found = self.objects(usage, attrs.iter().map(|a| &a.file))?;
         Ok(attrs
             .iter_mut()
             .zip(found)

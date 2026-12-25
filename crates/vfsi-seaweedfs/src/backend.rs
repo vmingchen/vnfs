@@ -139,7 +139,12 @@ impl VectorBackend for SeaweedFs {
             .filter(|(_, f)| !denied(**f))
             .map(|(p, _)| FileOperand::from_os_path(p))
             .collect::<Vec<_>>();
-        let mut objects = self.objects(Use::Fresh, files.iter())?.into_iter();
+        let usage = if read_only {
+            Use::ReadOnlyOpen
+        } else {
+            Use::Fresh
+        };
+        let mut objects = self.objects(usage, files.iter())?.into_iter();
         let mut seen = std::collections::HashSet::new();
         Ok(flags
             .iter()
@@ -453,7 +458,9 @@ impl VectorBackend for SeaweedFs {
             self.require_writable()?;
         }
         let saved = self.cache.take();
+        let removing = std::mem::replace(&mut self.removing, true);
         let result = helpers::remove_paths_with_options_impl_default(self, objs, mode, options);
+        self.removing = removing;
         self.cache = saved;
         self.invalidate();
         result

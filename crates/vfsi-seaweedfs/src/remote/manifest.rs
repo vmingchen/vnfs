@@ -90,6 +90,7 @@ impl Remote {
         &self,
         routes: &mut Routes,
         chunks: impl IntoIterator<Item = &'a FileChunk>,
+        deadline: Instant,
     ) -> IoResult<()> {
         let mut missing = BTreeSet::new();
         for chunk in chunks {
@@ -104,7 +105,7 @@ impl Remote {
                 volume_ids: missing.into_iter().collect(),
             };
             let reply = self
-                .with_filer(|mut peer| {
+                .with_filer_until(deadline, |mut peer| {
                     let request = request.clone();
                     async move { filer_response(peer.lookup_volume(request)).await }
                 })
@@ -164,7 +165,7 @@ impl Remote {
                 if depth >= 16 || count > 256 || ancestors.contains(&id) {
                     return Err(ErrorKind::InvalidData.into());
                 }
-                self.resolve_volumes(&mut routes, std::slice::from_ref(&chunk))
+                self.resolve_volumes(&mut routes, std::slice::from_ref(&chunk), deadline)
                     .await?;
                 let volume = id.split_once(',').unwrap().0;
                 let locations = routes
@@ -200,10 +201,10 @@ impl Remote {
                 stack.extend(result?.into_iter().rev().map(|child| (child, depth + 1)));
             }
             if disjoint(&flat) {
-                self.resolve_volumes(&mut routes, &flat).await?;
+                self.resolve_volumes(&mut routes, &flat, deadline).await?;
             } else {
                 let spans = plan::reads(&flat, window);
-                self.resolve_volumes(&mut routes, spans.iter().map(|s| s.chunk))
+                self.resolve_volumes(&mut routes, spans.iter().map(|s| s.chunk), deadline)
                     .await?;
             }
             let mut attrs = obj.entry.attributes.clone().ok_or(ErrorKind::InvalidData)?;
