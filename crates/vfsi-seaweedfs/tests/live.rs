@@ -42,7 +42,39 @@ fn read_only_clients_reject_mutations_and_allow_mixed_reads() -> Result {
     );
     let mut ranges = reader.vread_ops([ReadOp::range(&file, 2, 4)], Default::default())?;
     assert_eq!(ranges.pop().unwrap().into_data().unwrap(), b"igin");
+    assert!(
+        reader
+            .vwrite_ops([WriteOp::at(&file, 0, b"x")], Default::default())
+            .is_err()
+    );
     reader.vclose([file])?;
+    assert!(reader.hard_link("source", "alias").is_err());
+    assert!(reader.touch("source").is_err());
+    assert!(reader.truncate("source", 0).is_err());
+    assert!(
+        reader
+            .chmod("source", Permissions::from_mode(0o600))
+            .is_err()
+    );
+    assert!(reader.replace("source", b"changed").is_err());
+    for mode in [
+        TreeBuildMode::MergeStrict,
+        TreeBuildMode::MergeReplace,
+        TreeBuildMode::MergeSkip,
+        TreeBuildMode::MergeOverwrite,
+        TreeBuildMode::Fresh,
+        TreeBuildMode::Atomic,
+        TreeBuildMode::Replace,
+    ] {
+        assert!(
+            reader
+                .tree_builder("new-root")
+                .with_mode(mode)
+                .add_file("new", b"data")
+                .build()
+                .is_err()
+        );
+    }
     assert!(reader.clone().write("source", b"overwrite").is_err());
     assert!(reader.symlink("source", "link").is_err());
     assert!(reader.mkdir("new").is_err());
@@ -737,6 +769,132 @@ fn tree_modes_producers_and_cleanup() -> Result {
     assert_eq!(fs.list("report")?.len(), 1);
     assert_eq!(fs.read("report/new")?, b"only");
     let admin = SeaweedFs::connect(std::env::var("VFSI_SEAWEEDFS")?)?;
+    admin.remove_tree(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a live filer"]
+fn cache_policies_follow_external_namespace_changes() -> Result {
+    use std::time::{Duration, Instant};
+    let (admin, root) = fixture("external-cache");
+    let file = format!("{root}/a");
+    let moved = format!("{root}/b");
+    for watch in [false, true] {
+        admin.write(&file, b"original")?;
+        let ttl = if watch {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_millis(500)
+        };
+        let builder = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+            .read_only()
+            .root(&root)
+            .cache(1 << 20, ttl);
+        let reader = if watch {
+            builder.watch_metadata()
+        } else {
+            builder
+        }
+        .connect()?;
+        assert_eq!(reader.read("a")?, b"original");
+        assert_eq!(reader.list("/")?.len(), 1);
+        admin.write(&file, b"x")?;
+        let until = |check: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(if watch { 10 } else { 3 });
+            while !check() {
+                assert!(
+                    Instant::now() < deadline,
+                    "cache did not converge, watch={watch}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        };
+        until(&|| reader.read("a").unwrap() == b"x");
+        admin.rename(&file, &moved)?;
+        until(&|| matches!(reader.read("a"),Err(e) if e.kind()==ErrorKind::NotFound));
+        assert_eq!(reader.read("b")?, b"x");
+        until(
+            &|| matches!(reader.list("/").unwrap().as_slice(), [entry] if entry.path().ends_with("b")),
+        );
+        admin.remove(&moved)?;
+        until(&|| {
+            reader.list("/").unwrap().is_empty()
+                && matches!(reader.read("b"),Err(e) if e.kind()==ErrorKind::NotFound)
+        });
+    }
+    admin.remove_tree(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a live filer"]
+fn all_build_modes_preserve_supported_entries_and_reject_unsupported_ones() -> Result {
+    let (admin, root) = fixture("tree-layouts");
+    let fs = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+        .root(&root)
+        .connect()?;
+    fs.write("input", b"data")?;
+    for mode in [
+        TreeBuildMode::MergeStrict,
+        TreeBuildMode::MergeSkip,
+        TreeBuildMode::MergeOverwrite,
+        TreeBuildMode::MergeReplace,
+        TreeBuildMode::Fresh,
+        TreeBuildMode::Atomic,
+        TreeBuildMode::Replace,
+    ] {
+        let dir = format!("{mode:?}");
+        fs.tree_builder(&dir)
+            .with_mode(mode)
+            .add_file("file", b"bytes")
+            .add_copy("copy", "input")
+            .add_stream("stream", &b"stream"[..])
+            .add_writer("writer", |sink| sink.write_all(b"writer"))
+            .add_symlink("link", "file")
+            .build()?;
+        assert_eq!(
+            fs.vread(&["file", "copy", "stream", "writer"].map(|p| format!("{dir}/{p}")))?,
+            [
+                b"bytes".to_vec(),
+                b"data".to_vec(),
+                b"stream".to_vec(),
+                b"writer".to_vec()
+            ]
+        );
+        assert_eq!(
+            fs.read_link(format!("{dir}/link"))?,
+            std::path::Path::new("file")
+        );
+        let alias = format!("{dir}-alias");
+        let err = fs
+            .tree_builder(&alias)
+            .with_mode(mode)
+            .add_file("file", b"data")
+            .add_hard_link("link", "file")
+            .build()
+            .unwrap_err();
+        // MergeSkip forbids linking to a possibly skipped primary before backend dispatch.
+        let expected = if mode == TreeBuildMode::MergeSkip {
+            ErrorKind::InvalidInput
+        } else {
+            ErrorKind::Unsupported
+        };
+        assert_eq!(err.cause().kind(), expected, "{mode:?}");
+        assert_eq!(
+            fs.attrs(format!("{alias}/link")).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        let attr_dir = format!("{dir}-attrs");
+        let attrs = SetAttrs::new().permissions(Permissions::from_mode(0o600));
+        let err = fs
+            .tree_builder(&attr_dir)
+            .with_mode(mode)
+            .add_entry(TreeEntry::file("file", b"bytes").with_attrs(attrs))
+            .build()
+            .unwrap_err();
+        assert_eq!(err.cause().kind(), ErrorKind::Unsupported, "{mode:?}");
+    }
     admin.remove_tree(root)?;
     Ok(())
 }
