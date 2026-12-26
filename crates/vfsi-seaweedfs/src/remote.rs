@@ -7,7 +7,7 @@ mod pool;
 use origins::Origins;
 mod watch;
 use futures_util::{StreamExt, stream};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::{
     client::legacy::{Client as HttpClient, connect::HttpConnector},
     rt::TokioExecutor,
@@ -92,6 +92,25 @@ fn volume_request(
     token: Option<&String>,
     compressed: bool,
 ) -> IoResult<http::request::Builder> {
+    let uri = volume_uri(client, addr, id)?;
+    let mut req = http::Request::get(uri).header(
+        "Accept-Encoding",
+        if compressed { "gzip" } else { "identity" },
+    );
+    if let Some(t) = token {
+        req = authorize_volume(req, t)?;
+    }
+    Ok(req)
+}
+
+fn authorize_volume(req: http::request::Builder, token: &str) -> IoResult<http::request::Builder> {
+    let mut header =
+        http::HeaderValue::from_str(&tls::bearer(token)?).map_err(|_| ErrorKind::InvalidData)?;
+    header.set_sensitive(true);
+    Ok(req.header("Authorization", header))
+}
+
+fn volume_uri(client: &Volumes, addr: &str, id: &str) -> IoResult<http::Uri> {
     if !valid_endpoint(addr) {
         return Err(ErrorKind::InvalidData.into());
     }
@@ -100,7 +119,7 @@ fn volume_request(
     {
         return Err(ErrorKind::PermissionDenied.into());
     }
-    let uri = http::Uri::builder()
+    http::Uri::builder()
         .scheme(match &client.transport {
             Transport::Plain(_) => "http",
             Transport::Secure(..) => "https",
@@ -108,18 +127,7 @@ fn volume_request(
         .authority(addr)
         .path_and_query(format!("/{id}"))
         .build()
-        .map_err(IoError::other)?;
-    let mut req = http::Request::get(uri).header(
-        "Accept-Encoding",
-        if compressed { "gzip" } else { "identity" },
-    );
-    if let Some(t) = token {
-        let mut header =
-            http::HeaderValue::from_str(&tls::bearer(t)?).map_err(|_| ErrorKind::InvalidData)?;
-        header.set_sensitive(true);
-        req = req.header("Authorization", header);
-    }
-    Ok(req)
+        .map_err(IoError::other)
 }
 fn check_response<T>(resp: &http::Response<T>, compressed: bool, range: bool) -> IoResult<()> {
     match resp.status().as_u16() {
@@ -152,9 +160,9 @@ struct Volumes {
 }
 #[derive(Clone)]
 enum Transport {
-    Plain(Arc<Origins<HttpClient<HttpConnector, Empty<Bytes>>>>),
+    Plain(Arc<Origins<HttpClient<HttpConnector, Full<Bytes>>>>),
     Secure(
-        Arc<Origins<HttpClient<hyper_rustls::HttpsConnector<HttpConnector>, Empty<Bytes>>>>,
+        Arc<Origins<HttpClient<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>>>,
         Option<Arc<std::collections::HashSet<String>>>,
     ),
 }
@@ -165,10 +173,20 @@ impl Volumes {
         tls: Option<&Tls>,
         metrics: Option<&Metrics>,
     ) -> Self {
+        Self::configured(buffer, concurrency, tls, metrics, true)
+    }
+    fn configured(
+        buffer: usize,
+        concurrency: usize,
+        tls: Option<&Tls>,
+        metrics: Option<&Metrics>,
+        retry_unsent: bool,
+    ) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         let mut builder = HttpClient::builder(TokioExecutor::new());
         builder
+            .retry_canceled_requests(retry_unsent)
             .pool_timer(hyper_util::rt::TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(concurrency)
@@ -196,7 +214,7 @@ impl Volumes {
     }
     fn request(
         &self,
-        req: http::Request<Empty<Bytes>>,
+        req: http::Request<Full<Bytes>>,
     ) -> hyper_util::client::legacy::ResponseFuture {
         if let Some(metrics) = &self.metrics {
             metrics.volume();
@@ -218,6 +236,15 @@ pub(super) struct Grant {
     url: String,
     token: String,
 }
+impl Grant {
+    fn authorize(&self, req: http::request::Builder) -> IoResult<http::request::Builder> {
+        if self.token.is_empty() {
+            Ok(req)
+        } else {
+            authorize_volume(req, &self.token)
+        }
+    }
+}
 pub(super) struct Upload {
     pub chunk: FileChunk,
     pub auth: String,
@@ -230,7 +257,8 @@ pub(crate) struct Remote {
     pub(super) policy: ReadPolicy,
     pub filer: pool::Filer,
     pool: Option<Arc<pool::Pool>>,
-    http: reqwest::Client,
+    uploads: Volumes,
+    cipher: bool,
     small: Volumes,
     medium: Volumes,
     bulk: Volumes,
@@ -550,10 +578,10 @@ impl Remote {
         .await?;
         // Older servers can silently ignore no-replace flags. Cipher clusters
         // also require a different upload format, even for newly created files.
-        if config.cipher && (!read_only || tls.is_none()) {
+        if config.cipher && tls.is_none() {
             return Err(IoError::new(
                 ErrorKind::Unsupported,
-                "encrypted filers require TLS and read-only mode",
+                "encrypted filers require TLS",
             ));
         }
         if !read_only && !config.capabilities.iter().any(|s| s == "rename-noreplace") {
@@ -562,12 +590,6 @@ impl Remote {
                 "writable clients require rename-noreplace",
             ));
         }
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(RPC_TIMEOUT)
-            .build()
-            .map_err(IoError::other)?;
         Ok((
             Self {
                 cache: None,
@@ -575,7 +597,8 @@ impl Remote {
                 metrics: metrics.cloned(),
                 policy,
                 filer,
-                http,
+                uploads: Volumes::configured(8192, 4, tls, None, false),
+                cipher: config.cipher,
                 small: Volumes::new(8192, policy.concurrency, tls, metrics),
                 medium: Volumes::new(128 << 10, policy.concurrency.min(32), tls, metrics),
                 bulk: Volumes::new(128 << 10, policy.concurrency.min(32), tls, metrics),
@@ -1077,7 +1100,7 @@ impl Remote {
                     req = req.header("Range", format!("bytes={a}-{}", b - 1));
                 }
                 client
-                    .request(req.body(Empty::new()).map_err(IoError::other)?)
+                    .request(req.body(Full::default()).map_err(IoError::other)?)
                     .await
                     .map_err(|e| IoError::new(ErrorKind::ConnectionAborted, e))
             };
@@ -1271,21 +1294,27 @@ impl Remote {
     // filer refusal. Never clean up after an ambiguous CreateEntry.
     pub(super) async fn discard(&self, grants: impl IntoIterator<Item = Grant>) {
         let cleanup = stream::iter(grants).for_each_concurrent(4, |grant| async move {
-            let mut req = self.http.delete(grant.url);
-            if !grant.token.is_empty() {
-                req = req.bearer_auth(grant.token);
+            if let Ok(req) = grant
+                .authorize(http::Request::delete(&grant.url))
+                .and_then(|r| r.body(Full::default()).map_err(IoError::other))
+            {
+                let _ = self.uploads.request(req).await;
             }
-            let _ = req.send().await;
         });
         let _ = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
     }
 
     async fn upload(&self, path: &str, bytes: &[u8], ts: i64) -> IoResult<Upload> {
+        let (cipher_key, payload) = if self.cipher {
+            manifest::encrypt(bytes)?
+        } else {
+            (Vec::new(), bytes.to_owned())
+        };
         let a = filer_response(self.filer.clone().assign_volume(pb::AssignVolumeRequest {
             path: path.into(),
             count: 1,
             require_no_ttl: true,
-            expected_data_size: bytes.len() as u64,
+            expected_data_size: payload.len() as u64,
             ..Default::default()
         }))
         .await?;
@@ -1301,15 +1330,25 @@ impl Remote {
             .ok_or(ErrorKind::InvalidData)?;
         let chunk = FileChunk {
             file_id: a.file_id,
+            cipher_key,
             size: bytes.len() as u64,
             modified_ts_ns: ts,
             ..Default::default()
         };
+        if matches!(self.small.transport, Transport::Secure(..)) {
+            // Require both the per-file volume token and the filer's scoped
+            // assignment proof before transmitting any data.
+            tls::bearer(&a.auth)?;
+            tls::bearer(&a.assign_auth)?;
+        }
         let grant = Grant {
-            url: format!("http://{}/{}", loc.url, fid(&chunk)?),
+            url: volume_uri(&self.small, &loc.url, &fid(&chunk)?)?.to_string(),
             token: a.auth,
         };
-        if let Err(e) = self.put_part(&grant, bytes).await {
+        if let Err(e) = tokio::time::timeout(RPC_TIMEOUT, self.put_part(&grant, payload))
+            .await
+            .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
+        {
             self.discard([grant]).await;
             return Err(e);
         }
@@ -1320,40 +1359,38 @@ impl Remote {
         })
     }
 
-    async fn put_part(&self, grant: &Grant, bytes: &[u8]) -> IoResult<()> {
-        let mut req = self
-            .http
-            .post(format!("{}?fsync=true", grant.url))
+    async fn put_part(&self, grant: &Grant, bytes: Vec<u8>) -> IoResult<()> {
+        let size = bytes.len() as u64;
+        let req = grant
+            .authorize(http::Request::post(format!("{}?fsync=true", grant.url)))?
             .header("Content-Type", "application/octet-stream")
-            .body(bytes.to_owned());
-        if !grant.token.is_empty() {
-            req = req.bearer_auth(&grant.token)
-        }
-        let resp = req
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
+            .body(Full::new(Bytes::from(bytes)))
             .map_err(IoError::other)?;
+        let resp = self.uploads.request(req).await.map_err(IoError::other)?;
+        if matches!(resp.status().as_u16(), 401 | 403) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         if !resp.status().is_success() {
             return Err(IoError::other("unexpected volume upload status"));
         }
-        let mut resp = resp;
-        let mut reply = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(IoError::other)? {
-            if chunk.len() > 65536 - reply.len() {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            reply.extend_from_slice(&chunk);
-        }
-        let result = serde_json::from_slice::<serde_json::Value>(&reply)
-            .map_err(|_| ErrorKind::InvalidData)?;
-        if result["size"].as_u64() != Some(bytes.len() as u64)
-            || result["error"].as_str().is_some_and(|e| !e.is_empty())
-        {
-            return Err(IoError::other("volume rejected upload"));
-        }
-        Ok(())
+        let reply = Limited::new(resp.into_body(), 65536)
+            .collect()
+            .await
+            .map_err(|_| ErrorKind::InvalidData)?
+            .to_bytes();
+        check_upload(&reply, size)
     }
+}
+
+fn check_upload(reply: &[u8], size: u64) -> IoResult<()> {
+    let result =
+        serde_json::from_slice::<serde_json::Value>(reply).map_err(|_| ErrorKind::InvalidData)?;
+    if result["size"].as_u64() != Some(size)
+        || result.get("error").is_some_and(|e| e.as_str() != Some(""))
+    {
+        return Err(IoError::other("volume rejected upload"));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "fuzzing")]
@@ -1383,6 +1420,20 @@ pub(super) fn fuzz_input(data: &[u8]) {
 mod tests {
     use super::*;
     #[test]
+    fn require_positive_upload_receipt() {
+        check_upload(br#"{"size":3}"#, 3).unwrap();
+        check_upload(br#"{"size":3,"error":""}"#, 3).unwrap();
+        for invalid in [
+            r#"{"size":2}"#,
+            r#"{"size":3,"error":true}"#,
+            r#"{"size":3,"error":"rejected"}"#,
+            r#"{}"#,
+        ] {
+            assert!(check_upload(invalid.as_bytes(), 3).is_err());
+        }
+    }
+
+    #[test]
     #[ignore = "requires a live disposable filer"]
     fn live_discard_only_unpublished_uploads() -> IoResult<()> {
         let address = std::env::var("VFSI_SEAWEEDFS").unwrap();
@@ -1398,13 +1449,17 @@ mod tests {
         driver.run(async {
             let upload = remote.upload("/vfsi-unpublished", b"pending", 1).await?;
             let url = upload.grant.url.clone();
-            let get = || remote.http.get(&url).send();
+            let get = || {
+                remote
+                    .small
+                    .request(http::Request::get(&url).body(Full::default()).unwrap())
+            };
             let before = get().await.map_err(IoError::other)?.status();
             remote.discard([upload.grant]).await;
             assert!(before.is_success());
             assert_eq!(
                 get().await.map_err(IoError::other)?.status(),
-                reqwest::StatusCode::NOT_FOUND
+                http::StatusCode::NOT_FOUND
             );
             Ok(())
         })

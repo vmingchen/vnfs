@@ -1,4 +1,4 @@
-//! Trust material for the read-only filer and volume clients.
+//! Trust material for the filer and volume clients.
 use super::*;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tonic::transport::{Certificate, ClientTlsConfig, Identity};
@@ -9,6 +9,8 @@ use tonic::transport::{Certificate, ClientTlsConfig, Identity};
 /// certificate. No system roots, insecure mode or plaintext fallback are
 /// used. Reconnect with a new configuration to rotate credentials.
 pub struct Tls {
+    mutual: bool,
+    pub(super) writes: bool,
     pub(super) allowed: Option<Arc<std::collections::HashSet<String>>>,
     pub(super) auth: Option<tonic::metadata::AsciiMetadataValue>,
     pub(super) filer: ClientTlsConfig,
@@ -58,6 +60,25 @@ impl Tls {
         Ok(self)
     }
 
+    /// Allow authenticated writes to an explicitly scoped filer.
+    ///
+    /// Supply a mutual TLS identity, scoped filer token and nonempty volume
+    /// allowlist first. The filer must provide a signed upload grant for each
+    /// chunk. [Builder::read_only] still takes precedence.
+    pub fn with_write_access(mut self) -> IoResult<Self> {
+        if !self.mutual
+            || self.auth.is_none()
+            || self.allowed.as_ref().is_none_or(|set| set.is_empty())
+        {
+            return Err(IoError::new(
+                ErrorKind::InvalidInput,
+                "secure writes require mutual TLS, a scoped filer grant and volume endpoints",
+            ));
+        }
+        self.writes = true;
+        Ok(self)
+    }
+
     fn configure(ca: &[u8], identity: Option<(&[u8], &[u8])>) -> IoResult<Self> {
         let mut roots = rustls::RootCertStore::empty();
         for cert in CertificateDer::pem_slice_iter(ca) {
@@ -90,6 +111,8 @@ impl Tls {
             client.with_no_client_auth()
         };
         Ok(Self {
+            mutual: identity.is_some(),
+            writes: false,
             filer,
             volume,
             allowed: None,

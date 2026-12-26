@@ -1,7 +1,8 @@
 //! Direct synchronous access to a SeaweedFS filer and its volume servers.
 //! Use [SeaweedFs::builder] and import [VfsiExt] for batched calls.
 //! For verified read-only connections use [Builder::tls] with [Tls::mutual].
-//! TLS read-only clients can read native encrypted chunks. S3 server-side
+//! TLS clients support native encrypted chunks. Experimental authenticated
+//! writes require [Tls::with_write_access]. S3 server-side
 //! encryption is unsupported.
 //! This experimental backend targets trusted Linux clusters. See the README
 //! for the supported storage formats and consistency limitations.
@@ -188,8 +189,9 @@ impl Builder {
         self.root = path.as_ref().to_owned();
         self
     }
-    /// Verify the filer over TLS and require HTTPS for all volume reads.
-    /// Requires [Self::read_only]. The default uses plaintext on both transports.
+    /// Verify the filer over TLS and require HTTPS for all volume transfers.
+    /// Use [Self::read_only] or explicitly enable [Tls::with_write_access].
+    /// The default uses plaintext on both transports.
     pub fn tls(mut self, config: Tls) -> Self {
         self.tls = Some(config);
         self

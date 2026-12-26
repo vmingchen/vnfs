@@ -60,10 +60,12 @@ impl Remote {
         tls: Option<&Tls>,
         metrics: Option<&Metrics>,
     ) -> IoResult<Self> {
-        if tls.is_some() && !read_only {
+        if tls.is_some_and(|t| !t.writes || t.allowed.as_ref().is_none_or(|a| a.is_empty()))
+            && !read_only
+        {
             return Err(IoError::new(
                 ErrorKind::InvalidInput,
-                "TLS currently requires read_only",
+                "TLS requires read_only or explicit write access",
             ));
         }
         if fallbacks.len() > 7 || (!fallbacks.is_empty() && !read_only) {

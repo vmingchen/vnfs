@@ -210,5 +210,5 @@ of warmed baseline. Continue monitoring after promotion.
 ## O — Keep writes separate
 
 Follow the companion `test/vfsi/DURABILITY.md` only in isolated disposable
-staging. Writes over authenticated TLS and production tree builds remain
-blocked. A passing read rollout cannot authorize writes.
+staging. Test scoped uploads and native encryption separately with the
+companion TLS fixture. Production writes and tree builds remain blocked. A passing read rollout cannot authorize writes.

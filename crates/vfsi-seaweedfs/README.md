@@ -125,7 +125,7 @@ are unsupported. The write limits below also apply to streamed files.
 
 ### Encrypted transport
 
-A read-only client can require TLS on every filer and volume request.
+Require TLS on every filer and volume request.
 For standard SeaweedFS gRPC servers use a CA bundle and client identity.
 The certificate must also be accepted by the volume servers.
 
@@ -146,7 +146,7 @@ The client validates the names or IPs used to reach each filer and
 each advertised volume. Configure those certificate subject alternative
 names before deployment. Each endpoint must accept the same trust bundle.
 A TLS failure never triggers plaintext fallback. Reconnect to load new
-credentials. Only the read-only client supports TLS in this version.
+credentials. TLS clients require explicit write opt-in.
 
 For a filer requiring a scoped JWT, pass
 `tls.with_filer_token(token.trim())?` to `Builder::tls`. Provide a raw
@@ -163,6 +163,23 @@ trusts the filer to select endpoints. Limit network egress separately
 and use trusted DNS. Addresses must be host:port pairs, with brackets
 around IPv6 literals. Use decimal ports from 1 to 65535 without leading
 zeros. Filer and volume tokens are limited to 8192 visible ASCII bytes.
+
+### Experimental authenticated writes
+
+For a disposable write test, configure `Tls::mutual` with a separate
+write-scoped filer token and an explicit volume allowlist, then call
+`tls.with_write_access()?` before passing it to the builder. Omit
+`.read_only()` only for this writer. Use a single filer with
+`rename-noreplace`, enforced scoped RPCs and signed volume uploads
+(`jwt.signing.key`). Each upload needs both a volume token and an
+assignment proof. The server must enforce permissions for metadata
+operations too. The client cannot verify the scope of its own token.
+
+Uploads and best-effort orphan cleanup use HTTPS without redirects.
+Use `replace` for atomic publication. A normal `write` may create or
+truncate a file before the first upload fails. See the mutation limits
+below before testing ambiguous failures. Keep the
+read-only pilot and Python adapter on separate read credentials.
 
 ### Enforcing read-only access
 
@@ -184,9 +201,13 @@ Discard open handles and cached data when revoking a grant.
 
 ### Encrypted storage
 
-With TLS and read-only mode the client can read SeaweedFS files written
-with `-filer.encryptVolumeData`. The filer supplies the AES-256-GCM keys
-for individual chunks. A range read fetches and authenticates the entire
+With TLS the client can read SeaweedFS files written with
+`-filer.encryptVolumeData`. Writers check the filer's encryption setting at
+connection time. When enabled, each uploaded chunk uses a fresh AES-256-GCM
+key and random nonce. The volume receives encrypted data and the filer
+stores the key in the chunk metadata. Protect that metadata and backups.
+Reopen clients after changing cluster settings. Existing chunks reused by a
+partial write keep their original format. A range read fetches and authenticates the entire
 encrypted chunk before decompressing or returning bytes. A failed
 authentication never returns partial data. Encrypted input buffers share a process-wide budget
 sized for two maximum-size chunks. The 64 MiB data and 1 MiB manifest

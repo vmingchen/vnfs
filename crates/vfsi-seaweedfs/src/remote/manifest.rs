@@ -70,6 +70,28 @@ fn checked_children(
 
 // Authenticate the complete needle before exposing even a one-byte range.
 // SeaweedFS util.Encrypt prepends a 12-byte nonce and appends the GCM tag.
+// Native SeaweedFS format from weed/util/cipher.go. The key goes only to
+// the authenticated filer. The volume receives nonce || ciphertext || tag.
+pub(super) fn encrypt(plain: &[u8]) -> IoResult<(Vec<u8>, Vec<u8>)> {
+    use aws_lc_rs::{
+        aead::{AES_256_GCM, Aad, RandomizedNonceKey},
+        rand::{SecureRandom, SystemRandom},
+    };
+    let mut key = vec![0; 32];
+    let mut wire = Vec::with_capacity(12 + plain.len() + AES_256_GCM.tag_len());
+    wire.extend_from_slice(&[0; 12]);
+    wire.extend_from_slice(plain);
+    let failure = |_| IoError::other("could not encrypt SeaweedFS chunk");
+    SystemRandom::new().fill(&mut key).map_err(failure)?;
+    let (nonce, tag) = RandomizedNonceKey::new(&AES_256_GCM, &key)
+        .map_err(failure)?
+        .seal_in_place_separate_tag(Aad::empty(), &mut wire[12..])
+        .map_err(failure)?;
+    wire[..12].copy_from_slice(nonce.as_ref());
+    wire.extend_from_slice(tag.as_ref());
+    Ok((key, wire))
+}
+
 fn decrypt(data: &mut Vec<u8>, key: &[u8]) -> IoResult<()> {
     use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
     let nonce = Nonce::try_assume_unique_for_key(data.get(..12).ok_or(ErrorKind::InvalidData)?)
@@ -105,7 +127,7 @@ pub(super) async fn fetch(
         token,
         chunk.is_compressed && chunk.cipher_key.is_empty(),
     )?;
-    let response = client.request(req.body(Empty::new()).map_err(IoError::other)?);
+    let response = client.request(req.body(Full::default()).map_err(IoError::other)?);
     collect(
         async {
             response
@@ -357,6 +379,17 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fresh_upload_keys() {
+        let plain = b"fixture";
+        let (key, mut wire) = encrypt(plain).unwrap();
+        let (other, second) = encrypt(plain).unwrap();
+        assert_ne!(wire, second);
+        assert!(key != other);
+        assert_eq!(wire.len(), plain.len() + 28);
+        decrypt(&mut wire, &key).unwrap();
+        assert_eq!(wire, plain);
+    }
     #[test]
     fn authenticate_before_decoding() {
         use aws_lc_rs::aead::{AES_256_GCM, Aad, RandomizedNonceKey};
