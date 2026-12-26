@@ -51,10 +51,13 @@ its contents.
 Whole-file `cat_file` reads (normalized start zero, no end) retain the native
 read-to-EOF fast path, which enforces the allocation budget while reading.
 
-Transactional writes require both a native creation-permissions API and a backend
-with POSIX permission support. Unsupported backends, including current SMB,
-reject transactional writes before allocating a spool or creating staging files;
-ordinary I/O remains supported. A method signature alone is not a capability.
+Transactions that stage files on the remote filesystem require native
+private-file creation and POSIX permissions. The current SMB backend rejects
+transactional writes before staging begins. Ordinary SMB I/O remains supported.
+
+The experimental SeaweedFS adapter stages each file locally (up to 64 MiB)
+and publishes it conditionally against the destination snapshot. Each file
+commits independently.
 
 ## Independent native I/O outcomes
 

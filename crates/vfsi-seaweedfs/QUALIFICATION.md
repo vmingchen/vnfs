@@ -217,7 +217,11 @@ staging. Require paired Rust and Python read probes and a persistent
 writer in the fault campaign. Run the authenticated Python endurance
 sequence with native encryption, the separate Rust durability sequence,
 and the interruption and orphan checks. Preserve ambiguous outcomes and
-operator-assisted recoveries separately from automatic successes.
+operator-assisted recoveries separately from automatic successes. In the
+writer's receipt, `unknown` includes both lost publication replies and
+acknowledged publications whose resulting object could not be verified.
+The `refresh_errors` count identifies the latter subset. Never infer rejection
+from `committed=false` alone.
 
 For shared SQLite staging, record the locking configuration and verify that
 all filers loaded the same nonzero store ID before the sparse-file probe.

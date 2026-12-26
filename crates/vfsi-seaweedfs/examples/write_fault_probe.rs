@@ -48,12 +48,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "attempt" => (),
             _ => return Err("unexpected successful write or invalid command".into()),
         }
+        let (unknown, refresh_errors) = publication_failures(&before, &after);
         println!(
             "{}",
             serde_json::json!({
                 "sequence": n, "committed": result.is_ok(), "uploads": uploads,
                 "publications": publishes,
-                "unknown": after.publication_unknown - before.publication_unknown,
+                "unknown": unknown,
+                "refresh_errors": refresh_errors,
                 "cleanup": after.discard_confirmed - before.discard_confirmed,
             })
         );
@@ -61,4 +63,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     fs.vclose([file])?;
     Ok(())
+}
+
+// Preserve the fixture's aggregate unknown outcome count. An acknowledged
+// publication with an unverifiable result is unsafe to replay too.
+#[cfg(target_os = "linux")]
+fn publication_failures(
+    before: &vfsi_seaweedfs::Snapshot,
+    after: &vfsi_seaweedfs::Snapshot,
+) -> (u64, u64) {
+    let refresh = after.publication_refresh_errors - before.publication_refresh_errors;
+    (
+        after.publication_unknown - before.publication_unknown + refresh,
+        refresh,
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn distinguish_refresh_failure_from_missing_reply_per_command() {
+    let mut before = vfsi_seaweedfs::Snapshot::default();
+    before.publication_unknown = 3;
+    before.publication_refresh_errors = 2;
+    let mut after = before;
+    assert_eq!(publication_failures(&before, &after), (0, 0));
+    after.publication_refresh_errors += 1;
+    assert_eq!(publication_failures(&before, &after), (1, 1));
+    after = before;
+    after.publication_unknown += 1;
+    assert_eq!(publication_failures(&before, &after), (1, 0));
 }
