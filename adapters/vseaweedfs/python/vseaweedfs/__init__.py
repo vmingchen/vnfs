@@ -65,7 +65,8 @@ class SeaweedFileSystem(VfsiFileSystem):
         cache_ttl=0.0,
         watch_metadata=False,
         request_timeout=30,
-        concurrency=64,
+        concurrency=16,
+        max_refreshes=1,
         **kwargs,
     ):
         if not hasattr(VfsiFileSystem, "_backend_options"):
@@ -109,9 +110,12 @@ class SeaweedFileSystem(VfsiFileSystem):
         self._cache_scope = uuid.uuid4().hex
         if type(concurrency) is not int or not 1 <= concurrency <= 64:
             raise ValueError("concurrency must be an integer between 1 and 64")
+        if type(max_refreshes) is not int or not 0 <= max_refreshes <= 4:
+            raise ValueError("max_refreshes must be an integer between 0 and 4")
         self._backend_options = _Options(
             {
                 "concurrency": concurrency,
+                "max_refreshes": max_refreshes,
                 "root": root or "/",
                 "ca_file": path(ca_file),
                 "cert_file": path(cert_file),

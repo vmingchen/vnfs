@@ -217,7 +217,7 @@ The client does not provide snapshot isolation across pages.
 
 Use `Builder::read_policy` to bound work for each file and metadata request.
 The defaults allow 90 seconds for one data read including refresh, 30 seconds
-per metadata operation (including setup per endpoint), one refresh after 20 ms, up to 64 concurrent data
+per metadata operation (including setup per endpoint), one refresh after 20 ms, up to 16 concurrent data
 requests per batch and 64 MiB per read. A file timeout starts after its
 initial lookup when the read starts executing. Queuing and later batches
 take additional time. The limits do not bound the sum of all returned bytes.
@@ -278,8 +278,13 @@ be visible when their parent entry is missing.
 
 Transport connections are reused independently of the optional cache.
 The synchronous client can move between OS threads. Small requests run
-on the calling thread. A batch of reads up to 8 KiB each allows 64
-concurrent requests. Larger batches allow 32. At concurrency up to eight, batched reads over 64 KiB
+on the calling thread. A batch defaults to 16 concurrent requests. Raise
+`ReadPolicy::concurrency` for high-latency links after measuring memory
+and throughput. Small reads up to 8 KiB allow 64 requests, larger reads
+allow 32. Each of the small, medium and bulk HTTP pools retains the eight
+most recently used volume endpoints, with at most one transfer window of
+idle connections per endpoint. Idle sockets expire after ten seconds when
+the runtime is polled. Active requests can finish after pool eviction. At concurrency up to eight, batched reads over 64 KiB
 through 128 KiB use a larger HTTP buffer on the caller's runtime.
 Wider batches over 64 KiB and larger reads use separate volume connections on two shared workers
 when available.

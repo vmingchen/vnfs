@@ -34,7 +34,7 @@ def check(launcher, reader):
         )
     if thp_enabled() != original:
         raise RuntimeError("parent policy changed")
-    for flags, expected in (([], 64), (["--concurrency", "16"], 16)):
+    for flags, expected in (([], 16), (["--concurrency", "64"], 64)):
         result = subprocess.run(
             [launcher, reader, *flags],
             input='{}\n{"action":"close"}\n',

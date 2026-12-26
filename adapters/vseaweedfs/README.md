@@ -48,7 +48,9 @@ data for an open file. See the [Rust backend](../../crates/vfsi-seaweedfs)
 for the supported storage layouts and consistency limits.
 
 Use `concurrency=16` to limit simultaneous volume reads per batch on
-memory-constrained workers. The default is 64. Sample `fs.read_metrics()`
+memory-constrained workers. The default is 16, with a maximum of 64.
+Set `max_refreshes` from 0 to 4 to bound extra route lookups per failed
+file read. The default is one. Zero still allows alternate known replicas. Sample `fs.read_metrics()`
 before and after a batch to track filer and volume calls, retries, failovers,
 returned bytes and cache hits. Counters include all sessions in the filesystem
 pool and restart in child processes. `cache_bytes` is current usage.

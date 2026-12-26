@@ -55,6 +55,10 @@ identities unless independently proven. Use uncached reads for strict freshness.
 
 Full M requires 300, 600 and 1,200 seconds in order on one frozen candidate.
 The weekly workflow runs M1 and a separate 600-second Python smoke check.
+For loopback mTLS with real expiry and replacement on every reader, see
+`test/vfsi/secure_stage.py` in the companion checkout. This still requires
+deployment-specific validation of isolation and authorization.
+
 A companion credential rotation on a separate endpoint exercises the session
 contract in isolation. It cannot establish that workers on another endpoint
 rotated their own credentials.
@@ -97,7 +101,7 @@ throughput and absolute RSS as well as growth before adopting the profile.
 Allocator settings alone don't limit the live volume connections. A burst
 of requests during recovery can leave idle HTTP sockets and their buffers
 on several replicas. The local profile bounds the Rust transfer window to
-16 instead of the default 64. This limits concurrent reads in a batch,
+16, now the default for Rust and Python. This limits concurrent reads in a batch,
 not the number of idle sockets across all endpoints. Test the tradeoff
 on your network, since smaller windows can reduce throughput at high RTT.
 

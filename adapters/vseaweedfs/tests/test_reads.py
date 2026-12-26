@@ -21,6 +21,9 @@ def expected(index):
 
 
 def test_invalid_arguments():
+    for invalid in (-1, 5, False, 2.0):
+        with pytest.raises(ValueError, match="max_refreshes"):
+            SeaweedFileSystem("127.0.0.1:1", max_refreshes=invalid)
     for invalid in (0, 65, True, 1.5, "2"):
         with pytest.raises(ValueError, match="concurrency"):
             SeaweedFileSystem("127.0.0.1:1", concurrency=invalid)

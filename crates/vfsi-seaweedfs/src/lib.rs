@@ -81,7 +81,7 @@ pub struct ReadPolicy {
     pub max_refreshes: u8,
     /// Delay before the first refresh, at most 30 s. Doubles for each subsequent attempt.
     pub backoff: std::time::Duration,
-    /// Maximum concurrent data requests in a batch, from 1 to 64.
+    /// Maximum concurrent data requests in a batch, from 1 to 64. Defaults to 16.
     pub concurrency: usize,
     /// Maximum bytes returned per read, from 1 to 64 MiB.
     pub max_bytes: usize,
@@ -93,7 +93,7 @@ impl Default for ReadPolicy {
             metadata_timeout: std::time::Duration::from_secs(30),
             max_refreshes: 1,
             backoff: std::time::Duration::from_millis(20),
-            concurrency: 64,
+            concurrency: 16,
             max_bytes: remote::MAX_READ,
         }
     }

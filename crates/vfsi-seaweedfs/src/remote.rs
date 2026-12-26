@@ -2,7 +2,9 @@ use super::*;
 mod endpoint;
 mod manifest;
 pub(super) use endpoint::valid_endpoint;
+mod origins;
 mod pool;
+use origins::Origins;
 mod watch;
 use futures_util::{StreamExt, stream};
 use http_body_util::{BodyExt, Empty};
@@ -150,20 +152,26 @@ struct Volumes {
 }
 #[derive(Clone)]
 enum Transport {
-    Plain(HttpClient<HttpConnector, Empty<Bytes>>),
+    Plain(Arc<Origins<HttpClient<HttpConnector, Empty<Bytes>>>>),
     Secure(
-        HttpClient<hyper_rustls::HttpsConnector<HttpConnector>, Empty<Bytes>>,
+        Arc<Origins<HttpClient<hyper_rustls::HttpsConnector<HttpConnector>, Empty<Bytes>>>>,
         Option<Arc<std::collections::HashSet<String>>>,
     ),
 }
 impl Volumes {
-    fn new(buffer: usize, tls: Option<&Tls>, metrics: Option<&Metrics>) -> Self {
+    fn new(
+        buffer: usize,
+        concurrency: usize,
+        tls: Option<&Tls>,
+        metrics: Option<&Metrics>,
+    ) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         let mut builder = HttpClient::builder(TokioExecutor::new());
         builder
             .pool_timer(hyper_util::rt::TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_idle_timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(concurrency)
             .http1_read_buf_exact_size(buffer);
         let transport = if let Some(tls) = tls {
             connector.enforce_http(false);
@@ -172,9 +180,14 @@ impl Volumes {
                 .https_only()
                 .enable_http1()
                 .wrap_connector(connector);
-            Transport::Secure(builder.build(https), tls.allowed.clone())
+            Transport::Secure(
+                Arc::new(Origins::new(move || builder.build(https.clone()))),
+                tls.allowed.clone(),
+            )
         } else {
-            Transport::Plain(builder.build(connector))
+            Transport::Plain(Arc::new(Origins::new(move || {
+                builder.build(connector.clone())
+            })))
         };
         Self {
             transport,
@@ -188,15 +201,16 @@ impl Volumes {
         if let Some(metrics) = &self.metrics {
             metrics.volume();
         }
+        let authority = req.uri().authority().expect("validated volume authority");
         match &self.transport {
-            Transport::Plain(client) => client.request(req),
-            Transport::Secure(client, _) => client.request(req),
+            Transport::Plain(client) => client.get(authority).request(req),
+            Transport::Secure(client, _) => client.get(authority).request(req),
         }
     }
 }
 #[cfg(test)]
 fn volumes(buffer: usize) -> Volumes {
-    Volumes::new(buffer, None, None)
+    Volumes::new(buffer, 16, None, None)
 }
 
 // Never derive Debug here. A grant can include a write credential.
@@ -506,6 +520,7 @@ impl Remote {
     async fn single(
         address: &str,
         read_only: bool,
+        policy: ReadPolicy,
         tls: Option<&Tls>,
         metrics: Option<&Metrics>,
     ) -> IoResult<(Self, pb::GetFilerConfigurationResponse)> {
@@ -558,12 +573,12 @@ impl Remote {
                 cache: None,
                 pool: None,
                 metrics: metrics.cloned(),
-                policy: ReadPolicy::default(),
+                policy,
                 filer,
                 http,
-                small: Volumes::new(8192, tls, metrics),
-                medium: Volumes::new(128 << 10, tls, metrics),
-                bulk: Volumes::new(128 << 10, tls, metrics),
+                small: Volumes::new(8192, policy.concurrency, tls, metrics),
+                medium: Volumes::new(128 << 10, policy.concurrency.min(32), tls, metrics),
+                bulk: Volumes::new(128 << 10, policy.concurrency.min(32), tls, metrics),
             },
             config,
         ))

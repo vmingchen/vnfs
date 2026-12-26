@@ -60,6 +60,7 @@ impl SeaweedMetrics {
 pub(super) struct Options {
     metrics: Py<SeaweedMetrics>,
     concurrency: usize,
+    max_refreshes: u8,
     root: String,
     ca_file: Option<PathBuf>,
     cert_file: Option<PathBuf>,
@@ -94,6 +95,7 @@ impl Options {
                 timeout,
                 metadata_timeout: timeout,
                 concurrency: self.concurrency,
+                max_refreshes: self.max_refreshes,
                 ..Default::default()
             });
         for address in self.fallback_filers {
