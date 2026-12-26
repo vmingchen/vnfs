@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: vfsi/vfsi-infra-seaweedfs
-          ref: 4a75109e610c180ecad0ec00637111796c85a8c2
+          ref: eb8112810b6000a36724a7bbb91392785cd5c91d
           path: seaweed
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -69,6 +69,7 @@ jobs:
           echo "VFSI_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
       - name: Build and pin one server for every fixture
         run: |
+          python3 -B -m unittest discover -s crates/vfsi-seaweedfs/qualification
           python3 -B crates/vfsi-seaweedfs/qualification/support.py crates/vfsi-seaweedfs/qualification/matrix.json > "$RUNNER_TEMP/support.json"
           source=seaweed
           if [[ "${{ matrix.server }}" == stock459 ]]; then source=release459; fi
@@ -94,7 +95,7 @@ jobs:
           python -B test/vfsi/tls_fixture.py
           python -B test/vfsi/differential.py --no-fuse --seed 1729
           if [[ $(date -u +%u) == 7 ]]; then echo 'WEEKLY=1' >> "$GITHUB_ENV"; fi
-      - name: Weekly stress and 10-minute soak
+      - name: Weekly stress, M1 and 10-minute smoke
         if: env.WEEKLY == '1' || inputs.stress
         working-directory: seaweed
         run: |
@@ -102,7 +103,7 @@ jobs:
           for seed in 71 241 931; do
             python -B test/vfsi/differential.py --no-fuse --seed "$seed" --random-files 64
           done
-          VFSI_SOAK_SECONDS=600 test/vfsi/run.sh > "$RUNNER_TEMP/soak.csv" 2> "$RUNNER_TEMP/soak.log"
+          VFSI_M1_OUTPUT="$RUNNER_TEMP/endurance" VFSI_SOAK_SECONDS=600 test/vfsi/run.sh > "$RUNNER_TEMP/soak.csv" 2> "$RUNNER_TEMP/soak.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
