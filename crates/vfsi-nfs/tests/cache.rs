@@ -190,3 +190,105 @@ fn whole_path_fast_path_has_identical_compounds() {
     }
     eprintln!("whole complete {baseline:?}");
 }
+
+#[test]
+#[ignore = "needs a private vnfs-test-server export and its local path"]
+fn raw_session_path_mutations_evict_aliases() {
+    use vfsi_nfs::nfs::cache::Session;
+    use vfsi_sync::backend::{HandleBackend, VectorBackend};
+    use vfsi_sync::{ExtentPair, ReadOp};
+    let server = std::env::var("VFSI_NFS_SERVER").unwrap();
+    let dir = std::path::PathBuf::from(std::env::var_os("VFSI_CACHE_EXPORT").unwrap());
+    for minor in [1, 2] {
+        let temp = tempfile::tempdir().unwrap();
+        let session = Session::new(
+            Cache::builder()
+                .consistency(Consistency::CloseToOpen)
+                .directory(temp.path().join("cache"))
+                .allow_tmpfs_for_tests()
+                .max_disk_bytes(1 << 20)
+                .nfs_engine()
+                .unwrap(),
+        );
+        let mut raw = NfsVecFs::connect_minor(&server, minor).unwrap();
+        raw.attach_cache(session.engine.clone());
+        let folder = tempfile::tempdir_in(&dir).unwrap();
+        let base = folder.path().strip_prefix(&dir).unwrap();
+        let source = base.join("empty");
+        std::fs::write(dir.join(&source), []).unwrap();
+        for action in ["scalar", "vector", "copy", "counts", "adb"] {
+            let path = base.join(action);
+            let alias = path.with_extension("alias");
+            std::fs::write(dir.join(&path), [1; 4096]).unwrap();
+            std::fs::hard_link(dir.join(&path), dir.join(&alias)).unwrap();
+            let file = raw.open_raw_impl(&path, libc::O_RDONLY, 0).unwrap();
+            let ops = [ReadOp::at(file.clone(), 0, 4096)];
+            session
+                .prepare(
+                    &mut raw,
+                    std::slice::from_ref(&file),
+                    &[libc::O_RDONLY],
+                    false,
+                )
+                .unwrap()();
+            let read = |raw: &mut NfsVecFs| {
+                session
+                    .read(&ops, 4096, |miss| raw.vread_impl(miss))
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .unwrap()
+                    .data
+            };
+            assert_eq!(read(&mut raw), [1; 4096]);
+            let hits = session.engine.stats().hits;
+            assert_eq!(read(&mut raw), [1; 4096]);
+            assert_eq!(session.engine.stats().hits, hits + 1);
+            let flags = libc::O_WRONLY | libc::O_TRUNC;
+            let pairs = [ExtentPair::from_os_paths(&source, 0, &alias, 0, None)];
+            match action {
+                "scalar" => {
+                    let f = raw.open_raw_impl(&alias, flags, 0).unwrap();
+                    raw.close_impl(&f).unwrap();
+                }
+                "vector" => {
+                    let f = raw
+                        .vopen_raw_impl(&[&alias], &[flags], &[0])
+                        .unwrap()
+                        .pop()
+                        .unwrap()
+                        .unwrap();
+                    raw.close_impl(&f).unwrap();
+                }
+                "copy" => raw.vcopy_data_impl(&pairs).unwrap().pop().unwrap().unwrap(),
+                "counts" => assert_eq!(
+                    raw.copy_data_with_counts(&pairs)
+                        .unwrap()
+                        .pop()
+                        .unwrap()
+                        .unwrap(),
+                    0
+                ),
+                _ => {
+                    raw.vwrite_adb_impl(&[vfsi_sync::Adb::blocknum_only(
+                        alias.to_str().unwrap(),
+                        0,
+                        8,
+                        1,
+                        0,
+                        7,
+                    )])
+                    .unwrap();
+                }
+            }
+            let expected = std::fs::read(dir.join(&path)).unwrap();
+            assert_ne!(expected, [1; 4096]);
+            assert!(
+                read(&mut raw) == expected,
+                "{action} left stale cache bytes"
+            );
+            raw.close_impl(&file).unwrap();
+            session.forget([file.fd().unwrap()]);
+        }
+    }
+}

@@ -921,16 +921,21 @@ def _complete_callback(callback, size):
 @contextmanager
 def _child_callback(callback, path1, path2):
     """Let progress hooks observe failures without turning them into success."""
-    with callback.branched(path1, path2) as child:
-        try:
-            yield child
-        except BaseException as error:
-            failure = error
-            raise
-        else:
-            return
-    # The callback's __exit__ suppressed an interrupted operation.
-    raise failure
+    failure = None
+    try:
+        with callback.branched(path1, path2) as child:
+            try:
+                yield child
+            except BaseException as error:
+                failure = error
+                raise
+    except BaseException as cleanup:
+        if failure is not None and cleanup is not failure:
+            raise failure from cleanup
+        raise
+    # A callback may also suppress the transfer error by returning true.
+    if failure is not None:
+        raise failure
 
 
 def _complete_child(callback, path1, path2, size):

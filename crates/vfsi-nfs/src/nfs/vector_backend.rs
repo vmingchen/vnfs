@@ -82,6 +82,27 @@ struct CapturedObject {
 }
 
 impl NfsVecFs {
+    /// Raw cache attachments lack the decorator's mutation guards. Resolve
+    /// against the entire batch, including partial and uncertain outcomes.
+    pub(super) fn with_raw_path_batch<T>(
+        &mut self,
+        _mutates: impl FnOnce() -> bool,
+        operation: impl FnOnce(&mut Self) -> vfsi_core::EachResult<T>,
+    ) -> vfsi_core::EachResult<T> {
+        #[cfg(all(target_os = "linux", feature = "cache"))]
+        let guard = self
+            .cache
+            .as_ref()
+            .filter(|c| c.raw && _mutates())
+            .map(|c| c.engine.fence(None));
+        let result = operation(self);
+        #[cfg(all(target_os = "linux", feature = "cache"))]
+        if let Some(guard) = guard {
+            guard.finish(&result);
+        }
+        result
+    }
+
     pub(super) fn object_fh(&self, h: &vfsi_core::FsObjHandle) -> IoResult<NfsFh> {
         h.backend_ref::<CapturedObject>()
             .filter(|p| p.owner == self.dir_owner)
@@ -1177,13 +1198,22 @@ impl VectorBackend for NfsVecFs {
     }
 
     fn vcopy_data_impl(&mut self, pairs: &[ExtentPair]) -> vfsi_core::EachResult<()> {
-        self.copy_data_client_side(pairs, false, super::copy::CopyAliasPolicy::AllowSafeExtents)
-            .map(|results| {
-                results
-                    .into_iter()
-                    .map(|result| result.map(|_| ()))
-                    .collect()
-            })
+        self.with_raw_path_batch(
+            || !pairs.is_empty(),
+            |client| {
+                client.copy_data_client_side(
+                    pairs,
+                    false,
+                    super::copy::CopyAliasPolicy::AllowSafeExtents,
+                )
+            },
+        )
+        .map(|results| {
+            results
+                .into_iter()
+                .map(|result| result.map(|_| ()))
+                .collect()
+        })
     }
 
     fn vcopy_impl(
@@ -1571,6 +1601,8 @@ impl VectorBackend for NfsVecFs {
                 self.nfs
                     .open_path(&dirfh, name, OPEN4_SHARE_ACCESS_WRITE, create)
             })?;
+            #[cfg(all(target_os = "linux", feature = "cache"))]
+            let guard = self.fence_raw_paths();
             let mut written = 0usize;
             let mut failed: Option<std::io::Error> = None;
             for (block_number, number_offset, pattern_offset) in layout {
@@ -1609,6 +1641,15 @@ impl VectorBackend for NfsVecFs {
                 written += 1;
             }
             let _ = self.nfs.close_temporary_path(&fh, &sid);
+            #[cfg(all(target_os = "linux", feature = "cache"))]
+            if let Some(guard) = guard {
+                guard.resolve(
+                    true,
+                    failed
+                        .as_ref()
+                        .is_some_and(crate::client::uncertain_completion),
+                );
+            }
             if let Some(e) = failed {
                 return Err(e);
             }

@@ -21,6 +21,15 @@ impl NfsVecFs {
         self.cache = Some(Attachment { engine, raw: true });
     }
 
+    // A path mutation can reach an admitted reader through a hard link.
+    // Before the operation we have no reliable destination object identity.
+    pub(super) fn fence_raw_paths(&self) -> Option<vfsi_cache::integration::Mutation> {
+        self.cache
+            .as_ref()
+            .filter(|c| c.raw)
+            .map(|c| c.engine.fence(None))
+    }
+
     pub(super) fn fence_raw<'a>(
         &mut self,
         targets: impl Iterator<Item = &'a FileOperand>,

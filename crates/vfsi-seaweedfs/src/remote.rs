@@ -634,7 +634,7 @@ impl Remote {
     // matches. Gaps, filtered entries, access restrictions and mixed paths
     // must retain exact per-item lookup semantics.
     async fn resolve_group(&self, paths: &[String], usage: Use) -> IoResult<Vec<IoResult<Object>>> {
-        if usage == Use::Attrs
+        if matches!(usage, Use::Attrs | Use::UncachedAttrs)
             && let Some((dir, first)) = sibling_run(paths)
             && let Ok(rows) = self
                 .scan(dir, first.to_owned(), Some(paths), paths.len() as u32)

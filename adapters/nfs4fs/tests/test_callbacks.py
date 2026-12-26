@@ -457,3 +457,37 @@ def test_invalid_write_count_never_reports_completion(dummy_fs, monkeypatch, wri
         dummy_fs._write_batch(["/a"], [b"data"], callback=callback)
     assert caught.value.failure_state == "unknown"
     assert callback.value == 0
+
+
+@pytest.mark.parametrize("operation", ["create", "put"])
+def test_child_cleanup_preserves_mutation_failure(
+    dummy_fs, tmp_path, monkeypatch, operation
+):
+    cause = OSError(errno.EIO, "interrupted")
+    cause.failure_state = "unknown"
+    cause.bytes_written = 1
+    cleanup = RuntimeError("callback cleanup failed")
+
+    class Child(Callback):
+        def __exit__(self, *args):
+            raise cleanup
+
+    class Parent(Callback):
+        def branched(self, *args, **kwargs):
+            return Child()
+
+    def fail(*args, **kwargs):
+        raise cause
+
+    monkeypatch.setattr(dummy_fs._client, "pwrite", fail)
+    with pytest.raises(OSError) as caught:
+        if operation == "create":
+            dummy_fs.pipe({"/dest": b"abc"}, mode="create", callback=Parent())
+        else:
+            local = tmp_path / "data"
+            local.write_bytes(b"abc")
+            dummy_fs.max_batch_bytes = 2
+            dummy_fs.put(str(local), "/dest", callback=Parent())
+    assert caught.value.failure_state == "unknown"
+    assert caught.value.bytes_written == 1
+    assert caught.value.__cause__ is cleanup

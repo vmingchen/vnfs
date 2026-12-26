@@ -45,6 +45,7 @@ pub(super) enum Use {
     Fresh,
     ReadOnlyOpen,
     Attrs,
+    UncachedAttrs,
     Read,
 }
 

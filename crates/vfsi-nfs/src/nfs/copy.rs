@@ -577,12 +577,17 @@ impl NfsVecFs {
         };
         // TreeBuilder supplies independent paths. Wider batches amortize OPEN,
         // COPY and CLOSE while bounding the number of simultaneous owners.
-        Ok(copy_extent_batches(pairs, 32, |batch| {
-            self.copy_extents_server_side(batch, true, destination)
-        })
-        .into_iter()
-        .map(|r| r.map(|_| ()))
-        .collect())
+        self.with_raw_path_batch(
+            || !pairs.is_empty(),
+            |client| {
+                Ok(copy_extent_batches(pairs, 32, |batch| {
+                    client.copy_extents_server_side(batch, true, destination)
+                })
+                .into_iter()
+                .map(|r| r.map(|_| ()))
+                .collect())
+            },
+        )
     }
 
     fn copy_extents_server_side(
@@ -1152,24 +1157,29 @@ impl NfsVecFs {
         follow_source_symlinks: bool,
     ) -> vfsi_core::EachResult<u64> {
         self.ensure_writable(pairs.len())?;
-        Ok(copy_extent_batches(pairs, 8, |batch| {
-            if self.server_copy_enabled {
-                self.copy_extents_server_side(
-                    batch,
-                    !follow_source_symlinks,
-                    Destination::OpenOrCreate,
-                )
-            } else {
-                copy_slots(
-                    self.copy_data_client_side(
-                        batch,
-                        !follow_source_symlinks,
-                        CopyAliasPolicy::Reject,
-                    ),
-                    batch.len(),
-                )
-            }
-        }))
+        self.with_raw_path_batch(
+            || !pairs.is_empty(),
+            |client| {
+                Ok(copy_extent_batches(pairs, 8, |batch| {
+                    if client.server_copy_enabled {
+                        client.copy_extents_server_side(
+                            batch,
+                            !follow_source_symlinks,
+                            Destination::OpenOrCreate,
+                        )
+                    } else {
+                        copy_slots(
+                            client.copy_data_client_side(
+                                batch,
+                                !follow_source_symlinks,
+                                CopyAliasPolicy::Reject,
+                            ),
+                            batch.len(),
+                        )
+                    }
+                }))
+            },
+        )
     }
 }
 

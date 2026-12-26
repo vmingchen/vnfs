@@ -406,9 +406,22 @@ impl HandleBackend for NfsVecFs {
             // A successful guarded or exclusive create starts empty. A later
             // size change could discard a concurrent writer's first bytes.
             if !created && flags & O_TRUNC != 0 {
-                self.nfs
+                #[cfg(all(target_os = "linux", feature = "cache"))]
+                let guard = self.fence_raw_paths();
+                let result = self
+                    .nfs
                     .setattr(&fh, None, Some(0))
-                    .map_err(vfsi_core::internal::errors::from_rpc)?;
+                    .map_err(vfsi_core::internal::errors::from_rpc);
+                #[cfg(all(target_os = "linux", feature = "cache"))]
+                if let Some(guard) = guard {
+                    guard.resolve(
+                        true,
+                        result
+                            .as_ref()
+                            .is_err_and(crate::client::uncertain_completion),
+                    );
+                }
+                result?;
             }
             #[cfg(feature = "test-faults")]
             self.inject_open_fault(OpenFaultPoint::BeforeRegister { index: 0 })?;

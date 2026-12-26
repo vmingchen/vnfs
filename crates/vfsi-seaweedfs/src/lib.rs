@@ -155,6 +155,7 @@ impl Builder {
     /// `ttl`. The byte budget covers file payloads and estimated metadata.
     /// Zero for either argument disables caching (the default). Other clients'
     /// changes may be stale until expiry. Local mutations flush the cache.
+    /// Writable clients bypass cached paths for no-follow attribute checks.
     pub fn cache(mut self, bytes: usize, ttl: std::time::Duration) -> Self {
         self.cache = (bytes != 0 && !ttl.is_zero()).then_some((bytes, ttl));
         self
@@ -455,6 +456,10 @@ impl SeaweedFs {
         // Removal preflight must abort as a whole if one lookup group fails.
         let usage = if self.removing {
             Use::Fresh
+        } else if !follow && !self.read_only {
+            // TreeBuilder uses no-follow metadata to budget copies and
+            // decide MergeSkip. Match the fresh lookups used by mutations.
+            Use::UncachedAttrs
         } else {
             Use::Attrs
         };

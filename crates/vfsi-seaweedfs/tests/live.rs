@@ -1068,3 +1068,39 @@ fn append_snapshot_binds_the_prefix_to_publication() -> Result {
     fs.remove_tree(root)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a live filer"]
+fn tree_preflight_bypasses_stale_metadata() -> Result {
+    let (other, root) = fixture("tree-cache");
+    let fs = SeaweedFs::builder(std::env::var("VFSI_SEAWEEDFS")?)
+        .root(&root)
+        .cache(1 << 20, std::time::Duration::from_secs(60))
+        .connect()?;
+    fs.write("a", b"x")?;
+    assert_eq!(fs.read("a")?, b"x");
+    other.write(format!("{root}/a"), b"larger")?;
+    fs.tree_builder("budget")
+        .with_options(TreeOptions::new().with_max_bytes(1))
+        .add_copy("copy", "a")
+        .build()
+        .unwrap_err();
+    assert_eq!(
+        other
+            .attrs(format!("{root}/budget/copy"))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    fs.mkdir("skip")?;
+    fs.write("skip/item", b"old")?;
+    assert_eq!(fs.read("skip/item")?, b"old");
+    other.remove(format!("{root}/skip/item"))?;
+    fs.tree_builder("skip")
+        .with_options(TreeOptions::new().with_mode(TreeBuildMode::MergeSkip))
+        .add_copy("item", "a")
+        .build()?;
+    assert_eq!(other.read(format!("{root}/skip/item"))?, b"larger");
+    other.remove_tree(root)?;
+    Ok(())
+}

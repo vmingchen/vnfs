@@ -177,7 +177,12 @@ impl NfsVecFs {
         flags: &[i32],
         modes: &[u32],
     ) -> vfsi_core::EachResult<FileOperand> {
-        self.openv_merged_with_attrs(paths, flags, modes, AttrMask::empty(), &mut [])
+        self.with_raw_path_batch(
+            || flags.iter().any(|f| f & libc::O_TRUNC != 0),
+            |client| {
+                client.openv_merged_with_attrs(paths, flags, modes, AttrMask::empty(), &mut [])
+            },
+        )
     }
 
     fn openv_merged_with_attrs(
