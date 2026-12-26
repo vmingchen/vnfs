@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: vfsi/vfsi-infra-seaweedfs
-          ref: 49d00706ba9ae8a32f6efbd375fbc8df03f25478
+          ref: 2c493b3ff9f937941eee5ee77665a3dd2b8b4968
           path: seaweed
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
