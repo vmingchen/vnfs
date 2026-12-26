@@ -1,10 +1,11 @@
 """Synthetic rehearsal. No owner decisions or deployment credentials."""
 
-from copy import deepcopy
 import json
-from pathlib import Path
 import unittest
-from rollout import audit, GATES, METRICS, PHASES
+from copy import deepcopy
+from pathlib import Path
+
+from rollout import GATES, METRICS, PHASES, audit
 from support import unique, validate
 
 SHA = "a" * 64
@@ -17,6 +18,7 @@ class Rehearsal(unittest.TestCase):
         caps = ("transport", "rust", "python", "rust-cache", "python-cache")
         row.update(
             topology="multi-host",
+            identity="synthetic-deployment",
             transport="mtls",
             capabilities=dict.fromkeys(caps, "supported"),
         )
@@ -30,53 +32,67 @@ class Rehearsal(unittest.TestCase):
                 ),
             )
         )
-        self.record = dict(
-            id=row["id"],
-            capability="python-cache",
-            immutable=True,
-            owner="fixture",
-            on_call="operator",
-            rollback_authority="operator",
-            rollback_drill=SHA,
-            matrix_sha256=validate(self.matrix),
-            candidate_sha256=SHA,
-            budgets=dict.fromkeys(METRICS, 1),
-            observations=[],
-            decisions={
-                cap: dict(
-                    approved_by="fixture",
-                    prior_rollout=dict(
-                        id=row["id"] if cap.endswith("-cache") else "base",
-                        sha256=SHA,
-                        candidate_sha256=SHA,
-                        capability=cap,
-                    ),
-                    gates={k: dict(status="pass", sha256=SHA) for k in GATES},
-                )
+        self.record = {
+            "id": row["id"],
+            "capability": "python-cache",
+            "immutable": True,
+            "owner": "fixture",
+            "on_call": "operator",
+            "rollback_authority": "operator",
+            "rollback_drill": SHA,
+            "matrix_sha256": validate(self.matrix),
+            "candidate_sha256": SHA,
+            "budgets": dict.fromkeys(METRICS, 1),
+            "observations": [],
+            "decisions": {
+                cap: {
+                    "approved_by": "fixture",
+                    "prior_rollout": {
+                        "id": row["id"] if cap.endswith("-cache") else "base",
+                        "sha256": SHA,
+                        "candidate_sha256": SHA,
+                        "capability": cap,
+                    },
+                    "gates": {k: {"status": "pass", "sha256": SHA} for k in GATES},
+                }
                 for cap in caps
             },
-        )
+        }
         self.now = 1
         for phase, percent, hours in PHASES:
             stop = self.now + max(1, hours * 3600)
             self.record["observations"].append(
-                dict(
-                    phase=phase,
-                    percent=percent,
-                    start=self.now,
-                    stop=stop,
-                    approved_by="fixture",
-                    dashboard_sha256=SHA,
-                    requests=100,
-                    continuous=True,
-                    mismatches=0,
-                    unauthorized=0,
-                    sustained_growth=0,
-                    breaches=0,
-                    maxima=dict.fromkeys(METRICS, 0),
-                )
+                {
+                    "phase": phase,
+                    "percent": percent,
+                    "start": self.now,
+                    "stop": stop,
+                    "approved_by": "fixture",
+                    "dashboard_sha256": SHA,
+                    "requests": 100,
+                    "continuous": True,
+                    "mismatches": 0,
+                    "unauthorized": 0,
+                    "sustained_growth": 0,
+                    "breaches": 0,
+                    "maxima": dict.fromkeys(METRICS, 0),
+                }
             )
             self.now = stop
+
+    def test_disposable_identity(self):
+        for row in self.matrix["configurations"]:
+            row["identity"] = "disposable"
+        self.record["matrix_sha256"] = validate(self.matrix)
+        with self.assertRaisesRegex(ValueError, "test identity"):
+            audit(self.matrix, self.record, SHA, self.now)
+
+    def test_missing_observation_day(self):
+        for phase in self.record["observations"][1:]:
+            phase["start"] += 86400
+            phase["stop"] += 86400
+        with self.assertRaisesRegex(ValueError, "invalid observation"):
+            audit(self.matrix, self.record, SHA, self.now + 86400)
 
     def test_progression(self):
         for index, expected in enumerate([p[0] for p in PHASES] + ["monitor"]):

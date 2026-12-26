@@ -153,7 +153,10 @@ Keep the default matrix experimental. To propose a deployment, add a
 multi-host row for every approved policy and its uncached predecessor.
 Use authenticated TLS, immutable data and caching off for the first rollout.
 Treat each cache policy as its own rollout. Never use a test identity in
-production.
+production. The audit rejects the fixture identity `disposable`. The owner
+must independently verify that the named identity is approved for the service.
+Each observation starts at the previous phase's stop time. Include time spent
+waiting for approval in the current phase's continuous observations.
 
 The [record rehearsal](qualification/test_rollout.py) shows the input fields.
 Replace all synthetic values with evidence reviewed by the owner. Use UTC

@@ -14,7 +14,20 @@ DEPENDENCIES = {
     "writes": (),
     "tree": ("writes",),
 }
-FIELDS = "id os architecture client runtime server store topology transport identity layout cache".split()
+FIELDS = [
+    "id",
+    "os",
+    "architecture",
+    "client",
+    "runtime",
+    "server",
+    "store",
+    "topology",
+    "transport",
+    "identity",
+    "layout",
+    "cache",
+]
 
 
 def unique(pairs):

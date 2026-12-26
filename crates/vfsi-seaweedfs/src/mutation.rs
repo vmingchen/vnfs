@@ -43,6 +43,11 @@ fn rejected_publication(reply: &OpResult<pb::CreateEntryResponse>) -> Option<Err
     }
     remote::refusal(response.error_code)
 }
+fn refresh_error(metrics: &Option<Metrics>, cause: IoError) -> OpError {
+    metrics::count(metrics, |c| &c.publication_refresh_errors);
+    unknown(cause)
+}
+
 fn unknown(e: IoError) -> OpError {
     OpError::unknown(e, None)
 }
@@ -570,11 +575,12 @@ impl SeaweedFs {
         old: Option<&Object>,
         committed: Option<Entry>,
     ) -> OpResult<Object> {
-        let committed = committed.ok_or_else(|| unknown(IoError::other("missing create event")))?;
+        let failed = |cause| refresh_error(&self.remote.metrics, cause);
+        let committed = committed.ok_or_else(|| failed(IoError::other("missing create event")))?;
         // Use the filer's canonical entry for subsequent conditional updates.
-        let fresh = self.driver.run(self.remote.object(path)).map_err(unknown)?;
+        let fresh = self.driver.run(self.remote.object(path)).map_err(failed)?;
         if !same_version(&committed, &fresh.entry) {
-            return Err(unknown(IoError::other("file changed after publication")));
+            return Err(failed(IoError::other("file changed after publication")));
         }
         for h in self
             .handles
@@ -833,6 +839,16 @@ impl SeaweedFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refresh_errors_are_distinct_from_lost_publication_replies() {
+        let metrics = Metrics::default();
+        let error = refresh_error(&Some(metrics.clone()), ErrorKind::TimedOut.into());
+        assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
+        let stats = metrics.snapshot();
+        assert_eq!(stats.publication_refresh_errors, 1);
+        assert_eq!(stats.publication_unknown, 0);
+    }
+
     #[test]
     fn stalled_mutations_have_unknown_outcomes() {
         let err = Driver::new()

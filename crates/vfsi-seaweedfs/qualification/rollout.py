@@ -4,9 +4,9 @@ import argparse
 import hashlib
 import json
 import math
-from pathlib import Path
 import re
 import time
+from pathlib import Path
 
 from support import DEPENDENCIES, unique, validate
 
@@ -59,6 +59,7 @@ def audit(matrix, record, candidate, now):
         row and row["topology"] == "multi-host" and row["transport"] in ("tls", "mtls"),
         "deployment needs secure multi-host evidence",
     )
+    require(row["identity"].strip().casefold() != "disposable", "test identity")
     capability = record["capability"]
     require(
         capability in {"rust", "rust-cache", "python", "python-cache"},
@@ -117,7 +118,7 @@ def audit(matrix, record, candidate, now):
     require(
         isinstance(phases, list) and len(phases) <= len(PHASES), "invalid phase list"
     )
-    end = 0
+    end = None
     for entry, (name, percent, hours) in zip(phases, PHASES):
         require(
             entry["phase"] == name
@@ -131,7 +132,8 @@ def audit(matrix, record, candidate, now):
         require(
             type(start) is int
             and type(stop) is int
-            and end <= start < stop <= now
+            and 0 <= start < stop <= now
+            and (end is None or start == end)
             and stop - start >= 3600 * hours,
             "invalid observation window",
         )

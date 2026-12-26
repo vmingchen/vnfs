@@ -57,6 +57,7 @@ impl SeaweedMetrics {
             ("publications", s.publications),
             ("publication_conflicts", s.publication_conflicts),
             ("publication_unknown", s.publication_unknown),
+            ("publication_refresh_errors", s.publication_refresh_errors),
             ("read_batches", s.read_batches),
             ("read_items", s.read_items),
             ("read_errors", s.read_errors),

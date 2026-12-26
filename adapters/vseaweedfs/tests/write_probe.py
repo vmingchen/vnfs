@@ -117,6 +117,7 @@ def main():
         assert stats["upload_bytes"] >= len(data)
         assert stats["publications"] > 0
         assert not stats["publication_unknown"]
+        assert not stats["publication_refresh_errors"]
         assert not stats["upload_errors"]
         fs.rm("/python", recursive=True)
         assert not fs.exists("/python")

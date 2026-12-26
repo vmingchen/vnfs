@@ -2,9 +2,9 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 
 def thp_enabled():
@@ -49,7 +49,11 @@ def check(launcher, reader):
     for invalid in ([], ["/dev/null/no-such-reader"], [reader, "--unknown"]):
         if (
             subprocess.run(
-                [launcher, *invalid], input=b"{}\n", capture_output=True, timeout=15
+                [launcher, *invalid],
+                input=b"{}\n",
+                capture_output=True,
+                check=False,
+                timeout=15,
             ).returncode
             == 0
         ):

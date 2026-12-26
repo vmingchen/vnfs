@@ -43,6 +43,8 @@ pub struct Snapshot {
     pub publication_conflicts: u64,
     /// Publication responses with uncertain commit status.
     pub publication_unknown: u64,
+    /// Successful publications whose resulting object could not be verified.
+    pub publication_refresh_errors: u64,
     /// Completed backend batches of range or whole-file reads.
     pub read_batches: u64,
     /// Total number of inputs across completed read batches.
@@ -90,6 +92,7 @@ pub(crate) struct Counters {
     pub publications: AtomicU64,
     pub publication_conflicts: AtomicU64,
     pub publication_unknown: AtomicU64,
+    pub publication_refresh_errors: AtomicU64,
     pub read_batches: AtomicU64,
     pub read_items: AtomicU64,
     pub read_errors: AtomicU64,
@@ -145,6 +148,7 @@ impl Metrics {
             publications: self.0.publications.load(Relaxed),
             publication_conflicts: self.0.publication_conflicts.load(Relaxed),
             publication_unknown: self.0.publication_unknown.load(Relaxed),
+            publication_refresh_errors: self.0.publication_refresh_errors.load(Relaxed),
             read_batches: self.0.read_batches.load(Relaxed),
             read_items: self.0.read_items.load(Relaxed),
             read_errors: self.0.read_errors.load(Relaxed),

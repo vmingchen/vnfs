@@ -8459,7 +8459,7 @@ class VfsiFileSystem(AbstractFileSystem):
     ):
         _validate_write_mode(mode)
         native = [self._native_path(p) for p in paths]
-        datas = [v if isinstance(v, bytes) else bytes(memoryview(v)) for v in values]
+        datas = [v if type(v) is bytes else bytes(memoryview(v)) for v in values]
         is_bulk = callback_pairs is not None
         if callback is not None and set_callback_size:
             callback.set_size(len(paths) if is_bulk else len(datas[0]))

@@ -715,24 +715,6 @@ fn validate_write_result(
     Ok(())
 }
 
-fn validate_write_results(
-    operation: &str,
-    ops: &[WriteOp],
-    results: Vec<WriteOutput>,
-    append: impl Fn(&WriteOp) -> bool,
-) -> PyResult<Vec<WriteOutput>> {
-    if results.len() != ops.len() {
-        return Err(contract_error(
-            operation,
-            format!("expected {} results, received {}", ops.len(), results.len()),
-        ));
-    }
-    for (index, (op, result)) in ops.iter().zip(&results).enumerate() {
-        validate_write_result(operation, index, op, result, append(op))?;
-    }
-    Ok(results)
-}
-
 fn descriptor(operation: &str, file: &FileOperand) -> PyResult<i64> {
     file.fd()
         .map(i64::from)
@@ -3110,8 +3092,34 @@ impl NfsClient {
                         .collect::<Vec<_>>(),
                 )
                 .map_err(|cause| to_py_err(cause, None, None))?;
+            let invalid = |message| {
+                vfsi_core::OpError::unknown(
+                    vfsi_core::internal::errors::invalid_reply(message),
+                    None,
+                )
+            };
             if outcomes.len() != paths.len() {
-                return Err(contract_error("write_many", "invalid vector outcome count"));
+                return Python::attach(|py| {
+                    Err(to_py_op_err(
+                        py,
+                        None,
+                        None,
+                        invalid("write_many returned invalid outcome count"),
+                    )?)
+                });
+            }
+            // A malformed sibling may conceal an applied mutation. Classify
+            // every slot before selecting a representative error.
+            for (slot, (outcome, op)) in outcomes.iter_mut().zip(&ops).enumerate() {
+                let valid = match outcome {
+                    Ok(write) => {
+                        validate_write_result("write_many", slot, op, write, false).is_ok()
+                    }
+                    Err(error) => valid_write_failure(error, op, false),
+                };
+                if !valid {
+                    *outcome = Err(invalid("write_many returned invalid write progress"));
+                }
             }
             if let Some(index) = preferred_failed_slot(&outcomes) {
                 // An independent successful write may already be visible
@@ -3119,9 +3127,7 @@ impl NfsClient {
                 let mut completed = Vec::new();
                 let mut partial = Vec::new();
                 for (slot, (outcome, op)) in outcomes.iter().zip(&ops).enumerate() {
-                    if let Ok(write) = outcome
-                        && validate_write_result("write_many", slot, op, write, false).is_ok()
-                    {
+                    if let Ok(write) = outcome {
                         if write.bytes_written == op.data().len() {
                             completed.push(slot);
                         } else if write.bytes_written > 0 {
@@ -3132,23 +3138,12 @@ impl NfsClient {
                         && let Some(vfsi_core::IoProgress::Write { bytes_written }) =
                             error.progress()
                         && *bytes_written > 0
-                        && valid_write_failure(error, op, false)
                     {
                         partial.push((slot, *bytes_written));
                     }
                 }
                 let Err(error) = outcomes.swap_remove(index) else {
                     unreachable!("selected a failed write")
-                };
-                let error = if valid_write_failure(&error, &ops[index], false) {
-                    error
-                } else {
-                    vfsi_core::OpError::unknown(
-                        vfsi_core::internal::errors::invalid_reply(
-                            "write_many returned invalid write progress",
-                        ),
-                        None,
-                    )
                 };
                 return Python::attach(|py| {
                     let error = to_py_op_err(py, Some(&paths[index]), Some(index), error)?;
@@ -3157,11 +3152,9 @@ impl NfsClient {
                     Err(error)
                 });
             }
-            let writes = outcomes.into_iter().map(Result::unwrap).collect();
-            let writes = validate_write_results("write_many", &ops, writes, |_| false)?;
-            Ok(writes
+            Ok(outcomes
                 .into_iter()
-                .map(|write| write.bytes_written)
+                .map(|write| write.unwrap().bytes_written)
                 .collect())
         })
     }
@@ -4822,6 +4815,61 @@ mod tests {
                 std::fs::read(root.0.join("possibly-moved")).unwrap(),
                 b"ambiguous"
             );
+        });
+    }
+
+    #[test]
+    fn malformed_sibling_takes_priority_over_a_definite_write_failure() {
+        Python::initialize();
+        Python::attach(|py| {
+            for overreport in [true, false] {
+                let root = prr_test_support::TestRoot::new();
+                let mut backend = prr_test_support::FaultBackend::new(&root.0, None);
+                backend.write_overreports = overreport;
+                backend.write_item_errors.push((
+                    1,
+                    vfsi_core::OpError::failed(std::io::ErrorKind::PermissionDenied.into(), None),
+                ));
+                if !overreport {
+                    backend.write_item_errors.push((
+                        2,
+                        vfsi_core::OpError::failed(
+                            std::io::ErrorKind::WriteZero.into(),
+                            Some(vfsi_core::IoProgress::Write { bytes_written: 5 }),
+                        ),
+                    ));
+                }
+                let client = prr_test_support::client(backend);
+                let error = client
+                    .write_many(
+                        py,
+                        ["/first", "/second", "/third"].map(PathBuf::from).to_vec(),
+                        vec![b"data".to_vec(); 3],
+                        true,
+                    )
+                    .unwrap_err();
+                let value = error.value(py);
+                assert_eq!(
+                    value
+                        .getattr("failure_state")
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    "unknown"
+                );
+                assert_eq!(
+                    value.getattr("index").unwrap().extract::<usize>().unwrap(),
+                    if overreport { 0 } else { 2 }
+                );
+                assert_eq!(
+                    value
+                        .getattr("_completed_writes")
+                        .unwrap()
+                        .extract::<Vec<usize>>()
+                        .unwrap(),
+                    if overreport { vec![2] } else { vec![0] }
+                );
+            }
         });
     }
 

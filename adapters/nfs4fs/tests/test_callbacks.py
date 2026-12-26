@@ -491,3 +491,19 @@ def test_child_cleanup_preserves_mutation_failure(
     assert caught.value.failure_state == "unknown"
     assert caught.value.bytes_written == 1
     assert caught.value.__cause__ is cleanup
+
+
+def test_pipe_file_measures_the_actual_buffer(dummy_fs, monkeypatch):
+    class Understated(bytes):
+        def __len__(self):
+            return 1
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("oversized payload sent in a single batch")
+
+    dummy_fs.max_batch_bytes = 2
+    monkeypatch.setattr(dummy_fs._client, "write_many", unexpected)
+    callback = RecordingCallback()
+    dummy_fs.pipe_file("/value", Understated(b"abcde"), callback=callback)
+    assert callback.size == callback.value == 5
+    assert dummy_fs.cat_file("/value") == b"abcde"
