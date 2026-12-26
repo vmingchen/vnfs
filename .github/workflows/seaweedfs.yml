@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: vfsi/vfsi-infra-seaweedfs
-          ref: 2c493b3ff9f937941eee5ee77665a3dd2b8b4968
+          ref: 2b10dc29b7bd1c9c5f478044e05de8b06ad00618
           path: seaweed
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -59,7 +59,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - name: Build the read-only Python adapter
+      - name: Build the Python adapter
         run: |
           python -m pip install pytest
           python -m pip wheel --no-deps -w "$RUNNER_TEMP" ./adapters/vfsi-fsspec
@@ -97,6 +97,7 @@ jobs:
           exec 2> >(tee -a "$RUNNER_TEMP/qualification.log" >&2)
           python -B test/vfsi/failover.py
           python -B test/vfsi/tls_fixture.py
+          python -B test/vfsi/tls_fixture.py --write
           python -B test/vfsi/tls_fixture.py --encrypted-write
           python -B test/vfsi/differential.py --no-fuse --seed 1729
           if [[ $(date -u +%u) == 7 ]]; then echo 'WEEKLY=1' >> "$GITHUB_ENV"; fi
