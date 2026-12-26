@@ -22,7 +22,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::fs::read(key)?,
             )?
             .with_filer_token(token.trim_end_matches(['\r', '\n']))?;
-            (Some(tls), rest)
+            let mut endpoints = Vec::new();
+            let mut operands = rest;
+            while let [flag, address, tail @ ..] = operands {
+                if flag != "--volume" {
+                    break;
+                }
+                endpoints.push(address.as_str());
+                operands = tail;
+            }
+            let tls = if endpoints.is_empty() {
+                tls
+            } else {
+                tls.with_volume_endpoints(endpoints)?
+            };
+            (Some(tls), operands)
         }
         [flag, rest @ ..] if flag == "--plaintext" => (None, rest),
         _ => return Err("choose --mtls CA CERT KEY TOKEN_FILE or --plaintext explicitly".into()),

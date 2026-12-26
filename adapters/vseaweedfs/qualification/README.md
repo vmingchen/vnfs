@@ -23,14 +23,16 @@ startup and restart. Use an outer watchdog in case a native call stalls.
 ```sh
 timeout -k 15s 180s python "$runner" --verify "$work/reference" \
   --host "$FILER" --root "$STAGING_ROOT" --mtls ca.crt reader.crt reader.key reader.token \
+  --volume volume1.example.org:8080 --volume volume2.example.org:8080 \
   --rust "$PWD/target/release/examples/verify_reads" \
   --max-seconds 120 --max-mib 4096 > "$work/result.json"
 ```
 
 Use `--plaintext` instead of `--mtls` only on isolated, trusted fixtures.
 The paths and identity must be valid for both the Python and Rust clients.
-The shared options do not configure a volume allowlist. Exclude profiles
-requiring one from this rehearsal and test those separately.
+Repeat `--volume` for each advertised replica to enforce the same HTTPS
+allowlist in Python and Rust. Omitting it trusts the filer's endpoint
+selection. Plaintext runs reject the flag.
 The runner reuses a client across fsspec bulk operations, seeks, mixed
 missing-file errors, Arrow filtering, Pandas projection and lazy Polars
 scans. Spawned PyTorch workers and two local Dask workers independently read

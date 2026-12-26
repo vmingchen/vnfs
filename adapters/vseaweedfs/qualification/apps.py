@@ -133,6 +133,8 @@ def rust(args, config):
                 for key in ("ca_file", "cert_file", "key_file", "token_file")
             ],
         ]
+        for endpoint in config.get("volume_endpoints", ()):
+            options.extend(["--volume", endpoint])
     cmd = [args.rust, *options, config["host"], config["root"], args.verify, *FILES]
     # Two independent native readers of the same immutable generation.
     workers = []
@@ -254,10 +256,13 @@ def main():
     security.add_argument(
         "--mtls", type=Path, nargs=4, metavar=("CA", "CERT", "KEY", "TOKEN")
     )
+    parser.add_argument("--volume", action="append", metavar="HOST:PORT")
     parser.add_argument("--rust", type=Path)
     parser.add_argument("--max-seconds", type=float)
     parser.add_argument("--max-mib", type=int)
     args = parser.parse_args()
+    if args.volume and not args.mtls:
+        parser.error("--volume requires --mtls")
     if args.prepare:
         prepare(args.prepare)
         return
@@ -277,6 +282,8 @@ def main():
         )
     config = {"host": args.host, "root": args.root}
     if args.mtls:
+        if args.volume:
+            config["volume_endpoints"] = args.volume
         config.update(
             zip(
                 ("ca_file", "cert_file", "key_file", "token_file"),
