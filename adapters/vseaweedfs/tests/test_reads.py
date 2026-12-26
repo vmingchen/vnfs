@@ -21,6 +21,9 @@ def expected(index):
 
 
 def test_invalid_arguments():
+    for invalid in (0, 65, True, 1.5, "2"):
+        with pytest.raises(ValueError, match="concurrency"):
+            SeaweedFileSystem("127.0.0.1:1", concurrency=invalid)
     for name in ["username", "backend", "token", "ssl", "tls", "ca_flie"]:
         with pytest.raises(ValueError, match="does not accept"):
             SeaweedFileSystem("127.0.0.1:1", **{name: "unused"})
@@ -35,6 +38,21 @@ def test_invalid_arguments():
         with pytest.raises(OSError) as failed:
             SeaweedFileSystem("127.0.0.1:1", **kwargs)
         assert failed.value.errno == errno.EINVAL
+
+
+def test_read_metrics(address):
+    with SeaweedFileSystem(
+        address, root="/bench128", connection_pool_size=2, concurrency=16
+    ) as fs:
+        initial = fs.read_metrics()
+        assert initial["volume"] == 0
+        for i in range(2):
+            assert fs.cat(f"/f{i:05}") == expected(i)
+            assert fs.read_metrics()["volume"] == i + 1
+        assert fs.read_metrics()["filer"] > initial["filer"]
+        with SeaweedFileSystem(address) as independent:
+            assert independent.read_metrics()["volume"] == 0
+    assert fs.read_metrics()["volume"] == 2
 
 
 def test_bulk_reads(address):
@@ -125,7 +143,8 @@ with SeaweedFileSystem(sys.argv[1],root="/bench16") as fs:
     child = os.fork()
     if child == 0:
         try:
-            ok = fs.cat(paths) == before
+            assert fs.read_metrics()["volume"] == 0
+            ok = fs.cat(paths) == before and fs.read_metrics()["volume"] > 0
         except BaseException:
             os._exit(2)
         os._exit(0 if ok else 1)

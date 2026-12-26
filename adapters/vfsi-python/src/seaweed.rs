@@ -4,9 +4,62 @@ use vfsi_seaweedfs::{ReadPolicy, SeaweedFs, Tls};
 
 impl BindingBackend for SeaweedFs {}
 
+// One collector per Python filesystem and process. Pool connections and
+// replacement sessions share counters without sharing client state.
+#[pyclass(frozen)]
+pub(super) struct SeaweedMetrics {
+    pid: u32,
+    metrics: vfsi_seaweedfs::Metrics,
+}
+
+impl SeaweedMetrics {
+    fn current(&self) -> PyResult<&vfsi_seaweedfs::Metrics> {
+        if self.pid != std::process::id() {
+            return Err(PyConnectionError::new_err("inherited SeaweedFS metrics"));
+        }
+        Ok(&self.metrics)
+    }
+}
+
+#[pymethods]
+impl SeaweedMetrics {
+    #[new]
+    fn new() -> Self {
+        Self {
+            pid: std::process::id(),
+            metrics: Default::default(),
+        }
+    }
+
+    fn snapshot(&self) -> PyResult<HashMap<&'static str, u64>> {
+        let s = self.current()?.snapshot();
+        Ok(HashMap::from([
+            ("filer", s.filer),
+            ("volume", s.volume),
+            ("volume_retries", s.volume_retries),
+            ("route_refreshes", s.route_refreshes),
+            ("filer_failovers", s.filer_failovers),
+            ("read_batches", s.read_batches),
+            ("read_items", s.read_items),
+            ("read_errors", s.read_errors),
+            ("read_bytes", s.read_bytes),
+            ("read_micros", s.read_micros),
+            ("path_hits", s.path_hits),
+            ("listing_hits", s.listing_hits),
+            ("range_hits", s.range_hits),
+            ("manifest_hits", s.manifest_hits),
+            ("invalidations", s.invalidations),
+            ("watch_gaps", s.watch_gaps),
+            ("cache_bytes", s.cache_bytes),
+        ]))
+    }
+}
+
 #[derive(FromPyObject)]
 #[pyo3(from_item_all)]
 pub(super) struct Options {
+    metrics: Py<SeaweedMetrics>,
+    concurrency: usize,
     root: String,
     ca_file: Option<PathBuf>,
     cert_file: Option<PathBuf>,
@@ -29,10 +82,18 @@ impl Options {
         };
         let mut builder = SeaweedFs::builder(host)
             .read_only()
+            .metrics(
+                self.metrics
+                    .get()
+                    .current()
+                    .map_err(|_| std::io::Error::other("inherited SeaweedFS metrics"))?
+                    .clone(),
+            )
             .root(self.root)
             .read_policy(ReadPolicy {
                 timeout,
                 metadata_timeout: timeout,
+                concurrency: self.concurrency,
                 ..Default::default()
             });
         for address in self.fallback_filers {

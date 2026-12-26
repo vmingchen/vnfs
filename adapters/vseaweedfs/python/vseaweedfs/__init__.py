@@ -9,6 +9,22 @@ from vfsi_fsspec import VfsiFileSystem, install_fsspec_blockcache_compat
 from . import _native
 
 
+class _Options(dict):
+    """Avoid locks inherited from a parent process during pooled reconnects."""
+
+    def __init__(self, settings):
+        super().__init__(settings)
+        self._collectors = {}
+
+    def __getitem__(self, name):
+        if name == "metrics":
+            pid = os.getpid()
+            if pid not in self._collectors:
+                self._collectors.setdefault(pid, _native.SeaweedMetrics())
+            return self._collectors[pid]
+        return super().__getitem__(name)
+
+
 class SeaweedFileSystem(VfsiFileSystem):
     """Connect to a filer gRPC endpoint with a read-only native client.
 
@@ -26,6 +42,14 @@ class SeaweedFileSystem(VfsiFileSystem):
         # even when endpoints are reused or credentials rotate in place.
         return f"seaweedfs:{os.getpid()}:{self._cache_scope}"
 
+    def read_metrics(self):
+        """Return process-local counts across pooled sessions and reconnects.
+
+        Values are cumulative except cache_bytes, which reports current usage.
+        A new filesystem or child process starts with independent counters.
+        """
+        return self._backend_options["metrics"].snapshot()
+
     def __init__(
         self,
         host="127.0.0.1:18888",
@@ -41,6 +65,7 @@ class SeaweedFileSystem(VfsiFileSystem):
         cache_ttl=0.0,
         watch_metadata=False,
         request_timeout=30,
+        concurrency=64,
         **kwargs,
     ):
         if not hasattr(VfsiFileSystem, "_backend_options"):
@@ -82,20 +107,25 @@ class SeaweedFileSystem(VfsiFileSystem):
         ):
             raise TypeError("invalid SeaweedFS cache options")
         self._cache_scope = uuid.uuid4().hex
-        self._backend_options = {
-            "root": root or "/",
-            "ca_file": path(ca_file),
-            "cert_file": path(cert_file),
-            "key_file": path(key_file),
-            "token_file": path(token_file),
-            "volume_endpoints": (
-                None if volume_endpoints is None else list(volume_endpoints)
-            ),
-            "fallback_filers": list(fallback_filers),
-            "cache_bytes": cache_bytes,
-            "cache_ttl": cache_ttl,
-            "watch_metadata": watch_metadata,
-        }
+        if type(concurrency) is not int or not 1 <= concurrency <= 64:
+            raise ValueError("concurrency must be an integer between 1 and 64")
+        self._backend_options = _Options(
+            {
+                "concurrency": concurrency,
+                "root": root or "/",
+                "ca_file": path(ca_file),
+                "cert_file": path(cert_file),
+                "key_file": path(key_file),
+                "token_file": path(token_file),
+                "volume_endpoints": (
+                    None if volume_endpoints is None else list(volume_endpoints)
+                ),
+                "fallback_filers": list(fallback_filers),
+                "cache_bytes": cache_bytes,
+                "cache_ttl": cache_ttl,
+                "watch_metadata": watch_metadata,
+            }
+        )
         super().__init__(
             host=host,
             root="",

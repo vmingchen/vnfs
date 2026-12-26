@@ -3873,6 +3873,8 @@ fn rpc_stats_py() -> (u64, u64) {
 
 /// Register the shared native API in one protocol package's extension module.
 pub fn register(m: &Bound<'_, PyModule>, version: &str) -> PyResult<()> {
+    #[cfg(feature = "seaweedfs")]
+    m.add_class::<seaweed::SeaweedMetrics>()?;
     m.add_class::<NfsClient>()?;
     #[cfg(all(feature = "nfs", target_os = "linux"))]
     m.add_class::<NativeReadCache>()?;

@@ -47,6 +47,12 @@ remain possible until expiry. Independent fsspec buffers can also retain
 data for an open file. See the [Rust backend](../../crates/vfsi-seaweedfs)
 for the supported storage layouts and consistency limits.
 
+Use `concurrency=16` to limit simultaneous volume reads per batch on
+memory-constrained workers. The default is 64. Sample `fs.read_metrics()`
+before and after a batch to track filer and volume calls, retries, failovers,
+returned bytes and cache hits. Counters include all sessions in the filesystem
+pool and restart in child processes. `cache_bytes` is current usage.
+
 Use separate, private disk cache directories per filer, root and credential
 scope. The adapter isolates fsspec blockcache generations by process and
 client instance because it cannot verify a durable cluster identity.
