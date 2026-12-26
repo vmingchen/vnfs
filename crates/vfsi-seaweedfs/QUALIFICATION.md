@@ -59,6 +59,90 @@ A companion credential rotation on a separate endpoint exercises the session
 contract in isolation. It cannot establish that workers on another endpoint
 rotated their own credentials.
 
+### Controlling resident memory
+
+On Linux, an allocator can retain free pages after closing a session. When
+transparent huge pages back the heap, a small allocation can keep an entire
+large page resident. Compare RSS, `AnonHugePages` in `/proc/PID/smaps_rollup`,
+live allocations and cache occupancy before and after reconnects. Confirm
+that closing the client also releases its descriptors and sockets.
+
+For a dedicated reader affected by this pattern, launch it using base pages.
+Build from the vNFS checkout and pass the application and its arguments
+directly. For example, to start a Python process, run
+
+```sh
+cargo build --locked --release -p vfsi-seaweedfs --example seaweed_base_pages
+target/release/examples/seaweed_base_pages python3 reader.py
+```
+
+The launcher disables transparent huge pages for itself and replaces itself
+with the program. The program keeps the PID and inherits the setting, as do
+its descendants. The launcher fails if Linux rejects the request. A normal
+library connection leaves the process policy unchanged. Keep large unrelated
+workloads in a separate process, since smaller pages can increase address
+translation overhead.
+
+### Rust readers that reconnect frequently
+
+Base pages alone may still leave a growing heap between connections. In
+local failover tests, glibc retained pages even with the data cache disabled.
+Trimming at session close freed pages temporarily, but the next session
+grew again. For dedicated, dynamically linked Rust readers using the system
+allocator, we tested jemalloc 5.3 with one arena, a smaller thread cache
+and immediate purging of unused pages. This can increase CPU use, page
+faults and contention, especially in a multi-threaded service. Measure
+throughput and absolute RSS as well as growth before adopting the profile.
+
+Allocator settings alone don't limit the live volume connections. A burst
+of requests during recovery can leave idle HTTP sockets and their buffers
+on several replicas. The local profile bounds the Rust transfer window to
+16 instead of the default 64. This limits concurrent reads in a batch,
+not the number of idle sockets across all endpoints. Test the tradeoff
+on your network, since smaller windows can reduce throughput at high RTT.
+
+```rust
+use vfsi_seaweedfs::{ReadPolicy, SeaweedFs};
+
+let reader = SeaweedFs::builder("127.0.0.1:18888")
+    .read_only()
+    .read_policy(ReadPolicy { concurrency: 16, ..ReadPolicy::default() })
+    .connect()?;
+```
+
+Use a trusted system installation of jemalloc. This example assumes Debian
+on arm64. Adjust the library path for your system. Keep these settings
+local to the reader and its children. Do not preload a second allocator
+in a program that already supplies its own.
+
+```sh
+target/release/examples/seaweed_base_pages env \
+    LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libjemalloc.so.2 \
+    MALLOC_CONF=narenas:1,tcache_max:1024,lg_extent_max_active_fit:3,dirty_decay_ms:0,muzzy_decay_ms:0,thp:never,metadata_thp:disabled \
+    /path/to/rust-reader
+```
+
+For the companion staging command, insert the absolute path to
+`seaweed_base_pages` between the staging delimiter `--` and the Python
+interpreter that runs `endurance.py`. Both reader languages inherit the
+page policy. The harness filters the worker environment, so pass an
+executable script like this to `--rust` to apply jemalloc to Rust alone.
+Replace the paths with absolute paths to the frozen binaries.
+
+```sh
+#!/bin/sh
+export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libjemalloc.so.2
+export MALLOC_CONF=narenas:1,tcache_max:1024,lg_extent_max_active_fit:3,dirty_decay_ms:0,muzzy_decay_ms:0,thp:never,metadata_thp:disabled
+exec /path/to/seaweed_endurance --concurrency 16
+```
+
+The dynamic loader can ignore a preload failure. Verify the expected library
+in each Rust reader's `/proc/PID/maps` and `THP_enabled: 0` in every reader's
+`/proc/PID/status`. Freeze the script, library and launcher digests with the
+deployment configuration and repeat all stages with unchanged thresholds.
+Results apply only to the measured configuration. Investigate growth in
+live allocations separately.
+
 ## N — Audit a read-only rollout
 
 Keep the default matrix experimental. To propose a deployment, add a

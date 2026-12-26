@@ -62,6 +62,12 @@ mismatch. A batch is not a snapshot. Repeat with the proposed cache TTL
 only when the workload tolerates stale reads. Do not run the fixture
 tests or benchmark seed command against production.
 
+For dedicated Linux readers that retain memory after reconnects, see
+[controlling resident memory](QUALIFICATION.md#controlling-resident-memory).
+The same launcher works for Rust applications and Python workers.
+For Rust workers, the guide also covers an optional jemalloc configuration
+to release unused pages between reads.
+
 ## What works
 
 | Task | Behavior |

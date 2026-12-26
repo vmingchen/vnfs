@@ -11,8 +11,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         io::{BufRead, ErrorKind},
         time::Duration,
     };
-    use vfsi_seaweedfs::{Metrics, SeaweedFs, Tls, VfsiExt, api::ReadOp};
+    use vfsi_seaweedfs::{Metrics, ReadPolicy, SeaweedFs, Tls, VfsiExt, api::ReadOp};
 
+    // Keep the chosen transfer window fixed through every reconnect.
+    let mut policy = ReadPolicy::default();
+    match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => {}
+        [flag, value] if flag == "--concurrency" => policy.concurrency = value.parse()?,
+        _ => return Err("usage: seaweed_endurance [--concurrency N]".into()),
+    }
     let mut lines = std::io::stdin().lock().lines();
     let settings: Value = serde_json::from_str(&lines.next().ok_or("missing settings")??)?;
     let metrics = Metrics::default();
@@ -21,6 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             SeaweedFs::builder(settings["host"].as_str().ok_or(ErrorKind::InvalidInput)?)
                 .root("/bench128")
                 .read_only()
+                .read_policy(policy)
                 .metrics(metrics.clone());
         if let Some(fallbacks) = settings["fallback_filers"].as_array() {
             for addr in fallbacks {
@@ -141,7 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let m = metrics.snapshot();
         println!(
             "{}",
-            json!({"done":true,"cache_bytes":m.cache_bytes,"hits":m.path_hits,"gaps":m.watch_gaps,
+            json!({"done":true,"concurrency":policy.concurrency,"cache_bytes":m.cache_bytes,"hits":m.path_hits,"gaps":m.watch_gaps,
             "invalidations":m.invalidations,"retries":m.volume_retries,"failovers":m.filer_failovers,
             "volume":m.volume,"filer":m.filer,"refreshes":m.route_refreshes})
         );

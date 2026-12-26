@@ -82,6 +82,10 @@ jobs:
           exec 2> >(tee -a "$RUNNER_TEMP/qualification.log" >&2)
           test/vfsi/run.sh > "$RUNNER_TEMP/parity.csv"
           test "$(wc -l < "$RUNNER_TEMP/parity.csv")" -eq 13
+      - name: Check Linux reader memory policy and process isolation
+        run: |
+          cargo build --locked -p vfsi-seaweedfs --example seaweed_base_pages --example seaweed_endurance
+          python3 -B crates/vfsi-seaweedfs/qualification/check_base_pages.py target/debug/examples/seaweed_base_pages target/debug/examples/seaweed_endurance
       - name: Verify the SeaweedFS feature on the minimum Rust version
         run: |
           rustup toolchain install 1.88.0 --profile minimal
