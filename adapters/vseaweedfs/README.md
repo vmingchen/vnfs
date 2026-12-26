@@ -47,6 +47,12 @@ remain possible until expiry. Independent fsspec buffers can also retain
 data for an open file. See the [Rust backend](../../crates/vfsi-seaweedfs)
 for the supported storage layouts and consistency limits.
 
+For whole-file reads, `fs.cat(paths)` skips a separate size lookup when
+the paths fit `batch_size` and the positive `read_all_max_total_bytes` limit
+fits `max_batch_bytes`. The native reader checks sizes before fetching
+chunks. Use `on_error="return"` to retain successful files alongside
+missing-file or size-limit errors.
+
 Use `concurrency=16` to limit simultaneous volume reads per batch on
 memory-constrained workers. The default is 16, with a maximum of 64.
 Set `max_refreshes` from 0 to 4 to bound extra route lookups per failed

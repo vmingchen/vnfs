@@ -58,6 +58,31 @@ def test_read_metrics(address):
     assert fs.read_metrics()["volume"] == 2
 
 
+def test_bounded_cat_uses_one_lookup(address):
+    with SeaweedFileSystem(
+        address, root="/bench128", read_all_max_total_bytes=4096
+    ) as fs:
+        fs.info("/f00000")
+        before = fs.read_metrics()
+        paths = ["/missing", "/f00000", "/f00001"]
+        rows = fs.cat(paths, on_error="return")
+        after = fs.read_metrics()
+        assert after["filer"] - before["filer"] == 1
+        assert after["volume"] - before["volume"] == 1
+        assert isinstance(rows[paths[0]], FileNotFoundError)
+        assert rows[paths[1]] == expected(0)
+        assert rows[paths[2]].errno == errno.EFBIG
+        assert fs.cat(paths, on_error="omit") == {paths[1]: expected(0)}
+        with pytest.raises(FileNotFoundError):
+            fs.cat(paths)
+
+
+def test_cat_splits_on_byte_budget(address):
+    with SeaweedFileSystem(address, root="/bench128", max_batch_bytes=4096) as fs:
+        paths = ["/f00000", "/f00001"]
+        assert fs.cat(paths) == dict(zip(paths, map(expected, [0, 1])))
+
+
 def test_bulk_reads(address):
     with SeaweedFileSystem(address, root="/bench128") as fs:
         paths = ["/f00002", "/f00000", "/f00001"]

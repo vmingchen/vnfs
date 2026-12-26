@@ -7945,16 +7945,29 @@ class VfsiFileSystem(AbstractFileSystem):
             return out
         callback.set_size(len(paths))
         native = [self._native_path(path) for path in paths]
-        stats, stat_errors = self._client.stat_many(native)
         data = [b""] * len(paths)
-        failures = {
-            index: _oserror(code, paths[index], index=index)
-            for index, code in stat_errors.items()
-        }
         reported = set()
-        valid = [index for index in range(len(paths)) if index not in failures]
-        valid_sizes = [stats[index].get("size", 0) for index in valid]
         limit = self.read_all_max_total_bytes
+        if (
+            self.backend == "seaweedfs"
+            and len(paths) <= self.batch_size
+            and 0 < limit <= self.max_batch_bytes
+        ):
+            # SeaweedFS resolves each size and charges the aggregate limit
+            # before fetching chunks. One native batch needs no size hints.
+            failures = {}
+            pending = deque((i, 0) for i in range(len(paths)))
+        else:
+            stats, stat_errors = self._client.stat_many(native)
+            failures = {
+                index: _oserror(code, paths[index], index=index)
+                for index, code in stat_errors.items()
+            }
+            pending = deque(
+                (i, stats[i].get("size", 0))
+                for i in range(len(paths))
+                if i not in failures
+            )
         retained = 0
 
         def read_streamed(index, size, budget, *, growth_fallback=False):
@@ -8000,7 +8013,6 @@ class VfsiFileSystem(AbstractFileSystem):
             callback.relative_update()
             reported.add(index)
 
-        pending = deque(zip(valid, valid_sizes))
         while pending:
             remaining = limit - retained
 
