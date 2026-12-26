@@ -215,6 +215,13 @@ writer in the fault campaign. Run the authenticated Python endurance
 sequence with native encryption, the separate Rust durability sequence,
 and the interruption and orphan checks. Preserve ambiguous outcomes and
 operator-assisted recoveries separately from automatic successes.
-Document the SQLite locking configuration used for each run. Requalify
-on the intended metadata store with independent hosts, access controls
-and backups. Production writes and tree builds remain blocked. A passing read rollout cannot authorize writes.
+
+For shared SQLite staging, record the locking configuration and verify that
+all filers loaded the same nonzero store ID before the sparse-file probe.
+Follow the companion `test/vfsi/FAULTS.md` to exhaust metadata and volume
+storage separately. Require a new commit and readback through both filers
+within 60 seconds of freeing space, without restarting volume servers.
+
+Requalify on the intended metadata store with independent hosts, access
+controls and backups. Production writes and tree builds remain blocked.
+A passing read rollout cannot authorize writes.
