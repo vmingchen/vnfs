@@ -8545,6 +8545,34 @@ class VfsiFileSystem(AbstractFileSystem):
                     written = self._client.write_many(
                         batch_native, batch_datas, truncate=True
                     )
+                    if len(written) != len(batch) or any(
+                        type(n) is not int or not 0 <= n <= len(data)
+                        for n, data in zip(written, batch_datas)
+                    ):
+                        error = OSError(errno.EIO, "invalid write_many result")
+                        error.failure_state = "unknown"
+                        raise error
+                    for position, count in enumerate(written):
+                        expected = len(batch_datas[position])
+                        if count == expected:
+                            continue
+                        error = OSError(
+                            errno.EIO,
+                            f"short write: wrote {count} of {expected} bytes",
+                            paths[batch[position]],
+                        )
+                        error.index = position
+                        error.failure_state = "failed"
+                        error.bytes_written = count
+                        error._completed_writes = [
+                            i for i, n in enumerate(written) if n == len(batch_datas[i])
+                        ]
+                        error._partial_writes = [
+                            (i, n)
+                            for i, n in enumerate(written)
+                            if i != position and n != len(batch_datas[i])
+                        ]
+                        raise error
                 except Exception as error:
                     failed_position = getattr(error, "index", None)
                     _rebase_error(
@@ -8561,35 +8589,27 @@ class VfsiFileSystem(AbstractFileSystem):
                             for position in getattr(error, "_completed_writes", ()):
                                 if type(position) is int and 0 <= position < len(batch):
                                     report(batch[position])
-                            prefix = getattr(error, "bytes_written", 0)
-                            if (
-                                type(failed_position) is int
-                                and 0 <= failed_position < len(batch)
-                                and type(prefix) is int
-                                and 0 < prefix <= len(batch_datas[failed_position])
-                            ):
-                                report(
-                                    batch[failed_position],
-                                    lambda child: child.relative_update(prefix),
-                                    complete=False,
-                                )
+                            prefixes = [
+                                *getattr(error, "_partial_writes", ()),
+                                (failed_position, getattr(error, "bytes_written", 0)),
+                            ]
+                            for position, prefix in prefixes:
+                                if (
+                                    type(position) is int
+                                    and 0 <= position < len(batch)
+                                    and type(prefix) is int
+                                    and 0 < prefix <= len(batch_datas[position])
+                                ):
+                                    report(
+                                        batch[position],
+                                        lambda child, n=prefix: child.relative_update(
+                                            n
+                                        ),
+                                        complete=False,
+                                    )
                         except BaseException as callback_error:
                             raise error from callback_error
                     raise
-                for position, index in enumerate(batch):
-                    expected = len(datas[index])
-                    if written[position] != expected:
-                        raise _oserror(
-                            OSError(
-                                errno.EIO,
-                                f"short write: wrote {written[position]} of {expected} bytes",
-                                paths[index],
-                            ),
-                            paths[index],
-                            index=(
-                                index if input_indices is None else input_indices[index]
-                            ),
-                        )
                 for index in batch:
                     report(index)
 

@@ -1028,3 +1028,23 @@ fn empty_each_merge_applies_root_metadata_and_checks_invalid_attributes() {
         assert_eq!(root.metadata().unwrap().permissions().mode() & 0o777, mode);
     }
 }
+
+#[test]
+fn tree_copy_rejects_unbudgeted_virtual_contents() {
+    let source = "/proc/version";
+    if !std::path::Path::new(source).exists() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tree");
+    let fs = Posix::new("/").unwrap();
+    fs.tree_builder(&root)
+        .with_options(TreeOptions::new().with_max_bytes(0))
+        .add_copy("version", source)
+        .build()
+        .unwrap_err();
+    assert!(!root.join("version").exists());
+    let dest = temp.path().join("ordinary");
+    fs.copy(source, &dest).unwrap();
+    assert_eq!(std::fs::read(dest).unwrap(), std::fs::read(source).unwrap());
+}

@@ -416,3 +416,44 @@ def test_child_callback_cannot_hide_an_interrupted_transfer(
     assert caught.value is cause
     assert callback.value == 0
     assert not fs._client._fds
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_short_batch_progress_includes_siblings(dummy_fs, monkeypatch, mixed):
+    callback = RecordingCallback()
+
+    def write_many(paths, datas, truncate):
+        if mixed:
+            error = OSError(errno.EIO, "write failed")
+            error.index = 0
+            error.failure_state = "unknown"
+            error.bytes_written = 2
+            error._completed_writes = [1]
+            error._partial_writes = [(2, 1)]
+            raise error
+        return [2, 4, 1]
+
+    monkeypatch.setattr(dummy_fs._client, "write_many", write_many)
+    with pytest.raises(OSError) as caught:
+        dummy_fs._write_batch(
+            ["/a", "/b", "/c"],
+            [b"data"] * 3,
+            callback=callback,
+            callback_pairs=[("src", path) for path in "abc"],
+            input_indices=[7, 8, 9],
+        )
+    assert caught.value.index == 7
+    assert caught.value.bytes_written == 2
+    assert caught.value.failure_state == ("unknown" if mixed else "failed")
+    assert callback.value == 1
+    assert {c.paths[1]: c.value for c in callback.children} == {"a": 2, "b": 4, "c": 1}
+
+
+@pytest.mark.parametrize("written", [[], [5], [-1], [True]])
+def test_invalid_write_count_never_reports_completion(dummy_fs, monkeypatch, written):
+    callback = RecordingCallback()
+    monkeypatch.setattr(dummy_fs._client, "write_many", lambda *a, **kw: written)
+    with pytest.raises(OSError) as caught:
+        dummy_fs._write_batch(["/a"], [b"data"], callback=callback)
+    assert caught.value.failure_state == "unknown"
+    assert callback.value == 0

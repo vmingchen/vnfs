@@ -3116,19 +3116,27 @@ impl NfsClient {
             if let Some(index) = preferred_failed_slot(&outcomes) {
                 // An independent successful write may already be visible
                 // even though this compatibility call must raise one error.
-                let completed: Vec<_> = outcomes
-                    .iter()
-                    .zip(&ops)
-                    .enumerate()
-                    .filter_map(|(slot, (outcome, op))| {
-                        outcome.as_ref().ok().and_then(|write| {
-                            (write.bytes_written == op.data().len()
-                                && validate_write_result("write_many", slot, op, write, false)
-                                    .is_ok())
-                            .then_some(slot)
-                        })
-                    })
-                    .collect();
+                let mut completed = Vec::new();
+                let mut partial = Vec::new();
+                for (slot, (outcome, op)) in outcomes.iter().zip(&ops).enumerate() {
+                    if let Ok(write) = outcome
+                        && validate_write_result("write_many", slot, op, write, false).is_ok()
+                    {
+                        if write.bytes_written == op.data().len() {
+                            completed.push(slot);
+                        } else if write.bytes_written > 0 {
+                            partial.push((slot, write.bytes_written));
+                        }
+                    } else if slot != index
+                        && let Err(error) = outcome
+                        && let Some(vfsi_core::IoProgress::Write { bytes_written }) =
+                            error.progress()
+                        && *bytes_written > 0
+                        && valid_write_failure(error, op, false)
+                    {
+                        partial.push((slot, *bytes_written));
+                    }
+                }
                 let Err(error) = outcomes.swap_remove(index) else {
                     unreachable!("selected a failed write")
                 };
@@ -3145,6 +3153,7 @@ impl NfsClient {
                 return Python::attach(|py| {
                     let error = to_py_op_err(py, Some(&paths[index]), Some(index), error)?;
                     error.value(py).setattr("_completed_writes", completed)?;
+                    error.value(py).setattr("_partial_writes", partial)?;
                     Err(error)
                 });
             }
@@ -4824,6 +4833,13 @@ mod tests {
             let mut backend = prr_test_support::FaultBackend::new(&root.0, None);
             backend.write_item_errors.extend([
                 (
+                    3,
+                    vfsi_core::OpError::failed(
+                        std::io::Error::from_raw_os_error(libc::ENOSPC),
+                        Some(vfsi_core::IoProgress::Write { bytes_written: 1 }),
+                    ),
+                ),
+                (
                     0,
                     vfsi_core::OpError::not_attempted(std::io::Error::from_raw_os_error(
                         libc::ENOENT,
@@ -4841,11 +4857,11 @@ mod tests {
             let error = client
                 .write_many(
                     py,
-                    ["/missing/file", "/written", "/ambiguous"]
+                    ["/missing/file", "/written", "/ambiguous", "/partial"]
                         .into_iter()
                         .map(PathBuf::from)
                         .collect(),
-                    vec![b"data".to_vec(); 3],
+                    vec![b"data".to_vec(); 4],
                     true,
                 )
                 .unwrap_err();
@@ -4885,6 +4901,14 @@ mod tests {
                     .extract::<Vec<usize>>()
                     .unwrap(),
                 vec![1]
+            );
+            assert_eq!(
+                value
+                    .getattr("_partial_writes")
+                    .unwrap()
+                    .extract::<Vec<(usize, usize)>>()
+                    .unwrap(),
+                vec![(3, 1)]
             );
             assert_eq!(std::fs::read(root.0.join("written")).unwrap(), b"data");
         });

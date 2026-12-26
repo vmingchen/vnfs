@@ -2530,10 +2530,15 @@ impl PosixBackend {
         let source = self
             .real_path(self.resolve(&p.src_path))
             .map_err(|cause| vfsi_core::OpError::failed(cause, None))?;
-        self.copy_extent_from(&source, p)
+        self.copy_extent_from(&source, p, false)
     }
 
-    fn copy_extent_from(&self, source: &AnchoredPath, p: &ExtentPair) -> vfsi_core::OpResult<u64> {
+    fn copy_extent_from(
+        &self,
+        source: &AnchoredPath,
+        p: &ExtentPair,
+        reserved: bool,
+    ) -> vfsi_core::OpResult<u64> {
         self.io
             .check_write_admission()
             .map_err(vfsi_core::OpError::not_attempted)?;
@@ -2568,6 +2573,14 @@ impl PosixBackend {
                 // never reads the source, but still sets the destination length.
                 return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
             }
+            // Tree copies reserve the logical file size. Virtual files such as
+            // /proc/version can return data despite declaring zero bytes.
+            if reserved && src.read_at(&mut [0], src_metadata.len())? != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "tree copy source exceeds its reported size",
+                ));
+            }
             let available = src_metadata.len().saturating_sub(p.src_offset);
             let copy_len = p.length.unwrap_or(available).min(available);
             if copy_len > i64::MAX as u64 - p.dst_offset {
@@ -2583,7 +2596,7 @@ impl PosixBackend {
             if !dst_metadata.is_file() {
                 return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
             }
-            let mut length = p.length;
+            let mut length = if reserved { Some(copy_len) } else { p.length };
             let same_file = src_metadata.dev() == dst_metadata.dev()
                 && src_metadata.ino() == dst_metadata.ino();
             if same_file && p.dst_offset > p.src_offset && length != Some(0) {
@@ -3801,7 +3814,8 @@ impl VectorBackend for PosixBackend {
                 } else {
                     // Keep the observed parent and refuse a replacement
                     // final symlink when opening the source.
-                    self.copy_extent_from(&source, pair).map(|_| ())
+                    self.copy_extent_from(&source, pair, options.reserved_destination())
+                        .map(|_| ())
                 }
             })();
             outcomes.push(result);

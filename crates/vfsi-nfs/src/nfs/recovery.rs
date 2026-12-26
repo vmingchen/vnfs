@@ -506,7 +506,24 @@ impl NfsVecFs {
                 let retry = operation(client, Some(&indices))?;
                 if retry.len() == indices.len() {
                     for (index, result) in indices.into_iter().zip(retry) {
-                        previous[index] = result;
+                        // A rejected retry cannot undo an earlier submission.
+                        previous[index] = result.map_err(|retry| {
+                            let first = previous[index]
+                                .as_ref()
+                                .err()
+                                .expect("retry of failed slot");
+                            let (cause, state, progress) = retry.into_parts();
+                            let progress = progress.or_else(|| first.progress().cloned());
+                            match (first.state(), state) {
+                                (FailureState::Unknown, _) | (_, FailureState::Unknown) => {
+                                    OpError::unknown(cause, progress)
+                                }
+                                (FailureState::Failed, _) | (_, FailureState::Failed) => {
+                                    OpError::failed(cause, progress)
+                                }
+                                _ => OpError::not_attempted(cause),
+                            }
+                        });
                     }
                 } else {
                     for index in indices {
@@ -721,25 +738,42 @@ mod vector_recovery_tests {
                                 vfsi_core::TransportKind::Other,
                                 "injected metadata reply loss",
                             );
-                            let mut causes = vfsi_core::internal::errors::fanout(cause, 2);
+                            let mut causes = vfsi_core::internal::errors::fanout(cause, 4);
                             Ok(vec![
                                 Ok(7),
                                 Err(vfsi_core::OpError::unknown(causes.next().unwrap(), None)),
                                 Ok(9),
                                 Err(vfsi_core::OpError::not_attempted(causes.next().unwrap())),
+                                Err(vfsi_core::OpError::unknown(causes.next().unwrap(), None)),
+                                Err(vfsi_core::OpError::unknown(causes.next().unwrap(), None)),
                             ])
                         }
                         Some(indices) => {
-                            assert_eq!(indices, [1, 3]);
-                            Ok(vec![Ok(8), Ok(10)])
+                            assert_eq!(indices, [1, 3, 4, 5]);
+                            Ok(vec![
+                                Ok(8),
+                                Ok(10),
+                                Err(vfsi_core::OpError::not_attempted(std::io::Error::other(
+                                    "unsent",
+                                ))),
+                                Err(vfsi_core::OpError::failed(
+                                    std::io::Error::other("rejected"),
+                                    None,
+                                )),
+                            ])
                         }
                     }
                 },
             )
             .unwrap();
-        assert_eq!(requests, [None, Some(vec![1, 3])]);
+        assert_eq!(requests, [None, Some(vec![1, 3, 4, 5])]);
+        for (slot, cause) in outcomes[4..].iter().zip(["unsent", "rejected"]) {
+            let error = slot.as_ref().unwrap_err();
+            assert_eq!(error.state(), vfsi_core::FailureState::Unknown);
+            assert_eq!(error.cause().to_string(), cause);
+        }
         assert_eq!(
-            (outcomes)
+            outcomes[..4]
                 .iter()
                 .map(|result| result.as_ref().unwrap())
                 .collect::<Vec<_>>(),
