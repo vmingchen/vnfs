@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: vfsi/vfsi-infra-seaweedfs
-          ref: eb8112810b6000a36724a7bbb91392785cd5c91d
+          ref: e2aaebe499018318028b1454fc6507fffaf322c5
           path: seaweed
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -97,6 +97,7 @@ jobs:
           exec 2> >(tee -a "$RUNNER_TEMP/qualification.log" >&2)
           python -B test/vfsi/failover.py
           python -B test/vfsi/tls_fixture.py
+          python -B test/vfsi/tls_fixture.py --encrypted-write
           python -B test/vfsi/differential.py --no-fuse --seed 1729
           if [[ $(date -u +%u) == 7 ]]; then echo 'WEEKLY=1' >> "$GITHUB_ENV"; fi
       - name: Weekly stress, M1 and 10-minute smoke
