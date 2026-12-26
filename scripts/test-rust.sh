@@ -127,7 +127,7 @@ run cargo test -p vfsi-core -p vfsi-sync -p vfsi-posix -p vfsi-cache \
 run cargo test -p vfsi-nfs --lib --all-features
 run cargo test -p vfsi-nfs --doc --all-features
 run cargo test -p vfsi-smb --lib
-run cargo test -p vfsi-seaweedfs --lib
+run cargo test -p vfsi-seaweedfs --lib --example write_fault_probe
 run cargo test -p vfsi-seaweedfs --doc
 run cargo test -p nfsv41-sys
 run ./scripts/test-libntirpc.sh

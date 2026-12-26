@@ -461,6 +461,7 @@ class RustRunnerTests(unittest.TestCase):
             self.assertEqual(sum("--manifest-path adapters/" + adapter + "/Cargo.toml" in call
                                  and call.startswith("test ") for call in calls), 1)
         for command in ("-p vfsi-nfs --lib --all-features", "-p vfsi-smb --lib",
+                        "-p vfsi-seaweedfs --lib --example write_fault_probe",
                         "-p nfsv41-sys", "-p vfsi-c --lib"):
             self.assertTrue(any(command in call for call in calls), command)
         facade = [shlex.split(call) for call in calls if call.startswith("test -p vnfs ")]

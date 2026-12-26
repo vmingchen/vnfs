@@ -76,7 +76,14 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 async fn filer_response<T>(
     rpc: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
 ) -> IoResult<T> {
-    Ok(tokio::time::timeout(RPC_TIMEOUT, rpc)
+    filer_response_with_timeout(RPC_TIMEOUT, rpc).await
+}
+
+async fn filer_response_with_timeout<T>(
+    timeout: Duration,
+    rpc: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+) -> IoResult<T> {
+    Ok(tokio::time::timeout(timeout, rpc)
         .await
         .map_err(|_| ErrorKind::TimedOut)?
         .map_err(status)?
@@ -1381,13 +1388,18 @@ impl Remote {
         } else {
             (Vec::new(), bytes.to_owned())
         };
-        let a = filer_response(self.filer.clone().assign_volume(pb::AssignVolumeRequest {
-            path: path.into(),
-            count: 1,
-            require_no_ttl: true,
-            expected_data_size: payload.len() as u64,
-            ..Default::default()
-        }))
+        // Assign once on the writable filer. Bound only this grant request,
+        // leaving successful sibling uploads available for cleanup.
+        let a = filer_response_with_timeout(
+            self.policy.metadata_timeout,
+            self.filer.clone().assign_volume(pb::AssignVolumeRequest {
+                path: path.into(),
+                count: 1,
+                require_no_ttl: true,
+                expected_data_size: payload.len() as u64,
+                ..Default::default()
+            }),
+        )
         .await?;
         if a.error_code != 0 || !a.error.is_empty() {
             return Err(refusal(a.error_code).map_or_else(
@@ -1498,6 +1510,22 @@ pub(super) fn fuzz_input(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stalled_assignment_honors_the_metadata_deadline() {
+        let result = crate::Driver::new().unwrap().run(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                filer_response_with_timeout::<pb::AssignVolumeResponse>(
+                    Duration::from_millis(10),
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("assignment ignored the configured deadline")
+        });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+    }
+
     #[test]
     fn require_positive_upload_receipt() {
         check_upload(br#"{"size":3}"#, 3).unwrap();
