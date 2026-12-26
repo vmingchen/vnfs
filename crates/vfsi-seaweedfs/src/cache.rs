@@ -33,6 +33,7 @@ struct Extent {
 
 #[derive(Clone)]
 pub(super) struct Cache {
+    pub(super) budget: Arc<MemoryPool>,
     lru: Arc<Mutex<Lru<Key, Value>>>,
     last: Arc<Mutex<Option<(String, u64)>>>,
     flights: Arc<Mutex<BTreeMap<Key, Flight>>>,
@@ -73,13 +74,11 @@ fn overhead(path: &str) -> usize {
 }
 impl Cache {
     pub fn new(limit: usize, ttl: Duration) -> Self {
+        let budget = Arc::new(MemoryPool::new(limit as u64));
         Self {
             limit,
-            lru: Arc::new(Mutex::new(Lru::expiring_blocks(
-                &MemoryPool::new(limit as u64),
-                Some(16384),
-                ttl,
-            ))),
+            lru: Arc::new(Mutex::new(Lru::expiring_blocks(&budget, Some(16384), ttl))),
+            budget,
             last: Default::default(),
             flights: Default::default(),
         }

@@ -232,6 +232,9 @@ impl Builder {
             None
         };
         let cache = self.cache.map(|(bytes, ttl)| Cache::new(bytes, ttl));
+        if let (Some(metrics), Some(cache)) = (&remote.metrics, &cache) {
+            metrics.observe_cache(cache);
+        }
         if self.read_only {
             remote.cache = cache.clone();
         }
@@ -343,6 +346,9 @@ impl SeaweedFs {
         {
             // Switch generations. A late completion on the previous cache
             // cannot repopulate the replacement.
+            if let (Some(metrics), Some(cache)) = (&self.remote.metrics, &replacement) {
+                metrics.observe_cache(cache);
+            }
             self.remote.cache = replacement.clone();
             self.cache = replacement;
         }

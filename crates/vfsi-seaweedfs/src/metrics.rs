@@ -55,6 +55,9 @@ pub struct Snapshot {
     pub invalidations: u64,
     /// Detected interruptions of an established metadata subscription.
     pub watch_gaps: u64,
+    /// Bytes charged to live cache generations across clients sharing these
+    /// metrics. Includes retained entries until they expire and are removed.
+    pub cache_bytes: u64,
     /// Events discarded because the receiver was unavailable or full.
     pub dropped_events: u64,
 }
@@ -79,6 +82,7 @@ pub(crate) struct Counters {
     pub watch_gaps: AtomicU64,
     pub dropped_events: AtomicU64,
 
+    caches: std::sync::Mutex<Vec<std::sync::Weak<vfsi_cache::memory::MemoryPool>>>,
     events: Option<SyncSender<ReadEvent>>,
 }
 
@@ -96,6 +100,13 @@ impl Metrics {
             events: Some(events),
             ..Default::default()
         }))
+    }
+    // Keep only weak references. Observing failed connections or repeated
+    // metadata resubscriptions must not retain old generations.
+    pub(crate) fn observe_cache(&self, cache: &super::Cache) {
+        let mut caches = self.0.caches.lock().unwrap();
+        caches.retain(|cache| cache.strong_count() != 0);
+        caches.push(Arc::downgrade(&cache.budget));
     }
     /// Sample all counters without resetting them.
     pub fn snapshot(&self) -> Snapshot {
@@ -116,6 +127,15 @@ impl Metrics {
             filer_failovers: self.0.filer_failovers.load(Relaxed),
             invalidations: self.0.invalidations.load(Relaxed),
             watch_gaps: self.0.watch_gaps.load(Relaxed),
+            cache_bytes: self
+                .0
+                .caches
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .map(|pool| pool.stats().retained_bytes)
+                .fold(0, u64::saturating_add),
             dropped_events: self.0.dropped_events.load(Relaxed),
         }
     }
@@ -179,6 +199,24 @@ pub(crate) fn count(metrics: &Option<Metrics>, field: impl Fn(&Counters) -> &Ato
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn occupancy_tracks_live_cache_generations() {
+        let metrics = Metrics::default();
+        let mut old = crate::Cache::new(4096, std::time::Duration::from_secs(5));
+        metrics.observe_cache(&old);
+        old.store_listing("/x", &Arc::new(vec![]));
+        let first = metrics.snapshot().cache_bytes;
+        assert!(first > 0);
+        let mut new = crate::Cache::new(4096, std::time::Duration::from_secs(5));
+        metrics.observe_cache(&new);
+        new.store_listing("/x", &Arc::new(vec![]));
+        assert_eq!(metrics.snapshot().cache_bytes, first * 2);
+        drop(old);
+        assert_eq!(metrics.snapshot().cache_bytes, first);
+        new.clear();
+        assert_eq!(metrics.snapshot().cache_bytes, 0);
+    }
+
     #[test]
     fn failure_events_never_wait_for_a_receiver() {
         let (tx, rx) = std::sync::mpsc::sync_channel(0);
