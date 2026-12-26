@@ -654,6 +654,50 @@ fn preferred_failed_slot<T>(outcomes: &[vfsi_core::OpResult<T>]) -> Option<usize
         .map(|(index, _)| index)
 }
 
+// Compatibility methods raise one exception but must preserve the
+// acknowledged progress of every other independently dispatched slot.
+fn project_writes<T>(
+    mut outcomes: Vec<vfsi_core::OpResult<WriteOutput>>,
+    paths: Option<&[PathBuf]>,
+    length: impl Fn(usize) -> usize,
+    project: impl Fn(WriteOutput) -> T,
+) -> PyResult<Vec<T>> {
+    if let Some(index) = preferred_failed_slot(&outcomes) {
+        // An independent successful write may already be visible
+        // even though this compatibility call must raise one error.
+        let mut completed = Vec::new();
+        let mut partial = Vec::new();
+        for (slot, outcome) in outcomes.iter().enumerate() {
+            if let Ok(write) = outcome {
+                if write.bytes_written == length(slot) {
+                    completed.push(slot);
+                } else if write.bytes_written > 0 {
+                    partial.push((slot, write.bytes_written));
+                }
+            } else if slot != index
+                && let Err(error) = outcome
+                && let Some(vfsi_core::IoProgress::Write { bytes_written }) = error.progress()
+                && *bytes_written > 0
+            {
+                partial.push((slot, *bytes_written));
+            }
+        }
+        let Err(error) = outcomes.swap_remove(index) else {
+            unreachable!("selected a failed write")
+        };
+        return Python::attach(|py| {
+            let error = to_py_op_err(py, paths.map(|p| p[index].as_path()), Some(index), error)?;
+            error.value(py).setattr("_completed_writes", completed)?;
+            error.value(py).setattr("_partial_writes", partial)?;
+            Err(error)
+        });
+    }
+    Ok(outcomes
+        .into_iter()
+        .map(|write| project(write.unwrap()))
+        .collect())
+}
+
 fn valid_write_failure(error: &vfsi_core::OpError, op: &WriteOp, append: bool) -> bool {
     match error.progress() {
         None => true,
@@ -2573,16 +2617,14 @@ impl NfsClient {
         offsets: Vec<u64>,
         datas: Vec<Vec<u8>>,
     ) -> PyResult<Vec<usize>> {
-        let count = fds.len();
+        let sizes: Vec<_> = datas.iter().map(Vec::len).collect();
         let outcomes = self.vector_writes(py, fds, Some(offsets), datas)?;
-        vfsi_core::internal::collect_vec_result(Ok(outcomes), count)
-            .map(|writes| {
-                writes
-                    .into_iter()
-                    .map(|write| write.bytes_written)
-                    .collect()
-            })
-            .map_err(|error| to_py_indexed(error, None))
+        project_writes(
+            outcomes,
+            None,
+            |slot| sizes[slot],
+            |write| write.bytes_written,
+        )
     }
 
     /// Independent append outcomes for O_APPEND descriptors. Successful slots contain (count, end).
@@ -2622,21 +2664,19 @@ impl NfsClient {
         fds: Vec<i64>,
         datas: Vec<Vec<u8>>,
     ) -> PyResult<Vec<(usize, u64)>> {
-        let mut outcomes = self.vector_writes(py, fds, None, datas)?;
-        if let Some(index) = preferred_failed_slot(&outcomes) {
-            let error = outcomes.swap_remove(index).unwrap_err();
-            return Python::attach(|py| Err(to_py_op_err(py, None, Some(index), error)?));
-        }
-        Ok(outcomes
-            .into_iter()
-            .map(|outcome| {
-                let write = outcome.unwrap();
+        let sizes: Vec<_> = datas.iter().map(Vec::len).collect();
+        let outcomes = self.vector_writes(py, fds, None, datas)?;
+        project_writes(
+            outcomes,
+            None,
+            |slot| sizes[slot],
+            |write| {
                 (
                     write.bytes_written,
                     write.offset + write.bytes_written as u64,
                 )
-            })
-            .collect())
+            },
+        )
     }
 
     fn truncate(&self, py: Python<'_>, path: PathBuf, size: u64) -> PyResult<()> {
@@ -3121,41 +3161,12 @@ impl NfsClient {
                     *outcome = Err(invalid("write_many returned invalid write progress"));
                 }
             }
-            if let Some(index) = preferred_failed_slot(&outcomes) {
-                // An independent successful write may already be visible
-                // even though this compatibility call must raise one error.
-                let mut completed = Vec::new();
-                let mut partial = Vec::new();
-                for (slot, (outcome, op)) in outcomes.iter().zip(&ops).enumerate() {
-                    if let Ok(write) = outcome {
-                        if write.bytes_written == op.data().len() {
-                            completed.push(slot);
-                        } else if write.bytes_written > 0 {
-                            partial.push((slot, write.bytes_written));
-                        }
-                    } else if slot != index
-                        && let Err(error) = outcome
-                        && let Some(vfsi_core::IoProgress::Write { bytes_written }) =
-                            error.progress()
-                        && *bytes_written > 0
-                    {
-                        partial.push((slot, *bytes_written));
-                    }
-                }
-                let Err(error) = outcomes.swap_remove(index) else {
-                    unreachable!("selected a failed write")
-                };
-                return Python::attach(|py| {
-                    let error = to_py_op_err(py, Some(&paths[index]), Some(index), error)?;
-                    error.value(py).setattr("_completed_writes", completed)?;
-                    error.value(py).setattr("_partial_writes", partial)?;
-                    Err(error)
-                });
-            }
-            Ok(outcomes
-                .into_iter()
-                .map(|write| write.unwrap().bytes_written)
-                .collect())
+            project_writes(
+                outcomes,
+                Some(&paths),
+                |slot| ops[slot].data().len(),
+                |write| write.bytes_written,
+            )
         })
     }
 

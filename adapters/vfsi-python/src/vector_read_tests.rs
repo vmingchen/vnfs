@@ -582,3 +582,93 @@ fn legacy_append_preserves_later_uncertain_outcome() {
         );
     });
 }
+
+#[test]
+fn compatibility_writes_retain_uncertain_and_sibling_progress() {
+    Python::initialize();
+    for append in [false, true] {
+        let root = TestRoot::new();
+        std::fs::write(root.0.join("file"), b"------").unwrap();
+        let mut backend = FaultBackend::new(&root.0, None);
+        let flags = libc::O_WRONLY | if append { libc::O_APPEND } else { 0 };
+        let fd = backend
+            .inner
+            .open_raw_impl(Path::new("/file"), flags, 0)
+            .unwrap()
+            .fd()
+            .unwrap() as i64;
+        let progress = |bytes_written| Some(vfsi_core::IoProgress::Write { bytes_written });
+        backend.write_item_errors = vec![
+            (
+                0,
+                vfsi_core::OpError::failed(
+                    std::io::Error::from_raw_os_error(libc::ENOSPC),
+                    progress(1),
+                ),
+            ),
+            (
+                1,
+                vfsi_core::OpError::unknown(std::io::ErrorKind::TimedOut.into(), progress(2)),
+            ),
+        ];
+        let calls = backend.write_calls.clone();
+        let client = client(backend);
+        Python::attach(|py| {
+            let data = vec![b"abc".to_vec(); 3];
+            let error = if append {
+                client.append_fds.lock().unwrap().insert(fd);
+                client.append_many(py, vec![fd; 3], data).unwrap_err()
+            } else {
+                client
+                    .pwrite_many(py, vec![fd; 3], vec![0, 1, 2], data)
+                    .unwrap_err()
+            };
+            let value = error.value(py);
+            assert_eq!(
+                value
+                    .getattr("failure_state")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "unknown"
+            );
+            assert_eq!(
+                value.getattr("index").unwrap().extract::<usize>().unwrap(),
+                1
+            );
+            assert_eq!(
+                value
+                    .getattr("bytes_written")
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
+                value
+                    .getattr("_completed_writes")
+                    .unwrap()
+                    .extract::<Vec<usize>>()
+                    .unwrap(),
+                vec![2]
+            );
+            assert_eq!(
+                value
+                    .getattr("_partial_writes")
+                    .unwrap()
+                    .extract::<Vec<(usize, usize)>>()
+                    .unwrap(),
+                vec![(0, 1)]
+            );
+        });
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read(root.0.join("file")).unwrap(),
+            if append {
+                &b"------abc"[..]
+            } else {
+                &b"--abc-"[..]
+            }
+        );
+    }
+}
